@@ -817,7 +817,7 @@ impl RuntimeCore {
                     _ => {}
                 }
             }
-            if n.vis.clip.is_some() || (n.scroll.is_some() && n.scroll_axes.x()) {
+            if (n.vis.clip.is_some() && n.vis.clip_axes.x()) || (n.scroll.is_some() && n.scroll_axes.x()) {
                 skip_under = Some(j);
             }
         }

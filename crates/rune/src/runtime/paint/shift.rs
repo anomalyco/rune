@@ -621,9 +621,9 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
                 let n = &rt.tree.nodes[idx];
                 let mut pc = if d == 0 { plan.outer_paint_clip } else { rt.paint.inh_scratch[n.parent.unwrap()].paint_clip };
                 let lc = if d == 0 { plan.outer_clip } else { rt.paint.inh_scratch[n.parent.unwrap()].clip };
-                if n.vis.clip.is_some() || n.scroll.is_some() {
+                if let Some(axes) = n.clip_axes() {
                     let nr = [new_drawn[0] * s, new_drawn[1] * s, (new_drawn[0] + new_drawn[2]) * s, (new_drawn[1] + new_drawn[3]) * s];
-                    pc = intersect(nr, pc);
+                    pc = axes.intersect(pc, nr);
                 }
                 h.paint_clip = pc;
                 h.clip = intersect(lc, pc);

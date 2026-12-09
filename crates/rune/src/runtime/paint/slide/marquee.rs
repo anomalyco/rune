@@ -48,7 +48,7 @@ fn has_stationary_clip_ancestor(nodes: &[Node], mut cur: Option<usize>) -> bool 
         if pn.looping.is_some() {
             return false;
         }
-        if pn.vis.clip.is_some() {
+        if pn.vis.clip.is_some() && pn.vis.clip_axes.x() {
             return true;
         }
         cur = pn.parent;

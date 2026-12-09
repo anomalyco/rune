@@ -307,7 +307,7 @@ impl RuntimeCore {
             w.delegated_a11y = true;
         }
         let pr = self.paint.drawn[p];
-        if pn.vis.clip.is_some() || pn.scroll.is_some() {
+        if pn.clips_y() {
             w.clip_y = [w.clip_y[0].max(pr[1]), w.clip_y[1].min(pr[1] + pr[3].max(0.0))];
         }
         if pn.a11y.more.as_deref().is_some_and(|m| m.proxy.clip) {

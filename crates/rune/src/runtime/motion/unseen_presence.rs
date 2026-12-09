@@ -230,9 +230,10 @@ impl RuntimeCore {
             after[i] |= alpha[i] >= 1.0 / 512.0 && clip[2] > clip[0] && clip[3] > clip[1]
                 && swept[2] > clip[0] - margin && swept[0] < clip[2] + margin
                 && swept[3] > clip[1] - margin && swept[1] < clip[3] + margin;
-            let clip = if n.vis.clip.is_some() || n.scroll.is_some() {
-                intersect(clip, swept)
-            } else { clip };
+            let clip = match n.clip_axes() {
+                Some(axes) => axes.intersect(clip, swept),
+                None => clip,
+            };
             let (shift_min, shift_max) = match (self.scroll.scrolls.get(&n.id), n.scroll) {
                 (Some(st), Some(sp)) => {
                     let children = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent >= Some(i)).filter(|&j| nodes[j].parent == Some(i));

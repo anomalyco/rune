@@ -99,11 +99,12 @@ impl RuntimeCore {
                     }
                 }
                 if j != i {
-                    let clips = n.vis.clip.is_some()
-                        || n.vis.clip_radius.is_some()
-                        || n.collapsing()
-                        || n.scroll.is_some();
-                    if clips && (pw <= 0.0 || ph <= 0.0) {
+                    let axes = if n.vis.clip_radius.is_some() || n.collapsing() || n.scroll.is_some() {
+                        Some(crate::el::ClipAxes::Both)
+                    } else {
+                        n.vis.clip.map(|_| n.vis.clip_axes)
+                    };
+                    if let Some(axes) = axes && ((axes.x() && pw <= 0.0) || (axes.y() && ph <= 0.0)) {
                         return true;
                     }
                 } else {

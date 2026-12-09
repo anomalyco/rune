@@ -360,6 +360,36 @@ impl Node {
     #[inline(always)] pub(super) const fn ime_purpose(&self) -> crate::ImePurpose { self.flags.ime_purpose() }
     #[inline(always)] pub(super) const fn in_flow(&self) -> bool { self.flags.has(NodeFlags::IN_FLOW) }
     #[inline(always)] pub(super) const fn collapsing(&self) -> bool { self.flags.has(NodeFlags::COLLAPSING) }
+    /// Effective rectangular clip axes for children (`None` when neither clipped nor scrollable).
+    /// Scroll viewports always clip both axes to their viewport rect.
+    #[inline(always)]
+    pub(crate) fn clip_axes(&self) -> Option<crate::el::ClipAxes> {
+        if self.scroll.is_some() {
+            Some(crate::el::ClipAxes::Both)
+        } else if self.vis.clip.is_some() {
+            Some(self.vis.clip_axes)
+        } else {
+            None
+        }
+    }
+    /// Axes intersected into the child clip rect inside paint walks (a collapsing node clips both
+    /// axes even when its resting clip is single-axis).
+    #[inline(always)]
+    pub(crate) fn child_clip_axes(&self) -> crate::el::ClipAxes {
+        if self.collapsing() || self.scroll.is_some() {
+            crate::el::ClipAxes::Both
+        } else {
+            self.vis.clip_axes
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn clips_both_axes(&self) -> bool {
+        self.clip_axes() == Some(crate::el::ClipAxes::Both)
+    }
+    #[inline(always)]
+    pub(crate) fn clips_y(&self) -> bool {
+        self.clip_axes().is_some_and(crate::el::ClipAxes::y)
+    }
     #[inline(always)] pub(super) fn set_collapsing(&mut self, on: bool) { self.flags.set(NodeFlags::COLLAPSING, on); }
     #[inline(always)] pub(super) const fn rebuilt(&self) -> bool { self.flags.has(NodeFlags::REBUILT) }
     #[inline(always)] pub(super) const fn repainted(&self) -> bool { self.flags.has(NodeFlags::REPAINTED) }

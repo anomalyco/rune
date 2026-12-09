@@ -54,6 +54,8 @@ enum SlideKind {
         size: [f32; 2],
         /// Its own fade widths (pixels).
         own: [f32; 4],
+        /// Which axes this sliding window clips (`Both`, `X`, or `Y`).
+        axes: crate::el::ClipAxes,
     },
     Marquee {
         /// Whole-pixel snap `(painted[0] * s + 0.5).floor()` emitted during ordinary paint.
@@ -305,7 +307,8 @@ impl paint_state::PaintState {
                 net: [ow.x + oc.x, ow.y + oc.y],
                 k,
                 size: [grid(n.local.w, s), grid(n.local.h, s)],
-                own: f.map(|v| v * sc * s),
+                own: n.vis.clip_axes.mask_fade(f).map(|v| (v * sc * s).clamp(-65504.0, 65504.0)),
+                axes: n.child_clip_axes(),
             },
         };
         c.open = Some(c.slides.len());
@@ -386,10 +389,10 @@ impl paint_state::PaintState {
         glyphs: &[([f32; 4], bool)],
         ow: [f32; 2],
     ) -> Option<([f32; 4], [u32; 4])> {
-        let SlideKind::Counter { rect, offset, y, k, size, own, .. } = sl.kind else { return None };
+        let SlideKind::Counter { rect, offset, y, k, size, own, axes, .. } = sl.kind else { return None };
         let r = posed(rect, offset, k, sl.s, size, y, ow);
         if !shows([r[0], r[1], r[2].max(r[0]), r[3].max(r[1])], sl.outer[0], sl.vp) { return None; }
-        let clip = intersect(r, sl.outer[0]);
+        let clip = axes.intersect(sl.outer[0], r);
         let (mut fade, mut origin) = (sl.outer[1], sl.outer[2]);
         inherit_fade(&mut fade, &mut origin, r, own);
         if shown[sl.shown.clone()].iter().any(|&(at, was)| shows(at, clip, sl.vp) != was) { return None; }

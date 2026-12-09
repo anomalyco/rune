@@ -33,7 +33,7 @@ fn fold_leading_top_header(nodes: &[Node], j: usize, end: usize) -> Option<(usiz
             nodes[p].in_flow()
                 && nodes[p].scroll.is_none()
                 && nodes[p].growth.is_none()
-                && nodes[p].vis.clip.is_none()
+                && !nodes[p].clips_y()
                 && nodes[p].vis.clip_radius.is_none()
                 && nodes[p].vis.clip_corners.is_none()
                 && nodes[p].target[3] >= row_content_bottom

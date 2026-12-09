@@ -661,7 +661,7 @@ impl RuntimeCore {
                 for instance in &mut self.instances[at..at + 2] { instance.fade = [0; 4]; }
             }
 
-            if self.tree.nodes[i].vis.clip.is_some() { clip = intersect(r, clip); }
+            if self.tree.nodes[i].vis.clip.is_some() { clip = self.tree.nodes[i].clip_axes().unwrap_or(crate::el::ClipAxes::Both).intersect(clip, r); }
             inherit_fade(&mut hit_fade, &mut hit_origin, fade_origin, fade);
             let full_clip = intersect(hit_clip, clip);
             let mut next_cold = pcold;
