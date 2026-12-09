@@ -651,7 +651,9 @@ fn request_inspect_redraws(
         let Some(h) = slot.as_deref_mut().and_then(|s| s.as_inspect_host()) else { continue };
         if h.life.finished() { continue; }
         let was_touched = touched.contains(&idx) || final_idx == Some(idx);
-        let needs = h.app.rt().drag_ends_pending() || (was_touched && (!only_if_stale || h.app.rt().stale()));
+        let needs = h.app.rt().drag_ends_pending()
+            || h.app.rt().has_app_drag_pending()
+            || (was_touched && (!only_if_stale || h.app.rt().stale()));
         if needs && let Some(w) = &h.win { w.request_redraw(); }
     }
 }

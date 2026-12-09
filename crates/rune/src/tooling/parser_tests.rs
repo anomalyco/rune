@@ -582,7 +582,7 @@ fn pointer_leave_parses_stamps_time_and_oob_move_leaves_only_when_uncaptured() {
     assert_eq!(script.len(), 3);
     assert!(matches!(script[0].kind, Kind::PointerLeave));
     assert!(script[0].kind.stamps_input_time());
-    assert_eq!(script[0].public().event, ScriptEvent::PointerLeave);
+    assert!(matches!(script[0].public().event, ScriptEvent::PointerLeave));
     assert!(matches!(&script[1].kind, Kind::SelectWindow(w) if w == "secondary"));
     assert!(matches!(script[2].kind, Kind::PointerLeave));
 

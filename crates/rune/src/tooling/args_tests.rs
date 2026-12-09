@@ -438,7 +438,8 @@ fn inspect_socket_flag_parsing_validation_and_gating() {
         assert!(Args::try_parse_from(vec_s(bad)).is_err(), "expected validation error for {bad:?}");
     }
     let desktop_err = Args::try_parse_from(vec_s(&["--inspect-socket", "/tmp/rune.sock", "--desktop", "bg.png"])).unwrap_err();
-    assert!(desktop_err.message().contains("--realtime --inspect-socket"), "unexpected desktop error: {}", desktop_err.message());
+    let msg = desktop_err.message();
+    assert!(msg.contains("--realtime --inspect-socket"), "unexpected desktop error: {msg}");
     assert!(RELAUNCH_DROPS.contains(&"--inspect-socket"));
 }
 

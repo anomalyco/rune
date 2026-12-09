@@ -226,7 +226,7 @@ impl SyntheticDragOut {
             match allowed.resolve(mods) {
                 Some(crate::DragOperation::Move) => crate::DragOutcome::Moved,
                 Some(crate::DragOperation::Link) => crate::DragOutcome::Linked,
-                Some(crate::DragOperation::Copy | crate::DragOperation::Ask) => crate::DragOutcome::Copied,
+                Some(_) => crate::DragOutcome::Copied,
                 None => crate::DragOutcome::NotAccepted,
             }
         } else {
@@ -395,6 +395,21 @@ pub(crate) trait InspectWindowSet {
     fn dispatch_one(&mut self, idx: usize, event_idx: usize, ev: &Ev, active_drag_out: &mut Option<SyntheticDragOut>) -> Result<(), String>;
 }
 
+/// Cancels any global `AppDrag` session started during a batch that aborted with an error,
+/// scheduling its `Cancelled` end callback on the source window's next frame.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn cancel_batch_app_drag(prior: Option<crate::app_drag::AppDragId>) {
+    if crate::app_drag::global_id() != prior
+        && let Some(active) = crate::app_drag::take_global()
+    {
+        crate::app_drag::push_pending_end(
+            active.source_window,
+            active.id,
+            crate::app_drag::PayloadDragOutcome::Cancelled,
+        );
+    }
+}
+
 /// Dispatches an `--inspect-socket` `input` event sequence across live windows, supporting
 /// mid-gesture `Kind::SelectWindow` switches while preserving cross-window `AppDrag` and
 /// [`SyntheticDragOut`] state.
@@ -404,6 +419,7 @@ pub(crate) fn dispatch_inspect_window_batch<W: InspectWindowSet>(
     initial_idx: usize,
     events: &[Ev],
 ) -> Result<InspectInputOutcome, (String, Vec<usize>)> {
+    let prior_app_drag = crate::app_drag::global_id();
     let (mut cur_idx, mut cur_key) = (initial_idx, windows.window_key(initial_idx).to_owned());
     let (mut dispatched, mut touched, mut active_drag_out) = (0usize, Vec::new(), None);
     let mark = |t: &mut Vec<usize>, i: usize| { if !t.contains(&i) { t.push(i); } };
@@ -443,6 +459,9 @@ pub(crate) fn dispatch_inspect_window_batch<W: InspectWindowSet>(
             drag.finish_without_drop(None, crate::DragOutcome::Cancelled);
         }
     }
+    if err.is_some() {
+        cancel_batch_app_drag(prior_app_drag);
+    }
     match err {
         Some(msg) => Err((msg, touched)),
         None => Ok(InspectInputOutcome { dispatched, final_idx: cur_idx, final_key: cur_key, touched }),
@@ -462,6 +481,7 @@ pub(crate) fn dispatch_inspect_events(
     mut fire_menu: impl FnMut(&str) -> Result<(), crate::MenuError>,
     mut on_dismiss: impl FnMut(InspectDismiss),
 ) -> Result<usize, String> {
+    let prior_app_drag = crate::app_drag::global_id();
     let (mut dispatched, mut active_drag_out, mut res) = (0usize, None, Ok(()));
     for (idx, ev) in events.iter().enumerate() {
         match &ev.kind {
@@ -484,6 +504,9 @@ pub(crate) fn dispatch_inspect_events(
     if let Some(drag) = active_drag_out.take() {
         let leave = (drag.hovered_window() == Some(window_key)).then_some(rt);
         drag.finish_without_drop(leave, crate::DragOutcome::Cancelled);
+    }
+    if res.is_err() {
+        cancel_batch_app_drag(prior_app_drag);
     }
     res.map(|()| dispatched)
 }

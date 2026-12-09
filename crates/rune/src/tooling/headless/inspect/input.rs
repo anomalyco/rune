@@ -10,7 +10,7 @@ use crate::frame::capture::{CaptureKind, CapturedData};
 use crate::tooling::inspect_socket::protocol::{ERR_CAPTURE, ERR_WINDOW};
 use crate::tooling::inspect_socket::transport::{ReplyHandle, SnapWriteJob, SnapWriter};
 use crate::tooling::{
-    Ev, Kind, LivePrefs, SyntheticDragOut, dispatch_inspect_runtime_event,
+    Ev, Kind, LivePrefs, SyntheticDragOut, cancel_batch_app_drag, dispatch_inspect_runtime_event,
     leave_window_on_inspect_switch, step_resize,
 };
 
@@ -95,6 +95,7 @@ pub(super) fn dispatch_headless_input(
     scale: f32,
     now_t: f64,
 ) -> Result<HeadlessInputOutcome, String> {
+    let prior_app_drag = crate::app_drag::global_id();
     let mut active_drag_out: Option<SyntheticDragOut> = None;
     let res = dispatch_headless_input_inner(
         pool,
@@ -119,8 +120,11 @@ pub(super) fn dispatch_headless_input(
             drag.finish_without_drop(None, crate::DragOutcome::Cancelled);
         }
     }
+    if res.is_err() {
+        cancel_batch_app_drag(prior_app_drag);
+    }
     for w in &mut pool.windows {
-        if !w.finished() && w.app.rt().drag_ends_pending() {
+        if !w.finished() && (w.app.rt().drag_ends_pending() || w.app.rt().has_app_drag_pending()) {
             w.inspect.redraw = true;
         }
     }
