@@ -125,7 +125,7 @@ fn record_mark(book: &mut Book, name: &'static str, at: Instant) {
     if !book.marks.iter().any(|(n, _)| *n == name) {
         book.marks.push((name, at));
         // A page's marks are the browser's too: its performance timeline and DevTools show them.
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         page_mark(name);
     }
 }
@@ -145,7 +145,7 @@ pub fn mark_at(name: &'static str, at: Instant) {
     record_mark(&mut book, name, at);
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn page_mark(name: &str) {
     use wasm_bindgen::JsCast;
     let Ok(performance) = js_sys::Reflect::get(&js_sys::global(), &"performance".into()) else { return };

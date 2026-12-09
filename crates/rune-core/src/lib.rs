@@ -91,3 +91,6 @@ pub enum Blend {
     /// Premultiplied One/One addition, clamped when the isolated scope is composited.
     PlusLighter,
 }
+
+#[cfg(test)]
+mod wasm_target_tests;

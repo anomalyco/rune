@@ -1,28 +1,29 @@
-//! Process environment access. Returns `None`/`false` on `wasm32`, where there is no process
-//! environment, and keeps native `std::env` lookups in one place.
+//! Process environment access. Returns `None`/`false` on browser `wasm32`
+//! (`wasm32-unknown-unknown`), where there is no process environment, and keeps `std::env`
+//! lookups in one place (including WASI).
 
-/// Reads the UTF-8 environment variable `name`, or `None` if unset, non-UTF-8, or on `wasm32`.
+/// Reads the UTF-8 environment variable `name`, or `None` if unset, non-UTF-8, or in a browser.
 pub fn var(name: &str) -> Option<String> {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         let _ = name;
         None
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         #[allow(clippy::disallowed_methods)]
         std::env::var(name).ok()
     }
 }
 
-/// Reads the OS-string environment variable `name`, or `None` if unset or on `wasm32`.
+/// Reads the OS-string environment variable `name`, or `None` if unset or in a browser.
 pub fn var_os(name: &str) -> Option<std::ffi::OsString> {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         let _ = name;
         None
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         std::env::var_os(name)
     }

@@ -28,7 +28,7 @@ use std::{
     fmt, io,
     path::{Path, PathBuf},
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -39,7 +39,7 @@ mod store;
 pub(crate) use store::StringStore;
 
 const FILE: &str = "prefs.json";
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 /// Why a change couldn't be saved. The value is still set in memory.
@@ -84,7 +84,7 @@ impl Prefs {
     /// its config directory. Slashes and other characters a folder name can't hold become `_`.
     /// On the web they're kept in the page's `localStorage` instead (see the [module docs](self)).
     pub fn open(app_id: &str) -> Prefs {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         if let Some(storage) = store::LocalStorage::available() {
             return Prefs::in_store(Box::new(storage), app_id);
         }
@@ -96,7 +96,7 @@ impl Prefs {
 
     /// The settings of the app with this id kept in `store` under `rune.prefs.<app id>`: the
     /// web's `localStorage`, or a stand-in for one in tests.
-    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
     pub(crate) fn in_store(store: Box<dyn StringStore + Send + Sync>, app_id: &str) -> Prefs {
         let keyed = store::Keyed::new(store, app_id);
         Prefs { values: keyed.load(), backend: Backend::Store(keyed) }
@@ -151,12 +151,12 @@ impl Prefs {
             Backend::Store(keyed) => return keyed.save(&self.values),
             Backend::File(path) => path,
         };
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
             let _ = path;
             Err(PrefsError::Io(io::Error::new(io::ErrorKind::Unsupported, "prefs files are unsupported on web")))
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             let json = serde_json::to_vec_pretty(&self.values).map_err(|e| PrefsError::Serialize(e.to_string()))?;
             write_atomic(path, &json).map_err(PrefsError::Io)
@@ -176,7 +176,7 @@ fn load(path: &Path) -> BTreeMap<String, Value> {
     BTreeMap::new()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use io::Write;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -184,7 +184,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let mut tmp = path.as_os_str().to_owned();
     let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    tmp.push(format!(".{}.{seq}.tmp", std::process::id()));
+    #[cfg(not(target_os = "wasi"))]
+    let pid = std::process::id();
+    #[cfg(target_os = "wasi")]
+    let pid = 0u32;
+    tmp.push(format!(".{pid}.{seq}.tmp"));
     let tmp = PathBuf::from(tmp);
     let result = (|| {
         let mut file = std::fs::File::create(&tmp)?;
@@ -224,7 +228,7 @@ fn rename_replace(tmp: &Path, path: &Path) -> io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
-#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+#[cfg(all(not(windows), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn rename_replace(tmp: &Path, path: &Path) -> io::Result<()> {
     std::fs::rename(tmp, path)
 }

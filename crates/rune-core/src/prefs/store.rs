@@ -60,10 +60,10 @@ impl Keyed {
 
 /// The page's `localStorage`, looked up on each use so the store holds nothing that can't cross
 /// threads.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(super) struct LocalStorage;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 impl LocalStorage {
     /// The page's storage if it has one: none in a worker, or where the browser refuses it.
     pub(super) fn available() -> Option<LocalStorage> {
@@ -76,7 +76,7 @@ impl LocalStorage {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 impl StringStore for LocalStorage {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
         Self::storage()?.get_item(key).map_err(|e| format!("{e:?}"))

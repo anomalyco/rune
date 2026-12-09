@@ -93,7 +93,7 @@ impl<T> DictStore<T> {
     }
 
     /// Ready dictionaries matching `active`.
-    #[cfg_attr(not(all(target_arch = "wasm32", feature = "hunspell")), allow(dead_code))]
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")), allow(dead_code))]
     pub(crate) fn active_ready(&self, active: &[String]) -> Vec<&T> {
         super::active_dicts(&self.dicts, active)
             .into_iter()
@@ -105,7 +105,7 @@ impl<T> DictStore<T> {
     }
 
     /// Applies `f` to every ready dictionary matching `active`.
-    #[cfg_attr(not(all(target_arch = "wasm32", feature = "hunspell")), allow(dead_code))]
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")), allow(dead_code))]
     pub(crate) fn for_each_active_ready_mut(&mut self, active: &[String], mut f: impl FnMut(&mut T)) {
         for (tag, d) in &mut self.dicts {
             if active.iter().any(|wanted| super::tags_match(tag, wanted))
@@ -117,7 +117,7 @@ impl<T> DictStore<T> {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 mod wasm {
     use std::cell::RefCell;
     use std::sync::{Arc, Weak};
@@ -242,7 +242,7 @@ mod wasm {
     pub(in crate) fn sort_in<T>(_: &mut [(String, T)], _: &str) -> bool { false }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 pub(super) use wasm::{
     OFF_THREAD, available, english_name, learn, misspelled, name_in, preferred, prepare, set_tags,
     sort_in, suggest,
