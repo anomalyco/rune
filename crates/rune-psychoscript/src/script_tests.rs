@@ -830,7 +830,7 @@ module.exports = {
     // Normal renders reuse POOL up to ARENA_POOL_MAX_BUFFERS, then collect_garbage clears it.
     let _ = script.render_uncached::<()>("small", true);
     let (count, max_cap) = crate::ui::arena_pool_stats();
-    assert!(count >= 1 && count <= crate::ui::ARENA_POOL_MAX_BUFFERS);
+    assert!((1..=crate::ui::ARENA_POOL_MAX_BUFFERS).contains(&count));
     assert!(max_cap <= crate::ui::ARENA_POOL_MAX_SLOTS);
 
     // Prewarmed spare VM and bloated host buffers are also reclaimed by collect_garbage().

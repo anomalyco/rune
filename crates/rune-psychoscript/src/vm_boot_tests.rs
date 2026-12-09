@@ -240,3 +240,553 @@ module.exports = {
         "detached script data on prelude objects must be reclaimed by GC (peak={peak}, after={after})"
     );
 }
+
+
+#[test]
+fn lazy_host_nodes_defer_materialization_and_preserve_js_object_semantics() {
+    use crate::HostNode;
+    use crate::ui::nodes::{materialized_host_nodes, reset_materialized_host_nodes};
+
+    let mut opts = ScriptOptions::new();
+    for i in 0..47 {
+        let label = format!("node-{i}");
+        opts = opts.node(HostNode::new(format!("customNode{i}"), move |args| {
+            let suffix = args.content().unwrap_or("");
+            Ok(rune::text(format!("{label}:{suffix}")))
+        }));
+    }
+
+    let src = r#"
+const ui = require("@rune/ui");
+module.exports = {
+    inspectBefore() {
+        const keys = Object.keys(ui);
+        const has0 = "customNode0" in ui;
+        const has46 = "customNode46" in ui;
+        const hasMissing = "doesNotExist" in ui;
+        const missingVal = ui.doesNotExist;
+        const desc0 = Object.getOwnPropertyDescriptor(ui, "customNode0");
+        const desc46 = Object.getOwnPropertyDescriptor(ui, "customNode46");
+        return {
+            hasKey0: keys.includes("customNode0"),
+            hasKey46: keys.includes("customNode46"),
+            hasBuiltinBox: keys.includes("box"),
+            has0,
+            has46,
+            hasMissing,
+            missingIsUndefined: missingVal === undefined,
+            desc0HasGet: typeof desc0.get === "function",
+            desc0HasValue: "value" in desc0,
+            desc0Enum: desc0.enumerable,
+            desc0Config: desc0.configurable,
+            desc46HasGet: typeof desc46.get === "function",
+        };
+    },
+    accessTwo() {
+        const { customNode0, customNode5 } = require("@rune/ui");
+        const same0 = customNode0 === ui.customNode0 && ui.customNode0 === ui.customNode0;
+        const same5 = customNode5 === ui.customNode5;
+        const desc0 = Object.getOwnPropertyDescriptor(ui, "customNode0");
+        const desc46 = Object.getOwnPropertyDescriptor(ui, "customNode46");
+        return {
+            type0: typeof customNode0,
+            type5: typeof customNode5,
+            name0: customNode0.name,
+            name5: customNode5.name,
+            same0,
+            same5,
+            desc0HasGet: "get" in desc0,
+            desc0ValueMatches: desc0.value === customNode0,
+            desc0Writable: desc0.writable,
+            desc0Enum: desc0.enumerable,
+            desc0Config: desc0.configurable,
+            desc46StillLazy: typeof desc46.get === "function" && !("value" in desc46),
+        };
+    },
+    render() {
+        const { customNode0, customNode5 } = ui;
+        return ui.col({}, [
+            customNode0("first", { key: "k0" }),
+            customNode5("fifth", { key: "k5" }),
+            ui.customNode0("again", { key: "k0b" }),
+        ]);
+    },
+};
+"#;
+
+    reset_materialized_host_nodes();
+    let script = Script::with_options("lazy_host_nodes", Sources::single(src), opts);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(
+        materialized_host_nodes(),
+        0,
+        "booting with 47 custom host nodes must not materialize any host-node closures"
+    );
+
+    let before = script.query("inspectBefore", []).expect("inspectBefore");
+    assert_eq!(before.get("hasKey0"), &Data::Bool(true));
+    assert_eq!(before.get("hasKey46"), &Data::Bool(true));
+    assert_eq!(before.get("hasBuiltinBox"), &Data::Bool(true));
+    assert_eq!(before.get("has0"), &Data::Bool(true));
+    assert_eq!(before.get("has46"), &Data::Bool(true));
+    assert_eq!(before.get("hasMissing"), &Data::Bool(false));
+    assert_eq!(before.get("missingIsUndefined"), &Data::Bool(true));
+    assert_eq!(before.get("desc0HasGet"), &Data::Bool(true));
+    assert_eq!(before.get("desc0HasValue"), &Data::Bool(false));
+    assert_eq!(before.get("desc0Enum"), &Data::Bool(true));
+    assert_eq!(before.get("desc0Config"), &Data::Bool(true));
+    assert_eq!(before.get("desc46HasGet"), &Data::Bool(true));
+    assert_eq!(
+        materialized_host_nodes(),
+        0,
+        "Object.keys, in, missing lookup, and getOwnPropertyDescriptor must not materialize nodes"
+    );
+
+    let after = script.query("accessTwo", []).expect("accessTwo");
+    assert_eq!(after.get("type0").as_str(), Some("function"));
+    assert_eq!(after.get("type5").as_str(), Some("function"));
+    assert_eq!(after.get("name0").as_str(), Some("customNode0"));
+    assert_eq!(after.get("name5").as_str(), Some("customNode5"));
+    assert_eq!(after.get("same0"), &Data::Bool(true));
+    assert_eq!(after.get("same5"), &Data::Bool(true));
+    assert_eq!(after.get("desc0HasGet"), &Data::Bool(false));
+    assert_eq!(after.get("desc0ValueMatches"), &Data::Bool(true));
+    assert_eq!(after.get("desc0Writable"), &Data::Bool(true));
+    assert_eq!(after.get("desc0Enum"), &Data::Bool(true));
+    assert_eq!(after.get("desc0Config"), &Data::Bool(true));
+    assert_eq!(after.get("desc46StillLazy"), &Data::Bool(true));
+    assert_eq!(
+        materialized_host_nodes(),
+        2,
+        "only the 2 accessed host nodes should materialize closures"
+    );
+
+    // Repeated renders hit the cached direct functions with zero additional materializations.
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(0.016);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+    assert_eq!(
+        materialized_host_nodes(),
+        2,
+        "repeated calls to cached host nodes must not re-materialize closures"
+    );
+    let text_of = |key: &str| -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.text)
+    };
+    assert_eq!(text_of("k0").as_deref(), Some("node-0:first"));
+    assert_eq!(text_of("k5").as_deref(), Some("node-5:fifth"));
+    assert_eq!(text_of("k0b").as_deref(), Some("node-0:again"));
+}
+
+#[test]
+fn lazy_host_nodes_support_duplicates_builtin_shadowing_jsx_and_setup_mutations() {
+    use crate::HostNode;
+    use crate::ui::nodes::{materialized_host_nodes, reset_materialized_host_nodes};
+
+    // 1. Duplicate names (last-write-wins), shadowing built-in `box`, lazy JSX resolution,
+    //    and post-boot tamper resistance.
+    let opts = ScriptOptions::new()
+        .node(HostNode::new("dup", |_| Ok(rune::text("first"))))
+        .node(HostNode::new("dup", |_| Ok(rune::text("second"))))
+        .node(HostNode::new("box", |_| Ok(rune::text("custom-box"))))
+        .node(HostNode::new("unusedA", |_| Ok(rune::text("a"))))
+        .node(HostNode::new("unusedB", |_| Ok(rune::text("b"))));
+
+    let tsx = r#"
+const ui = require("@rune/ui");
+// Attempt to hijack custom host nodes after boot; JSX must stay immune.
+delete ui.dup;
+Object.defineProperty(ui, "box", {
+    value() { return ui.text("hijacked"); },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+});
+export default {
+    render() {
+        return (
+            <col w={200} h={80}>
+                <dup key="d" />
+                <box key="b" />
+            </col>
+        );
+    },
+};
+"#;
+
+    reset_materialized_host_nodes();
+    let script = Script::with_options(
+        "lazy_jsx_tamper",
+        Sources::new().with("init.tsx", tsx),
+        opts,
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(
+        materialized_host_nodes(),
+        0,
+        "JSX boot must not materialize custom host nodes eagerly"
+    );
+
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+    assert_eq!(
+        materialized_host_nodes(),
+        2,
+        "only the 2 JSX-rendered host nodes should materialize; unusedA/unusedB stay lazy"
+    );
+    let text_of = |key: &str| -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.text)
+    };
+    assert_eq!(text_of("d").as_deref(), Some("second"));
+    assert_eq!(text_of("b").as_deref(), Some("custom-box"));
+
+    // 2. Host setup deleting or overriding a lazy host node on `@rune/ui` before `makeJsx`.
+    let opts2 = ScriptOptions::new()
+        .node(HostNode::new("removed", |_| Ok(rune::text("nope"))))
+        .node(HostNode::new("kept", |_| Ok(rune::text("kept-ok"))))
+        .setup(|host| {
+            let ui = host.get_module("@rune/ui").expect("@rune/ui");
+            let delete_removed = host
+                .ctx()
+                .eval_module("return (u) => { delete u.removed; };", "setup_del")
+                .expect("del fn");
+            host.ctx()
+                .call_fn_val(delete_removed, Val::UNDEFINED, &[ui])
+                .expect("delete ui.removed");
+            Ok(())
+        });
+
+    let tsx2 = r#"
+export default {
+    render() {
+        return <col w={200} h={40}><kept key="k" /></col>;
+    },
+    tryRemoved() {
+        try {
+            return <removed />;
+        } catch (e) {
+            return String(e);
+        }
+    },
+};
+"#;
+
+    reset_materialized_host_nodes();
+    let script2 = Script::with_options(
+        "setup_delete_host_node",
+        Sources::new().with("init.tsx", tsx2),
+        opts2,
+    );
+    assert!(script2.error().is_none(), "start2: {:?}", script2.error());
+    assert_eq!(
+        materialized_host_nodes(),
+        0,
+        "host setup deleting a host node must not materialize surviving lazy nodes"
+    );
+    let err_msg = script2.query("tryRemoved", []).expect("tryRemoved");
+    assert!(
+        err_msg
+            .as_str()
+            .is_some_and(|s| s.contains("unknown JSX element <removed>")),
+        "deleted host node must not resolve in JSX, got {err_msg:?}"
+    );
+    let mut rt2 = Runtime::new(
+        script2,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt2.frame(0.0);
+    assert!(rt2.state.log().is_empty(), "logs2: {:?}", rt2.state.log());
+    let kept_text = rt2
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("k"))
+        .and_then(|e| e.text);
+    assert_eq!(kept_text.as_deref(), Some("kept-ok"));
+    assert_eq!(materialized_host_nodes(), 1);
+}
+
+#[test]
+fn lazy_host_nodes_handle_assignment_inheritance_freeze_extracted_getters_and_shared_jsx_cache() {
+    use crate::HostNode;
+    use crate::ui::nodes::{materialized_host_nodes, reset_materialized_host_nodes};
+
+    // 1. Direct assignment before read, Object.create(ui) shadowing, extracted getter safety,
+    //    Object.freeze(ui) repeated reads, shared JSX/JS cache, and reserved tag exclusion.
+    let opts = ScriptOptions::new()
+        .node(HostNode::new("assigned", |_| Ok(rune::text("orig-assigned"))))
+        .node(HostNode::new("inherited", |_| Ok(rune::text("orig-inherited"))))
+        .node(HostNode::new("extracted", |_| Ok(rune::text("orig-extracted"))))
+        .node(HostNode::new("frozenNode", |_| Ok(rune::text("orig-frozen"))))
+        .node(HostNode::new("sharedNode", |_| Ok(rune::text("orig-shared"))))
+        .node(HostNode::new("hex", |_| Ok(rune::text("custom-hex"))))
+        .node(HostNode::new("each", |_| Ok(rune::text("custom-each"))))
+        .node(HostNode::new("h", |_| Ok(rune::text("custom-h"))));
+
+    let tsx = r#"
+const ui = require("@rune/ui");
+export default {
+    testMutations() {
+        // Assign directly to an unread lazy host node (must NOT materialize it).
+        const repl = () => ui.text("replaced");
+        ui.assigned = repl;
+        const assignedDesc = Object.getOwnPropertyDescriptor(ui, "assigned");
+
+        // Assign through Object.create(ui) (must define own prop on child, leave ui lazy).
+        const child = Object.create(ui);
+        child.inherited = 42;
+        const childOwn = Object.prototype.hasOwnProperty.call(child, "inherited");
+        const uiInheritedStillLazy =
+            typeof Object.getOwnPropertyDescriptor(ui, "inherited").get === "function";
+
+        // Extract getter, replace ui.extracted, then call saved getter (must NOT overwrite).
+        const savedGet = Object.getOwnPropertyDescriptor(ui, "extracted").get;
+        const customExtracted = () => ui.text("custom-extracted");
+        ui.extracted = customExtracted;
+        const savedResult = savedGet();
+        const extractedPreserved = ui.extracted === customExtracted;
+
+        // Freeze ui, then read an unread lazy host node twice (no throw, same function identity).
+        Object.freeze(ui);
+        const f1 = ui.frozenNode;
+        const f2 = ui.frozenNode;
+
+        return {
+            assignedIsRepl: ui.assigned === repl,
+            assignedWritable: assignedDesc.writable,
+            assignedHasGet: "get" in assignedDesc,
+            childVal: child.inherited,
+            childOwn,
+            uiInheritedStillLazy,
+            savedType: typeof savedResult,
+            extractedPreserved,
+            frozenType: typeof f1,
+            frozenSame: f1 === f2,
+            hIsJsx: typeof ui.h === "function" && ui.h === __rune_jsx,
+        };
+    },
+    testReservedJsx() {
+        const errs = [];
+        for (const tag of ["h", "Fragment", "each", "hex"]) {
+            try {
+                __rune_jsx(tag, null);
+                errs.push("allowed:" + tag);
+            } catch (e) {
+                errs.push(String(e));
+            }
+        }
+        return errs;
+    },
+    render() {
+        // Render <sharedNode /> via JSX AND read ui.sharedNode: must share one materialization.
+        const fnViaUi = ui.sharedNode;
+        return (
+            <col w={200} h={80}>
+                <sharedNode key="jsx-shared" />
+                {fnViaUi({ key: "js-shared" })}
+                {ui.frozenNode({ key: "js-frozen" })}
+            </col>
+        );
+    },
+};
+"#;
+
+    reset_materialized_host_nodes();
+    let script = Script::with_options(
+        "lazy_edge_cases",
+        Sources::new().with("init.tsx", tsx),
+        opts,
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(
+        materialized_host_nodes(),
+        0,
+        "boot (including ui.h overwrite of custom 'h' node) must not materialize any host node"
+    );
+
+    let res = script.query("testMutations", []).expect("testMutations");
+    assert_eq!(res.get("assignedIsRepl"), &Data::Bool(true));
+    assert_eq!(res.get("assignedWritable"), &Data::Bool(true));
+    assert_eq!(res.get("assignedHasGet"), &Data::Bool(false));
+    assert_eq!(res.get("childVal").as_i64(), Some(42));
+    assert_eq!(res.get("childOwn"), &Data::Bool(true));
+    assert_eq!(res.get("uiInheritedStillLazy"), &Data::Bool(true));
+    assert_eq!(res.get("savedType").as_str(), Some("function"));
+    assert_eq!(res.get("extractedPreserved"), &Data::Bool(true));
+    assert_eq!(res.get("frozenType").as_str(), Some("function"));
+    assert_eq!(res.get("frozenSame"), &Data::Bool(true));
+    assert_eq!(res.get("hIsJsx"), &Data::Bool(true));
+    // Only `extracted` (via savedGet) and `frozenNode` (once across 2 reads) materialized.
+    assert_eq!(
+        materialized_host_nodes(),
+        2,
+        "assigning ui.assigned and child.inherited must not materialize; frozenNode materializes once"
+    );
+
+    // Reserved names ("h", "Fragment", "each", "hex") are rejected in !touchedUi JSX path too.
+    let reserved = script.query("testReservedJsx", []).expect("testReservedJsx");
+    let Data::List(list) = reserved else {
+        panic!("expected Data::List, got {reserved:?}");
+    };
+    assert_eq!(list.len(), 4);
+    for (tag, item) in ["h", "Fragment", "each", "hex"].into_iter().zip(list) {
+        let msg = item.as_str().expect("error string");
+        assert!(
+            msg.contains(&format!("unknown JSX element <{tag}>")),
+            "expected unknown JSX element for reserved tag {tag}, got {msg}"
+        );
+    }
+
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+    // `sharedNode` materialized only ONCE across both `<sharedNode />` and `ui.sharedNode`.
+    assert_eq!(
+        materialized_host_nodes(),
+        3,
+        "JSX <sharedNode /> and ui.sharedNode must share one materialized function"
+    );
+    let text_of = |key: &str| -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.text)
+    };
+    assert_eq!(text_of("jsx-shared").as_deref(), Some("orig-shared"));
+    assert_eq!(text_of("js-shared").as_deref(), Some("orig-shared"));
+    assert_eq!(text_of("js-frozen").as_deref(), Some("orig-frozen"));
+}
+
+#[test]
+fn host_setup_obj_set_str_and_custom_getters_work_with_lazy_host_nodes_in_jsx() {
+    use crate::HostNode;
+    use crate::ui::nodes::{materialized_host_nodes, reset_materialized_host_nodes};
+
+    let opts = ScriptOptions::new()
+        .node(HostNode::new("overriddenBySet", |_| Ok(rune::text("orig-set"))))
+        .node(HostNode::new("overriddenByGetter", |_| Ok(rune::text("orig-getter"))))
+        .node(HostNode::new("stillLazy", |_| Ok(rune::text("still-lazy-ok"))))
+        .node(HostNode::new("unusedLazy", |_| Ok(rune::text("never"))))
+        .setup(|host| {
+            let ui = host.get_module("@rune/ui").expect("@rune/ui");
+            let text_fn = host.ctx().obj_get_str(ui, "text").expect("ui.text");
+            // 1. Replace an unread lazy host node via host.ctx().obj_set_str without materializing it.
+            let text_root = host.ctx().pin_fn(text_fn).expect("pin ui.text");
+            let override_fn = host.ctx().new_local_fn("overrideFn", move |ctx, args| {
+                let tf = ctx.get_fn(text_root);
+                let label = ctx.new_str("via-obj-set-str");
+                let props = args.get(0);
+                ctx.call_fn_val(tf, Val::UNDEFINED, &[label, props])
+            });
+            host.ctx().obj_set_str(ui, "overriddenBySet", override_fn);
+
+            // 2. Define custom getters on `@rune/ui` (both overriding a host node and adding a new key).
+            let install_getters = host
+                .ctx()
+                .eval_module(
+                    r#"
+return (u) => {
+    Object.defineProperty(u, "overriddenByGetter", {
+        enumerable: true,
+        configurable: true,
+        get() {
+            return (props) => u.text("via-custom-getter-override", props);
+        },
+    });
+    Object.defineProperty(u, "brandNewGetter", {
+        enumerable: true,
+        configurable: true,
+        get() {
+            return (props) => u.text("via-brand-new-getter", props);
+        },
+    });
+};
+"#,
+                    "setup_custom_getters",
+                )
+                .expect("eval setup_custom_getters");
+            host.ctx()
+                .call_fn_val(install_getters, Val::UNDEFINED, &[ui])
+                .expect("install_getters");
+            Ok(())
+        });
+
+    let tsx = r#"
+export default {
+    render() {
+        return (
+            <col w={200} h={100}>
+                <overriddenBySet key="k-set" />
+                <overriddenByGetter key="k-get-override" />
+                <brandNewGetter key="k-get-new" />
+                <stillLazy key="k-lazy" />
+            </col>
+        );
+    },
+};
+"#;
+
+    reset_materialized_host_nodes();
+    let script = Script::with_options(
+        "setup_set_and_custom_getters",
+        Sources::new().with("init.tsx", tsx),
+        opts,
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(
+        materialized_host_nodes(),
+        0,
+        "obj_set_str, custom getters, and touchedUi makeJsx scan must not materialize lazy host nodes"
+    );
+
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+    assert_eq!(
+        materialized_host_nodes(),
+        1,
+        "only stillLazy should materialize; overriddenBySet, overriddenByGetter, and unusedLazy must not"
+    );
+    let text_of = |key: &str| -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.text)
+    };
+    assert_eq!(text_of("k-set").as_deref(), Some("via-obj-set-str"));
+    assert_eq!(
+        text_of("k-get-override").as_deref(),
+        Some("via-custom-getter-override")
+    );
+    assert_eq!(text_of("k-get-new").as_deref(), Some("via-brand-new-getter"));
+    assert_eq!(text_of("k-lazy").as_deref(), Some("still-lazy-ok"));
+}

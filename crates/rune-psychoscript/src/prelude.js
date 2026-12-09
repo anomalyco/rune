@@ -16,6 +16,7 @@ return {
   const isFiniteNum = Number.isFinite;
   const createObj = Object.create;
   const defineProp = Object.defineProperty;
+  const getOwnPropDesc = Object.getOwnPropertyDescriptor;
   const objKeys = Object.keys;
   const objFreeze = Object.freeze;
   const isArray = Array.isArray;
@@ -52,7 +53,7 @@ return {
     } catch (_) {
       // Hostile getter on thrown error object: fall back to host-side formatting.
     }
-    host.reportError(msg);
+    host(4, msg);
   }
 
   function runCatching(fn, args) {
@@ -95,9 +96,9 @@ return {
       cancel() {
         if (state.cancelled) return;
         state.cancelled = true;
-        if (id > 0) host.cancel(id);
+        if (id > 0) host(3, id);
         for (let i = 0; i < state.pending.length; i++) {
-          host.cancel(state.pending[i]);
+          host(3, state.pending[i]);
         }
         state.pending.length = 0;
         for (let i = 0; i < state.waiters.length; i++) {
@@ -128,7 +129,7 @@ return {
     });
     if (parent) {
       if (parent.cancelled) {
-        host.cancel(id);
+        host(3, id);
       } else {
         arrPush(parent.pending, id);
       }
@@ -153,7 +154,7 @@ return {
     const delaySec = toDelaySeconds(ms);
     const timerId = nextTimerId++;
     const entry = { hostId: 0, cancelled: false };
-    const hid = host.delay(delaySec, function() {
+    const hid = host(1, delaySec, function() {
       delete activeTimers[timerId];
       if (entry.cancelled) return;
       runCatching(fn, args);
@@ -182,7 +183,7 @@ return {
         runCatching(fn, args);
       } finally {
         if (!entry.cancelled) {
-          const hid = host.delay(delaySec, tick);
+          const hid = host(1, delaySec, tick);
           if (hid > 0) {
             entry.hostId = hid;
           } else {
@@ -194,7 +195,7 @@ return {
         }
       }
     }
-    const hid = host.delay(delaySec, tick);
+    const hid = host(1, delaySec, tick);
     if (hid > 0) {
       entry.hostId = hid;
       activeTimers[timerId] = entry;
@@ -217,7 +218,7 @@ return {
     if (entry.hostId > 0) {
       const hid = entry.hostId;
       entry.hostId = 0;
-      host.cancel(hid);
+      host(3, hid);
     }
   }
 
@@ -250,9 +251,9 @@ return {
         throw new TypeErrorCtor("AbortSignal.timeout requires a non-negative finite number of milliseconds");
       }
       const pair = createAbortPair();
-      // Schedule directly on host.delay (in seconds) rather than setTimeout so large timeouts
+      // Schedule directly on the host delay op (in seconds) rather than setTimeout so large timeouts
       // (> 2^31-1 ms) are not clamped to 0 ms.
-      host.delay(n / 1000, function() {
+      host(1, n / 1000, function() {
         pair.trigger(makeNamedError("TimeoutError", "The operation timed out."));
       });
       return pair.signal;
@@ -445,14 +446,14 @@ return {
       if (typeof fn !== "function") {
         throw new TypeErrorCtor("task.defer needs a function");
       }
-      return scheduleChild(fn, args, function(cb) { return host.defer(cb); });
+      return scheduleChild(fn, args, function(cb) { return host(0, cb); });
     },
     delay(seconds, fn, ...args) {
       if (typeof fn !== "function") {
         throw new TypeErrorCtor("task.delay needs a function");
       }
       const s = typeof seconds === "number" && seconds > 0 ? seconds : 0;
-      return scheduleChild(fn, args, function(cb) { return host.delay(s, cb); });
+      return scheduleChild(fn, args, function(cb) { return host(1, s, cb); });
     },
     wait(seconds) {
       const s = typeof seconds === "number" && seconds > 0 ? seconds : 0;
@@ -460,7 +461,7 @@ return {
       return new PromiseCtor(function(resolve) {
         if (owner && owner.cancelled) return;
         let id = 0;
-        id = host.wait(s, function(elapsed) {
+        id = host(2, s, function(elapsed) {
           if (owner) {
             removeItem(owner.pending, id);
             if (owner.cancelled) return;
@@ -469,7 +470,7 @@ return {
         });
         if (owner) {
           if (owner.cancelled) {
-            host.cancel(id);
+            host(3, id);
           } else {
             arrPush(owner.pending, id);
           }
@@ -481,10 +482,10 @@ return {
         if (typeof handle.cancel === "function") {
           handle.cancel();
         } else if (typeof handle.__id === "number" && handle.__id > 0 && handle.__id < TIMER_ID_BASE) {
-          host.cancel(handle.__id);
+          host(3, handle.__id);
         }
       } else if (typeof handle === "number" && handle > 0 && handle < TIMER_ID_BASE) {
-        host.cancel(handle);
+        host(3, handle);
       }
     },
   };
@@ -626,15 +627,121 @@ return {
   CONTAINER_TAGS.spacer = true;
   CONTAINER_TAGS.divider = true;
 
-  function makeJsx(ui) {
-    // Snapshot all own UI node constructors on `@rune/ui` into a null-prototype map so JSX
+  const JSX_BUILTINS = ["row", "col", "box", "spacer", "text", "rich", "virtualList"];
+
+  function isReservedJsxTag(k) {
+    return k === "h" || k === "Fragment" || k === "each" || k === "hex";
+  }
+
+  function installLazyHostNodes(ui, names, materialize) {
+    const desc = createObj(null);
+    desc.configurable = true;
+    desc.enumerable = true;
+    const cachedByIdx = [];
+    const lazyGetByIdx = [];
+
+    function defineData(target, name, v) {
+      const d = createObj(null);
+      d.value = v;
+      d.writable = true;
+      d.enumerable = true;
+      d.configurable = true;
+      defineProp(target, name, d);
+    }
+
+    function getOrMaterialize(idx) {
+      let fn = cachedByIdx[idx];
+      if (fn === undefined) {
+        fn = materialize(idx);
+        cachedByIdx[idx] = fn;
+      }
+      return fn;
+    }
+
+    function read(name, idx, getter) {
+      const fn = getOrMaterialize(idx);
+      const cur = getOwnPropDesc(ui, name);
+      if (cur && cur.get === getter && cur.configurable) {
+        try {
+          defineData(ui, name, fn);
+        } catch (_) {}
+      }
+      return fn;
+    }
+
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      const idx = i;
+      const getter = function() {
+        return read(name, idx, getter);
+      };
+      const setter = function(v) {
+        defineData(this, name, v);
+      };
+      lazyGetByIdx[idx] = getter;
+      desc.get = getter;
+      desc.set = setter;
+      defineProp(ui, name, desc);
+    }
+
+    return {
+      resolve(tag) {
+        const idx = materialize(tag);
+        if (typeof idx !== "number") return undefined;
+        return getOrMaterialize(idx);
+      },
+      isOwnLazyGetter(name, fn) {
+        const idx = materialize(name);
+        return typeof idx === "number" && lazyGetByIdx[idx] === fn;
+      },
+    };
+  }
+
+  function makeJsx(ui, lazyState, touchedUi) {
+    // Snapshot own data-property UI constructors on `@rune/ui` into a null-prototype map so JSX
     // dispatch is immune to prototype pollution or later tampering of the module object.
+    // When host setup did not touch `@rune/ui`, snapshot only the 7 built-ins (staying below
+    // the property-index map threshold) without scanning or triggering lazy host-node getters;
+    // custom host nodes resolve on first JSX tag use via `resolveHostNode` (sharing the same
+    // materialized function cache as `ui[name]`, while `lazyState` and `lazyGetByIdx` are
+    // dropped once `makeJsx` returns).
+    const resolveHostNode = lazyState ? lazyState.resolve : null;
+    const isOwnLazyGetter = lazyState ? lazyState.isOwnLazyGetter : null;
     const registry = createObj(null);
-    const uiKeys = objKeys(ui);
-    for (let i = 0; i < uiKeys.length; i++) {
-      const k = uiKeys[i];
-      if (k !== "h" && k !== "Fragment" && k !== "each" && k !== "hex" && typeof ui[k] === "function") {
-        registry[k] = ui[k];
+    let allowedLazy = null;
+    if (!touchedUi && resolveHostNode) {
+      for (let i = 0; i < JSX_BUILTINS.length; i++) {
+        const k = JSX_BUILTINS[i];
+        const desc = getOwnPropDesc(ui, k);
+        if (desc && "value" in desc && typeof desc.value === "function") {
+          registry[k] = desc.value;
+        }
+      }
+    } else if (!touchedUi) {
+      for (let i = 0; i < JSX_BUILTINS.length; i++) {
+        const k = JSX_BUILTINS[i];
+        const v = ui[k];
+        if (typeof v === "function") registry[k] = v;
+      }
+    } else {
+      const uiKeys = objKeys(ui);
+      for (let i = 0; i < uiKeys.length; i++) {
+        const k = uiKeys[i];
+        if (isReservedJsxTag(k)) continue;
+        const desc = getOwnPropDesc(ui, k);
+        if (desc && "value" in desc) {
+          if (typeof desc.value === "function") {
+            registry[k] = desc.value;
+          }
+        } else if (desc && desc.get) {
+          if (isOwnLazyGetter && isOwnLazyGetter(k, desc.get)) {
+            if (!allowedLazy) allowedLazy = createObj(null);
+            allowedLazy[k] = true;
+          } else {
+            const v = ui[k];
+            if (typeof v === "function") registry[k] = v;
+          }
+        }
       }
     }
 
@@ -677,7 +784,19 @@ return {
         return tag(nextProps);
       }
       if (typeof tag === "string") {
-        const ctor = registry[tag];
+        let ctor = registry[tag];
+        if (
+          ctor === undefined &&
+          resolveHostNode &&
+          !isReservedJsxTag(tag) &&
+          (!touchedUi || (allowedLazy && allowedLazy[tag]))
+        ) {
+          const resolved = resolveHostNode(tag);
+          if (typeof resolved === "function") {
+            registry[tag] = resolved;
+            ctor = resolved;
+          }
+        }
         if (typeof ctor !== "function") {
           throw new TypeErrorCtor("unknown JSX element <" + tag + ">");
         }
@@ -738,11 +857,11 @@ return {
   }
 
   const consoleObj = {
-    debug(...args) { host.log(0, args); },
-    log(...args) { host.log(0, args); },
-    info(...args) { host.log(0, args); },
-    warn(...args) { host.log(1, args); },
-    error(...args) { host.log(2, args); },
+    debug(...args) { host(5, 0, args); },
+    log(...args) { host(5, 0, args); },
+    info(...args) { host(5, 0, args); },
+    warn(...args) { host(5, 1, args); },
+    error(...args) { host(5, 2, args); },
   };
 
   return {
@@ -763,6 +882,7 @@ return {
     signal() { return makeSignal(false); },
     scriptSignal() { return makeSignal(true).signal; },
     asyncFn: makeAsync,
+    installLazyHostNodes,
     makeJsx,
     runTask(fn, ...args) { return runCatching(fn, args); },
   };

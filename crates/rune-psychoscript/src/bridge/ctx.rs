@@ -426,6 +426,27 @@ impl<'a> HostCtx<'a> {
         self.raw.borrow_mut().new_local_fn(name, Box::new(f))
     }
 
+    /// Creates a GC-reclaimed stateless direct JS function without an intermediate `Box`.
+    #[inline]
+    pub(crate) fn new_static_fn(
+        &mut self,
+        name: &str,
+        f: fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>,
+    ) -> Val {
+        self.raw.borrow_mut().new_static_fn(name, f)
+    }
+
+    /// Creates a GC-reclaimed indexed direct JS function without an intermediate `Box`.
+    #[inline]
+    pub(crate) fn new_indexed_fn(
+        &mut self,
+        name: &str,
+        index: usize,
+        f: fn(&mut HostCtx<'_>, DirectArgs<'_>, usize) -> Result<Val, Val>,
+    ) -> Val {
+        self.raw.borrow_mut().new_indexed_fn(name, index, f)
+    }
+
     /// Creates a one-shot GC-reclaimed single-thread direct JS function whose closure is dropped
     /// immediately after its first invocation (or when GC sweeps the function if never called).
     pub fn new_once_local_fn(
