@@ -20,7 +20,10 @@ use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_sem
 use crate::tooling::inspect_socket::transport::{
     CaptureWriteJob, IncomingRequest, InspectServer, ReplyHandle, SnapWriteJob,
 };
-use crate::tooling::{Ev, InspectDismiss, dispatch_inspect_events, tree_json_core};
+use crate::tooling::{
+    Ev, InspectDismiss, InspectWindowSet, Kind, SyntheticDragOut, dispatch_inspect_one_event,
+    dispatch_inspect_window_batch, tree_json_core,
+};
 use crate::window::AnyHost;
 use crate::window::surface::Win;
 
@@ -184,11 +187,7 @@ impl InspectBridge {
             }
             Method::Windows => {
                 let (default_key, summaries, frame) = summarize_windows(hosts, self.default_window.as_deref());
-                reply.send_ok(json!({
-                    "windows": summaries,
-                    "defaultWindow": default_key,
-                    "frame": frame,
-                }));
+                reply.send_ok(json!({ "windows": summaries, "defaultWindow": default_key, "frame": frame }));
             }
             Method::Tree { window } => {
                 let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
@@ -200,13 +199,7 @@ impl InspectBridge {
                 let revision = host.app.rt().commit_generation();
                 host.inspect.semantic.observe(host.app.rt(), &PrivacyPolicy::Strict);
                 let tree = tree_json_core(host.app.rt(), host.app.rt().clock);
-                reply.send_ok(json!({
-                    "frame": frame,
-                    "revision": revision,
-                    "window": key,
-                    "idle": idle,
-                    "tree": tree,
-                }));
+                reply.send_ok(json!({ "frame": frame, "revision": revision, "window": key, "idle": idle, "tree": tree }));
             }
             Method::TreeDiff { window, since_revision, allow_keys } => {
                 let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
@@ -396,12 +389,16 @@ impl InspectBridge {
                 host.enqueue_inspect_snap(key, path, rect, writer, reply);
             }
             Method::Input { window, events, await_frame, timeout } => {
-                let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
+                let Some(initial_idx) = resolve_host_index(hosts, window.as_deref(), self.default_window.as_deref()) else {
                     send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
                     return;
                 };
-                let before_frame = host.presented_frame();
-                if await_frame && !events.is_empty() && host.shown_win().is_none() {
+                let (key, before_frame, initial_shown) = {
+                    let h = host_ref_at(hosts, initial_idx);
+                    (h.native_handle.key().to_owned(), h.presented_frame(), h.shown_win().is_some())
+                };
+                let has_switch = events.iter().any(|e| matches!(e.kind, Kind::SelectWindow(_)));
+                if await_frame && !events.is_empty() && !has_switch && !initial_shown {
                     reply.send_err(
                         ERR_WINDOW,
                         format!("window {key:?} is not currently shown"),
@@ -409,51 +406,31 @@ impl InspectBridge {
                     );
                     return;
                 }
-                match host.dispatch_inspect_input(&events) {
-                    Ok(0) => {
-                        reply.send_ok(json!({
-                            "frame": before_frame,
-                            "window": key,
-                            "dispatched": 0,
-                            "presented": true,
-                        }));
+                match dispatch_inspect_window_batch(&mut HostWindowSet(hosts), initial_idx, &events) {
+                    Ok(out) if out.dispatched == 0 => {
+                        let final_frame = host_ref_at(hosts, out.final_idx).presented_frame();
+                        reply.send_ok(json!({ "frame": final_frame, "window": out.final_key, "dispatched": 0, "presented": true }));
                     }
-                    Ok(dispatched) => {
-                        if let Some(w) = &host.win {
-                            w.request_redraw();
-                        }
-                        if await_frame {
+                    Ok(out) => {
+                        request_inspect_redraws(hosts, &out.touched, Some(out.final_idx), false);
+                        let final_h = host_ref_at(hosts, out.final_idx);
+                        let final_frame = final_h.presented_frame();
+                        if await_frame && final_h.shown_win().is_some() {
                             self.push_wait(
-                                key,
-                                WaitCondition {
-                                    frame: Some(before_frame.saturating_add(1)),
-                                    ..Default::default()
-                                },
+                                out.final_key,
+                                WaitCondition { frame: Some(final_frame.saturating_add(1)), ..Default::default() },
                                 now,
                                 timeout,
-                                PendingKind::InputAck { dispatched },
+                                PendingKind::InputAck { dispatched: out.dispatched },
                                 reply,
                             );
                         } else {
-                            reply.send_ok(json!({
-                                "frame": before_frame,
-                                "window": key,
-                                "dispatched": dispatched,
-                                "presented": false,
-                            }));
+                            reply.send_ok(json!({ "frame": final_frame, "window": out.final_key, "dispatched": out.dispatched, "presented": false }));
                         }
                     }
-                    Err(msg) => {
-                        if host.app.rt().stale()
-                            && let Some(w) = &host.win
-                        {
-                            w.request_redraw();
-                        }
-                        reply.send_err(
-                            ERR_INPUT,
-                            msg,
-                            Some(json!({ "window": key, "frame": before_frame })),
-                        );
+                    Err((msg, touched)) => {
+                        request_inspect_redraws(hosts, &touched, None, true);
+                        reply.send_err(ERR_INPUT, msg, Some(json!({ "window": key, "frame": before_frame })));
                     }
                 }
             }
@@ -532,22 +509,14 @@ impl InspectBridge {
                         return;
                     }
                     reply.send_ok(json!({
-                        "frame": before_frame,
-                        "window": key,
-                        "mode": host.inspect.virtual_clock.mode_str(),
-                        "t": host.app.rt().clock,
-                        "anim_t": host.app.rt().t,
-                        "advanced": dt,
-                        "presented": false,
+                        "frame": before_frame, "window": key, "mode": host.inspect.virtual_clock.mode_str(),
+                        "t": host.app.rt().clock, "anim_t": host.app.rt().t, "advanced": dt, "presented": false,
                     }));
                     return;
                 }
                 reply.send_ok(json!({
-                    "frame": before_frame,
-                    "window": key,
-                    "mode": host.inspect.virtual_clock.mode_str(),
-                    "t": host.app.rt().clock,
-                    "anim_t": host.app.rt().t,
+                    "frame": before_frame, "window": key, "mode": host.inspect.virtual_clock.mode_str(),
+                    "t": host.app.rt().clock, "anim_t": host.app.rt().t,
                 }));
             }
         }
@@ -618,19 +587,38 @@ fn summarize_windows(
     (default_key, out, frame)
 }
 
-fn find_host_by_key_mut<'a>(
-    hosts: &'a mut [Option<Box<dyn AnyHost>>],
-    key: &str,
-) -> Option<&'a mut Host> {
-    for slot in hosts.iter_mut().flatten() {
-        if let Some(h) = slot.as_inspect_host()
-            && !h.life.finished()
-            && h.native_handle.key() == key
-        {
-            return Some(h);
-        }
+fn find_host_index_by_key(hosts: &[Option<Box<dyn AnyHost>>], key: &str) -> Option<usize> {
+    hosts.iter().position(|slot| {
+        slot.as_deref()
+            .and_then(|h| h.as_inspect_host_ref())
+            .is_some_and(|h| !h.life.finished() && h.native_handle.key() == key)
+    })
+}
+
+fn resolve_host_index(
+    hosts: &[Option<Box<dyn AnyHost>>],
+    requested: Option<&str>,
+    cli_default: Option<&str>,
+) -> Option<usize> {
+    if let Some(target) = requested.or(cli_default) {
+        return find_host_index_by_key(hosts, target);
     }
-    None
+    hosts.iter().position(|slot| {
+        slot.as_deref().and_then(|h| h.as_inspect_host_ref()).is_some_and(|h| !h.life.finished())
+    })
+}
+
+fn host_ref_at(hosts: &[Option<Box<dyn AnyHost>>], idx: usize) -> &Host {
+    hosts[idx].as_deref().and_then(|h| h.as_inspect_host_ref()).expect("resolved inspect host")
+}
+
+fn host_mut_at(hosts: &mut [Option<Box<dyn AnyHost>>], idx: usize) -> &mut Host {
+    hosts[idx].as_deref_mut().and_then(|h| h.as_inspect_host()).expect("resolved inspect host")
+}
+
+fn find_host_by_key_mut<'a>(hosts: &'a mut [Option<Box<dyn AnyHost>>], key: &str) -> Option<&'a mut Host> {
+    let idx = find_host_index_by_key(hosts, key)?;
+    Some(host_mut_at(hosts, idx))
 }
 
 fn resolve_host_mut<'a>(
@@ -638,42 +626,63 @@ fn resolve_host_mut<'a>(
     requested: Option<&str>,
     cli_default: Option<&str>,
 ) -> Option<(String, &'a mut Host)> {
-    if let Some(target) = requested.or(cli_default) {
-        let host = find_host_by_key_mut(hosts, target)?;
-        return Some((host.native_handle.key().to_owned(), host));
-    }
-    for slot in hosts.iter_mut().flatten() {
-        if let Some(h) = slot.as_inspect_host()
-            && !h.life.finished()
-        {
-            let key = h.native_handle.key().to_owned();
-            return Some((key, h));
-        }
-    }
-    None
+    let idx = resolve_host_index(hosts, requested, cli_default)?;
+    let host = host_mut_at(hosts, idx);
+    Some((host.native_handle.key().to_owned(), host))
 }
 
-fn send_window_not_found(
-    reply: ReplyHandle,
-    hosts: &[Option<Box<dyn AnyHost>>],
-    requested: Option<&str>,
-) {
-    let available: Vec<String> = hosts
+fn available_host_keys(hosts: &[Option<Box<dyn AnyHost>>]) -> Vec<String> {
+    hosts
         .iter()
         .flatten()
         .filter_map(|h| h.as_inspect_host_ref())
         .filter(|h| !h.life.finished())
         .map(|h| h.native_handle.key().to_owned())
-        .collect();
+        .collect()
+}
+
+fn request_inspect_redraws(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    touched: &[usize],
+    final_idx: Option<usize>,
+    only_if_stale: bool,
+) {
+    for (idx, slot) in hosts.iter_mut().enumerate() {
+        let Some(h) = slot.as_deref_mut().and_then(|s| s.as_inspect_host()) else { continue };
+        if h.life.finished() { continue; }
+        let was_touched = touched.contains(&idx) || final_idx == Some(idx);
+        let needs = h.app.rt().drag_ends_pending() || (was_touched && (!only_if_stale || h.app.rt().stale()));
+        if needs && let Some(w) = &h.win { w.request_redraw(); }
+    }
+}
+
+struct HostWindowSet<'a>(&'a mut [Option<Box<dyn AnyHost>>]);
+
+impl InspectWindowSet for HostWindowSet<'_> {
+    fn find_window(&self, key: &str) -> Option<usize> { find_host_index_by_key(self.0, key) }
+    fn window_key(&self, idx: usize) -> &str { host_ref_at(self.0, idx).native_handle.key() }
+    fn available_keys(&self) -> Vec<String> { available_host_keys(self.0) }
+    fn with_window_rt<R>(&mut self, idx: usize, f: impl FnOnce(&mut crate::runtime::RuntimeCore) -> R) -> R {
+        f(host_mut_at(self.0, idx).app.rt_mut())
+    }
+    fn dispatch_one(
+        &mut self,
+        idx: usize,
+        event_idx: usize,
+        ev: &Ev,
+        active_drag_out: &mut Option<SyntheticDragOut>,
+    ) -> Result<(), String> {
+        host_mut_at(self.0, idx).dispatch_inspect_event(event_idx, ev, active_drag_out)
+    }
+}
+
+fn send_window_not_found(reply: ReplyHandle, hosts: &[Option<Box<dyn AnyHost>>], requested: Option<&str>) {
+    let available = available_host_keys(hosts);
     let msg = match requested {
         Some(key) => format!("window {key:?} not found (open: {})", available.join(", ")),
         None => "no open window available".to_owned(),
     };
-    reply.send_err(
-        ERR_WINDOW,
-        msg,
-        Some(json!({ "windows": available, "frame": 0 })),
-    );
+    reply.send_err(ERR_WINDOW, msg, Some(json!({ "windows": available, "frame": 0 })));
 }
 
 impl Host {
@@ -698,25 +707,22 @@ impl Host {
             && self.win.as_ref().is_some_and(Win::rests)
     }
 
-    /// Injects parsed script events directly into Rune's own input dispatch without requiring OS
-    /// focus, delegating to [`dispatch_inspect_events`] and dismissing any native file dialog or
-    /// pop-up menu presenter resolved synthetically.
-    fn dispatch_inspect_input(&mut self, events: &[Ev]) -> Result<usize, String> {
+    /// Injects one parsed script event directly into Rune's own input dispatch without requiring
+    /// OS focus, delegating to [`dispatch_inspect_one_event`] and dismissing any native file
+    /// dialog or pop-up menu presenter resolved synthetically.
+    fn dispatch_inspect_event(
+        &mut self,
+        idx: usize,
+        ev: &Ev,
+        active_drag_out: &mut Option<SyntheticDragOut>,
+    ) -> Result<(), String> {
         let key = self.native_handle.key();
-        let file_dialog = &mut self.file_dialog;
-        let popup = &mut self.popup;
-        let menus = &self.menus;
-        let last_down = &mut self.inspect.last_down;
-        let drag_target = &mut self.inspect.drag_target;
-        let mut out = Ok(0);
+        let (file_dialog, popup, menus) = (&mut self.file_dialog, &mut self.popup, &self.menus);
+        let (last_down, drag_target) = (&mut self.inspect.last_down, &mut self.inspect.drag_target);
+        let mut out = Ok(());
         self.app.with_driver(&mut |rt, driver| {
-            out = dispatch_inspect_events(
-                rt,
-                driver,
-                events,
-                key,
-                last_down,
-                drag_target,
+            out = dispatch_inspect_one_event(
+                rt, driver, idx, ev, key, last_down, drag_target, active_drag_out,
                 |selector| menus.fire(selector),
                 |dismiss| match dismiss {
                     InspectDismiss::FileDialog => file_dialog.dismiss(),

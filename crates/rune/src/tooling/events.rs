@@ -60,6 +60,8 @@ pub(crate) enum Kind {
     /// A registered global shortcut, delivered only to its handler.
     Shortcut(crate::Shortcut),
     Move,
+    /// The pointer left the window (`{"type": "pointer-leave"}`).
+    PointerLeave,
     /// Relative mouse motion while pointer lock is held (`{"type": "pointer-motion", "dx": …, "dy": …}`).
     PointerMotion(f32, f32),
     Down,
@@ -108,6 +110,7 @@ impl Kind {
     pub(crate) fn stamps_input_time(&self) -> bool {
         match self {
             Kind::Move
+            | Kind::PointerLeave
             | Kind::PointerMotion(..)
             | Kind::Down
             | Kind::Up
@@ -154,23 +157,299 @@ impl Kind {
     }
 }
 
-/// Native host presenter to dismiss after [`dispatch_inspect_events`] resolves a pending dialog
-/// or pop-up menu synthetically in the runtime.
+/// Native host presenter to dismiss after [`dispatch_inspect_one_event`] or
+/// [`dispatch_inspect_events`] resolves a pending dialog or pop-up menu synthetically.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InspectDismiss {
-    FileDialog,
-    PopupMenu,
+pub(crate) enum InspectDismiss { FileDialog, PopupMenu }
+
+/// Synthetic `drag_out` session carried across events (and across `Kind::SelectWindow` hops)
+/// inside one `--inspect-socket` `input` batch when a `drag_out` source crosses its threshold or
+/// an in-app drag hands off to `drag_out`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct SyntheticDragOut {
+    source_path: String,
+    item: crate::DragItem,
+    end_sink: crate::drag_out::DragEnds,
+    hovered_window: Option<String>,
+    hovered_at: Option<(f32, f32)>,
 }
 
-/// Dispatches parsed `--inspect-socket` `input` events into one window's runtime without
-/// requiring OS focus, reusing [`script_point`] and [`script_input`] for pointer/keyboard events
-/// and matching headless `--script` semantics for `file-dialog`, `file-dialog-cancel`,
-/// `menu-pick`, `menu-cancel`, and native `menu` events.
-///
-/// Calls `on_dismiss` immediately after a pending file dialog or pop-up menu resolves so live
-/// hosts can close any open native sheet or tracking menu session even if a later event in the
-/// same batch fails.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl SyntheticDragOut {
+    pub(crate) fn capture(rt: &mut crate::runtime::RuntimeCore) -> Option<Self> {
+        let start = rt.take_drag_out()?;
+        Some(Self { source_path: start.path, item: start.item, end_sink: rt.drag_end_sink(), hovered_window: None, hovered_at: None })
+    }
+    pub(crate) fn hovered_window(&self) -> Option<&str> { self.hovered_window.as_deref() }
+    pub(crate) fn hovered_at(&self) -> Option<(f32, f32)> { self.hovered_at }
+
+    pub(crate) fn hover(&mut self, rt: &mut crate::runtime::RuntimeCore, window_key: &str, at: (f32, f32)) {
+        if point_outside_viewport(rt, at) { self.leave_if_hovered(rt, window_key); return; }
+        let (allowed, mods, paths, text) = (self.item.operations(), crate::Mods::default(), self.item.paths(), self.item.plain_text());
+        match (!paths.is_empty(), text.is_some()) {
+            (true, true) => rt.drag_files_and_text_with_selected(paths.to_vec(), Some(at), mods, allowed, None),
+            (true, false) => rt.drag_files_with(paths.to_vec(), Some(at), mods, allowed),
+            (false, true) => rt.drag_text_with(Some(at), mods, allowed),
+            (false, false) => {}
+        }
+        self.hovered_window = Some(window_key.to_owned());
+        self.hovered_at = Some(at);
+    }
+
+    pub(crate) fn leave_if_hovered(&mut self, rt: &mut crate::runtime::RuntimeCore, window_key: &str) -> bool {
+        if self.hovered_window.as_deref() == Some(window_key) {
+            rt.drag_files_leave();
+            self.hovered_window = None;
+            self.hovered_at = None;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn drop_at(mut self, rt: &mut crate::runtime::RuntimeCore, window_key: &str, at: (f32, f32)) {
+        if point_outside_viewport(rt, at) {
+            self.leave_if_hovered(rt, window_key);
+            self.end_sink.borrow_mut().push((self.source_path, crate::DragOutcome::NotAccepted));
+            return;
+        }
+        let (allowed, mods, paths, text) = (self.item.operations(), crate::Mods::default(), self.item.paths(), self.item.plain_text());
+        let delivered = match (!paths.is_empty(), text) {
+            (true, Some(t)) => { rt.drop_files_and_text_with(paths.to_vec(), t, Some(at), mods, allowed, None); true }
+            (true, None) => { rt.drop_files_with(paths.to_vec(), Some(at), mods, allowed, None); true }
+            (false, Some(t)) => { rt.drop_text_with(t, Some(at), mods, allowed, None); true }
+            (false, None) => false,
+        };
+        self.hovered_window = None;
+        self.hovered_at = None;
+        let outcome = if delivered {
+            match allowed.resolve(mods) {
+                Some(crate::DragOperation::Move) => crate::DragOutcome::Moved,
+                Some(crate::DragOperation::Link) => crate::DragOutcome::Linked,
+                Some(crate::DragOperation::Copy | crate::DragOperation::Ask) => crate::DragOutcome::Copied,
+                None => crate::DragOutcome::NotAccepted,
+            }
+        } else {
+            crate::DragOutcome::NotAccepted
+        };
+        self.end_sink.borrow_mut().push((self.source_path, outcome));
+    }
+
+    pub(crate) fn finish_without_drop(mut self, leave_rt: Option<&mut crate::runtime::RuntimeCore>, outcome: crate::DragOutcome) {
+        if let Some(rt) = leave_rt { rt.drag_files_leave(); }
+        self.hovered_window = None;
+        self.hovered_at = None;
+        self.end_sink.borrow_mut().push((self.source_path, outcome));
+    }
+}
+
+fn point_outside_viewport(rt: &crate::runtime::RuntimeCore, (x, y): (f32, f32)) -> bool {
+    let (vw, vh) = rt.viewport;
+    vw > 0.0 && vh > 0.0 && !(x >= 0.0 && y >= 0.0 && x < vw && y < vh)
+}
+
+/// Clears active cross-window drag hover (both `AppDrag` and [`SyntheticDragOut`]) on the
+/// outgoing window when `Kind::SelectWindow` switches targets mid-batch, preserving any globally
+/// active drag session. Returns true when the outgoing window needs a redraw.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn leave_window_on_inspect_switch(
+    rt: &mut crate::runtime::RuntimeCore,
+    window_key: &str,
+    active_drag_out: &mut Option<SyntheticDragOut>,
+) -> bool {
+    let mut dirty = active_drag_out.as_mut().is_some_and(|d| d.leave_if_hovered(rt, window_key));
+    if crate::app_drag::is_globally_active() || rt.has_app_drag_hover() || rt.drag_edge_scroll_active() {
+        rt.pointer_leave();
+        dirty = true;
+    }
+    dirty
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn resolve_inspect_point(
+    rt: &crate::runtime::RuntimeCore,
+    ev: &Ev,
+    window_key: &str,
+    last_down: (f32, f32),
+    drag_target: &mut Option<(f32, f32)>,
+    active_drag_out: Option<&SyntheticDragOut>,
+) -> Result<(f32, f32), String> {
+    if ev.kind.is_up() && matches!(ev.pos, Pos::Rel(dx, dy) if dx == 0.0 && dy == 0.0) {
+        if let Some(drag) = active_drag_out && drag.hovered_window() == Some(window_key) && let Some(pt) = drag.hovered_at() {
+            return Ok(pt);
+        }
+        if crate::app_drag::is_globally_active() && !rt.owns_active_app_drag() && let Some(pt) = rt.pointer() {
+            return Ok(pt);
+        }
+    }
+    script_point(rt, ev, last_down, drag_target)
+}
+
+/// Dispatches one pointer, keyboard, or runtime input event to `rt`, routing `Move`, `Up`,
+/// `PointerLeave`, and `Escape` through an active [`SyntheticDragOut`] when one is in flight, and
+/// capturing any newly armed `drag_out_request`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_inspect_runtime_event(
+    rt: &mut crate::runtime::RuntimeCore,
+    driver: &mut dyn crate::runtime::AppDriver,
+    idx: usize,
+    ev: &Ev,
+    window_key: &str,
+    last_down: &mut (f32, f32),
+    drag_target: &mut Option<(f32, f32)>,
+    active_drag_out: &mut Option<SyntheticDragOut>,
+) -> Result<(), String> {
+    if ev.kind.is_down() { *drag_target = None; }
+    let at = resolve_inspect_point(rt, ev, window_key, *last_down, drag_target, active_drag_out.as_ref())
+        .map_err(|why| format!("event {idx}: {why}"))?;
+    if active_drag_out.is_some() {
+        match &ev.kind {
+            Kind::Move => { if let Some(d) = active_drag_out.as_mut() { d.hover(rt, window_key, at); } return Ok(()); }
+            Kind::PointerLeave => {
+                if let Some(d) = active_drag_out.as_mut() { d.leave_if_hovered(rt, window_key); }
+                rt.pointer_leave();
+                return Ok(());
+            }
+            Kind::Up => {
+                if let Some(d) = active_drag_out.take() { d.drop_at(rt, window_key, at); }
+                *drag_target = None;
+                return Ok(());
+            }
+            Kind::Key(k, _) if k.key == Key::Escape => {
+                if let Some(d) = active_drag_out.take() {
+                    let leave = (d.hovered_window() == Some(window_key)).then_some(rt);
+                    d.finish_without_drop(leave, crate::DragOutcome::Escaped);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    if !script_input(rt, driver, &ev.kind, at) {
+        return Err(format!("event {idx}: live inspect socket does not support input event {:?}", ev.kind));
+    }
+    if active_drag_out.is_none() && let Some(drag) = SyntheticDragOut::capture(rt) {
+        *active_drag_out = Some(drag);
+    }
+    if ev.kind.is_down() { *last_down = at; }
+    if ev.kind.is_up() { *drag_target = None; }
+    Ok(())
+}
+
+/// Dispatches one parsed `--inspect-socket` event (dialogs, pop-up/native menus, or runtime
+/// pointer/keyboard input) into a single window without requiring OS focus.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_inspect_one_event(
+    rt: &mut crate::runtime::RuntimeCore,
+    driver: &mut dyn crate::runtime::AppDriver,
+    idx: usize,
+    ev: &Ev,
+    window_key: &str,
+    last_down: &mut (f32, f32),
+    drag_target: &mut Option<(f32, f32)>,
+    active_drag_out: &mut Option<SyntheticDragOut>,
+    mut fire_menu: impl FnMut(&str) -> Result<(), crate::MenuError>,
+    mut on_dismiss: impl FnMut(InspectDismiss),
+) -> Result<(), String> {
+    match &ev.kind {
+        Kind::FileDialog(path) => {
+            rt.resolve_file_dialog(path.clone()).map_err(|e| format!("event {idx}: file dialog: {e}"))?;
+            on_dismiss(InspectDismiss::FileDialog);
+            Ok(())
+        }
+        Kind::FileDialogFiles(paths) => {
+            rt.resolve_file_dialog_files(Some(paths.clone())).map_err(|e| format!("event {idx}: file dialog: {e}"))?;
+            on_dismiss(InspectDismiss::FileDialog);
+            Ok(())
+        }
+        Kind::PopupMenu(picked) => {
+            rt.resolve_popup(driver, picked.as_deref()).map_err(|e| format!("event {idx}: pop-up menu: {e}"))?;
+            on_dismiss(InspectDismiss::PopupMenu);
+            Ok(())
+        }
+        Kind::Menu(item) => fire_menu(item).map_err(|e| format!("event {idx}: menu: {e}")),
+        _ => dispatch_inspect_runtime_event(rt, driver, idx, ev, window_key, last_down, drag_target, active_drag_out),
+    }
+}
+
+/// Outcome of dispatching an `--inspect-socket` `input` batch across one or more windows.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InspectInputOutcome {
+    pub(crate) dispatched: usize,
+    pub(crate) final_idx: usize,
+    pub(crate) final_key: String,
+    pub(crate) touched: Vec<usize>,
+}
+
+/// Multi-window view used by [`dispatch_inspect_window_batch`] so live native hosts and unit tests
+/// share cross-window `Kind::SelectWindow`, `AppDrag`, and [`SyntheticDragOut`] dispatch.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) trait InspectWindowSet {
+    fn find_window(&self, key: &str) -> Option<usize>;
+    fn window_key(&self, idx: usize) -> &str;
+    fn available_keys(&self) -> Vec<String>;
+    fn with_window_rt<R>(&mut self, idx: usize, f: impl FnOnce(&mut crate::runtime::RuntimeCore) -> R) -> R;
+    fn dispatch_one(&mut self, idx: usize, event_idx: usize, ev: &Ev, active_drag_out: &mut Option<SyntheticDragOut>) -> Result<(), String>;
+}
+
+/// Dispatches an `--inspect-socket` `input` event sequence across live windows, supporting
+/// mid-gesture `Kind::SelectWindow` switches while preserving cross-window `AppDrag` and
+/// [`SyntheticDragOut`] state.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn dispatch_inspect_window_batch<W: InspectWindowSet>(
+    windows: &mut W,
+    initial_idx: usize,
+    events: &[Ev],
+) -> Result<InspectInputOutcome, (String, Vec<usize>)> {
+    let (mut cur_idx, mut cur_key) = (initial_idx, windows.window_key(initial_idx).to_owned());
+    let (mut dispatched, mut touched, mut active_drag_out) = (0usize, Vec::new(), None);
+    let mark = |t: &mut Vec<usize>, i: usize| { if !t.contains(&i) { t.push(i); } };
+    let mut err: Option<String> = None;
+    for (idx, ev) in events.iter().enumerate() {
+        match &ev.kind {
+            Kind::Mark(_) | Kind::AwaitKey { .. } => continue,
+            Kind::SelectWindow(target) => {
+                let Some(next_idx) = windows.find_window(target) else {
+                    err = Some(format!("event {idx}: window {target:?} not found (open: {})", windows.available_keys().join(", ")));
+                    break;
+                };
+                if next_idx != cur_idx {
+                    if windows.with_window_rt(cur_idx, |rt| leave_window_on_inspect_switch(rt, &cur_key, &mut active_drag_out)) {
+                        mark(&mut touched, cur_idx);
+                    }
+                    cur_idx = next_idx;
+                    cur_key = windows.window_key(cur_idx).to_owned();
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if let Err(msg) = windows.dispatch_one(cur_idx, idx, ev, &mut active_drag_out) {
+            mark(&mut touched, cur_idx);
+            err = Some(msg);
+            break;
+        }
+        mark(&mut touched, cur_idx);
+        dispatched += 1;
+    }
+    if let Some(drag) = active_drag_out.take() {
+        if let Some(h_idx) = drag.hovered_window().and_then(|k| windows.find_window(k)) {
+            windows.with_window_rt(h_idx, |rt| drag.finish_without_drop(Some(rt), crate::DragOutcome::Cancelled));
+            mark(&mut touched, h_idx);
+        } else {
+            drag.finish_without_drop(None, crate::DragOutcome::Cancelled);
+        }
+    }
+    match err {
+        Some(msg) => Err((msg, touched)),
+        None => Ok(InspectInputOutcome { dispatched, final_idx: cur_idx, final_key: cur_key, touched }),
+    }
+}
+
+/// Single-window `--inspect-socket` event batch dispatcher.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_inspect_events(
@@ -183,66 +462,30 @@ pub(crate) fn dispatch_inspect_events(
     mut fire_menu: impl FnMut(&str) -> Result<(), crate::MenuError>,
     mut on_dismiss: impl FnMut(InspectDismiss),
 ) -> Result<usize, String> {
-    let mut dispatched = 0usize;
+    let (mut dispatched, mut active_drag_out, mut res) = (0usize, None, Ok(()));
     for (idx, ev) in events.iter().enumerate() {
         match &ev.kind {
             Kind::Mark(_) | Kind::AwaitKey { .. } => continue,
             Kind::SelectWindow(target) => {
                 if target != window_key {
-                    return Err(format!(
-                        "event {idx}: cross-window switch to {target:?} is not supported inside one input call; set params.window"
-                    ));
+                    res = Err(format!("event {idx}: window {target:?} not found (open: {window_key})"));
+                    break;
                 }
-                continue;
-            }
-            Kind::FileDialog(path) => {
-                rt.resolve_file_dialog(path.clone())
-                    .map_err(|e| format!("event {idx}: file dialog: {e}"))?;
-                on_dismiss(InspectDismiss::FileDialog);
-                dispatched += 1;
-                continue;
-            }
-            Kind::FileDialogFiles(paths) => {
-                rt.resolve_file_dialog_files(Some(paths.clone()))
-                    .map_err(|e| format!("event {idx}: file dialog: {e}"))?;
-                on_dismiss(InspectDismiss::FileDialog);
-                dispatched += 1;
-                continue;
-            }
-            Kind::PopupMenu(picked) => {
-                rt.resolve_popup(driver, picked.as_deref())
-                    .map_err(|e| format!("event {idx}: pop-up menu: {e}"))?;
-                on_dismiss(InspectDismiss::PopupMenu);
-                dispatched += 1;
-                continue;
-            }
-            Kind::Menu(item) => {
-                fire_menu(item).map_err(|e| format!("event {idx}: menu: {e}"))?;
-                dispatched += 1;
                 continue;
             }
             _ => {}
         }
-        if ev.kind.is_down() {
-            *drag_target = None;
-        }
-        let at = script_point(rt, ev, *last_down, drag_target)
-            .map_err(|why| format!("event {idx}: {why}"))?;
-        if !script_input(rt, driver, &ev.kind, at) {
-            return Err(format!(
-                "event {idx}: live inspect socket does not support input event {:?}",
-                ev.kind
-            ));
-        }
-        if ev.kind.is_down() {
-            *last_down = at;
-        }
-        if ev.kind.is_up() {
-            *drag_target = None;
+        if let Err(err) = dispatch_inspect_one_event(rt, driver, idx, ev, window_key, last_down, drag_target, &mut active_drag_out, &mut fire_menu, &mut on_dismiss) {
+            res = Err(err);
+            break;
         }
         dispatched += 1;
     }
-    Ok(dispatched)
+    if let Some(drag) = active_drag_out.take() {
+        let leave = (drag.hovered_window() == Some(window_key)).then_some(rt);
+        drag.finish_without_drop(leave, crate::DragOutcome::Cancelled);
+    }
+    res.map(|()| dispatched)
 }
 
 /// Shared script input translation for both headless (`headless.rs`) and virtual-desktop
@@ -275,7 +518,17 @@ pub(crate) fn script_input_at(
     match kind {
         Kind::Focus(focused) => { core.window_focus(app, *focused); }
         Kind::FocusKey { key, ring } => core.script_focus_key(key.clone(), *ring),
-        Kind::Move => core.pointer_move(app, x, y),
+        Kind::Move => {
+            if point_outside_viewport(core, (x, y))
+                && !core.pointer_captured()
+                && !crate::app_drag::is_globally_active()
+            {
+                core.pointer_leave();
+            } else {
+                core.pointer_move(app, x, y);
+            }
+        }
+        Kind::PointerLeave => core.pointer_leave(),
         Kind::PointerMotion(dx, dy) => core.pointer_motion(*dx, *dy),
         Kind::Down => core.pointer_down(app, x, y),
         Kind::Up => core.pointer_up(app, x, y),
@@ -458,6 +711,7 @@ impl Ev {
             Kind::Physical(input) => ScriptEvent::Physical(input.clone()),
             Kind::Shortcut(chord) => ScriptEvent::Shortcut(chord.clone()),
             Kind::Move => pointer(PointerAction::Move),
+            Kind::PointerLeave => ScriptEvent::PointerLeave,
             Kind::PointerMotion(dx, dy) => ScriptEvent::PointerMotion { dx: *dx, dy: *dy },
             Kind::Down => pointer(PointerAction::Down),
             Kind::Up => pointer(PointerAction::Up),

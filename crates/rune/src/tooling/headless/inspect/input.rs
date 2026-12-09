@@ -9,9 +9,23 @@ use serde_json::json;
 use crate::frame::capture::{CaptureKind, CapturedData};
 use crate::tooling::inspect_socket::protocol::{ERR_CAPTURE, ERR_WINDOW};
 use crate::tooling::inspect_socket::transport::{ReplyHandle, SnapWriteJob, SnapWriter};
-use crate::tooling::{Ev, Kind, LivePrefs, script_input, script_point, step_resize};
+use crate::tooling::{
+    Ev, Kind, LivePrefs, SyntheticDragOut, dispatch_inspect_runtime_event,
+    leave_window_on_inspect_switch, step_resize,
+};
 
 use super::super::windows::{HostedWindow, WindowPool, fire_in_pool};
+
+#[cfg(test)]
+#[path = "input_tests.rs"]
+mod tests;
+
+/// Outcome of dispatching an `--inspect-socket` `input` batch against a headless [`WindowPool`].
+pub(super) struct HeadlessInputOutcome {
+    pub(super) dispatched: usize,
+    pub(super) final_idx: usize,
+    pub(super) final_key: String,
+}
 
 /// Enqueues a staged sRGB8 frame capture on `win` whose PNG encoding and disk write run off the
 /// UI thread on `writer`.
@@ -69,8 +83,10 @@ pub(super) fn enqueue_headless_snap(
     win.inspect.redraw = true;
 }
 
-/// Injects parsed script events into the targeted headless window (or across the pool for global
-/// events such as `QuitRequest`, `Shortcut`, `Menu`, `Prefer`, and `TextScale`).
+/// Injects parsed script events into the headless window pool, supporting mid-gesture
+/// `Kind::SelectWindow` switches (while preserving active cross-window `AppDrag` and synthetic
+/// `drag_out` sessions) as well as pool-wide events (`QuitRequest`, `Shortcut`, `Menu`, `Prefer`,
+/// and `TextScale`).
 pub(super) fn dispatch_headless_input(
     pool: &mut WindowPool,
     target_idx: usize,
@@ -78,16 +94,83 @@ pub(super) fn dispatch_headless_input(
     events: &[Ev],
     scale: f32,
     now_t: f64,
-) -> Result<usize, String> {
+) -> Result<HeadlessInputOutcome, String> {
+    let mut active_drag_out: Option<SyntheticDragOut> = None;
+    let res = dispatch_headless_input_inner(
+        pool,
+        target_idx,
+        key,
+        events,
+        scale,
+        now_t,
+        &mut active_drag_out,
+    );
+    if let Some(drag) = active_drag_out.take() {
+        let hovered_idx = drag
+            .hovered_window()
+            .and_then(|k| pool.windows.iter().rposition(|w| !w.finished() && w.key == k));
+        if let Some(i) = hovered_idx {
+            drag.finish_without_drop(
+                Some(pool.windows[i].app.rt_mut()),
+                crate::DragOutcome::Cancelled,
+            );
+            pool.windows[i].inspect.redraw = true;
+        } else {
+            drag.finish_without_drop(None, crate::DragOutcome::Cancelled);
+        }
+    }
+    for w in &mut pool.windows {
+        if !w.finished() && w.app.rt().drag_ends_pending() {
+            w.inspect.redraw = true;
+        }
+    }
+    res
+}
+
+fn dispatch_headless_input_inner(
+    pool: &mut WindowPool,
+    target_idx: usize,
+    key: &str,
+    events: &[Ev],
+    scale: f32,
+    now_t: f64,
+    active_drag_out: &mut Option<SyntheticDragOut>,
+) -> Result<HeadlessInputOutcome, String> {
+    let mut cur_idx = target_idx;
+    let mut cur_key = key.to_owned();
     let mut dispatched = 0usize;
     for (idx, ev) in events.iter().enumerate() {
         match &ev.kind {
             Kind::Mark(_) | Kind::AwaitKey { .. } => continue,
             Kind::SelectWindow(target) => {
-                if target != key {
+                let Some(next_idx) = pool
+                    .windows
+                    .iter()
+                    .rposition(|w| !w.finished() && w.key == *target)
+                else {
+                    let available: Vec<&str> = pool
+                        .windows
+                        .iter()
+                        .filter(|w| !w.finished())
+                        .map(|w| w.key.as_str())
+                        .collect();
                     return Err(format!(
-                        "event {idx}: cross-window switch to {target:?} is not supported inside one input call; set params.window"
+                        "event {idx}: window {target:?} not found (open: {})",
+                        available.join(", ")
                     ));
+                };
+                if next_idx != cur_idx {
+                    if !pool.windows[cur_idx].finished()
+                        && leave_window_on_inspect_switch(
+                            pool.windows[cur_idx].app.rt_mut(),
+                            &cur_key,
+                            active_drag_out,
+                        )
+                    {
+                        pool.windows[cur_idx].inspect.redraw = true;
+                    }
+                    cur_idx = next_idx;
+                    cur_key = pool.windows[cur_idx].key.clone();
                 }
                 continue;
             }
@@ -119,10 +202,10 @@ pub(super) fn dispatch_headless_input(
             }
             Kind::CloseRequest => {
                 if !pool.quitting() {
-                    pool.windows[target_idx].close_requested();
+                    pool.windows[cur_idx].close_requested();
                 }
                 dispatched += 1;
-                if pool.windows[target_idx].finished() {
+                if pool.windows[cur_idx].finished() {
                     break;
                 }
                 continue;
@@ -135,10 +218,17 @@ pub(super) fn dispatch_headless_input(
                 }
                 continue;
             }
-            Kind::OpenUrl(url) => pool.windows[target_idx].app.run_open_url(url),
-            Kind::OpenFiles(paths) => pool.windows[target_idx].app.run_open_files(paths),
+            Kind::OpenUrl(url) => {
+                pool.windows[cur_idx].app.run_open_url(url);
+                pool.windows[cur_idx].inspect.redraw = true;
+            }
+            Kind::OpenFiles(paths) => {
+                pool.windows[cur_idx].app.run_open_files(paths);
+                pool.windows[cur_idx].inspect.redraw = true;
+            }
             Kind::Service { message, input } => {
-                pool.windows[target_idx].app.run_service(message, input);
+                pool.windows[cur_idx].app.run_service(message, input);
+                pool.windows[cur_idx].inspect.redraw = true;
             }
             Kind::Prefer(p) => {
                 pool.apply_prefs(LivePrefs::from_prefer(*p));
@@ -159,93 +249,94 @@ pub(super) fn dispatch_headless_input(
             Kind::Shortcut(shortcut) => {
                 fire_in_pool(pool, |w| w.shortcuts_core.fire(shortcut))
                     .map_err(|e| format!("event {idx}: shortcut: {e}"))?;
+                pool.windows[cur_idx].inspect.redraw = true;
             }
             Kind::Menu(item) => {
                 fire_in_pool(pool, |w| w.menus.fire(item))
                     .map_err(|e| format!("event {idx}: menu: {e}"))?;
+                pool.windows[cur_idx].inspect.redraw = true;
             }
             Kind::PopupMenu(picked) => {
                 let i = pool
                     .probe_order()
                     .into_iter()
                     .find(|&i| pool.windows[i].app.rt().popup_menu().is_some())
-                    .unwrap_or(target_idx);
+                    .unwrap_or(cur_idx);
                 pool.windows[i]
                     .app
                     .resolve_popup(picked.as_deref())
                     .map_err(|e| format!("event {idx}: pop-up menu: {e}"))?;
+                pool.windows[i].inspect.redraw = true;
             }
             Kind::FileDialog(path) => {
                 let i = pool
                     .probe_order()
                     .into_iter()
                     .find(|&i| pool.windows[i].app.rt().file_dialog().is_some())
-                    .unwrap_or(target_idx);
+                    .unwrap_or(cur_idx);
                 pool.windows[i]
                     .app
                     .rt_mut()
                     .resolve_file_dialog(path.clone())
                     .map_err(|e| format!("event {idx}: file dialog: {e}"))?;
+                pool.windows[i].inspect.redraw = true;
             }
             Kind::FileDialogFiles(paths) => {
                 let i = pool
                     .probe_order()
                     .into_iter()
                     .find(|&i| pool.windows[i].app.rt().file_dialog().is_some())
-                    .unwrap_or(target_idx);
+                    .unwrap_or(cur_idx);
                 pool.windows[i]
                     .app
                     .rt_mut()
                     .resolve_file_dialog_files(Some(paths.clone()))
                     .map_err(|e| format!("event {idx}: file dialog: {e}"))?;
+                pool.windows[i].inspect.redraw = true;
             }
             Kind::UserPresence(res) => {
                 let i = pool
                     .probe_order()
                     .into_iter()
                     .find(|&i| pool.windows[i].app.rt().user_presence().is_some())
-                    .unwrap_or(target_idx);
+                    .unwrap_or(cur_idx);
                 pool.windows[i]
                     .app
                     .rt_mut()
                     .resolve_user_presence(res.clone())
                     .map_err(|e| format!("event {idx}: user presence: {e}"))?;
+                pool.windows[i].inspect.redraw = true;
             }
             &Kind::Resize(dw, dh) => {
-                let w = &mut pool.windows[target_idx];
+                let w = &mut pool.windows[cur_idx];
                 step_resize(w.app.rt_mut(), &mut w.resize_from, (dw, dh), scale);
                 w.size = w.app.rt().window_viewport();
+                w.inspect.redraw = true;
             }
-            kind => {
-                let win = &mut pool.windows[target_idx];
-                if kind.is_down() {
-                    win.inspect.host.drag_target = None;
-                }
-                let at = script_point(
-                    win.app.rt(),
-                    ev,
-                    win.inspect.host.last_down,
-                    &mut win.inspect.host.drag_target,
-                )
-                .map_err(|why| format!("event {idx}: {why}"))?;
-                let mut handled = false;
+            _ => {
+                let win = &mut pool.windows[cur_idx];
+                let mut res = Ok(());
                 win.app.with_driver(&mut |rt, driver| {
-                    handled = script_input(rt, driver, kind, at);
+                    res = dispatch_inspect_runtime_event(
+                        rt,
+                        driver,
+                        idx,
+                        ev,
+                        &cur_key,
+                        &mut win.inspect.host.last_down,
+                        &mut win.inspect.host.drag_target,
+                        active_drag_out,
+                    );
                 });
-                if !handled {
-                    return Err(format!(
-                        "event {idx}: live inspect socket does not support input event {kind:?}"
-                    ));
-                }
-                if kind.is_down() {
-                    win.inspect.host.last_down = at;
-                }
-                if kind.is_up() {
-                    win.inspect.host.drag_target = None;
-                }
+                res?;
+                win.inspect.redraw = true;
             }
         }
         dispatched += 1;
     }
-    Ok(dispatched)
+    Ok(HeadlessInputOutcome {
+        dispatched,
+        final_idx: cur_idx,
+        final_key: cur_key,
+    })
 }

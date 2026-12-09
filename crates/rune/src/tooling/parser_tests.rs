@@ -556,3 +556,78 @@ fn script_input_at_delivers_wheel_momentum_and_seeds_headless_timestamps() {
     assert!(gap_within < 0.160 && (gap_within - 0.050).abs() <= 1e-9, "gap_within={gap_within}");
     assert!(gap_across > 0.160 && (gap_across - 0.250).abs() <= 1e-9, "gap_across={gap_across}");
 }
+
+#[test]
+fn pointer_leave_parses_stamps_time_and_oob_move_leaves_only_when_uncaptured() {
+    #[derive(Default)]
+    struct State {
+        hovered: bool,
+        hover_log: Vec<bool>,
+        drag_xs: Vec<f32>,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        crate::el().key("canvas")
+            .size(160.0, 100.0)
+            .on_hover_change(|s: &mut State, over, _| {
+                s.hovered = over;
+                s.hover_log.push(over);
+            })
+            .on_drag(|s: &mut State, d, _| s.drag_xs.push(d.window[0]))
+    }
+
+    let script = parse_script(json!([
+        {"t": 0.1, "type": "pointer-leave"},
+        {"t": 0.2, "window": "secondary", "type": "pointer-leave"},
+    ]));
+    assert_eq!(script.len(), 3);
+    assert!(matches!(script[0].kind, Kind::PointerLeave));
+    assert!(script[0].kind.stamps_input_time());
+    assert_eq!(script[0].public().event, ScriptEvent::PointerLeave);
+    assert!(matches!(&script[1].kind, Kind::SelectWindow(w) if w == "secondary"));
+    assert!(matches!(script[2].kind, Kind::PointerLeave));
+
+    let mut rt = Runtime::new(State::default(), view, (160.0, 100.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    // Move inside -> hovered.
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &Kind::Move, (40.0, 40.0)));
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.hovered && rt.pointer().is_some());
+
+    // Explicit `Kind::PointerLeave` clears hover and pointer.
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &Kind::PointerLeave, (0.0, 0.0)));
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.hovered && rt.pointer().is_none());
+
+    // Uncaptured out-of-bounds `Kind::Move` implicitly leaves.
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &Kind::Move, (40.0, 40.0)));
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.hovered);
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &Kind::Move, (-10.0, 40.0)));
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.hovered && rt.pointer().is_none());
+    assert_eq!(rt.state.hover_log, vec![true, false, true, false]);
+
+    // Captured drag moving out of bounds keeps delivering drag updates.
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &Kind::Move, (40.0, 40.0)));
+        assert!(script_input(core, &mut app, &Kind::Down, (40.0, 40.0)));
+        assert!(script_input(core, &mut app, &Kind::Move, (-15.0, 40.0)));
+        assert!(script_input(core, &mut app, &Kind::Up, (-15.0, 40.0)));
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.drag_xs.iter().any(|&x| x < 0.0), "captured drag xs: {:?}", rt.state.drag_xs);
+}
