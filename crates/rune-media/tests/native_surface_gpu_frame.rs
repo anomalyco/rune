@@ -39,7 +39,7 @@ fn public_gpu_frame_contract_matches_surface() {
 #[cfg(target_os = "macos")]
 #[test]
 fn public_push_gpu_frame_macos() {
-    use rune_media::native_surface::{macos::PixelBuffer, synthetic};
+    use rune_media::native_surface::{ColorGamut, Matrix, Transfer, macos::PixelBuffer, synthetic};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -60,15 +60,52 @@ fn public_push_gpu_frame_macos() {
     surface.clear();
     assert_eq!(released.load(Ordering::SeqCst), 1);
 
-    let second = GpuFrame::from_pixel_buffer(PixelBuffer::from_bytes(&synthetic(16, 8, 2)).unwrap());
+    let second = GpuFrame::from_pixel_buffer(
+        PixelBuffer::from_bytes(&synthetic(16, 8, 2))
+            .unwrap()
+            .with_color(ColorInfo {
+                matrix: Matrix::Bt2020,
+                transfer: Transfer::Pq,
+                gamut: ColorGamut::Bt2020,
+            })
+            .with_hdr_peak_nits(2000.0),
+    );
     surface.push_gpu_frame_oriented(second, 8, Orient::FLIP_H).unwrap();
-    assert_eq!(surface.latest().unwrap().orient, Orient::FLIP_H);
+    let latest = surface.latest().unwrap();
+    assert_eq!(latest.orient, Orient::FLIP_H);
+    assert_eq!(latest.color.transfer, Transfer::Pq);
+
+    // Compile-check safe zero-copy CVPixelBuffer / IOSurfaceRef constructors under #![forbid(unsafe_code)].
+    let _cv_ctor: fn(
+        rune_media::native_surface::macos::CFRetained<
+            rune_media::native_surface::macos::CVPixelBuffer,
+        >,
+    ) -> Result<PixelBuffer, String> = PixelBuffer::new;
+    let _cv_color_ctor: fn(
+        rune_media::native_surface::macos::CFRetained<
+            rune_media::native_surface::macos::CVPixelBuffer,
+        >,
+        ColorInfo,
+    ) -> Result<PixelBuffer, String> = PixelBuffer::new_with_color;
+    let _io_ctor: fn(
+        &rune_media::native_surface::macos::IOSurfaceRef,
+        ColorInfo,
+    ) -> Result<PixelBuffer, String> = PixelBuffer::from_io_surface;
+    let _gf_cv: fn(
+        rune_media::native_surface::macos::CFRetained<
+            rune_media::native_surface::macos::CVPixelBuffer,
+        >,
+    ) -> Result<GpuFrame, String> = GpuFrame::from_cv_pixel_buffer;
+    let _gf_io: fn(
+        &rune_media::native_surface::macos::IOSurfaceRef,
+        ColorInfo,
+    ) -> Result<GpuFrame, String> = GpuFrame::from_io_surface;
 }
 
 #[cfg(target_os = "windows")]
 #[test]
 fn public_push_gpu_frame_windows() {
-    use rune_media::native_surface::windows::SharedTexture;
+    use rune_media::native_surface::{ColorGamut, Format, Matrix, Transfer, windows::SharedTexture};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -91,9 +128,43 @@ fn public_push_gpu_frame_windows() {
     surface.clear();
     assert_eq!(released.load(Ordering::SeqCst), 1);
 
-    let second = GpuFrame::from_shared_texture(SharedTexture::named("rune-public-gpu-frame", 16, 8));
+    let hdr = ColorInfo {
+        matrix: Matrix::Bt2020,
+        transfer: Transfer::Pq,
+        gamut: ColorGamut::Bt2020,
+    };
+    let second = GpuFrame::from_shared_texture(
+        SharedTexture::named("rune-public-gpu-frame", 16, 8)
+            .with_format(Format::P010Video)
+            .with_full_range(false)
+            .with_color(hdr)
+            .with_hdr_peak_nits(2000.0)
+            .array_slice(1),
+    );
     surface.push_gpu_frame_oriented(second, 8, Orient::FLIP_H).unwrap();
-    assert_eq!(surface.latest().unwrap().orient, Orient::FLIP_H);
+    let latest = surface.latest().unwrap();
+    assert_eq!(latest.orient, Orient::FLIP_H);
+    assert_eq!(latest.format, Format::P010Video);
+    assert_eq!(latest.color, hdr);
+
+    // Compile-check safe zero-copy Windows constructors and D3d11FrameBridge under #![forbid(unsafe_code)].
+    use rune_media::native_surface::windows::{
+        D3d11FrameBridge, ID3D11Device, ID3D11Texture2D, ID3D12Resource,
+    };
+    let _nt_ctor: fn(std::os::windows::io::OwnedHandle, u32, u32, Format) -> Result<SharedTexture, String> =
+        SharedTexture::from_nt_handle;
+    let _d3d11_ctor: fn(&ID3D11Texture2D, u32) -> Result<SharedTexture, String> =
+        SharedTexture::from_d3d11_texture;
+    let _d3d12_ctor: fn(&ID3D12Resource, u32) -> Result<SharedTexture, String> =
+        SharedTexture::from_d3d12_resource;
+    let _bridge_ctor: fn(&ID3D11Device) -> Result<D3d11FrameBridge, String> =
+        D3d11FrameBridge::new;
+    let _gf_nt: fn(std::os::windows::io::OwnedHandle, u32, u32, Format) -> Result<GpuFrame, String> =
+        GpuFrame::from_nt_handle;
+    let _gf_11: fn(&ID3D11Texture2D, u32) -> Result<GpuFrame, String> =
+        GpuFrame::from_d3d11_texture;
+    let _gf_12: fn(&ID3D12Resource, u32) -> Result<GpuFrame, String> =
+        GpuFrame::from_d3d12_resource;
 }
 
 #[cfg(target_os = "linux")]
@@ -143,7 +214,7 @@ fn public_push_gpu_frame_linux() {
     surface.clear();
     assert_eq!(released.load(Ordering::SeqCst), 1);
 
-    let second = GpuFrame::from_dmabuf(make(2));
+    let second = GpuFrame::from_dmabuf(make(2).with_hdr_peak_nits(1500.0));
     surface.push_gpu_frame_oriented(second, 8, Orient::FLIP_H).unwrap();
     assert_eq!(surface.latest().unwrap().orient, Orient::FLIP_H);
 }

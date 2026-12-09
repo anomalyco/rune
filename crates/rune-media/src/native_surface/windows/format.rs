@@ -1,0 +1,226 @@
+//! DXGI format mapping, subresource/crop validation, and plane copy-target planning for Windows
+//! D3D11/D3D12 shared textures.
+//!
+//! Pure data and validation logic compiled on Windows and under `#[cfg(test)]` on every host OS so
+//! format mapping, range selection, crop bounds, even-dimension rules, and resource descriptor
+//! validation are verified deterministically everywhere.
+
+use crate::native_surface::{ColorInfo, Format, Transfer};
+
+/// `DXGI_FORMAT_R16G16B16A16_FLOAT` (`10`).
+pub(crate) const DXGI_FMT_R16G16B16A16_FLOAT: i32 = 10;
+/// `DXGI_FORMAT_B8G8R8A8_UNORM` (`87`).
+pub(crate) const DXGI_FMT_B8G8R8A8_UNORM: i32 = 87;
+/// `DXGI_FORMAT_NV12` (`103`): 8-bit 4:2:0 biplanar (`R8Unorm` Y + `Rg8Unorm` CbCr).
+pub(crate) const DXGI_FMT_NV12: i32 = 103;
+/// `DXGI_FORMAT_P010` (`104`): 10-bit left-aligned 4:2:0 biplanar (`R16Unorm` Y + `Rg16Unorm` CbCr).
+pub(crate) const DXGI_FMT_P010: i32 = 104;
+
+/// Maximum width or height (in pixels) accepted for a Windows shared texture frame.
+pub(crate) const MAX_SHARED_DIM: u32 = 16384;
+
+#[cfg(target_os = "windows")]
+const _: () = {
+    use ::windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+    };
+    assert!(DXGI_FMT_R16G16B16A16_FLOAT == DXGI_FORMAT_R16G16B16A16_FLOAT.0);
+    assert!(DXGI_FMT_B8G8R8A8_UNORM == DXGI_FORMAT_B8G8R8A8_UNORM.0);
+    assert!(DXGI_FMT_NV12 == DXGI_FORMAT_NV12.0);
+    assert!(DXGI_FMT_P010 == DXGI_FORMAT_P010.0);
+};
+
+/// Expected raw `DXGI_FORMAT` discriminant for a [`Format`].
+pub(crate) const fn expected_dxgi_format(format: Format) -> i32 {
+    match format {
+        Format::Bgra => DXGI_FMT_B8G8R8A8_UNORM,
+        Format::Rgba16Float => DXGI_FMT_R16G16B16A16_FLOAT,
+        Format::Nv12Video | Format::Nv12Full => DXGI_FMT_NV12,
+        Format::P010Video | Format::P010Full => DXGI_FMT_P010,
+    }
+}
+
+/// Human-readable short name for a [`Format`]'s DXGI format used in error diagnostics.
+pub(crate) const fn dxgi_format_label(format: Format) -> &'static str {
+    match format {
+        Format::Bgra => "BGRA8",
+        Format::Rgba16Float => "RGBA16F",
+        Format::Nv12Video | Format::Nv12Full => "NV12",
+        Format::P010Video | Format::P010Full => "P010",
+    }
+}
+
+/// Maps a raw `DXGI_FORMAT` discriminant to its default Rune [`Format`] (video range for YCbCr).
+pub(crate) fn format_from_dxgi(dxgi: i32) -> Result<Format, String> {
+    match dxgi {
+        DXGI_FMT_B8G8R8A8_UNORM => Ok(Format::Bgra),
+        DXGI_FMT_R16G16B16A16_FLOAT => Ok(Format::Rgba16Float),
+        DXGI_FMT_NV12 => Ok(Format::Nv12Video),
+        DXGI_FMT_P010 => Ok(Format::P010Video),
+        other => Err(format!(
+            "unsupported DXGI format {other}; use BGRA8, RGBA16F, NV12, or P010"
+        )),
+    }
+}
+
+/// Selects full-range (`true`) vs video-range (`false`) for biplanar YCbCr formats. RGB formats
+/// are returned unchanged.
+pub(crate) const fn with_full_range(format: Format, full_range: bool) -> Format {
+    match format {
+        Format::Nv12Video | Format::Nv12Full => {
+            if full_range {
+                Format::Nv12Full
+            } else {
+                Format::Nv12Video
+            }
+        }
+        Format::P010Video | Format::P010Full => {
+            if full_range {
+                Format::P010Full
+            } else {
+                Format::P010Video
+            }
+        }
+        other => other,
+    }
+}
+
+/// Default [`ColorInfo`] for a newly imported texture of `format` when the caller has not
+/// specified explicit color metadata (matches macOS CoreVideo and Linux dmabuf defaults).
+pub(crate) fn default_color(format: Format) -> ColorInfo {
+    match format {
+        Format::Bgra => ColorInfo::default(),
+        Format::Rgba16Float => ColorInfo { transfer: Transfer::Linear, ..ColorInfo::default() },
+        Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
+            ColorInfo { transfer: Transfer::Bt709, ..ColorInfo::default() }
+        }
+    }
+}
+
+/// Owned copy-target `(formats, is_biplanar)` for `format`. Single-plane formats repeat the
+/// single format in both slots; biplanar formats return `[luma, chroma]`.
+pub(crate) const fn copy_plane_formats(format: Format) -> ([wgpu::TextureFormat; 2], bool) {
+    match format {
+        Format::Bgra => ([wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8Unorm], false),
+        Format::Rgba16Float => {
+            ([wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float], false)
+        }
+        Format::Nv12Video | Format::Nv12Full => {
+            ([wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm], true)
+        }
+        Format::P010Video | Format::P010Full => {
+            ([wgpu::TextureFormat::R16Unorm, wgpu::TextureFormat::Rg16Unorm], true)
+        }
+    }
+}
+
+/// Validates `[width, height]` bounds (`1..=16384`) and even dimensions for 4:2:0 biplanar
+/// formats (`NV12` / `P010`).
+pub(crate) fn validate_dimensions(size: [u32; 2], format: Format) -> Result<(), String> {
+    if size.contains(&0) || size.iter().any(|v| *v > MAX_SHARED_DIM) {
+        return Err("video size must be 1..16384".into());
+    }
+    if format.biplanar_bpc().is_some() && (!size[0].is_multiple_of(2) || !size[1].is_multiple_of(2))
+    {
+        return Err("NV12/P010 requires even dimensions".into());
+    }
+    Ok(())
+}
+
+/// Validates a Win32 raw kernel `HANDLE` pointer (rejects null and `INVALID_HANDLE_VALUE`).
+pub(crate) fn is_valid_win_handle_raw(raw: *mut std::ffi::c_void) -> bool {
+    !raw.is_null() && raw != (-1_isize) as *mut std::ffi::c_void
+}
+
+/// Validates an opened D3D12 resource's descriptor against the caller's declared dimensions,
+/// [`Format`], and `array_slice`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_shared_resource_desc(
+    is_texture_2d: bool,
+    width: u64,
+    height: u32,
+    array_size: u32,
+    mip_levels: u32,
+    sample_count: u32,
+    dxgi_format: i32,
+    expected_size: [u32; 2],
+    expected_format: Format,
+    array_slice: u32,
+    label: &str,
+) -> Result<(), String> {
+    let [ew, eh] = expected_size;
+    let fmt_name = dxgi_format_label(expected_format);
+    if !is_texture_2d
+        || width != u64::from(ew)
+        || height != eh
+        || mip_levels != 1
+        || sample_count != 1
+        || dxgi_format != expected_dxgi_format(expected_format)
+    {
+        return Err(format!("shared texture {label} isn't a {ew}x{eh} {fmt_name} texture"));
+    }
+    if array_size == 0 || array_slice >= array_size {
+        return Err(format!(
+            "shared texture {label} array slice {array_slice} out of bounds for array size {array_size}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a D3D11/D3D12 source texture descriptor for direct export or GPU slice copy.
+pub(crate) fn validate_source_desc(
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    array_size: u32,
+    sample_count: u32,
+    array_slice: u32,
+    require_single_mip: bool,
+) -> Result<(), String> {
+    if width == 0 || height == 0 || width > MAX_SHARED_DIM || height > MAX_SHARED_DIM {
+        return Err("video size must be 1..16384".into());
+    }
+    if sample_count != 1 {
+        return Err("multisampled textures are not supported for NativeSurface import".into());
+    }
+    if mip_levels == 0 || (require_single_mip && mip_levels != 1) {
+        return Err("shared texture must have exactly 1 mip level".into());
+    }
+    if array_size == 0 || array_slice >= array_size {
+        return Err(format!(
+            "texture array slice {array_slice} out of bounds for array size {array_size}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `[x, y, width, height]` crop rectangle inside `tex_size` for `format`, including
+/// even origin and dimensions for 4:2:0 biplanar `NV12` / `P010` textures.
+pub(crate) fn validate_crop_rect(
+    tex_size: [u32; 2],
+    crop: [u32; 4],
+    format: Format,
+) -> Result<[u32; 4], String> {
+    let [x, y, w, h] = crop;
+    validate_dimensions([w, h], format)?;
+    if format.biplanar_bpc().is_some() && (!x.is_multiple_of(2) || !y.is_multiple_of(2)) {
+        return Err("NV12/P010 crop origin must be even".into());
+    }
+    let right = x.checked_add(w).ok_or_else(|| "crop rectangle overflows texture width".to_string())?;
+    let bottom = y.checked_add(h).ok_or_else(|| "crop rectangle overflows texture height".to_string())?;
+    if right > tex_size[0] || bottom > tex_size[1] {
+        return Err(format!(
+            "crop rectangle [{x}, {y}, {w}, {h}] exceeds texture bounds {}x{}",
+            tex_size[0], tex_size[1]
+        ));
+    }
+    Ok(crop)
+}
+
+/// Computes the D3D11 subresource index for mip level 0 of `array_slice` (`D3D11CalcSubresource`).
+pub(crate) fn d3d11_mip0_subresource(array_slice: u32, mip_levels: u32) -> Result<u32, String> {
+    array_slice
+        .checked_mul(mip_levels)
+        .ok_or_else(|| "D3D11 subresource index overflow".into())
+}

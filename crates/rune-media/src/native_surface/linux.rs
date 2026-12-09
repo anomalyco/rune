@@ -218,6 +218,7 @@ pub struct Dmabuf {
     acquire: Option<super::fence::SyncFileFence>,
     color: ColorInfo,
     full_range: bool,
+    hdr_peak_nits: Option<f32>,
 }
 
 impl Dmabuf {
@@ -232,6 +233,7 @@ impl Dmabuf {
             acquire: None,
             color,
             full_range: false,
+            hdr_peak_nits: None,
         }
     }
 
@@ -266,6 +268,15 @@ impl Dmabuf {
         self
     }
 
+    /// Attaches an explicit HDR peak luminance in `cd/m²` (nits) for BT.2390 tone mapping of
+    /// `Transfer::Pq` / `Transfer::Hlg` frames (sanitized like [`GpuFrame::with_hdr_peak_nits`]).
+    pub fn with_hdr_peak_nits(mut self, peak_nits: f32) -> Self {
+        self.hdr_peak_nits = Some(hdr::sanitize_peak_nits(peak_nits));
+        self
+    }
+    /// Configured sanitized HDR content peak luminance in `cd/m²` (nits), if set.
+    pub fn hdr_peak_nits(&self) -> Option<f32> { self.hdr_peak_nits }
+
     /// Runs `f` once Rune's GPU has finished reading the frame (`Ok`), or with why it couldn't
     /// (`Err`). It runs on a thread of Rune's.
     pub fn on_read(self, f: impl FnOnce(Result<(), String>) + Send + 'static) -> Self {
@@ -277,17 +288,9 @@ impl Dmabuf {
         self
     }
 
-    pub(crate) fn size(&self) -> [u32; 2] {
-        self.buffer.size
-    }
-
-    pub(crate) fn format(&self) -> Format {
-        self.buffer.spec.surface_format(self.full_range)
-    }
-
-    pub(crate) fn color(&self) -> ColorInfo {
-        self.color
-    }
+    pub(crate) fn size(&self) -> [u32; 2] { self.buffer.size }
+    pub(crate) fn format(&self) -> Format { self.buffer.spec.surface_format(self.full_range) }
+    pub(crate) fn color(&self) -> ColorInfo { self.color }
 
     fn tell(&self) -> Option<OnRead> {
         self.state.tell()

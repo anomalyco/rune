@@ -45,6 +45,11 @@ mod release;
 mod release_tests;
 #[cfg(test)]
 mod transfer_tests;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/format.rs"]
+mod win_format;
+#[cfg(test)]
+mod win_format_tests;
 #[cfg(target_os = "windows")]
 pub mod windows;
 pub use fence::{FenceWaitMode, ProducerFence};
@@ -428,34 +433,16 @@ impl NativeSurface {
     pub fn push_bytes_oriented(&self, frame: ByteFrame, frame_id: u64, orient: Orient) -> Result<(), String> {
         self.push_bytes_oriented_with_peak(frame, frame_id, orient, None)
     }
-    fn push_bytes_oriented_with_peak(
-        &self,
-        frame: ByteFrame,
-        frame_id: u64,
-        orient: Orient,
-        hdr_peak_nits: Option<f32>,
-    ) -> Result<(), String> {
+    fn push_bytes_oriented_with_peak(&self, frame: ByteFrame, frame_id: u64, orient: Orient, hdr_peak_nits: Option<f32>) -> Result<(), String> {
         validate_orient(orient)?;
-        let [w, h] = [frame.width, frame.height];
-        if w == 0 || h == 0 || w > 16384 || h > 16384 {
-            return Err("video size must be 1..16384".into());
-        }
-        if frame.format.biplanar_bpc().is_some() && (!w.is_multiple_of(2) || !h.is_multiple_of(2)) {
-            return Err("NV12/P010 requires even dimensions".into());
-        }
-        let sizes = frame.format.plane_byte_sizes(w as usize, h as usize);
+        let size = [frame.width, frame.height];
+        gpu_frame::validate_gpu_size(size)?;
+        gpu_frame::validate_biplanar_size(frame.format, size)?;
+        let sizes = frame.format.plane_byte_sizes(size[0] as usize, size[1] as usize);
         if frame.planes[0].len() != sizes[0] || frame.planes[1].len() != sizes[1] {
             return Err("video plane length does not match dimensions".into());
         }
-        self.replace(Frame {
-            id: frame_id,
-            size: [w, h],
-            format: frame.format,
-            color: frame.color,
-            hdr_peak_nits,
-            orient,
-            source: Source::Bytes(frame),
-        });
+        self.replace(Frame { id: frame_id, size, format: frame.format, color: frame.color, hdr_peak_nits, orient, source: Source::Bytes(frame) });
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -485,11 +472,11 @@ impl NativeSurface {
     #[cfg(target_os = "windows")]
     pub fn push_shared_oriented(&self, texture: windows::SharedTexture, frame_id: u64, orient: Orient) -> Result<(), String> {
         validate_orient(orient)?;
-        let size = texture.size();
-        if size.contains(&0) || size.iter().any(|v| *v > 16384) {
-            return Err("video size must be 1..16384".into());
-        }
-        self.replace(Frame { id: frame_id, size, format: Format::Bgra, color: ColorInfo::default(), orient, hdr_peak_nits: None, source: Source::Shared(texture) });
+        let (size, format, color) = (texture.size(), texture.format(), texture.color());
+        gpu_frame::validate_gpu_size(size)?;
+        gpu_frame::validate_biplanar_size(format, size)?;
+        let hdr_peak_nits = gpu_frame::resolve_hdr_peak_nits(color.transfer, texture.hdr_peak_nits(), || None);
+        self.replace(Frame { id: frame_id, size, format, color, orient, hdr_peak_nits, source: Source::Shared(texture) });
         Ok(())
     }
     /// Shows the frame in a dmabuf (`linux::Dmabuf`), read on Rune's Vulkan device the first time
@@ -503,12 +490,10 @@ impl NativeSurface {
     #[cfg(target_os = "linux")]
     pub fn push_dmabuf_oriented(&self, frame: linux::Dmabuf, frame_id: u64, orient: Orient) -> Result<(), String> {
         validate_orient(orient)?;
-        let size = frame.size();
-        if size.contains(&0) || size.iter().any(|v| *v > 16384) {
-            return Err("video size must be 1..16384".into());
-        }
-        let (format, color) = (frame.format(), frame.color());
-        self.replace(Frame { id: frame_id, size, format, color, orient, hdr_peak_nits: None, source: Source::Dmabuf(frame) });
+        let (size, format, color) = (frame.size(), frame.format(), frame.color());
+        gpu_frame::validate_gpu_size(size)?;
+        let hdr_peak_nits = gpu_frame::resolve_hdr_peak_nits(color.transfer, frame.hdr_peak_nits(), || None);
+        self.replace(Frame { id: frame_id, size, format, color, orient, hdr_peak_nits, source: Source::Dmabuf(frame) });
         Ok(())
     }
     /// Shows a decoded NV12 picture (`video::windows`), sampled in place once its fence reaches
