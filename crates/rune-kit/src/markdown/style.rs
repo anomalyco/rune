@@ -217,7 +217,7 @@ impl MarkdownStyle {
             shortcut_border: k.forced.map(|_| c.text_base),
             code_block_pad: [12.0, 12.0],
             code_block_radius: 6.0,
-            list_indent: 32.0,
+            list_indent: k.text_size(32.0),
             list_gap: 4.0,
             strong_weight: 670.0,
             strong_color: None,
@@ -324,7 +324,39 @@ impl MarkdownStyle {
             current_ring: self.highlight_current_ring,
         }
     }
+    /// Width of a single body space in points, used as the gap between an ordered list marker and
+    /// its item text.
+    pub(super) fn list_marker_space(&self) -> f32 {
+        (rune::text::measure("x x", &[], self.body, None).0
+            - rune::text::measure("xx", &[], self.body, None).0)
+            .max(0.0)
+    }
+    /// Marker column width and cached space width (when measured) for a list with `count` real
+    /// items. Floored at the style's base indent (scaled by [`Kit::text_scale`] via
+    /// [`Self::from_kit`]) and widened for ordered lists so the widest marker
+    /// (`start + count - 1` followed by `.`) in the tabular-number body font leaves at least one
+    /// space before item text.
+    pub(super) fn list_column(&self, start: Option<u64>, count: usize, nested: bool) -> (f32, Option<f32>) {
+        let base = table::pts(match self.list_nested {
+            Some([bullets, numbers]) if nested => if start.is_some() { numbers } else { bullets },
+            _ => self.list_indent,
+        });
+        let Some(start) = start.filter(|_| count > 0) else {
+            return (base, None);
+        };
+        let widest = format!("{}.", start.saturating_add((count - 1) as u64));
+        let font = TextStyle { features: table::with_tnum(self.body.features), ..self.body };
+        let marker_w = rune::text::measure(&widest, &[], font, None).0;
+        let sp = self.list_marker_space();
+        // Outside markers right-align with `pr(sp)`, so they need `marker_w + sp`; centred
+        // markers split spare width evenly on both sides, so keeping `sp` before item text needs
+        // `marker_w + 2 * sp`.
+        let pad = if self.list_outside { sp } else { 2.0 * sp };
+        (base.max((marker_w + pad).ceil()), Some(sp))
+    }
 }
 
+#[cfg(test)]
+mod list_marker_tests;
 #[cfg(test)]
 mod roles_tests;

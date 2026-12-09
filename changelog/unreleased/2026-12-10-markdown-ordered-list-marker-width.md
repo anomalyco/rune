@@ -1,0 +1,1 @@
+- Markdown (`rune-kit`): scale default list marker columns with `Kit::text_scale` and dynamically widen ordered list columns to fit each list's widest tabular-number marker plus a trailing space (including nested lists independently), preventing overflow at large text scales or from item 100 onward (Fixes #5021).
