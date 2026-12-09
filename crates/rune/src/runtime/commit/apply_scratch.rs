@@ -81,6 +81,16 @@ impl CommitState {
     pub(in crate::runtime) fn advance_summary_gen(&mut self, nodes_gen: u64, ready_for_apply: bool) {
         self.apply_scratch.prev_summary.advance_gen(nodes_gen, ready_for_apply);
     }
+
+    #[inline]
+    pub(in crate::runtime) fn prev_summary_inputs(&self) -> &[usize] {
+        &self.apply_scratch.prev_summary.flags.inputs
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn prev_summary_return_to(&self) -> &[usize] {
+        &self.apply_scratch.prev_summary.flags.return_to
+    }
 }
 
 impl ApplyScratch {
@@ -117,6 +127,36 @@ impl ApplyScratch {
         self.prev_summary.rest();
         self.next_summary.rest_clear();
         shrink_set(&mut self.entering_ids, 16);
+    }
+
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        self.culled.capacity() * size_of::<bool>()
+            + self.concealed.capacity() * size_of::<bool>()
+            + self.rows.capacity() * size_of::<usize>()
+            + self.new_ids.capacity() * size_of::<NodeId>()
+            + self.new_set.capacity() * size_of::<NodeId>()
+            + self.order.capacity() * size_of::<NodeId>()
+            + self.order_seen.capacity() * size_of::<NodeId>()
+            + self.time_scales.capacity() * size_of::<f32>()
+            + self.arrivals.capacity() * size_of::<(Rc<str>, usize, bool)>()
+            + self.mounted.capacity() * size_of::<bool>()
+            + self.slid.capacity() * size_of::<bool>()
+            + self.top_moved.capacity() * size_of::<f32>()
+            + self.rides_y.capacity() * size_of::<bool>()
+            + self.parent_dh.capacity() * size_of::<f32>()
+            + self.held.capacity() * size_of::<bool>()
+            + self.old_unkeyed.capacity() * size_of::<u32>()
+            + self.new_unkeyed.capacity() * size_of::<u32>()
+            + self.unkeyed_touched.capacity() * size_of::<usize>()
+            + self.unkeyed_snap.capacity() * size_of::<bool>()
+            + self.old_ids.capacity() * size_of::<NodeId>()
+            + self.moved_spans.capacity() * size_of::<(usize, usize)>()
+            + self.remap.capacity() * size_of::<Option<usize>>()
+            + self.released_layouts.capacity() * size_of::<Option<(NodeId, crate::text::LayoutId)>>()
+            + self.pruned.capacity() * size_of::<Node>()
+            + self.entering_ids.capacity() * size_of::<NodeId>()
+            + self.prev_summary.estimated_bytes()
+            + self.next_summary.estimated_bytes()
     }
 }
 

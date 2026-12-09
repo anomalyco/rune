@@ -8,6 +8,343 @@ use super::*;
 /// leave.
 pub(in crate::runtime) const REVEALS_KEPT: usize = 64;
 
+const F_DISSOLVE: u32 = 1 << 0;
+const F_CACHE: u32 = 1 << 1;
+const F_PIXEL_ASPECT: u32 = 1 << 2;
+const F_DRAWN_LAYOUT: u32 = 1 << 3;
+const F_MOUNT: u32 = 1 << 4;
+const F_KEY_UP: u32 = 1 << 5;
+const F_LINK_HOVER: u32 = 1 << 6;
+const F_POINTER_LOCK: u32 = 1 << 7;
+const F_STICKY: u32 = 1 << 8;
+const F_RAISE: u32 = 1 << 9;
+const F_LOOP: u32 = 1 << 10;
+const F_PAINT_ORDER: u32 = 1 << 11;
+const F_ABOVE: u32 = 1 << 12;
+const F_LINK_HELP: u32 = 1 << 13;
+const F_ICON_HELP: u32 = 1 << 14;
+const F_TEXT_HELP: u32 = 1 << 15;
+const F_HOVER_ALONE: u32 = 1 << 16;
+const F_HOVER_SHARE: u32 = 1 << 17;
+const F_HOVER_CHANGE: u32 = 1 << 18;
+const F_GROUP_MOTION: u32 = 1 << 19;
+const F_HOVER_OR_PRESS: u32 = 1 << 20;
+const F_LIVE_PIXELS: u32 = 1 << 21;
+const F_DISABLED: u32 = 1 << 22;
+const F_EXPLICIT_CURSOR: u32 = 1 << 23;
+const F_HOVER_SCALE: u32 = 1 << 24;
+const F_GROUP_SCALE: u32 = 1 << 25;
+const F_POINTER_MOVE: u32 = 1 << 26;
+const F_NON_PREORDER: u32 = 1 << 27;
+
+/// Sparse node-flag and input-routing summary for `0..present_len`, carried across `memo_reused`
+/// spans so `apply` populates `TreeState` flags and `InputIndices` without a full-tree scan.
+#[derive(Default)]
+pub(in crate::runtime) struct FlagSummary {
+    /// Sorted `(node_idx, bits)` entries for nodes in `0..present_len` with any non-zero flag bit.
+    pub(super) flag_nodes: Vec<(usize, u32)>,
+    /// Bitwise OR of every `bits` entry in `flag_nodes`.
+    pub(super) flag_bits: u32,
+    /// Sorted `(node_idx, packed_stops)` for nodes specifying explicit `ScrollFade::stops`.
+    pub(super) fade_stops: Vec<(usize, [f32; 2])>,
+    pub(super) versioned_shape_nodes: Vec<usize>,
+    /// Sorted indices in `0..present_len` with `focus.return_to.is_some()`.
+    pub(in crate::runtime) return_to: Vec<usize>,
+    pub(super) key_layers: Vec<usize>,
+    pub(super) above_overlays: Vec<usize>,
+    pub(in crate::runtime) inputs: Vec<usize>,
+    pub(super) default_buttons: Vec<usize>,
+    pub(super) escape_nodes: Vec<usize>,
+    pub(super) key_up_nodes: Vec<usize>,
+    pub(super) any_press_nodes: Vec<usize>,
+    pub(super) modal_nodes: Vec<usize>,
+    pub(super) portal_roots: Vec<usize>,
+}
+
+impl FlagSummary {
+    pub(super) fn clear(&mut self) {
+        self.flag_nodes.clear();
+        self.flag_bits = 0;
+        self.fade_stops.clear();
+        self.versioned_shape_nodes.clear();
+        self.return_to.clear();
+        self.key_layers.clear();
+        self.above_overlays.clear();
+        self.inputs.clear();
+        self.default_buttons.clear();
+        self.escape_nodes.clear();
+        self.key_up_nodes.clear();
+        self.any_press_nodes.clear();
+        self.modal_nodes.clear();
+        self.portal_roots.clear();
+    }
+
+    #[inline]
+    pub(super) fn record_node(&mut self, node_idx: usize, n: &Node) {
+        let bits = classify_node_flags(
+            node_idx,
+            n,
+            &mut self.key_layers,
+            &mut self.above_overlays,
+            &mut self.inputs,
+            &mut self.default_buttons,
+            &mut self.escape_nodes,
+            &mut self.key_up_nodes,
+            &mut self.any_press_nodes,
+            &mut self.modal_nodes,
+            &mut self.portal_roots,
+            &mut self.versioned_shape_nodes,
+            |i| self.return_to.push(i),
+            |packed| self.fade_stops.push((node_idx, packed)),
+        );
+        if bits != 0 {
+            self.flag_nodes.push((node_idx, bits));
+            self.flag_bits |= bits;
+        }
+    }
+
+    /// Carries every sparse flag and input-routing entry in `old_start..old_end` from `prev` into
+    /// `self`, shifted to `new_start`, re-evaluating `F_NON_PREORDER` at the span root `new_start`.
+    #[inline]
+    pub(super) fn carry_range(
+        &mut self,
+        prev: &Self,
+        old_start: usize,
+        old_end: usize,
+        new_start: usize,
+        root_non_preorder: bool,
+    ) {
+        let lo = prev.flag_nodes.partition_point(|&(i, _)| i < old_start);
+        let mut rest = &prev.flag_nodes[lo..];
+        if let Some(&(oi, old_bits)) = rest.first()
+            && oi == old_start
+        {
+            let mut b = old_bits & !F_NON_PREORDER;
+            if root_non_preorder {
+                b |= F_NON_PREORDER;
+            }
+            if b != 0 {
+                self.flag_nodes.push((new_start, b));
+                self.flag_bits |= b;
+            }
+            rest = &rest[1..];
+        } else if root_non_preorder {
+            self.flag_nodes.push((new_start, F_NON_PREORDER));
+            self.flag_bits |= F_NON_PREORDER;
+        }
+        for &(oi, b) in rest {
+            if oi >= old_end {
+                break;
+            }
+            self.flag_nodes.push((new_start + (oi - old_start), b));
+            self.flag_bits |= b;
+        }
+        if !prev.fade_stops.is_empty() {
+            let lo = prev.fade_stops.partition_point(|&(i, _)| i < old_start);
+            for &(oi, stops) in &prev.fade_stops[lo..] {
+                if oi >= old_end {
+                    break;
+                }
+                self.fade_stops.push((new_start + (oi - old_start), stops));
+            }
+        }
+        for (src, dst) in [
+            (&prev.versioned_shape_nodes, &mut self.versioned_shape_nodes),
+            (&prev.return_to, &mut self.return_to),
+            (&prev.key_layers, &mut self.key_layers),
+            (&prev.above_overlays, &mut self.above_overlays),
+            (&prev.inputs, &mut self.inputs),
+            (&prev.default_buttons, &mut self.default_buttons),
+            (&prev.escape_nodes, &mut self.escape_nodes),
+            (&prev.key_up_nodes, &mut self.key_up_nodes),
+            (&prev.any_press_nodes, &mut self.any_press_nodes),
+            (&prev.modal_nodes, &mut self.modal_nodes),
+            (&prev.portal_roots, &mut self.portal_roots),
+        ] {
+            if src.is_empty() {
+                continue;
+            }
+            let lo = src.partition_point(|&i| i < old_start);
+            for &oi in &src[lo..] {
+                if oi >= old_end {
+                    break;
+                }
+                dst.push(new_start + (oi - old_start));
+            }
+        }
+    }
+
+    pub(super) fn rest(&mut self) {
+        use crate::runtime::rest::shrink_vec;
+        shrink_vec(&mut self.flag_nodes, 16);
+        shrink_vec(&mut self.fade_stops, 16);
+        for v in [
+            &mut self.versioned_shape_nodes,
+            &mut self.return_to,
+            &mut self.key_layers,
+            &mut self.above_overlays,
+            &mut self.inputs,
+            &mut self.default_buttons,
+            &mut self.escape_nodes,
+            &mut self.key_up_nodes,
+            &mut self.any_press_nodes,
+            &mut self.modal_nodes,
+            &mut self.portal_roots,
+        ] {
+            shrink_vec(v, 16);
+        }
+    }
+
+    pub(super) fn rest_clear(&mut self) {
+        use crate::runtime::rest::shrink_clear;
+        self.flag_bits = 0;
+        shrink_clear(&mut self.flag_nodes, 16);
+        shrink_clear(&mut self.fade_stops, 16);
+        for v in [
+            &mut self.versioned_shape_nodes,
+            &mut self.return_to,
+            &mut self.key_layers,
+            &mut self.above_overlays,
+            &mut self.inputs,
+            &mut self.default_buttons,
+            &mut self.escape_nodes,
+            &mut self.key_up_nodes,
+            &mut self.any_press_nodes,
+            &mut self.modal_nodes,
+            &mut self.portal_roots,
+        ] {
+            shrink_clear(v, 16);
+        }
+    }
+
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        self.flag_nodes.capacity() * size_of::<(usize, u32)>()
+            + self.fade_stops.capacity() * size_of::<(usize, [f32; 2])>()
+            + [
+                &self.versioned_shape_nodes,
+                &self.return_to,
+                &self.key_layers,
+                &self.above_overlays,
+                &self.inputs,
+                &self.default_buttons,
+                &self.escape_nodes,
+                &self.key_up_nodes,
+                &self.any_press_nodes,
+                &self.modal_nodes,
+                &self.portal_roots,
+            ]
+            .into_iter()
+            .map(|v| v.capacity() * size_of::<usize>())
+            .sum::<usize>()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn classify_node_flags(
+    node_idx: usize,
+    n: &Node,
+    key_layers: &mut Vec<usize>,
+    above_overlays: &mut Vec<usize>,
+    inputs: &mut Vec<usize>,
+    default_buttons: &mut Vec<usize>,
+    escape_nodes: &mut Vec<usize>,
+    key_up_nodes: &mut Vec<usize>,
+    any_press_nodes: &mut Vec<usize>,
+    modal_nodes: &mut Vec<usize>,
+    portal_roots: &mut Vec<usize>,
+    versioned_shape_nodes: &mut Vec<usize>,
+    mut on_return_to: impl FnMut(usize),
+    mut on_fade_stops: impl FnMut([f32; 2]),
+) -> u32 {
+    let mut bits = 0u32;
+    if n.parent().is_some_and(|p| p >= node_idx) { bits |= F_NON_PREORDER; }
+    if n.vis_flags.blend() == crate::render::Blend::PlusLighter { bits |= F_DISSOLVE; }
+    if n.vis_flags.cache() { bits |= F_CACHE; }
+    let mut press_hand = false;
+    let mut has_on_press = false;
+    if let Some(h) = n.handlers.get() {
+        if h.on_drawn_layout.is_some() || h.on_visible.is_some() || h.on_intersection.is_some() || h.drawn_rect.is_some() {
+            bits |= F_DRAWN_LAYOUT;
+        }
+        if h.on_mount.is_some() { bits |= F_MOUNT; }
+        if h.key_layer_up.is_some() { bits |= F_KEY_UP; }
+        if h.key_layer.is_some() || h.key_layer_up.is_some() { key_layers.push(node_idx); }
+        if h.on_escape.is_some() { escape_nodes.push(node_idx); }
+        if h.on_any_press.is_some() { any_press_nodes.push(node_idx); }
+        if h.modal.is_some() { modal_nodes.push(node_idx); }
+        if h.on_pointer_move.is_some() { bits |= F_POINTER_MOVE; }
+        has_on_press = h.on_press.is_some();
+        if h.pointer_lock.is_some() { bits |= F_POINTER_LOCK; }
+        if h.on_hover_change.is_some() { bits |= F_HOVER_CHANGE; }
+        press_hand = h.press_scale.is_some() || h.press_offset.is_some();
+        if h.cursor.is_some() && RuntimeCore::is_handlerless_explicit_cursor(n) {
+            bits |= F_EXPLICIT_CURSOR;
+        }
+    }
+    if let Some(c) = n.cold.get() {
+        if c.a11y.disabled { bits |= F_DISABLED; }
+        if let Some(f) = c.focus.get() {
+            if f.key_up.is_some() {
+                bits |= F_KEY_UP;
+                key_up_nodes.push(node_idx);
+            }
+            if f.default && has_on_press {
+                default_buttons.push(node_idx);
+            }
+            if f.return_to.is_some() {
+                on_return_to(node_idx);
+            }
+        }
+        if let Some(r) = c.rare.get() {
+            if r.input.is_some() { inputs.push(node_idx); }
+            if r.pixel_aspect.is_some() { bits |= F_PIXEL_ASPECT; }
+            if r.sticky.as_deref().is_some_and(crate::el::Sticky::has_edge) { bits |= F_STICKY; }
+            if let Some(a) = r.above.as_ref() {
+                bits |= F_ABOVE;
+                if !a.backdrop { above_overlays.push(node_idx); }
+            }
+            if r.portal.as_deref().is_some_and(|p| p.meta.is_some()) {
+                portal_roots.push(node_idx);
+            }
+            if r.looping.is_some() { bits |= F_LOOP; }
+            if let Some(packed) = r.scroll_edges.fade_style.packed_stops() {
+                on_fade_stops(packed);
+            }
+        }
+    }
+    let (mut vc_group_motion, mut vc_hover_paint, mut vc_press_paint, mut vc_scale) = (false, false, false, false);
+    if let Some(vc) = n.vis.cold.get() {
+        if vc.hover_alone { bits |= F_HOVER_ALONE; }
+        if vc.hover_share.is_some() { bits |= F_HOVER_SHARE; }
+        vc_group_motion = vc.group_motion.is_some();
+        if vc_group_motion { bits |= F_GROUP_MOTION; }
+        let (hs, gs) = (vc.hover_scale.is_some(), vc.group_scale.is_some());
+        if hs { bits |= F_HOVER_SCALE; }
+        if gs { bits |= F_GROUP_SCALE; }
+        vc_scale = hs || gs;
+        vc_hover_paint = vc.hover_fill.is_some() || vc.hover_border.is_some() || vc.hover_brightness.is_some();
+        vc_press_paint = vc.press_color.is_some() || vc.press_fill.is_some() || vc.press_border.is_some() || vc.press_brightness.is_some();
+        if vc.pixels.is_some() { bits |= F_LIVE_PIXELS; }
+        if vc.shape_builder.as_ref().is_some_and(|sb| sb.is_versioned()) {
+            versioned_shape_nodes.push(node_idx);
+        }
+    }
+    if n.vis.hover().a > 0.0 || vc_hover_paint || n.vis_flags.hover_group() || n.vis.press().a > 0.0 || vc_press_paint || press_hand || vc_group_motion || vc_scale {
+        bits |= F_HOVER_OR_PRESS;
+    }
+    if let Some(tc) = n.text_spec().and_then(|t| t.cold.get()) {
+        if tc.on_link_hover.is_some() { bits |= F_LINK_HOVER; }
+        if tc.links.iter().any(|l| l.help.is_some()) { bits |= F_LINK_HELP; }
+        if tc.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some())) { bits |= F_ICON_HELP; }
+        if !tc.helps.is_empty() { bits |= F_TEXT_HELP; }
+        if tc.pills.iter().any(crate::text::PillChip::has_image) { bits |= F_LIVE_PIXELS; }
+    }
+    if n.vis_flags.raise() { bits |= F_RAISE; }
+    if n.vis.paint_order != 0 { bits |= F_PAINT_ORDER; }
+    bits
+}
+
 impl RuntimeCore {
     /// Forgets the ids of paths that left with nothing kept under their id, so a session that
     /// mounts many distinct keys (a long virtual list scrolled end to end) doesn't keep them all.
@@ -24,149 +361,161 @@ impl RuntimeCore {
     /// Recomputes node-derived presence flags in a single pass over `self.nodes`.
     /// Returns whether any node has a loop spec.
     pub(in crate::runtime) fn refresh_node_flags(&mut self) -> bool {
-        let (mut dissolve, mut cache, mut pix, mut drawn_ly, mut mount, mut key_up, mut any_press, mut link_hover, mut pointer_lock, mut sticky, mut raise, mut any_loop) =
-            (false, false, false, false, false, false, false, false, false, false, false, false);
-        let (mut ordered, mut above, mut link_help, mut icon_help, mut text_help, mut hover_alone, mut hover_share, mut hover_change, mut group_motion, mut hover_or_press, mut live_pixels, mut disabled) =
-            (false, false, false, false, false, false, false, false, false, false, false, false);
-        let (mut explicit_cursor, mut hover_scale, mut group_scale, mut has_portal) = (false, false, false, false);
         let mut versioned_shape_nodes = std::mem::take(&mut self.tree.versioned_shape_nodes);
         versioned_shape_nodes.clear();
         let mut input_indices = std::mem::take(&mut self.tree.input_indices);
         input_indices.clear();
+        let mut bits = 0u32;
         let mut fade_stops: Option<[f32; 2]> = None;
         for (node_idx, n) in self.tree.nodes.iter().enumerate() {
-            input_indices.preorder &= n.parent().is_none_or(|p| p < node_idx);
-            dissolve |= n.vis_flags.blend() == crate::render::Blend::PlusLighter;
-            cache |= n.vis_flags.cache();
-            if let Some(c) = n.cold.get() {
-                disabled |= c.a11y.disabled;
-                if let Some(r) = c.rare.get() {
-                    if r.input.is_some() {
-                        input_indices.inputs.push(node_idx);
-                    }
-                    pix |= r.pixel_aspect.is_some();
-                    sticky |= r.sticky.as_deref().is_some_and(crate::el::Sticky::has_edge);
-                    if let Some(a) = r.above.as_ref() {
-                        above = true;
-                        if !a.backdrop {
-                            input_indices.above_overlays.push(node_idx);
-                        }
-                    }
-                    if r.portal.as_deref().is_some_and(|p| p.meta.is_some()) {
-                        has_portal = true;
-                        input_indices.portal_roots.push(node_idx);
-                    }
-                    any_loop |= r.looping.is_some();
-                }
-            }
-            let mut press_hand = false;
-            let mut has_on_press = false;
-            if let Some(h) = n.handlers.get() {
-                drawn_ly |= h.on_drawn_layout.is_some() || h.on_visible.is_some() || h.on_intersection.is_some() || h.drawn_rect.is_some();
-                mount |= h.on_mount.is_some();
-                key_up |= h.key_layer_up.is_some();
-                if h.key_layer.is_some() || h.key_layer_up.is_some() {
-                    input_indices.key_layers.push(node_idx);
-                }
-                if h.on_escape.is_some() {
-                    input_indices.escape_nodes.push(node_idx);
-                }
-                if h.on_any_press.is_some() {
-                    any_press = true;
-                    input_indices.any_press_nodes.push(node_idx);
-                }
-                if h.modal.is_some() {
-                    input_indices.modal_nodes.push(node_idx);
-                }
-                input_indices.has_pointer_move |= h.on_pointer_move.is_some();
-                has_on_press = h.on_press.is_some();
-                pointer_lock |= h.pointer_lock.is_some();
-                hover_change |= h.on_hover_change.is_some();
-                press_hand = h.press_scale.is_some() || h.press_offset.is_some();
-                if h.cursor.is_some() {
-                    explicit_cursor |= Self::is_handlerless_explicit_cursor(n);
-                }
-            }
-            let (mut vc_group_motion, mut vc_hover_paint, mut vc_press_paint, mut vc_scale) = (false, false, false, false);
-            if let Some(vc) = n.vis.cold.get() {
-                hover_alone |= vc.hover_alone;
-                hover_share |= vc.hover_share.is_some();
-                vc_group_motion = vc.group_motion.is_some();
-                group_motion |= vc_group_motion;
-                let (hs, gs) = (vc.hover_scale.is_some(), vc.group_scale.is_some());
-                hover_scale |= hs;
-                group_scale |= gs;
-                vc_scale = hs || gs;
-                vc_hover_paint = vc.hover_fill.is_some() || vc.hover_border.is_some() || vc.hover_brightness.is_some();
-                vc_press_paint = vc.press_color.is_some() || vc.press_fill.is_some() || vc.press_border.is_some() || vc.press_brightness.is_some();
-                live_pixels |= vc.pixels.is_some();
-                if vc.shape_builder.as_ref().is_some_and(|sb| sb.is_versioned()) {
-                    versioned_shape_nodes.push(node_idx);
-                }
-            }
-            hover_or_press |= n.vis.hover().a > 0.0 || vc_hover_paint || n.vis_flags.hover_group() || n.vis.press().a > 0.0 || vc_press_paint || press_hand || vc_group_motion || vc_scale;
-            if let Some(tc) = n.text_spec().and_then(|t| t.cold.get()) {
-                link_hover |= tc.on_link_hover.is_some();
-                link_help |= tc.links.iter().any(|l| l.help.is_some());
-                icon_help |= tc.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()));
-                text_help |= !tc.helps.is_empty();
-                live_pixels |= tc.pills.iter().any(crate::text::PillChip::has_image);
-            }
-            if let Some(f) = n.focus.get() {
-                if f.key_up.is_some() {
-                    key_up = true;
-                    input_indices.key_up_nodes.push(node_idx);
-                }
-                if f.default && has_on_press {
-                    input_indices.default_buttons.push(node_idx);
-                }
-            }
-            raise |= n.vis_flags.raise();
-            ordered |= n.vis.paint_order != 0;
-            if let Some(packed) = n.scroll_edges.fade_style.packed_stops() {
-                debug_assert!(
-                    fade_stops.is_none_or(|prev| prev == packed),
-                    "ScrollFade::stops supports one explicit stop curve per window; got conflicting curves {fade_stops:?} vs {packed:?}"
-                );
-                fade_stops = Some(packed);
-            }
+            bits |= classify_node_flags(
+                node_idx,
+                n,
+                &mut input_indices.key_layers,
+                &mut input_indices.above_overlays,
+                &mut input_indices.inputs,
+                &mut input_indices.default_buttons,
+                &mut input_indices.escape_nodes,
+                &mut input_indices.key_up_nodes,
+                &mut input_indices.any_press_nodes,
+                &mut input_indices.modal_nodes,
+                &mut input_indices.portal_roots,
+                &mut versioned_shape_nodes,
+                |_| {},
+                |packed| {
+                    debug_assert!(
+                        fade_stops.is_none_or(|prev| prev == packed),
+                        "ScrollFade::stops supports one explicit stop curve per window; got conflicting curves {fade_stops:?} vs {packed:?}"
+                    );
+                    fade_stops = Some(packed);
+                },
+            );
         }
-        self.tree.has_dissolve = dissolve;
-        self.tree.has_cache = cache;
-        self.tree.has_pixel_aspect = pix;
-        self.tree.has_drawn_layout = drawn_ly;
-        self.tree.has_mount = mount;
-        self.tree.has_key_up = key_up;
-        self.tree.has_any_press = any_press;
-        self.tree.has_link_hover = link_hover;
-        self.tree.has_link_help = link_help;
-        self.tree.has_icon_help = icon_help;
-        self.tree.has_text_help = text_help;
-        self.tree.has_pointer_lock = pointer_lock;
-        self.tree.has_hover_alone = hover_alone;
-        self.tree.has_hover_share = hover_share;
-        self.tree.has_hover_change = hover_change;
-        self.tree.has_group_motion = group_motion;
-        self.tree.has_hover_scale = hover_scale;
-        self.tree.has_group_scale = group_scale;
-        self.tree.has_hover_or_press_visuals = hover_or_press;
-        self.tree.has_live_pixels = live_pixels;
-        input_indices.mark_fresh(self.tree.nodes_gen(), &self.tree.nodes);
         self.tree.input_indices = input_indices;
         self.tree.versioned_shape_nodes = versioned_shape_nodes;
-        self.tree.has_disabled = disabled;
-        self.tree.has_explicit_cursor = explicit_cursor;
-        self.tree.has_sticky = self.holding() || sticky;
-        self.tree.has_raise = raise;
-        self.tree.has_paint_order = ordered;
-        self.tree.has_above = above;
-        self.tree.has_portal = has_portal;
+        self.apply_node_flags(bits, fade_stops)
+    }
+
+    /// Populates node flags, `InputIndices`, `versioned_shape_nodes`, and cached `NodeLists` from
+    /// the incremental `prev_summary` covering `0..present_len` plus a scan of only the exiting
+    /// tail `present_len..self.tree.nodes.len()`. Falls back to [`Self::refresh_node_flags`] when
+    /// the summary does not match the current `self.tree.nodes`.
+    pub(in crate::runtime) fn refresh_node_flags_from_summary(&mut self, present_len: usize) -> bool {
+        let nodes_gen = self.tree.nodes_gen();
+        let total_len = self.tree.nodes.len();
+        let nodes_ptr = self.tree.nodes.as_ptr() as usize;
+        if !self.commit.apply_scratch.prev_summary.matches(nodes_gen, present_len, total_len, nodes_ptr) {
+            return self.refresh_node_flags();
+        }
+        let mut versioned_shape_nodes = std::mem::take(&mut self.tree.versioned_shape_nodes);
+        let mut input_indices = std::mem::take(&mut self.tree.input_indices);
+        input_indices.clear();
+        let (mut bits, mut fade_stops) = {
+            let summary = &self.commit.apply_scratch.prev_summary;
+            let f = &summary.flags;
+            versioned_shape_nodes.clear();
+            versioned_shape_nodes.extend_from_slice(&f.versioned_shape_nodes);
+            input_indices.key_layers.extend_from_slice(&f.key_layers);
+            input_indices.above_overlays.extend_from_slice(&f.above_overlays);
+            input_indices.inputs.extend_from_slice(&f.inputs);
+            input_indices.default_buttons.extend_from_slice(&f.default_buttons);
+            input_indices.escape_nodes.extend_from_slice(&f.escape_nodes);
+            input_indices.key_up_nodes.extend_from_slice(&f.key_up_nodes);
+            input_indices.any_press_nodes.extend_from_slice(&f.any_press_nodes);
+            input_indices.modal_nodes.extend_from_slice(&f.modal_nodes);
+            input_indices.portal_roots.extend_from_slice(&f.portal_roots);
+            let mut stops: Option<[f32; 2]> = None;
+            for &(_, packed) in &f.fade_stops {
+                debug_assert!(
+                    stops.is_none_or(|prev| prev == packed),
+                    "ScrollFade::stops supports one explicit stop curve per window; got conflicting curves {stops:?} vs {packed:?}"
+                );
+                stops = Some(packed);
+            }
+            self.tree.install_node_lists(self.commit.commit_gen, &summary.node_lists, present_len);
+            (f.flag_bits, stops)
+        };
+        for (offset, n) in self.tree.nodes[present_len..].iter().enumerate() {
+            let node_idx = present_len + offset;
+            bits |= classify_node_flags(
+                node_idx,
+                n,
+                &mut input_indices.key_layers,
+                &mut input_indices.above_overlays,
+                &mut input_indices.inputs,
+                &mut input_indices.default_buttons,
+                &mut input_indices.escape_nodes,
+                &mut input_indices.key_up_nodes,
+                &mut input_indices.any_press_nodes,
+                &mut input_indices.modal_nodes,
+                &mut input_indices.portal_roots,
+                &mut versioned_shape_nodes,
+                |_| {},
+                |packed| {
+                    debug_assert!(
+                        fade_stops.is_none_or(|prev| prev == packed),
+                        "ScrollFade::stops supports one explicit stop curve per window; got conflicting curves {fade_stops:?} vs {packed:?}"
+                    );
+                    fade_stops = Some(packed);
+                },
+            );
+        }
+        self.tree.input_indices = input_indices;
+        self.tree.versioned_shape_nodes = versioned_shape_nodes;
+        #[cfg(test)]
+        self.assert_incremental_flags_parity(bits, fade_stops);
+        self.apply_node_flags(bits, fade_stops)
+    }
+
+    fn apply_node_flags(&mut self, bits: u32, fade_stops: Option<[f32; 2]>) -> bool {
+        self.tree.has_dissolve = (bits & F_DISSOLVE) != 0;
+        self.tree.has_cache = (bits & F_CACHE) != 0;
+        self.tree.has_pixel_aspect = (bits & F_PIXEL_ASPECT) != 0;
+        self.tree.has_drawn_layout = (bits & F_DRAWN_LAYOUT) != 0;
+        self.tree.has_mount = (bits & F_MOUNT) != 0;
+        self.tree.has_key_up = (bits & F_KEY_UP) != 0;
+        self.tree.has_any_press = !self.tree.input_indices.any_press_nodes.is_empty();
+        self.tree.has_link_hover = (bits & F_LINK_HOVER) != 0;
+        self.tree.has_link_help = (bits & F_LINK_HELP) != 0;
+        self.tree.has_icon_help = (bits & F_ICON_HELP) != 0;
+        self.tree.has_text_help = (bits & F_TEXT_HELP) != 0;
+        self.tree.has_pointer_lock = (bits & F_POINTER_LOCK) != 0;
+        self.tree.has_hover_alone = (bits & F_HOVER_ALONE) != 0;
+        self.tree.has_hover_share = (bits & F_HOVER_SHARE) != 0;
+        self.tree.has_hover_change = (bits & F_HOVER_CHANGE) != 0;
+        self.tree.has_group_motion = (bits & F_GROUP_MOTION) != 0;
+        self.tree.has_hover_scale = (bits & F_HOVER_SCALE) != 0;
+        self.tree.has_group_scale = (bits & F_GROUP_SCALE) != 0;
+        self.tree.has_hover_or_press_visuals = (bits & F_HOVER_OR_PRESS) != 0;
+        self.tree.has_live_pixels = (bits & F_LIVE_PIXELS) != 0;
+        self.tree.input_indices.has_pointer_move = (bits & F_POINTER_MOVE) != 0;
+        self.tree.input_indices.preorder = (bits & F_NON_PREORDER) == 0;
+        let nodes_gen = self.tree.nodes_gen();
+        self.tree.input_indices.mark_fresh(nodes_gen, &self.tree.nodes);
+        self.tree.has_disabled = (bits & F_DISABLED) != 0;
+        self.tree.has_explicit_cursor = (bits & F_EXPLICIT_CURSOR) != 0;
+        self.tree.has_sticky = self.holding() || (bits & F_STICKY) != 0;
+        self.tree.has_raise = (bits & F_RAISE) != 0;
+        self.tree.has_paint_order = (bits & F_PAINT_ORDER) != 0;
+        self.tree.has_above = (bits & F_ABOVE) != 0;
+        self.tree.has_portal = !self.tree.input_indices.portal_roots.is_empty();
         self.tree.fade_stops = fade_stops.unwrap_or([0.0; 2]);
-        any_loop
+        (bits & F_LOOP) != 0
     }
 
     pub(in crate::runtime) fn prune_detached_tables(&mut self, prune_paths: bool) -> bool {
-        let any_loop = self.refresh_node_flags();
+        self.prune_detached_tables_inner(prune_paths, None)
+    }
+
+    pub(in crate::runtime) fn prune_detached_tables_from_summary(&mut self, prune_paths: bool, present_len: usize) -> bool {
+        self.prune_detached_tables_inner(prune_paths, Some(present_len))
+    }
+
+    fn prune_detached_tables_inner(&mut self, prune_paths: bool, summary_present_len: Option<usize>) -> bool {
+        let any_loop = match summary_present_len {
+            Some(present_len) => self.refresh_node_flags_from_summary(present_len),
+            None => self.refresh_node_flags(),
+        };
         self.paint.prune_caches(self.tree.has_cache, &self.scene, &mut self.text.atlas.resident_caches);
         self.paint.prune_static_scales(&self.scene);
         let tracing = self.tracing();
@@ -261,3 +610,41 @@ impl RuntimeCore {
         }
     }
 }
+
+#[cfg(test)]
+impl RuntimeCore {
+    fn assert_incremental_flags_parity(&self, bits: u32, fade_stops: Option<[f32; 2]>) {
+        let (mut key_layers, mut above_overlays, mut inputs, mut default_buttons) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut escape_nodes, mut key_up_nodes, mut any_press_nodes, mut modal_nodes, mut portal_roots, mut shapes) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut fresh_bits = 0u32;
+        let mut fresh_stops: Option<[f32; 2]> = None;
+        for (idx, n) in self.tree.nodes.iter().enumerate() {
+            fresh_bits |= classify_node_flags(
+                idx, n,
+                &mut key_layers, &mut above_overlays, &mut inputs, &mut default_buttons,
+                &mut escape_nodes, &mut key_up_nodes, &mut any_press_nodes, &mut modal_nodes,
+                &mut portal_roots, &mut shapes,
+                |_| {},
+                |packed| { fresh_stops = Some(packed); },
+            );
+        }
+        let idx = &self.tree.input_indices;
+        assert_eq!(bits, fresh_bits, "incremental FlagSummary bits diverged from full scan");
+        assert_eq!(fade_stops, fresh_stops, "incremental fade_stops diverged from full scan");
+        assert_eq!(self.tree.versioned_shape_nodes, shapes, "incremental versioned_shape_nodes diverged");
+        assert_eq!(idx.key_layers, key_layers, "incremental key_layers diverged");
+        assert_eq!(idx.above_overlays, above_overlays, "incremental above_overlays diverged");
+        assert_eq!(idx.inputs, inputs, "incremental inputs diverged");
+        assert_eq!(idx.default_buttons, default_buttons, "incremental default_buttons diverged");
+        assert_eq!(idx.escape_nodes, escape_nodes, "incremental escape_nodes diverged");
+        assert_eq!(idx.key_up_nodes, key_up_nodes, "incremental key_up_nodes diverged");
+        assert_eq!(idx.any_press_nodes, any_press_nodes, "incremental any_press_nodes diverged");
+        assert_eq!(idx.modal_nodes, modal_nodes, "incremental modal_nodes diverged");
+        assert_eq!(idx.portal_roots, portal_roots, "incremental portal_roots diverged");
+    }
+}
+
+#[cfg(test)]
+#[path = "incremental_lists_tests.rs"]
+mod incremental_lists_tests;

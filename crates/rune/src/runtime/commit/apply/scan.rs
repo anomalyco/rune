@@ -27,6 +27,11 @@ pub(in crate::runtime) struct TreeScanSummary {
     pub(super) virtual_list: Vec<usize>,
     /// Indices where `scale_track()` is true after `apply`'s main diff loop.
     pub(super) scale_track: Vec<usize>,
+    /// Sparse node flags, `InputIndices`, `versioned_shape_nodes`, `fade_stops`, and `return_to`
+    /// for `0..present_len`, carried across `memo_reused` spans.
+    pub(in crate::runtime) flags: super::super::prune::FlagSummary,
+    /// Sparse `NodeLists` for `0..present_len`, carried across `memo_reused` spans.
+    pub(in crate::runtime) node_lists: crate::runtime::node_lists::NodeLists,
 }
 
 impl TreeScanSummary {
@@ -42,6 +47,8 @@ impl TreeScanSummary {
         self.reveal_text.clear();
         self.virtual_list.clear();
         self.scale_track.clear();
+        self.flags.clear();
+        self.node_lists.clear();
     }
 
     #[inline]
@@ -127,6 +134,8 @@ impl TreeScanSummary {
         ] {
             shrink_vec(v, 16);
         }
+        self.flags.rest();
+        self.node_lists.rest();
     }
 
     pub(in crate::runtime) fn rest_clear(&mut self) {
@@ -145,6 +154,27 @@ impl TreeScanSummary {
         ] {
             shrink_clear(v, 16);
         }
+        self.flags.rest_clear();
+        self.node_lists.rest_clear();
+    }
+
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        [
+            &self.scroll,
+            &self.hold_landing,
+            &self.growth,
+            &self.time_scale,
+            &self.revealed,
+            &self.matched_or_loop,
+            &self.reveal_text,
+            &self.virtual_list,
+            &self.scale_track,
+        ]
+        .into_iter()
+        .map(|v| v.capacity() * size_of::<usize>())
+        .sum::<usize>()
+            + self.flags.estimated_bytes()
+            + self.node_lists.estimated_bytes()
     }
 
     #[inline]
@@ -177,6 +207,8 @@ impl TreeScanSummary {
         if n.virtual_list() {
             self.virtual_list.push(i);
         }
+        self.flags.record_node(i, n);
+        self.node_lists.push_node(i, n);
     }
 }
 
@@ -274,6 +306,16 @@ pub(super) fn scan_new_tree(
             next.record_node(i, &nodes[i]);
         }
         let r = span.new_start;
+        if span.len <= 2 {
+            // Wide flat relayouts can emit one tiny span per leaf; classifying 1–2 nodes directly
+            // avoids binary-searching every sparse summary vector per leaf (O(N log N)).
+            for i in r..r + span.len {
+                propagate_virtual_mount_at(nodes, scene, i);
+                next.record_node(i, &nodes[i]);
+            }
+            cur = r + span.len;
+            continue;
+        }
         let old_end = span.old_start + span.len;
         carry_range(&prev.scroll, span.old_start, old_end, r, &mut next.scroll);
         carry_range(&prev.hold_landing, span.old_start, old_end, r, &mut next.hold_landing);
@@ -283,6 +325,9 @@ pub(super) fn scan_new_tree(
         carry_range(&prev.matched_or_loop, span.old_start, old_end, r, &mut next.matched_or_loop);
         carry_range(&prev.reveal_text, span.old_start, old_end, r, &mut next.reveal_text);
         let span_has_virtual_list = carry_range(&prev.virtual_list, span.old_start, old_end, r, &mut next.virtual_list);
+        let root_non_preorder = nodes[r].parent().is_some_and(|p| p >= r);
+        next.flags.carry_range(&prev.flags, span.old_start, old_end, r, root_non_preorder);
+        next.node_lists.carry_range(&prev.node_lists, span.old_start, old_end, r);
 
         propagate_virtual_mount_at(nodes, scene, r);
         if span.len > 1
