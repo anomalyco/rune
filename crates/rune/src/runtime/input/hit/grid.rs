@@ -651,7 +651,7 @@ impl RuntimeCore {
             self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten().map(|i| (k, i))
         });
         let zone = self.find_drop_hit_at(x, y, |id, r, seq| {
-            self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten().map(|i| (seq, i))
+            self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten().map(|i| (self.unified_drop_seq(seq), i))
         });
         match (hit, zone) {
             (Some((k, h)), Some((seq, z))) => Some(if k >= seq { h } else { z }),

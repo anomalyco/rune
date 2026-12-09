@@ -284,7 +284,7 @@ impl RuntimeCore {
                 commit_gen: self.commit.commit_gen(), layers, active_cache, glyph_count,
             };
             while inner_sink.layers.len() > depth {
-                let (_, start, surface_start) = inner_sink.layers.pop().unwrap();
+                let Some((_, start, surface_start)) = inner_sink.layers.pop() else { break; };
                 self.paint.close_one_layer(&mut inner_sink, start, surface_start);
             }
             self.close_open_retained_capture();

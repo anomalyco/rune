@@ -757,3 +757,201 @@ fn threaded_bridge_starts_lazily_and_tears_down_on_unmount_and_rest() {
     assert!(!rt.present_has_active_executor());
     assert_eq!(rt.present_worker_wakeups(), 0);
 }
+
+#[test]
+fn retained_only_help_triggers_help_changes_without_base_help_hits() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().w_full().h_full().fill(BG).child(
+            el().key("ret_help_only")
+                .absolute(10.0, 10.0)
+                .size(90.0, 40.0)
+                .fill(BLUE)
+                .help("Retained tooltip")
+                .retained_layer(
+                    RetainedLayerSpec::new(RetainedLayerId(120))
+                        .with_translation(Vec2::new(140.0, 50.0)),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (360.0, 200.0), Env::new(true, 1.0));
+    let _ = rt.frame(0.0);
+
+    // Confirm zero base help hits (only the retained layer holds a help target).
+    let (base_help, ret_help, _, _) = rt.core().test_probe_help_state();
+    assert!(!base_help);
+    assert!(ret_help);
+
+    // Hovering the base (untranslated) box does not trigger a tooltip change.
+    rt.pointer_move(40.0, 25.0);
+    assert!(!rt.core().test_probe_help_state().2);
+
+    // Hovering the presented position [150..240, 60..100] wakes idle-frame help tracking.
+    rt.pointer_move(190.0, 80.0);
+    assert!(
+        rt.core().test_probe_help_state().2,
+        "help_changes() must detect retained-only help targets on idle frames"
+    );
+    let _ = rt.frame(0.0);
+    let _ = rt.frame(1.0);
+    assert!(
+        rt.core().test_probe_help_state().3,
+        "tooltip state machine must enter/open for retained-only help target"
+    );
+}
+
+#[test]
+fn retained_help_child_inside_clickable_parent_is_uncovered_while_later_sibling_covers_it() {
+    struct State {
+        parent_clicks: usize,
+        blocker_clicks: usize,
+        show_blocker: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut parent = el()
+            .key("click_parent")
+            .absolute(10.0, 10.0)
+            .size(120.0, 60.0)
+            .fill(BLUE)
+            .on_press(|s: &mut State| s.parent_clicks += 1)
+            .child(
+                el().key("help_child")
+                    .absolute(10.0, 10.0)
+                    .size(80.0, 30.0)
+                    .fill(GREEN)
+                    .help("Child inside clickable parent"),
+            );
+        if s.show_blocker {
+            parent = parent.child(
+                el().key("later_blocker")
+                    .absolute(10.0, 10.0)
+                    .size(80.0, 30.0)
+                    .fill(RED)
+                    .on_press(|s: &mut State| s.blocker_clicks += 1),
+            );
+        }
+        el().w_full().h_full().fill(BG).child(parent.retained_layer(
+            RetainedLayerSpec::new(RetainedLayerId(121)).with_translation(Vec2::new(100.0, 30.0)),
+        ))
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            parent_clicks: 0,
+            blocker_clicks: 0,
+            show_blocker: false,
+        },
+        view,
+        (360.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+
+    // Presented child rect is [120..200, 50..80]; clicking still hits parent, and hovering shows tooltip!
+    rt.pointer_move(150.0, 65.0);
+    assert!(
+        rt.core().test_probe_help_state().2,
+        "clickable retained ancestor must NOT mark its .help(...) child covered"
+    );
+    let _ = rt.frame(0.0);
+    let _ = rt.frame(1.0);
+    assert!(
+        rt.core().test_probe_help_state().3,
+        "tooltip must open on .help(...) child inside clickable retained parent"
+    );
+
+    // Adding a later clickable sibling above the child MUST cover/suppress the child's tooltip.
+    rt.state.show_blocker = true;
+    rt.invalidate();
+    let _ = rt.frame(0.0);
+    let _ = rt.frame(1.0);
+    assert!(
+        !rt.core().test_probe_help_state().3,
+        "later clickable sibling painted above .help(...) child must cover it"
+    );
+}
+
+#[test]
+fn bridge_prunes_retired_layer_and_target_generations_with_monotonic_floor() {
+    struct State {
+        base_id: u64,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el().w_full().h_full().fill(BG);
+        for offset in 0..8u64 {
+            let id = s.base_id + offset;
+            root = root.child(
+                el().key(format!("row-{id}"))
+                    .absolute(0.0, (offset as f32) * 10.0)
+                    .size(80.0, 8.0)
+                    .fill(BLUE)
+                    .on_press(|_: &mut State| {})
+                    .retained_layer(RetainedLayerSpec::new(RetainedLayerId(id))),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        State { base_id: 1 },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let initial_gen = rt
+        .core()
+        .paint
+        .present
+        .as_deref()
+        .unwrap()
+        .latest_frame()
+        .unwrap()
+        .layer(RetainedLayerId(1))
+        .unwrap()
+        .generation;
+
+    // Churn 600+ distinct layer IDs so retired entries exceed the 512 ceiling and trigger pruning.
+    for batch in 1..=80u64 {
+        rt.state.base_id = 1 + batch * 8;
+        rt.invalidate();
+        let _ = rt.frame(0.0);
+    }
+
+    let (layer_len, target_len) = rt.core().paint.present.as_deref().unwrap().gen_table_lens();
+    assert!(
+        layer_len <= 8 + 512,
+        "layer_gens must stay bounded during churn, got {layer_len}"
+    );
+    assert!(
+        target_len <= 8 + 4_096,
+        "target_gens must stay bounded during churn, got {target_len}"
+    );
+
+    // Rest prunes all retired entries down to live set only.
+    rt.rest();
+    let (layer_len_rest, target_len_rest) =
+        rt.core().paint.present.as_deref().unwrap().gen_table_lens();
+    assert_eq!(layer_len_rest, 8);
+    assert_eq!(target_len_rest, 8);
+
+    // Re-inserting previously pruned RetainedLayerId(1) must get a strictly higher generation!
+    rt.state.base_id = 1;
+    rt.invalidate();
+    let _ = rt.frame(0.0);
+    let reinserted_gen = rt
+        .core()
+        .paint
+        .present
+        .as_deref()
+        .unwrap()
+        .latest_frame()
+        .unwrap()
+        .layer(RetainedLayerId(1))
+        .unwrap()
+        .generation;
+    assert!(
+        reinserted_gen.0 > initial_gen.0,
+        "pruned layer ID must never reuse an earlier generation ({reinserted_gen:?} <= {initial_gen:?})"
+    );
+}

@@ -5,11 +5,10 @@
 //! 0 heap allocations, 0 background threads, 0 wakeups, and 0 frame-time cost.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune_motion::{NodeId, Vec2};
@@ -188,10 +187,12 @@ pub(crate) struct PresentBridge {
     next_seq: u64,
     next_content_key: LayerContentKey,
     needs_snapshot: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     last_surface_swap_gen: Option<u64>,
     last_composited_frame_id: Option<FrameId>,
     /// Last `FrameId` whose predicted scanout deadline was stamped by the host (stamp once per
     /// `FrameId` so re-presenting an unchanged settled frame does not push its deadline forward).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     last_target_stamped_frame_id: Option<FrameId>,
     built_this_frame: bool,
     has_base_stream: bool,
@@ -212,6 +213,12 @@ pub(crate) struct PresentBridge {
     layer_gens: FxHashMap<RetainedLayerId, TargetGeneration>,
     /// Monotonic generation counters per hit target id (survives remove + re-insert).
     target_gens: FxHashMap<TargetId, TargetGeneration>,
+    /// Lower bound assigned to newly seen layer IDs so pruned retired IDs never reuse an older
+    /// generation if re-inserted later.
+    layer_gen_floor: TargetGeneration,
+    /// Lower bound assigned to newly seen target IDs so pruned retired IDs never reuse an older
+    /// generation if re-inserted later.
+    target_gen_floor: TargetGeneration,
     /// Last committed specs for minimal incremental `ScenePatch` diffing.
     committed: FxHashMap<RetainedLayerId, CommittedLayerMeta>,
     /// Last committed back-to-front painter order of eligible retained layer ids.
@@ -316,6 +323,8 @@ impl PresentBridge {
             last_fallback_poses: FxHashMap::default(),
             layer_gens: FxHashMap::default(),
             target_gens: FxHashMap::default(),
+            layer_gen_floor: TargetGeneration(1),
+            target_gen_floor: TargetGeneration(1),
             committed: FxHashMap::default(),
             committed_order: Vec::new(),
             base_instances: Vec::new(),
@@ -696,11 +705,13 @@ impl PresentBridge {
 
     /// Ensures `id` has a live generation counter; returns it without bumping while live.
     pub(crate) fn target_generation_for(&mut self, id: TargetId) -> TargetGeneration {
-        *self.target_gens.entry(id).or_insert(TargetGeneration(1))
+        let floor = self.target_gen_floor;
+        *self.target_gens.entry(id).or_insert(floor)
     }
 
     pub(super) fn bump_target_generation(&mut self, id: TargetId) {
-        let entry = self.target_gens.entry(id).or_insert(TargetGeneration(1));
+        let floor = self.target_gen_floor;
+        let entry = self.target_gens.entry(id).or_insert(floor);
         *entry = entry.next();
         if entry.0 == 0 {
             *entry = TargetGeneration(1);
@@ -712,7 +723,8 @@ impl PresentBridge {
         id: RetainedLayerId,
         bump: bool,
     ) -> TargetGeneration {
-        let entry = self.layer_gens.entry(id).or_insert(TargetGeneration(1));
+        let floor = self.layer_gen_floor;
+        let entry = self.layer_gens.entry(id).or_insert(floor);
         if bump {
             *entry = entry.next();
             if entry.0 == 0 {

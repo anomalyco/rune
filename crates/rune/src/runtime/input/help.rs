@@ -357,7 +357,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn help_changes(&self) -> bool {
         let tip = &self.pointer.help.state;
         if self.pointer.native_help(self.commit.defaults.help.is_some())
-            || (!self.hit.has_help_hits() && tip.target().is_none())
+            || (!self.hit.has_help_hits() && !self.has_retained_help_hits() && tip.target().is_none())
         {
             return false;
         }

@@ -33,8 +33,8 @@ impl LayerContentKey {
 /// Opt-in Phase 1 independent presentation configuration attached to an [`El`](crate::El) via
 /// [`El::retained_layer`](crate::El::retained_layer).
 ///
-/// Stored behind `Option<Box<RetainedLayerSpec>>` inside `ElCold` and `NodeCold` so `El` stays
-/// strictly 192 bytes and `Node` stays strictly 256 bytes, and windows without retained layers pay
+/// Stored behind `Option<Box<RetainedLayerSpec>>` inside `ElCold` and `NodeRare` so `El` stays
+/// strictly 192 bytes and `Node` stays strictly 192 bytes, and windows without retained layers pay
 /// zero heap allocation, background threads, or frame wakeups.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RetainedLayerSpec {
@@ -282,8 +282,9 @@ pub struct RetainedLayerContent {
     pub targets: Vec<RetainedTargetBinding>,
     /// Content-local wheel hit rects drained from `HitState::wheel_hits` during capture.
     pub wheel_targets: Vec<(NodeId, PresentRect)>,
-    /// Content-local help/tooltip hit rects drained from `HitState::help_hits` during capture.
-    pub help_targets: Vec<(NodeId, PresentRect, Option<usize>)>,
+    /// Content-local help/tooltip hit rects and intra-layer `local_seq` (relative to `hit_slot`)
+    /// drained from `HitState::help_hits` during capture.
+    pub help_targets: Vec<(NodeId, PresentRect, usize, Option<usize>)>,
     /// Content-local `.hit()` overlay rects drained from `HitState::overlay_hits` during capture
     /// and re-spliced at their live presented coordinates so `hit_regions()` stays exact.
     pub overlay_local_rects: Vec<PresentRect>,
@@ -312,7 +313,7 @@ impl RetainedLayerContent {
             + self.targets.capacity() * core::mem::size_of::<RetainedTargetBinding>()
             + self.wheel_targets.capacity() * core::mem::size_of::<(NodeId, PresentRect)>()
             + self.help_targets.capacity()
-                * core::mem::size_of::<(NodeId, PresentRect, Option<usize>)>()
+                * core::mem::size_of::<(NodeId, PresentRect, usize, Option<usize>)>()
             + self.overlay_local_rects.capacity() * core::mem::size_of::<PresentRect>()
     }
 }

@@ -481,11 +481,11 @@ impl RuntimeCore {
             .drain(wheel_start..)
             .map(|(id, r)| (id, to_local_rect(r)))
             .collect();
-        let help_targets: Vec<(rune_motion::NodeId, PresentRect, Option<usize>)> = self
+        let help_targets: Vec<(rune_motion::NodeId, PresentRect, usize, Option<usize>)> = self
             .hit
             .help_hits
             .drain(help_start..)
-            .map(|(id, r, _, link)| (id, to_local_rect(r), link))
+            .map(|(id, r, seq, link)| (id, to_local_rect(r), seq.saturating_sub(hit_start), link))
             .collect();
         let overlay_local_rects: Vec<PresentRect> = self
             .hit

@@ -113,6 +113,7 @@ impl PresentBridge {
         };
         self.committed_order = next_order;
         self.built_this_frame = true;
+        self.prune_retired_generations(false);
         self.update_gauge();
         emitted
     }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
+use rustc_hash::FxHashSet;
 
 use super::{Executor, MAX_PENDING_HOST_FRAMES, PendingHostFrame, PresentBridge, SelectedTargets};
 use crate::present::composite::{composite_presented_instances, splice_presented_overlay_hits};
@@ -15,7 +16,12 @@ use crate::present::query::{
     HitOutcome, HitQuery, HitRejectReason, HitResult, HitStalenessPolicy, HitTimestampTrust,
     PointerQueryKind,
 };
-use crate::present::types::{FrameId, ResourceFence, RetainedLayerId};
+use crate::present::types::{FrameId, ResourceFence, RetainedLayerId, TargetGeneration, TargetId};
+
+/// Maximum retired (non-live) layer IDs retained in `PresentBridge::layer_gens` before pruning.
+const MAX_RETIRED_LAYER_GENS: usize = 512;
+/// Maximum retired (non-live) target IDs retained in `PresentBridge::target_gens` before pruning.
+const MAX_RETIRED_TARGET_GENS: usize = 4_096;
 use crate::time::{Instant, now};
 
 impl PresentBridge {
@@ -382,7 +388,7 @@ impl PresentBridge {
             c.root_node == node_id
                 || c.targets.iter().any(|t| t.node_id == node_id)
                 || c.wheel_targets.iter().any(|(nid, _)| *nid == node_id)
-                || c.help_targets.iter().any(|(nid, _, _)| *nid == node_id)
+                || c.help_targets.iter().any(|(nid, _, _, _)| *nid == node_id)
         })?;
         let query = HitQuery::hover(Vec2::ZERO, event_time_s);
         let frame = self
@@ -505,6 +511,7 @@ impl PresentBridge {
         if self.last_fallback_poses.is_empty() && self.last_fallback_poses.capacity() > 16 {
             self.last_fallback_poses.shrink_to(0);
         }
+        self.prune_retired_generations(true);
         // Tear down the background executor and release the bridge once all retained layers have
         // unmounted, settled, and unpinned all fences — even if the app never polled feedback.
         if idle_rest
@@ -536,11 +543,79 @@ impl PresentBridge {
         self.base_marks = None;
         self.base_overlay_hits = Vec::new();
         self.last_fallback_poses.clear();
+        self.committed.clear();
+        self.committed_order.clear();
+        self.prune_retired_generations(true);
         self.has_base_stream = false;
         self.last_composited_frame_id = None;
         self.last_target_stamped_frame_id = None;
         self.glyph_pages = 0;
         self.gauge.set(0);
+    }
+
+    /// Prunes retired layer/target generation entries that are neither live nor tracked on the
+    /// fallback path while advancing `layer_gen_floor` / `target_gen_floor` past every pruned
+    /// generation so re-inserted IDs never collide with stale `PresentedFrame` history entries.
+    pub(super) fn prune_retired_generations(&mut self, force: bool) {
+        let live_layers = self.committed.len() + self.last_fallback_poses.len();
+        if force || self.layer_gens.len() > live_layers.saturating_add(MAX_RETIRED_LAYER_GENS) {
+            let committed = &self.committed;
+            let fallbacks = &self.last_fallback_poses;
+            let floor = &mut self.layer_gen_floor;
+            self.layer_gens.retain(|id, generation| {
+                let keep = committed.contains_key(id) || fallbacks.contains_key(id);
+                if !keep {
+                    let next = generation.0.saturating_add(1).max(1);
+                    if next > floor.0 {
+                        *floor = TargetGeneration(next);
+                    }
+                }
+                keep
+            });
+            let min_cap = (self.layer_gens.len() * 2).max(16);
+            if self.layer_gens.capacity() > min_cap.saturating_mul(2).max(64) {
+                self.layer_gens.shrink_to(min_cap);
+            }
+        }
+
+        let live_target_count: usize = self.committed.values().map(|m| m.hit_regions.len()).sum();
+        if force
+            || self.target_gens.len() > live_target_count.saturating_add(MAX_RETIRED_TARGET_GENS)
+        {
+            let mut live_targets: FxHashSet<TargetId> =
+                FxHashSet::with_capacity_and_hasher(live_target_count, Default::default());
+            for meta in self.committed.values() {
+                for r in &meta.hit_regions {
+                    live_targets.insert(r.target);
+                }
+            }
+            for content in &self.contents {
+                for t in &content.targets {
+                    live_targets.insert(t.target);
+                }
+            }
+            let floor = &mut self.target_gen_floor;
+            self.target_gens.retain(|id, generation| {
+                let keep = live_targets.contains(id);
+                if !keep {
+                    let next = generation.0.saturating_add(1).max(1);
+                    if next > floor.0 {
+                        *floor = TargetGeneration(next);
+                    }
+                }
+                keep
+            });
+            let min_cap = (self.target_gens.len() * 2).max(64);
+            if self.target_gens.capacity() > min_cap.saturating_mul(2).max(256) {
+                self.target_gens.shrink_to(min_cap);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn gen_table_lens(&self) -> (usize, usize) {
+        (self.layer_gens.len(), self.target_gens.len())
     }
 
     pub(super) fn shutdown_executor_only(&mut self) {
@@ -571,7 +646,10 @@ impl PresentBridge {
         let aux = self.base_surface_offsets.capacity() * 4
             + self.base_shader_offsets.capacity() * 4
             + self.base_mask_offsets.capacity() * 4
-            + self.pending_present.capacity() * core::mem::size_of::<PendingHostFrame>();
+            + self.pending_present.capacity() * core::mem::size_of::<PendingHostFrame>()
+            + self.layer_gens.capacity()
+                * core::mem::size_of::<(RetainedLayerId, TargetGeneration)>()
+            + self.target_gens.capacity() * core::mem::size_of::<(TargetId, TargetGeneration)>();
         contents + prev + base + aux
     }
 
