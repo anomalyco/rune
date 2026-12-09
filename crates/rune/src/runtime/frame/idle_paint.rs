@@ -103,7 +103,7 @@ impl RuntimeCore {
     fn compute_idle_paint_stamp(&self) -> IdlePaintStamp {
         let mut h = rune_motion::Fx::default();
         (
-            self.paint.srgb_blend, self.time_scale.to_bits(),
+            self.paint.srgb_blend,
             self.transparent,
             self.track_marks,
             self.reduced_motion,
@@ -118,6 +118,7 @@ impl RuntimeCore {
         )
             .hash(&mut h);
         (
+            self.time_scale.to_bits(),
             self.text.font_smoothing(),
             self.host.page.is_some(),
             self.images.animated_images_paused(),

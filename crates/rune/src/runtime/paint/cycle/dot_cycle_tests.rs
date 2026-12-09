@@ -50,7 +50,7 @@ fn spinner_el(color: Color, fps: f32) -> El {
         .dot_cycle(DotCycle { view: 16.0, color, fps, dots: test_dots() })
 }
 
-fn gpu_dot_instances(rt: &Runtime<impl 'static>) -> Vec<crate::render::Instance> {
+fn gpu_dot_instances<S: 'static>(rt: &Runtime<S>) -> Vec<crate::render::Instance> {
     rt.instances
         .iter()
         .copied()
