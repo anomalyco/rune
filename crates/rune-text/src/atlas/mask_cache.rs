@@ -277,6 +277,13 @@ pub(crate) struct Masks {
     saving: Saving,
 }
 
+#[cfg(test)]
+impl Masks {
+    pub(crate) fn has_icon_key(&self, key: IconCacheKey) -> bool {
+        self.icons.keys().any(|k| k.icon == key)
+    }
+}
+
 impl TextSystem {
     /// The cached mask for `key` (a Windfoil mask's), placed in the atlas as one the CPU drew;
     /// None when there's no cache or it lacks the mask.

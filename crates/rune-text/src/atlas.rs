@@ -44,10 +44,10 @@ pub(super) struct GlyphKey {
     pub(super) bold: bool,
 }
 
-/// Key for a static monochrome icon mask in the glyph atlas.
+/// Key for a monochrome icon mask in the glyph atlas (static pointer or monotonic dynamic id).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct IconKey {
-    pub(super) icon: usize,
+    pub(super) icon: IconCacheKey,
     /// Packed canvas side, 64th-px shortfall, and mirrored facing bit.
     pub(super) size: u32,
     /// Quantized `El::icon_stroke_scale` (`icon::stroke_scale::quantize`).
@@ -537,6 +537,8 @@ impl Atlas {
         self.sync_gauge();
         self.outlines.release();
     }
+
+
 
     pub(super) fn page_gen(&self, page: u16) -> u64 {
         if page == 0 {

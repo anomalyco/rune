@@ -111,9 +111,22 @@ pub use fonts::system_fonts::installed_families;
 pub use fonts::system_fonts::prewarm_system_fonts;
 pub use fonts::system_fonts::set_system_fonts;
 pub use fonts::system_fonts::system_fonts_enabled;
+pub use icon::DynamicIconCache;
+pub use icon::DynamicIconError;
+pub use icon::DynamicIconId;
+pub use icon::DynamicIconLimits;
 #[doc(hidden)]
 pub use icon::Facing;
 pub use icon::Icon;
+#[doc(hidden)]
+pub use icon::IconCacheKey;
+pub use icon::IconSource;
+pub use icon::OwnedIcon;
+pub use icon::SanitizedSvg;
+pub use icon::SvgDiagnostic;
+pub use icon::SvgDiagnosticKind;
+pub use icon::SvgLimits;
+pub use icon::admit_icon_svg;
 #[doc(hidden)]
 pub use icon::anim::AnimState;
 #[doc(hidden)]
@@ -125,6 +138,8 @@ pub use icon::color::IconKind;
 pub use icon::icon_coverage;
 pub use icon::icon_coverage_placed;
 pub use icon::icon_coverage_scaled;
+pub use icon::icon_coverage_source;
+pub use icon::sanitize_svg;
 pub use icon::set_icon_swap;
 pub use icon::set_icon_swap_size;
 #[doc(hidden)]
@@ -503,6 +518,7 @@ pub struct TextSystem {
     color_replays: u64,
     color_icons: ColorIcons,
     animated_icons: AnimatedIcons,
+    dynamic_icons: DynamicIconCache,
     /// Layouts shaped, a running count (shaping work counter for perf gates).
     pub shaped: u32,
     /// Layouts re-broken at a new width from an earlier shaping, a running count.

@@ -389,13 +389,14 @@ impl RuntimeCore {
         let text_color = self.tree.nodes[i]
             .vis
             .icon
-            .map(|(_, c)| c)
+            .as_ref()
+            .map(|(_, c)| *c)
             .or_else(|| self.tree.nodes[i].text.as_ref().map(|sp| sp.color))
             .map(|c| self.color(node_id, P_TEXT, c));
 
-        if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon, text_color) {
+        if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon.clone(), text_color) {
             self.snapshot_leaf_icon(
-                i, ic, r, r_exact, [raw_edges[2] - raw_edges[0], raw_edges[3] - raw_edges[1]],
+                i, &ic, r, r_exact, [raw_edges[2] - raw_edges[0], raw_edges[3] - raw_edges[1]],
                 sc, o, snaps, cover.is_some(), scale_motion, group, tc, pressed, press_to, loop_value, s,
             );
         } else if self.tree.nodes[i].text.as_deref().is_some_and(|t| t.positioned().is_some()) {
@@ -515,7 +516,7 @@ impl RuntimeCore {
     fn snapshot_leaf_icon(
         &mut self,
         i: usize,
-        ic: &'static crate::text::Icon,
+        ic: &crate::text::IconSource,
         r: [f32; 4],
         r_exact: [f32; 4],
         raw_size: [f32; 2],
@@ -566,7 +567,7 @@ impl RuntimeCore {
         }
         let pos = [(r[0] + r[2] - drawn) * 0.5, (r[1] + r[3] - drawn) * 0.5];
         let rect = xywh_pt([pos[0], pos[1], drawn, drawn], inv_s);
-        let kind = self.text.icon_kind(ic);
+        let kind = self.text.icon_kind_source(ic);
         let (tint, wrap_alpha) = if kind == crate::text::IconKind::Color && !icon_one_color {
             let a = (color.a * o).clamp(0.0, 1.0);
             (None, a < 0.9999)
@@ -583,9 +584,9 @@ impl RuntimeCore {
         }
         rec.push(PaintCommand::Icon {
             rect,
-            name: ic.name,
-            svg: ic.body,
-            view_box: icon_view_box(ic),
+            name: ic.name_cow(),
+            svg: ic.body_cow(),
+            view_box: icon_source_view_box(ic),
             tint,
             rotation,
         });

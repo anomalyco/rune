@@ -8,7 +8,7 @@ use crate::cold::{Cold, Empty};
 use crate::color::Color;
 use crate::el::{LinearMask, Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
-use crate::text::Icon;
+use crate::text::IconSource;
 
 /// Cold 2D affine subtree transform storage (`El::scale_xy`, `El::skew_xy`,
 /// `El::transform_matrix`). Composes in CSS order about `El::origin`:
@@ -114,7 +114,7 @@ pub struct VisualCold {
     /// `El::cutout_circles`): centre x and y from the element's top-left, and the radii clear
     /// within and whole from, in points.
     pub(crate) cutouts: Vec<[f32; 4]>,
-    pub icon: Option<(&'static Icon, Color)>,
+    pub icon: Option<(IconSource, Color)>,
     /// The icon's colour came from `El::color`; without it the icon takes the window's
     /// foreground (`Cx::foreground`) when the view sets one.
     pub(crate) icon_inked: bool,

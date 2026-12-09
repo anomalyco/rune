@@ -36,7 +36,7 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
         && a.clip_radius == *clip_radius && a.clip_corners == *clip_corners && a.clip_in_scroll == *clip_in_scroll && a.clip_fade_while_moving == *clip_fade_while_moving && a.cutouts == *cutouts
         && match (&a.icon, icon) {
             (None, None) => true,
-            (Some((ia, ca)), Some((ib, cb))) => std::ptr::eq(*ia, *ib) && ca == cb,
+            (Some((ia, ca)), Some((ib, cb))) => ia.same_identity(ib) && ca == cb,
             _ => false,
         }
         && a.icon_inked == *icon_inked && a.icon_one_color == *icon_one_color && a.icon_stroke_scale == *icon_stroke_scale && a.icon_anim_rate == *icon_anim_rate && a.icon_playback == *icon_playback

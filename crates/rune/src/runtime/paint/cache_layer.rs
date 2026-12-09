@@ -256,16 +256,17 @@ impl RuntimeCore {
                                 .get(n.id, P_ICON_PROGRESS)
                                 .map(crate::AnimPlayback::progress)
                                 .unwrap_or(n.vis.icon_playback);
-                            n.vis.icon.is_some_and(|(ic, _)| {
-                                let clock = self.paint.icon_playback_clock(n.id, n.id.0, ic as *const crate::text::Icon as usize);
+                            n.vis.icon.as_ref().is_some_and(|(ic, _)| {
+                                let clock = self.paint.icon_playback_clock(n.id, n.id.0, ic.cache_key());
                                 let input = crate::text::PlaybackInput { playback: el_pb, clock, reduced_motion: false };
-                                self.text.icon_anim_live_with_playback(ic, self.t, input)
+                                self.text.icon_anim_live_with_playback_source(ic, self.t, input)
                             }) || n.text.as_ref().is_some_and(|t| {
                                 t.cold.pills.iter().any(|p| {
                                     p.icon.is_some_and(|ic| {
                                         let scope = super::content::icon::pill_icon_scope(n.id, p.start);
                                         let pb = p.icon_playback.unwrap_or(el_pb);
-                                        let clock = self.paint.icon_playback_clock(n.id, scope, ic as *const crate::text::Icon as usize);
+                                        let key = crate::text::IconCacheKey::Static(ic as *const crate::text::Icon as usize);
+                                        let clock = self.paint.icon_playback_clock(n.id, scope, key);
                                         let input = crate::text::PlaybackInput { playback: pb, clock, reduced_motion: false };
                                         self.text.icon_anim_live_with_playback(ic, self.t, input)
                                     })

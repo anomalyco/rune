@@ -21,13 +21,17 @@ use std::hash::BuildHasherDefault;
 use rune_motion::{AnimPlayback, AnimRate, PlaybackClock};
 use zeno::Point;
 
-use super::{Facing, Icon};
+use super::Facing;
+use super::dynamic::{IconCacheKey, IconData};
 use crate::atlas::{ATLAS_SIZE, Atlas, GlyphQuad, InPlaceAtlas};
 use eval::{LayerPool, NodeOverrides, RenderScope};
 pub(super) use eval::local_ctm_is_safe;
 use parse::CompiledAnim;
 pub(crate) use parse::{CompileOutcome, compile, may_be_animated};
-use slot::{EvalResult, ProbedFrame, ProbedMeta, SlotEntry, SlotKey, make_quad, slot_key, touch_entry_slots};
+use slot::{
+    EvalResult, PlanEntry, ProbedFrame, ProbedMeta, SlotEntry, SlotKey, evict_dynamic_entry,
+    evict_dynamic_plans_for, make_quad, slot_key, touch_entry_slots,
+};
 
 /// Hard cap on distinct compiled animation plans retained per `TextSystem`.
 const MAX_CACHED_PLANS: usize = 256;
@@ -98,7 +102,7 @@ pub(crate) enum RestCoverage {
 
 #[derive(Default)]
 pub(crate) struct AnimatedIcons {
-    plans: FxMap<usize, CompiledAnim>,
+    plans: FxMap<IconCacheKey, PlanEntry>,
     plan_bytes: usize,
     slots: FxMap<SlotKey, SlotEntry>,
     cov_bytes: usize,
@@ -148,10 +152,24 @@ impl AnimatedIcons {
     /// Evicts unused slots (and speculative probed frames at full rest) and drops peak scratch.
     pub(crate) fn trim(&mut self, keep_held: bool) {
         self.cov_bytes = slot::trim_slots(&mut self.slots, keep_held);
+        let pcap = self.plans.len().saturating_mul(2).max(16);
+        if self.plans.capacity() > pcap { self.plans.shrink_to(pcap); }
         (self.scratch_cov, self.scratch_probe_cov, self.scratch_buf) = (Vec::new(), Vec::new(), Vec::new());
         self.scratch_layers.trim();
         (self.scratch_overrides, self.scratch_scopes) = (Vec::new(), Vec::new());
         self.sync_gauge();
+    }
+
+    #[inline]
+    pub(crate) fn has_plan(&self, icon_key: IconCacheKey) -> bool {
+        self.plans.contains_key(&icon_key)
+    }
+
+    pub(crate) fn evict_dynamic(&mut self, id: u64) {
+        if evict_dynamic_entry(id, &mut self.plans, &mut self.plan_bytes, &mut self.slots, &mut self.cov_bytes) {
+            self.has_any = !self.plans.is_empty();
+            self.sync_gauge();
+        }
     }
 
     pub(crate) fn begin_frame(&mut self) {
@@ -164,46 +182,57 @@ impl AnimatedIcons {
         for e in self.slots.values_mut() { e.used = false; }
     }
 
-    /// Registers a compiled monochrome animation for `icon_ptr`, returning `true` if accepted
-    /// within both `MAX_CACHED_PLANS` and `PLAN_BYTES_BUDGET`.
-    pub(crate) fn insert_plan(&mut self, icon_ptr: usize, plan: CompiledAnim) -> bool {
+    /// Registers a compiled monochrome animation for `icon_key`, evicting unused dynamic plans
+    /// LRU-first when needed while never evicting static catalog plans.
+    pub(crate) fn insert_plan(&mut self, icon_key: IconCacheKey, plan: CompiledAnim) -> bool {
         let new_bytes = plan.estimated_bytes();
-        let old_bytes = self.plans.get(&icon_ptr).map_or(0, CompiledAnim::estimated_bytes);
-        let adding_entry = !self.plans.contains_key(&icon_ptr);
+        let old_bytes = self.plans.get(&icon_key).map_or(0, |e| e.plan.estimated_bytes());
+        let adding_entry = !self.plans.contains_key(&icon_key);
+        if (adding_entry && self.plans.len() >= MAX_CACHED_PLANS)
+            || self.plan_bytes.saturating_sub(old_bytes).saturating_add(new_bytes) > PLAN_BYTES_BUDGET
+        {
+            evict_dynamic_plans_for(
+                &mut self.plans, &mut self.plan_bytes, &mut self.slots, &mut self.cov_bytes,
+                icon_key, adding_entry, old_bytes, new_bytes, MAX_CACHED_PLANS, PLAN_BYTES_BUDGET,
+            );
+        }
         if (adding_entry && self.plans.len() >= MAX_CACHED_PLANS)
             || self.plan_bytes.saturating_sub(old_bytes).saturating_add(new_bytes) > PLAN_BYTES_BUDGET
         {
             return false;
         }
+        let last_use = self.next_use();
         self.plan_bytes = self.plan_bytes.saturating_sub(old_bytes) + new_bytes;
-        self.plans.insert(icon_ptr, plan);
+        self.plans.insert(icon_key, PlanEntry { plan, last_use });
         self.has_any = true;
         self.sync_gauge();
         true
     }
 
     #[inline]
-    pub(crate) fn is_finite(&self, icon_ptr: usize) -> bool {
-        self.plans.get(&icon_ptr).is_some_and(|p| !p.has_indefinite)
+    pub(crate) fn is_finite(&self, icon_key: IconCacheKey) -> bool {
+        self.plans.get(&icon_key).is_some_and(|e| !e.plan.has_indefinite)
     }
 
     /// Natural clip duration (seconds) and whether any track repeats indefinitely.
     #[inline]
-    pub(crate) fn clip_info(&self, icon_ptr: usize) -> Option<(f64, bool)> {
-        self.plans.get(&icon_ptr).map(|p| (p.duration(), p.has_indefinite))
+    pub(crate) fn clip_info(&self, icon_key: IconCacheKey) -> Option<(f64, bool)> {
+        self.plans.get(&icon_key).map(|e| (e.plan.duration(), e.plan.has_indefinite))
     }
 
-    /// Whether the animation for `icon_ptr` is still live (moving or waiting for a future segment)
+    /// Whether the animation for `icon_key` is still live (moving or waiting for a future segment)
     /// at runtime time `t` (with `mount_t` used for finite-only icons).
-    pub(crate) fn is_live_at(&self, icon_ptr: usize, t: f64, mount_t: f64) -> bool {
-        let Some(plan) = self.plans.get(&icon_ptr) else { return false };
+    pub(crate) fn is_live_at(&self, icon_key: IconCacheKey, t: f64, mount_t: f64) -> bool {
+        let Some(entry) = self.plans.get(&icon_key) else { return false };
+        let plan = &entry.plan;
         let sample_t = if plan.has_indefinite { t } else { (t - mount_t).max(0.0) };
         plan.state_at(sample_t, t) != AnimState::Finished
     }
 
-    /// Whether the animation for `icon_ptr` is live under `input` at runtime time `t`.
-    pub(crate) fn is_live_controlled(&self, icon_ptr: usize, t: f64, input: PlaybackInput) -> bool {
-        let Some(plan) = self.plans.get(&icon_ptr) else { return false };
+    /// Whether the animation for `icon_key` is live under `input` at runtime time `t`.
+    pub(crate) fn is_live_controlled(&self, icon_key: IconCacheKey, t: f64, input: PlaybackInput) -> bool {
+        let Some(entry) = self.plans.get(&icon_key) else { return false };
+        let plan = &entry.plan;
         if input.playback.is_auto() {
             if input.reduced_motion {
                 return false;
@@ -214,9 +243,9 @@ impl AnimatedIcons {
         input.clock.is_live(input.playback, plan.duration(), plan.has_indefinite, t, input.reduced_motion)
     }
 
-    /// Renders `icon_ptr`'s `t = 0.0` resting frame (for reduced motion / static fallback),
+    /// Renders `icon`'s `t = 0.0` resting frame (for reduced motion / static fallback),
     /// distinguishing hostile-cap rejection from benign SVGs with unsupported SMIL attributes.
-    pub(crate) fn render_rest_coverage(icon: &Icon, px: u32, size: f32, origin: Point, stroke_scale: f32) -> RestCoverage {
+    pub(crate) fn render_rest_coverage(icon: IconData<'_>, px: u32, size: f32, origin: Point, stroke_scale: f32) -> RestCoverage {
         let plan = match compile(icon.body, icon.view) {
             CompileOutcome::Animated(plan) => plan,
             CompileOutcome::StaticOnly => return RestCoverage::StaticFallback,
@@ -241,7 +270,7 @@ impl AnimatedIcons {
     pub(crate) fn slots_ready(
         &self,
         atlas: &Atlas,
-        icon_ptr: usize,
+        icon_ptr: IconCacheKey,
         (px, size): (u32, f32),
         facing: Facing,
         stroke_scale: f32,
@@ -252,7 +281,7 @@ impl AnimatedIcons {
         if px == 0 || px + 4 > ATLAS_SIZE {
             return false;
         }
-        let Some(plan) = self.plans.get(&icon_ptr) else { return false };
+        let Some(plan) = self.plans.get(&icon_ptr).map(|e| &e.plan) else { return false };
         let (scale_q, _) = super::stroke_scale::quantize(stroke_scale);
         let key = slot_key(icon_ptr, px, size, facing, scale_q, rate, plan.has_indefinite, playback, scope_id);
         let Some(entry) = self.slots.get(&key) else { return false };
@@ -361,7 +390,7 @@ impl AnimatedIcons {
     fn eval_into_scratch(
         &mut self,
         key: SlotKey,
-        icon_ptr: usize,
+        icon_ptr: IconCacheKey,
         px: u32,
         snapped_size: f32,
         facing: Facing,
@@ -395,7 +424,7 @@ impl AnimatedIcons {
             next.raw_state
         } else {
             self.scratch_buf.resize(needed, 0);
-            let plan = self.plans.get(&icon_ptr)?;
+            let plan = &self.plans.get(&icon_ptr)?.plan;
             let rs = plan.render_into_at(
                 px,
                 snapped_size,
@@ -458,7 +487,7 @@ impl AnimatedIcons {
         // trajectory so the next wake lands on a timestamp where quantized coverage bytes differ.
         self.scratch_probe_cov.resize(needed, 0);
         self.scratch_buf.resize(needed, 0);
-        let plan = self.plans.get(&icon_ptr)?;
+        let plan = &self.plans.get(&icon_ptr)?.plan;
         let dur = plan.duration();
         let is_indef = plan.has_indefinite;
         let mut chosen = AnimState::WaitingUntil(t + MAX_PIXEL_PROBES as f64 * step);
@@ -527,7 +556,7 @@ impl AnimatedIcons {
     pub(crate) fn frame_quad(
         &mut self,
         atlas: &mut Atlas,
-        icon_ptr: usize,
+        icon_ptr: IconCacheKey,
         sized: (u32, f32),
         origin: [f32; 2],
         facing: Facing,
@@ -547,7 +576,7 @@ impl AnimatedIcons {
     pub(crate) fn frame_quad_controlled(
         &mut self,
         atlas: &mut Atlas,
-        icon_ptr: usize,
+        icon_ptr: IconCacheKey,
         (px, size): (u32, f32),
         origin: [f32; 2],
         facing: Facing,
@@ -562,6 +591,9 @@ impl AnimatedIcons {
             self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, rate, t, mount_t, input, scope_id)?;
 
         let use_seq = self.next_use();
+        if matches!(icon_ptr, IconCacheKey::Dynamic(_)) && let Some(pe) = self.plans.get_mut(&icon_ptr) {
+            pe.last_use = use_seq;
+        }
         if let Some(entry) = self.slots.get_mut(&key)
             && let Some((slot, epoch)) = entry.slots[entry.cur as usize]
             && atlas.page_gen(slot.page) == epoch
@@ -672,7 +704,7 @@ impl AnimatedIcons {
     pub(crate) fn frame_quad_in_place(
         &mut self,
         atlas: InPlaceAtlas<'_>,
-        icon_ptr: usize,
+        icon_ptr: IconCacheKey,
         sized: (u32, f32),
         origin: [f32; 2],
         facing: Facing,
@@ -691,7 +723,7 @@ impl AnimatedIcons {
     pub(crate) fn frame_quad_in_place_controlled(
         &mut self,
         mut atlas: InPlaceAtlas<'_>,
-        icon_ptr: usize,
+        icon_ptr: IconCacheKey,
         (px, size): (u32, f32),
         origin: [f32; 2],
         facing: Facing,
@@ -706,6 +738,9 @@ impl AnimatedIcons {
             self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, rate, t, mount_t, input, scope_id)?;
 
         let use_seq = self.next_use();
+        if matches!(icon_ptr, IconCacheKey::Dynamic(_)) && let Some(pe) = self.plans.get_mut(&icon_ptr) {
+            pe.last_use = use_seq;
+        }
         if let Some(entry) = self.slots.get_mut(&key)
             && let Some((slot, epoch)) = entry.slots[entry.cur as usize]
             && atlas.page_gen(slot.page) == epoch
@@ -761,7 +796,7 @@ impl AnimatedIcons {
     #[allow(clippy::too_many_arguments)]
     fn quad_inputs(
         &self,
-        icon_ptr: usize,
+        icon_ptr: IconCacheKey,
         px: u32,
         size: f32,
         facing: Facing,
@@ -775,7 +810,7 @@ impl AnimatedIcons {
         if px == 0 || px + 4 > ATLAS_SIZE {
             return None;
         }
-        let plan = self.plans.get(&icon_ptr)?;
+        let plan = &self.plans.get(&icon_ptr)?.plan;
         let is_indefinite = plan.has_indefinite;
         let (sample_t, hold_end, advancing) = if input.playback.is_auto() {
             let st = if is_indefinite { t } else { (t - mount_t).max(0.0) };

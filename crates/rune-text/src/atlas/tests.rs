@@ -123,7 +123,7 @@ fn page_evictions_bound_empty_icon_entries() {
     let mut atlas = Atlas::new();
     assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).expect("fills page 0").page, 0);
     let kept = atlas.put(8, 8, &[2; 64], 0, 0).expect("page 1 mask");
-    let ik = |icon, size| IconKey { icon, size, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+    let ik = |icon, size| IconKey { icon: IconCacheKey::Static(icon), size, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
     atlas.icons.insert(ik(usize::MAX, 0), Some(kept));
     atlas.icons.insert(ik(usize::MAX, 1), None);
     let per_round = MAX_EMPTY_ICONS / 3;
@@ -539,7 +539,7 @@ fn released_masks_free_every_page_and_no_old_slot_matches_again() {
     assert_eq!(fill0.page, 0);
     let (slot1, gen1) = atlas.put_bordered(12, &[9; 144]).expect("page 1 slot");
     assert_eq!(slot1.page, 1);
-    let ik = IconKey { icon: 1, size: 12, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+    let ik = IconKey { icon: IconCacheKey::Static(1), size: 12, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
     atlas.icons.insert(ik, Some(slot1));
     assert_eq!(atlas.page_count(), 2);
     assert!(atlas.has_pending_fills());

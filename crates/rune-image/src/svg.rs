@@ -15,6 +15,7 @@ mod budget;
 mod color;
 #[cfg(feature = "svg")]
 mod css;
+pub(crate) mod sanitize;
 
 #[cfg(feature = "svg")]
 mod imp {

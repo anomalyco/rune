@@ -316,7 +316,7 @@ fn atlas_eviction_preserves_cached_empty_outlines() {
     let mut atlas = Atlas::new();
     let key = GlyphKey { font: 0, index: 0, glyph: 0, size: 0, coords: 0, subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false };
     atlas.map.insert(key, super::atlas::fill::Residency::Blank);
-    let icon_key = IconKey { icon: 0, size: 0, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+    let icon_key = IconKey { icon: IconCacheKey::Static(0), size: 0, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
     atlas.icons.insert(icon_key, None);
     atlas.evict_page(0);
     assert!(atlas.map.contains_key(&key));
@@ -359,7 +359,7 @@ fn four_hundred_scales_never_exhaust_the_atlas_or_poison_glyphs() {
     let mut text = TextSystem::default();
     // Unplaceable request must not poison the icon cache with `Some(None)`.
     assert!(text.icon_quad(&ICON, ATLAS_SIZE, [0.0, 0.0]).is_none());
-    assert!(!text.atlas.icons.contains_key(&IconKey { icon: &ICON as *const Icon as usize, size: ATLAS_SIZE, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q }));
+    assert!(!text.atlas.icons.contains_key(&IconKey { icon: IconCacheKey::Static(&ICON as *const Icon as usize), size: ATLAS_SIZE, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q }));
 
     let sample = "The quick brown fox jumps over the lazy dog 0123456789";
     let mut quads = Vec::new();

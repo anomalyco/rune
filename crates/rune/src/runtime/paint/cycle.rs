@@ -302,12 +302,12 @@ struct RotationSlot {
     uv: [f32; 4],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::runtime) struct IconSlot {
     pub(in crate::runtime) at: usize,
     pub(in crate::runtime) node_id: NodeId,
     pub(in crate::runtime) scope_id: u64,
-    pub(in crate::runtime) ic: &'static crate::text::Icon,
+    pub(in crate::runtime) ic: crate::text::IconSource,
     pub(in crate::runtime) sized: (u32, f32),
     pub(in crate::runtime) origin: [f32; 2],
     pub(in crate::runtime) draw_side: f32,

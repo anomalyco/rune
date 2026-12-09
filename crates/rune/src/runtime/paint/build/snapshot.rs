@@ -160,8 +160,8 @@ pub enum PaintCommand {
     /// Draws a vector SVG icon without rasterizing it into an atlas.
     Icon {
         rect: [f32; 4],
-        name: &'static str,
-        svg: &'static str,
+        name: std::borrow::Cow<'static, str>,
+        svg: std::borrow::Cow<'static, str>,
         view_box: [f32; 4],
         tint: Option<Color>,
         rotation: f32,
@@ -354,6 +354,12 @@ pub(super) fn scale_color_alpha(c: Color, alpha: f32) -> Color {
 #[inline]
 pub(super) fn icon_view_box(ic: &'static crate::text::Icon) -> [f32; 4] {
     ic.view_box().unwrap_or([0.0, 0.0, ic.view, ic.view])
+}
+
+#[inline]
+pub(super) fn icon_source_view_box(ic: &crate::text::IconSource) -> [f32; 4] {
+    let v = ic.view();
+    ic.view_box().unwrap_or([0.0, 0.0, v, v])
 }
 
 #[inline]

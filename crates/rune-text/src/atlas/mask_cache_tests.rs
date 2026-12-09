@@ -15,7 +15,7 @@ fn slots(text: &mut TextSystem) -> Vec<Vec<u8>> {
         assert!(text.icon_quad_sized(&ICON, size, [0.0, 0.0], facing).is_some());
         assert_eq!(text.atlas.icons.len(), before + 1, "each ask is an atlas entry of its own");
         let short = ((size.0 as f32 - size.1) * 64.0).round() as u32;
-        let key = super::super::IconKey { icon: &ICON as *const Icon as usize, size: size.0 | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31), stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+        let key = super::super::IconKey { icon: IconCacheKey::Static(&ICON as *const Icon as usize), size: size.0 | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31), stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
         let g = text.atlas.icons[&key].expect("placed");
         let page = text.atlas.page_data(g.page as usize).expect("its page");
         (0..g.h).flat_map(|row| {
@@ -91,7 +91,7 @@ fn saved_icons_keep_distinct_stroke_scales_apart() {
     let read_slot = |text: &mut TextSystem, scale: f32| -> Vec<u8> {
         let q = text.icon_quad_sized_scaled(&STROKED, (24, 24.0), [0.0, 0.0], Facing::Upright, scale).expect("placed");
         let (scale_q, _) = crate::icon::stroke_scale::quantize(scale);
-        let key = super::super::IconKey { icon: &STROKED as *const Icon as usize, size: 24, stroke_scale: scale_q };
+        let key = super::super::IconKey { icon: IconCacheKey::Static(&STROKED as *const Icon as usize), size: 24, stroke_scale: scale_q };
         let g = text.atlas.icons[&key].expect("entry");
         let page = text.atlas.page_data(g.page as usize).expect("page");
         let _ = q;

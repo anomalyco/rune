@@ -15,7 +15,7 @@ impl RuntimeCore {
         &mut self,
         i: usize,
         b: &LeafBox,
-        ic: &'static crate::text::Icon,
+        ic: &crate::text::IconSource,
         group: f32,
         text_color: Color,
     ) {
@@ -128,7 +128,7 @@ impl RuntimeCore {
                     (canvas, side, at, canvas as f32 * sc)
                 })
             });
-        let kind = self.text.icon_kind(ic);
+        let kind = self.text.icon_kind_source(ic);
         if kind == crate::text::IconKind::AnimatedMono && (!self.reduced_motion || !icon_playback.is_auto()) && drawn > 1e-4 {
             let (canvas, scale_side, at, draw_side) = if resting && exact > 1e-4 {
                 let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
@@ -154,25 +154,25 @@ impl RuntimeCore {
                 fade,
             };
             if !icons.animated(ic, (canvas, scale_side), at, draw_side, (turn, facing), stroke_scale, anim_rate, icon_playback, node_id.0, color)
-                && let Some(q) = self.text.icon_quad_sized_scaled(ic, (canvas, scale_side), at, facing, stroke_scale)
+                && let Some(q) = self.text.icon_quad_sized_scaled_source(ic, (canvas, scale_side), at, facing, stroke_scale)
             {
                 self.push_icon(icon_inst(&q, at, draw_side, turn, premul(color, o, srgb), clip, fade));
             }
         } else if resting && exact > 1e-4 && kind != crate::text::IconKind::Color {
             let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
             let at = [icon_on_grid(r_exact[0], w_exact, exact, rigid[0]), icon_on_grid(r_exact[1], h_exact, exact, rigid[1])];
-            if let Some(q) = self.text.icon_quad_sized_scaled(ic, (canvas, exact), at, facing, stroke_scale) {
+            if let Some(q) = self.text.icon_quad_sized_scaled_source(ic, (canvas, exact), at, facing, stroke_scale) {
                 self.push_icon(icon_inst(&q, at, canvas as f32, 0.0, premul(color, o, srgb), clip, fade));
             }
         } else if let Some((canvas, side, at, draw_side)) = settling_mono && kind != crate::text::IconKind::Color {
-            if let Some(q) = self.text.icon_quad_sized_scaled(ic, (canvas, side), at, facing, stroke_scale) {
+            if let Some(q) = self.text.icon_quad_sized_scaled_source(ic, (canvas, side), at, facing, stroke_scale) {
                 self.push_icon(icon_inst(&q, at, draw_side, 0.0, premul(color, o, srgb), clip, fade));
             }
         // An icon that paints its own colours draws as its image (or its silhouette in
         // `color`, `El::icon_one_color`), upright, faded only by the
         // element's opacity and its colour's alpha.
         } else if kind == crate::text::IconKind::Color && drawn > 1e-4
-            && let Some(pixels) = self.text.color_icon_scaled(ic, px, color, icon_one_color, stroke_scale)
+            && let Some(pixels) = self.text.color_icon_scaled_source(ic, px, color, icon_one_color, stroke_scale)
         {
             if rotating {
                 self.paint.keep.cycles.note_missed("a rotation on a colour icon");
@@ -189,7 +189,7 @@ impl RuntimeCore {
                     fade: crate::render::pack_fade(fade, clip, clip),
                 });
             }
-        } else if drawn > 1e-4 && let Some(q) = self.text.icon_quad_facing_scaled(ic, px, pos, facing, stroke_scale) {
+        } else if drawn > 1e-4 && let Some(q) = self.text.icon_quad_facing_scaled_source(ic, px, pos, facing, stroke_scale) {
             let inst = if rotating {
                 icon_inst_filtered(&q, pos, drawn, turn, premul(color, o, srgb), clip, fade)
             } else {
@@ -274,9 +274,10 @@ impl IconPaint<'_> {
         playback: crate::AnimPlayback,
         scope_id: u64,
     ) {
+        let source = crate::text::IconSource::Static(icon);
         if (!self.reduced_motion || !playback.is_auto())
             && self.text.icon_kind(icon) == crate::text::IconKind::AnimatedMono
-            && self.animated(icon, (px, px as f32), at, drawn, (0.0, crate::text::Facing::Upright), 1.0, rate, playback, scope_id, fg)
+            && self.animated(&source, (px, px as f32), at, drawn, (0.0, crate::text::Facing::Upright), 1.0, rate, playback, scope_id, fg)
         {
             return;
         }
@@ -296,7 +297,7 @@ impl IconPaint<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn animated(
         &mut self,
-        ic: &'static crate::text::Icon,
+        ic: &crate::text::IconSource,
         sized: (u32, f32),
         at: [f32; 2],
         draw_side: f32,
@@ -314,32 +315,32 @@ impl IconPaint<'_> {
         if o <= ALPHA_MIN || color.a <= ALPHA_MIN {
             return false;
         }
-        let Some((dur, is_indef)) = text.icon_anim_clip_info(ic) else {
+        let Some((dur, is_indef)) = text.icon_anim_clip_info_source(ic) else {
             return false;
         };
-        let ic_ptr = ic as *const crate::text::Icon as usize;
+        let ic_key = ic.cache_key();
         // Occluded, minimised, or hidden windows must not rasterize or keep the frame loop awake
         // (`loop_sleep.rs:153`), but still report `animated_icons_shown` so Windows occlusion polling
         // (`look.rs:88`) wakes when uncovered.
         if !live_visible {
-            let clock = paint.icon_playback_clock(node_id, scope_id, ic_ptr);
+            let clock = paint.icon_playback_clock(node_id, scope_id, ic_key);
             let input = crate::text::PlaybackInput { playback, clock, reduced_motion };
-            if text.icon_anim_live_with_playback(ic, t, input) {
+            if text.icon_anim_live_with_playback_source(ic, t, input) {
                 paint.animated_icons_shown = true;
                 paint.node_animated_icon = true;
             }
             return false;
         }
-        let (mount_t, clock_snap) = if playback.is_auto() && is_indef && !paint.has_icon_playback_clock(node_id, scope_id, ic_ptr) {
+        let (mount_t, clock_snap) = if playback.is_auto() && is_indef && !paint.has_icon_playback_clock(node_id, scope_id, ic_key) {
             (0.0, crate::PlaybackClock::new())
         } else {
-            let clock = paint.icon_playback_clock_mut(node_id, scope_id, ic_ptr);
+            let clock = paint.icon_playback_clock_mut(node_id, scope_id, ic_key);
             let sample = clock.advance(playback, dur, is_indef, t, reduced_motion);
             let mt = if playback.is_auto() && !is_indef { t - sample.sample_t } else { 0.0 };
             (mt, *clock)
         };
         let input = crate::text::PlaybackInput { playback, clock: clock_snap, reduced_motion };
-        let Some(anim) = text.animated_icon_quad_with_playback(ic, sized, at, facing, stroke_scale, rate, t, mount_t, input, scope_id) else {
+        let Some(anim) = text.animated_icon_quad_with_playback_source(ic, sized, at, facing, stroke_scale, rate, t, mount_t, input, scope_id) else {
             return false;
         };
         match anim.state {
@@ -369,7 +370,7 @@ impl IconPaint<'_> {
                 at: slot_index,
                 node_id,
                 scope_id,
-                ic,
+                ic: ic.clone(),
                 sized,
                 origin: at,
                 draw_side,
