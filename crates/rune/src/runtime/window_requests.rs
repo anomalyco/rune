@@ -103,6 +103,8 @@ pub(crate) struct HostState {
     pub(crate) keep_awake: bool,
     /// Per-window keep-awake update requested via `Tx::set_keep_awake`, taken by the host.
     pub(crate) window_keep_awake: Option<bool>,
+    /// Whether an `on_frame_landed` hook is installed (gates zero-cost queueing).
+    pub(crate) has_on_frame_landed: bool,
 
     /// macOS document path (`MacWindowOptions::represented_file`, `Tx::set_represented_file`).
     pub(crate) represented_file: Latched<Option<std::path::PathBuf>>,
@@ -311,6 +313,7 @@ impl HostState {
             window_aspect_ratio: None,
             keep_awake: false,
             window_keep_awake: None,
+            has_on_frame_landed: false,
 
             represented_file: Default::default(),
             document_edited: Default::default(),
@@ -390,7 +393,7 @@ impl HostState {
     }
 
     #[inline]
-    pub(super) fn window_origin(&self) -> (f32, f32) {
+    pub(crate) fn window_origin(&self) -> (f32, f32) {
         self.window_origin
     }
 
@@ -544,10 +547,12 @@ impl HostState {
         // Only a macOS window and headless runs move the frame on a spring.
         if !jump && self.window_resting && (cfg!(target_os = "macos") || headless) { self.fit.hold = FitHold::Asked; }
         let request = crate::window::frame::FrameRequest {
+            origin: None,
             size: Some((viewport.0, height)), animate: !jump,
             spring: (!jump).then(|| tx.motion.map_or(crate::tok::motion::DEFAULT, MotionSource::spring)),
             center,
             resize_drag: None,
+            automatic: true,
         };
         self.window_frame = Some(self.window_frame.unwrap_or_default().merge(request));
     }

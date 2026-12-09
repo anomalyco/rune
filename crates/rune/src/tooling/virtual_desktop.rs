@@ -16,6 +16,7 @@ use crate::tooling::{Args, Ev, Kind, Pos, Shot, StartError, Timeline, Trace};
 mod composite;
 pub(crate) mod displays;
 #[cfg(test)] mod fit_anchor_tests;
+#[cfg(test)] mod frame_spring_tests;
 #[cfg(not(target_arch = "wasm32"))] mod overlay;
 mod shared;
 #[cfg(test)] mod tests;

@@ -31,6 +31,8 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_mods: Option<fn(&mut S, Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_frame_landed: Option<std::sync::Arc<dyn Fn(&mut S, crate::FrameLanded, &mut Tx) + Send + Sync>>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) on_window_event: Option<crate::input::window_event::OnWindowEvent<S>>,
@@ -115,6 +117,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             on_focus: None,
             on_mods: None,
             on_visibility: None,
+            on_frame_landed: None,
             on_ime: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_window_event: None,
@@ -421,6 +424,16 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Runs when this window becomes visible or hidden/occluded.
     pub fn on_visibility(mut self, f: fn(&mut S, bool, &mut Tx)) -> Self {
         self.on_visibility = Some(f);
+        self
+    }
+
+    /// Called once when a programmatic window frame request settles (or is superseded mid-flight)
+    /// on this shared secondary window, like [`App::on_frame_landed`](crate::App::on_frame_landed).
+    pub fn on_frame_landed(
+        mut self,
+        f: impl Fn(&mut S, crate::FrameLanded, &mut Tx) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_frame_landed = Some(std::sync::Arc::new(f));
         self
     }
 

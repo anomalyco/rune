@@ -596,7 +596,7 @@ impl Window {
         let rt = self.app.rt_mut();
         rt.host.fit.take_held();
         let Some(request) = rt.host.window_frame.take() else { return };
-        if request.size.is_none() && !request.center { return; }
+        if !request.has_frame_change() { return; }
         let size = request.size.map(|s| {
             crate::window::frame::clamp_size_with_aspect(s, self.limits.0, self.limits.1, self.aspect_ratio)
         });
@@ -606,18 +606,42 @@ impl Window {
             ratio,
             chrome: (0.0, 0.0),
         });
-        let to = crate::window::frame::snap_anchored(
-            crate::window::frame::target(base, size, self.limits.0, request.center, self.visible, self.resize_anchor, aspect),
-            scale,
+        let explicit_origin = request.origin.is_some() && !request.center;
+        let raw_to = crate::window::frame::target_with_origin(
+            base,
+            request.origin,
+            size,
+            self.limits.0,
+            request.center,
+            self.visible,
             self.resize_anchor,
+            aspect,
         );
-        self.frame_anim = Some(crate::window::frame::FrameAnim::retarget(
-            self.frame_anim.as_ref(),
-            request.spring,
-            start,
-            self.frame,
-            to,
-        ));
+        let to = if explicit_origin {
+            crate::window::frame::snap_edges(raw_to, scale)
+        } else {
+            crate::window::frame::snap_anchored(raw_to, scale, self.resize_anchor)
+        };
+        if let Some(prev) = self.frame_anim.as_ref().filter(|p| p.notify) {
+            let cur = prev.snap_rect(prev.sample(start).0, scale, self.resize_anchor);
+            rt.push_frame_landed(crate::FrameLanded { frame: cur, superseded: true });
+        }
+        let spring = request.spring.or_else(|| {
+            self.frame_anim
+                .as_ref()
+                .and_then(|a| a.spring)
+                .filter(|_| request.size.is_none() && request.origin.is_none())
+        });
+        self.frame_anim = Some(
+            crate::window::frame::FrameAnim::retarget(
+                self.frame_anim.as_ref(),
+                spring,
+                start,
+                self.frame,
+                to,
+            )
+            .with_meta(request.notifies(), explicit_origin),
+        );
     }
 
     fn take_desktop_opacity(&mut self, start: f64) {
@@ -633,7 +657,7 @@ impl Window {
 
     fn step_desktop_frame(&mut self, scale: f32) {
         let Some(moving) = self.frame_anim else { return };
-        let rect = crate::window::frame::snap_anchored(moving.sample(self.virtual_t).0, scale, self.resize_anchor);
+        let rect = moving.snap_rect(moving.sample(self.virtual_t).0, scale, self.resize_anchor);
         if self.frame != rect {
             self.frame = rect;
             self.resize_from = (rect[2], rect[3]);
@@ -641,7 +665,12 @@ impl Window {
             rt.step_viewport((rect[2], rect[3]), scale);
             rt.set_window_origin((rect[0], rect[1]));
         }
-        if moving.done(self.virtual_t) { self.frame_anim = None; }
+        if moving.done(self.virtual_t) {
+            self.frame_anim = None;
+            if moving.notify {
+                self.app.rt_mut().push_frame_landed(crate::FrameLanded { frame: rect, superseded: false });
+            }
+        }
     }
 
     fn move_to(&mut self, (x, y): (f32, f32)) {

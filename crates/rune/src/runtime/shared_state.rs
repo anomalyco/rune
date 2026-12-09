@@ -511,6 +511,11 @@ pub(crate) fn shared_window_parts<S: 'static>(
     hooks.on_focus = spec.on_focus;
     hooks.on_mods = spec.on_mods;
     hooks.on_visibility = spec.on_visibility;
+    hooks.on_frame_landed = spec.on_frame_landed.as_ref().map(|f| {
+        let f = std::sync::Arc::clone(f);
+        std::rc::Rc::new(move |s: &mut S, landed: crate::FrameLanded, tx: &mut Tx| f(s, landed, tx)) as crate::app::OnFrameLanded<S>
+    });
+    core.host.has_on_frame_landed = hooks.on_frame_landed.is_some();
     hooks.on_ime = spec.on_ime;
     hooks.turn_scope = turn_scope;
 

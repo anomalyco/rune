@@ -843,7 +843,7 @@ pub use window::CpuFirst;
 pub use window::KeyboardDispatch;
 pub use window::PointerDispatch;
 pub use window::ResizeSync;
-pub use window::{WideColorBlend, WindowBackdrop};
+pub use window::{FrameLanded, WideColorBlend, WindowBackdrop};
 pub use window::WindowHandle;
 pub use window::display_queue::DisplayQueueWatch;
 pub use window::display_queue::watch_display_queue;

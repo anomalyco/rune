@@ -141,6 +141,7 @@ pub(crate) use keys::{consumed_mods, key_base, map_key_event, map_mods, platform
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) use keys::web_key_base_str;
 pub(crate) use state::frame;
+pub use state::frame::FrameLanded;
 pub(crate) use state::opacity;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]

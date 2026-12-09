@@ -138,7 +138,7 @@ impl Host {
 
             WakeEvent::Frame(_, mut request) => {
                 let rt = self.app.rt_mut();
-                request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
+                request.spring = request.resolve_handle_spring(rt.reduced_motion);
                 rt.host.window_frame = Some(rt.host.window_frame.unwrap_or_default().merge(request));
                 if self.shown_win().is_some() {
                     self.reset_frame_hold();

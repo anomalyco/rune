@@ -731,10 +731,27 @@ pub(super) fn take_window_frame(
     rt.host.window_opacity = None;
     rt.host.fit.take_held();
     let Some(request) = rt.host.window_frame.take() else { return };
-    let Some(size) = request.size else { return };
-    let (w, h) = clamp_size(size, limits.0, limits.1);
-    let from = [0.0, 0.0, rt.window_viewport().0, rt.window_viewport().1];
-    *anim = Some(FrameAnim::retarget(anim.as_ref(), request.spring, start, from, [0.0, 0.0, w, h]));
+    if !request.has_frame_change() { return; }
+    let (ox, oy) = rt.host.window_origin();
+    let (vw, vh) = rt.window_viewport();
+    let from = [ox, oy, vw, vh];
+    if request.origin.is_none() && request.size.is_none() {
+        if request.notifies() {
+            rt.push_frame_landed(crate::FrameLanded { frame: from, superseded: false });
+        }
+        return;
+    }
+    let explicit_origin = request.origin.is_some() && !request.center;
+    let (tx, ty) = request.origin.filter(|_| !request.center).unwrap_or((ox, oy));
+    let (tw, th) = request.size.map_or((vw, vh), |s| clamp_size(s, limits.0, limits.1));
+    if let Some(prev) = anim.as_ref().filter(|p| p.notify) {
+        let cur = prev.sample(start).0;
+        rt.push_frame_landed(crate::FrameLanded { frame: cur, superseded: true });
+    }
+    *anim = Some(
+        FrameAnim::retarget(anim.as_ref(), request.spring, start, from, [tx, ty, tw, th])
+            .with_meta(request.notifies(), explicit_origin),
+    );
 }
 
 #[cfg(feature = "frame-profile")]
@@ -753,9 +770,21 @@ pub(super) fn step_window_frame(
     scale: f32,
 ) {
     let Some(moving) = *anim else { return };
-    let [_, _, w, h] = crate::window::frame::snap(moving.sample(now).0, scale);
-    rt.step_viewport((w, h), scale);
-    if moving.done(now) { *anim = None; }
+    let rect = if moving.explicit_origin {
+        crate::window::frame::snap_edges(moving.sample(now).0, scale)
+    } else {
+        crate::window::frame::snap(moving.sample(now).0, scale)
+    };
+    rt.step_viewport((rect[2], rect[3]), scale);
+    if moving.explicit_origin {
+        rt.set_window_origin((rect[0], rect[1]));
+    }
+    if moving.done(now) {
+        *anim = None;
+        if moving.notify {
+            rt.push_frame_landed(crate::FrameLanded { frame: rect, superseded: false });
+        }
+    }
 }
 
 #[cfg(all(test, feature = "frame-profile"))]

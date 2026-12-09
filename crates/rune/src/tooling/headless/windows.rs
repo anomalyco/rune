@@ -393,7 +393,12 @@ impl HostedWindow {
                 WakeEvent::Position(_, p) => { self.app.rt_mut().set_window_origin(desktop.to_points(p)); }
                 WakeEvent::LogicalPosition(_, (x, y)) => { self.app.rt_mut().set_window_origin((x as f32, y as f32)); }
                 WakeEvent::OuterFrame(_, (x, y), size) => {
-                    self.frame_anim = None;
+                    if self.frame_anim.take().is_some_and(|a| a.notify) {
+                        let rt = self.app.rt_mut();
+                        let (ox, oy) = rt.host.window_origin();
+                        let (vw, vh) = rt.window_viewport();
+                        rt.push_frame_landed(crate::FrameLanded { frame: [ox, oy, vw, vh], superseded: true });
+                    }
                     let (w, h) = crate::window::frame::clamp_size(size, self.limits.0, self.limits.1);
                     let rt = self.app.rt_mut();
                     rt.host.window_frame = None;
@@ -414,7 +419,7 @@ impl HostedWindow {
                 WakeEvent::BindOpacity(_, b) => if let (Some(h), Some(v)) = (&self.handle, b.peek_f32()) { h.set_opacity_state(v); },
                 WakeEvent::Frame(_, mut request) => {
                     let rt = self.app.rt_mut();
-                    request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
+                    request.spring = request.resolve_handle_spring(rt.reduced_motion);
                     rt.host.window_frame = Some(rt.host.window_frame.unwrap_or_default().merge(request));
                 }
                 _ => {}
