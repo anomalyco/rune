@@ -74,8 +74,8 @@ pub(crate) enum AppAxEvent {
 /// Side effect emitted when app-level accessibility transitions between inactive and active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AppAxEffect {
-    /// Activate all currently mounted windows and overlays.
-    ActivateAll,
+    /// Activate mounted windows and overlays not already pinned by a direct `NSView` query.
+    ActivateUnpinned,
     /// Deactivate mounted windows that were not independently pinned by a direct `NSView` query.
     DeactivateUnpinned,
 }
@@ -88,7 +88,7 @@ pub(crate) fn step(mode: &mut AppAxMode, event: AppAxEvent) -> Option<AppAxEffec
                 manual: attr == AppAxAttr::ManualAccessibility,
                 enhanced: attr == AppAxAttr::EnhancedUserInterface,
             };
-            Some(AppAxEffect::ActivateAll)
+            Some(AppAxEffect::ActivateUnpinned)
         }
         (AppAxMode::Lazy, AppAxEvent::SetAttr { enabled: false, .. } | AppAxEvent::WorkspaceChanged { .. }) => None,
 
@@ -248,24 +248,20 @@ impl AppAxRegistry {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let effect = step(&mut inner.mode, event);
             inner.windows.retain(|entry| entry.shared.strong_count() > 0);
-            let targets = match effect {
-                Some(AppAxEffect::ActivateAll) => inner
-                    .windows
-                    .iter()
-                    .filter_map(|entry| entry.shared.upgrade())
-                    .collect(),
-                Some(AppAxEffect::DeactivateUnpinned) => inner
+            let targets = if effect.is_some() {
+                inner
                     .windows
                     .iter()
                     .filter(|entry| !entry.direct_view_active.load(Ordering::Acquire))
                     .filter_map(|entry| entry.shared.upgrade())
-                    .collect(),
-                None => Vec::new(),
+                    .collect()
+            } else {
+                Vec::new()
             };
             (effect, targets)
         };
         match effect {
-            Some(AppAxEffect::ActivateAll) => {
+            Some(AppAxEffect::ActivateUnpinned) => {
                 for shared in targets {
                     shared.push(Inbox::activate);
                 }

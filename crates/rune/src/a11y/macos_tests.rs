@@ -358,7 +358,7 @@ fn macos_app_ax_state_machine_handles_manual_enhanced_and_workspace_at() {
                 workspace_at_active: false,
             },
         ),
-        Some(AppAxEffect::ActivateAll)
+        Some(AppAxEffect::ActivateUnpinned)
     );
     assert!(mode.is_active());
     assert!(mode.value(AppAxAttr::ManualAccessibility));
@@ -482,10 +482,12 @@ fn macos_app_ax_registry_activates_open_and_new_windows_and_respects_direct_view
     assert!(link_a.service(&mut rt_a, "WinA").is_some());
     assert!(rt_a.core().a11y_active());
 
-    // Setting AXManualAccessibility = true activates WinB too.
+    // Setting AXManualAccessibility = true activates WinB without redundantly waking pinned WinA.
     registry.set_attr(AppAxAttr::ManualAccessibility, true, false);
     assert!(registry.is_active());
     assert!(registry.attr_value(AppAxAttr::ManualAccessibility));
+    assert_eq!(wakes_a.load(Ordering::SeqCst), 1);
+    assert_eq!(wakes_b.load(Ordering::SeqCst), 1);
     let update_b = link_b.service(&mut rt_b, "WinB").expect("WinB full tree");
     assert!(update_b.nodes.iter().any(|(_, n)| n.author_id() == Some("ok")));
     assert!(rt_b.core().a11y_active());
