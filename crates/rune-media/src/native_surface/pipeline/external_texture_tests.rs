@@ -814,18 +814,23 @@ struct Out {
         assert_pixels_close(&got_shared, &want_bars, 1, "macos 420v shared renderer external texture");
 
         // Releasing ExternalSurface + clearing surface & caches fires PixelBuffer::on_release promptly.
+        // Re-query `renderer.surface_external_texture` as well as `importer.import`, because
+        // `prepare(&[])` keeps direct compositor cache entries alive until `last_direct_gen + 1 < frame_gen`.
         ext.destroy();
         drop(ext);
         shared.destroy();
         drop(shared);
         surface.clear();
         assert!(importer.import(&gpu.queue, &surface).unwrap().is_none());
+        assert!(renderer.surface_external_texture(&gpu.queue, &surface).unwrap().is_none());
         renderer.prepare(&gpu.device, &gpu.queue, &[], (16, 12));
+        assert_eq!(renderer.cached_import_count(), 0);
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
         gpu.wait(&rx, std::time::Duration::from_secs(5))
             .expect("PixelBuffer::on_release must fire once ExternalSurface retires");
         assert_eq!(released.load(Ordering::SeqCst), 1);
         assert_eq!(importer.live_planes(), 0, "CoreVideo plane mapping leaked");
+        assert_eq!(renderer.live_planes(), 0, "renderer CoreVideo plane mapping leaked");
 
         // 2. Oriented + mirrored 420v with Display P3 gamut.
         let p3_color = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, gamut: ColorGamut::DisplayP3 };
