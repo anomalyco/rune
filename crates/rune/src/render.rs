@@ -98,8 +98,9 @@ mod webgl_shader_tests;
 use draw::RunKind;
 use pass::{ActivePass, Backdrop};
 
+pub(crate) use damaged::KeptDraw;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use damaged::{KeptDraw, restore_via_copy as damage_restore_via_copy};
+pub(crate) use damaged::restore_via_copy as damage_restore_via_copy;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
 #[inline]
