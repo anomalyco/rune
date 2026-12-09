@@ -3,8 +3,9 @@
 use super::*;
 
 /// Returns whether any node in `nodes` has `n.path == path` and satisfies `pred(j, n)`.
-/// Uses `path_ids` + `node_index` in O(1) when they index `nodes`, falling back to a linear
-/// scan when duplicate paths exist or the index does not match `nodes`.
+/// Probes `path_ids` + `node_index` in O(1) for confirmed hits (and unique-index negatives),
+/// falling back to a linear scan on an index miss, path mismatch, or duplicate paths (matching
+/// `TreeState::find_path`).
 #[inline]
 fn any_node_at_path(
     path_ids: &HashMap<types::NodePath, NodeId>,
@@ -13,34 +14,30 @@ fn any_node_at_path(
     path: &str,
     mut pred: impl FnMut(usize, &Node) -> bool,
 ) -> bool {
+    let scan = |pred: &mut dyn FnMut(usize, &Node) -> bool| {
+        nodes.iter().enumerate().any(|(k, n)| n.path == path && pred(k, n))
+    };
     let unique_index = node_index.len() == nodes.len();
     let index_matches = nodes.first().is_none_or(|n0| node_index.get(&n0.id) == Some(&0));
-    let found = if let Some(id) = path_ids.get(path) {
-        if let Some(&j) = node_index.get(id)
-            && let Some(n) = nodes.get(j)
-            && n.path == path
-        {
-            if pred(j, n) {
-                true
-            } else if unique_index && index_matches {
-                false
-            } else {
-                nodes.iter().enumerate().any(|(k, n)| n.path == path && pred(k, n))
-            }
-        } else if index_matches {
+    let found = if let Some(id) = path_ids.get(path)
+        && let Some(&j) = node_index.get(id)
+        && let Some(n) = nodes.get(j)
+        && n.path == path
+    {
+        if pred(j, n) {
+            true
+        } else if unique_index && index_matches {
             false
         } else {
-            nodes.iter().enumerate().any(|(k, n)| n.path == path && pred(k, n))
+            scan(&mut pred)
         }
-    } else if index_matches {
-        false
     } else {
-        nodes.iter().enumerate().any(|(k, n)| n.path == path && pred(k, n))
+        scan(&mut pred)
     };
     #[cfg(test)]
     debug_assert_eq!(
         found,
-        nodes.iter().enumerate().any(|(k, n)| n.path == path && pred(k, n)),
+        scan(&mut pred),
         "any_node_at_path({path:?}) differed from a linear scan",
     );
     found
@@ -82,6 +79,19 @@ impl RuntimeCore {
             self.tree.nodes.len(),
             self.tree.nodes.as_ptr() as usize,
         );
+        #[cfg(test)]
+        if summary_ready {
+            let sum_inputs = self.commit.prev_summary_inputs();
+            let sum_return_to = self.commit.prev_summary_return_to();
+            for (i, old) in self.tree.nodes[..old_present_len].iter().enumerate() {
+                if old.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.input.is_some()) {
+                    assert!(sum_inputs.binary_search(&i).is_ok(), "prev_summary.flags.inputs missed old present node {i}");
+                }
+                if old.cold.get().and_then(|c| c.focus.get()).is_some_and(|f| f.return_to.is_some()) {
+                    assert!(sum_return_to.binary_search(&i).is_ok(), "prev_summary.flags.return_to missed old present node {i}");
+                }
+            }
+        }
         // A `Tx::focus_when_shown` still owed stands until the user's own input or another ask,
         // whatever focus did meanwhile (a closing palette leaves it nowhere, then on the prompt).
         let owed = self.kbd.focus_owed.take().map(|(key, ring)| (key, ring, crate::el::FocusAsk::WhenShown));

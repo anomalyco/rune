@@ -140,6 +140,10 @@ impl NodeLists {
         }
     }
 
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        self.lists().into_iter().map(|v| v.capacity() * size_of::<usize>()).sum()
+    }
+
     fn fill(&mut self, nodes: &[Node]) {
         self.clear();
         let mut lists = self.lists_mut();
@@ -173,8 +177,8 @@ struct MadeFrom {
 /// The lists of the current nodes, while they hold.
 #[derive(Default)]
 pub(in crate::runtime) struct KeptLists {
-    /// None until a frame asks for them, and after `rest`: a runtime keeping none allocates
-    /// nothing. Some whenever `made` is.
+    /// None until a commit installs them or a frame asks for them, and after `rest`: a runtime
+    /// keeping none allocates nothing. Some whenever `made` is.
     lists: Option<Rc<NodeLists>>,
     made: Option<MadeFrom>,
 }

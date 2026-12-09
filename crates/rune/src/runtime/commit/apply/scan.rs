@@ -158,6 +158,25 @@ impl TreeScanSummary {
         self.node_lists.rest_clear();
     }
 
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        [
+            &self.scroll,
+            &self.hold_landing,
+            &self.growth,
+            &self.time_scale,
+            &self.revealed,
+            &self.matched_or_loop,
+            &self.reveal_text,
+            &self.virtual_list,
+            &self.scale_track,
+        ]
+        .into_iter()
+        .map(|v| v.capacity() * size_of::<usize>())
+        .sum::<usize>()
+            + self.flags.estimated_bytes()
+            + self.node_lists.estimated_bytes()
+    }
+
     #[inline]
     fn record_node(&mut self, i: usize, n: &Node) {
         if let Some(c) = n.cold.get() {
@@ -287,6 +306,16 @@ pub(super) fn scan_new_tree(
             next.record_node(i, &nodes[i]);
         }
         let r = span.new_start;
+        if span.len <= 2 {
+            // Wide flat relayouts can emit one tiny span per leaf; classifying 1–2 nodes directly
+            // avoids binary-searching every sparse summary vector per leaf (O(N log N)).
+            for i in r..r + span.len {
+                propagate_virtual_mount_at(nodes, scene, i);
+                next.record_node(i, &nodes[i]);
+            }
+            cur = r + span.len;
+            continue;
+        }
         let old_end = span.old_start + span.len;
         carry_range(&prev.scroll, span.old_start, old_end, r, &mut next.scroll);
         carry_range(&prev.hold_landing, span.old_start, old_end, r, &mut next.hold_landing);

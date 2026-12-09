@@ -2,9 +2,11 @@
 //! spans (including exiting tail and `prune_exited` / `rest` fallbacks), and `sync_requested_focus`.
 use super::*;
 use crate::el::{Align, Cursor, ScrollSnapType, Side};
-use crate::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, TextEdit, TextStyle, col, el, memo, text, text_input};
+use crate::{Color, Cx, El, Env, Live, Runtime, ScrollFade, ScrollSpec, TextEdit, TextStyle, col, el, memo, text, text_input};
 use std::cell::Cell;
 use std::rc::Rc;
+
+const DT: f64 = 1.0 / 60.0;
 
 #[derive(Debug, PartialEq)]
 struct FlagsSnapshot {
@@ -97,15 +99,33 @@ fn snapshot_flags(core: &RuntimeCore) -> FlagsSnapshot {
     }
 }
 
-fn assert_incremental_matches_fresh<S: 'static>(rt: &mut Runtime<S>, label: &str) {
+fn assert_incremental_matches_fresh<S: 'static>(rt: &mut Runtime<S>, label: &str, expect_summary_valid: bool) {
     let inc_flags = snapshot_flags(rt.core());
-    let inc_lists = (*rt.core_mut().node_lists()).clone();
-    let fresh_lists = crate::runtime::node_lists::NodeLists::of(&rt.core().tree.nodes);
-    assert_eq!(inc_lists, fresh_lists, "{label}: incremental NodeLists diverged from full fill");
+    let present_len = rt.core().commit.memo.present_len.min(rt.core().tree.nodes.len());
+    let summary_matches = rt.core().commit.apply_scratch.prev_summary.matches(
+        rt.core().tree.nodes_gen(),
+        present_len,
+        rt.core().tree.nodes.len(),
+        rt.core().tree.nodes.as_ptr() as usize,
+    );
+    if expect_summary_valid {
+        assert!(summary_matches, "{label}: expected prev_summary to match current tree after apply");
+    }
 
+    // Repeated `node_lists()` calls hit the pre-installed `Rc<NodeLists>` cache in O(1).
+    let lists_a = rt.core_mut().node_lists();
+    let lists_b = rt.core_mut().node_lists();
+    assert!(Rc::ptr_eq(&lists_a, &lists_b), "{label}: expected node_lists() to return cached Rc");
+    let fresh_lists = crate::runtime::node_lists::NodeLists::of(&rt.core().tree.nodes);
+    assert_eq!(*lists_a, fresh_lists, "{label}: incremental NodeLists diverged from full fill");
+    drop((lists_a, lists_b));
+
+    // Compare incremental `refresh_node_flags_from_summary` return (`any_loop`) vs full scan.
+    let inc_loop = rt.core_mut().refresh_node_flags_from_summary(present_len);
     let fresh_loop = rt.core_mut().refresh_node_flags();
     let fresh_flags = snapshot_flags(rt.core());
     assert_eq!(inc_flags, fresh_flags, "{label}: incremental TreeState flags / InputIndices diverged from full refresh_node_flags");
+    assert_eq!(inc_loop, fresh_loop, "{label}: incremental any_loop diverged from full refresh_node_flags");
     let expected_loop = rt.core().tree.nodes.iter().any(|n| n.looping.is_some());
     assert_eq!(fresh_loop, expected_loop, "{label}: any_loop mismatch");
 }
@@ -162,9 +182,8 @@ fn streaming_memo_reuse_incremental_flags_and_node_lists_parity() {
         Env::new(true, 1.0),
     );
 
-    let mut t = 0.0;
-    rt.frame(t);
-    assert_incremental_matches_fresh(&mut rt, "initial commit");
+    rt.frame(0.0);
+    assert_incremental_matches_fresh(&mut rt, "initial commit", true);
     assert!(rt.core().tree.has_sticky);
     assert!(rt.core().tree.has_raise);
     assert!(rt.core().tree.has_paint_order);
@@ -181,10 +200,9 @@ fn streaming_memo_reuse_incremental_flags_and_node_lists_parity() {
 
     let hits_before = rt.core().commit.memo_counts().0;
     for step in 1..=5 {
-        t += 1.0 / 60.0;
         rt.update(|s, _| s.tokens = step);
-        rt.frame(t);
-        assert_incremental_matches_fresh(&mut rt, &format!("stream step {step}"));
+        rt.frame(DT);
+        assert_incremental_matches_fresh(&mut rt, &format!("stream step {step}"), true);
     }
     assert!(rt.core().commit.memo_counts().0 > hits_before, "expected memo reuse hits across streaming commits");
 }
@@ -248,18 +266,17 @@ fn removing_flagged_nodes_flips_booleans_and_shrinks_lists_identically() {
     );
 
     rt.frame(0.0);
-    assert_incremental_matches_fresh(&mut rt, "all flags present");
+    assert_incremental_matches_fresh(&mut rt, "all flags present", true);
     assert!(rt.core().tree.has_sticky && rt.core().tree.has_raise && rt.core().tree.has_paint_order && rt.core().tree.has_drawn_layout);
     assert!(rt.core().tree.has_above && rt.core().tree.has_any_press && rt.core().tree.has_hover_scale && rt.core().tree.has_disabled && rt.core().tree.has_explicit_cursor);
 
-    // Remove the flagged group while `kept-plain` stays memo-reused (instant commit so no exits).
     rt.update(|s, tx| {
         s.show_flags = false;
         s.tick = 1;
         tx.instant();
     });
-    rt.frame(1.0);
-    assert_incremental_matches_fresh(&mut rt, "flagged group removed");
+    rt.frame(DT);
+    assert_incremental_matches_fresh(&mut rt, "flagged group removed", true);
     assert!(!rt.core().tree.has_sticky);
     assert!(!rt.core().tree.has_raise);
     assert!(!rt.core().tree.has_paint_order);
@@ -275,14 +292,13 @@ fn removing_flagged_nodes_flips_booleans_and_shrinks_lists_identically() {
     assert_eq!(rt.core().tree.input_indices.inputs.len(), 1);
     assert_eq!(rt.core_mut().node_lists().scrolls.len(), 1);
 
-    // Now remove scroll + input as well.
     rt.update(|s, tx| {
         s.show_scroll_and_input = false;
         s.tick = 2;
         tx.instant();
     });
-    rt.frame(2.0);
-    assert_incremental_matches_fresh(&mut rt, "scroll and input removed");
+    rt.frame(DT);
+    assert_incremental_matches_fresh(&mut rt, "scroll and input removed", true);
     assert!(rt.core().tree.input_indices.inputs.is_empty());
     assert!(rt.core_mut().node_lists().scrolls.is_empty());
     assert!(rt.core_mut().node_lists().drawn_rect.is_empty());
@@ -309,8 +325,8 @@ fn reordering_and_shifting_memo_reused_spans_keeps_indices_exact() {
         });
         let block_b = memo("blk-b", 2u32, move || {
             col().size(140.0, 50.0).on_escape(|_: &mut State, _| {}).children([
-                el().key("b-live").size(60.0, 16.0).live_opacity(&live_op),
-                el().key("b-modal").size(60.0, 16.0).modal(false, |_: &mut State| {}),
+                el().key("b-live").size(60.0, 16.0).live_opacity(&live_op).hover_scale(1.05),
+                el().key("b-ord").size(60.0, 16.0).paint_order(4).disabled(true),
             ])
         });
         let mut root = col().w_full().h_full();
@@ -338,22 +354,29 @@ fn reordering_and_shifting_memo_reused_spans_keeps_indices_exact() {
     );
 
     rt.frame(0.0);
-    assert_incremental_matches_fresh(&mut rt, "initial order");
+    assert_incremental_matches_fresh(&mut rt, "initial order", true);
 
     // Shift both memo spans right by inserting 3 prefix siblings.
+    let hits_0 = rt.core().commit.memo_counts().0;
     rt.update(|s, tx| { s.prefix_count = 3; tx.instant(); });
-    rt.frame(0.5);
-    assert_incremental_matches_fresh(&mut rt, "shifted memo spans");
+    rt.frame(DT);
+    let hits_1 = rt.core().commit.memo_counts().0;
+    assert!(hits_1 >= hits_0 + 2, "expected both memo blocks to reuse across shift ({hits_0} -> {hits_1})");
+    assert_incremental_matches_fresh(&mut rt, "shifted memo spans", true);
 
-    // Swap block_a and block_b so memo spans arrive in swapped old_start order.
+    // Swap block_a and block_b so both memo spans reuse in reversed old_start order.
     rt.update(|s, tx| { s.swapped = true; tx.instant(); });
-    rt.frame(1.0);
-    assert_incremental_matches_fresh(&mut rt, "swapped memo spans");
+    rt.frame(DT);
+    let hits_2 = rt.core().commit.memo_counts().0;
+    assert!(hits_2 >= hits_1 + 2, "expected both memo blocks to reuse in reversed order ({hits_1} -> {hits_2})");
+    assert_incremental_matches_fresh(&mut rt, "swapped memo spans", true);
 
     // Shrink prefix back to 1 while swapped.
     rt.update(|s, tx| { s.prefix_count = 1; tx.instant(); });
-    rt.frame(1.5);
-    assert_incremental_matches_fresh(&mut rt, "shifted back while swapped");
+    rt.frame(DT);
+    let hits_3 = rt.core().commit.memo_counts().0;
+    assert!(hits_3 >= hits_2 + 2, "expected both memo blocks to reuse on shift-back ({hits_2} -> {hits_3})");
+    assert_incremental_matches_fresh(&mut rt, "shifted back while swapped", true);
 }
 
 #[test]
@@ -392,7 +415,7 @@ fn exiting_tail_nodes_and_prune_exited_and_rest_fallbacks_match_full_scan() {
     );
 
     rt.frame(0.0);
-    assert_incremental_matches_fresh(&mut rt, "before exit");
+    assert_incremental_matches_fresh(&mut rt, "before exit", true);
     assert!(rt.core().tree.has_raise);
     assert!(rt.core().tree.has_drawn_layout);
     assert_eq!(rt.core().tree.input_indices.escape_nodes.len(), 1);
@@ -402,42 +425,85 @@ fn exiting_tail_nodes_and_prune_exited_and_rest_fallbacks_match_full_scan() {
         s.show_exit = false;
         s.tick = 1;
     });
-    rt.frame(0.05);
+    rt.frame(DT);
     let present_len = rt.core().commit.memo.present_len;
     assert!(rt.core().tree.nodes.len() > present_len, "expected exiting tail node");
-    assert_incremental_matches_fresh(&mut rt, "while exiting in tail");
+    assert_incremental_matches_fresh(&mut rt, "while exiting in tail", true);
     assert!(rt.core().tree.has_raise, "exiting tail node must still contribute raise flag");
     assert!(rt.core().tree.has_drawn_layout, "exiting tail node must still contribute drawn_layout flag");
 
-    // Advance time until the exit finishes and `prune_exited` drops the tail node.
-    for step in 2..=90 {
-        rt.frame(step as f64 * 0.05);
+    // Advance fixed-dt frames until the exit finishes and `prune_exited` drops the tail node.
+    for _ in 0..180 {
+        rt.frame(DT);
         if rt.core().tree.nodes.len() == rt.core().commit.memo.present_len {
             break;
         }
     }
     assert_eq!(rt.core().tree.nodes.len(), rt.core().commit.memo.present_len, "exit should have pruned");
-    assert_incremental_matches_fresh(&mut rt, "after prune_exited");
+    assert_incremental_matches_fresh(&mut rt, "after prune_exited", false);
     assert!(!rt.core().tree.has_raise);
     assert!(!rt.core().tree.has_drawn_layout);
 
     // Commit again after `prune_exited` and after `rest()`.
     rt.update(|s, _| s.tick = 2);
-    rt.frame(5.0);
-    assert_incremental_matches_fresh(&mut rt, "commit after prune_exited");
+    rt.frame(DT);
+    assert_incremental_matches_fresh(&mut rt, "commit after prune_exited", true);
 
     rt.core_mut().rest();
     rt.update(|s, _| s.tick = 3);
-    rt.frame(6.0);
-    assert_incremental_matches_fresh(&mut rt, "commit after rest");
+    rt.frame(DT);
+    assert_incremental_matches_fresh(&mut rt, "commit after rest", true);
 }
 
 #[test]
-fn sync_requested_focus_o1_paths_keep_input_requested_and_return_to_parity() {
+fn scroll_fade_stops_carry_removal_and_scratch_bytes_accounting() {
+    struct State {
+        show_fade: bool,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().w_full().h_full();
+        if s.show_fade {
+            root = root.child(memo("fade-memo", 1u32, || {
+                col().size(180.0, 80.0)
+                    .scroll(ScrollSpec::default())
+                    .scroll_fade(ScrollFade::feather(20.0).stops(&[(0.25, 0.16), (0.5, 0.5), (0.75, 0.84)]))
+                    .children((0..4).map(|k| text(format!("line-{k}"))))
+            }));
+        }
+        root.child(text(format!("tick-{}", s.tick)).key("tick"))
+    }
+
+    let mut rt = Runtime::new(State { show_fade: true, tick: 0 }, view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_incremental_matches_fresh(&mut rt, "fade stops initial", true);
+    let initial_stops = rt.core().tree.fade_stops;
+    assert_ne!(initial_stops, [0.0, 0.0], "explicit ScrollFade::stops should populate tree.fade_stops");
+    assert!(rt.core().commit.apply_scratch.estimated_bytes() > 0, "ApplyScratch::estimated_bytes should account summary buffers");
+
+    // Carry explicit fade stops across memo reuse.
+    let hits_before = rt.core().commit.memo_counts().0;
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(DT);
+    assert!(rt.core().commit.memo_counts().0 > hits_before, "fade-memo should reuse");
+    assert_incremental_matches_fresh(&mut rt, "fade stops carried across memo reuse", true);
+    assert_eq!(rt.core().tree.fade_stops, initial_stops);
+
+    // Removing the scroll container resets fade_stops back to [0.0, 0.0].
+    rt.update(|s, tx| { s.show_fade = false; s.tick = 2; tx.instant(); });
+    rt.frame(DT);
+    assert_incremental_matches_fresh(&mut rt, "fade stops removed", true);
+    assert_eq!(rt.core().tree.fade_stops, [0.0, 0.0]);
+}
+
+#[test]
+fn sync_requested_focus_o1_paths_keep_input_requested_return_to_and_duplicate_paths() {
     struct State {
         tick: u32,
         popover_open: bool,
         show_inp_a: bool,
+        show_dup: bool,
         inp_a: TextEdit,
         inp_b: TextEdit,
     }
@@ -464,6 +530,13 @@ fn sync_requested_focus_o1_paths_keep_input_requested_and_return_to_parity() {
                 .size(160.0, 24.0)
                 .on_edit(|s: &mut State| &mut s.inp_b),
         );
+        if s.show_dup {
+            // Two siblings with duplicate key: `node_index` records the second (non-focusable),
+            // exercising `any_node_at_path`'s duplicate-path fallback when focus is on `"dup"`.
+            root = root
+                .child(el().key("dup").size(60.0, 20.0).focusable(true).on_press(|_: &mut State| {}))
+                .child(el().key("dup").size(60.0, 20.0));
+        }
         if s.popover_open {
             root = root.child(
                 col().key("popover").size(140.0, 60.0).focus_return("trigger").children([
@@ -479,6 +552,7 @@ fn sync_requested_focus_o1_paths_keep_input_requested_and_return_to_parity() {
             tick: 0,
             popover_open: false,
             show_inp_a: true,
+            show_dup: false,
             inp_a: TextEdit::new("alpha"),
             inp_b: TextEdit::new("beta"),
         },
@@ -491,41 +565,55 @@ fn sync_requested_focus_o1_paths_keep_input_requested_and_return_to_parity() {
 
     // 1. Programmatic `edit.focused = true` on `inp-a` steals focus cleanly (`requested` path).
     rt.update(|s, _| { s.inp_a.focused = true; s.tick = 1; });
-    rt.frame(0.1);
+    rt.frame(DT);
     assert!(rt.core().kbd.focus.path().is_some_and(|p| p.ends_with("inp-a")), "inp-a should take focus");
 
     // 2. Streaming commits with memo reuse keep focus on `inp-a` (`keep_focus` + `input_focused`).
     for step in 2..=4 {
         rt.update(|s, _| s.tick = step);
-        rt.frame(step as f64 * 0.1);
+        rt.frame(DT);
         assert!(rt.core().kbd.focus.path().is_some_and(|p| p.ends_with("inp-a")), "inp-a should keep focus at step {step}");
     }
 
     // 3. Programmatically requesting focus on `inp-b` transfers focus cleanly (`was_focused` + `requested`).
     rt.update(|s, _| { s.inp_b.focused = true; s.tick = 5; });
-    rt.frame(0.5);
+    rt.frame(DT);
     assert!(rt.core().kbd.focus.path().is_some_and(|p| p.ends_with("inp-b")), "inp-b should take newly requested focus");
 
     // 4. Unmounting `inp-a` while `inp-b` is focused leaves `inp-b` focused cleanly (`record_unmounted_focused`).
     rt.update(|s, tx| { s.show_inp_a = false; s.tick = 6; tx.instant(); });
-    rt.frame(0.6);
+    rt.frame(DT);
     assert!(rt.core().kbd.focus.path().is_some_and(|p| p.ends_with("inp-b")), "inp-b should remain focused after inp-a unmounts");
 
     // 5. Open a `focus_return("trigger")` popover, focus `pop-btn` via keyboard, then close the popover:
     //    `restore` using sparse `prev_summary.flags.return_to` must restore focus to `trigger`.
     rt.update(|s, tx| { s.popover_open = true; s.tick = 7; tx.instant(); });
-    rt.frame(0.7);
+    rt.frame(DT);
     let pop_path = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("pop-btn")).unwrap().path.to_string();
     rt.core_mut().kbd.focus.step(crate::runtime::input::focus_machine::FocusEvent::Set { path: Some(pop_path), keyboard: true, keep_entry: false });
     rt.update(|s, tx| { s.tick = 8; tx.instant(); });
-    rt.frame(0.8);
+    rt.frame(DT);
     assert!(rt.core().kbd.focus.path().is_some_and(|p| p.ends_with("pop-btn")), "pop-btn should hold focus before close");
 
     rt.update(|s, tx| { s.popover_open = false; s.tick = 9; tx.instant(); });
-    rt.frame(0.9);
+    rt.frame(DT);
     assert!(
         rt.core().kbd.focus.path().is_some_and(|p| p.ends_with("trigger")),
         "closing focus_return popover should restore focus to trigger, got {:?}",
+        rt.core().kbd.focus.path(),
+    );
+
+    // 6. Duplicate-key siblings: focus on the first `"dup"` survives commits even though `node_index`
+    //    points to the second non-focusable `"dup"` sibling.
+    rt.update(|s, tx| { s.show_dup = true; s.tick = 10; tx.instant(); });
+    rt.frame(DT);
+    let dup_path = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("dup")).unwrap().path.to_string();
+    rt.core_mut().kbd.focus.step(crate::runtime::input::focus_machine::FocusEvent::Set { path: Some(dup_path), keyboard: true, keep_entry: false });
+    rt.update(|s, tx| { s.tick = 11; tx.instant(); });
+    rt.frame(DT);
+    assert!(
+        rt.core().kbd.focus.path().is_some_and(|p| p.ends_with("dup")),
+        "duplicate-path fallback should preserve focus on first focusable dup sibling, got {:?}",
         rt.core().kbd.focus.path(),
     );
 }

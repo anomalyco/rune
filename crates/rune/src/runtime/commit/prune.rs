@@ -216,6 +216,27 @@ impl FlagSummary {
             shrink_clear(v, 16);
         }
     }
+
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        self.flag_nodes.capacity() * size_of::<(usize, u32)>()
+            + self.fade_stops.capacity() * size_of::<(usize, [f32; 2])>()
+            + [
+                &self.versioned_shape_nodes,
+                &self.return_to,
+                &self.key_layers,
+                &self.above_overlays,
+                &self.inputs,
+                &self.default_buttons,
+                &self.escape_nodes,
+                &self.key_up_nodes,
+                &self.any_press_nodes,
+                &self.modal_nodes,
+                &self.portal_roots,
+            ]
+            .into_iter()
+            .map(|v| v.capacity() * size_of::<usize>())
+            .sum::<usize>()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -441,6 +462,8 @@ impl RuntimeCore {
         }
         self.tree.input_indices = input_indices;
         self.tree.versioned_shape_nodes = versioned_shape_nodes;
+        #[cfg(test)]
+        self.assert_incremental_flags_parity(bits, fade_stops);
         self.apply_node_flags(bits, fade_stops)
     }
 
@@ -585,6 +608,40 @@ impl RuntimeCore {
             self.subscribe_live();
             self.frame.live.pruned(keep);
         }
+    }
+}
+
+#[cfg(test)]
+impl RuntimeCore {
+    fn assert_incremental_flags_parity(&self, bits: u32, fade_stops: Option<[f32; 2]>) {
+        let (mut key_layers, mut above_overlays, mut inputs, mut default_buttons) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut escape_nodes, mut key_up_nodes, mut any_press_nodes, mut modal_nodes, mut portal_roots, mut shapes) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut fresh_bits = 0u32;
+        let mut fresh_stops: Option<[f32; 2]> = None;
+        for (idx, n) in self.tree.nodes.iter().enumerate() {
+            fresh_bits |= classify_node_flags(
+                idx, n,
+                &mut key_layers, &mut above_overlays, &mut inputs, &mut default_buttons,
+                &mut escape_nodes, &mut key_up_nodes, &mut any_press_nodes, &mut modal_nodes,
+                &mut portal_roots, &mut shapes,
+                |_| {},
+                |packed| { fresh_stops = Some(packed); },
+            );
+        }
+        let idx = &self.tree.input_indices;
+        assert_eq!(bits, fresh_bits, "incremental FlagSummary bits diverged from full scan");
+        assert_eq!(fade_stops, fresh_stops, "incremental fade_stops diverged from full scan");
+        assert_eq!(self.tree.versioned_shape_nodes, shapes, "incremental versioned_shape_nodes diverged");
+        assert_eq!(idx.key_layers, key_layers, "incremental key_layers diverged");
+        assert_eq!(idx.above_overlays, above_overlays, "incremental above_overlays diverged");
+        assert_eq!(idx.inputs, inputs, "incremental inputs diverged");
+        assert_eq!(idx.default_buttons, default_buttons, "incremental default_buttons diverged");
+        assert_eq!(idx.escape_nodes, escape_nodes, "incremental escape_nodes diverged");
+        assert_eq!(idx.key_up_nodes, key_up_nodes, "incremental key_up_nodes diverged");
+        assert_eq!(idx.any_press_nodes, any_press_nodes, "incremental any_press_nodes diverged");
+        assert_eq!(idx.modal_nodes, modal_nodes, "incremental modal_nodes diverged");
+        assert_eq!(idx.portal_roots, portal_roots, "incremental portal_roots diverged");
     }
 }
 
