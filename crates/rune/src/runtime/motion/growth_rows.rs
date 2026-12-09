@@ -34,8 +34,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn growth_feather(&self, i: usize) -> f32 {
-        let width = (self.paint.row_mask[i] * self.env.scale).clamp(0.0, 65504.0);
-        if self.motion.grows.get(&self.tree.nodes[i].id).is_some_and(|g| g.linear_edge) { -width } else { width }
+        (self.paint.row_mask[i] * self.env.scale).clamp(0.0, 65504.0)
     }
 
     /// Exact wide `f64` virtual prefix `v.before_f64` restored on growth-row virtual list `i`

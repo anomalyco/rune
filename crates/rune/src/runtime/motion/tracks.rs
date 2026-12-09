@@ -912,8 +912,8 @@ impl RuntimeCore {
                     left -= step;
                 }
                 // A row nobody saw last frame draws no feather: it has none to ease, and grows one
-                // again as it comes into view.
-                if g.mask > 0.0 && self.tree.built
+                // again as it comes into view. Skip rows just starting from zero height.
+                if g.mask > 0.0 && h0 > 1e-4 && self.tree.built
                     && self.tree.node_index.get(id).is_some_and(|&i| !self.paint.was_seen(i, true))
                 {
                     g.mask = 0.0;

@@ -281,3 +281,90 @@ fn scaled_world_hits_sibling_overlap_unless_unscaled_parent_viewport_clips() {
             "presses inside the clipped parent viewport still reach the scaled world");
     }
 }
+
+#[test]
+fn inner_digit_wheel_fade_does_not_clobber_growing_row_feather() {
+    use rune::render::{KIND_GLYPH, unpack_fade};
+    let Some(gpu) = Gpu::test_headless() else { return };
+    #[derive(Clone, Copy)]
+    struct S {
+        mounted: bool,
+        wheel_fade: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let font = rune::TextStyle::new(14.0, 500.0);
+        let mut digit = el().key("wheel").h(20.0).child(text("1").key("digit").font(font).color(Color::WHITE));
+        if s.wheel_fade {
+            digit = digit.clip_fade_linear(0.0, 1.5, 0.0, 1.5);
+        }
+        let cmd = rune::row()
+            .key("cmd")
+            .w_full()
+            .h(30.0)
+            .pt(5.0)
+            .gap(4.0)
+            .fold_glide(rune::Spring::new(0.26, 0.0))
+            .fold_feather(10.0)
+            .child(text("Ran").font(font).color(Color::WHITE))
+            .child(digit)
+            .child(text("command").font(font).color(Color::WHITE));
+        let stack = col()
+            .key("rows")
+            .w_full()
+            .growth(rune::el::GrowthSpec::default())
+            .virtualize(30.0)
+            .child(el().key("head").w_full().h(200.0))
+            .children(s.mounted.then_some(cmd))
+            .child(el().key("status").w_full().h(24.0));
+        col().size(200.0, 160.0).scroll(ScrollSpec { stick_bottom: true }).child(stack)
+    }
+    for scale in [1.0, 2.0] {
+        let size = ((200.0 * scale) as u32, (160.0 * scale) as u32);
+        let env = Env::new(true, scale);
+        let mut wheeled = Runtime::new(S { mounted: false, wheel_fade: true }, view, (200.0, 160.0), env);
+        let mut plain = Runtime::new(S { mounted: false, wheel_fade: false }, view, (200.0, 160.0), env);
+        wheeled.frame(0.0);
+        plain.frame(0.0);
+        for rt in [&mut wheeled, &mut plain] {
+            rt.update(|s, tx| {
+                s.mounted = true;
+                tx.grow_visible_tail("rows");
+            });
+        }
+        let mut checked_overlap = false;
+        for _ in 0..24 {
+            wheeled.frame(1.0 / 120.0);
+            plain.frame(1.0 / 120.0);
+            let cmd_id = wheeled.elements().into_iter().find(|e| e.key.as_deref() == Some("cmd")).map(|e| e.rect[3]).unwrap_or(0.0);
+            // Once the row's bottom passes the 25 pt wheel bottom (5 pt top pad + 20 pt wheel)
+            // while its 10 pt growth feather still covers the digit (`25.0 < h < 27.0`),
+            // the 1.5 pt wheel fade must not overwrite the row's smoothstep growth feather.
+            if (25.1..27.0).contains(&cmd_id) {
+                checked_overlap = true;
+                for inst in wheeled.instances.iter().filter(|i| i.params[1] == KIND_GLYPH) {
+                    let (widths, _) = unpack_fade(inst.fade);
+                    assert!(
+                        widths[3] > 3.0 * scale,
+                        "scale {scale} h {cmd_id}: glyph bottom fade must keep outer smoothstep growth feather, got {widths:?}"
+                    );
+                }
+                let a = pixels(&gpu, &mut wheeled, size);
+                let b = pixels(&gpu, &mut plain, size);
+                let diff = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y) as u32).max().unwrap_or(0);
+                assert!(diff <= 2, "scale {scale} h {cmd_id}: inner 1.5 pt wheel fade popped digit alpha (max channel diff {diff})");
+            }
+        }
+        assert!(checked_overlap, "scale {scale}: row growth should cross the inner wheel bottom while feathered");
+        for _ in 0..60 {
+            wheeled.frame(1.0 / 120.0);
+        }
+        // At rest (`row_mask` off), the digit's own 1.5 pt linear wheel fade takes over cleanly.
+        let settled_linear = wheeled
+            .instances
+            .iter()
+            .filter(|i| i.params[1] == KIND_GLYPH)
+            .map(|i| unpack_fade(i.fade).0[3])
+            .any(|w| (w + 1.5 * scale).abs() < 0.25);
+        assert!(settled_linear, "scale {scale}: settled digit keeps its own -1.5 pt linear wheel fade");
+    }
+}

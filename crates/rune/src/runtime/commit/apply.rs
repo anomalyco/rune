@@ -286,17 +286,17 @@ impl RuntimeCore {
             // Text leads its background so theme crossfades never dip through zero contrast; a
             // colour change asked to land at once lands at once on text too.
             let spring_tc = if spring_c == Spring::NONE { spring_c } else { Spring::new((spring_c.duration * 0.5).max(0.1), spring_c.bounce) };
-            let row_like = nodes[i].in_row() == RowLayout::Snaps || nodes[i].parent().is_some_and(|p| nodes[p].growth.is_some()) || has_parent_virtual;
+            let in_growth = nodes[i].parent().is_some_and(|p| nodes[p].growth.is_some());
+            let row_like = nodes[i].in_row() == RowLayout::Snaps || in_growth || has_parent_virtual;
             // An `El::instant_changes` element lands its changes, and those of what it holds;
             // its own entrance and exit, and colours, stay with the commit, as do the entrances of
             // an `El::animated_changes` subtree inside it. `El::enter_in_instant` lets a new
             // element's entrance play during a `Tx::instant` commit while layout and exits still
-            // snap, and first frames, `Tx::settle`, concealing and unprompted commits still land.
-            let cut_for_enter = if nodes[i].enter_in_instant {
-                first || concealing || tx.commit.lands() || tx.unprompted
-            } else {
-                cut
-            };
+            // snap, and first frames, `Tx::settle`, concealing and unprompted commits still land
+            // (except a row actively growing into a live tail).
+            let live_growing = in_growth && self.motion.grows.get(&id).is_some_and(|g| g.moving());
+            let cut_for_enter = if nodes[i].enter_in_instant { first || concealing || tx.commit.lands() || (tx.unprompted && !live_growing) }
+                else if live_growing { first || concealing || (tx.commit.snaps() && tx.commit != Commit::Unprompted) } else { cut };
             let enters_at_once = cut_for_enter || (nodes[i].parent().is_some_and(|p| nodes[p].instant_changes()) && nodes[i].instant_changes());
             let lands = instant || nodes[i].instant_changes();
             let layout_instant = lands || row_like || tx.relayout || is_virtual

@@ -168,7 +168,7 @@ impl VirtualItemsDemo {
 
 pub(crate) fn story() -> Story<VirtualItemsDemo> {
     Story::new("Lists/Virtual items canvas", VirtualItemsDemo::default, view)
-        .trigger('j', "Pan +300,+160", |s, tx| {
+        .trigger('p', "Pan +300,+160", |s, tx| {
             tx.live_only();
             let (x, y) = (s.items.cam_x.get() - 300.0, s.items.cam_y.get() - 160.0);
             s.pan_to(x, y);
