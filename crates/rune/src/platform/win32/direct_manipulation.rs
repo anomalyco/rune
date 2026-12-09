@@ -119,6 +119,9 @@ pub(crate) enum State {
     Running { mode: RunningMode, prev_x: f64, prev_y: f64, prev_scale: f64 },
     /// Fingers lifted and DirectManipulation is driving OS scroll inertia (`INERTIA`).
     Inertia { started: bool, prev_x: f64, prev_y: f64 },
+    /// Pinch ended before viewport inertia finished; keep polling silently until `READY` resets
+    /// the viewport, and keep the cumulative baseline if `RUNNING` re-enters before `READY`.
+    Draining { prev_x: f64, prev_y: f64, prev_scale: f64 },
 }
 
 impl State {
@@ -208,7 +211,8 @@ fn push_end_if_active(effects: &mut Effects<Effect>, prior: State, cancelled: bo
         State::Idle
         | State::Armed { .. }
         | State::Running { mode: RunningMode::Pending, .. }
-        | State::Inertia { started: false, .. } => {}
+        | State::Inertia { started: false, .. }
+        | State::Draining { .. } => {}
     }
 }
 
@@ -227,6 +231,11 @@ fn step_status(state: &mut State, current: ViewportStatus, previous: ViewportSta
                 }
                 *state = State::Running { mode: RunningMode::Pending, prev_x, prev_y, prev_scale: 1.0 };
             }
+            // Fingers re-entered `RUNNING` while draining post-pinch inertia without passing
+            // through `READY`: preserve `(prev_x, prev_y, prev_scale)` to avoid a phantom jump.
+            State::Draining { prev_x, prev_y, prev_scale } => {
+                *state = State::Running { mode: RunningMode::Pending, prev_x, prev_y, prev_scale };
+            }
             State::Running { .. } => {}
         },
         ViewportStatus::Inertia => match *state {
@@ -235,9 +244,9 @@ fn step_status(state: &mut State, current: ViewportStatus, previous: ViewportSta
                 effects.push(wheel(0.0, 0.0, GesturePhase::Began, true, false));
                 *state = State::Inertia { started: true, prev_x, prev_y };
             }
-            State::Running { mode: RunningMode::Pinch, .. } => {
+            State::Running { mode: RunningMode::Pinch, prev_x, prev_y, prev_scale } => {
                 effects.push(pinch(0.0, GesturePhase::Ended, false));
-                *state = State::Idle;
+                *state = State::Draining { prev_x, prev_y, prev_scale };
             }
             State::Running { mode: RunningMode::Pending, prev_x, prev_y, .. } => {
                 *state = State::Inertia { started: false, prev_x, prev_y };
@@ -245,12 +254,19 @@ fn step_status(state: &mut State, current: ViewportStatus, previous: ViewportSta
             State::Idle | State::Armed { .. } => {
                 *state = State::Inertia { started: false, prev_x: 0.0, prev_y: 0.0 };
             }
-            State::Inertia { .. } => {}
+            State::Inertia { .. } | State::Draining { .. } => {}
         },
         ViewportStatus::Ready => {
-            if matches!(*state, State::Running { .. } | State::Inertia { .. }) || previous.is_active() {
+            if matches!(
+                *state,
+                State::Running { .. } | State::Inertia { .. } | State::Draining { .. }
+            ) {
                 let prior = std::mem::take(state);
                 push_end_if_active(effects, prior, false);
+                effects.push(Effect::ResetViewportTransform);
+            } else if previous.is_active() {
+                // Preserve `State::Armed` so a stale `Inertia -> Ready` does not cancel polling
+                // for a newly claimed touchpad contact.
                 effects.push(Effect::ResetViewportTransform);
             }
         }
@@ -259,7 +275,10 @@ fn step_status(state: &mut State, current: ViewportStatus, previous: ViewportSta
             push_end_if_active(effects, prior, true);
         }
         ViewportStatus::Building | ViewportStatus::Enabled => {
-            if matches!(*state, State::Running { .. } | State::Inertia { .. }) {
+            if matches!(
+                *state,
+                State::Running { .. } | State::Inertia { .. } | State::Draining { .. }
+            ) {
                 let prior = std::mem::take(state);
                 push_end_if_active(effects, prior, true);
             }
@@ -270,8 +289,15 @@ fn step_status(state: &mut State, current: ViewportStatus, previous: ViewportSta
 fn step_transform(state: &mut State, matrix: [f32; 6], effects: &mut Effects<Effect>) {
     let Some((scale, tx, ty)) = parse_transform(matrix) else { return };
     match state {
-        // Ignore transforms while idle (absorbs synthetic identity fired by `ZoomToRect`).
+        // Ignore transforms while idle or armed (absorbs synthetic identity fired by `ZoomToRect`).
         State::Idle | State::Armed { .. } => {}
+        // Silently absorb post-pinch inertia tail while keeping the baseline current if
+        // `RUNNING` re-enters before `READY` resets the viewport transform.
+        State::Draining { prev_x, prev_y, prev_scale } => {
+            *prev_x = tx;
+            *prev_y = ty;
+            *prev_scale = scale;
+        }
         State::Running { mode, prev_x, prev_y, prev_scale } => {
             let (Some(dx), Some(dy), Some(sdelta)) = (
                 compute_translation_delta(*prev_x, tx),

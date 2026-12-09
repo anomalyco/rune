@@ -83,8 +83,25 @@ impl Drop for ComApartment {
     }
 }
 
+/// Cloned STA COM interface paired with an [`Rc<ComApartment>`] guard.
+/// Field declaration order guarantees `value` drops (`IUnknown::Release`) strictly before
+/// `_apartment` can run `CoUninitialize`, even across re-entrant `WM_NCDESTROY`.
+struct ApartmentGuard<T> {
+    value: T,
+    _apartment: Rc<ComApartment>,
+}
+
+/// Owned arguments for `reset_viewport_transform`. Field order releases `content` and
+/// `viewport` strictly before `_apartment`.
+struct ResetArgs {
+    content: Option<IDirectManipulationContent>,
+    viewport: IDirectManipulationViewport,
+    size: (i32, i32),
+    _apartment: Rc<ComApartment>,
+}
+
 /// Owned COM objects for one window's viewport. Field declaration order ensures child interfaces
-/// (`content`, `viewport`, `update_manager`, `manager`) release before `_apartment` drops.
+/// (`content`, `viewport`, `update_manager`, `manager`) release before `apartment` drops.
 struct ComObjects {
     hwnd: WinHwnd,
     cookie: Option<u32>,
@@ -94,7 +111,13 @@ struct ComObjects {
     viewport: IDirectManipulationViewport,
     update_manager: IDirectManipulationUpdateManager,
     manager: IDirectManipulationManager,
-    _apartment: ComApartment,
+    apartment: Rc<ComApartment>,
+}
+
+impl ComObjects {
+    fn guard<T>(&self, value: T) -> ApartmentGuard<T> {
+        ApartmentGuard { value, _apartment: Rc::clone(&self.apartment) }
+    }
 }
 
 impl Drop for ComObjects {
@@ -124,6 +147,8 @@ struct Shared {
     pending: Vec<GestureStep>,
     viewport_size: (i32, i32),
     wake_pending: bool,
+    subclass_installed: bool,
+    subclass_ptr: *const RefCell<Shared>,
     com: Option<ComObjects>,
 }
 
@@ -139,11 +164,14 @@ impl Shared {
         reset
     }
 
-    fn reset_args(
-        &self,
-    ) -> Option<(IDirectManipulationViewport, Option<IDirectManipulationContent>, (i32, i32))> {
+    fn reset_args(&self) -> Option<ResetArgs> {
         let com = self.com.as_ref()?;
-        Some((com.viewport.clone(), com.content.clone(), self.viewport_size))
+        Some(ResetArgs {
+            content: com.content.clone(),
+            viewport: com.viewport.clone(),
+            size: self.viewport_size,
+            _apartment: Rc::clone(&com.apartment),
+        })
     }
 }
 
@@ -184,8 +212,8 @@ impl IDirectManipulationViewportEventHandler_Impl for EventHandler_Impl {
                 });
                 if needs_reset { s.reset_args() } else { None }
             };
-            if let Some((viewport, content, size)) = reset {
-                reset_viewport_transform(&viewport, content.as_ref(), size);
+            if let Some(reset) = reset {
+                reset_viewport_transform(&reset.viewport, reset.content.as_ref(), reset.size);
             }
         });
         Ok(())
@@ -235,7 +263,7 @@ impl DirectManipulation {
             return None;
         }
         let win_hwnd = WinHwnd(hwnd);
-        let apartment = ComApartment::enter()?;
+        let apartment = Rc::new(ComApartment::enter()?);
 
         let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         // SAFETY: `hwnd` is a live window owned by this thread; `client` is a local out-param.
@@ -253,6 +281,8 @@ impl DirectManipulation {
             pending: Vec::new(),
             viewport_size: initial_size,
             wake_pending: false,
+            subclass_installed: false,
+            subclass_ptr: std::ptr::null(),
             com: None,
         }));
 
@@ -275,7 +305,7 @@ impl DirectManipulation {
                 viewport,
                 update_manager,
                 manager,
-                _apartment: apartment,
+                apartment,
             }
         };
 
@@ -325,6 +355,11 @@ impl DirectManipulation {
             drop(com);
             return None;
         }
+        {
+            let mut s = shared.borrow_mut();
+            s.subclass_installed = true;
+            s.subclass_ptr = data;
+        }
         Some(Self { hwnd, shared })
     }
 
@@ -345,11 +380,12 @@ impl DirectManipulation {
         let update_manager = {
             let Ok(mut s) = self.shared.try_borrow_mut() else { return (Vec::new(), false) };
             s.wake_pending = false;
-            s.com.as_ref().map(|c| c.update_manager.clone())
+            s.com.as_ref().map(|c| c.guard(c.update_manager.clone()))
         };
         if let Some(update_manager) = update_manager {
-            // SAFETY: live STA COM pointer on this thread; `RefCell` borrow was dropped above.
-            unsafe { update_manager.Update(NO_FRAME_INFO).ok(); }
+            // SAFETY: live STA COM pointer on this thread; `RefCell` borrow was dropped above
+            // and `update_manager` retains `Rc<ComApartment>` past `IUnknown::Release`.
+            unsafe { update_manager.value.Update(NO_FRAME_INFO).ok(); }
         }
         let Ok(mut s) = self.shared.try_borrow_mut() else { return (Vec::new(), false) };
         let _reset = s.apply_event(Event::PollTick);
@@ -365,12 +401,13 @@ impl DirectManipulation {
             let Ok(mut s) = self.shared.try_borrow_mut() else { return };
             if s.viewport_size == size { return; }
             s.viewport_size = size;
-            s.com.as_ref().map(|c| c.viewport.clone())
+            s.com.as_ref().map(|c| c.guard(c.viewport.clone()))
         };
         if let Some(viewport) = viewport {
             let rect = WinRect { left: 0, top: 0, right: size.0, bottom: size.1 };
-            // SAFETY: live STA COM viewport and strictly positive local `RECT`.
-            unsafe { viewport.SetViewportRect(&rect).ok(); }
+            // SAFETY: live STA COM viewport and strictly positive local `RECT`;
+            // `viewport` retains `Rc<ComApartment>` past `IUnknown::Release`.
+            unsafe { viewport.value.SetViewportRect(&rect).ok(); }
         }
     }
 
@@ -380,12 +417,13 @@ impl DirectManipulation {
             let Ok(mut s) = self.shared.try_borrow_mut() else { return Vec::new() };
             s.wake_pending = false;
             let _reset = s.apply_event(Event::Cancel);
-            let vp = s.com.as_ref().map(|c| c.viewport.clone());
+            let vp = s.com.as_ref().map(|c| c.guard(c.viewport.clone()));
             (vp, std::mem::take(&mut s.pending))
         };
         if let Some(viewport) = viewport {
-            // SAFETY: live STA COM viewport on this thread.
-            unsafe { viewport.Stop().ok(); }
+            // SAFETY: live STA COM viewport on this thread; `viewport` retains
+            // `Rc<ComApartment>` past `IUnknown::Release`.
+            unsafe { viewport.value.Stop().ok(); }
         }
         steps
     }
@@ -393,19 +431,29 @@ impl DirectManipulation {
 
 impl Drop for DirectManipulation {
     fn drop(&mut self) {
-        // SAFETY: removes the subclass on the owning UI thread; if still installed, reclaims
-        // the `Rc` reference handed to `SetWindowSubclass`.
-        unsafe {
-            if RemoveWindowSubclass(self.hwnd, Some(subclass), SUBCLASS_ID) != 0 {
-                drop(Rc::from_raw(Rc::as_ptr(&self.shared)));
-            }
-        }
-        let com = self.shared.try_borrow_mut().ok().and_then(|mut s| {
+        let subclass_ptr = self.shared.try_borrow_mut().ok().and_then(|mut s| {
             s.wake_pending = false;
             let _reset = s.apply_event(Event::Cancel);
             s.pending.clear();
-            s.com.take()
+            if std::mem::replace(&mut s.subclass_installed, false) {
+                Some(std::mem::replace(&mut s.subclass_ptr, std::ptr::null()))
+            } else {
+                None
+            }
         });
+        if let Some(ptr) = subclass_ptr {
+            // SAFETY: removes the subclass on the owning UI thread only while `subclass_installed`
+            // is true (skipping stale/recycled `HWND`s after `WM_NCDESTROY`); if removed, reclaims
+            // the exact `Rc::into_raw` pointer handed to `SetWindowSubclass`.
+            unsafe {
+                if RemoveWindowSubclass(self.hwnd, Some(subclass), SUBCLASS_ID) != 0
+                    && !ptr.is_null()
+                {
+                    drop(Rc::from_raw(ptr));
+                }
+            }
+        }
+        let com = self.shared.try_borrow_mut().ok().and_then(|mut s| s.com.take());
         drop(com);
     }
 }
@@ -418,51 +466,83 @@ unsafe extern "system" fn subclass(
     _: usize,
     data: usize,
 ) -> LRESULT {
-    let ptr = data as *const RefCell<Shared>;
-    if message == WM_NCDESTROY {
-        // SAFETY: removes this subclass; if still installed, drops COM while `hwnd` exits
-        // and reclaims the `Rc` reference handed to `SetWindowSubclass`.
-        unsafe {
-            if RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) != 0 {
-                let shared = Rc::from_raw(ptr);
-                let com = shared.try_borrow_mut().ok().and_then(|mut s| {
+    let mut handled = false;
+    let ok = run_com_guarded(|| {
+        let raw = data as *const RefCell<Shared>;
+        if raw.is_null() {
+            return;
+        }
+        if message == WM_NCDESTROY {
+            // SAFETY: comctl32 invokes `subclass` synchronously on the UI thread while installed,
+            // so `raw` points to a live `Rc<RefCell<Shared>>` allocation.
+            let (com, exact_ptr) = unsafe { &*raw }
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| {
+                    s.subclass_installed = false;
                     s.wake_pending = false;
                     s.pending.clear();
-                    s.com.take()
-                });
-                drop(com);
-                drop(shared);
-            }
-            return DefSubclassProc(hwnd, message, wparam, lparam);
-        }
-    }
-
-    if message == DM_POINTERHITTEST {
-        let pointer_id = pointer_id_from_wparam(wparam);
-        let pointer_type = crate::platform::win32::touch_input::query_pointer_type(pointer_id);
-        if should_claim_pointer_type(pointer_type) {
-            // SAFETY: `ptr` is the live `Rc<RefCell<Shared>>` owned by this subclass until removal.
-            let shared: Rc<RefCell<Shared>> = unsafe {
-                Rc::increment_strong_count(ptr);
-                Rc::from_raw(ptr)
+                    let ptr = std::mem::replace(&mut s.subclass_ptr, std::ptr::null());
+                    (s.com.take(), ptr)
+                })
+                .unwrap_or((None, std::ptr::null()));
+            let reclaim = if exact_ptr.is_null() { raw } else { exact_ptr };
+            // SAFETY: removes this subclass on the owning UI thread; if still installed,
+            // reclaims the exact `Rc::into_raw` reference handed to `SetWindowSubclass`.
+            let removed = unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) } != 0;
+            let shared = if removed {
+                // SAFETY: balances the `Rc::into_raw` installed by `SetWindowSubclass`.
+                Some(unsafe { Rc::from_raw(reclaim) })
+            } else {
+                None
             };
-            let viewport =
-                shared.try_borrow().ok().and_then(|s| s.com.as_ref().map(|c| c.viewport.clone()));
-            if let Some(viewport) = viewport {
-                // SAFETY: live STA COM viewport; `pointer_id` came from `DM_POINTERHITTEST`.
-                if unsafe { viewport.SetContact(pointer_id) }.is_ok() {
-                    if let Ok(mut s) = shared.try_borrow_mut() {
-                        let _reset = s.apply_event(Event::ContactClaimed);
-                        s.wake_pending = true;
+            drop(com);
+            drop(shared);
+            return;
+        }
+
+        if message == DM_POINTERHITTEST {
+            let pointer_id = pointer_id_from_wparam(wparam);
+            let pointer_type = crate::platform::win32::touch_input::query_pointer_type(pointer_id);
+            if should_claim_pointer_type(pointer_type) {
+                // SAFETY: `raw` is the live `Rc<RefCell<Shared>>` owned by this subclass until
+                // removal; prefer `subclass_ptr` for exact `Rc::into_raw` provenance.
+                let ptr = unsafe { &*raw }
+                    .try_borrow()
+                    .ok()
+                    .map(|s| s.subclass_ptr)
+                    .filter(|p| !p.is_null())
+                    .unwrap_or(raw);
+                // SAFETY: `ptr` stays valid with strong count >= 1 until `RemoveWindowSubclass`.
+                let shared: Rc<RefCell<Shared>> = unsafe {
+                    Rc::increment_strong_count(ptr);
+                    Rc::from_raw(ptr)
+                };
+                let viewport = shared
+                    .try_borrow()
+                    .ok()
+                    .and_then(|s| s.com.as_ref().map(|c| c.guard(c.viewport.clone())));
+                if let Some(viewport) = viewport {
+                    // SAFETY: live STA COM viewport; `pointer_id` came from `DM_POINTERHITTEST`,
+                    // and `viewport` retains `Rc<ComApartment>` past `IUnknown::Release`.
+                    if unsafe { viewport.value.SetContact(pointer_id) }.is_ok() {
+                        if let Ok(mut s) = shared.try_borrow_mut() {
+                            let _reset = s.apply_event(Event::ContactClaimed);
+                            s.wake_pending = true;
+                        }
+                        // SAFETY: `hwnd` is a live window on this thread; wakes loop for first poll.
+                        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
+                        handled = true;
                     }
-                    // SAFETY: `hwnd` is a live window on this thread; wakes loop for first poll.
-                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
-                    return 0;
                 }
             }
         }
-    }
+    });
 
-    // SAFETY: forwards unhandled messages to the next procedure in this window's subclass chain.
+    if ok && handled {
+        return 0;
+    }
+    // SAFETY: forwards unhandled messages, `WM_NCDESTROY`, or post-panic fallthrough to the next
+    // procedure in this window's subclass chain.
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }

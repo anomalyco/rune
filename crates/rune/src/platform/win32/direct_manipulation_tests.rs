@@ -322,15 +322,95 @@ fn scroll_promotes_to_pinch_on_scale_change_cancelling_scroll() {
 }
 
 #[test]
-fn pinch_entering_unexpected_inertia_ends_pinch_and_ignores_tail() {
+fn pinch_inertia_drains_silently_keeps_polling_and_resets_on_ready() {
     let mut state = State::Idle;
     drop(drive(&mut state, Event::StatusChanged { current: ViewportStatus::Running, previous: ViewportStatus::Ready }));
-    drop(drive(&mut state, Event::ContentTransform(xform(1.2, 0.0, 0.0))));
+    drop(drive(&mut state, Event::ContentTransform(xform(1.2, -20.0, -10.0))));
 
     let fx = drive(&mut state, Event::StatusChanged { current: ViewportStatus::Inertia, previous: ViewportStatus::Running });
     assert_eq!(fx, vec![Effect::Emit(GestureStep::Pinch { delta: 0.0, phase: GesturePhase::Ended, cancelled: false })]);
-    assert_eq!(state, State::Idle);
+    assert!(matches!(state, State::Draining { .. }));
+    assert!(state.should_poll());
+
+    // Poll ticks must not time out `Draining`, and inertia tail transforms must emit nothing.
+    for _ in 0..=CONTACT_ARM_POLLS {
+        assert!(drive(&mut state, Event::PollTick).is_empty());
+        assert!(state.should_poll());
+    }
     assert!(drive(&mut state, Event::ContentTransform(xform(1.3, 10.0, 10.0))).is_empty());
+    assert!(state.should_poll());
+
+    // `READY` ends silent draining with a viewport transform reset and stops polling.
+    let end = drive(&mut state, Event::StatusChanged { current: ViewportStatus::Ready, previous: ViewportStatus::Inertia });
+    assert_eq!(end, vec![Effect::ResetViewportTransform]);
+    assert_eq!(state, State::Idle);
+    assert!(!state.should_poll());
+}
+
+#[test]
+fn pinch_inertia_reentering_running_preserves_baseline_without_phantom_jump() {
+    // Re-entry without intermediate tail transforms preserves pinch-end scale and translation.
+    let mut direct = State::Idle;
+    drop(drive(&mut direct, Event::StatusChanged { current: ViewportStatus::Running, previous: ViewportStatus::Ready }));
+    drop(drive(&mut direct, Event::ContentTransform(xform(1.5, -80.0, -40.0))));
+    drop(drive(&mut direct, Event::StatusChanged { current: ViewportStatus::Inertia, previous: ViewportStatus::Running }));
+
+    // A new contact claim during draining must keep the draining baseline intact.
+    assert!(drive(&mut direct, Event::ContactClaimed).is_empty());
+    assert!(
+        drive(&mut direct, Event::StatusChanged { current: ViewportStatus::Running, previous: ViewportStatus::Inertia })
+            .is_empty()
+    );
+
+    // Repeating the same cumulative matrix emits nothing (no phantom zoom or scroll jump).
+    assert!(drive(&mut direct, Event::ContentTransform(xform(1.5, -80.0, -40.0))).is_empty());
+
+    // Continuing from 1.5 -> 1.8 emits delta = 0.2 (never 0.8 from a reset baseline of 1.0).
+    let fx = drive(&mut direct, Event::ContentTransform(xform(1.8, -95.0, -50.0)));
+    assert_eq!(fx.len(), 2);
+    assert_eq!(fx[0], Effect::Emit(GestureStep::Pinch { delta: 0.0, phase: GesturePhase::Began, cancelled: false }));
+    let Effect::Emit(GestureStep::Pinch { delta, phase: GesturePhase::Moved, cancelled: false }) = fx[1] else {
+        panic!("expected pinch moved, got {:?}", fx[1]);
+    };
+    assert!(approx(delta, 0.2));
+
+    // Re-entry after a silent inertia tail also preserves the latest matrix without jumping.
+    let mut tailed = State::Idle;
+    drop(drive(&mut tailed, Event::StatusChanged { current: ViewportStatus::Running, previous: ViewportStatus::Ready }));
+    drop(drive(&mut tailed, Event::ContentTransform(xform(1.2, -10.0, -5.0))));
+    drop(drive(&mut tailed, Event::StatusChanged { current: ViewportStatus::Inertia, previous: ViewportStatus::Running }));
+    assert!(drive(&mut tailed, Event::ContentTransform(xform(1.2, -30.0, -15.0))).is_empty());
+    assert!(
+        drive(&mut tailed, Event::StatusChanged { current: ViewportStatus::Running, previous: ViewportStatus::Inertia })
+            .is_empty()
+    );
+    assert!(drive(&mut tailed, Event::ContentTransform(xform(1.2, -30.0, -15.0))).is_empty());
+    let scroll = drive(&mut tailed, Event::ContentTransform(xform(1.2, -30.0, -27.0)));
+    assert_eq!(
+        scroll,
+        vec![
+            Effect::Emit(GestureStep::Wheel { dx_px: 0.0, dy_px: 0.0, phase: GesturePhase::Began, momentum: false, cancelled: false }),
+            Effect::Emit(GestureStep::Wheel { dx_px: 0.0, dy_px: -12.0, phase: GesturePhase::Moved, momentum: false, cancelled: false }),
+        ]
+    );
+}
+
+#[test]
+fn armed_contact_survives_stale_inertia_to_ready_transition() {
+    let mut state = State::Idle;
+    assert!(drive(&mut state, Event::ContactClaimed).is_empty());
+    assert_eq!(state, State::Armed { remaining: CONTACT_ARM_POLLS });
+
+    // Stale `Inertia -> Ready` still requests a transform reset, but keeps `Armed` intact.
+    let fx = drive(&mut state, Event::StatusChanged { current: ViewportStatus::Ready, previous: ViewportStatus::Inertia });
+    assert_eq!(fx, vec![Effect::ResetViewportTransform]);
+    assert_eq!(state, State::Armed { remaining: CONTACT_ARM_POLLS });
+    assert!(state.should_poll());
+
+    // Non-active `Enabled -> Ready` leaves `Armed` untouched with no extra reset.
+    let noop = drive(&mut state, Event::StatusChanged { current: ViewportStatus::Ready, previous: ViewportStatus::Enabled });
+    assert!(noop.is_empty());
+    assert_eq!(state, State::Armed { remaining: CONTACT_ARM_POLLS });
 }
 
 #[test]
