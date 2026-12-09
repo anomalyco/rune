@@ -223,6 +223,7 @@ impl RuntimeCore {
             let max_mag = if pow2 { 65536.0 } else { 8192.0 };
             if vinh.dx.abs() >= max_mag || vinh.dy.abs() >= max_mag
                 || vinh.rigid[0].abs() >= max_mag || vinh.rigid[1].abs() >= max_mag
+                || st.offset.abs() >= f64::from(max_mag) || st.x.offset.abs() >= f64::from(max_mag)
             {
                 continue;
             }

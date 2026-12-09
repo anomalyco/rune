@@ -261,7 +261,7 @@ impl RuntimeCore {
                 None
             };
             let (has_parent_virtual, parent_uses_growth) = (parent_virtual.is_some(), parent_virtual.is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows));
-            if let Some(v) = parent_virtual && v.uses_growth_rows() { scene_rect.y -= v.before; }
+            if let Some(v) = parent_virtual && v.uses_growth_rows() { scene_rect.y -= v.taffy_before(); }
             if !live_by_id.is_empty() && let Some(&row) = live_by_id.get(&id) { live_row = Some((i, row)); }
             let shift = live_row.and_then(|(_, row)| row.shift);
             let riding = live_row.is_some_and(|(_, row)| row.ink && row.shift.is_some()) && !nodes[i].instant_changes();

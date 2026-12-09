@@ -443,7 +443,7 @@ impl Measurement<'_> {
         } else {
             v.select(offset, pinned, budget.then_some(&shown));
         }
-        if force_all { v.range = 0..v.keys.len(); v.before = 0.0; v.after = 0.0; v.before_f64 = 0.0; v.after_f64 = 0.0; v.pinned_header = None; }
+        if force_all { v.range = 0..v.keys.len(); v.before = 0.0; v.after = 0.0; v.before_f64 = 0.0; v.after_f64 = 0.0; v.layout_origin = 0.0; v.tail_omitted = 0.0; v.pinned_header = None; }
         // Keys are unique, so a key is mounted when its row's index is in the window or pinned header.
         for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.is_mounted(i))) {
             self.virtual_culled.insert(node_path(path, Some(key), 0));
@@ -452,8 +452,8 @@ impl Measurement<'_> {
         Window {
             same: same && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed,
             renamed: renamed_children,
-            pad_start: v.pad_start() + v.before,
-            pad_end: v.pad_end() + v.after,
+            pad_start: v.pad_start() + v.taffy_before(),
+            pad_end: v.pad_end() + v.taffy_after(),
             horizontal,
             grid_columns: grid_spec.map(|gs| (v.grid_cols.max(1), gs.cell_w)),
         }
@@ -573,7 +573,7 @@ impl Measurement<'_> {
                 }
                 let quiet: Vec<bool> = v.mounted_indices().map(|i| v.mounts_quietly(i, self.commits)).collect();
                 let pinned_header = v.pinned_header;
-                let pinned_top = pinned_header.map(|h| (f64::from(v.pad_top) + v.prefix(h)) as f32);
+                let pinned_top = pinned_header.map(|h| v.pad_top + (v.prefix(h) - v.layout_origin) as f32);
                 let (pad_left, pad_right) = (v.pad_left, v.pad_right);
                 let sticky_headers = v.sticky_headers.clone();
                 let key_warnings = &mut *self.key_warnings;
@@ -656,7 +656,7 @@ impl Measurement<'_> {
             }
             v.reanchor_if_excluded();
             let pinned_header = v.pinned_header;
-            let pinned_top = pinned_header.map(|h| (f64::from(v.pad_top) + v.prefix(h)) as f32);
+            let pinned_top = pinned_header.map(|h| v.pad_top + (v.prefix(h) - v.layout_origin) as f32);
             let (pad_left, pad_right) = (v.pad_left, v.pad_right);
             // Dev installs the stored source before the children loop, releasing the old indexed
             // builder before the kept rows and copied texts it would overlap with.

@@ -12,6 +12,16 @@ pub(super) fn add_f32_err(dst: &mut f32, err: &mut f64, delta: f32) {
     *err += (f64::from(old) + f64::from(delta)) - f64::from(next);
 }
 
+/// Adds wide `f64` `delta` into the compensated `(*dst, *err)` pair in `f64` first, so
+/// opposite-sign large scroll origin and virtual `before_f64` values cancel before casting to `f32`.
+#[inline]
+pub(super) fn add_f64_err(dst: &mut f32, err: &mut f64, delta: f64) {
+    let sum = (f64::from(*dst) + *err) + delta;
+    let next = sum as f32;
+    *dst = next;
+    *err = sum - f64::from(next);
+}
+
 #[inline]
 fn wrap_phase_quad(r_raw: f64, e_raw: f64, k_base: i64) -> (f32, f64, f64, i64) {
     let q = (r_raw * 64.0).round() as i64;
@@ -70,13 +80,14 @@ pub(super) fn apply_row_dy(
     pcold_buf: &mut Option<InhCold>,
     paint: &paint_state::PaintState,
     rdy: f32,
-    virtual_origin: f32,
+    virtual_origin: f64,
     virtual_sub_err: f64,
     s: f32,
 ) {
     if rdy == 0.0 && virtual_origin == 0.0 && virtual_sub_err == 0.0 {
         return;
     }
+    let origin_lo = virtual_origin - f64::from(virtual_origin as f32);
     let cur_cold = paint.inh_cold_of(pinh);
     let need_err = cur_cold.in_scroll
         && (virtual_origin != 0.0
@@ -90,23 +101,40 @@ pub(super) fn apply_row_dy(
         return;
     }
     let pc = pcold_buf.get_or_insert_with(|| *cur_cold);
+    let wide = origin_lo != 0.0
+        || virtual_origin.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD;
     if virtual_origin != 0.0 && (pinh.scale - 1.0).abs() > 1e-5 {
         // Inside an already-scaled ancestor layer, keep `virtual_origin` non-rigid so its
         // integer device-pixel part does not scale by `pinh.scale` into a fractional rigid shift.
-        let rigid_dy = rdy - virtual_origin;
-        add_f32_err(&mut pinh.dy, &mut pc.scroll_dy_err, rdy);
-        if rigid_dy != 0.0 {
-            add_f32_err(&mut pinh.rigid[1], &mut pc.scroll_rigid_err, rigid_dy);
+        if wide {
+            let rdy64 = f64::from(rdy) + origin_lo;
+            let rigid_dy = rdy64 - virtual_origin;
+            add_f64_err(&mut pinh.dy, &mut pc.scroll_dy_err, rdy64);
+            if rigid_dy != 0.0 {
+                add_f64_err(&mut pinh.rigid[1], &mut pc.scroll_rigid_err, rigid_dy);
+            }
+        } else {
+            let rigid_dy = rdy - virtual_origin as f32;
+            add_f32_err(&mut pinh.dy, &mut pc.scroll_dy_err, rdy);
+            if rigid_dy != 0.0 {
+                add_f32_err(&mut pinh.rigid[1], &mut pc.scroll_rigid_err, rigid_dy);
+            }
         }
     } else {
-        if rdy != 0.0 {
-            add_f32_err(&mut pinh.dy, &mut pc.scroll_dy_err, rdy);
-            let old_r = pinh.rigid[1];
-            pinh.grow_rigid(rdy);
-            pc.scroll_rigid_err += (f64::from(old_r) + f64::from(rdy)) - f64::from(pinh.rigid[1]);
+        if rdy != 0.0 || origin_lo != 0.0 {
+            if wide {
+                let rdy64 = f64::from(rdy) + origin_lo;
+                add_f64_err(&mut pinh.dy, &mut pc.scroll_dy_err, rdy64);
+                add_f64_err(&mut pinh.rigid[1], &mut pc.scroll_rigid_err, rdy64);
+            } else {
+                add_f32_err(&mut pinh.dy, &mut pc.scroll_dy_err, rdy);
+                let old_r = pinh.rigid[1];
+                pinh.grow_rigid(rdy);
+                pc.scroll_rigid_err += (f64::from(old_r) + f64::from(rdy)) - f64::from(pinh.rigid[1]);
+            }
         }
         if virtual_origin != 0.0 && s > 0.0 && s.is_finite() {
-            shift_phase_quad(pc, -f64::from(virtual_origin) * f64::from(s));
+            shift_phase_quad(pc, -virtual_origin * f64::from(s));
         }
     }
     if virtual_sub_err != 0.0 {

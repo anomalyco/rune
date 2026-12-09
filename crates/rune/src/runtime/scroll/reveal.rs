@@ -256,14 +256,18 @@ impl RuntimeCore {
                     }
                 })
                 .unwrap_or((laid_top, laid_h));
-            let laid_end = self.scroll_children(s).map(|c| self.tree.nodes[c].target[3] - parent.target[1]).reduce(f32::max).unwrap_or(0.0);
-            Some((parent.path.clone(), f64::from(top), f64::from(height), f64::from(parent.local.h), f64::from(laid_top), f64::from(laid_h), f64::from(laid_end)))
+            let origin = self.virtual_layout_origin_between(i, s);
+            let laid_end = self.scroll_children(s)
+                .map(|c| f64::from(self.tree.nodes[c].target[3] - parent.target[1]) + self.virtual_omitted_under(c, &parent.path))
+                .reduce(f64::max)
+                .unwrap_or(0.0);
+            Some((parent.path.clone(), f64::from(top) + origin, f64::from(height), f64::from(parent.local.h), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
         }).or_else(|| {
             let (v, index) = self.resolve_virtual_row(scope, key)?;
             if v.horizontal { return None; }
             estimated = true;
             let top = f64::from(v.top) + f64::from(v.pad_top) + v.item_offset(index);
-            let height = f64::from(v.item_extent(index));
+            let height = v.item_extent_f64(index);
             let end = f64::from(v.top) + f64::from(v.pad_top) + v.prefix(v.row_count()) + f64::from(v.pad_bottom);
             Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
         });

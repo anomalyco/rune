@@ -19,29 +19,36 @@ impl RuntimeCore {
         if self.motion.grows.get(&self.tree.nodes[i].id).is_some_and(|g| g.linear_edge) { -width } else { width }
     }
 
-    /// Exact unquantized virtual prefix `v.before` restored on growth-row virtual list `i`
-    /// (matching `scene_rect.y -= v.before` applied to its direct children during commit).
+    /// Exact wide `f64` virtual prefix `v.before_f64` restored on growth-row virtual list `i`
+    /// (rebased against the viewport's wide `f64` scroll offset in `scroll_pose`).
     #[inline]
-    pub(in crate::runtime) fn virtual_growth_origin(&self, i: usize) -> f32 {
+    pub(in crate::runtime) fn virtual_growth_origin(&self, i: usize) -> f64 {
         let n = &self.tree.nodes[i];
         if n.virtual_list() && n.growth.is_some() && self.motion.stacks.contains_key(&n.id) {
             self.commit.virtuals
                 .get(&n.path)
                 .filter(|v| v.uses_growth_rows())
-                .map_or(0.0, |v| v.before)
+                .map_or(0.0, |v| v.before_f64)
         } else {
             0.0
         }
     }
 
-    /// Exact `f64` rounding residual lost by `scene_rect.y = local.y - v.before` in `f32` for a
-    /// direct child `i` of a growth-row virtual list (`0.0` when the subtraction is exact).
+    /// Exact `f64` rounding residual lost by `scene_rect.y = local.y - v.taffy_before()` in `f32`
+    /// for a direct child `i` of a growth-row virtual list (`0.0` when rebased or exact).
     #[inline]
     pub(in crate::runtime) fn virtual_child_sub_err(&self, i: usize) -> f64 {
         let n = &self.tree.nodes[i];
         let Some(p) = n.parent else { return 0.0 };
-        let origin = self.virtual_growth_origin(p);
-        if origin == 0.0 || self.is_exiting(n.id) {
+        let pn = &self.tree.nodes[p];
+        if !pn.virtual_list() || pn.growth.is_none() || self.is_exiting(n.id) || !self.motion.stacks.contains_key(&pn.id) {
+            return 0.0;
+        }
+        let origin = self.commit.virtuals
+            .get(&pn.path)
+            .filter(|v| v.uses_growth_rows())
+            .map_or(0.0, crate::el::virtual_list::VirtualList::taffy_before);
+        if origin == 0.0 {
             return 0.0;
         }
         let ly = n.local.y;
@@ -63,21 +70,21 @@ impl RuntimeCore {
         for (cid, stack) in &self.motion.stacks {
             let Some(&ci) = self.tree.node_index.get(cid) else { continue };
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else { continue };
-            let origin = self.commit.virtuals
+            let (origin, taffy_before) = self.commit.virtuals
                 .get(&self.tree.nodes[ci].path)
                 .filter(|v| v.uses_growth_rows())
-                .map_or(0.0, |v| v.before);
-            // Restore raw `v.before` (matching commit's `scene_rect.y -= v.before`) rather than
-            // `grid(origin, scale)`, so changing the mount window leaves zero quantization residual.
-            self.paint.row_dy[ci] += origin;
-            let mut y = f64::from(stack.pad_top) - f64::from(origin);
+                .map_or((0.0, 0.0), |v| (v.before_f64, v.taffy_before()));
+            // Restore the f32 head of `v.before_f64` into `row_dy[ci]`; `scroll_pose::apply_row_dy`
+            // folds the exact `f64` tail against the viewport's wide scroll offset before casting.
+            self.paint.row_dy[ci] += origin as f32;
+            let mut y = f64::from(stack.pad_top) - f64::from(taffy_before);
             let mut first_row = true;
             let mut settled_prefix = true;
             for id in &stack.order {
                 let Some(g) = self.motion.grows.get(id) else { continue };
                 if !first_row { y += f64::from(stack.gap); }
                 first_row = false;
-                let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - f64::from(origin);
+                let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - f64::from(taffy_before);
                 let cur = y;
                 if let Some(&ri) = self.tree.node_index.get(id) {
                     let target = self.tree.nodes[ri].target;

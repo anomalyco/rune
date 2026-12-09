@@ -15,6 +15,19 @@ fn grid_f64(v: f64, s: f32) -> f32 {
     if k.abs() < 16_777_216.0 { (k as f32) / (64.0 * s) } else { grid(v as f32, s) }
 }
 
+/// Rounds `v` points to the 1/64 device-pixel grid in wide `f64` without truncating to `f32`,
+/// preserving sub-point steps past `2^24` points.
+#[inline]
+pub(in crate::runtime) fn grid_f64_wide(v: f64, s: f32) -> f64 {
+    let q = 64.0 * f64::from(s);
+    if v.is_finite() && q.is_finite() && q > 0.0 {
+        let k = (v * q).round();
+        if k.is_finite() { k / q } else { v }
+    } else {
+        v
+    }
+}
+
 /// Where a scroll viewport drew its content's vertical offset last frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum PixelHold {
@@ -477,8 +490,11 @@ impl SnapPhase {
 
     /// Records a pure scroll frame's drawn and exact offsets without recomputing layout phase.
     pub(in crate::runtime) fn note_still(&mut self, drawn: f32, exact: f64) {
+        self.note_still_f64(f64::from(drawn), exact);
+    }
+
+    pub(in crate::runtime) fn note_still_f64(&mut self, drawn64: f64, exact: f64) {
         if let SnapPhase::Active { anchor: Some(a), .. } = self {
-            let drawn64 = f64::from(drawn);
             a.drawn = drawn64;
             a.exact = if exact.is_finite() { exact } else { drawn64 };
         }
@@ -531,7 +547,7 @@ impl SnapPhase {
             SnapEvent::Paint { commit_gen, drawn, exact, pinned, tail, tail_settled, virtual_before, scale } => {
                 let (mut matched, mut prev_map) = (Vec::new(), HashMap::default());
                 self.step_paint(
-                    commit_gen, drawn, exact, pinned, tail, tail_settled,
+                    commit_gen, f64::from(drawn), exact, pinned, tail, tail_settled,
                     tail_settled, 0.0, virtual_before, &[], &mut matched, &mut prev_map, scale,
                 )
             }
@@ -549,7 +565,7 @@ impl SnapPhase {
     fn step_paint(
         &mut self,
         commit_gen: u64,
-        drawn: f32,
+        drawn64: f64,
         exact: f64,
         pinned: bool,
         tail: Option<TailEdges>,
@@ -566,7 +582,6 @@ impl SnapPhase {
             *self = SnapPhase::Unseen;
             return (0.0, 0.0, 0);
         }
-        let drawn64 = f64::from(drawn);
         let exact64 = if exact.is_finite() { exact } else { drawn64 };
         let build_settled = |mut reuse: Vec<TailEdges>| {
             reuse.clear();
@@ -698,7 +713,7 @@ impl RuntimeCore {
     /// reusing `self.scroll.snap_scratch` so unsettled streaming frames allocate nothing.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn step_scroll_snap(
-        &mut self, i: usize, id: NodeId, commit_gen: u64, drawn: f32, exact: f64,
+        &mut self, i: usize, id: NodeId, commit_gen: u64, drawn: f64, exact: f64,
         pinned: bool, held: bool, hold: PixelHold, needs: bool, scale: f32,
     ) -> (f32, f64, i64) {
         let sample = needs.then(|| {
@@ -715,7 +730,15 @@ impl RuntimeCore {
                 commit_gen, drawn, exact, pinned, s.tail, s.tail_settled, s.tail_h_settled,
                 s.tail_row_dy, s.virtual_before, &sc.rows, &mut sc.matched, &mut sc.prev_map, scale,
             ),
-            None => st.snap_phase.step_triple(SnapEvent::Still { drawn, exact }),
+            None => {
+                st.snap_phase.note_still_f64(drawn, exact);
+                match &st.snap_phase {
+                    SnapPhase::Active { phase_px, quant_px, shift_int, .. } => {
+                        pair_phase_triple(*phase_px, *quant_px, *shift_int)
+                    }
+                    SnapPhase::Unseen => (0.0, 0.0, 0),
+                }
+            }
         }
     }
 
@@ -758,8 +781,12 @@ impl RuntimeCore {
         let mut base_y64 = 0.0f64;
         let mut cur = container;
         while cur != i {
-            base_y64 += f64::from(self.tree.nodes[cur].local.y);
-            let Some(p) = self.tree.nodes[cur].parent else { break };
+            let cn = &self.tree.nodes[cur];
+            base_y64 += f64::from(cn.local.y);
+            if cn.virtual_list() && let Some(v) = self.commit.virtuals.get(&cn.path) {
+                base_y64 += v.layout_origin;
+            }
+            let Some(p) = cn.parent else { break };
             cur = p;
         }
         let use_local = cur == i;
@@ -768,7 +795,7 @@ impl RuntimeCore {
             let n = &self.tree.nodes[j];
             let row_h = self.paint.row_h[j];
             let h_settled = row_h < 0.0 || (row_h - n.local.h).abs() <= 1e-4;
-            let row_dy = f64::from(self.paint.row_dy[j] - self.virtual_growth_origin(j));
+            let row_dy = f64::from(self.paint.row_dy[j] - (self.virtual_growth_origin(j) as f32));
             let settled = row_dy.abs() <= 1e-4 && h_settled;
             let (row_top, row_bottom) = if use_local {
                 let y = base_y64 + f64::from(n.local.y);

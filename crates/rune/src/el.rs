@@ -138,6 +138,7 @@ pub(crate) use tx::{Commit, FocusAsk, MenuReturnFocusOp, FullScreenRequest, Hove
 pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
+pub use virtual_list::{RowExtentIndex, ScrollAnchor};
 pub(crate) use visual::{PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, VisualFlags};
 pub use visual::{Visual, VisualCold};
 pub(crate) use visuals::{GradientGeometry, LinearMask, MAX_GRADIENT_STOPS, RadialGradient, ScreenUnitOverride};

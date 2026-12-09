@@ -1,0 +1,1 @@
+- Add chunked order-statistic B-tree `RowExtentIndex`, wide `f64` virtual-list prefix/scroll rebasing past `2^24` pt, `ScrollAnchor` (with `Tx::scroll_to_anchor`, `Tx::scroll_to_{x,y,instant}_f64`, `Runtime::scroll_{offset,max}_f64`), and incremental `VirtualList` splicing.

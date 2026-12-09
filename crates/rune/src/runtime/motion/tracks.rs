@@ -869,19 +869,79 @@ impl RuntimeCore {
         moving
     }
 
+    /// Exact `f64` spacer correction for virtual list node `c`: `omitted_extent()` when Taffy
+    /// padding is rebased, otherwise `padding_rounding_residual()` past `2^24` pt (`0.0` below).
+    #[inline]
+    pub(in crate::runtime) fn virtual_omitted_extent(&self, c: usize) -> f64 {
+        let n = &self.tree.nodes[c];
+        if n.virtual_list() && !self.commit.virtuals.is_empty() {
+            self.commit.virtuals.get(&n.path).filter(|v| !v.horizontal).map_or(0.0, |v| {
+                if v.is_rebased() { v.omitted_extent() } else { v.padding_rounding_residual() }
+            })
+        } else {
+            0.0
+        }
+    }
+
+    /// Sum of omitted leading `layout_origin` spacers on rebased virtual lists strictly between
+    /// descendant `node` and ancestor scroll `viewport`.
+    #[inline]
+    pub(in crate::runtime) fn virtual_layout_origin_between(&self, node: usize, viewport: usize) -> f64 {
+        if self.commit.virtuals.is_empty() {
+            return 0.0;
+        }
+        let mut total = 0.0;
+        let mut cur = self.tree.nodes[node].parent;
+        while let Some(p) = cur {
+            if p == viewport { break; }
+            let pn = &self.tree.nodes[p];
+            if pn.virtual_list() && let Some(v) = self.commit.virtuals.get(&pn.path) {
+                total += v.layout_origin;
+            }
+            cur = pn.parent;
+        }
+        total
+    }
+
+    /// Spacer extent correction contributed by vertical virtual lists at or under node `c`
+    /// belonging to scroll viewport `vp_path`.
+    #[inline]
+    pub(in crate::runtime) fn virtual_omitted_under(&self, c: usize, vp_path: &str) -> f64 {
+        if self.commit.virtuals.is_empty() {
+            return 0.0;
+        }
+        let n_path = &self.tree.nodes[c].path;
+        let mut extra = 0.0;
+        for (path, v) in &self.commit.virtuals {
+            if !v.horizontal
+                && v.scroll_path == vp_path
+                && (path == n_path
+                    || (path.len() > n_path.len()
+                        && path.starts_with(n_path)
+                        && path.as_bytes()[n_path.len()] == b'/'))
+            {
+                extra += if v.is_rebased() { v.omitted_extent() } else { v.padding_rounding_residual() };
+            }
+        }
+        extra
+    }
+
     /// Presented content extent of node `c` if it is a growth stack (points).
     #[inline]
     pub(in crate::runtime) fn stack_extent(&self, c: usize) -> Option<f64> {
-        self.motion.stack_extent(&self.tree.nodes, c)
+        Some(self.motion.stack_extent(&self.tree.nodes, c)? + self.virtual_omitted_extent(c))
     }
 
     /// How far scroll viewport `i`'s content reaches past its bottom, negative while it fits.
     pub(in crate::runtime) fn scroll_overflow(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
+        let vp_path = &self.tree.nodes[i].path;
         let content_h = self.scroll_children(i).map(|c| {
             let n = &self.tree.nodes[c];
-            let res = self.commit.virtuals.get(&n.path).filter(|v| !v.horizontal).map_or(0.0, crate::el::virtual_list::VirtualList::padding_rounding_residual);
-            f64::from(n.target[1] - view[1]) + self.stack_extent(c).unwrap_or(f64::from(n.target[3] - n.target[1])) + res
+            let ext = self.stack_extent(c).unwrap_or_else(|| {
+                f64::from(n.target[3] - n.target[1]) + self.virtual_omitted_under(c, vp_path)
+            });
+            f64::from(n.target[1] - view[1]) + ext
         }).reduce(f64::max).unwrap_or(0.0);
         content_h - f64::from(view[3] - view[1])
     }

@@ -289,18 +289,18 @@ impl RuntimeCore {
             .map_or_else(|| (self.tree.nodes[focus_node].target[1] + self.tree.nodes[focus_node].target[3]) * 0.5, |p| p[1]);
         let list_top = self.tree.nodes[list_node].target[1];
         let target_y = cur_y + if down { vp_h } else { -vp_h };
-        let target_in_list = target_y - list_top;
+        let target_in_list = f64::from(target_y - list_top) + v.layout_origin;
 
         // If paging past the list's ends into a mounted header/footer, let mounted paging handle it.
         let total_h = f64::from(v.pad_top) + v.prefix(v.keys.len());
-        if !down && target_in_list < v.pad_top && texts.first().is_some_and(|&t| t < list_node) {
+        if !down && target_in_list < f64::from(v.pad_top) && texts.first().is_some_and(|&t| t < list_node) {
             return None;
         }
-        if down && f64::from(target_in_list) > total_h && texts.last().is_some_and(|&t| t > self.tree.subtree_end(list_node)) {
+        if down && target_in_list > total_h && texts.last().is_some_and(|&t| t > self.tree.subtree_end(list_node)) {
             return None;
         }
 
-        let mut target_row = v.row_at(f64::from(target_in_list))?;
+        let mut target_row = v.row_at(target_in_list)?;
         if let Some(cr) = cur_row && target_row == cr {
             if down && cr + 1 < v.keys.len() && self.tree.nodes[focus_node].target[3] < target_y {
                 target_row = cr + 1;
@@ -319,7 +319,7 @@ impl RuntimeCore {
             row_index: target_row,
             row_key,
             rel_path: None,
-            landing: Landing::PageAt { goal_x, list_y: target_in_list, down },
+            landing: Landing::PageAt { goal_x, list_y: target_in_list as f32, down },
             shift,
             goal_x: Some(goal_x),
             scan_dir: if down { 1 } else { -1 },

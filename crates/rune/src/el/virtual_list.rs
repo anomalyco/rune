@@ -1,6 +1,5 @@
 //! Virtual row bookkeeping. Only geometry outside the mounted window is estimated.
 
-use std::cell::{Cell, Ref, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -8,15 +7,24 @@ use std::rc::Rc;
 use crate::El;
 use crate::runtime::HashSet;
 
+mod anchor;
 mod append;
 mod axis;
 mod estimates;
+mod extent_index;
 mod heights;
 mod mounted;
 mod places;
+pub use anchor::ScrollAnchor;
 pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
+pub use extent_index::RowExtentIndex;
 pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
 use places::Places;
+
+/// Logical offset / spacer threshold (points, `2^17`) beyond which non-nested vertical
+/// growth-row virtual lists rebase Taffy padding to window-local coordinates and cancel wide
+/// `f64` scroll origins before casting paint/hit coordinates to `f32`.
+pub(crate) const VIRTUAL_REBASE_THRESHOLD: f64 = 131_072.0;
 
 #[derive(Debug, Default)]
 pub(crate) struct VirtualList {
@@ -44,16 +52,19 @@ pub(crate) struct VirtualList {
     /// Rows mounted with their insertion transition and not yet drawn; the runtime lands the
     /// ones that drew nothing (`runtime/unseen_presence.rs`).
     pub entering: HashSet<String>,
-    /// Each row's height, measured or estimated, in `keys` order.
-    row_heights: Vec<f32>,
-    /// Running totals of `row_heights` in `f64` (one longer) so rows stay distinct past 2^24 pt.
-    sums: RefCell<Vec<f64>>,
-    sums_stale: Cell<bool>,
+    /// Chunked order-statistic B-tree storing per-row extents and exact `f64` cumulative sums.
+    extents: RowExtentIndex,
     pub range: Range<usize>,
     pub before: f32,
     pub after: f32,
     pub(crate) before_f64: f64,
     pub(crate) after_f64: f64,
+    /// Authoritative list-local scroll camera origin (`f64`) recorded on `select` / `hold`.
+    pub(crate) camera_origin: f64,
+    /// Leading extent omitted from Taffy `pad_top` when rebased (`0.0` below threshold, else `before_f64`).
+    pub(crate) layout_origin: f64,
+    /// Trailing extent omitted from Taffy `pad_bottom` when rebased (`0.0` below threshold, else `after_f64`).
+    pub(crate) tail_omitted: f64,
     estimate: f32,
     /// Rows are built by index (`El::virtual_rows`, `El::virtual_cols`, `El::virtual_grid`),
     /// so a commit costs only the items it mounts.
@@ -145,6 +156,8 @@ pub(crate) struct Mounted {
     pinned_top: Option<f64>,
     before: f64,
     after: f64,
+    layout_origin: f64,
+    tail_omitted: f64,
     pad_start: f32,
     pad_end: f32,
     horizontal: bool,
@@ -159,6 +172,8 @@ impl Mounted {
             pinned_top: v.pinned_header.map(|h| f64::from(v.pad_top) + v.prefix(h)),
             before: v.before_f64,
             after: v.after_f64,
+            layout_origin: v.layout_origin,
+            tail_omitted: v.tail_omitted,
             pad_start: v.pad_start(),
             pad_end: v.pad_end(),
             horizontal: v.horizontal,
@@ -266,14 +281,15 @@ impl VirtualList {
         if self.keys.is_empty() {
             let (places, renamed) = Places::from_keys_deduping(&mut keys);
             if n > 0 { self.keys_fresh = true; self.held = false; }
-            self.finish_rekey(keys, places, vec![None; row_len], Vec::new(), Vec::new(), Vec::new(), vec![commit; n], vec![self.estimate; row_len]);
+            let extents = RowExtentIndex::with_gap(row_len, f64::from(self.estimate), f64::from(self.gap));
+            self.finish_rekey(keys, places, vec![None; row_len], Vec::new(), Vec::new(), Vec::new(), vec![commit; n], extents);
             return (None, renamed);
         }
         let mut places = Places::with_capacity(n);
         let (track_known, track_est, track_no_anchor) = (grid_cols == 0 && !self.known.is_empty(), grid_cols == 0 && !self.estimates.is_empty(), !self.row_no_anchor.is_empty());
-        let (mut born, mut heights, mut measured, mut known, mut estimates, mut row_no_anchor) = (
+        let (mut born, mut extents_builder, mut measured, mut known, mut estimates, mut row_no_anchor) = (
             Vec::with_capacity(n),
-            if grid_cols == 0 { Vec::with_capacity(n) } else { Vec::new() },
+            extent_index::ExtentBuilder::new(),
             if grid_cols == 0 { Vec::with_capacity(n) } else { Vec::new() },
             if track_known { Vec::with_capacity(n) } else { Vec::new() },
             if track_est { Vec::with_capacity(n) } else { Vec::new() },
@@ -285,16 +301,16 @@ impl VirtualList {
             let hash = Places::hash(key);
             if !places.insert_or_dup(&keys, key, hash, idx) { dups.push(idx); continue; }
             if !dups.is_empty() { continue; }
-            self.carry_row(idx, self.places.get_hashed(&self.keys, key, hash), commit, &mut born, &mut heights, &mut measured, track_known.then_some(&mut known), track_est.then_some(&mut estimates), track_no_anchor.then_some(&mut row_no_anchor), &mut all_existed, &mut same_order, &mut any_stayed);
+            self.carry_row(idx, self.places.get_hashed(&self.keys, key, hash), commit, &mut born, &mut extents_builder, &mut measured, track_known.then_some(&mut known), track_est.then_some(&mut estimates), track_no_anchor.then_some(&mut row_no_anchor), &mut all_existed, &mut same_order, &mut any_stayed);
         }
         let renamed = if dups.is_empty() {
             Vec::new()
         } else {
             let renamed = places.finish_deduping(&mut keys, &dups, Places::hash);
-            born.clear(); heights.clear(); measured.clear(); known.clear(); estimates.clear(); row_no_anchor.clear();
+            born.clear(); extents_builder.clear(); measured.clear(); known.clear(); estimates.clear(); row_no_anchor.clear();
             all_existed = n == self.keys.len(); same_order = all_existed; any_stayed = false;
             for (idx, key) in keys.iter().enumerate() {
-                self.carry_row(idx, self.index_of(key), commit, &mut born, &mut heights, &mut measured, track_known.then_some(&mut known), track_est.then_some(&mut estimates), track_no_anchor.then_some(&mut row_no_anchor), &mut all_existed, &mut same_order, &mut any_stayed);
+                self.carry_row(idx, self.index_of(key), commit, &mut born, &mut extents_builder, &mut measured, track_known.then_some(&mut known), track_est.then_some(&mut estimates), track_no_anchor.then_some(&mut row_no_anchor), &mut all_existed, &mut same_order, &mut any_stayed);
             }
             renamed
         };
@@ -314,20 +330,22 @@ impl VirtualList {
                 any_stayed
             };
         }
-        if grid_cols > 0 {
+        let extents = if grid_cols > 0 {
             measured = vec![None; row_len];
             known = Vec::new();
             estimates = Vec::new();
-            heights = vec![self.estimate; row_len];
-        }
-        self.finish_rekey(keys, places, measured, known, estimates, row_no_anchor, born, heights);
+            RowExtentIndex::with_gap(row_len, f64::from(self.estimate), f64::from(self.gap))
+        } else {
+            extents_builder.finish(f64::from(self.estimate), f64::from(self.gap))
+        };
+        self.finish_rekey(keys, places, measured, known, estimates, row_no_anchor, born, extents);
         (anchor, renamed)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn carry_row(
         &self, idx: usize, old: Option<usize>, commit: u64,
-        born: &mut Vec<u64>, heights: &mut Vec<f32>, measured: &mut Vec<Option<f32>>, known: Option<&mut Vec<Option<f32>>>, estimates: Option<&mut Vec<Option<f32>>>, row_no_anchor: Option<&mut Vec<bool>>,
+        born: &mut Vec<u64>, extents: &mut extent_index::ExtentBuilder, measured: &mut Vec<Option<f32>>, known: Option<&mut Vec<Option<f32>>>, estimates: Option<&mut Vec<Option<f32>>>, row_no_anchor: Option<&mut Vec<bool>>,
         all_existed: &mut bool, same_order: &mut bool, any_stayed: &mut bool,
     ) {
         match old {
@@ -336,7 +354,7 @@ impl VirtualList {
                 born.push(self.born[i]);
                 if self.grid_cols == 0 {
                     let (height, k, e) = (self.measured[i], self.known_height(i), self.row_estimate(i));
-                    heights.push(height.or(k).or(e).unwrap_or(self.estimate));
+                    extents.push(height.or(k).or(e).map(f64::from));
                     measured.push(height);
                     if let Some(ks) = known { ks.push(k); }
                     if let Some(es) = estimates { es.push(e); }
@@ -347,7 +365,7 @@ impl VirtualList {
                 *all_existed = false; *same_order = false;
                 born.push(commit);
                 if self.grid_cols == 0 {
-                    heights.push(self.estimate);
+                    extents.push(None);
                     measured.push(None);
                     if let Some(ks) = known { ks.push(None); }
                     if let Some(es) = estimates { es.push(None); }
@@ -358,10 +376,10 @@ impl VirtualList {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_rekey(&mut self, keys: Vec<String>, places: Places, measured: Vec<Option<f32>>, known: Vec<Option<f32>>, estimates: Vec<Option<f32>>, row_no_anchor: Vec<bool>, born: Vec<u64>, heights: Vec<f32>) {
+    fn finish_rekey(&mut self, keys: Vec<String>, places: Places, measured: Vec<Option<f32>>, known: Vec<Option<f32>>, estimates: Vec<Option<f32>>, row_no_anchor: Vec<bool>, born: Vec<u64>, extents: RowExtentIndex) {
         self.places = places; self.measured = measured; self.known = known; self.estimates = estimates; self.row_no_anchor = row_no_anchor; self.born = born;
-        self.keys = keys; self.row_heights = heights;
-        self.heights_cache.clear_stamp(); self.sums_stale.set(true); self.reported_visible = None;
+        self.keys = keys; self.extents = extents;
+        self.heights_cache.clear_stamp(); self.reported_visible = None;
         #[cfg(debug_assertions)]
         { self.append_only_fast = false; }
     }
@@ -374,21 +392,14 @@ impl VirtualList {
     pub fn set_estimate(&mut self, estimate: f32) {
         if estimate != self.estimate {
             self.estimate = estimate;
-            let mut changed = false;
-            for r in 0..self.row_heights.len() {
-                if self.measured[r].is_none() && self.known_height(r).is_none() && self.row_estimate(r).is_none() && self.row_heights[r] != estimate {
-                    self.row_heights[r] = estimate;
-                    changed = true;
-                }
-            }
-            if changed { self.sums_stale.set(true); }
+            self.extents.set_default_extent(f64::from(estimate));
         }
     }
 
     pub fn set_gap(&mut self, gap: f32) {
         if gap != self.gap {
             self.gap = gap;
-            self.sums_stale.set(true);
+            self.extents.set_gap(f64::from(gap));
         }
     }
 
@@ -473,14 +484,11 @@ impl VirtualList {
     pub fn set_height(&mut self, key: &str, height: f32) {
         let Some(i) = self.index_of(key) else { return };
         self.measured[i] = Some(height);
-        if self.row_heights[i] != height {
-            self.row_heights[i] = height;
-            self.sums_stale.set(true);
-        }
+        self.extents.set_extent(i, f64::from(height));
     }
 
     #[inline]
-    fn is_row_no_anchor(&self, index: usize) -> bool {
+    pub(super) fn is_row_no_anchor(&self, index: usize) -> bool {
         self.row_no_anchor.get(index).copied().unwrap_or(false)
     }
 
@@ -510,85 +518,68 @@ impl VirtualList {
         }
     }
 
-    fn sums(&self) -> Ref<'_, Vec<f64>> {
-        if self.sums_stale.replace(false) || self.sums.borrow().len() != self.row_heights.len() + 1 {
-            let mut sums = self.sums.borrow_mut();
-            sums.clear();
-            sums.push(0.0);
-            let (mut y, gap) = (0.0_f64, f64::from(self.gap));
-            for &h in &self.row_heights {
-                y += f64::from(h) + gap;
-                sums.push(y);
-            }
-        }
-        self.sums.borrow()
-    }
-
     pub fn prefix(&self, end: usize) -> f64 {
-        let sums = self.sums();
-        let rows = self.row_count();
-        let end = end.min(rows);
-        if end == 0 || end < rows { sums[end] } else { sums[end] - f64::from(self.gap) }
+        self.extents.offset_of(end)
     }
 
     /// The end of the first `end` rows (without the gap after row `end - 1`).
     pub fn row_end(&self, end: usize) -> f64 {
-        let end = end.min(self.row_count());
-        if end == 0 { 0.0 } else { self.sums()[end] - f64::from(self.gap) }
+        self.extents.row_end(end)
     }
 
     /// The first anchor-eligible item still visible at `offset`, among those `keep` accepts, and its row start.
     pub fn first_visible(&self, offset: f64, keep: impl Fn(&str) -> bool) -> Option<(String, f64)> {
         if self.no_anchor { return None; }
-        let (pad, gap) = (f64::from(self.pad_start()), f64::from(self.gap));
-        let sums = self.sums();
+        let pad = self.pad_start_f64();
         let rows = self.row_count();
-        let first_row = sums[1..].partition_point(|&s| pad + (s - gap) <= offset);
+        let first_row = self.extents.first_ending_after_with_pad(pad, offset);
         let cols = self.grid_cols.max(1);
         for r in first_row..rows {
             let lo = r * cols;
             let hi = (lo + cols).min(self.keys.len());
             if let Some(i) = (lo..hi).find(|&i| !self.is_row_no_anchor(i) && keep(&self.keys[i])) {
-                return Some((self.keys[i].clone(), pad + sums[r]));
+                return Some((self.keys[i].clone(), pad + self.prefix(r)));
             }
         }
         None
     }
 
     /// Like `first_visible`, stopping once rows start at or past `offset + self.viewport`.
-    fn first_visible_in_viewport(&self, offset: f64, keep: impl Fn(&str) -> bool) -> Option<(String, f64)> {
+    pub(super) fn first_visible_in_viewport(&self, offset: f64, keep: impl Fn(&str) -> bool) -> Option<(String, f64)> {
         if self.no_anchor { return None; }
-        let (pad, gap) = (f64::from(self.pad_start()), f64::from(self.gap));
-        let sums = self.sums();
+        let pad = self.pad_start_f64();
         let rows = self.row_count();
-        let first_row = sums[1..].partition_point(|&s| pad + (s - gap) <= offset);
+        let first_row = self.extents.first_ending_after_with_pad(pad, offset);
         let limit = offset + f64::from(self.viewport);
         let cols = self.grid_cols.max(1);
-        for r in (first_row..rows).take_while(|&r| pad + sums[r] < limit) {
+        for r in first_row..rows {
+            let row_start = pad + self.prefix(r);
+            if !(row_start < limit) { break; }
             let lo = r * cols;
             let hi = (lo + cols).min(self.keys.len());
             if let Some(i) = (lo..hi).find(|&i| !self.is_row_no_anchor(i) && keep(&self.keys[i])) {
-                return Some((self.keys[i].clone(), pad + sums[r]));
+                return Some((self.keys[i].clone(), row_start));
             }
         }
         None
     }
 
     /// Whether any visible item in the viewport satisfies `keep`, regardless of `no_anchor`.
-    fn any_visible_in_viewport(&self, offset: f64, keep: impl Fn(&str) -> bool) -> bool {
-        let (pad, gap) = (f64::from(self.pad_start()), f64::from(self.gap));
-        let sums = self.sums();
+    pub(super) fn any_visible_in_viewport(&self, offset: f64, keep: impl Fn(&str) -> bool) -> bool {
+        let pad = self.pad_start_f64();
         let rows = self.row_count();
-        let first_row = sums[1..].partition_point(|&s| pad + (s - gap) <= offset);
+        let first_row = self.extents.first_ending_after_with_pad(pad, offset);
         let limit = offset + f64::from(self.viewport);
         let cols = self.grid_cols.max(1);
-        (first_row..rows)
-            .take_while(|&r| pad + sums[r] < limit)
-            .any(|r| {
-                let lo = r * cols;
-                let hi = (lo + cols).min(self.keys.len());
-                (lo..hi).any(|i| keep(&self.keys[i]))
-            })
+        for r in first_row..rows {
+            if !(pad + self.prefix(r) < limit) { break; }
+            let lo = r * cols;
+            let hi = (lo + cols).min(self.keys.len());
+            if (lo..hi).any(|i| keep(&self.keys[i])) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The furthest the rows can scroll: their extent less the viewport.
@@ -599,23 +590,19 @@ impl VirtualList {
     /// The item index whose row span contains `pos_in_list` (points from the list's start,
     /// including `pad_start`), clamped to `0..keys.len()`. `None` when the list is empty.
     pub fn row_at(&self, pos_in_list: f64) -> Option<usize> {
-        let rows = self.row_count();
-        if rows == 0 { return None; }
-        let pad = f64::from(self.pad_start());
-        let sums = self.sums();
-        let idx = sums[1..].partition_point(|&s| pad + s <= pos_in_list).min(rows - 1);
+        if self.row_count() == 0 { return None; }
+        let (idx, _) = self.extents.index_at_offset_with_pad(self.pad_start_f64(), pos_in_list);
         Some((idx * self.grid_cols.max(1)).min(self.keys.len() - 1))
     }
 
     /// The item index range intersecting the scroll viewport (`offset .. offset + viewport`).
     pub fn visible_range(&self, offset: f64, pinned: bool) -> Range<usize> {
-        let rows = self.row_count();
-        if rows == 0 { return 0..0; }
-        let offset = if pinned { self.max_offset() } else { offset.clamp(0.0, self.max_offset()) };
-        let (pad, gap) = (f64::from(self.pad_start()), f64::from(self.gap));
-        let sums = self.sums();
-        let start = sums[1..].partition_point(|&s| pad + (s - gap) <= offset);
-        let end = sums[..rows].partition_point(|&s| pad + s < offset + f64::from(self.viewport)).max(start);
+        if self.row_count() == 0 { return 0..0; }
+        let max = self.max_offset();
+        let offset = if pinned { max } else { offset.clamp(0.0, max) };
+        let pad = self.pad_start_f64();
+        let start = self.extents.first_ending_after_with_pad(pad, offset);
+        let end = self.extents.first_starting_at_or_after_with_pad(pad, offset + f64::from(self.viewport)).max(start);
         self.item_range_of_rows(start..end)
     }
 
@@ -623,45 +610,43 @@ impl VirtualList {
     /// keys shown last commit), at most [`INDEXED_BUDGET`] of rows not among them mount per
     /// side beyond the viewport.
     pub fn select(&mut self, offset: f64, pinned: bool, budget: Option<&HashSet<String>>) {
-        let offset = if pinned { self.max_offset() } else { offset.min(self.max_offset()) };
-        let rows = self.row_count();
+        let max = self.max_offset();
+        let offset = if pinned { max } else { offset.min(max) };
+        self.camera_origin = offset;
         let cols = self.grid_cols.max(1);
-        let (pad, gap, vp) = (f64::from(self.pad_start()), f64::from(self.gap), f64::from(self.viewport));
+        let (pad, gap, vp, est) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.viewport), f64::from(self.estimate));
         let (start, end) = self.overscan(offset);
-        let (mut start, mut end) = {
-            let sums = self.sums();
-            if let Some(shown) = budget.filter(|_| !pinned) {
-                let row_mounted = |r: usize| {
-                    let first_k = r * cols;
-                    first_k < self.keys.len() && shown.contains(&self.keys[first_k])
-                };
-                // The viewport's own rows always mount; the overscan takes new rows up to a budget.
-                let first = sums[1..].partition_point(|&s| pad + (s - gap) <= offset).max(start);
-                let last = sums[..rows].partition_point(|&s| pad + s < offset + vp).max(first);
-                let budget = vp * f64::from(INDEXED_BUDGET.min(self.overscan_vp()));
-                let mut spent = 0.0_f64;
-                let mut from = first;
-                while from > start {
-                    let r = from - 1;
-                    if !row_mounted(r) {
-                        if spent >= budget { break; }
-                        spent += f64::from(self.row_heights[r]) + gap;
-                    }
-                    from = r;
+        let (mut start, mut end) = if let Some(shown) = budget.filter(|_| !pinned) {
+            let row_mounted = |r: usize| {
+                let first_k = r * cols;
+                first_k < self.keys.len() && shown.contains(&self.keys[first_k])
+            };
+            // The viewport's own rows always mount; the overscan takes new rows up to a budget.
+            let first = self.extents.first_ending_after_with_pad(pad, offset).max(start);
+            let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
+            let budget = vp * f64::from(INDEXED_BUDGET.min(self.overscan_vp()));
+            let mut spent = 0.0_f64;
+            let mut from = first;
+            while from > start {
+                let r = from - 1;
+                if !row_mounted(r) {
+                    if spent >= budget { break; }
+                    spent += self.extents.extent_of(r).unwrap_or(est) + gap;
                 }
-                let mut spent = 0.0_f64;
-                let mut to = last.min(end);
-                while to < end {
-                    if !row_mounted(to) {
-                        if spent >= budget { break; }
-                        spent += f64::from(self.row_heights[to]) + gap;
-                    }
-                    to += 1;
-                }
-                (from, to.max(from))
-            } else {
-                (start, end)
+                from = r;
             }
+            let mut spent = 0.0_f64;
+            let mut to = last.min(end);
+            while to < end {
+                if !row_mounted(to) {
+                    if spent >= budget { break; }
+                    spent += self.extents.extent_of(to).unwrap_or(est) + gap;
+                }
+                to += 1;
+            }
+            (from, to.max(from))
+        } else {
+            (start, end)
         };
         // Rows drawn in the viewport stay while motion still shows them where layout has moved
         // them out (rows below a fold gliding open), within an overscan of the window.
@@ -690,7 +675,9 @@ impl VirtualList {
     /// Keeps the items mounted now (clamped to the list), sets the anchor for `offset` as
     /// [`select`](Self::select) does, and re-derives the space before and after them.
     pub fn hold(&mut self, offset: f64, pinned: bool) {
-        let offset = if pinned { self.max_offset() } else { offset.min(self.max_offset()) };
+        let max = self.max_offset();
+        let offset = if pinned { max } else { offset.min(max) };
+        self.camera_origin = offset;
         let disable = pinned || self.passed || self.no_anchor;
         self.anchor_offset = (!disable).then_some(offset);
         self.anchor = if disable { None } else { self.anchor_at(offset) };
@@ -705,33 +692,37 @@ impl VirtualList {
         let (start, end) = (row_range.start.min(rows), row_range.end.max(row_range.start).min(rows));
         self.range = self.item_range_of_rows(start..end);
         self.before_f64 = self.prefix(start);
-        self.after_f64 = if start < end { total - self.row_end(end) } else { total - self.before_f64 };
+        self.after_f64 = if start < end { (total - self.row_end(end)).max(0.0) } else { (total - self.before_f64).max(0.0) };
         (self.before, self.after) = (self.before_f64 as f32, self.after_f64 as f32);
+        if self.should_rebase() {
+            self.layout_origin = self.before_f64;
+            self.tail_omitted = self.after_f64;
+        } else {
+            self.layout_origin = 0.0;
+            self.tail_omitted = 0.0;
+        }
         self.pinned_header = if self.uses_growth_rows() { self.compute_pinned_header() } else { None };
     }
 
     fn anchor_at(&self, offset: f64) -> Option<(String, f64)> {
         if self.no_anchor { return None; }
-        let pad = f64::from(self.pad_start());
+        let pad = self.pad_start_f64();
         let range = self.visible_range(offset, false);
-        let sums = self.sums();
         range.clone().find(|&i| !self.is_row_no_anchor(i) && self.measured[self.row_of_item(i)].is_some())
             .or_else(|| (!self.known.is_empty()).then(|| range.into_iter().find(|&i| !self.is_row_no_anchor(i) && self.known_height(self.row_of_item(i)).is_some())).flatten())
-            .map(|i| (self.keys[i].clone(), pad + sums[self.row_of_item(i)]))
+            .map(|i| (self.keys[i].clone(), pad + self.prefix(self.row_of_item(i))))
             .or_else(|| self.first_visible(offset, |_| true))
     }
 
     /// The rows within the overscan around `offset`: rows ending at or before its start go,
     /// rows starting before its end stay.
     fn overscan(&self, offset: f64) -> (usize, usize) {
-        let rows = self.row_count();
-        let (pad, gap, vp) = (f64::from(self.pad_start()), f64::from(self.gap), f64::from(self.viewport));
+        let (pad, vp) = (self.pad_start_f64(), f64::from(self.viewport));
         let overscan = f64::from(self.overscan_vp());
         let lo = offset - vp * overscan;
         let hi = offset + vp * (1.0 + overscan);
-        let sums = self.sums();
-        let start = sums[1..].partition_point(|&s| pad + (s - gap) <= lo);
-        (start, sums[..rows].partition_point(|&s| pad + s < hi))
+        let start = self.extents.first_ending_after_with_pad(pad, lo);
+        (start, self.extents.first_starting_at_or_after_with_pad(pad, hi))
     }
 
     /// How much mounted content lies outside the overscan around `offset`: rows that grew since
@@ -799,7 +790,13 @@ impl VirtualList {
 }
 
 #[cfg(test)]
+mod anchor_tests;
+
+#[cfg(test)]
 mod axis_tests;
+
+#[cfg(test)]
+mod extent_index_tests;
 
 #[cfg(test)]
 mod heights_tests;

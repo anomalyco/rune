@@ -237,7 +237,7 @@ fn collapse_container(
     let virtual_before = if virtuals.is_empty() {
         0.0
     } else {
-        virtuals.get(&parent.path).map_or(0.0, |v| v.before)
+        virtuals.get(&parent.path).map_or(0.0, crate::el::virtual_list::VirtualList::taffy_before)
     };
     Some(FlexCollapse { horizontal, reverse, virtual_before })
 }

@@ -65,7 +65,7 @@ fn unique_places_and_set_keys_avoid_duplicate_set_allocations() {
     assert_eq!(places.get(&keys, "row-0"), Some(0));
     assert_eq!(places.get(&keys, "row-9999"), Some(9_999));
 
-    // Empty -> N initial load: by_hash + born + heights + measured = 4 allocations (no sums build).
+    // Empty -> N initial load: by_hash + born + measured = 3 allocations (uniform RowExtentIndex allocates zero).
     let mut v = VirtualList { viewport: 600.0, ..Default::default() };
     v.set_estimate(24.0);
     let init_keys: Vec<String> = (0..10_000).map(|i| format!("a-{i}")).collect();
@@ -73,7 +73,7 @@ fn unique_places_and_set_keys_avoid_duplicate_set_allocations() {
     let anchor = v.set_keys(init_keys, 1, Some(0.0));
     let init_allocs = crate::tooling::test_alloc::allocs() - before;
     assert_eq!(anchor, None);
-    assert_eq!(init_allocs, 4, "initial load must allocate only by_hash, born, heights and measured");
+    assert_eq!(init_allocs, 3, "initial load must allocate only by_hash, born and measured (uniform RowExtentIndex is inline)");
     assert!(v.replaced_view());
 
     // Empty -> empty does zero allocations and leaves keys_fresh false.
@@ -85,14 +85,14 @@ fn unique_places_and_set_keys_avoid_duplicate_set_allocations() {
     assert!(renamed.is_empty());
     assert!(!empty.replaced_view());
 
-    // Disjoint rekey (column-count change): 4 allocations (no duplicate set, no sums rebuild).
+    // Disjoint rekey (column-count change): 3 allocations (no duplicate set, uniform RowExtentIndex is inline).
     let next_keys: Vec<String> = (0..10_000).map(|i| format!("b-{i}")).collect();
     let before = crate::tooling::test_alloc::allocs();
     let (anchor, renamed) = v.set_keys_deduping(next_keys, 2, Some(0.0), true);
     let rekey_allocs = crate::tooling::test_alloc::allocs() - before;
     assert_eq!(anchor, None);
     assert!(renamed.is_empty());
-    assert_eq!(rekey_allocs, 4, "disjoint rekey must allocate only by_hash, born, heights and measured");
+    assert_eq!(rekey_allocs, 3, "disjoint rekey must allocate only by_hash, born and measured (uniform RowExtentIndex is inline)");
     assert!(v.replaced_view());
 }
 

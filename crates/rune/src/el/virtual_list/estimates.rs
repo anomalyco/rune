@@ -71,12 +71,10 @@ impl VirtualList {
                 }
             }
             if self.known_height(r).is_none() {
-                let target = new_est.unwrap_or(self.estimate);
-                if self.row_heights[r] != target {
-                    self.row_heights[r] = target;
-                    self.sums_stale.set(true);
-                    heights_changed = true;
-                }
+                heights_changed |= match new_est {
+                    Some(est) => self.extents.set_extent(r, f64::from(est)),
+                    None => self.extents.clear_extent(r),
+                };
             }
         }
         if !any_est {
@@ -97,12 +95,8 @@ impl VirtualList {
             if old.is_some()
                 && self.measured.get(r).copied().flatten().is_none()
                 && self.known.get(r).copied().flatten().is_none()
-                && let Some(h) = self.row_heights.get_mut(r)
-                && *h != self.estimate
             {
-                *h = self.estimate;
-                self.sums_stale.set(true);
-                heights_changed = true;
+                heights_changed |= self.extents.clear_extent(r);
             }
         }
         heights_changed
@@ -132,10 +126,8 @@ impl VirtualList {
                 self.estimates.resize(rows, None);
             }
             self.estimates[r] = Some(est);
-            if self.known_height(r).is_none() && self.row_heights[r] != est {
-                self.row_heights[r] = est;
-                self.sums_stale.set(true);
-                heights_changed = true;
+            if self.known_height(r).is_none() {
+                heights_changed |= self.extents.set_extent(r, f64::from(est));
             }
         }
         heights_changed

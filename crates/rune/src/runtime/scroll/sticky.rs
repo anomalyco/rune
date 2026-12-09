@@ -228,13 +228,18 @@ fn target_shift(
                 && let Some(row_idx) = v.index_of(key)
                 && let Some(sec_end) = v.section_end(row_idx)
             {
-                let list_origin = f64::from(nodes[p].target[1] - st_y) - oy + (f64::from(nodes[p].inset[1]) - f64::from(v.before));
-                ((list_origin + v.prefix(row_idx)) as f32, (list_origin + sec_end) as f32)
+                let base = f64::from(nodes[p].target[1] - st_y) + f64::from(nodes[p].inset[1] - v.taffy_before());
+                ((base + (v.prefix(row_idx) - oy)) as f32, (base + (sec_end - oy)) as f32)
             } else {
                 (nodes[p].target[1] - st_y - oy_f32 + nodes[p].inset[1], nodes[p].target[3] - st_y - oy_f32 - nodes[p].inset[3])
             };
-            let top = nodes[a].target[1] - st_y - oy_f32;
-            let bottom = nodes[a].target[3] - st_y - oy_f32;
+            let origin = if nodes[p].virtual_list() {
+                virtuals.get(&nodes[p].path).map_or(0.0, |v| v.layout_origin)
+            } else {
+                0.0
+            };
+            let top = (f64::from(nodes[a].target[1] - st_y) + (origin - oy)) as f32;
+            let bottom = (f64::from(nodes[a].target[3] - st_y) + (origin - oy)) as f32;
             let frame = [0.0, band_h, box_top, box_bottom, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY];
             total[1] += shift(edge, if tail { inset - (bottom - top) } else { inset }, [top, bottom, 0.0, 0.0], frame);
         }
@@ -450,9 +455,9 @@ impl RuntimeCore {
             && let Some(row_idx) = v.index_of(key)
             && let Some(sec_end) = v.section_end(row_idx)
         {
-            let list_origin = f64::from(self.scroll.sticky_frame[p][2]) - 2.0 * f64::from(v.before);
-            frame[2] = (list_origin + v.prefix(row_idx)) as f32;
-            frame[3] = (list_origin + sec_end) as f32;
+            let base = f64::from(self.scroll.sticky_frame[p][2] - v.taffy_before());
+            frame[2] = (base + (v.prefix(row_idx) - v.before_f64)) as f32;
+            frame[3] = (base + (sec_end - v.before_f64)) as f32;
         }
         let mut ancestor = n.parent;
         let mut viewport = None;

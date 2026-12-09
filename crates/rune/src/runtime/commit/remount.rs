@@ -163,7 +163,7 @@ impl Measurement<'_> {
                 .then(|| self.memo.flattened_lists.get(&rows.id.get()))
                 .flatten()
                 .map(|f| (rows.id.get(), f.inherited, f.hover_within.clone()));
-            let pinned_top = v.pinned_header.map_or(0.0, |h| (f64::from(v.pad_top) + v.prefix(h)) as f32);
+            let pinned_top = v.pinned_header.map_or(0.0, |h| v.pad_top + (v.prefix(h) - v.layout_origin) as f32);
             plans.push(Plan::List(ListPlan {
                 path: path.clone(),
                 old_list_idx,
@@ -171,8 +171,8 @@ impl Measurement<'_> {
                 range: v.range.clone(),
                 pinned_header: v.pinned_header,
                 pinned_top,
-                pad_start: v.pad_start() + v.before,
-                pad_end: v.pad_end() + v.after,
+                pad_start: v.pad_start() + v.taffy_before(),
+                pad_end: v.pad_end() + v.taffy_after(),
                 horizontal,
                 mounted_rows,
                 focused,

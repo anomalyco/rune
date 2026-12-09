@@ -300,6 +300,9 @@ fn own_key_with(
 ) -> u64 {
     let mut h = rune_motion::Fx::default();
     bits(&mut h, &[rt.paint.row_dy[i], rt.paint.row_h[i], rt.paint.row_mask[i]]);
+    if rt.tree.nodes[i].virtual_list() {
+        h.write_u64(rt.virtual_growth_origin(i).to_bits());
+    }
     let dissolve = has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
     let additive_parent = has_dissolve
         && rt.tree.nodes[i]

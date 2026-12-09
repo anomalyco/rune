@@ -6,7 +6,7 @@ use crate::runtime::scroll_mode::{self as mode, Event as ModeEvent};
 
 /// How a keyed scroll request anchors its target within the viewport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScrollAnchor {
+pub(crate) enum ScrollKeyAnchor {
     None,
     /// Place the target's top `y` points below the viewport's top (`Tx::scroll_key_to`).
     Top,
@@ -20,11 +20,11 @@ pub(crate) enum ScrollAnchor {
 #[derive(Clone, Debug)]
 pub(crate) struct ScrollRequest {
     pub key: String,
-    pub x: Option<f32>,
-    pub y: Option<f32>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
     /// The spring it glides on, or None to jump.
     pub glide: Option<Spring>,
-    pub anchor: ScrollAnchor,
+    pub anchor: ScrollKeyAnchor,
     pub source: crate::ScrollSource,
     /// True for hand-driven glides (`Tx::scroll_to_with_hand` or `ScrollGlide::hand(true)`):
     /// releases hover hold, cancels any held press in the scrolled viewport, and reports
@@ -38,13 +38,13 @@ pub(crate) struct ScrollRequest {
 impl ScrollRequest {
     /// A request to move the viewport keyed `key` to `(x, y)` points in, at once and from an
     /// app: no glide, no anchor and not by hand.
-    pub(crate) fn to(key: impl Into<String>, x: Option<f32>, y: Option<f32>) -> Self {
+    pub(crate) fn to(key: impl Into<String>, x: Option<f64>, y: Option<f64>) -> Self {
         Self {
             key: key.into(),
             x,
             y,
             glide: None,
-            anchor: ScrollAnchor::None,
+            anchor: ScrollKeyAnchor::None,
             source: crate::ScrollSource::Programmatic,
             hand: false,
             pre_jump: true,
@@ -78,7 +78,7 @@ impl ScrollRequest {
 
     /// A request placing an element at `at` points below the viewport's top rather than moving
     /// to an offset (`Tx::scroll_key_to`, `Tx::scroll_key_center_at`).
-    pub(crate) fn anchored(key: impl Into<String>, at: f32, anchor: ScrollAnchor) -> Self {
+    pub(crate) fn anchored(key: impl Into<String>, at: f64, anchor: ScrollKeyAnchor) -> Self {
         Self {
             key: key.into(),
             x: None,
@@ -151,7 +151,7 @@ impl RuntimeCore {
         let mut hand_moved: Vec<NodeId> = Vec::new();
         for r in requests {
             any_hand |= r.hand;
-            if r.anchor != ScrollAnchor::None {
+            if r.anchor != ScrollKeyAnchor::None {
                 let Some((i, raw_to)) = self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor) else { continue };
                 let max = self.scroll.scrolls.get(&self.tree.nodes[i].id).map_or(0.0, |st| st.max);
                 let to = self.snap_offset_target(i, false, raw_to, max);
@@ -166,8 +166,8 @@ impl RuntimeCore {
             if r.y.is_some() && axes.y() { self.interrupt_scroll_coast(Some((id, false))); }
             let (view_w, view_h) = (f64::from(self.tree.nodes[i].local.w), f64::from(self.tree.nodes[i].local.h));
             let Some((max_x, max_y)) = self.scroll.scrolls.get(&id).map(|st| (st.x.max, st.max)) else { continue };
-            let snap_x = r.x.filter(|_| axes.x()).map(|x| self.snap_offset_target(i, true, f64::from(x).max(0.0), max_x));
-            let snap_y = r.y.filter(|_| axes.y()).map(|y| self.snap_offset_target(i, false, f64::from(y).max(0.0), max_y));
+            let snap_x = r.x.filter(|_| axes.x()).map(|x| self.snap_offset_target(i, true, x.max(0.0), max_x));
+            let snap_y = r.y.filter(|_| axes.y()).map(|y| self.snap_offset_target(i, false, y.max(0.0), max_y));
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let glide = r.glide.filter(|_| animate);
             if glide.is_some() { st.spring = glide; }
@@ -255,24 +255,24 @@ impl RuntimeCore {
     /// vertical midpoint), before clamping.
     /// A virtual row not mounted yet stands where its list's estimates put it: the jump there
     /// mounts it, and is placed again from its laid-out geometry once it has (`scroll_to_offsets`).
-    fn anchor_offset(&self, key: &str, at: f32, mode: ScrollAnchor) -> Option<(usize, f64)> {
+    fn anchor_offset(&self, key: &str, at: f64, mode: ScrollKeyAnchor) -> Option<(usize, f64)> {
         let found = |scope: Option<&str>, key: &str| {
             self.live_named(scope, key)
                 .map(|i| {
                     let y0 = self.tree.nodes[i].target[1];
                     let y = match mode {
-                        ScrollAnchor::CenterSnapped => y0 + self.tree.nodes[i].local.h * 0.5,
+                        ScrollKeyAnchor::CenterSnapped => y0 + self.tree.nodes[i].local.h * 0.5,
                         _ => y0,
                     };
                     (i, y)
                 })
                 .or_else(|| {
                     let (i, [_, y0, _, y1]) = match mode {
-                        ScrollAnchor::CenterSnapped => self.highlight_inline_target_in(&self.tree.nodes, scope, key)?,
+                        ScrollKeyAnchor::CenterSnapped => self.highlight_inline_target_in(&self.tree.nodes, scope, key)?,
                         _ => self.highlight_target_in(&self.tree.nodes, scope, key)?,
                     };
                     let y = match mode {
-                        ScrollAnchor::CenterSnapped => (y0 + y1) * 0.5,
+                        ScrollKeyAnchor::CenterSnapped => (y0 + y1) * 0.5,
                         _ => y0,
                     };
                     (!self.subtree_exiting(i)).then_some((i, y))
@@ -284,9 +284,10 @@ impl RuntimeCore {
         });
         if let Some((i, y)) = target {
             let v = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.y())?;
-            let raw = f64::from(y - self.tree.nodes[v].target[1] - at).max(0.0);
+            let origin = self.virtual_layout_origin_between(i, v);
+            let raw = (f64::from(y - self.tree.nodes[v].target[1]) + origin - at).max(0.0);
             let to = match mode {
-                ScrollAnchor::CenterSnapped => {
+                ScrollKeyAnchor::CenterSnapped => {
                     let s = f64::from(self.env.scale).max(1.0);
                     (raw * s).round() / s
                 }
@@ -299,10 +300,10 @@ impl RuntimeCore {
         let (list, index) = self.resolve_virtual_row(None, key)?;
         let v = *self.tree.node_index.get(self.tree.path_ids.get(&list.scroll_path)?)?;
         let mid = match mode {
-            ScrollAnchor::CenterSnapped => list.height(&list.keys[index]) * 0.5,
+            ScrollKeyAnchor::CenterSnapped => list.item_extent_f64(index) * 0.5,
             _ => 0.0,
         };
-        Some((v, (f64::from(list.top) + f64::from(list.pad_top) + list.prefix(index) + f64::from(mid) - f64::from(at)).max(0.0)))
+        Some((v, (f64::from(list.top) + f64::from(list.pad_top) + list.prefix(index) + mid - at).max(0.0)))
     }
 
     /// Picks the target vertical scroll container for a system "scroll to top" gesture (such as
@@ -385,8 +386,12 @@ impl RuntimeCore {
         let moving = stack.moving || !stack.closing.is_empty();
         let path = &self.tree.nodes[i].path;
         let owned = self.scroll.requests.owns(path);
-        let bottom = self.scroll_children(i).map(|k| self.tree.nodes[k].target[3]).reduce(f32::max).unwrap_or(self.tree.nodes[c].target[3]);
-        let end = f64::from(bottom - self.tree.nodes[i].target[3]).max(0.0);
+        let view_bottom = self.tree.nodes[i].target[3];
+        let end = self.scroll_children(i)
+            .map(|k| f64::from(self.tree.nodes[k].target[3] - view_bottom) + self.virtual_omitted_under(k, path))
+            .reduce(f64::max)
+            .unwrap_or_else(|| f64::from(self.tree.nodes[c].target[3] - view_bottom) + self.virtual_omitted_under(c, path))
+            .max(0.0);
         let held = self.reduced_motion || owned;
         let st = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id)?;
         let _ = mode::step(&mut st.mode, ModeEvent::Growth { moving });
@@ -660,6 +665,20 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn step_nudges(&mut self) -> Option<f64> {
         self.scroll.step_nudges(self.clock)
+    }
+
+    /// Wide `f64` `(x, y)` scroll offset for viewport `key` (or nearest enclosing viewport).
+    pub fn scroll_offset_f64(&self, key: &str) -> Option<(f64, f64)> {
+        let i = self.scroll_viewport_on(key, true, true)?;
+        let st = self.scroll.scrolls.get(&self.tree.nodes[i].id)?;
+        Some((st.x.offset, st.offset))
+    }
+
+    /// Wide `f64` `(max_x, max_y)` scroll range for viewport `key` (or nearest enclosing viewport).
+    pub fn scroll_max_f64(&self, key: &str) -> Option<(f64, f64)> {
+        let i = self.scroll_viewport_on(key, true, true)?;
+        let st = self.scroll.scrolls.get(&self.tree.nodes[i].id)?;
+        Some((st.x.max, st.max))
     }
 }
 

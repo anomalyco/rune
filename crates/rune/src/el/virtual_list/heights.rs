@@ -368,15 +368,6 @@ impl VirtualList {
         self.estimates.get(row).copied().flatten()
     }
 
-    /// Effective fallback extent for an unmeasured row: authoritative `known` height, then
-    /// per-row `estimates`, then uniform `self.estimate`.
-    #[inline]
-    pub(super) fn fallback_height(&self, row: usize) -> f32 {
-        self.known_height(row)
-            .or_else(|| self.row_estimate(row))
-            .unwrap_or(self.estimate)
-    }
-
     /// Whether at least one row currently has an app-supplied known height
     /// (`El::virtual_row_heights`). Unmeasured estimates (`El::virtual_row_estimates`) do not
     /// count as known heights.
@@ -554,19 +545,14 @@ impl VirtualList {
         if clear_known {
             self.known.clear();
             self.estimates = Vec::new();
+            self.measured.fill(None);
+            self.extents.reset_all_to_default();
+            return;
         }
-        let mut changed = false;
-        for r in 0..self.row_heights.len() {
-            if self.measured[r].take().is_some() || clear_known {
-                let fallback = self.fallback_height(r);
-                if self.row_heights[r] != fallback {
-                    self.row_heights[r] = fallback;
-                    changed = true;
-                }
+        for r in 0..self.measured.len() {
+            if self.measured[r].take().is_some() {
+                self.sync_row_extent(r);
             }
-        }
-        if changed {
-            self.sums_stale.set(true);
         }
     }
 
@@ -577,21 +563,13 @@ impl VirtualList {
         self.heights_cache.measured_env_mixed = false;
         let mounted_rows = self.mounted_row_range();
         let pinned_row = self.pinned_header.map(|h| self.row_of_item(h));
-        let mut changed = false;
-        for r in 0..self.row_heights.len() {
+        for r in 0..self.measured.len() {
             if mounted_rows.contains(&r) || pinned_row == Some(r) {
                 continue;
             }
             if self.measured[r].take().is_some() {
-                let fallback = self.fallback_height(r);
-                if self.row_heights[r] != fallback {
-                    self.row_heights[r] = fallback;
-                    changed = true;
-                }
+                self.sync_row_extent(r);
             }
-        }
-        if changed {
-            self.sums_stale.set(true);
         }
     }
 
@@ -646,22 +624,14 @@ impl VirtualList {
             match new_h {
                 Some(h) => {
                     self.measured[r] = None;
-                    if self.row_heights[r] != h {
-                        self.row_heights[r] = h;
-                        self.sums_stale.set(true);
-                    }
+                    self.extents.set_extent(r, f64::from(h));
                 }
                 None => {
                     if self.measured[r].is_none() {
-                        let est = self.row_estimate(r);
-                        if est.is_none() {
+                        if self.row_estimate(r).is_none() {
                             self.heights_cache.estimates.clear_stamp();
                         }
-                        let fallback = est.unwrap_or(self.estimate);
-                        if self.row_heights[r] != fallback {
-                            self.row_heights[r] = fallback;
-                            self.sums_stale.set(true);
-                        }
+                        self.sync_row_extent(r);
                     }
                 }
             }
@@ -680,21 +650,14 @@ impl VirtualList {
             return false;
         }
         let mut changed = false;
-        for (r, old) in self.known.drain(..).enumerate() {
+        for (r, old) in std::mem::take(&mut self.known).into_iter().enumerate() {
             if old.is_some() {
                 changed = true;
                 if self.measured.get(r).copied().flatten().is_none() {
-                    let est = self.estimates.get(r).copied().flatten();
-                    if est.is_none() {
+                    if self.estimates.get(r).copied().flatten().is_none() {
                         self.heights_cache.estimates.clear_stamp();
                     }
-                    let fallback = est.unwrap_or(self.estimate);
-                    if let Some(h) = self.row_heights.get_mut(r)
-                        && *h != fallback
-                    {
-                        *h = fallback;
-                        self.sums_stale.set(true);
-                    }
+                    self.sync_row_extent(r);
                 }
             }
         }
@@ -724,10 +687,7 @@ impl VirtualList {
             }
             self.known[r] = Some(h);
             self.measured[r] = None;
-            if self.row_heights[r] != h {
-                self.row_heights[r] = h;
-                self.sums_stale.set(true);
-            }
+            self.extents.set_extent(r, f64::from(h));
         }
         changed
     }
