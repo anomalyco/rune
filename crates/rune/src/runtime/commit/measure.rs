@@ -93,7 +93,6 @@ struct ViewMeasured {
     nodes: Vec<Node>,
     pending: Vec<memo_reuse::PendingFlat>,
     reused: Vec<memo_reuse::ReusedSpan>,
-    taken: Vec<(u32, u32)>,
     above_fit_styles: Vec<(usize, CompactStyle)>,
 }
 
@@ -406,7 +405,7 @@ impl Measurement<'_> {
     }
 
     pub(in crate::runtime) fn finish_from(mut self, text: &mut TextSystem, tx: &Tx, mut passes: usize) -> Measured {
-        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, taken: taken_paths, above_fit_styles } = loop {
+        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles } = loop {
             passes += 1;
             self.pass = Pass::of(passes);
             self.abandon_build_staging();
@@ -414,14 +413,12 @@ impl Measurement<'_> {
             // an unbounded retry loop. Normal transcripts need one pass.
             let mut vm = self.measure_view(text, tx, self.pass.forced());
             if !self.measure_virtuals(&vm.nodes, tx.commit.pins_bottom(), Some(tx)) { break vm; }
-            memo_reuse::restore_moved_nodes(self.nodes, &mut vm.nodes, &vm.reused, &vm.taken);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut vm.nodes, &vm.reused);
             vm.nodes.clear();
             *self.spare_nodes = vm.nodes;
             vm.reused.clear();
-            vm.taken.clear();
             self.memo.pending_scratch = vm.pending;
             self.memo.reused_scratch = vm.reused;
-            self.memo.taken_paths_scratch = vm.taken;
             *self.layout = vm.layout;
         };
         // Exiting virtual subtrees still use their origin and measured extent while
@@ -444,7 +441,6 @@ impl Measurement<'_> {
             layout_reads: self.layout_reads,
             memo_flattened: Some(memo_pending),
             memo_reused,
-            taken_paths,
             selection: Vec::new(),
             above_fit_styles,
             retained_rebuilt: 0,
@@ -587,13 +583,11 @@ impl Measurement<'_> {
             // Root constraints are part of the retained style, not a dirty write after flattening.
             // A window that fits its content lays the root out at its natural height.
             relayout::apply_root_sizing(&mut root.style, self.viewport, self.content_sizing, self.content_limits);
-            let (mut pending, mut reused, mut taken_paths, root_id, missed_virtual_memo) = {
+            let (mut pending, mut reused, root_id, missed_virtual_memo) = {
                 let mut pending = std::mem::take(&mut self.memo.pending_scratch);
                 pending.clear();
                 let mut reused = std::mem::take(&mut self.memo.reused_scratch);
                 reused.clear();
-                let mut taken_paths = std::mem::take(&mut self.memo.taken_paths_scratch);
-                taken_paths.clear();
                 let mut path_buf = std::mem::take(&mut self.memo.path_scratch);
                 path_buf.clear();
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
@@ -606,7 +600,6 @@ impl Measurement<'_> {
                     committed_lists: &self.memo.flattened_lists,
                     pending,
                     reused,
-                    taken_paths,
                     path_ids: &mut *self.path_ids,
                     next_id: &mut *self.next_id,
                     foreground: self.defaults.foreground,
@@ -619,25 +612,23 @@ impl Measurement<'_> {
                     flatten::Place::root(),
                     &mut flatten::FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, nodes: &mut nodes, scale, memo_ctx: &mut memo_ctx },
                 );
-                let (pending, reused, taken_paths, missed) = (memo_ctx.pending, memo_ctx.reused, memo_ctx.taken_paths, memo_ctx.missed_virtual_memo);
+                let (pending, reused, missed) = (memo_ctx.pending, memo_ctx.reused, memo_ctx.missed_virtual_memo);
                 path_buf.clear();
                 self.memo.path_scratch = path_buf;
-                (pending, reused, taken_paths, root_id, missed)
+                (pending, reused, root_id, missed)
             };
             if missed_virtual_memo && keep_windows {
                 // A memo placeholder that `keeps_windows` left unexpanded wasn't reused during
                 // flattening (e.g. inherited flatten state, pixel aspect or Taffy reuse changed),
                 // so its virtual lists stayed empty. Restore moved nodes and expand once.
                 taffy.finish_flatten();
-                memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, &taken_paths);
+                memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
                 nodes.clear();
                 *self.spare_nodes = nodes;
                 pending.clear();
                 reused.clear();
-                taken_paths.clear();
                 self.memo.pending_scratch = pending;
                 self.memo.reused_scratch = reused;
-                self.memo.taken_paths_scratch = taken_paths;
                 *self.layout = taffy;
                 self.abandon_build_staging();
                 keep_windows = false;
@@ -654,7 +645,7 @@ impl Measurement<'_> {
             if self.committing { release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts); }
             taffy.finish_flatten();
             let (taffy, nodes, above_fit_styles) = self.solve(text, taffy, root_id, nodes, &reused);
-            break ViewMeasured { layout: taffy, nodes, pending, reused, taken: taken_paths, above_fit_styles };
+            break ViewMeasured { layout: taffy, nodes, pending, reused, above_fit_styles };
         }
     }
 }

@@ -540,7 +540,6 @@ impl Measurement<'_> {
                     committed_lists: &empty_committed,
                     pending,
                     reused,
-                    taken_paths: Vec::new(),
                     path_ids: &mut *self.path_ids,
                     next_id: &mut *self.next_id,
                     foreground: self.defaults.foreground,
@@ -674,7 +673,7 @@ impl Measurement<'_> {
         }
 
         if !bounds_ok {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, &[]);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
@@ -720,7 +719,6 @@ impl Measurement<'_> {
             layout_reads: self.layout_reads,
             memo_flattened: Some(pending),
             memo_reused: reused,
-            taken_paths: Vec::new(),
             selection: Vec::new(),
             above_fit_styles,
             retained_rebuilt,

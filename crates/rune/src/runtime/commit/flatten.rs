@@ -20,7 +20,6 @@ use super::path::push_usize;
 #[inline]
 fn resolve_path_and_id(
     path_buf: &str,
-    _new_idx: usize,
     memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
 ) -> (types::NodePath, NodeId) {
     let old_limit = memo_ctx.old_present_len.min(memo_ctx.old_nodes.len());
@@ -491,7 +490,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         None
     };
     let me = t.nodes.len();
-    let (path, id) = resolve_path_and_id(t.path_buf, me, t.memo_ctx);
+    let (path, id) = resolve_path_and_id(t.path_buf, t.memo_ctx);
     let motion = el_ref.cold.motion.or_else(|| portal_meta.and_then(|m| m.owner_motion)).unwrap_or(motion);
     let parent_is_stack = parent.is_some_and(|p| t.nodes[p].growth.is_some());
     let flags = el_ref.flags;

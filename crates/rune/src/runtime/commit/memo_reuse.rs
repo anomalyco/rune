@@ -213,7 +213,6 @@ pub(in crate::runtime) struct MemoFlattenCtx<'a> {
     pub(in crate::runtime) committed_lists: &'a HashMap<u64, FlattenedMemo>,
     pub(in crate::runtime) pending: Vec<PendingFlat>,
     pub(in crate::runtime) reused: Vec<ReusedSpan>,
-    pub(in crate::runtime) taken_paths: Vec<(u32, u32)>,
     pub(in crate::runtime) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     pub(in crate::runtime) next_id: &'a mut u64,
     /// What text, icons and text fields without their own colour draw in (`Cx::foreground`).
@@ -515,17 +514,13 @@ pub(in crate::runtime) fn try_reuse_virtual_list(
     reuse_flattened_slice(flat, false, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx)
 }
 
-/// Puts `moved` slices and individually taken paths back into `old_nodes` with their pre-pass
-/// geometry and flags before a virtual-window retry or a layout-read, focus or caret re-measure.
+/// Puts `moved` slices back into `old_nodes` with their pre-pass geometry and flags before a
+/// virtual-window retry or a layout-read, focus or caret re-measure.
 pub(in crate::runtime) fn restore_moved_nodes(
     old_nodes: &mut [Node],
     nodes: &mut [Node],
     reused: &[ReusedSpan],
-    taken_paths: &[(u32, u32)],
 ) {
-    for &(oi, ni) in taken_paths {
-        old_nodes[oi as usize].path = std::mem::take(&mut nodes[ni as usize].path);
-    }
     for span in reused.iter().filter(|s| s.moved || s.same_path) {
         for k in 0..span.len {
             let stub = &old_nodes[span.old_start + k];
@@ -557,11 +552,8 @@ impl crate::memo::MemoCache {
         present_len: usize,
         pending: Option<Vec<PendingFlat>>,
         mut reused: Vec<ReusedSpan>,
-        mut taken_paths: Vec<(u32, u32)>,
     ) {
         self.present_len = present_len;
-        taken_paths.clear();
-        self.taken_paths_scratch = taken_paths;
         let Some(mut pending) = pending else {
             reused.clear();
             self.reused_scratch = reused;

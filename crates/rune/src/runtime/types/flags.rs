@@ -1,6 +1,6 @@
 //! Bit-packed boolean and small-enum flags on [`super::Node`].
 //!
-//! Packs 22 single-byte fields into one `u32` (30 of 32 bits used) so `Node` stays packed in
+//! Packs 24 single-byte fields into one `u32` (30 of 32 bits used) so `Node` stays packed in
 //! 192 bytes (three 64-byte cache lines) without extra heap indirection.
 
 use super::RowLayout;

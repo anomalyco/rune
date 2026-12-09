@@ -125,6 +125,7 @@ pub(in crate::runtime) fn clear_old_nodes(
                 debug_assert!(
                     stub.is_moved_stub()
                         && stub.path.is_empty()
+                        && stub.path.as_rc().is_none()
                         && stub.key.is_none()
                         && stub.text().is_none()
                         && stub.text_layout().is_none()

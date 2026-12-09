@@ -192,7 +192,7 @@ impl RuntimeCore {
         })?;
         let boxes = self.field_selection_boxes_of(nodes, i);
         if boxes.is_empty() { return None; }
-        Some((Rc::clone(nodes[i].path.as_rc()), boxes.into()))
+        Some((nodes[i].path.to_rc(), boxes.into()))
     }
 
     /// Selection line boxes of focused non-secure text field `i` in `nodes`.

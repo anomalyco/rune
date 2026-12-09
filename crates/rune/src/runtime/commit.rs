@@ -584,7 +584,7 @@ impl CommitState {
         mut measured: Measured,
         retained_reason: crate::memo::retained::RetainedFallbackReason,
     ) {
-        memo_reuse::restore_moved_nodes(old_nodes, &mut measured.nodes, &measured.memo_reused, &measured.taken_paths);
+        memo_reuse::restore_moved_nodes(old_nodes, &mut measured.nodes, &measured.memo_reused);
         measured.nodes.clear();
         *spare_nodes = measured.nodes;
         if let Some(mut pending) = measured.memo_flattened {
@@ -593,8 +593,6 @@ impl CommitState {
         }
         measured.memo_reused.clear();
         self.memo.reused_scratch = measured.memo_reused;
-        measured.taken_paths.clear();
-        self.memo.taken_paths_scratch = measured.taken_paths;
         self.recent_virtuals.rollback_probes(&mut self.virtuals);
         self.virtual_items.clear_staged();
         self.retained.clear_staged();
@@ -731,7 +729,6 @@ pub(super) struct Measured {
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
     pub(super) memo_reused: Vec<memo_reuse::ReusedSpan>,
-    pub(super) taken_paths: Vec<(u32, u32)>,
     /// The selection as the measure began, before reused `memo` subtrees left the last
     /// commit's nodes.
     pub(super) selection: Vec<layout_read::SelectedRange>,

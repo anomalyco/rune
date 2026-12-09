@@ -336,7 +336,7 @@ impl Measurement<'_> {
         }
         let (layout, mut nodes, above_fit_styles) = self.solve(text, taffy, root, nodes, &reused);
         if self.measure_virtuals(&nodes, false, Some(tx)) || self.windows_move() {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, &[]);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
             reused.clear();
             self.memo.reused_scratch = reused;
             nodes.clear();
@@ -364,7 +364,6 @@ impl Measurement<'_> {
             layout_reads: self.layout_reads,
             memo_flattened: None,
             memo_reused: reused,
-            taken_paths: Vec::new(),
             selection: Vec::new(),
             above_fit_styles,
             retained_rebuilt: 0,

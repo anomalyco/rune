@@ -228,29 +228,32 @@ impl TreeState {
     }
 
     /// Retained heap bytes of the node arenas, shared `Rc<str>` path strings (counted once across
-    /// `path_ids` and `nodes`), per-text boxes, and id/path/key lookup tables.
+    /// `path_ids` and `nodes`), per-text and cold boxes, and id/path/key lookup tables.
     pub(in crate::runtime) fn retained_bytes(&self) -> usize {
         let rc_hdr = 2 * size_of::<usize>();
-        let path_bytes: usize = self
+        let mut path_bytes: usize = self
             .path_ids
             .keys()
+            .filter(|p| !p.is_empty())
             .map(|p| rc_hdr + p.len())
-            .sum::<usize>()
-            + self
-                .nodes
-                .iter()
-                .filter(|n| !n.path.is_empty() && n.path.strong_count() == 1)
-                .map(|n| rc_hdr + n.path.len())
-                .sum::<usize>();
-        let text_box_bytes = self
-            .nodes
-            .iter()
-            .filter(|n| n.has_text())
-            .count()
-            * size_of::<NodeText>();
+            .sum();
+        let mut text_box_bytes = 0usize;
+        let mut cold_box_bytes = 0usize;
+        for n in &self.nodes {
+            if !n.path.is_empty() && n.path.strong_count() == 1 {
+                path_bytes += rc_hdr + n.path.len();
+            }
+            if n.has_text() {
+                text_box_bytes += size_of::<NodeText>();
+            }
+            if n.cold.get().is_some() {
+                cold_box_bytes += size_of::<NodeCold>();
+            }
+        }
         (self.nodes.capacity() + self.spare_nodes.capacity()) * size_of::<Node>()
             + path_bytes
             + text_box_bytes
+            + cold_box_bytes
             + self.node_index.retained_bytes()
             + self.path_ids.capacity() * size_of::<(NodePath, NodeId)>()
             + self.key_index.retained_bytes()

@@ -214,7 +214,6 @@ impl EmitCtx<'_> {
             committed_lists: self.empty_committed,
             pending: std::mem::take(&mut self.pending),
             reused: std::mem::take(&mut self.reused),
-            taken_paths: Vec::new(),
             path_ids: &mut *self.path_ids,
             next_id: &mut *self.next_id,
             foreground: self.foreground,

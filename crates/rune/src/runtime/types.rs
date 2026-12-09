@@ -237,8 +237,6 @@ pub(crate) struct Node {
 // Keep `Node` packed within three 64-byte cache lines on 64-bit since every window holds two
 // ping-pong `Vec<Node>` buffers (`nodes` and `spare_nodes`).
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Node>() <= 192);
-#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Node>() == 192);
 
 impl std::ops::Deref for Node {
@@ -451,8 +449,6 @@ impl Node {
     pub(crate) fn epoch(&self) -> u32 {
         self.epoch
     }
-
-
 
     #[inline]
     pub(crate) fn has_live_range(&self) -> bool {

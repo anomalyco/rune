@@ -2,47 +2,55 @@
 //! 4-byte optional parent indices, and boxed per-text-node layout state.
 
 use std::borrow::Borrow;
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::rc::Rc;
 
 use crate::el::TextSpec;
 
-thread_local! {
-    static EMPTY_PATH: Rc<str> = Rc::from("");
-}
-
 /// Reference-counted immutable node path (`16 B` inline), shared between `Node::path` and
-/// `TreeState::path_ids` so each path string lives in a single heap allocation.
+/// `TreeState::path_ids` so each non-empty path string lives in a single heap allocation.
+///
+/// Empty paths (including `Node::moved_stub`) are stored as `None`, holding zero heap
+/// allocations and zero reference counts.
 #[repr(transparent)]
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct NodePath(Rc<str>);
+#[derive(Clone)]
+pub(crate) struct NodePath(Option<Rc<str>>);
+
+const _: () = assert!(std::mem::size_of::<NodePath>() == std::mem::size_of::<Rc<str>>());
 
 impl NodePath {
-    /// Zero-allocation empty path shared by moved stubs and placeholder nodes.
-    #[inline]
-    pub(crate) fn empty() -> Self {
-        EMPTY_PATH.with(|p| Self(Rc::clone(p)))
+    /// Zero-allocation, zero-refcount empty path for moved stubs and placeholder nodes.
+    #[inline(always)]
+    pub(crate) const fn empty() -> Self {
+        Self(None)
     }
 
     #[inline(always)]
     pub(crate) fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_deref().unwrap_or("")
     }
 
     #[inline(always)]
-    pub(crate) fn as_rc(&self) -> &Rc<str> {
-        &self.0
+    pub(crate) fn as_rc(&self) -> Option<&Rc<str>> {
+        self.0.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn to_rc(&self) -> Rc<str> {
+        self.as_rc().map_or_else(|| Rc::from(""), Rc::clone)
     }
 
     #[inline(always)]
     pub(crate) fn strong_count(&self) -> usize {
-        Rc::strong_count(&self.0)
+        self.0.as_ref().map_or(0, Rc::strong_count)
     }
 }
 
 impl Default for NodePath {
-    #[inline]
+    #[inline(always)]
     fn default() -> Self {
         Self::empty()
     }
@@ -53,28 +61,58 @@ impl Deref for NodePath {
 
     #[inline(always)]
     fn deref(&self) -> &str {
-        &self.0
+        self.as_str()
     }
 }
 
 impl AsRef<str> for NodePath {
     #[inline(always)]
     fn as_ref(&self) -> &str {
-        &self.0
+        self.as_str()
     }
 }
 
 impl Borrow<str> for NodePath {
     #[inline(always)]
     fn borrow(&self) -> &str {
-        &self.0
+        self.as_str()
+    }
+}
+
+impl PartialEq for NodePath {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for NodePath {}
+
+impl PartialOrd for NodePath {
+    #[inline(always)]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NodePath {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Hash for NodePath {
+    #[inline(always)]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
     }
 }
 
 impl From<&str> for NodePath {
     #[inline]
     fn from(s: &str) -> Self {
-        if s.is_empty() { Self::empty() } else { Self(Rc::from(s)) }
+        if s.is_empty() { Self(None) } else { Self(Some(Rc::from(s))) }
     }
 }
 
@@ -86,63 +124,63 @@ impl From<String> for NodePath {
 }
 
 impl From<Rc<str>> for NodePath {
-    #[inline(always)]
+    #[inline]
     fn from(rc: Rc<str>) -> Self {
-        Self(rc)
+        if rc.is_empty() { Self(None) } else { Self(Some(rc)) }
     }
 }
 
 impl From<NodePath> for String {
     #[inline]
     fn from(p: NodePath) -> Self {
-        p.0.to_string()
+        p.as_str().to_owned()
     }
 }
 
 impl PartialEq<str> for NodePath {
     #[inline(always)]
     fn eq(&self, other: &str) -> bool {
-        &*self.0 == other
+        self.as_str() == other
     }
 }
 
 impl PartialEq<&str> for NodePath {
     #[inline(always)]
     fn eq(&self, other: &&str) -> bool {
-        &*self.0 == *other
+        self.as_str() == *other
     }
 }
 
 impl PartialEq<String> for NodePath {
     #[inline(always)]
     fn eq(&self, other: &String) -> bool {
-        &*self.0 == other.as_str()
+        self.as_str() == other.as_str()
     }
 }
 
 impl PartialEq<NodePath> for &str {
     #[inline(always)]
     fn eq(&self, other: &NodePath) -> bool {
-        *self == &*other.0
+        *self == other.as_str()
     }
 }
 
 impl PartialEq<NodePath> for String {
     #[inline(always)]
     fn eq(&self, other: &NodePath) -> bool {
-        self.as_str() == &*other.0
+        self.as_str() == other.as_str()
     }
 }
 
 impl fmt::Display for NodePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
 impl fmt::Debug for NodePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&*self.0, f)
+        fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
@@ -157,7 +195,7 @@ impl ParentIdx {
     pub(crate) fn from_option(parent: Option<usize>) -> Self {
         match parent {
             Some(i) => {
-                debug_assert!(i < u32::MAX as usize, "node parent index exceeds u32::MAX - 1");
+                assert!(i < u32::MAX as usize, "node parent index exceeds u32::MAX - 1");
                 Self(i as u32)
             }
             None => Self::NONE,
@@ -192,11 +230,15 @@ impl NodeText {
         Self { spec, layout: None, epoch: 0 }
     }
 }
+
 impl super::Node {
     /// Accessible role name, reading `NodeCold::custom_role` only for non-canonical roles.
     #[inline(always)]
     pub(crate) fn role(&self) -> &'static str {
-        self.role_tag.name().unwrap_or_else(|| self.cold.custom_role.unwrap_or("group"))
+        self.role_tag.name().unwrap_or_else(|| {
+            debug_assert!(self.cold.custom_role.is_some(), "RoleTag::CUSTOM missing NodeCold::custom_role");
+            self.cold.custom_role.unwrap_or("group")
+        })
     }
 
     /// Index of the parent node in `TreeState::nodes`, or `None` for the root.
