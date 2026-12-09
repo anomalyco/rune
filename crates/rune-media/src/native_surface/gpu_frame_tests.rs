@@ -35,6 +35,13 @@ fn contract_table_matches_target_semantics() {
     assert!(GpuFrameContract::WINDOWS.oriented);
     assert!(GpuFrameContract::WINDOWS.producer_acquire_fence);
 
+    assert!(GpuFrameContract::ANDROID.supported);
+    assert!(!GpuFrameContract::ANDROID.zero_copy);
+    assert!(GpuFrameContract::ANDROID.release_callback_on_skip);
+    assert!(!GpuFrameContract::ANDROID.gpu_release_fence);
+    assert!(GpuFrameContract::ANDROID.oriented);
+    assert!(GpuFrameContract::ANDROID.producer_acquire_fence);
+
     assert!(!GpuFrameContract::UNSUPPORTED.supported);
     assert!(!GpuFrameContract::UNSUPPORTED.zero_copy);
     assert!(!GpuFrameContract::UNSUPPORTED.release_callback_on_skip);
@@ -48,11 +55,23 @@ fn contract_table_matches_target_semantics() {
     assert_eq!(GpuFrameContract::current(), GpuFrameContract::LINUX);
     #[cfg(target_os = "windows")]
     assert_eq!(GpuFrameContract::current(), GpuFrameContract::WINDOWS);
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    assert_eq!(GpuFrameContract::current(), GpuFrameContract::ANDROID);
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     assert_eq!(GpuFrameContract::current(), GpuFrameContract::UNSUPPORTED);
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "android"
+)))]
 #[test]
 fn unsupported_targets_have_zero_sized_option_gpu_frame() {
     assert_eq!(std::mem::size_of::<Option<GpuFrame>>(), 0);

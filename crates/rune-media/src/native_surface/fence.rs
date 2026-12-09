@@ -9,13 +9,19 @@
 //! - **Other targets (`ios`, `android`, `wasm32`, …):** uninhabited (`Option<ProducerFence>` is
 //!   zero-sized while shared cross-platform signatures compile without `#[cfg]` branches).
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 use std::sync::Arc;
-#[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "windows", test)))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)
+))]
 mod waiter;
-#[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "windows", test)))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)
+))]
 pub(crate) use waiter::{DeferredWaiter, PollStatus, WaitStep};
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows"))]
 pub(crate) use waiter::ImportStep;
 
 /// How Rune synchronizes with a frame's [`ProducerFence`] before sampling or copying it.
@@ -40,7 +46,7 @@ pub enum FenceWaitMode {
 }
 
 /// Strategy selected when importing a frame that may carry a [`ProducerFence`].
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitStrategy {
     /// No fence is attached, or the fence has already reached its target value.
@@ -52,7 +58,7 @@ pub(crate) enum WaitStrategy {
 }
 
 /// Selects how an importer should wait for a frame's producer acquire fence.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test))]
 pub(crate) const fn resolve_wait_strategy(
     has_fence: bool,
     already_signaled: bool,
@@ -189,15 +195,15 @@ impl MetalFence {
     }
 }
 
-/// Owned Linux `sync_file` (`dma_fence`) acquire fence descriptor.
-#[cfg(target_os = "linux")]
+/// Owned Linux/Android `sync_file` (`dma_fence`) acquire fence descriptor.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[derive(Clone)]
 pub(crate) struct SyncFileFence {
     fd: Arc<std::os::fd::OwnedFd>,
     mode: FenceWaitMode,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl std::fmt::Debug for SyncFileFence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use std::os::fd::AsRawFd;
@@ -208,7 +214,7 @@ impl std::fmt::Debug for SyncFileFence {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl SyncFileFence {
     pub(crate) fn new(fd: std::os::fd::OwnedFd) -> Self {
         Self { fd: Arc::new(fd), mode: FenceWaitMode::GpuOrDefer }
@@ -232,8 +238,8 @@ impl SyncFileFence {
     }
 }
 
-/// Polls a Linux `sync_file` (or pollable readiness) file descriptor for up to `timeout_ms`.
-#[cfg(target_os = "linux")]
+/// Polls a Linux/Android `sync_file` (or pollable readiness) file descriptor for up to `timeout_ms`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code)]
 pub(crate) fn poll_sync_fd(raw_fd: std::os::fd::RawFd, timeout_ms: i32) -> PollStatus {
     if raw_fd < 0 {
@@ -325,7 +331,7 @@ impl WinFence {
 enum FenceInner {
     #[cfg(target_os = "macos")]
     Metal(MetalFence),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     SyncFile(SyncFileFence),
     #[cfg(target_os = "windows")]
     Win(WinFence),
@@ -342,16 +348,26 @@ pub struct ProducerFence(FenceInner);
 
 impl std::fmt::Debug for ProducerFence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "windows"
+        )))]
         {
             let _ = f;
             match self.0 {}
         }
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "windows"
+        ))]
         match &self.0 {
             #[cfg(target_os = "macos")]
             FenceInner::Metal(m) => f.debug_tuple("ProducerFence").field(m).finish(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             FenceInner::SyncFile(s) => f.debug_tuple("ProducerFence").field(s).finish(),
             #[cfg(target_os = "windows")]
             FenceInner::Win(w) => f.debug_tuple("ProducerFence").field(w).finish(),
@@ -380,12 +396,16 @@ impl ProducerFence {
         unsafe { MetalFence::from_raw(shared_event, value) }.map(|m| Self(FenceInner::Metal(m)))
     }
 
-    /// Takes ownership of a Linux `sync_file` (`dma_fence`) file descriptor signaled when the
-    /// producer's GPU writes to the dmabuf are complete (for example from
-    /// `vkGetSemaphoreFdKHR` / `vkGetFenceFdKHR` `SYNC_FD` or `eglDupNativeFenceFDANDROID`).
+    /// Takes ownership of a Linux/Android `sync_file` (`dma_fence`) file descriptor signaled when
+    /// the producer's GPU writes to the dmabuf or `AHardwareBuffer` are complete (for example from
+    /// `vkGetSemaphoreFdKHR` / `vkGetFenceFdKHR` `SYNC_FD`, `eglDupNativeFenceFDANDROID`, or
+    /// `AImageReader_acquireLatestImageAsync`).
+    ///
+    /// Android and Linux APIs return `-1` when a fence is already signaled; callers should pass
+    /// `None` (no acquire fence) for `-1` rather than wrapping it in an `OwnedFd`.
     ///
     /// Closed automatically on `Drop`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn from_sync_file(fd: std::os::fd::OwnedFd) -> Self {
         Self(FenceInner::SyncFile(SyncFileFence::new(fd)))
     }
@@ -444,17 +464,27 @@ impl ProducerFence {
     /// off the UI thread while continuing to draw the previous ready frame
     /// ([`FenceWaitMode::DeferUntilSignaled`]).
     pub fn with_wait_mode(mut self, mode: FenceWaitMode) -> Self {
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "windows"
+        )))]
         {
             let _ = mode;
             match self.0 {}
         }
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "windows"
+        ))]
         {
             match &mut self.0 {
                 #[cfg(target_os = "macos")]
                 FenceInner::Metal(m) => m.mode = mode,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 FenceInner::SyncFile(s) => s.mode = mode,
                 #[cfg(target_os = "windows")]
                 FenceInner::Win(w) => w.mode = mode,
@@ -465,13 +495,23 @@ impl ProducerFence {
 
     /// Configured [`FenceWaitMode`] for this fence.
     pub const fn wait_mode(&self) -> FenceWaitMode {
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "windows"
+        )))]
         match self.0 {}
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "windows"
+        ))]
         match &self.0 {
             #[cfg(target_os = "macos")]
             FenceInner::Metal(m) => m.mode,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             FenceInner::SyncFile(s) => s.mode,
             #[cfg(target_os = "windows")]
             FenceInner::Win(w) => w.mode,
@@ -479,32 +519,52 @@ impl ProducerFence {
     }
 
     /// Target timeline value for timeline fences (`Some(value)` on macOS `MTLSharedEvent` and
-    /// Windows D3D12 shared fences; `None` for binary Linux `sync_file` descriptors).
+    /// Windows D3D12 shared fences; `None` for binary Linux/Android `sync_file` descriptors).
     pub const fn value(&self) -> Option<u64> {
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "windows"
+        )))]
         match self.0 {}
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "windows"
+        ))]
         match &self.0 {
             #[cfg(target_os = "macos")]
             FenceInner::Metal(m) => Some(m.value),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             FenceInner::SyncFile(_) => None,
             #[cfg(target_os = "windows")]
             FenceInner::Win(w) => Some(w.value),
         }
     }
 
-    /// Non-blocking readiness check when queryable without a GPU device (`Some(bool)` on macOS and
-    /// Linux; `None` on Windows, where querying an `ID3D12Fence` requires opening it on D3D12, or on
-    /// Linux if polling the descriptor returns an error).
+    /// Non-blocking readiness check when queryable without a GPU device (`Some(bool)` on macOS,
+    /// Linux, and Android; `None` on Windows, where querying an `ID3D12Fence` requires opening it
+    /// on D3D12, or on Linux/Android if polling the descriptor returns an error).
     pub fn try_is_signaled(&self) -> Option<bool> {
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "windows"
+        )))]
         match self.0 {}
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "windows"
+        ))]
         match &self.0 {
             #[cfg(target_os = "macos")]
             FenceInner::Metal(m) => Some(m.is_signaled()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             FenceInner::SyncFile(s) => s.poll_ready().ok(),
             #[cfg(target_os = "windows")]
             FenceInner::Win(_) => None,
@@ -518,7 +578,7 @@ impl ProducerFence {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn into_sync_file(self) -> SyncFileFence {
         match self.0 {
             FenceInner::SyncFile(s) => s,
