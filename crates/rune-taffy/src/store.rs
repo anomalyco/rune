@@ -16,7 +16,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use taffy::DetailedGridInfo;
 use taffy::compute::compute_root_layout;
 use taffy::geometry::Size;
-use taffy::style::AvailableSpace;
+use taffy::style::{AvailableSpace, Display};
 use taffy::tree::{ClearState, DetailedLayoutInfo, Layout, LayoutInput, LayoutOutput, NodeId};
 
 use crate::cache::CompactCache;
@@ -367,6 +367,9 @@ impl LayoutStore {
             if style_changed {
                 slot.style = style;
             }
+            if slot.grid_info.is_some() && (slot.style.display() != Display::Grid || child_len == 0) {
+                slot.grid_info = None;
+            }
             slot.child_start = child_start;
 
             let had_measure = slot.has_context();
@@ -525,6 +528,16 @@ impl LayoutStore {
         self.slots[id.0 as usize].box_layout
     }
 
+    /// Resolved grid track positions, counts, line names, and item placements from the most
+    /// recent `PerformLayout` of a `Display::Grid` container with children, or `None` otherwise.
+    #[inline]
+    pub fn detailed_grid_info(&self, id: SlotId) -> Option<&DetailedGridInfo> {
+        match self.slots[id.0 as usize].grid_info.as_deref()? {
+            DetailedLayoutInfo::Grid(info) => Some(info.as_ref()),
+            DetailedLayoutInfo::None => None,
+        }
+    }
+
     /// First baseline offset from `id`'s top border edge in layout points, when the most recent
     /// `PerformLayout` produced one (a text leaf or a container with an in-flow baseline).
     #[inline(always)]
@@ -561,6 +574,9 @@ impl LayoutStore {
             self.mutated_slots.push(id.0);
         }
         slot.style = style;
+        if slot.grid_info.is_some() && slot.style.display() != Display::Grid {
+            slot.grid_info = None;
+        }
         slot.cache.clear();
         for anc in ancestors {
             if matches!(self.slots[anc.0 as usize].cache.clear(), ClearState::AlreadyEmpty) {

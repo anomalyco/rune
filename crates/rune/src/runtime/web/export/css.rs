@@ -119,9 +119,8 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
         Display::None => d.push(("display", "none".into())),
         _ => d.push(("display", "block".into())),
     }
-    if let Some(cols) = grid_tracks(&s.grid_template_columns) {
-        d.push(("grid-template-columns", cols));
-    }
+    if let Some(cols) = grid_tracks(&s.grid_template_columns) { d.push(("grid-template-columns", cols)); }
+    if let Some(rows) = grid_tracks(&s.grid_template_rows) { d.push(("grid-template-rows", rows)); }
     if let Some(v) = place(&s.grid_column) { d.push(("grid-column", v)); }
     if let Some(v) = place(&s.grid_row) { d.push(("grid-row", v)); }
     if s.flex_direction != FlexDirection::Row { d.push(("flex-direction", kebab(format!("{:?}", s.flex_direction)))); }

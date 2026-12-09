@@ -6,8 +6,9 @@
 
 use std::collections::HashMap;
 
+use taffy::DetailedGridInfo;
 use taffy::geometry::Size;
-use taffy::style::{AvailableSpace, Style};
+use taffy::style::{AvailableSpace, Display, Style};
 use taffy::tree::{DetailedLayoutInfo, Layout, LayoutInput, LayoutOutput, NodeId, TraversePartialTree};
 
 use crate::BaselineTaffyTree;
@@ -323,6 +324,20 @@ impl BaselineLayoutStore {
     pub fn box_layout(&self, id: SlotId) -> BoxLayout {
         let tid = self.slots[id.0 as usize].as_ref().unwrap().taffy_id;
         BoxLayout::from_taffy(self.tree.layout(tid).unwrap())
+    }
+
+    /// Resolved grid track positions, counts, line names, and item placements from the most
+    /// recent `PerformLayout` of a `Display::Grid` container with children, or `None` otherwise.
+    #[inline]
+    pub fn detailed_grid_info(&self, id: SlotId) -> Option<&DetailedGridInfo> {
+        let slot = self.slots[id.0 as usize].as_ref()?;
+        if slot.style.display() != Display::Grid || self.tree.child_count(slot.taffy_id) == 0 {
+            return None;
+        }
+        match self.tree.detailed_layout_info(slot.taffy_id) {
+            DetailedLayoutInfo::Grid(info) => Some(info.as_ref()),
+            DetailedLayoutInfo::None => None,
+        }
     }
 
     /// Upstream `taffy::TaffyTree` does not expose cached container baselines; returns `None`

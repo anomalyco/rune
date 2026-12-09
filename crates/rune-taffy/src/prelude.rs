@@ -7,7 +7,7 @@ pub use taffy::{
     geometry::{Line, Rect, Size},
     style::{
         AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety, AvailableSpace,
-        BoxSizing, CompactLength, Dimension, Display, FlexboxItemStyle, JustifyContent, JustifyItems, JustifySelf,
+        BoxSizing, CompactLength, Contain, Dimension, Display, FlexboxItemStyle, JustifyContent, JustifyItems, JustifySelf,
         LengthPercentage, LengthPercentageAuto, Position, Style,
     },
     style_helpers::{

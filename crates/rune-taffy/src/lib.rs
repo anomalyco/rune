@@ -38,6 +38,9 @@ pub use store::SlotChildIter;
 pub use store::SlotId;
 pub use store::StorageStats;
 pub use style::CompactStyle;
+pub use taffy::DetailedGridInfo;
+pub use taffy::DetailedGridItemsInfo;
+pub use taffy::DetailedGridTracksInfo;
 pub use taffy::TaffyTree as BaselineTaffyTree;
 
 #[cfg(not(feature = "baseline-taffy"))]

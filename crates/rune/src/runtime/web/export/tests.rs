@@ -391,6 +391,34 @@ fn exports_grid_template_columns_for_auto_fit_auto_fill_and_equal_columns() {
 }
 
 #[test]
+fn exports_grid_template_rows_for_explicit_equal_auto_fit_and_auto_fill() {
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            crate::col().key("root").w_full().role("main")
+                .child(crate::el().key("fit").w_full().h(300.0).auto_fit_rows(120.0).child(crate::el()))
+                .child(crate::el().key("fill").w_full().h(300.0).auto_fill_rows(90.5).child(crate::el()))
+                .child(crate::el().key("eq").w_full().h(300.0).equal_rows(3).child(crate::el()))
+                .child(
+                    crate::el().key("tracks").w_full().h(300.0)
+                        .grid_rows(&[crate::GridTrack::fixed(40.0), crate::GridTrack::new(80.0, 1.0), crate::GridTrack::new(0.0, 2.0)])
+                        .child(crate::el()),
+                )
+        },
+        (800.0, 400.0),
+        Env::default(),
+    );
+    rt.page_mode();
+    let nodes = taken(&mut rt, 800.0);
+    let decls = |key: &str| nodes.iter().find(|n| n.path.ends_with(key)).expect(key).decls.clone();
+    assert!(decls("fit").contains(&("display", "grid".into())), "{:?}", decls("fit"));
+    assert!(decls("fit").contains(&("grid-template-rows", "repeat(auto-fit,minmax(120px,1fr))".into())), "{:?}", decls("fit"));
+    assert!(decls("fill").contains(&("grid-template-rows", "repeat(auto-fill,minmax(90.5px,1fr))".into())), "{:?}", decls("fill"));
+    assert!(decls("eq").contains(&("grid-template-rows", "1fr 1fr 1fr".into())), "{:?}", decls("eq"));
+    assert!(decls("tracks").contains(&("grid-template-rows", "40px minmax(80px,1fr) minmax(0,2fr)".into())), "{:?}", decls("tracks"));
+}
+
+#[test]
 fn html_export_keeps_numeric_leading_and_punctuation_anchor_ids_and_styles_them_via_classes() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         crate::col().key("root").w_full().role("main")
