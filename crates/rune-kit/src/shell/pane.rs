@@ -557,4 +557,16 @@ mod tests {
         p.set_width(f32::NAN);
         assert_eq!(p.width(), 276.0);
     }
+
+    #[test]
+    fn unbounded_max_infinity_supports_grip_drag_and_cancel() {
+        let mut p = PaneState::new(240.0).range(160.0, f32::INFINITY);
+        p.press_grip([240.0, 100.0]);
+        assert!(p.drag_grip([1240.0, 100.0], 1000.0, DragDirection::Forward));
+        assert_eq!(p.width(), 1240.0);
+        assert!(p.drag_grip([100.0, 100.0], -140.0, DragDirection::Forward));
+        assert!(p.is_open() && p.width() == 160.0);
+        p.release_grip(true);
+        assert_eq!(p.width(), 240.0);
+    }
 }

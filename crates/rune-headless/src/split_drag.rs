@@ -1,10 +1,7 @@
 //! Explicit, zero-allocation state machine for clamped 1-D splitter and resize-handle drags.
 //!
-//! Supports both point-sized panes (`scale = 1.0`, default) and normalized ratio splits
-//! (`scale = available_points` with [`ratio_bounds`] / [`clamp_ratio`]) without prescribing
-//! layout, persistence, window ownership, compact-pane policy, or commit cadence.
-
-use std::mem::size_of;
+//! Supports point-sized panes (`scale = 1.0`) and normalized ratio splits (`scale = available`
+//! with [`ratio_bounds`] / [`clamp_ratio`]).
 
 use rune::{Key, KeyEvent};
 
@@ -16,10 +13,10 @@ mod tests;
 /// Combine edge side and layout direction via `DragDirection::from_reversed(trailing ^ rtl)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DragDirection {
-    /// Positive axis travel increases the value (leading pane in LTR, top pane in vertical splits).
+    /// Positive axis travel increases the value.
     #[default]
     Forward,
-    /// Positive axis travel decreases the value (trailing pane in LTR, leading pane in RTL, bottom dock).
+    /// Positive axis travel decreases the value.
     Reversed,
 }
 
@@ -54,17 +51,13 @@ impl DragDirection {
 pub struct SplitDragConfig {
     /// Sign mapping from positive axis travel to value change.
     pub direction: DragDirection,
-    /// Pointer travel in axis points required to promote `Pressed -> Dragging`.
-    /// `0.0` promotes on any nonzero travel; values `> 0.0` require `|delta| >= threshold`.
+    /// Axis travel required to promote `Pressed -> Dragging` (`0.0` = any nonzero travel).
     pub threshold: f32,
-    /// Divisor converting signed pointer travel in points into value units (`1.0` for points,
-    /// measured available span for ratios). Non-finite or `<= 0.0` safely ignores `Moved`.
+    /// Divisor from pointer travel to value units (`1.0` for points, available span for ratios).
     pub scale: f32,
-    /// Optional quantization bucket size (for example `Some(4.0)` or `Some(32.0)`).
-    /// Sets [`SplitDragEffects::bucket_or_bound_crossed`] on bucket changes and exact bound hits.
+    /// Optional quantization bucket size (`Some(4.0)`, `Some(32.0)`). Exact bounds always fire.
     pub bucket_step: Option<f32>,
-    /// Minimum delta required to emit [`SplitDragEffect::UpdateLive`] (default `f32::EPSILON`).
-    /// Exact transitions onto `min` or `max` always emit.
+    /// Minimum delta to emit [`SplitDragEffect::UpdateLive`] (default `f32::EPSILON`).
     pub epsilon: f32,
     /// When `true`, [`SplitDragEvent::Press`] ignores multi-click presses (`clicks > 1`).
     pub ignore_multi_click: bool,
@@ -111,7 +104,7 @@ impl SplitDragConfig {
     }
     /// Sets [`Self::threshold`] in axis points; non-finite or negative values become `0.0`.
     pub fn threshold(mut self, threshold: f32) -> Self {
-        self.threshold = sanitize_nonneg(threshold);
+        self.threshold = nonneg(threshold);
         self
     }
     /// Sets [`Self::scale`]. Non-finite or `<= 0.0` values cause `Moved` to be ignored.
@@ -121,12 +114,12 @@ impl SplitDragConfig {
     }
     /// Sets [`Self::bucket_step`]; non-finite or `<= 0.0` values become `None`.
     pub fn bucket_step(mut self, step: Option<f32>) -> Self {
-        self.bucket_step = sanitize_positive(step);
+        self.bucket_step = pos(step);
         self
     }
     /// Sets [`Self::epsilon`]; non-finite or negative values become `0.0`.
     pub fn epsilon(mut self, epsilon: f32) -> Self {
-        self.epsilon = sanitize_nonneg(epsilon);
+        self.epsilon = nonneg(epsilon);
         self
     }
     /// Sets [`Self::ignore_multi_click`].
@@ -136,35 +129,43 @@ impl SplitDragConfig {
     }
 }
 
+/// Anchor origin status for an active [`SplitDragState::Dragging`] gesture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DragAnchor {
+    /// Still anchored at the initial press.
+    #[default]
+    Initial,
+    /// Reanchored mid-gesture; no subsequent `Moved` has been applied yet.
+    ReanchoredPending,
+    /// Reanchored mid-gesture and updated by at least one `Moved`.
+    Reanchored,
+}
+
 /// Explicit state machine for a clamped 1-D splitter drag (`Copy`, zero heap allocation).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SplitDragState {
     /// No pointer press is active on the divider.
     #[default]
     Idle,
-    /// Pointer pressed on the divider; waiting for travel to satisfy [`SplitDragConfig::threshold`].
+    /// Pressed on the divider; waiting for travel to satisfy [`SplitDragConfig::threshold`].
     Pressed {
         origin: f32,
-        /// Value from which pointer travel is added (not pre-clamped so unclamped starting states
-        /// track the pointer directly).
         base_value: f32,
-        /// Original value captured on press, preserved across [`SplitDragEvent::Reanchor`].
         initial_value: f32,
         min: f32,
         max: f32,
+        reanchored: bool,
     },
-    /// Pointer travel crossed the drag threshold and is actively resizing the divider.
+    /// Travel crossed the drag threshold and is actively resizing the divider.
     Dragging {
         origin: f32,
         base_value: f32,
-        /// Original value captured on press, preserved across [`SplitDragEvent::Reanchor`].
         initial_value: f32,
-        /// Most recent live value emitted (or `initial_value` before any live change).
         current: f32,
-        /// Baseline used to detect bucket and exact-bound crossings without sub-bucket drift.
         bucket_baseline: f32,
         min: f32,
         max: f32,
+        anchor: DragAnchor,
     },
 }
 
@@ -204,10 +205,30 @@ impl SplitDragState {
             Self::Pressed { base_value: v, .. } | Self::Dragging { base_value: v, .. } => Some(v),
         }
     }
-    /// Latest live value while `Dragging`, or `initial_value` while `Pressed`.
+    /// Latest live value (or clamped `base_value` right after `Reanchor`), if active.
     pub const fn current_value(&self) -> Option<f32> {
         match *self {
             Self::Idle => None,
+            Self::Pressed {
+                base_value: b,
+                min,
+                max,
+                reanchored: true,
+                ..
+            }
+            | Self::Dragging {
+                base_value: b,
+                min,
+                max,
+                anchor: DragAnchor::ReanchoredPending,
+                ..
+            } => Some(if b < min {
+                min
+            } else if b > max {
+                max
+            } else {
+                b
+            }),
             Self::Pressed {
                 initial_value: v, ..
             }
@@ -223,40 +244,29 @@ impl SplitDragState {
     }
     /// Bitwise equality comparison distinguishing `-0.0` from `+0.0`.
     pub fn same_bits(self, other: Self) -> bool {
-        let ((ta, a), (tb, b)) = (self.bit_tuple(), other.bit_tuple());
-        ta == tb && a.map(f32::to_bits) == b.map(f32::to_bits)
-    }
-    fn bit_tuple(self) -> (u8, [f32; 7]) {
-        match self {
-            Self::Idle => (0, [0.0; 7]),
+        let pack = |s: Self| match s {
+            Self::Idle => (0u8, [0.0; 7]),
             Self::Pressed {
-                origin,
-                base_value,
-                initial_value,
-                min,
-                max,
-            } => (1, [origin, base_value, initial_value, min, max, 0.0, 0.0]),
+                origin: o,
+                base_value: b,
+                initial_value: i,
+                min: l,
+                max: h,
+                reanchored: r,
+            } => (1 + u8::from(r), [o, b, i, l, h, 0.0, 0.0]),
             Self::Dragging {
-                origin,
-                base_value,
-                initial_value,
-                current,
-                bucket_baseline,
-                min,
-                max,
-            } => (
-                2,
-                [
-                    origin,
-                    base_value,
-                    initial_value,
-                    current,
-                    bucket_baseline,
-                    min,
-                    max,
-                ],
-            ),
-        }
+                origin: o,
+                base_value: b,
+                initial_value: i,
+                current: c,
+                bucket_baseline: k,
+                min: l,
+                max: h,
+                anchor,
+            } => (3 + anchor as u8, [o, b, i, c, k, l, h]),
+        };
+        let ((ta, a), (tb, b)) = (pack(self), pack(other));
+        ta == tb && a.map(f32::to_bits) == b.map(f32::to_bits)
     }
     /// Advances this state machine with `event` under `config`. Equivalent to [`step`].
     pub fn step(&mut self, event: SplitDragEvent, config: &SplitDragConfig) -> SplitDragEffects {
@@ -267,8 +277,7 @@ impl SplitDragState {
 /// Input events accepted by [`step`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SplitDragEvent {
-    /// Pointer pressed the divider at `origin` with current `value` and bounds `[min, max]`.
-    /// When `min > max`, bounds collapse to `(min, min)`. Non-finite inputs are ignored.
+    /// Pressed at `origin` with current `value` and bounds `[min, max]` (`max` may be `+inf`).
     Press {
         origin: f32,
         value: f32,
@@ -276,26 +285,25 @@ pub enum SplitDragEvent {
         max: f32,
         clicks: u32,
     },
-    /// Pointer moved to axis coordinate `position` (or travel since press when `origin == 0.0`).
+    /// Moved to axis coordinate `position` (or travel since press when `origin == 0.0`).
     Moved { position: f32 },
-    /// Replaces `origin`, `base_value`, and `[min, max]` mid-gesture (`Pressed` or `Dragging`)
-    /// while preserving `initial_value` for cancel rollback. Non-finite inputs are ignored.
+    /// Replaces `origin`, `base_value`, and `[min, max]` mid-gesture while keeping `initial_value`.
     Reanchor {
         origin: f32,
         base_value: f32,
         min: f32,
         max: f32,
     },
-    /// Pointer released normally, ending any active gesture.
+    /// Released normally, ending any active gesture.
     Release,
-    /// Gesture cancelled (`Escape`, focus loss, or preemption), restoring `initial_value`.
+    /// Cancelled (`Escape`, focus loss, or preemption), restoring `initial_value`.
     Cancel,
-    /// Resets directly to `value` (for example on double-press) and returns to [`SplitDragState::Idle`].
+    /// Resets directly to `value` and returns to [`SplitDragState::Idle`].
     Reset { value: f32 },
 }
 
 impl SplitDragEvent {
-    /// Convenience constructor for a single-click [`Self::Press`] (`clicks: 1`).
+    /// Single-click [`Self::Press`] (`clicks: 1`).
     pub const fn press(origin: f32, value: f32, min: f32, max: f32) -> Self {
         Self::Press {
             origin,
@@ -305,7 +313,7 @@ impl SplitDragEvent {
             clicks: 1,
         }
     }
-    /// Convenience constructor for [`Self::Press`] carrying an explicit `clicks` count.
+    /// [`Self::Press`] carrying an explicit `clicks` count.
     pub const fn press_clicks(origin: f32, value: f32, min: f32, max: f32, clicks: u32) -> Self {
         Self::Press {
             origin,
@@ -337,8 +345,7 @@ pub struct SplitDragEffects {
     pub effect: Option<SplitDragEffect>,
     /// `true` on the exact `Moved` transition from `Pressed` to `Dragging`.
     pub became_dragging: bool,
-    /// `true` on `Moved` when [`SplitDragConfig::bucket_step`] is active and the clamped value
-    /// crossed a bucket boundary or landed on an exact `min` or `max` bound.
+    /// `true` on `Moved` when `bucket_step` is active and a bucket or exact bound was hit.
     pub bucket_or_bound_crossed: bool,
 }
 
@@ -369,42 +376,40 @@ impl SplitDragEffects {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<SplitDragState>() <= 32);
+const _: () = assert!(core::mem::size_of::<SplitDragState>() <= 32);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<SplitDragEffects>() <= 16);
+const _: () = assert!(core::mem::size_of::<SplitDragEffects>() <= 16);
 
-/// Returns `true` for a primary/single click (`clicks <= 1`), ignoring double/triple-click presses.
+/// Returns `true` for a primary/single click (`clicks <= 1`).
 pub const fn is_primary_click(clicks: u32) -> bool {
     clicks <= 1
 }
 
-/// Clamps finite `value` into `[min, max.max(min)]`, returning `None` if any input is non-finite.
+/// Clamps finite `value` into `[min, max.max(min)]` (`max` may be `+inf`).
 pub fn clamp_value(value: f32, min: f32, max: f32) -> Option<f32> {
     let (lo, hi) = normalize_bounds(min, max)?;
     value.is_finite().then(|| value.clamp(lo, hi))
 }
 
-/// Inclusive ratio bounds `(min, max)` in `0.0..=1.0` keeping both panes at or above their minimum
-/// point sizes within `available` points. Returns `(0.0, 1.0)` when `available` is non-finite or
-/// `<= 0.0`, and collapses proportionally when `min_first + min_second >= available`.
+/// Inclusive ratio bounds `(min, max)` in `0.0..=1.0` for `available` points and per-side minima.
 pub fn ratio_bounds(available: f32, min_first: f32, min_second: f32) -> (f32, f32) {
     if !available.is_finite() || available <= 0.0 {
         return (0.0, 1.0);
     }
-    let (min_f, min_s) = (sanitize_nonneg(min_first), sanitize_nonneg(min_second));
-    let sum = min_f + min_s;
+    let (mf, ms) = (nonneg(min_first), nonneg(min_second));
+    let sum = mf + ms;
     if sum >= available {
         let mid = if !sum.is_finite() {
-            (f64::from(min_f) / (f64::from(min_f) + f64::from(min_s))) as f32
+            (f64::from(mf) / (f64::from(mf) + f64::from(ms))) as f32
         } else if sum > 0.0 {
-            (min_f / sum).clamp(0.0, 1.0)
+            (mf / sum).clamp(0.0, 1.0)
         } else {
             0.5
         };
         return (mid, mid);
     }
-    let lo = (min_f / available).clamp(0.0, 1.0);
-    (lo, (1.0 - min_s / available).clamp(lo, 1.0))
+    let lo = (mf / available).clamp(0.0, 1.0);
+    (lo, (1.0 - ms / available).clamp(lo, 1.0))
 }
 
 /// Clamps `ratio` into [`ratio_bounds`]`(available, min_first, min_second)` (`NaN`/inf -> `0.5`).
@@ -428,25 +433,25 @@ pub fn step(
     use SplitDragState as St;
     match event {
         Ev::Press {
-            origin,
-            value,
+            origin: o,
+            value: v,
             min,
             max,
             clicks,
         } => {
-            let skip = config.ignore_multi_click && !is_primary_click(clicks);
-            let Some((min, max)) = (!skip && origin.is_finite() && value.is_finite())
-                .then(|| normalize_bounds(min, max))
-                .flatten()
-            else {
+            let ok = !(config.ignore_multi_click && !is_primary_click(clicks))
+                && o.is_finite()
+                && v.is_finite();
+            let Some((min, max)) = ok.then(|| normalize_bounds(min, max)).flatten() else {
                 return SplitDragEffects::EMPTY;
             };
             *state = St::Pressed {
-                origin,
-                base_value: value,
-                initial_value: value,
+                origin: o,
+                base_value: v,
+                initial_value: v,
                 min,
                 max,
+                reanchored: false,
             };
             SplitDragEffects::EMPTY
         }
@@ -456,10 +461,8 @@ pub fn step(
             min,
             max,
         } => {
-            let Some((min, max)) = (origin.is_finite() && base_value.is_finite())
-                .then(|| normalize_bounds(min, max))
-                .flatten()
-            else {
+            let ok = origin.is_finite() && base_value.is_finite();
+            let Some((min, max)) = ok.then(|| normalize_bounds(min, max)).flatten() else {
                 return SplitDragEffects::EMPTY;
             };
             match state {
@@ -467,18 +470,23 @@ pub fn step(
                 St::Pressed {
                     origin: o,
                     base_value: b,
-                    min: lo,
-                    max: hi,
-                    ..
-                }
-                | St::Dragging {
-                    origin: o,
-                    base_value: b,
-                    min: lo,
-                    max: hi,
+                    min: l,
+                    max: h,
+                    reanchored: r,
                     ..
                 } => {
-                    (*o, *b, *lo, *hi) = (origin, base_value, min, max);
+                    (*o, *b, *l, *h, *r) = (origin, base_value, min, max, true);
+                }
+                St::Dragging {
+                    origin: o,
+                    base_value: b,
+                    min: l,
+                    max: h,
+                    anchor: a,
+                    ..
+                } => {
+                    (*o, *b, *l, *h, *a) =
+                        (origin, base_value, min, max, DragAnchor::ReanchoredPending);
                 }
             }
             SplitDragEffects::EMPTY
@@ -494,55 +502,51 @@ pub fn step(
     }
 }
 
-fn finish_drag(state: &mut SplitDragState, cancelled: bool, epsilon: f32) -> SplitDragEffects {
-    use SplitDragState as St;
-    let (init, cur, changed) = match *state {
-        St::Idle => return SplitDragEffects::EMPTY,
-        St::Pressed {
-            initial_value: i, ..
-        } => (i, i, false),
-        St::Dragging {
-            initial_value: i,
-            current: c,
-            min,
-            max,
-            ..
-        } => (i, c, differs_from_initial(c, i, min, max, epsilon)),
+fn finish_drag(st: &mut SplitDragState, cancel: bool, eps: f32) -> SplitDragEffects {
+    let (Some(i), Some(c), Some((lo, hi))) = (st.initial_value(), st.current_value(), st.bounds())
+    else {
+        return SplitDragEffects::EMPTY;
     };
-    *state = St::Idle;
-    let effect = if cancelled {
+    let changed = match *st {
+        SplitDragState::Idle => false,
+        SplitDragState::Pressed { reanchored, .. } => reanchored,
+        SplitDragState::Dragging {
+            bucket_baseline: k,
+            anchor,
+            ..
+        } => {
+            anchor != DragAnchor::Initial
+                || k != i
+                || value_changed(c, i, eps)
+                || (c != i && (c == lo || c == hi || i <= lo || i >= hi))
+        }
+    };
+    *st = SplitDragState::Idle;
+    SplitDragEffects::only(if cancel {
         SplitDragEffect::Cancel {
-            restore: init,
+            restore: i,
             changed,
         }
     } else {
-        SplitDragEffect::Commit {
-            value: cur,
-            changed,
-        }
-    };
-    SplitDragEffects::only(effect)
+        SplitDragEffect::Commit { value: c, changed }
+    })
 }
 
-fn apply_move(
-    state: &mut SplitDragState,
-    position: f32,
-    config: &SplitDragConfig,
-) -> SplitDragEffects {
-    use SplitDragState as St;
-    if !position.is_finite() || !config.scale.is_finite() || config.scale <= 0.0 {
+fn apply_move(st: &mut SplitDragState, p: f32, cfg: &SplitDragConfig) -> SplitDragEffects {
+    if !p.is_finite() || !cfg.scale.is_finite() || cfg.scale <= 0.0 {
         return SplitDragEffects::EMPTY;
     }
-    let (o, b, init, prev_c, prev_k, min, max, from_pressed) = match *state {
-        St::Idle => return SplitDragEffects::EMPTY,
-        St::Pressed {
+    let (o, b, init, pc, pk, min, max, from_pressed, was_re) = match *st {
+        SplitDragState::Idle => return SplitDragEffects::EMPTY,
+        SplitDragState::Pressed {
             origin: o,
             base_value: b,
             initial_value: i,
             min,
             max,
-        } => (o, b, i, i, i, min, max, true),
-        St::Dragging {
+            reanchored,
+        } => (o, b, i, i, i, min, max, true, reanchored),
+        SplitDragState::Dragging {
             origin: o,
             base_value: b,
             initial_value: i,
@@ -550,32 +554,57 @@ fn apply_move(
             bucket_baseline: k,
             min,
             max,
-        } => (o, b, i, c, k, min, max, false),
+            anchor,
+        } => (
+            o,
+            b,
+            i,
+            c,
+            k,
+            min,
+            max,
+            false,
+            anchor != DragAnchor::Initial,
+        ),
     };
-    let travel = position - o;
-    if !travel.is_finite() || (from_pressed && !crosses_threshold(travel, config.threshold)) {
+    let travel = p - o;
+    let thresh = nonneg(cfg.threshold);
+    let over = if thresh == 0.0 {
+        travel.abs() > 0.0
+    } else {
+        travel.abs() >= thresh
+    };
+    if !travel.is_finite() || (from_pressed && !over) {
         return SplitDragEffects::EMPTY;
     }
-    let raw_next = b + config.direction.apply(travel) / config.scale;
-    if !raw_next.is_finite() {
+    let raw = b + cfg.direction.apply(travel) / cfg.scale;
+    if !raw.is_finite() {
         return SplitDragEffects::EMPTY;
     }
-    let next = raw_next.clamp(min, max);
-    let crossed = crossed_bucket(next, prev_k, min, max, config.bucket_step, config.epsilon);
-    let emit_live = value_changed(next, prev_c, config.epsilon)
-        || landed_on_bound(next, prev_c, min, max)
-        || (crossed && next != prev_c);
-    *state = St::Dragging {
+    let next = raw.clamp(min, max);
+    let crossed = crossed_bucket(next, pk, min, max, cfg.bucket_step, cfg.epsilon);
+    let emit = value_changed(next, pc, cfg.epsilon)
+        || hit_bound(next, pc, min, max)
+        || pc < min
+        || pc > max
+        || (crossed && next != pc);
+    let anchor = if was_re {
+        DragAnchor::Reanchored
+    } else {
+        DragAnchor::Initial
+    };
+    *st = SplitDragState::Dragging {
         origin: o,
         base_value: b,
         initial_value: init,
-        current: if emit_live { next } else { prev_c },
-        bucket_baseline: if crossed { next } else { prev_k },
+        current: if emit { next } else { pc },
+        bucket_baseline: if crossed { next } else { pk },
         min,
         max,
+        anchor,
     };
     SplitDragEffects {
-        effect: emit_live.then_some(SplitDragEffect::UpdateLive(next)),
+        effect: emit.then_some(SplitDragEffect::UpdateLive(next)),
         became_dragging: from_pressed,
         bucket_or_bound_crossed: crossed,
     }
@@ -598,19 +627,19 @@ pub struct SplitKeyConfig {
     pub axis: SplitKeyAxis,
     /// Sign mapping for positive arrow motion (`Right` or `Down`).
     pub direction: DragDirection,
-    /// Step size for plain (unshifted) arrows, or `None` to leave plain arrows unhandled.
+    /// Plain arrow step size, or `None` to leave plain arrows unhandled.
     pub fine: Option<f32>,
-    /// Step size for `Shift+Arrow`, or `None` to leave shifted arrows unhandled.
+    /// `Shift+Arrow` step size, or `None` to leave shifted arrows unhandled.
     pub coarse: Option<f32>,
-    /// Inclusive minimum bound.
+    /// Inclusive minimum bound (must be finite).
     pub min: f32,
-    /// Inclusive maximum bound (`max >= min` after normalization).
+    /// Inclusive maximum bound (`max >= min`; may be `f32::INFINITY`).
     pub max: f32,
-    /// Target for unshifted `Key::Home` (`Some(default)` for shell panes, `Some(min)` for ratios).
+    /// Target for unshifted `Key::Home`, or `None` to leave unhandled.
     pub home: Option<f32>,
-    /// Target for unshifted `Key::End`, or `None` to leave `End` unhandled.
+    /// Target for unshifted `Key::End`, or `None` to leave unhandled.
     pub end: Option<f32>,
-    /// Minimum difference used for [`SplitKeyOutcome::Set::changed`] (default `f32::EPSILON`).
+    /// Minimum delta used for [`SplitKeyOutcome::Set::changed`] (default `f32::EPSILON`).
     pub epsilon: f32,
 }
 
@@ -627,8 +656,8 @@ impl SplitKeyConfig {
         Self {
             axis,
             direction,
-            fine: sanitize_positive(Some(fine)),
-            coarse: sanitize_positive(Some(coarse)),
+            fine: pos(Some(fine)),
+            coarse: pos(Some(coarse)),
             min,
             max,
             home: None,
@@ -669,7 +698,7 @@ impl SplitKeyConfig {
     }
     /// Sets [`Self::epsilon`]; non-finite or negative values become `0.0`.
     pub fn epsilon(mut self, epsilon: f32) -> Self {
-        self.epsilon = sanitize_nonneg(epsilon);
+        self.epsilon = nonneg(epsilon);
         self
     }
 }
@@ -679,116 +708,84 @@ impl SplitKeyConfig {
 pub enum SplitKeyOutcome {
     /// The key event is not handled by this divider.
     Unhandled,
-    /// The key event was handled and produced a clamped value.
+    /// The key event was handled and produced a clamped finite value.
     Set { value: f32, changed: bool },
 }
 
 /// Evaluates axis arrow keys (`fine` / `Shift` `coarse`), `Home`, and `End` for a focused divider.
 /// Returns [`SplitKeyOutcome::Unhandled`] when `cmd`, `ctrl`, `alt`, or `logo` modifiers are held.
-pub fn step_key(current: f32, ev: &KeyEvent, config: &SplitKeyConfig) -> SplitKeyOutcome {
+/// When `max` and `end` are `f32::INFINITY`, `Key::End` clamps finite `current` without emitting `inf`.
+pub fn step_key(current: f32, ev: &KeyEvent, cfg: &SplitKeyConfig) -> SplitKeyOutcome {
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
         return SplitKeyOutcome::Unhandled;
     }
-    let Some((lo, hi)) = normalize_bounds(config.min, config.max) else {
+    let Some((lo, hi)) = normalize_bounds(cfg.min, cfg.max) else {
         return SplitKeyOutcome::Unhandled;
     };
-    let next = if let Some(arrow) = arrow_sign(config.axis, &ev.key) {
-        let step_opt = if ev.mods.shift {
-            config.coarse
-        } else {
-            config.fine
-        };
-        let Some(amount) = sanitize_positive(step_opt).filter(|_| current.is_finite()) else {
+    let arrow = match (cfg.axis, &ev.key) {
+        (SplitKeyAxis::Horizontal, Key::Right) | (SplitKeyAxis::Vertical, Key::Down) => Some(1.0),
+        (SplitKeyAxis::Horizontal, Key::Left) | (SplitKeyAxis::Vertical, Key::Up) => Some(-1.0),
+        _ => None,
+    };
+    let next = if let Some(dir) = arrow {
+        let amt = pos(if ev.mods.shift { cfg.coarse } else { cfg.fine });
+        let Some(amt) = amt.filter(|_| current.is_finite()) else {
             return SplitKeyOutcome::Unhandled;
         };
-        let raw = current + config.direction.apply(arrow * amount);
+        let raw = current + cfg.direction.apply(dir * amt);
         if !raw.is_finite() {
             return SplitKeyOutcome::Unhandled;
         }
         raw.clamp(lo, hi)
     } else if !ev.mods.shift {
-        let target = match &ev.key {
-            Key::Home => config.home,
-            Key::End => config.end,
-            _ => None,
-        };
-        let Some(t) = target.filter(|v| v.is_finite()) else {
-            return SplitKeyOutcome::Unhandled;
-        };
-        t.clamp(lo, hi)
+        match (&ev.key, cfg.home, cfg.end) {
+            (Key::Home, Some(t), _) | (Key::End, _, Some(t)) if t.is_finite() => t.clamp(lo, hi),
+            (Key::End, _, Some(t)) if t == f32::INFINITY && hi.is_finite() => hi,
+            (Key::End, _, Some(t)) if t == f32::INFINITY && current.is_finite() => {
+                current.clamp(lo, hi)
+            }
+            _ => return SplitKeyOutcome::Unhandled,
+        }
     } else {
         return SplitKeyOutcome::Unhandled;
     };
     let changed = !current.is_finite()
-        || value_changed(next, current, config.epsilon)
-        || landed_on_bound(next, current, lo, hi);
+        || value_changed(next, current, cfg.epsilon)
+        || hit_bound(next, current, lo, hi);
     SplitKeyOutcome::Set {
         value: next,
         changed,
     }
 }
 
-fn arrow_sign(axis: SplitKeyAxis, key: &Key) -> Option<f32> {
-    match (axis, key) {
-        (SplitKeyAxis::Horizontal, Key::Right) | (SplitKeyAxis::Vertical, Key::Down) => Some(1.0),
-        (SplitKeyAxis::Horizontal, Key::Left) | (SplitKeyAxis::Vertical, Key::Up) => Some(-1.0),
-        _ => None,
-    }
-}
-
 fn normalize_bounds(min: f32, max: f32) -> Option<(f32, f32)> {
-    (min.is_finite() && max.is_finite()).then(|| (min, max.max(min)))
+    (min.is_finite() && (max.is_finite() || max == f32::INFINITY)).then(|| (min, max.max(min)))
 }
-
-fn sanitize_nonneg(v: f32) -> f32 {
+fn nonneg(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
-
-fn sanitize_positive(v: Option<f32>) -> Option<f32> {
+fn pos(v: Option<f32>) -> Option<f32> {
     v.filter(|x| x.is_finite() && *x > 0.0)
 }
-
-fn crosses_threshold(raw_travel: f32, threshold: f32) -> bool {
-    let t = sanitize_nonneg(threshold);
-    let dist = raw_travel.abs();
-    if t == 0.0 { dist > 0.0 } else { dist >= t }
-}
-
-fn value_changed(next: f32, prev: f32, epsilon: f32) -> bool {
-    let eps = sanitize_nonneg(epsilon);
-    if eps == 0.0 {
+fn value_changed(next: f32, prev: f32, eps: f32) -> bool {
+    let e = nonneg(eps);
+    if e == 0.0 {
         next != prev
     } else {
-        (next - prev).abs() > eps
+        (next - prev).abs() > e
     }
 }
-
-fn landed_on_bound(next: f32, prev: f32, min: f32, max: f32) -> bool {
+fn hit_bound(next: f32, prev: f32, min: f32, max: f32) -> bool {
     (next == min && prev != min) || (next == max && prev != max)
 }
-
-fn differs_from_initial(current: f32, initial: f32, min: f32, max: f32, epsilon: f32) -> bool {
-    value_changed(current, initial, epsilon)
-        || (current != initial && (current == min || current == max))
-}
-
-fn crossed_bucket(
-    next: f32,
-    baseline: f32,
-    min: f32,
-    max: f32,
-    bucket_step: Option<f32>,
-    epsilon: f32,
-) -> bool {
-    let Some(step) = sanitize_positive(bucket_step) else {
-        return false;
-    };
-    if landed_on_bound(next, baseline, min, max) {
+fn crossed_bucket(next: f32, base: f32, min: f32, max: f32, step: Option<f32>, eps: f32) -> bool {
+    let Some(s) = pos(step) else { return false };
+    if hit_bound(next, base, min, max) {
         return true;
     }
-    if !value_changed(next, baseline, epsilon) {
+    if !value_changed(next, base, eps) {
         return false;
     }
-    let (a, b) = (next / step, baseline / step);
+    let (a, b) = (next / s, base / s);
     a.is_finite() && b.is_finite() && a.floor() != b.floor()
 }

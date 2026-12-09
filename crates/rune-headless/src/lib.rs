@@ -327,6 +327,7 @@ pub use sortable::compute_auto_scroll;
 pub use sortable::compute_auto_scroll_axis;
 pub use sortable::is_multi_move_noop;
 pub use sortable::resolve_sortable_target;
+pub use split_drag::DragAnchor;
 pub use split_drag::DragDirection;
 pub use split_drag::SplitDragConfig;
 pub use split_drag::SplitDragEffect;
