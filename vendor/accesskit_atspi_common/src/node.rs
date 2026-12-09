@@ -10,7 +10,7 @@
 
 use accesskit::{
     Action, ActionData, ActionRequest, Affine, AriaCurrent, Live, NodeId, Orientation, Point, Rect,
-    Role, Toggled, TreeId,
+    Role, TextPosition, TextSelection, Toggled, TreeId,
 };
 use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeState};
 use atspi_common::{
@@ -28,6 +28,11 @@ use crate::{
     adapter::Adapter,
     context::{AppContext, Context},
     filters::filter,
+    long_text::{
+        bounding_boxes as long_bounding_boxes, byte_at_point as long_byte_at_point,
+        content_key as long_content_key, long_text, range_at_offset as long_range_at_offset,
+        to_atspi_offset,
+    },
     text_attributes::ATTRIBUTE_GETTERS,
     util::*,
 };
@@ -499,7 +504,7 @@ impl NodeWrapper<'_> {
     }
 
     fn supports_editable_text(&self) -> bool {
-        self.0.is_text_input() && self.0.supports_text_ranges()
+        self.0.is_text_input() && self.supports_text()
     }
 
     fn supports_hyperlink(&self) -> bool {
@@ -518,7 +523,7 @@ impl NodeWrapper<'_> {
     }
 
     fn supports_text(&self) -> bool {
-        self.0.supports_text_ranges()
+        self.0.supports_text_ranges() || long_text(self.0).is_some()
     }
 
     fn supports_value(&self) -> bool {
@@ -1525,6 +1530,9 @@ impl PlatformNode {
 
     pub fn character_count(&self) -> Result<i32> {
         self.resolve_for_text(|node| {
+            if let Some((text, _)) = long_text(&node) {
+                return to_atspi_offset(text.usv_count(long_content_key(&node)));
+            }
             node.document_range()
                 .end()
                 .to_global_usv_index()
@@ -1535,6 +1543,11 @@ impl PlatformNode {
 
     pub fn caret_offset(&self) -> Result<i32> {
         self.resolve_for_text(|node| {
+            if let Some((text, selection)) = long_text(&node) {
+                return to_atspi_offset(
+                    text.usv_at_byte(selection.focus.character_index, long_content_key(&node)),
+                );
+            }
             node.text_selection_focus().map_or(Ok(-1), |focus| {
                 focus
                     .to_global_usv_index()
@@ -1550,6 +1563,16 @@ impl PlatformNode {
         granularity: Granularity,
     ) -> Result<(String, i32, i32)> {
         self.resolve_for_text(|node| {
+            if let Some((text, _)) = long_text(&node) {
+                let key = long_content_key(&node);
+                let (a, b) = long_range_at_offset(&node, text, offset, granularity, key)?;
+                let (start, end) = text.usv_span(a, b, key);
+                return Ok((
+                    text.slice(a, b).to_string(),
+                    to_atspi_offset(start)?,
+                    to_atspi_offset(end)?,
+                ));
+            }
             let range = text_range_from_offset(&node, offset, granularity)?;
             let text = range.text();
             let start = range
@@ -1569,6 +1592,12 @@ impl PlatformNode {
 
     pub fn text(&self, start_offset: i32, end_offset: i32) -> Result<String> {
         self.resolve_for_text(|node| {
+            if let Some((text, _)) = long_text(&node) {
+                let (a, b) = text
+                    .byte_range_from_offsets(start_offset, end_offset, long_content_key(&node))
+                    .ok_or(Error::IndexOutOfRange)?;
+                return Ok(text.slice(a, b).to_string());
+            }
             let range = text_range_from_offsets(&node, start_offset, end_offset)
                 .ok_or(Error::IndexOutOfRange)?;
             Ok(range.text())
@@ -1577,6 +1606,27 @@ impl PlatformNode {
 
     pub fn set_caret_offset(&self, offset: i32) -> Result<bool> {
         self.resolve_for_text_with_context(|node, tree, context| {
+            if let Some((text, _)) = long_text(&node) {
+                let byte = text
+                    .byte_at_offset(offset, long_content_key(&node))
+                    .ok_or(Error::IndexOutOfRange)?;
+                let (target_node, target_tree) =
+                    tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
+                let pos = TextPosition {
+                    node: target_node,
+                    character_index: byte,
+                };
+                context.do_action(ActionRequest {
+                    action: Action::SetTextSelection,
+                    target_tree,
+                    target_node,
+                    data: Some(ActionData::SetTextSelection(TextSelection {
+                        anchor: pos,
+                        focus: pos,
+                    })),
+                });
+                return Ok(true);
+            }
             let offset = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
             let (target_node, target_tree) =
                 tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
@@ -1594,6 +1644,14 @@ impl PlatformNode {
 
     pub fn text_attribute_value(&self, offset: i32, attribute_name: &str) -> Result<String> {
         self.resolve_for_text(|node| {
+            if let Some((text, _)) = long_text(&node) {
+                text.byte_at_offset(offset, long_content_key(&node))
+                    .ok_or(Error::IndexOutOfRange)?;
+                return Ok(ATTRIBUTE_GETTERS
+                    .get(attribute_name)
+                    .and_then(|getter| (*getter)(&node))
+                    .unwrap_or_default());
+            }
             let pos = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
             Ok(ATTRIBUTE_GETTERS
                 .get(attribute_name)
@@ -1623,8 +1681,15 @@ impl PlatformNode {
 
     pub fn character_extents(&self, offset: i32, coord_type: CoordType) -> Result<AtspiRect> {
         self.resolve_for_text_with_context(|node, _, context| {
-            let range = text_range_from_offset(&node, offset, Granularity::Char)?;
-            if let Some(bounds) = range.bounding_boxes().first() {
+            let bounds = if let Some((text, _)) = long_text(&node) {
+                let key = long_content_key(&node);
+                let (a, b) = long_range_at_offset(&node, text, offset, Granularity::Char, key)?;
+                long_bounding_boxes(&node, text, a, b).into_iter().next()
+            } else {
+                let range = text_range_from_offset(&node, offset, Granularity::Char)?;
+                range.bounding_boxes().into_iter().next()
+            };
+            if let Some(bounds) = bounds {
                 let window_bounds = context.read_root_window_bounds();
                 let new_origin = window_bounds.accesskit_point_to_atspi_point(
                     bounds.origin(),
@@ -1647,6 +1712,12 @@ impl PlatformNode {
                 coord_type,
             );
             let point = node.transform().inverse() * point;
+            if let Some((text, _)) = long_text(&node) {
+                return match long_byte_at_point(&node, text, point) {
+                    Some(byte) => to_atspi_offset(text.usv_at_byte(byte, long_content_key(&node))),
+                    None => Ok(-1),
+                };
+            }
             node.text_position_at_point(point)
                 .to_global_usv_index()
                 .try_into()
@@ -1656,6 +1727,11 @@ impl PlatformNode {
 
     pub fn n_selections(&self) -> Result<i32> {
         self.resolve_for_text(|node| {
+            if let Some((text, selection)) = long_text(&node) {
+                let anchor = text.clamp(selection.anchor.character_index);
+                let focus = text.clamp(selection.focus.character_index);
+                return Ok(if anchor != focus { 1 } else { 0 });
+            }
             match node.text_selection().filter(|range| !range.is_degenerate()) {
                 Some(_) => Ok(1),
                 None => Ok(0),
@@ -1669,6 +1745,15 @@ impl PlatformNode {
         }
 
         self.resolve_for_text(|node| {
+            if let Some((text, selection)) = long_text(&node) {
+                let anchor = text.clamp(selection.anchor.character_index);
+                let focus = text.clamp(selection.focus.character_index);
+                if anchor == focus {
+                    return Ok((-1, -1));
+                }
+                let (start, end) = text.usv_span(anchor, focus, long_content_key(&node));
+                return Ok((to_atspi_offset(start)?, to_atspi_offset(end)?));
+            }
             node.text_selection()
                 .filter(|range| !range.is_degenerate())
                 .map_or(Ok((-1, -1)), |range| {
@@ -1699,6 +1784,25 @@ impl PlatformNode {
         }
 
         self.resolve_for_text_with_context(|node, tree, context| {
+            if let Some((text, selection)) = long_text(&node) {
+                let byte = text.clamp(selection.focus.character_index);
+                let (target_node, target_tree) =
+                    tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
+                let pos = TextPosition {
+                    node: target_node,
+                    character_index: byte,
+                };
+                context.do_action(ActionRequest {
+                    action: Action::SetTextSelection,
+                    target_tree,
+                    target_node,
+                    data: Some(ActionData::SetTextSelection(TextSelection {
+                        anchor: pos,
+                        focus: pos,
+                    })),
+                });
+                return Ok(true);
+            }
             // Simply collapse the selection to the position of the caret if a caret is
             // visible, otherwise set the selection to 0.
             let selection_end = node
@@ -1729,6 +1833,29 @@ impl PlatformNode {
         }
 
         self.resolve_for_text_with_context(|node, tree, context| {
+            if let Some((text, _)) = long_text(&node) {
+                let (start, end) = text
+                    .byte_range_from_offsets(start_offset, end_offset, long_content_key(&node))
+                    .ok_or(Error::IndexOutOfRange)?;
+                let (target_node, target_tree) =
+                    tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
+                context.do_action(ActionRequest {
+                    action: Action::SetTextSelection,
+                    target_tree,
+                    target_node,
+                    data: Some(ActionData::SetTextSelection(TextSelection {
+                        anchor: TextPosition {
+                            node: target_node,
+                            character_index: start,
+                        },
+                        focus: TextPosition {
+                            node: target_node,
+                            character_index: end,
+                        },
+                    })),
+                });
+                return Ok(true);
+            }
             let range = text_range_from_offsets(&node, start_offset, end_offset)
                 .ok_or(Error::IndexOutOfRange)?;
             let (target_node, target_tree) =
@@ -1750,7 +1877,17 @@ impl PlatformNode {
         coord_type: CoordType,
     ) -> Result<AtspiRect> {
         self.resolve_for_text_with_context(|node, _, context| {
-            if let Some(rect) = text_range_bounds_from_offsets(&node, start_offset, end_offset) {
+            let rect = if let Some((text, _)) = long_text(&node) {
+                text.byte_range_from_offsets(start_offset, end_offset, long_content_key(&node))
+                    .and_then(|(a, b)| {
+                        long_bounding_boxes(&node, text, a, b)
+                            .into_iter()
+                            .reduce(|rect1, rect2| rect1.union(rect2))
+                    })
+            } else {
+                text_range_bounds_from_offsets(&node, start_offset, end_offset)
+            };
+            if let Some(rect) = rect {
                 let window_bounds = context.read_root_window_bounds();
                 let new_origin = window_bounds.accesskit_point_to_atspi_point(
                     rect.origin(),
@@ -1770,6 +1907,20 @@ impl PlatformNode {
         include_defaults: bool,
     ) -> Result<(HashMap<&'static str, String>, i32, i32)> {
         self.resolve_for_text(|node| {
+            if let Some((text, _)) = long_text(&node) {
+                let key = long_content_key(&node);
+                text.byte_at_offset(offset, key)
+                    .ok_or(Error::IndexOutOfRange)?;
+                let mut result = HashMap::new();
+                if include_defaults {
+                    for (name, getter) in ATTRIBUTE_GETTERS.entries() {
+                        if let Some(value) = (*getter)(&node) {
+                            result.insert(*name, value);
+                        }
+                    }
+                }
+                return Ok((result, 0, to_atspi_offset(text.usv_count(key))?));
+            }
             let pos = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
             let mut result = HashMap::with_capacity(ATTRIBUTE_GETTERS.len());
             for (name, getter) in ATTRIBUTE_GETTERS.entries() {
@@ -1810,6 +1961,23 @@ impl PlatformNode {
         scroll_type: ScrollType,
     ) -> Result<bool> {
         self.resolve_for_text_with_context(|node, tree, context| {
+            if let Some((text, _)) = long_text(&node) {
+                if text
+                    .byte_range_from_offsets(start_offset, end_offset, long_content_key(&node))
+                    .is_none()
+                {
+                    return Ok(false);
+                }
+                let (target_node, target_tree) =
+                    tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
+                context.do_action(ActionRequest {
+                    action: Action::ScrollIntoView,
+                    target_tree,
+                    target_node,
+                    data: atspi_scroll_type_to_scroll_hint(scroll_type).map(ActionData::ScrollHint),
+                });
+                return Ok(true);
+            }
             if let Some(range) = text_range_from_offsets(&node, start_offset, end_offset) {
                 let position = if matches!(
                     scroll_type,
@@ -1852,7 +2020,17 @@ impl PlatformNode {
                 coord_type,
             );
 
-            if let Some(rect) = text_range_bounds_from_offsets(&node, start_offset, end_offset) {
+            let rect = if let Some((text, _)) = long_text(&node) {
+                text.byte_range_from_offsets(start_offset, end_offset, long_content_key(&node))
+                    .and_then(|(a, b)| {
+                        long_bounding_boxes(&node, text, a, b)
+                            .into_iter()
+                            .reduce(|rect1, rect2| rect1.union(rect2))
+                    })
+            } else {
+                text_range_bounds_from_offsets(&node, start_offset, end_offset)
+            };
+            if let Some(rect) = rect {
                 let point = Point::new(target_point.x - rect.x0, target_point.y - rect.y0);
                 let (target_node, target_tree) =
                     tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
