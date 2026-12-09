@@ -724,14 +724,14 @@ fn bulk_height_and_estimate_sync_matches_exact_sums_and_splice_remaps_sticky_hea
     v.set_gap(2.0);
     v.set_keys((0..n).map(|i| format!("r{i}")).collect(), 0, None);
 
-    // > BULK_EXTENT_THRESHOLD (32) estimates take bottom-up rebuild path.
+    // > 32.max(n / 8) estimates take the bottom-up rebuild path.
     assert!(v.set_row_estimates(false, |i| Some(16.0 + (i % 7) as f32 * 4.0)));
     assert!(!v.set_row_estimates(false, |i| Some(16.0 + (i % 7) as f32 * 4.0)));
     let expected_est: f64 =
         (0..n).map(|i| 16.0 + (i % 7) as f64 * 4.0).sum::<f64>() + (n - 1) as f64 * 2.0;
     assert_eq!(v.prefix(n), expected_est);
 
-    // > 32 known heights override estimates cleanly, and clearing restores them.
+    // > 32.max(n / 8) known heights override estimates cleanly, and clearing restores them.
     assert!(v.set_known_heights(false, |i| (i % 2 == 0).then_some(50.0)));
     let expected_mix: f64 = (0..n)
         .map(|i| {

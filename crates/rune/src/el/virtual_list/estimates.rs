@@ -3,7 +3,7 @@
 //! heights ([`crate::El::virtual_row_heights`]).
 
 use super::VirtualList;
-use super::anchor::{BULK_EXTENT_THRESHOLD, note_dirty_row};
+use super::anchor::DirtyExtents;
 use super::heights::KnownHeightsKey;
 
 /// Upper bound on a single unmeasured row estimate in logical points. Rejecting larger finite
@@ -37,9 +37,7 @@ impl VirtualList {
         let len = self.keys.len();
         let mut heights_changed = false;
         let mut any_est = false;
-        let mut dirty = [0usize; BULK_EXTENT_THRESHOLD];
-        let mut dirty_len = 0usize;
-        let mut dirty_overflow = false;
+        let mut dirty = DirtyExtents::new(rows);
         if !self.estimates.is_empty() && self.estimates.len() != rows {
             self.estimates.resize(rows, None);
         }
@@ -80,14 +78,14 @@ impl VirtualList {
                     if old_eff.to_bits() != new_eff.to_bits() {
                         heights_changed = true;
                     }
-                    note_dirty_row(&mut dirty, &mut dirty_len, &mut dirty_overflow, r);
+                    dirty.push(r);
                 }
             }
         }
         if !any_est {
             self.estimates = Vec::new();
         }
-        self.flush_dirty_extents(&dirty[..dirty_len], dirty_overflow);
+        dirty.flush(self);
         heights_changed
     }
 
@@ -99,9 +97,7 @@ impl VirtualList {
             return false;
         }
         let mut heights_changed = false;
-        let mut dirty = [0usize; BULK_EXTENT_THRESHOLD];
-        let mut dirty_len = 0usize;
-        let mut dirty_overflow = false;
+        let mut dirty = DirtyExtents::new(self.measured.len());
         for (r, old) in std::mem::take(&mut self.estimates).into_iter().enumerate() {
             if let Some(prev) = old
                 && self.measured.get(r).copied().flatten().is_none()
@@ -110,10 +106,10 @@ impl VirtualList {
                 if prev.to_bits() != self.estimate.to_bits() {
                     heights_changed = true;
                 }
-                note_dirty_row(&mut dirty, &mut dirty_len, &mut dirty_overflow, r);
+                dirty.push(r);
             }
         }
-        self.flush_dirty_extents(&dirty[..dirty_len], dirty_overflow);
+        dirty.flush(self);
         heights_changed
     }
 
@@ -130,9 +126,7 @@ impl VirtualList {
             self.estimates.resize(rows, None);
         }
         let mut heights_changed = false;
-        let mut dirty = [0usize; BULK_EXTENT_THRESHOLD];
-        let mut dirty_len = 0usize;
-        let mut dirty_overflow = false;
+        let mut dirty = DirtyExtents::new(rows);
         for r in start..rows {
             if self.measured[r].is_some() {
                 continue;
@@ -149,10 +143,10 @@ impl VirtualList {
                 if old_est.unwrap_or(self.estimate).to_bits() != est.to_bits() {
                     heights_changed = true;
                 }
-                note_dirty_row(&mut dirty, &mut dirty_len, &mut dirty_overflow, r);
+                dirty.push(r);
             }
         }
-        self.flush_dirty_extents(&dirty[..dirty_len], dirty_overflow);
+        dirty.flush(self);
         heights_changed
     }
 

@@ -12,9 +12,9 @@ use super::{VIRTUAL_REBASE_THRESHOLD, VirtualList, extent_index::ExtentBuilder};
 #[cfg(test)]
 use crate::runtime::HashSet;
 
-/// Row-count threshold above which bulk height/estimate mutations rebuild `RowExtentIndex`
-/// bottom-up in `O(N)` via [`ExtentBuilder`] instead of running per-row `O(log N)` updates.
-pub(super) const BULK_EXTENT_THRESHOLD: usize = 32;
+/// Minimum inline dirty-row capacity and lower bound on the scaled bulk-rebuild threshold
+/// (`32.max(row_count / 8)`).
+const INLINE_DIRTY_CAP: usize = 32;
 
 /// Stable reader position inside a virtual list: the anchored row's key plus the wide `f64`
 /// offset of the viewport's leading edge within that row (`camera_origin - row_start`).
@@ -167,23 +167,74 @@ fn remap_boundary(pos: usize, start: usize, end: usize, inserted: usize) -> usiz
     }
 }
 
-/// Records a dirty row index on the stack up to [`BULK_EXTENT_THRESHOLD`], switching to a full
-/// bottom-up rebuild once exceeded.
-#[inline]
-pub(super) fn note_dirty_row(
-    buf: &mut [usize; BULK_EXTENT_THRESHOLD],
-    len: &mut usize,
-    overflow: &mut bool,
-    row: usize,
-) {
-    if *overflow {
-        return;
+/// Explicit collector for height/estimate mutations that tracks up to `32` dirty rows inline on
+/// the stack, spills to a `Vec` up to `32.max(row_count / 8)` so sparse multi-row edits in large
+/// lists stay `O(K log N)`, and drops straight to a single `O(N)` bottom-up [`ExtentBuilder`]
+/// rebuild once the scaled threshold is exceeded.
+enum DirtyState {
+    Inline(usize),
+    Spilled(Vec<usize>),
+    Rebuild,
+}
+
+pub(super) struct DirtyExtents {
+    buf: [usize; INLINE_DIRTY_CAP],
+    limit: usize,
+    state: DirtyState,
+}
+
+impl DirtyExtents {
+    #[inline]
+    pub(super) fn new(row_count: usize) -> Self {
+        Self {
+            buf: [0; INLINE_DIRTY_CAP],
+            limit: INLINE_DIRTY_CAP.max(row_count / 8),
+            state: DirtyState::Inline(0),
+        }
     }
-    if *len < BULK_EXTENT_THRESHOLD {
-        buf[*len] = row;
-        *len += 1;
-    } else {
-        *overflow = true;
+
+    #[inline]
+    pub(super) fn push(&mut self, row: usize) {
+        match &mut self.state {
+            DirtyState::Inline(len) => {
+                if *len < self.buf.len() {
+                    self.buf[*len] = row;
+                    *len += 1;
+                } else if *len >= self.limit {
+                    self.state = DirtyState::Rebuild;
+                } else {
+                    let mut rows = Vec::with_capacity((*len * 2).min(self.limit));
+                    rows.extend_from_slice(&self.buf);
+                    rows.push(row);
+                    self.state = DirtyState::Spilled(rows);
+                }
+            }
+            DirtyState::Spilled(rows) => {
+                if rows.len() >= self.limit {
+                    self.state = DirtyState::Rebuild;
+                } else {
+                    rows.push(row);
+                }
+            }
+            DirtyState::Rebuild => {}
+        }
+    }
+
+    #[inline]
+    pub(super) fn flush(self, list: &mut VirtualList) {
+        match self.state {
+            DirtyState::Inline(len) => {
+                for &r in &self.buf[..len] {
+                    list.sync_row_extent(r);
+                }
+            }
+            DirtyState::Spilled(rows) => {
+                for r in rows {
+                    list.sync_row_extent(r);
+                }
+            }
+            DirtyState::Rebuild => list.rebuild_extents(),
+        }
     }
 }
 
@@ -257,19 +308,6 @@ impl VirtualList {
             builder.push(explicit);
         }
         self.extents = builder.finish(f64::from(self.estimate), f64::from(self.gap));
-    }
-
-    /// Flushes dirty row indices collected via [`note_dirty_row`]: applies `O(log N)` point
-    /// updates when `<= BULK_EXTENT_THRESHOLD`, otherwise rebuilds once bottom-up in `O(N)`.
-    #[inline]
-    pub(super) fn flush_dirty_extents(&mut self, dirty: &[usize], overflow: bool) {
-        if overflow {
-            self.rebuild_extents();
-        } else {
-            for &r in dirty {
-                self.sync_row_extent(r);
-            }
-        }
     }
 
     /// Whether this list rebases Taffy padding to window-local coordinates for wide `f64` precision.

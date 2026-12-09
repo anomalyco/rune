@@ -219,7 +219,11 @@ fn target_shift(
                 .sum();
             let st_y = nodes[s].target[1];
             let band_h = nodes[s].target[3] - st_y;
-            let p_origin = virtual_layout_origin_between_in(nodes, virtuals, p, Some(s));
+            let p_origin = if p == s {
+                0.0
+            } else {
+                virtual_layout_origin_between_in(nodes, virtuals, p, Some(s))
+            };
             let (box_top, box_bottom) = if p == s {
                 (f32::NEG_INFINITY, f32::INFINITY)
             } else if edge == StickyEdge::Top

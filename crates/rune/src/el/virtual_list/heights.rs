@@ -5,7 +5,7 @@
 use std::num::NonZeroU64;
 
 use super::VirtualList;
-use super::anchor::{BULK_EXTENT_THRESHOLD, note_dirty_row};
+use super::anchor::DirtyExtents;
 
 /// Normalizes an `f32` into canonical comparison bits (`-0.0` -> `0.0`, non-finite -> `u32::MAX`).
 #[inline]
@@ -550,15 +550,13 @@ impl VirtualList {
             self.extents.reset_all_to_default();
             return;
         }
-        let mut dirty = [0usize; BULK_EXTENT_THRESHOLD];
-        let mut dirty_len = 0usize;
-        let mut dirty_overflow = false;
+        let mut dirty = DirtyExtents::new(self.measured.len());
         for r in 0..self.measured.len() {
             if self.measured[r].take().is_some() {
-                note_dirty_row(&mut dirty, &mut dirty_len, &mut dirty_overflow, r);
+                dirty.push(r);
             }
         }
-        self.flush_dirty_extents(&dirty[..dirty_len], dirty_overflow);
+        dirty.flush(self);
     }
 
     /// Clears `measured` heights for rows NOT currently mounted, keeping the fresh measurements
@@ -568,18 +566,16 @@ impl VirtualList {
         self.heights_cache.measured_env_mixed = false;
         let mounted_rows = self.mounted_row_range();
         let pinned_row = self.pinned_header.map(|h| self.row_of_item(h));
-        let mut dirty = [0usize; BULK_EXTENT_THRESHOLD];
-        let mut dirty_len = 0usize;
-        let mut dirty_overflow = false;
+        let mut dirty = DirtyExtents::new(self.measured.len());
         for r in 0..self.measured.len() {
             if mounted_rows.contains(&r) || pinned_row == Some(r) {
                 continue;
             }
             if self.measured[r].take().is_some() {
-                note_dirty_row(&mut dirty, &mut dirty_len, &mut dirty_overflow, r);
+                dirty.push(r);
             }
         }
-        self.flush_dirty_extents(&dirty[..dirty_len], dirty_overflow);
+        dirty.flush(self);
     }
 
     /// Applies known per-item heights from `height_at` (`0..self.keys.len()`).
@@ -599,9 +595,7 @@ impl VirtualList {
         let len = self.keys.len();
         let mut changed = false;
         let mut any_known = false;
-        let mut dirty = [0usize; BULK_EXTENT_THRESHOLD];
-        let mut dirty_len = 0usize;
-        let mut dirty_overflow = false;
+        let mut dirty = DirtyExtents::new(rows);
         if !self.known.is_empty() && self.known.len() != rows {
             self.known.resize(rows, None);
         }
@@ -636,14 +630,14 @@ impl VirtualList {
             match new_h {
                 Some(_) => {
                     self.measured[r] = None;
-                    note_dirty_row(&mut dirty, &mut dirty_len, &mut dirty_overflow, r);
+                    dirty.push(r);
                 }
                 None => {
                     if self.measured[r].is_none() {
                         if self.row_estimate(r).is_none() {
                             self.heights_cache.estimates.clear_stamp();
                         }
-                        note_dirty_row(&mut dirty, &mut dirty_len, &mut dirty_overflow, r);
+                        dirty.push(r);
                     }
                 }
             }
@@ -651,7 +645,7 @@ impl VirtualList {
         if !any_known {
             self.known.clear();
         }
-        self.flush_dirty_extents(&dirty[..dirty_len], dirty_overflow);
+        dirty.flush(self);
         changed
     }
 
@@ -663,9 +657,7 @@ impl VirtualList {
             return false;
         }
         let mut changed = false;
-        let mut dirty = [0usize; BULK_EXTENT_THRESHOLD];
-        let mut dirty_len = 0usize;
-        let mut dirty_overflow = false;
+        let mut dirty = DirtyExtents::new(self.measured.len());
         for (r, old) in std::mem::take(&mut self.known).into_iter().enumerate() {
             if old.is_some() {
                 changed = true;
@@ -673,11 +665,11 @@ impl VirtualList {
                     if self.estimates.get(r).copied().flatten().is_none() {
                         self.heights_cache.estimates.clear_stamp();
                     }
-                    note_dirty_row(&mut dirty, &mut dirty_len, &mut dirty_overflow, r);
+                    dirty.push(r);
                 }
             }
         }
-        self.flush_dirty_extents(&dirty[..dirty_len], dirty_overflow);
+        dirty.flush(self);
         changed
     }
 
@@ -694,9 +686,7 @@ impl VirtualList {
             self.known.resize(rows, None);
         }
         let mut changed = false;
-        let mut dirty = [0usize; BULK_EXTENT_THRESHOLD];
-        let mut dirty_len = 0usize;
-        let mut dirty_overflow = false;
+        let mut dirty = DirtyExtents::new(rows);
         for r in start..rows {
             let Some(h) = normalize_known_height(height_at(r), whole_rows) else {
                 continue;
@@ -707,9 +697,9 @@ impl VirtualList {
             }
             self.known[r] = Some(h);
             self.measured[r] = None;
-            note_dirty_row(&mut dirty, &mut dirty_len, &mut dirty_overflow, r);
+            dirty.push(r);
         }
-        self.flush_dirty_extents(&dirty[..dirty_len], dirty_overflow);
+        dirty.flush(self);
         changed
     }
 

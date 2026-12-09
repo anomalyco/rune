@@ -6,7 +6,7 @@ use super::*;
 #[inline]
 pub(in crate::runtime) fn virtual_growth_origin_in(
     nodes: &[Node],
-    motion: &MotionState,
+    motion: &tracks::MotionState,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     i: usize,
 ) -> f64 {
