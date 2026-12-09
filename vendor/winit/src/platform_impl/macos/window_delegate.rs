@@ -1967,6 +1967,11 @@ impl WindowExtMacOS for WindowDelegate {
     fn is_borderless_game(&self) -> bool {
         self.ivars().is_borderless_game.get()
     }
+
+    #[inline]
+    fn cancel_pending_hide(&self) {
+        WindowDelegate::cancel_pending_hide(self);
+    }
 }
 
 const DEFAULT_STANDARD_FRAME: NSRect =
