@@ -308,8 +308,25 @@ impl ProcessMetrics {
         }
     }
 
-    /// Projects [`ProcessHistory`] into an immutable [`ProcessMetrics`] value at `revision`.
+    /// Projects [`ProcessHistory`] into an immutable [`ProcessMetrics`] value at `revision`,
+    /// measuring timestamps from the first retained sample.
     pub fn from_history(history: &ProcessHistory, revision: u64) -> Self {
+        let Some(first) = history.samples().next() else {
+            return Self {
+                revision,
+                ..Self::empty()
+            };
+        };
+        Self::from_history_with_origin(history, first.at, revision)
+    }
+
+    /// Projects [`ProcessHistory`] into an immutable [`ProcessMetrics`] value at `revision`,
+    /// measuring `at_ms` and `last_rest_reclaim_at_ms` relative to a shared monotonic `origin`.
+    pub fn from_history_with_origin(
+        history: &ProcessHistory,
+        origin: Instant,
+        revision: u64,
+    ) -> Self {
         if cfg!(target_arch = "wasm32") {
             return Self {
                 revision,
@@ -317,14 +334,13 @@ impl ProcessMetrics {
             };
         }
         let raw: Vec<MemorySample> = history.samples().copied().collect();
-        let Some(first) = raw.first() else {
+        if raw.is_empty() {
             return Self {
                 revision,
                 status: ProcessStatus::Waiting,
                 ..Self::empty()
             };
-        };
-        let origin = first.at;
+        }
         let samples = raw
             .iter()
             .map(|s| MemoryPoint {
@@ -410,16 +426,38 @@ fn project_frame_detail(sample: &FrameSample, origin: Option<Instant>) -> FrameD
     }
 }
 
-/// Projects a [`WindowMonitor`] at monotonic instant `at` into an immutable [`WindowMetrics`].
+/// Projects a [`WindowMonitor`] at monotonic instant `at` into an immutable [`WindowMetrics`],
+/// measuring frame `at_ms` offsets relative to the monitor's first recorded frame epoch.
 pub fn project_window_metrics(
     monitor: &WindowMonitor,
     at: Instant,
     revision: u64,
     ceil_ms: f32,
 ) -> WindowMetrics {
+    project_window_metrics_inner(monitor, at, monitor.epoch(), revision, ceil_ms)
+}
+
+/// Projects a [`WindowMonitor`] at monotonic instant `at` into an immutable [`WindowMetrics`],
+/// measuring frame `at_ms` offsets relative to a shared monotonic `origin`.
+pub fn project_window_metrics_with_origin(
+    monitor: &WindowMonitor,
+    at: Instant,
+    origin: Instant,
+    revision: u64,
+    ceil_ms: f32,
+) -> WindowMetrics {
+    project_window_metrics_inner(monitor, at, Some(origin), revision, ceil_ms)
+}
+
+fn project_window_metrics_inner(
+    monitor: &WindowMonitor,
+    at: Instant,
+    origin: Option<Instant>,
+    revision: u64,
+    ceil_ms: f32,
+) -> WindowMetrics {
     let snap = monitor.snapshot(at);
     let cfg = monitor.config_ref();
-    let origin = monitor.epoch();
     let lat = snap.latency();
     let frames: Vec<FramePoint> = snap
         .frames()
@@ -482,6 +520,22 @@ pub fn project_snapshot(
 ) -> PanelSnapshot {
     PanelSnapshot {
         window: project_window_metrics(monitor, at, win_revision, ceil_ms),
+        process,
+    }
+}
+
+/// Projects both window metrics and process metrics using a shared monotonic `origin` for frame
+/// timestamps.
+pub fn project_snapshot_with_origin(
+    monitor: &WindowMonitor,
+    at: Instant,
+    origin: Instant,
+    win_revision: u64,
+    ceil_ms: f32,
+    process: ProcessMetrics,
+) -> PanelSnapshot {
+    PanelSnapshot {
+        window: project_window_metrics_with_origin(monitor, at, origin, win_revision, ceil_ms),
         process,
     }
 }

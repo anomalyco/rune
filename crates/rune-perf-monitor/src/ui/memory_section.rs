@@ -8,8 +8,267 @@ use crate::ui::format::{
     format_bytes_gauge, format_bytes_mb, format_rest_drop_mb, format_signed_rate,
 };
 use crate::ui::snapshot::{
-    PrimaryMemoryKind, ProcessStatus, is_heap_exceeding_primary, memory_breakdown, primary_memory,
+    MemoryBreakdown, PrimaryMemory, PrimaryMemoryKind, ProcessStatus, is_heap_exceeding_primary,
+    memory_breakdown, primary_memory,
 };
+
+const HEAP_EXCEEDS_WS_NOTE: &str = "Live heap exceeds resident WS (pages trimmed/paged out)";
+
+/// One secondary key/value metric row rendered beneath the memory sparkline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryMetricRow {
+    pub label: &'static str,
+    pub value: String,
+    pub help: Option<String>,
+}
+
+#[inline]
+fn memory_row_budget_tier(spark_h: f32, has_breakdown: bool) -> u8 {
+    let show_split_bar = has_breakdown && spark_h >= 54.0;
+    let eff_spark_h = if show_split_bar {
+        spark_h - 6.0
+    } else {
+        spark_h
+    };
+    if eff_spark_h >= 72.0 {
+        4
+    } else if eff_spark_h >= 56.0 {
+        3
+    } else {
+        2
+    }
+}
+
+/// Builds secondary memory rows for expanded layouts, keeping `"Heap live"` always visible
+/// (including on Windows `PrivateWs` alongside `RSS`, `Shared WS`, `Commit`, and custom byte
+/// gauges).
+pub(crate) fn build_memory_rows(
+    pm: &PrimaryMemory,
+    bd: Option<&MemoryBreakdown>,
+    spark_h: f32,
+    show_hero_peak: bool,
+    has_gauges: bool,
+) -> Vec<MemoryMetricRow> {
+    let tier = memory_row_budget_tier(spark_h, bd.is_some());
+    let heap_u64 = pm.heap_bytes.and_then(|b| u64::try_from(b).ok());
+    let heap_trimmed = is_heap_exceeding_primary(pm);
+    let is_private_ws = pm.kind == PrimaryMemoryKind::PrivateWs;
+    let heap_val = match bd {
+        Some(b) => format!("{} ({}%)", format_bytes_mb(heap_u64, false), b.heap_pct),
+        None if heap_trimmed => format!("{}*", format_bytes_mb(heap_u64, false)),
+        None => format_bytes_mb(heap_u64, false),
+    };
+    let heap_help = match bd {
+        Some(b) => format!(
+            "Counted allocator live heap bytes ({}% of {}; {} / {}% {})",
+            b.heap_pct,
+            pm.label,
+            format_bytes_mb(Some(b.non_heap_bytes), false),
+            b.overhead_pct,
+            if is_private_ws {
+                "non-heap private"
+            } else {
+                "overhead"
+            },
+        ),
+        None if heap_trimmed => {
+            format!("Counted allocator live heap bytes · {HEAP_EXCEEDS_WS_NOTE}")
+        }
+        None => "Counted allocator live heap bytes".to_owned(),
+    };
+
+    let mut rows = Vec::with_capacity(4);
+    if is_private_ws {
+        let base_rss_help = match pm.shared_bytes {
+            Some(shared) => format!(
+                "Total working set (Private WS + ≈ {} shareable WS: DLLs, mapped files, and shared memory)",
+                format_bytes_mb(Some(shared), false)
+            ),
+            None => "Total working set (includes shareable DLLs, mapped files, and shared memory)"
+                .to_owned(),
+        };
+        let rss_help = if !show_hero_peak
+            && let Some(pk) = pm.peak_bytes
+        {
+            format!(
+                "{base_rss_help} · RSS peak {}",
+                format_bytes_mb(Some(pk), false)
+            )
+        } else {
+            base_rss_help
+        };
+        rows.push(MemoryMetricRow {
+            label: "RSS",
+            value: format_bytes_mb(pm.rss_bytes, false),
+            help: Some(rss_help),
+        });
+        if tier >= 4
+            && let Some(shared) = pm.shared_bytes
+        {
+            rows.push(MemoryMetricRow {
+                label: "Shared WS",
+                value: format!("≈ {}", format_bytes_mb(Some(shared), false)),
+                help: Some(
+                    "Approximate shareable working set (RSS − Private WS): shared DLLs, mapped files, and shared memory"
+                        .to_owned(),
+                ),
+            });
+        }
+        if tier >= 3 && pm.commit_bytes.is_some() {
+            rows.push(MemoryMetricRow {
+                label: "Commit",
+                value: format_bytes_mb(pm.commit_bytes, false),
+                help: Some("Private committed virtual memory (PrivateUsage)".to_owned()),
+            });
+        }
+        rows.push(MemoryMetricRow {
+            label: "Heap live",
+            value: heap_val,
+            help: Some(heap_help),
+        });
+    } else {
+        if pm.secondary_bytes.is_some() {
+            let sec_help = (pm.secondary_label == "Anon RSS").then(|| {
+                "Anonymous resident memory (RssAnon); excludes file-backed mappings".to_owned()
+            });
+            rows.push(MemoryMetricRow {
+                label: pm.secondary_label,
+                value: format_bytes_mb(pm.secondary_bytes, false),
+                help: sec_help,
+            });
+        }
+        rows.push(MemoryMetricRow {
+            label: "Heap live",
+            value: heap_val,
+            help: Some(heap_help),
+        });
+        if !has_gauges
+            && tier >= 3
+            && let Some(b) = bd
+        {
+            rows.push(MemoryMetricRow {
+                label: "Overhead",
+                value: format!(
+                    "{} ({}%)",
+                    format_bytes_mb(Some(b.non_heap_bytes), false),
+                    b.overhead_pct
+                ),
+                help: None,
+            });
+        }
+    }
+    rows
+}
+
+/// Formats the multi-part process memory tooltip shared by compact tape layouts (`bt-mem` and
+/// `rt-mem`), including primary memory, heap live share/trimmed note, RSS/shared WS, peak,
+/// commit, slope, and non-zero rest reclaim delta.
+pub(crate) fn format_memory_tooltip(
+    pm: &PrimaryMemory,
+    slope_mb: Option<f64>,
+    rest_drop_mb: Option<i64>,
+) -> String {
+    let bd = memory_breakdown(pm);
+    let mut parts: Vec<String> = Vec::with_capacity(8);
+    let append_heap = |parts: &mut Vec<String>| {
+        if let Some(b) = bd {
+            let gap_label = if pm.kind == PrimaryMemoryKind::PrivateWs {
+                "Non-heap private"
+            } else {
+                "Overhead"
+            };
+            let gap_sources = if pm.kind == PrimaryMemoryKind::Rss {
+                "alloc, GPU, stacks, shared files"
+            } else {
+                "alloc, GPU, stacks"
+            };
+            parts.push(format!(
+                "Heap live {} ({}%)",
+                format_bytes_mb(Some(b.heap_bytes), false),
+                b.heap_pct
+            ));
+            parts.push(format!(
+                "{gap_label} {} ({}%: {gap_sources})",
+                format_bytes_mb(Some(b.non_heap_bytes), false),
+                b.overhead_pct
+            ));
+        } else if let Some(heap) = pm.heap_bytes.and_then(|v| u64::try_from(v).ok()) {
+            parts.push(format!("Heap live {}", format_bytes_mb(Some(heap), false)));
+            if is_heap_exceeding_primary(pm) {
+                parts.push(HEAP_EXCEEDS_WS_NOTE.to_owned());
+            }
+        }
+    };
+
+    match pm.kind {
+        PrimaryMemoryKind::PrivateWs => {
+            parts.push(format!(
+                "Private WS {} (Task Manager)",
+                format_bytes_mb(pm.bytes, false)
+            ));
+            append_heap(&mut parts);
+            if pm.rss_bytes.is_some() {
+                let shared = pm.shared_bytes.map_or_else(String::new, |s| {
+                    format!(" (≈ {} shared WS)", format_bytes_mb(Some(s), false))
+                });
+                parts.push(format!(
+                    "RSS {}{shared}",
+                    format_bytes_mb(pm.rss_bytes, false)
+                ));
+            }
+            if pm.peak_bytes.is_some() {
+                parts.push(format!("RSS peak {}", format_bytes_mb(pm.peak_bytes, false)));
+            }
+            if pm.commit_bytes.is_some() {
+                parts.push(format!("Commit {}", format_bytes_mb(pm.commit_bytes, false)));
+            }
+        }
+        PrimaryMemoryKind::Footprint => {
+            parts.push(format!("Footprint {}", format_bytes_mb(pm.bytes, false)));
+            if pm.peak_bytes.is_some() {
+                parts.push(format!("Peak {}", format_bytes_mb(pm.peak_bytes, false)));
+            }
+            if pm.rss_bytes.is_some() {
+                parts.push(format!("RSS {}", format_bytes_mb(pm.rss_bytes, false)));
+            }
+            append_heap(&mut parts);
+        }
+        PrimaryMemoryKind::Rss => {
+            parts.push(format!("RSS {}", format_bytes_mb(pm.bytes, false)));
+            if pm.peak_bytes.is_some() {
+                parts.push(format!("Peak {}", format_bytes_mb(pm.peak_bytes, false)));
+            }
+            if pm.commit_bytes.is_some() {
+                parts.push(format!("Commit {}", format_bytes_mb(pm.commit_bytes, false)));
+            }
+            if pm.anon_bytes.is_some() {
+                parts.push(format!("Anon RSS {}", format_bytes_mb(pm.anon_bytes, false)));
+            }
+            append_heap(&mut parts);
+        }
+    }
+
+    if let Some(slope) = slope_mb.filter(|v| v.is_finite()) {
+        let prefix = if pm.kind == PrimaryMemoryKind::Rss {
+            "Slope"
+        } else {
+            "RSS slope"
+        };
+        parts.push(format!(
+            "{prefix} {}",
+            format_signed_rate(Some(slope), false)
+        ));
+    }
+    if let Some(drop_mb) = rest_drop_mb.filter(|&d| d != 0) {
+        let prefix = if pm.kind == PrimaryMemoryKind::Rss {
+            "Rest"
+        } else {
+            "RSS rest"
+        };
+        parts.push(format!("{prefix} {}", format_rest_drop_mb(drop_mb)));
+    }
+    parts.join(" · ")
+}
 use crate::ui::theme::{PerfTheme, typo};
 use crate::ui::{PanelViewCtx, PerfByteGauge, chart_el, chart_tray, h_rule, hash_gauges, sep_dot};
 
@@ -92,13 +351,17 @@ pub(crate) fn render_memory_section<S: 'static>(
         )
         .child(hdr_right);
 
+    let has_gauges = max_gauges > 0 && !ctx.attribution.gauges.is_empty();
+    let show_split_bar = bd.is_some() && spark_h >= 54.0;
+    let row_budget_tier = memory_row_budget_tier(spark_h, bd.is_some());
     let gauges_digest = hash_gauges(ctx.attribution.gauges);
     let mem_body_ver = (
         ctx.pub_rev,
         p.revision,
         p.status,
         spark_w < 224.0,
-        spark_h >= 54.0,
+        show_split_bar,
+        row_budget_tier,
         max_gauges,
         gauges_digest,
         *theme,
@@ -190,6 +453,12 @@ pub(crate) fn render_memory_section<S: 'static>(
         }
         sec = sec.child(hero);
 
+        let rows = build_memory_rows(&pm, bd.as_ref(), spark_h, show_hero_peak, has_gauges);
+        let compact_stack = has_gauges && rows.len() >= 4;
+        if compact_stack {
+            sec = sec.gap(4.0);
+        }
+
         let spark_help = match pm.kind {
             PrimaryMemoryKind::PrivateWs => "Private WS (solid) and counted live heap (dashed).",
             PrimaryMemoryKind::Footprint => {
@@ -214,12 +483,12 @@ pub(crate) fn render_memory_section<S: 'static>(
             )
             .w_full()
             .grow(1.0)
-            .min_h(44.0)
+            .min_h(if compact_stack { 32.0 } else { 44.0 })
             .help(spark_help),
         );
 
-        if let Some(b) = bd
-            && spark_h >= 54.0
+        if show_split_bar
+            && let Some(b) = bd
         {
             let heap_frac = b.heap_frac.clamp(0.0, 1.0);
             let gap_lbl = if pm.kind == PrimaryMemoryKind::PrivateWs {
@@ -247,83 +516,38 @@ pub(crate) fn render_memory_section<S: 'static>(
             sec = sec.child(bar);
         }
 
-        let heap_u64 = pm.heap_bytes.and_then(|b| u64::try_from(b).ok());
-        let heap_val = match bd {
-            Some(b) => format!("{} ({}%)", format_bytes_mb(heap_u64, false), b.heap_pct),
-            None if is_heap_exceeding_primary(&pm) => {
-                format!("{}*", format_bytes_mb(heap_u64, false))
-            }
-            None => format_bytes_mb(heap_u64, false),
-        };
-        let mut rows: Vec<(&'static str, String)> = Vec::with_capacity(4);
-        if pm.kind == PrimaryMemoryKind::PrivateWs {
-            rows.push(("RSS", format_bytes_mb(pm.rss_bytes, false)));
-            if let Some(shared) = pm.shared_bytes {
-                rows.push((
-                    "Shared WS",
-                    format!("≈ {}", format_bytes_mb(Some(shared), false)),
-                ));
-            }
-            if pm.commit_bytes.is_some() {
-                rows.push(("Commit", format_bytes_mb(pm.commit_bytes, false)));
-            }
-        } else if pm.secondary_bytes.is_some() {
-            rows.push((
-                pm.secondary_label,
-                format_bytes_mb(pm.secondary_bytes, false),
-            ));
-        }
-        rows.push(("Heap", heap_val));
-        if let Some(b) = bd {
-            let lbl = if pm.kind == PrimaryMemoryKind::PrivateWs {
-                "Non-heap"
-            } else {
-                "Overhead"
-            };
-            rows.push((
-                lbl,
-                format!(
-                    "{} ({}%)",
-                    format_bytes_mb(Some(b.non_heap_bytes), false),
-                    b.overhead_pct
-                ),
-            ));
-        }
-
-        let row_cap = if !ctx.attribution.gauges.is_empty() && max_gauges > 0 {
-            2
-        } else {
-            3
-        };
+        let row_h = if compact_stack { 13.5 } else { 14.0 };
         let mut mrows = col()
             .key(format!("{key_prefix}-mrows"))
             .w_full()
             .gap(1.5)
             .shrink_by(0.0);
-        for (idx, (lbl, val)) in rows.into_iter().take(row_cap).enumerate() {
-            mrows = mrows.child(
-                row()
-                    .key(format!("{key_prefix}-mr-{idx}"))
-                    .w_full()
-                    .h(14.0)
-                    .items_center()
-                    .justify_between()
-                    .gap(6.0)
-                    .child(
-                        text(lbl)
-                            .font(typo::ROW_LABEL)
-                            .color(theme.text_muted)
-                            .nowrap()
-                            .dir(Direction::Ltr),
-                    )
-                    .child(
-                        text(val)
-                            .font(typo::ROW_VALUE)
-                            .color(theme.text_chrome)
-                            .nowrap()
-                            .dir(Direction::Ltr),
-                    ),
-            );
+        for (idx, row_def) in rows.into_iter().enumerate() {
+            let mut r = row()
+                .key(format!("{key_prefix}-mr-{idx}"))
+                .w_full()
+                .h(row_h)
+                .items_center()
+                .justify_between()
+                .gap(6.0)
+                .child(
+                    text(row_def.label)
+                        .font(typo::ROW_LABEL)
+                        .color(theme.text_muted)
+                        .nowrap()
+                        .dir(Direction::Ltr),
+                )
+                .child(
+                    text(row_def.value)
+                        .font(typo::ROW_VALUE)
+                        .color(theme.text_chrome)
+                        .nowrap()
+                        .dir(Direction::Ltr),
+                );
+            if let Some(help) = row_def.help {
+                r = r.help(help).help_side(Side::Top);
+            }
+            mrows = mrows.child(r);
         }
         sec = sec.child(mrows);
 

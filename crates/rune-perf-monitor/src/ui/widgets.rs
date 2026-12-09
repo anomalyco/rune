@@ -2,7 +2,7 @@
 //! icons for [`super::PerfPanel`] (requires no SVG/resvg feature).
 
 use std::collections::hash_map::DefaultHasher;
-use std::f32::consts::PI;
+use std::f32::consts::{FRAC_PI_2, PI};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -31,6 +31,9 @@ pub(crate) struct PanelViewCtx<'a, S: 'static> {
     pub export_enabled: bool,
     pub export_busy: bool,
     pub viewport: [f32; 2],
+    pub avail_height: Option<f32>,
+    pub forced_compact: bool,
+    pub close_shortcut_hint: Option<&'a str>,
     pub on_action: ActionCallback<S>,
 }
 
@@ -220,7 +223,7 @@ fn icon_button<S: 'static>(
     key: &str,
     ctx: &PanelViewCtx<'_, S>,
     a11y_label: &'static str,
-    help: &'static str,
+    help: impl Into<String>,
     size: f32,
     radius: f32,
     disabled: bool,
@@ -254,15 +257,13 @@ fn icon_button<S: 'static>(
     btn.child(glyph)
 }
 
-/// Pure-vector icons drawn via [`Shape`] so the UI compiles and renders cleanly without SVG/resvg.
-fn chevron_shape(size: f32, horizontal: bool, color: Color) -> Shape {
+/// Pure-vector symmetric upward chevron drawn via [`Shape`] so the UI compiles and renders
+/// cleanly without SVG/resvg. Rotating by `±FRAC_PI_2` with [`El::mirror_in_rtl`] gives crisp
+/// left/right chevrons that automatically mirror under `Flow::Rtl`.
+fn chevron_shape(size: f32, color: Color) -> Shape {
     let m = size * 0.25;
     let c = size * 0.5;
-    let pts = if horizontal {
-        vec![[size - m, m], [m + 0.5, c], [size - m, size - m]]
-    } else {
-        vec![[m, size - m], [c, m + 0.5], [size - m, size - m]]
-    };
+    let pts = vec![[m, size - m], [c, m + 0.5], [size - m, size - m]];
     Shape::new().stroke_with(pts, false, 1.25, LineCap::Round, color)
 }
 
@@ -402,45 +403,70 @@ pub(crate) fn pinned_card_controls<S: 'static>(
     size: f32,
     icon_size: f32,
 ) -> El {
-    let compact = layout.is_compact();
-    let horizontal = layout.is_right();
-    let next_layout = layout.toggle_compact();
-    let chev_glyph = el()
-        .key(format!("{edge_key}-toggle-glyph"))
-        .size(icon_size, icon_size)
-        .origin(0.5, 0.5)
-        .rotate(if compact { 0.0 } else { PI })
-        .motion(rune::tok::motion::SNAP)
-        .shape(chevron_shape(icon_size, horizontal, ctx.theme.icon_weak));
-    let toggle_btn = icon_button(
-        &format!("{edge_key}-toggle"),
-        ctx,
-        if compact {
-            "Expand performance panel"
-        } else {
-            "Collapse performance panel to tape"
-        },
-        if compact {
-            "Expand full performance monitor"
-        } else {
-            "Collapse to compact tape"
-        },
-        size,
-        4.0,
-        false,
-        chev_glyph,
-        PerfAction::SetLayout(next_layout),
-    )
-    .expanded(!compact);
+    let mut controls = row()
+        .key(format!("{edge_key}-controls"))
+        .pin(pin.0, pin.1, pin.2, pin.3)
+        .gap(2.0)
+        .items_center()
+        .shrink_by(0.0);
+
+    if !ctx.forced_compact {
+        let compact = layout.is_compact();
+        let horizontal = layout.is_right();
+        let next_layout = layout.toggle_compact();
+        // Symmetric up-chevron base: bottom rotates 0 (up) <-> PI (down); right rotates
+        // -PI/2 (left, inward) <-> +PI/2 (right, outward) and mirrors to +PI/2 <-> -PI/2 in RTL.
+        let angle = match (horizontal, compact) {
+            (false, true) => 0.0,
+            (false, false) => PI,
+            (true, true) => -FRAC_PI_2,
+            (true, false) => FRAC_PI_2,
+        };
+        let mut chev_glyph = el()
+            .key(format!("{edge_key}-toggle-glyph"))
+            .size(icon_size, icon_size)
+            .origin(0.5, 0.5)
+            .rotate(angle)
+            .motion(rune::tok::motion::SNAP)
+            .shape(chevron_shape(icon_size, ctx.theme.icon_weak));
+        if horizontal {
+            chev_glyph = chev_glyph.mirror_in_rtl();
+        }
+        let toggle_btn = icon_button(
+            &format!("{edge_key}-toggle"),
+            ctx,
+            if compact {
+                "Expand performance panel"
+            } else {
+                "Collapse performance panel to tape"
+            },
+            if compact {
+                "Expand full performance monitor"
+            } else {
+                "Collapse to compact tape"
+            },
+            size,
+            4.0,
+            false,
+            chev_glyph,
+            PerfAction::SetLayout(next_layout),
+        )
+        .expanded(!compact);
+        controls = controls.child(toggle_btn);
+    }
 
     let close_glyph = el()
         .size(12.0, 12.0)
         .shape(close_shape(12.0, ctx.theme.icon_weak));
+    let close_help = match ctx.close_shortcut_hint {
+        Some(hint) => format!("Hide performance monitor ({hint})"),
+        None => "Hide performance monitor".to_owned(),
+    };
     let close_btn = icon_button(
         &format!("{edge_key}-close"),
         ctx,
         "Close performance monitor",
-        "Hide performance monitor",
+        close_help,
         size,
         4.0,
         false,
@@ -448,14 +474,7 @@ pub(crate) fn pinned_card_controls<S: 'static>(
         PerfAction::Close,
     );
 
-    row()
-        .key(format!("{edge_key}-controls"))
-        .pin(pin.0, pin.1, pin.2, pin.3)
-        .gap(2.0)
-        .items_center()
-        .shrink_by(0.0)
-        .child(toggle_btn)
-        .child(close_btn)
+    controls.child(close_btn)
 }
 
 pub(crate) fn capture_controls<S: 'static>(

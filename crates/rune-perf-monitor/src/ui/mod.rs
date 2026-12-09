@@ -62,9 +62,14 @@ pub use format::format_span_us;
 pub use format::group_label;
 pub use format::stage_pretty_label;
 pub use format::stage_to_group_key;
+pub use layout_full::BOTTOM_AUTO_TAPE_HEIGHT;
 pub use layout_full::BOTTOM_FULL_HEIGHT;
+pub use layout_full::BOTTOM_FULL_MAX_FRACTION;
+pub use layout_full::BOTTOM_FULL_MIN_HEIGHT;
+pub use layout_full::RIGHT_AUTO_TAPE_WIDTH;
 pub use layout_full::RIGHT_FULL_MAX_WIDTH;
 pub use layout_full::RIGHT_FULL_MIN_WIDTH;
+pub use layout_full::bottom_full_height;
 pub use layout_full::right_full_width;
 pub use layout_tape::BOTTOM_TAPE_HEIGHT;
 pub use layout_tape::RIGHT_TAPE_WIDTH;
@@ -82,6 +87,8 @@ pub use lifecycle::step_lifecycle;
 pub use observer::MEMORY_SAMPLE_INTERVAL;
 pub use observer::PerfObserverHandle;
 pub use observer::PerfProcessFeed;
+pub use observer::WindowMonitorSnapshot;
+pub use observer::launch_origin;
 pub use ring::BASE_CEIL_MS;
 pub use ring::CEIL_HOLD_DOWN;
 pub use ring::CEIL_RUNGS;
@@ -116,12 +123,16 @@ pub use snapshot::is_heap_exceeding_primary;
 pub use snapshot::memory_breakdown;
 pub use snapshot::primary_memory;
 pub use snapshot::project_snapshot;
+pub use snapshot::project_snapshot_with_origin;
 pub use snapshot::project_window_metrics;
+pub use snapshot::project_window_metrics_with_origin;
 pub use state::PERF_WAKE_KEY;
 pub use state::PanelPollOutcome;
 pub use state::PerfPanelState;
+pub use theme::CARD_CORNER_RADIUS;
 pub use theme::PerfTheme;
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::{Cx, El, Tx, el};
@@ -261,7 +272,7 @@ impl PerfAttribution<'_> {
 /// Builder for mounting the native GPU performance monitor UI inside any Rune view function.
 ///
 /// Renders zero nodes and allocates no chart or handler closures when `state` is hidden.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct PerfPanel<'a> {
     state: &'a PerfPanelState,
     title: &'a str,
@@ -270,6 +281,8 @@ pub struct PerfPanel<'a> {
     export_enabled: bool,
     export_busy: bool,
     viewport: Option<[f32; 2]>,
+    auto_compact: bool,
+    close_shortcut_hint: Option<Cow<'a, str>>,
 }
 
 impl<'a> PerfPanel<'a> {
@@ -287,6 +300,8 @@ impl<'a> PerfPanel<'a> {
             export_enabled: true,
             export_busy: false,
             viewport: None,
+            auto_compact: true,
+            close_shortcut_hint: None,
         }
     }
 
@@ -330,10 +345,38 @@ impl<'a> PerfPanel<'a> {
     }
 
     /// Overrides the responsive layout reference viewport `(width, height)` in logical points.
-    /// Defaults to `cx.window_size()`.
+    /// Defaults to `cx.window_size()`. Non-positive or non-finite components are treated as
+    /// unspecified (keeping default `224 pt` [`PerfLayout::BottomFull`] height and disabling
+    /// auto-compact collapse along that axis).
     #[inline]
     pub const fn viewport(mut self, width: f32, height: f32) -> Self {
         self.viewport = Some([width, height]);
+        self
+    }
+
+    /// Enables or disables automatic compact-tape collapse in small viewports (defaults to
+    /// `true`): collapses `BottomFull -> BottomTape` when available height `< 340 pt` and
+    /// `RightFull -> RightTape` when `right_full_width(width) < 220 pt` without mutating
+    /// [`PerfPanelState::layout`].
+    #[inline]
+    pub const fn auto_compact(mut self, enabled: bool) -> Self {
+        self.auto_compact = enabled;
+        self
+    }
+
+    /// Appends an optional keyboard shortcut hint to the close button tooltip
+    /// (for example `"Ctrl+Shift+F3"` -> `"Hide performance monitor (Ctrl+Shift+F3)"`).
+    /// Empty or whitespace-only hints are ignored.
+    pub fn close_shortcut_hint(mut self, hint: impl Into<Cow<'a, str>>) -> Self {
+        let cow = hint.into();
+        let trimmed = cow.trim();
+        self.close_shortcut_hint = if trimmed.is_empty() {
+            None
+        } else if trimmed.len() == cow.len() {
+            Some(cow)
+        } else {
+            Some(Cow::Owned(trimmed.to_owned()))
+        };
         self
     }
 
@@ -352,9 +395,21 @@ impl<'a> PerfPanel<'a> {
             .snapshot()
             .unwrap_or_else(|| Rc::new(PanelSnapshot::default()));
         let (win_w, win_h) = cx.window_size();
-        let viewport = self
-            .viewport
-            .unwrap_or([win_w.max(240.0), win_h.max(200.0)]);
+        let [raw_w, raw_h] = self.viewport.unwrap_or([win_w, win_h]);
+        let avail_w = (raw_w.is_finite() && raw_w > 0.0).then_some(raw_w);
+        let avail_h = (raw_h.is_finite() && raw_h > 0.0).then_some(raw_h);
+        let viewport = [
+            avail_w.unwrap_or(240.0).max(240.0),
+            avail_h.unwrap_or(200.0).max(200.0),
+        ];
+        let saved_layout = self.state.layout();
+        let forced_compact = self.auto_compact
+            && saved_layout.is_forced_compact(avail_w.unwrap_or(0.0), avail_h.unwrap_or(0.0));
+        let effective_layout = if self.auto_compact {
+            saved_layout.effective_for_viewport(avail_w.unwrap_or(0.0), avail_h.unwrap_or(0.0))
+        } else {
+            saved_layout
+        };
         let theme = self
             .theme
             .unwrap_or_else(|| PerfTheme::for_dark(cx.system_dark()));
@@ -374,9 +429,12 @@ impl<'a> PerfPanel<'a> {
             export_enabled: self.export_enabled,
             export_busy: self.export_busy,
             viewport,
+            avail_height: avail_h,
+            forced_compact,
+            close_shortcut_hint: self.close_shortcut_hint.as_deref(),
             on_action: Rc::new(on_action),
         };
-        match self.state.layout() {
+        match effective_layout {
             PerfLayout::BottomTape => layout_tape::render_bottom_tape(&view_ctx),
             PerfLayout::BottomFull => layout_full::render_bottom_full(&view_ctx),
             PerfLayout::RightTape => layout_tape::render_right_tape(&view_ctx),

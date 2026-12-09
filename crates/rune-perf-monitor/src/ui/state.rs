@@ -11,16 +11,18 @@ use rune::time::Instant;
 use rune::{FrameGate, SurfaceCounts, Tx, WakeKey};
 use rune_perf::live::CacheCounts;
 
-use crate::ui::PerfAction;
 use crate::ui::charts::StageMode;
 use crate::ui::dock::PerfLayout;
 use crate::ui::lifecycle::{CaptureLease, PanelEffect, PanelEvent, PanelLifecycle, step_lifecycle};
-use crate::ui::observer::{PerfObserverHandle, PerfProcessFeed, SelfDraw, WakeSlot};
+use crate::ui::observer::{
+    PerfObserverHandle, PerfProcessFeed, SelfDraw, WakeSlot, WindowMonitorSnapshot,
+};
 use crate::ui::ring::{CeilEvent, LiveBar, base_ceil_for_budget, step_ceil};
-use crate::ui::snapshot::{PanelSnapshot, ProcessStatus, dur_ms, project_snapshot};
+use crate::ui::snapshot::{PanelSnapshot, ProcessStatus, dur_ms, project_snapshot_with_origin};
+use crate::ui::{PerfAction, PerfSpanEntry};
 use crate::{
-    Capture, CaptureExport, ConfigError, Control, ExportMeta, HostSpanHandle, HostSpanTable,
-    MonitorConfig, ProcessHistory, SamplingLease, WindowMonitor,
+    Capture, CaptureExport, ConfigError, Control, ExportMeta, HostAttribution, HostSpanHandle,
+    HostSpanTable, MonitorConfig, ProcessHistory, SamplingLease, WindowMonitor, WindowSnapshot,
 };
 
 /// Keyed wake slot shared by trailing-flush and idle-settle deadlines so re-arming replaces the
@@ -126,6 +128,12 @@ impl PerfPanelState {
             .borrow_mut()
             .monitor
             .set_host_span_table(table);
+        self
+    }
+
+    /// Builder overriding the monotonic launch origin used for projected frame `at_ms` values.
+    pub fn with_origin(self, origin: Instant) -> Self {
+        self.observer.core.borrow_mut().origin = origin;
         self
     }
 
@@ -235,6 +243,38 @@ impl PerfPanelState {
     /// Returns a copy of retained [`LiveRing`] bars in oldest-to-newest order.
     pub fn live_ring_bars(&self) -> Vec<LiveBar> {
         self.observer.core.borrow().live_ring.to_vec()
+    }
+
+    /// Returns `true` when displaying a deterministic seeded preview snapshot.
+    #[inline]
+    pub fn is_seeded(&self) -> bool {
+        matches!(self.lifecycle, PanelLifecycle::Seeded { .. })
+    }
+
+    /// Shared monotonic launch-origin timestamp for aligned frame and memory `at_ms` values.
+    #[inline]
+    pub fn launch_origin(&self) -> Instant {
+        self.observer.launch_origin()
+    }
+
+    /// Borrows a read-only [`WindowMonitorSnapshot`] evaluated at `at` (`None` when seeded).
+    pub fn window_snapshot(&self, at: Instant) -> Option<WindowMonitorSnapshot<'_>> {
+        (!self.is_seeded()).then(|| self.observer.window_snapshot(at)).flatten()
+    }
+
+    /// Invokes `f` with a zero-clone [`WindowSnapshot`] and launch origin (`None` when seeded).
+    pub fn with_window_snapshot<R>(&self, at: Instant, f: impl FnOnce(&WindowSnapshot<'_>, Instant) -> R) -> Option<R> {
+        (!self.is_seeded()).then(|| self.observer.with_window_snapshot(at, f)).flatten()
+    }
+
+    /// Most recently drained [`HostAttribution`] (`None` when seeded or unavailable).
+    pub fn last_host_attribution(&self) -> Option<HostAttribution> {
+        (!self.is_seeded()).then(|| self.observer.last_host_attribution()).flatten()
+    }
+
+    /// Live host sub-span rows converted for [`super::PerfAttribution::spans`] (empty when seeded).
+    pub fn recent_host_spans(&self) -> Vec<PerfSpanEntry<'static>> {
+        if self.is_seeded() { Vec::new() } else { self.observer.recent_host_spans() }
     }
 
     /// Most recently published immutable [`PanelSnapshot`], if any.
@@ -683,9 +723,10 @@ impl PerfPanelState {
                     };
                     let (snap, raw_gen) = {
                         let core = self.observer.core.borrow();
-                        let s = project_snapshot(
+                        let s = project_snapshot_with_origin(
                             &core.monitor,
                             now,
+                            core.origin,
                             next_win_rev,
                             core.ceil_state.rung_ms(),
                             process,

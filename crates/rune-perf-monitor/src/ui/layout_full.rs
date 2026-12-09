@@ -13,10 +13,26 @@ use crate::ui::layout_tape::{
 use crate::ui::memory_section::render_memory_section;
 use crate::ui::sections::render_frame_section;
 use crate::ui::stage_section::render_stage_section;
+use crate::ui::theme::CARD_CORNER_RADIUS;
 use crate::ui::{PanelViewCtx, h_rule, pinned_card_controls, slot_action_link, v_rule};
 
 /// Default card height (logical points) for [`PerfLayout::BottomFull`].
 pub const BOTTOM_FULL_HEIGHT: f32 = 224.0;
+
+/// Minimum clamped card height (logical points) for [`PerfLayout::BottomFull`] when viewport
+/// height caps it via [`bottom_full_height`].
+pub const BOTTOM_FULL_MIN_HEIGHT: f32 = 156.0;
+
+/// Maximum fraction of available window height occupied by [`PerfLayout::BottomFull`].
+pub const BOTTOM_FULL_MAX_FRACTION: f32 = 0.48;
+
+/// Available window height threshold (logical points) below which [`PerfLayout::BottomFull`]
+/// auto-collapses to [`PerfLayout::BottomTape`] for rendering.
+pub const BOTTOM_AUTO_TAPE_HEIGHT: f32 = 340.0;
+
+/// Computed right-card width threshold (logical points) below which [`PerfLayout::RightFull`]
+/// auto-collapses to [`PerfLayout::RightTape`] for rendering.
+pub const RIGHT_AUTO_TAPE_WIDTH: f32 = 220.0;
 
 /// Minimum preferred width (logical points) for [`PerfLayout::RightFull`].
 pub const RIGHT_FULL_MIN_WIDTH: f32 = 300.0;
@@ -25,6 +41,17 @@ pub const RIGHT_FULL_MIN_WIDTH: f32 = 300.0;
 pub const RIGHT_FULL_MAX_WIDTH: f32 = 340.0;
 
 const MAIN_MIN_WIDTH: f32 = 280.0;
+
+/// Computes the responsive card height of [`PerfLayout::BottomFull`] capped to `48%` of available
+/// window height with a `156 pt` floor, or [`BOTTOM_FULL_HEIGHT`] (`224 pt`) when unspecified.
+pub fn bottom_full_height(avail_window_h: Option<f32>) -> f32 {
+    match avail_window_h {
+        Some(h) if h.is_finite() && h > 0.0 => (h * BOTTOM_FULL_MAX_FRACTION)
+            .floor()
+            .clamp(BOTTOM_FULL_MIN_HEIGHT, BOTTOM_FULL_HEIGHT),
+        _ => BOTTOM_FULL_HEIGHT,
+    }
+}
 
 /// Computes the clamped width of [`PerfLayout::RightFull`] while preserving usable main space.
 pub fn right_full_width(avail_window_w: f32) -> f32 {
@@ -37,11 +64,12 @@ pub fn right_full_width(avail_window_w: f32) -> f32 {
     preferred.min(max_for_main)
 }
 
-/// Renders [`PerfLayout::BottomFull`]: a responsive 3-column `224 pt` instrument deck.
+/// Renders [`PerfLayout::BottomFull`]: a responsive 3-column instrument deck (`156..=224 pt`).
 pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let theme = &ctx.theme;
     let card_w = (ctx.viewport[0] - 16.0).max(240.0);
-    let inner_h = BOTTOM_FULL_HEIGHT - 20.0;
+    let card_h = bottom_full_height(ctx.avail_height);
+    let inner_h = card_h - 20.0;
     let alloc_h = 14.0f32;
     let unstacked_plot_h = (inner_h - 93.0).max(34.0);
     let stacked_plot_h = (inner_h - 116.0).max(34.0);
@@ -187,11 +215,11 @@ pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         .role("region")
         .label(ctx.title)
         .w_full()
-        .h(BOTTOM_FULL_HEIGHT)
+        .h(card_h)
         .fill(theme.bg_base)
         .border(0.5, theme.border_base)
-        .radius(8.0)
-        .clip_rounded(8.0)
+        .radius(CARD_CORNER_RADIUS)
+        .clip_rounded(CARD_CORNER_RADIUS)
         .shrink_by(0.0)
         .child(deck)
         .child(pinned)
@@ -318,8 +346,8 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         .h_full()
         .fill(theme.bg_base)
         .border(0.5, theme.border_base)
-        .radius(8.0)
-        .clip_rounded(8.0)
+        .radius(CARD_CORNER_RADIUS)
+        .clip_rounded(CARD_CORNER_RADIUS)
         .shrink_by(0.0)
         .child(stack)
         .child(pinned)
