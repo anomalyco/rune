@@ -98,7 +98,7 @@ export async function writeClipboard(text, html, png) {
                 const forms = {};
                 if (text) forms['text/plain'] = new Blob([text], { type: 'text/plain' });
                 if (hasHtml) forms['text/html'] = new Blob([html], { type: 'text/html' });
-                if (hasPng) forms['image/png'] = new Blob([png], { type: 'image/png' });
+                if (hasPng) forms['image/png'] = new Blob([png.slice()], { type: 'image/png' });
                 await clipboard.write([new ClipboardItem(forms)]);
                 return;
             } catch (err) {
@@ -563,7 +563,9 @@ export function assignLink(href) {
 }
 
 export function objectUrl(bytes, type) {
-    return URL.createObjectURL(new Blob([bytes], { type }));
+    // `bytes` may be a view over shared wasm memory (threaded builds), which
+    // `Blob` rejects; copy into an unshared buffer first, matching `printPdf`.
+    return URL.createObjectURL(new Blob([bytes.slice()], { type }));
 }
 
 export function revokeUrl(url) {
