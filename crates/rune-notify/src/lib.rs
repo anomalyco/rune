@@ -1,6 +1,11 @@
 //! System notifications for Rune apps: post one with an id, title, body and string user info,
 //! take it back out of the system's list, and hear about clicks.
 //!
+//! - **Android:** platform `NotificationManager`, `NotificationChannel` (API 26+),
+//!   `Notification.Builder`, and `PendingIntent` over JNI 1.6 (no AndroidX). Registers silent
+//!   and audible default channels, checks/requests `POST_NOTIFICATIONS` on API 33+, posts/replaces/
+//!   removes by string `Notification::id` tag, and routes cold-launch and foreground tap `Intent`
+//!   extras to `on_click` (with FIFO buffering via `prepare` or `android::handle_intent`).
 //! - **macOS & iOS:** `UNUserNotificationCenter`. Only a bundled `.app` can post (`available`);
 //!   `permission` reads the current authorization and `request_permission` asks without posting
 //!   (otherwise the first post asks, and posts are dropped until allowed). On iOS, call
@@ -34,6 +39,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(target_os = "android")]
+pub mod android;
+#[cfg(any(target_os = "android", test))]
+mod android_format;
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(any(target_os = "ios", test))]
@@ -58,7 +67,7 @@ pub struct Notification {
     info: Vec<(String, String)>,
     #[cfg_attr(not(any(target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
     actions: Vec<Action>,
-    #[cfg_attr(not(any(target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
     sound: bool,
 }
 
@@ -71,7 +80,7 @@ enum Action {
 }
 
 /// The user-info key a click on a button carries its id under (`Click::action`).
-#[cfg_attr(not(any(target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
 const ACTION: &str = "rune.action";
 /// The prefix of the user-info keys a click carries a text box's words under (`Click::input`).
 const INPUT: &str = "rune.input.";
@@ -220,6 +229,11 @@ impl Identity {
 /// name, and the id as their desktop entry (`<id>.desktop`, where the server finds the app's
 /// icon). macOS reads the identity from the bundle, so this does nothing there, nor elsewhere.
 pub fn register(identity: &Identity) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        android::register(&identity.id, &identity.name);
+        Ok(())
+    }
     #[cfg(target_os = "windows")]
     {
         windows::register(identity)
@@ -229,7 +243,7 @@ pub fn register(identity: &Identity) -> Result<(), String> {
         linux::register(identity);
         Ok(())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
     {
         let _ = identity;
         Ok(())
@@ -277,7 +291,7 @@ fn pending() -> &'static Mutex<ios_format::ClickInbox> {
 /// Runs `f`, which a platform callback calls, catching a panic so it never unwinds through the
 /// foreign frame that delivered the click; `on_panic` stands in for its answer. `what` names the
 /// callback in the one line written to stderr.
-#[cfg_attr(not(any(target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn caught<T>(what: &str, on_panic: T, f: impl FnOnce() -> T) -> T {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(value) => value,
@@ -288,7 +302,7 @@ fn caught<T>(what: &str, on_panic: T, f: impl FnOnce() -> T) -> T {
     }
 }
 
-#[cfg_attr(not(any(target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn deliver(click: Click) {
     // Cloned out and the guard dropped before the handler runs: a handler that calls `on_click`
     // (or anything else that takes this lock) would otherwise wait on the lock this thread holds.
@@ -380,6 +394,10 @@ pub(crate) fn permission_from_un_authorization_status(status: isize) -> Permissi
 /// identifier; on Windows `register` gave it an identity; on Linux a notification server answers
 /// on the session bus.
 pub fn available() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        android::available()
+    }
     #[cfg(target_os = "ios")]
     {
         ios::bundled()
@@ -396,7 +414,7 @@ pub fn available() -> bool {
     {
         windows::registered()
     }
-    #[cfg(not(any(target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         false
     }
@@ -423,6 +441,10 @@ pub fn available() -> bool {
 ///   background worker's initial probe completes so the calling thread never blocks.
 /// - **Elsewhere:** reports `Unavailable`.
 pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
+    #[cfg(target_os = "android")]
+    {
+        android::permission(cb);
+    }
     #[cfg(target_os = "ios")]
     {
         if available() {
@@ -447,7 +469,7 @@ pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
     {
         cb(windows::permission());
     }
-    #[cfg(not(any(target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         cb(Permission::Unavailable);
     }
@@ -467,6 +489,10 @@ pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
 ///   [`permission`] without posting anything.
 /// - **Elsewhere:** reports `Unavailable`.
 pub fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
+    #[cfg(target_os = "android")]
+    {
+        android::request_permission(cb);
+    }
     #[cfg(target_os = "ios")]
     {
         if available() {
@@ -483,7 +509,7 @@ pub fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
             cb(Permission::Unavailable);
         }
     }
-    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
     {
         permission(cb);
     }
@@ -497,6 +523,10 @@ pub fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
 pub fn post(n: &Notification) -> bool {
     if !available() {
         return false;
+    }
+    #[cfg(target_os = "android")]
+    {
+        android::post(n)
     }
     #[cfg(target_os = "ios")]
     {
@@ -516,7 +546,7 @@ pub fn post(n: &Notification) -> bool {
     {
         windows::post(n)
     }
-    #[cfg(not(any(target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         false
     }
@@ -529,6 +559,8 @@ pub fn remove(ids: &[&str]) {
     if ids.is_empty() || !available() {
         return;
     }
+    #[cfg(target_os = "android")]
+    android::remove(ids);
     #[cfg(target_os = "ios")]
     ios::remove(ids);
     #[cfg(target_os = "linux")]
@@ -565,6 +597,10 @@ pub fn click_from_url(url: &str) -> Option<Click> {
 ///   so notification readiness is resolved before the first [`post`].
 /// - **Elsewhere:** does nothing.
 pub fn prepare() {
+    #[cfg(target_os = "android")]
+    if available() {
+        android::prepare();
+    }
     #[cfg(target_os = "ios")]
     if available() {
         ios::install_delegate();
@@ -599,16 +635,21 @@ pub fn on_permission_change(f: impl Fn(Permission) + Send + Sync + 'static) {
 /// arrives while the process that posted runs.
 pub fn on_click(f: impl Fn(Click) + Send + Sync + 'static) {
     let f: Handler = Arc::new(f);
+    #[cfg(target_os = "android")]
+    let queued_android;
     #[cfg(any(target_os = "ios", test))]
-    let queued = {
-        let mut h = handler().lock().unwrap_or_else(|e| e.into_inner());
-        let mut q = pending().lock().unwrap_or_else(|e| e.into_inner());
-        *h = Some(f);
-        q.drain()
-    };
-    #[cfg(not(any(target_os = "ios", test)))]
+    let queued;
     {
-        *handler().lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+        let mut h = handler().lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_os = "android")]
+        {
+            queued_android = android::drain_pending_clicks();
+        }
+        #[cfg(any(target_os = "ios", test))]
+        {
+            queued = pending().lock().unwrap_or_else(|e| e.into_inner()).drain();
+        }
+        *h = Some(f);
     }
     #[cfg(target_os = "ios")]
     if available() {
@@ -617,6 +658,15 @@ pub fn on_click(f: impl Fn(Click) + Send + Sync + 'static) {
     #[cfg(target_os = "macos")]
     if available() {
         mac::install_delegate();
+    }
+    #[cfg(target_os = "android")]
+    {
+        for click in queued_android {
+            deliver(click);
+        }
+        if available() {
+            android::inspect_launch_intent();
+        }
     }
     #[cfg(any(target_os = "ios", test))]
     for click in queued {
@@ -715,6 +765,10 @@ pub fn wait_activation(clsid: &str, timeout: std::time::Duration) -> Option<Clic
 /// Whether the app is in front with one of its windows focused, the moment it matters to a
 /// notification: one that would show while the person is looking at the app is noise.
 pub fn app_focused() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        android::app_focused()
+    }
     #[cfg(target_os = "ios")]
     {
         ios::app_focused()
@@ -727,7 +781,7 @@ pub fn app_focused() -> bool {
     {
         windows::app_focused()
     }
-    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")))]
     {
         false
     }
@@ -742,6 +796,8 @@ pub fn bring_to_front() {
     windows::bring_to_front();
 }
 
+#[cfg(test)]
+mod android_tests;
 #[cfg(test)]
 mod ios_tests;
 #[cfg(test)]
