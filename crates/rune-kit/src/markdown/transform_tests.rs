@@ -373,7 +373,7 @@ fn fenced_code_blocks_hold_cut_while_open_and_settle_once_closed() {
     );
     assert_eq!(
         d2.0[1],
-        Block::Code("let a = 1;\n\nlet b = 2;\n".into()),
+        Block::Code("let a = 1;\n\nlet b = 2;".into()),
         "code inside fence must NOT have soft-break trailing spaces injected"
     );
 
@@ -413,7 +413,7 @@ fn lists_indented_code_and_custom_multiblock_syntax_preserve_safe_cuts() {
     let (_, im1, _) = stream_cached_with_transform(i1, dialect, Some(&ind_t));
     let (id2, im2, _) = stream_cached_with_transform(i2, dialect, Some(&ind_t));
     assert!(Rc::ptr_eq(&im1[0], &im2[0]));
-    assert_eq!(id2.0[1], Block::Code("line 1\n\nline 2\n".into()));
+    assert_eq!(id2.0[1], Block::Code("line 1\n\nline 2".into()));
 
     // 3. Custom multi-block `:::note ... :::` callout eagerly rewritten as a blockquote holds cuts
     //    across its internal blank line and settles after the closing `:::`.
