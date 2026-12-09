@@ -140,7 +140,8 @@ impl WaylandBackend {
             return Some(Rc::clone(w));
         }
         let handle = parent?.clone();
-        Some(Rc::new(move || handle.wake_app()))
+        let waker: Rc<dyn Fn()> = Rc::new(move || handle.wake_app());
+        Some(waker)
     }
 
     fn ensure_serial_guard(&mut self, window: &winit::window::Window) {

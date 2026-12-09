@@ -73,17 +73,20 @@ impl DisplayPopups {
         let qh = queue.handle();
         let compositor = globals.bind::<WlCompositor, _, _>(&qh, 1..=6, ()).ok();
         let wm_base = globals.bind::<XdgWmBase, _, _>(&qh, 1..=6, ()).ok();
-        let (Some(compositor), Some(wm_base)) = (compositor, wm_base) else {
-            if foreign_connection_is_dead(&conn) {
-                forget_foreign_connection(&conn);
-            } else {
-                if let Some(wb) = wm_base {
-                    wb.destroy();
+        let (compositor, wm_base) = match (compositor, wm_base) {
+            (Some(c), Some(wb)) => (c, wb),
+            (_, maybe_wb) => {
+                if foreign_connection_is_dead(&conn) {
+                    forget_foreign_connection(&conn);
+                } else {
+                    if let Some(wb) = maybe_wb {
+                        wb.destroy();
+                    }
+                    destroy_globals(&conn, globals);
+                    queue.flush().ok();
                 }
-                destroy_globals(&conn, globals);
-                queue.flush().ok();
+                return DisplaySlot::Unsupported;
             }
-            return DisplaySlot::Unsupported;
         };
         let mut state = QueueState::new();
         for (name, version) in seat_globals(&globals) {

@@ -23,7 +23,7 @@ use crate::popup::PopupId;
 const EVDEV_KEY_ESC: u32 = 1;
 
 /// Upper bound on queued wire events per host instance to keep memory strictly bounded.
-pub(super) const MAX_PENDING_EVENTS_PER_HOST: usize = 256;
+pub(crate) const MAX_PENDING_EVENTS_PER_HOST: usize = 256;
 
 /// Unique key identifying a popup across multiple `PopupHost` instances on one `wl_display`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

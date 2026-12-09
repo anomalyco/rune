@@ -514,7 +514,8 @@ mod wire_tests {
 
         let wakes = Rc::new(Cell::new(0u32));
         let wakes_cb = Rc::clone(&wakes);
-        set_host_waker(ptr, 10, Some(Rc::new(move || wakes_cb.set(wakes_cb.get() + 1))));
+        let waker: Rc<dyn Fn()> = Rc::new(move || wakes_cb.set(wakes_cb.get() + 1));
+        set_host_waker(ptr, 10, Some(waker));
 
         let (globals, host_queue) = registry_queue_init::<HostState>(&host).expect("globals");
         let qh = host_queue.handle();

@@ -158,9 +158,8 @@ impl PopupHost {
     /// Installs a custom UI-thread wake callback invoked whenever new backend popup events arrive
     /// during `ControlFlow::Wait`. When unset, the bound [`WindowHandle`] wakes its app directly.
     pub fn set_waker(&mut self, waker: impl Fn() + 'static) {
-        self.backend
-            .as_mut()
-            .set_waker(self.parent.as_ref(), Some(Rc::new(waker)));
+        let waker: Rc<dyn Fn()> = Rc::new(waker);
+        self.backend.as_mut().set_waker(self.parent.as_ref(), Some(waker));
     }
 
     /// Clears a custom wake callback, restoring the default bound-window wake hook.
