@@ -80,7 +80,7 @@ fn give_back_visible_rest_drops_ui_shadow_and_wake_uploads_only_changed_blocks()
 
     // Seed cached `loop_units` via `arm_loop` so visible rest must invalidate it alongside shadow drop.
     instances[0].fill = [0.0, 1.0, 0.0, 1.0];
-    let _ = renderer.arm_loop(device, queue, 1, &instances, &[0], [0.0, 0.0, 0.0, 1.0], SIZE, OFFSCREEN_FORMAT, true);
+    renderer.arm_loop(device, queue, 1, &instances, &[0], [0.0, 0.0, 0.0, 1.0], SIZE, OFFSCREEN_FORMAT, true).expect("arm_loop populates loop_units");
     assert!(renderer.has_damage_loop_units());
     renderer.next_instances(1, Some(vec![0]), &instances);
     renderer.prepare_ui(device, queue, &mut atlas, &instances, SIZE);
