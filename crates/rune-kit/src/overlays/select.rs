@@ -10,7 +10,7 @@
 //! All WAI-ARIA semantics, closed arrow stepping, modal dismissal, focus return, and floating
 //! placement delegate directly to [`crate::headless::Select`].
 
-use rune::{Color, El, Icon, TextStyle, Transition, Tx, col, el, icon, row, text};
+use rune::{Color, El, Icon, TextStyle, Transition, Tx, col, el, icon, row, spacer, text};
 use rune_motion::{Effect, Spring, SpringPair, tokens};
 
 pub use rune_headless::{SelectEvent, SelectOption, SelectPhase, SelectState};
@@ -540,16 +540,19 @@ impl Select {
                     .center_y()
                     .radius(row_m.radius)
                     .mt(if after_item { 2.0 } else { 0.0 })
+                    // Keep the label's intrinsic width (no `grow(1.0)`, whose zero flex-basis
+                    // would leave the listbox at its 160 pt minimum) while still shrinking and
+                    // truncating when capped; the spacer keeps the check at the trailing edge.
                     .child(
                         text(opt.label)
                             .key("label")
                             .font(ui_compact)
                             .color(text_base)
-                            .grow(1.0)
                             .shrink()
                             .truncate()
                             .a11y_hidden(),
                     )
+                    .child(spacer().a11y_hidden())
                     .child(
                         el().key("indicator").size(ind_side, ind_side).center().a11y_hidden().child(
                             icon(check_small, check_side)

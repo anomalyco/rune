@@ -1,0 +1,1 @@
+- `rune-kit`: let an open `Select` listbox widen to fit its option labels within the 160–368 pt range (matching `MenuItem` rows) by dropping `.grow(1.0)` from option labels and aligning the trailing check indicator with a flex spacer, while keeping short lists at the 160 pt minimum and truncating labels wider than 368 pt without clipping the indicator (Fixes #5019).
