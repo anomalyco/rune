@@ -57,8 +57,7 @@ fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
 impl Atlas {
     #[inline]
     pub(super) fn sync_gauge(&mut self) {
-        let bytes = self.pages.iter().fold(self.data.capacity(), |acc, p| acc.saturating_add(p.data.capacity()));
-        self.gauge.set(bytes);
+        self.gauge.set(self.cpu_bytes());
     }
 
     /// Shrinks post-eviction glyph atlas CPU shadow buffers, lookup tables, fill queues, and the
@@ -71,6 +70,7 @@ impl Atlas {
             self.dirty,
             &mut self.shelf.evicted,
         );
+        self.sparse.trim_unused();
         for page in &mut self.pages {
             shrink_page_data(
                 &mut page.data,
@@ -78,6 +78,7 @@ impl Atlas {
                 page.dirty,
                 &mut page.shelf.evicted,
             );
+            page.sparse.trim_unused();
         }
         shrink_map(&mut self.map, 64);
         shrink_map(&mut self.icons, 32);

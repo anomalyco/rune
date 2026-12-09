@@ -23,6 +23,8 @@ static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.outli
 pub const WIDTH: u32 = 1024;
 /// Rows the store may fill (32 MiB of texels) before it starts again.
 const MAX_ROWS: u32 = 2048;
+/// Bounded growth step (4 rows = 64 KiB) so `texels` avoids 2× geometric `Vec` over-allocation.
+const OUTLINE_GROW_ROWS: usize = 4;
 /// Hard cap on entries in `OutlineStore::glyphs` (both outlined glyphs and cached `None` misses).
 const MAX_GLYPHS: usize = 32_768;
 /// Cap on cached `None` (empty/failed) entries before pruning them in place without invalidating
@@ -83,8 +85,8 @@ pub struct OutlineStore {
     /// Number of `None` entries currently cached in `glyphs`.
     empty_glyphs: usize,
     hints: HashMap<[u32; 11], u32>,
-    /// Rows `[y0, y1)` changed since the last upload.
-    dirty: Option<(u32, u32)>,
+    /// Texel span `[start, end)` changed since the last upload.
+    dirty_texels: Option<(usize, usize)>,
     /// A record didn't fit: start again at the next frame.
     full: bool,
     support: Support,
@@ -117,7 +119,7 @@ impl OutlineStore {
             glyphs: Default::default(),
             empty_glyphs: 0,
             hints: Default::default(),
-            dirty: None,
+            dirty_texels: None,
             full: false,
             support: Support::Untried,
             max_rows: MAX_ROWS,
@@ -186,7 +188,7 @@ impl OutlineStore {
         let record = push_texels(
             &mut self.texels,
             &mut self.used,
-            &mut self.dirty,
+            &mut self.dirty_texels,
             &mut self.gauge,
             self.max_rows,
             texels,
@@ -316,7 +318,7 @@ impl OutlineStore {
             let Some(record) = push_texels(
                 &mut self.texels,
                 &mut self.used,
-                &mut self.dirty,
+                &mut self.dirty_texels,
                 &mut self.gauge,
                 self.max_rows,
                 texels,
@@ -361,7 +363,7 @@ impl OutlineStore {
         let Some(record) = push_texels(
             &mut self.texels,
             &mut self.used,
-            &mut self.dirty,
+            &mut self.dirty_texels,
             &mut self.gauge,
             self.max_rows,
             &compiled.texels,
@@ -396,30 +398,31 @@ impl OutlineStore {
     }
 
     fn clamp_dirty_to_rows(&mut self) {
-        let rows = self.rows();
-        self.dirty = self.dirty.and_then(|(y0, y1)| {
-            let y1 = y1.min(rows);
-            (y1 > y0).then_some((y0, y1))
+        let max_len = self.texels.len();
+        self.dirty_texels = self.dirty_texels.and_then(|(start, end)| {
+            let end = end.min(max_len);
+            (end > start).then_some((start, end))
         });
     }
 
-    /// Shrinks `texels` and lookup tables after an overflow reset with 2× hysteresis without
-    /// discarding any live outline record or pending dirty row.
+    /// Shrinks `texels` spare capacity down to active rows and trims lookup tables at rest
+    /// without discarding any live outline record or pending dirty texel.
     pub(crate) fn trim_unused(&mut self) {
         self.clamp_dirty_to_rows();
-        let dirty_end = self.dirty.map_or(0, |(_, y1)| y1);
+        let dirty_end = self.dirty_texels.map_or(0, |(_, end)| end);
         if self.used <= 1 && dirty_end == 0 {
             if self.texels.capacity() > 0 {
                 self.texels = Vec::new();
                 self.used = 0;
             }
         } else {
-            let used_rows = (self.used as u32).div_ceil(WIDTH).max(dirty_end);
+            let used_rows = (self.used.max(dirty_end) as u32).div_ceil(WIDTH);
             let target_len = used_rows as usize * WIDTH as usize;
-            let keep_cap = target_len.saturating_mul(2).max(32 * WIDTH as usize);
-            if self.texels.capacity() > keep_cap {
+            if self.texels.len() > target_len {
                 self.texels.truncate(target_len);
-                self.texels.shrink_to(keep_cap);
+            }
+            if self.texels.capacity() > target_len.saturating_add(OUTLINE_GROW_ROWS * WIDTH as usize) {
+                self.texels.shrink_to(target_len);
             }
         }
         let glyphs_cap = self.glyphs.len().saturating_mul(2).max(64);
@@ -442,7 +445,7 @@ impl OutlineStore {
         self.glyphs = Default::default();
         self.empty_glyphs = 0;
         self.hints = Default::default();
-        self.dirty = None;
+        self.dirty_texels = None;
         self.full = false;
         self.generation = self.generation.wrapping_add(1);
         self.diagram_texels_used = 0;
@@ -493,20 +496,62 @@ impl OutlineStore {
     #[doc(hidden)]
     pub fn rows(&self) -> u32 { (self.texels.len() / WIDTH as usize) as u32 }
 
+    /// Discards pending dirty tracking without uploading (used when rows exceed a device limit).
+    #[doc(hidden)]
+    pub fn clear_dirty(&mut self) {
+        self.dirty_texels = None;
+    }
+
+    /// Drains the exact changed texel range since the last upload as 1–3 tightly packed texture
+    /// rectangles `(x, y, width, height, bytes)` in `WIDTH`-wide texture coordinates.
+    #[doc(hidden)]
+    pub fn drain_dirty_rects(&mut self, mut upload: impl FnMut(u32, u32, u32, u32, &[u8])) {
+        let Some((start, raw_end)) = self.dirty_texels.take() else { return };
+        let end = raw_end.min(self.texels.len());
+        if end <= start {
+            return;
+        }
+        let w = WIDTH as usize;
+        let mut cur = start;
+        let col = cur % w;
+        if col != 0 {
+            let take = (w - col).min(end - cur);
+            let y = (cur / w) as u32;
+            upload(col as u32, y, take as u32, 1, bytemuck::cast_slice(&self.texels[cur..cur + take]));
+            cur += take;
+        }
+        let full_rows = (end - cur) / w;
+        if full_rows > 0 {
+            let y = (cur / w) as u32;
+            let count = full_rows * w;
+            upload(0, y, WIDTH, full_rows as u32, bytemuck::cast_slice(&self.texels[cur..cur + count]));
+            cur += count;
+        }
+        if cur < end {
+            let y = (cur / w) as u32;
+            let rem = end - cur;
+            upload(0, y, rem as u32, 1, bytemuck::cast_slice(&self.texels[cur..end]));
+        }
+    }
+
     /// The changed rows and their texels, as bytes, since the last call.
     #[doc(hidden)]
     pub fn take_dirty(&mut self) -> Option<(u32, &[u8])> {
-        let (y0, y1) = self.dirty.take()?;
+        let (start, raw_end) = self.dirty_texels.take()?;
+        let end = raw_end.min(self.texels.len());
+        if end <= start { return None; }
+        let y0 = (start / WIDTH as usize) as u32;
+        let y1 = (end as u32).div_ceil(WIDTH).min(self.rows());
         if y1 <= y0 { return None; }
         let rows = &self.texels[(y0 * WIDTH) as usize..(y1 * WIDTH) as usize];
         Some((y0, bytemuck::cast_slice(rows)))
     }
 
-    /// Marks every row for upload (a new texture).
+    /// Marks every used texel for upload (a new texture or lost staging).
     #[doc(hidden)]
     pub fn invalidate(&mut self) {
-        let rows = self.rows();
-        self.dirty = (rows > 0).then_some((0, rows));
+        let end = self.used.min(self.texels.len());
+        self.dirty_texels = (end > 0).then_some((0, end));
     }
 }
 
@@ -514,7 +559,7 @@ impl OutlineStore {
 fn push_texels(
     buf: &mut Vec<[u32; 4]>,
     used: &mut usize,
-    dirty: &mut Option<(u32, u32)>,
+    dirty: &mut Option<(usize, usize)>,
     gauge: &mut procwatch::Lease,
     max_rows: u32,
     texels: &[[u32; 4]],
@@ -528,7 +573,13 @@ fn push_texels(
         return None;
     }
     if end > buf.len() {
-        buf.resize(end.next_multiple_of(WIDTH as usize), [0; 4]);
+        let new_len = end.next_multiple_of(WIDTH as usize);
+        if new_len > buf.capacity() {
+            let step = OUTLINE_GROW_ROWS * WIDTH as usize;
+            let target_cap = new_len.next_multiple_of(step).min(limit).max(new_len);
+            buf.reserve_exact(target_cap.saturating_sub(buf.len()));
+        }
+        buf.resize(new_len, [0; 4]);
         gauge.set(buf.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>()));
     }
     buf[at..end].copy_from_slice(texels);
@@ -539,8 +590,7 @@ fn push_texels(
         }
     }
     *used = end;
-    let rows = (at as u32 / WIDTH, (end as u32).div_ceil(WIDTH));
-    let d = dirty.get_or_insert(rows);
-    *d = (d.0.min(rows.0), d.1.max(rows.1));
+    let d = dirty.get_or_insert((at, end));
+    *d = (d.0.min(at), d.1.max(end));
     Some(at as u32)
 }

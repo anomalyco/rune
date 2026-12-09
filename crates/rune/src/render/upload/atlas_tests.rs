@@ -41,12 +41,12 @@ fn read_page(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture
     out
 }
 
-/// The GPU page and the CPU page hold the same texels for every row the shelves placed masks in.
+/// The GPU page and the atlas's reconstructed alpha page hold the same texels for every placed row.
 fn assert_page_matches(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, atlas: &crate::text::Atlas, page: usize, what: &str) {
     let rows = atlas.page_rows(page) as usize * ATLAS_SIZE as usize;
     let gpu = read_page(device, queue, texture);
-    let cpu = atlas.page_data(page).expect("page");
-    assert!(gpu[..rows] == cpu[..rows], "{what}: page {page}'s texels differ from its CPU copy");
+    let cpu = atlas.read_page_alpha(page);
+    assert!(gpu[..rows] == cpu[..rows], "{what}: page {page}'s texels differ from its reconstructed page");
 }
 
 /// A second icon placed beside the first sends its own rectangle, not the whole row band, and
@@ -106,10 +106,14 @@ fn a_page_zero_growth_resends_that_page_only() {
     let rows = text.atlas.page_rows(0);
     assert!(rows > 1024, "page 0 grew past its 1024-row texture ({rows} rows)");
     assert_eq!(renderer.atlas.height(), 2048, "and page 0's texture grew with it");
+    assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
+    assert!(text.atlas.data.is_empty() && text.atlas.pages[0].data.is_empty(), "flat CPU shadows stay dropped");
+    let uploaded = now.bytes - before.bytes;
+    let expected_icon_bytes = (1044u64 + 4) * (1044u64 + 4);
     assert_eq!(
-        now.bytes - before.bytes,
-        u64::from(rows) * u64::from(ATLAS_SIZE),
-        "page 0's rows and nothing from page 1 ({page1_rows} rows would have gone up again)",
+        uploaded,
+        expected_icon_bytes,
+        "page 0's sparse icon only and nothing from page 1 ({page1_rows} rows would have gone up again)",
     );
 
     renderer.submit_uploads();
@@ -148,10 +152,11 @@ fn secondary_atlas_page_grows_lazily_without_resending_page_zero() {
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     let now = renderer.uploads.stats();
     assert_eq!(renderer.atlas_pages[0].0.height(), ATLAS_START_ROWS * 2, "page 1 doubled to 512 rows");
+    let expected_page1_bytes = (160u64 + 4) * (160u64 + 4) + (300u64 + 4) * (300u64 + 4);
     assert_eq!(
         now.bytes - before.bytes,
-        u64::from(rows1) * u64::from(ATLAS_SIZE),
-        "only page 1's rows were resent on growth (page 0 stayed untouched)",
+        expected_page1_bytes,
+        "only page 1's live sparse icons were resent on growth (page 0 stayed untouched)",
     );
 
     renderer.submit_uploads();
@@ -242,7 +247,10 @@ fn direct_dirty_mutation_uploads_full_width_pixels() {
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     let before = renderer.uploads.stats().bytes;
 
-    // Direct mutation on clean atlas: must widen to full page width and land column 500 on GPU.
+    // Direct mutation on clean atlas (after GPU prepare dropped flat shadow): resizing atlas.data
+    // and setting atlas.dirty still widens to full page width and lands column 500 on GPU.
+    assert!(text.atlas.data.is_empty(), "prepare dropped flat CPU shadow");
+    text.atlas.data.resize((ATLAS_SIZE * 64) as usize, 0);
     text.atlas.data[50 * ATLAS_SIZE as usize + 500] = 231;
     text.atlas.dirty = Some((50, 51));
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
@@ -321,7 +329,7 @@ fn fill_masks_tracks_dirty_rect_for_sub_rect_and_byte_exact_handover() {
     renderer.prepare(device, queue, &mut empty, &[], SIZE);
     let before = renderer.uploads.stats().bytes;
 
-    let outline_bytes = u64::from(hand.atlas.outlines.rows()) * u64::from(WIDTH) * 16;
+    let outline_bytes = hand.atlas.outlines.used_texels().len() as u64 * 16;
     let rows = hand.atlas.page_rows(0);
     let full_rows = u64::from(rows) * u64::from(ATLAS_SIZE);
 
@@ -393,4 +401,43 @@ fn explicit_dirty_rows_survive_windfoil_promotion_and_resend_uploads() {
     renderer.submit_uploads();
     let gpu_px = read_page(device, queue, &renderer.atlas);
     assert_eq!(gpu_px[310 * ATLAS_SIZE as usize + 23], 244, "row 310 survived resend_uploads");
+}
+
+/// GPU `prepare` drops flat `2048 × H` CPU page shadows to 0 bytes while preserving exact GPU
+/// pixels across incremental updates, page growth, and fresh-renderer `invalidate()` recovery.
+#[test]
+fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = TextSystem::default();
+    outlined(&mut text.atlas);
+
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 40, [0.0, 0.0]).is_some());
+    assert!(!text.atlas.data.is_empty(), "CPU backing allocated before first GPU prepare");
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
+    assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0, "flat CPU shadow dropped");
+
+    // Incremental icon upload in GPU mode allocates zero flat page bytes.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 32, [0.0, 0.0]).is_some());
+    assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    renderer.submit_uploads();
+    if gpu.backend() != wgpu::Backend::Noop {
+        assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "incremental GPU-backed upload");
+    }
+
+    // Fresh renderer + invalidate() recovers every live icon with 0 flat CPU shadow bytes.
+    drop(renderer);
+    text.atlas.invalidate();
+    let mut recovered = Renderer::new(device, OFFSCREEN_FORMAT);
+    recovered.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    recovered.submit_uploads();
+    assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0);
+    if gpu.backend() != wgpu::Backend::Noop {
+        assert_page_matches(device, queue, &recovered.atlas, &text.atlas, 0, "recovered after invalidate");
+    }
 }

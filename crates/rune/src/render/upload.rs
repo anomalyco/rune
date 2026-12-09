@@ -236,6 +236,29 @@ impl Renderer {
         staging.write_texture_rect(texture, x0, y0, x1 - x0, y1 - y0, scratch);
     }
 
+    /// Uploads pending writes for glyph atlas `page` into `texture`, draining flat `page.data`
+    /// when present (CPU-backed / external callers) or compact sparse entries in GPU-backed mode.
+    fn upload_atlas_page(
+        staging: &Staging,
+        texture: &wgpu::Texture,
+        atlas: &mut Atlas,
+        page: usize,
+        force_full: bool,
+        scratch: &mut Vec<u8>,
+    ) {
+        if atlas.page_data(page).is_some_and(|d| !d.is_empty()) {
+            if let Some(rect) = atlas.take_dirty_rect(page) {
+                atlas.rows_uploaded(page, (rect.1, rect.3));
+                let data = atlas.page_data(page).unwrap_or(&[]);
+                Self::write_rect(staging, texture, data, rect, scratch);
+            }
+        } else {
+            atlas.drain_sparse_uploads(page, force_full, scratch, |x, y, w, h, bytes| {
+                staging.write_texture_rect(texture, x, y, w, h, bytes);
+            });
+        }
+    }
+
     /// Uploads changed rectangles of the runtime's image atlas (`El::pixels`), creating its
     /// texture on first use, then releases any retained CPU `ImagePage::data` shadow buffers so
     /// steady GPU frames hold zero full-page CPU copies. Note: `ImageCache` decodes on CPU only;
@@ -439,8 +462,7 @@ impl Renderer {
             self.resend_uploads(atlas);
         }
         let atlas_work = crate::frame::stage::active()
-            && (atlas.dirty.is_some()
-                || atlas.pages.iter().any(|p| p.dirty.is_some())
+            && ((0..atlas.page_count()).any(|p| atlas.page_needs_upload(p))
                 || atlas.has_pending_fills()
                 || atlas.page_rows(0) > self.atlas.height()
                 || self.atlas_pages.len() != atlas.pages.len()
@@ -478,10 +500,7 @@ impl Renderer {
         }
         atlas.outlines.set_support(self.uber.support());
         self.lcd_frame = self.lcd_ready(device, atlas.lcd_wanted) && atlas.lcd;
-        if let Some(rect) = atlas.take_dirty_rect(0) {
-            atlas.rows_uploaded(0, (rect.1, rect.3));
-            Self::write_rect(&staging, &self.atlas, &atlas.data, rect, &mut self.uploads.atlas_rect);
-        }
+        Self::upload_atlas_page(&staging, &self.atlas, atlas, 0, false, &mut self.uploads.atlas_rect);
         let mut glyph_dropped_or_replaced = self.atlas_pages.len() > atlas.pages.len();
         let mut atlas_changed = glyph_dropped_or_replaced;
         self.atlas_pages.truncate(atlas.pages.len());
@@ -489,12 +508,14 @@ impl Renderer {
         let filled = self.uber.outlines().is_some();
         for index in 0..atlas.pages.len() {
             let needed = atlas.page_rows(index + 1).next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            let mut created = false;
             if index >= self.atlas_pages.len() {
                 let texture = Self::atlas_texture(device, filled, needed);
                 let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, None);
                 self.atlas_pages.push((texture, bind));
                 self.layers.push_glyph_version();
                 atlas_changed = true;
+                created = true;
             } else if needed > self.atlas_pages[index].0.height() {
                 let texture = Self::atlas_texture(device, filled, needed);
                 let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, None);
@@ -504,11 +525,9 @@ impl Renderer {
                 glyph_dropped_or_replaced = true;
                 atlas.resend_page(index + 1);
             }
-            if let Some(rect) = atlas.take_dirty_rect(index + 1) {
-                atlas.rows_uploaded(index + 1, (rect.1, rect.3));
-                Self::write_rect(&staging, &self.atlas_pages[index].0, &atlas.pages[index].data, rect, &mut self.uploads.atlas_rect);
-            }
+            Self::upload_atlas_page(&staging, &self.atlas_pages[index].0, atlas, index + 1, created, &mut self.uploads.atlas_rect);
         }
+        atlas.release_cpu_pages();
         if glyph_dropped_or_replaced { self.layers.prune_stale_glyph_bindings(); }
         self.upload_outlines(device, &staging, atlas);
         self.fill_atlas(device, queue, &staging, atlas);

@@ -112,7 +112,7 @@ impl<T: Clone + Default, const N: usize> FromIterator<T> for SmallPages<T, N> {
 /// One frame's draw data, borrowed from the runtime that built it.
 pub struct Scene<'a> {
     instances: &'a [Instance],
-    glyph_pages: SmallPages<&'a [u8], 4>,
+    glyph_pages: SmallPages<std::borrow::Cow<'a, [u8]>, 4>,
     /// The outline store, for glyphs drawn from their outlines (text whose scale moves).
     outlines: Option<&'a crate::text::outline::OutlineStore>,
     images: SmallPages<Image<'a>, 4>,
@@ -160,7 +160,13 @@ impl<'a> Scene<'a> {
     /// `size` (device pixels) target cleared to `clear` (`Runtime::clear_color`), blending in
     /// sRGB encoding as windows do by default.
     pub fn new(instances: &'a [Instance], atlas: &'a Atlas, images: &'a ImageAtlas, size: (u32, u32), clear: [f32; 4]) -> Self {
-        let glyph_pages = (0..atlas.page_count()).filter_map(|p| atlas.page_data(p)).collect();
+        let glyph_pages = (0..atlas.page_count()).map(|p| {
+            match atlas.page_data(p) {
+                Some(data) if !data.is_empty() => std::borrow::Cow::Borrowed(data),
+                _ if atlas.has_sparse_masks(p) => std::borrow::Cow::Owned(atlas.read_page_alpha(p)),
+                _ => std::borrow::Cow::Borrowed(&[][..]),
+            }
+        }).collect();
         let images = images.pages.iter().enumerate().map(|(index, p)| {
             let data = if !p.data.is_empty() {
                 std::borrow::Cow::Borrowed(p.data.as_slice())

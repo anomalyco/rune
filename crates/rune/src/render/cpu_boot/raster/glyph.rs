@@ -35,7 +35,7 @@ impl Painter<'_, '_> {
     /// (`radii.x`).
     pub(super) fn glyph(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         if i.radii[3] > 0.0 { return self.outline(i, r, clip); }
-        let Some(&mask) = self.scene.glyph_pages.get(i.params[2] as usize) else { return };
+        let Some(mask) = self.scene.glyph_pages.get(i.params[2] as usize).map(std::borrow::Cow::as_ref) else { return };
         let side = crate::text::ATLAS_SIZE as i32;
         let rows = (mask.len() / crate::text::ATLAS_SIZE as usize) as i32;
         let load = |x: i32, y: i32| -> u8 { if x < 0 || y < 0 || x >= side || y >= rows { 0 } else { mask[(y * side + x) as usize] } };

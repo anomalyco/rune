@@ -139,7 +139,7 @@ fn trim_unused_shrinks_post_overflow_outline_texels_and_tables() {
     // Simulate overflow reset leaving texels allocated at peak capacity with used == 1.
     store.full = true;
     assert!(store.begin_frame(false));
-    store.dirty = None;
+    store.clear_dirty();
     store.trim_unused();
     assert_eq!(store.texels.capacity(), 0, "empty post-reset outline store frees texels");
     assert_eq!(store.used, 0);
@@ -153,7 +153,7 @@ fn trim_unused_shrinks_post_overflow_outline_texels_and_tables() {
     }
     store.full = true;
     assert!(store.begin_frame(false));
-    store.dirty = None;
+    store.clear_dirty();
     let Found::Outline(g) = store.glyph(key(99), || Some(built_dummy(7))) else {
         panic!("small glyph must fit after reset");
     };
@@ -195,4 +195,97 @@ fn outline_gauge_tracks_texel_capacity_across_grow_and_release() {
 
     store.release();
     assert_eq!(store.gauge.bytes(), 0);
+}
+
+#[test]
+fn bounded_chunk_growth_avoids_geometric_doubling_and_trim_unused_reclaims_spare_capacity() {
+    let mut store = OutlineStore::default();
+    let one_row = Built {
+        texels: vec![[1, 0, 0, 0]; WIDTH as usize],
+        bbox: [0.0; 4],
+        upem: 1000.0,
+    };
+    // Push 65 rows (1,040 KiB of texels): bounded 4-row growth keeps capacity <= 68 rows
+    // instead of Vec's 2x doubling to 128 rows (2 MiB).
+    for i in 0..65u32 {
+        assert!(matches!(
+            store.glyph(key(1000 + i), || Some(Built { texels: one_row.texels.clone(), ..one_row })),
+            Found::Outline(_),
+        ));
+    }
+    let rows = store.rows() as usize;
+    assert_eq!(rows, 66);
+    assert!(
+        store.texels.capacity() <= (rows + OUTLINE_GROW_ROWS) * WIDTH as usize,
+        "bounded chunk growth must not 2x-double past 64 KiB slack: cap={} rows={rows}",
+        store.texels.capacity(),
+    );
+    assert_eq!(store.gauge.bytes(), store.texels.capacity() * std::mem::size_of::<[u32; 4]>());
+
+    // Artificially over-reserved store shrinks down to active rows at rest.
+    store.texels.reserve(64 * WIDTH as usize);
+    let bloated = store.texels.capacity();
+    assert!(bloated > rows * WIDTH as usize + OUTLINE_GROW_ROWS * WIDTH as usize);
+    store.trim_unused();
+    assert!(
+        store.texels.capacity() <= rows * WIDTH as usize + OUTLINE_GROW_ROWS * WIDTH as usize,
+        "trim_unused must reclaim excess spare capacity: before={bloated}, after={}",
+        store.texels.capacity(),
+    );
+    assert_eq!(store.gauge.bytes(), store.texels.capacity() * std::mem::size_of::<[u32; 4]>());
+}
+
+#[test]
+fn drain_dirty_rects_uploads_exact_sub_row_and_multi_row_deltas() {
+    let mut store = OutlineStore::default();
+    let mut gpu = vec![[0u32; 4]; WIDTH as usize * 4];
+    fn apply(gpu: &mut [[u32; 4]], x: u32, y: u32, w: u32, h: u32, bytes: &[u8]) {
+        let src: &[[u32; 4]] = bytemuck::cast_slice(bytes);
+        assert_eq!(src.len(), (w * h) as usize);
+        for row in 0..h as usize {
+            let dst = (y as usize + row) * WIDTH as usize + x as usize;
+            gpu[dst..dst + w as usize].copy_from_slice(&src[row * w as usize..(row + 1) * w as usize]);
+        }
+    }
+
+    // 1. Small mid-row glyph uploads a single 4-texel rect (64 B instead of 16 KiB full row).
+    assert!(matches!(store.glyph(key(1), || Some(built_dummy(11))), Found::Outline(_)));
+    let mut rects = Vec::new();
+    store.drain_dirty_rects(|x, y, w, h, bytes| {
+        rects.push((x, y, w, h, bytes.len()));
+        apply(&mut gpu, x, y, w, h, bytes);
+    });
+    assert_eq!(rects, vec![(1, 0, 4, 1, 64)]);
+    assert_eq!(&gpu[..store.used_texels().len()], store.used_texels());
+
+    // Second drain emits nothing.
+    let mut again = 0usize;
+    store.drain_dirty_rects(|_, _, _, _, _| again += 1);
+    assert_eq!(again, 0);
+
+    // 2. Large append spanning partial row 0 + full row 1 + partial row 2 emits 3 exact rects.
+    let span = Built {
+        texels: (0..(WIDTH as usize * 2 + 17)).map(|i| [i as u32, 0, 0, 0]).collect(),
+        bbox: [0.0; 4],
+        upem: 1000.0,
+    };
+    assert!(matches!(store.glyph(key(2), || Some(span)), Found::Outline(_)));
+    rects.clear();
+    store.drain_dirty_rects(|x, y, w, h, bytes| {
+        rects.push((x, y, w, h, bytes.len()));
+        apply(&mut gpu, x, y, w, h, bytes);
+    });
+    assert_eq!(rects.len(), 3, "partial first + full middle + partial last: {rects:?}");
+    assert_eq!(&gpu[..store.used_texels().len()], store.used_texels());
+
+    // 3. invalidate() re-uploads everything into a fresh zeroed GPU texture.
+    gpu.fill([0; 4]);
+    store.invalidate();
+    rects.clear();
+    store.drain_dirty_rects(|x, y, w, h, bytes| {
+        rects.push((x, y, w, h, bytes.len()));
+        apply(&mut gpu, x, y, w, h, bytes);
+    });
+    assert!(!rects.is_empty());
+    assert_eq!(&gpu[..store.used_texels().len()], store.used_texels());
 }
