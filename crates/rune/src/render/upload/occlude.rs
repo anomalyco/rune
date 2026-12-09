@@ -350,8 +350,8 @@ impl Occlusion {
 }
 
 /// Returns `true` when replacing `old` with `new` at the same index in a same-length instance
-/// slice is guaranteed to leave [`Occlusion::rebuild`] bit-for-bit identical, allowing a valid
-/// occlusion map to be reused without rescanning all `N` instances.
+/// slice is guaranteed to leave [`Occlusion::rebuild`] with an identical `occluded_by` map,
+/// allowing a valid occlusion map to be reused without rescanning all `N` instances.
 #[inline]
 pub(super) fn preserves_occlusion(old: &Instance, new: &Instance) -> bool {
     let old_kind = old.kind();

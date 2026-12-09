@@ -1,5 +1,7 @@
 use super::block_hash::index_in_scopes;
-use super::occlude::{Occlusion, preserves_occlusion};
+#[cfg(not(target_arch = "wasm32"))]
+use super::occlude::Occlusion;
+use super::occlude::preserves_occlusion;
 use super::*;
 
 fn rect(x: f32, y: f32, w: f32, h: f32, fill: [f32; 4]) -> Instance {
@@ -45,10 +47,23 @@ fn radial(x: f32, y: f32, w: f32, h: f32, angle: f32) -> Instance {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn visible_ranges(occ: &Occlusion, span: std::ops::Range<u32>, cull_end: u32) -> Vec<std::ops::Range<u32>> {
     let mut out = Vec::new();
     occ.for_each_visible(span, cull_end, |r| out.push(r));
     out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_occlusion_parity(actual: &Occlusion, scene: &[Instance], label: &str) {
+    let mut fresh = Occlusion::default();
+    fresh.rebuild_with_fences(scene, &[]);
+    assert_eq!(actual.culled_count(), fresh.culled_count(), "{label}: culled_count mismatch");
+    for i in 0..scene.len() {
+        assert_eq!(actual.occluded_by(i), fresh.occluded_by(i), "{label}: occluded_by({i}) mismatch");
+    }
+    let n = scene.len() as u32;
+    assert_eq!(visible_ranges(actual, 0..n, n), visible_ranges(&fresh, 0..n, n), "{label}: visible_ranges mismatch");
 }
 
 #[test]
@@ -157,6 +172,7 @@ fn index_in_scopes_matches_sorted_disjoint_ranges() {
     assert!(!index_in_scopes(96, &scopes));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn skip_occlusion_rebuild_on_color_and_phase_updates_matches_full_rebuild() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
@@ -189,28 +205,21 @@ fn skip_occlusion_rebuild_on_color_and_phase_updates_matches_full_rebuild() {
     renderer.next_instances(2, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.occlusion.rebuilds, rebuilds_1, "color/phase edits must skip Occlusion::rebuild");
-
-    let mut fresh = Occlusion::default();
-    fresh.rebuild_with_fences(&scene, &[]);
-    let n = scene.len() as u32;
-    assert_eq!(
-        visible_ranges(&renderer.uploads.occlusion, 0..n, n),
-        visible_ranges(&fresh, 0..n, n),
-        "skipped rebuild must match fresh rebuild bit-for-bit",
-    );
+    assert_occlusion_parity(&renderer.uploads.occlusion, &scene, "diff_with_shadow color/phase");
 
     // Loop-only `write_patched_slots` on caret alpha also skips `Occlusion::rebuild`.
     scene[3].fill[3] = 0.0;
     renderer.next_instances(2, Some(vec![3]), &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.occlusion.rebuilds, rebuilds_1, "patched caret blink must skip Occlusion::rebuild");
+    assert_occlusion_parity(&renderer.uploads.occlusion, &scene, "write_patched_slots caret blink");
 
     // Geometry move on modal triggers rebuild and uncovers background rects.
     scene[2].rect[0] = 200.0;
     renderer.next_instances(3, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.occlusion.rebuilds, rebuilds_1 + 1);
-    assert_eq!(renderer.uploads.occlusion.culled_count(), 0);
+    assert_occlusion_parity(&renderer.uploads.occlusion, &scene, "modal moved");
 
     // Move back, then drop modal alpha -> rebuilds and uncovers.
     scene[2].rect[0] = 10.0;
@@ -223,7 +232,7 @@ fn skip_occlusion_rebuild_on_color_and_phase_updates_matches_full_rebuild() {
     renderer.next_instances(5, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.occlusion.rebuilds, rebuilds_before_alpha + 1);
-    assert_eq!(renderer.uploads.occlusion.culled_count(), 0);
+    assert_occlusion_parity(&renderer.uploads.occlusion, &scene, "modal translucent");
 
     // Restore opaque modal, then append an instance (length change) -> rebuilds.
     scene[2].fill[3] = 1.0;
@@ -234,8 +243,10 @@ fn skip_occlusion_rebuild_on_color_and_phase_updates_matches_full_rebuild() {
     renderer.next_instances(7, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.occlusion.rebuilds, rebuilds_before_len + 1);
+    assert_occlusion_parity(&renderer.uploads.occlusion, &scene, "length changed");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn skip_prepare_layers_when_changes_are_outside_layer_scopes() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
@@ -301,4 +312,61 @@ fn skip_prepare_layers_when_changes_are_outside_layer_scopes() {
     renderer.next_instances(5, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, (500, 350));
     assert_eq!(renderer.layers.prepares, prepares_before_resize + 1, "viewport resize must re-plan layers");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rebind_all_and_clear_layer_cache_tags_invalidate_kept_layer_plan() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let viewport = (400, 300);
+
+    let mut cached_open = Instance::begin_layer([20.0, 140.0, 80.0, 60.0], NO_CLIP, LayerSpec::default());
+    cached_open.params[3] = 1.0;
+    cached_open.radii = pack_u64_f32(77);
+    cached_open.uv = pack_u64_f32(88);
+
+    let mut scene = vec![
+        rect(4.0, 4.0, 2.0, 18.0, [1.0, 1.0, 1.0, 0.0]),
+        cached_open,
+        rect(24.0, 144.0, 40.0, 30.0, [0.9, 0.4, 0.2, 1.0]),
+        Instance::end_layer(),
+    ];
+
+    // Frame 1 -> encode -> Frame 2 settles the cached layer into `Disposition::Cached`.
+    renderer.next_instances(1, None, &scene);
+    renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc);
+    renderer.submit(queue, enc);
+    renderer.next_instances(2, None, &scene);
+    renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
+
+    // Steady out-of-scope edit skips `prepare_layers`.
+    let prepares_steady = renderer.layers.prepares;
+    scene[0].fill[3] = 1.0;
+    renderer.next_instances(3, None, &scene);
+    renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
+    assert_eq!(renderer.layers.prepares, prepares_steady, "steady edit must skip prepare_layers");
+
+    // `rebind_all` bumps `Layers::bindings` and invalidates `Target::composite`; next prepare must re-plan.
+    renderer.rebind_all(device);
+    scene[0].fill[3] = 0.5;
+    renderer.next_instances(4, None, &scene);
+    renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
+    assert_eq!(renderer.layers.prepares, prepares_steady + 1, "rebind_all must invalidate kept layer plan");
+
+    // `clear_layer_cache_tags` drops `t.cache`; next prepare must re-plan to re-render the cache.
+    let prepares_before_clear = renderer.layers.prepares;
+    renderer.clear_layer_cache_tags();
+    scene[0].fill[3] = 0.0;
+    renderer.next_instances(5, None, &scene);
+    renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
+    assert_eq!(
+        renderer.layers.prepares,
+        prepares_before_clear + 1,
+        "clear_layer_cache_tags must invalidate kept layer plan",
+    );
 }

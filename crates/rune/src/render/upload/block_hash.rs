@@ -15,8 +15,6 @@ use super::{INSTANCE_WORDS, Instance, Kind, image_fast, occlude};
 /// Outcome of diffing `instances` against a live `Baseline::Shadow` or `write_patched_slots`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct DiffOutcome {
-    /// Whether any GPU instance byte changed (or length changed).
-    pub(super) changed: bool,
     /// Whether `Renderer::batch` must rerun (`kind`, atlas page, LCD flag, or length changed).
     pub(super) rebatch: bool,
     /// Whether `Occlusion` must be invalidated and rebuilt.
@@ -29,8 +27,8 @@ pub(super) struct DiffOutcome {
 impl DiffOutcome {
     /// Conservative outcome for non-shadow paths (`Baseline::Empty` / `Baseline::Hashes`).
     #[inline]
-    pub(super) const fn full(changed: bool, rebatch: bool) -> Self {
-        Self { changed, rebatch, invalidate_occlusion: changed, layers_touched: true }
+    pub(super) const fn full(invalidate_occlusion: bool, rebatch: bool) -> Self {
+        Self { rebatch, invalidate_occlusion, layers_touched: true }
     }
 }
 
@@ -166,7 +164,6 @@ pub(super) fn diff_with_shadow(
     let shared = instances.len().min(held.len());
     let same_len = instances.len() == held.len();
     let mut outcome = DiffOutcome {
-        changed: !same_len,
         rebatch: !same_len,
         invalidate_occlusion: !same_len || !occ_valid,
         layers_touched: !same_len || layer_scopes.is_none(),
@@ -182,11 +179,9 @@ pub(super) fn diff_with_shadow(
             (start + 1..end).find(differs).unwrap_or(start)
         };
         let last = (first..end).rfind(differs).map_or(end, |i| i + 1);
-        outcome.changed = true;
         join_shadow(buffer, held, scratch, staging, instances, &mut open, first..last, scopes, &mut outcome);
     }
     if instances.len() > shared {
-        outcome.changed = true;
         join_shadow(buffer, held, scratch, staging, instances, &mut open, shared..instances.len(), scopes, &mut outcome);
     }
     if let Some(span) = open {
@@ -258,7 +253,6 @@ pub(super) fn write_patched_slots(
         "a loop-only frame changed an instance that isn't one of its slots"
     );
     let mut outcome = DiffOutcome {
-        changed: false,
         rebatch: false,
         invalidate_occlusion: !occ_valid,
         layers_touched: layer_scopes.is_none(),
@@ -271,7 +265,6 @@ pub(super) fn write_patched_slots(
         while k + 1 < patched.len() && patched[k + 1] as usize == end { k += 1; end += 1; }
         k += 1;
         if end > instances.len() || same(&instances[start..end], &held[start..end]) { continue; }
-        outcome.changed = true;
         for (offset, (h, i)) in held[start..end].iter().zip(&instances[start..end]).enumerate() {
             if !outcome.rebatch && (
                 h.params[1] != i.params[1]
