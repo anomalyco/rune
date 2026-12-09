@@ -14,6 +14,8 @@
 //! Not yet ported: dictionary hyphenation, breaks after a source hyphen, and font-measured
 //! optical margins. Punctuation hanging and quote openings are here, off unless asked for.
 
+#![forbid(unsafe_code)]
+
 mod solve;
 
 pub use solve::solve;

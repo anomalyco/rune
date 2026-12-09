@@ -1,18 +1,16 @@
 //! Lock-free, wait-free single-producer / single-consumer (SPSC) `f32` PCM ring buffer and shared
 //! stream rings for [`Voice`](super::Voice).
 //!
-//! Real-time CoreAudio input and render callbacks only touch atomic indices and disjoint raw slices
-//! inside pre-allocated storage — zero heap allocations, zero mutex locks, and zero blocking loops.
+//! Real-time CoreAudio input and render callbacks only touch atomic indices and pre-allocated
+//! [`AtomicU32`] sample slots (`f32` bit representation) — zero heap allocations, zero mutex
+//! locks, and zero blocking loops.
 
-#![allow(unsafe_code)]
-
-use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// High bit of `read_state` held while the single consumer is actively copying out of the ring.
 ///
 /// While set, the single producer's optional `clear()` or drop-oldest `compare_exchange` fails
-/// immediately without spinning, preventing any data race on slots currently being read.
+/// immediately without spinning, preventing concurrent modification of slots currently being read.
 const IN_READ: u64 = 1 << 63;
 
 /// Low 63 bits of `read_state`: monotonically non-decreasing frame index (no ABA wrap in practice;
@@ -25,10 +23,14 @@ struct CachePadded<T>(T);
 
 /// Fixed-capacity frame-aligned SPSC ring buffer of interleaved `f32` PCM samples.
 ///
-/// Storage is allocated once in [`SpscRing::new`] as a power-of-two number of frames and accessed
-/// exclusively through disjoint subranges computed from `read_state` and `write`.
+/// Storage is allocated once in [`SpscRing::new`] as a boxed slice of [`AtomicU32`] slots
+/// (`f32::to_bits` / `f32::from_bits`) spanning a power-of-two number of frames. Under the
+/// single-producer / single-consumer contract, concurrent accesses target strictly disjoint frame
+/// ranges synchronized via `Acquire`/`Release` operations on `read_state`, `write`, and
+/// `clear_to`, keeping interleaved frames coherent while slot accesses themselves remain
+/// `Ordering::Relaxed`. `Send`, `Sync`, and `Drop` derive automatically from `Box<[AtomicU32]>`.
 pub(super) struct SpscRing {
-    ptr: NonNull<f32>,
+    slots: Box<[AtomicU32]>,
     capacity_frames: usize,
     frame_mask: usize,
     channels: usize,
@@ -38,43 +40,23 @@ pub(super) struct SpscRing {
     dropped_frames: CachePadded<AtomicU64>,
 }
 
-// SAFETY: `SpscRing` owns its heap allocation exclusively; concurrent access is restricted to
-// strictly disjoint frame ranges synchronized via `Acquire`/`Release` atomic operations on
-// `read_state`, `write`, and `clear_to`.
-unsafe impl Send for SpscRing {}
-
-// SAFETY: Same disjoint-range SPSC invariant enforced by `VoiceMic` / `VoiceSpeaker` (`&mut self`
-// on single caller end) and single real-time callback end (guarded against reentrancy in `apple`).
-unsafe impl Sync for SpscRing {}
-
-impl Drop for SpscRing {
-    fn drop(&mut self) {
-        let total_samples = self.capacity_frames * self.channels;
-        let slice_ptr = ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), total_samples);
-        // SAFETY: `ptr` came from `Box::into_raw` on a boxed `[f32]` of length `total_samples` in
-        // `SpscRing::new`, and `&mut self` in `Drop` guarantees no other references remain.
-        unsafe { drop(Box::from_raw(slice_ptr)) };
-    }
-}
-
 impl SpscRing {
     /// Allocates a ring holding at least `min_frames` (rounded up to a power of two, minimum 1)
     /// interleaved `f32` frames of `channels` samples each (minimum 1).
     pub(super) fn new(min_frames: usize, channels: u16) -> Self {
         let channels = usize::from(channels.max(1));
-        let max_frames = (usize::MAX / size_of::<f32>() / channels).clamp(1, 1 << 24);
+        let max_frames = (usize::MAX / size_of::<AtomicU32>() / channels).clamp(1, 1 << 24);
         let capacity_frames = min_frames
             .clamp(1, max_frames)
             .checked_next_power_of_two()
             .unwrap_or(max_frames.next_power_of_two() >> 1)
             .max(1);
         let total_samples = capacity_frames * channels;
-        let boxed = vec![0.0_f32; total_samples].into_boxed_slice();
-        let raw = Box::into_raw(boxed).cast::<f32>();
-        // SAFETY: `Box::into_raw` on a non-zero-length boxed `[f32]` is always non-null.
-        let ptr = unsafe { NonNull::new_unchecked(raw) };
+        let mut slots = Vec::with_capacity(total_samples);
+        slots.resize_with(total_samples, || AtomicU32::new(0));
+        let slots = slots.into_boxed_slice();
         Self {
-            ptr,
+            slots,
             capacity_frames,
             frame_mask: capacity_frames - 1,
             channels,
@@ -140,9 +122,10 @@ impl SpscRing {
         if to_write == 0 {
             return 0;
         }
-        // SAFETY: `to_write <= free`, so frame indices `[w .. w + to_write)` modulo
-        // `capacity_frames` are disjoint from `[r .. w)` currently visible to the consumer.
-        unsafe { self.write_frames_at(w, src.as_ptr(), to_write) };
+        // `to_write <= free`, and `r` came from an `Acquire` load of `read_state`, so prior
+        // consumer reads of `[w .. w + to_write)` (mod `capacity_frames`) happened-before these
+        // `Relaxed` slot stores; the `Release` store to `write` below publishes the whole frames.
+        self.write_frames_at(w, src, to_write);
         self.write.0.store(w + to_write as u64, Ordering::Release);
         to_write
     }
@@ -196,10 +179,11 @@ impl SpscRing {
 
         let to_write = slice.len() / self.channels;
         if to_write > 0 {
-            // SAFETY: `to_write <= free`, where `free` was synchronized against either the
-            // consumer's last `Release` store or our `AcqRel` advance of `read_state` while
-            // `IN_READ == 0`, so `[w .. w + to_write)` cannot alias any consumer read.
-            unsafe { self.write_frames_at(w, slice.as_ptr(), to_write) };
+            // `to_write <= free`, synchronized against either the consumer's last `Release` store
+            // or our `AcqRel` advance of `read_state` while `IN_READ == 0`, so
+            // `[w .. w + to_write)` is disjoint from any in-flight consumer read; the `Release`
+            // store to `write` below publishes the new frames.
+            self.write_frames_at(w, slice, to_write);
             self.write.0.store(w + to_write as u64, Ordering::Release);
         }
         if dropped > 0 {
@@ -260,58 +244,72 @@ impl SpscRing {
         if c > r {
             r = c.min(w);
         }
-        let avail = w.saturating_sub(r) as usize;
+        let avail = w.saturating_sub(r).min(self.capacity_frames as u64) as usize;
         let to_read = avail.min(dst_frames);
         if to_read > 0 {
-            // SAFETY: `IN_READ` is set in `read_state`, preventing producer `clear_producer` /
+            // `IN_READ` is set in `read_state`, preventing producer `clear_producer` /
             // `push_drop_oldest` from advancing `read_state` past `r`. `w` was loaded with
-            // `Acquire`, so all writes to `[r .. r + to_read)` happened-before this copy.
-            unsafe { self.read_frames_at(r, dst.as_mut_ptr(), to_read) };
+            // `Acquire`, so all `Relaxed` slot stores in `[r .. r + to_read)` happened-before
+            // these loads; the `Release` store to `read_state` below frees the slots afterward.
+            self.read_frames_at(r, dst, to_read);
         }
-        self.read_state.0.store(r + to_read as u64, Ordering::Release);
+        self.read_state
+            .0
+            .store(r + to_read as u64, Ordering::Release);
         to_read
     }
 
-    /// # Safety
-    /// Caller must guarantee `count_frames <= capacity_frames`, `src` is valid for reading
-    /// `count_frames * self.channels` contiguous `f32` values, and `[pos .. pos + count_frames)`
-    /// does not alias any concurrent consumer read.
+    /// Writes `count_frames` whole interleaved frames from `src` starting at frame index `pos`.
+    ///
+    /// Callers must pass `count_frames <= capacity_frames` and `count_frames * channels <= src.len()`,
+    /// pairing an `Acquire` load (or `AcqRel` CAS) of `read_state` before writing with a `Release`
+    /// store to `write` afterward so the consumer's `Acquire` load of `write` observes every sample.
     #[inline]
-    unsafe fn write_frames_at(&self, pos: u64, src: *const f32, count_frames: usize) {
+    fn write_frames_at(&self, pos: u64, src: &[f32], count_frames: usize) {
         let start = (pos as usize) & self.frame_mask;
         let first = count_frames.min(self.capacity_frames - start);
         let second = count_frames - first;
         let ch = self.channels;
-        // SAFETY: `start + first <= capacity_frames` and `first * ch <= count_frames * ch`.
-        unsafe {
-            ptr::copy_nonoverlapping(src, self.ptr.as_ptr().add(start * ch), first * ch);
+        let start_sample = start * ch;
+        let first_samples = first * ch;
+        let (src_first, src_second) = src[..count_frames * ch].split_at(first_samples);
+        for (slot, &sample) in self.slots[start_sample..start_sample + first_samples]
+            .iter()
+            .zip(src_first)
+        {
+            slot.store(sample.to_bits(), Ordering::Relaxed);
         }
         if second > 0 {
-            // SAFETY: `second < capacity_frames` and `(first + second) * ch == count_frames * ch`.
-            unsafe {
-                ptr::copy_nonoverlapping(src.add(first * ch), self.ptr.as_ptr(), second * ch);
+            for (slot, &sample) in self.slots[..second * ch].iter().zip(src_second) {
+                slot.store(sample.to_bits(), Ordering::Relaxed);
             }
         }
     }
 
-    /// # Safety
-    /// Caller must guarantee `count_frames <= capacity_frames`, `dst` is valid for writing
-    /// `count_frames * self.channels` contiguous `f32` values, and `[pos .. pos + count_frames)`
-    /// was published by the producer and cannot be overwritten until this copy completes.
+    /// Reads `count_frames` whole interleaved frames starting at frame index `pos` into `dst`.
+    ///
+    /// Callers must pass `count_frames <= capacity_frames` and `count_frames * channels <= dst.len()`,
+    /// holding `IN_READ` across the copy after an `Acquire` load of `write` and clearing `IN_READ`
+    /// with a `Release` store to `read_state` afterward so subsequent producer writes cannot overtake
+    /// these loads.
     #[inline]
-    unsafe fn read_frames_at(&self, pos: u64, dst: *mut f32, count_frames: usize) {
+    fn read_frames_at(&self, pos: u64, dst: &mut [f32], count_frames: usize) {
         let start = (pos as usize) & self.frame_mask;
         let first = count_frames.min(self.capacity_frames - start);
         let second = count_frames - first;
         let ch = self.channels;
-        // SAFETY: `start + first <= capacity_frames` and `first * ch <= count_frames * ch`.
-        unsafe {
-            ptr::copy_nonoverlapping(self.ptr.as_ptr().add(start * ch), dst, first * ch);
+        let start_sample = start * ch;
+        let first_samples = first * ch;
+        let (dst_first, dst_second) = dst[..count_frames * ch].split_at_mut(first_samples);
+        for (out, slot) in dst_first
+            .iter_mut()
+            .zip(&self.slots[start_sample..start_sample + first_samples])
+        {
+            *out = f32::from_bits(slot.load(Ordering::Relaxed));
         }
         if second > 0 {
-            // SAFETY: `second < capacity_frames` and `(first + second) * ch == count_frames * ch`.
-            unsafe {
-                ptr::copy_nonoverlapping(self.ptr.as_ptr(), dst.add(first * ch), second * ch);
+            for (out, slot) in dst_second.iter_mut().zip(&self.slots[..second * ch]) {
+                *out = f32::from_bits(slot.load(Ordering::Relaxed));
             }
         }
     }

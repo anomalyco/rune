@@ -1,5 +1,7 @@
 //! A syntax guard, not a size_of guess: same-size field/type/signature edits are incompatible too.
 
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 
 use std::collections::HashSet;
