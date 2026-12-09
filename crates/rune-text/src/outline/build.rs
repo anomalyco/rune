@@ -8,11 +8,11 @@
 //! radius and the shader applies `r` per pixel. A connector is a line between two moved copies of
 //! one point, owned by a single band.
 
-use rune_core::shape::{PathBudget, PathFallbackReason};
+use rune_core::shape::{DiagramPathSpec, PathBudget, PathFallbackReason};
 use zeno::Command;
 
 /// A flat quadratic: x0, y0, cx, cy, x1, y1.
-pub(super) type Quad = [f64; 6];
+type Quad = [f64; 6];
 
 /// Pieces per band the bands aim for.
 const TARGET_PER_BAND: usize = 10;
@@ -341,15 +341,19 @@ fn bands(elements: &[Element], y0: f64, y1: f64) -> Vec<[u32; 4]> {
 /// `tolerance` without silent truncation, every row band is capped at
 /// `budget.max_curves_per_band`, and record texel length is capped at
 /// `budget.effective_max_record_texels()` (`<= u16::MAX`).
+/// Hard upper bound on raw input commands scanned per diagram path even under huge custom budgets.
+const HARD_MAX_RAW_SEGMENTS: usize = 4_096;
+
 pub(crate) fn build_bounded_closed(
     commands: impl Iterator<Item = Command>,
     tolerance: f64,
+    scale: f32,
     budget: &PathBudget,
 ) -> Result<BoundedBuilt, PathFallbackReason> {
     if !tolerance.is_finite() || tolerance <= 0.0 {
         return Err(PathFallbackReason::NonFiniteGeometry);
     }
-    let max_raw = budget.max_total_curves.saturating_mul(4).max(16);
+    let max_raw = budget.max_total_curves.saturating_mul(4).clamp(16, HARD_MAX_RAW_SEGMENTS);
     let contours = contours_bounded(commands, tolerance, max_raw)?;
     let area = signed_area(&contours);
     if !area.is_finite() {
@@ -399,9 +403,13 @@ pub(crate) fn build_bounded_closed(
     if bbox[2] <= bbox[0] || bbox[3] <= bbox[1] || bbox_f32[2] <= bbox_f32[0] || bbox_f32[3] <= bbox_f32[1] {
         return Err(PathFallbackReason::EmptyPath);
     }
+    let area_px = DiagramPathSpec::projected_quad_area_px(bbox_f32, scale);
+    if !area_px.is_finite() || !budget.max_projected_area_px.is_finite() || area_px > budget.max_projected_area_px {
+        return Err(PathFallbackReason::ProjectedAreaBudgetExceeded);
+    }
     let (r, inv_h, mut buckets, max_curves_in_band, texel_count) =
         bin_bands_bounded(&elements, bbox[1], bbox[3], budget)?;
-    if super::diagram::has_self_intersection(&contours) {
+    if has_self_intersection(&contours) {
         return Err(PathFallbackReason::SelfIntersecting);
     }
     if area.abs() <= 1.0e-9 {
@@ -451,14 +459,18 @@ fn contours_bounded(
     let mut out: Vec<Vec<Quad>> = Vec::new();
     let (mut cur, mut start, mut open, mut has_seg) = ([0.0; 2], [0.0; 2], false, false);
     let mut raw_total = 0usize;
-    let push_line = |out: &mut [Vec<Quad>], raw: &mut usize, a: [f64; 2], b: [f64; 2]| -> Result<(), PathFallbackReason> {
-        if a == b {
-            return Ok(());
-        }
+    let count_raw = |raw: &mut usize| -> Result<(), PathFallbackReason> {
         if *raw >= max_raw {
             return Err(PathFallbackReason::TotalCurveBudgetExceeded);
         }
         *raw += 1;
+        Ok(())
+    };
+    let push_line = |out: &mut [Vec<Quad>], raw: &mut usize, a: [f64; 2], b: [f64; 2], count_zero: bool| -> Result<(), PathFallbackReason> {
+        if a == b {
+            return if count_zero { count_raw(raw) } else { Ok(()) };
+        }
+        count_raw(raw)?;
         if let Some(c) = out.last_mut() {
             c.push([a[0], a[1], (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, b[0], b[1]]);
         }
@@ -471,7 +483,9 @@ fn contours_bounded(
                     return Err(PathFallbackReason::OpenContour);
                 }
                 let a = finite_point(a)?;
-                if !open {
+                if open {
+                    count_raw(&mut raw_total)?;
+                } else {
                     out.push(Vec::new());
                 }
                 (cur, start, open, has_seg) = (a, a, true, false);
@@ -482,7 +496,7 @@ fn contours_bounded(
                 }
                 let a = finite_point(a)?;
                 has_seg = true;
-                push_line(&mut out, &mut raw_total, cur, a)?;
+                push_line(&mut out, &mut raw_total, cur, a, true)?;
                 cur = a;
             }
             Command::QuadTo(c1, a) => {
@@ -491,14 +505,11 @@ fn contours_bounded(
                 }
                 let (c1, a) = (finite_point(c1)?, finite_point(a)?);
                 has_seg = true;
-                if a != cur || c1 != cur {
-                    if raw_total >= max_raw {
-                        return Err(PathFallbackReason::TotalCurveBudgetExceeded);
-                    }
-                    raw_total += 1;
-                    if let Some(c) = out.last_mut() {
-                        c.push([cur[0], cur[1], c1[0], c1[1], a[0], a[1]]);
-                    }
+                count_raw(&mut raw_total)?;
+                if (a != cur || c1 != cur)
+                    && let Some(c) = out.last_mut()
+                {
+                    c.push([cur[0], cur[1], c1[0], c1[1], a[0], a[1]]);
                 }
                 cur = a;
             }
@@ -508,16 +519,16 @@ fn contours_bounded(
                 }
                 let (c1, c2, a) = (finite_point(c1)?, finite_point(c2)?, finite_point(a)?);
                 has_seg = true;
-                if (a != cur || c1 != cur || c2 != cur)
-                    && let Some(c) = out.last_mut()
-                {
+                if a == cur && c1 == cur && c2 == cur {
+                    count_raw(&mut raw_total)?;
+                } else if let Some(c) = out.last_mut() {
                     cubic_quads_bounded([cur, c1, c2, a], tolerance, max_raw, &mut raw_total, c)?;
                 }
                 cur = a;
             }
             Command::Close => {
                 if open && has_seg {
-                    push_line(&mut out, &mut raw_total, cur, start)?;
+                    push_line(&mut out, &mut raw_total, cur, start, false)?;
                 }
                 (cur, open, has_seg) = (start, false, false);
             }
@@ -577,4 +588,142 @@ fn bin_bands_bounded(
         return Err(PathFallbackReason::RecordOffsetOverflow);
     }
     Ok((r, inv_h, buckets, max_in_band, texel_count))
+}
+
+struct Seg {
+    a: [f64; 2],
+    b: [f64; 2],
+    bbox: [f64; 4],
+    contour: usize,
+    index: usize,
+}
+
+/// Detects crossing edges, non-adjacent vertex pinches (e.g. hourglasses) and exact 180° retraces
+/// across closed quadratic contours using x-sorted sweep-and-prune (`O(N log N + K)`). Runs only
+/// after curve-count, projected-area and band budgets pass.
+fn has_self_intersection(contours: &[Vec<Quad>]) -> bool {
+    const MIN_LEN: f64 = 1.0e-9;
+    const EPS: f64 = 1.0e-7;
+    const CURVE_SUBDIVS: usize = 4;
+
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut contour_lens: Vec<usize> = Vec::with_capacity(contours.len());
+
+    let push_seg =
+        |segs: &mut Vec<Seg>, contour: usize, count: &mut usize, a: [f64; 2], b: [f64; 2]| {
+            if (b[0] - a[0]).hypot(b[1] - a[1]) <= MIN_LEN {
+                return;
+            }
+            let bbox = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])];
+            segs.push(Seg { a, b, bbox, contour, index: *count });
+            *count += 1;
+        };
+
+    for (ci, contour) in contours.iter().enumerate() {
+        let mut count = 0usize;
+        for q in contour {
+            let mid = [(q[0] + q[4]) * 0.5, (q[1] + q[5]) * 0.5];
+            let linear = (q[2] - mid[0]).hypot(q[3] - mid[1]) <= MIN_LEN;
+            if linear {
+                push_seg(&mut segs, ci, &mut count, [q[0], q[1]], [q[4], q[5]]);
+            } else {
+                let mut prev = [q[0], q[1]];
+                for step in 1..=CURVE_SUBDIVS {
+                    let t = step as f64 / CURVE_SUBDIVS as f64;
+                    let u = 1.0 - t;
+                    let cur = [
+                        u * u * q[0] + 2.0 * u * t * q[2] + t * t * q[4],
+                        u * u * q[1] + 2.0 * u * t * q[3] + t * t * q[5],
+                    ];
+                    push_seg(&mut segs, ci, &mut count, prev, cur);
+                    prev = cur;
+                }
+            }
+        }
+        contour_lens.push(count);
+    }
+
+    segs.sort_unstable_by(|x, y| x.bbox[0].total_cmp(&y.bbox[0]));
+
+    let n = segs.len();
+    for i in 0..n {
+        let si = &segs[i];
+        let mi = contour_lens[si.contour];
+        let max_x = si.bbox[2] + EPS;
+        for sj in &segs[i + 1..n] {
+            if sj.bbox[0] > max_x {
+                break;
+            }
+            if si.bbox[3] + EPS < sj.bbox[1] || sj.bbox[3] + EPS < si.bbox[1] {
+                continue;
+            }
+            if si.contour == sj.contour && mi > 1 {
+                let adj_fwd = (si.index + 1) % mi == sj.index;
+                let adj_rev = (sj.index + 1) % mi == si.index;
+                if adj_fwd || adj_rev {
+                    let (first, second) = if adj_fwd { (si, sj) } else { (sj, si) };
+                    if is_retrace(first.a, first.b, second.b, EPS) {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+            if segments_intersect(si.a, si.b, sj.a, sj.b, EPS) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn cross2(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+}
+
+#[inline]
+fn is_retrace(a: [f64; 2], b: [f64; 2], c: [f64; 2], eps: f64) -> bool {
+    let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+    let prod = u[0].hypot(u[1]) * v[0].hypot(v[1]);
+    if prod <= 1.0e-18 {
+        return false;
+    }
+    let cross = (u[0] * v[1] - u[1] * v[0]).abs();
+    let dot = u[0] * v[0] + u[1] * v[1];
+    cross <= eps * prod && dot < -eps * prod
+}
+
+#[inline]
+fn point_on_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2], eps: f64) -> bool {
+    if p[0] < a[0].min(b[0]) - eps
+        || p[0] > a[0].max(b[0]) + eps
+        || p[1] < a[1].min(b[1]) - eps
+        || p[1] > a[1].max(b[1]) + eps
+    {
+        return false;
+    }
+    let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+    if len <= eps {
+        (p[0] - a[0]).hypot(p[1] - a[1]) <= eps
+    } else {
+        cross2(a, b, p).abs() <= eps * len
+    }
+}
+
+fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], eps: f64) -> bool {
+    let (tab, tcd) = (
+        eps * (b[0] - a[0]).hypot(b[1] - a[1]),
+        eps * (d[0] - c[0]).hypot(d[1] - c[1]),
+    );
+    let (o1, o2) = (cross2(a, b, c), cross2(a, b, d));
+    let (o3, o4) = (cross2(c, d, a), cross2(c, d, b));
+    if ((o1 > tab && o2 < -tab) || (o1 < -tab && o2 > tab))
+        && ((o3 > tcd && o4 < -tcd) || (o3 < -tcd && o4 > tcd))
+    {
+        return true;
+    }
+    point_on_segment(c, a, b, eps)
+        || point_on_segment(d, a, b, eps)
+        || point_on_segment(a, c, d, eps)
+        || point_on_segment(b, c, d, eps)
 }

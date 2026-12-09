@@ -265,14 +265,27 @@ impl Piece {
             _ => Transition::none(),
         };
         if self.analytic {
-            let mut node = canvas(self.shape.clone())
+            let mut shape = self.shape.clone();
+            let scaled = scale.is_finite() && scale > 1.0e-4 && (scale - 1.0).abs() > 1.0e-6;
+            if scaled {
+                // Non-analytic `view_box` pieces keep stroke widths in points (`sc == 1.0`); divide
+                // out `scale` here so node borders match edge widths at fit shrink while still
+                // scaling proportionally under any outer viewer zoom.
+                let inv = 1.0 / scale;
+                for op in &mut shape.ops {
+                    if let rune::shape::Op::Stroke { width, .. } = op {
+                        *width *= inv;
+                    }
+                }
+            }
+            let mut node = canvas(shape)
                 .key(self.key.clone())
                 .absolute(0.0, 0.0)
                 .offset(self.at[0] * scale, self.at[1] * scale)
                 .size(self.size[0], self.size[1])
                 .origin(0.0, 0.0)
                 .transition(enter);
-            if (scale - 1.0).abs() > 1.0e-6 {
+            if scaled {
                 node = node.scale(scale);
             }
             return node;

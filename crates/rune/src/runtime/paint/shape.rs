@@ -125,7 +125,14 @@ pub(in crate::runtime) fn push_shape(
             }
             Op::FillDiagram { spec, offset, color, budget } => {
                 let fill = premul(*color, opacity, srgb);
-                if fill[3] <= 0.0005 {
+                if fill[3] <= 0.0005
+                    || !offset[0].is_finite()
+                    || !offset[1].is_finite()
+                    || !origin[0].is_finite()
+                    || !origin[1].is_finite()
+                    || !k[0].is_finite()
+                    || !k[1].is_finite()
+                {
                     continue;
                 }
                 let eff_budget = budget.as_deref().unwrap_or(&crate::shape::PathBudget::DEFAULT);
@@ -136,16 +143,18 @@ pub(in crate::runtime) fn push_shape(
                 {
                     let pen = [origin[0] + offset[0] * resolved.scale, origin[1] + offset[1] * resolved.scale];
                     let (o, rect) = resolved.outline_and_rect(pen);
-                    out.push(Instance {
-                        rect,
-                        radii: [o.pen[0], o.pen[1], o.scale, o.zoom],
-                        fill,
-                        border: [o.record as f32, o.hint as f32, o.radius, o.coverage as f32],
-                        params: [0.0, KIND_GLYPH, 0.0, 1.0],
-                        uv: [0.0; 4],
-                        clip,
-                        fade: crate::render::pack_fade(fade, clip, clip),
-                    });
+                    if pen[0].is_finite() && pen[1].is_finite() && rect.iter().all(|v| v.is_finite()) {
+                        out.push(Instance {
+                            rect,
+                            radii: [o.pen[0], o.pen[1], o.scale, o.zoom],
+                            fill,
+                            border: [o.record as f32, o.hint as f32, o.radius, o.coverage as f32],
+                            params: [0.0, KIND_GLYPH, 0.0, 1.0],
+                            uv: [0.0; 4],
+                            clip,
+                            fade: crate::render::pack_fade(fade, clip, clip),
+                        });
+                    }
                     continue;
                 }
                 let contours = spec.flatten_contours();
@@ -154,6 +163,9 @@ pub(in crate::runtime) fn push_shape(
                 }
                 let (verts, tris) = crate::shape::triangulate_compound(&contours, spec.fill_rule());
                 let off = *offset;
+                if verts.iter().any(|p| !(p[0] + off[0]).is_finite() || !(p[1] + off[1]).is_finite()) {
+                    continue;
+                }
                 push_triangles(out, &verts, &tris, spec.anti_alias(), |p| at([p[0] + off[0], p[1] + off[1]]), |_| fill, clip, fade);
             }
             Op::Tris { points, colors } => {

@@ -1,10 +1,13 @@
-//! Bounded analytic path compilation, self-intersection guard and LRU geometry cache for opt-in
-//! diagram fills drawn through the existing Windfoil box-coverage outline ABI.
+//! Bounded analytic path compilation, sweep-and-prune self-intersection guard, negative rejection
+//! cache and LRU geometry cache for opt-in diagram fills drawn through the unmodified Windfoil
+//! box-coverage outline ABI.
 //!
 //! Geometry is keyed solely by [`DiagramPathKey`] (`(fill_rule, contour_hash, tolerance)`), with
-//! exact command-slice verification to eliminate hash-collision aliasing. Paint colour is excluded
-//! from compilation and caching, and `OutlineStore` residency is tagged by store generation so an
-//! overflow reset transparently re-uploads cached records without recompiling curves.
+//! exact command-slice verification to eliminate hash-collision aliasing. Current-generation
+//! [`OutlineStore`] residency is stored separately from the compiled-texel CPU LRU so evicting CPU
+//! texels on large (>256-shape) diagrams never drops live `(generation, record)` handles or
+//! re-uploads duplicate texels. A small bounded negative cache remembers rejected geometries by
+//! 128-bit fingerprint (without retaining caller command buffers) so repaints skip recompilation.
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -15,7 +18,7 @@ use rune_core::shape::{
 };
 
 use super::Outline;
-use super::build::{DiagramBuildStats, Quad, build_bounded_closed};
+use super::build::{DiagramBuildStats, build_bounded_closed};
 use super::store::{OutlineStore, Support};
 
 #[cfg(test)]
@@ -30,6 +33,16 @@ pub const DEFAULT_DIAGRAM_CACHE_MAX_ENTRIES: usize = 256;
 
 /// Default maximum accounted CPU heap bytes retained in [`DiagramPathCache`] (2 MiB).
 pub const DEFAULT_DIAGRAM_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default maximum live current-generation residency handles tracked in [`DiagramPathCache`].
+pub const DEFAULT_DIAGRAM_MAX_RESIDENTS: usize = 2_048;
+
+/// Default per-generation ceiling on `[u32; 4]` texels uploaded by diagram paths into
+/// [`OutlineStore`] (2 MiB out of the 32 MiB shared glyph outline store).
+pub const DEFAULT_MAX_DIAGRAM_STORE_TEXELS: usize = 131_072;
+
+/// Maximum negative/rejected path fingerprints kept to avoid recompiling failing paths per frame.
+const MAX_REJECTED_ENTRIES: usize = 256;
 
 /// A compiled, budget-verified analytic outline record ready to upload into [`OutlineStore`].
 #[derive(Clone, Debug)]
@@ -148,7 +161,7 @@ pub(super) fn compile_diagram_path_with_scale(
     budget: &PathBudget,
 ) -> Result<CompiledDiagramPath, PathFallbackReason> {
     let cmds = spec.commands().iter().copied().map(to_zeno_yup);
-    let bounded = build_bounded_closed(cmds, f64::from(spec.tolerance()), budget)?;
+    let bounded = build_bounded_closed(cmds, f64::from(spec.tolerance()), scale, budget)?;
     check_compiled_budget(bounded.stats, bounded.built.bbox, scale, budget)?;
     Ok(CompiledDiagramPath {
         texels: bounded.built.texels,
@@ -187,10 +200,16 @@ pub fn classify_diagram_path(
     };
     if let Some(s) = store {
         let already_resident = s.diagram_cache().resident_record(spec, s.generation()).is_some();
-        if !already_resident
-            && !s.has_headroom(compiled.stats.texel_count, budget.min_store_headroom_texels)
-        {
-            return PathBackendChoice::FallbackTriangulated(PathFallbackReason::OutlineStoreCapacity);
+        if !already_resident {
+            let need = compiled.stats.texel_count;
+            let cache = s.diagram_cache();
+            if !cache.can_cache(spec, &compiled)
+                || !cache.can_track_resident(spec)
+                || !s.has_diagram_texel_budget(need)
+                || !s.has_headroom(need, budget.min_store_headroom_texels)
+            {
+                return PathBackendChoice::FallbackTriangulated(PathFallbackReason::OutlineStoreCapacity);
+            }
         }
     }
     PathBackendChoice::AnalyticFill
@@ -202,8 +221,6 @@ struct CachedEntry {
     texels: Vec<[u32; 4]>,
     bbox: [f32; 4],
     stats: DiagramBuildStats,
-    /// `(store_generation, record)` of the last upload into the owning [`OutlineStore`].
-    resident: Option<(u64, u32)>,
     last_used: u64,
     /// Accounted logical bytes (`size_of::<CachedEntry>() + texels heap + spec heap`).
     bytes: usize,
@@ -211,21 +228,111 @@ struct CachedEntry {
     payload_bytes: usize,
 }
 
-/// Bounded LRU cache of compiled diagram path records keyed by [`DiagramPathKey`].
+/// Current-generation residency handle kept separate from [`CachedEntry`] so evicting CPU
+/// compiled texels does not lose the live record handle inside [`OutlineStore`].
+struct ResidentRecord {
+    generation: u64,
+    record: u32,
+    bbox: [f32; 4],
+    stats: DiagramBuildStats,
+    spec: DiagramPathSpec,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RejectKey {
+    path: DiagramPathKey,
+    secondary_hash: u64,
+    command_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct RejectedEntry {
+    key: RejectKey,
+    reason: PathFallbackReason,
+    /// `None` for geometry-intrinsic failures; `Some((max_total, max_band, max_texels))` for
+    /// budget-dependent compile failures.
+    budget_sig: Option<(usize, usize, usize)>,
+    last_used: u64,
+}
+
+#[inline]
+fn canonical_bits(v: f32) -> u32 {
+    if v == 0.0 { 0 } else if v.is_nan() { f32::NAN.to_bits() } else { v.to_bits() }
+}
+
+/// Independent 64-bit FNV-1a digest over `spec.commands()` so the negative cache identifies
+/// rejected paths by 128-bit fingerprint without retaining large caller command buffers.
+fn reject_key(spec: &DiagramPathSpec) -> RejectKey {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = OFFSET;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(PRIME);
+        }
+    };
+    let mix_pt = |h: &mut u64, p: [f32; 2]| {
+        mix(h, &canonical_bits(p[0]).to_le_bytes());
+        mix(h, &canonical_bits(p[1]).to_le_bytes());
+    };
+    let cmds = spec.commands();
+    mix(&mut h, &(cmds.len() as u64).to_le_bytes());
+    for &cmd in cmds {
+        match cmd {
+            PathCommand::MoveTo(p) => { mix(&mut h, &[1]); mix_pt(&mut h, p); }
+            PathCommand::LineTo(p) => { mix(&mut h, &[2]); mix_pt(&mut h, p); }
+            PathCommand::QuadTo(c, p) => { mix(&mut h, &[3]); mix_pt(&mut h, c); mix_pt(&mut h, p); }
+            PathCommand::CubicTo(c1, c2, p) => {
+                mix(&mut h, &[4]);
+                mix_pt(&mut h, c1);
+                mix_pt(&mut h, c2);
+                mix_pt(&mut h, p);
+            }
+            PathCommand::Close => mix(&mut h, &[5]),
+        }
+    }
+    RejectKey { path: spec.key(), secondary_hash: h, command_len: cmds.len() }
+}
+
+fn cacheable_reject_sig(reason: PathFallbackReason, budget: &PathBudget) -> Option<Option<(usize, usize, usize)>> {
+    match reason {
+        PathFallbackReason::EmptyPath
+        | PathFallbackReason::NonFiniteGeometry
+        | PathFallbackReason::OpenContour
+        | PathFallbackReason::SelfIntersecting => Some(None),
+        PathFallbackReason::TotalCurveBudgetExceeded
+        | PathFallbackReason::BandCurveBudgetExceeded
+        | PathFallbackReason::RecordOffsetOverflow => Some(Some((
+            budget.max_total_curves,
+            budget.max_curves_per_band,
+            budget.effective_max_record_texels(),
+        ))),
+        _ => None,
+    }
+}
+
+/// Bounded LRU cache of compiled diagram path records keyed by [`DiagramPathKey`], paired with a
+/// separate bounded current-generation residency table and a bounded negative rejection cache.
 ///
 /// Allocates zero heap bytes when empty, tracks live heap bytes through `procwatch::Gauge::heap`,
 /// and shrinks table storage with 2× hysteresis on [`Self::trim_unused`].
 pub struct DiagramPathCache {
     entries: Vec<CachedEntry>,
     index: HashMap<DiagramPathKey, usize, std::hash::BuildHasherDefault<rune_motion::Fx>>,
+    residents: HashMap<DiagramPathKey, ResidentRecord, std::hash::BuildHasherDefault<rune_motion::Fx>>,
+    rejected: Vec<RejectedEntry>,
+    rejected_index: HashMap<RejectKey, usize, std::hash::BuildHasherDefault<rune_motion::Fx>>,
     bytes: usize,
     payload_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+    max_residents: usize,
     clock: u64,
     hits: u64,
     misses: u64,
     evictions: u64,
+    negative_hits: u64,
     gauge: procwatch::Lease,
 }
 
@@ -241,14 +348,19 @@ impl DiagramPathCache {
         Self {
             entries: Vec::new(),
             index: Default::default(),
+            residents: Default::default(),
+            rejected: Vec::new(),
+            rejected_index: Default::default(),
             bytes: 0,
             payload_bytes: 0,
             max_entries,
             max_bytes,
+            max_residents: DEFAULT_DIAGRAM_MAX_RESIDENTS,
             clock: 0,
             hits: 0,
             misses: 0,
             evictions: 0,
+            negative_hits: 0,
             gauge: procwatch::Lease::empty(&DIAGRAM_PATH_GAUGE),
         }
     }
@@ -257,11 +369,24 @@ impl DiagramPathCache {
     fn sync_gauge(&mut self) {
         let vec_bytes = self.entries.capacity().saturating_mul(size_of::<CachedEntry>());
         let map_bytes = self.index.capacity().saturating_mul(size_of::<(DiagramPathKey, usize)>());
-        self.gauge.set(self.payload_bytes.saturating_add(vec_bytes).saturating_add(map_bytes));
+        let res_bytes = self.residents.capacity().saturating_mul(size_of::<(DiagramPathKey, ResidentRecord)>());
+        let rej_vec = self.rejected.capacity().saturating_mul(size_of::<RejectedEntry>());
+        let rej_map = self.rejected_index.capacity().saturating_mul(size_of::<(RejectKey, usize)>());
+        self.gauge.set(
+            self.payload_bytes
+                .saturating_add(vec_bytes)
+                .saturating_add(map_bytes)
+                .saturating_add(res_bytes)
+                .saturating_add(rej_vec)
+                .saturating_add(rej_map),
+        );
     }
 
     #[inline] pub fn len(&self) -> usize { self.entries.len() }
     #[inline] pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    #[inline] pub fn resident_len(&self) -> usize { self.residents.len() }
+    #[inline] pub fn max_residents(&self) -> usize { self.max_residents }
+    #[inline] pub fn rejected_len(&self) -> usize { self.rejected.len() }
     #[inline] pub fn bytes(&self) -> usize { self.bytes }
     #[inline] pub fn gauge_bytes(&self) -> usize { self.gauge.bytes() }
     #[inline] pub fn max_entries(&self) -> usize { self.max_entries }
@@ -269,6 +394,20 @@ impl DiagramPathCache {
     #[inline] pub fn hits(&self) -> u64 { self.hits }
     #[inline] pub fn misses(&self) -> u64 { self.misses }
     #[inline] pub fn evictions(&self) -> u64 { self.evictions }
+    #[inline] pub fn negative_hits(&self) -> u64 { self.negative_hits }
+
+    /// Sets the cap on distinct current-generation resident handles tracked simultaneously.
+    pub fn set_max_residents(&mut self, max_residents: usize) {
+        self.max_residents = max_residents;
+        if self.residents.len() > max_residents {
+            let drop_count = self.residents.len() - max_residents;
+            let keys: Vec<DiagramPathKey> = self.residents.keys().take(drop_count).copied().collect();
+            for k in keys {
+                self.residents.remove(&k);
+            }
+            self.sync_gauge();
+        }
+    }
 
     /// Updates entry and byte limits, immediately evicting least-recently-used entries if needed.
     pub fn set_limits(&mut self, max_entries: usize, max_bytes: usize) {
@@ -292,25 +431,165 @@ impl DiagramPathCache {
             .is_some_and(|e| e.spec.commands() == spec.commands())
     }
 
-    /// Returns the resident `OutlineStore` record for `spec` at `generation`, if cached.
+    #[inline]
+    fn entry_byte_sizes(spec: &DiagramPathSpec, compiled: &CompiledDiagramPath) -> (usize, usize) {
+        let payload_bytes = compiled.heap_bytes().saturating_add(spec.heap_bytes());
+        let entry_bytes = size_of::<CachedEntry>().saturating_add(payload_bytes);
+        (entry_bytes, payload_bytes)
+    }
+
+    /// Whether `compiled` can fit inside the cache's entry and byte caps (checked **before**
+    /// uploading texels into [`OutlineStore`] so uncacheable paths never leave orphaned texels).
+    #[inline]
+    pub(super) fn can_cache(&self, spec: &DiagramPathSpec, compiled: &CompiledDiagramPath) -> bool {
+        if self.max_entries == 0 {
+            return false;
+        }
+        let (entry_bytes, _) = Self::entry_byte_sizes(spec, compiled);
+        entry_bytes <= self.max_bytes
+    }
+
+    /// Whether a new current-generation resident handle for `spec` fits under `max_residents`.
+    #[inline]
+    pub(super) fn can_track_resident(&self, spec: &DiagramPathSpec) -> bool {
+        self.max_residents > 0
+            && (self.residents.len() < self.max_residents || self.residents.contains_key(&spec.key()))
+    }
+
+    /// Returns the resident `OutlineStore` record for `spec` at `generation`, if tracked.
     pub(super) fn resident_record(&self, spec: &DiagramPathSpec, generation: u64) -> Option<u32> {
-        let &idx = self.index.get(&spec.key())?;
-        let entry = self.entries.get(idx)?;
-        if entry.spec.commands() != spec.commands() {
+        let res = self.residents.get(&spec.key())?;
+        (res.generation == generation && res.spec.commands() == spec.commands()).then_some(res.record)
+    }
+
+    /// Looks up a live current-generation resident handle (survives CPU LRU eviction) and touches
+    /// the compiled LRU entry if it is still cached.
+    pub(super) fn lookup_resident(
+        &mut self,
+        spec: &DiagramPathSpec,
+        generation: u64,
+    ) -> Option<(u32, [f32; 4], DiagramBuildStats)> {
+        let key = spec.key();
+        let res = self.residents.get(&key)?;
+        if res.generation != generation || res.spec.commands() != spec.commands() {
             return None;
         }
-        match entry.resident {
-            Some((epoch, rec)) if epoch == generation => Some(rec),
-            _ => None,
+        let out = (res.record, res.bbox, res.stats);
+        self.clock = self.clock.wrapping_add(1);
+        self.hits = self.hits.saturating_add(1);
+        if let Some(&idx) = self.index.get(&key)
+            && let Some(entry) = self.entries.get_mut(idx)
+            && entry.spec.commands() == spec.commands()
+        {
+            entry.last_used = self.clock;
+        }
+        Some(out)
+    }
+
+    /// Records a newly uploaded current-generation handle inside `residents`.
+    pub(super) fn record_resident(
+        &mut self,
+        spec: DiagramPathSpec,
+        generation: u64,
+        record: u32,
+        bbox: [f32; 4],
+        stats: DiagramBuildStats,
+    ) {
+        if self.can_track_resident(&spec) {
+            let key = spec.key();
+            self.residents.insert(key, ResidentRecord { generation, record, bbox, stats, spec });
+            self.sync_gauge();
         }
     }
 
-    /// Touches and returns mutable access to the matching entry's compiled payload and residency.
-    #[allow(clippy::type_complexity)]
-    pub(super) fn lookup_mut(
+    /// Clears current-generation residency handles when [`OutlineStore`] resets its texels.
+    pub(super) fn clear_residents(&mut self) {
+        if !self.residents.is_empty() {
+            self.residents.clear();
+            self.sync_gauge();
+        }
+    }
+
+    /// Looks up a previously cached rejection matching `spec` and `budget`.
+    pub(super) fn lookup_rejected(
         &mut self,
         spec: &DiagramPathSpec,
-    ) -> Option<(&[[u32; 4]], [f32; 4], DiagramBuildStats, &mut Option<(u64, u32)>)> {
+        budget: &PathBudget,
+    ) -> Option<PathFallbackReason> {
+        if self.rejected.is_empty() {
+            return None;
+        }
+        let key = reject_key(spec);
+        let &idx = self.rejected_index.get(&key)?;
+        let sig = (
+            budget.max_total_curves,
+            budget.max_curves_per_band,
+            budget.effective_max_record_texels(),
+        );
+        let entry = self.rejected.get_mut(idx)?;
+        if entry.budget_sig.is_none() || entry.budget_sig == Some(sig) {
+            self.clock = self.clock.wrapping_add(1);
+            entry.last_used = self.clock;
+            self.negative_hits = self.negative_hits.saturating_add(1);
+            return Some(entry.reason);
+        }
+        None
+    }
+
+    /// Records a compile-time rejection by 128-bit fingerprint (capped at [`MAX_REJECTED_ENTRIES`]).
+    pub(super) fn insert_rejected(
+        &mut self,
+        spec: &DiagramPathSpec,
+        reason: PathFallbackReason,
+        budget: &PathBudget,
+    ) {
+        let Some(budget_sig) = cacheable_reject_sig(reason, budget) else {
+            return;
+        };
+        let key = reject_key(spec);
+        self.clock = self.clock.wrapping_add(1);
+        if let Some(&idx) = self.rejected_index.get(&key) {
+            self.rejected[idx] = RejectedEntry { key, reason, budget_sig, last_used: self.clock };
+            return;
+        }
+        if self.rejected.len() >= MAX_REJECTED_ENTRIES
+            && let Some(oldest) = self
+                .rejected
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(i, _)| i)
+        {
+            let removed = self.rejected.swap_remove(oldest);
+            self.rejected_index.remove(&removed.key);
+            if let Some(moved) = self.rejected.get(oldest) {
+                self.rejected_index.insert(moved.key, oldest);
+            }
+        }
+        let idx = self.rejected.len();
+        self.rejected.push(RejectedEntry { key, reason, budget_sig, last_used: self.clock });
+        self.rejected_index.insert(key, idx);
+        self.sync_gauge();
+    }
+
+    fn clear_rejected_for(&mut self, spec: &DiagramPathSpec) {
+        if self.rejected.is_empty() {
+            return;
+        }
+        let key = reject_key(spec);
+        if let Some(idx) = self.rejected_index.remove(&key) {
+            self.rejected.swap_remove(idx);
+            if let Some(moved) = self.rejected.get(idx) {
+                self.rejected_index.insert(moved.key, idx);
+            }
+        }
+    }
+
+    /// Touches and returns the compiled CPU texels for `spec` (used to re-upload after a store reset).
+    pub(super) fn lookup_compiled(
+        &mut self,
+        spec: &DiagramPathSpec,
+    ) -> Option<(&[[u32; 4]], [f32; 4], DiagramBuildStats)> {
         let key = spec.key();
         let &idx = self.index.get(&key)?;
         if self.entries.get(idx).is_none_or(|e| e.spec.commands() != spec.commands()) {
@@ -320,7 +599,7 @@ impl DiagramPathCache {
         self.hits = self.hits.saturating_add(1);
         let entry = &mut self.entries[idx];
         entry.last_used = self.clock;
-        Some((entry.texels.as_slice(), entry.bbox, entry.stats, &mut entry.resident))
+        Some((entry.texels.as_slice(), entry.bbox, entry.stats))
     }
 
     #[inline]
@@ -356,22 +635,13 @@ impl DiagramPathCache {
     /// Inserts a compiled diagram path under `spec.key()`, evicting LRU entries as required.
     /// Returns `false` (leaving caps intact) if this single entry exceeds `max_bytes` or
     /// `max_entries == 0`.
-    pub fn insert_compiled(&mut self, spec: DiagramPathSpec, compiled: CompiledDiagramPath) -> bool {
-        self.insert_with_residency(spec, compiled, None)
-    }
-
-    pub(super) fn insert_with_residency(
-        &mut self,
-        spec: DiagramPathSpec,
-        mut compiled: CompiledDiagramPath,
-        resident: Option<(u64, u32)>,
-    ) -> bool {
+    pub fn insert_compiled(&mut self, spec: DiagramPathSpec, mut compiled: CompiledDiagramPath) -> bool {
         compiled.texels.shrink_to_fit();
-        let payload_bytes = compiled.heap_bytes().saturating_add(spec.heap_bytes());
-        let entry_bytes = size_of::<CachedEntry>().saturating_add(payload_bytes);
+        let (entry_bytes, payload_bytes) = Self::entry_byte_sizes(&spec, &compiled);
         if self.max_entries == 0 || entry_bytes > self.max_bytes {
             return false;
         }
+        self.clear_rejected_for(&spec);
         let key = spec.key();
         if let Some(&existing) = self.index.get(&key) {
             self.remove_index(existing, false);
@@ -392,7 +662,6 @@ impl DiagramPathCache {
             texels: compiled.texels,
             bbox: compiled.bbox,
             stats: compiled.stats,
-            resident,
             last_used: self.clock,
             bytes: entry_bytes,
             payload_bytes,
@@ -402,6 +671,20 @@ impl DiagramPathCache {
         self.payload_bytes = self.payload_bytes.saturating_add(payload_bytes);
         self.sync_gauge();
         true
+    }
+
+    /// Inserts a compiled record into both the CPU LRU and the current-generation residency table.
+    pub(super) fn insert_compiled_and_resident(
+        &mut self,
+        spec: DiagramPathSpec,
+        compiled: CompiledDiagramPath,
+        generation: u64,
+        record: u32,
+    ) {
+        let (bbox, stats) = (compiled.bbox, compiled.stats);
+        let inserted = self.insert_compiled(spec.clone(), compiled);
+        debug_assert!(inserted, "caller verified can_cache before uploading");
+        self.record_resident(spec, generation, record, bbox, stats);
     }
 
     /// Shrinks backing buffers with 2× hysteresis, freeing them completely when empty.
@@ -423,147 +706,50 @@ impl DiagramPathCache {
                 self.index.shrink_to(index_cap);
             }
         }
+        if self.residents.is_empty() {
+            if self.residents.capacity() > 0 {
+                self.residents = Default::default();
+            }
+        } else {
+            let res_cap = self.residents.len().saturating_mul(2).max(16);
+            if self.residents.capacity() > res_cap {
+                self.residents.shrink_to(res_cap);
+            }
+        }
+        if self.rejected.is_empty() {
+            if self.rejected.capacity() > 0 || self.rejected_index.capacity() > 0 {
+                self.rejected = Vec::new();
+                self.rejected_index = Default::default();
+            }
+        } else {
+            let rej_cap = self.rejected.len().saturating_mul(2).max(16);
+            if self.rejected.capacity() > rej_cap {
+                self.rejected.shrink_to(rej_cap);
+            }
+            let ridx_cap = self.rejected_index.len().saturating_mul(2).max(16);
+            if self.rejected_index.capacity() > ridx_cap {
+                self.rejected_index.shrink_to(ridx_cap);
+            }
+        }
         self.sync_gauge();
     }
 
-    /// Drops every cached record and frees all backing memory.
+    /// Prunes stale residency handles outside `generation`, then runs [`Self::trim_unused`].
+    pub(super) fn trim_unused_for(&mut self, generation: u64) {
+        self.residents.retain(|_, r| r.generation == generation);
+        self.trim_unused();
+    }
+
+    /// Drops every cached record, residency handle and negative entry, freeing all backing memory.
     pub fn release(&mut self) {
         self.entries = Vec::new();
         self.index = Default::default();
+        self.residents = Default::default();
+        self.rejected = Vec::new();
+        self.rejected_index = Default::default();
         self.bytes = 0;
         self.payload_bytes = 0;
         self.sync_gauge();
     }
 }
 
-struct Seg {
-    a: [f64; 2],
-    b: [f64; 2],
-    bbox: [f64; 4],
-    contour: usize,
-    index: usize,
-}
-
-/// Detects crossing edges, non-adjacent vertex pinches (e.g. hourglasses) and exact 180° retraces
-/// across closed quadratic contours. Runs only after curve-count and band budgets pass.
-pub(super) fn has_self_intersection(contours: &[Vec<Quad>]) -> bool {
-    const MIN_LEN: f64 = 1.0e-9;
-    const EPS: f64 = 1.0e-7;
-    const CURVE_SUBDIVS: usize = 4;
-
-    let mut segs: Vec<Seg> = Vec::new();
-    let mut contour_lens: Vec<usize> = Vec::with_capacity(contours.len());
-
-    let push_seg =
-        |segs: &mut Vec<Seg>, contour: usize, count: &mut usize, a: [f64; 2], b: [f64; 2]| {
-            if (b[0] - a[0]).hypot(b[1] - a[1]) <= MIN_LEN {
-                return;
-            }
-            let bbox = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])];
-            segs.push(Seg { a, b, bbox, contour, index: *count });
-            *count += 1;
-        };
-
-    for (ci, contour) in contours.iter().enumerate() {
-        let mut count = 0usize;
-        for q in contour {
-            let mid = [(q[0] + q[4]) * 0.5, (q[1] + q[5]) * 0.5];
-            let linear = (q[2] - mid[0]).hypot(q[3] - mid[1]) <= MIN_LEN;
-            if linear {
-                push_seg(&mut segs, ci, &mut count, [q[0], q[1]], [q[4], q[5]]);
-            } else {
-                let mut prev = [q[0], q[1]];
-                for step in 1..=CURVE_SUBDIVS {
-                    let t = step as f64 / CURVE_SUBDIVS as f64;
-                    let u = 1.0 - t;
-                    let cur = [
-                        u * u * q[0] + 2.0 * u * t * q[2] + t * t * q[4],
-                        u * u * q[1] + 2.0 * u * t * q[3] + t * t * q[5],
-                    ];
-                    push_seg(&mut segs, ci, &mut count, prev, cur);
-                    prev = cur;
-                }
-            }
-        }
-        contour_lens.push(count);
-    }
-
-    let n = segs.len();
-    for i in 0..n {
-        let si = &segs[i];
-        let mi = contour_lens[si.contour];
-        for sj in &segs[i + 1..n] {
-            if si.bbox[2] + EPS < sj.bbox[0]
-                || sj.bbox[2] + EPS < si.bbox[0]
-                || si.bbox[3] + EPS < sj.bbox[1]
-                || sj.bbox[3] + EPS < si.bbox[1]
-            {
-                continue;
-            }
-            if si.contour == sj.contour && mi > 1 {
-                let adj_fwd = (si.index + 1) % mi == sj.index;
-                let adj_rev = (sj.index + 1) % mi == si.index;
-                if adj_fwd || adj_rev {
-                    let (first, second) = if adj_fwd { (si, sj) } else { (sj, si) };
-                    if is_retrace(first.a, first.b, second.b, EPS) {
-                        return true;
-                    }
-                    continue;
-                }
-            }
-            if segments_intersect(si.a, si.b, sj.a, sj.b, EPS) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-#[inline]
-fn cross2(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-}
-
-#[inline]
-fn is_retrace(a: [f64; 2], b: [f64; 2], c: [f64; 2], eps: f64) -> bool {
-    let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
-    let prod = u[0].hypot(u[1]) * v[0].hypot(v[1]);
-    if prod <= 1.0e-18 {
-        return false;
-    }
-    let cross = (u[0] * v[1] - u[1] * v[0]).abs();
-    let dot = u[0] * v[0] + u[1] * v[1];
-    cross <= eps * prod && dot < -eps * prod
-}
-
-#[inline]
-fn point_on_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2], eps: f64) -> bool {
-    if p[0] < a[0].min(b[0]) - eps
-        || p[0] > a[0].max(b[0]) + eps
-        || p[1] < a[1].min(b[1]) - eps
-        || p[1] > a[1].max(b[1]) + eps
-    {
-        return false;
-    }
-    let len = (b[0] - a[0]).hypot(b[1] - a[1]);
-    if len <= eps {
-        (p[0] - a[0]).hypot(p[1] - a[1]) <= eps
-    } else {
-        cross2(a, b, p).abs() <= eps * len
-    }
-}
-
-fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], eps: f64) -> bool {
-    let (tab, tcd) = (eps * (b[0] - a[0]).hypot(b[1] - a[1]), eps * (d[0] - c[0]).hypot(d[1] - c[1]));
-    let (o1, o2) = (cross2(a, b, c), cross2(a, b, d));
-    let (o3, o4) = (cross2(c, d, a), cross2(c, d, b));
-    if ((o1 > tab && o2 < -tab) || (o1 < -tab && o2 > tab))
-        && ((o3 > tcd && o4 < -tcd) || (o3 < -tcd && o4 > tcd))
-    {
-        return true;
-    }
-    point_on_segment(c, a, b, eps)
-        || point_on_segment(d, a, b, eps)
-        || point_on_segment(a, c, d, eps)
-        || point_on_segment(b, c, d, eps)
-}

@@ -212,7 +212,8 @@ fn zoomed_mermaid_diagram_renders_analytic_fills_and_falls_back_past_area_budget
                     .absolute(0.0, 0.0)
                     .offset(*dx, *dy)
                     .origin(0.0, 0.0)
-                    .scale(*zoom),
+                    .scale(*zoom)
+                    .instant_changes(),
             )
         },
         (1200.0, 800.0),
@@ -235,22 +236,62 @@ fn zoomed_mermaid_diagram_renders_analytic_fills_and_falls_back_past_area_budget
     assert!(elems.iter().any(|e| e.key.as_deref() == Some("n:B.t0")));
 
     // Pan + moderate uniform zoom reuses compiled diagram cache without adding entries.
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.1 = 24.0;
         s.2 = 12.0;
         s.3 = 2.0;
+        tx.instant();
     });
     rt.frame(0.0);
     assert_eq!(rt.text.atlas.outlines.diagram_cache().len(), cached_1x);
+    assert!(
+        rt.instances
+            .iter()
+            .any(|i| i.params[1] == rune::render::KIND_GLYPH && i.radii[3] > 0.0 && (i.radii[2] - 2.0).abs() < 1.0e-3),
+        "2x zoom commit with tx.instant() must reach scale 2.0 immediately",
+    );
 
     // Extreme zoom exceeds max_projected_area_px (40_000 px^2) and falls back cleanly to triangles.
     let tris_before = rt.instances.iter().filter(|i| i.params[1] == rune::render::KIND_TRIANGLE).count();
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.1 = 0.0;
         s.2 = 0.0;
         s.3 = 5.0;
+        tx.instant();
     });
     rt.frame(0.0);
+    let outlines_5x = rt
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == rune::render::KIND_GLYPH && i.radii[3] > 0.0)
+        .count();
     let tris_after = rt.instances.iter().filter(|i| i.params[1] == rune::render::KIND_TRIANGLE).count();
+    assert!(outlines_5x < outlines_1x, "oversized zoomed node fills must drop from analytic outlines");
     assert!(tris_after > tris_before, "oversized zoomed node fills must fall back to triangulated instances");
+}
+
+#[test]
+fn shrunk_analytic_node_compensates_stroke_width_to_match_edges() {
+    let style = DiagramStyle::neutral(false).analytic_fills(true);
+    let s = scene("flowchart LR\n  A[(DB)] --> B([Run])\n", &style, None).expect("scene");
+    let piece = s.pieces.into_iter().find(|p| p.key == "n:A").expect("cylinder piece");
+    assert!(piece.analytic);
+
+    let mut rt = Runtime::new(
+        piece,
+        |p, _| el().w_full().h_full().child(p.el(false, 0.75)),
+        (400.0, 400.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let segs: Vec<f32> = rt
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == rune::render::KIND_SEGMENT)
+        .map(|i| i.params[0])
+        .collect();
+    assert!(!segs.is_empty(), "expected stroked border segments");
+    for hw in segs {
+        assert!((hw - 0.5).abs() < 1.0e-3, "1 pt border at 0.75x fit must stay 0.5 px half-width, got {hw}");
+    }
 }

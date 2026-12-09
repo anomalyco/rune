@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn op_and_shape_sizes_stay_locked() {
     assert_eq!(std::mem::size_of::<Op>(), 112);
@@ -194,4 +195,39 @@ fn transform_classification_distinguishes_uniform_and_non_uniform() {
         DiagramPathTransform::from_scale_and_turn([2.0, 2.0], true),
         DiagramPathTransform::Rotated,
     );
+}
+#[test]
+fn svg_path_data_guards_non_finite_and_grammar_and_trims_zeros() {
+    let tri = DiagramPathSpec::polygon(&[[-0.0, -0.0001], [12.5, 30.0], [1.2349, 2.1]]);
+    let mut d = String::new();
+    tri.write_svg_path_data(&mut d, [0.0, 0.0]);
+    assert_eq!(d, "M0,0L12.5,30L1.235,2.1Z");
+
+    // Non-finite offset leaves `out` untouched.
+    let mut bad_off = String::from("keep");
+    tri.write_svg_path_data(&mut bad_off, [f32::NAN, 0.0]);
+    tri.write_svg_path_data(&mut bad_off, [f32::INFINITY, 1.0]);
+    assert_eq!(bad_off, "keep");
+
+    // Shifted f32 overflow leaves `out` untouched.
+    let huge = DiagramPathSpec::polygon(&[[f32::MAX, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+    let mut ovf = String::new();
+    huge.write_svg_path_data(&mut ovf, [f32::MAX, 0.0]);
+    assert!(ovf.is_empty());
+
+    // Non-finite MoveTo must not emit orphaned LineTo/Close commands.
+    let non_finite_move = DiagramPathSpec::new(vec![
+        PathCommand::MoveTo([f32::NAN, 0.0]),
+        PathCommand::LineTo([10.0, 0.0]),
+        PathCommand::LineTo([10.0, 10.0]),
+        PathCommand::Close,
+    ]);
+    let mut out = String::new();
+    non_finite_move.write_svg_path_data(&mut out, [0.0, 0.0]);
+    assert!(out.is_empty());
+
+    // Missing leading MoveTo emits nothing.
+    let orphan = DiagramPathSpec::new(vec![PathCommand::LineTo([10.0, 0.0]), PathCommand::Close]);
+    orphan.write_svg_path_data(&mut out, [0.0, 0.0]);
+    assert!(out.is_empty());
 }

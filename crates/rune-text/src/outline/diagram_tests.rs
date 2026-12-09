@@ -312,7 +312,7 @@ fn cache_respects_entry_and_byte_caps_evicts_lru_and_tracks_gauge() {
     assert!(cache.insert_compiled(s2.clone(), c2));
     assert!(cache.insert_compiled(s3.clone(), c3));
     assert_eq!(cache.len(), 3);
-    assert!(cache.lookup_mut(&s1).is_some());
+    assert!(cache.lookup_compiled(&s1).is_some());
     assert!(cache.insert_compiled(s4.clone(), c4));
     assert_eq!(cache.len(), 3);
     assert_eq!(cache.evictions(), 1);
@@ -379,4 +379,164 @@ fn concave_bow_rect_with_tangent_cusp_is_not_false_positive_self_intersection() 
     ]);
     let compiled = compile_diagram_path(&bow, DiagramPathTransform::Uniform2D { scale: 1.0 }, &PathBudget::DEFAULT);
     assert!(compiled.is_ok(), "BowRect must compile cleanly: {compiled:?}");
+}
+#[test]
+fn three_hundred_distinct_paths_across_thousand_frames_stay_bounded_without_reupload() {
+    let mut store = OutlineStore::default();
+    let budget = PathBudget::DEFAULT;
+    let uniform = DiagramPathTransform::Uniform2D { scale: 1.0 };
+    // Exceed the 256-entry compiled CPU LRU so every frame cycles past LRU capacity.
+    let specs: Vec<DiagramPathSpec> = (0..300)
+        .map(|i| {
+            let r = 8.0 + (i as f32) * 0.25;
+            DiagramPathSpec::rounded_rect([0.0, 0.0, r * 2.0, 20.0 + (i % 7) as f32], 4.0)
+        })
+        .collect();
+
+    for spec in &specs {
+        assert_eq!(
+            store.resolve_diagram_path(spec, uniform, &budget).choice(),
+            PathBackendChoice::AnalyticFill,
+        );
+    }
+    let used_after_frame_1 = store.used_texels().len();
+    let diagram_texels_frame_1 = store.diagram_texels_used();
+    assert!(used_after_frame_1 > 1);
+    assert_eq!(store.diagram_cache().len(), DEFAULT_DIAGRAM_CACHE_MAX_ENTRIES);
+    assert_eq!(store.diagram_cache().resident_len(), 300);
+    assert!(store.diagram_cache().evictions() >= 44);
+
+    for _frame in 1..1_000 {
+        for spec in &specs {
+            assert_eq!(
+                store.resolve_diagram_path(spec, uniform, &budget).choice(),
+                PathBackendChoice::AnalyticFill,
+            );
+        }
+    }
+    assert_eq!(
+        store.used_texels().len(),
+        used_after_frame_1,
+        "LRU eviction must not re-upload duplicate texels across 1,000 frames",
+    );
+    assert_eq!(store.diagram_texels_used(), diagram_texels_frame_1);
+    assert!(store.diagram_texels_used() <= store.max_diagram_texels());
+    assert!(!store.begin_frame(false), "bounded diagram drawing must not set store.full");
+}
+
+#[test]
+fn uncacheable_entries_and_diagram_texel_cap_never_upload_orphaned_texels() {
+    let circle = DiagramPathSpec::ellipse([0.0, 0.0], 16.0, 16.0);
+    let uniform = DiagramPathTransform::Uniform2D { scale: 1.0 };
+    let budget = PathBudget::DEFAULT;
+
+    // Zero-entry cache rejects BEFORE pushing texels.
+    let mut zero_cap = OutlineStore::default();
+    zero_cap.diagram_cache_mut().set_limits(0, 0);
+    for _ in 0..16 {
+        assert_eq!(
+            zero_cap.resolve_diagram_path(&circle, uniform, &budget).choice(),
+            PathBackendChoice::FallbackTriangulated(PathFallbackReason::OutlineStoreCapacity),
+        );
+    }
+    assert!(!zero_cap.has_records());
+    assert_eq!(zero_cap.used_texels().len(), 0);
+    assert_eq!(zero_cap.diagram_texels_used(), 0);
+
+    // Byte cap smaller than one record rejects BEFORE pushing texels.
+    let mut tiny_bytes = OutlineStore::default();
+    tiny_bytes.diagram_cache_mut().set_limits(32, 32);
+    assert_eq!(
+        classify_diagram_path(&circle, uniform, &budget, Some(&tiny_bytes)),
+        PathBackendChoice::FallbackTriangulated(PathFallbackReason::OutlineStoreCapacity),
+    );
+    assert_eq!(
+        tiny_bytes.resolve_diagram_path(&circle, uniform, &budget).choice(),
+        PathBackendChoice::FallbackTriangulated(PathFallbackReason::OutlineStoreCapacity),
+    );
+    assert!(!tiny_bytes.has_records());
+    assert_eq!(tiny_bytes.diagram_texels_used(), 0);
+
+    // Per-generation diagram texel ceiling protects the 32 MiB glyph outline store.
+    let mut capped = OutlineStore::default();
+    capped.set_max_diagram_texels(120);
+    let mut analytic_count = 0usize;
+    let mut fallback_count = 0usize;
+    for i in 0..40 {
+        let s = DiagramPathSpec::ellipse([0.0, 0.0], 10.0 + i as f32 * 0.3, 12.0);
+        match capped.resolve_diagram_path(&s, uniform, &budget).choice() {
+            PathBackendChoice::AnalyticFill => analytic_count += 1,
+            PathBackendChoice::FallbackTriangulated(PathFallbackReason::OutlineStoreCapacity) => {
+                fallback_count += 1;
+            }
+            other => panic!("unexpected choice: {other:?}"),
+        }
+    }
+    assert!(analytic_count >= 1 && fallback_count >= 1);
+    assert!(capped.diagram_texels_used() <= 120);
+    assert!(capped.used_texels().len() <= 121);
+    assert!(!capped.begin_frame(false), "diagram texel cap must not trigger glyph reset");
+}
+
+#[test]
+fn negative_rejection_cache_skips_recompilation_and_raw_command_cap_bounds_degenerate_floods() {
+    let mut store = OutlineStore::default();
+    let uniform = DiagramPathTransform::Uniform2D { scale: 1.0 };
+    let budget = PathBudget::DEFAULT;
+
+    // Self-intersecting bowtie is cached negatively without growing positive entries or texels.
+    let bowtie = DiagramPathSpec::polygon(&[[0.0, 0.0], [20.0, 20.0], [20.0, 0.0], [0.0, 20.0]]);
+    assert_eq!(
+        store.resolve_diagram_path(&bowtie, uniform, &budget).choice(),
+        PathBackendChoice::FallbackTriangulated(PathFallbackReason::SelfIntersecting),
+    );
+    let misses_after_first = store.diagram_cache().misses();
+    assert_eq!(store.diagram_cache().rejected_len(), 1);
+    assert_eq!(
+        store.resolve_diagram_path(&bowtie, uniform, &budget).choice(),
+        PathBackendChoice::FallbackTriangulated(PathFallbackReason::SelfIntersecting),
+    );
+    assert_eq!(store.diagram_cache().misses(), misses_after_first);
+    assert_eq!(store.diagram_cache().negative_hits(), 1);
+
+    // Budget-bound rejection hits on same budget, recompiles and succeeds when budget widens.
+    let grating = vertical_bars(20, 40.0); // 40 vertical curves in every band.
+    let tight = budget.with_max_total_curves(256).with_max_curves_per_band(16);
+    assert_eq!(
+        store.resolve_diagram_path(&grating, uniform, &tight).choice(),
+        PathBackendChoice::FallbackTriangulated(PathFallbackReason::BandCurveBudgetExceeded),
+    );
+    let neg_before = store.diagram_cache().negative_hits();
+    assert_eq!(
+        store.resolve_diagram_path(&grating, uniform, &tight).choice(),
+        PathBackendChoice::FallbackTriangulated(PathFallbackReason::BandCurveBudgetExceeded),
+    );
+    assert_eq!(store.diagram_cache().negative_hits(), neg_before + 1);
+
+    let wide = budget.with_max_total_curves(256).with_max_curves_per_band(64);
+    assert_eq!(
+        store.resolve_diagram_path(&grating, uniform, &wide).choice(),
+        PathBackendChoice::AnalyticFill,
+    );
+
+    // Zero-length/degenerate command flood exceeds hard 4,096 raw command cap even with huge budget.
+    let mut flood = Vec::with_capacity(5_005);
+    flood.push(PathCommand::MoveTo([0.0, 0.0]));
+    for _ in 0..5_000 {
+        flood.push(PathCommand::LineTo([0.0, 0.0]));
+    }
+    flood.push(PathCommand::LineTo([10.0, 0.0]));
+    flood.push(PathCommand::LineTo([10.0, 10.0]));
+    flood.push(PathCommand::Close);
+    let huge = budget.with_max_total_curves(100_000);
+    assert_eq!(
+        compile_diagram_path(&DiagramPathSpec::new(flood), uniform, &huge).unwrap_err(),
+        PathFallbackReason::TotalCurveBudgetExceeded,
+    );
+
+    // Release clears negative cache and gauge back to 0 B.
+    store.release();
+    assert_eq!(store.diagram_cache().rejected_len(), 0);
+    assert_eq!(store.diagram_cache().resident_len(), 0);
+    assert_eq!(store.diagram_cache().gauge_bytes(), 0);
 }

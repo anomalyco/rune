@@ -47,7 +47,8 @@ fn analytic_diagram_fill_emits_single_outline_instance_and_paints_across_pan_and
                     .offset(*dx, *dy)
                     .size(40.0, 40.0)
                     .origin(0.0, 0.0)
-                    .scale(*zoom),
+                    .scale(*zoom)
+                    .instant_changes(),
             )
         },
         (240.0, 240.0),
@@ -66,11 +67,12 @@ fn analytic_diagram_fill_emits_single_outline_instance_and_paints_across_pan_and
     assert_eq!(rgba_at(&px, 240, 30, 30), [255, 0, 0, 255], "center of circle is solid red");
     assert_eq!(rgba_at(&px, 240, 4, 4), [0, 0, 0, 255], "outside stays black");
 
-    // Translate and uniformly zoom 3x: reuses the exact same OutlineStore record.
-    rt.update(|s, _| {
+    // Translate and uniformly zoom 3x immediately (`tx.instant()` bypasses scale/offset springs).
+    rt.update(|s, tx| {
         s.1 = 40.0;
         s.2 = 30.0;
         s.3 = 3.0;
+        tx.instant();
     });
     rt.frame(0.0);
     let outlines = outline_instances(&rt);
@@ -256,4 +258,23 @@ fn outlines_unavailable_and_store_headroom_exhaustion_fall_back_cleanly() {
     assert!(outline_instances(&rt_tight).is_empty());
     assert!(triangle_count(&rt_tight) > 0);
     assert!(!rt_tight.text.atlas.outlines.has_records());
+}
+#[test]
+fn non_finite_offset_skips_analytic_and_fallback_instances() {
+    let circle = DiagramPathSpec::ellipse([10.0, 10.0], 8.0, 8.0);
+    for bad in [[f32::NAN, 0.0], [f32::INFINITY, 0.0], [0.0, f32::NEG_INFINITY]] {
+        let mut rt = Runtime::new(
+            (circle.clone(), bad),
+            |(spec, off), _| {
+                let shape = Shape::new().fill_diagram_path_at(spec.clone(), *off, RED, PathBudget::DEFAULT);
+                el().w_full().h_full().fill(Color::BLACK).child(canvas(shape).size(60.0, 60.0))
+            },
+            (80.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(outline_instances(&rt).is_empty(), "bad offset {bad:?} must emit no outline");
+        assert_eq!(triangle_count(&rt), 0, "bad offset {bad:?} must emit no triangles");
+        assert!(!rt.text.atlas.outlines.has_records(), "bad offset {bad:?} must not populate store");
+    }
 }

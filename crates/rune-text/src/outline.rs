@@ -22,8 +22,8 @@ pub use cover::coverage;
 #[doc(hidden)]
 pub use diagram::{
     CompiledDiagramPath, DEFAULT_DIAGRAM_CACHE_MAX_BYTES, DEFAULT_DIAGRAM_CACHE_MAX_ENTRIES,
-    DiagramPathCache, DiagramPathResolution, ResolvedAnalyticPath, classify_diagram_path,
-    compile_diagram_path,
+    DEFAULT_DIAGRAM_MAX_RESIDENTS, DEFAULT_MAX_DIAGRAM_STORE_TEXELS, DiagramPathCache,
+    DiagramPathResolution, ResolvedAnalyticPath, classify_diagram_path, compile_diagram_path,
 };
 pub use fill::Census;
 pub(crate) use fill::fill_mask;
