@@ -472,6 +472,12 @@ impl ErasedWindow for ErasedOverlay {
     fn into_android_page(self: Box<Self>) -> crate::platform::android::stack::PageEntry {
         unreachable!("overlays are never turned into Android stack pages")
     }
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String> {
+        let reason = "overlays are never turned into in-canvas windows".to_owned();
+        self.0.reject_headless(reason.clone());
+        Err(reason)
+    }
 }
 
 /// Each window followed by those its app added with `App::window`, depth first.
