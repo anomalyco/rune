@@ -1,8 +1,8 @@
 //! Worker-friendly incremental syntax sessions mapped directly to [`Highlight`] spans, plus a
 //! bounded LRU session pool for hosts managing multiple large files or diff sides.
 //!
-//! Unlike [`super::highlight`] and [`super::builtin`] (which keep their existing `128 KiB` and
-//! `32,768`-range ceilings for quick one-shot/Markdown calls), [`SyntaxSession`] has **no**
+//! Unlike [`super::Highlighter::highlight`] (which keeps its `128 KiB` and
+//! `32,768`-range ceilings for synchronous widget/Markdown callbacks), [`SyntaxSession`] has **no**
 //! whole-document byte or token cap. Every active session reports its owned heap allocation to
 //! `procwatch` via [`super::SYNTAX_GAUGE`].
 

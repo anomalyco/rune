@@ -904,7 +904,7 @@ fn fenced_code_blocks_render_plain_monospace_without_builtin_syntax() {
     #[cfg(not(feature = "syntax"))]
     {
         assert!(!crate::syntax::known("rust"));
-        assert!(crate::syntax::builtin(Some("rust"), "let x = 1;").is_empty());
+        assert!(crate::syntax::Highlighter::builtin().highlight(Some("rust"), "let x = 1;").is_empty());
         assert!(spans_on.iter().all(Vec::is_empty), "built-in highlighter produces plain spans without syntax feature");
     }
 

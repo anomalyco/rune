@@ -7,8 +7,8 @@ fn syntax_session_highlights_past_128_kib_and_merges_adjacent_kinds() {
     assert!(body.len() > MAX_SOURCE);
     let src = format!("/*\n{body}*/\nfn after() -> usize {{ 1 }}\n");
 
-    // Existing one-shot builtin stays backward-compatible and caps at 128 KiB.
-    let capped = builtin(Some("rust"), &src);
+    // Bounded widget callback adapter keeps its 128 KiB work ceiling.
+    let capped = Highlighter::builtin().highlight(Some("rust"), &src);
     assert!(capped.iter().all(|(r, _)| r.end <= MAX_SOURCE));
 
     // SyntaxSession highlights all the way past 128 KiB with no cutoff.

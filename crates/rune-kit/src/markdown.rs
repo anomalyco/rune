@@ -625,16 +625,16 @@ impl Markdown {
     /// as written (its info string's first word; `None` for an indented block or a bare fence)
     /// and the code, and returns byte ranges of the code with a token kind, which the style's
     /// [`SyntaxTheme`] colours, or a colour of its own. See [`Highlighter`] for caching, and
-    /// [`syntax::builtin`](crate::syntax::builtin) to fall back on for other languages.
+    /// [`Highlighter::builtin`] to fall back on for other languages.
     ///
     /// ```
-    /// # use rune_kit::{Markdown, syntax::Highlight};
+    /// # use rune_kit::{Markdown, syntax::{Highlight, Highlighter}};
     /// # fn my_cobol(_: &str) -> Vec<Highlight> { Vec::new() }
     /// # let src = "";
     /// # let _ =
     /// Markdown::new(src).highlight(|lang, code| match lang {
     ///     Some("cobol") => my_cobol(code),
-    ///     _ => rune_kit::syntax::builtin(lang, code),
+    ///     _ => Highlighter::builtin().highlight(lang, code).to_vec(),
     /// })
     /// # ;
     /// ```

@@ -7,7 +7,7 @@
 use rune::color::hex;
 use rune::tok::type_;
 use rune::{AppSpec, Block, Cx, El, Icon, Mark, PillStyle, Span, TextEdit, col, el, row, text};
-use rune_kit::syntax::{SyntaxTheme, highlight};
+use rune_kit::syntax::{Highlighter, SyntaxTheme};
 use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, TextArea};
 
 struct State {
@@ -79,7 +79,7 @@ fn mention(edit: &mut TextEdit) {
     });
 }
 
-/// Syntax-highlight every `Block::Code` paragraph run using `rune_kit::syntax::highlight`.
+/// Syntax-highlight every `Block::Code` paragraph run using `Highlighter::builtin()`.
 fn code_block_spans(edit: &TextEdit, theme: &SyntaxTheme) -> Vec<Span> {
     let mut out = Vec::new();
     let paras = edit.paragraphs();
@@ -93,7 +93,7 @@ fn code_block_spans(edit: &TextEdit, theme: &SyntaxTheme) -> Vec<Span> {
                 end = paras[i].range.end;
             }
             if let Some(code) = edit.text.get(start..end) {
-                let ranges = highlight(Some("rust"), code);
+                let ranges = Highlighter::builtin().highlight(Some("rust"), code);
                 out.extend(theme.spans(&ranges, start));
             }
         }
