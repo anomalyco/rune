@@ -1,0 +1,1 @@
+- **Paint (`pack_clip_radii`):** Map `NaN` corner radii and clips with non-positive or `NaN` extents to `0.0` (instead of half the clip extent via IEEE-754 `f32::min`), while preserving signed negative radii for continuous corners and clamping `±Inf` cleanly to half the clip extent below the mixed-radii tag, keeping `rune-paint` and `rune-ref` in sync. Fixes #4860.
