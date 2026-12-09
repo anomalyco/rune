@@ -35,7 +35,7 @@ pub(crate) enum A11yAct {
     ScrollIntoView,
     /// Pages (or, with `false`, lines) down and right.
     Scroll { x: i32, y: i32, pages: bool },
-    ScrollTo(f32, f32),
+    ScrollTo(f64, f64),
     /// Delegate an unhandled element action to the nearest ancestor `El::on_a11y_action`.
     Delegate { target_key: String, action: Ak, proxy: Option<rune_motion::NodeId> },
     /// Run a custom accessibility action registered via `El::a11y_action`.
@@ -99,7 +99,13 @@ pub(super) fn push_custom_actions(handlers: Option<&crate::el::Handlers>, node: 
 }
 
 /// One scroll "item" in points: about a line of body text.
-const LINE: f32 = 40.0;
+const LINE: f64 = 40.0;
+
+/// Clamps a finite scroll offset to a non-negative `f64`, folding `-0.0` to `0.0`.
+#[inline]
+fn clamp_scroll_offset(v: f64) -> f64 {
+    if v <= 0.0 { 0.0 } else { v }
+}
 
 /// Checks `fence` against the runtime's active accessibility tree without mutating state.
 ///
@@ -376,7 +382,9 @@ pub(crate) fn action_fenced(
             host.queue_a11y(path, A11yAct::Scroll { x, y, pages }, queued_fence);
         }
         (Ak::SetScrollOffset, None) if scrolls => match request.data {
-            Some(ActionData::SetScrollOffset(p)) => host.queue_a11y(path, A11yAct::ScrollTo(p.x as f32, p.y as f32), queued_fence),
+            Some(ActionData::SetScrollOffset(p)) if p.x.is_finite() && p.y.is_finite() => {
+                host.queue_a11y(path, A11yAct::ScrollTo(clamp_scroll_offset(p.x), clamp_scroll_offset(p.y)), queued_fence)
+            }
             _ => return Err(SemanticActionRejection::Unsupported),
         },
         _ if sub == 0 => {
@@ -526,15 +534,17 @@ pub(crate) fn run(
                 tx.scroll_page(path, y);
             } else {
                 let r = view.drawn()[i];
-                let (dx, dy) = if pages { (r[2] * 0.9, r[3] * 0.9) } else { (LINE, LINE) };
-                let nx = (st.x.offset + st.x.toward(-f64::from(dx) * f64::from(x))) as f32;
-                let ny = st.offset as f32 + dy * y as f32;
-                tx.scroll_to_instant(path, nx, ny);
+                let (dx, dy) = if pages { (f64::from(r[2]) * 0.9, f64::from(r[3]) * 0.9) } else { (LINE, LINE) };
+                let raw_x = if x == 0 { st.x.offset } else { st.x.offset + st.x.toward(-dx * f64::from(x)) };
+                let raw_y = if y == 0 { st.offset } else { st.offset + dy * f64::from(y) };
+                if !raw_x.is_finite() || !raw_y.is_finite() { return false; }
+                tx.scroll_to_instant_f64(path, clamp_scroll_offset(raw_x), clamp_scroll_offset(raw_y));
             }
             true
         }
         A11yAct::ScrollTo(x, y) => {
-            tx.scroll_to_instant(path, x, y);
+            if !x.is_finite() || !y.is_finite() { return false; }
+            tx.scroll_to_instant_f64(path, clamp_scroll_offset(x), clamp_scroll_offset(y));
             true
         }
         A11yAct::Delegate { target_key, action, proxy } => {
@@ -605,3 +615,7 @@ fn edit(
     host.log_event(|| format!("a11y edit {path}"));
     host.with_focused(app, f, tx)
 }
+
+#[cfg(test)]
+#[path = "scroll_actions_tests.rs"]
+mod scroll_tests;
