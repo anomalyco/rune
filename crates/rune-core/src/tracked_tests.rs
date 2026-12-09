@@ -30,15 +30,16 @@ fn tracked_operations_during_tls_teardown_after_tables_destroyed_do_not_panic() 
 
     impl Drop for OnExit {
         fn drop(&mut self) {
-            // Both VERSIONS and READS are already destroyed on this thread.
+            // READS and LOCAL_FREE are already destroyed on this thread, while global atomic
+            // slot versions remain live and accurate during TLS teardown.
             assert_eq!(*self.tracked, 7);
             *self.tracked = 8;
             Tracked::touch(&self.tracked);
-            assert_eq!(Tracked::version(&self.tracked), 0);
+            assert_eq!(Tracked::version(&self.tracked), 2);
             assert_eq!(self.token.id(), Tracked::id(&self.tracked));
-            assert_eq!(self.token.version(), 0);
+            assert_eq!(self.token.version(), 2);
             self.token.record();
-            assert!(!self.reads.changed());
+            assert!(self.reads.changed());
             self.reads.read();
             let (value, reads) = tracked_reads(|| {
                 self.token.record();
@@ -305,7 +306,6 @@ fn tracked_create_drop_10k_cycles_bounds_tls_versions_and_reuses_slots() {
         let mut prev_id = Tracked::id(&seed);
         let mut prev_tok = Tracked::token(&seed);
         drop(seed);
-        assert_eq!(super::tls_allocated_pages(), 0, "dropping untouched seed allocates no TLS page");
 
         for i in 0..10_000u32 {
             let mut cell = Tracked::new(i);
@@ -322,11 +322,6 @@ fn tracked_create_drop_10k_cycles_bounds_tls_versions_and_reuses_slots() {
             prev_id = id;
             prev_tok = tok;
         }
-        assert_eq!(
-            super::tls_allocated_pages(),
-            1,
-            "10k sequential create/write/drop cycles must stay on a single TLS page"
-        );
 
         let mut batch_slots = HashSet::new();
         for round in 0..1_000u32 {
@@ -338,9 +333,9 @@ fn tracked_create_drop_10k_cycles_bounds_tls_versions_and_reuses_slots() {
         }
         assert_eq!(batch_slots.len(), 16, "16-cell batch churn reuses the same 16 slab slots");
         assert!(
-            super::tls_allocated_pages() <= 16,
-            "TLS pages stay bounded by peak live cells, got {}",
-            super::tls_allocated_pages()
+            super::slab::allocated_slot_buckets() <= 8,
+            "global slot buckets stay bounded by peak live cells, got {}",
+            super::slab::allocated_slot_buckets()
         );
     })
     .join()
@@ -348,12 +343,16 @@ fn tracked_create_drop_10k_cycles_bounds_tls_versions_and_reuses_slots() {
 }
 
 #[test]
-fn tracked_untouched_drop_and_high_slot_avoid_tls_gap_allocations() {
+fn tracked_untouched_drop_and_high_slot_stay_bounded() {
     std::thread::spawn(|| {
+        let seed = Tracked::new(0u32);
+        let first_slot = Tracked::slot(&seed);
+        drop(seed);
         for i in 0..10_000u32 {
-            drop(Tracked::new(i));
+            let cell = Tracked::new(i);
+            assert_eq!(Tracked::slot(&cell), first_slot);
+            assert_eq!(Tracked::version(&cell), 0);
         }
-        assert_eq!(super::tls_allocated_pages(), 0, "untouched cells allocate zero TLS pages");
 
         let mut held = Vec::with_capacity(2_048);
         let mut high = loop {
@@ -363,19 +362,20 @@ fn tracked_untouched_drop_and_high_slot_avoid_tls_gap_allocations() {
             }
             held.push(cell);
         };
-        assert_eq!(super::tls_allocated_pages(), 0, "allocating 2048+ untouched cells allocates no pages");
+        let high_slot = Tracked::slot(&high);
+        assert_eq!(Tracked::version(&high), 0);
         *high = 42;
-        assert_eq!(
-            super::tls_allocated_pages(),
-            1,
-            "writing a high slot allocates only its own page without filling the gap"
-        );
+        assert_eq!(Tracked::version(&high), 1);
         drop(high);
+
+        let reused = Tracked::new(7u32);
+        assert_eq!(Tracked::slot(&reused), high_slot);
+        assert_eq!(Tracked::version(&reused), 0);
+        drop(reused);
         drop(held);
-        assert_eq!(super::tls_allocated_pages(), 1);
     })
     .join()
-    .expect("high-slot sparse TLS thread panicked");
+    .expect("high-slot thread panicked");
 }
 
 #[test]
@@ -396,6 +396,7 @@ fn tracked_slot_reuse_aba_invalidates_stale_reads_tokens_and_derived() {
         assert_eq!(*derived_tok.get(|| { tok_a.record(); 30 }), 30);
 
         drop(a);
+        assert_eq!(tok_a.version(), 3, "drop advances lingering token version past last write");
         assert!(reads_v0.changed());
         assert!(reads_v2.changed());
 
@@ -403,6 +404,11 @@ fn tracked_slot_reuse_aba_invalidates_stale_reads_tokens_and_derived() {
         // fresh never-reused public `id`.
         let mut b = Tracked::new(100u32);
         assert_eq!(Tracked::slot(&b), slot_a, "expected immediate local slab slot reuse");
+        assert_eq!(
+            tok_a.version(),
+            u64::MAX,
+            "recycled slot must report monotonic u64::MAX sentinel for stale token"
+        );
         assert_ne!(Tracked::id(&b), id_a, "Tracked::id must never be reused on slot recycling");
         let tok_b = Tracked::token(&b);
         assert_ne!(tok_a.id(), tok_b.id(), "TrackedToken::id must never be reused");
@@ -478,7 +484,7 @@ fn tracked_ids_are_unique_across_all_constructors_even_when_slots_recycle() {
         let id_from = Tracked::id(&d);
         let tok_from = Tracked::token(&d);
 
-        let ids: HashSet<u32> = [id_new, id_clone, id_default, id_from].into_iter().collect();
+        let ids: HashSet<u64> = [id_new, id_clone, id_default, id_from].into_iter().collect();
         assert_eq!(ids.len(), 4, "all constructors must issue distinct never-reused ids");
         assert_ne!((tok_new.id(), 0u64), (tok_default.id(), Tracked::version(&d)));
         assert_ne!(tok_default.id(), tok_from.id());
@@ -517,15 +523,23 @@ fn tracked_cross_thread_drop_invalidates_and_bounds_producer_consumer() {
     let (_, reads) = tracked_reads(|| *cell);
     assert!(!reads.changed());
 
-    // Drop on a different thread; observer on this thread must still see invalidation.
-    std::thread::spawn(move || drop(cell))
-        .join()
-        .expect("cross-thread drop panicked");
+    // Drop on a different thread while keeping its LOCAL_FREE alive until we inspect the
+    // exact pre-recycle post-drop version (avoiding parallel test threads recycling the slot).
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let dropper = std::thread::spawn(move || {
+        drop(cell);
+        dropped_tx.send(()).expect("signal cross-thread drop");
+        exit_rx.recv().expect("wait to release local free slot");
+    });
+    dropped_rx.recv().expect("await cross-thread drop");
 
     assert!(reads.changed(), "cross-thread drop must invalidate recorded reads");
     assert_eq!(tok.version(), 3, "cross-thread drop advances reported version past local writes");
     let (_, after_drop) = tracked_reads(|| tok.record());
     assert!(after_drop.changed(), "lingering token after cross-thread drop must not hold");
+    exit_tx.send(()).expect("release dropper thread");
+    dropper.join().expect("cross-thread drop panicked");
 
     // Producer-consumer handoff across two threads stays bounded via LOCAL_FREE flush.
     let (tx, rx) = std::sync::mpsc::sync_channel::<Tracked<u32>>(1);
@@ -533,7 +547,6 @@ fn tracked_cross_thread_drop_invalidates_and_bounds_producer_consumer() {
         while let Ok(item) = rx.recv() {
             drop(item);
         }
-        assert_eq!(super::tls_allocated_pages(), 0, "consumer dropping untouched cells allocates 0 pages");
     });
     const HANDOFFS: u32 = 2_000;
     let mut seen_slots = HashSet::new();
@@ -791,4 +804,172 @@ fn derived_get_eq_reuses_rc_forwards_reads_and_is_panic_and_drop_safe() {
     assert!(unwound.is_err(), "PartialEq panic must unwind cleanly");
     assert!(drop_saw_old.get(), "Drop during eq unwind saw unborrowed cache with intact old entry");
     assert!(Rc::ptr_eq(&initial, &eq_cache.get_or_compute_eq(0, || panic!("still cached"))));
+}
+
+#[test]
+fn tracked_id_is_u64_and_crosses_u32_max_without_panicking() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let cell = Tracked::new(1u8);
+    let id: u64 = Tracked::id(&cell);
+    let tok_id: u64 = Tracked::token(&cell).id();
+    assert_eq!(id, tok_id);
+
+    // Crossing u32::MAX stays strictly monotonic and never panics.
+    let boundary = u64::from(u32::MAX);
+    let counter = AtomicU64::new(boundary - 1);
+    assert_eq!(super::slab::alloc_id_from(&counter), boundary - 1);
+    assert_eq!(super::slab::alloc_id_from(&counter), boundary);
+    assert_eq!(super::slab::alloc_id_from(&counter), boundary + 1);
+    assert_eq!(super::slab::alloc_id_from(&counter), boundary + 2);
+    assert_eq!(counter.load(Ordering::Relaxed), boundary + 3);
+
+    // True u64::MAX exhaustion still panics instead of wrapping silently to 0.
+    let exhausted = AtomicU64::new(u64::MAX);
+    let panicked = catch_unwind(AssertUnwindSafe(|| super::slab::alloc_id_from(&exhausted)));
+    assert!(panicked.is_err(), "u64::MAX exhaustion must not wrap silently");
+    assert_eq!(exhausted.load(Ordering::Relaxed), u64::MAX);
+
+    // Per-slot version increments wrap across the 63-bit boundary without leaving `DEAD` set.
+    let version = AtomicU64::new(super::slab::DEAD - 1);
+    super::slab::bump_version_atomic(&version);
+    assert_eq!(version.load(Ordering::Relaxed), 0);
+    super::slab::bump_version_atomic(&version);
+    assert_eq!(version.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn tracked_cross_thread_writes_invalidate_reads_tokens_derived_and_selector() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Tracked<u32>>();
+    assert_send_sync::<TrackedToken>();
+
+    // 1. Cross-thread DerefMut and Tracked::set invalidate Reads, TrackedToken, ad-hoc Selector, and computed Selector.
+    let shared = Arc::new(Mutex::new(Tracked::new(10u32)));
+    let tok = Tracked::token(&shared.lock().expect("lock"));
+    let derived = crate::Selector::new();
+    let sel_source = Arc::clone(&shared);
+    let selector = crate::Selector::computed(move || **sel_source.lock().expect("lock"));
+
+    let (initial, reads_v0) = tracked_reads(|| **shared.lock().expect("lock"));
+    assert_eq!(initial, 10);
+    assert_eq!(*derived.get(|| **shared.lock().expect("lock")), 10);
+    assert_eq!(*selector.read(), 10);
+    assert_eq!(selector.evaluations(), 1);
+    assert!(!reads_v0.changed());
+    assert!(!selector.is_dirty());
+
+    let w1 = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        **w1.lock().expect("lock") = 20;
+    })
+    .join()
+    .expect("DerefMut worker panicked");
+
+    assert_eq!(tok.version(), 1);
+    assert_eq!(Tracked::version(&shared.lock().expect("lock")), 1);
+    assert!(reads_v0.changed(), "cross-thread DerefMut must invalidate Reads");
+    assert!(selector.is_dirty(), "cross-thread DerefMut must advance selector global epoch");
+    assert_eq!(*derived.get(|| **shared.lock().expect("lock")), 20);
+    assert_eq!(*selector.read(), 20);
+    assert_eq!(selector.evaluations(), 2);
+
+    // Equal Tracked::set on another thread does not bump version or invalidate readers.
+    let (_, reads_v1) = tracked_reads(|| **shared.lock().expect("lock"));
+    let w2 = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let mut guard = w2.lock().expect("lock");
+        let target: &mut Tracked<u32> = &mut guard;
+        assert!(!Tracked::set(target, 20));
+    })
+    .join()
+    .expect("equal set worker panicked");
+    assert_eq!(tok.version(), 1);
+    assert!(!reads_v1.changed(), "equal cross-thread Tracked::set must not invalidate");
+    assert!(!selector.is_dirty());
+
+    // Distinct Tracked::set on another thread bumps version and invalidates all readers.
+    let w3 = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let mut guard = w3.lock().expect("lock");
+        let target: &mut Tracked<u32> = &mut guard;
+        assert!(Tracked::set(target, 30));
+    })
+    .join()
+    .expect("distinct set worker panicked");
+    assert_eq!(tok.version(), 2);
+    assert!(reads_v1.changed(), "cross-thread Tracked::set must invalidate Reads");
+    assert!(selector.is_dirty(), "cross-thread Tracked::set must dirty Selector");
+    assert_eq!(*derived.get(|| **shared.lock().expect("lock")), 30);
+    assert_eq!(*selector.read(), 30);
+    assert_eq!(selector.evaluations(), 3);
+
+    // 2. Concurrent cross-thread Tracked::touch (&Tracked<T>: Sync) loses zero increments and invalidates.
+    let cell = Arc::new(Tracked::new(AtomicU32::new(1)));
+    let cell_tok = Tracked::token(&cell);
+    let cell_derived = crate::Selector::new();
+    let sel_cell = Arc::clone(&cell);
+    let cell_selector = crate::Selector::computed(move || sel_cell.load(Ordering::Acquire));
+
+    let (seen, touch_reads) = tracked_reads(|| cell.load(Ordering::Acquire));
+    assert_eq!(seen, 1);
+    assert_eq!(*cell_derived.get(|| cell.load(Ordering::Acquire)), 1);
+    assert_eq!(*cell_selector.read(), 1);
+    assert!(!touch_reads.changed());
+
+    const THREADS: u64 = 4;
+    const TOUCHES_PER_THREAD: u64 = 64;
+    let handles: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let c = Arc::clone(&cell);
+            std::thread::spawn(move || {
+                for _ in 0..TOUCHES_PER_THREAD {
+                    c.fetch_add(1, Ordering::Release);
+                    Tracked::touch(&c);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("touch worker panicked");
+    }
+
+    let expected_bumps = THREADS * TOUCHES_PER_THREAD;
+    let expected_val = 1 + expected_bumps as u32;
+    assert_eq!(Tracked::version(&cell), expected_bumps);
+    assert_eq!(cell_tok.version(), expected_bumps);
+    assert!(touch_reads.changed(), "cross-thread Tracked::touch must invalidate Reads");
+    assert!(cell_selector.is_dirty(), "cross-thread Tracked::touch must dirty Selector");
+    assert_eq!(*cell_derived.get(|| cell.load(Ordering::Acquire)), expected_val);
+    assert_eq!(*cell_selector.read(), expected_val);
+
+    // 3. Cell created on a worker thread, read by a Selector on this thread (promoting owner_tag
+    //    to shared), then mutated back on its creator worker thread still invalidates the Selector.
+    let (created_tx, created_rx) = std::sync::mpsc::sync_channel::<Arc<Mutex<Tracked<u32>>>>(1);
+    let (mutate_tx, mutate_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let creator = std::thread::spawn(move || {
+        let remote = Arc::new(Mutex::new(Tracked::new(100u32)));
+        created_tx.send(Arc::clone(&remote)).expect("send remote cell");
+        mutate_rx.recv().expect("wait for mutate signal");
+        **remote.lock().expect("lock remote") = 200;
+        done_tx.send(()).expect("signal remote write");
+    });
+    let remote = created_rx.recv().expect("recv remote cell");
+    let remote_sel_src = Arc::clone(&remote);
+    let remote_selector = crate::Selector::computed(move || **remote_sel_src.lock().expect("lock"));
+    assert_eq!(*remote_selector.read(), 100);
+    assert!(!remote_selector.is_dirty());
+    mutate_tx.send(()).expect("request creator write");
+    done_rx.recv().expect("await creator write");
+    assert!(
+        remote_selector.is_dirty(),
+        "write on creator worker thread after cross-thread read must invalidate Selector"
+    );
+    assert_eq!(*remote_selector.read(), 200);
+    creator.join().expect("creator worker panicked");
 }

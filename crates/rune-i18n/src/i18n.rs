@@ -22,11 +22,10 @@ const ROOT_LOCALE: LocaleInfo = LocaleInfo::new("und", "und", "und", false);
 /// Reading any locale-dependent method (`locale`, `info`, `text`, `format`, `plural*`, `integer`,
 /// `decimal`, `format_decimal`, `list`, `list_or`) inside a `region`, [`rune_core::Selector`], or
 /// [`rune_core::tracked_reads`] scope automatically records a reactive dependency on the active
-/// locale. Calling [`I18n::set_locale`] with a new valid index bumps the dependency on the calling
-/// thread so those scopes invalidate on the next build. As with [`Tracked`], versions are
-/// thread-local to the UI thread; use [`I18n::invalidate`] to mark scopes dirty on the current
-/// thread after loading runtime catalog messages or changing the locale from another thread, and
-/// [`I18n::locale_revision`] for cross-thread revision checks.
+/// locale. Calling [`I18n::set_locale`] with a new valid index atomically bumps the dependency so
+/// those scopes invalidate on every thread on the next build. Use [`I18n::invalidate`] to mark
+/// scopes dirty after loading runtime catalog messages, and [`I18n::locale_revision`] for direct
+/// revision checks.
 pub struct I18n {
     catalog: &'static Catalog,
     current: AtomicUsize,
@@ -80,12 +79,11 @@ impl I18n {
         Tracked::token(self.tracked.get_or_init(|| Tracked::new(())))
     }
 
-    /// Increments [`I18n::locale_revision`] and marks this translator's locale cell changed on the
-    /// calling thread without altering the active locale index.
+    /// Increments [`I18n::locale_revision`] and atomically marks this translator's locale cell
+    /// changed across all threads without altering the active locale index.
     ///
-    /// Call this on the UI thread after loading runtime messages for the current locale
-    /// ([`Catalog::load_json`] or [`Catalog::load_blob`]), or to propagate a [`I18n::set_locale`]
-    /// call made on another thread into this thread's reactive scopes.
+    /// Call this after loading runtime messages for the current locale ([`Catalog::load_json`] or
+    /// [`Catalog::load_blob`]) so reading scopes rebuild on the next frame.
     pub fn invalidate(&self) {
         self.revision.fetch_add(1, Ordering::Release);
         if let Some(cell) = self.tracked.get() {
@@ -103,8 +101,8 @@ impl I18n {
     }
 
     /// Makes `locale` current for every later lookup. Returns whether it changed; an index past the
-    /// locales is ignored. When the locale changes, increments [`I18n::locale_revision`] and bumps
-    /// the reactive locale cell on the calling thread.
+    /// locales is ignored. When the locale changes, increments [`I18n::locale_revision`] and
+    /// atomically bumps the reactive locale cell across all threads.
     pub fn set_locale(&self, locale: usize) -> bool {
         if locale >= self.locales().len() {
             return false;
