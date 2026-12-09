@@ -764,6 +764,7 @@ impl Host {
         }
         if let Some((gpu, renderer)) = &mut self.gpu {
             self.retire.trim_unused(gpu, renderer, self.app.rt_mut());
+            self.native_handle.set_residency(Some(self.app.rt().residency_snapshot()));
         } else {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             if let Some(p) = self.win.as_mut().and_then(|w| w.native.mode.cpu_painter_mut()) {
@@ -785,6 +786,7 @@ impl Host {
             // Out of sight, what the last frame used goes too, and the staging chunks, without
             // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).
             self.retire.give_back(gpu, renderer, self.app.rt_mut(), all, crate::time::now());
+            self.native_handle.set_residency(Some(self.app.rt().residency_snapshot()));
         } else {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             if let Some(p) = self.win.as_mut().and_then(|w| w.native.mode.cpu_painter_mut())

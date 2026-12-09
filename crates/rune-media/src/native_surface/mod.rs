@@ -58,9 +58,7 @@ pub use hdr::{
     DEFAULT_HDR_PEAK_NITS, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, hlg_to_linear_edr_rgb, pq_eotf,
     pq_inv_eotf, tone_map_bt2390,
 };
-pub use pipeline::ImportedSurface;
-pub use pipeline::SurfaceImporter;
-pub use pipeline::SurfaceRenderer;
+pub use pipeline::{ImportResidency, ImportedSurface, SurfaceImporter, SurfaceRenderer};
 pub use pipeline::{ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, external_texture_descriptor};
 #[doc(hidden)]
 pub use pipeline::Building;

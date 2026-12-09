@@ -790,4 +790,10 @@ impl Importer {
         }
         Ok((texture, aspects))
     }
+
+    pub(super) fn idle_pool_residency(&self) -> (u64, u32) {
+        self.copies.iter().flat_map(|p| &p.slots).filter(|s| s.in_use.strong_count() == 0)
+            .flat_map(|s| &s.textures).filter(|t| t.width() > 1 || t.height() > 1)
+            .fold((0u64, 0u32), |(b, n), t| (b.saturating_add(u64::from(t.width()) * u64::from(t.height()) * u64::from(t.format().block_copy_size(None).unwrap_or(4))), n.saturating_add(1)))
+    }
 }

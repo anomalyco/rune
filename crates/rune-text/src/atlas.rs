@@ -22,6 +22,7 @@ pub const ATLAS_SIZE: u32 = 2048;
 /// grows in power-of-two row steps up to [`ATLAS_SIZE`] (4 MiB) as shelves fill.
 pub(crate) const ATLAS_CPU_START_ROWS: u32 = 128;
 pub(crate) use trim::ATLAS_GAUGE;
+pub use trim::AtlasCpuResidency;
 
 /// Looked up for every glyph of every frame, so hashed with Fx rather than SipHash.
 pub(super) type GlyphMap<V> = HashMap<GlyphKey, V, std::hash::BuildHasherDefault<rune_motion::Fx>>;

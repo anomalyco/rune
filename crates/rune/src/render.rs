@@ -22,6 +22,7 @@ mod offscreen;
 mod outlines;
 mod pass;
 mod pipelines;
+pub mod residency;
 mod renderer_kind;
 // The kept frame it checks exists on every desktop target (`damaged`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -87,6 +88,8 @@ mod native_surface;
 mod opacity_tests;
 #[cfg(test)]
 mod prewarm_tests;
+#[cfg(test)]
+mod residency_tests;
 #[cfg(test)]
 pub(crate) use prewarm_tests::lock_prewarm_for_test;
 #[cfg(test)]
@@ -174,6 +177,11 @@ pub use device::set_gpu_power_preference;
 pub use effect_warm::PrewarmEffects;
 pub use element_shader::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use renderer_kind::RendererKind;
+pub use residency::{
+    LedgerSummary, MemoryDomain, OwnerResidency, ResidencyLedger, ResourceOwner, SharedAllocation,
+    SharedHandleKey, WindowResidency, mip_chain_bytes, residency_ledger_snapshot,
+    texture_logical_bytes, window_residency_snapshot,
+};
 #[doc(hidden)]
 pub use fill::FillDrift;
 pub use first_use::builtin_wgsl_hash;

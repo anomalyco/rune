@@ -341,4 +341,12 @@ impl<S: 'static> Runtime<S> {
     pub fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
         self.core_mut().set_window_origin(origin)
     }
+
+    /// Zero-allocation per-window CPU/GPU resource residency snapshot across all 8 Rune owners
+    /// (live inside [`App::on_frame_drawn`](crate::App::on_frame_drawn), `on_rest`, and headless
+    /// sessions). Logical GPU bytes are kept strictly separate from CPU heap bytes.
+    #[inline]
+    pub fn residency_snapshot(&self) -> crate::render::WindowResidency {
+        self.core().residency_snapshot()
+    }
 }

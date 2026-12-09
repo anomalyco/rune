@@ -191,6 +191,13 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn has_damage_loop_units(&self) -> bool { lock(&self.damage).loop_units.is_some() }
 
+    /// Logical bytes and `current` validity of the retained damage texture (`None` while deferred).
+    pub(super) fn retained_damage_residency(&self) -> Option<(u64, bool)> {
+        let d = lock(&self.damage);
+        let r = d.retained.as_allocated()?;
+        Some((super::residency::texture_logical_bytes(&r.texture), d.retained.as_current().is_some()))
+    }
+
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn has_retained_damage(&self) -> bool {
         lock(&self.damage).retained.is_allocated()

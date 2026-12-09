@@ -248,4 +248,15 @@ impl WindowHandle {
     pub fn zoom(&self) {
         self.send(WakeEvent::Zoom);
     }
+
+    /// Latest per-window CPU/GPU resource residency snapshot published by this window's host
+    /// (`None` before the first frame or after GPU release/close).
+    pub fn residency(&self) -> Option<crate::render::WindowResidency> {
+        *crate::sync::lock_unpoisoned(&self.native.residency)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_residency(&self, snapshot: Option<crate::render::WindowResidency>) {
+        *crate::sync::lock_unpoisoned(&self.native.residency) = snapshot;
+    }
 }

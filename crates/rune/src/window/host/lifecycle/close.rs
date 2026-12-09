@@ -645,6 +645,10 @@ impl Host {
         let mut no_parked = None;
         #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
         let parked = &mut no_parked;
+        let wid = self.app.rt().residency_window_id();
+        self.app.rt().set_gpu_residency(None);
+        self.native_handle.set_residency(None);
+        crate::render::residency::remove_window_residency(wid);
         crate::window::retire::drain_host_gpus_for_drop(
             &mut self.gpu_dropped,
             &mut self.initial_gpu,

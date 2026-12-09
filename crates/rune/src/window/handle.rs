@@ -32,6 +32,7 @@ pub(super) struct NativeWindow {
     pub(super) skip_taskbar: AtomicBool,
     /// What the host's meter last published.
     pub(super) stats: Arc<Mutex<SurfaceStats>>,
+    pub(super) residency: Mutex<Option<crate::render::WindowResidency>>,
     pub(super) route: Mutex<Route>,
     /// True once the window's host permanently finishes or fails to open; further requests drop.
     pub(super) closed: AtomicBool,

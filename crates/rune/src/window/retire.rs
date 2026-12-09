@@ -178,6 +178,9 @@ impl Retire<Weak<Gpu>> {
             self.retire_now(gpu, now);
             renderer.trim_uploads();
         }
+        let snap = renderer.residency_snapshot(rt.residency_window_id(), Some(&rt.text.atlas), Some(&rt.images));
+        rt.set_gpu_residency(Some(snap));
+        crate::render::residency::publish_window_residency(snap);
     }
 
     /// Periodic soft give-back during sustained active drawing (`RestEffect::TrimUnused`): uses
@@ -190,6 +193,9 @@ impl Retire<Weak<Gpu>> {
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
         }
         renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
+        let snap = renderer.residency_snapshot(rt.residency_window_id(), Some(&rt.text.atlas), Some(&rt.images));
+        rt.set_gpu_residency(Some(snap));
+        crate::render::residency::publish_window_residency(snap);
     }
 
     /// Upgrades and clears any pending shared device for one last non-blocking poll on drop.
@@ -270,6 +276,9 @@ pub(crate) fn drain_host_gpus_for_drop(
         (!dup).then_some(gpu)
     });
     let active = active_gpu.take().map(|(gpu, renderer)| {
+        if gpu.is_lost() {
+            crate::render::residency::purge_lost_device_epoch(renderer.device_key().as_u64());
+        }
         terminal_loss.prepare_clean_gpu_drop(Some(&gpu));
         drop(renderer);
         gpu

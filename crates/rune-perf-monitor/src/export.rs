@@ -162,6 +162,7 @@ pub struct CaptureExport {
     pub(crate) last_rest_reclaim: Option<RestReclaimExport>,
     pub(crate) memory_breakdown: Vec<(&'static str, u64)>,
     pub(crate) procwatch_keys: Vec<&'static str>,
+    pub(crate) residency: Option<rune::render::WindowResidency>,
     pub(crate) memory_rows: Vec<MemoryRow>,
     pub(crate) frames: Vec<ExportFrame>,
 }
@@ -212,6 +213,22 @@ impl CaptureExport {
     /// Optional per-subsystem byte counts exported under `memory.breakdown` (omitted from JSON
     /// when empty). Keys are compile-time `&'static str` identifiers.
     pub fn memory_breakdown(&self) -> &[(&'static str, u64)] { &self.memory_breakdown }
+    /// Optional per-window CPU/GPU resource residency snapshot exported under `memory.residency`
+    /// (kept strictly separate from `memory.breakdown` and `heapLive`).
+    pub fn residency(&self) -> Option<rune::render::WindowResidency> { self.residency }
+
+    /// Attaches a per-window CPU/GPU resource residency snapshot to `memory.residency`.
+    /// Logical GPU bytes stay separated from Rust heap (`memory.breakdown` / `heapLive`) and OS
+    /// process memory columns.
+    pub fn with_residency(mut self, snapshot: rune::render::WindowResidency) -> Self {
+        self.residency = Some(snapshot);
+        self
+    }
+
+    /// Sets or clears the `memory.residency` snapshot on this export.
+    pub fn set_residency(&mut self, snapshot: Option<rune::render::WindowResidency>) {
+        self.residency = snapshot;
+    }
 
     /// Merges caller-supplied per-subsystem byte counts into `memory.breakdown` (updating in place
     /// on duplicate keys and sorting largest first). Keys supplied here are treated as manual rows
@@ -370,6 +387,7 @@ pub(crate) fn build_export(
         last_rest_reclaim,
         memory_breakdown,
         procwatch_keys,
+        residency: None,
         memory_rows,
         frames,
     }

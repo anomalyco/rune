@@ -768,6 +768,18 @@ fn retire_fences_on(
     true
 }
 
+impl Importer {
+    /// Logical bytes and plane count of unleased copy-ring destination textures (`in_use == 0`).
+    pub(super) fn idle_pool_residency(&self) -> (u64, u32) {
+        self.copies.iter().flat_map(|r| &r.slots).filter(|s| s.in_use.strong_count() == 0)
+            .flat_map(|s| &s.textures).filter(|t| t.width() > 1 || t.height() > 1)
+            .fold((0u64, 0u32), |(b, n), t| {
+                let bpp = u64::from(t.format().block_copy_size(None).unwrap_or(4));
+                (b.saturating_add(u64::from(t.width()).saturating_mul(u64::from(t.height())).saturating_mul(bpp)), n.saturating_add(1))
+            })
+    }
+}
+
 #[cfg(test)]
 impl Importer {
     pub(super) fn cached_texture_names(&self) -> Vec<&str> {
