@@ -95,7 +95,6 @@ mod paint;
 pub(crate) use paint::build::drag_preview::PreparedDragPreview;
 pub use paint::ScaledPaint;
 pub use paint::{FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
-pub(crate) use paint::SubtreeCapture;
 mod paint_probe;
 pub(crate) mod panic_recovery;
 mod pick;

@@ -4,10 +4,9 @@ use bytemuck::{Pod, Zeroable};
 
 use super::instance::shader_consts;
 
-pub(crate) const MAX_SIGMA: f32 = 64.0;
-// Not `clamp`: that passes a NaN through, and a NaN blur radius must blur nothing.
-#[allow(clippy::manual_clamp)]
-pub(crate) fn sigma(value: f32) -> f32 { value.max(0.0).min(MAX_SIGMA) }
+pub(crate) const MAX_SIGMA: f32 = rune_paint::MAX_LAYER_BLUR_SIGMA;
+#[inline]
+pub(crate) fn sigma(value: f32) -> f32 { rune_paint::layer_blur_sigma(value) }
 const TAPS: usize = shader_consts::LAYER_BLUR_TAPS; // centre + ceil(3 * MAX_SIGMA / 2) pairs; padded for Pod arrays
 
 #[repr(C)]

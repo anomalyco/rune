@@ -604,14 +604,14 @@ impl FrameHost for WebFrameHost<'_> {
                 let _ = gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify());
                 self.drawn = true;
                 let rt = self.r.app.rt_mut();
-                if side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost(), rt) {
+                if rt.resolve_subtree_captures(side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost())) {
                     self.r.full_redraw = true;
                 }
                 if rt.has_pending_subtree_captures() {
                     let proxy = self.proxy.clone();
-                    let resolved_now = side.subtree_readbacks.submit(&side.gpu, &mut side.renderer, rt, move || {
-                        proxy.send_event(Wake::App).ok();
-                    });
+                    let resolved_now = rt.submit_gpu_subtree_captures(
+                        &mut side.subtree_readbacks, &side.gpu, &mut side.renderer, move || { proxy.send_event(Wake::App).ok(); },
+                    );
                     if resolved_now || (web_math::needs_device_poll(side.backend) && !side.subtree_readbacks.is_empty()) {
                         self.r.full_redraw = true;
                     }

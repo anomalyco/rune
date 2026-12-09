@@ -5,7 +5,7 @@
 
 use std::hash::Hasher;
 
-use super::{Instance, Kind, word};
+use crate::instance::{Instance, Kind, word};
 
 /// A clip edge at or past this magnitude is open (`NO_CLIP`): it never moves, and hashes as is.
 const OPEN_EDGE: f32 = 1e6;
@@ -13,7 +13,7 @@ const OPEN_EDGE: f32 = 1e6;
 /// The `[x, y]` pairs of an instance's vec4 fields that hold device-pixel points, besides
 /// `rect.xy` (always) and the clip's closed edges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Points {
+pub struct Points {
     pub radii_xy: bool,
     pub radii_zw: bool,
     pub border_xy: bool,
@@ -24,7 +24,8 @@ pub(crate) struct Points {
 impl Points {
     /// Bitmask of 32-bit word indices in [`Instance`] that hold device-pixel y-coordinates
     /// besides `rect.y` and `clip`'s y edges.
-    pub(crate) const fn y_words_mask(self) -> u32 {
+    #[inline]
+    pub const fn y_words_mask(self) -> u32 {
         let Self { radii_xy, radii_zw, border_xy, border_zw, uv_xy } = self;
         let mut mask = 0u32;
         if radii_xy { mask |= 1 << (word::RADII + 1); }
@@ -39,7 +40,9 @@ impl Points {
 impl Instance {
     /// Which of this instance's fields hold device-pixel points. Every kind is matched with no
     /// wildcard arm, so a new kind has to say where it keeps its points before it compiles.
-    pub(crate) fn points(&self) -> Points {
+    #[inline]
+    #[doc(hidden)]
+    pub fn points(&self) -> Points {
         let none = Points::default();
         let Some(kind) = self.kind() else { return none };
         match kind {
@@ -76,7 +79,8 @@ impl Instance {
     /// Moves every point this instance places by `(dx, dy)` device pixels, but not its clip. An
     /// axis that doesn't move keeps its bits.
     #[inline]
-    pub(crate) fn translate_geometry(&mut self, dx: f32, dy: f32) {
+    #[doc(hidden)]
+    pub fn translate_geometry(&mut self, dx: f32, dy: f32) {
         let p = self.points();
         let pair = |v: &mut [f32; 4], at: usize| {
             nudge(&mut v[at], dx);
@@ -97,7 +101,9 @@ impl Instance {
 
     /// Moves every point this instance places by `(dx, dy)` device pixels, its clip's closed
     /// edges included (an open `NO_CLIP` edge stays put).
-    pub(crate) fn translate(&mut self, dx: f32, dy: f32) {
+    #[inline]
+    #[doc(hidden)]
+    pub fn translate(&mut self, dx: f32, dy: f32) {
         self.translate_geometry(dx, dy);
         for (k, edge) in self.clip.iter_mut().enumerate() {
             if edge.abs() < OPEN_EDGE {
@@ -109,7 +115,8 @@ impl Instance {
     /// Hashes this instance as it sits relative to `origin`: two that differ only by a move hash
     /// alike. Points (and `rect`'s size) are quantized to 1/64 px; everything else hashes by its
     /// bits.
-    pub(crate) fn hash_relative<H: Hasher>(&self, origin: [f32; 2], h: &mut H) {
+    #[doc(hidden)]
+    pub fn hash_relative<H: Hasher>(&self, origin: [f32; 2], h: &mut H) {
         let q = |v: f32| (v * 64.0).round() as i64;
         let p = self.points();
         h.write_i64(q(self.rect[0] - origin[0]));
@@ -159,6 +166,3 @@ fn nudge(v: &mut f32, d: f32) {
     }
 }
 
-#[cfg(test)]
-#[path = "place_tests.rs"]
-mod tests;
