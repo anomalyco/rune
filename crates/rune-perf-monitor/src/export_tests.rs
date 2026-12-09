@@ -612,3 +612,43 @@ fn frozen_capture_exports_gauge_breakdown_from_freeze_instant() {
     let live_exp = mon.capture_export_at(base + Duration::from_secs(7), ExportMeta::default(), None, "active");
     assert!(!live_exp.memory_breakdown().iter().any(|(k, _)| *k == "test.perf_monitor.frozen"));
 }
+
+#[test]
+fn memory_export_includes_trailing_anon_rss_column_some_and_null() {
+    let base = rune::time::now();
+    let mut mem = ProcessHistory::default();
+    mem.set_export_recording(true);
+
+    let mut with_anon = procwatch::Usage::default();
+    with_anon.resident = Some(128 << 20);
+    with_anon.anonymous_resident = Some(64 << 20);
+    mem.push(MemorySample { at: base, usage: with_anon, heap_live_bytes: Some(12 << 20) });
+
+    let mut without_anon = procwatch::Usage::default();
+    without_anon.resident = Some(130 << 20);
+    without_anon.footprint = Some(90 << 20);
+    without_anon.anonymous_resident = None;
+    mem.push(MemorySample {
+        at: base + Duration::from_secs(1),
+        usage: without_anon,
+        heap_live_bytes: None,
+    });
+
+    let mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let raw = mon
+        .capture_export_at(base + Duration::from_secs(2), ExportMeta::default(), Some(&mem), "active")
+        .to_json_string();
+    let parsed = JsonParser::parse(&raw).expect("valid export json");
+    let mem_obj = parsed.get("memory");
+    let cols: Vec<&str> = mem_obj.get("cols").as_arr().iter().map(Json::as_str).collect();
+    assert_eq!(
+        cols,
+        vec!["atMs", "rss", "footprint", "commit", "heapLive", "rssPeak", "footprintPeak", "anonRss"]
+    );
+    let rows = mem_obj.get("rows").as_arr();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].as_arr().len(), cols.len());
+    assert_eq!(rows[0].as_arr()[7].as_f64(), (64u64 << 20) as f64);
+    assert_eq!(rows[1].as_arr().len(), cols.len());
+    assert_eq!(rows[1].as_arr()[7], Json::Null);
+}

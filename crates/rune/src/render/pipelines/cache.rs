@@ -563,6 +563,14 @@ impl DevicePipelineCache {
         f(&mut guard);
     }
 
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    fn write_map<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
+        if self.is_evicted() { return None; }
+        let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_evicted() { return None; }
+        Some(f(&mut guard))
+    }
+
     #[cfg(test)]
     pub(crate) fn total_entries(&self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
@@ -682,12 +690,56 @@ pub(crate) fn for_device(device: &wgpu::Device) -> Option<CacheHandle> {
     })
 }
 
-/// Returns the device's Vulkan `wgpu::PipelineCache` handle on Android and Linux desktop (or
-/// `None` elsewhere or when `PIPELINE_CACHE` is unavailable).
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn abort_disk_cache_flush(weak: &WeakCache, coord: &super::vulkan_cache::SaveCoordinator) {
+    if let Some(strong) = weak.upgrade() {
+        let handled = strong
+            .write_map(|store| {
+                let Some(d) = store.disk_cache.as_mut() else { return false };
+                d.abort_flush();
+                true
+            })
+            .unwrap_or(false);
+        drop(strong);
+        if handled {
+            return;
+        }
+    }
+    coord.abort_flush();
+}
+
+/// Returns the device's Vulkan `wgpu::PipelineCache` handle on Android and Linux desktop, lazily
+/// reloading it from `vk-*.bin` outside any lock if a previous flush unloaded it (or `None`
+/// elsewhere or when `PIPELINE_CACHE` is unavailable).
 pub(crate) fn wgpu_pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
-        for_device(device)?.read(|s| s.disk_cache.as_ref().map(|dc| dc.pipeline_cache())).flatten()
+        let cache = for_device(device)?;
+        let key = match cache.write_map(|s| {
+            let dc = s.disk_cache.as_mut()?;
+            Some(dc.try_acquire().ok_or_else(|| dc.key()))
+        })?? {
+            Ok(handle) => return Some(handle),
+            Err(key) => key,
+        };
+        let (fresh, loaded_hash) = super::vulkan_cache::DeviceDiskCache::load_handle(device, &key);
+        let mut pending = Some(fresh);
+        let installed = cache
+            .write_map(|s| {
+                let dc = s.disk_cache.as_mut()?;
+                let handle = pending.take()?;
+                Some(dc.install_loaded(handle, loaded_hash))
+            })
+            .flatten();
+        // Drop any unused or raced `wgpu::PipelineCache` handle outside `store`'s mutex.
+        drop(pending);
+        match installed {
+            Some((active, redundant)) => {
+                drop(redundant);
+                Some(active)
+            }
+            None => None,
+        }
     }
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
     {
@@ -700,8 +752,8 @@ pub(crate) fn wgpu_pipeline_cache(device: &wgpu::Device) -> Option<wgpu::Pipelin
 pub(crate) fn note_pipeline_compiled(device: &wgpu::Device) {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     if let Some(cache) = for_device(device) {
-        cache.read(|s| {
-            if let Some(dc) = &s.disk_cache {
+        cache.write(|s| {
+            if let Some(dc) = &mut s.disk_cache {
                 dc.mark_dirty();
             }
         });
@@ -711,32 +763,69 @@ pub(crate) fn note_pipeline_compiled(device: &wgpu::Device) {
 }
 
 /// Schedules a single-flight asynchronous save of `device`'s Vulkan `PipelineCache` when new
-/// pipelines have been compiled since the last save.
+/// pipelines have been compiled since the last save. Once the save drains with no concurrent
+/// acquires or new compiles, the live `wgpu::PipelineCache` handle is dropped outside any lock so
+/// the Vulkan driver releases its in-memory ISA/IR tables while `vk-*.bin` remains on disk.
 pub(crate) fn flush_pipeline_cache_async(device: &wgpu::Device) {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     if let Some(cache) = for_device(device)
-        && let Some((key, coordinator)) = cache
-            .read(|s| {
-                s.disk_cache
-                    .as_ref()
-                    .filter(|dc| dc.has_pending())
-                    .map(|dc| dc.save_handle())
-            })
+        && cache
+            .read(|s| s.disk_cache.as_ref().is_some_and(|dc| dc.has_pending()))
+            .unwrap_or(false)
+        && let Some(dir) = super::vulkan_cache::DeviceDiskCache::flush_dir_if_enabled()
+        && let Some((key, coordinator, first_gen)) = cache
+            .write_map(|s| s.disk_cache.as_mut().and_then(|dc| dc.begin_flush()))
             .flatten()
     {
-        let weak = CacheHandle::downgrade(&cache);
+        let weak_snap = CacheHandle::downgrade(&cache);
+        let weak_fin = CacheHandle::downgrade(&cache);
+        let weak_abort = CacheHandle::downgrade(&cache);
+        let weak_fallback = CacheHandle::downgrade(&cache);
+        let coord_fin = Arc::clone(&coordinator);
+        let coord_abort = Arc::clone(&coordinator);
+        let coord_fallback = Arc::clone(&coordinator);
         drop(cache);
-        super::vulkan_cache::DeviceDiskCache::flush_async(key, coordinator, move || {
-            let strong = weak.upgrade()?;
-            if strong.is_evicted() {
-                return None;
-            }
-            let pc = strong
-                .read(|store| store.disk_cache.as_ref().map(|d| d.pipeline_cache()))
-                .flatten()?;
-            drop(strong);
-            pc.get_data()
-        });
+        let spawned = super::vulkan_cache::DeviceDiskCache::spawn_flush(
+            dir,
+            key,
+            coordinator,
+            first_gen,
+            move || {
+                let strong = weak_snap.upgrade()?;
+                let pc = strong
+                    .read(|store| store.disk_cache.as_ref().and_then(|d| d.snapshot_handle()))
+                    .flatten()?;
+                drop(strong);
+                pc.get_data()
+            },
+            move |gen_id, persisted| {
+                let Some(strong) = weak_fin.upgrade() else {
+                    let _next = coord_fin.finish_step(gen_id, persisted);
+                    return None;
+                };
+                let finished = strong
+                    .write_map(|store| {
+                        store.disk_cache.as_mut().map(|d| d.finish_flush_step(gen_id, persisted))
+                    })
+                    .flatten();
+                match finished {
+                    Some((next, dropped)) => {
+                        drop(dropped);
+                        drop(strong);
+                        next
+                    }
+                    None => {
+                        drop(strong);
+                        let _next = coord_fin.finish_step(gen_id, persisted);
+                        None
+                    }
+                }
+            },
+            move || abort_disk_cache_flush(&weak_abort, &coord_abort),
+        );
+        if !spawned {
+            abort_disk_cache_flush(&weak_fallback, &coord_fallback);
+        }
     }
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
     let _ = device;

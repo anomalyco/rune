@@ -506,7 +506,12 @@ impl SaveCoordinator {
 
     /// Clears the recorded on-disk hash (e.g. after deleting an oversized cache file).
     pub(crate) fn clear_last_hash(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).last_hash = None;
+        self.set_last_hash(None);
+    }
+
+    /// Replaces the recorded on-disk payload hash (e.g. after lazily reloading `vk-*.bin`).
+    pub(crate) fn set_last_hash(&self, hash: Option<[u8; 32]>) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).last_hash = hash;
     }
 
     /// Records completion of `attempted_gen` and returns a newer generation if another compile
@@ -559,14 +564,167 @@ pub(crate) fn sync_cache_payload(
     .then_some(hash)
 }
 
+/// Caller activity observed while a single-flight background flush step is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlushActivity {
+    /// Neither `Acquire` nor `MarkDirty` arrived during this flush step.
+    Quiet,
+    /// A caller borrowed the handle mid-flush without marking dirty yet; keep it loaded.
+    Reacquired,
+    /// A pipeline compiled mid-flush; another flush step will run immediately.
+    Dirty,
+    /// A pipeline compiled mid-flush and another caller later acquired the handle.
+    DirtyAndReacquired,
+}
+
+/// Explicit residency state machine for a device's live Vulkan `wgpu::PipelineCache` handle.
+///
+/// Dropping the live handle after a quiet flush lets Vulkan drivers release duplicate
+/// uncompressed ISA/IR tables from host anonymous RSS while `vk-*.bin` remains on disk.
+/// A later `Acquire` lazily reloads `vk-*.bin` outside any mutex.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DiskCacheState<C> {
+    Unloaded,
+    LoadedClean { cache: C },
+    LoadedDirty { cache: C },
+    Flushing { cache: C, activity: FlushActivity },
+}
+
+impl<C> Default for DiskCacheState<C> {
+    fn default() -> Self {
+        Self::Unloaded
+    }
+}
+
+impl<C> DiskCacheState<C> {
+    pub(crate) fn cache(&self) -> Option<&C> {
+        match self {
+            Self::Unloaded => None,
+            Self::LoadedClean { cache }
+            | Self::LoadedDirty { cache }
+            | Self::Flushing { cache, .. } => Some(cache),
+        }
+    }
+}
+
+pub(crate) enum DiskCacheEvent<C> {
+    Acquire,
+    Install(C),
+    MarkDirty,
+    BeginFlush,
+    ContinueFlush,
+    FinishFlush,
+    AbortFlush,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DiskCacheEffect<C> {
+    /// Cloned active handle returned to `Acquire` or `Install`.
+    pub(crate) handle: Option<C>,
+    /// Handle evicted from `DiskCacheState`; caller must drop outside any mutex.
+    pub(crate) drop_handle: Option<C>,
+    /// Whether the event advanced state (or installed `fresh` into `Unloaded`).
+    pub(crate) changed: bool,
+}
+
+/// Pure transition function for [`DiskCacheState`]. Never performs I/O or drops `C` inline.
+pub(crate) fn step_disk_cache<C: Clone>(
+    state: &mut DiskCacheState<C>,
+    event: DiskCacheEvent<C>,
+) -> DiskCacheEffect<C> {
+    use {DiskCacheEvent as E, DiskCacheState as S, FlushActivity as A};
+    let noop = |handle| DiskCacheEffect { handle, drop_handle: None, changed: false };
+    match event {
+        E::Acquire => match state {
+            S::Unloaded => noop(None),
+            S::LoadedClean { cache } | S::LoadedDirty { cache } => noop(Some(cache.clone())),
+            S::Flushing { cache, activity } => {
+                *activity = match *activity {
+                    A::Quiet | A::Reacquired => A::Reacquired,
+                    A::Dirty | A::DirtyAndReacquired => A::DirtyAndReacquired,
+                };
+                noop(Some(cache.clone()))
+            }
+        },
+        E::Install(fresh) => match state {
+            S::Unloaded => {
+                let active = fresh.clone();
+                *state = S::LoadedClean { cache: fresh };
+                DiskCacheEffect { handle: Some(active), drop_handle: None, changed: true }
+            }
+            S::LoadedClean { cache } | S::LoadedDirty { cache } => {
+                DiskCacheEffect { handle: Some(cache.clone()), drop_handle: Some(fresh), changed: false }
+            }
+            S::Flushing { cache, activity } => {
+                *activity = match *activity {
+                    A::Quiet | A::Reacquired => A::Reacquired,
+                    A::Dirty | A::DirtyAndReacquired => A::DirtyAndReacquired,
+                };
+                DiskCacheEffect { handle: Some(cache.clone()), drop_handle: Some(fresh), changed: false }
+            }
+        },
+        E::MarkDirty => match std::mem::take(state) {
+            S::Unloaded => noop(None),
+            S::LoadedClean { cache } | S::LoadedDirty { cache } => {
+                *state = S::LoadedDirty { cache };
+                DiskCacheEffect { handle: None, drop_handle: None, changed: true }
+            }
+            S::Flushing { cache, .. } => {
+                *state = S::Flushing { cache, activity: A::Dirty };
+                DiskCacheEffect { handle: None, drop_handle: None, changed: true }
+            }
+        },
+        E::BeginFlush => match std::mem::take(state) {
+            S::LoadedDirty { cache } => {
+                *state = S::Flushing { cache, activity: A::Quiet };
+                DiskCacheEffect { handle: None, drop_handle: None, changed: true }
+            }
+            other => { *state = other; noop(None) }
+        },
+        E::ContinueFlush => match std::mem::take(state) {
+            S::Flushing { cache, activity } => {
+                let next = match activity {
+                    A::Quiet | A::Dirty => A::Quiet,
+                    A::Reacquired | A::DirtyAndReacquired => A::Reacquired,
+                };
+                *state = S::Flushing { cache, activity: next };
+                DiskCacheEffect { handle: None, drop_handle: None, changed: true }
+            }
+            other => { *state = other; noop(None) }
+        },
+        E::FinishFlush => match std::mem::take(state) {
+            S::Flushing { cache, activity: A::Quiet } => {
+                DiskCacheEffect { handle: None, drop_handle: Some(cache), changed: true }
+            }
+            S::Flushing { cache, activity: A::Reacquired } => {
+                *state = S::LoadedClean { cache };
+                noop(None)
+            }
+            S::Flushing { cache, activity: A::Dirty | A::DirtyAndReacquired } => {
+                *state = S::LoadedDirty { cache };
+                noop(None)
+            }
+            other => { *state = other; noop(None) }
+        },
+        E::AbortFlush => match std::mem::take(state) {
+            S::Flushing { cache, .. } => {
+                *state = S::LoadedDirty { cache };
+                DiskCacheEffect { handle: None, drop_handle: None, changed: true }
+            }
+            other => { *state = other; noop(None) }
+        },
+    }
+}
+
 #[cfg(any(target_os = "android", target_os = "linux"))]
 mod runtime {
     use std::path::PathBuf;
     use std::sync::{Arc, OnceLock};
 
     use super::{
-        CacheKeyInput, PrunePolicy, SaveCoordinator, cache_file_path_in_dir, compute_cache_key,
-        env_allows_cache, read_cache_file, sync_cache_payload,
+        CacheKeyInput, DiskCacheEvent, DiskCacheState, PrunePolicy, SaveCoordinator,
+        cache_file_path_in_dir, compute_cache_key, env_allows_cache, read_cache_file,
+        step_disk_cache, sync_cache_payload,
     };
 
     fn disk_cache_enabled() -> bool {
@@ -636,29 +794,30 @@ mod runtime {
     }
 
     /// Per-device Vulkan `wgpu::PipelineCache` paired with its persistence key and async save
-    /// coordinator. Held inside `DevicePipelineCache`'s store so device drop or loss releases the
-    /// `wgpu::PipelineCache` handle before `wgpu::Device` drops.
+    /// coordinator. Held inside `DevicePipelineCache`'s store so device drop or loss releases any
+    /// live `wgpu::PipelineCache` handle before `wgpu::Device` drops, and unloaded after each
+    /// quiet flush so Vulkan drivers do not retain duplicate uncompressed ISA/IR tables in RSS.
     pub(crate) struct DeviceDiskCache {
-        cache: wgpu::PipelineCache,
+        state: DiskCacheState<wgpu::PipelineCache>,
         key: [u8; 32],
         coordinator: Arc<SaveCoordinator>,
     }
 
-    struct FlushGuard {
-        coordinator: Arc<SaveCoordinator>,
-        armed: bool,
+    struct FlushGuard<F: FnOnce()> {
+        on_abort: Option<F>,
     }
 
-    impl Drop for FlushGuard {
+    impl<F: FnOnce()> Drop for FlushGuard<F> {
         fn drop(&mut self) {
-            if self.armed {
-                self.coordinator.abort_flush();
+            if let Some(f) = self.on_abort.take() {
+                f();
             }
         }
     }
 
     impl DeviceDiskCache {
-        /// Opens or initializes the Vulkan `wgpu::PipelineCache` for `(adapter, device)`.
+        /// Initializes lazy Vulkan pipeline-cache metadata for `(adapter, device)` without keeping
+        /// a live `wgpu::PipelineCache` handle until the first pipeline compiles.
         ///
         /// Returns `None` on non-Vulkan backends (e.g. GLES, noop) or when
         /// `Features::PIPELINE_CACHE` is not enabled on `device`.
@@ -686,19 +845,32 @@ mod runtime {
                 shader_fingerprint: current_shader_fingerprint(),
                 app_id: current_app_identity(),
             });
-            let loaded = platform_cache_dir()
-                .and_then(|dir| read_cache_file(&cache_file_path_in_dir(&dir, &key), &key));
+            Some(Self {
+                state: DiskCacheState::Unloaded,
+                key,
+                coordinator: Arc::new(SaveCoordinator::new(None)),
+            })
+        }
+
+        /// Reads `vk-<key>.bin` (if valid) and constructs a live `wgpu::PipelineCache` outside
+        /// any device-cache mutex.
+        pub(crate) fn load_handle(
+            device: &wgpu::Device,
+            key: &[u8; 32],
+        ) -> (wgpu::PipelineCache, Option<[u8; 32]>) {
+            let loaded = Self::flush_dir_if_enabled()
+                .and_then(|dir| read_cache_file(&cache_file_path_in_dir(&dir, key), key));
             let (initial_data, initial_hash) = match loaded {
                 Some((bytes, hash)) => (Some(bytes), Some(hash)),
                 None => (None, None),
             };
             #[allow(unsafe_code)]
-            // SAFETY: `Features::PIPELINE_CACHE` is checked above. When `initial_data` is `Some`,
-            // the bytes were loaded from the user's/app's cache directory without following
-            // symlinks, passed bounded regular-file size checks, matched `MAGIC`, matched the
-            // BLAKE3 adapter/driver/UUID/shader key, and matched their BLAKE3 payload checksum.
-            // `fallback: true` instructs wgpu to initialize an empty cache cleanly if the driver
-            // or wgpu header rejects it.
+            // SAFETY: `DeviceDiskCache::open` verified `Features::PIPELINE_CACHE` on `device`.
+            // When `initial_data` is `Some`, the bytes were loaded from the user's/app's cache
+            // directory without following symlinks, passed bounded regular-file size checks,
+            // matched `MAGIC`, matched the BLAKE3 adapter/driver/UUID/shader key, and matched
+            // their BLAKE3 payload checksum. `fallback: true` instructs wgpu to initialize an
+            // empty cache cleanly if the driver or wgpu header rejects it.
             let cache = unsafe {
                 device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
                     label: Some("rune-vk-pipeline-cache"),
@@ -706,76 +878,117 @@ mod runtime {
                     fallback: true,
                 })
             };
-            Some(Self {
-                cache,
-                key,
-                coordinator: Arc::new(SaveCoordinator::new(initial_hash)),
-            })
+            (cache, initial_hash)
         }
 
-        pub(crate) fn pipeline_cache(&self) -> wgpu::PipelineCache {
-            self.cache.clone()
+        pub(crate) fn key(&self) -> [u8; 32] {
+            self.key
         }
 
-        pub(crate) fn mark_dirty(&self) {
-            self.coordinator.mark_dirty();
+        pub(crate) fn try_acquire(&mut self) -> Option<wgpu::PipelineCache> {
+            step_disk_cache(&mut self.state, DiskCacheEvent::Acquire).handle
+        }
+
+        /// Installs a lazily loaded cache handle, returning `(active, redundant_to_drop)`.
+        /// Callers must drop any redundant handle outside the device-cache mutex.
+        pub(crate) fn install_loaded(
+            &mut self,
+            fresh: wgpu::PipelineCache,
+            loaded_hash: Option<[u8; 32]>,
+        ) -> (wgpu::PipelineCache, Option<wgpu::PipelineCache>) {
+            let eff = step_disk_cache(&mut self.state, DiskCacheEvent::Install(fresh));
+            if eff.changed {
+                self.coordinator.set_last_hash(loaded_hash);
+            }
+            let Some(active) = eff.handle else {
+                unreachable!("DiskCacheEvent::Install always yields an active handle");
+            };
+            (active, eff.drop_handle)
+        }
+
+        pub(crate) fn mark_dirty(&mut self) {
+            if step_disk_cache(&mut self.state, DiskCacheEvent::MarkDirty).changed {
+                self.coordinator.mark_dirty();
+            }
+        }
+
+        pub(crate) fn snapshot_handle(&self) -> Option<wgpu::PipelineCache> {
+            self.state.cache().cloned()
         }
 
         pub(crate) fn has_pending(&self) -> bool {
-            self.coordinator.has_pending()
+            matches!(self.state, DiskCacheState::LoadedDirty { .. })
+                && self.coordinator.has_pending()
         }
 
-        /// Returns the lightweight `(key, coordinator)` handle so callers can spawn the async
-        /// save worker after releasing the device-cache mutex.
-        pub(crate) fn save_handle(&self) -> ([u8; 32], Arc<SaveCoordinator>) {
-            (self.key, Arc::clone(&self.coordinator))
+        pub(crate) fn flush_dir_if_enabled() -> Option<PathBuf> {
+            disk_cache_enabled().then(platform_cache_dir).flatten()
         }
 
-        /// Spawns a single background save worker when new pipelines were compiled and a valid
-        /// cache directory is resolved. `snapshot` retrieves a fresh
-        /// `wgpu::PipelineCache::get_data()` blob via a weak device-cache reference so no strong
-        /// GPU handles are held across file I/O.
-        pub(crate) fn flush_async(
+        pub(crate) fn begin_flush(&mut self) -> Option<([u8; 32], Arc<SaveCoordinator>, u64)> {
+            if !matches!(self.state, DiskCacheState::LoadedDirty { .. }) {
+                return None;
+            }
+            let gen_id = self.coordinator.try_begin_flush()?;
+            let eff = step_disk_cache(&mut self.state, DiskCacheEvent::BeginFlush);
+            debug_assert!(eff.changed);
+            Some((self.key, Arc::clone(&self.coordinator), gen_id))
+        }
+
+        /// Records completion of `attempted_gen`, returning `(next_gen, handle_to_drop)`.
+        /// Callers must drop any returned handle outside the device-cache mutex.
+        pub(crate) fn finish_flush_step(
+            &mut self,
+            attempted_gen: u64,
+            persisted_hash: Option<[u8; 32]>,
+        ) -> (Option<u64>, Option<wgpu::PipelineCache>) {
+            let next = self.coordinator.finish_step(attempted_gen, persisted_hash);
+            let event = if next.is_some() {
+                DiskCacheEvent::ContinueFlush
+            } else {
+                DiskCacheEvent::FinishFlush
+            };
+            let eff = step_disk_cache(&mut self.state, event);
+            (next, eff.drop_handle)
+        }
+
+        pub(crate) fn abort_flush(&mut self) {
+            let _eff = step_disk_cache(&mut self.state, DiskCacheEvent::AbortFlush);
+            self.coordinator.abort_flush();
+        }
+
+        /// Spawns the single-flight background save worker. `snapshot` retrieves a fresh
+        /// `wgpu::PipelineCache::get_data()` blob via a weak reference so no strong GPU handles
+        /// are held across file I/O; `finish` commits each step and drops the live handle outside
+        /// the mutex once no further compiles or concurrent acquires remain.
+        pub(crate) fn spawn_flush(
+            dir: PathBuf,
             key: [u8; 32],
             coordinator: Arc<SaveCoordinator>,
+            first_gen: u64,
             snapshot: impl Fn() -> Option<Vec<u8>> + Send + 'static,
-        ) {
-            if !coordinator.has_pending() || !disk_cache_enabled() {
-                return;
-            }
-            let Some(dir) = platform_cache_dir() else {
-                return;
-            };
-            let Some(first_gen) = coordinator.try_begin_flush() else {
-                return;
-            };
+            finish: impl Fn(u64, Option<[u8; 32]>) -> Option<u64> + Send + 'static,
+            abort: impl Fn() + Send + 'static,
+        ) -> bool {
             let policy = platform_prune_policy();
-            let thread_coord = Arc::clone(&coordinator);
-            let spawn = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("rune-vk-cache-save".into())
                 .spawn(move || {
-                    let coordinator = thread_coord;
-                    let mut guard = FlushGuard {
-                        coordinator: Arc::clone(&coordinator),
-                        armed: true,
-                    };
+                    let mut guard = FlushGuard { on_abort: Some(abort) };
                     let mut current = Some(first_gen);
                     while let Some(gen_id) = current {
                         let Some(bytes) = snapshot() else {
-                            // Advance flushed_gen so a live driver returning `None` from
-                            // `get_data()` does not respawn a save thread on every present;
-                            // evicted caches have no further dirty marks and exit immediately.
-                            current = coordinator.finish_step(gen_id, None);
+                            // Advance flushed_gen so a driver returning `None` from `get_data()`
+                            // does not respawn a save thread on every present.
+                            current = finish(gen_id, None);
                             continue;
                         };
                         let persisted = sync_cache_payload(&dir, &key, &bytes, policy, &coordinator);
-                        current = coordinator.finish_step(gen_id, persisted);
+                        current = finish(gen_id, persisted);
                     }
-                    guard.armed = false;
-                });
-            if spawn.is_err() {
-                coordinator.abort_flush();
-            }
+                    guard.on_abort = None;
+                })
+                .is_ok()
         }
     }
 }

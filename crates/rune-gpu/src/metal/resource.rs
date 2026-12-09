@@ -7,15 +7,16 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
+use objc2::runtime::NSObjectProtocol;
 use objc2_foundation::NSRange;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLResource;
 use objc2_metal::{
-    MTLBuffer, MTLCompareFunction, MTLDevice, MTLPixelFormat, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerBorderColor,
-    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
-    MTLTextureType, MTLTextureUsage,
+    MTLBuffer, MTLCompareFunction, MTLDevice, MTLGPUFamily, MTLPixelFormat, MTLResourceOptions, MTLSamplerAddressMode,
+    MTLSamplerBorderColor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLStorageMode,
+    MTLTexture, MTLTextureCompressionType, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
 use wgpu::custom::*;
 
@@ -432,6 +433,47 @@ fn lazy_clear_texture(desc: &wgpu::TextureDescriptor<'_>, is_shared: bool) -> bo
         && desc.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
 }
 
+/// Whether `desc` qualifies for explicit `MTLTextureCompressionType::Lossless` on Metal.
+///
+/// Enforced Apple Metal restrictions:
+/// - **GPU family & OS:** requires `MTLGPUFamily::Apple8`+ (`apple8 == true`, Apple Silicon M2+ /
+///   A15+); callers also guard `setCompressionType:` with
+///   `objc2::available!(macos = 12.5, ios = 15.0, tvos = 16.0, visionos = 1.0)` and
+///   `respondsToSelector(sel!(setCompressionType:))` so M1/Intel and macOS 11–12.4 never call an
+///   unsupported selector.
+/// - **Storage mode:** `MTLStorageMode::Private` only (`!is_shared`). Excludes unified CPU
+///   `Shared` textures (`replaceRegion` path) and external IOSurface textures (`from_raw` bypasses
+///   `device_texture`).
+/// - **Dimension:** 2D (`TextureDimension::D2`) only; excludes 1D/3D textures.
+/// - **Pixel formats:** allowlisted uncompressed color render-target formats only
+///   (`Bgra8Unorm`, `Bgra8UnormSrgb`, `Rgba8Unorm`, `Rgba8UnormSrgb`, `Rgba16Float`).
+/// - **Usages & views:** requires `RENDER_ATTACHMENT | TEXTURE_BINDING`, rejects `STORAGE_BINDING`
+///   (`MTLTextureUsage::ShaderWrite`), and rejects differing `view_formats`
+///   (`MTLTextureUsage::PixelFormatView`). `copy_buffer_to_texture` and `copy_texture_to_buffer`
+///   go through `MTLBlitCommandEncoder`, which handles GPU-optimized private textures cleanly.
+///
+/// Note: per Apple's `MTLTexture.h`, `MTLTextureCompressionTypeLossless` is also Metal's default
+/// descriptor value (paired with `allowGPUOptimizedContents == YES`): it preserves exact pixel
+/// precision and reduces memory bandwidth without guaranteeing smaller backing allocations
+/// (only `MTLTextureCompressionTypeLossy` guarantees reduced storage requirements).
+pub(super) fn supports_lossless_compression(
+    apple8: bool,
+    desc: &wgpu::TextureDescriptor<'_>,
+    is_shared: bool,
+) -> bool {
+    use wgpu::{TextureDimension as D, TextureFormat as F, TextureUsages as U};
+    apple8
+        && !is_shared
+        && desc.dimension == D::D2
+        && desc.usage.contains(U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)
+        && !desc.usage.contains(U::STORAGE_BINDING)
+        && !desc.view_formats.iter().any(|f| *f != desc.format)
+        && matches!(
+            desc.format,
+            F::Bgra8Unorm | F::Bgra8UnormSrgb | F::Rgba8Unorm | F::Rgba8UnormSrgb | F::Rgba16Float
+        )
+}
+
 fn device_texture(
     shared: &Shared,
     desc: &wgpu::TextureDescriptor<'_>,
@@ -469,6 +511,16 @@ fn device_texture(
     d.setUsage(usage);
     let is_shared = crate::shared_texture::use_shared_texture(shared.shared_textures(), desc);
     d.setStorageMode(if is_shared { MTLStorageMode::Shared } else { MTLStorageMode::Private });
+    if supports_lossless_compression(
+        shared.device.supportsFamily(MTLGPUFamily::Apple8),
+        desc,
+        is_shared,
+    ) && objc2::available!(macos = 12.5, ios = 15.0, tvos = 16.0, visionos = 1.0)
+        && d.respondsToSelector(objc2::sel!(setCompressionType:))
+    {
+        d.setAllowGPUOptimizedContents(true);
+        d.setCompressionType(MTLTextureCompressionType::Lossless);
+    }
     let raw = shared.device.newTextureWithDescriptor(&d)?;
     #[cfg(debug_assertions)]
     if let Some(label) = desc.label { raw.setLabel(Some(&NSString::from_str(label))); }
@@ -632,3 +684,68 @@ impl MetalSampler {
 }
 
 impl SamplerInterface for MetalSampler {}
+
+#[cfg(test)]
+mod tests {
+    use super::supports_lossless_compression;
+
+    fn base_desc(format: wgpu::TextureFormat) -> wgpu::TextureDescriptor<'static> {
+        wgpu::TextureDescriptor {
+            label: Some("rt"),
+            size: wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }
+    }
+
+    #[test]
+    fn lossless_compression_allows_only_compatible_private_2d_apple8_render_targets() {
+        use wgpu::{TextureDimension as D, TextureFormat as F, TextureUsages as U};
+        for fmt in [F::Bgra8Unorm, F::Bgra8UnormSrgb, F::Rgba8Unorm, F::Rgba8UnormSrgb, F::Rgba16Float] {
+            let desc = base_desc(fmt);
+            assert!(supports_lossless_compression(true, &desc, false), "{fmt:?} must qualify");
+            assert!(!supports_lossless_compression(false, &desc, false), "requires Apple8+");
+            assert!(!supports_lossless_compression(true, &desc, true), "rejects Shared storage");
+        }
+
+        // Copy usages (blit paths) remain compatible with Private lossless render targets.
+        let mut with_copy = base_desc(F::Bgra8Unorm);
+        with_copy.usage |= U::COPY_SRC | U::COPY_DST;
+        assert!(supports_lossless_compression(true, &with_copy, false));
+
+        // STORAGE_BINDING (ShaderWrite) is excluded.
+        let mut storage = base_desc(F::Rgba8Unorm);
+        storage.usage |= U::STORAGE_BINDING;
+        assert!(!supports_lossless_compression(true, &storage, false));
+
+        // Missing RENDER_ATTACHMENT or TEXTURE_BINDING is excluded.
+        let mut sampled_only = base_desc(F::Rgba8Unorm);
+        sampled_only.usage = U::TEXTURE_BINDING | U::COPY_DST;
+        assert!(!supports_lossless_compression(true, &sampled_only, false));
+        let mut rt_only = base_desc(F::Rgba8Unorm);
+        rt_only.usage = U::RENDER_ATTACHMENT;
+        assert!(!supports_lossless_compression(true, &rt_only, false));
+
+        // Differing view formats (PixelFormatView) are excluded; identical view format is fine.
+        let mut diff_view = base_desc(F::Bgra8Unorm);
+        diff_view.view_formats = &[F::Bgra8UnormSrgb];
+        assert!(!supports_lossless_compression(true, &diff_view, false));
+        let mut same_view = base_desc(F::Bgra8Unorm);
+        same_view.view_formats = &[F::Bgra8Unorm];
+        assert!(supports_lossless_compression(true, &same_view, false));
+
+        // Non-2D dimensions and non-allowlisted formats are excluded.
+        for dim in [D::D1, D::D3] {
+            let mut d = base_desc(F::Rgba8Unorm);
+            d.dimension = dim;
+            assert!(!supports_lossless_compression(true, &d, false));
+        }
+        for fmt in [F::R8Unorm, F::Rgba32Float, F::Depth32Float, F::Depth24PlusStencil8] {
+            assert!(!supports_lossless_compression(true, &base_desc(fmt), false));
+        }
+    }
+}
