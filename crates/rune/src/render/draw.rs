@@ -729,20 +729,23 @@ pub(super) fn pipeline_runs(
     })
 }
 
+#[derive(Clone, Copy)]
+enum HybridTier { Full, FillHeavy, ImagesOnly }
+
 fn for_each_hybrid_run(
     kinds: &[RunKind], span: std::ops::Range<u32>, pinned: [bool; variant::PINNED_SLOTS],
-    lcd_pass: bool, critical_only: bool, mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline),
+    lcd_pass: bool, tier: HybridTier, mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline),
 ) {
     let fallback = fallback_pipeline(lcd_pass);
     let mut open: Option<(std::ops::Range<u32>, RunPipeline)> = None;
     for (run, slot) in pipeline_runs(kinds, span, pinned, lcd_pass) {
         let slice = &kinds[(run.start as usize).min(kinds.len())..(run.end as usize).min(kinds.len())];
-        let promoted = match slot {
-            RunPipeline::PinnedImageFast | RunPipeline::PinnedImage => slice.iter().any(|k| k.is_large_pinned_tile(pinned, false)),
-            RunPipeline::PinnedRect => slice.contains(&RunKind::RectLarge),
-            RunPipeline::PinnedShadow => true,
-            RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas => !critical_only && run.len() >= MIN_RUN,
-            RunPipeline::General | RunPipeline::Lcd => false,
+        let promoted = match (tier, slot) {
+            (_, RunPipeline::PinnedImageFast | RunPipeline::PinnedImage) => slice.iter().any(|k| k.is_large_pinned_tile(pinned, false)),
+            (HybridTier::Full | HybridTier::FillHeavy, RunPipeline::PinnedRect) => slice.contains(&RunKind::RectLarge),
+            (HybridTier::Full | HybridTier::FillHeavy, RunPipeline::PinnedShadow) => true,
+            (HybridTier::Full, RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas) => run.len() >= MIN_RUN,
+            _ => false,
         };
         let eff = if promoted { slot } else { fallback };
         match &mut open {
@@ -767,26 +770,20 @@ pub(super) fn emit_span_draws(
         for (run, slot) in pipeline_runs(kinds, span, ready, lcd_pass) { emit(run, slot); }
         return true;
     }
-    let count = |critical_only| {
+    for tier in [HybridTier::Full, HybridTier::FillHeavy, HybridTier::ImagesOnly] {
         let (mut draws, mut promoted) = (0usize, 0usize);
-        for_each_hybrid_run(kinds, span.clone(), ready, lcd_pass, critical_only, |_, s| {
+        for_each_hybrid_run(kinds, span.clone(), ready, lcd_pass, tier, |_, s| {
             draws += 1;
             if s != fallback { promoted += 1; }
         });
-        (draws, promoted)
-    };
-    let (draws, promoted) = count(false);
-    let critical_only = if promoted == 0 {
-        emit(span, fallback); return false;
-    } else if draws <= MAX_IMAGE_SPAN_RUNS {
-        false
-    } else {
-        let (cd, cp) = count(true);
-        if cp == 0 || cd > MAX_IMAGE_SPAN_RUNS { emit(span, fallback); return false; }
-        true
-    };
-    for_each_hybrid_run(kinds, span, ready, lcd_pass, critical_only, emit);
-    true
+        if promoted == 0 { break; }
+        if draws <= MAX_IMAGE_SPAN_RUNS {
+            for_each_hybrid_run(kinds, span, ready, lcd_pass, tier, emit);
+            return true;
+        }
+    }
+    emit(span, fallback);
+    false
 }
 
 /// Whether `load` initializes every destination pixel with opaque alpha (`>= 1.0`).

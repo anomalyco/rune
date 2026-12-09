@@ -900,6 +900,24 @@ fn dense_settings_sheet_over_image_grid_preserves_pinned_and_image_fast_via_hybr
     assert!(sheet_split, "standalone settings sheet must keep PinnedRect + PinnedGlyphAtlas");
     assert!(sheet_draws.iter().any(|(_, p)| *p == RunPipeline::PinnedRect));
     assert_eq!(sheet_draws.iter().filter(|(_, p)| *p == RunPipeline::PinnedGlyphAtlas).count(), 40);
+
+    // Extreme tail (120 alternating RectLarge input boxes + labels after 16 grid photos): even when
+    // Full and FillHeavy exceed `MAX_IMAGE_SPAN_RUNS`, ImagesOnly still keeps all 16 grid photos
+    // on `PinnedImageFast` while coalescing the massive sheet tail onto `General`.
+    let mut extreme = Vec::new();
+    for _ in 0..16 {
+        extreme.push(RunKind::RectLarge);
+        extreme.push(RunKind::FastImageLarge);
+    }
+    for _ in 0..120 {
+        extreme.push(RunKind::RectLarge);
+        extreme.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 10));
+    }
+    let ext_len = extreme.len() as u32;
+    let (ext_split, ext_draws) = collect_draws(&extreme, 0..ext_len, all_pinned, false, false);
+    assert!(ext_split, "ImagesOnly tier must preserve grid PinnedImageFast under huge RectLarge sheet tails");
+    assert!(ext_draws.len() <= MAX_IMAGE_SPAN_RUNS);
+    assert_eq!(ext_draws.iter().filter(|(_, p)| *p == RunPipeline::PinnedImageFast).count(), 16);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
