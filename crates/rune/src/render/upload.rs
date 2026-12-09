@@ -8,13 +8,18 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytemuck::Zeroable;
 use rune_staging::Staging;
 
 use super::*;
 
+mod block_hash;
 mod image_fast;
 mod occlude;
+use block_hash::{BlockDigest, diff_with_hashes, diff_with_shadow, write_patched_slots};
+#[cfg(test)]
+use bytemuck::Zeroable;
+#[cfg(test)]
+use block_hash::{BLOCK, hash_block_batch, hash_block_bytes, same};
 pub(crate) use image_fast::is_unit_aligned_image;
 
 /// Upload state: the staging, and what the instance and globals buffers hold.
@@ -24,9 +29,15 @@ pub(super) struct Uploads {
     /// A compositor's `Frame::write_buffer`s, recorded into the frame's encoder as they come and
     /// sealed when it's submitted. Apart from `staging`, whose `submit` would seal them early.
     frame_writes: Option<Staging>,
-    /// The instance buffer's contents, so a frame writes only the span that changed.
-    instances: Vec<Instance>,
-    /// Whether `instances` holds the last `prepare_ui` frame (false initially, after `prepare`, or after `forget_instances`).
+    /// Per-64-instance digests of what the GPU instance buffer currently holds (~3–6 KiB/window).
+    block_hashes: Vec<BlockDigest>,
+    /// Number of instances currently uploaded to the GPU instance buffer.
+    gpu_len: usize,
+    /// Last active UI frame's instances for partial-frame `Damage` / `arm_loop`; dropped on
+    /// visible idle rest (`give_back(false)`), hidden rest (`give_back(true)`), and non-UI
+    /// `prepare` / `prepare_lists` / offscreen renders while `block_hashes` preserves partial uploads.
+    ui_shadow: Vec<Instance>,
+    /// Whether `ui_shadow` holds the last `prepare_ui` frame (false initially, after non-UI `prepare`, at rest, or after `forget_instances`).
     ui_instances_valid: bool,
     /// Whether `image_batches`, `effects` and `has_layers` were made from `instances`: false
     /// once the list's length or an instance's `params` change, which can move a batch.
@@ -64,7 +75,7 @@ pub(super) struct Uploads {
 impl Default for Uploads {
     fn default() -> Uploads {
         static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
-        Uploads { staging: None, frame_writes: None, instances: Vec::new(), ui_instances_valid: false, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
+        Uploads { staging: None, frame_writes: None, block_hashes: Vec::new(), gpu_len: 0, ui_shadow: Vec::new(), ui_instances_valid: false, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
             #[cfg(test)] globals_writes: 0, #[cfg(test)] batch_runs: 0 }
     }
 }
@@ -72,25 +83,37 @@ impl Default for Uploads {
 impl Uploads {
     /// Forgets what the instance buffer holds, so the next frame writes and batches it all.
     pub(super) fn forget_instances(&mut self) {
-        self.instances.clear();
+        self.block_hashes.clear();
+        self.gpu_len = 0;
+        self.ui_shadow.clear();
         self.ui_instances_valid = false;
         self.batched = false;
         self.held_paint = None;
         self.occlusion.invalidate();
     }
-    pub(super) fn invalidate_ui_baseline(&mut self) { self.ui_instances_valid = false; self.held_paint = None; self.next = None; }
+    pub(super) fn invalidate_ui_baseline(&mut self) {
+        self.ui_instances_valid = false;
+        self.held_paint = None;
+        self.next = None;
+        if self.ui_shadow.capacity() > 0 {
+            self.ui_shadow = Vec::new();
+            self.sync_gauge();
+        }
+    }
 
     pub(super) fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
         self.staging.get_or_insert_with(|| Staging::new(device, queue)).clone()
     }
 
-    /// Syncs `rune.render.uploads` for `instances`, `lists`, and `promoted` retained CPU scratch
-    /// capacities (`atlas_rect` is excluded).
+    /// Syncs `rune.render.uploads` for `ui_shadow`, `block_hashes`, `lists`, and `promoted`
+    /// retained CPU capacities (`atlas_rect` is excluded).
     #[inline]
     fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
-            let cap = self.instances.capacity() + self.lists.capacity() + self.promoted.capacity();
-            self.gauge.set(cap * std::mem::size_of::<Instance>());
+            let inst_cap = self.ui_shadow.capacity() + self.lists.capacity() + self.promoted.capacity();
+            let bytes = inst_cap * std::mem::size_of::<Instance>()
+                + self.block_hashes.capacity() * std::mem::size_of::<BlockDigest>();
+            self.gauge.set(bytes);
         }
     }
 
@@ -103,18 +126,30 @@ impl Uploads {
         self.occlusion.give_back();
         self.sync_gauge();
     }
-    /// Shrinks excess instance-shadow capacity and releases `atlas_rect` and empty `lists`/`promoted` scratch at visible rest (`give_back(false)`).
+    /// Drops the `ui_shadow` instance copy at visible idle rest (`give_back(false)`) while
+    /// keeping compact per-64-instance `block_hashes` so waking skips unchanged GPU blocks, and
+    /// releases `atlas_rect` plus empty `lists`/`promoted` scratch.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn shrink_idle(&mut self) {
-        let target = self.instances.len().max(256);
-        if self.instances.capacity() > target.saturating_mul(2) { self.instances.shrink_to(target); }
+        self.ui_shadow = Vec::new();
+        self.ui_instances_valid = false;
+        self.held_paint = None;
+        let blocks_target = self.block_hashes.len().max(16);
+        if self.block_hashes.capacity() > blocks_target.saturating_mul(2) {
+            self.block_hashes.shrink_to(blocks_target);
+        }
         self.atlas_rect = Vec::new();
         if self.lists.is_empty() { self.lists = Vec::new(); }
         if self.promoted.is_empty() { self.promoted = Vec::new(); }
         self.sync_gauge();
     }
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn give_back_instances(&mut self) { self.forget_instances(); self.instances = Vec::new(); self.sync_gauge(); }
+    pub(super) fn give_back_instances(&mut self) {
+        self.forget_instances();
+        self.block_hashes = Vec::new();
+        self.ui_shadow = Vec::new();
+        self.sync_gauge();
+    }
 
     /// Frees the staging chunks kept for reuse (`Renderer::give_back`).
     #[cfg(not(target_arch = "wasm32"))]
@@ -148,24 +183,9 @@ impl Uploads {
     }
 }
 
-/// Instances `write_instances` compares at once.
-const BLOCK: usize = 64;
-
 /// Largest rectangle gathered into rows for a glyph atlas upload before the whole dirty row band
 /// goes up instead: the scratch stays under a megabyte, and a page-sized update copies no more.
 const RECT_GATHER_MAX: usize = 1 << 20;
-
-/// Whether two equally long instance lists hold the same bytes. Folds over words into one
-/// accumulator per word of an instance, which vectorizes, at about half the cost of a `memcmp`.
-/// Words are `u32`, `Instance`'s own alignment, so any list casts.
-fn same(a: &[Instance], b: &[Instance]) -> bool {
-    let words = |l| bytemuck::cast_slice::<Instance, [u32; INSTANCE_WORDS]>(l);
-    let mut acc = [0u32; INSTANCE_WORDS];
-    for (x, y) in words(a).iter().zip(words(b)) {
-        for j in 0..INSTANCE_WORDS { acc[j] |= x[j] ^ y[j]; }
-    }
-    acc.iter().fold(0, |s, w| s | w) == 0
-}
 
 fn pack((w, h): (u32, u32)) -> u64 { u64::from(w) << 32 | u64::from(h) }
 
@@ -438,7 +458,7 @@ impl Renderer {
         viewport: (u32, u32),
     ) {
         // Preserve UI baseline when a Compositor::partial_frames() passes the exact expected UI slice.
-        let matched = self.prepare_with_precision(device, queue, atlas, instances, viewport, false);
+        let matched = self.prepare_inner(device, queue, atlas, instances, viewport, false, false);
         self.uploads.ui_instances_valid = matched;
         if !matched { self.uploads.held_paint = None; }
     }
@@ -448,12 +468,17 @@ impl Renderer {
     pub(crate) fn prepare_ui(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
         instances: &[Instance], viewport: (u32, u32)) {
         let bytes = self.srgb_blend && matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm);
-        let _ = self.prepare_with_precision(device, queue, atlas, instances, viewport, bytes);
+        let _ = self.prepare_inner(device, queue, atlas, instances, viewport, bytes, true);
         self.uploads.ui_instances_valid = true;
     }
 
     pub(super) fn prepare_with_precision(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
         instances: &[Instance], viewport: (u32, u32), byte_source: bool) -> bool {
+        self.prepare_inner(device, queue, atlas, instances, viewport, byte_source, false)
+    }
+
+    fn prepare_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
+        instances: &[Instance], viewport: (u32, u32), byte_source: bool, is_ui: bool) -> bool {
         // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.
         if self.pinned.is_none() && self.pinned_building.is_none() { self.start_pinned(device); }
         self.take_pinned();
@@ -539,7 +564,7 @@ impl Renderer {
         if self.instances.ensure(device, instances.len()) {
             self.uploads.forget_instances();
         }
-        let matched_ui = self.write_instances(&staging, instances);
+        let matched_ui = self.write_instances(&staging, instances, is_ui);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
         if self.uploads.viewport.swap(pack(viewport), Ordering::Relaxed) != pack(viewport) {
             staging.write_buffer(&self.globals, std::mem::offset_of!(Globals, viewport) as u64, bytemuck::cast_slice(&[viewport.0 as f32, viewport.1 as f32]));
@@ -718,72 +743,56 @@ impl Renderer {
     /// at a time. Spans less than a block apart merge, so a scroll writes one span and a frame
     /// where a few instances move writes only those. A span whose `params` changed asks `prepare`
     /// to batch again.
-    fn write_instances(&mut self, staging: &Staging, instances: &[Instance]) -> bool {
+    fn write_instances(&mut self, staging: &Staging, instances: &[Instance], is_ui: bool) -> bool {
         let id = (instances.as_ptr() as usize, instances.len());
         let next = self.uploads.next.take().filter(|(_, _, expected)| *expected == id);
         let matched_ui = next.is_some();
+        let keep_ui_shadow = is_ui || matched_ui;
         self.uploads.patched = false;
-        if let Some((paint, Some(patched), _)) = &next && self.uploads.ui_instances_valid && self.uploads.held_paint == Some(*paint) && instances.len() == self.uploads.instances.len() {
+        if let Some((paint, Some(patched), _)) = &next
+            && self.uploads.ui_instances_valid
+            && self.uploads.held_paint == Some(*paint)
+            && instances.len() == self.uploads.ui_shadow.len()
+            && instances.len() == self.uploads.gpu_len
+        {
             self.uploads.patched = true;
             self.write_patched(staging, instances, patched);
             return true;
         }
         self.uploads.held_paint = next.map(|n| n.0);
-        let (held, scratch) = (&mut self.uploads.instances, &mut self.uploads.promoted);
-        let (prev_inst_cap, prev_promoted_cap) = (held.capacity(), scratch.capacity());
-        let shared = instances.len().min(held.len());
-        let mut rebatch = instances.len() != held.len();
-        let mut changed = rebatch;
-        held.resize(instances.len(), Instance::zeroed());
-        let mut open: Option<std::ops::Range<usize>> = None;
-        for start in (0..shared).step_by(BLOCK) {
-            let end = (start + BLOCK).min(shared);
-            let differs = |i: &usize| !same(&instances[*i..=*i], &held[*i..=*i]);
-            // The first instance alone, so a block that all moved costs one compare to find.
-            let first = if differs(&start) { start } else if same(&instances[start..end], &held[start..end]) { continue } else {
-                (start + 1..end).find(differs).unwrap_or(start)
-            };
-            let last = (first..end).rfind(differs).map_or(end, |i| i + 1);
-            changed = true;
-            rebatch |= Self::join(self.instances.buffer(), held, scratch, staging, instances, &mut open, first..last);
-        }
-        if instances.len() > shared { changed = true; rebatch |= Self::join(self.instances.buffer(), held, scratch, staging, instances, &mut open, shared..instances.len()); }
-        if let Some(span) = open { rebatch |= Self::write_span(self.instances.buffer(), held, scratch, staging, instances, span); }
+        let prev_caps = (self.uploads.ui_shadow.capacity(), self.uploads.block_hashes.capacity(), self.uploads.promoted.capacity());
+        let prev_gpu_len = self.uploads.gpu_len;
+        let (changed, rebatch) = if keep_ui_shadow && self.uploads.ui_instances_valid && self.uploads.ui_shadow.len() == prev_gpu_len {
+            diff_with_shadow(self.instances.buffer(), &mut self.uploads.ui_shadow, &mut self.uploads.block_hashes, &mut self.uploads.promoted, staging, instances, prev_gpu_len)
+        } else {
+            if !keep_ui_shadow {
+                self.uploads.ui_shadow = Vec::new();
+                self.uploads.ui_instances_valid = false;
+                self.uploads.held_paint = None;
+            }
+            let res = diff_with_hashes(self.instances.buffer(), &mut self.uploads.block_hashes, &mut self.uploads.promoted, staging, instances, prev_gpu_len);
+            if keep_ui_shadow {
+                self.uploads.ui_shadow.clear();
+                self.uploads.ui_shadow.extend_from_slice(instances);
+                self.uploads.ui_instances_valid = true;
+            }
+            res
+        };
+        self.uploads.gpu_len = instances.len();
         self.uploads.batched &= !rebatch;
         if changed { self.uploads.occlusion.invalidate(); }
-        if self.uploads.instances.capacity() != prev_inst_cap || self.uploads.promoted.capacity() != prev_promoted_cap { self.uploads.sync_gauge(); }
+        let now_caps = (self.uploads.ui_shadow.capacity(), self.uploads.block_hashes.capacity(), self.uploads.promoted.capacity());
+        if now_caps != prev_caps { self.uploads.sync_gauge(); }
         matched_ui
     }
 
-    /// Writes only `patched` (ascending): the instances a loop-only frame changed (a dot's colour,
-    /// a rotating icon's angle, a sliding window's clip) since the buffer was written from the same
-    /// paint, so nothing else needs comparing. Batches split on kind (`params[1]`), image page
-    /// (`params[0]` on `Kind::Image`) and glyph atlas page (`params[2]` on `Kind::Glyph`): only a
-    /// change there can move one, so patching a rotating glyph's angle (`params[0]`) keeps existing
-    /// batches.
+    /// Writes only `patched` (ascending) loop-only slots since the buffer was written from the same paint.
     fn write_patched(&mut self, staging: &Staging, instances: &[Instance], patched: &[u32]) {
-        let (held, scratch) = (&mut self.uploads.instances, &mut self.uploads.promoted);
-        let prev_promoted_cap = scratch.capacity();
-        debug_assert!(held.iter().zip(instances).enumerate().all(|(n, (h, i))| patched.binary_search(&(n as u32)).is_ok() || same(std::slice::from_ref(h), std::slice::from_ref(i))),
-            "a loop-only frame changed an instance that isn't one of its slots");
-        let mut rebatch = false;
-        let mut changed = false;
-        let mut k = 0;
-        while k < patched.len() {
-            let start = patched[k] as usize;
-            let mut end = start + 1;
-            while k + 1 < patched.len() && patched[k + 1] as usize == end { k += 1; end += 1; }
-            k += 1;
-            if end > instances.len() || same(&instances[start..end], &held[start..end]) { continue; }
-            changed = true;
-            rebatch |= held[start..end].iter().zip(&instances[start..end]).any(|(h, i)| {
-                h.params[1] != i.params[1]
-                    || (i.kind() == Some(Kind::Image) && h.params[0] != i.params[0])
-                    || (i.kind() == Some(Kind::Glyph) && (h.params[2] != i.params[2] || h.is_lcd_glyph() != i.is_lcd_glyph()))
-            });
-            held[start..end].copy_from_slice(&instances[start..end]);
-            image_fast::write_promoted(self.instances.buffer(), staging, scratch, start, &instances[start..end]);
-        }
+        let prev_promoted_cap = self.uploads.promoted.capacity();
+        let (changed, rebatch) = write_patched_slots(
+            self.instances.buffer(), &mut self.uploads.ui_shadow, &mut self.uploads.block_hashes,
+            &mut self.uploads.promoted, staging, instances, patched,
+        );
         self.uploads.batched &= !rebatch;
         if changed { self.uploads.occlusion.invalidate(); }
         if self.uploads.promoted.capacity() != prev_promoted_cap { self.uploads.sync_gauge(); }
@@ -791,34 +800,15 @@ impl Renderer {
 
     /// The last `prepare_ui` frame's instances, shared with `Damage` to avoid a duplicate copy.
     pub(crate) fn last_instances(&self) -> Option<&[Instance]> {
-        self.uploads.ui_instances_valid.then_some(&self.uploads.instances[..])
+        self.uploads.ui_instances_valid.then_some(&self.uploads.ui_shadow[..])
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn held_instances(&self, paint: u64, len: usize) -> Option<&[Instance]> {
-        (self.uploads.ui_instances_valid && self.uploads.held_paint == Some(paint) && self.uploads.instances.len() == len).then_some(&self.uploads.instances[..])
+        (self.uploads.ui_instances_valid && self.uploads.held_paint == Some(paint) && self.uploads.ui_shadow.len() == len).then_some(&self.uploads.ui_shadow[..])
     }
     /// Tags the next `prepare` matching `instances`'s `(ptr, len)` as live UI `paint` (with optional `patched` slots).
     pub(crate) fn next_instances(&mut self, paint: u64, patched: Option<Vec<u32>>, instances: &[Instance]) {
         self.uploads.next = Some((paint, patched, (instances.as_ptr() as usize, instances.len())));
-    }
-
-    /// Adds `span` to the open span if it is less than a block past it, or writes the open span
-    /// and opens `span`. True if it wrote a span whose `params` changed.
-    fn join(buffer: &wgpu::Buffer, held: &mut [Instance], scratch: &mut Vec<Instance>, staging: &Staging, instances: &[Instance],
-        open: &mut Option<std::ops::Range<usize>>, span: std::ops::Range<usize>) -> bool {
-        match open {
-            Some(o) if span.start <= o.end + BLOCK => { o.end = span.end; false }
-            _ => open.replace(span).is_some_and(|o| Self::write_span(buffer, held, scratch, staging, instances, o)),
-        }
-    }
-
-    /// Writes `span`, and says whether any instance's `params` or glyph LCD mode changed.
-    fn write_span(buffer: &wgpu::Buffer, held: &mut [Instance], scratch: &mut Vec<Instance>, staging: &Staging, instances: &[Instance], span: std::ops::Range<usize>) -> bool {
-        let params = |i: &Instance| bytemuck::cast::<[f32; 4], u128>(i.params);
-        let rebatch = held[span.clone()].iter().zip(&instances[span.clone()]).any(|(h, i)| params(h) != params(i) || h.is_lcd_glyph() != i.is_lcd_glyph());
-        held[span.clone()].copy_from_slice(&instances[span.clone()]);
-        image_fast::write_promoted(buffer, staging, scratch, span.start, &instances[span]);
-        rebatch
     }
 
     /// The staging lost writes (an encoder holding them was dropped unsubmitted): forget what
@@ -835,6 +825,8 @@ impl Renderer {
 
 #[cfg(test)]
 mod atlas_tests;
+#[cfg(test)]
+mod block_hash_tests;
 #[cfg(test)]
 mod image_fast_tests;
 #[cfg(test)]

@@ -131,7 +131,7 @@ pub(in crate::markdown) fn capture_para_justifies<R>(f: impl FnOnce() -> R) -> (
 /// line (or empty quote line inside a block quote) in `src`, so further streamed appends cannot
 /// extend it.
 pub(in crate::markdown) fn tail_para_closed(src: &str, map: Option<&SpanMap>, quoted: bool) -> bool {
-    let Some(end) = map.and_then(|m| m.0.iter().map(|(s, _)| s.end).max()) else {
+    let Some(end) = map.and_then(|m| m.0.iter().map(|e| e.src_end as usize).max()) else {
         return false;
     };
     let Some(rest) = src.get(end..) else {
@@ -153,7 +153,7 @@ pub(in crate::markdown) fn tail_para_closed(src: &str, map: Option<&SpanMap>, qu
 /// What a justified paragraph keeps whole: each inline code span with its padding, and each
 /// link's label.
 pub(in crate::markdown) fn atoms(inl: &Inline) -> Vec<std::ops::Range<usize>> {
-    let mut ranges: Vec<(usize, usize)> = inl.spans.iter().filter(|s| matches!(s.2, Style::Code | Style::CodePad | Style::Link)).map(|s| (s.0, s.1)).collect();
+    let mut ranges: Vec<(usize, usize)> = inl.spans.iter().filter(|s| matches!(s.2, Style::Code | Style::CodePad | Style::Link)).map(|s| (s.0 as usize, s.1 as usize)).collect();
     ranges.sort_unstable();
     let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
     for (a, b) in ranges {
@@ -196,7 +196,7 @@ impl Renderer<'_> {
             inl.spans
                 .iter()
                 .filter(|s| matches!(s.2, Style::Link))
-                .map(|&(a, b, _)| self.link_span_in(a, b, inl, &code_ranges))
+                .map(|&(a, b, _)| self.link_span_in(a as usize, b as usize, inl, &code_ranges))
                 .collect()
         };
         if !links.is_sorted_by_key(|l| (l.start, l.end)) {
@@ -209,10 +209,11 @@ impl Renderer<'_> {
         let mut code = Vec::new();
         let mut span_styles = Vec::new();
         let mut cached_pad: Option<PadStyle> = None;
-        for &(a, b, st) in &inl.spans {
+        for &(a32, b32, st) in &inl.spans {
             if matches!(st, Style::Link | Style::Strike | Style::Math) {
                 continue;
             }
+            let (a, b) = (a32 as usize, b32 as usize);
             if !shortcuts.is_empty() {
                 if st == Style::Code && shortcuts.iter().any(|h| h.code_range == (a..b)) {
                     continue;
@@ -221,7 +222,6 @@ impl Renderer<'_> {
                     continue;
                 }
             }
-            let (a32, b32) = (a as u32, b as u32);
             let in_link = links
                 .partition_point(|l| l.start <= a32)
                 .checked_sub(1)
@@ -376,13 +376,13 @@ impl Renderer<'_> {
     ) -> El {
         for &(a, b, st) in &inl.spans {
             if matches!(st, Style::Strike) {
-                e = e.strike(a, b, None);
+                e = e.strike(a as usize, b as usize, None);
             }
         }
         e = e.text_highlights(highlights);
         let e = self.select(self.wire_link_resolved(self.link_icons(e, inl), inl));
         if !self.selectable { return e; }
-        inl.spans.iter().filter(|s| matches!(s.2, Style::CodePad)).fold(e, |e, s| e.uncopied(s.0..s.1))
+        inl.spans.iter().filter(|s| matches!(s.2, Style::CodePad)).fold(e, |e, s| e.uncopied(s.0 as usize..s.1 as usize))
     }
 
     pub(in crate::markdown) fn with_reveal(&self, e: El) -> El {
@@ -402,6 +402,7 @@ impl Renderer<'_> {
         {
             let mut e = e;
             for &(a, b, st) in &inl.spans {
+                let (a, b) = (a as usize, b as usize);
                 let Some(raw) = (st == Style::Math).then(|| inl.text.get(a..b)).flatten() else { continue };
                 let size = font.size * INLINE_MATH_SIZE;
                 if let crate::math::MathStatus::Ready(r) = crate::math::poll_inline(raw, size, ink, self.s.math_scale) {

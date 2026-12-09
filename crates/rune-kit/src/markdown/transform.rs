@@ -404,7 +404,7 @@ fn push_gap(out_map: &mut SpanMap, src: Range<usize>, out: Range<usize>, last_wa
         return;
     }
     if *last_was_edit {
-        out_map.0.push((src, out));
+        out_map.push_raw(src, out);
         *last_was_edit = false;
     } else {
         out_map.push(src, out);
@@ -422,7 +422,8 @@ fn remap_span_map(
     let mut ei = 0usize;
     let mut prev_start = 0usize;
     let mut last_was_edit = false;
-    for (t_src, out) in &map.0 {
+    for entry in &map.0 {
+        let (t_src, out) = (entry.src(), entry.out());
         let t0 = t_src.start.min(transformed_len);
         let t1 = t_src.end.min(transformed_len);
         if t0 >= t1 || out.start >= out.end {
@@ -474,7 +475,7 @@ fn remap_span_map(
                 let o0 = out.start + (pos - t0);
                 let o1 = out.start + (ov_end - t0);
                 if e.raw.start < e.raw.end && o0 < o1 {
-                    out_map.0.push((base_raw + e.raw.start..base_raw + e.raw.end, o0..o1));
+                    out_map.push_raw(base_raw + e.raw.start..base_raw + e.raw.end, o0..o1);
                     last_was_edit = true;
                 }
                 pos = ov_end;

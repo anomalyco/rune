@@ -211,7 +211,7 @@ impl Math {
             return;
         }
         let at = push_text(b, src, m.clone());
-        b.inline().1.spans.push((at.start, at.end, Style::Math));
+        push_span(&mut b.inline().1.spans, at.start, at.end, Style::Math);
     }
 }
 

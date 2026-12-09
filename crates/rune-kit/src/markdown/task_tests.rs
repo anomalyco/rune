@@ -100,7 +100,7 @@ fn the_box_leaves_the_items_text_and_styles_whole() {
     let first = para(0);
     assert_eq!(unpadded(&first.text), "Bold libs/tear and em");
     let styled = |inl: &Inline, style: Style| -> Vec<String> {
-        inl.spans.iter().filter(|s| s.2 == style).map(|s| inl.text[s.0..s.1].to_owned()).collect()
+        inl.spans.iter().filter(|s| s.2 == style).map(|s| inl.text[s.0 as usize..s.1 as usize].to_owned()).collect()
     };
     assert_eq!(styled(&first, Style::Strong), ["Bold"]);
     assert_eq!(styled(&first, Style::Code), ["libs/tear"]);

@@ -4,7 +4,7 @@ use crate::markdown::parser::parse_doc;
 fn take(i: &Inline, out: &mut Vec<String>) {
     for &(a, b, st) in &i.spans {
         if st == Style::Math {
-            out.push(i.text[a..b].to_owned());
+            out.push(i.text[a as usize..b as usize].to_owned());
         }
     }
 }
@@ -159,7 +159,7 @@ fn display_math_maps_back_to_its_source() {
     assert_eq!(inner[..], [Block::Code("a".into())]);
     let BlockMap::Quote(m) = &maps[0] else { panic!() };
     let BlockMap::Code(m) = &m[0] else { panic!() };
-    assert_eq!(m.0, [(7..8, 0..1)]);
+    assert_eq!(m.0, [super::super::map::SpanMapEntry::new(7..8, 0..1).unwrap()]);
 }
 
 #[test]
@@ -169,7 +169,7 @@ fn inline_math_maps_to_its_source() {
     let BlockMap::Inline(m) = &maps[0] else { panic!() };
     let p = para(src);
     let at = p.text.find('$').unwrap();
-    assert!(m.0.iter().any(|(s, o)| s.contains(&src.find('$').unwrap()) && o.contains(&at)), "{m:?}");
+    assert!(m.0.iter().any(|e| e.src().contains(&src.find('$').unwrap()) && e.out().contains(&at)), "{m:?}");
 }
 
 /// `scan` and `paren_at` as they were before the one-pass change (#1350), kept to check that
@@ -298,7 +298,7 @@ fn display_math_with_setext_underlines_stays_one_equation() {
     assert_eq!(sources[0].lang.as_deref(), Some("math"));
     assert_eq!(starts, [0]);
     let BlockMap::Code(map) = &maps[0] else { panic!("{maps:?}") };
-    assert!(map.0.iter().any(|(s, _)| &src[s.clone()] == "="), "{map:?}");
+    assert!(map.0.iter().any(|e| &src[e.src()] == "="), "{map:?}");
 
     // Same for `$$ ... $$`, `$ ... $`, `===`, `-`, `---`, multiple `=`, and `=` on line 1.
     assert_eq!(display("$$\na\n=\nb\n$$\n"), math("a\n=\nb"));
@@ -502,9 +502,9 @@ fn inline_dollar_math_before_cjk_text_and_punctuation() {
         let start = src.find(needle).unwrap();
         let end = start + needle.len();
         assert_eq!(inl.text, src);
-        assert!(inl.spans.contains(&(start, end, Style::Math)), "{src:?}: {:?}", inl.spans);
+        assert!(inl.spans.contains(&(start as u32, end as u32, Style::Math)), "{src:?}: {:?}", inl.spans);
         assert!(
-            map.0.iter().any(|(s, o)| s.start <= start && end <= s.end && o.start <= start && end <= o.end),
+            map.0.iter().any(|e| { let (s, o) = (e.src(), e.out()); s.start <= start && end <= s.end && o.start <= start && end <= o.end }),
             "{src:?}: {map:?}",
         );
     }
@@ -603,10 +603,10 @@ fn math_allow_suffix_is_opt_in_and_follows_pandoc_closing_rule() {
     let start = repro.find("$(2+1)$").unwrap();
     let end = start + "$(2+1)$".len();
     assert_eq!(inl.text, repro);
-    assert_eq!(inl.spans, vec![(start, end, Style::Math)]);
+    assert_eq!(inl.spans, vec![(start as u32, end as u32, Style::Math)]);
     assert_eq!(&inl.text[end..end + 1], "D");
     assert!(
-        map.0.iter().any(|(s, o)| s.start <= start && end <= s.end && o.start <= start && end <= o.end),
+        map.0.iter().any(|e| { let (s, o) = (e.src(), e.out()); s.start <= start && end <= s.end && o.start <= start && end <= o.end }),
         "SpanMap covers math span: {map:?}",
     );
 

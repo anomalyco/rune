@@ -31,7 +31,7 @@ fn numbered_lines_after_a_heading_line_are_a_list() {
     assert_eq!(item_text(&blocks[3], 2), "Motion with weight. Panels spring in.");
     let Block::List { items, .. } = &blocks[3] else { unreachable!() };
     let Block::Para(first) = &items[0][0] else { unreachable!() };
-    assert_eq!(&first.text[first.spans[0].0..first.spans[0].1], "Hash ripple.");
+    assert_eq!(&first.text[first.spans[0].0 as usize..first.spans[0].1 as usize], "Hash ripple.");
 }
 
 #[test]
@@ -39,9 +39,9 @@ fn item_text_maps_to_its_source() {
     let (_, _, _, _, _, maps) = parse_doc(JUICE, true);
     let BlockMap::List(items) = &maps[3] else { panic!("not a list map") };
     let BlockMap::Inline(map) = &items[0][0] else { panic!("not inline") };
-    let (src, out) = map.0.first().unwrap();
-    assert_eq!(out.start, 0);
-    assert_eq!(&JUICE[src.clone()], "Hash ripple.");
+    let entry = map.0.first().unwrap();
+    assert_eq!(entry.out_start, 0);
+    assert_eq!(&JUICE[entry.src()], "Hash ripple.");
 }
 
 #[test]

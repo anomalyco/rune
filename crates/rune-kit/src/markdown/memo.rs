@@ -149,7 +149,7 @@ pub(super) fn task_count(root: &Block) -> usize {
     n
 }
 
-fn scan_inline(inl: &Inline, images: &[(usize, usize)], h: &mut PairHasher, flags: &mut u8, links: &mut Vec<Rc<str>>) {
+fn scan_inline(inl: &Inline, images: &[(u32, u32)], h: &mut PairHasher, flags: &mut u8, links: &mut Vec<Rc<str>>) {
     (0u8, inl).hash(h);
     if !images.is_empty() { (1u8, images).hash(h); }
     if inl.spans.iter().any(|s| matches!(s.2, Style::Code)) { *flags |= HAS_INLINE_CODE; }

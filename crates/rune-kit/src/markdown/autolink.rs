@@ -12,7 +12,7 @@ pub(super) fn autolink_inline(inl: &mut Inline, image_ranges: &[(usize, usize)])
         .spans
         .iter()
         .filter(|(_, _, st)| matches!(st, Style::Code | Style::CodePad | Style::Link | Style::Math))
-        .map(|&(a, b, _)| (a, b))
+        .map(|&(a, b, _)| (a as usize, b as usize))
         .chain(image_ranges.iter().copied())
         .collect();
     excluded.sort_unstable_by_key(|&(a, _)| a);
@@ -34,20 +34,20 @@ pub(super) fn autolink_inline(inl: &mut Inline, image_ranges: &[(usize, usize)])
     let had_links = !inl.links.is_empty();
     for (start, end, dest) in found {
         inl.links.push((start, end, dest));
-        inl.spans.push((start, end, Style::Link));
+        push_span(&mut inl.spans, start, end, Style::Link);
     }
     if had_links {
         inl.links.sort_by_key(|l| (l.0, l.1));
         // Keep `Style::Link` spans in `inl.spans` ordered by start byte to match `inl.links`.
-        let mut link_ranges: Vec<(usize, usize)> = inl.links.iter().map(|&(a, b, _)| (a, b)).collect();
         let mut k = 0;
         for sp in &mut inl.spans {
-            if matches!(sp.2, Style::Link) {
-                (sp.0, sp.1) = link_ranges[k];
+            if matches!(sp.2, Style::Link) && k < inl.links.len() {
+                if let (Ok(a), Ok(b)) = (u32::try_from(inl.links[k].0), u32::try_from(inl.links[k].1)) {
+                    (sp.0, sp.1) = (a, b);
+                }
                 k += 1;
             }
         }
-        let _ = &mut link_ranges;
     }
 }
 

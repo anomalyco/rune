@@ -6,6 +6,7 @@ use std::hash::BuildHasher;
 
 use super::*;
 
+mod bytes;
 mod deep_tail;
 mod key;
 mod lists;
@@ -21,8 +22,10 @@ pub(super) use ref_def::contains_ref_def;
 
 pub(super) static MARKDOWN_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.kit.markdown");
 
-/// Estimated bytes of parsed documents kept beyond those on screen (see [`budget`]).
-const CACHE_BYTES: usize = 8 << 20;
+/// Accurate heap bytes of parsed documents kept beyond those on screen (see [`Budget`]).
+const CACHE_BYTES: usize = 4 << 20;
+/// Accurate heap bytes of streaming parsed documents kept beyond those on screen.
+const STREAM_BYTES: usize = 1 << 20;
 
 pub(super) type Doc = (
     Rc<Vec<Block>>,
@@ -44,6 +47,8 @@ pub(super) struct Parsed {
     /// Incrementally maintained 2-level summaries of full settled top-level block chunks (populated
     /// for streaming parses; empty for static documents cached whole at the root).
     pub(super) chunks: Chunks,
+    /// Cached sum of owned AST + `BlockMap` + `Source` heap bytes beneath `doc`, updated incrementally.
+    pub(super) ast_bytes: usize,
     /// Cached sum of `PreBlock::heap_bytes()` across `meta`, updated incrementally on extension.
     pub(super) meta_bytes: usize,
     /// Whether `pulldown-cmark` recorded any CommonMark §4.7 link reference definition for `src`.
@@ -108,6 +113,14 @@ impl Cache {
     }
 
     #[cfg(test)]
+    pub(super) fn expected_bytes(&self, src: &str, dialect: Dialect) -> Option<usize> {
+        let lookup = self.lookup_key(src, dialect, None);
+        let parsed = self.docs.peek(&lookup as &dyn CacheLookup)?;
+        let key = CacheKey::new(src.into(), dialect, None, 0);
+        Some(bytes::parsed_heap_bytes(&key, parsed))
+    }
+
+    #[cfg(test)]
     pub(super) fn peek_with_transform(&self, src: &str, dialect: Dialect, transform: &InputTransform) -> Option<&Parsed> {
         let key = self.lookup_key(src, dialect, Some(transform.id()));
         self.docs.peek(&key as &dyn CacheLookup)
@@ -141,7 +154,7 @@ thread_local! {
     pub(super) static CACHE: RefCell<Cache> = RefCell::new(Cache::new(CACHE_BYTES));
     /// Sources drawn while still arriving ([`Markdown::streaming`]), parsed with their tail
     /// settled (see [`super::stream`]); kept apart, since the same string parses differently.
-    pub(super) static STREAMS: RefCell<Cache> = RefCell::new(Cache::new(CACHE_BYTES / 4));
+    pub(super) static STREAMS: RefCell<Cache> = RefCell::new(Cache::new(STREAM_BYTES));
 }
 
 #[cfg(test)]
@@ -166,8 +179,8 @@ fn detect_eof_deep_tail(src: &str, blocks: &[Block], maps: &[BlockMap]) -> Optio
                 m = imaps.last()?;
             }
             (Block::Para(_), BlockMap::DeepTail { map, .. }) => {
-                let first_src = &map.0.first()?.0;
-                let last_src = &map.0.last()?.0;
+                let first_src = map.0.first()?.src();
+                let last_src = map.0.last()?.src();
                 if src[last_src.end..].bytes().any(|c| !c.is_ascii_whitespace()) {
                     return None;
                 }
@@ -181,28 +194,30 @@ fn detect_eof_deep_tail(src: &str, blocks: &[Block], maps: &[BlockMap]) -> Optio
     }
 }
 
-fn replace_eof_deep_tail(blocks: &mut [Block], maps: &mut [BlockMap], nb: Block, nm: BlockMap) -> bool {
-    let (Some(mut b), Some(mut m)) = (blocks.last_mut(), maps.last_mut()) else { return false };
+fn replace_eof_deep_tail(blocks: &mut [Block], maps: &mut [BlockMap], nb: Block, nm: BlockMap) -> Option<(usize, usize)> {
+    let (Some(mut b), Some(mut m)) = (blocks.last_mut(), maps.last_mut()) else { return None };
     loop {
         match (b, m) {
             (Block::List { items, .. }, BlockMap::List(imaps)) => {
                 let (Some(ib), Some(im)) = (items.last_mut().and_then(|v| v.last_mut()), imaps.last_mut().and_then(|v| v.last_mut())) else {
-                    return false;
+                    return None;
                 };
                 b = ib;
                 m = im;
             }
             (Block::Quote(inner), BlockMap::Quote(imaps)) => {
-                let (Some(ib), Some(im)) = (inner.last_mut(), imaps.last_mut()) else { return false };
+                let (Some(ib), Some(im)) = (inner.last_mut(), imaps.last_mut()) else { return None };
                 b = ib;
                 m = im;
             }
             (b_leaf @ Block::Para(_), m_leaf @ BlockMap::DeepTail { .. }) => {
+                let old_bytes = bytes::block_heap_bytes(b_leaf) + bytes::block_map_heap_bytes(m_leaf);
+                let new_bytes = bytes::block_heap_bytes(&nb) + bytes::block_map_heap_bytes(&nm);
                 *b_leaf = nb;
                 *m_leaf = nm;
-                return true;
+                return Some((old_bytes, new_bytes));
             }
-            _ => return false,
+            _ => return None,
         }
     }
 }
@@ -328,6 +343,7 @@ fn extend_eof_deep_tail_owned(
         cuts,
         meta: meta_rc,
         chunks: chunks_rc,
+        mut ast_bytes,
         mut meta_bytes,
         has_ref_def,
         eof_scan,
@@ -336,8 +352,11 @@ fn extend_eof_deep_tail_owned(
     } = base;
     let mut new_blocks = rc_into_vec(blocks_rc);
     let mut new_maps = rc_into_vec(maps_rc);
-    let ok = replace_eof_deep_tail(&mut new_blocks, &mut new_maps, nb, nm);
-    debug_assert!(ok, "can_extend_eof_deep_tail validated trailing DeepTail");
+    let delta = replace_eof_deep_tail(&mut new_blocks, &mut new_maps, nb, nm);
+    debug_assert!(delta.is_some(), "can_extend_eof_deep_tail validated trailing DeepTail");
+    if let Some((old_b, new_b)) = delta {
+        ast_bytes = ast_bytes.saturating_sub(old_b) + new_b;
+    }
     let last = new_blocks.len().saturating_sub(1);
     let updated_last = replace_eof_deep_tail_last_meta(&meta_rc, &new_blocks, &new_maps);
     let new_meta = match updated_last {
@@ -364,6 +383,7 @@ fn extend_eof_deep_tail_owned(
         cuts,
         meta: Rc::new(new_meta),
         chunks: Rc::new(chunks),
+        ast_bytes,
         meta_bytes,
         has_ref_def,
         eof_scan: if has_ref_def { eof_scan } else { ref_def::scan_from(eof_scan, &src.as_bytes()[base_len..]).0 },
@@ -548,8 +568,7 @@ fn cached_in(
         };
         let hash = finish_key_hash(src_hasher.clone(), dialect, transform_id);
         let key = CacheKey::new(src.into(), dialect, transform_id, hash);
-        // Parsed text is about as long as its source, plus each block's bookkeeping and nested digests.
-        let bytes = 2 * src.len() + 64 * parsed.cuts.len() + parsed.meta_bytes + parsed.chunks.heap_bytes() + 128;
+        let bytes = bytes::parsed_heap_bytes(&key, &parsed);
         let key_len = key.src.len();
         let evicted = c.docs.insert(key.clone(), parsed.clone(), bytes);
         if evicted {
@@ -573,13 +592,29 @@ fn parse_full(
 ) -> Parsed {
     #[cfg(test)]
     PARSES.with(|p| p.set((p.get().0 + 1, p.get().1)));
-    let ((blocks, sources, tasks, cuts, starts, maps), has_ref_def) =
+    let ((mut blocks, mut sources, mut tasks, mut cuts, mut starts, mut maps), has_ref_def) =
         super::transform::parse_slice(src, 0, dialect, parse, transform, false)
             .unwrap_or_else(|| parse(src, dialect));
+    fn trim_vec<T>(v: &mut Vec<T>, streaming: bool) {
+        if !streaming {
+            if v.capacity() > v.len() + v.len() / 4 { v.shrink_to_fit(); }
+        } else if v.capacity() > v.len() + 64 {
+            v.shrink_to(v.len() + 32);
+        }
+    }
+    trim_vec(&mut blocks, streaming);
+    trim_vec(&mut sources, streaming);
+    trim_vec(&mut tasks, streaming);
+    trim_vec(&mut cuts, streaming);
+    trim_vec(&mut starts, streaming);
+    trim_vec(&mut maps, streaming);
     #[cfg(test)]
     REPARSED_BLOCKS.with(|n| n.set(n.get() + blocks.len()));
     let meta: Vec<Rc<super::memo::PreBlock>> =
         blocks.iter().enumerate().map(|(i, b)| super::memo::precompute_block(b, maps.get(i))).collect();
+    let ast_bytes: usize = blocks.iter().map(bytes::block_heap_bytes).sum::<usize>()
+        + maps.iter().map(bytes::block_map_heap_bytes).sum::<usize>()
+        + sources.iter().map(bytes::source_heap_bytes).sum::<usize>();
     let meta_bytes: usize = meta.iter().map(|p| p.heap_bytes()).sum();
     let mut chunks = super::render::ChunkIndex::default();
     if streaming {
@@ -598,6 +633,7 @@ fn parse_full(
         cuts: Rc::new(cuts),
         meta: Rc::new(meta),
         chunks: Rc::new(chunks),
+        ast_bytes,
         meta_bytes,
         has_ref_def,
         eof_scan,
@@ -654,6 +690,9 @@ fn extend_owned(
     REPARSED_BLOCKS.with(|n| n.set(n.get() + tail.len()));
     let tail_meta: Vec<Rc<super::memo::PreBlock>> =
         tail.iter().enumerate().map(|(k, b)| super::memo::precompute_block(b, shifted_maps.get(k))).collect();
+    let added_ast_bytes: usize = tail.iter().map(bytes::block_heap_bytes).sum::<usize>()
+        + shifted_maps.iter().map(bytes::block_map_heap_bytes).sum::<usize>()
+        + tail_sources.iter().map(bytes::source_heap_bytes).sum::<usize>();
     let added_meta_bytes: usize = tail_meta.iter().map(|p| p.heap_bytes()).sum();
 
     let Parsed {
@@ -661,12 +700,14 @@ fn extend_owned(
         cuts: cuts_rc,
         meta: meta_rc,
         chunks: chunks_rc,
+        mut ast_bytes,
         mut meta_bytes,
         last_nl: base_last_nl,
         ..
     } = base;
 
     let mut blocks = rc_into_vec(blocks_rc);
+    let dropped_blocks_bytes: usize = blocks[cut.blocks..].iter().map(bytes::block_heap_bytes).sum();
     blocks.truncate(cut.blocks);
     blocks.extend(tail);
 
@@ -677,6 +718,7 @@ fn extend_owned(
     meta_bytes = meta_bytes.saturating_sub(dropped_meta_bytes) + added_meta_bytes;
 
     let mut sources = rc_into_vec(sources_rc);
+    let dropped_sources_bytes: usize = sources[cut.sources..].iter().map(bytes::source_heap_bytes).sum();
     sources.truncate(cut.sources);
     sources.extend(tail_sources);
 
@@ -689,8 +731,12 @@ fn extend_owned(
     starts.extend(tail_starts);
 
     let mut maps = rc_into_vec(maps_rc);
+    let dropped_maps_bytes: usize = maps[cut.blocks..].iter().map(bytes::block_map_heap_bytes).sum();
     maps.truncate(cut.blocks);
     maps.extend(shifted_maps);
+    ast_bytes = ast_bytes
+        .saturating_sub(dropped_blocks_bytes + dropped_maps_bytes + dropped_sources_bytes)
+        + added_ast_bytes;
 
     let mut cuts = rc_into_vec(cuts_rc);
     cuts.truncate(cut_idx);
@@ -721,6 +767,7 @@ fn extend_owned(
         cuts: Rc::new(cuts),
         meta: Rc::new(meta),
         chunks: Rc::new(chunks),
+        ast_bytes,
         meta_bytes,
         has_ref_def: false,
         eof_scan,
@@ -781,5 +828,84 @@ mod tests {
             assert_eq!(&*c.recent[0].key.src, "document 6\n\n- item");
             assert_eq!(&*c.recent[3].key.src, "document 3\n\n- item");
         });
+    }
+
+    #[test]
+    fn span_map_u32_round_trip_and_overflow_guard() {
+        assert_eq!(std::mem::size_of::<super::parser::SpanMapEntry>(), 16);
+        assert_eq!(std::mem::size_of::<(u32, u32, Style)>(), 12);
+
+        let mut map = SpanMap::default();
+        // Contiguous 1:1 entries coalesce cleanly.
+        map.push(0..5, 0..5);
+        map.push(5..11, 5..11);
+        assert_eq!(map.0.len(), 1);
+        assert_eq!(map.0[0].src(), 0..11);
+        assert_eq!(map.0[0].out(), 0..11);
+
+        // Shift and truncate round-trip exact byte coordinates.
+        map.shift_src(100);
+        assert_eq!(map.0[0].src(), 100..111);
+        map.truncate_out(8);
+        assert_eq!(map.0[0].src(), 100..108);
+        assert_eq!(map.0[0].out(), 0..8);
+        assert_eq!(map.map_ranges(&[102..106], "hello wo"), vec![2..6]);
+
+        // Image alt-text ranges pack into u32 and truncate safely.
+        map.set_images(&[(2, 7), (9, 12)]);
+        map.truncate_out(5);
+        assert_eq!(&*map.1, &[(2u32, 5u32)]);
+
+        // Offsets past u32::MAX fail safely without panicking or wrapping.
+        let huge = usize::try_from(u32::MAX).unwrap();
+        let mut overflow = SpanMap::default();
+        overflow.push(huge..huge.saturating_add(4), 0..4);
+        assert!(overflow.0.is_empty(), "u32 overflow entry must be skipped safely");
+        overflow.push(0..4, 0..4);
+        overflow.shift_src(huge);
+        assert!(overflow.0.is_empty(), "shift_src past u32::MAX must drop entry without wrapping");
+    }
+
+    #[test]
+    fn cache_budget_counts_actual_ast_heap_bytes_and_enforces_cap() {
+        let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        let mut commit = || { rt.invalidate(); rt.frame(0.01); };
+        commit();
+
+        // A styled document with many spans and links allocates well over 2 * src.len() on the
+        // heap; the cache budget must reflect the real AST + map + meta footprint.
+        let rich: String = (0..120)
+            .map(|i| format!("- Item **{i}** with `code_{i}` and [link {i}](https://example.com/{i})\n"))
+            .collect();
+        let before = CACHE.with_borrow(|c| c.docs.bytes());
+        doc_cached(&rich);
+        let (charged, expected) = CACHE.with_borrow(|c| {
+            let exp = c.expected_bytes(&rich, Dialect::default()).expect("cached");
+            (c.docs.bytes().saturating_sub(before), exp)
+        });
+        assert_eq!(charged, expected);
+        assert!(
+            expected > 2 * rich.len(),
+            "accurate AST accounting ({expected} B) must exceed the old 2 * src.len() ({} B) underestimate",
+            2 * rich.len(),
+        );
+
+        // Verify CACHE_BYTES (4 MiB) and STREAM_BYTES (1 MiB) budgets are tightened and enforced.
+        assert_eq!(CACHE_BYTES, 4 << 20);
+        assert_eq!(STREAM_BYTES, 1 << 20);
+        let mut evict_test = Cache::new(16 * 1024);
+        for i in 0..8 {
+            commit();
+            let s: String = (0..60).map(|j| format!("doc {i} para {j} **bold** `x`\n\n")).collect();
+            let parsed = parse_full(&s, super::parser::parse_doc_with_refs, false, Dialect::default(), None);
+            let key = CacheKey::new(s.into(), Dialect::default(), None, i as u64);
+            let b = bytes::parsed_heap_bytes(&key, &parsed);
+            evict_test.docs.insert(key, parsed, b);
+        }
+        assert!(
+            evict_test.docs.bytes() <= 16 * 1024 + 64 * 1024,
+            "budget must evict cold entries rather than growing unboundedly: {}",
+            evict_test.docs.bytes(),
+        );
     }
 }

@@ -20,6 +20,8 @@ use text::{push_html_text, push_inline_html, push_plain_inline_text, should_brea
 pub(super) use builder::{build_deep_tail, line_indent_cols};
 pub(super) use map::{BlockMap, SpanMap};
 #[cfg(test)]
+pub(super) use map::SpanMapEntry;
+#[cfg(test)]
 pub(in crate::markdown) use text::{backward_scan_steps, reset_backward_scan_steps};
 
 /// What the source ends inside, from the last block-level start the walk met.
@@ -494,9 +496,9 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                 inl.1.text.push_str(&t);
                 let end = inl.1.text.len();
                 inl.1.text.push_str(close);
-                inl.1.spans.push((a, start, Style::CodePad));
-                inl.1.spans.push((start, end, Style::Code));
-                inl.1.spans.push((end, inl.1.text.len(), Style::CodePad));
+                push_span(&mut inl.1.spans, a, start, Style::CodePad);
+                push_span(&mut inl.1.spans, start, end, Style::Code);
+                push_span(&mut inl.1.spans, end, inl.1.text.len(), Style::CodePad);
                 map_code_span(src, code_src, &t, start, &mut inl.3);
             }
             Event::SoftBreak if !dialect.hard_breaks => {

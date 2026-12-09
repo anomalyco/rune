@@ -49,7 +49,7 @@ fn link_inline_links_custom_patterns_and_respects_excluded_ranges() {
         .spans
         .iter()
         .filter(|s| s.2 == Style::Link)
-        .map(|&(a, b, _)| (a, b))
+        .map(|&(a, b, _)| (a as usize, b as usize))
         .collect();
     let link_ranges: Vec<(usize, usize)> = linked.links.iter().map(|&(a, b, _)| (a, b)).collect();
     assert_eq!(link_spans, link_ranges);
@@ -81,7 +81,7 @@ fn emphasis_does_not_split_runs_and_preserves_surrounding_styles() {
         .spans
         .iter()
         .filter(|s| s.2 == Style::Strong)
-        .map(|&(a, b, _)| &linked.text[a..b])
+        .map(|&(a, b, _)| &linked.text[a as usize..b as usize])
         .collect();
     assert_eq!(strong_texts, ["see Block 410, parcel 8 now"]);
 
@@ -89,12 +89,13 @@ fn emphasis_does_not_split_runs_and_preserves_surrounding_styles() {
         .spans
         .iter()
         .filter(|s| s.2 == Style::Strike)
-        .map(|&(a, b, _)| &linked.text[a..b])
+        .map(|&(a, b, _)| &linked.text[a as usize..b as usize])
         .collect();
     assert_eq!(strike_texts, ["Block 410, parcel 8"]);
 
     // Partial inner emphasis (`*@410*/8`) drops cleanly without invalid UTF-8 slices.
     for &(a, b, _) in &linked.spans {
+        let (a, b) = (a as usize, b as usize);
         assert!(a < b && linked.text.is_char_boundary(a) && linked.text.is_char_boundary(b));
     }
 }

@@ -63,14 +63,14 @@ fn default_drops_raw_html_and_opt_in_draws_inline_html_with_styles() {
         let bs = blocks(src, true);
         let [Block::Para(inl)] = bs.as_slice() else { panic!("{bs:?}") };
         assert_eq!(inl.text, expected, "text for {src:?}");
-        assert_eq!(inl.spans, vec![(0, expected.len(), style)], "span for {src:?}");
+        assert_eq!(inl.spans, vec![(0, expected.len() as u32, style)], "span for {src:?}");
     }
 
     let link_bs = blocks("[click <here>](https://example.com)", true);
     let [Block::Para(link_inl)] = link_bs.as_slice() else { panic!("{link_bs:?}") };
     assert_eq!(link_inl.text, "click <here>");
     assert_eq!(link_inl.links, vec![(0, 12, "https://example.com".into())]);
-    assert_eq!(link_inl.spans, vec![(0, 12, Style::Link)]);
+    assert_eq!(link_inl.spans, vec![(0u32, 12u32, Style::Link)]);
 
     // Headings, list items (bullet, task, in-progress [~]), block quotes, tables, image alt.
     let h_bs = blocks("# Title <v2>", true);
@@ -264,7 +264,7 @@ fn html_blocks_draw_as_multiline_paragraphs_and_preserve_code_and_autolinks() {
         let math_inline = blocks("Compute $x + 1$ for <name>.", true);
         let [Block::Para(mi)] = math_inline.as_slice() else { panic!("{math_inline:?}") };
         assert_eq!(mi.text, "Compute $x + 1$ for <name>.");
-        assert_eq!(mi.spans, vec![(8, 15, Style::Math)]);
+        assert_eq!(mi.spans, vec![(8u32, 15u32, Style::Math)]);
 
         let math_html_blk = blocks("<div>\n$x + 1$\n</div>", true);
         let [Block::Para(mh)] = math_html_blk.as_slice() else { panic!("{math_html_blk:?}") };

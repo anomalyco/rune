@@ -7,7 +7,7 @@ use rune::{Cx, Env, Pixels, Runtime};
 use super::super::*;
 use super::shortcodes;
 
-fn names(text: &str, spans: Vec<(usize, usize, Style)>, links: Vec<(usize, usize, String)>) -> Vec<(Range<usize>, String)> {
+fn names(text: &str, spans: Vec<(u32, u32, Style)>, links: Vec<(usize, usize, String)>) -> Vec<(Range<usize>, String)> {
     let inl = Inline { text: text.into(), spans, links };
     shortcodes(&inl).into_iter().map(|(r, n)| (r, n.to_owned())).collect()
 }

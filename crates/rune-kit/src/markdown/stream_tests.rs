@@ -30,7 +30,7 @@ fn shown(blocks: &[Block]) -> String {
 /// The text under `style` in the first inline.
 fn styled(blocks: &[Block], style: Style) -> Vec<String> {
     let Some(Block::Para(i) | Block::Heading(_, i)) = blocks.first() else { return Vec::new() };
-    i.spans.iter().filter(|s| s.2 == style).map(|s| i.text[s.0..s.1].to_owned()).collect()
+    i.spans.iter().filter(|s| s.2 == style).map(|s| i.text[s.0 as usize..s.1 as usize].to_owned()).collect()
 }
 
 fn stream(src: &str) -> Vec<Block> {
