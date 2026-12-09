@@ -882,7 +882,7 @@ impl Renderer {
         self.uploads.viewport.store(u64::MAX, Ordering::Relaxed);
         self.uploads.srgb = None;
         atlas.resend_rows();
-        atlas.outlines.invalidate();
+        atlas.invalidate_outlines();
         self.layers.forget_blur_uniforms();
     }
 }

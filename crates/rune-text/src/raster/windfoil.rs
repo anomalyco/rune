@@ -103,6 +103,10 @@ impl TextSystem {
         } else {
             outline::Hinting::None
         };
+        self.note_mask_font(face);
+        if !coords.is_empty() {
+            self.outline_coords.entry(face.coords_key).or_insert_with(|| coords.into());
+        }
         let key = outline::Key { font: face_key.0, index: face_key.1, glyph, coords: face.coords_key, skew, hinted: hint.key() };
         match self.atlas.outlines.glyph(key, || {
             let _built = rune_core::marks::Timed::start("text.outline_ns", true);
@@ -195,7 +199,13 @@ impl TextSystem {
         // upload while keeping the shared GPU/CPU `lcd_mask` shader unchanged.
         let raw_w = w as u32 * texels;
         let mut coverage = Vec::with_capacity((raw_w * h as u32) as usize);
-        outline::fill_mask(&self.atlas.outlines, &fill, [0, 0], raw_w, h as u32, &mut coverage);
+        if self.atlas.outlines.has_cpu_record(fill.record, fill.hint) {
+            outline::fill_mask(&self.atlas.outlines, &fill, [0, 0], raw_w, h as u32, &mut coverage);
+        } else if let Some((local_store, local_fill)) = self.rebuild_outline_fill(&fill) {
+            outline::fill_mask(&local_store, &local_fill, [0, 0], raw_w, h as u32, &mut coverage);
+        } else {
+            return None;
+        }
         if bgr {
             crate::raster::subpixel::swap_lcd_bgr(&mut coverage);
         }
@@ -207,6 +217,62 @@ impl TextSystem {
             }
             None => Rasterized::Unplaced,
         })
+    }
+
+    /// Re-extracts a single outline record (plus optional hint transform) into a temporary
+    /// [`outline::OutlineStore`] when [`outline::OutlineBacking::Gpu`] has dropped CPU texels.
+    pub(crate) fn rebuild_outline_fill(&self, fill: &Fill) -> Option<(outline::OutlineStore, Fill)> {
+        let key = self.atlas.outlines.glyph_key_for_record(fill.record)?;
+        let blob = self.mask_font_blob(key.font)?;
+        let font_ref = skrifa::FontRef::from_index(blob.as_ref(), key.index).ok()?;
+        let coords: &[i16] = self.outline_coords.get(&key.coords).map_or(&[], |c| c.as_ref());
+        let hinting = outline::Hinting::from_key(key.hinted);
+        let built = outline::extract(&font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting)?;
+        let mut store = outline::OutlineStore::default();
+        let record = match store.glyph(key, || Some(built)) {
+            outline::Found::Outline(g) => g.record,
+            _ => return None,
+        };
+        let hint = if fill.hint != 0 {
+            let bits = self.atlas.outlines.hint_bits_for_record(fill.hint)?;
+            store.push_hint_bits(bits)
+        } else {
+            0
+        };
+        Some((store, Fill { record, hint, ..*fill }))
+    }
+
+    /// Copies `quad`'s grayscale coverage mask (`w × h` bytes, `0..=255`, row-major) into `out`.
+    ///
+    /// Falls back to on-demand single-glyph outline re-extraction when
+    /// [`outline::OutlineBacking::Gpu`] has already dropped CPU outline texels.
+    #[doc(hidden)]
+    pub fn copy_glyph_mask(&self, quad: &GlyphQuad, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        if let Some(dims) = self.atlas.copy_glyph_mask(quad, out) {
+            return Some(dims);
+        }
+        let (fill, at, raw_w, h, lcd, w, need) = self.atlas.outline_fill_for_quad(quad)?;
+        let (local_store, local_fill) = self.rebuild_outline_fill(&fill)?;
+        if lcd {
+            let mut raw = Vec::with_capacity((raw_w as usize).checked_mul(h as usize)?);
+            outline::fill_mask(&local_store, &local_fill, at, raw_w, h, &mut raw);
+            if raw.len() != need.checked_mul(3)? {
+                return None;
+            }
+            out.clear();
+            out.reserve(need);
+            for px in raw.as_chunks::<3>().0 {
+                out.push(((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2]) + 1) / 3) as u8);
+            }
+        } else {
+            out.clear();
+            out.reserve(need);
+            outline::fill_mask(&local_store, &local_fill, at, raw_w, h, out);
+            if out.len() != need {
+                return None;
+            }
+        }
+        Some((w, h))
     }
 }
 

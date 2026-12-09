@@ -47,6 +47,7 @@ pub use atlas::ATLAS_SIZE;
 pub use atlas::Atlas;
 #[doc(hidden)]
 pub use atlas::AtlasBacking;
+pub use outline::OutlineBacking;
 pub use atlas::AtlasPage;
 pub use atlas::GlyphQuad;
 #[doc(hidden)]
@@ -572,6 +573,9 @@ pub struct TextSystem {
     paths: outline::Paths,
     /// What each face (font, index) is, for drawing it from outlines.
     face_kinds: FxHashMap<(u64, u32), windfoil::FaceKind>,
+    /// Variation coordinates (`coords_key -> coords`) recorded for outlined glyphs so rare CPU
+    /// readers can re-extract a single glyph on demand after `OutlineBacking::Gpu` drops CPU texels.
+    outline_coords: FxHashMap<u64, Box<[i16]>>,
     /// Masks kept across launches (`mask_cache`).
     masks: mask_cache::Masks,
     /// Monotonic per-instance identifier for scoping lent `font_epoch()` values.

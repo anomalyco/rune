@@ -201,6 +201,15 @@ impl Atlas {
         for (page, key) in queued { self.queue(page, key); }
     }
 
+    /// Invalidates outline records for re-upload, forgetting GPU-filled outline masks if
+    /// GPU-backed storage had already dropped CPU texels and reset the store.
+    #[doc(hidden)]
+    pub fn invalidate_outlines(&mut self) {
+        if self.outlines.invalidate() {
+            self.forget_outline_masks();
+        }
+    }
+
     /// Drops every mask an outline record filled: the outline store started again, so their
     /// records are gone. Their texels stay until their shelves are reused.
     pub(crate) fn forget_outline_masks(&mut self) {
@@ -225,7 +234,7 @@ impl Atlas {
     /// coverage per pixel) as well as GPU-filled Windfoil masks (`Residency::Pending` /
     /// `Residency::Filled`) and direct outline quads.
     #[doc(hidden)]
-    pub fn copy_glyph_mask(&self, quad: &GlyphQuad, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+    pub(crate) fn outline_fill_for_quad(&self, quad: &GlyphQuad) -> Option<(Fill, [u32; 2], u32, u32, bool, u32, usize)> {
         if quad.color != 0 {
             return None;
         }
@@ -245,7 +254,10 @@ impl Atlas {
                 pen: [if lcd { (o.pen[0] - quad.rect[0]) * 3.0 } else { o.pen[0] - quad.rect[0] }, o.pen[1] - quad.rect[1]],
                 coverage: o.coverage,
             };
-            return self.fill_grayscale_mask(&fill, [0, 0], if lcd { w * 3 } else { w }, h, lcd, w, need, out);
+            return Some((fill, [0, 0], if lcd { w * 3 } else { w }, h, lcd, w, need));
+        }
+        if !self.outline_fills {
+            return None;
         }
         let page = quad.atlas_page();
         let [uxf, uyf] = quad.atlas_uv();
@@ -253,15 +265,36 @@ impl Atlas {
             return None;
         }
         let (ux, uy) = (uxf as u32, uyf as u32);
-        if self.outline_fills
-            && let Some((g, fill)) = self.map.values().find_map(|r| match *r {
-                Residency::Pending(g, fill) | Residency::Filled(g, fill)
-                    if usize::from(g.page) == page && u32::from(g.x) == ux && u32::from(g.y) == uy => Some((g, fill)),
-                _ => None,
-            })
-        {
-            return self.fill_grayscale_mask(&fill, [u32::from(g.x), u32::from(g.y)], u32::from(g.w), u32::from(g.h), g.lcd, w, need, out);
+        let (g, fill) = self.map.values().find_map(|r| match *r {
+            Residency::Pending(g, fill) | Residency::Filled(g, fill)
+                if usize::from(g.page) == page && u32::from(g.x) == ux && u32::from(g.y) == uy => Some((g, fill)),
+            _ => None,
+        })?;
+        Some((fill, [u32::from(g.x), u32::from(g.y)], u32::from(g.w), u32::from(g.h), g.lcd, w, need))
+    }
+
+    pub fn copy_glyph_mask(&self, quad: &GlyphQuad, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        if quad.color != 0 {
+            return None;
         }
+        if let Some((fill, at, raw_w, h, lcd, w, need)) = self.outline_fill_for_quad(quad) {
+            if !self.outlines.has_cpu_record(fill.record, fill.hint) {
+                return None;
+            }
+            return self.fill_grayscale_mask(&fill, at, raw_w, h, lcd, w, need, out);
+        }
+        let w = quad.rect[2].round() as u32;
+        let h = quad.rect[3].round() as u32;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let need = (w as usize).checked_mul(h as usize)?;
+        let page = quad.atlas_page();
+        let [uxf, uyf] = quad.atlas_uv();
+        if uxf < 0.0 || uyf < 0.0 {
+            return None;
+        }
+        let (ux, uy) = (uxf as u32, uyf as u32);
         let src_w = if quad.lcd { w.checked_mul(3)? } else { w };
         if ux.checked_add(src_w)? > ATLAS_SIZE {
             return None;

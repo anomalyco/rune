@@ -440,6 +440,11 @@ impl TextSystem {
         self.masks.fonts.entry(face.font.data.id()).or_insert_with(|| (face.font.data.clone(), None));
     }
 
+    /// Returns the font blob previously recorded for `font_id`, if any.
+    pub(crate) fn mask_font_blob(&self, font_id: u64) -> Option<&parley::fontique::Blob<u8>> {
+        self.masks.fonts.get(&font_id).map(|(blob, _)| blob)
+    }
+
     /// `face`'s font's identity, worked out once.
     fn font_hash(&mut self, face: &Face) -> u64 {
         let entry = self.masks.fonts.entry(face.font.data.id()).or_insert_with(|| (face.font.data.clone(), None));
@@ -525,9 +530,27 @@ impl TextSystem {
             let Some(bytes) = self.atlas.copy_mask_bytes(usize::from(g.page), u32::from(g.x) + 1, u32::from(g.y) + 1, px, px) else { continue };
             icons.push((stable, Item::Bytes(Mask { w: px, h: px, left: 0, top: 0, lcd: false, color: false }, bytes)));
         }
-        let store = (!fills.is_empty()).then(|| outline::OutlineStore::from_texels(self.atlas.outlines.used_texels().to_vec()));
+        let (store, rebuild) = if fills.is_empty() {
+            (None, None)
+        } else if self.atlas.outlines.has_full_cpu_texels() {
+            (Some(outline::OutlineStore::from_texels(self.atlas.outlines.used_texels().to_vec())), None)
+        } else {
+            let mut wanted = rune_core::HashSet::default();
+            let mut hints = FxHashMap::default();
+            for q in &fills {
+                wanted.insert(q.fill.record);
+                if q.fill.hint != 0
+                    && !hints.contains_key(&q.fill.hint)
+                    && let Some(bits) = self.atlas.outlines.hint_bits_for_record(q.fill.hint)
+                {
+                    hints.insert(q.fill.hint, bits);
+                }
+            }
+            let records = self.atlas.outlines.collect_keys_for_records(&wanted);
+            (None, Some(OutlineRebuild { records, hints, coords: self.outline_coords.clone() }))
+        };
         let fonts = self.masks.fonts.iter().map(|(&id, (blob, hash))| (id, (blob.clone(), *hash))).collect();
-        Snapshot { stamp, items, icons, fills, store, fonts, earlier: self.masks.offered.clone() }
+        Snapshot { stamp, items, icons, fills, store, rebuild, fonts, earlier: self.masks.offered.clone() }
     }
 }
 
@@ -542,6 +565,14 @@ enum Item {
     Fill(Mask, usize),
 }
 
+/// Compact metadata captured when `OutlineBacking::Gpu` has dropped CPU texels so the background
+/// mask-cache thread can re-extract only the unique records referenced by `Snapshot::fills`.
+struct OutlineRebuild {
+    records: FxHashMap<u32, outline::Key>,
+    hints: FxHashMap<u32, [u32; 11]>,
+    coords: FxHashMap<u64, Box<[i16]>>,
+}
+
 /// A write's inputs, owned, for its thread.
 struct Snapshot {
     stamp: u64,
@@ -549,6 +580,7 @@ struct Snapshot {
     icons: Vec<(StableKey, Item)>,
     fills: Vec<QueuedFill>,
     store: Option<outline::OutlineStore>,
+    rebuild: Option<OutlineRebuild>,
     fonts: FxHashMap<u64, (parley::fontique::Blob<u8>, Option<u64>)>,
     earlier: Option<Arc<MaskCache>>,
 }
@@ -556,7 +588,36 @@ struct Snapshot {
 impl Snapshot {
     /// The cache's bytes: the masks in use (the GPU's filled again here), then earlier ones not
     /// among them, until [`BUDGET`].
-    fn encode(self) -> Vec<u8> {
+    fn encode(mut self) -> Vec<u8> {
+        if self.store.is_none()
+            && let Some(rebuild) = self.rebuild.take()
+        {
+            let mut local = outline::OutlineStore::default();
+            let mut rec_map: FxHashMap<u32, u32> = FxHashMap::default();
+            let mut hint_map: FxHashMap<u32, u32> = FxHashMap::default();
+            for (old_hint, bits) in rebuild.hints {
+                let new_hint = local.push_hint_bits(bits);
+                if new_hint != 0 {
+                    hint_map.insert(old_hint, new_hint);
+                }
+            }
+            for (old_rec, key) in rebuild.records {
+                let Some((blob, _)) = self.fonts.get(&key.font) else { continue };
+                let Ok(font_ref) = skrifa::FontRef::from_index(blob.as_ref(), key.index) else { continue };
+                let coords: &[i16] = rebuild.coords.get(&key.coords).map_or(&[], |c| c.as_ref());
+                let hinting = outline::Hinting::from_key(key.hinted);
+                if let outline::Found::Outline(g) = local.glyph(key, || {
+                    outline::extract(&font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting)
+                }) {
+                    rec_map.insert(old_rec, g.record);
+                }
+            }
+            for q in &mut self.fills {
+                q.fill.record = rec_map.get(&q.fill.record).copied().unwrap_or(0);
+                q.fill.hint = if q.fill.hint != 0 { hint_map.get(&q.fill.hint).copied().unwrap_or(0) } else { 0 };
+            }
+            self.store = Some(local);
+        }
         let mut filled: Vec<Vec<u8>> = vec![Vec::new(); self.fills.len()];
         if let Some(store) = &self.store {
             for group in outline::share_rows(&self.fills) {
@@ -587,7 +648,7 @@ impl Snapshot {
             match item {
                 Item::Blank => add(stable, None, &[], &mut table, &mut data),
                 Item::Bytes(m, bytes) => add(stable, Some(*m), bytes, &mut table, &mut data),
-                Item::Fill(m, i) => add(stable, Some(*m), &filled[*i], &mut table, &mut data),
+                Item::Fill(m, i) => if filled[*i].len() == (m.w as usize).saturating_mul(m.h as usize) { add(stable, Some(*m), &filled[*i], &mut table, &mut data); },
             }
         }
         for (key, item) in &self.icons {

@@ -514,6 +514,9 @@ impl Atlas {
                 for page in 0..self.page_count() {
                     self.merge_sparse_into_cpu_page(page);
                 }
+                if self.outlines.set_backing(crate::outline::OutlineBacking::Cpu) {
+                    self.forget_outline_masks();
+                }
                 self.sync_gauge();
             }
         }

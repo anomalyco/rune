@@ -15,7 +15,18 @@ pub(super) const MIN_ROWS: u32 = 16;
 
 impl Renderer {
     pub(super) fn outline_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
-        Self::texture(device, "glyph outlines", wgpu::TextureFormat::Rgba32Uint, crate::text::outline::WIDTH, rows)
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("glyph outlines"),
+            size: wgpu::Extent3d { width: crate::text::outline::WIDTH, height: rows, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Uint,
+            // `COPY_SRC` enables GPU-to-GPU row copies on texture growth so `OutlineStore` can
+            // drop its retained CPU texel shadow after upload (`OutlineBacking::Gpu`).
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
     }
 
     /// Hands text's new outline records to the GPU, growing the texture first if they don't fit.
@@ -27,14 +38,26 @@ impl Renderer {
         // Rows past the device's limit start again next frame (`limit_rows`); none go up.
         if store.rows() > max_rows { store.clear_dirty(); return; }
         if store.rows() > outlines.height() {
-            *outlines = Self::outline_texture(device, store.rows().next_power_of_two().min(max_rows));
-            store.invalidate();
+            let new_rows = store.rows().next_power_of_two().min(max_rows);
+            let grown = Self::outline_texture(device, new_rows);
+            let old = std::mem::replace(outlines, grown);
+            if store.has_full_cpu_texels() {
+                store.invalidate();
+            } else {
+                let copy_rows = store.gpu_uploaded_rows().min(old.height());
+                if copy_rows > 0 {
+                    staging.copy_texture_rows(&old, outlines, copy_rows);
+                }
+            }
             self.rebind_all(device);
         }
         let variant::Uber::Windfoil { outlines, .. } = &self.uber else { return };
         store.drain_dirty_rects(|x, y, w, h, bytes| {
             staging.write_texture_rect(outlines, x, y, w, h, bytes);
         });
+        if store.backing() == crate::text::OutlineBacking::Cpu && store.has_records() {
+            store.set_backing(crate::text::OutlineBacking::Gpu);
+        }
     }
 
     /// Every bind group again, for a new shader or outline texture.

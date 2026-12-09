@@ -316,7 +316,7 @@ impl Atlas {
         self.resend_rows();
         self.resident_caches.clear();
         self.resident_cache_tiles.clear();
-        self.outlines.invalidate();
+        self.invalidate_outlines();
     }
 
     /// Marks the rows the shelves have placed glyphs in, and any explicit rows still pending, for

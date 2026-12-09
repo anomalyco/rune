@@ -293,6 +293,7 @@ impl TextSystem {
             paths: Default::default(),
             masks: Default::default(),
             face_kinds: Default::default(),
+            outline_coords: Default::default(),
             instance_id: next_instance_id(),
             isolated: false,
             system_fonts: None,
