@@ -2,10 +2,15 @@
 fn x11_feature_is_default_on_and_opt_out_drops_winit_x11_x11rb_and_linux_arboard() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
+    let transfer_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-transfer/Cargo.toml"
+    ))
+    .expect("read crates/rune-transfer/Cargo.toml");
 
     assert!(
-        rune_manifest.contains(r#"x11 = ["winit/x11", "dep:x11rb", "dep:arboard"]"#),
-        "rune must define x11 feature enabling winit/x11, dep:x11rb, and dep:arboard"
+        rune_manifest.contains(r#"x11 = ["winit/x11", "dep:x11rb", "rune-transfer/x11"]"#),
+        "rune must define x11 feature enabling winit/x11, dep:x11rb, and rune-transfer/x11"
     );
 
     let default_line = rune_manifest
@@ -35,10 +40,16 @@ fn x11_feature_is_default_on_and_opt_out_drops_winit_x11_x11rb_and_linux_arboard
         "x11rb must be optional so Wayland-only builds omit it"
     );
 
-    let linux_arboard_line = rune_manifest
+    assert!(
+        transfer_manifest.contains(r#"x11 = ["dep:x11rb", "dep:arboard"]"#),
+        "rune-transfer must define x11 feature enabling dep:x11rb and dep:arboard"
+    );
+    let linux_arboard_line = transfer_manifest
         .lines()
-        .find(|line| line.trim_start().starts_with("arboard = {") && line.contains("wayland-data-control"))
-        .expect("crates/rune/Cargo.toml must declare Linux arboard dependency");
+        .find(|line| {
+            line.trim_start().starts_with("arboard = {") && line.contains("wayland-data-control")
+        })
+        .expect("crates/rune-transfer/Cargo.toml must declare Linux arboard dependency");
     assert!(
         linux_arboard_line.contains("optional = true"),
         "Linux arboard must be optional so Wayland-only builds use wl-clipboard-rs alone"

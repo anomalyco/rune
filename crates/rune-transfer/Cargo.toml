@@ -49,7 +49,7 @@ objc2-app-kit = { workspace = true, features = ["std", "bitflags", "block2", "ob
 [target.'cfg(target_os = "ios")'.dependencies]
 block2 = { workspace = true }
 objc2 = { workspace = true }
-objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "NSData", "NSDate", "NSDictionary", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL", "NSValue"] }
+objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL", "NSValue"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 arboard = { version = "3.6", default-features = false, features = ["image-data"] }

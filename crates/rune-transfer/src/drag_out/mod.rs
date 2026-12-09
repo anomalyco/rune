@@ -1,10 +1,10 @@
 //! Dragging data out of a window into other apps: an OS drag source.
 //!
-//! An element marked [`crate::El::drag_out`] starts a system drag session once the pointer
+//! An element marked `El::drag_out` starts a system drag session once the pointer
 //! travels [`DRAG_THRESHOLD`] points from the press. The session carries a [`DragItem`] (file
 //! URLs, PNG data, plain text) and shows a [`DragImage`], by default a snapshot of the element
-//! as the window last drew it, starting exactly over the element. [`crate::El::on_drag_start`]
-//! and [`crate::El::on_drag_end`] bracket the session, so the app can style the source while
+//! as the window last drew it, starting exactly over the element. `El::on_drag_start`
+//! and `El::on_drag_end` bracket the session, so the app can style the source while
 //! it's dragged; [`DragOutcome`] says how the drop ended. Rune windows take no drops from their
 //! own app's drags unless [`DragItem::within_app`] says so, so a drag let go over the app ends
 //! [`DragOutcome::NotAccepted`] (or [`DragOutcome::Cancelled`] where the platform does not
@@ -36,7 +36,6 @@ pub mod promise;
 #[doc(hidden)]
 pub mod windows;
 #[cfg(target_os = "windows")]
-#[doc(hidden)]
 #[doc(hidden)]
 pub use windows::populate_data_object;
 #[cfg(target_os = "windows")]

@@ -8,6 +8,9 @@
 //! Copies and pastes can carry HTML and RTF beside the plain text ([`ClipboardContent`]).
 //! HTML read from the clipboard passes through [`sanitize_html`] on the worker; on macOS an
 //! RTF-only clipboard (TextEdit, Notes, Pages) is converted to HTML there too.
+//!
+//! On Android and on Wayland compositors without data-control (such as GNOME), the host (`rune`)
+//! registers narrow JNI / `wl_data_device` callbacks so seat and bridge ownership remain host-side.
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(test, not(target_arch = "wasm32")))]

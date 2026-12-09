@@ -49,7 +49,7 @@ static WINDOW_HOOKS: std::sync::OnceLock<WaylandWindowDeviceHooks> = std::sync::
 /// Registers the host's Wayland `wl_data_device` clipboard callbacks.
 #[doc(hidden)]
 pub fn register_window_device_hooks(hooks: WaylandWindowDeviceHooks) {
-    let _ = WINDOW_HOOKS.set(hooks);
+    WINDOW_HOOKS.set(hooks).ok();
 }
 
 pub(super) fn has_clipboard() -> bool {

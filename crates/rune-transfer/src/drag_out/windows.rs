@@ -222,6 +222,10 @@ fn custom_format(mime: &str) -> Option<u16> {
 
 /// Builds and populates the shell `IDataObject` with built-in formats (files, PNG, text) and any
 /// custom MIME entries from `DragItem::data`.
+///
+/// # Safety
+/// The caller must have initialized COM/OLE on the current thread (for example via
+/// `OleInitialize`) before calling this function.
 #[doc(hidden)]
 pub unsafe fn populate_data_object(item: &DragItem) -> Option<IDataObject> {
     // SAFETY: caller ensures COM/OLE is initialized on this thread; every HGLOBAL handed to

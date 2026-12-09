@@ -451,12 +451,16 @@ impl X11State {
                             .reply()
                             .ok()?;
                         self.conn.flush().ok();
-                        let (_, rx) = incr.as_mut().unwrap();
+                        let Some((_, rx)) = incr.as_mut() else {
+                            continue;
+                        };
                         match rx.push_chunk(&reply.value) {
                             IncrReceiveStep::NeedMore => {}
                             IncrReceiveStep::Complete => {
-                                let (ty, rx) = incr.take().unwrap();
-                                return Some((ty, rx.into_bytes()));
+                                if let Some((ty, rx)) = incr.take() {
+                                    return Some((ty, rx.into_bytes()));
+                                }
+                                return None;
                             }
                             IncrReceiveStep::TooLarge => return None,
                         }

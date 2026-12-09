@@ -17,7 +17,7 @@ static PRIMARY_HOOKS: OnceLock<PrimarySelectionHooks> = OnceLock::new();
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn register_primary_hooks(hooks: PrimarySelectionHooks) {
-    let _ = PRIMARY_HOOKS.set(hooks);
+    PRIMARY_HOOKS.set(hooks).ok();
 }
 
 /// Thin OS primary-selection board used by `rune`'s Linux `rune-primary` worker so `rune` does

@@ -14,12 +14,11 @@ mod start;
 pub(crate) use rune_transfer::drag_out::populate_data_object;
 #[cfg(target_os = "windows")]
 pub(crate) use rune_transfer::drag_out::windows_promise;
-pub(crate) use rune_transfer::drag_out::{
-    DRAG_THRESHOLD, DragEnds, DragOutStart, encode_png, past_threshold,
-};
 pub use rune_transfer::drag_out::{
-    DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile,
+    DRAG_THRESHOLD, DragImage, DragItem, DragOperation, DragOperations, DragOutcome,
+    MAX_CUSTOM_DATA_BYTES, MAX_CUSTOM_DATA_ENTRIES, PromisedFile,
 };
+pub(crate) use rune_transfer::drag_out::{DragEnds, DragOutStart, encode_png, past_threshold};
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use rune_transfer::drag_out::{

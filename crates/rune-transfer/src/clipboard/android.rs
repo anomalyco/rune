@@ -28,7 +28,7 @@ static HOOKS: OnceLock<AndroidClipboardHooks> = OnceLock::new();
 #[cfg(target_os = "android")]
 #[doc(hidden)]
 pub fn register_hooks(hooks: AndroidClipboardHooks) {
-    let _ = HOOKS.set(hooks);
+    HOOKS.set(hooks).ok();
 }
 
 #[cfg(target_os = "android")]

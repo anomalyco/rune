@@ -25,7 +25,7 @@ static WEB_FILE_OPS: OnceLock<WebFileOps> = OnceLock::new();
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)]
 pub fn register_ops(ops: WebFileOps) {
-    let _ = WEB_FILE_OPS.set(ops);
+    WEB_FILE_OPS.set(ops).ok();
 }
 
 /// A browser `File` that a paste or drop offered the focused field on the web, from
