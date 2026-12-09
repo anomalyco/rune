@@ -261,7 +261,7 @@ pub(super) struct WalkCache {
 impl WalkCache {
     pub(super) fn allows_focus_only(&self, view: SemanticView<'_>) -> bool {
         let nodes = view.nodes();
-        let is_input = |i| nodes.get(i).is_some_and(|n| n.input.is_some());
+        let is_input = |i: usize| nodes.get(i).is_some_and(|n| n.input.is_some());
         if self.prev_focused.is_some_and(is_input) || view.focused_index().is_some_and(is_input) {
             return false;
         }
