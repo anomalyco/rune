@@ -163,9 +163,20 @@ fn prepare_text(
         #[cfg(not(debug_assertions))]
         let _ = reason;
         t.cold.live = None;
+        t.cold.live_reflow = false;
         #[cfg(debug_assertions)]
         {
             t.cold.live_source = None;
+        }
+    }
+    if let Some(t) = text
+        && t.cold.live_reflow
+        && let Some(live) = t.cold.live.clone()
+    {
+        let cur = live.get();
+        if t.source_text() != &*cur {
+            t.replace_content(cur.to_string());
+            t.remap_inline_boxes_for_live();
         }
     }
     if let Some(t) = text && t.redacted {
@@ -191,6 +202,7 @@ fn prepare_text(
                     rare.line_layouts.clear();
                     rare.advance_in = None;
                     rare.live = None;
+                    rare.live_reflow = false;
                 }
             }
         }

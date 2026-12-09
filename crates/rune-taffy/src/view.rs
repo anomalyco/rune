@@ -178,6 +178,7 @@ where
     pub(crate) measure_leaf: F,
     pub(crate) in_whole_rows_col: bool,
     pub(crate) container_ctx: Option<ContainerCtx>,
+    pub(crate) computed_nodes: usize,
 }
 
 impl<F> LayoutStoreView<'_, F>
@@ -225,6 +226,7 @@ where
         }
 
         let mut out = compute_cached_layout(self, node_id, inputs, |view, node_id, inputs| {
+            view.computed_nodes += 1;
             let idx = u64::from(node_id) as usize;
             let s = &view.store.slots[idx];
             let (display_mode, has_children, whole_col) =

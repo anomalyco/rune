@@ -66,8 +66,9 @@ impl Linear {
 
 mod sealed { pub trait Sealed {} }
 
-/// Latest-wins text for a fixed layout box. Equal strings do not wake subscribers.
-/// Unlike numeric Live publication, text publication takes a short mutex and may allocate.
+/// Latest-wins text for a fixed (`El::live_text`) or reflowing (`El::live_text_reflow`) box.
+/// Equal strings do not wake subscribers. Unlike numeric `Live` publication, text publication
+/// takes a short mutex and may allocate.
 #[derive(Clone)]
 pub struct LiveText { text: Arc<Mutex<Arc<str>>>, #[doc(hidden)] pub source: Arc<Source> }
 impl std::fmt::Debug for LiveText {
@@ -77,15 +78,29 @@ impl std::fmt::Debug for LiveText {
 }
 impl LiveText {
     pub fn new(text: impl Into<Arc<str>>) -> Self {
-        Self { text: Arc::new(Mutex::new(text.into())), source: Source::new(0) }
+        let source = Source::new(0);
+        source.seq.store(KIND_SNAP, Ordering::Relaxed);
+        Self { text: Arc::new(Mutex::new(text.into())), source }
     }
     pub fn get(&self) -> Arc<str> { lock_unpoisoned(&self.text).clone() }
     pub fn set(&self, text: impl Into<Arc<str>>) -> bool {
-        let text = text.into();
+        self.write(text.into(), false)
+    }
+    /// Replaces the text without motion: an `El::live_text_reflow` binding lands its new layout
+    /// in the next frame instead of running its layout spring (and snaps an in-flight spring if
+    /// the previous write used [`Self::set`]). Plain fixed-box `El::live_text` bindings treat
+    /// this identically to [`Self::set`]. Equal strings do not wake subscribers once instant.
+    pub fn set_instant(&self, text: impl Into<Arc<str>>) -> bool {
+        self.write(text.into(), true)
+    }
+    fn write(&self, text: Arc<str>, instant: bool) -> bool {
+        let kind = if instant { KIND_SNAP } else { KIND_SET };
         {
             let mut current = lock_unpoisoned(&self.text);
-            if *current == text { return false; }
+            let same_kind = (self.source.seq.load(Ordering::Acquire) & KIND_MASK) == kind;
+            if *current == text && (!instant || same_kind) { return false; }
             *current = text;
+            self.source.bump_seq(kind);
             self.source.value.fetch_add(1, Ordering::Release);
         }
         self.source.notify();
@@ -96,10 +111,19 @@ impl LiveText {
     pub fn is_dirty(&self, seen: Option<u128>) -> bool { seen != Some(self.source.value.load(Ordering::Acquire)) }
     #[doc(hidden)]
     pub fn read(&self, seen: &mut Option<u128>) -> Option<Arc<str>> {
+        self.read_mode(seen).map(|(text, _)| text)
+    }
+    /// Reads the latest text when dirty alongside whether a reflowing binding should land
+    /// immediately (`true` on initial attach or after [`Self::set_instant`]).
+    #[doc(hidden)]
+    pub fn read_mode(&self, seen: &mut Option<u128>) -> Option<(Arc<str>, bool)> {
         if *seen == Some(self.source.value.load(Ordering::Acquire)) { return None; }
+        let initial = seen.is_none();
         let text = lock_unpoisoned(&self.text);
-        *seen = Some(self.source.value.load(Ordering::Acquire));
-        Some(text.clone())
+        let rev = self.source.value.load(Ordering::Acquire);
+        let instant = initial || (self.source.seq.load(Ordering::Acquire) & KIND_MASK) == KIND_SNAP;
+        *seen = Some(rev);
+        Some((text.clone(), instant))
     }
 }
 

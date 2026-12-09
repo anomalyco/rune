@@ -216,6 +216,7 @@ pub struct LayoutStore {
     mutated_slots: Vec<u32>,
     prev_live: usize,
     visited_existing: usize,
+    last_computed: usize,
 }
 
 impl LayoutStore {
@@ -237,6 +238,7 @@ impl LayoutStore {
             mutated_slots: Vec::new(),
             prev_live: 0,
             visited_existing: 0,
+            last_computed: 0,
         }
     }
 
@@ -585,6 +587,19 @@ impl LayoutStore {
         }
     }
 
+    /// Number of cache-miss node layout evaluations executed by the most recent
+    /// [`Self::compute_layout`] or [`Self::compute_subtree_layout`] call.
+    #[inline]
+    pub fn last_computed_nodes(&self) -> usize {
+        self.last_computed
+    }
+
+    /// Whether [`Self::compute_subtree_layout`] preserves `subroot`'s location inside its parent.
+    #[inline]
+    pub const fn supports_subtree_layout(&self) -> bool {
+        true
+    }
+
     pub fn compute_layout<F>(&mut self, root: SlotId, available_space: Size<AvailableSpace>, measure_leaf: F)
     where
         F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
@@ -594,8 +609,39 @@ impl LayoutStore {
             measure_leaf,
             in_whole_rows_col: false,
             container_ctx: None,
+            computed_nodes: 0,
         };
         compute_root_layout(&mut view, root.to_taffy(), available_space);
+        self.last_computed = view.computed_nodes;
+    }
+
+    /// Recomputes layout rooted at an interior node whose border-box size is already fixed by its
+    /// definite style, preserving its parent-space `(x, y)` origin.
+    pub fn compute_subtree_layout<F>(
+        &mut self,
+        subroot: SlotId,
+        available_space: Size<AvailableSpace>,
+        measure_leaf: F,
+    ) where
+        F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
+    {
+        let (orig_x, orig_y) = {
+            let b = self.slots[subroot.0 as usize].box_layout;
+            (b.x, b.y)
+        };
+        let mut view = LayoutStoreView {
+            store: self,
+            measure_leaf,
+            in_whole_rows_col: false,
+            container_ctx: None,
+            computed_nodes: 0,
+        };
+        compute_root_layout(&mut view, subroot.to_taffy(), available_space);
+        let computed = view.computed_nodes;
+        let slot = &mut self.slots[subroot.0 as usize];
+        slot.box_layout.x = orig_x;
+        slot.box_layout.y = orig_y;
+        self.last_computed = computed;
     }
 
     pub fn storage_stats(&self) -> StorageStats {
