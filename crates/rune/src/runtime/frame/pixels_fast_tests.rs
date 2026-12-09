@@ -196,8 +196,8 @@ fn pixels_only_same_size_update_skips_build_and_updates_cpu_and_gpu_uploads() {
             .instances
             .iter()
             .find(|q| q.params[1] == KIND_IMAGE && q.rect[0] == 200.0)
-            .copied(),
-        Some(steady_inst),
+            .map(bytemuck::bytes_of),
+        Some(bytemuck::bytes_of(&steady_inst)),
     );
 }
 
