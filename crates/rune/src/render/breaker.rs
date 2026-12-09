@@ -179,7 +179,10 @@ impl Renderer {
             }
         }
         if let Some(cache) = &mut self.layers.element_shaders {
-            settled |= cache.poll_checks();
+            #[cfg(target_arch = "wasm32")]
+            { settled |= cache.poll_checks(); }
+            #[cfg(not(target_arch = "wasm32"))]
+            { settled |= cache.poll_worker(&mut self.element_shader_worker); }
         }
         settled
     }

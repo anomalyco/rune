@@ -197,6 +197,7 @@ impl Renderer {
             pinned: None,
             pinned_extra: Vec::new(),
             pinned_building: variant::PinnedState::default(),
+            element_shader_worker: Default::default(),
             kinds: Vec::new(),
             lcd_frame: false,
             frame_wake: None,

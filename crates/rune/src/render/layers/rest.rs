@@ -371,6 +371,7 @@ impl Renderer {
         self.layers.additive = None;
         self.layers.blur = None;
         self.layers.element_shaders = None;
+        self.element_shader_worker.cancel_pending();
         self.layers.mask = None;
         self.layers.motion_blur = None;
         self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);

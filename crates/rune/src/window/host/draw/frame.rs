@@ -738,8 +738,8 @@ impl FrameHost for WindowFrame<'_> {
         // A poll asking for the next frame (`wake_after(Duration::ZERO)`) keeps a running display
         // link going; without one its timer waits a frame in `wake_deadline`.
         let next_tick = l.next_tick(now).filter(|_| !self.state.hidden);
-        let surfaces_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.surfaces_pending());
-        let rests = !self.state.hidden && !surfaces_pending && !(self.host.trace.is_some() && self.host.args.frames.is_some());
+        let async_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending());
+        let rests = !self.state.hidden && !async_pending && !(self.host.trace.is_some() && self.host.args.frames.is_some());
         self.host.idle = Presented::settle_core(
             &mut l.presented,
             self.host.app.rt(),

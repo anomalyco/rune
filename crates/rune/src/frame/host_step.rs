@@ -633,6 +633,7 @@ pub(crate) fn prepare_gpu_resources_with(
     before_surfaces(renderer, rt);
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
     renderer.set_element_shaders(rt.element_shaders());
+    renderer.set_sync_element_shaders(rt.has_pending_frame_captures());
     renderer.set_layer_masks(rt.layer_masks());
     renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
     if async_surfaces {

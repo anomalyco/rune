@@ -233,7 +233,9 @@ impl Renderer {
         let prev_masks = std::mem::take(&mut self.layers.pending_masks);
         let prev_motion_blurs = std::mem::take(&mut self.layers.pending_motion_blurs);
         let prev_lcd = self.lcd_frame;
+        let prev_sync = self.layers.sync_element_shaders;
 
+        self.layers.sync_element_shaders = true;
         self.set_srgb_blend(capture.srgb_blend);
         self.set_fade_stops(capture.fade_stops);
         self.set_element_shaders(&capture.element_shaders);
@@ -287,6 +289,7 @@ impl Renderer {
         self.layers.pending_masks = prev_masks;
         self.layers.pending_motion_blurs = prev_motion_blurs;
         self.lcd_frame = prev_lcd;
+        self.layers.sync_element_shaders = prev_sync;
         self.uploads.forget_instances();
 
         readback
