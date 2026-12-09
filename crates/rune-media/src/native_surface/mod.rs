@@ -9,6 +9,10 @@ mod completion_tests;
 mod dmabuf_barrier;
 #[cfg(test)]
 mod dmabuf_barrier_tests;
+#[cfg(any(target_os = "linux", test))]
+mod dmabuf_format;
+#[cfg(test)]
+mod dmabuf_format_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod gpu_tests;
@@ -421,11 +425,13 @@ impl NativeSurface {
         if size.contains(&0) || size.iter().any(|v| *v > 16384) {
             return Err("video size must be 1..16384".into());
         }
+        let format = frame.format();
+        let color = frame.color();
         self.replace(Frame {
             id: frame_id,
             size,
-            format: Format::Bgra,
-            color: ColorInfo::default(),
+            format,
+            color,
             orient: Orient::UP,
             source: Source::Dmabuf(frame),
         });
