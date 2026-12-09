@@ -34,7 +34,6 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use crate::CliError;
-use crate::args::PreviewArgs;
 use crate::git_rev;
 
 pub use bundle::{
