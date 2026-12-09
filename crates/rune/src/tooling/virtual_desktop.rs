@@ -277,7 +277,7 @@ impl Desk {
             let m = &self.members[i];
             let (ox, oy) = self.origin_pt(i);
             let f = m.frame();
-            m.visible() && !m.click_through() && x >= ox && y >= oy && x < ox + f[2] && y < oy + f[3]
+            m.visible() && !m.click_through() && m.opacity() > 0.0 && x >= ox && y >= oy && x < ox + f[2] && y < oy + f[3]
         })
     }
 
@@ -682,12 +682,13 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             let slot = slots[i].as_ref().unwrap();
             m.render(&gpu, slot, px, step, update_ms, frame_start).map_err(StartError::Headless)?;
             let (ox, oy) = desk.origin_px(i);
+            let window_opacity = desk.members[i].opacity(); if window_opacity <= 0.0 { continue; }
             let (sigma, offset, opacity) = if key == Some(i) { KEY_SHADOW } else { SHADOW };
             slot.write(&gpu.queue, Uniform {
                 origin: [ox, oy], size: [px.0 as f32, px.1 as f32], out_size: [wp as f32, hp as f32],
                 shadow_offset: [0.0, offset * scale], mask_size: [slot.mask.0 as f32, slot.mask.1 as f32],
                 radius: desk.members[i].radius() * scale, pad: slot.pad as f32, sigma: sigma * scale / DOWN as f32,
-                opacity, _unused: [0.0; 2],
+                opacity: opacity * window_opacity, window_opacity, _unused: 0.0,
             });
             drawn.push((i, desk.members[i].shadow(), desk.members[i].srgb_blend()));
         }

@@ -116,6 +116,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         if let Some(w) = self.shown_win() {
             crate::platform::win32::apply_window_styles(&w.window, &self.windows_window);
+            self.reapply_win32_opacity();
         }
         #[cfg(target_os = "macos")]
         if let Some(w) = self.shown_win() {

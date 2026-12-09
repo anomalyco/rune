@@ -56,6 +56,7 @@ impl Host {
                     WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
                     WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
                     WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
+                    WakeEvent::Opacity(_, req) => self.set_window_opacity_immediate(req),
 
                     _ => {}
                 },
@@ -104,9 +105,10 @@ impl Host {
                 }
             }
             WakeEvent::Live(_) => {
-                if (self.app.rt().live_pending() || self.app.rt().text.async_fallbacks_ready())
-                    && self.win.as_ref().is_some_and(|_| self.life.uncovered())
-                {
+                let opacity_wake = self.handle_opacity_live_wake();
+                let rt_wake = (self.app.rt().live_pending() || self.app.rt().text.async_fallbacks_ready())
+                    && self.life.uncovered();
+                if (opacity_wake || rt_wake) && self.win.is_some() {
                     self.reset_frame_hold();
                     if let Some(w) = self.win.as_ref() { w.request_redraw(); }
                 }
@@ -131,6 +133,8 @@ impl Host {
             WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
             WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
             WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
+            WakeEvent::Opacity(_, req) => self.queue_opacity_request(req),
+            WakeEvent::BindOpacity(_, bound) => self.bind_window_opacity(*bound),
 
             WakeEvent::Frame(_, mut request) => {
                 let rt = self.app.rt_mut();

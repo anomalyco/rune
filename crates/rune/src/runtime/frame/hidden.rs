@@ -11,7 +11,7 @@ impl RuntimeCore {
     pub(crate) fn app_wake(&mut self, app: &mut dyn AppDriver) -> Option<bool> {
         if !self.rests_but_motion() { return None; }
         let stale = self.poll_alone(app);
-        let frame = stale || self.stale() || self.host.window_frame.is_some()
+        let frame = stale || self.stale() || self.host.window_frame.is_some() || self.host.window_opacity.is_some()
             || self.frame.pending.has_immediate_wake(self.clock)
             || self.commit.virtual_fill.resuming(self.clock)
             || self.commit.virtual_items.fill_resuming(self.clock);

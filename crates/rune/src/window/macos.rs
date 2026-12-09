@@ -70,7 +70,6 @@ mod live {
     use crate::window::chrome::{mac, sync_platform_core};
     use crate::window::handle::native_window_number;
     use crate::window::host::Host;
-    use crate::window::host::stepping::FrameMove;
     use crate::window::state::{FirstFrame, RestEvent, rest};
     use crate::window::surface::{
         Backoff, BackoffEvent, FRAME_LATENCY, HiddenDrawable, HiddenPace, LaunchDrawables,
@@ -303,6 +302,7 @@ mod live {
             });
             self.sync_window_backdrop(false);
             self.sync_keep_awake();
+            self.sync_window_opacity_on_create();
             self.apply_placement(event_loop);
             if visible
                 && let Some(w) = &mut self.win
@@ -654,6 +654,7 @@ mod live {
                 self.hidden,
             );
             self.host.app.inspect_frame();
+            let window_moving = self.host.window_motion_moving();
             let Some(l) = self.host.win.as_mut() else { return };
             let next_tick = l.next_tick(now).filter(|_| !self.hidden);
             let trace_frames = self.host.trace.is_some() && self.host.args.frames.is_some();
@@ -662,7 +663,7 @@ mod live {
                 &mut l.presented,
                 self.host.app.rt(),
                 &l.config,
-                info.animating || FrameMove::moving(&self.host.frame_move),
+                info.animating || window_moving,
                 next_tick,
                 rests,
                 false,
@@ -684,17 +685,8 @@ mod live {
                 }
             }
             self.host.meter.set_pacing(l.pacing_state(pacing == MacCpuPacing::Backoff));
-            if !self.hidden
-                && !self.resizing
-                && self.host.app.rt().host.window_frame.is_some()
-            {
-                let shown = if self.host.app.rt_mut().host.fit.take_held() {
-                    0.0
-                } else {
-                    crate::frame::clock::RESUME_STEP
-                };
-                let start = self.host.frame_secs(now) - shown;
-                self.host.take_frame_request(start, true);
+            if !self.hidden && !self.resizing {
+                self.host.latch_post_frame_requests(now);
             }
         }
     }

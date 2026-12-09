@@ -25,7 +25,6 @@ use crate::time::Instant;
 use crate::window::chrome::{self, sync_platform_core};
 use crate::window::handle::native_window_number;
 use crate::window::host::Host;
-use crate::window::host::stepping::FrameMove;
 use crate::window::state::FirstFrame;
 use crate::window::surface::{
     Backoff, BackoffEvent, FRAME_LATENCY, HiddenPace, LoopFrame, Native, Presented, Redraw,
@@ -219,6 +218,7 @@ impl Host {
             redraw: std::cell::Cell::new(Redraw::Idle),
         });
         self.sync_keep_awake();
+        self.sync_window_opacity_on_create();
         self.apply_placement(event_loop);
         if !self.announce_created(false) { return Ok(()); }
         if let Some(w) = self.win.as_mut() {
@@ -651,6 +651,7 @@ impl FrameHost for CpuWindowFrame<'_> {
         self.host.frame_reports.set_cache_counts(self.host.app.rt().cache_counts());
         self.host.frame_reports.drawn_with_present(self.encoded, self.encoded, None, now, info.update_ms, false);
         self.host.app.inspect_frame();
+        let window_moving = self.host.window_motion_moving();
         let Some(l) = self.host.win.as_mut() else { return };
         let next_tick = l.next_tick(now).filter(|_| !self.hidden);
         let surfaces_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.surfaces_pending());
@@ -658,7 +659,7 @@ impl FrameHost for CpuWindowFrame<'_> {
             &mut l.presented,
             self.host.app.rt(),
             &l.config,
-            info.animating || FrameMove::moving(&self.host.frame_move),
+            info.animating || window_moving,
             next_tick,
             !self.hidden && !surfaces_pending,
             false,
@@ -671,6 +672,9 @@ impl FrameHost for CpuWindowFrame<'_> {
         } else {
             l.stop_pacing();
             self.host.meter.set_pacing(l.pacing_state(false));
+        }
+        if !self.hidden && !self.resizing {
+            self.host.latch_post_frame_requests(now);
         }
     }
 }

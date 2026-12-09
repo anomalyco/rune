@@ -102,7 +102,10 @@ impl Host {
             WindowEvent::Resized(size) => size.width == 0 || size.height == 0,
             _ => false,
         };
-        if stops { self.land_frame(); }
+        if stops {
+            self.land_frame();
+            if matches!(event, WindowEvent::Occluded(true)) { self.land_opacity_if_occluded(); } else { self.land_opacity(); }
+        }
         // Minimised on Windows, where no occlusion event need say so.
         if matches!(event, WindowEvent::Resized(size) if size.width == 0 || size.height == 0) { self.rest_step(RestEvent::Unseen); }
         if let WindowEvent::Occluded(occluded) = &event {

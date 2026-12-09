@@ -69,6 +69,8 @@ pub(crate) struct HostState {
     pub(crate) window_resting: bool,
     /// A frame change for the window (`Tx::resize_window`), with its spring resolved.
     pub(crate) window_frame: Option<crate::window::frame::FrameRequest>,
+    /// A whole-window opacity change (`Tx::set_window_opacity` / `WindowHandle::set_opacity`).
+    pub(crate) window_opacity: Option<crate::window::opacity::OpacityRequest>,
     /// Key of the window hosting this runtime (`Cx::window_key`, `Tx::window_key`).
     pub(in crate::runtime) window_key: Option<Rc<str>>,
     /// The window's title (`Tx::set_title`), from `AppSpec`'s.
@@ -294,6 +296,7 @@ impl HostState {
             press_activation: crate::input::press_activation::WindowFocusActivation::Unfocused,
             window_resting: false,
             window_frame: None,
+            window_opacity: None,
             window_key: None,
             window_title: Default::default(),
             window_color_scheme: None,

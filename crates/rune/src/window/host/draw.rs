@@ -8,7 +8,6 @@ use super::render::{
     FrameProfile, PreparedWindowFrame, open_trace_if_needed, prepare_window_render,
     record_trace_frame, render_window_frame, submit_and_present_window,
 };
-use super::stepping::FrameMove;
 use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{
@@ -175,6 +174,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         if shown && self.life.covered() && !l.minimized() { l.covered_draw = l.covered_draw.step(CoveredDrawEvent::Asked(crate::time::now())); }
         self.land_frame();
+        self.land_opacity_if_occluded();
         if shown {
             self.app.set_live_visible(false);
             self.app.covered_wake();

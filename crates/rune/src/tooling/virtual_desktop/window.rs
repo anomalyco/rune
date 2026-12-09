@@ -43,6 +43,7 @@ pub(crate) trait Member {
     fn enable_key_warnings(&mut self) {}
     fn run_on_ready(&mut self) -> bool { false }
     fn click_through(&self) -> bool;
+    fn opacity(&self) -> f32 { 1.0 }
     fn on_top(&self) -> bool;
     /// Corner radius in points.
     fn radius(&self) -> f32;
@@ -301,6 +302,7 @@ pub(crate) struct Window {
     visible: [f32; 4],
     limits: ((f32, f32), Option<(f32, f32)>),
     frame_anim: Option<crate::window::frame::FrameAnim>,
+    opacity: crate::window::opacity::WindowOpacity,
     idle: bool,
     virtual_t: f64,
     shadow: bool,
@@ -453,6 +455,7 @@ impl Window {
             visible: [0.0, 0.0, 1920.0, 1080.0],
             limits,
             frame_anim: None,
+            opacity: crate::window::opacity::WindowOpacity::new(),
             idle: true,
             virtual_t: 0.0,
             shadow: native.shadow != Some(false),
@@ -569,6 +572,7 @@ impl Window {
         {
             h.set_keep_awake_state(keep_awake);
         }
+        self.take_desktop_opacity(start);
         let rt = self.app.rt_mut();
         rt.host.fit.take_held();
         let Some(request) = rt.host.window_frame.take() else { return };
@@ -594,6 +598,17 @@ impl Window {
             self.frame,
             to,
         ));
+    }
+
+    fn take_desktop_opacity(&mut self, start: f64) {
+        let rt = self.app.rt_mut();
+        let (Some(request), reduced) = (rt.host.window_opacity.take(), rt.reduced_motion) else { return };
+        self.opacity.set(request, start, reduced, self.life.shown());
+        if let Some(h) = &self.handle { h.set_opacity_state(self.opacity.current()); }
+    }
+    fn step_desktop_opacity(&mut self) {
+        let reduced = self.app.rt().reduced_motion;
+        if let (Some(a), Some(h)) = (self.opacity.step(self.virtual_t, reduced, self.life.shown()), &self.handle) { h.set_opacity_state(a); }
     }
 
     fn step_desktop_frame(&mut self, scale: f32) {

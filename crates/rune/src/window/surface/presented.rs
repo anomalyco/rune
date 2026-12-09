@@ -66,7 +66,7 @@ impl Presented {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn settle_core(this: &mut Option<Self>, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration,
         moving: bool, next_tick: Option<crate::time::Instant>, rests: bool, composed: bool) -> bool {
-        let idle = !(moving || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.host.window_frame.is_some()
+        let idle = !(moving || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.host.window_frame.is_some() || rt.host.window_opacity.is_some()
             || rt.has_pending_frame_captures()
             || rt.has_pending_subtree_captures()
             || rt.has_pending_after_presented()
@@ -118,7 +118,7 @@ impl Presented {
 
     pub(crate) fn unchanged_core(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, animating: bool,
         next_tick: Option<crate::time::Instant>) -> bool {
-        self.valid && !animating && !rt.has_pending_input() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && rt.host.window_frame.is_none()
+        self.valid && !animating && !rt.has_pending_input() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && rt.host.window_frame.is_none() && rt.host.window_opacity.is_none()
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()
             && !rt.has_pending_after_presented()

@@ -27,6 +27,7 @@ mod hide_now;
 pub(crate) mod jump_list;
 pub(crate) mod layered;
 pub(crate) mod occlusion;
+pub(crate) mod opacity;
 mod placement;
 pub(crate) mod press_point;
 mod pointer;

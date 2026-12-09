@@ -155,6 +155,7 @@ impl Host {
                     self.app.set_live_visible(live);
                     self.placement_watch.mark_dirty();
                     self.sync_keep_awake();
+                    self.sync_window_opacity_on_show();
                 }
                 RevealEffect::KeepSystemCover => {
                     self.life.show_preserving_system_cover();
@@ -162,6 +163,7 @@ impl Host {
                     self.app.set_live_visible(false);
                     self.placement_watch.mark_dirty();
                     self.sync_keep_awake();
+                    self.sync_window_opacity_on_show();
                 }
                 RevealEffect::CancelTimerFrame => self.app.rt_mut().cancel_timer_frame(),
                 RevealEffect::Number => if let Some(w) = &self.win {

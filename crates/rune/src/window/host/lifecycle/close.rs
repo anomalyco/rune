@@ -420,6 +420,8 @@ impl Host {
         self.life.hide(crate::platform::reopen::stamp);
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         self.land_frame();
+        self.land_opacity();
+        self.sync_opacity_wake_visible(false);
         // Before the window can go: a hide need not report a blur. `about_to_wait` delivers it,
         // after any Fn change the monitor saw first.
         #[cfg(target_os = "macos")]

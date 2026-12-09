@@ -730,6 +730,7 @@ impl Host {
     pub(in crate::window) fn step_frame(&mut self, at: Instant) {
         let now = self.frame_secs(at);
         self.take_frame_request(now, true);
+        self.step_opacity(now, true);
         #[cfg(target_os = "macos")]
         {
             use crate::window::frame::snap_anchored;

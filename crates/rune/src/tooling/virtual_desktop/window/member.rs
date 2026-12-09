@@ -34,6 +34,7 @@ impl Member for Window {
         true
     }
     fn click_through(&self) -> bool { self.click_through }
+    fn opacity(&self) -> f32 { self.opacity.current() }
     fn on_top(&self) -> bool { self.on_top }
     fn radius(&self) -> f32 { self.radius }
     fn shadow(&self) -> bool { self.shadow }
@@ -112,6 +113,18 @@ impl Member for Window {
                     request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
                     rt.host.window_frame = Some(rt.host.window_frame.unwrap_or_default().merge(request));
                 }
+                WakeEvent::Opacity(_, r) => {
+                    let rt = self.app.rt_mut();
+                    rt.host.window_opacity = Some(crate::window::opacity::OpacityRequest::new(r.target, r.spring.filter(|_| !rt.reduced_motion)));
+                }
+                WakeEvent::BindOpacity(_, bound) => {
+                    let rt = self.app.rt_mut();
+                    let reduced = rt.reduced_motion;
+                    rt.host.window_opacity = None;
+                    #[cfg(not(target_arch = "wasm32"))] self.opacity.bind(*bound, t, reduced, self.life.shown(), None);
+                    #[cfg(target_arch = "wasm32")] self.opacity.bind(*bound, t, reduced, self.life.shown());
+                    if let Some(h) = &self.handle { h.set_opacity_state(self.opacity.current()); }
+                }
                 _ => {}
             }
         }
@@ -159,19 +172,23 @@ impl Member for Window {
     fn advance(&mut self, dt: f64) {
         self.virtual_t += dt;
         self.take_desktop_frame(self.virtual_t);
+        self.step_desktop_opacity();
         if !self.idle {
             let scale = self.app.rt().window_scale();
             self.step_desktop_frame(scale);
         }
         {
             let rt = self.app.rt_mut();
-            rt.host.window_resting = self.frame_anim.is_none() && rt.host.window_frame.is_none();
+            rt.host.window_resting = self.frame_anim.is_none() && rt.host.window_frame.is_none() && !self.opacity.is_animating() && rt.host.window_opacity.is_none();
         }
         let animating = self.app.frame(dt);
         if self.app.rt().host.window_frame.is_some() {
             let shown = if self.app.rt_mut().host.fit.take_held() { 0.0 } else { dt };
             self.take_desktop_frame(self.virtual_t - shown);
         } else {
+            if self.app.rt().host.window_opacity.is_some() {
+                self.take_desktop_opacity(self.virtual_t - dt);
+            }
             let rt = self.app.rt_mut();
             if let Some(anchor) = rt.host.window_resize_anchor.take() { self.resize_anchor = anchor; }
             if let Some(limits) = rt.host.window_size_limits.take() { self.limits = limits.as_tuple(); }
@@ -182,7 +199,7 @@ impl Member for Window {
                 h.set_keep_awake_state(keep_awake);
             }
         }
-        self.idle = !animating && self.frame_anim.is_none();
+        self.idle = !animating && self.frame_anim.is_none() && !self.opacity.is_animating();
     }
     fn focus(&mut self, focused: bool) { self.app.window_focus(focused); }
 

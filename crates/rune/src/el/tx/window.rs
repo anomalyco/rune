@@ -252,6 +252,17 @@ impl Tx {
         self.cold_mut().window_transparent = Some(transparent);
     }
 
+    /// Sets this window's opacity (`0.0..=1.0`) on this change's spring (`Tx::motion`, else
+    /// `Tx::color_motion`, else [`tok::motion::DEFAULT`](crate::tok::motion::DEFAULT));
+    /// `Tx::instant`, Reduce Motion, and [`Spring::NONE`](crate::Spring::NONE) land in one frame.
+    /// Clamps non-finite/`< 0.0`/`> 1.0` into `[0.0, 1.0]` (`NaN` -> `1.0`), clears any
+    /// [`WindowHandle::bind_opacity`](crate::WindowHandle::bind_opacity) (last call wins), and
+    /// passes pointer hits through at `0.0`. Applied on macOS (`NSWindow.alphaValue`), Windows
+    /// (`SetLayeredWindowAttributes`), and `--desktop`; ignored on Linux, mobile, overlays, and web.
+    pub fn set_window_opacity(&mut self, opacity: f32) {
+        self.cold_mut().window_opacity = Some(crate::window::opacity::clamp_opacity(opacity));
+    }
+
     /// Sets or clears this window's represented document path on macOS (`NSWindow.representedURL`),
     /// updating AppKit's titlebar proxy icon and path menu without performing filesystem I/O.
     /// Pass `None` (or an empty path) to clear the represented file. When the window opted into

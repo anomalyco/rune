@@ -637,6 +637,8 @@ impl Host {
             ime: Default::default(),
             wayland,
             frame_move: None,
+            opacity: super::super::opacity::WindowOpacity::new(),
+            opacity_zero_hittest: false,
             trace: None,
             trace_start: None,
             trace_frames: 0,

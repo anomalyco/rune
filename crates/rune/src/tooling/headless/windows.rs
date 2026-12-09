@@ -404,10 +404,7 @@ impl HostedWindow {
                     rt.set_viewport((w, h), scale);
                 }
                 WakeEvent::Zoom(_) => {}
-                WakeEvent::Focus(_) if self.life.shown() => {
-                    changes.front = true;
-                    changes.keys = true;
-                }
+                WakeEvent::Focus(_) if self.life.shown() => { changes.front = true; changes.keys = true; }
                 #[cfg(not(target_arch = "wasm32"))]
                 WakeEvent::Level(_, on) => self.on_top = on,
                 WakeEvent::ResizeAnchor(_, anchor) => {
@@ -415,6 +412,8 @@ impl HostedWindow {
                     self.app.rt_mut().host.set_resize_anchor(anchor);
                 }
                 WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
+                WakeEvent::Opacity(_, req) => if let Some(h) = &self.handle { h.set_opacity_state(req.target); },
+                WakeEvent::BindOpacity(_, b) => if let (Some(h), Some(v)) = (&self.handle, b.peek_f32()) { h.set_opacity_state(v); },
                 WakeEvent::Frame(_, mut request) => {
                     let rt = self.app.rt_mut();
                     request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);

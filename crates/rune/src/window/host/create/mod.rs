@@ -550,6 +550,7 @@ impl Host {
         self.sync_window_backdrop(false);
         self.sync_subpixel_order();
         self.sync_keep_awake();
+        self.sync_window_opacity_on_create();
         self.apply_placement(event_loop);
         #[cfg(target_os = "macos")]
         if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }

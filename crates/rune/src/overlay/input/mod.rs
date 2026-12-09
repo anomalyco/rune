@@ -104,6 +104,7 @@ pub(in crate::overlay) fn drop_window_requests(rt: &mut RuntimeCore) -> Option<(
     rt.ignore_minimize("an overlay");
     // Overlays size through `OverlayHandle::resize`, not `Tx::resize_window`.
     rt.host.window_frame = None;
+    rt.host.window_opacity = None;
     rt.host.window_size_limits = None;
     rt.host.overlay_fit.take()
 }

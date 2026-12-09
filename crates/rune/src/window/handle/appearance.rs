@@ -1,9 +1,24 @@
 //! Runtime window appearance setters on [`WindowHandle`] (color scheme, system backdrop, and
 //! surface transparency).
 
-use super::WindowHandle;
-#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::Ordering;
+
+use super::{NativeWindow, WindowHandle};
 use crate::window::WakeEvent;
+use crate::window::opacity::{OpacityRequest, clamp_opacity, decode_opacity_xor, encode_opacity_xor};
+
+/// Reads the current clamped opacity published on `native` (defaults to `1.0`).
+#[inline]
+pub(super) fn load_opacity(native: &NativeWindow) -> f32 {
+    decode_opacity_xor(native.opacity_xor.load(Ordering::Acquire))
+}
+
+/// Whether the native window should accept pointer hit-testing given `click_through`,
+/// `concealed`, and current `opacity` (exact `0.0` passes pointer input through).
+#[inline]
+pub(super) fn accepts_pointer_hittest_for(click_through: bool, concealed: bool, opacity: f32) -> bool {
+    super::accepts_pointer_hittest(click_through, concealed) && opacity > 0.0
+}
 
 impl WindowHandle {
     /// Overrides this window's native light or dark chrome at runtime, retained across native
@@ -94,5 +109,47 @@ impl WindowHandle {
         self.send(move |slot| WakeEvent::WindowTransparent(slot, transparent));
         #[cfg(target_arch = "wasm32")]
         let _ = transparent;
+    }
+
+    /// Sets whole-window opacity (`0.0..=1.0`) from outside a handler, retained across recreation.
+    /// `None` (or `Spring::NONE` / Reduce Motion) snaps at once; `Some(spring)` animates on the
+    /// display clock. Clamps non-finite/`< 0.0`/`> 1.0` into `[0.0, 1.0]` (`NaN` -> `1.0`), clears
+    /// any [`Self::bind_opacity`], and passes pointer hits through at `0.0` (respecting
+    /// [`Self::set_click_through`]). Applied on macOS (`NSWindow.alphaValue`), Windows
+    /// (`SetLayeredWindowAttributes`), and `--desktop`; ignored elsewhere. Thread-safe.
+    pub fn set_opacity(&self, opacity: f32, spring: Option<crate::Spring>) {
+        if self.is_closed() { return; }
+        let request = OpacityRequest::new(opacity, spring);
+        if request.spring.is_none() { self.set_opacity_state(request.target); }
+        self.send(move |slot| WakeEvent::Opacity(slot, request));
+    }
+
+    /// Binds whole-window opacity (`0.0..=1.0`) to a live value (`&Live<f32>` or
+    /// [`crate::live::Binding<f32>`]), stepped each display frame without rebuilding the view.
+    /// Clamps into `[0.0, 1.0]` (`NaN` -> `1.0`); snaps under Reduce Motion. Replaced by another
+    /// `bind_opacity` or cleared by [`Self::set_opacity`] / [`Tx::set_window_opacity`](crate::Tx::set_window_opacity).
+    pub fn bind_opacity(&self, value: impl Into<crate::live::Binding<f32>>) {
+        if self.is_closed() { return; }
+        let bound = crate::live::Bound::new(value, crate::live::Property::Opacity);
+        if let Some(initial) = bound.peek_f32() { self.set_opacity_state(clamp_opacity(initial)); }
+        self.send(move |slot| WakeEvent::BindOpacity(slot, Box::new(bound)));
+    }
+
+    /// Current clamped window opacity in `0.0..=1.0` (default `1.0`); independent of
+    /// [`Self::set_concealed`], which restores this value on reveal.
+    pub fn opacity(&self) -> f32 { load_opacity(&self.native) }
+
+    pub(crate) fn set_opacity_state(&self, opacity: f32) {
+        self.native.opacity_xor.store(encode_opacity_xor(opacity), Ordering::Release);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn reapply_win32_opacity(&self, window: &winit::window::Window) {
+        let opacity = self.opacity();
+        let was = self.native.opacity_layered.load(Ordering::Acquire);
+        if opacity >= 1.0 && !was { return; }
+        let keep = self.native.click_through.load(Ordering::Acquire) || self.native.concealed.load(Ordering::Acquire) || opacity <= 0.0;
+        let next = crate::platform::win32::opacity::apply_window_opacity(window, opacity, was, keep);
+        self.native.opacity_layered.store(next, Ordering::Release);
     }
 }
