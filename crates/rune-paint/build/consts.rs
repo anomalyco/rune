@@ -392,7 +392,12 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
     assert_eq!(require_location(bc_path, &bc_locs, "clip"), attr_clip);
     assert_eq!(require_location(bc_path, &bc_locs, "fade"), attr_fade);
     let bc_vs = wgsl_block(bc_path, &bc_code, "fn", "vs");
-    let bc_grow_caps = capture_once(bc_path, "backdrop_composite grow", &bc_vs, "i.rect.xy - vec2<f32>({}) + corner * (i.rect.zw + vec2<f32>({}));");
+    let bc_grow_caps = capture_once(
+        bc_path,
+        "backdrop_composite grow",
+        &bc_vs,
+        "var lo = i.rect.xy - vec2<f32>({}); var hi = lo + (i.rect.zw + vec2<f32>({}));",
+    );
     let (bc_grow, bc_grow_lit) = parse_f32(bc_path, "BACKDROP_COMPOSITE_GROW", bc_grow_caps[0]);
     let (bc_expand, _) = parse_f32(bc_path, "BACKDROP_COMPOSITE_GROW * 2", bc_grow_caps[1]);
     assert_eq!(bc_expand, bc_grow * 2.0, "{bc_path}: vertex grow and size expansion mismatch");
