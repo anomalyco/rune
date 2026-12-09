@@ -650,12 +650,12 @@ impl Drop for Host {
         self.notify_window_released();
         self.recover_wake.disconnect();
         self.terminal_loss.disconnect_wake();
-        self.terminal_loss.prepare_clean_gpu_drop(self.gpu.as_ref().map(|(g, _)| g));
-        // What a give-back left in flight on a device another window or overlay keeps gets one
-        // last poll without waiting, so finished work retires now.
-        if let Some(gpu) = self.retire.take_gpu().filter(|gpu| !gpu.is_lost()) {
+        // Drop the surface, compositor holds, readbacks, and renderers before polling any shared
+        // device still kept alive by another window or overlay so the window's last submission
+        // retires without blocking on the GPU or waiting for another window to submit.
+        self.release_gpu_for_drop(|gpu| {
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
-        }
+        });
     }
 }
 

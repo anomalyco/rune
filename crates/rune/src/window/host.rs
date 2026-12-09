@@ -214,6 +214,9 @@ pub(in crate::window) struct Host {
     /// What the GPU still has in flight after a give-back at rest (`give_back`), retired on later
     /// turns without waiting on the UI thread.
     pub(in crate::window) retire: super::retire::Retire,
+    /// True once `Host::release_gpu_for_drop` has drained this host's GPU slots and detached its
+    /// terminal loss latch, keeping the immediately following `Drop for Host` idempotent.
+    pub(in crate::window) gpu_dropped: bool,
     pub(in crate::window) mods: ModifiersState,
     pub(in crate::window) control_click: bool,
     pub(in crate::window) files: FileDrop,

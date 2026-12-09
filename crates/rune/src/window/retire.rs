@@ -201,6 +201,167 @@ impl Retire<Weak<Gpu>> {
     }
 }
 
+impl<T> Retire<Weak<T>> {
+    fn tracks(&self, target: &Arc<T>) -> bool {
+        match self {
+            Retire::Idle => false,
+            Retire::Pending { gpu, .. } => {
+                gpu.strong_count() > 0 && std::ptr::eq(gpu.as_ptr(), Arc::as_ptr(target))
+            }
+        }
+    }
+}
+
+/// Whether a dropped window host should poll `gpu` (or arm deferred non-blocking retirement) after
+/// dropping its own surface, compositor holds, readback staging buffers, and renderers: only when
+/// at least one sibling owner keeps the device alive (`strong_count > 1`) and it is not lost.
+/// When `strong_count <= 1`, dropping the last `Arc<Gpu>` destroys the `wgpu::Device` itself;
+/// polling a lost device is skipped so teardown never stalls.
+pub(crate) const fn should_poll_dropped_gpu(strong_count: usize, gpu_lost: bool) -> bool {
+    strong_count > 1 && !gpu_lost
+}
+
+/// Deduplicates `candidates` by pointer identity—dropping duplicate internal references first so
+/// `Arc::strong_count` reflects only *external* sibling owners—and yields every distinct healthy
+/// handle kept alive outside `candidates`.
+pub(crate) fn dedup_shared_arcs<T, const N: usize>(
+    candidates: [Option<Arc<T>>; N],
+    is_lost: impl Fn(&T) -> bool,
+) -> impl Iterator<Item = Arc<T>> {
+    let mut unique: [Option<Arc<T>>; N] = std::array::from_fn(|_| None);
+    let mut len = 0usize;
+    for candidate in candidates.into_iter().flatten() {
+        if !unique[..len].iter().flatten().any(|seen| Arc::ptr_eq(seen, &candidate)) {
+            unique[len] = Some(candidate);
+            len += 1;
+        }
+    }
+    unique
+        .into_iter()
+        .flatten()
+        .filter(move |arc| should_poll_dropped_gpu(Arc::strong_count(arc), is_lost(arc)))
+}
+
+/// One-shot GPU slot teardown shared by `Host::release_gpu_for_drop` and `Drop for Host`.
+///
+/// Drops `initial_gpu`, `parked_gpu`'s renderer (and duplicate `Arc<Gpu>`), and `active_gpu`'s
+/// renderer, runs `terminal_loss.prepare_clean_gpu_drop` once with exact external-owner
+/// `Arc::strong_count` detection (upgrading `retire` strictly afterwards so its weak handle never
+/// inflates `is_last`), and invokes `on_shared` once for each distinct healthy `Arc<Gpu>` still
+/// owned by a sibling window or overlay.
+pub(crate) fn drain_host_gpus_for_drop(
+    gpu_dropped: &mut bool,
+    initial_gpu: &mut Option<Arc<Gpu>>,
+    parked_gpu: &mut Option<(Arc<Gpu>, Renderer)>,
+    active_gpu: &mut Option<(Arc<Gpu>, Renderer)>,
+    retire: &mut Retire,
+    terminal_loss: &crate::render::loss_latch::TerminalLoss,
+    mut on_shared: impl FnMut(Arc<Gpu>),
+) {
+    if *gpu_dropped {
+        return;
+    }
+    *gpu_dropped = true;
+    *initial_gpu = None;
+
+    let parked = parked_gpu.take().and_then(|(gpu, renderer)| {
+        drop(renderer);
+        let dup = active_gpu.as_ref().is_some_and(|(active, _)| Arc::ptr_eq(active, &gpu));
+        (!dup).then_some(gpu)
+    });
+    let active = active_gpu.take().map(|(gpu, renderer)| {
+        terminal_loss.prepare_clean_gpu_drop(Some(&gpu));
+        drop(renderer);
+        gpu
+    });
+    if active.is_none() {
+        terminal_loss.prepare_clean_gpu_drop(None);
+    }
+    // Upgrade `retire` strictly after `prepare_clean_gpu_drop` so its weak reference never
+    // inflates `Arc::strong_count(&gpu)` when determining `is_last` for a terminal latch.
+    let pending_retire = retire.take_gpu();
+
+    for gpu in dedup_shared_arcs([active, parked, pending_retire], Gpu::is_lost) {
+        on_shared(gpu);
+    }
+}
+
+/// Event-loop-owned pending GPU retirements handed off by permanently closed windows whose last
+/// submission was still in flight when their `Host` dropped.
+///
+/// Stores only `Weak` references so closed windows never pin a device alive, deduplicates by
+/// pointer identity (keeping at most one entry per live device), and drops completed or dead
+/// entries immediately.
+pub(crate) struct RetireSet<T = Gpu> {
+    entries: Vec<Retire<Weak<T>>>,
+}
+
+impl<T> Default for RetireSet<T> {
+    fn default() -> Self {
+        Self { entries: Vec::new() }
+    }
+}
+
+impl<T> RetireSet<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Earliest retry deadline across still-pending live entries (`None` when empty, completed,
+    /// or every tracked device has already dropped).
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Retire::Pending { gpu, .. } if gpu.strong_count() == 0 => None,
+                other => other.deadline(),
+            })
+            .min()
+    }
+
+    /// Drops completed, idle, or already-deallocated device entries without polling.
+    fn prune_inactive(&mut self) {
+        self.entries.retain(|entry| matches!(
+            entry,
+            Retire::Pending { gpu, done, .. }
+                if gpu.strong_count() > 0 && !done.load(Ordering::Acquire)
+        ));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+impl RetireSet<Gpu> {
+    /// Polls `gpu` once without waiting and keeps a deferred non-blocking retry entry only while
+    /// work remains in flight on `gpu`. Replaces any existing entry for the same `Gpu`.
+    pub(crate) fn retire_now(&mut self, gpu: &Arc<Gpu>, now: Instant) {
+        self.prune_inactive();
+        if let Some(idx) = self.entries.iter().position(|entry| entry.tracks(gpu)) {
+            self.entries[idx].retire_now(gpu, now);
+            if matches!(self.entries[idx], Retire::Idle) {
+                self.entries.swap_remove(idx);
+            }
+            return;
+        }
+        let mut entry = Retire::default();
+        entry.retire_now(gpu, now);
+        if matches!(entry, Retire::Pending { .. }) {
+            self.entries.push(entry);
+        }
+    }
+
+    /// Polls every entry whose retry deadline has arrived and removes completed, lost, or dropped
+    /// entries.
+    pub(crate) fn poll_due(&mut self, now: Instant) {
+        self.entries.retain_mut(|entry| {
+            entry.poll_due(now);
+            matches!(entry, Retire::Pending { .. })
+        });
+    }
+}
+
 #[cfg(test)]
 #[path = "retire_tests.rs"]
 pub(crate) mod tests;

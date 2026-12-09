@@ -328,6 +328,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     };
     let mut windows = Windows {
         factory: Some(factory), args, proxy, hosts: Vec::new(), gpu: Rc::default(),
+        retired_gpus: super::retire::RetireSet::default(),
         any_shown: false, startup_error: None,
         #[cfg(target_os = "macos")]
         panic: super::panic_trap::PanicTrap::default(),
