@@ -96,7 +96,21 @@ impl Data {
 
     /// Converts a live JS [`Val`] to owned [`Data`], sharing `budget` across multiple conversions.
     pub fn from_val_budget(ctx: &HostCtx<'_>, val: Val, budget: &mut usize) -> Data {
-        from_val_inner(ctx, val, 0, budget)
+        let mut cacheable = false;
+        from_val_inner(ctx, val, 0, budget, 0, &mut cacheable)
+    }
+
+    /// Converts a live JS [`Val`] to owned [`Data`] like [`Data::from_val_budget`], while setting
+    /// `cacheable = false` if any reachable value is non-frozen, a function, raw bytes, exotic
+    /// (`SlotKind::Other`), truncated by depth/budget, or drops `budget` below `cache_floor`.
+    pub(crate) fn from_val_checked(
+        ctx: &HostCtx<'_>,
+        val: Val,
+        budget: &mut usize,
+        cache_floor: usize,
+        cacheable: &mut bool,
+    ) -> Data {
+        from_val_inner(ctx, val, 0, budget, cache_floor, cacheable)
     }
 
     /// Materializes this [`Data`] inside the live VM.
@@ -238,53 +252,77 @@ fn scan_binary_inline<'a>(
     }
 }
 
-fn from_val_inner(ctx: &HostCtx<'_>, v: Val, depth: usize, budget: &mut usize) -> Data {
+fn from_val_inner(
+    ctx: &HostCtx<'_>,
+    v: Val,
+    depth: usize,
+    budget: &mut usize,
+    cache_floor: usize,
+    cacheable: &mut bool,
+) -> Data {
     if *budget == 0 {
+        *cacheable = false;
         return Data::Nil;
     }
     *budget -= 1;
-    if v.is_nullish() {
-        return Data::Nil;
+    if *budget < cache_floor {
+        *cacheable = false;
     }
-    if let Some(b) = v.as_bool() {
-        return Data::Bool(b);
-    }
-    if let Some(i) = v.as_i64() {
-        return Data::Integer(i);
-    }
-    if let Some(n) = v.as_f64() {
-        return Data::Number(n);
+    match v {
+        Val::Undefined | Val::Null => return Data::Nil,
+        Val::Bool(b) => return Data::Bool(b),
+        Val::Num(n) => return v.as_i64().map_or(Data::Number(n), Data::Integer),
+        _ => {}
     }
     if let Some(s) = ctx.as_str(v) {
         return Data::String(s);
     }
     if let Some(bytes) = ctx.as_bytes(v) {
+        *cacheable = false;
         return Data::Bytes(bytes);
     }
     if depth >= MAX_DEPTH {
+        *cacheable = false;
         return Data::Nil;
     }
     if let Some(len) = ctx.array_len(v) {
+        *cacheable = *cacheable && ctx.obj_is_frozen(v);
         let mut items = Vec::with_capacity(len.min(*budget).min(1024));
         for i in 0..len {
             if *budget == 0 {
+                *cacheable = false;
                 break;
             }
             let elem = ctx.array_get(v, i).unwrap_or(Val::UNDEFINED);
-            items.push(from_val_inner(ctx, elem, depth + 1, budget));
+            items.push(from_val_inner(
+                ctx,
+                elem,
+                depth + 1,
+                budget,
+                cache_floor,
+                cacheable,
+            ));
         }
         return Data::List(items);
     }
     if ctx.is_object(v) {
+        *cacheable = *cacheable && ctx.is_plain_object(v) && ctx.obj_is_frozen(v);
         let mut fields = BTreeMap::new();
         ctx.obj_for_each(v, |k, val| {
-            if *budget == 0 || val.is_undefined() || ctx.is_fn(val) {
+            if *budget == 0 || ctx.is_fn(val) {
+                *cacheable = false;
                 return;
             }
-            fields.insert(k.to_owned(), from_val_inner(ctx, val, depth + 1, budget));
+            if val.is_undefined() {
+                return;
+            }
+            let item = from_val_inner(ctx, val, depth + 1, budget, cache_floor, cacheable);
+            fields.insert(k.to_owned(), item);
         });
         return Data::Map(fields);
     }
+    // Functions inside arrays and `SlotKind::Other` (symbols, bigints, etc.) are not cached.
+    *cacheable = false;
     Data::Nil
 }
 

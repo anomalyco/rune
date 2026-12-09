@@ -5,6 +5,7 @@
 //! host async functions settle their JS `Promise`s via a single pinned `settle(ok, val)` handle
 //! and `Session::with_ctx` automatically drains microtask jobs after each callback.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
@@ -42,7 +43,7 @@ struct Parked {
 /// Maximum number of active deferred callbacks run in a single [`drain_defers`] batch.
 const DEFER_BATCH_LIMIT: usize = 100_000;
 
-/// Per-VM scheduler stored inside `Session` user data.
+/// Per-VM scheduler shared directly by `Vm` and `HostCtx`.
 pub(crate) struct Sched {
     clock: f64,
     read_at: Instant,
@@ -296,10 +297,11 @@ pub(crate) fn build_host_bridge(
                 let Some(f) = ctx.pin_fn(args.get(1)) else {
                     return Err(ctx.type_error("task.defer needs a function"));
                 };
-                let Some(id) = ctx.with_user_data_mut::<Sched, _>(|s| s.defer(f)) else {
+                let Some(sched) = ctx.sched() else {
                     ctx.unpin_fn(f);
                     return Ok(Val::num(0.0));
                 };
+                let id = sched.borrow_mut().defer(f);
                 Ok(Val::num(id as f64))
             }
             1 => {
@@ -307,9 +309,11 @@ pub(crate) fn build_host_bridge(
                 let Some(f) = ctx.pin_fn(args.get(2)) else {
                     return Err(ctx.type_error("task.delay needs a function"));
                 };
-                let id = ctx
-                    .with_user_data_mut::<Sched, _>(|s| s.delay(seconds, f, false))
-                    .unwrap_or(0);
+                let Some(sched) = ctx.sched() else {
+                    ctx.unpin_fn(f);
+                    return Ok(Val::num(0.0));
+                };
+                let id = sched.borrow_mut().delay(seconds, f, false);
                 Ok(Val::num(id as f64))
             }
             2 => {
@@ -317,23 +321,29 @@ pub(crate) fn build_host_bridge(
                 let Some(resolve) = ctx.pin_fn(args.get(2)) else {
                     return Err(ctx.type_error("task.wait needs a resolver"));
                 };
-                let id = ctx
-                    .with_user_data_mut::<Sched, _>(|s| s.delay(seconds, resolve, true))
-                    .unwrap_or(0);
+                let Some(sched) = ctx.sched() else {
+                    ctx.unpin_fn(resolve);
+                    return Ok(Val::num(0.0));
+                };
+                let id = sched.borrow_mut().delay(seconds, resolve, true);
                 Ok(Val::num(id as f64))
             }
             3 => {
                 let id = args.get(1).as_f64().unwrap_or(0.0) as u64;
-                if let Some(Some(handle)) = ctx.with_user_data_mut::<Sched, _>(|s| s.cancel(id)) {
+                let cancelled = ctx.sched().and_then(|s| s.borrow_mut().cancel(id));
+                if let Some(handle) = cancelled {
                     ctx.unpin_fn(handle);
                 }
                 Ok(Val::UNDEFINED)
             }
             4 => {
                 let msg = ctx.format_val(args.get(1));
-                ctx.with_user_data_mut::<Sched, _>(|s| {
-                    s.errors.push(ScriptError::new(ErrorKind::Runtime, msg));
-                });
+                if let Some(sched) = ctx.sched() {
+                    sched
+                        .borrow_mut()
+                        .errors
+                        .push(ScriptError::new(ErrorKind::Runtime, msg));
+                }
                 Ok(Val::UNDEFINED)
             }
             5 => {
@@ -362,9 +372,10 @@ pub(crate) fn build_host_bridge(
 
 /// Delivers completed host async Promises, due timers, deferred tasks, and JS microtask jobs,
 /// running each callback in its own session entry so slice limits reset per callback.
-pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
+pub(crate) fn poll(session: &mut Session, sched: &RefCell<Sched>, now: f64) -> usize {
     let vm_id = session.vm_id();
-    let Some((done, due)) = session.with_user_data_mut::<Sched, _>(|s| {
+    let (done, due) = {
+        let mut s = sched.borrow_mut();
         s.clock = now;
         s.read_at = rune::time::now();
         let done: Vec<_> = s
@@ -385,8 +396,6 @@ pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
         }
         s.maybe_compact_timers();
         (done, due)
-    }) else {
-        return 0;
     };
 
     let mut resumed = done.len() + due.len();
@@ -396,7 +405,7 @@ pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
             session.unpin_fn(settle);
             continue;
         }
-        run_entry(session, |ctx| {
+        run_entry(session, sched, |ctx| {
             let (ok, val) = match &item.outcome {
                 Ok(data) => (true, data.to_val(ctx)),
                 Err(msg) => (false, ctx.error(msg)),
@@ -415,7 +424,7 @@ pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
             continue;
         }
         let elapsed = (now - p.since).max(0.0);
-        run_entry(session, |ctx| {
+        run_entry(session, sched, |ctx| {
             let f = ctx.get_fn(p.func);
             let res = if p.is_wait {
                 ctx.call_fn_val(f, Val::UNDEFINED, &[Val::num(elapsed)])
@@ -427,15 +436,13 @@ pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
         });
     }
 
-    resumed += drain_defers(session);
+    resumed += drain_defers(session, sched);
     resumed
 }
 
 /// Removes all queued deferred tasks from [`Sched`] and releases their pinned roots.
-pub(crate) fn clear_defers(session: &mut Session) {
-    let roots = session
-        .with_user_data_mut::<Sched, _>(Sched::take_all_defers)
-        .unwrap_or_default();
+pub(crate) fn clear_defers(session: &mut Session, sched: &RefCell<Sched>) {
+    let roots = sched.borrow_mut().take_all_defers();
     session.unpin_roots(&roots);
 }
 
@@ -444,44 +451,46 @@ pub(crate) fn clear_defers(session: &mut Session) {
 ///
 /// Active callbacks beyond the batch limit stay queued in FIFO order for subsequent polls so
 /// their pinned roots remain valid until executed or cleared on fatal error / teardown.
-pub(crate) fn drain_defers(session: &mut Session) -> usize {
+pub(crate) fn drain_defers(session: &mut Session, sched: &RefCell<Sched>) -> usize {
     #[cfg(test)]
-    let limit = session
-        .with_user_data::<Sched, _>(Sched::defer_batch_limit)
-        .unwrap_or(DEFER_BATCH_LIMIT);
+    let limit = sched.borrow().defer_batch_limit();
     #[cfg(not(test))]
     let limit = DEFER_BATCH_LIMIT;
-    drain_defers_with_limit(session, limit)
+    drain_defers_with_limit(session, sched, limit)
 }
 
-fn drain_defers_with_limit(session: &mut Session, batch_limit: usize) -> usize {
-    collect_unhandled_rejections(session);
+fn drain_defers_with_limit(
+    session: &mut Session,
+    sched: &RefCell<Sched>,
+    batch_limit: usize,
+) -> usize {
+    collect_unhandled_rejections(session, sched);
     if session.is_fatal() {
-        clear_defers(session);
+        clear_defers(session, sched);
         return 0;
     }
     let mut n = 0;
     loop {
         if n >= batch_limit {
-            let cancelled = session.with_user_data_mut::<Sched, _>(|s| {
+            let roots = {
+                let mut s = sched.borrow_mut();
                 let cancelled = s.take_cancelled_defers();
                 if !s.defers.is_empty() {
                     s.changed = true;
                     s.errors.push(defer_batch_overflow_error(batch_limit));
                 }
                 cancelled
-            });
-            if let Some(roots) = cancelled {
-                session.unpin_roots(&roots);
-            }
+            };
+            session.unpin_roots(&roots);
             break;
         }
-        let next = session.with_user_data_mut::<Sched, _>(|s| {
+        let next = {
+            let mut s = sched.borrow_mut();
             s.defers
                 .pop_front()
                 .map(|(id, func)| (func, s.pending_defers.remove(&id)))
-        });
-        let Some(Some((func, active))) = next else {
+        };
+        let Some((func, active)) = next else {
             break;
         };
         if !active {
@@ -489,7 +498,7 @@ fn drain_defers_with_limit(session: &mut Session, batch_limit: usize) -> usize {
             continue;
         }
         let mut unpinned = false;
-        run_entry(session, |ctx| {
+        run_entry(session, sched, |ctx| {
             let f = ctx.get_fn(func);
             let res = ctx.call_fn_val(f, Val::UNDEFINED, &[]);
             ctx.unpin_fn(func);
@@ -501,7 +510,7 @@ fn drain_defers_with_limit(session: &mut Session, batch_limit: usize) -> usize {
         }
         n += 1;
         if session.is_fatal() {
-            clear_defers(session);
+            clear_defers(session, sched);
             break;
         }
     }
@@ -520,7 +529,11 @@ fn defer_batch_overflow_error(batch_limit: usize) -> ScriptError {
     ScriptError::new(ErrorKind::Runtime, message)
 }
 
-fn run_entry(session: &mut Session, f: impl FnOnce(&mut HostCtx<'_>) -> Result<Val, Val>) {
+fn run_entry(
+    session: &mut Session,
+    sched: &RefCell<Sched>,
+    f: impl FnOnce(&mut HostCtx<'_>) -> Result<Val, Val>,
+) {
     let entry = session.with_ctx(|ctx| {
         f(ctx)
             .map(|_| ())
@@ -528,29 +541,28 @@ fn run_entry(session: &mut Session, f: impl FnOnce(&mut HostCtx<'_>) -> Result<V
     });
     match entry {
         Ok(Ok(())) => {}
-        Ok(Err(err)) => record_err(session, err),
-        Err(diag) => record_err(session, ScriptError::from(diag)),
+        Ok(Err(err)) => record_err(sched, err),
+        Err(diag) => record_err(sched, ScriptError::from(diag)),
     }
-    collect_unhandled_rejections(session);
+    collect_unhandled_rejections(session, sched);
 }
 
 /// Drains unhandled promise rejections from `session` into `Sched.errors`.
-pub(crate) fn collect_unhandled_rejections(session: &mut Session) {
+pub(crate) fn collect_unhandled_rejections(session: &mut Session, sched: &RefCell<Sched>) {
     let rejections = session.take_unhandled_rejections();
     if !rejections.is_empty() {
-        session.with_user_data_mut::<Sched, _>(|s| {
-            for msg in rejections {
-                s.errors.push(ScriptError::new(
-                    ErrorKind::Runtime,
-                    format!("Unhandled promise rejection: {msg}"),
-                ));
-            }
-        });
+        let mut s = sched.borrow_mut();
+        for msg in rejections {
+            s.errors.push(ScriptError::new(
+                ErrorKind::Runtime,
+                format!("Unhandled promise rejection: {msg}"),
+            ));
+        }
     }
 }
 
-fn record_err(session: &mut Session, err: ScriptError) {
-    session.with_user_data_mut::<Sched, _>(|s| s.errors.push(err));
+fn record_err(sched: &RefCell<Sched>, err: ScriptError) {
+    sched.borrow_mut().errors.push(err);
 }
 
 #[cfg(test)]

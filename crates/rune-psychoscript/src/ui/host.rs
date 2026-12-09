@@ -1,7 +1,6 @@
 //! Host-defined `ui.<name>` nodes built directly from JS props and children via [`NodeArgs`].
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::bridge::{DirectArgs, HostCtx, Val};
@@ -49,9 +48,6 @@ const MAX_CACHED_ENTRIES: usize = 256;
 
 /// Maximum nested [`Data`] values in one frozen host props object eligible for [`HostTemplates`].
 const MAX_CACHED_DATA_VALUES: usize = 256;
-
-/// Mirrors `crate::data::MAX_DEPTH` so checked conversion matches [`Data::from_val_budget`].
-const DATA_MAX_DEPTH: usize = 64;
 
 struct HostEntry {
     name: String,
@@ -581,11 +577,7 @@ fn collect_host_props(
             if cacheable && props::atom(k).is_some_and(is_complex_atom) {
                 cacheable = false;
             }
-            let data = if cacheable {
-                data_from_val_checked(ctx, v, 0, budget, cache_floor, &mut cacheable)
-            } else {
-                Data::from_val_budget(ctx, v, budget)
-            };
+            let data = Data::from_val_checked(ctx, v, budget, cache_floor, &mut cacheable);
             Some(Prop::Data(data))
         };
         out.push(HostEntry {
@@ -600,76 +592,6 @@ fn collect_host_props(
         }
     }
     cacheable && !ctx.is_fatal()
-}
-
-/// Converts a live JS value to [`Data`] matching [`Data::from_val_budget`], while setting
-/// `cacheable = false` if any reachable value is non-frozen, a function, raw bytes, exotic
-/// (`SlotKind::Other`), truncated by depth/budget, or larger than `MAX_CACHED_DATA_VALUES`.
-fn data_from_val_checked(
-    ctx: &HostCtx<'_>,
-    v: Val,
-    depth: usize,
-    budget: &mut usize,
-    cache_floor: usize,
-    cacheable: &mut bool,
-) -> Data {
-    if *budget == 0 {
-        *cacheable = false;
-        return Data::Nil;
-    }
-    *budget -= 1;
-    if *budget < cache_floor {
-        *cacheable = false;
-    }
-    match v {
-        Val::Undefined | Val::Null => return Data::Nil,
-        Val::Bool(b) => return Data::Bool(b),
-        Val::Num(n) => return v.as_i64().map_or(Data::Number(n), Data::Integer),
-        _ => {}
-    }
-    if let Some(s) = ctx.as_str(v) {
-        return Data::String(s);
-    }
-    if let Some(bytes) = ctx.as_bytes(v) {
-        *cacheable = false;
-        return Data::Bytes(bytes);
-    }
-    if depth >= DATA_MAX_DEPTH {
-        *cacheable = false;
-        return Data::Nil;
-    }
-    if let Some(len) = ctx.array_len(v) {
-        *cacheable = *cacheable && ctx.obj_is_frozen(v);
-        let mut items = Vec::with_capacity(len.min(*budget).min(1024));
-        for i in 0..len {
-            if *budget == 0 {
-                *cacheable = false;
-                break;
-            }
-            let elem = ctx.array_get(v, i).unwrap_or(Val::UNDEFINED);
-            items.push(data_from_val_checked(ctx, elem, depth + 1, budget, cache_floor, cacheable));
-        }
-        return Data::List(items);
-    }
-    if ctx.is_object(v) {
-        *cacheable = *cacheable && ctx.is_plain_object(v) && ctx.obj_is_frozen(v);
-        let mut fields = BTreeMap::new();
-        ctx.obj_for_each(v, |k, val| {
-            if *budget == 0 || ctx.is_fn(val) {
-                *cacheable = false;
-                return;
-            }
-            if val.is_undefined() {
-                return;
-            }
-            let item = data_from_val_checked(ctx, val, depth + 1, budget, cache_floor, cacheable);
-            fields.insert(k.to_owned(), item);
-        });
-        return Data::Map(fields);
-    }
-    // Functions inside arrays and `SlotKind::Other` (symbols, bigints, etc.) are not cached.
-    *cacheable = false;
-    Data::Nil
 }
 
 struct Apply<'a> {

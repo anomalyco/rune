@@ -7,14 +7,14 @@ use std::time::Duration;
 
 use rune::{Cx, Env, Runtime};
 
-use crate::task::Sched;
 use crate::{Data, LogLevel, Script, ScriptOptions, Sources, Val};
 
 fn heap_stats(script: &Script) -> (usize, usize) {
     script
         .with_ctx(|ctx| {
-            ctx.with_user_data::<Sched, _>(|s| (s.timer_heap_len(), s.parked_len()))
-                .expect("sched")
+            let sched = ctx.sched().expect("sched");
+            let s = sched.borrow();
+            (s.timer_heap_len(), s.parked_len())
         })
         .expect("running vm")
 }
@@ -574,8 +574,8 @@ impl Drop for DropCounter {
 fn defer_stats(script: &Script) -> (usize, usize) {
     script
         .with_session(|s| {
-            s.with_user_data::<Sched, _>(|sched| (sched.defers_len(), sched.pending_defers_len()))
-                .expect("sched")
+            let sched = s.sched().expect("sched").borrow();
+            (sched.defers_len(), sched.pending_defers_len())
         })
         .expect("running vm")
 }
@@ -583,8 +583,10 @@ fn defer_stats(script: &Script) -> (usize, usize) {
 fn set_defer_batch_limit(script: &Script, limit: usize) {
     script
         .with_session(|s| {
-            s.with_user_data_mut::<Sched, _>(|sched| sched.set_defer_batch_limit(limit))
-                .expect("sched");
+            s.sched()
+                .expect("sched")
+                .borrow_mut()
+                .set_defer_batch_limit(limit);
         })
         .expect("running vm");
 }
