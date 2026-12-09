@@ -321,7 +321,8 @@ fn main() {
             [0.5, 0.0, 0.25, 1.0, 0.0, 0.5, 1.0, 1.0],
             [0.75, 0.0, 0.25, 1.0, 1.0, 0.8, 0.0, 1.0],
         ];
-        let idx16: [u16; 15] = [99, 88, 77, 0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4];
+        // 16 elements (32 bytes) to satisfy Queue::write_buffer's 4-byte COPY_BUFFER_ALIGNMENT.
+        let idx16: [u16; 16] = [99, 88, 77, 0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4, 0];
         let idx32: [u32; 8] = [99, 88, 0, 1, 2, 1, 3, 2];
 
         let vb = buf_init(device, queue, B::VERTEX, bytemuck::cast_slice(&verts));
