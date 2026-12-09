@@ -15,6 +15,15 @@ use super::{Credential, CredentialError};
 /// The `xdg:schema` attribute of every item Rune stores, as libsecret names its schemas.
 pub(super) const SCHEMA: &str = "dev.rune.Credential";
 
+/// Whether a D-Bus error name reports that a Secret Service item object path no longer exists
+/// (for example, when removed concurrently after `SearchItems` returned it).
+pub(super) fn is_missing_object_error_name(name: &str) -> bool {
+    matches!(
+        name,
+        "org.freedesktop.Secret.Error.NoSuchObject" | "org.freedesktop.DBus.Error.UnknownObject"
+    )
+}
+
 /// Plaintext secret bytes that zero themselves on drop, including across early returns, future
 /// cancellation, and panics.
 pub(super) struct SecretPayload(Zeroizing<Vec<u8>>);
@@ -54,7 +63,9 @@ pub(super) trait SecretOps {
     async fn item_modified(&self, item: &str) -> Result<u64, CredentialError>;
     async fn item_account(&self, item: &str) -> Result<String, CredentialError>;
     async fn get_secret(&self, item: &str) -> Result<SecretPayload, CredentialError>;
-    async fn delete_item(&self, item: &str) -> Result<String, CredentialError>;
+    /// Deletes `item`, returning `Ok(Some(prompt))` when the daemon accepted the deletion (`"/"`
+    /// when no prompt is required) or `Ok(None)` when `item` was already absent.
+    async fn delete_item(&self, item: &str) -> Result<Option<String>, CredentialError>;
     async fn prompt_unit(&self, prompt: &str) -> Result<(), CredentialError>;
 }
 
@@ -121,17 +132,21 @@ async fn delete_with<O: SecretOps>(
     ops: &O,
     service: &str,
     keep_path: Option<&str>,
-) -> Result<(), CredentialError> {
+) -> Result<bool, CredentialError> {
+    let mut deleted = false;
     for item in items_with(ops, service, keep_path.is_none()).await? {
         if keep_path == Some(item.as_str()) {
             continue;
         }
-        let prompt = ops.delete_item(&item).await?;
+        let Some(prompt) = ops.delete_item(&item).await? else {
+            continue;
+        };
         if prompt != "/" {
             ops.prompt_unit(&prompt).await?;
         }
+        deleted = true;
     }
-    Ok(())
+    Ok(deleted)
 }
 
 pub(super) async fn write_with<O: SecretOps>(
@@ -177,7 +192,7 @@ pub(super) async fn read_with<O: SecretOps>(ops: &O, service: &str) -> Result<Op
     Ok(Some(Credential::from_zeroizing(account, secret.into_zeroizing())))
 }
 
-pub(super) async fn delete_all_with<O: SecretOps>(ops: &O, service: &str) -> Result<(), CredentialError> {
+pub(super) async fn delete_all_with<O: SecretOps>(ops: &O, service: &str) -> Result<bool, CredentialError> {
     delete_with(ops, service, None).await
 }
 
@@ -188,10 +203,11 @@ mod dbus {
 
     use futures_lite::StreamExt;
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
-    use zbus::{Connection, Proxy};
+    use zbus::{Connection, Proxy, fdo};
 
     use super::{
-        SCHEMA, SecretOps, SecretPayload, delete_all_with, read_with, write_with,
+        SCHEMA, SecretOps, SecretPayload, delete_all_with, is_missing_object_error_name, read_with,
+        write_with,
     };
     use crate::credentials::{Credential, CredentialError};
     use crate::platform::portal::timeout;
@@ -217,11 +233,30 @@ mod dbus {
         CredentialError::Failed(e.to_string())
     }
 
+    pub(super) fn is_missing_object(e: &zbus::Error) -> bool {
+        match e {
+            zbus::Error::FDO(fdo) => matches!(**fdo, fdo::Error::UnknownObject(_)),
+            zbus::Error::MethodError(name, _, _) => is_missing_object_error_name(name.as_str()),
+            _ => false,
+        }
+    }
+
     async fn rpc<T>(future: impl Future<Output = zbus::Result<T>>) -> Result<T, CredentialError> {
         timeout(RPC, future)
             .await
             .ok_or_else(|| CredentialError::Failed("the Secret Service didn't answer".into()))?
             .map_err(map_dbus)
+    }
+
+    async fn rpc_existing<T>(
+        future: impl Future<Output = zbus::Result<T>>,
+    ) -> Result<Option<T>, CredentialError> {
+        match timeout(RPC, future).await {
+            Some(Ok(value)) => Ok(Some(value)),
+            Some(Err(e)) if is_missing_object(&e) => Ok(None),
+            Some(Err(e)) => Err(map_dbus(e)),
+            None => Err(CredentialError::Failed("the Secret Service didn't answer".into())),
+        }
     }
 
     struct Session<'a> {
@@ -356,10 +391,12 @@ mod dbus {
             Ok(SecretPayload::new(secret))
         }
 
-        async fn delete_item(&self, item: &str) -> Result<String, CredentialError> {
-            let item = self.proxy(item, ITEM).await?;
-            let prompt: OwnedObjectPath = rpc(item.call("Delete", &())).await?;
-            Ok(prompt.to_string())
+        async fn delete_item(&self, item: &str) -> Result<Option<String>, CredentialError> {
+            let Some(proxy) = rpc_existing(Proxy::new(self.conn, DEST, item.to_owned(), ITEM)).await? else {
+                return Ok(None);
+            };
+            let prompt = rpc_existing(proxy.call::<_, _, OwnedObjectPath>("Delete", &())).await?;
+            Ok(prompt.map(|p| p.to_string()))
         }
 
         async fn prompt_unit(&self, prompt: &str) -> Result<(), CredentialError> {
@@ -396,10 +433,12 @@ mod dbus {
         run(async |s| read_with(s, service).await)
     }
 
-    pub(in super::super) fn delete(service: &str) -> Result<(), CredentialError> {
+    pub(in super::super) fn delete(service: &str) -> Result<bool, CredentialError> {
         run(async |s| delete_all_with(s, service).await)
     }
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 pub(super) use dbus::{delete, read, write};
+#[cfg(all(test, target_os = "linux", feature = "dbus"))]
+pub(super) use dbus::is_missing_object;

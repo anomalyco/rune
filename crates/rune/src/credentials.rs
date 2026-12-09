@@ -59,6 +59,8 @@ mod apple;
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
 mod secret_service;
 #[cfg(test)]
+mod delete_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(target_os = "windows")]
 mod windows;
@@ -198,15 +200,13 @@ impl Credentials {
         }
     }
 
-    /// Removes the credential stored for `service`; nothing stored is not an error. Blocks; call
-    /// it off the UI thread.
-    pub fn delete(&self, service: &str) -> Result<(), CredentialError> {
+    /// Removes the credential stored for `service`, returning `Ok(true)` if an entry existed and
+    /// was deleted or `Ok(false)` if nothing was stored for `service` (idempotent). Never reads
+    /// the secret's value. Blocks; call it off the UI thread.
+    pub fn delete(&self, service: &str) -> Result<bool, CredentialError> {
         check(service)?;
         match &self.store {
-            Store::Memory(map) => {
-                lock(map).remove(service);
-                Ok(())
-            }
+            Store::Memory(map) => Ok(lock(map).remove(service).is_some()),
             Store::System => system::delete(service),
         }
     }
@@ -308,5 +308,5 @@ mod system {
 
     pub(super) fn write(_: &str, _: &str, _: &[u8]) -> Result<(), CredentialError> { Err(CredentialError::Unsupported) }
     pub(super) fn read(_: &str) -> Result<Option<Credential>, CredentialError> { Err(CredentialError::Unsupported) }
-    pub(super) fn delete(_: &str) -> Result<(), CredentialError> { Err(CredentialError::Unsupported) }
+    pub(super) fn delete(_: &str) -> Result<bool, CredentialError> { Err(CredentialError::Unsupported) }
 }

@@ -395,6 +395,8 @@ pub use native_surface::SurfacePlace;
 pub use open_path::OpenPathError;
 pub use open_path::PathAction;
 pub use open_path::PathRequest;
+pub use open_path::open_path;
+pub use open_path::reveal_path;
 pub use open_url::OpenUrlError;
 pub use open_url::instance::LaunchArgs;
 pub use open_url::instance::release_instance;

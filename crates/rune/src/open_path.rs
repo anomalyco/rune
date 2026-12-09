@@ -1,22 +1,25 @@
-//! Open a local file or folder in its default application ([`Tx::open_path`]) or reveal it
-//! selected in the system file manager ([`Tx::reveal_path`]).
+//! Open a local file or folder in its default application ([`crate::Tx::open_path`], [`open_path`])
+//! or reveal it selected in the system file manager ([`crate::Tx::reveal_path`], [`reveal_path`]).
 //!
-//! Only syntax is checked in the handler: empty paths return [`OpenPathError::Empty`], paths with
+//! Only syntax is checked synchronously: empty paths return [`OpenPathError::Empty`], paths with
 //! embedded NUL bytes return [`OpenPathError::Invalid`], and non-desktop targets (`wasm32`, iOS,
-//! Android) return [`OpenPathError::Unsupported`]. No filesystem calls run on the UI thread during
-//! a frame. Once the frame finishes, desktop hosts execute the request off the UI thread:
+//! Android) return [`OpenPathError::Unsupported`]. Product-specific confinement, root allowlists,
+//! and executable/script extension blocking remain the caller's responsibility. No filesystem calls
+//! run on the UI thread; desktop hosts execute the request off the UI thread:
 //!
 //! - macOS: `NSWorkspace` (`openURL:configuration:completionHandler:` / `openURL:` and
 //!   `activateFileViewerSelectingURLs:`), resolving and checking the path on a background worker
 //!   thread first so the UI thread never stats the filesystem.
-//! - Windows: a background STA worker thread running `ShellExecuteW` for open and
-//!   `ILCreateFromPathW` + `SHOpenFolderAndSelectItems` for reveal.
+//! - Windows: a background STA worker thread running `ShellExecuteExW` (explicit `"open"` verb and
+//!   `SEE_MASK_FLAG_NO_UI`) for open and `ILCreateFromPathW` + `SHOpenFolderAndSelectItems` for
+//!   reveal.
 //! - Linux: the shared portal worker (`org.freedesktop.portal.OpenURI.OpenFile` for open,
 //!   `org.freedesktop.FileManager1.ShowItems` then `OpenURI.OpenDirectory` for reveal), falling
 //!   back to `xdg-open` when D-Bus or the portal is unavailable.
 //!
-//! Headless runs and tests never launch external apps: they record each request for
-//! [`crate::Runtime::take_path_requests`].
+//! Headless runs and tests never launch external apps: `Tx` calls record each request for
+//! [`crate::Runtime::take_path_requests`], and standalone [`open_path`] / [`reveal_path`] validate
+//! and return `Ok(())`.
 
 use std::ffi::OsStr;
 #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))), test))]
@@ -101,9 +104,7 @@ impl crate::Tx {
     /// });
     /// ```
     pub fn open_path(&mut self, path: impl AsRef<Path>) -> Result<(), OpenPathError> {
-        let path = check(path.as_ref())?;
-        self.cold_mut().open_paths.push(PathRequest { path, action: PathAction::Open });
-        Ok(())
+        self.queue_path(path.as_ref(), PathAction::Open)
     }
 
     /// Reveal a local file or folder selected in the system file manager (Finder on macOS,
@@ -123,15 +124,81 @@ impl crate::Tx {
     /// });
     /// ```
     pub fn reveal_path(&mut self, path: impl AsRef<Path>) -> Result<(), OpenPathError> {
-        let path = check(path.as_ref())?;
-        self.cold_mut().open_paths.push(PathRequest { path, action: PathAction::Reveal });
+        self.queue_path(path.as_ref(), PathAction::Reveal)
+    }
+
+    fn queue_path(&mut self, path: &Path, action: PathAction) -> Result<(), OpenPathError> {
+        self.cold_mut().open_paths.push(make_request(path, action, SUPPORTED_PLATFORM)?);
         Ok(())
     }
 }
 
-/// Validates `path` syntactically without performing any filesystem I/O.
-pub(crate) fn check(path: &Path) -> Result<PathBuf, OpenPathError> {
-    check_for_platform(path, SUPPORTED_PLATFORM)
+/// Open a local file or folder in the system's default application without a [`crate::Tx`], for
+/// windowless app-half services and background worker callers.
+///
+/// Validates `path` syntactically (`Empty`, embedded NUL -> `Invalid`, web/mobile -> `Unsupported`)
+/// and dispatches through the same off-UI-thread OS launcher as [`crate::Tx::open_path`]. Does
+/// **not** enforce application-level root confinement or executable blocking — callers must verify
+/// untrusted paths before calling this function.
+///
+/// Returning `Ok(())` means the request passed validation and was accepted for off-thread dispatch
+/// (not that the target existed or opened successfully). Under headless runs, tests, and offscreen
+/// dialog suppression, this validates `path` and returns `Ok(())` without launching an external
+/// program. When a [`crate::Tx`] is available, prefer [`crate::Tx::open_path`] so headless runtimes
+/// record the request for [`crate::Runtime::take_path_requests`].
+pub fn open_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
+    dispatch_path_for_platform(
+        path.as_ref(),
+        PathAction::Open,
+        SUPPORTED_PLATFORM,
+        headless(),
+        dispatch_native,
+    )
+}
+
+/// Reveal a local file or folder selected in the system file manager without a [`crate::Tx`], for
+/// windowless app-half services and background worker callers.
+///
+/// Shares the exact syntax validation, caller confinement responsibility, headless no-op, and
+/// off-thread OS launcher guarantees of [`open_path`] and [`crate::Tx::reveal_path`].
+pub fn reveal_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
+    dispatch_path_for_platform(
+        path.as_ref(),
+        PathAction::Reveal,
+        SUPPORTED_PLATFORM,
+        headless(),
+        dispatch_native,
+    )
+}
+
+fn headless() -> bool {
+    cfg!(test)
+        || crate::credentials::headless_runtime_noted()
+        || crate::tooling::headless_run().is_some()
+        || crate::is_headless()
+        || crate::compose::offscreen_dialogs_suppressed()
+}
+
+fn make_request(
+    path: &Path,
+    action: PathAction,
+    supported: bool,
+) -> Result<PathRequest, OpenPathError> {
+    Ok(PathRequest { path: check_for_platform(path, supported)?, action })
+}
+
+fn dispatch_path_for_platform(
+    path: &Path,
+    action: PathAction,
+    supported: bool,
+    is_headless: bool,
+    launch: impl FnOnce(PathRequest) -> Result<(), OpenPathError>,
+) -> Result<(), OpenPathError> {
+    let request = make_request(path, action, supported)?;
+    if is_headless {
+        return Ok(());
+    }
+    launch(request)
 }
 
 fn check_for_platform(path: &Path, supported: bool) -> Result<PathBuf, OpenPathError> {
@@ -249,7 +316,12 @@ fn xdg_open_arg(path: &Path) -> OsString {
     }
 }
 
-/// Converts UTF-16 path units for Windows Shell APIs (`ShellExecuteW`, `ILCreateFromPathW`):
+/// Explicit NUL-terminated UTF-16 `"open"` verb passed to `ShellExecuteExW` so Windows never
+/// invokes an arbitrary non-open default Shell verb.
+#[cfg(any(target_os = "windows", test))]
+static WINDOWS_OPEN_VERB: [u16; 5] = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
+
+/// Converts UTF-16 path units for Windows Shell APIs (`ShellExecuteExW`, `ILCreateFromPathW`):
 /// strips `\\?\` from drive paths, turns `\\?\UNC\` into `\\`, normalizes `/` to `\`,
 /// and appends a terminating NUL.
 #[cfg(any(target_os = "windows", test))]
@@ -320,7 +392,7 @@ fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
                 .spawn(move || {
                     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
                     // SAFETY: STA COM initialization for this dedicated worker thread; Shell APIs
-                    // (`SHOpenFolderAndSelectItems`, `ShellExecuteW`) expect an STA apartment.
+                    // (`SHOpenFolderAndSelectItems`, `ShellExecuteExW`) expect an STA apartment.
                     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().ok();
                     while let Ok(req) = rx.recv() {
                         let verb = req.action.verb();
@@ -339,35 +411,41 @@ fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
 }
 
 #[cfg(target_os = "windows")]
+fn build_shell_execute_info(wide_target: &[u16]) -> windows::Win32::UI::Shell::SHELLEXECUTEINFOW {
+    use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+
+    SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        lpVerb: PCWSTR(WINDOWS_OPEN_VERB.as_ptr()),
+        lpFile: PCWSTR(wide_target.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    }
+}
+
+#[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn run_windows(request: &PathRequest) -> Result<(), OpenPathError> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    use windows::Win32::UI::Shell::{
+        ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteExW,
+    };
     use windows::core::PCWSTR;
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
     let resolved = resolve_path(&request.path);
     let units: Vec<u16> = resolved.as_os_str().encode_wide().collect();
     let wide = windows_shell_wide_from_units(&units);
     match request.action {
         PathAction::Open => {
-            // SAFETY: `wide` is NUL-terminated and outlives the call; NULL verb uses the file's
-            // default Shell verb (falling back to "open" for folders and standard associations).
-            let result = unsafe {
-                ShellExecuteW(
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    wide.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    SW_SHOWNORMAL,
-                )
-            };
-            if result as usize > 32 {
-                Ok(())
-            } else {
-                Err(OpenPathError::Failed(format!("ShellExecuteW returned {}", result as usize)))
-            }
+            let mut info = build_shell_execute_info(&wide);
+            // SAFETY: `info` has exact `cbSize`, valid NUL-terminated UTF-16 `lpVerb` (static
+            // `"open"`) and `lpFile` (`wide`, alive across this synchronous call), and
+            // `SEE_MASK_FLAG_NO_UI` suppresses modal shell error dialogs on failure.
+            unsafe { ShellExecuteExW(&raw mut info) }
+                .map_err(|e| OpenPathError::Failed(format!("ShellExecuteExW failed: {e}")))
         }
         PathAction::Reveal => {
             // SAFETY: `wide` is NUL-terminated and outlives `ILCreateFromPathW`; non-null PIDL is

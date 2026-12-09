@@ -167,6 +167,112 @@ fn native_dispatch_seam_routes_requests_to_launcher_without_recording() {
     assert!(rt.take_path_requests().is_empty(), "native dispatch must not queue into headless buffer");
 }
 
+#[test]
+fn standalone_open_and_reveal_validate_and_noop_when_headless() {
+    if SUPPORTED_PLATFORM {
+        assert_eq!(crate::open_path(""), Err(OpenPathError::Empty));
+        assert_eq!(crate::open_path("bad\0path"), Err(OpenPathError::Invalid));
+        assert_eq!(crate::reveal_path(""), Err(OpenPathError::Empty));
+        assert_eq!(crate::reveal_path("bad\0path"), Err(OpenPathError::Invalid));
+        // Under `cfg!(test)`, standalone helpers run headless and never launch external apps.
+        assert_eq!(crate::open_path("/nonexistent/report.pdf"), Ok(()));
+        assert_eq!(crate::reveal_path("/nonexistent/folder"), Ok(()));
+    } else {
+        assert_eq!(crate::open_path("/nonexistent/report.pdf"), Err(OpenPathError::Unsupported));
+        assert_eq!(crate::reveal_path("/nonexistent/folder"), Err(OpenPathError::Unsupported));
+    }
+}
+
+#[test]
+fn dispatch_path_for_platform_routes_live_and_suppresses_headless() {
+    let mut launched = Vec::new();
+    // Validation errors fail even when headless.
+    assert_eq!(
+        dispatch_path_for_platform(Path::new(""), PathAction::Open, true, true, |req| {
+            launched.push(req);
+            Ok(())
+        }),
+        Err(OpenPathError::Empty),
+    );
+    assert_eq!(
+        dispatch_path_for_platform(Path::new("a\0b"), PathAction::Reveal, true, true, |req| {
+            launched.push(req);
+            Ok(())
+        }),
+        Err(OpenPathError::Invalid),
+    );
+    assert_eq!(
+        dispatch_path_for_platform(Path::new("/tmp/a.txt"), PathAction::Open, false, true, |req| {
+            launched.push(req);
+            Ok(())
+        }),
+        Err(OpenPathError::Unsupported),
+    );
+    // Valid headless calls succeed without invoking the OS launcher.
+    assert_eq!(
+        dispatch_path_for_platform(Path::new("/tmp/a.txt"), PathAction::Open, true, true, |req| {
+            launched.push(req);
+            Ok(())
+        }),
+        Ok(()),
+    );
+    assert!(launched.is_empty());
+
+    // Live calls route both actions to the launcher and surface dispatch errors.
+    assert_eq!(
+        dispatch_path_for_platform(Path::new("/tmp/a.txt"), PathAction::Open, true, false, |req| {
+            launched.push(req);
+            Ok(())
+        }),
+        Ok(()),
+    );
+    assert_eq!(
+        dispatch_path_for_platform(
+            Path::new("/tmp/b.txt"),
+            PathAction::Reveal,
+            true,
+            false,
+            |req| {
+                launched.push(req);
+                Err(OpenPathError::Failed("worker stopped".into()))
+            },
+        ),
+        Err(OpenPathError::Failed("worker stopped".into())),
+    );
+    assert_eq!(
+        launched,
+        [
+            PathRequest { path: PathBuf::from("/tmp/a.txt"), action: PathAction::Open },
+            PathRequest { path: PathBuf::from("/tmp/b.txt"), action: PathAction::Reveal },
+        ],
+    );
+}
+
+#[test]
+fn windows_open_verb_is_explicit_open() {
+    assert_eq!(WINDOWS_OPEN_VERB.last(), Some(&0));
+    assert_eq!(
+        String::from_utf16(&WINDOWS_OPEN_VERB[..WINDOWS_OPEN_VERB.len() - 1]),
+        Ok("open".to_owned()),
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_shell_execute_info_uses_explicit_open_and_no_ui() {
+    use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide: Vec<u16> = "C:\\docs\\report.pdf".encode_utf16().chain([0]).collect();
+    let info = build_shell_execute_info(&wide);
+    assert_eq!(info.cbSize, std::mem::size_of::<SHELLEXECUTEINFOW>() as u32);
+    assert_eq!(info.fMask, SEE_MASK_FLAG_NO_UI);
+    assert!(!info.lpVerb.0.is_null(), "must pass explicit \"open\" verb, never NULL");
+    assert_eq!(info.lpVerb.0, WINDOWS_OPEN_VERB.as_ptr());
+    assert_eq!(info.lpFile.0, wide.as_ptr());
+    assert_eq!(info.nShow, SW_SHOWNORMAL.0);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_file_url_sets_directory_flag_without_stat() {
