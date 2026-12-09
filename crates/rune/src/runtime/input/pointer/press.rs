@@ -139,7 +139,7 @@ impl RuntimeCore {
         // cleanly before targeting the new one.
         self.cancel_edge_drag();
         self.cancel_long_press();
-        if self.pointer.press.is_held() {
+        if self.pointer.press.is_held() || self.edit.selectable.phase.drag_active() {
             if self.edit.input_click.captured() {
                 self.edit.clear_input_click();
             }

@@ -56,7 +56,7 @@ impl RuntimeCore {
         if self.cancel_edge_drag_with(escaped) { return true; }
         if self.cancel_long_press_drag_with(escaped) { return true; }
         if self.cancel_drag_at_with(self.pointer.pos, escaped) { return true; }
-        if !self.edit.selectable.phase.dragging() || !self.pointer.press.is_held() || self.edit.input_click.captured() { return false; }
+        if !self.edit.selectable.phase.dragging() || self.edit.input_click.captured() { return false; }
         self.drop_press();
         true
     }

@@ -287,9 +287,13 @@ impl RuntimeCore {
     }
 
     /// Position in view points currently driving edge scroll (a dragged touch handle, else a held
-    /// pointer).
+    /// pointer or an active selection drag).
     fn edge_scroll_pos(&self) -> Option<(f32, f32)> {
-        self.edit.handle_drag.pos().or_else(|| self.pointer.pressing().then_some(self.pointer.pos).flatten())
+        self.edit.handle_drag.pos().or_else(|| {
+            (self.pointer.pressing() || self.edit.selectable.phase.dragging())
+                .then_some(self.pointer.pos)
+                .flatten()
+        })
     }
 
     /// The node holding the active selection drag: a selectable text or a multiline `text_input`.
@@ -420,7 +424,9 @@ impl RuntimeCore {
     /// scroll that way, then the innermost horizontal one's left or right (as drawn, inside its
     /// clips and the window), how fast that scrolls, and how far it still can.
     fn edge_at(&self, x: f32, y: f32) -> Option<Edge> {
-        if !self.edit.handle_drag.is_active() && (!self.dragging_selection() || !self.pointer.pressing()) {
+        if !self.edit.handle_drag.is_active()
+            && (!self.dragging_selection() || !(self.pointer.pressing() || self.edit.selectable.phase.dragging()))
+        {
             return None;
         }
         let host_group = self.edit.handle_drag.host_group_path();

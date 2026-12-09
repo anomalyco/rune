@@ -213,6 +213,7 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn window_moved(&mut self, dx: f32, dy: f32) {
         self.pointer.window_moved(dx, dy);
+        self.edit.selectable.phase.window_moved(dx, dy);
     }
 
     /// Whether any pointer hover, capture, drag-out, autoscroll, touch-hold or file drag is active.
@@ -310,8 +311,10 @@ impl RuntimeCore {
     /// pointer (the text that holds the selection while a drag selects), else the one under
     /// (`x`, `y`), or the held hover while moving layout holds it.
     fn cursor_origin(&self, x: f32, y: f32) -> Option<usize> {
+        if self.edit.selectable.phase.dragging() {
+            return self.selection_holder();
+        }
         match self.pointer.press.path() {
-            Some(_) if self.edit.selectable.phase.dragging() => self.selection_holder(),
             Some(p) => self.live_index(p).filter(|&i| self.allowed(i)),
             // Moving layout holds hover: the cursor stays with what the pointer was over.
             None => self.held_hover().flatten().or_else(|| self.cursor_target(x, y)),
