@@ -190,7 +190,7 @@ fn bulk_load_boundary_sizes_satisfy_btree_invariants() {
 #[test]
 fn randomized_operations_match_vec_oracle_small_and_deep_trees() {
     // Pass 1: small/medium list with exhaustive per-step verification.
-    let mut rng = Rng(0xA11C_E5EED_CAFE_BABE);
+    let mut rng = Rng(0xA11C_5EED_CAFE_BABE);
     let mut idx = RowExtentIndex::with_gap(0, 24.0, 3.0);
     let mut oracle = Oracle::new(0, 24.0, 3.0);
 

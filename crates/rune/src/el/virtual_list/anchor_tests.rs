@@ -99,7 +99,7 @@ fn splice_keys_preserves_anchor_heights_focus_and_selection_keys() {
     // Duplicate against surviving row or within replacement is rejected without mutation.
     assert!(v.splice_keys(1..2, vec!["r10".into()], None, 2, Some(cam)).is_none());
     assert!(v.splice_keys(1..2, vec!["x".into(), "x".into()], None, 2, Some(cam)).is_none());
-    assert!(v.splice_keys(10..5, vec![], None, 2, Some(cam)).is_none());
+    assert!(v.splice_keys(std::ops::Range { start: 10, end: 5 }, vec![], None, 2, Some(cam)).is_none());
     assert!(v.splice_keys(0..21, vec![], None, 2, Some(cam)).is_none());
     assert!(v.splice_keys(0..0, vec!["x".into()], Some(&[]), 2, Some(cam)).is_none());
     assert_eq!(v.keys.len(), 20);
