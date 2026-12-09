@@ -2,7 +2,8 @@
 //! `live_text_reflow`, `memo`, `selection_group`, `.secure()`, width relayout, native copy,
 //! Web `sync_copy` (`copy_text()`), and Web a11y.
 
-use crate::el::{El, col, el, memo, row, text, text_input};
+use crate::el::{El, col, el, row, text, text_input};
+use crate::memo::memo;
 use crate::runtime::{Env, Runtime};
 use crate::{Cx, Key, KeyEvent, LiveText, Mods, TextEdit, TextStyle, Tx};
 
@@ -359,17 +360,18 @@ fn web_sync_copy_preserves_copy_text_across_updates_and_clears_on_deselect() {
     rt.frame(0.0);
 
     // Mirrors `platform/web/input.rs` `sync_copy` cache loop.
-    let mut copy_cache = String::new();
-    let mut synced: Vec<String> = Vec::new();
-    let mut sync = |rt: &Runtime<CounterState>| {
+    fn sync(rt: &Runtime<CounterState>, copy_cache: &mut String, synced: &mut Vec<String>) {
         let next = rt.copy_text().unwrap_or_default();
-        if copy_cache != next {
-            copy_cache = next;
+        if *copy_cache != next {
+            *copy_cache = next;
             synced.push(copy_cache.clone());
         }
-    };
+    }
 
-    sync(&rt);
+    let mut copy_cache = String::new();
+    let mut synced: Vec<String> = Vec::new();
+
+    sync(&rt, &mut copy_cache, &mut synced);
     assert!(synced.is_empty());
 
     let y = mid_y(&rt, "counter");
@@ -380,20 +382,20 @@ fn web_sync_copy_preserves_copy_text_across_updates_and_clears_on_deselect() {
     rt.pointer_move(x2, y);
     rt.pointer_up(x2, y);
     rt.frame(0.0);
-    sync(&rt);
+    sync(&rt, &mut copy_cache, &mut synced);
     assert_eq!(copy_cache, "12");
     assert_eq!(synced, vec!["12"]);
 
     for next in ["5678", "1234", "5678"] {
         rt.update(|s, _| s.value = next.into());
         rt.frame(0.0);
-        sync(&rt);
+        sync(&rt, &mut copy_cache, &mut synced);
         assert_eq!(copy_cache, "12", "web sync_copy must keep copyText across updates");
     }
     assert_eq!(synced, vec!["12"], "no spurious clear/resync while frozen");
 
     click_blank(&mut rt);
-    sync(&rt);
+    sync(&rt, &mut copy_cache, &mut synced);
     assert_eq!(copy_cache, "");
     assert_eq!(synced, vec!["12", ""]);
 }
