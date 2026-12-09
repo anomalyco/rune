@@ -277,6 +277,7 @@ impl super::Renderer {
         self.set_fade_stops(rt.fade_stops());
         self.set_element_shaders(rt.element_shaders());
         self.set_layer_masks(rt.layer_masks());
+        self.set_layer_motion_blurs(rt.layer_motion_blurs());
         self.uploads.invalidate_ui_baseline();
         self.prepare_ui(device, queue, &mut rt.text.atlas, &rt.instances, size);
         self.uploads.invalidate_ui_baseline();

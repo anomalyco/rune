@@ -94,6 +94,7 @@ pub(super) fn translate_layer_draws(
     instances: &mut [crate::render::Instance],
     element_shaders: &mut [crate::render::ElementShaderDraw],
     layer_masks: &mut [crate::render::LayerMaskDraw],
+    layer_motion_blurs: &mut [crate::render::LayerMotionBlurDraw],
     dx: f32,
     dy: f32,
 ) {
@@ -107,6 +108,12 @@ pub(super) fn translate_layer_draws(
         mask.translate(dx, dy);
         if let Some(inst) = instances.get_mut(mask.layer_instance as usize) {
             inst.uv = crate::render::pack_u64_f32(mask.state_hash);
+        }
+    }
+    for mb in layer_motion_blurs {
+        mb.translate(dx, dy);
+        if let Some(inst) = instances.get_mut(mb.layer_instance as usize) {
+            inst.uv = crate::render::pack_u64_f32(mb.state_hash);
         }
     }
 }
@@ -144,17 +151,17 @@ impl RuntimeCore {
         } else {
             crate::el::PassiveShapeMode::Peek
         };
-        let (result, mut element_shaders, mut layer_masks) =
+        let (result, mut element_shaders, mut layer_masks, mut layer_motion_blurs) =
             RuntimeCore::with_passive_shape_mode_in(self, |rt| rt, off_mode, |rt| {
-                let (shader_base, mask_base) = (rt.paint.element_shaders.len(), rt.paint.layer_masks.len());
+                let (shader_base, mask_base, mb_base) = (rt.paint.element_shaders.len(), rt.paint.layer_masks.len(), rt.paint.layer_motion_blurs.len());
                 let mut carry = rt.carry_paint(false);
                 let res = carry.paint_isolated_subtree(key, root_idx, &order, root_pinh, root_pcold);
-                let (shaders, masks) = if res.is_ok() {
-                    (carry.paint.element_shaders.split_off(shader_base), carry.paint.layer_masks.split_off(mask_base))
+                let (shaders, masks, motion_blurs) = if res.is_ok() {
+                    (carry.paint.element_shaders.split_off(shader_base), carry.paint.layer_masks.split_off(mask_base), carry.paint.layer_motion_blurs.split_off(mb_base))
                 } else {
-                    (Vec::new(), Vec::new())
+                    (Vec::new(), Vec::new(), Vec::new())
                 };
-                (res, shaders, masks)
+                (res, shaders, masks, motion_blurs)
             });
 
         let captured_instances = std::mem::replace(&mut self.instances, saved_instances);
@@ -172,7 +179,7 @@ impl RuntimeCore {
             for inst in &mut instances {
                 inst.translate(-origin_px[0], -origin_px[1]);
             }
-            translate_layer_draws(&mut instances, &mut element_shaders, &mut layer_masks, -origin_px[0], -origin_px[1]);
+            translate_layer_draws(&mut instances, &mut element_shaders, &mut layer_masks, &mut layer_motion_blurs, -origin_px[0], -origin_px[1]);
         }
 
         Ok(SubtreeCapture {
@@ -184,6 +191,7 @@ impl RuntimeCore {
             has_surfaces,
             element_shaders,
             layer_masks,
+            layer_motion_blurs,
         })
     }
 

@@ -500,7 +500,7 @@ impl RuntimeCore {
                     && n.vis.grid.is_none() && n.vis.outline.is_none() && n.input.is_none()
                     && !n.vis.has_shape() && n.vis.pixels.is_none() && n.vis.web_image.is_none() && n.vis.effect.is_none()
                     && n.vis.backdrop_blur == 0.0 && n.material.is_none() && n.native_view.is_none()
-                    && n.vis.cold.get().is_none_or(|c| c.shader.is_none() && c.mask.is_none()) && !n.vis_flags.cache()
+                    && n.vis.cold.get().is_none_or(|c| c.shader.is_none() && c.mask.is_none() && c.motion_blur.is_none()) && !n.vis_flags.cache()
                     && n.vis.shadows.is_empty() && n.handlers.get().is_none() && n.focus.get().is_none()
                     && !n.vis_flags.hit() && !turned && cover.is_none() && n.help.is_none()
                     && n.sticky.is_none() && n.scroll.is_none()

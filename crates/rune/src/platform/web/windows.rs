@@ -236,6 +236,7 @@ impl WebWindows {
             slot_gpu.renderer.set_fade_stops(rt.fade_stops());
             slot_gpu.renderer.set_element_shaders(rt.element_shaders());
             slot_gpu.renderer.set_layer_masks(rt.layer_masks());
+            slot_gpu.renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);
         });

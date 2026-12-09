@@ -707,6 +707,7 @@ pub(crate) fn draw_ui_faded(
     if opacity <= ALPHA_EPS || rt.instances.is_empty() {
         renderer.set_element_shaders(&[]);
         renderer.set_layer_masks(&[]);
+        renderer.set_layer_motion_blurs(&[]);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &[], size);
         renderer.draw(encoder, target, clear);
         return;
@@ -731,6 +732,12 @@ pub(crate) fn draw_ui_faded(
     } else {
         let shifted: Vec<_> = rt.layer_masks().iter().cloned().map(|mut m| { m.layer_instance = m.layer_instance.saturating_add(1); m }).collect();
         renderer.set_layer_masks(&shifted);
+    }
+    if rt.layer_motion_blurs().is_empty() {
+        renderer.set_layer_motion_blurs(&[]);
+    } else {
+        let shifted: Vec<_> = rt.layer_motion_blurs().iter().cloned().map(|mut m| { m.layer_instance = m.layer_instance.saturating_add(1); m }).collect();
+        renderer.set_layer_motion_blurs(&shifted);
     }
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &wrapped, size);
     renderer.draw(encoder, target, clear);

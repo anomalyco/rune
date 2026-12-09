@@ -20,6 +20,8 @@ fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         blur: 0.0,
         shader: None,
         mask: None,
+        motion_blur: None,
+        motion_blur_reach: [0.0; 2],
         support: 0.0,
         cache: None,
         cached_hit: false,
@@ -361,6 +363,7 @@ fn scope_is_tileable_allows_inline_scissor_and_rejects_isolated_or_effects() {
         Layer { cache: Some((9, 1)), ..dummy_layer(2, 6, Some(0)) },
         Layer { shader: Some(0), ..dummy_layer(2, 6, Some(0)) },
         Layer { mask: Some(0), ..dummy_layer(2, 6, Some(0)) },
+        Layer { motion_blur: Some(0), ..dummy_layer(2, 6, Some(0)) },
         Layer { hole: [50.0, 50.0, 10.0, 20.0], ..dummy_layer(2, 6, Some(0)) },
     ];
     for child in bad_children {

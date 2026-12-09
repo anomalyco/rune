@@ -69,6 +69,8 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         105 => "hover-scale",
         106 => "group-scale",
         107 => "rotate-y",
+        108 => "motion-blur",
+        109 => "motion-blur-affine",
         _ => "custom",
     }
 }
@@ -98,6 +100,10 @@ pub(in crate::runtime) const P_LIVE_W: Prop<f32> = Prop::custom(103, PropClass::
 pub(in crate::runtime) const P_LIVE_H: Prop<f32> = Prop::custom(104, PropClass::Shape);
 /// `El::rotate_y` / `El::live_rotate_y`'s presented perspective rotation about Y, in radians.
 pub(in crate::runtime) const P_ROTATE_Y: Prop<f32> = Prop::custom(107, PropClass::Rotation);
+/// `El::live_motion_blur`'s presented directional smear `[dx, dy]` in logical points.
+pub(in crate::runtime) const P_MOTION_BLUR: Prop<rune_motion::Vec2> = Prop::custom(108, PropClass::Other);
+/// `El::live_motion_blur_affine`'s presented affine smear `[dx, dy, d_angle, d_scale]`.
+pub(in crate::runtime) const P_MOTION_BLUR_AFFINE: Prop<rune_motion::Corners> = Prop::custom(109, PropClass::Other);
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),

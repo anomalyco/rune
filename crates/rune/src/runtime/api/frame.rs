@@ -107,6 +107,9 @@ impl<S: 'static> Runtime<S> {
     /// Linear-gradient alpha masks emitted for the current frame's `instances`.
     #[inline(always)]
     pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] { self.core().layer_masks() }
+    /// Shutter motion-blur draws emitted for the current frame's `instances`.
+    #[inline(always)]
+    pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] { self.core().layer_motion_blurs() }
 
     /// Snapshot of per-window [`RetainedRegion`](crate::RetainedRegion) splice, fallback, and
     /// live-subscription counters.

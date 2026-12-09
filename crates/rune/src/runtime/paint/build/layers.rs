@@ -2,6 +2,8 @@
 //! reopening, `El::cache` eligibility/opening, rounded clips, backdrop blur, cutouts and isolation.
 use super::*;
 
+mod motion_blur;
+
 #[derive(Clone, Copy)]
 pub(super) struct LayerScope {
     pub(super) o: f32,
@@ -289,7 +291,6 @@ impl RuntimeCore {
         }
     }
 
-    #[inline(always)]
     pub(super) fn open_node_layers(&mut self, node: NodeLayers<'_>) -> LayerScope {
         if self.paint.is_snapshot() { return self.snapshot_open_node_layers(node); }
         let NodeLayers {
@@ -504,6 +505,23 @@ impl RuntimeCore {
                 self.paint.layer_masks.push(draw);
             }
             *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP; *rounded = None;
+        }
+        // `El::motion_blur` / `live_motion_blur` / `live_motion_blur_affine`: isolated layer whose
+        // composite smears along the resolved screen-space affine velocity field while the shutter
+        // is open. Stationary elements (< 0.25 px) and Reduce Motion skip isolation completely.
+        if !skip_paint && paint_visible_alpha && w > 0.0 && h > 0.0 {
+            let start_idx = self.instances.len();
+            if let Some(draw) = self.resolve_node_motion_blur(n, start_idx as u32, [r[0], r[1], w, h], sc * s) {
+                let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip, Default::default());
+                marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
+                if let Some((_, radii)) = *rounded { marker.round_clip_corners(radii); }
+                marker.params[3] = crate::render::LAYER_MOTION_BLUR_PARAM;
+                marker.uv = crate::render::pack_u64_f32(draw.state_hash);
+                layers.push((i, start_idx, self.surfaces.len()));
+                self.instances.push(marker);
+                self.paint.layer_motion_blurs.push(draw);
+                *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP; *rounded = None;
+            }
         }
         // Live, truncated, or single-line text adds a glyph-only rectangle below when it overflows.
         // Consume the inherited rounded mask first so the text clip cannot move its corner centres,

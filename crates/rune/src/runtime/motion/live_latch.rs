@@ -475,6 +475,16 @@ impl timer_wake::FrameState {
                         |b| f32::decode(b).max(0.0), op,
                         |cur, to| cur.is_some_and(|c| to < c),
                     ),
+                    Property::MotionBlur => apply(
+                        scene, node.id, P_MOTION_BLUR, enter, leave,
+                        |b| { let [x, y] = <[f32; 2]>::decode(b); rune_motion::Vec2::new(x, y) }, op,
+                        |_, _| false,
+                    ),
+                    Property::MotionBlurAffine => apply(
+                        scene, node.id, P_MOTION_BLUR_AFFINE, enter, leave,
+                        |b| rune_motion::Corners(<[f32; 4]>::decode(b)), op,
+                        |_, _| false,
+                    ),
                     Property::Scale => apply(
                         scene, node.id, prop::SCALE, enter, leave,
                         |b| f32::decode(b).max(0.0), op,
