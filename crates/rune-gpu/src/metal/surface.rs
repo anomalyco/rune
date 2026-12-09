@@ -7,13 +7,17 @@
 use std::ffi::{CStr, c_void};
 use std::sync::{Arc, LazyLock};
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, Sel};
-use objc2::{msg_send, sel};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use objc2::runtime::NSObject;
+use objc2::runtime::{AnyClass, NSObjectProtocol};
+use objc2::sel;
 use objc2_core_foundation::{CFRetained, CFString, CGSize};
 use objc2_core_graphics::CGColorSpace;
 use objc2_foundation::NSData;
-use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CAEDRMetadata, CALayer, CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 use raw_window_metal::Layer;
 use wgpu::custom::*;
@@ -167,16 +171,10 @@ enum ResolvedColorSpace {
     Tagged(CFRetained<CGColorSpace>),
 }
 
-fn responds_raw(obj: &AnyObject, selector: Sel) -> bool {
-    // SAFETY: `respondsToSelector:` is part of `NSObject` implemented by every Core Animation,
-    // AppKit, and UIKit object passed here.
-    unsafe { msg_send![obj, respondsToSelector: selector] }
-}
-
 fn set_wants_edr(layer: &CAMetalLayer, wants_edr: bool) {
     if objc2::available!(macos = 10.11, ios = 16.0, tvos = 16.0, visionos = 1.0)
-        && responds_raw(layer, sel!(wantsExtendedDynamicRangeContent))
-        && responds_raw(layer, sel!(setWantsExtendedDynamicRangeContent:))
+        && layer.respondsToSelector(sel!(wantsExtendedDynamicRangeContent))
+        && layer.respondsToSelector(sel!(setWantsExtendedDynamicRangeContent:))
         && layer.wantsExtendedDynamicRangeContent() != wants_edr
     {
         layer.setWantsExtendedDynamicRangeContent(wants_edr);
@@ -187,141 +185,116 @@ fn clear_edr_metadata_if_present(layer: &CAMetalLayer) {
     if !objc2::available!(macos = 10.15, ios = 16.0, tvos = 16.0, visionos = 1.0) {
         return;
     }
-    if responds_raw(layer, sel!(EDRMetadata)) && responds_raw(layer, sel!(setEDRMetadata:)) {
+    if layer.respondsToSelector(sel!(EDRMetadata))
+        && layer.respondsToSelector(sel!(setEDRMetadata:))
+    {
         autoreleasepool(|_| {
-            // SAFETY: `layer` is a live `CAMetalLayer` verified to respond to `EDRMetadata`.
-            let existing: Option<Retained<AnyObject>> = unsafe { msg_send![layer, EDRMetadata] };
-            if existing.is_some() {
-                let nil: Option<&AnyObject> = None;
-                // SAFETY: `layer` is a live `CAMetalLayer` verified to respond to
-                // `setEDRMetadata:`; passing `nil` clears system HDR tone-mapping metadata.
-                unsafe {
-                    let _: () = msg_send![layer, setEDRMetadata: nil];
-                }
+            if layer.EDRMetadata().is_some() {
+                layer.setEDRMetadata(None);
             }
         });
     }
 }
 
-/// Whether Core Animation reports `CAEDRMetadata.isAvailable == true` on this OS and device.
-pub(super) fn edr_metadata_available() -> bool {
+/// Returns the live `CAEDRMetadata` class when the OS version, runtime class table, and
+/// `CAEDRMetadata.isAvailable` all report support.
+///
+/// Gating on `available!` and `AnyClass::get` before calling typed `CAEDRMetadata::*` methods
+/// avoids panicking inside `objc2`'s dynamic class lookup on older deployment targets (for
+/// example iOS 15, below `CAEDRMetadata`'s iOS 16.0 introduction).
+fn available_ca_edr_metadata_class() -> Option<&'static AnyClass> {
     if !objc2::available!(macos = 10.15, ios = 16.0, tvos = 16.0, visionos = 1.0) {
-        return false;
-    }
-    let Some(cls) = AnyClass::get(c"CAEDRMetadata") else {
-        return false;
-    };
-    // SAFETY: `respondsToSelector:` is an `NSObject` class method; safe on any live `AnyClass`.
-    let responds: bool = unsafe { msg_send![cls, respondsToSelector: sel!(isAvailable)] };
-    if !responds {
-        return false;
-    }
-    // SAFETY: `CAEDRMetadata.isAvailable` is a macOS 10.15+ / iOS 16.0+ class property returning
-    // `BOOL`, verified via `available!` and `respondsToSelector:`.
-    unsafe { msg_send![cls, isAvailable] }
-}
-
-fn build_ca_edr_metadata(metadata: &EdrMetadata) -> Option<Retained<AnyObject>> {
-    if !metadata.is_valid() || !edr_metadata_available() {
         return None;
     }
     let cls = AnyClass::get(c"CAEDRMetadata")?;
+    (cls.metaclass().responds_to(sel!(isAvailable)) && CAEDRMetadata::isAvailable()).then_some(cls)
+}
+
+/// Whether Core Animation reports `CAEDRMetadata.isAvailable == true` on this OS and device.
+pub(super) fn edr_metadata_available() -> bool {
+    available_ca_edr_metadata_class().is_some()
+}
+
+fn build_ca_edr_metadata(metadata: &EdrMetadata) -> Option<Retained<CAEDRMetadata>> {
+    if !metadata.is_valid() {
+        return None;
+    }
+    let metaclass = available_ca_edr_metadata_class()?.metaclass();
     match metadata {
-        EdrMetadata::Hdr10 { min_nits, max_nits, optical_output_scale } => {
+        EdrMetadata::Hdr10 {
+            min_nits,
+            max_nits,
+            optical_output_scale,
+        } => {
             let selector = sel!(HDR10MetadataWithMinLuminance:maxLuminance:opticalOutputScale:);
-            // SAFETY: `respondsToSelector:` is safe on the live `CAEDRMetadata` metaclass.
-            let ok: bool = unsafe { msg_send![cls, respondsToSelector: selector] };
-            if !ok {
+            if !metaclass.responds_to(selector) {
                 return None;
             }
-            // SAFETY: `CAEDRMetadata` availability and selector verified above; luminance and
-            // scale values passed `EdrMetadata::validate()`.
-            unsafe {
-                msg_send![
-                    cls,
-                    HDR10MetadataWithMinLuminance: *min_nits,
-                    maxLuminance: *max_nits,
-                    opticalOutputScale: *optical_output_scale
-                ]
-            }
+            Some(
+                CAEDRMetadata::HDR10MetadataWithMinLuminance_maxLuminance_opticalOutputScale(
+                    *min_nits,
+                    *max_nits,
+                    *optical_output_scale,
+                ),
+            )
         }
-        EdrMetadata::Hdr10Raw { display_info, content_info, optical_output_scale } => {
+        EdrMetadata::Hdr10Raw {
+            display_info,
+            content_info,
+            optical_output_scale,
+        } => {
             let selector = sel!(HDR10MetadataWithDisplayInfo:contentInfo:opticalOutputScale:);
-            // SAFETY: `respondsToSelector:` is safe on the live `CAEDRMetadata` metaclass.
-            let ok: bool = unsafe { msg_send![cls, respondsToSelector: selector] };
-            if !ok {
+            if !metaclass.responds_to(selector) {
                 return None;
             }
             let display_data = display_info.as_deref().map(NSData::with_bytes);
             let content_data = content_info.as_deref().map(NSData::with_bytes);
-            let display_ref: Option<&NSData> = display_data.as_deref();
-            let content_ref: Option<&NSData> = content_data.as_deref();
-            // SAFETY: `CAEDRMetadata` availability and selector verified above; optional SEI
-            // payloads have validated SMPTE ST 2086 (24 B) / CTA-861.3 (4 B) lengths and finite
-            // positive `optical_output_scale`.
-            unsafe {
-                msg_send![
-                    cls,
-                    HDR10MetadataWithDisplayInfo: display_ref,
-                    contentInfo: content_ref,
-                    opticalOutputScale: *optical_output_scale
-                ]
-            }
+            Some(
+                CAEDRMetadata::HDR10MetadataWithDisplayInfo_contentInfo_opticalOutputScale(
+                    display_data.as_deref(),
+                    content_data.as_deref(),
+                    *optical_output_scale,
+                ),
+            )
         }
         EdrMetadata::Hlg => {
-            // SAFETY: `respondsToSelector:` is safe on the live `CAEDRMetadata` metaclass.
-            let ok: bool = unsafe { msg_send![cls, respondsToSelector: sel!(HLGMetadata)] };
-            if !ok {
+            if !metaclass.responds_to(sel!(HLGMetadata)) {
                 return None;
             }
-            // SAFETY: `CAEDRMetadata` availability and selector verified above.
-            unsafe { msg_send![cls, HLGMetadata] }
+            Some(CAEDRMetadata::HLGMetadata())
         }
         EdrMetadata::HlgWithAmbientViewingEnvironment(bytes) => {
-            if !objc2::available!(macos = 14.0, ios = 17.0, tvos = 17.0, visionos = 1.0) {
-                return None;
-            }
             let selector = sel!(HLGMetadataWithAmbientViewingEnvironment:);
-            // SAFETY: `respondsToSelector:` is safe on the live `CAEDRMetadata` metaclass.
-            let ok: bool = unsafe { msg_send![cls, respondsToSelector: selector] };
-            if !ok {
+            if !objc2::available!(macos = 14.0, ios = 17.0, tvos = 17.0, visionos = 1.0)
+                || !metaclass.responds_to(selector)
+            {
                 return None;
             }
             let data = NSData::with_bytes(bytes);
-            let data_ref: &NSData = &data;
-            // SAFETY: macOS 14.0+ / iOS 17.0+ and selector verified above; `bytes` passed the
-            // 8-byte ISO/IEC 23008-2 payload length check in `EdrMetadata::validate()`.
-            unsafe { msg_send![cls, HLGMetadataWithAmbientViewingEnvironment: data_ref] }
+            Some(CAEDRMetadata::HLGMetadataWithAmbientViewingEnvironment(
+                &data,
+            ))
         }
     }
 }
 
-fn apply_edr_metadata_to_layer(layer: &AnyObject, metadata: Option<&EdrMetadata>) -> bool {
+fn apply_edr_metadata_to_layer(layer: &CAMetalLayer, metadata: Option<&EdrMetadata>) -> bool {
     if !objc2::available!(macos = 10.15, ios = 16.0, tvos = 16.0, visionos = 1.0) {
         return false;
     }
-    if !responds_raw(layer, sel!(setEDRMetadata:)) {
+    if !layer.respondsToSelector(sel!(setEDRMetadata:)) {
         return false;
     }
     autoreleasepool(|_| match metadata {
         None => {
-            let nil: Option<&AnyObject> = None;
-            // SAFETY: `layer` is a live `CAMetalLayer` verified to respond to `setEDRMetadata:`.
-            unsafe {
-                let _: () = msg_send![layer, setEDRMetadata: nil];
-            }
+            layer.setEDRMetadata(None);
             true
         }
         Some(meta) => {
             let Some(ca_meta) = build_ca_edr_metadata(meta) else {
                 return false;
             };
-            let meta_ref: Option<&AnyObject> = Some(&*ca_meta);
-            // SAFETY: `layer` is a live `CAMetalLayer` verified to respond to `setEDRMetadata:`,
-            // and `ca_meta` is a retained `CAEDRMetadata` object valid across the call.
-            unsafe {
-                let _: () = msg_send![layer, setEDRMetadata: meta_ref];
-            }
+            layer.setEDRMetadata(Some(&ca_meta));
             true
         }
     })
@@ -332,8 +305,12 @@ fn apply_edr_metadata_to_layer(layer: &AnyObject, metadata: Option<&EdrMetadata>
 pub(super) fn set_edr_metadata(surface: &wgpu::Surface<'_>, metadata: Option<&EdrMetadata>) -> bool {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
-        crate::with_layer(surface, |layer| apply_edr_metadata_to_layer(layer, metadata))
-            .unwrap_or(false)
+        crate::with_layer(surface, |layer| {
+            layer
+                .downcast_ref::<CAMetalLayer>()
+                .is_some_and(|metal_layer| apply_edr_metadata_to_layer(metal_layer, metadata))
+        })
+        .unwrap_or(false)
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
@@ -344,8 +321,14 @@ pub(super) fn set_edr_metadata(surface: &wgpu::Surface<'_>, metadata: Option<&Ed
 }
 
 /// A surface on a CAMetalLayer as given, or on one filling an AppKit or UIKit view (on the main thread).
+///
+/// # Safety
+///
+/// `target` must hold a valid, non-null, live `CALayer`, AppKit `NSView`, or UIKit `UIView`
+/// handle for the duration of this call; AppKit and UIKit view targets must be created on the
+/// main thread.
 pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurface {
-    // SAFETY: the caller hands a live layer or view.
+    // SAFETY: caller guarantees `target` holds a live layer or view (on the main thread for AppKit/UIKit views).
     let layer = unsafe {
         match target {
             wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer) => Layer::from_ca_layer(std::ptr::NonNull::new(layer).expect("a CALayer")),
