@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use rune::{Drag, El, GrowthSpec, Icon, ScrollSpec, TextHighlight, Tx, col, memo, row};
 
-use super::model::{LineKind, Side};
-use super::state::{Annotation, DiffMode, DiffState, Expand, LineRange, LineRef, Row};
+use super::{DiffMode, LineKind, LineRef, Side};
+use super::state::{Annotation, DiffState, Expand, LineRange, Row};
 use crate::{FindHighlightColors, Kit, ScrollBar, ScrollBarStyle};
 
 mod actions;

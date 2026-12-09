@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::copy::CopySide;
 use super::edit::Editing;
-use super::model::{FileDiff, Side};
+use super::{DiffMode, FileDiff, LineRef, Side};
 use crate::line_selection::{Column, LineEvent, LinePoint, LineSelection, Lines};
 use crate::syntax::Highlighter;
 
@@ -22,31 +22,6 @@ pub use cursor::DiffAction;
 use chunks::ChunkCache;
 use layout::gaps;
 pub(crate) use measure::mono_advance;
-
-/// How a diff lays out its two sides.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum DiffMode {
-    /// One column, removed lines above the added lines that replace them.
-    #[default]
-    Unified,
-    /// Old on the left, new on the right, changed lines side by side. An added or deleted
-    /// file shows its one side as a single column.
-    Split,
-}
-
-/// A line of one side of a file: what annotations and selections point at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LineRef {
-    pub side: Side,
-    /// 1-based.
-    pub line: u32,
-}
-
-impl LineRef {
-    pub fn new(side: Side, line: u32) -> LineRef {
-        LineRef { side, line }
-    }
-}
 
 /// Selected lines of one file, from where the selection started to where it ends (either
 /// way round), as a click, shift-click or drag down the line numbers makes them.

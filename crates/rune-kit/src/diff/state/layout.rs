@@ -4,8 +4,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::{DiffMode, DiffState, Gap, Row};
-use crate::diff::model::{FileDiff, LineKind, Side};
-use crate::diff::pairs::SplitRow;
+use crate::diff::{FileDiff, LineKind, Side, SplitRow};
 use crate::syntax::Highlight;
 
 /// Highlights of 128 lines of one side, by line number.
@@ -65,7 +64,7 @@ impl DiffState {
         if n == 0 {
             return Vec::new();
         }
-        let lang = file.language();
+        let lang = crate::syntax::lang_for_path(file.path());
         if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
             return Vec::new();
         }
@@ -108,7 +107,7 @@ impl DiffState {
             return self.highlights(f, side, n);
         }
         let Some(file) = self.files.get(f) else { return Vec::new() };
-        let lang = file.language();
+        let lang = crate::syntax::lang_for_path(file.path());
         if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
             return Vec::new();
         }

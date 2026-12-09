@@ -3,7 +3,7 @@
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use crate::diff::model::{FileStatus, LineKind};
+use crate::diff::{FileStatus, LineKind};
 
 pub(super) type LabelsFn = Rc<dyn Fn(DiffLabel<'_>) -> Option<String>>;
 

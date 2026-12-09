@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use super::layout::Chunk;
-use crate::diff::model::Side;
+use crate::diff::Side;
 
 /// File, side and chunk index.
 pub(super) type ChunkKey = (u32, Side, u32);

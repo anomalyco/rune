@@ -3,7 +3,7 @@
 use rune::{Ime, Mods};
 
 use super::*;
-use crate::diff::model::parse;
+use crate::diff::parse;
 
 fn key(key: Key) -> KeyEvent {
     KeyEvent { key, mods: Mods::default() }

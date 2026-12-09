@@ -6,7 +6,7 @@ use rune::{Anim, Color, El, Icon, TextStyle};
 
 use super::DiffView;
 use crate::Kit;
-use crate::diff::model::LineKind;
+use crate::diff::LineKind;
 use crate::diff::state::{GAP_H, HEADER_H, LINE_H, NOTE_H};
 use crate::syntax::SyntaxTheme;
 use crate::tokens::palette::tint;

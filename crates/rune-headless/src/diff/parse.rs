@@ -1,217 +1,468 @@
-//! Pure-Rust unified diff (`git diff` / `diff -u`) parser returning [`Vec<FileDiff>`].
+//! Parsing and exporting unified patches (`git diff`, `git show`, `git format-patch`,
+//! `diff -u`) as [`FileDiff`] values, including symmetric git C-escape path unquoting/quoting.
 
-use super::{DiffFileStatus, DiffHunk, DiffLine, DiffLineKind, FileDiff};
+use std::fmt::{self, Write};
 
-/// Parses a unified diff (`git diff` or `diff -u` output) into structured [`FileDiff`] entries.
+use super::model::{FileDiff, FileStatus, Hunk, Line, LineKind, Side};
+use super::pairs;
+
+/// Every file in a unified diff, as `git diff`, `git show`, `git format-patch` or `diff -u`
+/// write them: renames, copies, mode changes, added and deleted files, binary files and
+/// `\ No newline at end of file` included. Text around the diffs (a commit message, a mail
+/// header) is skipped. Word changes are paired as [`FileDiff::from_texts`] pairs them.
 ///
-/// Tolerates CRLF line endings, renamed/new/deleted/binary file headers, missing hunk counts
-/// (defaulting to `1` per POSIX unified diff rules), and `\ No newline at end of file` markers.
-pub fn parse(input: &str) -> Vec<FileDiff> {
+/// Returned entries have [`DiffBacking::PatchOnly`](super::DiffBacking::PatchOnly) because full
+/// file texts are absent; call [`FileDiff::fold`] on a single full-context hunk to attach whole
+/// texts.
+pub fn parse(patch: &str) -> Vec<FileDiff> {
     let mut files: Vec<FileDiff> = Vec::new();
+    let lines: Vec<&str> = patch
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut i = 0;
     let mut cur: Option<FileDiff> = None;
-    let mut cur_hunk: Option<DiffHunk> = None;
-    let mut old_ln: u32 = 0;
-    let mut new_ln: u32 = 0;
-
-    let flush_hunk = |file: &mut Option<FileDiff>, hunk: &mut Option<DiffHunk>| {
-        if let Some(h) = hunk.take()
-            && let Some(f) = file.as_mut()
-        {
-            f.hunks.push(h);
-        }
-    };
-    let flush_file = |files: &mut Vec<FileDiff>,
-                      file: &mut Option<FileDiff>,
-                      hunk: &mut Option<DiffHunk>| {
-        flush_hunk(file, hunk);
-        if let Some(f) = file.take() {
-            files.push(f);
-        }
-    };
-
-    for raw in input.lines() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            flush_file(&mut files, &mut cur, &mut cur_hunk);
-            let (old_p, new_p) = parse_git_header_paths(rest);
-            cur = Some(FileDiff {
-                old_path: old_p,
-                new_path: new_p,
-                status: DiffFileStatus::Modified,
-                hunks: Vec::new(),
-                old_lines: Vec::new(),
-                new_lines: Vec::new(),
-            });
+    // In a `diff --git` section, before its first hunk.
+    let mut in_header = false;
+    while i < lines.len() {
+        let l = lines[i];
+        if let Some(rest) = l.strip_prefix("diff --git ") {
+            files.extend(cur.take());
+            let (a, b) = git_paths(rest);
+            cur = Some(FileDiff::empty(a, b));
+            in_header = true;
+            i += 1;
             continue;
         }
-
-        if let Some(h) = parse_hunk_header(line) {
-            if cur.is_none() {
-                cur = Some(FileDiff {
-                    old_path: None,
-                    new_path: None,
-                    status: DiffFileStatus::Modified,
-                    hunks: Vec::new(),
-                    old_lines: Vec::new(),
-                    new_lines: Vec::new(),
-                });
+        if l.starts_with("--- ")
+            && lines.get(i + 1).is_some_and(|n| n.starts_with("+++ "))
+            && lines.get(i + 2).is_some_and(|n| n.starts_with("@@ "))
+        {
+            let (a, b) = (path_of(&l[4..]), path_of(&lines[i + 1][4..]));
+            match cur.as_mut() {
+                Some(f) if in_header => {
+                    // These name the paths unambiguously (and `/dev/null` for none).
+                    f.old_path = a;
+                    f.new_path = b;
+                }
+                _ => {
+                    files.extend(cur.take());
+                    cur = Some(FileDiff::empty(a, b));
+                }
             }
-            flush_hunk(&mut cur, &mut cur_hunk);
-            old_ln = h.old_start;
-            new_ln = h.new_start;
-            cur_hunk = Some(h);
+            in_header = false;
+            i += 2;
             continue;
         }
-
-        if let Some(h) = cur_hunk.as_mut() {
-            if line.starts_with("\\ No newline at end of file") {
-                if let Some(last) = h.lines.last_mut() {
-                    last.no_newline = true;
-                }
-                continue;
-            }
-            if let Some(body) = line.strip_prefix('+') {
-                // Guard against a standalone `diff -u` starting a new file after a hunk ended.
-                if line.starts_with("+++ ") && hunk_complete(h) {
-                    // Fall through to file header handling below.
-                } else {
-                    h.lines.push(DiffLine {
-                        kind: DiffLineKind::Added,
-                        old: None,
-                        new: Some(new_ln),
-                        text: body.to_owned(),
-                        no_newline: false,
-                    });
-                    new_ln = new_ln.saturating_add(1);
+        if let Some(f) = cur.as_mut() {
+            if l.starts_with("@@ ") {
+                in_header = false;
+                if let Some(h) = hunk_header(l) {
+                    let (h, next) = hunk_body(h, &lines, i + 1);
+                    f.hunks.push(h);
+                    i = next;
                     continue;
                 }
-            } else if let Some(body) = line.strip_prefix('-') {
-                if line.starts_with("--- ") && hunk_complete(h) {
-                    flush_file(&mut files, &mut cur, &mut cur_hunk);
-                } else {
-                    h.lines.push(DiffLine {
-                        kind: DiffLineKind::Removed,
-                        old: Some(old_ln),
-                        new: None,
-                        text: body.to_owned(),
-                        no_newline: false,
-                    });
-                    old_ln = old_ln.saturating_add(1);
-                    continue;
-                }
-            } else if let Some(body) = line.strip_prefix(' ') {
-                h.lines.push(DiffLine {
-                    kind: DiffLineKind::Context,
-                    old: Some(old_ln),
-                    new: Some(new_ln),
-                    text: body.to_owned(),
-                    no_newline: false,
-                });
-                old_ln = old_ln.saturating_add(1);
-                new_ln = new_ln.saturating_add(1);
-                continue;
-            } else if line.is_empty() && !hunk_complete(h) {
-                // Some patch generators strip the trailing space on empty context lines.
-                h.lines.push(DiffLine {
-                    kind: DiffLineKind::Context,
-                    old: Some(old_ln),
-                    new: Some(new_ln),
-                    text: String::new(),
-                    no_newline: false,
-                });
-                old_ln = old_ln.saturating_add(1);
-                new_ln = new_ln.saturating_add(1);
-                continue;
-            } else {
-                flush_hunk(&mut cur, &mut cur_hunk);
+            } else if in_header {
+                header_line(f, l);
             }
         }
-
-        if let Some(rest) = line.strip_prefix("--- ") {
-            let p = normalize_diff_path(rest);
-            let f = cur.get_or_insert_with(FileDiff::empty_modified);
-            if p.is_none() {
-                f.status = DiffFileStatus::Added;
-            }
-            f.old_path = p;
-        } else if let Some(rest) = line.strip_prefix("+++ ") {
-            let p = normalize_diff_path(rest);
-            let f = cur.get_or_insert_with(FileDiff::empty_modified);
-            if p.is_none() {
-                f.status = DiffFileStatus::Removed;
-            }
-            f.new_path = p;
-        } else if line.starts_with("new file mode ") && let Some(f) = cur.as_mut() {
-            f.status = DiffFileStatus::Added;
-        } else if line.starts_with("deleted file mode ") && let Some(f) = cur.as_mut() {
-            f.status = DiffFileStatus::Removed;
-        } else if let Some(rest) = line.strip_prefix("rename from ") && let Some(f) = cur.as_mut() {
-            f.old_path = Some(rest.to_owned());
-            f.status = DiffFileStatus::Renamed;
-        } else if let Some(rest) = line.strip_prefix("rename to ") && let Some(f) = cur.as_mut() {
-            f.new_path = Some(rest.to_owned());
-            f.status = DiffFileStatus::Renamed;
-        } else if (line.starts_with("Binary files ") || line == "GIT binary patch")
-            && let Some(f) = cur.as_mut()
-        {
-            f.status = DiffFileStatus::Binary;
-        }
+        i += 1;
     }
-
-    flush_file(&mut files, &mut cur, &mut cur_hunk);
+    files.extend(cur);
+    for f in &mut files {
+        if f.status == FileStatus::Modified {
+            f.status = match (&f.old_path, &f.new_path) {
+                (None, Some(_)) => FileStatus::Added,
+                (Some(_), None) => FileStatus::Deleted,
+                (Some(a), Some(b)) if a != b => FileStatus::Renamed,
+                _ => FileStatus::Modified,
+            };
+        }
+        pairs::pair_lines(&mut f.hunks);
+    }
     files
 }
 
-fn hunk_complete(h: &DiffHunk) -> bool {
-    let old_seen = h.lines.iter().filter(|l| l.old.is_some()).count() as u32;
-    let new_seen = h.lines.iter().filter(|l| l.new.is_some()).count() as u32;
-    old_seen >= h.old_count && new_seen >= h.new_count
-}
-
-fn parse_git_header_paths(rest: &str) -> (Option<String>, Option<String>) {
-    if let Some((a, b)) = rest.split_once(" b/") {
-        let old_p = a.strip_prefix("a/").unwrap_or(a).trim_matches('"').to_owned();
-        let new_p = b.trim_matches('"').to_owned();
-        return (Some(old_p), Some(new_p));
+impl FileDiff {
+    /// The file's changes as a unified patch, as `git diff` writes one: the `diff --git` header,
+    /// modes, rename/copy and binary lines when present, then each hunk. `git apply` takes it,
+    /// and [`parse`] round-trips it cleanly (including paths requiring C-escape quoting).
+    pub fn patch(&self) -> String {
+        let mut out = String::new();
+        if self.write_patch(&mut out).is_err() {
+            return out;
+        }
+        out
     }
-    (None, None)
+
+    fn write_patch(&self, out: &mut String) -> fmt::Result {
+        let old = self
+            .old_path
+            .as_deref()
+            .or(self.new_path.as_deref())
+            .unwrap_or_default();
+        let new = self
+            .new_path
+            .as_deref()
+            .or(self.old_path.as_deref())
+            .unwrap_or_default();
+        let force_quote_old = old != new && old.contains(" b/");
+        out.push_str("diff --git ");
+        push_quoted(out, "a/", old, force_quote_old);
+        out.push(' ');
+        push_quoted(out, "b/", new, false);
+        out.push('\n');
+        match self.status {
+            FileStatus::Added => {
+                writeln!(
+                    out,
+                    "new file mode {}",
+                    self.new_mode.as_deref().unwrap_or("100644")
+                )?;
+            }
+            FileStatus::Deleted => {
+                writeln!(
+                    out,
+                    "deleted file mode {}",
+                    self.old_mode.as_deref().unwrap_or("100644")
+                )?;
+            }
+            FileStatus::Renamed | FileStatus::Copied => {
+                if let (Some(a), Some(b)) = (&self.old_mode, &self.new_mode)
+                    && a != b
+                {
+                    writeln!(out, "old mode {a}\nnew mode {b}")?;
+                }
+                let verb = if self.status == FileStatus::Renamed {
+                    "rename"
+                } else {
+                    "copy"
+                };
+                if let Some(s) = self.similarity {
+                    writeln!(out, "similarity index {s}%")?;
+                }
+                out.push_str(verb);
+                out.push_str(" from ");
+                push_quoted(out, "", old, false);
+                out.push('\n');
+                out.push_str(verb);
+                out.push_str(" to ");
+                push_quoted(out, "", new, false);
+                out.push('\n');
+            }
+            FileStatus::Modified => {
+                if let (Some(a), Some(b)) = (&self.old_mode, &self.new_mode)
+                    && a != b
+                {
+                    writeln!(out, "old mode {a}\nnew mode {b}")?;
+                }
+            }
+        }
+        if self.binary {
+            out.push_str("Binary files ");
+            push_quoted(out, "a/", old, false);
+            out.push_str(" and ");
+            push_quoted(out, "b/", new, false);
+            out.push_str(" differ\n");
+            return Ok(());
+        }
+        if self.hunks.is_empty() {
+            return Ok(());
+        }
+        out.push_str("--- ");
+        if self.status == FileStatus::Added {
+            out.push_str("/dev/null");
+        } else {
+            push_quoted(out, "a/", old, false);
+        }
+        out.push_str("\n+++ ");
+        if self.status == FileStatus::Deleted {
+            out.push_str("/dev/null");
+        } else {
+            push_quoted(out, "b/", new, false);
+        }
+        out.push('\n');
+        for hunk in &self.hunks {
+            out.push_str(&hunk.header());
+            out.push('\n');
+            for line in &hunk.lines {
+                out.push(match line.kind {
+                    LineKind::Context => ' ',
+                    LineKind::Added => '+',
+                    LineKind::Removed => '-',
+                });
+                out.push_str(&line.text);
+                out.push('\n');
+                if line.no_newline {
+                    out.push_str("\\ No newline at end of file\n");
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
-fn normalize_diff_path(raw: &str) -> Option<String> {
-    let trimmed = raw.split('\t').next().unwrap_or(raw).trim().trim_matches('"');
-    if trimmed == "/dev/null" || trimmed.is_empty() {
+fn needs_quote(p: &str, force: bool) -> bool {
+    force
+        || p.starts_with(' ')
+        || p.ends_with(' ')
+        || p.bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
+}
+
+fn push_quoted(out: &mut String, prefix: &str, p: &str, force: bool) {
+    if !needs_quote(p, force) {
+        out.push_str(prefix);
+        out.push_str(p);
+        return;
+    }
+    out.push('"');
+    for ch in prefix.chars().chain(p.chars()) {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                let b = c as u8;
+                out.push('\\');
+                out.push((b'0' + (b >> 6)) as char);
+                out.push((b'0' + ((b >> 3) & 7)) as char);
+                out.push((b'0' + (b & 7)) as char);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn header_line(f: &mut FileDiff, l: &str) {
+    let word = |p: &str| l.strip_prefix(p).map(str::trim);
+    if let Some(m) = word("old mode ") {
+        f.old_mode = Some(m.to_owned());
+    } else if let Some(m) = word("new mode ") {
+        f.new_mode = Some(m.to_owned());
+    } else if let Some(m) = word("new file mode ") {
+        f.new_mode = Some(m.to_owned());
+        f.status = FileStatus::Added;
+        f.old_path = None;
+    } else if let Some(m) = word("deleted file mode ") {
+        f.old_mode = Some(m.to_owned());
+        f.status = FileStatus::Deleted;
+        f.new_path = None;
+    } else if let Some(p) = word("rename from ") {
+        f.old_path = Some(unquote(p));
+        f.status = FileStatus::Renamed;
+    } else if let Some(p) = word("rename to ") {
+        f.new_path = Some(unquote(p));
+        f.status = FileStatus::Renamed;
+    } else if let Some(p) = word("copy from ") {
+        f.old_path = Some(unquote(p));
+        f.status = FileStatus::Copied;
+    } else if let Some(p) = word("copy to ") {
+        f.new_path = Some(unquote(p));
+        f.status = FileStatus::Copied;
+    } else if let Some(s) = word("similarity index ") {
+        f.similarity = s.trim_end_matches('%').parse().ok();
+    } else if let Some(rest) = word("index ") {
+        if let Some((_, mode)) = rest.split_once(' ') {
+            f.old_mode.get_or_insert_with(|| mode.to_owned());
+            f.new_mode.get_or_insert_with(|| mode.to_owned());
+        }
+    } else if l.starts_with("Binary files ") || l == "GIT binary patch" {
+        f.binary = true;
+    }
+}
+
+/// The two paths of a `diff --git a/x b/y` line. With unquoted paths containing spaces the
+/// split is ambiguous; the `---`/`+++` or rename lines that follow correct it.
+fn git_paths(rest: &str) -> (Option<String>, Option<String>) {
+    if rest.starts_with('"')
+        && let Some((a, b)) = split_quoted(rest)
+    {
+        return (Some(strip_ab_prefix(a)), Some(strip_ab_prefix(b)));
+    }
+    // Equal paths split in the middle; otherwise at the first `" b/"` or `" \"b/"`.
+    let half = rest.len() / 2;
+    if rest.len() % 2 == 1
+        && rest.as_bytes().get(half) == Some(&b' ')
+        && rest[..half]
+            .strip_prefix("a/")
+            .zip(rest[half + 1..].strip_prefix("b/"))
+            .is_some_and(|(a, b)| a == b)
+    {
+        return (
+            Some(strip_prefix(&rest[..half])),
+            Some(strip_prefix(&rest[half + 1..])),
+        );
+    }
+    match rest.find(" b/").or_else(|| rest.find(" \"b/")) {
+        Some(at) => (
+            Some(strip_prefix(&rest[..at])),
+            Some(strip_prefix(&rest[at + 1..])),
+        ),
+        None => (None, None),
+    }
+}
+
+fn split_quoted(rest: &str) -> Option<(String, String)> {
+    let end = quoted_end(rest)?;
+    let a = unquote(&rest[..end]);
+    let tail = rest[end..].trim_start();
+    Some((a, unquote(tail)))
+}
+
+/// The byte after the closing quote of the quoted string `s` starts with.
+fn quoted_end(s: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in s.char_indices().skip(1) {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A path as git writes it: bare, or in double quotes with C escapes (octal bytes for
+/// non-ASCII).
+fn unquote(p: &str) -> String {
+    let Some(inner) = p.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return p.to_owned();
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut it = inner.bytes().peekable();
+    while let Some(c) = it.next() {
+        if c != b'\\' {
+            bytes.push(c);
+            continue;
+        }
+        match it.next() {
+            Some(b'n') => bytes.push(b'\n'),
+            Some(b't') => bytes.push(b'\t'),
+            Some(b'r') => bytes.push(b'\r'),
+            Some(d @ b'0'..=b'7') => {
+                let mut v = u32::from(d - b'0');
+                for _ in 0..2 {
+                    match it.peek() {
+                        Some(&e @ b'0'..=b'7') => {
+                            v = v * 8 + u32::from(e - b'0');
+                            it.next();
+                        }
+                        _ => break,
+                    }
+                }
+                bytes.push(v as u8);
+            }
+            Some(other) => bytes.push(other),
+            None => bytes.push(b'\\'),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn strip_ab_prefix(mut p: String) -> String {
+    if matches!(p.get(..2), Some("a/" | "b/")) {
+        p.drain(..2);
+    }
+    p
+}
+
+fn strip_prefix(p: &str) -> String {
+    strip_ab_prefix(unquote(p))
+}
+
+/// The path of a `---` or `+++` line: `None` for `/dev/null`, without a trailing timestamp.
+fn path_of(s: &str) -> Option<String> {
+    let s = if s.starts_with('"') {
+        quoted_end(s).map_or(s, |end| &s[..end])
+    } else {
+        s.split('\t').next().unwrap_or(s)
+    };
+    let s = s.trim_end();
+    if s == "/dev/null" {
         return None;
     }
-    let stripped = trimmed
-        .strip_prefix("a/")
-        .or_else(|| trimmed.strip_prefix("b/"))
-        .unwrap_or(trimmed);
-    Some(stripped.to_owned())
+    Some(strip_prefix(s))
 }
 
-fn parse_hunk_header(line: &str) -> Option<DiffHunk> {
-    let rest = line.strip_prefix("@@ ")?;
-    let (ranges, tail) = rest.split_once(" @@")?;
-    let mut parts = ranges.split_whitespace();
-    let old_part = parts.next()?.strip_prefix('-')?;
-    let new_part = parts.next()?.strip_prefix('+')?;
-    let (old_start, old_count) = parse_range(old_part)?;
-    let (new_start, new_count) = parse_range(new_part)?;
-    Some(DiffHunk {
-        old_start,
-        old_count,
-        new_start,
-        new_count,
-        header: tail.trim_start().to_owned(),
+fn hunk_header(l: &str) -> Option<Hunk> {
+    let rest = l.strip_prefix("@@ -")?;
+    let (ranges, section) = rest.split_once(" @@")?;
+    let (old, new) = ranges.split_once(" +")?;
+    let range = |r: &str| -> Option<(u32, u32)> {
+        match r.split_once(',') {
+            Some((s, c)) => Some((s.parse().ok()?, c.parse().ok()?)),
+            None => Some((r.parse().ok()?, 1)),
+        }
+    };
+    let ((os, oc), (ns, nc)) = (range(old)?, range(new)?);
+    Some(Hunk {
+        old_start: os,
+        old_count: oc,
+        new_start: ns,
+        new_count: nc,
+        section: section.trim().to_owned(),
         lines: Vec::new(),
     })
 }
 
-fn parse_range(s: &str) -> Option<(u32, u32)> {
-    if let Some((start, count)) = s.split_once(',') {
-        Some((start.parse().ok()?, count.parse().ok()?))
-    } else {
-        Some((s.parse().ok()?, 1))
+/// The lines of hunk `h` from `lines[i..]`, read until its counts are used up; returns the hunk
+/// and the index of the line after it.
+fn hunk_body(mut h: Hunk, lines: &[&str], mut i: usize) -> (Hunk, usize) {
+    let (mut old, mut new) = (h.first(Side::Old), h.first(Side::New));
+    let (mut old_left, mut new_left) = (h.old_count, h.new_count);
+    while i < lines.len() {
+        let l = lines[i];
+        if l.starts_with('\\') {
+            if let Some(last) = h.lines.last_mut() {
+                last.no_newline = true;
+            }
+            i += 1;
+            continue;
+        }
+        if old_left == 0 && new_left == 0 {
+            break;
+        }
+        let (kind, text) = match l.as_bytes().first() {
+            Some(b' ') => (LineKind::Context, &l[1..]),
+            // A context line whose space an editor trimmed.
+            None if i + 1 < lines.len() => (LineKind::Context, ""),
+            Some(b'-') if old_left > 0 => (LineKind::Removed, &l[1..]),
+            Some(b'+') if new_left > 0 => (LineKind::Added, &l[1..]),
+            _ => break,
+        };
+        let line = match kind {
+            LineKind::Context if old_left > 0 && new_left > 0 => {
+                old_left -= 1;
+                new_left -= 1;
+                let (o, n) = (old, new);
+                old = old.saturating_add(1);
+                new = new.saturating_add(1);
+                Line::new(kind, Some(o), Some(n), text)
+            }
+            LineKind::Context => break,
+            LineKind::Removed => {
+                old_left -= 1;
+                let o = old;
+                old = old.saturating_add(1);
+                Line::new(kind, Some(o), None, text)
+            }
+            LineKind::Added => {
+                new_left -= 1;
+                let n = new;
+                new = new.saturating_add(1);
+                Line::new(kind, None, Some(n), text)
+            }
+        };
+        h.lines.push(line);
+        i += 1;
     }
+    h.old_count -= old_left;
+    h.new_count -= new_left;
+    (h, i)
 }

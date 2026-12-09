@@ -1,6 +1,6 @@
 //! The side a diff's text selection copies: the code the pointer is over, held to the side a
 //! press started on while the pointer drags across to the other.
-use super::model::Side;
+use super::Side;
 
 /// The side a text selection copies: the side of the code the pointer is over, held to the one
 /// it started on while cells on both sides are entered at once (a press keeps its cell entered
