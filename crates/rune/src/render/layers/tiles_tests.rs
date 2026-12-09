@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use super::super::plan::{Disposition, Layer, Planned};
 use super::*;
-use crate::render::{Blend, Gpu, Instance, Kind, NO_CLIP, Renderer, unpack_u64_f32};
+use crate::render::{Blend, BlendMode, Gpu, Instance, Kind, NO_CLIP, Renderer, unpack_u64_f32};
 
 fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
     Layer {
@@ -16,6 +16,7 @@ fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         fade: [0; 4],
         opacity: 1.0,
         blend: Blend::SourceOver,
+        blend_mode: BlendMode::Normal,
         blur: 0.0,
         shader: None,
         mask: None,

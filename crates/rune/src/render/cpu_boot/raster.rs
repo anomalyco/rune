@@ -239,6 +239,11 @@ impl Surface {
     }
 
     #[inline]
+    fn blend_mode(&mut self, x: u32, y: u32, c: [f32; 4], mode: crate::render::BlendMode) {
+        blend::blend_rgba(self.row(x, y, 1), c, mode);
+    }
+
+    #[inline]
     fn lerp(&mut self, x: u32, y: u32, col: [f32; 4], cov: f32) {
         blend::lerp_rgba(self.row(x, y, 1), col, cov);
     }
@@ -315,6 +320,22 @@ impl Painter<'_, '_> {
         let c = f16x4(c);
         let k = if top.additive { 1.0 } else { 1.0 - c[3] };
         *d = f16x4(std::array::from_fn(|ch| c[ch] + d[ch] * k));
+    }
+
+    /// Blends premultiplied `c` into pixel `(x, y)` using composite `mode`.
+    #[inline]
+    pub(super) fn put_mode(&mut self, x: u32, y: u32, c: [f32; 4], mode: crate::render::BlendMode) {
+        if self.depth == 0 {
+            if mode.preserves_transparent_source() && c[0].max(c[1]).max(c[2]).max(c[3]) * 255.0 <= 0.5 {
+                return;
+            }
+            return self.surface.blend_mode(x, y, c, mode);
+        }
+        let s = self.slot(x, y);
+        let top = &mut self.layers[self.depth - 1];
+        let d = &mut top.px[s];
+        let c = f16x4(c);
+        *d = f16x4(mode.blend_premul_f32(c, *d));
     }
 
     fn put_lerp(&mut self, x: u32, y: u32, col: [f32; 4], cov: f32) {
@@ -405,13 +426,14 @@ impl Painter<'_, '_> {
     }
 
     /// The innermost layer ends: its tile composited over pixels `r` of its parent, by its
-    /// opacity, clip and hole (shader.wgsl's `KIND_LAYER` branch).
+    /// opacity, clip, hole, and composite [`BlendMode`](crate::render::BlendMode).
     fn close(&mut self, end: &Instance, r: [u32; 4]) {
         let _ = end;
         if self.depth == 0 { return; }
         self.depth -= 1;
         let plan = self.layers[self.depth].plan;
         let l = self.bins.layers[plan];
+        let mode = l.blend_mode;
         let begin = &self.scene.instances[l.begin as usize];
         let clip = Clip::of_stops(begin, self.scene.fade_stops);
         let opacity = begin.fill[3];
@@ -429,36 +451,50 @@ impl Painter<'_, '_> {
                 let n = (b - a) as usize;
                 if self.depth == 0 {
                     let src = &self.layers[0].px[at..at + n];
-                    if opacity == 1.0 { blend::composite_row(self.surface.row(a, y, b - a), src) } else { blend::composite_row_by(self.surface.row(a, y, b - a), src, opacity) }
+                    if mode.is_normal() {
+                        if opacity == 1.0 { blend::composite_row(self.surface.row(a, y, b - a), src) } else { blend::composite_row_by(self.surface.row(a, y, b - a), src, opacity) }
+                    } else {
+                        blend::composite_row_mode(self.surface.row(a, y, b - a), src, opacity, mode);
+                    }
                     continue;
                 }
                 let (outer, inner) = self.layers.split_at_mut(self.depth);
                 let parent = &mut outer[self.depth - 1];
+                let eff_mode = if !mode.is_normal() {
+                    mode
+                } else if parent.additive {
+                    crate::render::BlendMode::PlusLighter
+                } else {
+                    crate::render::BlendMode::Normal
+                };
+                let skip_zero = eff_mode.preserves_transparent_source();
                 for (d, s) in parent.px[at..at + n].iter_mut().zip(&inner[0].px[at..at + n]) {
-                    if *s == [0.0; 4] { continue; }
+                    if skip_zero && *s == [0.0; 4] { continue; }
                     let c = if opacity == 1.0 { *s } else { s.map(|v| v * opacity) };
                     // Opaque over anything is itself (a texel is already in half precision).
-                    if c[3] == 1.0 && !parent.additive && opacity == 1.0 { *d = c; continue; }
-                    if c == [0.0; 4] { continue; }
+                    if eff_mode.is_normal() && c[3] == 1.0 && opacity == 1.0 { *d = c; continue; }
+                    if skip_zero && c == [0.0; 4] { continue; }
                     let c = f16x4(c);
-                    let k = if parent.additive { 1.0 } else { 1.0 - c[3] };
-                    *d = f16x4(std::array::from_fn(|ch| c[ch] + d[ch] * k));
+                    *d = f16x4(eff_mode.blend_premul_f32(c, *d));
                 }
             }
+            let skip_zero_px = mode.preserves_transparent_source();
             for x in vis.iter().flat_map(|(a, b)| a..b).filter(|&x| x < fa || x >= fb) {
                 let s = self.layers[self.depth].px[self.slot(x, y)];
-                if s == [0.0; 4] { continue; }
+                if skip_zero_px && s == [0.0; 4] { continue; }
                 let px = x as f32 + 0.5;
                 let s = if l.additive { s.map(|v| v.clamp(0.0, 1.0)) } else { s };
                 let a = if px >= whole.0 && px <= whole.1 { 1.0 } else { clip.alpha([px, py]) };
                 let h = hole_alpha([px, py], l.hole);
                 // Whole and opaque over the window: the texel itself, in 8-bit steps.
-                if self.depth == 0 && s[3] == 1.0 && opacity == 1.0 && a == 1.0 && h == 1.0 {
+                if mode.is_normal() && self.depth == 0 && s[3] == 1.0 && opacity == 1.0 && a == 1.0 && h == 1.0 {
                     self.surface.row(x, y, 1).copy_from_slice(&blend::opaque(s));
                     continue;
                 }
                 let c = s.map(|v| v * opacity * a * h);
-                if c != [0.0; 4] { self.put(x, y, c); }
+                if !skip_zero_px || c != [0.0; 4] {
+                    if mode.is_normal() { self.put(x, y, c); } else { self.put_mode(x, y, c, mode); }
+                }
             }
         }
         self.segs = segs;

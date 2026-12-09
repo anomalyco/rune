@@ -527,8 +527,16 @@ impl RuntimeCore {
         } else {
             (false, false)
         };
+        let own_blend_mode = n.vis.blend_mode();
+        let outer_node_layer = (!skip_paint && paint_visible_alpha && !own_blend_mode.is_normal())
+            .then(|| layers.iter().find(|&&(ni, _, _)| ni == i).map(|&(_, idx, _)| idx))
+            .flatten();
+        if let Some(outer_idx) = outer_node_layer {
+            self.instances[outer_idx] = self.instances[outer_idx].with_blend_mode(own_blend_mode);
+        }
+        let blend_mode_isolate = !own_blend_mode.is_normal() && outer_node_layer.is_none();
         let shader_isolate = own_shader.is_some() && effective_opacity > 0.001 && w > 0.0 && h > 0.0;
-        *isolate |= open_cache || rounded_isolate || shader_isolate;
+        *isolate |= open_cache || rounded_isolate || shader_isolate || blend_mode_isolate;
         // A soft clip fades each primitive on its own, so where one paints over another (an
         // image over its placeholder fill, a label over its bubble) the one beneath shows
         // through the fade, and the stack brightens or darkens towards the edge. A stack that
@@ -545,7 +553,7 @@ impl RuntimeCore {
         // of this element's own opacity-only layer (and ahead of its own fill, border and shadows),
         // matching `El::backdrop_blur`: self-fades keep seeing the real backdrop, while fading
         // ancestors still isolate as Backdrop Roots.
-        let own_layer_is_non_opacity = p.blur > 0.0 || dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || shader_isolate;
+        let own_layer_is_non_opacity = p.blur > 0.0 || dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || shader_isolate || blend_mode_isolate;
         let mut effect_emitted = false;
         if !own_layer_is_non_opacity
             && let Some(effect) = n.vis.effect
@@ -578,6 +586,7 @@ impl RuntimeCore {
                 crate::render::LayerSpec { opacity: paint_own * pinh.paint_opacity,
                     blend: if dissolve { crate::render::Blend::PlusLighter } else { crate::render::Blend::SourceOver },
                     blur: p.blur * sc * s, clip_radius: 0.0, clip_curve: crate::render::ClipCurve::Circular });
+            if blend_mode_isolate { marker = marker.with_blend_mode(own_blend_mode); }
             marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
             if let Some((_, radii)) = *rounded { marker.round_clip_corners(radii); }
             if shader_isolate && let Some(shader) = own_shader.as_ref() {
@@ -617,7 +626,7 @@ impl RuntimeCore {
                 loop_vis,
                 blocked_layer: open_cache || in_cache || pinh.in_cache() || pinh.skip_paint()
                     || pinh.turn != 0 || own_turn.is_some() || p.blur > 0.0 || dissolve
-                    || additive_parent || shader_isolate || is_flight,
+                    || additive_parent || shader_isolate || blend_mode_isolate || is_flight,
             });
             // Clip the completed layer, never its inputs (including off-wall blur taps).
             *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP; *rounded = None;

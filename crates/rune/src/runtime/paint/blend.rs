@@ -390,5 +390,8 @@ pub(in crate::runtime) fn flat_base(c: Color, srgb: bool, translucent: bool) -> 
 }
 
 #[cfg(test)]
+#[path = "blend_mode_tests.rs"]
+mod blend_mode_tests;
+#[cfg(test)]
 #[path = "color_matrix_tests.rs"]
 mod color_matrix_tests;

@@ -5,7 +5,7 @@
 //! `before_instance` hooks, layer `begin..end` scopes, `draw_range`, and retained damage prefix
 //! verification (`RetainedHazards`) stay untouched.
 
-use crate::render::{Instance, Kind, LAYER_MASK_PARAM, LAYER_SHADER_PARAM, corner_extent, shader_consts};
+use crate::render::{Blend, Instance, Kind, LAYER_MASK_PARAM, LAYER_SHADER_PARAM, corner_extent};
 
 /// Sentinel stored in `Occlusion::occluded_by` when an instance is visible (not occluded).
 pub(in crate::render) const VISIBLE: u32 = u32::MAX;
@@ -260,7 +260,7 @@ impl Occlusion {
                         .layer_ends
                         .pop()
                         .unwrap_or((instances.len() - 1) as u32) as usize;
-                    let disable_inside = inst.params[0] == shader_consts::LAYER_ADDITIVE_PARAM
+                    let disable_inside = inst.layer_blend() == Blend::PlusLighter || !inst.layer_blend_mode().is_normal()
                         || inst.params[3] == LAYER_SHADER_PARAM
                         || inst.params[3] == LAYER_MASK_PARAM;
                     if disable_inside && !self.occluded_by.is_empty() {

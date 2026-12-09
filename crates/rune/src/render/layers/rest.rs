@@ -105,7 +105,7 @@ impl Layers {
                     f32_bits(l.clip[0]), f32_bits(l.clip[1]), f32_bits(l.clip[2]), f32_bits(l.clip[3]),
                     f32_bits(l.opacity),
                     f32_bits(l.blur),
-                    u32::from(l.blend == Blend::PlusLighter),
+                    u32::from(l.blend == Blend::PlusLighter) | (u32::from(l.blend_mode.as_u8()) << 1),
                     turn[0], turn[1], turn[2], turn[3], turn[4], turn[5], turn[6], turn[7], turn[8], turn[9],
                     l.fade[0], l.fade[1], l.fade[2], l.fade[3],
                     f32_bits(l.hole[0]), f32_bits(l.hole[1]), f32_bits(l.hole[2]), f32_bits(l.hole[3]),
@@ -232,7 +232,7 @@ impl Layers {
                 enclosing,
                 opacity_bits: f32_bits(l.opacity),
                 blur_bits: f32_bits(l.blur),
-                blend: u8::from(l.blend == Blend::PlusLighter),
+                blend: u8::from(l.blend == Blend::PlusLighter) | (l.blend_mode.as_u8() << 1),
                 turn_bits: l.turn.map(LayerTransform::hash_bits),
                 free: l.free,
                 fade: l.fade,
@@ -311,6 +311,7 @@ impl Renderer {
     /// frame will draw into again.
     pub(in crate::render) fn drop_layer_pipelines(&mut self, targets: bool) {
         self.layers.pipelines.clear();
+        self.layers.blend_pipelines.clear();
         self.layers.affine = None;
         self.layers.mask = None;
         if targets {
@@ -350,6 +351,7 @@ impl Renderer {
         self.layers.spare.clear();
         self.layers.hazards.clear();
         self.layers.pipelines.clear();
+        self.layers.blend_pipelines.clear();
         self.layers.additive = None;
         self.layers.blur = None;
         self.layers.element_shaders = None;

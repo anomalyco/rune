@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod blend_mode;
 mod color_filter;
 mod image;
 mod interaction;

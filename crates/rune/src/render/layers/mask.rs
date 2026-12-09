@@ -349,7 +349,7 @@ pub(in crate::render) struct MaskPipelines {
     layout: wgpu::PipelineLayout,
     mask_layout: wgpu::BindGroupLayout,
     shader: wgpu::ShaderModule,
-    entries: Vec<(wgpu::TextureFormat, Blend, wgpu::RenderPipeline)>,
+    entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
     uniforms: wgpu::Buffer,
@@ -388,7 +388,7 @@ impl MaskPipelines {
         Self { layout, mask_layout, shader, entries: Vec::new(), stride, capacity, uniforms, bind_group }
     }
 
-    pub(super) fn ensure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, blend: Blend) {
+    pub(super) fn ensure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, blend: BlendMode) {
         if self.entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
             return;
         }
@@ -411,7 +411,7 @@ impl MaskPipelines {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: Some(super::super::blend_state(blend)),
+                    blend: Some(super::super::blend_mode_state(blend)),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -420,6 +420,18 @@ impl MaskPipelines {
         });
         super::super::pipelines::cache::note_pipeline_compiled(device);
         self.entries.push((format, blend, pipeline));
+    }
+
+    pub(super) fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        let mut modes: Vec<BlendMode> = vec![BlendMode::Normal];
+        for &(_, m, _) in &self.entries {
+            if !modes.contains(&m) {
+                modes.push(m);
+            }
+        }
+        for mode in modes {
+            self.ensure(device, format, mode);
+        }
     }
 
     fn upload(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging, masks: &[LayerMaskDraw]) {
@@ -441,7 +453,7 @@ impl MaskPipelines {
     }
 
     #[inline]
-    fn get(&self, format: wgpu::TextureFormat, blend: Blend) -> Option<&wgpu::RenderPipeline> {
+    fn get(&self, format: wgpu::TextureFormat, blend: BlendMode) -> Option<&wgpu::RenderPipeline> {
         self.entries.iter().find(|(f, b, _)| *f == format && *b == blend).map(|(_, _, p)| p)
     }
 
@@ -455,22 +467,34 @@ impl Renderer {
     /// Ensures the lazy linear-mask composite pipeline exists for every active target format when
     /// the current frame contains at least one visible masked layer.
     pub(super) fn ensure_mask_layer_pipelines(&mut self, device: &wgpu::Device, plus_lighter: bool) {
-        let has_mask = self.layers.plan.iter().any(|l| l.planned != Planned::Hidden && l.mask.is_some());
+        let mut modes: Vec<BlendMode> = Vec::new();
+        let mut has_mask = false;
+        for l in &self.layers.plan {
+            if l.planned != Planned::Hidden && l.mask.is_some() {
+                has_mask = true;
+                if !modes.contains(&l.blend_mode) {
+                    modes.push(l.blend_mode);
+                }
+            }
+        }
         if !has_mask {
             return;
+        }
+        if !modes.contains(&BlendMode::Normal) {
+            modes.push(BlendMode::Normal);
+        }
+        if plus_lighter && !modes.contains(&BlendMode::PlusLighter) {
+            modes.push(BlendMode::PlusLighter);
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
         let cache = self.layers.mask.get_or_insert_with(|| MaskPipelines::new(device, &self.bind_layout));
-        cache.ensure(device, main_fmt, Blend::SourceOver);
-        cache.ensure(device, layer_fmt, Blend::SourceOver);
-        for fmt in self.layers.explicit_formats.iter().copied().chain(self.extra.iter().map(|&(f, _)| f)) {
-            cache.ensure(device, fmt, Blend::SourceOver);
-            if plus_lighter { cache.ensure(device, fmt, Blend::PlusLighter); }
-        }
-        if plus_lighter {
-            cache.ensure(device, layer_fmt, Blend::PlusLighter);
-            cache.ensure(device, main_fmt, Blend::PlusLighter);
+        for &mode in &modes {
+            cache.ensure(device, main_fmt, mode);
+            cache.ensure(device, layer_fmt, mode);
+            for fmt in self.layers.explicit_formats.iter().copied().chain(self.extra.iter().map(|&(f, _)| f)) {
+                cache.ensure(device, fmt, mode);
+            }
         }
     }
 
@@ -488,7 +512,7 @@ impl Renderer {
         &self,
         pass: &mut ActivePass<'_, '_>,
         format: wgpu::TextureFormat,
-        blend: Blend,
+        blend: BlendMode,
         target: &Target,
         mask_idx: usize,
     ) {

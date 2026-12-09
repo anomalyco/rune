@@ -469,7 +469,7 @@ impl LayerCache {
 
 #[inline]
 fn eligible_key(scene: &Scene<'_>, l: &Layer) -> Option<CacheKey> {
-    if l.show != Show::Render || l.additive || l.turn.is_some() {
+    if l.show != Show::Render || l.additive || l.turn.is_some() || !l.blend_mode.is_normal() {
         return None;
     }
     let key = l.cache?;

@@ -5,7 +5,7 @@ use std::mem::{offset_of, size_of};
 
 use bytemuck::{Pod, Zeroable};
 
-use rune_core::{Blend, Color};
+use rune_core::{Blend, BlendMode, Color};
 
 use crate::layer::{ClipCurve, LayerSpec, encode_signed_clip_radius, layer_blur_sigma};
 use crate::shader_consts;
@@ -564,6 +564,34 @@ impl Instance {
 
     pub fn end_layer() -> Self {
         Self { params: [0.0, KIND_LAYER_END, 0.0, 0.0], ..Self::zeroed() }
+    }
+
+    /// Decodes the inner dissolve [`Blend`] (`params[0]` bit 0) from a `Kind::Layer` record.
+    #[inline]
+    pub fn layer_blend(&self) -> Blend {
+        let p = self.params[0];
+        if matches!(self.kind(), Some(Kind::Layer)) && p.is_finite() && (0.0..=65535.0).contains(&p) && p.fract() == 0.0 && ((p as u32) & 1) != 0 {
+            Blend::PlusLighter
+        } else { Blend::SourceOver }
+    }
+
+    /// Decodes the composite [`BlendMode`] (`params[0]` bits `1..`) from a `Kind::Layer` record.
+    #[inline]
+    pub fn layer_blend_mode(&self) -> BlendMode {
+        let p = self.params[0];
+        if matches!(self.kind(), Some(Kind::Layer)) && p.is_finite() && (0.0..=65535.0).contains(&p) && p.fract() == 0.0 {
+            BlendMode::from_u8(((p as u32) >> 1) as u8).unwrap_or(BlendMode::Normal)
+        } else { BlendMode::Normal }
+    }
+
+    /// Attaches a composite [`BlendMode`] to a `Kind::Layer` record, preserving inner `PlusLighter`.
+    #[inline]
+    pub fn with_blend_mode(mut self, mode: BlendMode) -> Self {
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            let add = u32::from(self.layer_blend() == Blend::PlusLighter);
+            self.params[0] = (add | (u32::from(mode.as_u8()) << 1)) as f32;
+        }
+        self
     }
 
     /// The `El::effect` tag carried by a `Kind::Effect` record (`EffectSite::mark`), or `None`
