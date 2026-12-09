@@ -14,11 +14,10 @@ use super::{
     native_status,
     parse::*,
 };
-use objc2::{ClassType, msg_send, rc::Retained};
-use objc2_app_kit::NSEvent;
+use objc2::{rc::Retained, runtime::AnyObject};
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
 use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFPreferencesCopyAppValue, CFRetained, CFString, CFType};
-use objc2_foundation::NSObject;
-use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr::{self, NonNull}, rc::Rc};
 
 type Ref = *mut c_void;
 #[repr(C, packed(2))]
@@ -36,11 +35,6 @@ const SHARED: u32 = 0;
 // Without this flag Carbon permits another process to register the same combination.
 const EXCLUSIVE: u32 = 1;
 
-const NS_EVENT_TYPE_KEY_DOWN: usize = 10;
-const NS_EVENT_TYPE_FLAGS_CHANGED: usize = 12;
-const NS_EVENT_MASK_KEY_DOWN: usize = 1 << NS_EVENT_TYPE_KEY_DOWN;
-const NS_EVENT_MASK_FLAGS_CHANGED: usize = 1 << NS_EVENT_TYPE_FLAGS_CHANGED;
-
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     fn GetApplicationEventTarget() -> Ref;
@@ -53,14 +47,14 @@ unsafe extern "C" {
 }
 
 struct Monitors {
-    tokens: Vec<Retained<NSObject>>,
+    tokens: Vec<Retained<AnyObject>>,
 }
 
 impl Drop for Monitors {
     fn drop(&mut self) {
         for token in &self.tokens {
             // SAFETY: Each token came from `NSEvent` monitor registration on the main thread.
-            unsafe { let _: () = msg_send![NSEvent::class(), removeMonitor: &**token]; }
+            unsafe { NSEvent::removeMonitor(token) };
         }
     }
 }
@@ -71,12 +65,12 @@ struct DoubleTapState {
 }
 
 impl DoubleTapState {
-    fn handle_event(&self, event_type: usize, key_code: u16, flags: u64, timestamp_secs: f64) {
+    fn handle_event(&self, event_type: NSEventType, key_code: u16, flags: u64, timestamp_secs: f64) {
         let mut emitted = Vec::new();
         {
             let mut bank = self.bank.borrow_mut();
             if bank.is_empty() { return; }
-            if event_type == NS_EVENT_TYPE_FLAGS_CHANGED {
+            if event_type == NSEventType::FlagsChanged {
                 if let Some((modifier, is_down, other_mods)) = macos_flags_changed(key_code, flags) {
                     let at_ms = if timestamp_secs.is_finite() && timestamp_secs >= 0.0 {
                         (timestamp_secs * 1000.0) as u64
@@ -85,7 +79,7 @@ impl DoubleTapState {
                     };
                     bank.on_modifier_flags(modifier, is_down, other_mods, at_ms, &mut |id, phase| emitted.push((id, phase)));
                 }
-            } else if event_type == NS_EVENT_TYPE_KEY_DOWN {
+            } else if event_type == NSEventType::KeyDown {
                 bank.on_other_key_down(&mut |id, phase| emitted.push((id, phase)));
             }
         }
@@ -121,18 +115,18 @@ unsafe extern "C" fn activated(_: Ref, event: Ref, data: Ref) -> i32 {
     }
 }
 
-fn dispatch_ns_event(state: &DoubleTapState, event: *mut NSEvent) {
-    if event.is_null() { return; }
+fn dispatch_ns_event(state: &DoubleTapState, event: NonNull<NSEvent>) {
     // SAFETY: AppKit passes a live `NSEvent` on the main thread inside monitor callbacks.
-    unsafe {
-        let event_type: usize = msg_send![event, type];
-        let key_code: u16 = msg_send![event, keyCode];
-        let flags: usize = msg_send![event, modifierFlags];
-        let timestamp: f64 = msg_send![event, timestamp];
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.handle_event(event_type, key_code, flags as u64, timestamp);
-        })).ok();
-    }
+    let event = unsafe { event.as_ref() };
+    let (event_type, key_code, flags, timestamp) = (
+        event.r#type(),
+        event.keyCode(),
+        event.modifierFlags().0 as u64,
+        event.timestamp(),
+    );
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.handle_event(event_type, key_code, flags, timestamp);
+    })).ok();
 }
 
 impl Native {
@@ -157,26 +151,25 @@ impl Native {
         // Install FlagsChanged globally in its own monitor so it stays active even without
         // Accessibility/Input Monitoring permission; KeyDown is added in a second global monitor
         // so intervening keys in other apps cancel when permission is granted.
-        for mask in [NS_EVENT_MASK_FLAGS_CHANGED, NS_EVENT_MASK_KEY_DOWN] {
+        for mask in [NSEventMask::FlagsChanged, NSEventMask::KeyDown] {
             let state = self.double_taps.clone();
-            let block = block2::RcBlock::new(move |event: *mut NSEvent| {
+            let block = block2::RcBlock::new(move |event: NonNull<NSEvent>| {
                 dispatch_ns_event(&state, event);
             });
-            // SAFETY: Main thread; returned token is retained and removed in `Monitors::drop`.
-            let token: Option<Retained<NSObject>> = unsafe {
-                msg_send![NSEvent::class(), addGlobalMonitorForEventsMatchingMask: mask, handler: &*block]
-            };
-            if let Some(token) = token { tokens.push(token); }
+            if let Some(token) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block) {
+                tokens.push(token);
+            }
         }
         let local_state = self.double_taps.clone();
-        let local_block = block2::RcBlock::new(move |event: *mut NSEvent| -> *mut NSEvent {
+        let local_block = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             dispatch_ns_event(&local_state, event);
-            event
+            event.as_ptr()
         });
-        let local_mask = NS_EVENT_MASK_FLAGS_CHANGED | NS_EVENT_MASK_KEY_DOWN;
-        // SAFETY: Main thread; returned token is retained and removed in `Monitors::drop`.
-        let local: Option<Retained<NSObject>> = unsafe {
-            msg_send![NSEvent::class(), addLocalMonitorForEventsMatchingMask: local_mask, handler: &*local_block]
+        let local_mask = NSEventMask::FlagsChanged | NSEventMask::KeyDown;
+        // SAFETY: `local_block` returns the live incoming `event` pointer; returned token is
+        // retained and removed in `Monitors::drop`.
+        let local = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(local_mask, &local_block)
         };
         if let Some(token) = local { tokens.push(token); }
         if tokens.is_empty() {

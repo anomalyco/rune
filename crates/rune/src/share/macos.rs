@@ -11,22 +11,21 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
+use std::ptr::NonNull;
 
 use block2::RcBlock;
-use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyObject, NSObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel};
-use objc2_app_kit::NSWindow;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSEvent, NSEventMask, NSEventType, NSSharingService, NSSharingServicePicker,
+    NSSharingServicePickerDelegate, NSWindow,
+};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSString, NSURL};
+use objc2_foundation::{NSMutableArray, NSObjectProtocol, NSRectEdge, NSString, NSURL};
 
 use super::{Reply, Shown};
 
-/// `NSRectEdgeMinY`: below the anchor in a flipped view, above it otherwise.
-const MIN_Y_EDGE: usize = 1;
-const KEY_DOWN_AND_UP: usize = (1 << 10) | (1 << 11);
-const KEY_DOWN: usize = 10;
-const KEY_UP: usize = 11;
 const ESCAPE: u16 = 53;
 
 define_class!(
@@ -37,16 +36,15 @@ define_class!(
     #[ivars = RefCell<Option<Reply>>]
     struct Delegate;
 
-    impl Delegate {
+    // SAFETY: `Delegate` inherits from `NSObject`, which implements `NSObjectProtocol`.
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    // SAFETY: `Delegate` is `MainThreadOnly`; AppKit invokes this delegate method on the main
+    // thread and the signature matches `NSSharingServicePickerDelegate`.
+    unsafe impl NSSharingServicePickerDelegate for Delegate {
         #[unsafe(method(sharingServicePicker:didChooseSharingService:))]
-        fn chose(&self, _picker: &AnyObject, service: Option<&AnyObject>) {
-            let title = service.map(|service| {
-                // SAFETY: the picker passes an `NSSharingService`, whose `title` takes no
-                // arguments and returns a non-null `NSString`, retained here.
-                let title: Retained<NSString> = unsafe { msg_send![service, title] };
-                title.to_string()
-            });
-            self.answer(title);
+        fn chose(&self, _picker: &NSSharingServicePicker, service: Option<&NSSharingService>) {
+            self.answer(service.map(|service| service.title().to_string()));
         }
     }
 );
@@ -70,7 +68,7 @@ impl Delegate {
 
 #[derive(Clone)]
 struct Showing {
-    picker: Retained<AnyObject>,
+    picker: Retained<NSSharingServicePicker>,
     delegate: Retained<Delegate>,
     host: Retained<NSWindow>,
 }
@@ -85,45 +83,41 @@ fn watch_escape() {
     if MONITOR.with(|m| m.borrow().is_some()) {
         return;
     }
-    let handler = RcBlock::new(|event: *mut AnyObject| -> *mut AnyObject {
-        if event.is_null() {
-            return event;
-        }
+    let handler = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: AppKit passes a live key event on the main thread; `type`, `keyCode`,
-            // `isARepeat` and `window` are its plain getters.
-            let (kind, code, repeat, window) = unsafe {
-                let kind: usize = msg_send![event, type];
-                let code: u16 = msg_send![event, keyCode];
-                let repeat: bool = if kind == KEY_DOWN { msg_send![event, isARepeat] } else { false };
-                let window: *mut NSWindow = msg_send![event, window];
-                (kind, code, repeat, window)
-            };
-            if code != ESCAPE || !(kind == KEY_DOWN || kind == KEY_UP) {
-                return event;
+            // SAFETY: AppKit passes a live key `NSEvent` on the main thread for this callback.
+            let ev = unsafe { event.as_ref() };
+            let kind = ev.r#type();
+            let code = ev.keyCode();
+            let is_down = kind == NSEventType::KeyDown;
+            if code != ESCAPE || !(is_down || kind == NSEventType::KeyUp) {
+                return event.as_ptr();
             }
-            // SAFETY: `window` is the live event's window or null; retaining it keeps it for the hold.
-            let Some(window) = (unsafe { Retained::retain(window) }) else {
-                return event;
+            let repeat = is_down && ev.isARepeat();
+            let Some(mtm) = MainThreadMarker::new() else {
+                return event.as_ptr();
             };
-            if escape(window, kind == KEY_DOWN, repeat) {
+            let Some(window) = ev.window(mtm) else {
+                return event.as_ptr();
+            };
+            if escape(window, is_down, repeat) {
                 std::ptr::null_mut()
             } else {
-                event
+                event.as_ptr()
             }
         }))
         .unwrap_or_else(|_| {
             eprintln!("rune: share picker escape monitor panicked");
-            event
+            event.as_ptr()
         })
     });
-    // SAFETY: the monitor copies the handler; `unwatch_if_idle` removes it with its token.
-    let token: Option<Retained<AnyObject>> = unsafe {
-        msg_send![
-            class!(NSEvent),
-            addLocalMonitorForEventsMatchingMask: KEY_DOWN_AND_UP,
-            handler: &*handler
-        ]
+    // SAFETY: `handler` returns either the live incoming `event` pointer or null; AppKit copies
+    // the block and `unwatch_if_idle` removes the returned token.
+    let token = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+            NSEventMask::KeyDown | NSEventMask::KeyUp,
+            &handler,
+        )
     };
     MONITOR.with(|m| *m.borrow_mut() = token);
 }
@@ -135,9 +129,7 @@ fn unwatch_if_idle() {
     }
     if let Some(token) = MONITOR.with(|m| m.borrow_mut().take()) {
         // SAFETY: the token came from `addLocalMonitorForEventsMatchingMask:handler:`.
-        unsafe {
-            let _: () = msg_send![class!(NSEvent), removeMonitor: &*token];
-        }
+        unsafe { NSEvent::removeMonitor(&token) };
     }
 }
 
@@ -159,13 +151,9 @@ pub(crate) fn forget(sharing: &super::Sharing) {
     }
     crate::platform::macos::run_later("share picker", move || {
         for Showing { picker, .. } in gone {
-            // SAFETY: `respondsToSelector:` takes a selector and returns a `BOOL`; `close` takes
-            // no arguments and answers the delegate (whose reply has already been taken).
-            unsafe {
-                let closes: bool = msg_send![&*picker, respondsToSelector: sel!(close)];
-                if closes {
-                    let _: () = msg_send![&*picker, close];
-                }
+            // `-[NSSharingServicePicker close]` requires macOS 13+.
+            if picker.respondsToSelector(sel!(close)) {
+                picker.close();
             }
         }
         ESCAPED.with(|escaped| escaped.borrow_mut().retain(|w| w.isVisible()));
@@ -201,13 +189,9 @@ fn escape(window: Retained<NSWindow>, pressed: bool, repeat: bool) -> bool {
         return false;
     }
     for Showing { picker, .. } in open {
-        // SAFETY: `respondsToSelector:` takes a selector and returns a `BOOL`; `close` takes no
-        // arguments and answers the delegate with no service.
-        unsafe {
-            let closes: bool = msg_send![&*picker, respondsToSelector: sel!(close)];
-            if closes {
-                let _: () = msg_send![&*picker, close];
-            }
+        // `-[NSSharingServicePicker close]` requires macOS 13+.
+        if picker.respondsToSelector(sel!(close)) {
+            picker.close();
         }
     }
     ESCAPED.with(|escaped| escaped.borrow_mut().push(window));
@@ -249,24 +233,23 @@ pub(crate) fn show(shown: Shown, window: &winit::window::Window) {
             .filter_map(|f| f.to_str())
             .map(|file| NSURL::fileURLWithPath(&NSString::from_str(file)))
             .collect();
-        // SAFETY: an array of `NSString` and `NSURL` items creates an `NSSharingServicePicker`;
-        // `delegate` implements `sharingServicePicker:didChooseSharingService:`.
+        let cap = usize::from(ns_text.is_some()) + usize::from(ns_url.is_some()) + ns_files.len();
+        let items = NSMutableArray::<AnyObject>::arrayWithCapacity(cap);
+        if let Some(ref item) = ns_text {
+            items.addObject(item);
+        }
+        if let Some(ref item) = ns_url {
+            items.addObject(item);
+        }
+        for item in &ns_files {
+            items.addObject(item);
+        }
+        // SAFETY: every element in `items` is an `NSString` or `NSURL`, both conforming to
+        // `NSPasteboardWriting` as required by `-[NSSharingServicePicker initWithItems:]`.
         let picker = unsafe {
-            let items: Retained<AnyObject> = msg_send![class!(NSMutableArray), array];
-            if let Some(ref item) = ns_text {
-                let _: () = msg_send![&*items, addObject: &**item];
-            }
-            if let Some(ref item) = ns_url {
-                let _: () = msg_send![&*items, addObject: &**item];
-            }
-            for item in &ns_files {
-                let _: () = msg_send![&*items, addObject: &**item];
-            }
-            let picker: Allocated<AnyObject> = msg_send![class!(NSSharingServicePicker), alloc];
-            let picker: Retained<AnyObject> = msg_send![picker, initWithItems: &*items];
-            let _: () = msg_send![&*picker, setDelegate: &*delegate];
-            picker
+            NSSharingServicePicker::initWithItems(NSSharingServicePicker::alloc(), &items)
         };
+        picker.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         SHOWING.with(|showing| {
             showing.borrow_mut().push(Showing {
                 picker: picker.clone(),
@@ -275,22 +258,13 @@ pub(crate) fn show(shown: Shown, window: &winit::window::Window) {
             });
         });
         watch_escape();
-        // SAFETY: `bounds` is a rect and `isFlipped` a `BOOL` of the view, and the picker shows
-        // relative to a rect in it on the main thread.
-        unsafe {
-            let bounds: CGRect = msg_send![&*view, bounds];
-            let flipped: bool = msg_send![&*view, isFlipped];
-            let [x, y, w, h] = anchor
-                .unwrap_or([bounds.size.width as f32 / 2.0, bounds.size.height as f32 / 2.0, 0.0, 0.0])
-                .map(f64::from);
-            let y = if flipped { y } else { bounds.size.height - y - h };
-            let rect = CGRect::new(CGPoint::new(x, y), CGSize::new(w.max(1.0), h.max(1.0)));
-            let _: () = msg_send![
-                &*picker,
-                showRelativeToRect: rect,
-                ofView: &*view,
-                preferredEdge: MIN_Y_EDGE
-            ];
-        }
+        let bounds = view.bounds();
+        let flipped = view.isFlipped();
+        let [x, y, w, h] = anchor
+            .unwrap_or([bounds.size.width as f32 / 2.0, bounds.size.height as f32 / 2.0, 0.0, 0.0])
+            .map(f64::from);
+        let y = if flipped { y } else { bounds.size.height - y - h };
+        let rect = CGRect::new(CGPoint::new(x, y), CGSize::new(w.max(1.0), h.max(1.0)));
+        picker.showRelativeToRect_ofView_preferredEdge(rect, &view, NSRectEdge::MinY);
     });
 }

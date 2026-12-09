@@ -11,20 +11,22 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+use std::ptr::NonNull;
 use std::rc::Rc;
 
-use objc2::msg_send;
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2_app_kit::NSWindow;
-use objc2_foundation::{NSObject, NSSize, NSString};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2_app_kit::{
+    NSWindow, NSWindowDidEndLiveResizeNotification, NSWindowWillStartLiveResizeNotification,
+};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSSize};
 use winit::window::Window;
 
 /// Per-window macOS content aspect-ratio guard, dropped before the window so its
 /// `NSNotificationCenter` observers never outlive the `NSWindow`.
 pub(crate) struct AspectRatio {
     ratio: Rc<Cell<Option<(f32, f32)>>>,
-    observers: Vec<Retained<NSObject>>,
+    observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 }
 
 impl AspectRatio {
@@ -52,37 +54,33 @@ impl AspectRatio {
     }
 
     fn install_observers(&mut self, window: &Retained<NSWindow>) {
-        let Some(center_class) = AnyClass::get(c"NSNotificationCenter") else { return };
+        let center = NSNotificationCenter::defaultCenter();
         let object: &AnyObject = window;
-        for name in [
-            "NSWindowWillStartLiveResizeNotification",
-            "NSWindowDidEndLiveResizeNotification",
-        ] {
+        // SAFETY: AppKit exports immutable, process-lifetime notification names.
+        let names = unsafe {
+            [NSWindowWillStartLiveResizeNotification, NSWindowDidEndLiveResizeNotification]
+        };
+        for name in names {
             let ratio = self.ratio.clone();
             let weak = Weak::from_retained(window);
-            let block = block2::RcBlock::new(move |_: *mut AnyObject| {
+            let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| {
                 drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if let (Some(r), Some(win)) = (ratio.get(), weak.load()) {
                         apply_native(&win, Some(r));
                     }
                 })));
             });
-            // SAFETY: called on the AppKit main thread; `window` is a live `NSWindow` and each
-            // returned observer token is removed in `Drop` before the window is destroyed.
-            let token: Option<Retained<NSObject>> = unsafe {
-                let center: Retained<AnyObject> = msg_send![center_class, defaultCenter];
-                let name = NSString::from_str(name);
-                msg_send![
-                    &*center,
-                    addObserverForName: &*name,
-                    object: object,
-                    queue: std::ptr::null::<AnyObject>(),
-                    usingBlock: &*block
-                ]
+            // SAFETY: AppKit posts live-resize notifications synchronously on the main thread;
+            // `object` is a live `NSWindow` and each token is removed in `Drop` before close.
+            let token = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    Some(object),
+                    None,
+                    &block,
+                )
             };
-            if let Some(token) = token {
-                self.observers.push(token);
-            }
+            self.observers.push(token);
         }
     }
 }
@@ -92,30 +90,18 @@ impl Drop for AspectRatio {
         if self.observers.is_empty() {
             return;
         }
-        let Some(center_class) = AnyClass::get(c"NSNotificationCenter") else { return };
+        let center = NSNotificationCenter::defaultCenter();
         for token in &self.observers {
             // SAFETY: removes an observer token previously returned by `NSNotificationCenter`.
-            unsafe {
-                let center: Retained<AnyObject> = msg_send![center_class, defaultCenter];
-                let _: () = msg_send![&*center, removeObserver: &**token];
-            }
+            unsafe { center.removeObserver((**token).as_ref()) };
         }
     }
 }
 
 fn apply_native(window: &NSWindow, ratio: Option<(f32, f32)>) {
-    // SAFETY: called on the AppKit main thread on a live `NSWindow`. Setting
-    // `contentResizeIncrements` to (1, 1) clears `contentAspectRatio` per AppKit's docs.
-    unsafe {
-        match ratio {
-            Some((w, h)) => {
-                let size = NSSize::new(f64::from(w), f64::from(h));
-                let _: () = msg_send![window, setContentAspectRatio: size];
-            }
-            None => {
-                let unit = NSSize::new(1.0, 1.0);
-                let _: () = msg_send![window, setContentResizeIncrements: unit];
-            }
-        }
+    // Setting `contentResizeIncrements` to (1, 1) clears `contentAspectRatio` per AppKit's docs.
+    match ratio {
+        Some((w, h)) => window.setContentAspectRatio(NSSize::new(f64::from(w), f64::from(h))),
+        None => window.setContentResizeIncrements(NSSize::new(1.0, 1.0)),
     }
 }

@@ -2,8 +2,8 @@
 //! carries out what it asks of AppKit.
 
 use std::{cell::Cell, rc::Rc, time::Duration};
-use objc2::{msg_send, rc::Retained};
-use objc2_app_kit::NSPanel;
+use objc2::rc::Retained;
+use objc2_app_kit::{NSAnimatablePropertyContainer, NSAnimationContext, NSPanel};
 use crate::machine::{Attempt, Effects};
 use super::{Panel, set_sharing};
 use super::presence::{Effect, Event, Presence};
@@ -77,29 +77,21 @@ fn rejoin_spaces(panel: &NSPanel) {
 
 /// Animates the panel's alpha to `alpha`, replacing any fade in flight. Over a length, its
 /// completion reports back under the fence; with none, it lands at once.
-#[allow(unsafe_code)]
 fn fade(panel: &Retained<NSPanel>, presence: &Rc<Cell<Presence>>, alpha: f64, over: Option<(Duration, Attempt)>) {
-    use objc2::runtime::{AnyClass, AnyObject};
-    // SAFETY: AppKit calls on the main thread; the completion handler runs there too.
-    unsafe {
-        if let Some(context) = AnyClass::get(c"NSAnimationContext") {
-            let _: () = msg_send![context, beginGrouping];
-            let current: *mut AnyObject = msg_send![context, currentContext];
-            let _: () = msg_send![current, setDuration: over.map_or(0.0, |(length, _)| length.as_secs_f64())];
-            if let Some((_, fence)) = over {
-                let (panel, presence) = (panel.clone(), presence.clone());
-                let done = block2::RcBlock::new(move || {
-                    let effects = step(&presence, Event::FadeEnded { fence });
-                    carry_out(&panel, &presence, effects);
-                });
-                let _: () = msg_send![current, setCompletionHandler: &*done];
-            }
-            let animator: *mut AnyObject = msg_send![&**panel, animator];
-            let _: () = msg_send![animator, setAlphaValue: alpha];
-            let _: () = msg_send![context, endGrouping];
-        }
-        if over.is_none() { panel.setAlphaValue(alpha); }
+    NSAnimationContext::beginGrouping();
+    let current = NSAnimationContext::currentContext();
+    current.setDuration(over.map_or(0.0, |(length, _)| length.as_secs_f64()));
+    if let Some((_, fence)) = over {
+        let (panel, presence) = (panel.clone(), presence.clone());
+        let done = block2::RcBlock::new(move || {
+            let effects = step(&presence, Event::FadeEnded { fence });
+            carry_out(&panel, &presence, effects);
+        });
+        current.setCompletionHandler(Some(&*done));
     }
+    panel.animator().setAlphaValue(alpha);
+    NSAnimationContext::endGrouping();
+    if over.is_none() { panel.setAlphaValue(alpha); }
 }
 
 impl Panel {

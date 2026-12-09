@@ -3,11 +3,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{MainThreadMarker, msg_send};
+use objc2::MainThreadMarker;
+use objc2::runtime::AnyObject;
 use objc2_app_kit::NSScreen;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSNotificationCenter, NSObject, NSString};
 
 use super::{EdrObserver, main_screen_edr_headroom, screen_edr_headroom};
 
@@ -48,61 +47,49 @@ fn live_macos_nsscreen_edr_headroom_is_at_least_sdr_on_main(mtm: MainThreadMarke
 
 #[test]
 fn observer_coalesces_screen_and_window_notifications_and_drops_cleanly() {
-    let center_cls = AnyClass::get(c"NSNotificationCenter").expect("NSNotificationCenter class");
-    let obj_cls = AnyClass::get(c"NSObject").expect("NSObject class");
-    // SAFETY: `+[NSNotificationCenter new]` returns a retained local center owned by this test.
-    let center: Retained<AnyObject> = unsafe { msg_send![center_cls, new] };
-    // SAFETY: `+[NSObject new]` returns retained synthetic window identities for filtering tests.
-    let this_win: Retained<AnyObject> = unsafe { msg_send![obj_cls, new] };
-    // SAFETY: same as above.
-    let other_win: Retained<AnyObject> = unsafe { msg_send![obj_cls, new] };
+    let center = NSNotificationCenter::new();
+    let this_win = NSObject::new();
+    let other_win = NSObject::new();
+    let this_obj: &AnyObject = &this_win;
+    let other_obj: &AnyObject = &other_win;
 
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
-    // SAFETY: `this_win` is a live local `NSObject` outliving `observer`.
-    let observer = unsafe {
-        EdrObserver::from_center(
-            center.clone(),
-            &*this_win,
-            Arc::new(move || {
-                wakes_cb.fetch_add(1, Ordering::SeqCst);
-            }),
-        )
-    }
+    let observer = EdrObserver::from_center(
+        center.clone(),
+        Some(this_obj),
+        Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
     .expect("register EdrObserver on local NSNotificationCenter");
 
-    let post = |name: &str, object: *const AnyObject| {
+    let post = |name: &str, object: Option<&AnyObject>| {
         let ns_name = NSString::from_str(name);
-        // SAFETY: `center` is a live local `NSNotificationCenter` owned by this test.
-        unsafe {
-            let _: () = msg_send![
-                &*center,
-                postNotificationName: &*ns_name,
-                object: object
-            ];
-        }
+        // SAFETY: `center` is a local `NSNotificationCenter` and `object` is live for the call.
+        unsafe { center.postNotificationName_object(&ns_name, object) };
     };
 
     // Burst of 237 ramp notifications coalesces into a single wake.
     for _ in 0..237 {
-        post("NSApplicationDidChangeScreenParametersNotification", std::ptr::null());
+        post("NSApplicationDidChangeScreenParametersNotification", None);
     }
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
 
     // Clearing the latch re-arms notifications; unrelated window moves are ignored.
     observer.clear_queued();
-    post("NSWindowDidChangeScreenNotification", &*other_win);
+    post("NSWindowDidChangeScreenNotification", Some(other_obj));
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
 
     // A move of *this* window wakes once, and subsequent bursts coalesce until cleared again.
-    post("NSWindowDidChangeScreenNotification", &*this_win);
-    post("NSApplicationDidChangeScreenParametersNotification", std::ptr::null());
+    post("NSWindowDidChangeScreenNotification", Some(this_obj));
+    post("NSApplicationDidChangeScreenParametersNotification", None);
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
 
     // Dropping the observer unregisters both tokens cleanly.
     drop(observer);
-    post("NSApplicationDidChangeScreenParametersNotification", std::ptr::null());
-    post("NSWindowDidChangeScreenNotification", &*this_win);
+    post("NSApplicationDidChangeScreenParametersNotification", None);
+    post("NSWindowDidChangeScreenNotification", Some(this_obj));
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
 }
 

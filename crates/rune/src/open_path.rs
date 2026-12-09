@@ -508,8 +508,9 @@ fn build_macos_file_url(path: &str, is_dir: bool) -> objc2::rc::Retained<objc2_f
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn run_macos(request: PathRequest) -> Result<(), OpenPathError> {
-    use objc2::{class, msg_send, rc::{Retained, autoreleasepool}, runtime::{AnyClass, AnyObject, Bool}};
-    use objc2_foundation::{NSArray, NSError};
+    use objc2::{rc::autoreleasepool, runtime::AnyClass};
+    use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+    use objc2_foundation::{NSArray, NSError, NSOperationQueue};
 
     // Resolve and stat off the main thread so the UI thread never performs filesystem I/O.
     let resolved = resolve_path(&request.path);
@@ -528,51 +529,39 @@ fn run_macos(request: PathRequest) -> Result<(), OpenPathError> {
     // Hop to the main queue before calling AppKit's `NSWorkspace` (`activateFileViewerSelectingURLs:`
     // and `openURL:configuration:completionHandler:` require the main thread on recent macOS).
     autoreleasepool(|_| {
-        // SAFETY: dispatches an Objective-C block onto NSOperationQueue.mainQueue so NSWorkspace/NSURL calls run on the main thread.
-        unsafe {
         let block = block2::RcBlock::new(move || {
             autoreleasepool(|_| {
                 let url = build_macos_file_url(&path_str, is_dir);
-                let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-                if workspace.is_null() {
-                    eprintln!("rune: {}({path_str}): NSWorkspace unavailable", action.verb());
-                    return;
-                }
+                let workspace = NSWorkspace::sharedWorkspace();
                 match action {
                     PathAction::Open => {
-                        if let Some(cfg_cls) = AnyClass::get(c"NSWorkspaceOpenConfiguration") {
-                            let config: *mut AnyObject = msg_send![cfg_cls, configuration];
-                            if !config.is_null() {
-                                let label_path = path_str.clone();
-                                let done = block2::RcBlock::new(move |_app: *mut AnyObject, error: *mut NSError| {
-                                    if let Some(err) = error.as_ref() {
-                                        eprintln!("rune: open_path({label_path}): {}", err.localizedDescription());
-                                    }
-                                });
-                                let _: () = msg_send![
-                                    workspace,
-                                    openURL: &*url,
-                                    configuration: config,
-                                    completionHandler: &*done
-                                ];
-                                return;
-                            }
+                        if AnyClass::get(c"NSWorkspaceOpenConfiguration").is_some() {
+                            let config = NSWorkspaceOpenConfiguration::configuration();
+                            let label_path = path_str.clone();
+                            let done = block2::RcBlock::new(move |_app: *mut NSRunningApplication, error: *mut NSError| {
+                                // SAFETY: AppKit passes null or a live `NSError` valid for the completion callback.
+                                if let Some(err) = unsafe { error.as_ref() } {
+                                    eprintln!("rune: open_path({label_path}): {}", err.localizedDescription());
+                                }
+                            });
+                            workspace.openURL_configuration_completionHandler(&url, &config, Some(&*done));
+                            return;
                         }
-                        let opened: Bool = msg_send![workspace, openURL: &*url];
-                        if !opened.as_bool() {
+                        if !workspace.openURL(&url) {
                             eprintln!("rune: open_path({path_str}): no app opened it");
                         }
                     }
                     PathAction::Reveal => {
                         let urls = NSArray::from_retained_slice(&[url]);
-                        let _: () = msg_send![workspace, activateFileViewerSelectingURLs: &*urls];
+                        workspace.activateFileViewerSelectingURLs(&urls);
                     }
                 }
             });
         });
-        let main: Retained<AnyObject> = msg_send![class!(NSOperationQueue), mainQueue];
-        let _: () = msg_send![&main, addOperationWithBlock: &*block];
-        }
+        let main = NSOperationQueue::mainQueue();
+        // SAFETY: `block` captures only `Send` values (`String`, `bool`, `PathAction`) and
+        // dispatches `NSWorkspace`/`NSURL` calls onto `NSOperationQueue.mainQueue`.
+        unsafe { main.addOperationWithBlock(&block) };
     });
     Ok(())
 }

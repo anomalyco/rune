@@ -131,24 +131,14 @@ fn web_css_names_the_png_at_2x_with_the_hot_spot_in_points() {
 /// its bitmap, and its hot spot is in points.
 #[cfg(target_os = "macos")]
 #[test]
-#[allow(unsafe_code)]
 fn a_macos_image_cursor_is_sized_in_points() {
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::msg_send;
-    use objc2_foundation::{NSPoint, NSSize};
     let d = decode(CursorImage::png(png(64, 40), [2.0, 30.0]), SOURCE_SCALE).unwrap();
     let cursor = crate::platform::macos::cursor::ns_cursor(&d).unwrap();
-    // SAFETY: reading back AppKit objects made above.
-    let (size, hot, pixels) = unsafe {
-        let image: Retained<AnyObject> = msg_send![&*cursor, image];
-        let size: NSSize = msg_send![&*image, size];
-        let hot: NSPoint = msg_send![&*cursor, hotSpot];
-        let reps: Retained<AnyObject> = msg_send![&*image, representations];
-        let rep: Retained<AnyObject> = msg_send![&*reps, firstObject];
-        let (w, h): (isize, isize) = (msg_send![&*rep, pixelsWide], msg_send![&*rep, pixelsHigh]);
-        (size, hot, (w, h))
-    };
+    let image = cursor.image();
+    let size = image.size();
+    let hot = cursor.hotSpot();
+    let rep = image.representations().firstObject().unwrap();
+    let pixels = (rep.pixelsWide(), rep.pixelsHigh());
     println!("NSCursor image {}×{} pt, bitmap {}×{} px, hot spot ({}, {}) pt", size.width, size.height, pixels.0, pixels.1, hot.x, hot.y);
     assert_eq!((size.width, size.height), (32.0, 20.0), "points, not pixels");
     assert_eq!(pixels, (64, 40), "the 2x pixels stay");
@@ -159,9 +149,7 @@ fn a_macos_image_cursor_is_sized_in_points() {
 /// without modifying the live desktop cursor (never calls `-[NSCursor set]`).
 #[cfg(target_os = "macos")]
 #[test]
-#[allow(unsafe_code)]
 fn macos_resize_cursors_resolve_distinct_nscursors() {
-    use objc2::msg_send;
     let kinds = [
         Cursor::ResizeEw, Cursor::ResizeNs, Cursor::ResizeNwse, Cursor::ResizeNesw,
         Cursor::ResizeN, Cursor::ResizeE, Cursor::ResizeS, Cursor::ResizeW,
@@ -176,9 +164,7 @@ fn macos_resize_cursors_resolve_distinct_nscursors() {
         .collect();
     for (i, (a_kind, a)) in resolved.iter().enumerate() {
         for (b_kind, b) in &resolved[i + 1..] {
-            // SAFETY: comparing retained NSCursor objects via NSObject's isEqual:.
-            let equal: bool = unsafe { msg_send![&**a, isEqual: &**b] };
-            assert!(!equal, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
+            assert_ne!(a, b, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
         }
     }
 }
@@ -218,11 +204,9 @@ fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors() {
 /// `+[NSCursor arrowCursor]` returns `nil` on macOS until `NSApplication.sharedApplication` is
 /// initialized on the main thread; `on_main` runs this body there.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main(
     mtm: objc2::MainThreadMarker,
 ) {
-    use objc2::msg_send;
     let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
     let kinds = [Cursor::Default, Cursor::ResizeColumn, Cursor::ResizeRow];
     let resolved: Vec<_> = kinds
@@ -234,9 +218,7 @@ fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main(
         .collect();
     for (i, (a_kind, a)) in resolved.iter().enumerate() {
         for (b_kind, b) in &resolved[i + 1..] {
-            // SAFETY: comparing retained NSCursor objects via NSObject's isEqual:.
-            let equal: bool = unsafe { msg_send![&**a, isEqual: &**b] };
-            assert!(!equal, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
+            assert_ne!(a, b, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
         }
     }
 }
