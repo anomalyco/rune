@@ -300,7 +300,7 @@ pub(in crate::overlay) fn render(overlay: &mut OverlayFrame<'_>, prepared: &mut 
             &mut prepared.encoder,
             src_texture,
             can_copy,
-            prepared.target_format,
+            prepared.target_format, overlay.app.rt().srgb_blend(),
             prepared.size,
             scale,
             captures,

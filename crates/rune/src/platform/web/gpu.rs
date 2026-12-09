@@ -573,6 +573,7 @@ pub(super) fn encode_gpu_frame(
             &prepared.frame.texture,
             side.config.usage.contains(wgpu::TextureUsages::COPY_SRC),
             side.renderer.format(),
+            side.renderer.srgb_blend(),
             prepared.size,
             scale,
             captures,

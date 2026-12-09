@@ -30,7 +30,7 @@ use crate::render::loss_latch::TerminalLoss;
 use crate::window::surface::{
     Backoff, BackoffEvent, HiddenPace, LoopFrame, Native, Redraw, SurfaceParams, SurfaceRetries, SurfaceStep,
     SURFACE_TRIES, TimerFrame, Win, alpha_pass, build_renderer, configure_surface, drawable_size, max_surface_dim,
-    is_wide_color_config, rebuild_renderer_core,
+    effective_srgb_blend_for_config, rebuild_renderer_core,
 };
 #[cfg(target_os = "windows")]
 use crate::window::win32::{covered_draw::CoveredDraw, cpu_frame, handover};
@@ -372,17 +372,16 @@ impl Host {
             eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
         }
         self.app.rt_mut().set_transparent(actual_transparent);
-        let wide_active = is_wide_color_config(&config);
-        if wide_active {
-            self.app.rt_mut().set_srgb_blend(false);
+        let effective_srgb_blend = effective_srgb_blend_for_config(&config, srgb_blend);
+        if effective_srgb_blend != srgb_blend {
+            self.app.rt_mut().set_srgb_blend(effective_srgb_blend);
         }
-        let effective_srgb_blend = if wide_active { false } else { srgb_blend };
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         install_gpu(&mut self.gpu, &self.terminal_loss, &mut self.recover_wake, visible, gpu, renderer);
         let (gpu, renderer) = self.gpu.as_mut().unwrap();
         rebuild_renderer_core(&gpu.device, renderer, target_format, self.app.rt_mut());
         #[cfg(target_os = "macos")]
-        crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, wide_active, self.resize_anchor);
+        crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, crate::window::wide_color_space_of(&config), self.resize_anchor);
         #[cfg(target_os = "macos")]
         crate::platform::macos::window_shape::apply_corners(&window, &self.macos_window, self.options.transparent, self.options.borderless);
         // Metal's PostMultiplied mode only makes CAMetalLayer non-opaque; Core Animation

@@ -16,6 +16,9 @@ impl OverlayFrame<'_> {
             return false;
         };
         let ok = crate::window::reblend_core(&live.surface, gpu, &mut live.config, renderer, &mut live.alpha, self.app.rt_mut(), Some(&mut self.core.meter));
+        if ok && crate::window::is_wide_color_config(&live.config) {
+            self.core.wide_color_blend = if self.app.rt().srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear };
+        }
         live.reset_damage();
         #[cfg(target_os = "windows")]
         live.slot.reconfigured(ok);

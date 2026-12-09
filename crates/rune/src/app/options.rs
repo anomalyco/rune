@@ -711,9 +711,9 @@ impl<S: 'static> App<S> {
     /// ([`Color::p3`](crate::Color::p3), [`oklch_wide`](crate::oklch_wide)) render outside the
     /// sRGB gamut without clamping. Off by default (standard 8-bit sRGB).
     ///
-    /// Wide-color surfaces blend in linear light (`srgb_blend = false`) and supersede
-    /// [`MacColorSpace`](crate::MacColorSpace) on macOS. Platforms without extended-range sRGB
-    /// support keep their standard sRGB surface.
+    /// Blends in linear light (`srgb_blend = false`) by default—call [`Self::wide_color_blend`]
+    /// with [`WideColorBlend::Srgb`](crate::WideColorBlend::Srgb) for gamma blending—and supersedes
+    /// [`MacColorSpace`](crate::MacColorSpace) on macOS. Unsupported platforms stay on 8-bit sRGB.
     pub fn wide_color(mut self, enabled: bool) -> Self {
         self.wide_color = enabled;
         self

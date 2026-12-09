@@ -391,7 +391,7 @@ pub(super) fn render_window_frame(
             &mut prepared.encoder,
             src_texture,
             can_copy,
-            prepared.target_format,
+            prepared.target_format, host.app.rt().srgb_blend(),
             prepared.size,
             scale,
             captures,

@@ -414,6 +414,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) frame_latency: Option<u32>,
     /// `ConfiguredOverlay::wide_color`, read when the surface is made.
     pub(in crate::overlay) wide_color: bool,
+    /// `ConfiguredOverlay::wide_color_blend`, read when the surface is made.
+    pub(in crate::overlay) wide_color_blend: crate::WideColorBlend,
     /// `ConfiguredOverlay::vsync`, read when the surface is made.
     pub(in crate::overlay) vsync: bool,
     /// `ConfiguredOverlay::keyboard_dispatch`.
@@ -592,6 +594,7 @@ impl OverlayCore {
                 .lost_reason("its GPU device was lost"),
             frame_latency: None,
             wide_color: false,
+            wide_color_blend: crate::WideColorBlend::Linear,
             vsync: true,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,

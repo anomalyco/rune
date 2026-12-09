@@ -160,7 +160,12 @@ impl RuntimeCore {
                 crate::system_material::fallback_fill(Color::TRANSPARENT, self.env.system_dark)
             };
             return if self.paint.srgb_blend {
-                [srgb_encode(c.r), srgb_encode(c.g), srgb_encode(c.b), 1.0]
+                [
+                    crate::color::extended_srgb_encode(c.r),
+                    crate::color::extended_srgb_encode(c.g),
+                    crate::color::extended_srgb_encode(c.b),
+                    1.0,
+                ]
             } else {
                 [c.r, c.g, c.b, 1.0]
             };
@@ -168,7 +173,12 @@ impl RuntimeCore {
         self.tree.nodes.get(self.app_root()).map_or([0.0, 0.0, 0.0, 1.0], |n| {
             let c = self.color(n.id, P_FILL, n.vis.fill);
             if self.paint.srgb_blend {
-                [srgb_encode(c.r), srgb_encode(c.g), srgb_encode(c.b), 1.0]
+                [
+                    crate::color::extended_srgb_encode(c.r),
+                    crate::color::extended_srgb_encode(c.g),
+                    crate::color::extended_srgb_encode(c.b),
+                    1.0,
+                ]
             } else {
                 [c.r, c.g, c.b, 1.0]
             }

@@ -291,6 +291,7 @@ impl super::Renderer {
             target.texture(),
             can_copy,
             self.format(),
+            self.srgb_blend(),
             size,
             rt.env.scale,
             captures,

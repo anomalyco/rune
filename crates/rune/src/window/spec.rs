@@ -582,10 +582,13 @@ impl<S: 'static> WindowSpec<S> {
         /// .frame_latency(1);
         /// ```
         frame_latency(frames: u32);
-        /// Opt into wide-color extended-range linear sRGB output (`Rgba16Float` with
-        /// `EXTENDED_SRGB_LINEAR` when advertised by the surface), like [`App::wide_color`]. Off
-        /// by default (standard 8-bit sRGB).
+        /// Opt into wide-color extended-range sRGB output (`Rgba16Float` with
+        /// `EXTENDED_SRGB_LINEAR` by default, or `EXTENDED_SRGB` with [`Self::wide_color_blend`]),
+        /// like [`App::wide_color`]. Off by default (standard 8-bit sRGB).
         wide_color(enabled: bool);
+        /// Blending transfer space when [`Self::wide_color`] is enabled, like
+        /// [`App::wide_color_blend`]. Defaults to [`WideColorBlend::Linear`](crate::WideColorBlend::Linear).
+        wide_color_blend(blend: crate::WideColorBlend);
         /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
         /// `true`), like [`App::vsync`]. Ignored on iOS, Android, and the web.
         ///

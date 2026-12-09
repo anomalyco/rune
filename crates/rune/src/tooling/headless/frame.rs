@@ -505,6 +505,7 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
                 src_texture,
                 can_copy,
                 s.target_format,
+                self.app.rt().srgb_blend(),
                 (s.wp, s.hp),
                 s.scale,
                 captures,
