@@ -101,6 +101,10 @@ pub(crate) struct MemoryRow {
     pub(crate) heap_live: Option<i64>,
     pub(crate) rss_peak: Option<u64>,
     pub(crate) footprint_peak: Option<u64>,
+    /// Populated from `procwatch::Usage::anonymous_resident`: Linux `RssAnon` bytes and Windows
+    /// `PrivateWorkingSetSize` bytes (when `PROCESS_MEMORY_COUNTERS_EX2` is available); `None`
+    /// (serialized as JSON `null`) where unavailable (macOS, Android, iOS, `wasm32`, and older
+    /// Windows builds).
     pub(crate) anon_rss: Option<u64>,
 }
 

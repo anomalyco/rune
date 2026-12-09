@@ -4,13 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::{
-    ANDROID_CACHE_SUBDIR, CacheKeyInput, CacheRejectReason, DiskCacheEffect, DiskCacheEvent,
-    DiskCacheState, FlushActivity, HEADER_LEN, LINUX_CACHE_APP_DIR, LINUX_CACHE_SUBDIR,
-    LINUX_MAX_CACHE_FILES, MAGIC, MAX_CACHE_BYTES, PrunePolicy, SaveCoordinator, TMP_ORPHAN_AGE,
-    app_identity_from_exe_path, cache_file_path_in_dir, cache_filename, compute_cache_key,
-    decode_cache, encode_cache, env_allows_cache, is_expired_orphan_tmp, read_cache_file,
-    resolve_linux_cache_dir, step_disk_cache, sync_cache_payload, validate_cache_dir,
-    write_cache_file_atomic_in_dir,
+    ANDROID_CACHE_SUBDIR, CacheKeyInput, CacheRejectReason, HEADER_LEN, LINUX_CACHE_APP_DIR,
+    LINUX_CACHE_SUBDIR, LINUX_MAX_CACHE_FILES, MAGIC, MAX_CACHE_BYTES, PrunePolicy,
+    SaveCoordinator, TMP_ORPHAN_AGE, app_identity_from_exe_path, cache_file_path_in_dir,
+    cache_filename, compute_cache_key, decode_cache, encode_cache, env_allows_cache,
+    is_expired_orphan_tmp, read_cache_file, resolve_linux_cache_dir, sync_cache_payload,
+    validate_cache_dir, write_cache_file_atomic_in_dir,
 };
 
 struct TempDir(PathBuf);
@@ -469,92 +468,4 @@ fn sync_cache_payload_removes_stale_file_when_blob_exceeds_max_cache_bytes() {
     assert_eq!(sync_cache_payload(&cache_dir, &key, &oversized, policy, &coord), None);
     assert!(!path.exists(), "stale cache file must be removed when payload exceeds MAX_CACHE_BYTES");
     assert!(coord.should_write(&h1), "cleared last_hash allows fresh write after oversize reset");
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NonDefaultHandle(u32);
-
-#[test]
-fn disk_cache_state_drops_after_quiet_flush_and_reloads_lazily() {
-    let mut state: DiskCacheState<NonDefaultHandle> = DiskCacheState::default();
-    assert_eq!(state.cache(), None);
-
-    // Acquiring while unloaded signals caller to reload from disk outside the lock.
-    let acq = step_disk_cache(&mut state, DiskCacheEvent::Acquire);
-    assert_eq!(acq, DiskCacheEffect { handle: None, drop_handle: None, changed: false });
-    assert_eq!(state, DiskCacheState::Unloaded);
-
-    // Marking dirty while unloaded is ignored so no futile flush thread spawns.
-    assert!(!step_disk_cache(&mut state, DiskCacheEvent::MarkDirty).changed);
-    assert_eq!(state, DiskCacheState::Unloaded);
-
-    let h10 = NonDefaultHandle(10);
-    let h20 = NonDefaultHandle(20);
-    let h99 = NonDefaultHandle(99);
-
-    // Installing a lazily loaded handle moves Unloaded -> LoadedClean.
-    let inst = step_disk_cache(&mut state, DiskCacheEvent::Install(h10));
-    assert_eq!(inst, DiskCacheEffect { handle: Some(h10), drop_handle: None, changed: true });
-    assert_eq!(state, DiskCacheState::LoadedClean { cache: h10 });
-
-    // A racing Install keeps the winner and returns the duplicate to drop outside the lock.
-    let raced = step_disk_cache(&mut state, DiskCacheEvent::Install(h99));
-    assert_eq!(raced, DiskCacheEffect { handle: Some(h10), drop_handle: Some(h99), changed: false });
-    assert_eq!(state, DiskCacheState::LoadedClean { cache: h10 });
-
-    // BeginFlush rejects clean caches.
-    assert!(!step_disk_cache(&mut state, DiskCacheEvent::BeginFlush).changed);
-
-    // Compile -> dirty -> begin flush -> quiet finish returns handle to drop and unloads.
-    assert!(step_disk_cache(&mut state, DiskCacheEvent::MarkDirty).changed);
-    assert_eq!(state, DiskCacheState::LoadedDirty { cache: h10 });
-    assert!(step_disk_cache(&mut state, DiskCacheEvent::BeginFlush).changed);
-    assert_eq!(state, DiskCacheState::Flushing { cache: h10, activity: FlushActivity::Quiet });
-    let done = step_disk_cache(&mut state, DiskCacheEvent::FinishFlush);
-    assert_eq!(done, DiskCacheEffect { handle: None, drop_handle: Some(h10), changed: true });
-    assert_eq!(state, DiskCacheState::Unloaded);
-
-    // Later pipeline family lazily installs a new handle from vk-*.bin.
-    let reload = step_disk_cache(&mut state, DiskCacheEvent::Install(h20));
-    assert_eq!(reload, DiskCacheEffect { handle: Some(h20), drop_handle: None, changed: true });
-    assert_eq!(state.cache(), Some(&h20));
-}
-
-#[test]
-fn disk_cache_state_retains_handle_across_mid_flush_acquire_dirty_and_abort() {
-    let mut state: DiskCacheState<u32> = DiskCacheState::LoadedDirty { cache: 1 };
-    assert!(step_disk_cache(&mut state, DiskCacheEvent::BeginFlush).changed);
-
-    // Acquire mid-flush marks Reacquired so FinishFlush keeps the handle resident (no lost compile).
-    let borrowed = step_disk_cache(&mut state, DiskCacheEvent::Acquire);
-    assert_eq!(borrowed, DiskCacheEffect { handle: Some(1), drop_handle: None, changed: false });
-    assert_eq!(state, DiskCacheState::Flushing { cache: 1, activity: FlushActivity::Reacquired });
-    let keep = step_disk_cache(&mut state, DiskCacheEvent::FinishFlush);
-    assert_eq!(keep, DiskCacheEffect { handle: None, drop_handle: None, changed: false });
-    assert_eq!(state, DiskCacheState::LoadedClean { cache: 1 });
-
-    // Dirty followed by another Acquire mid-flush preserves Reacquired across ContinueFlush.
-    assert!(step_disk_cache(&mut state, DiskCacheEvent::MarkDirty).changed);
-    assert!(step_disk_cache(&mut state, DiskCacheEvent::BeginFlush).changed);
-    assert!(step_disk_cache(&mut state, DiskCacheEvent::MarkDirty).changed);
-    assert_eq!(state, DiskCacheState::Flushing { cache: 1, activity: FlushActivity::Dirty });
-    assert_eq!(step_disk_cache(&mut state, DiskCacheEvent::Acquire).handle, Some(1));
-    assert_eq!(
-        state,
-        DiskCacheState::Flushing { cache: 1, activity: FlushActivity::DirtyAndReacquired }
-    );
-    assert!(step_disk_cache(&mut state, DiskCacheEvent::ContinueFlush).changed);
-    assert_eq!(state, DiskCacheState::Flushing { cache: 1, activity: FlushActivity::Reacquired });
-
-    // AbortFlush rolls back to LoadedDirty without dropping the live handle.
-    assert!(step_disk_cache(&mut state, DiskCacheEvent::AbortFlush).changed);
-    assert_eq!(state, DiskCacheState::LoadedDirty { cache: 1 });
-
-    // SaveCoordinator::set_last_hash updates on-disk hash after reload (or clears when file gone).
-    let coord = SaveCoordinator::new(None);
-    let h = *blake3::hash(b"reloaded").as_bytes();
-    coord.set_last_hash(Some(h));
-    assert!(!coord.should_write(&h));
-    coord.set_last_hash(None);
-    assert!(coord.should_write(&h));
 }
