@@ -264,7 +264,7 @@ fn classify_node_flags(
     let mut press_hand = false;
     let mut has_on_press = false;
     if let Some(h) = n.handlers.get() {
-        if h.on_drawn_layout.is_some() || h.on_visible.is_some() || h.on_intersection.is_some() || h.drawn_rect.is_some() {
+        if h.on_drawn_layout.is_some() || h.on_visible.is_some() || h.on_intersection.is_some() || h.drawn_rect.is_some() || h.reveal_caret.is_some() {
             bits |= F_DRAWN_LAYOUT;
         }
         if h.on_mount.is_some() { bits |= F_MOUNT; }

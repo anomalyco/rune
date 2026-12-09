@@ -386,10 +386,15 @@ impl Renderer<'_> {
     }
 
     pub(in crate::markdown) fn with_reveal(&self, e: El) -> El {
-        if self.reveal >= 0.0 {
+        let e = if self.reveal >= 0.0 {
             e.reveal(self.reveal)
         } else if self.streaming {
             e.reveal(0.0)
+        } else {
+            return e;
+        };
+        if self.reveal_unit != rune::RevealUnit::Word {
+            e.reveal_unit(self.reveal_unit)
         } else {
             e
         }

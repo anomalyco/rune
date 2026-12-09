@@ -203,11 +203,17 @@ impl RuntimeCore {
     pub(in crate::runtime) fn write_drawn_rects(&mut self) -> bool {
         if !self.tree.has_drawn_layout() { return false; }
         let lists = self.node_lists();
-        if lists.drawn_rect.is_empty() { return false; }
+        if lists.drawn_rect.is_empty() && lists.reveal_caret.is_empty() { return false; }
         let mut wrote = false;
         for &i in &lists.drawn_rect {
             let Some(live) = self.tree.nodes[i].handlers.get().and_then(|h| h.drawn_rect.as_ref()) else { continue };
             if let Some(&drawn) = self.paint.drawn.get(i) && !self.subtree_exiting(i) { wrote |= live.set(drawn); }
+        }
+        for &i in &lists.reveal_caret {
+            let Some(rect) = self.reveal_caret_of_node(i) else { continue };
+            if let Some(live) = self.tree.nodes[i].handlers.get().and_then(|h| h.reveal_caret.as_ref()) {
+                wrote |= live.set(rect);
+            }
         }
         wrote && self.live_pending()
     }

@@ -308,6 +308,8 @@ pub struct Markdown {
     dialect: Dialect,
     input_transform: Option<InputTransform>,
     reveal: f32,
+    reveal_unit: rune::RevealUnit,
+    reveal_caret: Option<rune::Live<[f32; 4]>>,
     streaming: bool,
     on_link: Option<LinkWire>,
     on_link_secondary: Option<LinkWire>,
@@ -356,7 +358,7 @@ thread_local! {
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
+        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
             on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
             #[cfg(feature = "mermaid")]
             diagram_frame: None,
@@ -410,11 +412,6 @@ impl Markdown {
     /// Replaces the kit-derived style in [`Self::build`].
     pub fn style(mut self, style: MarkdownStyle) -> Self {
         self.style = Some(style);
-        self
-    }
-    /// Streaming word reveal in seconds (see [`El::reveal`]); 0 shows words at once.
-    pub fn reveal(mut self, word_fade: f32) -> Self {
-        self.reveal = word_fade.max(0.0);
         self
     }
     /// Justify paragraphs and list items total-fit ([`El::justify_total_fit`]), keeping inline
@@ -697,7 +694,8 @@ impl Markdown {
     }
 
     /// Builds with `style`, for apps without a [`Kit`] (see [`MarkdownStyle::neutral`]).
-    pub fn render(self, style: &MarkdownStyle) -> El {
+    pub fn render(mut self, style: &MarkdownStyle) -> El {
+        let reveal_caret = self.reveal_caret.take();
         #[cfg(feature = "math")]
         let has_math = crate::math::may_have_math(&self.src);
         #[cfg(not(feature = "math"))]
@@ -727,30 +725,25 @@ impl Markdown {
             && self.trailing_last_line.is_none()
             && !(cfg!(feature = "mermaid") && self.src.contains("mermaid"))
             && !has_math;
-        if can_cache {
+        let root = if can_cache {
             let h = rune::memo::digest(&(
                 &self.src,
                 style,
                 &self.block_keys,
                 &self.highlights,
                 self.reveal.to_bits(),
+                self.reveal_unit,
                 self.dialect,
-                [
-                    self.tasks_read_only,
-                    self.link_menu,
-                    self.selectable,
-                    self.scroll_wide,
-                    self.wrap_code,
-                    self.wrap_anywhere,
-                    self.justify,
-                ],
+                [self.tasks_read_only, self.link_menu, self.selectable, self.scroll_wide, self.wrap_code, self.wrap_anywhere, self.justify],
                 self.reveal_lines.map(f32::to_bits),
                 self.missing_image,
                 self.tentative,
             ));
-            return rune::memo::cached(h, || self.render_uncached(style));
-        }
-        self.render_uncached(style)
+            rune::memo::cached(h, || self.render_uncached(style))
+        } else {
+            self.render_uncached(style)
+        };
+        if let Some(live) = reveal_caret { root.reveal_caret_into(&live) } else { root }
     }
 
     fn render_uncached(mut self, style: &MarkdownStyle) -> El {

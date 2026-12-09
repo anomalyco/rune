@@ -452,6 +452,7 @@ impl MotionState {
         id: NodeId,
         content: &str,
         fade: f32,
+        unit: crate::el::RevealUnit,
         now: f64,
         time_scaled: bool,
         was_present: bool,
@@ -487,6 +488,7 @@ impl MotionState {
         let effects = st.step(RevealEvent::Commit {
             content,
             fade,
+            unit,
             arrival,
             chain,
             now,

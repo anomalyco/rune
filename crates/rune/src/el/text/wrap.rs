@@ -366,6 +366,27 @@ impl El {
         }
         self
     }
+    /// Selects what streaming reveal ([`Self::reveal`]) schedules fade starts for:
+    /// whitespace-delimited words (default) or Unicode extended grapheme clusters
+    /// ([`RevealUnit::Grapheme`](crate::RevealUnit::Grapheme)). Order-independent with
+    /// [`Self::reveal`].
+    pub fn reveal_unit(mut self, unit: crate::el::RevealUnit) -> Self {
+        if let Some(t) = &mut self.text {
+            t.reveal_unit = unit;
+        }
+        self
+    }
+    /// Streaming grapheme-cluster reveal: each non-whitespace Unicode extended grapheme cluster
+    /// (UAX #29) that arrives after mount fades in over `grapheme_fade` seconds, keeping combining
+    /// marks and joined emoji intact and accelerating through long bursts. Shorthand for
+    /// `.reveal(grapheme_fade).reveal_unit(RevealUnit::Grapheme)`.
+    pub fn reveal_graphemes(mut self, grapheme_fade: f32) -> Self {
+        if let Some(t) = &mut self.text {
+            t.reveal = grapheme_fade.max(0.0);
+            t.reveal_unit = crate::el::RevealUnit::Grapheme;
+        }
+        self
+    }
     /// A field whose text the app lays out and draws itself (its own font, wrapping or zoom, the
     /// field's own text and caret made clear): `lines` say where its characters are, and the input
     /// method's candidate window, the caret screen readers report and their per-character boxes

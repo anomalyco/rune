@@ -163,6 +163,17 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn text_offset_at(&self, key: &str, x: f32, y: f32) -> Option<usize> { self.core().text_offset_at(key, x, y) }
 
+    /// The trailing visual caret rect `[x, y, w, h]` in window points of the last grapheme that
+    /// has started to appear inside the mounted, non-exiting, non-secure text element or
+    /// container subtree named `key` (key or key path).
+    ///
+    /// Advances frame-by-frame while streaming reveal plays (even when no new text chunk arrives)
+    /// and settles at the end of the text once reveal completes or under reduced motion. Running
+    /// handlers can use [`Tx::read_reveal_caret`](crate::Tx::read_reveal_caret), and views can
+    /// bind a zero-commit live rect with [`El::reveal_caret_into`](crate::El::reveal_caret_into).
+    #[inline(always)]
+    pub fn reveal_caret(&self, key: &str) -> Option<[f32; 4]> { self.core().reveal_caret(key) }
+
     /// The visual line holding byte `byte` of the text field named `key`, focused or not, from
     /// the last layout: its box in window points and the first bytes of it and the lines
     /// beside it. `None` when `key` is missing, exiting, not a text field, or secure. Running

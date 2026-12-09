@@ -196,6 +196,7 @@ fn same_text_spec(a: &crate::cold::SharedBox<TextSpec>, b: &crate::cold::SharedB
     let TextSpec {
         content, spans, style_ref, cold, shape_key, color, shape_scale, reveal, max_lines, flags,
         align, wrap, truncate, truncate_fade, justify, selectable, redacted, exact_lines, by_line,
+        reveal_unit,
     } = &**b;
     let _ = style_ref;
     a.flags == *flags
@@ -205,6 +206,7 @@ fn same_text_spec(a: &crate::cold::SharedBox<TextSpec>, b: &crate::cold::SharedB
         && (TextSpec::style_ptr_eq(a, b) || a.style == b.style)
         && a.max_lines == *max_lines
         && a.reveal.to_bits() == reveal.to_bits()
+        && a.reveal_unit == *reveal_unit
         && a.align == *align
         && a.wrap == *wrap
         && a.truncate == *truncate
@@ -382,7 +384,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
         edge_drags, long_press, keymap, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
         on_growth_settled, on_far_from_bottom, on_visible_rows, on_layout, on_screen_layout,
-        on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, on_scroll_offset, selection_copy,
+        on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, reveal_caret, on_scroll_offset, selection_copy,
         selection_copy_html, virtual_document_copy, on_selection_change, cursor, no_disabled_cursor, press_scale, press_offset, local_only,
         #[cfg(debug_assertions)]
         sites: _,
@@ -471,6 +473,11 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         }
         && a.on_mount.is_some() == on_mount.is_some()
         && match (&a.drawn_rect, drawn_rect) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
+            _ => false,
+        }
+        && match (&a.reveal_caret, reveal_caret) {
             (None, None) => true,
             (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
             _ => false,

@@ -523,6 +523,21 @@ impl El {
         self.handlers.drawn_rect = Some(rect.clone());
         self
     }
+    /// Writes the trailing visual caret rect `[x, y, w, h]` in window points of the last
+    /// grapheme that has started to appear inside this text element or container subtree (such as
+    /// a multi-paragraph document) into `rect` on every frame it moves, with no handler and no
+    /// view commit.
+    ///
+    /// `x` sits at the exact trailing edge of that grapheme (following soft wraps, styled runs,
+    /// combining marks, joined emoji, RTL/BiDi runs, and paragraph boundaries), `y` and `h` span
+    /// its visual line, and `w` is the caret width (`CaretStyle::DEFAULT_WIDTH`, or the text's
+    /// `El::caret_style` width). Advances frame-by-frame while streaming reveal plays (even when
+    /// no new text chunk arrives) and settles at the end of the text once reveal completes or
+    /// under reduced motion.
+    pub fn reveal_caret_into(mut self, rect: &crate::Live<[f32; 4]>) -> Self {
+        self.handlers.reveal_caret = Some(rect.clone());
+        self
+    }
     /// On a scroll viewport: called with where it's scrolled to once it's first laid out, in
     /// the frame that draws a commit giving it a new handler, and in every frame that scrolling
     /// moves it, or it or its content resizes, before that frame draws. A [`Live`](crate::Live) it

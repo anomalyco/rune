@@ -15,6 +15,18 @@ pub(crate) use ranges::{Extract, LinkIds, sort_dedup_a11y_replacements, wipe_lin
 pub use style_ref::StyleBox;
 pub(crate) use style_ref::StyleRef;
 
+/// What streaming text reveal ([`El::reveal`](crate::El::reveal)) schedules fade starts for.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RevealUnit {
+    /// One fade start per whitespace-delimited word (default).
+    #[default]
+    Word = 0,
+    /// One fade start per non-whitespace Unicode extended grapheme cluster (UAX #29), keeping
+    /// combining marks and joined emoji intact and accelerating through long bursts.
+    Grapheme = 1,
+}
+
 /// A text element's record. Hot fields stay inline (112 bytes on 64-bit, so `Rc<TextSpec>` fits
 /// in two 64-byte cache lines); the 88-byte `TextStyle` is shared through an interned `StyleRef`
 /// (accessible as `spec.style` via `Deref`), and rarely set extras (links, rings, pills, copy
@@ -56,6 +68,8 @@ pub struct TextSpec {
     pub(crate) exact_lines: bool,
     /// See [`El::by_line`](crate::El::by_line): one shaped [`Layout`](crate::text::Layout) per line.
     pub(crate) by_line: bool,
+    /// What streaming reveal schedules fade starts for (default: [`RevealUnit::Word`]).
+    pub(crate) reveal_unit: RevealUnit,
 }
 
 impl std::ops::Deref for TextSpec {
@@ -402,6 +416,7 @@ impl TextSpec {
             redacted: false,
             exact_lines: true,
             by_line: false,
+            reveal_unit: RevealUnit::Word,
         }
     }
 
@@ -696,6 +711,7 @@ impl std::fmt::Debug for TextSpec {
             .field("spans", &self.spans)
             .field("wrap", &self.wrap)
             .field("reveal", &self.reveal)
+            .field("reveal_unit", &self.reveal_unit)
             .field("truncate", &self.truncate)
             .field("max_lines", &self.max_lines)
             .field("truncate_fade", &self.truncate_fade)

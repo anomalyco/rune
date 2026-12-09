@@ -18,6 +18,8 @@ pub(in crate::runtime) struct NodeLists {
     pub(in crate::runtime) on_drawn_layout: Vec<usize>,
     /// Elements with `El::drawn_rect_into`: what `write_drawn_rects` updates.
     pub(in crate::runtime) drawn_rect: Vec<usize>,
+    /// Elements with `El::reveal_caret_into`: what `write_drawn_rects` updates.
+    pub(in crate::runtime) reveal_caret: Vec<usize>,
     pub(in crate::runtime) on_visible: Vec<usize>,
     pub(in crate::runtime) on_visible_rows: Vec<usize>,
     pub(in crate::runtime) on_scroll_offset: Vec<usize>,
@@ -36,14 +38,14 @@ impl NodeLists {
         lists
     }
 
-    fn lists(&self) -> [&Vec<usize>; 11] {
-        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, drawn_rect, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps } = self;
-        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, drawn_rect]
+    fn lists(&self) -> [&Vec<usize>; 12] {
+        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, drawn_rect, reveal_caret, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps } = self;
+        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, drawn_rect, reveal_caret]
     }
 
-    fn lists_mut(&mut self) -> [&mut Vec<usize>; 11] {
-        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, drawn_rect, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps } = self;
-        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, drawn_rect]
+    fn lists_mut(&mut self) -> [&mut Vec<usize>; 12] {
+        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, drawn_rect, reveal_caret, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps } = self;
+        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, drawn_rect, reveal_caret]
     }
 
     /// Classifies a single node into the lists it belongs in, in the order of [`Self::lists`].
@@ -68,6 +70,7 @@ impl NodeLists {
             if h.on_screen_layout.is_some() { put(2, i); }
             if h.on_drawn_layout.is_some() { put(3, i); }
             if h.drawn_rect.is_some() { put(10, i); }
+            if h.reveal_caret.is_some() { put(11, i); }
             if h.on_visible.is_some() || h.on_intersection.is_some() { put(4, i); }
             if h.on_visible_rows.is_some() { put(5, i); }
             if h.on_scroll_offset.is_some() { put(6, i); }
@@ -155,7 +158,7 @@ impl NodeLists {
     #[cfg(test)]
     fn describe(&self, nodes: &[Node]) -> bool {
         let lists = self.lists();
-        let mut next = [0usize; 11];
+        let mut next = [0usize; 12];
         let mut same = true;
         Self::sort(nodes, |k, i| {
             same &= lists[k].get(next[k]) == Some(&i);
