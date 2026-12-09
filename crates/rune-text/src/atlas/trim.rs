@@ -1,6 +1,7 @@
 //! Rest-time and periodic soft shrinking of glyph atlas CPU shadow buffers and lookup tables.
 
 use super::{ATLAS_CPU_START_ROWS, ATLAS_SIZE, Atlas, union_rows};
+use crate::IconCacheKey;
 
 pub(crate) static ATLAS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.atlas");
 
