@@ -1,0 +1,1 @@
+- **Render (`rune`):** Renamed `Out.meta` to `Out.img_meta` in `image_fast.wgsl` because `meta` is a WGSL reserved keyword rejected by Naga (Ref #4511).

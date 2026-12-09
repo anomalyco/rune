@@ -40,10 +40,10 @@ struct Out {
     // Texel origin `lo_f` in `.xy` and per-pixel UV scale `uv.zw / rect.zw` in `.zw`.
     @location(3) @interpolate(flat) uv_xform: vec4<f32>,
     @location(4) @interpolate(flat) clip: vec4<f32>,
-    // Unpacked non-negative clip corner radii clamped to clip half-size (valid when `meta.y > 0.5`).
+    // Unpacked non-negative clip corner radii clamped to clip half-size (valid when `img_meta.y > 0.5`).
     @location(5) @interpolate(flat) clip_radii: vec4<f32>,
     // `.x` = `fill.a` (opacity), `.y` = `1.0` when `fade.w != 0u` (rounded clip active).
-    @location(6) @interpolate(flat) meta: vec2<f32>,
+    @location(6) @interpolate(flat) img_meta: vec2<f32>,
 };
 
 fn unpack_clip_radii_pos(w: u32) -> vec4<f32> {
@@ -91,7 +91,7 @@ fn vs(i: In) -> Out {
     o.uv_xform = vec4<f32>(lo_f, i.uv.zw / i.rect.zw);
     o.clip = i.clip;
     o.clip_radii = clip_r;
-    o.meta = vec2<f32>(i.fill.a, has_clip_r);
+    o.img_meta = vec2<f32>(i.fill.a, has_clip_r);
     return o;
 }
 
@@ -124,7 +124,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     }
     let hard = clamp(vec4<f32>(screen - i.clip.xy, i.clip.zw - screen) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(1.0));
     var alpha = (hard.x * hard.y) * (hard.z * hard.w);
-    if (i.meta.y > 0.5) {
+    if (i.img_meta.y > 0.5) {
         let ch = (i.clip.zw - i.clip.xy) * 0.5;
         alpha *= clamp(0.5 - sd_rounded_clamped(screen - i.clip.xy - ch, ch, i.clip_radii), 0.0, 1.0);
     }
@@ -146,5 +146,5 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             col = vec4<f32>(srgb_encode(c.rgb), c.a);
         }
     }
-    return (col * (i.meta.x * cov)) * alpha;
+    return (col * (i.img_meta.x * cov)) * alpha;
 }
