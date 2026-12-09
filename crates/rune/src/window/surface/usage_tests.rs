@@ -235,6 +235,7 @@ fn cooldown_reset_and_pending_downgrade_cancel_avoid_thrashing() {
 
 #[test]
 fn apply_rolls_back_on_configure_failure_and_stops_when_unsupported() {
+    let copy_src_caps = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
     let mut cfg = metal_config();
     let mut state = MetalCopySrc::default();
 
@@ -242,10 +243,16 @@ fn apply_rolls_back_on_configure_failure_and_stops_when_unsupported() {
     let eff = state.step(MetalCopySrcEvent::PostStep { needed: true });
     let Effects::One(effect) = eff else { panic!("expected EnableCopySrc") };
     let mut calls = 0usize;
-    let res = apply_metal_copy_src_with(&mut cfg, &mut state, effect, || false, |_| {
-        calls += 1;
-        Ok(())
-    });
+    let res = apply_metal_copy_src_with(
+        &mut cfg,
+        &mut state,
+        effect,
+        || wgpu::TextureUsages::RENDER_ATTACHMENT,
+        |_| {
+            calls += 1;
+            Ok(())
+        },
+    );
     assert_eq!(res, Ok(false));
     assert_eq!(calls, 0);
     assert_eq!(state, MetalCopySrc::Unsupported);
@@ -262,8 +269,8 @@ fn apply_rolls_back_on_configure_failure_and_stops_when_unsupported() {
     let Effects::One(effect) = state.step(MetalCopySrcEvent::PreAcquire { needed: true }) else {
         panic!("expected EnableCopySrc");
     };
-    let err = apply_metal_copy_src_with(&mut cfg, &mut state, effect, || true, |next| {
-        assert_eq!(next.usage, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+    let err = apply_metal_copy_src_with(&mut cfg, &mut state, effect, || copy_src_caps, |next| {
+        assert_eq!(next.usage, copy_src_caps);
         Err("refused".into())
     });
     assert!(err.is_err());
@@ -274,19 +281,126 @@ fn apply_rolls_back_on_configure_failure_and_stops_when_unsupported() {
     let Effects::One(effect) = state.step(MetalCopySrcEvent::PreAcquire { needed: true }) else {
         panic!("expected EnableCopySrc");
     };
-    assert_eq!(apply_metal_copy_src_with(&mut cfg, &mut state, effect, || true, |_| Ok(())), Ok(true));
-    assert_eq!(cfg.usage, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+    assert_eq!(
+        apply_metal_copy_src_with(&mut cfg, &mut state, effect, || copy_src_caps, |_| Ok(())),
+        Ok(true),
+    );
+    assert_eq!(cfg.usage, copy_src_caps);
     for _ in 0..COPY_SRC_IDLE_FRAMES {
         state.note_presented(false);
     }
     let Effects::One(down) = state.step(MetalCopySrcEvent::PreAcquire { needed: false }) else {
         panic!("expected DisableCopySrc");
     };
-    let err = apply_metal_copy_src_with(&mut cfg, &mut state, down, || true, |next| {
+    let err = apply_metal_copy_src_with(&mut cfg, &mut state, down, || copy_src_caps, |next| {
         assert_eq!(next.usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
         Err("lost".into())
     });
     assert!(err.is_err());
-    assert_eq!(cfg.usage, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+    assert_eq!(cfg.usage, copy_src_caps);
     assert_eq!(state, MetalCopySrc::Active);
+}
+
+#[test]
+fn apply_includes_texture_binding_only_when_advertised_and_clears_on_disable() {
+    let native_metal_caps = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::COPY_DST
+        | wgpu::TextureUsages::TEXTURE_BINDING;
+    let upgraded_with_binding = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::TEXTURE_BINDING;
+    let wgpu_hal_caps = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::COPY_DST;
+    let upgraded_copy_only = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+
+    let mut cfg = metal_config();
+    let mut state = MetalCopySrc::default();
+
+    // Native Metal advertises TEXTURE_BINDING: upgrade includes it alongside COPY_SRC (never COPY_DST).
+    let Effects::One(up) = state.step(MetalCopySrcEvent::PreAcquire { needed: true }) else {
+        panic!("expected EnableCopySrc");
+    };
+    assert_eq!(
+        apply_metal_copy_src_with(&mut cfg, &mut state, up, || native_metal_caps, |_| Ok(())),
+        Ok(true),
+    );
+    assert_eq!(cfg.usage, upgraded_with_binding);
+    assert!(!cfg.usage.contains(wgpu::TextureUsages::COPY_DST));
+
+    // Failed downgrade preserves both COPY_SRC and TEXTURE_BINDING and keeps state Active.
+    for _ in 0..COPY_SRC_IDLE_FRAMES {
+        state.note_presented(false);
+    }
+    let Effects::One(down) = state.step(MetalCopySrcEvent::PreAcquire { needed: false }) else {
+        panic!("expected DisableCopySrc");
+    };
+    let err = apply_metal_copy_src_with(
+        &mut cfg,
+        &mut state,
+        down,
+        || panic!("DisableCopySrc must not query capabilities"),
+        |next| {
+            assert_eq!(next.usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
+            Err("lost".into())
+        },
+    );
+    assert!(err.is_err());
+    assert_eq!(cfg.usage, upgraded_with_binding);
+    assert_eq!(state, MetalCopySrc::Active);
+
+    // Successful downgrade clears both COPY_SRC and TEXTURE_BINDING to restore framebufferOnly.
+    for _ in 0..COPY_SRC_IDLE_FRAMES {
+        state.note_presented(false);
+    }
+    let Effects::One(down) = state.step(MetalCopySrcEvent::PreAcquire { needed: false }) else {
+        panic!("expected DisableCopySrc");
+    };
+    assert_eq!(
+        apply_metal_copy_src_with(
+            &mut cfg,
+            &mut state,
+            down,
+            || panic!("DisableCopySrc must not query capabilities"),
+            |_| Ok(()),
+        ),
+        Ok(true),
+    );
+    assert_eq!(cfg.usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    assert_eq!(state, MetalCopySrc::FramebufferOnly);
+
+    // Backends without TEXTURE_BINDING (such as wgpu-hal Metal) keep COPY_SRC only.
+    let Effects::One(up) = state.step(MetalCopySrcEvent::PostStep { needed: true }) else {
+        panic!("expected EnableCopySrc");
+    };
+    assert_eq!(
+        apply_metal_copy_src_with(&mut cfg, &mut state, up, || wgpu_hal_caps, |_| Ok(())),
+        Ok(true),
+    );
+    assert_eq!(cfg.usage, upgraded_copy_only);
+
+    // TEXTURE_BINDING without COPY_SRC is still treated as unsupported.
+    cfg.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    state.reset();
+    let Effects::One(up) = state.step(MetalCopySrcEvent::PreAcquire { needed: true }) else {
+        panic!("expected EnableCopySrc");
+    };
+    let mut called = false;
+    assert_eq!(
+        apply_metal_copy_src_with(
+            &mut cfg,
+            &mut state,
+            up,
+            || wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            |_| {
+                called = true;
+                Ok(())
+            },
+        ),
+        Ok(false),
+    );
+    assert!(!called);
+    assert_eq!(cfg.usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    assert_eq!(state, MetalCopySrc::Unsupported);
 }

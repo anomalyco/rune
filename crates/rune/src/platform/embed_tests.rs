@@ -237,9 +237,13 @@ fn layer_host_preserves_framebuffer_only_and_upgrades_lazily_for_backdrop_blur()
     // Turning on backdrop_blur upgrades lazily inside the same frame without dropping it.
     host.runtime_mut().update(|blur, _| *blur = true);
     assert!(host.frame().drew, "frame introducing backdrop_blur must still present");
+    let attached = host.core.surface.as_ref().expect("attached");
+    let caps_usages = attached.surface.get_capabilities(&host.core.gpu.adapter).usages;
     assert_eq!(
-        host.core.surface.as_ref().expect("attached").config.usage,
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        attached.config.usage,
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | (caps_usages & wgpu::TextureUsages::TEXTURE_BINDING),
     );
     assert!(!framebuffer_only(), "backdrop_blur frame requires framebufferOnly = NO");
 
