@@ -147,6 +147,56 @@ impl El {
         self
     }
 
+    /// Turn this element and its entire subtree `radians` about the vertical axis through its
+    /// [`origin`](Self::origin) with perspective foreshortening (controlled by
+    /// [`Self::perspective`], defaulting to `1000.0` pt), like CSS
+    /// `transform: perspective(d) rotateY(a)` / SwiftUI `rotation3DEffect`.
+    ///
+    /// Uses right-handed screen orientation: positive angles turn the right edge away from the
+    /// viewer (shorter) and the left edge nearer (taller). Layout keeps the upright box so
+    /// siblings do not move; the subtree draws into an isolated layer composited as a
+    /// perspective-projected quad and hit testing follows the inverse homography. Composes in CSS
+    /// order (`perspective * rotate * rotate_y * skew_xy * scale_xy * transform_matrix`) about
+    /// [`Self::origin`]. Faces turned to or past ±90° (`cos(radians) <= 1e-6`) are culled and
+    /// neither draw nor receive pointer hits.
+    ///
+    /// A change springs on the element's layout spring (or [`Self::rotate_y_motion`]); under
+    /// Reduce Motion, and in an instant transaction, it lands at once. For scroll- or
+    /// gesture-driven updates without rebuilding views, use [`Self::live_rotate_y`]. Non-finite
+    /// values and `-0.0` normalize to `0.0`.
+    pub fn rotate_y(mut self, radians: f32) -> Self {
+        let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
+        if r != 0.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().rotate_y = r;
+        }
+        self
+    }
+
+    /// The curve [`Self::rotate_y`] changes on.
+    pub fn rotate_y_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().rotate_y_motion = Some(Box::new(anim.into()));
+        self
+    }
+
+    /// Set the perspective viewing distance in logical points for [`Self::rotate_y`] and
+    /// [`Self::live_rotate_y`] on this element, with the vanishing point at its
+    /// [`origin`](Self::origin) (default centre `(0.5, 0.5)`).
+    ///
+    /// Smaller positive values strengthen foreshortening; larger values approach orthographic
+    /// projection. Non-positive (`<= 0.0`) or non-finite values reset to the default `1000.0` pt.
+    /// Has zero overhead (no isolated layer) when the element's presented `rotate_y` is `0.0`.
+    pub fn perspective(mut self, distance: f32) -> Self {
+        let d = if distance.is_finite() && distance > 0.0 && distance != crate::el::DEFAULT_PERSPECTIVE_PT {
+            distance
+        } else {
+            0.0
+        };
+        if d != 0.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().perspective = d;
+        }
+        self
+    }
+
     /// Lean this element's own box horizontally by `radians` inside its layout rect: a positive
     /// angle moves the top edge to the right (like CSS `skewX(-radians)`), shortening each
     /// horizontal edge by `|tan(radians)| * height` so the parallelogram stays inside its box.
@@ -176,7 +226,7 @@ impl El {
     /// The point this element scales and rotates about, in units of its own size: `(0.5, 0.5)`
     /// (the default) is its centre, `(0.5, 1.0)` the middle of its bottom edge, which stays put
     /// while a keycap sinks. Like SwiftUI's `anchor:`. [`Self::scale`], [`Self::rotate`],
-    /// `live_scale`, `live_w_frac`, `live_h_frac`, `live_rotation`, `hover_scale`, `group_scale`, `press_scale` and a transition's scale all pivot here once it's set;
+    /// [`Self::rotate_y`], [`Self::perspective`], `live_scale`, `live_w_frac`, `live_h_frac`, `live_rotation`, `live_rotate_y`, `hover_scale`, `group_scale`, `press_scale` and a transition's scale all pivot here once it's set;
     /// [`Self::offset`] ignores it. Values outside 0..1 pivot outside the element; anything not
     /// finite is the centre.
     pub fn origin(mut self, x: f32, y: f32) -> Self {

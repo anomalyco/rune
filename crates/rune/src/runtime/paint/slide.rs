@@ -356,7 +356,7 @@ impl paint_state::PaintState {
         if !plain { return Err("a slide over input"); }
         let still = (i..end).all(|j| {
             let m = &nodes[j];
-            scene.presented(m.id).is_some_and(|p| p.blur == 0.0 && p.mask.is_none() && p.transform.rotate == 0.0) && !m.vis.has_affine()
+            scene.presented(m.id).is_some_and(|p| p.blur == 0.0 && p.mask.is_none() && p.transform.rotate == 0.0) && !m.vis.has_affine() && presented_rotate_y(scene, m) == 0.0
                 && (j == i || (m.vis.clip.is_none() && m.scroll.is_none() && (j == counter || m.looping.is_none())))
         });
         if !still { return Err("a slide over clips or motion"); }

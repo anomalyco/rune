@@ -139,7 +139,7 @@ const QUARTER_EPS: f32 = 1e-4;
 /// The cosine, sine and pivot of layer record `i`'s turn, when this painter draws it: a multiple
 /// of 90° of a scope that is neither cached nor plus-lighter. Any other turn needs the GPU.
 pub(in crate::render) fn quarter(i: &Instance) -> Option<([f32; 2], [f32; 2])> {
-    if i.is_affine_layer() { return None; }
+    if i.is_affine_layer() || i.is_perspective_layer() { return None; }
     let angle = i.border[1];
     if angle == 0.0 || !angle.is_finite() || i.params[3] == 1.0 || i.params[0] == shader_consts::LAYER_ADDITIVE_PARAM { return None; }
     let k = angle / std::f32::consts::FRAC_PI_2;
@@ -223,7 +223,9 @@ fn plan_layers_inner(
                 _ => NO_CLIP,
             };
             let opacity = i.fill[3].clamp(0.0, 1.0);
-            let hidden = opacity == 0.0 || parent.is_some_and(|p| plans[p].show == Show::Hidden);
+            let hidden = opacity == 0.0
+                || i.layer_transform().is_some_and(crate::render::LayerTransform::is_singular)
+                || parent.is_some_and(|p| plans[p].show == Show::Hidden);
             let cache = i.params[3] == 1.0;
             let additive = i.params[0] == shader_consts::LAYER_ADDITIVE_PARAM;
             let additive_parent = parent.is_some_and(|p| plans[p].additive);

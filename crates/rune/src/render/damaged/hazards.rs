@@ -164,7 +164,7 @@ pub(in crate::render) struct LayerHazard {
     pub(in crate::render) opacity_bits: u32,
     pub(in crate::render) blur_bits: u32,
     pub(in crate::render) blend: u8,
-    pub(in crate::render) turn_bits: Option<[u32; 7]>,
+    pub(in crate::render) turn_bits: Option<[u32; 10]>,
     pub(in crate::render) free: bool,
     pub(in crate::render) fade: [u32; 4],
     pub(in crate::render) hole_bits: [u32; 4],
@@ -448,7 +448,8 @@ pub(super) fn check_patched_slots(
                 || inst.border[1] != 0.0
                 || inst.params[3] == LAYER_SHADER_PARAM
                 || inst.params[3] == LAYER_MASK_PARAM
-                || inst.is_affine_layer())
+                || inst.is_affine_layer()
+                || inst.is_perspective_layer())
     };
     for &slot in slots {
         let idx = slot as usize;

@@ -715,6 +715,10 @@ impl Instance {
         let Some(kind) = self.kind() else {
             return;
         };
+        if self.is_perspective_layer() {
+            self.fill[3] *= opacity;
+            return;
+        }
         let f = kind.opacity_fields();
         if f.fill { self.fill = self.fill.map(|v| v * opacity); }
         if f.border { self.border = self.border.map(|v| v * opacity); }

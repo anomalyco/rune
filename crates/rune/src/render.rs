@@ -140,9 +140,13 @@ pub(crate) use instance::effect_mark;
 pub(crate) use instance::end_layer;
 pub(crate) use instance::pack_u64_f32;
 pub(crate) use instance::shader_consts;
-pub(crate) use instance::{LayerTransform, affine_bounds, invert_affine_2x3, unturn_point_2x3};
+pub(crate) use instance::{
+    LayerTransform, affine_bounds, homography_bounds_f64, homography_jacobian_2x2,
+    invert_affine_2x3, invert_homography_3x3, mul_homography_3x3, perspective_approx_affine,
+    perspective_bounds, unturn_point_2x3, unturn_point_3x3,
+};
 #[cfg(test)]
-pub(crate) use instance::LAYER_AFFINE_PARAM;
+pub(crate) use instance::{LAYER_AFFINE_PARAM, LAYER_PERSPECTIVE_PARAM, translate_homography_3x3};
 pub(crate) use instance::unpack_u64_f32;
 pub(crate) use instance::word;
 pub(crate) use subtree_readback::SubtreeCapture;

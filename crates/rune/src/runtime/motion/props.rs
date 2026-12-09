@@ -68,6 +68,7 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         102 => "h-frac",
         105 => "hover-scale",
         106 => "group-scale",
+        107 => "rotate-y",
         _ => "custom",
     }
 }
@@ -95,6 +96,8 @@ pub(in crate::runtime) const P_H_FRAC: Prop<f32> = Prop::custom(102, PropClass::
 pub(in crate::runtime) const P_LIVE_W: Prop<f32> = Prop::custom(103, PropClass::Shape);
 /// `El::live_height`'s smoothed layout height in logical points (used only when smoothed).
 pub(in crate::runtime) const P_LIVE_H: Prop<f32> = Prop::custom(104, PropClass::Shape);
+/// `El::rotate_y` / `El::live_rotate_y`'s presented perspective rotation about Y, in radians.
+pub(in crate::runtime) const P_ROTATE_Y: Prop<f32> = Prop::custom(107, PropClass::Rotation);
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),

@@ -124,7 +124,7 @@ fn non_uniform_scale_xy_emits_affine_layer_bounds_and_exact_hit_testing() {
     assert!(approx(info.rect[0], 80.0, 0.01) && approx(info.rect[1], 70.0, 0.01), "{:?}", info.rect);
     assert!(approx(info.rect[2], 80.0, 0.01) && approx(info.rect[3], 20.0, 0.01), "{:?}", info.rect);
 
-    let card = rt.core().live_index("card").unwrap();
+    let card = rt.core().tree.selects_index("card").unwrap();
     assert_eq!(rt.core().top_hit(82.0, 80.0), Some(card));
     assert_eq!(rt.core().top_hit(158.0, 80.0), Some(card));
     assert_eq!(rt.core().top_hit(78.0, 80.0), None);
@@ -159,8 +159,8 @@ fn negative_scale_xy_mirrors_hit_testing_and_local_coordinates() {
     rt.frame(0.0);
     assert!(rt.instances.iter().any(Instance::is_affine_layer));
 
-    let flip = rt.core().live_index("flip").unwrap();
-    let left_child = rt.core().live_index("flip/left_child").unwrap();
+    let flip = rt.core().tree.selects_index("flip").unwrap();
+    let left_child = rt.core().tree.selects_index("flip/left_child").unwrap();
     // Flipping [40..100] around x=70 sends left_child [40..55] to screen [85..100].
     assert_eq!(rt.core().top_hit(92.0, 60.0), Some(left_child));
     assert_eq!(rt.core().top_hit(45.0, 60.0), Some(flip));
@@ -187,7 +187,7 @@ fn skew_xy_hit_testing_follows_parallelogram_corners() {
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
-    let node = rt.core().live_index("skew").unwrap();
+    let node = rt.core().tree.selects_index("skew").unwrap();
     // Top edge (y=80, dy=-20) shifts left by 20 -> x in [60, 100].
     // Bottom edge (y=120, dy=+20) shifts right by 20 -> x in [100, 140].
     let info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("skew")).unwrap();
@@ -230,7 +230,7 @@ fn css_composition_order_and_matrix_column_major_semantics() {
         Env::new(false, 2.0),
     );
     rt.frame(0.0);
-    let idx = rt.core().live_index("comp").unwrap();
+    let idx = rt.core().tree.selects_index("comp").unwrap();
     assert_eq!(rt.core().top_hit(79.0, 88.5), Some(idx));
     let [lx, ly] = rt.core().to_local(idx, 79.0, 88.5);
     assert!(approx(lx, 4.0, 1e-2) && approx(ly, 2.0, 1e-2), "expected (4, 2), got ({lx}, {ly})");
@@ -268,7 +268,7 @@ fn nested_affine_subtrees_compose_exact_hit_testing() {
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
-    let inner = rt.core().live_index("outer/inner").unwrap();
+    let inner = rt.core().tree.selects_index("outer/inner").unwrap();
     assert_eq!(rt.core().top_hit(100.0, 80.0), Some(inner));
     let [lx, ly] = rt.core().to_local(inner, 100.0, 80.0);
     assert!(approx(lx, 5.0, 1e-2) && approx(ly, 10.0, 1e-2), "expected (5, 10), got ({lx}, {ly})");
@@ -305,7 +305,7 @@ fn singular_and_near_singular_matrices_return_no_hit_empty_bounds_and_no_nan() {
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
-        let s_idx = rt.core().live_index("s").unwrap();
+        let s_idx = rt.core().tree.selects_index("s").unwrap();
         let info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("s")).unwrap();
         assert!(info.rect.iter().all(|v| v.is_finite()), "{label}: non-finite drawn {:?}", info.rect);
         assert_eq!(info.rect[2], 0.0, "{label}: width must collapse to 0");
@@ -355,7 +355,7 @@ fn spatial_hit_grid_handles_affine_transformed_targets() {
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
-    let big = rt.core().live_index("big").unwrap();
+    let big = rt.core().tree.selects_index("big").unwrap();
     // Centre (170, 170), scale_xy(3, 0.5) -> x in [110, 230], y in [160, 180].
     assert_eq!(rt.core().top_hit(115.0, 170.0), Some(big));
     assert_eq!(rt.core().top_hit(225.0, 170.0), Some(big));

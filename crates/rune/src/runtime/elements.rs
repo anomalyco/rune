@@ -184,6 +184,7 @@ pub struct MatchedHandover {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pose {
     rotation: f32,
+    rotate_y: f32,
     scale: f32,
     shadows: Vec<crate::el::Shadow>,
     moving: bool,
@@ -193,6 +194,9 @@ impl Pose {
     /// The element's own presented `El::rotate`, in radians clockwise. Ancestors' turns are not
     /// included.
     pub fn rotation(&self) -> f32 { self.rotation }
+    /// The element's own presented `El::rotate_y` (or `El::live_rotate_y`), in radians
+    /// right-handed about the vertical axis. Ancestors' turns are not included.
+    pub fn rotate_y(&self) -> f32 { self.rotate_y }
     /// Effective uniform scale, ancestors included (as [`ElementInfo::scale`]).
     pub fn scale(&self) -> f32 { self.scale }
     /// The element's presented shadows: `El::box_shadow` at their current sprung geometry and
@@ -276,7 +280,10 @@ impl RuntimeCore {
         let Some(h) = self.paint.inh_scratch.get(i) else { return v };
         let [x, y] = v.map(|c| c * h.scale);
         match h.turn.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)) {
-            Some(t) => [t.mat[0] * x + t.mat[1] * y, t.mat[2] * x + t.mat[3] * y],
+            Some(t) => {
+                let [wx, wy] = t.map_vector_f64([f64::from(x), f64::from(y)]);
+                [wx as f32, wy as f32]
+            }
             None => [x, y],
         }
     }
@@ -288,10 +295,7 @@ impl RuntimeCore {
         let k = f64::from(h.scale);
         let [x, y] = [v[0] * k, v[1] * k];
         match h.turn.checked_sub(1).and_then(|t_idx| self.paint.turn_scratch.get(t_idx as usize)) {
-            Some(t) => [
-                f64::from(t.mat[0]) * x + f64::from(t.mat[1]) * y,
-                f64::from(t.mat[2]) * x + f64::from(t.mat[3]) * y,
-            ],
+            Some(t) => t.map_vector_f64([x, y]),
             None => [x, y],
         }
     }
@@ -339,7 +343,7 @@ impl RuntimeCore {
         fn intent(n: &Node) -> u32 {
             n.live.iter().filter(|b| b.enter.is_none()).fold(0, |bits, b| bits | match b.property {
                 crate::live::Property::Offset => 1,
-                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::Rect | crate::live::Property::WidthFrac | crate::live::Property::HeightFrac | crate::live::Property::Width | crate::live::Property::Height => 1 | 2,
+                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::RotateY | crate::live::Property::Rect | crate::live::Property::WidthFrac | crate::live::Property::HeightFrac | crate::live::Property::Width | crate::live::Property::Height => 1 | 2,
                 crate::live::Property::Opacity => 4,
                 _ => 0,
             })
@@ -347,7 +351,7 @@ impl RuntimeCore {
         let store = self.scene.store();
         let animating = |id: NodeId| store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL)
             || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
-            || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || paint_pose_springing(store, id)
+            || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || paint_pose_springing(store, id)
             || (!self.reduced_motion && self.motion.loop_active(id, store.node_time(id)));
         let sel_ranges = self.selection_ranges();
         let mut elements: Vec<_> = self.tree.nodes
@@ -423,7 +427,10 @@ impl RuntimeCore {
                         Some((k, turn)) => {
                             let [x, y] = v.map(|c| c * k);
                             match turn.checked_sub(1).and_then(|t| self.paint.turn_scratch.get(t as usize)) {
-                                Some(t) => [t.mat[0] * x + t.mat[1] * y, t.mat[2] * x + t.mat[3] * y],
+                                Some(t) => {
+                                    let [wx, wy] = t.map_vector_f64([f64::from(x), f64::from(y)]);
+                                    [wx as f32, wy as f32]
+                                }
                                 None => [x, y],
                             }
                         }
@@ -758,6 +765,7 @@ impl RuntimeCore {
             });
         Some(Pose {
             rotation: self.scene.presented(n.id).map_or(n.vis.rotate, |p| p.transform.rotate),
+            rotate_y: presented_rotate_y(&self.scene, n),
             scale: self.paint.inh_scratch.get(i)?.scale,
             shadows,
             moving,
