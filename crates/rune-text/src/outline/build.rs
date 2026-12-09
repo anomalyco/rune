@@ -333,6 +333,10 @@ fn bands(elements: &[Element], y0: f64, y1: f64) -> Vec<[u32; 4]> {
     }
     texels
 }
+
+/// Hard upper bound on raw input commands scanned per diagram path even under huge custom budgets.
+const HARD_MAX_RAW_SEGMENTS: usize = 4_096;
+
 /// Builds a strictly closed, non-self-intersecting, budget-bounded quadratic outline record from
 /// y-up `zeno::Command`s for opt-in monochrome solid diagram fills.
 ///
@@ -341,9 +345,6 @@ fn bands(elements: &[Element], y0: f64, y1: f64) -> Vec<[u32; 4]> {
 /// `tolerance` without silent truncation, every row band is capped at
 /// `budget.max_curves_per_band`, and record texel length is capped at
 /// `budget.effective_max_record_texels()` (`<= u16::MAX`).
-/// Hard upper bound on raw input commands scanned per diagram path even under huge custom budgets.
-const HARD_MAX_RAW_SEGMENTS: usize = 4_096;
-
 pub(crate) fn build_bounded_closed(
     commands: impl Iterator<Item = Command>,
     tolerance: f64,

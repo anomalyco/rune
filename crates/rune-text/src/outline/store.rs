@@ -339,6 +339,12 @@ impl OutlineStore {
                 stats,
             });
         }
+        if !can_track
+            || self.diagrams.max_entries() == 0
+            || self.diagram_texels_used >= self.max_diagram_texels
+        {
+            return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
+        }
         self.diagrams.note_miss();
         let mut compiled = match compile_diagram_path_with_scale(spec, scale, budget) {
             Ok(compiled) => compiled,
@@ -349,10 +355,7 @@ impl OutlineStore {
         };
         compiled.texels.shrink_to_fit();
         let needed = compiled.texels.len();
-        if !self.diagrams.can_cache(spec, &compiled)
-            || !self.diagrams.can_track_resident(spec)
-            || !self.has_diagram_texel_budget(needed)
-        {
+        if !self.diagrams.can_cache(spec, &compiled) || !self.has_diagram_texel_budget(needed) {
             return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
         }
         let Some(record) = push_texels(

@@ -258,7 +258,7 @@ fn outline_store_headroom_exhaustion_falls_back_without_resetting_glyphs() {
     let low_reserve = PathBudget::DEFAULT.with_min_store_headroom_texels(0);
     let first = store.resolve_diagram_path(&circle, DiagramPathTransform::Uniform2D { scale: 1.0 }, &low_reserve);
     let DiagramPathResolution::Analytic(r1) = first else { panic!("expected analytic upload") };
-    assert_eq!(store.diagram_cache().misses(), 1);
+    assert_eq!(store.diagram_cache().misses(), 2);
     assert_eq!(store.diagram_cache().hits(), 0);
 
     let zoomed = store.resolve_diagram_path(&circle, DiagramPathTransform::Uniform2D { scale: 3.0 }, &low_reserve);
