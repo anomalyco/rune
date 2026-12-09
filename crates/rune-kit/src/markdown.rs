@@ -110,7 +110,10 @@ use crate::budget::Budget;
 use crate::syntax::{Highlighter, SyntaxTheme};
 pub use crate::syntax::Syntax;
 use links::{CodeLink, LinkHelp, LinkLook, LinkRing, LinkTargets, LinkWire};
-pub use cache::{parse_cached, parse_cached_with, parse_cached_with_transform};
+pub use cache::{
+    AppendableSource, MarkdownSource, StreamSourceKey, parse_cached, parse_cached_with,
+    parse_cached_with_transform,
+};
 #[cfg(test)]
 use memo::{block_builds, reset_block_builds};
 pub use highlight::{Highlight, HighlightItem};
@@ -119,7 +122,10 @@ pub use parser::{parse, parse_with};
 use autolink::autolink_inline;
 #[cfg(test)]
 use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, doc_cached_with_meta, stream_cached, stream_cached_with_meta};
-use cache::{doc_cached_with_transform, stream_cached_with_transform};
+use cache::{
+    CopySourceOwner, copy_src_string, doc_cached_verified, doc_cached_with_transform,
+    stream_cached_verified, stream_cached_with_transform,
+};
 use task::{TaskPaint, TaskState, active_box, active_mark};
 use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc_with, unpadded};
 #[cfg(test)]
@@ -301,7 +307,8 @@ pub struct DiagramFrame<'a> {
 
 /// Markdown source as an element. See the module docs for cost and keys.
 pub struct Markdown {
-    src: String,
+    src: MarkdownSource,
+    stream_key: Option<StreamSourceKey>,
     style: Option<MarkdownStyle>,
     block_keys: Vec<(usize, String)>,
     highlights: Vec<(Vec<Range<usize>>, Highlight)>,
@@ -359,7 +366,7 @@ thread_local! {
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, streaming_motion: true, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
+        Markdown { src: MarkdownSource::Owned(src.into()), stream_key: None, style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, streaming_motion: true, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
             on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
             #[cfg(feature = "mermaid")]
             diagram_frame: None,
@@ -696,68 +703,65 @@ impl Markdown {
     }
 
     /// Builds with `style`, for apps without a [`Kit`] (see [`MarkdownStyle::neutral`]).
-    pub fn render(mut self, style: &MarkdownStyle) -> El {
+    pub fn render(self, style: &MarkdownStyle) -> El {
+        self.render_inner(style, None)
+    }
+
+    pub(super) fn render_inner(mut self, style: &MarkdownStyle, borrowed_src: Option<&str>) -> El {
         let reveal_caret = self.reveal_caret.take();
-        #[cfg(feature = "math")]
-        let has_math = crate::math::may_have_math(&self.src);
-        #[cfg(not(feature = "math"))]
-        let has_math = false;
-        let can_cache = !self.streaming
-            && self.on_link.is_none()
-            && self.on_link_secondary.is_none()
-            && self.on_link_hover.is_none()
-            && self.link_look.is_none()
-            && self.link_help.is_none()
-            && self.link_ring.is_none()
-            && self.link_targets.is_none()
-            && self.code_link.is_none()
-            && self.input_transform.is_none()
-            && self.text_links.is_none()
-            && self.on_task.is_none()
-            && !(self.selectable && self.copy_source)
-            && self.highlighter.is_builtin()
-            && self.code_frame.is_none()
-            && self.diff_frame.is_none()
-            && self.code_wrap.is_none()
-            && self.quote_frame.is_none()
-            && self.link_favicon.is_none()
-            && self.emoji.is_none()
-            && self.images.is_none()
-            && self.on_image.is_none()
+        let src_ref = borrowed_src.unwrap_or_else(|| self.src.as_str());
+        let has_math = |s: &str| {
+            #[cfg(feature = "math")] { crate::math::may_have_math(s) }
+            #[cfg(not(feature = "math"))] { let _ = s; false }
+        };
+        let can_cache = !self.streaming && self.stream_key.is_none()
+            && self.on_link.is_none() && self.on_link_secondary.is_none() && self.on_link_hover.is_none()
+            && self.link_look.is_none() && self.link_help.is_none() && self.link_ring.is_none()
+            && self.link_targets.is_none() && self.code_link.is_none() && self.input_transform.is_none()
+            && self.text_links.is_none() && self.on_task.is_none() && !(self.selectable && self.copy_source)
+            && self.highlighter.is_builtin() && self.code_frame.is_none() && self.diff_frame.is_none()
+            && self.code_wrap.is_none() && self.quote_frame.is_none() && self.link_favicon.is_none()
+            && self.emoji.is_none() && self.images.is_none() && self.on_image.is_none()
             && self.trailing_last_line.is_none()
-            && !(cfg!(feature = "mermaid") && self.src.contains("mermaid"))
-            && !has_math;
+            && !(cfg!(feature = "mermaid") && src_ref.contains("mermaid"))
+            && !has_math(src_ref);
         let root = if can_cache {
             let h = rune::memo::digest(&(
-                &self.src,
-                style,
-                &self.block_keys,
-                &self.highlights,
-                self.reveal.to_bits(),
-                self.reveal_unit,
-                self.dialect,
+                src_ref, style, &self.block_keys, &self.highlights, self.reveal.to_bits(),
+                self.reveal_unit, self.dialect,
                 [self.streaming_motion, self.tasks_read_only, self.link_menu, self.selectable, self.scroll_wide, self.wrap_code, self.wrap_anywhere, self.justify],
-                self.reveal_lines.map(f32::to_bits),
-                self.missing_image,
-                self.tentative,
+                self.reveal_lines.map(f32::to_bits), self.missing_image, self.tentative,
             ));
-            rune::memo::cached(h, || self.render_uncached(style))
+            rune::memo::cached(h, || self.render_uncached(style, borrowed_src))
         } else {
-            self.render_uncached(style)
+            self.render_uncached(style, borrowed_src)
         };
         if let Some(live) = reveal_caret { root.reveal_caret_into(&live) } else { root }
     }
 
-    fn render_uncached(mut self, style: &MarkdownStyle) -> El {
+    fn render_uncached(mut self, style: &MarkdownStyle, borrowed_src: Option<&str>) -> El {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
+        let src_ref = borrowed_src.unwrap_or_else(|| self.src.as_str());
         let transform = self.input_transform.as_ref();
-        let ((blocks, sources, tasks, starts, maps), orig_meta, orig_chunks) = if self.streaming {
-            let (doc, meta, chunks) = stream_cached_with_transform(&self.src, self.dialect, transform);
-            (doc, meta, Some(chunks))
-        } else {
-            let (doc, meta) = doc_cached_with_transform(&self.src, self.dialect, transform);
-            (doc, meta, None)
+        let need_copy_backing = self.selectable && self.copy_source && borrowed_src.is_some();
+        let ((blocks, sources, tasks, starts, maps), orig_meta, orig_chunks, copy_snap) = match (self.streaming, self.stream_key) {
+            (true, Some(key)) => {
+                let (doc, meta, chunks, snap) = stream_cached_verified(src_ref, key, self.dialect, transform, need_copy_backing);
+                (doc, meta, Some(chunks), snap)
+            }
+            (false, Some(key)) => {
+                let (doc, meta, snap) = doc_cached_verified(src_ref, key, self.dialect, transform, need_copy_backing);
+                (doc, meta, None, snap)
+            }
+            (true, None) => {
+                let (doc, meta, chunks) = stream_cached_with_transform(src_ref, self.dialect, transform);
+                (doc, meta, Some(chunks), None)
+            }
+            (false, None) => {
+                let (doc, meta) = doc_cached_with_transform(src_ref, self.dialect, transform);
+                (doc, meta, None, None)
+            }
         };
         let (blocks, maps, meta) = match &self.text_links {
             Some(wire) => text_links::apply(&blocks, &maps, &orig_meta, wire),
@@ -771,32 +775,20 @@ impl Markdown {
             for (offset, key) in &self.block_keys {
                 by_start.entry(*offset).or_insert(key.as_str());
             }
-            starts
-                .iter()
-                .map(|at| by_start.get(at).map_or_else(String::new, |&k| k.to_owned()))
-                .collect::<Vec<_>>()
+            starts.iter().map(|at| by_start.get(at).map_or_else(String::new, |&k| k.to_owned())).collect()
         };
         let dirs = bidi::Dirs::default();
-        let root_dir = chunks
-            .as_deref()
-            .map_or_else(|| meta.iter().find_map(|p| p.dir), |c| c.root_dir(&meta))
-            .or(self.tentative);
-        let code_frame = (self.code_frame.is_some() || self.code_wrap.is_some() || self.wrap_code)
-            .then(|| CodeWire {
-                frame: self.code_frame.clone(),
-                frame_key: self.code_frame_key,
-                wrap: self.code_wrap.clone(),
-                wrap_key: self.code_wrap_key,
-                wrap_default: self.wrap_code,
-            });
+        let root_dir = chunks.as_deref().map_or_else(|| meta.iter().find_map(|p| p.dir), |c| c.root_dir(&meta)).or(self.tentative);
+        let code_frame = (self.code_frame.is_some() || self.code_wrap.is_some() || self.wrap_code).then(|| CodeWire {
+            frame: self.code_frame.clone(), frame_key: self.code_frame_key,
+            wrap: self.code_wrap.clone(), wrap_key: self.code_wrap_key, wrap_default: self.wrap_code,
+        });
         let r = Renderer {
             trailing_last_line: RefCell::new(self.trailing_last_line.take()),
-            cfg: &self, s: style, sources,
+            cfg: &self, src: src_ref, s: style, sources,
             next_source: Cell::new(0), next_diff: Cell::new(0),
             tasks, next_task: Cell::new(0),
-            current_block_key: RefCell::new("b0".into()),
-            code_frame,
-            flow: Cell::default(),
+            current_block_key: RefCell::new("b0".into()), code_frame, flow: Cell::default(),
         };
         let chunked = self.streaming && keys.is_empty() && blocks.len() > render::LEAF_SIZE && chunks.is_some();
         // The document reads the way its first words do; until any arrive, the way it was asked.
@@ -806,7 +798,12 @@ impl Markdown {
         let root = if self.streaming && !self.streaming_motion { root.instant_changes() } else { root };
         if !(self.selectable && self.copy_source) { return root; }
         let names = if chunked { Vec::new() } else { rendered_keys(blocks.len(), &keys) };
-        root.selection_copy(move |sel| source_copy(&self.src, &starts, &names, chunked, sel))
+        let copy_src = match (borrowed_src, copy_snap) {
+            (_, Some(snap)) => CopySourceOwner::Epoch(snap),
+            (None, None) => CopySourceOwner::Source(self.src),
+            (Some(s), None) => CopySourceOwner::Owned(copy_src_string(s)),
+        };
+        root.selection_copy(move |sel| copy_src.with_str(|s| source_copy(s, &starts, &names, chunked, sel)))
     }
 }
 

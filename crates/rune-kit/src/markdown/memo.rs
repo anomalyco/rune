@@ -388,11 +388,11 @@ pub(super) fn with_renderer<R>(r: &Renderer<'_>, f: impl FnOnce() -> R) -> R {
 /// to compile here until it is either hashed in the base or guarded per block/link below.
 fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     let Renderer {
-        cfg, s, sources: _, next_source: _, next_diff: _, tasks: _, next_task: _,
+        cfg, src: _, s, sources: _, next_source: _, next_diff: _, tasks: _, next_task: _,
         current_block_key: _, code_frame: _, trailing_last_line: _, flow: _,
     } = r;
     let Markdown {
-        src: _, style: _, block_keys: _, highlights, dialect, input_transform: _, reveal, reveal_unit, reveal_caret: _, streaming, streaming_motion,
+        src: _, stream_key: _, style: _, block_keys: _, highlights, dialect, input_transform: _, reveal, reveal_unit, reveal_caret: _, streaming, streaming_motion,
         on_link: _, on_link_secondary: _, on_link_hover: _, link_keys: _, link_menu, link_look: _, link_help: _,
         on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, text_links: _, selectable, copy_source: _,
         scroll_wide, wrap_code: _, wrap_anywhere, tentative: _, highlighter: _,

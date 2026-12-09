@@ -648,6 +648,7 @@ pub(super) fn extend_table_tail_owned(
         ast_bytes,
         meta_bytes,
         has_ref_def: false,
+        edited: false,
         eof_scan,
         last_nl: last_newline_after(src.as_bytes(), base_len, base_last_nl),
         eof_deep_tail,

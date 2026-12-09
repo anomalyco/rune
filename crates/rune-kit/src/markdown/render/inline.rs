@@ -436,7 +436,7 @@ impl Renderer<'_> {
             && self.streaming
             && self.reveal_lines.is_none()
             && (self.input_transform.is_some()
-                || !tail_para_closed(&self.src, map, self.flow.get().quoted));
+                || !tail_para_closed(self.src, map, self.flow.get().quoted));
         if live_tail {
             ParaJustify::Greedy
         } else {

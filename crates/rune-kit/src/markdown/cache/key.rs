@@ -17,6 +17,10 @@ pub(super) const RECENT: usize = 4;
 thread_local! {
     /// Total source bytes fed into `DefaultHasher` for cache keys (for stream-cost tests).
     pub(super) static HASHED_SRC_BYTES: Cell<usize> = const { Cell::new(0) };
+    /// Total prefix/source bytes compared during cache prefix `starts_with` and key equality checks.
+    pub(super) static PREFIX_COMPARED_BYTES: Cell<usize> = const { Cell::new(0) };
+    /// Total source bytes copied into cache keys (`Rc<str>`) or streaming `copy_source` backings.
+    pub(super) static SOURCE_COPIED_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[derive(Clone, Eq)]
@@ -68,7 +72,17 @@ impl<'a> LookupKey<'a> {
     ) -> Self {
         let mut h = builder.build_hasher();
         write_src_bytes(&mut h, src.as_bytes());
-        let hash = finish_key_hash(h, dialect, transform_id);
+        Self::from_hasher(src, dialect, transform_id, h)
+    }
+
+    #[inline]
+    pub(super) fn from_hasher(
+        src: &'a str,
+        dialect: Dialect,
+        transform_id: Option<(u64, u64)>,
+        src_hasher: DefaultHasher,
+    ) -> Self {
+        let hash = finish_key_hash(src_hasher, dialect, transform_id);
         Self { src, dialect, transform_id, hash }
     }
 }
@@ -82,7 +96,24 @@ impl PartialEq for dyn CacheLookup + '_ {
     fn eq(&self, other: &Self) -> bool {
         let (sa, da, ta, ha) = self.as_key();
         let (sb, db, tb, hb) = other.as_key();
-        ha == hb && da == db && ta == tb && (std::ptr::eq(sa, sb) || sa == sb)
+        if !(ha == hb && da == db && ta == tb) {
+            return false;
+        }
+        if std::ptr::eq(sa, sb) {
+            return true;
+        }
+        let eq = sa == sb;
+        #[cfg(test)]
+        if sa.len() == sb.len() {
+            let compared = if eq {
+                sa.len()
+            } else {
+                let first_diff = sa.as_bytes().iter().zip(sb.as_bytes()).take_while(|(a, b)| a == b).count();
+                (first_diff + 1).min(sa.len())
+            };
+            PREFIX_COMPARED_BYTES.with(|n| n.set(n.get() + compared));
+        }
+        eq
     }
 }
 
@@ -137,6 +168,36 @@ pub(super) fn finish_key_hash(
     dialect.hash(&mut src_hasher);
     transform_id.hash(&mut src_hasher);
     src_hasher.finish()
+}
+
+/// `src.starts_with(prefix)` with test-only byte accounting for streaming prefix-compare cost.
+#[inline]
+pub(super) fn starts_with_counted(src: &str, prefix: &str) -> bool {
+    let matched = src.starts_with(prefix);
+    #[cfg(test)]
+    if matched {
+        PREFIX_COMPARED_BYTES.with(|n| n.set(n.get() + prefix.len()));
+    } else if src.len() >= prefix.len() {
+        let first_diff = src.as_bytes().iter().zip(prefix.as_bytes()).take_while(|(a, b)| a == b).count();
+        PREFIX_COMPARED_BYTES.with(|n| n.set(n.get() + (first_diff + 1).min(prefix.len())));
+    }
+    matched
+}
+
+/// Allocates an `Rc<str>` copy of `src` with test-only byte accounting for source-copy cost.
+#[inline]
+pub(super) fn copy_src_rc(src: &str) -> Rc<str> {
+    #[cfg(test)]
+    SOURCE_COPIED_BYTES.with(|n| n.set(n.get() + src.len()));
+    Rc::from(src)
+}
+
+/// Allocates an owned `String` copy of `src` with test-only byte accounting for source-copy cost.
+#[inline]
+pub(in crate::markdown) fn copy_src_string(src: &str) -> String {
+    #[cfg(test)]
+    SOURCE_COPIED_BYTES.with(|n| n.set(n.get() + src.len()));
+    src.to_owned()
 }
 
 /// Cheap `O(1)` three-point byte probe to reject unrelated concurrent streams before `starts_with`.
