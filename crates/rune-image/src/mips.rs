@@ -102,7 +102,7 @@ pub(super) fn downsample_rgba_to_with_max_source(
 /// Validates opaque sRGB RGB8 `bytes` and resamples them in linear light directly into opaque
 /// sRGB RGBA8 (`a = 255`) at `(nw, nh)`, avoiding a full-size RGBA8 intermediate buffer.
 #[cfg(test)]
-#[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
 pub(super) fn downsample_rgb_to_rgba(
     w: u32,
     h: u32,
@@ -115,7 +115,7 @@ pub(super) fn downsample_rgb_to_rgba(
 
 /// Like `downsample_rgb_to_rgba`, allowing source sides up to `max_source_side` while keeping
 /// output sides within [`super::MAX_SIDE`].
-#[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
 pub(super) fn downsample_rgb_to_rgba_with_max_source(
     w: u32,
     h: u32,
@@ -144,7 +144,7 @@ pub(super) fn downsample_rgb_to_rgba_with_max_source(
 
 /// Validates straight-alpha RGBA8 `bytes` and, when `max_px` is `Some` and smaller than the
 /// longest side, downsamples them in linear-premultiplied light to fit `max_px`.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(super) fn maybe_downsample_rgba(
     w: u32,
     h: u32,
@@ -630,11 +630,11 @@ pub(super) fn convert_straight_bt2020_to_srgb(rgba: &mut [u8]) {
 
 pub(super) fn byte(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 }
 
-#[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
 #[inline(always)]
 pub(super) fn srgb_decode_f64(b: u8) -> f64 { f64::from(SRGB.decode[b as usize]) }
 
-#[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
 #[inline(always)]
 pub(super) fn srgb_encode_f64(v: f64, a: u8) -> u8 { SRGB.encode(v as f32, a) }
 

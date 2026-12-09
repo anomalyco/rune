@@ -236,7 +236,7 @@ impl TextSystem {
     /// Rasterizes (once) and appends one glyph at device position `at`, `k` times its size.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_glyph(&mut self, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Placed {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         if crate::fonts::platform_face::is(&face.font) {
             if let Some(effect) = self.glyph_effect {
                 return self.push_platform_effect_glyph(face, glyph, at, k, ink, byte, effect, out);
@@ -416,7 +416,7 @@ impl TextSystem {
     /// A glyph of the browser's face (`platform_face`): the unit it carries drawn on the page's
     /// canvas once per size and quarter-pixel phase, into the atlas (text) or as a colour image
     /// (emoji). Asked for again each frame, as the glyph cache's phases are CoreGraphics'.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     #[allow(clippy::too_many_arguments)]
     fn push_platform_glyph(&mut self, face: &Face, glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Placed {
         let size = face.size * k;

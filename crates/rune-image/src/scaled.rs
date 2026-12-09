@@ -6,22 +6,22 @@
 //! - Web preflight resize-target computation so `createImageBitmap` can decode directly to the
 //!   target box on `wasm32`.
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 use std::io::Cursor;
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 use crate::icc;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 use crate::mips::{ColSpan, byte, col_spans, srgb_decode_f64, srgb_encode_f64};
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 use crate::MAX_SIDE;
 use crate::mips::scaled_dimensions;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 use crate::ColorGamut;
 use crate::{ImageError, ImageLimits};
 
 /// Outcome of a codec-specific bounded scaled decode attempt.
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 pub(crate) enum ScaledDecodeOutcome {
     /// Decoded and downscaled to straight-alpha RGBA8 with its preserved [`ColorGamut`], or failed
     /// with a definitive error (such as exceeding `ImageLimits` or corrupt codec data).
@@ -38,7 +38,7 @@ pub(crate) enum ScaledDecodeOutcome {
 /// Consumes source rows sequentially (`0..src_h`) and emits straight-alpha sRGB RGBA8 output rows
 /// (`0..dst_h`), holding only `O(dst_w)` scratch accumulators plus the final `(dst_w × dst_h × 4)`
 /// output buffer. Produces the same linear-premultiplied area average as `mips::downsample_area`.
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 pub(crate) struct RowDownsampler {
     src_w: u32,
     src_h: u32,
@@ -53,7 +53,7 @@ pub(crate) struct RowDownsampler {
     cur_y: u32,
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 impl RowDownsampler {
     pub(crate) fn new(
         src_w: u32,
@@ -210,7 +210,7 @@ impl RowDownsampler {
 }
 
 /// Applies an EXIF [`image::metadata::Orientation`] to a straight-alpha RGBA8 buffer.
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 pub(crate) fn apply_orientation_rgba(
     w: u32,
     h: u32,
@@ -229,7 +229,7 @@ pub(crate) fn apply_orientation_rgba(
 }
 
 /// Row-streamed non-interlaced PNG decode directly into [`RowDownsampler`].
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 pub(crate) fn decode_png_scaled(
     bytes: &[u8],
     budget: ImageLimits,
@@ -394,14 +394,14 @@ pub(crate) fn decode_png_scaled(
     ScaledDecodeOutcome::Decoded(Ok((w, h, rgba, gamut)))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn dct_scaled_side(full: u32, scale_eighths: u32) -> u32 {
     (full * scale_eighths).div_ceil(8)
 }
 
 /// DCT-scaled JPEG decode (1/8, 1/4, or 1/2) via `jpeg-decoder`, followed by linear-light
 /// resampling to the exact target box and EXIF orientation on the small output.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn decode_jpeg_scaled(
     bytes: &[u8],
     budget: ImageLimits,
@@ -533,7 +533,7 @@ pub(crate) fn decode_jpeg_scaled(
 /// `Ok(None)` when the image needs no downscaling or orientation is container-dependent (in which
 /// case JS falls back to decoding within `max_source_side` and scaling on canvas), or `Err` when
 /// the scaled output violates `limits`.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(crate) fn web_resize_target(
     bytes: &[u8],
     max_px: u32,
@@ -551,7 +551,7 @@ pub(crate) fn web_resize_target(
 
 /// Returns upright `(width, height)` for formats whose dimensions and EXIF orientation are cheaply
 /// readable from the file header without decoding pixels.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 fn upright_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         let head = bytes.get(..24)?;
@@ -646,7 +646,7 @@ fn upright_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// Parses TIFF IFD0 tag `0x0112` (EXIF Orientation) and returns whether axes swap (orientations
 /// 5–8: 90°/270° rotations).
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 fn exif_swaps_axes(tiff: &[u8]) -> Option<bool> {
     let le = match tiff.get(..4)? {
         b"II*\0" => true,

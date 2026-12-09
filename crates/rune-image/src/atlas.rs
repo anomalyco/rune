@@ -71,7 +71,7 @@ pub enum Backing {
 /// Animation playback clock anchor and optional handle to trim a streamed decoder when evicted.
 struct AnimTrack {
     start: f64,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     stream: Option<(u64, std::sync::Weak<crate::animated::StreamMotion>)>,
 }
 
@@ -79,13 +79,13 @@ impl AnimTrack {
     fn new(start: f64, _motion: &crate::animated::Motion) -> Self {
         Self {
             start,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             stream: _motion.stream_id().zip(_motion.stream_weak()),
         }
     }
 
     fn trim(&self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if let Some((_, stream)) = &self.stream
             && let Some(stream) = stream.upgrade()
         {
@@ -392,12 +392,12 @@ impl ImageAtlas {
                     page.mark_dirty_rows(slot.y + ry, slot.y + ry + rh);
                 }
             } else {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                 let pending_data = match stream_frame {
                     Some(mips) => crate::shelf::PendingData::StreamFrame(mips),
                     None => crate::shelf::PendingData::Frame(data),
                 };
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
                 let pending_data = {
                     let _ = stream_frame;
                     crate::shelf::PendingData::Frame(data)
@@ -633,16 +633,16 @@ impl ImageAtlas {
         if self.starts.is_empty() { return; }
         let starts = &self.starts;
         let held: HashSet<u64> = self.slots.iter().map(|(&(id, _), _)| id).filter(|id| starts.contains_key(id)).collect();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let live_streams: HashSet<u64> = self.starts.iter()
             .filter(|(id, _)| held.contains(id))
             .filter_map(|(_, t)| t.stream.as_ref().map(|(sid, _)| *sid))
             .collect();
         self.starts.retain(|id, track| {
             let keep = held.contains(id);
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             let shared = track.stream.as_ref().is_some_and(|(sid, _)| live_streams.contains(sid));
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             let shared = false;
             if !keep && !shared { track.trim(); }
             keep

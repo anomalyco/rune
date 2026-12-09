@@ -373,7 +373,7 @@ fn custom_font_cache_shares_collection_across_windows_and_isolates_distinct_sets
     assert!(w2.font_files.contains_key(&inter_path));
     assert!(!w_pair.font_files.contains_key(&inter_path));
     assert!(!w_def.font_files.contains_key(&inter_path));
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     assert!(w_def.font_cx.collection.family_id("IBM Plex Mono").is_none());
 }
 

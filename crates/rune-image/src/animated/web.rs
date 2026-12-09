@@ -11,7 +11,7 @@ use crate::{Decoded, ImageError, ImageLimits, Mip, scaled_dimensions};
 ///
 /// [`ImageLimits::first_frame_only`] disables animation on both unscaled and scaled loads and
 /// takes precedence over [`ImageLimits::stream_animations_over`].
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(crate) const fn allow_browser_animation(max_raster_px: Option<u32>, limits: ImageLimits) -> bool {
     if limits.first_frame_only() {
         false
@@ -24,7 +24,7 @@ pub(crate) const fn allow_browser_animation(max_raster_px: Option<u32>, limits: 
 
 /// Returns the canonical MIME type for a browser-decoded format that can animate (GIF, animated
 /// WebP, or APNG), or `None` for still formats so they go straight to `createImageBitmap`.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(crate) fn animated_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         return Some("image/gif");
@@ -40,7 +40,7 @@ pub(crate) fn animated_mime(bytes: &[u8]) -> Option<&'static str> {
 
 /// RFC 9649 §2.7: an animated WebP starts with `RIFF....WEBP` followed by a `VP8X` chunk whose
 /// flags byte (offset 20) sets the Animation bit (`0x02`).
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 fn is_animated_webp(bytes: &[u8]) -> bool {
     bytes.len() >= 21
         && &bytes[..4] == b"RIFF"
@@ -50,7 +50,7 @@ fn is_animated_webp(bytes: &[u8]) -> bool {
 }
 
 /// APNG specification: an `acTL` chunk appears before the first `IDAT` with `num_frames > 1`.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 fn is_apng(bytes: &[u8]) -> bool {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return false;
@@ -85,7 +85,7 @@ fn is_apng(bytes: &[u8]) -> bool {
 ///
 /// Per W3C WebCodecs, `Infinity` repeats forever, `0` plays once (0 repeats), and finite `n`
 /// repeats `n` times (`n + 1` plays total). Non-finite or negative values loop forever.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(crate) fn plays_from_repetition_count(repetition_count: f64) -> Option<u32> {
     if !repetition_count.is_finite() || repetition_count < 0.0 {
         return None;
@@ -99,7 +99,7 @@ pub(crate) fn plays_from_repetition_count(repetition_count: f64) -> Option<u32> 
 }
 
 /// Decision for a single frame decoded by WebCodecs `ImageDecoder`.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BrowserFrameStep {
     /// Frame fits limits and budget; build its mips and continue.
@@ -112,7 +112,7 @@ pub(crate) enum BrowserFrameStep {
 
 /// Accumulates WebCodecs `ImageDecoder` frames using the same dimension, memory-budget, timing,
 /// and loop-count rules as native eager animation decoding.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(crate) struct BrowserAnimationBuilder {
     frame_count: usize,
     plays: Option<u32>,
@@ -128,7 +128,7 @@ pub(crate) struct BrowserAnimationBuilder {
     fell_back_to_still: bool,
 }
 
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 impl BrowserAnimationBuilder {
     pub(crate) fn new(
         frame_count: usize,

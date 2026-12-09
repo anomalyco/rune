@@ -4,18 +4,18 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
-#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::types::EmbedEvent;
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
 static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
 type LocalCallback = std::rc::Rc<std::cell::RefCell<Box<dyn FnMut(EmbedEvent) + 'static>>>;
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
 thread_local! {
     static LOCAL_CALLBACKS: std::cell::RefCell<rustc_hash::FxHashMap<u64, LocalCallback>> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
@@ -38,7 +38,7 @@ struct Inner {
 /// When no callback is installed, events accumulate in a bounded ring up to `max_events`, dropping
 /// the oldest entry and incrementing [`Self::dropped`] when full.
 pub(crate) struct EventQueue {
-    #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
     id: u64,
     inner: Mutex<Inner>,
 }
@@ -46,7 +46,7 @@ pub(crate) struct EventQueue {
 impl EventQueue {
     pub(crate) fn new(max_events: usize) -> Self {
         Self {
-            #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
             id: NEXT_QUEUE_ID.fetch_add(1, Ordering::Relaxed),
             inner: Mutex::new(Inner {
                 max_events,
@@ -62,7 +62,7 @@ impl EventQueue {
     /// Replaces any previously installed callback. Previously buffered events remain queued until
     /// [`Self::drain`] is called.
     pub(crate) fn set_callback(&self, cb: impl FnMut(EmbedEvent) + Send + 'static) {
-        #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
         self.clear_local_callback();
         let mut inner = self
             .inner
@@ -73,7 +73,7 @@ impl EventQueue {
 
     /// Removes any installed event callback so subsequent events buffer for [`Self::drain`].
     pub(crate) fn clear_callback(&self) {
-        #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
         self.clear_local_callback();
         let mut inner = self
             .inner
@@ -84,7 +84,7 @@ impl EventQueue {
 
     /// Registers a main-thread `!Send` callback on `wasm32` (such as a `js_sys::Function`) while
     /// keeping `EventQueue` `Send + Sync` without `unsafe`.
-    #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
     pub(crate) fn set_local_callback(&self, cb: impl FnMut(EmbedEvent) + 'static) {
         {
             let mut inner = self
@@ -99,7 +99,7 @@ impl EventQueue {
         });
     }
 
-    #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
     pub(crate) fn clear_local_callback(&self) {
         if let Ok(removed) = LOCAL_CALLBACKS.try_with(|map| map.borrow_mut().remove(&self.id)) {
             drop(removed);
@@ -107,7 +107,7 @@ impl EventQueue {
     }
 
     pub(crate) fn push(&self, event: EmbedEvent) {
-        #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
         {
             let local = LOCAL_CALLBACKS
                 .try_with(|map| map.borrow().get(&self.id).cloned())
@@ -187,7 +187,7 @@ impl EventQueue {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
 impl Drop for EventQueue {
     fn drop(&mut self) {
         self.clear_local_callback();

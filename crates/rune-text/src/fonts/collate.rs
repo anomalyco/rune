@@ -19,7 +19,7 @@ mod fallback;
 mod latin;
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 mod unix;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web;
 #[cfg(test)]
 mod tests;
@@ -108,7 +108,7 @@ fn collate(a: &str, b: &str) -> Ordering {
     unix::collate(a, b)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn collate(a: &str, b: &str) -> Ordering {
     web::collate(a, b)
 }
@@ -117,7 +117,7 @@ fn collate(a: &str, b: &str) -> Ordering {
     windows,
     target_os = "macos",
     target_os = "ios",
-    target_arch = "wasm32",
+    all(target_arch = "wasm32", target_os = "unknown"),
     all(unix, not(target_vendor = "apple"), not(target_os = "android")),
 )))]
 fn collate(a: &str, b: &str) -> Ordering {

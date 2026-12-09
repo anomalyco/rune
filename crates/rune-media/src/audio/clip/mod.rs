@@ -196,14 +196,14 @@ impl AudioClip {
         path: impl AsRef<Path>,
         trim: AudioTrim,
     ) -> Result<Self, AudioClipError> {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
             let _ = (path.as_ref(), trim);
             Err(AudioClipError::Unsupported(
                 "reading local audio files isn't supported on wasm32; use AudioClip::decode".into(),
             ))
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             let path = path.as_ref();
             let bytes = std::fs::read(path)

@@ -337,7 +337,7 @@ impl TextSystem {
 fn classify(icon: IconData<'_>, key: IconCacheKey, animated: &mut anim::AnimatedIcons) -> Kind {
     let b = icon.body;
     if ["fill=\"#", "stroke=\"#", "stop-color=\"#"].iter().any(|p| b.contains(p)) {
-        #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+        #[cfg(all(debug_assertions, not(all(target_arch = "wasm32", target_os = "unknown"))))]
         if anim::may_be_animated(b) {
             eprintln!(
                 "rune: multi-colour icon {:?} contains SVG animation elements; colour icon animation is ignored and the icon renders static",

@@ -20,9 +20,9 @@ mod freedesktop_tests;
 mod from_url;
 #[cfg(feature = "svg")]
 mod gzip;
-#[cfg_attr(not(any(test, target_arch = "wasm32", feature = "svg")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg")), allow(dead_code))]
 mod header;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod icc;
 #[cfg(test)]
 mod icc_tests;
@@ -50,13 +50,13 @@ pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
 pub use cache::ImageCache;
 pub use cache::RgbaError;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 #[doc(hidden)]
 pub use decode::png_rgba_bytes;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 pub use decode::png_rgba8;
 pub use freedesktop::themed_icon_rgba;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub use from_url::font_file;
 pub use image::Image;
@@ -86,7 +86,7 @@ pub use svg::svg_rgba_cover;
 
 // Sibling modules and the crate's tests still reach these through the crate root.
 pub(crate) use decode::icon_pixels;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use decode::read_regular_file;
 #[cfg(test)]
 pub(crate) use decode::{DECODERS, browser_decodes, decode, decode_scaled, wanted};

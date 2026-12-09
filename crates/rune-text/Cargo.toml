@@ -50,7 +50,7 @@ unicode-segmentation = { workspace = true }
 zeno = { workspace = true }
 zeroize = { workspace = true }
 
-[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "windows"), not(target_os = "macos")))'.dependencies]
+[target.'cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(target_os = "windows"), not(target_os = "macos")))'.dependencies]
 # `complex-scripts`: Chinese and Japanese words (2.0 MB) and Thai, Lao, Khmer and Burmese words and
 # line breaks (1.8 MB); without them a Thai phrase never wraps and every CJK line logs a missing
 # segmentation model. A browser has its own (`Intl.Segmenter`, `segmenter/web.rs`), Windows has
@@ -64,7 +64,7 @@ parley = { workspace = true, features = ["std", "complex-scripts"] }
 # keeps system fonts off. Fontconfig opens at run time, so a build needs no headers for it.
 fontique = { version = "0.12", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # `dictionary::set_dictionary_segmenter` (vendor/parley_engine), for `Intl.Segmenter`'s words,
 # and `platform::set_platform_face` for browser-drawn fallback runs.
 parley_engine = { workspace = true }

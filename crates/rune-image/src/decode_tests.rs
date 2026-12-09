@@ -8,13 +8,13 @@ use super::*;
 use ::image;
 use crate::decode::decode_with_limits_alive;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 static WORKER_BARRIER_LOCK: Mutex<()> = Mutex::new(());
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 struct DropSignal(Option<mpsc::Sender<()>>);
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl Drop for DropSignal {
     fn drop(&mut self) {
         if let Some(tx) = self.0.take() {
@@ -25,14 +25,14 @@ impl Drop for DropSignal {
 
 /// Occupies every decoder worker slot deterministically so subsequent jobs sit in `DECODING`.
 /// Retries if another parallel test temporarily holds a worker waiting on the queue.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 struct BlockedDecoders {
     _serial: std::sync::MutexGuard<'static, ()>,
     _handles: Vec<Image>,
     releases: Vec<mpsc::Sender<()>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl BlockedDecoders {
     fn acquire() -> Self {
         let serial = WORKER_BARRIER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -89,7 +89,7 @@ impl BlockedDecoders {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl Drop for BlockedDecoders {
     fn drop(&mut self) {
         for tx in self.releases.drain(..) {
@@ -98,7 +98,7 @@ impl Drop for BlockedDecoders {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_gif_frames(width: u32, height: u32, colors: &[[u8; 4]]) -> Vec<u8> {
     let mut gif = Vec::new();
     let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
@@ -116,7 +116,7 @@ fn encode_gif_frames(width: u32, height: u32, colors: &[[u8; 4]]) -> Vec<u8> {
     gif
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_two_frame_apng(width: u32, height: u32) -> Vec<u8> {
     let make_png = |rgba: [u8; 4]| {
         let mut out = std::io::Cursor::new(Vec::new());
@@ -197,7 +197,7 @@ fn exact_mip_bytes(mips: &[Mip]) -> usize {
     mips.iter().map(|m| m.pixels.len()).sum()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn decoded_bytes_and_is_animated_for_pending_error_still_and_scaled() {
     let cache = ImageCache::new(Arc::new(|| {}));
@@ -261,7 +261,7 @@ fn decoded_bytes_and_is_animated_for_pending_error_still_and_scaled() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn decoded_bytes_and_is_animated_for_animations_and_budget_fallback() {
     let cache = ImageCache::new(Arc::new(|| {}));
@@ -291,7 +291,7 @@ fn decoded_bytes_and_is_animated_for_animations_and_budget_fallback() {
     assert_eq!(fell_back.decoded_bytes(), frame0_bytes, "still fallback retains only frame 0");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn dropped_handle_skips_queued_decode_without_waking() {
     let blockers = BlockedDecoders::acquire();
@@ -327,7 +327,7 @@ fn dropped_handle_skips_queued_decode_without_waking() {
     assert_eq!(wakes.load(Ordering::SeqCst), 0, "skipped job must not wake the window");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn drawn_pixels_keep_queued_decode_alive_after_image_handle_drops() {
     let blockers = BlockedDecoders::acquire();
@@ -347,7 +347,7 @@ fn drawn_pixels_keep_queued_decode_alive_after_image_handle_drops() {
     assert_eq!(drawn.size(), (65, 64));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn dropping_and_reloading_same_bytes_queues_fresh_decode_and_wakes_once() {
     let blockers = BlockedDecoders::acquire();
@@ -382,7 +382,7 @@ fn dropping_and_reloading_same_bytes_queues_fresh_decode_and_wakes_once() {
     assert_eq!(wakes.load(Ordering::SeqCst), 1, "only the surviving handle should wake the cache");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn animation_decode_stops_between_frames_when_handle_drops() {
     let colors = [

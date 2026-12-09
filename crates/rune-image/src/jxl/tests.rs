@@ -20,7 +20,7 @@ pub(crate) const RGB_LOSSLESS_3X2: &[u8] = &[
 ];
 
 /// Real 8×8 lossy XYB RGB bare JPEG XL codestream (red left half, blue right half).
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 const RGB_LOSSY_8X8: &[u8] = &[
     0xff, 0x0a, 0x41, 0x06, 0x00, 0x13, 0x08, 0x01, 0x00, 0x4c, 0x01, 0x67, 0x13, 0x28, 0x01, 0x00,
     0x50, 0xa1, 0x32, 0xca, 0xb8, 0xc1, 0xcb, 0xb9, 0x9e, 0x2f, 0x3f, 0x74, 0x58, 0x4c, 0xdb, 0xb8,
@@ -32,7 +32,7 @@ const RGB_LOSSY_8X8: &[u8] = &[
 
 /// Real 2×2 lossless straight-alpha RGBA bare JPEG XL codestream:
 /// [200, 100, 50, 128], [0, 0, 0, 0], [255, 0, 0, 255], [0, 0, 255, 64]
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 const RGBA_STRAIGHT_2X2: &[u8] = &[
     0xff, 0x0a, 0x08, 0x10, 0xb0, 0x12, 0x08, 0x08, 0x10, 0x00, 0xcc, 0x02, 0x4b, 0x18, 0x9b, 0x9c,
     0x71, 0x84, 0x03, 0x38, 0x80, 0x03, 0x38, 0x20, 0x4a, 0xc0, 0x39, 0x05, 0x01, 0x00, 0x20, 0x44,
@@ -49,7 +49,7 @@ const RGBA_STRAIGHT_2X2: &[u8] = &[
 ];
 
 /// Real 2×2 lossless grayscale bare JPEG XL codestream: [0, 85, 170, 255].
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 const GRAY_2X2: &[u8] = &[
     0xff, 0x0a, 0x08, 0x10, 0x10, 0x14, 0x37, 0x02, 0x08, 0x02, 0x01, 0x00, 0x9c, 0x02, 0x4b, 0x18,
     0x9b, 0x9c, 0x71, 0x84, 0x03, 0x38, 0x80, 0x03, 0x38, 0x20, 0x4a, 0xc0, 0x39, 0x05, 0x01, 0x00,
@@ -67,7 +67,7 @@ const GRAY_2X2: &[u8] = &[
 
 /// Real 2×2 lossless grayscale+alpha bare JPEG XL codestream:
 /// [200, 128], [0, 0], [100, 255], [255, 64]
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 const GRAY_ALPHA_2X2: &[u8] = &[
     0xff, 0x0a, 0x08, 0x10, 0xb0, 0x28, 0x6e, 0x04, 0x08, 0x08, 0x10, 0x00, 0xb8, 0x02, 0x4b, 0x18,
     0x9b, 0x9c, 0x71, 0x84, 0x03, 0x38, 0x80, 0x03, 0x38, 0x20, 0x4a, 0xc0, 0x39, 0x05, 0x01, 0x00,
@@ -84,7 +84,7 @@ const GRAY_ALPHA_2X2: &[u8] = &[
 ];
 
 /// Real 2×2 animated 2-frame JPEG XL codestream (frame 0 red, frame 1 blue).
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 const ANIM_2FRAME_2X2: &[u8] = &[
     0xff, 0x0a, 0x08, 0x10, 0x41, 0x13, 0x00, 0x88, 0x09, 0x08, 0x00, 0x01, 0x00, 0x44, 0x00, 0x4b,
     0x12, 0xa5, 0x42, 0x85, 0x24, 0xd6, 0x68, 0x60, 0xfb, 0xc6, 0x07, 0x20, 0xc7, 0x7d, 0xac, 0x03,
@@ -94,7 +94,7 @@ const ANIM_2FRAME_2X2: &[u8] = &[
 
 /// Real 2×2 lossless RGB JPEG XL codestream tagged with Display P3 primaries and sRGB TRC:
 /// [255, 0, 0], [0, 255, 0], [0, 0, 255], [180, 90, 40]
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 const DISPLAY_P3_2X2: &[u8] = &[
     0xff, 0x0a, 0x08, 0x10, 0x10, 0x90, 0xc9, 0x8d, 0x08, 0x02, 0x01, 0x00, 0xd4, 0x02, 0x4b, 0x18,
     0x9b, 0x9c, 0x71, 0x84, 0x03, 0x38, 0x80, 0x03, 0x38, 0x20, 0x4a, 0xc0, 0x39, 0x05, 0x01, 0x00,
@@ -127,13 +127,13 @@ fn wrap_in_jxl_container(boxes: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 struct BitWriter {
     bytes: Vec<u8>,
     bit_pos: usize,
 }
 
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 impl BitWriter {
     fn new() -> Self {
         Self { bytes: Vec::new(), bit_pos: 0 }
@@ -165,7 +165,7 @@ impl BitWriter {
 /// Builds a 3×2 bare JPEG XL codestream with the given `orientation` (`1..=8`) by writing a valid
 /// `ImageHeader` (`extra_fields = true`) followed by `RGB_LOSSLESS_3X2`'s frame bytes (starting at
 /// byte offset 6).
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn rgb_3x2_with_orientation(orientation: u32) -> Vec<u8> {
     let mut bw = BitWriter::new();
     bw.push(0x0aff, 16); // JXL signature
@@ -198,7 +198,7 @@ fn rgb_3x2_with_orientation(orientation: u32) -> Vec<u8> {
 
 /// Builds a 2×2 bare JPEG XL codestream with `alpha_associated = true` (premultiplied alpha) using
 /// `RGBA_STRAIGHT_2X2`'s frame bytes (starting at byte offset 6).
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn rgba_2x2_premultiplied() -> Vec<u8> {
     let mut bw = BitWriter::new();
     bw.push(0x0aff, 16); // JXL signature
@@ -256,7 +256,7 @@ fn working_memory_budget_scales_for_multimegapixel_photos_and_bounds_extremes() 
     );
 }
 
-#[cfg(not(all(feature = "jxl", not(target_arch = "wasm32"))))]
+#[cfg(not(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown")))))]
 #[test]
 fn jxl_without_feature_returns_actionable_error() {
     let err = rgba_with_limits(RGB_LOSSLESS_3X2, ImageLimits::new()).unwrap_err();
@@ -266,7 +266,7 @@ fn jxl_without_feature_returns_actionable_error() {
     assert!(err.0.contains("`jxl`"), "unexpected error: {err}");
 }
 
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn jxl_decodes_bare_codestream_and_isobmff_jxlc_and_split_jxlp_containers() {
     let expected = vec![
@@ -291,7 +291,7 @@ fn jxl_decodes_bare_codestream_and_isobmff_jxlc_and_split_jxlp_containers() {
     assert_eq!(rgba_with_limits(&split, ImageLimits::new()), Ok((3, 2, expected)));
 }
 
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn jxl_decodes_lossy_xyb_and_downscales_via_image_cache() {
     let (w, h, rgba) = rgba_with_limits(RGB_LOSSY_8X8, ImageLimits::new()).unwrap();
@@ -305,7 +305,7 @@ fn jxl_decodes_lossy_xyb_and_downscales_via_image_cache() {
     assert_eq!((decoded.mips[0].width, decoded.mips[0].height), (4, 4));
 }
 
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn jxl_decodes_straight_alpha_premultiplied_alpha_gray_and_gray_alpha() {
     assert_eq!(
@@ -358,7 +358,7 @@ fn jxl_decodes_straight_alpha_premultiplied_alpha_gray_and_gray_alpha() {
     );
 }
 
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn jxl_applies_orientation_once_even_with_matching_exif_box() {
     use std::sync::Arc;
@@ -400,7 +400,7 @@ fn jxl_applies_orientation_once_even_with_matching_exif_box() {
     assert_eq!(rgba, expected);
 }
 
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn jxl_converts_display_p3_to_srgb_and_decodes_animated_first_frame() {
     // Display P3 [180, 90, 40] shifts when converted to sRGB (more red, less green).
@@ -418,7 +418,7 @@ fn jxl_converts_display_p3_to_srgb_and_decodes_animated_first_frame() {
     assert_eq!(&anim_rgba[0..4], &[255, 0, 0, 255], "animated JXL must render frame 0");
 }
 
-#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn jxl_enforces_image_limits_before_allocating_while_allowing_exact_rgba_budget() {
     // Tighter side, pixel, and alloc caps reject before decoding.

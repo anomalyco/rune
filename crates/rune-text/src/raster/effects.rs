@@ -435,7 +435,7 @@ impl TextSystem {
     }
 
     /// Effect mask fallback for browser-drawn `platform_face` glyphs on `wasm32`.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_platform_effect_glyph(
         &mut self,
