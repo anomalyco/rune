@@ -138,6 +138,7 @@ pub(super) struct Layers {
     pub additive: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     pub blur: Option<layer_blur::Pipeline>,
     pub(super) element_shaders: Option<element_shader::Cache>,
+    pub(super) sync_element_shaders: bool,
     pub(super) pending_shaders: Vec<element_shader::ElementShaderDraw>, pub(super) pending_masks: Vec<mask::LayerMaskDraw>,
     pub(super) pending_motion_blurs: Vec<motion_blur::LayerMotionBlurDraw>,
     pub(super) viewport: (u32, u32),
@@ -276,6 +277,7 @@ impl Default for Layers {
             additive: None,
             blur: None,
             element_shaders: None,
+            sync_element_shaders: false,
             pending_shaders: Vec::new(),
             pending_masks: Vec::new(),
             pending_motion_blurs: Vec::new(),
@@ -694,17 +696,31 @@ impl Renderer {
             #[cfg(target_arch = "wasm32")]
             let wake = self.uber_check_wake.clone();
             let layer_fmt = self.layer_format();
+            #[cfg(not(target_arch = "wasm32"))]
+            let sync_compile = self.layers.sync_element_shaders;
             let cache = self.layers.element_shaders.get_or_insert_with(|| element_shader::Cache::new(device, layer_fmt));
             for l in &mut self.layers.plan {
                 if l.planned == Planned::Hidden { continue; }
                 let Some(idx) = l.shader else { continue };
                 let spec = &self.layers.pending_shaders[idx].spec;
-                if cache.prepare_pipeline(device, spec, #[cfg(target_arch = "wasm32")] &wake).is_none() {
+                #[cfg(target_arch = "wasm32")]
+                let ready = cache.prepare_pipeline(device, spec, &wake).is_some();
+                #[cfg(not(target_arch = "wasm32"))]
+                let ready = match (&self.frame_wake, sync_compile) {
+                    (Some(wake), false) => {
+                        cache.prepare_pipeline_async(device, spec, &mut self.element_shader_worker, wake).is_some()
+                    }
+                    _ => cache.prepare_pipeline_sync_with_worker(device, spec, &mut self.element_shader_worker).is_some(),
+                };
+                if !ready {
                     l.shader = None;
                 }
             }
         } else if let Some(cache) = &mut self.layers.element_shaders {
-            cache.poll_checks();
+            #[cfg(target_arch = "wasm32")]
+            drop(cache.poll_checks());
+            #[cfg(not(target_arch = "wasm32"))]
+            drop(cache.poll_worker(&mut self.element_shader_worker));
         }
         // A layer a cache covers counts: the cache can still miss and draw it this frame.
         let shown = || self.layers.plan.iter().enumerate().filter(|(_, l)| l.planned != Planned::Hidden);

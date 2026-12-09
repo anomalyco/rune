@@ -476,6 +476,9 @@ pub struct Renderer {
     /// its Drop cancels remaining slots and joins every worker before GPU resources or the process
     /// tear down.
     pinned_building: variant::PinnedState,
+    /// Background custom `El::shader` pipeline compiler: listed ahead of GPU handles so its Drop
+    /// cancels queued shaders and joins the worker before GPU resources or the process tear down.
+    element_shader_worker: element_shader::CompileWorker,
     first_frame_submitted: std::sync::atomic::AtomicBool,
     surfaces: Option<crate::native_surface::SurfaceRenderer>,
     /// Per-device native surface texture importer for compositors (`surface_texture`), adopted

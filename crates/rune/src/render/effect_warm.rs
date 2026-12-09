@@ -768,6 +768,7 @@ impl Renderer {
         if self.gpu_host.as_ref().is_some_and(super::gpu_loss::GpuHost::is_lost_or_terminal_failed) {
             return;
         }
+        self.warm_element_shaders(device);
         let wanted = self.effect_warm.wanted;
         if wanted.is_empty() {
             return;

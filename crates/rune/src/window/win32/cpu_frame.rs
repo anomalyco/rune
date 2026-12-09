@@ -664,14 +664,14 @@ impl FrameHost for CpuWindowFrame<'_> {
         let window_moving = self.host.window_motion_moving();
         let Some(l) = self.host.win.as_mut() else { return };
         let next_tick = l.next_tick(now).filter(|_| !self.hidden);
-        let surfaces_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.surfaces_pending());
+        let async_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending());
         self.host.idle = Presented::settle_core(
             &mut l.presented,
             self.host.app.rt(),
             &l.config,
             info.animating || window_moving,
             next_tick,
-            !self.hidden && !surfaces_pending,
+            !self.hidden && !async_pending,
             false,
         );
         // Motion's next frame comes at the display's next refresh: a CPU frame presents at once,
