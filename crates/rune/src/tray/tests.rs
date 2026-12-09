@@ -407,13 +407,12 @@ fn dbusmenu_ids_stay_stable_and_never_switch_kind_across_updates() {
 
     // Inserting an action before the separator must not reuse the separator's id for the new
     // action or the quit action's id for the separator.
-    let rev = menu.update(vec![
+    assert!(menu.update(vec![
         TrayItem::action("show", "Show"),
         TrayItem::action("disconnect", "Disconnect"),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit"),
-    ]);
-    assert_eq!(rev, 2);
+    ]));
     assert_eq!(menu.revision(), 2);
     let updated_ids: Vec<i32> = menu.ids().collect();
     assert_eq!(updated_ids.len(), 4);

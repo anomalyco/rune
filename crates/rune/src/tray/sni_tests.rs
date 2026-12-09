@@ -191,16 +191,18 @@ fn about_to_show_emits_menu_opened_and_reports_synchronous_updates() {
         host: HostState::Unknown,
     }));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let should_update = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let next_menu: Arc<Mutex<Option<Vec<TrayItem>>>> = Arc::new(Mutex::new(None));
     let cb_model = model.clone();
     let cb_events = events.clone();
-    let cb_update = should_update.clone();
+    let cb_next = next_menu.clone();
     let dbus_menu = Menu {
         model: model.clone(),
         on_event: Arc::new(move |ev| {
             cb_events.lock().unwrap().push(ev.clone());
-            if ev == TrayEvent::MenuOpened && cb_update.load(Ordering::SeqCst) {
-                cb_model.lock().unwrap().menu.update(vec![TrayItem::action("fresh", "Fresh")]);
+            if ev == TrayEvent::MenuOpened
+                && let Some(items) = cb_next.lock().unwrap().clone()
+            {
+                cb_model.lock().unwrap().menu.update(items);
             }
         }),
     };
@@ -217,7 +219,7 @@ fn about_to_show_emits_menu_opened_and_reports_synchronous_updates() {
 
     // Synchronous menu update inside MenuOpened makes AboutToShow return true and is
     // immediately visible to GetLayout.
-    should_update.store(true, Ordering::SeqCst);
+    *next_menu.lock().unwrap() = Some(vec![TrayItem::action("fresh", "Fresh")]);
     assert!(dbus_menu.about_to_show(ROOT));
     let (rev, _) = dbus_menu.get_layout(ROOT, -1, Vec::new());
     assert_eq!(rev, 2);
@@ -225,10 +227,20 @@ fn about_to_show_emits_menu_opened_and_reports_synchronous_updates() {
     assert_eq!(props.len(), 1);
     assert_eq!(<&str>::try_from(props[0].1.get("label").unwrap()).ok(), Some("Fresh"));
 
+    // Writing an equal menu inside MenuOpened keeps the revision and returns false.
+    assert!(!dbus_menu.about_to_show(ROOT));
+    assert_eq!(dbus_menu.get_layout(ROOT, -1, Vec::new()).0, 2);
+
     // Duplicate ROOT ids in AboutToShowGroup fire MenuOpened once and report ROOT as updated.
+    *next_menu.lock().unwrap() = Some(vec![TrayItem::action("fresher", "Fresher")]);
     let before_count = events.lock().unwrap().len();
     assert_eq!(dbus_menu.about_to_show_group(vec![ROOT, ROOT, 1]), (vec![ROOT], Vec::new()));
     assert_eq!(events.lock().unwrap().len(), before_count + 1);
+    assert_eq!(dbus_menu.get_layout(ROOT, -1, Vec::new()).0, 3);
+
+    // Equal update in AboutToShowGroup reports no update.
+    assert_eq!(dbus_menu.about_to_show_group(vec![ROOT, ROOT, 1]), (Vec::new(), Vec::new()));
+    assert_eq!(dbus_menu.get_layout(ROOT, -1, Vec::new()).0, 3);
 }
 
 #[test]
@@ -438,4 +450,69 @@ fn dbusmenu_wire_layout_encodes_nested_submenus_depth_and_aas_shortcuts() {
             TrayEvent::Menu("quit".into()),
         ]
     );
+}
+
+#[test]
+fn native_setters_enqueue_commands_only_on_changes() {
+    let icon = TrayIcon::rgba(1, 1, vec![1, 2, 3, 255]);
+    let menu = || {
+        vec![
+            TrayItem::action("open", "Open"),
+            TrayItem::Separator,
+            TrayItem::action("quit", "Quit"),
+        ]
+    };
+    let spec = TraySpec::new("dev.rune.churn", "Churn", icon.clone()).menu(menu());
+    let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
+    let model = Arc::new(Mutex::new(Model {
+        id: spec.id,
+        title: spec.title,
+        tooltip: spec.tooltip,
+        icon_name: spec.icon_name,
+        pixmaps,
+        menu: DbusMenu::new(spec.menu),
+        menu_on_primary_click: spec.menu_on_primary_click,
+        token: None,
+        host: HostState::Unknown,
+    }));
+    let (tx, rx) = unbounded();
+    let native = Native { id: 0, model: model.clone(), commands: Some(tx), worker: None };
+
+    // Initial no-op updates enqueue nothing and leave revision at 1.
+    native.set_menu(menu());
+    native.set_tooltip(String::new());
+    native.set_title("Churn".into());
+    native.set_icon(icon).unwrap();
+    native.set_icon_name(String::new());
+    assert!(rx.try_recv().is_err());
+    assert_eq!(model.lock().unwrap().menu.revision(), 1);
+
+    // Distinct updates enqueue their matching signals once; repeated calls enqueue nothing.
+    native.set_tooltip("Idle".into());
+    assert_eq!(rx.try_recv().ok(), Some(Command::NewToolTip));
+    native.set_tooltip("Idle".into());
+    assert!(rx.try_recv().is_err());
+
+    native.set_menu(vec![TrayItem::action("quit", "Quit")]);
+    assert_eq!(rx.try_recv().ok(), Some(Command::LayoutUpdated { item_is_menu_changed: false }));
+    assert_eq!(model.lock().unwrap().menu.revision(), 2);
+    native.set_menu(vec![TrayItem::action("quit", "Quit")]);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(model.lock().unwrap().menu.revision(), 2);
+
+    native.set_title("Busy".into());
+    assert_eq!(rx.try_recv().ok(), Some(Command::NewTitle));
+    native.set_title("Busy".into());
+    assert!(rx.try_recv().is_err());
+
+    let alert = TrayIcon::rgba(1, 1, vec![255, 0, 0, 255]);
+    native.set_icon(alert.clone()).unwrap();
+    assert_eq!(rx.try_recv().ok(), Some(Command::NewIcon));
+    native.set_icon(alert).unwrap();
+    assert!(rx.try_recv().is_err());
+
+    native.set_icon_name("alert-symbolic".into());
+    assert_eq!(rx.try_recv().ok(), Some(Command::NewIcon));
+    native.set_icon_name("alert-symbolic".into());
+    assert!(rx.try_recv().is_err());
 }
