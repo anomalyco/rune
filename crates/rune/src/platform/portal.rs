@@ -50,6 +50,27 @@ pub(crate) fn registry_app_id(app_id: Option<&str>) -> Option<&str> {
     app_id.map(str::trim).filter(|id| !id.is_empty())
 }
 
+/// Whether a D-Bus error name indicates that the target service, object, interface, or method is
+/// absent or failed D-Bus activation on this desktop.
+pub(crate) fn is_unavailable_error_name(name: &str) -> bool {
+    matches!(
+        name,
+        "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            | "org.freedesktop.DBus.Error.UnknownInterface"
+            | "org.freedesktop.DBus.Error.UnknownMethod"
+            | "org.freedesktop.DBus.Error.UnknownObject"
+            | "org.freedesktop.DBus.Error.Spawn.ExecFailed"
+            | "org.freedesktop.DBus.Error.Spawn.ForkFailed"
+            | "org.freedesktop.DBus.Error.Spawn.ChildExited"
+            | "org.freedesktop.DBus.Error.Spawn.ChildSignaled"
+            | "org.freedesktop.DBus.Error.Spawn.Failed"
+            | "org.freedesktop.DBus.Error.Spawn.ServiceNotFound"
+            | "org.freedesktop.DBus.Error.Spawn.FileInvalid"
+            | "org.freedesktop.DBus.Error.Spawn.PermissionsInvalid"
+    )
+}
+
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 mod dbus {
     use std::collections::HashMap;
@@ -66,7 +87,10 @@ mod dbus {
         zvariant::{OwnedObjectPath, OwnedValue, Type, Value},
     };
 
-    use super::{PATH, REGISTRY_INTERFACE, REGISTRY_METHOD, registry_app_id, request_path};
+    use super::{
+        PATH, REGISTRY_INTERFACE, REGISTRY_METHOD, is_unavailable_error_name, registry_app_id,
+        request_path,
+    };
 
     pub(crate) const DEST: &str = "org.freedesktop.portal.Desktop";
 
@@ -120,27 +144,30 @@ mod dbus {
             .ok();
     }
 
-    /// Whether `e` indicates that the XDG desktop portal service or interface is absent or
-    /// failed D-Bus activation on this desktop.
+    /// Whether `e` indicates that the XDG desktop portal or D-Bus service, object, interface, or
+    /// method is absent or failed D-Bus activation on this desktop. Matches both `Error::FDO` and
+    /// `Error::MethodError` returned by untyped `Proxy::call` / `Connection::call_method`.
     pub(crate) fn is_unavailable(e: &zbus::Error) -> bool {
-        matches!(
-            e,
-            zbus::Error::FDO(fdo)
-                if matches!(
-                    **fdo,
-                    fdo::Error::ServiceUnknown(_)
-                        | fdo::Error::NameHasNoOwner(_)
-                        | fdo::Error::UnknownInterface(_)
-                        | fdo::Error::UnknownMethod(_)
-                        | fdo::Error::UnknownObject(_)
-                        | fdo::Error::SpawnExecFailed(_)
-                        | fdo::Error::SpawnForkFailed(_)
-                        | fdo::Error::SpawnChildExited(_)
-                        | fdo::Error::SpawnChildSignaled(_)
-                        | fdo::Error::SpawnFailed(_)
-                        | fdo::Error::SpawnServiceNotFound(_)
-                )
-        )
+        match e {
+            zbus::Error::FDO(fdo) => matches!(
+                **fdo,
+                fdo::Error::ServiceUnknown(_)
+                    | fdo::Error::NameHasNoOwner(_)
+                    | fdo::Error::UnknownInterface(_)
+                    | fdo::Error::UnknownMethod(_)
+                    | fdo::Error::UnknownObject(_)
+                    | fdo::Error::SpawnExecFailed(_)
+                    | fdo::Error::SpawnForkFailed(_)
+                    | fdo::Error::SpawnChildExited(_)
+                    | fdo::Error::SpawnChildSignaled(_)
+                    | fdo::Error::SpawnFailed(_)
+                    | fdo::Error::SpawnServiceNotFound(_)
+                    | fdo::Error::SpawnFileInvalid(_)
+                    | fdo::Error::SpawnPermissionsInvalid(_)
+            ),
+            zbus::Error::MethodError(name, _, _) => is_unavailable_error_name(name.as_str()),
+            _ => false,
+        }
     }
 
     /// Runs a standard XDG portal `Request`/`Response` round-trip: subscribes to the predicted

@@ -224,9 +224,18 @@ mod tests {
     #[test]
     fn missing_portal_is_a_clear_error() {
         let fdo = |e| zbus::Error::FDO(Box::new(e));
+        let method_err = |name: &str| {
+            let call = zbus::Message::method_call("/", "OpenFile").unwrap().build(&()).unwrap();
+            let reply = zbus::Message::error(&call.header(), name).unwrap().build(&"portal").unwrap();
+            zbus::Error::from(reply)
+        };
         assert_eq!(dbus_error(fdo(fdo::Error::ServiceUnknown("portal".into()))), unavailable());
         assert_eq!(dbus_error(fdo(fdo::Error::UnknownMethod("OpenFile".into()))), unavailable());
         assert_eq!(dbus_error(fdo(fdo::Error::SpawnChildExited("portal".into()))), unavailable());
         assert_ne!(dbus_error(fdo(fdo::Error::Failed("x".into()))), unavailable());
+        assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.ServiceUnknown")), unavailable());
+        assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.UnknownMethod")), unavailable());
+        assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.Spawn.ChildExited")), unavailable());
+        assert_ne!(dbus_error(method_err("org.freedesktop.DBus.Error.Failed")), unavailable());
     }
 }

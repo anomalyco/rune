@@ -346,9 +346,20 @@ mod tests {
     #[test]
     fn missing_portal_is_unsupported() {
         let fdo = |e| zbus::Error::FDO(Box::new(e));
+        let method_err = |name: &str| {
+            let call = zbus::Message::method_call("/", "BindShortcuts").unwrap().build(&()).unwrap();
+            let reply = zbus::Message::error(&call.header(), name).unwrap().build(&"portal").unwrap();
+            zbus::Error::from(reply)
+        };
         assert_eq!(dbus_error(fdo(fdo::Error::ServiceUnknown("portal".into()))), ShortcutError::Unsupported);
         assert_eq!(dbus_error(fdo(fdo::Error::UnknownMethod("BindShortcuts".into()))), ShortcutError::Unsupported);
         assert_eq!(dbus_error(fdo(fdo::Error::SpawnChildExited("portal".into()))), ShortcutError::Unsupported);
         assert!(matches!(dbus_error(fdo(fdo::Error::Failed("x".into()))), ShortcutError::Backend(_)));
+        assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.ServiceUnknown")), ShortcutError::Unsupported);
+        assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.UnknownMethod")), ShortcutError::Unsupported);
+        assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.Spawn.ChildExited")), ShortcutError::Unsupported);
+        assert_eq!(dbus_error(method_err("org.freedesktop.portal.Error.Exist")), ShortcutError::Conflict);
+        assert_eq!(dbus_error(method_err("org.freedesktop.portal.Error.NotAllowed")), ShortcutError::PermissionDenied);
+        assert!(matches!(dbus_error(method_err("org.freedesktop.DBus.Error.Failed")), ShortcutError::Backend(_)));
     }
 }
