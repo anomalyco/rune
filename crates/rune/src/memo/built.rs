@@ -186,13 +186,176 @@ fn el_has_retained(el: &El) -> bool {
         || el.children.iter().any(el_has_retained)
 }
 
+/// Estimated heap allocation per boxed/`Rc` UI closure (`RcBox` header + typical captures).
+const CLOSURE_BOX_BYTES: usize = 64;
+
+#[inline]
+fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+#[inline]
+fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize {
+    if opt.is_some() { std::mem::size_of::<T>() } else { 0 }
+}
+
+fn text_rare_heap_bytes(tr: &crate::el::TextRare) -> usize {
+    let mut bytes = std::mem::size_of_val(tr)
+        .saturating_add(vec_cap_bytes(&tr.links))
+        .saturating_add(vec_cap_bytes(&tr.helps))
+        .saturating_add(vec_cap_bytes(&tr.uncopied))
+        .saturating_add(vec_cap_bytes(&tr.rings))
+        .saturating_add(vec_cap_bytes(&tr.line_layouts))
+        .saturating_add(vec_cap_bytes(&tr.strikes))
+        .saturating_add(vec_cap_bytes(&tr.double_strikes))
+        .saturating_add(vec_cap_bytes(&tr.double_underlines))
+        .saturating_add(vec_cap_bytes(&tr.overlines))
+        .saturating_add(vec_cap_bytes(&tr.text_decorations))
+        .saturating_add(vec_cap_bytes(&tr.span_boxes))
+        .saturating_add(vec_cap_bytes(&tr.no_wrap_ranges))
+        .saturating_add(vec_cap_bytes(&tr.case_ranges))
+        .saturating_add(vec_cap_bytes(&tr.concealed))
+        .saturating_add(vec_cap_bytes(&tr.replacements))
+        .saturating_add(vec_cap_bytes(&tr.source_uncopied))
+        .saturating_add(vec_cap_bytes(&tr.a11y_replacements))
+        .saturating_add(vec_cap_bytes(&tr.source_a11y_replacements))
+        .saturating_add(vec_cap_bytes(&tr.span_styles))
+        .saturating_add(vec_cap_bytes(&tr.font_features))
+        .saturating_add(vec_cap_bytes(&tr.inline_boxes))
+        .saturating_add(vec_cap_bytes(&tr.inline_anchors))
+        .saturating_add(vec_cap_bytes(&tr.line_widgets))
+        .saturating_add(vec_cap_bytes(&tr.highlights))
+        .saturating_add(vec_cap_bytes(&tr.line_fills))
+        .saturating_add(vec_cap_bytes(&tr.blocks))
+        .saturating_add(vec_cap_bytes(&tr.soft_breaks))
+        .saturating_add(vec_cap_bytes(&tr.pills))
+        .saturating_add(vec_cap_bytes(&tr.isolates))
+        .saturating_add(vec_cap_bytes(&tr.text_shadows))
+        .saturating_add(opt_box_bytes(&tr.text_gradient));
+    let link_closures = usize::from(tr.on_link.is_some())
+        + usize::from(tr.on_link_secondary.is_some())
+        + usize::from(tr.on_link_hover.is_some());
+    bytes = bytes.saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES));
+    if let Some(src) = &tr.source {
+        bytes = bytes
+            .saturating_add(std::mem::size_of_val(src.as_ref()))
+            .saturating_add(src.text.capacity());
+    }
+    for h in &tr.helps {
+        bytes = bytes.saturating_add(h.text.capacity());
+    }
+    for l in &tr.links {
+        bytes = bytes
+            .saturating_add(l.id.capacity())
+            .saturating_add(l.href.as_ref().map_or(0, String::capacity))
+            .saturating_add(l.label.as_ref().map_or(0, String::capacity))
+            .saturating_add(l.help.as_ref().map_or(0, String::capacity));
+    }
+    for (_, _, s) in tr.replacements.iter().chain(&tr.a11y_replacements).chain(&tr.source_a11y_replacements) {
+        bytes = bytes.saturating_add(s.capacity());
+    }
+    for p in &tr.pills {
+        bytes = bytes.saturating_add(opt_box_bytes(&p.bare));
+    }
+    bytes
+}
+
+fn handlers_heap_bytes(h: &crate::el::Handlers) -> usize {
+    let mut bytes = std::mem::size_of_val(h)
+        .saturating_add(opt_box_bytes(&h.keymap))
+        .saturating_add(opt_box_bytes(&h.drop))
+        .saturating_add(opt_box_bytes(&h.app_drag))
+        .saturating_add(opt_box_bytes(&h.app_drop));
+    let mut closures = usize::from(h.on_a11y_action.is_some())
+        + usize::from(h.on_paste.is_some())
+        + usize::from(h.on_window_focus.is_some())
+        + usize::from(h.on_spellcheck.is_some())
+        + usize::from(h.on_spellcheck_languages.is_some())
+        + usize::from(h.on_escape.is_some())
+        + usize::from(h.key_layer.is_some())
+        + usize::from(h.key_layer_up.is_some())
+        + usize::from(h.menu_bar_key.is_some())
+        + usize::from(h.on_press.is_some())
+        + usize::from(h.on_double_press.is_some())
+        + usize::from(h.on_secondary_press.is_some())
+        + usize::from(h.on_middle_press.is_some())
+        + usize::from(h.on_any_press.is_some())
+        + usize::from(h.on_hover.is_some())
+        + usize::from(h.on_hover_change.is_some())
+        + usize::from(h.on_focus_change.is_some())
+        + usize::from(h.on_focus_within_change.is_some())
+        + usize::from(h.on_pointer_move.is_some())
+        + usize::from(h.pointer_lock.is_some())
+        + usize::from(h.on_drag.is_some())
+        + usize::from(h.drag_out.is_some())
+        + usize::from(h.on_drag_start.is_some())
+        + usize::from(h.on_drag_end.is_some())
+        + usize::from(h.on_at_bottom.is_some())
+        + usize::from(h.on_scroll_snap.is_some())
+        + usize::from(h.on_growth_settled.is_some())
+        + usize::from(h.on_anim_complete.is_some())
+        + usize::from(h.on_far_from_bottom.is_some())
+        + usize::from(h.on_visible_rows.is_some())
+        + usize::from(h.on_layout.is_some())
+        + usize::from(h.on_screen_layout.is_some())
+        + usize::from(h.on_drawn_layout.is_some())
+        + usize::from(h.on_visible.is_some())
+        + usize::from(h.on_mount.is_some())
+        + usize::from(h.on_scroll_offset.is_some())
+        + usize::from(h.selection_copy.is_some())
+        + usize::from(h.selection_copy_html.is_some())
+        + usize::from(h.virtual_document_copy.is_some())
+        + usize::from(h.on_selection_change.is_some());
+    if let Some(m) = &h.modal {
+        closures += usize::from(m.dismiss.is_some());
+        if let Some(scope) = &m.scope {
+            bytes = bytes.saturating_add(scope.capacity());
+        }
+    }
+    if let Some(acts) = h.custom_a11y_actions.as_deref() {
+        bytes = bytes
+            .saturating_add(std::mem::size_of_val(acts))
+            .saturating_add(vec_cap_bytes(acts));
+        for a in acts {
+            bytes = bytes
+                .saturating_add(a.id.capacity())
+                .saturating_add(a.label.capacity());
+        }
+        closures += acts.len();
+    }
+    if let Some(g) = h.gestures.as_deref() {
+        bytes = bytes
+            .saturating_add(std::mem::size_of_val(g))
+            .saturating_add(opt_box_bytes(&g.gesture_arena));
+        closures += usize::from(g.wheel.is_some())
+            + usize::from(g.magnify.is_some())
+            + usize::from(g.rotate.is_some())
+            + usize::from(g.smart_magnify.is_some())
+            + usize::from(g.button.is_some())
+            + usize::from(g.touch.is_some());
+    }
+    if let Some(ed) = h.edge_drags.as_deref() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(ed));
+        closures += ed.0.iter().filter(|e| e.is_some()).count();
+    }
+    if let Some(lp) = h.long_press.as_deref() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(lp));
+        closures += usize::from(lp.on_press.is_some()) + usize::from(lp.on_drag.is_some());
+    }
+    if let Some(io) = h.on_intersection.as_deref() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(io));
+        closures += 1;
+    }
+    bytes.saturating_add(closures.saturating_mul(CLOSURE_BOX_BYTES))
+}
+
 /// Returns `(own_heap_bytes, max_nested_subtree_bytes)` for `el` and its non-memoized descendants.
 /// Excludes `size_of::<El>()` for `el` itself (already counted by the enclosing `Vec<El>` or
 /// `Built`) and does not add nested `el.memo` subtrees into `own_heap_bytes` so totals across
 /// `MemoCache::entries` never double-count; nested `Built::max_subtree_bytes` propagates upward
 /// so enclosing cold parents of an oversized memo drop alongside it.
 fn own_el_heap_and_max_subtree(el: &El) -> (usize, usize) {
-    let mut bytes = el.children.capacity().saturating_mul(std::mem::size_of::<El>());
+    let mut bytes = vec_cap_bytes(&el.children);
     let mut max_sub = el.memo.as_ref().map_or(0, |b| b.max_subtree_bytes);
     if let Some(k) = el.key.as_deref() {
         bytes = bytes.saturating_add(k.len());
@@ -201,35 +364,14 @@ fn own_el_heap_and_max_subtree(el: &El) -> (usize, usize) {
         bytes = bytes
             .saturating_add(std::mem::size_of::<crate::el::TextSpec>())
             .saturating_add(t.content.capacity())
-            .saturating_add(t.spans.capacity().saturating_mul(std::mem::size_of::<crate::text::Span>()));
+            .saturating_add(vec_cap_bytes(&t.spans));
         if let Some(tc) = t.cold.get() {
+            bytes = bytes.saturating_add(std::mem::size_of_val(tc));
+            if let Some(prefix) = &tc.copy_prefix {
+                bytes = bytes.saturating_add(prefix.len());
+            }
             if let Some(tr) = tc.rare.get() {
-                bytes = bytes.saturating_add(std::mem::size_of_val(tr));
-            }
-            bytes = bytes
-                .saturating_add(std::mem::size_of_val(tc))
-                .saturating_add(tc.helps.capacity().saturating_mul(std::mem::size_of::<crate::el::TextHelp>()))
-                .saturating_add(tc.links.capacity().saturating_mul(std::mem::size_of::<crate::text::Link>()))
-                .saturating_add(tc.replacements.capacity().saturating_mul(std::mem::size_of::<(u32, u32, String)>()))
-                .saturating_add(tc.a11y_replacements.capacity().saturating_mul(std::mem::size_of::<(u32, u32, String)>()))
-                .saturating_add(tc.source_a11y_replacements.capacity().saturating_mul(std::mem::size_of::<(u32, u32, String)>()));
-            if let Some(src) = &tc.source {
-                bytes = bytes
-                    .saturating_add(std::mem::size_of_val(src.as_ref()))
-                    .saturating_add(src.text.capacity());
-            }
-            for h in &tc.helps {
-                bytes = bytes.saturating_add(h.text.capacity());
-            }
-            for l in &tc.links {
-                bytes = bytes
-                    .saturating_add(l.id.capacity())
-                    .saturating_add(l.href.as_ref().map_or(0, String::capacity))
-                    .saturating_add(l.label.as_ref().map_or(0, String::capacity))
-                    .saturating_add(l.help.as_ref().map_or(0, String::capacity));
-            }
-            for (_, _, s) in tc.replacements.iter().chain(&tc.a11y_replacements).chain(&tc.source_a11y_replacements) {
-                bytes = bytes.saturating_add(s.capacity());
+                bytes = bytes.saturating_add(text_rare_heap_bytes(tr));
             }
         }
     }
@@ -240,12 +382,51 @@ fn own_el_heap_and_max_subtree(el: &El) -> (usize, usize) {
         bytes = bytes.saturating_add(std::mem::size_of_val(vc));
     }
     if let Some(h) = el.handlers.get() {
-        bytes = bytes.saturating_add(std::mem::size_of_val(h));
+        bytes = bytes.saturating_add(handlers_heap_bytes(h));
     }
     if let Some(c) = el.cold.get() {
-        bytes = bytes.saturating_add(std::mem::size_of_val(c));
+        bytes = bytes
+            .saturating_add(std::mem::size_of_val(c))
+            .saturating_add(vec_cap_bytes(&c.live))
+            .saturating_add(vec_cap_bytes(&c.help_icons))
+            .saturating_add(vec_cap_bytes(&c.data))
+            .saturating_add(opt_box_bytes(&c.looping))
+            .saturating_add(opt_box_bytes(&c.frame_motion))
+            .saturating_add(opt_box_bytes(&c.opacity_motion))
+            .saturating_add(opt_box_bytes(&c.transition))
+            .saturating_add(opt_box_bytes(&c.transition_motion))
+            .saturating_add(opt_box_bytes(&c.transition_opacity_motion))
+            .saturating_add(opt_box_bytes(&c.matched_motion))
+            .saturating_add(opt_box_bytes(&c.scroll_snap))
+            .saturating_add(opt_box_bytes(&c.sticky))
+            .saturating_add(opt_box_bytes(&c.growth))
+            .saturating_add(opt_box_bytes(&c.retained_layer));
+        if let Some(f) = c.focus.get() {
+            bytes = bytes.saturating_add(std::mem::size_of_val(f));
+        }
         if let Some(lbl) = &c.label {
             bytes = bytes.saturating_add(lbl.len());
+        }
+        if let Some(boundary) = &c.above_boundary {
+            bytes = bytes.saturating_add(boundary.capacity());
+        }
+        if let Some(ws) = c.wheel_scrolls.as_deref() {
+            bytes = bytes.saturating_add(ws.len());
+        }
+        if let Some(rs) = c.virtual_rows.as_deref() {
+            // `RowSource` owns two boxed closures (`key` + `build`).
+            bytes = bytes
+                .saturating_add(std::mem::size_of_val(rs))
+                .saturating_add(2 * CLOSURE_BOX_BYTES);
+        }
+        let cold_closures = usize::from(c.on_path.is_some())
+            + usize::from(c.virtual_row_heights.is_some())
+            + usize::from(c.virtual_row_estimates.is_some())
+            + usize::from(c.virtual_row_set_pos.is_some())
+            + usize::from(c.virtual_items.is_some());
+        bytes = bytes.saturating_add(cold_closures.saturating_mul(CLOSURE_BOX_BYTES));
+        if let Some(sh) = c.virtual_sticky_headers.as_deref() {
+            bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<usize>()));
         }
         if let Some(help) = &c.help {
             bytes = bytes.saturating_add(help.capacity());
@@ -265,7 +446,7 @@ fn own_el_heap_and_max_subtree(el: &El) -> (usize, usize) {
         if let Some(p) = c.portal.as_deref() {
             bytes = bytes
                 .saturating_add(std::mem::size_of_val(p))
-                .saturating_add(p.portals.capacity().saturating_mul(std::mem::size_of::<crate::el::PortalEntry>()));
+                .saturating_add(vec_cap_bytes(&p.portals));
             for entry in &p.portals {
                 let (pb, pm) = own_el_heap_and_max_subtree(&entry.content);
                 bytes = bytes.saturating_add(pb);

@@ -103,18 +103,18 @@ fn primary_traks_and_axes_stay_bounded_and_trim_at_rest() {
 }
 
 #[test]
-fn stale_cache_retains_over_three_mib_across_commits_and_trims_on_rest() {
+fn stale_cache_retains_warm_tab_within_budget_across_commits_and_trims_on_rest() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "a".repeat(440);
-    // 120 entries * (451 * 64 + 2048) = 3,709,440 B (~3.54 MiB): exceeds the former 3 MiB cap
-    // while fitting comfortably inside the 8 MiB STALE_BYTES budget.
-    let entries: Vec<String> = (0..120).map(|i| format!("entry {i:04} {pad}")).collect();
+    // 80 entries * (451 * 64 + 2048) = 2,472,960 B (~2.36 MiB): fits comfortably inside the
+    // 3 MiB STALE_BYTES cap while keeping a warm inactive tab cached across commits.
+    let entries: Vec<String> = (0..80).map(|i| format!("entry {i:04} {pad}")).collect();
     for s in &entries {
         text.layout_rich(s, &[], style, 1.0, None);
     }
     let cost_before: usize = text.layouts.values().map(|e| e.cost as usize).sum();
-    assert!(cost_before > (3 << 20), "test corpus should exceed 3 MiB: {cost_before}");
+    assert!(cost_before > (2 << 20), "test corpus should exceed 2 MiB: {cost_before}");
     assert!(cost_before < super::STALE_BYTES, "test corpus should fit inside STALE_BYTES: {cost_before}");
     text.end_commit();
 
@@ -123,7 +123,7 @@ fn stale_cache_retains_over_three_mib_across_commits_and_trims_on_rest() {
         text.layout_rich("active tab header", &[], style, 1.0, None);
         text.end_commit();
     }
-    assert_eq!(text.cached_layout_count(), 121, "all 120 inactive-tab layouts stay cached past 2 commits");
+    assert_eq!(text.cached_layout_count(), 81, "all 80 inactive-tab layouts stay cached past 2 commits");
 
     // Switching back to the inactive tab must hit every layout without reshaping.
     let shaped_before = text.shaped;
@@ -292,11 +292,11 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
 fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     use super::{STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
 
-    assert_eq!(STALE_BYTES, 8 << 20);
-    assert_eq!(STALE_PARAGRAPH_BYTES, 2 << 20);
-    assert_eq!(STALE_ELISION_BYTES, 1 << 20);
-    assert_eq!(STALE_RUN_BYTES, 1 << 20);
-    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 12 << 20);
+    assert_eq!(STALE_BYTES, 3 << 20);
+    assert_eq!(STALE_PARAGRAPH_BYTES, 1 << 20);
+    assert_eq!(STALE_ELISION_BYTES, 512 << 10);
+    assert_eq!(STALE_RUN_BYTES, 512 << 10);
+    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 5 << 20);
 
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
@@ -619,4 +619,26 @@ fn fonts_gauge_reports_heap_metadata_without_double_counting_shared_collections(
         assert!(w2.fonts_gauge_bytes() < initial, "second shared window must not double-count collection");
     }
     drop((w1, w2, isolated));
+}
+
+#[test]
+fn end_commit_resets_layout_cx_after_large_paragraph_only() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    super::take_layout_cx_resets();
+    let _ = text.layout_rich("Short label below reset threshold", &[], style, 1.0, Some(400.0));
+    text.end_commit();
+    assert_eq!(super::take_layout_cx_resets(), 0, "small layouts must not reset layout_cx");
+
+    let huge = "lorem ipsum dolor sit amet ".repeat(700);
+    assert!(huge.len() > (16 << 10));
+    let _ = text.layout_rich(&huge, &[], style, 1.0, Some(600.0));
+    text.end_commit();
+    assert_eq!(super::take_layout_cx_resets(), 1, "oversized paragraph must reset layout_cx on end_commit");
+
+    // Subsequent normal commits reuse the fresh LayoutContext without resetting again.
+    let _ = text.layout_rich("Another small label", &[], style, 1.0, Some(400.0));
+    text.end_commit();
+    assert_eq!(super::take_layout_cx_resets(), 0, "normal commit after reset must not reset again");
 }

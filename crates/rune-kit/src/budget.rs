@@ -17,10 +17,10 @@ struct Slot<V> {
 }
 
 /// Commits an entry may stay unused before periodic active eviction drops it during sustained
-/// drawing (where full idle `rest` hooks do not fire). `commit_generation()` is shared across all
-/// windows and overlays on the thread, so 2,048 commits (~12 s at 165 Hz) avoids thrashing
-/// memoized rows, paused streams, or sibling windows; sweeps also only run past half budget.
-const STALE_COMMITS: u64 = 2048;
+/// drawing (where full idle `rest` hooks do not fire). 256 commits keeps active and recently
+/// visited tabs warm across back-and-forth switches while shedding long-abandoned tabs promptly;
+/// sweeps also only run past half budget.
+const STALE_COMMITS: u64 = 256;
 /// Minimum commit advance between active stale-entry sweeps on `insert`.
 const SWEEP_INTERVAL: u64 = 64;
 

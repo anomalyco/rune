@@ -587,3 +587,82 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
     assert_eq!(cache.gauges.live_bytes(), 0);
     assert_eq!(cache.gauges.cold_bytes(), 0);
 }
+
+#[test]
+fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
+    use super::retention::{COLD_GRACE_COMMITS, COLD_MAX_BYTES, COLD_MAX_ENTRIES};
+
+    assert_eq!(COLD_GRACE_COMMITS, 10);
+    assert_eq!(COLD_MAX_ENTRIES, 256);
+    assert_eq!(COLD_MAX_BYTES, 4 << 20);
+
+    let enter_cache = |cache: MemoCache| {
+        enter(
+            cache,
+            Env::new(true, 1.0),
+            crate::SystemAccent::DEFAULT,
+            false,
+            false,
+            false,
+            0,
+            true,
+            [0; 6],
+            (200.0, 200.0),
+            crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            None,
+            LayoutRects::default(),
+        )
+    };
+    let measure_cold = |build: fn() -> El| -> u64 {
+        let mut cache = MemoCache::default();
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo("probe", 0u32, build));
+        cache = g.finish().0;
+        cache.keep_since(since);
+
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo("other", 0u32, el));
+        cache = g.finish().0;
+        cache.keep_since(since);
+        cache.cold_bytes()
+    };
+
+    let plain_el = measure_cold(el);
+    let with_handlers = measure_cold(|| {
+        el().on_press(|_: &mut ()| {})
+            .on_double_press(|_: &mut ()| {})
+            .on_hover(|_: &mut ()| {})
+    });
+    assert!(with_handlers > plain_el, "Handlers + closure boxes must count ({with_handlers} > {plain_el})");
+
+    let plain_text = measure_cold(|| text("hello world"));
+    let rich_text = measure_cold(|| {
+        let mut t = text("hello world");
+        for _ in 0..32u32 {
+            t = t.text_highlight(crate::TextHighlight::new(0..5, crate::Color::WHITE));
+            t = t.line_fill(crate::LineFill::new(0, 5).bg(crate::Color::WHITE));
+        }
+        t
+    });
+    assert!(rich_text > plain_text, "TextRare highlights/line_fills must count ({rich_text} > {plain_text})");
+
+    let with_virtual_rows = measure_cold(|| {
+        col().virtual_rows(
+            10,
+            24.0,
+            |_: &(), i| Cow::Owned(format!("r{i}")),
+            |_: &(), _| el(),
+        )
+    });
+    assert!(with_virtual_rows > plain_el, "ElCold virtual_rows closures must count ({with_virtual_rows} > {plain_el})");
+
+    let with_reads = measure_cold(|| {
+        for i in 0..16 {
+            let _ = super::layout(&format!("tracked-layout-anchor-key-{i:02}"));
+        }
+        el()
+    });
+    assert!(with_reads > plain_el, "Entry::reads Cx keys/vecs must count ({with_reads} > {plain_el})");
+}
