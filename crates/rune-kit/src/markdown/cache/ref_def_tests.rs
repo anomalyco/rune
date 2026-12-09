@@ -3,7 +3,8 @@ use std::rc::Rc;
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime, col};
 
-use super::{REF_DEF_SCAN_BYTES, ScanState, contains_ref_def, deep_tail_may_have_ref_def, scan_from};
+use super::super::deep_tail::deep_tail_may_have_ref_def;
+use super::{REF_DEF_SCAN_BYTES, ScanState, contains_ref_def, scan_from, scan_from_detail};
 use crate::Kit;
 use crate::markdown::cache::{
     CACHE, HASHED_SRC_BYTES, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, stream_cached_with_meta,
@@ -17,15 +18,13 @@ fn scan_byte_by_byte(bytes: &[u8]) -> (ScanState, bool) {
     let mut state = ScanState::default();
     let mut found = false;
     for chunk in bytes.chunks(1) {
-        let (next, hit) = scan_from(state, chunk);
+        let (next, completed, _) = scan_from_detail(state, chunk);
         state = next;
-        // Intermediate EOF candidate checks only count once the full slice ends; track completed
-        // definitions across chunks and check final EOF match below.
-        if hit && chunk == b"\n" {
+        if completed {
             found = true;
         }
     }
-    let (_, eof_hit) = scan_from(state, b"");
+    let (_, _, eof_hit) = scan_from_detail(state, b"");
     (state, found || eof_hit)
 }
 
@@ -124,6 +123,11 @@ fn scanner_rejects_fences_indented_inline_code_prose_and_invalid_defs() {
         "[unclosed\n===\nbar]: https://example.com\n",
         "Look at `x\n```rust\n[foo]: https://example.com\n```\n",
         "Look at `x\n~~~\n[foo]: https://example.com\n~~~\n",
+        // Blockquote exit resets list indent; 4+ spaces past list inside quote stays indented code.
+        "> - item\n\n    [code]: https://example.com\n",
+        "> - item\n>\n>       [code]: https://example.com\n",
+        // Multi-line inline code inside matching blockquote still masks `]:`.
+        "> Look at `multi-line\n> [foo]: https://example.com`\n",
     ];
     for case in non_defs {
         assert!(!contains_ref_def(case.as_bytes()), "unexpected false positive on {case:?}");
@@ -195,12 +199,36 @@ fn scanner_accepts_valid_commonmark_ref_defs_and_split_crlf() {
         "- outer\n  - inner\n\n    [ref]: /url\n",
         "> - item\n>\n>   [ref]: /url\n",
         "> - > ```\n>\n>   [real]: /url\n",
+        // Fence parity & invalid backtick fence info strings.
+        "Look at ```unclosed\n```rust\nlet x = 1;\n```\n[foo]: /url\n",
+        "```a```\n> [foo]: /url\n",
+        // List indent across blockquotes, nested list dedent, and 2-4 space marker indent.
+        "> > - ```\n> >   code\n> > [ref]: /url\n",
+        "> - item\n>\n>     [ref]: /url\n",
+        "100. a\n     - b\n\n     [ref]: /url\n",
+        "- a\n  - b\n    - c\n\n    [ref]: /url\n",
+        "-    item\n\n      [ref]: /url\n",
+        // Block interruptions in InlineCodeNewline, LabelNewline, LabelLineFence, and AfterColon.
+        "Look at `unclosed\n> [real]: /url\n",
+        "Look at `unclosed\n- [real]: /url\n",
+        "Look at `unclosed\n1. [real]: /url\n",
+        "Look at `unclosed\n# Heading\n[real]: /url\n",
+        "Look at `unclosed\n***\n[real]: /url\n",
+        "Look at `unclosed\n===\n[real]: /url\n",
+        "[not a label\n> [real]: /url\n",
+        "[not a label\n- [real]: /url\n",
+        "[not a label\n1. [real]: /url\n",
+        "[not a label\n***\n[real]: /url\n",
+        "[not a label\n___\n[real]: /url\n",
+        "[foo]:\n> [bar]: /url\n",
+        "[foo\n```a`b]: /url\n",
     ];
     for case in valid_defs {
         assert!(contains_ref_def(case.as_bytes()), "missed valid ref def on {case:?}");
-        let (bulk_state, _) = scan_from(ScanState::default(), case.as_bytes());
-        let (split_state, _) = scan_byte_by_byte(case.as_bytes());
+        let (bulk_state, bulk_hit) = scan_from(ScanState::default(), case.as_bytes());
+        let (split_state, split_hit) = scan_byte_by_byte(case.as_bytes());
         assert_eq!(split_state, bulk_state, "byte-split state diverged on {case:?}");
+        assert_eq!(split_hit, bulk_hit, "byte-split hit diverged on {case:?}");
     }
 
     // 999-character label is the maximum allowed by CommonMark §4.7.
@@ -466,6 +494,14 @@ fn deep_tail_nested_list_skips_midline_bracket_colon_and_catches_real_ref_defs()
     let nl = next_line_probe.find('\n').unwrap() + 1;
     assert!(deep_tail_may_have_ref_def(next_line_probe.as_bytes(), 0, nl));
 
+    // 999-char multi-line CRLF label must not fail due to counting `\r`.
+    let crlf_999 = format!("[{}\r\n{}]: https://deep.test\r\n", "a".repeat(499), "b".repeat(499));
+    assert!(deep_tail_may_have_ref_def(crlf_999.as_bytes(), 0, 0));
+
+    // 4+-space indented `>`-only continuation line inside a label is not a blank line.
+    let indented_gt = "[a\n    >\n    b]: /url\n";
+    assert!(deep_tail_may_have_ref_def(indented_gt.as_bytes(), 0, 0));
+
     // A real ref def split across `[deep]:\n` + URL inside DeepTail must resolve `[deep]`.
     let mut split_ref = base.clone();
     split_ref.push_str(&format!("{indent}- [deep]:\n"));
@@ -553,6 +589,41 @@ fn long_open_fence_keeps_ref_def_scan_and_key_hash_linear() {
         "incremental cache key hasher must stay O(N) inside a long open fence (hashed={hashed}, len={})",
         full.len()
     );
+}
+
+#[test]
+fn html_block_fence_resyncs_eof_scan_and_incremental_key_hash_matches_lookup() {
+    let dialect = Dialect::default();
+    let s1 = "See [h].\n\nMiddle.\n\n";
+    let s2 = "See [h].\n\nMiddle.\n\n<div>\n```\n</div>\n\nSettled para.\n\n";
+    let s3 = "See [h].\n\nMiddle.\n\n<div>\n```\n</div>\n\nSettled para.\n\n[h]: https://html.example\n";
+    stream_cached_with_meta(s1, dialect);
+    stream_cached_with_meta(s2, dialect);
+    STREAMS.with_borrow(|c| {
+        assert!(!c.peek(s2, dialect).unwrap().eof_scan.in_fence(), "eof_scan must resync after HTML block");
+    });
+    let before = PARSES.with(Cell::get);
+    let (doc, _) = stream_cached_with_meta(s3, dialect);
+    let after = PARSES.with(Cell::get);
+    assert_eq!(after.0 - before.0, 1, "resynced scanner must trigger full reparse directly");
+    assert_eq!(after.1 - before.1, 0, "resynced scanner avoids wasted tail parse");
+    assert_eq!(first_para_links(&doc.0), vec!["https://html.example"]);
+
+    // Verify chunk-invariant DefaultHasher matches fresh LookupKey::build across arbitrary splits.
+    use super::super::key::{CacheLookup, LookupKey, finish_key_hash, prefix_spot_match, write_src_bytes};
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    let builder = RandomState::new();
+    let sample = "alpha beta gamma [key]: value `code` 日本語\n\nsecond block";
+    let want = LookupKey::build(&builder, sample, dialect, Some((7, 11))).as_key().3;
+    for split in [0, 1, 7, 8, 9, 15, 16, sample.len() - 1, sample.len()] {
+        let mut h = builder.build_hasher();
+        write_src_bytes(&mut h, &sample.as_bytes()[..split]);
+        write_src_bytes(&mut h, &sample.as_bytes()[split..]);
+        assert_eq!(finish_key_hash(h, dialect, Some((7, 11))), want, "split={split}");
+    }
+    assert!(!prefix_spot_match(b"short", b"longer_prefix"));
+    assert!(std::mem::size_of::<ScanState>() <= 24);
 }
 
 #[test]

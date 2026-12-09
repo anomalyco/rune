@@ -3,8 +3,9 @@
 //! Used as an `O(delta)` pre-screen when extending a cached Markdown parse so literal `]:` inside
 //! fenced code blocks, 4-space indented code, inline backtick code spans, mid-line prose, or
 //! non-definition lines (such as `[ERROR]: failed to connect`) never stall incremental streaming.
-//! `pulldown-cmark`'s own `Parser::reference_definitions()` remains the authoritative check on
-//! every full and tail parse.
+//! `pulldown-cmark`'s own `Parser::reference_definitions()` remains the authoritative fallback on
+//! every full and tail parse; [`deep_tail_may_have_ref_def`] bypasses `pulldown-cmark` and
+//! therefore errs conservatively so genuine definitions in `DeepTail` are never missed.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -16,7 +17,9 @@ thread_local! {
 }
 
 /// Maximum number of Unicode scalar values permitted inside a CommonMark §4.7 link label.
-const MAX_LABEL_CHARS: u16 = 999;
+pub(super) const MAX_LABEL_CHARS: u16 = 999;
+
+use super::lists::ListStack;
 
 /// Opening delimiter character of a CommonMark fenced code block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,13 +42,13 @@ impl FenceChar {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FenceSpec {
     kind: FenceChar,
-    len: u32,
-    open_quotes: u16,
+    len: u16,
+    open_quotes: u8,
 }
 
 /// Whether a candidate link label `[...]` has seen at least one non-whitespace byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LabelContent {
+pub(super) enum LabelContent {
     Empty,
     NonEmpty,
 }
@@ -54,7 +57,7 @@ enum LabelContent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColonLine {
     SameLine,
-    NextLine { rel_indent: u8 },
+    NextLine { rel_indent: u8, seen_quotes: u8 },
 }
 
 /// Line-ending normalizer so `\r\n` counts as a single line break even when split across appends.
@@ -65,52 +68,95 @@ enum Eol {
     AfterCr,
 }
 
+/// Enclosing construct resumed if a continuation line does not start a block interruption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResumeCtx {
+    Label { chars: u16, content: LabelContent, open_quotes: u8 },
+    InlineCode { opener: u16, open_quotes: u8 },
+}
+
+impl ResumeCtx {
+    #[inline]
+    const fn open_quotes(self) -> u8 {
+        match self {
+            Self::Label { open_quotes, .. } | Self::InlineCode { open_quotes, .. } => open_quotes,
+        }
+    }
+
+    #[inline]
+    fn resume_after(self, consumed_chars: u16) -> Mode {
+        match self {
+            Self::Label { chars, open_quotes, .. } => {
+                let next = chars.saturating_add(consumed_chars);
+                if next <= MAX_LABEL_CHARS {
+                    Mode::Label { chars: next, content: LabelContent::NonEmpty, open_quotes }
+                } else {
+                    Mode::Body(open_quotes)
+                }
+            }
+            Self::InlineCode { opener, open_quotes } => Mode::InlineCode { opener, open_quotes },
+        }
+    }
+
+    #[inline]
+    const fn newline_mode(self, seen_quotes: u8, col: u16, rel_indent: u8) -> Mode {
+        match self {
+            Self::Label { chars, content, open_quotes } => {
+                Mode::LabelNewline { chars, content, open_quotes, seen_quotes, col, rel_indent }
+            }
+            Self::InlineCode { opener, open_quotes } => {
+                Mode::InlineCodeNewline { opener, open_quotes, seen_quotes, col, rel_indent }
+            }
+        }
+    }
+}
+
 /// Result of one byte transition in [`transition`].
 enum Step {
-    /// Byte consumed; advance to the next input byte in the given mode.
     Next(Mode),
-    /// Mode changed without consuming the byte; dispatch the same byte again.
     Replay(Mode),
-    /// Byte consumed and completed a candidate CommonMark §4.7 link reference definition.
     Found(Mode),
 }
 
 /// Explicit byte-level scanner mode for CommonMark link reference definitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
-    LineStart { col: u16, rel_indent: u8, quotes: u16 },
-    QuoteAfter { col: u16, quotes: u16 },
-    OrderedDigits { digits: u8, col: u16, quotes: u16 },
-    ListMarkerSpace { col: u16, quotes: u16 },
-    FenceOpen { kind: FenceChar, count: u32, quotes: u16 },
+    LineStart { col: u16, rel_indent: u8, quotes: u8 },
+    QuoteAfter { col: u16, quotes: u8 },
+    OrderedDigits { digits: u8, col: u16, quotes: u8 },
+    ListMarkerSpace { marker_end: u16, spaces: u8, col: u16, quotes: u8 },
+    FenceOpen { kind: FenceChar, count: u16, quotes: u8 },
     FenceInfo(FenceSpec),
-    FenceLineStart { spec: FenceSpec, seen_quotes: u16, rel_indent: u8, col: u16 },
-    FenceQuoteAfter { spec: FenceSpec, seen_quotes: u16, col: u16 },
-    FenceClose { spec: FenceSpec, close_len: u32 },
+    FenceLineStart { spec: FenceSpec, seen_quotes: u8, rel_indent: u8, col: u16 },
+    FenceQuoteAfter { spec: FenceSpec, seen_quotes: u8, col: u16 },
+    FenceClose { spec: FenceSpec, close_len: u16 },
     FenceCloseTrail(FenceSpec),
     FenceBody(FenceSpec),
-    Label { chars: u16, content: LabelContent },
-    LabelEscape { chars: u16 },
-    LabelNewline { chars: u16, content: LabelContent, col: u16, rel_indent: u8, quotes: u16 },
-    LabelLineFence { kind: FenceChar, count: u32, chars: u16, quotes: u16 },
-    LabelSetext { ch: u8, chars: u16, content: LabelContent },
-    LabelSetextTrail { chars: u16, content: LabelContent },
-    LabelHash { count: u8, chars: u16, content: LabelContent },
-    AfterLabel,
-    AfterColon(ColonLine),
+    Label { chars: u16, content: LabelContent, open_quotes: u8 },
+    LabelEscape { chars: u16, open_quotes: u8 },
+    LabelNewline { chars: u16, content: LabelContent, open_quotes: u8, seen_quotes: u8, col: u16, rel_indent: u8 },
+    LabelLineFence { kind: FenceChar, count: u16, chars: u16, open_quotes: u8, seen_quotes: u8 },
+    LabelBacktickFenceInfo { len: u16, chars: u16, open_quotes: u8, seen_quotes: u8 },
+    ContQuoteAfter { ctx: ResumeCtx, seen_quotes: u8, col: u16 },
+    ContInterrupt { ctx: ResumeCtx, ch: u8, count: u8, seen_quotes: u8, col: u16 },
+    ContRuleTrail { ctx: ResumeCtx, ch: u8, count: u8 },
+    ContHash { ctx: ResumeCtx, count: u8 },
+    ContOrderedOne { ctx: ResumeCtx, seen_quotes: u8, col: u16, delim: bool },
+    AfterLabel { open_quotes: u8 },
+    AfterColon { line: ColonLine, open_quotes: u8 },
     DestBare,
     DestAngle,
     DestAngleEscape,
     DestAngleClosed,
     AfterDest,
-    Body,
-    BodyEscape,
-    InlineCodeOpen { ticks: u32 },
-    InlineCode { opener: u32 },
-    InlineCodeClose { opener: u32, run: u32 },
-    InlineCodeNewline { opener: u32, col: u16, rel_indent: u8, quotes: u16 },
-    InlineCodeBacktick { opener: u32, run: u32, quotes: u16 },
-    InlineCodeTilde { opener: u32, count: u32, quotes: u16 },
+    Body(u8),
+    BodyEscape(u8),
+    InlineCodeOpen { ticks: u16, open_quotes: u8 },
+    InlineCode { opener: u16, open_quotes: u8 },
+    InlineCodeClose { opener: u16, run: u16, open_quotes: u8 },
+    InlineCodeNewline { opener: u16, open_quotes: u8, seen_quotes: u8, col: u16, rel_indent: u8 },
+    InlineCodeBacktick { opener: u16, run: u16, open_quotes: u8, seen_quotes: u8 },
+    InlineCodeTilde { opener: u16, count: u16, open_quotes: u8, seen_quotes: u8 },
     SkipLine,
 }
 
@@ -125,11 +171,26 @@ impl Default for Mode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ScanState {
     mode: Mode,
-    list_indent: u16,
+    lists: ListStack,
     eol: Eol,
 }
 
 const _: () = assert!(std::mem::size_of::<ScanState>() <= 24);
+
+impl ScanState {
+    /// Whether the scanner currently believes EOF lies inside an open fenced code block.
+    #[inline]
+    pub(super) const fn in_fence(self) -> bool {
+        matches!(
+            self.mode,
+            Mode::FenceLineStart { .. }
+                | Mode::FenceQuoteAfter { .. }
+                | Mode::FenceClose { .. }
+                | Mode::FenceCloseTrail(_)
+                | Mode::FenceBody(_)
+        )
+    }
+}
 
 /// Whether `bytes` (starting at root block level, column 0) may contain a CommonMark §4.7 link
 /// reference definition.
@@ -141,7 +202,16 @@ pub(in crate::markdown) fn contains_ref_def(bytes: &[u8]) -> bool {
 /// Advances `state` over `bytes` in `O(bytes.len())`, returning the new state at EOF and whether
 /// any candidate CommonMark §4.7 link reference definition was completed within (or stands open
 /// with a destination at the end of) `bytes`.
-pub(super) fn scan_from(mut state: ScanState, bytes: &[u8]) -> (ScanState, bool) {
+///
+/// On the normal streaming cut path, `pulldown-cmark`'s `Parser::reference_definitions()` runs on
+/// every full and tail parse as the authoritative fallback.
+#[inline]
+pub(super) fn scan_from(state: ScanState, bytes: &[u8]) -> (ScanState, bool) {
+    let (next, completed, eof_candidate) = scan_from_detail(state, bytes);
+    (next, completed || eof_candidate)
+}
+
+pub(super) fn scan_from_detail(mut state: ScanState, bytes: &[u8]) -> (ScanState, bool, bool) {
     #[cfg(test)]
     REF_DEF_SCAN_BYTES.with(|n| n.set(n.get() + bytes.len()));
 
@@ -158,7 +228,7 @@ pub(super) fn scan_from(mut state: ScanState, bytes: &[u8]) -> (ScanState, bool)
         // Bulk-skip interior runs that cannot change the state machine.
         let skip = match state.mode {
             Mode::FenceBody(_) | Mode::SkipLine => bytes[i..].iter().position(|&b| b == b'\n' || b == b'\r'),
-            Mode::Body => bytes[i..].iter().position(|&b| matches!(b, b'\n' | b'\r' | b'\\' | b'`')),
+            Mode::Body(_) => bytes[i..].iter().position(|&b| matches!(b, b'\n' | b'\r' | b'\\' | b'`')),
             Mode::InlineCode { .. } => bytes[i..].iter().position(|&b| matches!(b, b'\n' | b'\r' | b'`')),
             _ => Some(0),
         };
@@ -173,7 +243,7 @@ pub(super) fn scan_from(mut state: ScanState, bytes: &[u8]) -> (ScanState, bool)
             raw
         };
         loop {
-            match transition(state.mode, &mut state.list_indent, b) {
+            match transition(state.mode, &mut state.lists, b) {
                 Step::Next(next) => {
                     state.mode = next;
                     break;
@@ -188,7 +258,7 @@ pub(super) fn scan_from(mut state: ScanState, bytes: &[u8]) -> (ScanState, bool)
         }
     }
     let eof_candidate = matches!(state.mode, Mode::DestBare | Mode::DestAngleClosed | Mode::AfterDest);
-    (state, found || eof_candidate)
+    (state, found, eof_candidate)
 }
 
 #[inline]
@@ -202,18 +272,6 @@ const fn clamp_u8(v: u16) -> u8 {
 }
 
 #[inline]
-const fn advance_space(col: u16, rel_indent: u8, list_indent: u16, width: u16) -> (u16, u8) {
-    let new_col = col.saturating_add(width);
-    if list_indent > 0 && new_col <= list_indent {
-        (new_col, 0)
-    } else if list_indent > 0 && col < list_indent {
-        (new_col, clamp_u8(new_col - list_indent))
-    } else {
-        (new_col, rel_indent.saturating_add(clamp_u8(width)))
-    }
-}
-
-#[inline]
 const fn line_start() -> Mode {
     Mode::LineStart { col: 0, rel_indent: 0, quotes: 0 }
 }
@@ -224,7 +282,7 @@ const fn fence_line_start(spec: FenceSpec) -> Mode {
 }
 
 #[inline]
-const fn is_utf8_lead(b: u8) -> bool {
+pub(super) const fn is_utf8_lead(b: u8) -> bool {
     (b & 0xc0) != 0x80
 }
 
@@ -235,40 +293,102 @@ fn count_label_byte(chars: u16, b: u8) -> Option<u16> {
 }
 
 #[inline]
-fn step_ws(col: u16, rel_indent: u8, list_indent: u16, b: u8) -> (u16, u8) {
-    let w = if b == b' ' { 1 } else { tab_width(col) };
-    advance_space(col, rel_indent, list_indent, w)
+const fn ws_width(col: u16, b: u8) -> u16 {
+    if b == b' ' { 1 } else { tab_width(col) }
 }
 
-fn transition(mode: Mode, list_indent: &mut u16, b: u8) -> Step {
+#[inline]
+const fn is_rule_or_setext_end(ch: u8, count: u8) -> bool {
+    ch == b'=' || ch == b'-' || (matches!(ch, b'*' | b'_') && count >= 3)
+}
+
+#[inline]
+fn finish_list_marker(lists: &mut ListStack, marker_end: u16, spaces: u8, col: u16, quotes: u8, b: u8) -> Step {
+    use Step::{Next, Replay};
+    match b {
+        b' ' | b'\t' => {
+            let w = ws_width(col, b);
+            let next_spaces = spaces.saturating_add(clamp_u8(w));
+            let next_col = col.saturating_add(w);
+            if next_spaces >= 5 {
+                // CommonMark §5.2: >= 5 spaces after a list marker sets content indent to +1 and
+                // starts an indented code block inside the item.
+                lists.push(quotes, marker_end.saturating_add(1));
+                Next(Mode::LineStart { col: next_col, rel_indent: next_spaces - 1, quotes })
+            } else {
+                Next(Mode::ListMarkerSpace { marker_end, spaces: next_spaces, col: next_col, quotes })
+            }
+        }
+        b'\n' => {
+            lists.push(quotes, marker_end.saturating_add(1));
+            Next(line_start())
+        }
+        _ if spaces == 0 => Replay(Mode::Body(quotes)),
+        _ => {
+            lists.push(quotes, col);
+            Replay(Mode::LineStart { col, rel_indent: 0, quotes })
+        }
+    }
+}
+
+/// Shared continuation-line dispatcher for block interruptions inside multi-line labels and inline
+/// code spans (`>`, `-`/`*`/`+`, `===`/`---`/`***`/`___`, `#`, `1.`).
+#[inline]
+fn step_continuation_start(ctx: ResumeCtx, seen_quotes: u8, col: u16, rel_indent: u8, b: u8) -> Option<Step> {
+    use Step::{Next, Replay};
+    if rel_indent >= 4 {
+        return None;
+    }
+    Some(match b {
+        b'>' if seen_quotes < ctx.open_quotes() => {
+            Next(Mode::ContQuoteAfter { ctx, seen_quotes: seen_quotes + 1, col: col.saturating_add(1) })
+        }
+        b'>' => Replay(Mode::LineStart { col, rel_indent, quotes: seen_quotes }),
+        b'-' | b'*' | b'+' | b'=' | b'_' => {
+            Next(Mode::ContInterrupt { ctx, ch: b, count: 1, seen_quotes, col: col.saturating_add(1) })
+        }
+        b'#' => Next(Mode::ContHash { ctx, count: 1 }),
+        b'1' => Next(Mode::ContOrderedOne { ctx, seen_quotes, col: col.saturating_add(1), delim: false }),
+        _ => return None,
+    })
+}
+
+fn transition(mode: Mode, lists: &mut ListStack, b: u8) -> Step {
     use Step::{Found, Next, Replay};
     match mode {
         Mode::LineStart { col, rel_indent, quotes } => match b {
             b' ' | b'\t' => {
-                let (col, rel_indent) = step_ws(col, rel_indent, *list_indent, b);
-                Next(Mode::LineStart { col, rel_indent, quotes })
+                let w = ws_width(col, b);
+                Next(Mode::LineStart {
+                    col: col.saturating_add(w),
+                    rel_indent: rel_indent.saturating_add(clamp_u8(w)),
+                    quotes,
+                })
             }
             b'\n' => Next(line_start()),
+            b'>' => {
+                if lists.effective_rel(quotes, col, rel_indent) >= 4 {
+                    return Next(Mode::SkipLine);
+                }
+                Next(Mode::QuoteAfter { col: col.saturating_add(1), quotes: quotes.saturating_add(1) })
+            }
             _ => {
-                let eff_rel = if col < *list_indent {
-                    *list_indent = 0;
-                    clamp_u8(col)
-                } else {
-                    rel_indent
-                };
-                if eff_rel >= 4 {
+                lists.pop_to(quotes, col);
+                if lists.effective_rel(quotes, col, rel_indent) >= 4 {
                     return Next(Mode::SkipLine);
                 }
                 Next(match b {
-                    b'>' => Mode::QuoteAfter { col: col.saturating_add(1), quotes: quotes.saturating_add(1) },
-                    b'-' | b'*' | b'+' => Mode::ListMarkerSpace { col: col.saturating_add(1), quotes },
+                    b'-' | b'*' | b'+' => {
+                        let next = col.saturating_add(1);
+                        Mode::ListMarkerSpace { marker_end: next, spaces: 0, col: next, quotes }
+                    }
                     b'0'..=b'9' => Mode::OrderedDigits { digits: 1, col: col.saturating_add(1), quotes },
                     b'`' => Mode::FenceOpen { kind: FenceChar::Backtick, count: 1, quotes },
                     b'~' => Mode::FenceOpen { kind: FenceChar::Tilde, count: 1, quotes },
-                    b'[' => Mode::Label { chars: 0, content: LabelContent::Empty },
+                    b'[' => Mode::Label { chars: 0, content: LabelContent::Empty, open_quotes: quotes },
                     b'#' => Mode::SkipLine,
-                    b'\\' => Mode::BodyEscape,
-                    _ => Mode::Body,
+                    b'\\' => Mode::BodyEscape(quotes),
+                    _ => Mode::Body(quotes),
                 })
             }
         },
@@ -276,8 +396,7 @@ fn transition(mode: Mode, list_indent: &mut u16, b: u8) -> Step {
             b' ' => Next(Mode::LineStart { col: col.saturating_add(1), rel_indent: 0, quotes }),
             b'\t' => {
                 let w = tab_width(col);
-                let (new_col, rel_indent) = advance_space(col.saturating_add(1), 0, *list_indent, w - 1);
-                Next(Mode::LineStart { col: new_col, rel_indent, quotes })
+                Next(Mode::LineStart { col: col.saturating_add(w), rel_indent: clamp_u8(w - 1), quotes })
             }
             _ => Replay(Mode::LineStart { col, rel_indent: 0, quotes }),
         },
@@ -285,82 +404,77 @@ fn transition(mode: Mode, list_indent: &mut u16, b: u8) -> Step {
             b'0'..=b'9' if digits < 9 => {
                 Next(Mode::OrderedDigits { digits: digits + 1, col: col.saturating_add(1), quotes })
             }
-            b'.' | b')' => Next(Mode::ListMarkerSpace { col: col.saturating_add(1), quotes }),
-            _ => Replay(Mode::Body),
-        },
-        Mode::ListMarkerSpace { col, quotes } => match b {
-            b' ' => {
+            b'.' | b')' => {
                 let next = col.saturating_add(1);
-                *list_indent = next;
-                Next(Mode::LineStart { col: next, rel_indent: 0, quotes })
+                Next(Mode::ListMarkerSpace { marker_end: next, spaces: 0, col: next, quotes })
             }
-            b'\t' => {
-                let w = tab_width(col);
-                let base = col.saturating_add(1);
-                *list_indent = base;
-                let (next, rel_indent) = advance_space(base, 0, base, w - 1);
-                Next(Mode::LineStart { col: next, rel_indent, quotes })
-            }
-            b'\n' => {
-                *list_indent = col.saturating_add(1);
-                Next(line_start())
-            }
-            _ => Replay(Mode::Body),
+            _ => Replay(Mode::Body(quotes)),
         },
+        Mode::ListMarkerSpace { marker_end, spaces, col, quotes } => {
+            finish_list_marker(lists, marker_end, spaces, col, quotes, b)
+        }
         Mode::FenceOpen { kind, count, quotes } if b == kind.byte() => {
             Next(Mode::FenceOpen { kind, count: count.saturating_add(1), quotes })
         }
         Mode::FenceOpen { kind, count, quotes } if count >= 3 => {
             Replay(Mode::FenceInfo(FenceSpec { kind, len: count, open_quotes: quotes }))
         }
-        Mode::FenceOpen { kind: FenceChar::Backtick, count, .. } => Replay(Mode::InlineCode { opener: count }),
-        Mode::FenceOpen { .. } => Replay(Mode::Body),
+        Mode::FenceOpen { kind: FenceChar::Backtick, count, quotes } => {
+            Replay(Mode::InlineCode { opener: count, open_quotes: quotes })
+        }
+        Mode::FenceOpen { quotes, .. } => Replay(Mode::Body(quotes)),
         Mode::FenceInfo(spec) => match b {
             b'\n' => Next(fence_line_start(spec)),
-            // CommonMark §4.5 forbids backticks in backtick-fence info strings.
-            b'`' if spec.kind == FenceChar::Backtick => Next(Mode::Body),
+            // CommonMark §4.5 forbids backticks in backtick-fence info strings; skip the line so
+            // trailing backticks cannot open a phantom inline code span across lines.
+            b'`' if spec.kind == FenceChar::Backtick => Next(Mode::SkipLine),
             _ => Next(Mode::FenceInfo(spec)),
         },
         Mode::FenceLineStart { spec, seen_quotes, rel_indent, col } => match b {
             b' ' | b'\t' => {
-                let w = if b == b' ' { 1 } else { tab_width(col) };
-                let (col, rel_indent) = if seen_quotes < spec.open_quotes {
-                    (col.saturating_add(w), rel_indent.saturating_add(clamp_u8(w)))
-                } else {
-                    advance_space(col, rel_indent, *list_indent, w)
-                };
-                Next(Mode::FenceLineStart { spec, seen_quotes, rel_indent, col })
+                let w = ws_width(col, b);
+                Next(Mode::FenceLineStart {
+                    spec,
+                    seen_quotes,
+                    rel_indent: rel_indent.saturating_add(clamp_u8(w)),
+                    col: col.saturating_add(w),
+                })
             }
             b'>' if seen_quotes < spec.open_quotes && rel_indent < 4 => {
                 Next(Mode::FenceQuoteAfter { spec, seen_quotes: seen_quotes + 1, col: col.saturating_add(1) })
             }
             b'\n' if seen_quotes < spec.open_quotes => {
-                *list_indent = 0;
+                lists.pop_to(seen_quotes, 0);
                 Next(line_start())
             }
             b'\n' => Next(fence_line_start(spec)),
             _ if seen_quotes < spec.open_quotes => {
-                *list_indent = 0;
+                lists.pop_to(seen_quotes, col);
                 Replay(Mode::LineStart { col, rel_indent, quotes: seen_quotes })
             }
-            _ if col < *list_indent => {
-                *list_indent = 0;
-                Replay(Mode::LineStart { col, rel_indent: clamp_u8(col), quotes: seen_quotes })
+            _ if lists.active_indent_at(seen_quotes).is_some_and(|req| col < req) => {
+                lists.pop_to(seen_quotes, col);
+                Replay(Mode::LineStart { col, rel_indent, quotes: seen_quotes })
             }
-            _ if rel_indent < 4 && b == spec.kind.byte() => Next(Mode::FenceClose { spec, close_len: 1 }),
-            _ => Next(Mode::FenceBody(spec)),
+            _ => {
+                let eff_rel = lists.effective_rel(seen_quotes, col, rel_indent);
+                if eff_rel < 4 && b == spec.kind.byte() {
+                    Next(Mode::FenceClose { spec, close_len: 1 })
+                } else {
+                    Next(Mode::FenceBody(spec))
+                }
+            }
         },
         Mode::FenceQuoteAfter { spec, seen_quotes, col } => match b {
             b' ' => Next(Mode::FenceLineStart { spec, seen_quotes, rel_indent: 0, col: col.saturating_add(1) }),
             b'\t' => {
                 let w = tab_width(col);
-                let after = col.saturating_add(1);
-                let (new_col, rel_indent) = if seen_quotes < spec.open_quotes {
-                    (after.saturating_add(w - 1), clamp_u8(w - 1))
-                } else {
-                    advance_space(after, 0, *list_indent, w - 1)
-                };
-                Next(Mode::FenceLineStart { spec, seen_quotes, rel_indent, col: new_col })
+                Next(Mode::FenceLineStart {
+                    spec,
+                    seen_quotes,
+                    rel_indent: clamp_u8(w - 1),
+                    col: col.saturating_add(w),
+                })
             }
             _ => Replay(Mode::FenceLineStart { spec, seen_quotes, rel_indent: 0, col }),
         },
@@ -378,126 +492,191 @@ fn transition(mode: Mode, list_indent: &mut u16, b: u8) -> Step {
             _ => Next(Mode::FenceBody(spec)),
         },
         Mode::FenceBody(spec) => Next(if b == b'\n' { fence_line_start(spec) } else { Mode::FenceBody(spec) }),
-        Mode::Label { chars, content } => Next(match b {
-            b'\\' => count_label_byte(chars, b).map_or(Mode::BodyEscape, |next| Mode::LabelEscape { chars: next }),
-            b'[' => Mode::Body,
-            b']' if content == LabelContent::NonEmpty => Mode::AfterLabel,
-            b']' => Mode::Body,
+        Mode::Label { chars, content, open_quotes } => Next(match b {
+            b'\\' => count_label_byte(chars, b)
+                .map_or(Mode::BodyEscape(open_quotes), |next| Mode::LabelEscape { chars: next, open_quotes }),
+            b'[' => Mode::Body(open_quotes),
+            b']' if content == LabelContent::NonEmpty => Mode::AfterLabel { open_quotes },
+            b']' => Mode::Body(open_quotes),
             b'\n' => count_label_byte(chars, b).map_or_else(line_start, |next| Mode::LabelNewline {
                 chars: next,
                 content,
+                open_quotes,
+                seen_quotes: 0,
                 col: 0,
                 rel_indent: 0,
-                quotes: 0,
             }),
-            b' ' | b'\t' => count_label_byte(chars, b).map_or(Mode::Body, |next| Mode::Label { chars: next, content }),
-            _ => count_label_byte(chars, b)
-                .map_or(Mode::Body, |next| Mode::Label { chars: next, content: LabelContent::NonEmpty }),
-        }),
-        Mode::LabelEscape { chars } if b.is_ascii_punctuation() => Next(
-            count_label_byte(chars, b)
-                .map_or(Mode::Body, |next| Mode::Label { chars: next, content: LabelContent::NonEmpty }),
-        ),
-        Mode::LabelEscape { chars } => Replay(Mode::Label { chars, content: LabelContent::NonEmpty }),
-        Mode::LabelNewline { chars, content, col, rel_indent, quotes } => match b {
-            b' ' | b'\t' => {
-                let (col, rel_indent) = step_ws(col, rel_indent, *list_indent, b);
-                Next(Mode::LabelNewline { chars, content, col, rel_indent, quotes })
-            }
-            b'\n' => Next(line_start()),
-            b'>' if rel_indent < 4 => Next(Mode::LabelNewline {
-                chars,
+            b' ' | b'\t' => count_label_byte(chars, b).map_or(Mode::Body(open_quotes), |next| Mode::Label {
+                chars: next,
                 content,
-                col: col.saturating_add(1),
-                rel_indent: 0,
-                quotes: quotes.saturating_add(1),
+                open_quotes,
             }),
-            b'`' | b'~' if rel_indent < 4 => {
-                let kind = if b == b'`' { FenceChar::Backtick } else { FenceChar::Tilde };
-                Next(Mode::LabelLineFence { kind, count: 1, chars, quotes })
-            }
-            b'=' | b'-' if rel_indent < 4 => Next(Mode::LabelSetext { ch: b, chars: chars.saturating_add(1), content }),
-            b'#' if rel_indent < 4 => Next(Mode::LabelHash { count: 1, chars, content }),
-            _ => Replay(Mode::Label { chars, content }),
-        },
-        Mode::LabelLineFence { kind, count, chars, quotes } if b == kind.byte() => {
-            let next = count.saturating_add(1);
-            Next(if next >= 3 {
-                Mode::FenceOpen { kind, count: next, quotes }
-            } else {
-                Mode::LabelLineFence { kind, count: next, chars, quotes }
-            })
+            _ => count_label_byte(chars, b).map_or(Mode::Body(open_quotes), |next| Mode::Label {
+                chars: next,
+                content: LabelContent::NonEmpty,
+                open_quotes,
+            }),
+        }),
+        Mode::LabelEscape { chars, open_quotes } if b.is_ascii_punctuation() => {
+            Next(count_label_byte(chars, b).map_or(Mode::Body(open_quotes), |next| Mode::Label {
+                chars: next,
+                content: LabelContent::NonEmpty,
+                open_quotes,
+            }))
         }
-        Mode::LabelLineFence { count, chars, .. } => {
-            let next_chars = chars.saturating_add(count as u16);
-            Replay(if next_chars <= MAX_LABEL_CHARS {
-                Mode::Label { chars: next_chars, content: LabelContent::NonEmpty }
-            } else {
-                Mode::Body
-            })
+        Mode::LabelEscape { chars, open_quotes } => {
+            Replay(Mode::Label { chars, content: LabelContent::NonEmpty, open_quotes })
         }
-        Mode::LabelSetext { ch, chars, content } => match b {
-            x if x == ch => Next(Mode::LabelSetext { ch, chars: chars.saturating_add(1), content }),
-            b' ' | b'\t' => Next(Mode::LabelSetextTrail { chars: chars.saturating_add(1), content }),
-            b'\n' => Next(line_start()),
-            _ => Replay(if chars <= MAX_LABEL_CHARS {
-                Mode::Label { chars, content: LabelContent::NonEmpty }
-            } else {
-                Mode::Body
-            }),
-        },
-        Mode::LabelSetextTrail { chars, content } => match b {
-            b' ' | b'\t' => Next(Mode::LabelSetextTrail { chars: chars.saturating_add(1), content }),
-            b'\n' => Next(line_start()),
-            _ => Replay(if chars <= MAX_LABEL_CHARS {
-                Mode::Label { chars, content: LabelContent::NonEmpty }
-            } else {
-                Mode::Body
-            }),
-        },
-        Mode::LabelHash { count, chars, content } => match b {
-            b'#' if count < 6 => Next(Mode::LabelHash { count: count + 1, chars, content }),
-            b' ' | b'\t' => Next(Mode::SkipLine),
-            b'\n' => Next(line_start()),
-            _ => {
-                let next_chars = chars.saturating_add(u16::from(count));
-                Replay(if next_chars <= MAX_LABEL_CHARS {
-                    Mode::Label { chars: next_chars, content: LabelContent::NonEmpty }
-                } else {
-                    Mode::Body
+        Mode::LabelNewline { chars, content, open_quotes, seen_quotes, col, rel_indent } => match b {
+            b' ' | b'\t' => {
+                let w = ws_width(col, b);
+                Next(Mode::LabelNewline {
+                    chars,
+                    content,
+                    open_quotes,
+                    seen_quotes,
+                    col: col.saturating_add(w),
+                    rel_indent: rel_indent.saturating_add(clamp_u8(w)),
                 })
             }
-        },
-        Mode::AfterLabel if b == b':' => Next(Mode::AfterColon(ColonLine::SameLine)),
-        Mode::AfterLabel => Replay(Mode::Body),
-        Mode::AfterColon(line) => Next(match b {
-            b' ' | b'\t' => match line {
-                ColonLine::SameLine => Mode::AfterColon(ColonLine::SameLine),
-                ColonLine::NextLine { rel_indent } => {
-                    let w = if b == b'\t' { 4 } else { 1 };
-                    Mode::AfterColon(ColonLine::NextLine { rel_indent: rel_indent.saturating_add(w) })
-                }
-            },
-            b'\n' => match line {
-                ColonLine::SameLine => Mode::AfterColon(ColonLine::NextLine { rel_indent: 0 }),
-                ColonLine::NextLine { .. } => line_start(),
-            },
-            b'>' if matches!(line, ColonLine::NextLine { rel_indent } if rel_indent < 4) => {
-                Mode::AfterColon(ColonLine::NextLine { rel_indent: 0 })
+            b'\n' => Next(line_start()),
+            b'`' | b'~' if rel_indent < 4 => {
+                let kind = if b == b'`' { FenceChar::Backtick } else { FenceChar::Tilde };
+                Next(Mode::LabelLineFence { kind, count: 1, chars, open_quotes, seen_quotes })
             }
-            b'<' => Mode::DestAngle,
-            b if b <= 0x20 || b == 0x7f => Mode::Body,
-            _ => Mode::DestBare,
-        }),
+            _ => {
+                let ctx = ResumeCtx::Label { chars, content, open_quotes };
+                step_continuation_start(ctx, seen_quotes, col, rel_indent, b).unwrap_or(Replay(Mode::Label {
+                    chars,
+                    content,
+                    open_quotes,
+                }))
+            }
+        },
+        Mode::LabelLineFence { kind, count, chars, open_quotes, seen_quotes } if b == kind.byte() => {
+            Next(Mode::LabelLineFence { kind, count: count.saturating_add(1), chars, open_quotes, seen_quotes })
+        }
+        Mode::LabelLineFence { kind: FenceChar::Tilde, count, seen_quotes, .. } if count >= 3 => {
+            Replay(Mode::FenceInfo(FenceSpec { kind: FenceChar::Tilde, len: count, open_quotes: seen_quotes }))
+        }
+        Mode::LabelLineFence { kind: FenceChar::Backtick, count, chars, open_quotes, seen_quotes } if count >= 3 => {
+            Replay(Mode::LabelBacktickFenceInfo {
+                len: count,
+                chars: chars.saturating_add(count),
+                open_quotes,
+                seen_quotes,
+            })
+        }
+        Mode::LabelLineFence { count, chars, open_quotes, .. } => {
+            Replay(ResumeCtx::Label { chars, content: LabelContent::NonEmpty, open_quotes }.resume_after(count))
+        }
+        Mode::LabelBacktickFenceInfo { len, chars, open_quotes, seen_quotes } => match b {
+            b'\n' => Next(fence_line_start(FenceSpec { kind: FenceChar::Backtick, len, open_quotes: seen_quotes })),
+            // Backtick inside a backtick-fence info string disqualifies the fence, so this line
+            // remains part of the open link label.
+            b'`' => Next(count_label_byte(chars, b).map_or(Mode::Body(open_quotes), |next| Mode::Label {
+                chars: next,
+                content: LabelContent::NonEmpty,
+                open_quotes,
+            })),
+            _ => Next(Mode::LabelBacktickFenceInfo {
+                len,
+                chars: if is_utf8_lead(b) { chars.saturating_add(1) } else { chars },
+                open_quotes,
+                seen_quotes,
+            }),
+        },
+        Mode::ContQuoteAfter { ctx, seen_quotes, col } => match b {
+            b' ' => Next(ctx.newline_mode(seen_quotes, col.saturating_add(1), 0)),
+            b'\t' => {
+                let w = tab_width(col);
+                Next(ctx.newline_mode(seen_quotes, col.saturating_add(w), clamp_u8(w - 1)))
+            }
+            _ => Replay(ctx.newline_mode(seen_quotes, col, 0)),
+        },
+        Mode::ContInterrupt { ctx, ch, count, seen_quotes, col } => match b {
+            x if x == ch => Next(Mode::ContInterrupt {
+                ctx,
+                ch,
+                count: count.saturating_add(1),
+                seen_quotes,
+                col: col.saturating_add(1),
+            }),
+            b' ' | b'\t' if count == 1 && matches!(ch, b'-' | b'*' | b'+') => {
+                Replay(Mode::ListMarkerSpace { marker_end: col, spaces: 0, col, quotes: seen_quotes })
+            }
+            b' ' | b'\t' => Next(Mode::ContRuleTrail { ctx, ch, count }),
+            b'\n' if is_rule_or_setext_end(ch, count) => Next(line_start()),
+            _ => Replay(ctx.resume_after(u16::from(count))),
+        },
+        Mode::ContRuleTrail { ctx, ch, count } => match b {
+            b' ' | b'\t' => Next(Mode::ContRuleTrail { ctx, ch, count }),
+            x if x == ch && matches!(ch, b'-' | b'*' | b'_') => {
+                Next(Mode::ContRuleTrail { ctx, ch, count: count.saturating_add(1) })
+            }
+            b'\n' if is_rule_or_setext_end(ch, count) => Next(line_start()),
+            _ => Replay(ctx.resume_after(u16::from(count))),
+        },
+        Mode::ContHash { ctx, count } => match b {
+            b'#' if count < 6 => Next(Mode::ContHash { ctx, count: count + 1 }),
+            b' ' | b'\t' => Next(Mode::SkipLine),
+            b'\n' => Next(line_start()),
+            _ => Replay(ctx.resume_after(u16::from(count))),
+        },
+        Mode::ContOrderedOne { ctx, seen_quotes, col, delim } => match b {
+            b'.' | b')' if !delim => {
+                Next(Mode::ContOrderedOne { ctx, seen_quotes, col: col.saturating_add(1), delim: true })
+            }
+            b' ' | b'\t' if delim => {
+                Replay(Mode::ListMarkerSpace { marker_end: col, spaces: 0, col, quotes: seen_quotes })
+            }
+            _ => Replay(ctx.resume_after(1 + u16::from(delim))),
+        },
+        Mode::AfterLabel { open_quotes } if b == b':' => {
+            Next(Mode::AfterColon { line: ColonLine::SameLine, open_quotes })
+        }
+        Mode::AfterLabel { open_quotes } => Replay(Mode::Body(open_quotes)),
+        Mode::AfterColon { line, open_quotes } => match b {
+            b' ' | b'\t' => Next(match line {
+                ColonLine::SameLine => Mode::AfterColon { line: ColonLine::SameLine, open_quotes },
+                ColonLine::NextLine { rel_indent, seen_quotes } => {
+                    let w = if b == b'\t' { 4 } else { 1 };
+                    Mode::AfterColon {
+                        line: ColonLine::NextLine { rel_indent: rel_indent.saturating_add(w), seen_quotes },
+                        open_quotes,
+                    }
+                }
+            }),
+            b'\n' => Next(match line {
+                ColonLine::SameLine => {
+                    Mode::AfterColon { line: ColonLine::NextLine { rel_indent: 0, seen_quotes: 0 }, open_quotes }
+                }
+                ColonLine::NextLine { .. } => line_start(),
+            }),
+            b'>' if matches!(line, ColonLine::NextLine { rel_indent, .. } if rel_indent < 4) => {
+                let ColonLine::NextLine { rel_indent, seen_quotes } = line else { unreachable!() };
+                if seen_quotes < open_quotes {
+                    Next(Mode::AfterColon {
+                        line: ColonLine::NextLine { rel_indent: 0, seen_quotes: seen_quotes + 1 },
+                        open_quotes,
+                    })
+                } else {
+                    Replay(Mode::LineStart { col: u16::from(rel_indent), rel_indent, quotes: seen_quotes })
+                }
+            }
+            b'<' => Next(Mode::DestAngle),
+            b if b <= 0x20 || b == 0x7f => Next(Mode::Body(open_quotes)),
+            _ => Next(Mode::DestBare),
+        },
         Mode::DestBare => match b {
             b'\n' => Found(line_start()),
             b' ' | b'\t' => Next(Mode::AfterDest),
-            b if b < 0x20 || b == 0x7f => Next(Mode::Body),
+            b if b < 0x20 || b == 0x7f => Next(Mode::Body(0)),
             _ => Next(Mode::DestBare),
         },
         Mode::DestAngle => Next(match b {
             b'\n' => line_start(),
-            b'<' => Mode::Body,
+            b'<' => Mode::Body(0),
             b'\\' => Mode::DestAngleEscape,
             b'>' => Mode::DestAngleClosed,
             _ => Mode::DestAngle,
@@ -506,205 +685,81 @@ fn transition(mode: Mode, list_indent: &mut u16, b: u8) -> Step {
         Mode::DestAngleClosed => match b {
             b'\n' => Found(line_start()),
             b' ' | b'\t' => Next(Mode::AfterDest),
-            _ => Replay(Mode::Body),
+            _ => Replay(Mode::Body(0)),
         },
         Mode::AfterDest => match b {
             b' ' | b'\t' => Next(Mode::AfterDest),
             b'\n' => Found(line_start()),
-            b'"' | b'\'' | b'(' => Found(Mode::Body),
-            _ => Replay(Mode::Body),
+            b'"' | b'\'' | b'(' => Found(Mode::Body(0)),
+            _ => Replay(Mode::Body(0)),
         },
-        Mode::Body => Next(match b {
+        Mode::Body(quotes) => Next(match b {
             b'\n' => line_start(),
-            b'\\' => Mode::BodyEscape,
-            b'`' => Mode::InlineCodeOpen { ticks: 1 },
-            _ => Mode::Body,
+            b'\\' => Mode::BodyEscape(quotes),
+            b'`' => Mode::InlineCodeOpen { ticks: 1, open_quotes: quotes },
+            _ => Mode::Body(quotes),
         }),
-        Mode::BodyEscape => Next(if b == b'\n' { line_start() } else { Mode::Body }),
-        Mode::InlineCodeOpen { ticks } => Next(match b {
-            b'`' => Mode::InlineCodeOpen { ticks: ticks.saturating_add(1) },
-            b'\n' => Mode::InlineCodeNewline { opener: ticks, col: 0, rel_indent: 0, quotes: 0 },
-            _ => Mode::InlineCode { opener: ticks },
+        Mode::BodyEscape(quotes) => Next(if b == b'\n' { line_start() } else { Mode::Body(quotes) }),
+        Mode::InlineCodeOpen { ticks, open_quotes } => Next(match b {
+            b'`' => Mode::InlineCodeOpen { ticks: ticks.saturating_add(1), open_quotes },
+            b'\n' => Mode::InlineCodeNewline { opener: ticks, open_quotes, seen_quotes: 0, col: 0, rel_indent: 0 },
+            _ => Mode::InlineCode { opener: ticks, open_quotes },
         }),
-        Mode::InlineCode { opener } => Next(match b {
-            b'`' => Mode::InlineCodeClose { opener, run: 1 },
-            b'\n' => Mode::InlineCodeNewline { opener, col: 0, rel_indent: 0, quotes: 0 },
-            _ => Mode::InlineCode { opener },
+        Mode::InlineCode { opener, open_quotes } => Next(match b {
+            b'`' => Mode::InlineCodeClose { opener, run: 1, open_quotes },
+            b'\n' => Mode::InlineCodeNewline { opener, open_quotes, seen_quotes: 0, col: 0, rel_indent: 0 },
+            _ => Mode::InlineCode { opener, open_quotes },
         }),
-        Mode::InlineCodeClose { opener, run } if b == b'`' => {
-            Next(Mode::InlineCodeClose { opener, run: run.saturating_add(1) })
+        Mode::InlineCodeClose { opener, run, open_quotes } if b == b'`' => {
+            Next(Mode::InlineCodeClose { opener, run: run.saturating_add(1), open_quotes })
         }
-        Mode::InlineCodeClose { opener, run } => {
-            Replay(if run == opener { Mode::Body } else { Mode::InlineCode { opener } })
+        Mode::InlineCodeClose { opener, run, open_quotes } => {
+            Replay(if run == opener { Mode::Body(open_quotes) } else { Mode::InlineCode { opener, open_quotes } })
         }
-        Mode::InlineCodeNewline { opener, col, rel_indent, quotes } => Next(match b {
+        Mode::InlineCodeNewline { opener, open_quotes, seen_quotes, col, rel_indent } => match b {
             b' ' | b'\t' => {
-                let (col, rel_indent) = step_ws(col, rel_indent, *list_indent, b);
-                Mode::InlineCodeNewline { opener, col, rel_indent, quotes }
+                let w = ws_width(col, b);
+                Next(Mode::InlineCodeNewline {
+                    opener,
+                    open_quotes,
+                    seen_quotes,
+                    col: col.saturating_add(w),
+                    rel_indent: rel_indent.saturating_add(clamp_u8(w)),
+                })
             }
-            b'\n' => line_start(),
-            b'>' if rel_indent < 4 => Mode::InlineCodeNewline {
-                opener,
-                col: col.saturating_add(1),
-                rel_indent: 0,
-                quotes: quotes.saturating_add(1),
-            },
-            b'~' if rel_indent < 4 => Mode::InlineCodeTilde { opener, count: 1, quotes },
-            b'`' if rel_indent < 4 => Mode::InlineCodeBacktick { opener, run: 1, quotes },
-            b'`' => Mode::InlineCodeClose { opener, run: 1 },
-            _ => Mode::InlineCode { opener },
-        }),
-        Mode::InlineCodeBacktick { opener, run, quotes } if b == b'`' => {
-            Next(Mode::InlineCodeBacktick { opener, run: run.saturating_add(1), quotes })
+            b'\n' => Next(line_start()),
+            b'~' if rel_indent < 4 => Next(Mode::InlineCodeTilde { opener, count: 1, open_quotes, seen_quotes }),
+            b'`' if rel_indent < 4 => Next(Mode::InlineCodeBacktick { opener, run: 1, open_quotes, seen_quotes }),
+            b'`' => Next(Mode::InlineCodeClose { opener, run: 1, open_quotes }),
+            _ => {
+                let ctx = ResumeCtx::InlineCode { opener, open_quotes };
+                step_continuation_start(ctx, seen_quotes, col, rel_indent, b)
+                    .unwrap_or(Next(Mode::InlineCode { opener, open_quotes }))
+            }
+        },
+        Mode::InlineCodeBacktick { opener, run, open_quotes, seen_quotes } if b == b'`' => {
+            Next(Mode::InlineCodeBacktick { opener, run: run.saturating_add(1), open_quotes, seen_quotes })
         }
-        Mode::InlineCodeBacktick { opener, run, quotes } => Replay(if run == opener {
-            Mode::Body
-        } else if run >= 3 {
-            Mode::FenceInfo(FenceSpec { kind: FenceChar::Backtick, len: run, open_quotes: quotes })
+        // CommonMark §4.5: a leading run of >= 3 backticks interrupts a paragraph as a fenced code
+        // block even when it matches an unclosed inline code span's backtick count.
+        Mode::InlineCodeBacktick { opener, run, open_quotes, seen_quotes } => Replay(if run >= 3 {
+            Mode::FenceInfo(FenceSpec { kind: FenceChar::Backtick, len: run, open_quotes: seen_quotes })
+        } else if run == opener {
+            Mode::Body(open_quotes)
         } else {
-            Mode::InlineCode { opener }
+            Mode::InlineCode { opener, open_quotes }
         }),
-        Mode::InlineCodeTilde { opener, count, quotes } if b == b'~' => {
+        Mode::InlineCodeTilde { opener, count, open_quotes, seen_quotes } if b == b'~' => {
             let next = count.saturating_add(1);
             Next(if next >= 3 {
-                Mode::FenceOpen { kind: FenceChar::Tilde, count: next, quotes }
+                Mode::FenceOpen { kind: FenceChar::Tilde, count: next, quotes: seen_quotes }
             } else {
-                Mode::InlineCodeTilde { opener, count: next, quotes }
+                Mode::InlineCodeTilde { opener, count: next, open_quotes, seen_quotes }
             })
         }
-        Mode::InlineCodeTilde { opener, .. } => Replay(Mode::InlineCode { opener }),
+        Mode::InlineCodeTilde { opener, open_quotes, .. } => Replay(Mode::InlineCode { opener, open_quotes }),
         Mode::SkipLine => Next(if b == b'\n' { line_start() } else { Mode::SkipLine }),
     }
-}
-
-/// Conservative check used by the `DeepTail` fast path (which bypasses `pulldown-cmark`).
-///
-/// Rejects mid-line `]:` (for example `array[i]: v`, `{ [key]: val }`, `` `[foo]: /url` ``) using
-/// CommonMark §4.7's rule that unescaped `[` is forbidden inside a link label, while treating any
-/// arbitrary container/indent prefix (`>`, list markers, spaces, tabs) before `[` as potentially
-/// valid at deep nesting and also catching destinations arriving on the line after `[label]:\n`.
-pub(super) fn deep_tail_may_have_ref_def(bytes: &[u8], cut_start: usize, check_from: usize) -> bool {
-    if check_from > cut_start && bytes[check_from - 1] == b'\n' {
-        let mut p = check_from - 1;
-        while p > cut_start && matches!(bytes[p - 1], b' ' | b'\t' | b'\r') {
-            p -= 1;
-        }
-        if p >= cut_start + 2
-            && bytes[p - 2] == b']'
-            && bytes[p - 1] == b':'
-            && has_non_ws_before_blank_line(&bytes[check_from..])
-            && closing_bracket_starts_label(bytes, cut_start, p - 2)
-        {
-            return true;
-        }
-    }
-    let mut search = check_from;
-    while search + 1 < bytes.len() {
-        let Some(rel) = bytes[search..].windows(2).position(|w| w == b"]:") else {
-            break;
-        };
-        let close_bracket = search + rel;
-        if closing_bracket_starts_label(bytes, cut_start, close_bracket) {
-            return true;
-        }
-        search = close_bracket + 2;
-    }
-    false
-}
-
-fn has_non_ws_before_blank_line(slice: &[u8]) -> bool {
-    for &b in slice {
-        match b {
-            b' ' | b'\t' | b'\r' | b'>' => {}
-            b'\n' => return false,
-            _ => return true,
-        }
-    }
-    false
-}
-
-fn is_escaped(bytes: &[u8], floor: usize, at: usize) -> bool {
-    let mut slashes = 0usize;
-    let mut i = at;
-    while i > floor && bytes[i - 1] == b'\\' {
-        slashes += 1;
-        i -= 1;
-    }
-    slashes % 2 == 1
-}
-
-fn closing_bracket_starts_label(bytes: &[u8], floor: usize, close_bracket: usize) -> bool {
-    if is_escaped(bytes, floor, close_bracket) {
-        return false;
-    }
-    let mut i = close_bracket;
-    let mut chars = 0u16;
-    let mut content = LabelContent::Empty;
-    let mut line_content = LabelContent::NonEmpty;
-    while i > floor {
-        i -= 1;
-        let b = bytes[i];
-        if b == b'\n' {
-            if line_content == LabelContent::Empty {
-                return false;
-            }
-            line_content = LabelContent::Empty;
-            chars = chars.saturating_add(1);
-            if chars > MAX_LABEL_CHARS {
-                return false;
-            }
-            continue;
-        }
-        if b == b']' && !is_escaped(bytes, floor, i) {
-            return false;
-        }
-        if b == b'[' && !is_escaped(bytes, floor, i) {
-            if content == LabelContent::Empty {
-                return false;
-            }
-            let line_start = bytes[floor..i].iter().rposition(|&c| c == b'\n').map_or(floor, |rel| floor + rel + 1);
-            return is_deep_tail_container_prefix(&bytes[line_start..i]);
-        }
-        if is_utf8_lead(b) {
-            chars = chars.saturating_add(1);
-            if chars > MAX_LABEL_CHARS {
-                return false;
-            }
-        }
-        if !matches!(b, b' ' | b'\t' | b'\r') {
-            content = LabelContent::NonEmpty;
-            if b != b'>' {
-                line_content = LabelContent::NonEmpty;
-            }
-        }
-    }
-    // Reached `cut_start` without an unescaped `[`, `]`, or blank line; bail conservatively.
-    true
-}
-
-fn is_deep_tail_container_prefix(prefix: &[u8]) -> bool {
-    let mut i = 0usize;
-    while i < prefix.len() {
-        match prefix[i] {
-            b' ' | b'\t' | b'>' => i += 1,
-            b'-' | b'*' | b'+' if i + 1 < prefix.len() && matches!(prefix[i + 1], b' ' | b'\t') => {
-                i += 2;
-            }
-            b'0'..=b'9' => {
-                let start = i;
-                while i < prefix.len() && prefix[i].is_ascii_digit() && i - start < 9 {
-                    i += 1;
-                }
-                if i + 1 < prefix.len() && matches!(prefix[i], b'.' | b')') && matches!(prefix[i + 1], b' ' | b'\t') {
-                    i += 2;
-                } else {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
 }
 
 #[cfg(test)]

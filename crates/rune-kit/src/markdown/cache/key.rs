@@ -116,6 +116,9 @@ impl<'a> std::borrow::Borrow<dyn CacheLookup + 'a> for CacheKey {
     }
 }
 
+/// Feeds raw source bytes into `DefaultHasher` without a length prefix; `LookupKey::build` and
+/// incremental `RecentEntry` extension rely on `DefaultHasher::write` (SipHash-1-3) being
+/// chunk-invariant across arbitrary split boundaries.
 #[inline]
 pub(super) fn write_src_bytes(hasher: &mut DefaultHasher, bytes: &[u8]) {
     #[cfg(test)]
@@ -140,7 +143,7 @@ pub(super) fn finish_key_hash(
 #[inline]
 pub(super) fn prefix_spot_match(src: &[u8], prefix: &[u8]) -> bool {
     let n = prefix.len();
-    n == 0 || (src[n - 1] == prefix[n - 1] && src[0] == prefix[0] && src[n / 2] == prefix[n / 2])
+    n == 0 || (src.len() >= n && src[n - 1] == prefix[n - 1] && src[0] == prefix[0] && src[n / 2] == prefix[n / 2])
 }
 
 /// Recent cache key paired with its mid-stream `DefaultHasher` over `key.src` bytes so append-only

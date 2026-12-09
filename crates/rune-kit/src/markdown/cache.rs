@@ -6,7 +6,9 @@ use std::hash::BuildHasher;
 
 use super::*;
 
+mod deep_tail;
 mod key;
+mod lists;
 mod ref_def;
 
 #[cfg(test)]
@@ -275,7 +277,7 @@ fn can_extend_eof_deep_tail(base: &Parsed, base_len: usize, src: &str) -> Option
         return None;
     }
     let check_from = base.last_nl.map_or(cut_start, |i| (i + 1).max(cut_start));
-    if ref_def::deep_tail_may_have_ref_def(src.as_bytes(), cut_start, check_from) {
+    if deep_tail::deep_tail_may_have_ref_def(src.as_bytes(), cut_start, check_from) {
         return None;
     }
     let bytes = src.as_bytes();
@@ -703,6 +705,16 @@ fn extend_owned(
     if streaming {
         chunks.sync(cut.blocks, &blocks, &meta, &sources, &tasks, &maps);
     }
+    let eof_scan = if eof_scan.in_fence()
+        && let Some(last_cut) = cuts.last()
+        && last_cut.at > cut.at
+        && !deep_tail::tail_ends_in_open_code(&sources, &maps)
+    {
+        let scan_from = last_cut.at.min(src.len());
+        ref_def::scan_from(ref_def::ScanState::default(), &src.as_bytes()[scan_from..]).0
+    } else {
+        eof_scan
+    };
     let eof_deep_tail = if transform.is_none() { detect_eof_deep_tail(src, &blocks, &maps) } else { None };
     Some(Parsed {
         doc: (Rc::new(blocks), Rc::new(sources), Rc::new(tasks), Rc::new(starts), Rc::new(maps)),
