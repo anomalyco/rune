@@ -237,6 +237,417 @@ fn start_failure_reports_failed_state_and_recovers_on_retry() {
     assert_eq!(voice.take_events(), vec![VoiceEvent::Started]);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_fake_push_mic_serializes_stereo_chunks_without_loss_or_tearing() {
+    use std::sync::Barrier;
+
+    const THREADS: usize = 4;
+    const ITERS: usize = 250;
+    const CHUNK_FRAMES: usize = 8;
+    const FRAMES_PER_THREAD: usize = ITERS * CHUNK_FRAMES;
+    const TOTAL_FRAMES: usize = THREADS * FRAMES_PER_THREAD;
+
+    let fake = FakeVoice::new();
+    let (_voice, mut mic, _speaker) = Voice::open_fake(
+        VoiceSpec::new(48_000, 2).mic_buffer(Duration::from_secs(1)),
+        &fake,
+    )
+    .expect("open_fake succeeds");
+    assert!(mic.capacity_frames() >= TOTAL_FRAMES);
+
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::with_capacity(THREADS);
+    for tid in 0..THREADS {
+        let fake = fake.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let mut chunk = [0.0_f32; CHUNK_FRAMES * 2];
+            barrier.wait();
+            let mut written = 0_usize;
+            for iter in 0..ITERS {
+                for f in 0..CHUNK_FRAMES {
+                    let seq = iter * CHUNK_FRAMES + f;
+                    let tag = (tid * FRAMES_PER_THREAD + seq + 1) as f32;
+                    chunk[f * 2] = tag;
+                    chunk[f * 2 + 1] = -tag;
+                }
+                let n = fake.push_mic(&chunk);
+                assert_eq!(n, CHUNK_FRAMES);
+                written += n;
+            }
+            written
+        }));
+    }
+
+    let total_written: usize = handles
+        .into_iter()
+        .map(|h| h.join().expect("mic producer completed"))
+        .sum();
+    assert_eq!(total_written, TOTAL_FRAMES);
+    assert_eq!(mic.dropped_frames(), 0);
+    assert_eq!(mic.available_frames(), TOTAL_FRAMES);
+
+    let mut out = vec![0.0_f32; TOTAL_FRAMES * 2];
+    let read = mic.read(&mut out);
+    assert_eq!(read, TOTAL_FRAMES);
+    assert_eq!(mic.available_frames(), 0);
+
+    let mut next_seq = [0_usize; THREADS];
+    for chunk in out.chunks_exact(CHUNK_FRAMES * 2) {
+        let first_l = chunk[0];
+        let first_tag = first_l as usize;
+        assert_eq!(first_tag as f32, first_l, "non-integer tag {first_l}");
+        assert!((1..=TOTAL_FRAMES).contains(&first_tag));
+        let idx = first_tag - 1;
+        let tid = idx / FRAMES_PER_THREAD;
+        let seq_start = idx % FRAMES_PER_THREAD;
+        assert_eq!(
+            seq_start, next_seq[tid],
+            "out-of-order or duplicated chunk for thread {tid}"
+        );
+        for (f, pair) in chunk.chunks_exact(2).enumerate() {
+            let expected = (tid * FRAMES_PER_THREAD + seq_start + f + 1) as f32;
+            assert_eq!(pair[0], expected, "interleaved or torn left sample");
+            assert_eq!(pair[1], -expected, "interleaved or torn right sample");
+        }
+        next_seq[tid] += CHUNK_FRAMES;
+    }
+    assert_eq!(next_seq, [FRAMES_PER_THREAD; THREADS]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_fake_push_mic_overflow_and_muted_preserve_accounting() {
+    use std::sync::Barrier;
+
+    const THREADS: usize = 4;
+    const ITERS: usize = 200;
+    const CHUNK_FRAMES: usize = 24;
+    const TOTAL_SUBMITTED: usize = THREADS * ITERS * CHUNK_FRAMES;
+
+    let fake = FakeVoice::new();
+    let (voice, mut mic, _speaker) = Voice::open_fake(
+        VoiceSpec::new(8_000, 2).mic_buffer(Duration::from_millis(50)),
+        &fake,
+    )
+    .expect("open_fake succeeds");
+    let cap = mic.capacity_frames();
+
+    // Unmuted overflow contention alongside a live single consumer.
+    let barrier = Arc::new(Barrier::new(THREADS + 1));
+    let remaining = Arc::new(AtomicUsize::new(THREADS));
+    let mut handles = Vec::with_capacity(THREADS);
+    for tid in 0..THREADS {
+        let fake = fake.clone();
+        let barrier = Arc::clone(&barrier);
+        let remaining = Arc::clone(&remaining);
+        handles.push(std::thread::spawn(move || {
+            let mut chunk = [0.0_f32; CHUNK_FRAMES * 2];
+            barrier.wait();
+            for iter in 0..ITERS {
+                for f in 0..CHUNK_FRAMES {
+                    let tag = (tid * ITERS * CHUNK_FRAMES + iter * CHUNK_FRAMES + f + 1) as f32;
+                    chunk[f * 2] = tag;
+                    chunk[f * 2 + 1] = -tag;
+                }
+                let _written = fake.push_mic(&chunk);
+            }
+            remaining.fetch_sub(1, Ordering::Release);
+        }));
+    }
+
+    barrier.wait();
+    let mut read_frames = 0_usize;
+    let mut buf = [0.0_f32; 64];
+    loop {
+        let was_done = remaining.load(Ordering::Acquire) == 0;
+        assert!(mic.available_frames() <= cap);
+        let n = mic.read(&mut buf);
+        if n > 0 {
+            for pair in buf[..n * 2].chunks_exact(2) {
+                assert_eq!(pair[1], -pair[0], "torn stereo frame under overflow");
+                let tag = pair[0] as usize;
+                assert!((1..=TOTAL_SUBMITTED).contains(&tag));
+            }
+            read_frames += n;
+            continue;
+        }
+        if was_done {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    for h in handles {
+        h.join().expect("overflow producer completed");
+    }
+    assert_eq!(mic.available_frames(), 0);
+    assert_eq!(read_frames + mic.dropped_frames() as usize, TOTAL_SUBMITTED);
+
+    // Muted multi-chunk loop (> 256 samples per call) stays serialized and writes pure silence.
+    const MUTED_FRAMES: usize = 300;
+    const MUTED_ITERS: usize = 16;
+    const MUTED_SUBMITTED: usize = THREADS * MUTED_ITERS * MUTED_FRAMES;
+    let drops_before = mic.dropped_frames() as usize;
+    voice.set_muted(true);
+
+    let mute_barrier = Arc::new(Barrier::new(THREADS + 1));
+    let mute_remaining = Arc::new(AtomicUsize::new(THREADS));
+    let mut mute_handles = Vec::with_capacity(THREADS);
+    for _ in 0..THREADS {
+        let fake = fake.clone();
+        let barrier = Arc::clone(&mute_barrier);
+        let mute_remaining = Arc::clone(&mute_remaining);
+        mute_handles.push(std::thread::spawn(move || {
+            let noisy = vec![0.75_f32; MUTED_FRAMES * 2];
+            barrier.wait();
+            for _ in 0..MUTED_ITERS {
+                let _written = fake.push_mic(&noisy);
+            }
+            mute_remaining.fetch_sub(1, Ordering::Release);
+        }));
+    }
+
+    let mut muted_read = 0_usize;
+    mute_barrier.wait();
+    loop {
+        let was_done = mute_remaining.load(Ordering::Acquire) == 0;
+        let n = mic.read(&mut buf);
+        if n > 0 {
+            for &sample in &buf[..n * 2] {
+                assert_eq!(sample.to_bits(), 0.0_f32.to_bits(), "expected muted silence");
+            }
+            muted_read += n;
+            continue;
+        }
+        if was_done {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    for h in mute_handles {
+        h.join().expect("muted producer completed");
+    }
+    assert_eq!(mic.available_frames(), 0);
+    let muted_dropped = mic.dropped_frames() as usize - drops_before;
+    assert_eq!(muted_read + muted_dropped, MUTED_SUBMITTED);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_fake_drain_speaker_never_duplicates_or_double_counts() {
+    use std::sync::Barrier;
+
+    const THREADS: usize = 4;
+    const TOTAL_FRAMES: usize = 4_000;
+
+    let fake = FakeVoice::new();
+    let (_voice, _mic, mut speaker) = Voice::open_fake(
+        VoiceSpec::new(48_000, 2).speaker_buffer(Duration::from_secs(1)),
+        &fake,
+    )
+    .expect("open_fake succeeds");
+
+    let mut queued = Vec::with_capacity(TOTAL_FRAMES * 2);
+    for tag in 1..=TOTAL_FRAMES {
+        let v = tag as f32;
+        queued.push(v);
+        queued.push(-v);
+    }
+    assert_eq!(speaker.push(&queued), Ok(TOTAL_FRAMES));
+
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::with_capacity(THREADS);
+    for _ in 0..THREADS {
+        let fake = fake.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            // Odd length (7 stereo frames + 1 trailing sample) exercises trailing zero-fill too.
+            let mut buf = [0.0_f32; 15];
+            let mut tags = Vec::new();
+            let mut count = 0_usize;
+            barrier.wait();
+            loop {
+                buf.fill(999.0);
+                let n = fake.drain_speaker(&mut buf);
+                for &tail in &buf[n * 2..] {
+                    assert_eq!(tail.to_bits(), 0.0_f32.to_bits(), "tail not zero-filled");
+                }
+                if n == 0 {
+                    break;
+                }
+                for pair in buf[..n * 2].chunks_exact(2) {
+                    assert_eq!(pair[1], -pair[0], "torn stereo speaker frame");
+                    let tag = pair[0] as usize;
+                    assert_eq!(tag as f32, pair[0], "corrupted speaker tag");
+                    tags.push(tag);
+                }
+                count += n;
+            }
+            (count, tags)
+        }));
+    }
+
+    let mut seen = vec![false; TOTAL_FRAMES];
+    let mut total_drained = 0_usize;
+    for h in handles {
+        let (count, tags) = h.join().expect("speaker drainer completed");
+        total_drained += count;
+        for tag in tags {
+            assert!((1..=TOTAL_FRAMES).contains(&tag), "out-of-range tag {tag}");
+            assert!(!seen[tag - 1], "duplicate speaker frame tag {tag}");
+            seen[tag - 1] = true;
+        }
+    }
+
+    assert_eq!(total_drained, TOTAL_FRAMES);
+    assert_eq!(speaker.played_frames(), TOTAL_FRAMES as u64);
+    assert_eq!(speaker.queued_frames(), 0);
+    assert!(seen.into_iter().all(|was_seen| was_seen));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_fake_full_duplex_push_mic_and_drain_speaker_never_deadlock() {
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
+
+    const MIC_THREADS: usize = 2;
+    const MIC_ITERS: usize = 200;
+    const MIC_CHUNK: usize = 10;
+    const MIC_TOTAL: usize = MIC_THREADS * MIC_ITERS * MIC_CHUNK;
+
+    const SPK_DRAINERS: usize = 2;
+    const SPK_TOTAL: usize = 3_000;
+
+    let fake = FakeVoice::new();
+    let (voice, mut mic, mut speaker) = Voice::open_fake(
+        VoiceSpec::new(8_000, 2)
+            .mic_buffer(Duration::from_millis(50))
+            .speaker_buffer(Duration::from_millis(50)),
+        &fake,
+    )
+    .expect("open_fake succeeds");
+
+    voice.start();
+    wait_until(|| voice.state() == VoiceState::Running);
+
+    let barrier = Arc::new(Barrier::new(MIC_THREADS + SPK_DRAINERS + 2));
+    let mic_remaining = Arc::new(AtomicUsize::new(MIC_THREADS));
+    let spk_done = Arc::new(AtomicBool::new(false));
+
+    let mut mic_handles = Vec::with_capacity(MIC_THREADS);
+    for tid in 0..MIC_THREADS {
+        let fake = fake.clone();
+        let barrier = Arc::clone(&barrier);
+        let mic_remaining = Arc::clone(&mic_remaining);
+        mic_handles.push(std::thread::spawn(move || {
+            let mut chunk = [0.0_f32; MIC_CHUNK * 2];
+            barrier.wait();
+            for iter in 0..MIC_ITERS {
+                for f in 0..MIC_CHUNK {
+                    let tag = (tid * MIC_ITERS * MIC_CHUNK + iter * MIC_CHUNK + f + 1) as f32;
+                    chunk[f * 2] = tag;
+                    chunk[f * 2 + 1] = -tag;
+                }
+                let _written = fake.push_mic(&chunk);
+                let _running = fake.is_running();
+            }
+            mic_remaining.fetch_sub(1, Ordering::Release);
+        }));
+    }
+
+    let spk_writer_done = Arc::clone(&spk_done);
+    let spk_writer_barrier = Arc::clone(&barrier);
+    let spk_writer = std::thread::spawn(move || {
+        let mut next = 1_usize;
+        let mut chunk = [0.0_f32; 32];
+        spk_writer_barrier.wait();
+        while next <= SPK_TOTAL {
+            let frames = (SPK_TOTAL - next + 1).min(chunk.len() / 2);
+            for f in 0..frames {
+                let v = (next + f) as f32;
+                chunk[f * 2] = v;
+                chunk[f * 2 + 1] = -v;
+            }
+            match speaker.push(&chunk[..frames * 2]) {
+                Ok(n) => next += n,
+                Err(VoicePushError::Full) => std::thread::yield_now(),
+                Err(err) => panic!("unexpected speaker push error: {err}"),
+            }
+        }
+        spk_writer_done.store(true, Ordering::Release);
+        speaker
+    });
+
+    let mut spk_handles = Vec::with_capacity(SPK_DRAINERS);
+    for _ in 0..SPK_DRAINERS {
+        let fake = fake.clone();
+        let barrier = Arc::clone(&barrier);
+        let done = Arc::clone(&spk_done);
+        spk_handles.push(std::thread::spawn(move || {
+            let mut buf = [0.0_f32; 22];
+            let mut tags = Vec::new();
+            barrier.wait();
+            loop {
+                let was_done = done.load(Ordering::Acquire);
+                let n = fake.drain_speaker(&mut buf);
+                if n > 0 {
+                    for pair in buf[..n * 2].chunks_exact(2) {
+                        assert_eq!(pair[1], -pair[0], "torn duplex speaker frame");
+                        tags.push(pair[0] as usize);
+                    }
+                    continue;
+                }
+                if was_done {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            tags
+        }));
+    }
+
+    barrier.wait();
+    let mut mic_read = 0_usize;
+    let mut mic_buf = [0.0_f32; 40];
+    loop {
+        let was_done = mic_remaining.load(Ordering::Acquire) == 0;
+        let n = mic.read(&mut mic_buf);
+        if n > 0 {
+            for pair in mic_buf[..n * 2].chunks_exact(2) {
+                assert_eq!(pair[1], -pair[0], "torn duplex mic frame");
+            }
+            mic_read += n;
+            continue;
+        }
+        if was_done {
+            break;
+        }
+        std::thread::yield_now();
+    }
+
+    for h in mic_handles {
+        h.join().expect("duplex mic producer completed");
+    }
+    let speaker = spk_writer.join().expect("duplex speaker writer completed");
+    let mut seen = vec![false; SPK_TOTAL];
+    let mut total_spk = 0_usize;
+    for h in spk_handles {
+        for tag in h.join().expect("duplex speaker drainer completed") {
+            assert!((1..=SPK_TOTAL).contains(&tag));
+            assert!(!seen[tag - 1], "duplicate duplex speaker frame {tag}");
+            seen[tag - 1] = true;
+            total_spk += 1;
+        }
+    }
+
+    assert_eq!(mic_read + mic.dropped_frames() as usize, MIC_TOTAL);
+    assert_eq!(total_spk, SPK_TOTAL);
+    assert_eq!(speaker.played_frames(), SPK_TOTAL as u64);
+    assert!(seen.into_iter().all(|was_seen| was_seen));
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 #[test]
 fn open_returns_unsupported_on_non_apple_platforms() {
