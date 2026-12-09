@@ -257,6 +257,13 @@ fn step_time(anchor: f32, tail_steps: usize, k: usize) -> f32 {
     anchor - (tail_steps - 1 - k) as f32 * DT
 }
 
+fn warmup_batch(start: Start, anchor: f32, tail_steps: usize, budget: usize) -> Scheduled {
+    let steps = tail_steps.min(budget);
+    let rem = tail_steps - steps;
+    let t_end = anchor - rem as f32 * DT;
+    Scheduled { steps, start, anchor, tail_steps, next: SimClock { t: Some(t_end), target: Some(anchor), warmup_remaining: rem } }
+}
+
 /// Steps to run for a grid at `clock` to reach `target`, honoring `warmup_budget` per frame.
 /// New grids and backwards time jumps reset and warm up for `WARMUP_STEPS` (72 fixed 1/60 s steps =
 /// 1.2 s), emitting at most `warmup_budget` steps per frame (`6` by default, `72` when synchronous
@@ -265,13 +272,6 @@ fn step_time(anchor: f32, tail_steps: usize, k: usize) -> f32 {
 /// always settle in a single pass using the full `WARMUP_STEPS` budget and then stop. Non-finite
 /// `target` values fall back to the last finite clock time (or `0.0`) to prevent poisoning. Once
 /// settled (`warmup_remaining == 0`), hitches run at most `MAX_STEPS` and skip the rest.
-fn warmup_batch(start: Start, anchor: f32, tail_steps: usize, budget: usize) -> Scheduled {
-    let steps = tail_steps.min(budget);
-    let rem = tail_steps - steps;
-    let t_end = anchor - rem as f32 * DT;
-    Scheduled { steps, start, anchor, tail_steps, next: SimClock { t: Some(t_end), target: Some(anchor), warmup_remaining: rem } }
-}
-
 fn schedule(clock: SimClock, target: f32, frozen: bool, warmup_budget: usize) -> Scheduled {
     let target = if target.is_finite() {
         target
@@ -593,8 +593,8 @@ impl Sims {
             let r_origin = [domain.x, domain.y];
             let r_u = make_uniform(layer, p, desired_n, desired_cell, r_origin);
             if r_full.next.warmup_remaining == 0 {
-                // Replacement finishes warmup this frame: skip stepping the coarse grid and swap
-                // seamlessly inside `record()`.
+                // Replacement finishes warmup this frame: skip stepping the coarse grid and
+                // replace it inside `record()`.
                 g.phase = Phase::Idle;
                 r.phase = planned_phase(r_full, r_u);
                 let r_ext = [desired_n[0] as f32 * desired_cell, desired_n[1] as f32 * desired_cell];
