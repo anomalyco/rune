@@ -6,7 +6,7 @@ use rune_motion::NodeId;
 
 use crate::rewind::clip::Clip;
 use crate::rewind::tape::{Tape, quantize};
-use crate::runtime::{HashMap, Runtime, RuntimeCore};
+use crate::runtime::{HashMap, HashSet, Runtime, RuntimeCore};
 
 use super::format::encode_runecap;
 use super::recorder::{CaptureIdTable, CaptureRecorder, sanitize_delta_for_policy};
@@ -237,6 +237,19 @@ pub(crate) fn prepare_runecap_core(
             truncation_reasons.push(TruncationReason::RewindRingEvicted);
         }
 
+        let mut secure_local_ids: HashSet<u32> = HashSet::default();
+        for n in &semantic.nodes {
+            if n.flags.secure {
+                secure_local_ids.insert(n.id);
+            }
+        }
+        let mut secure_node_ids: HashSet<u64> = HashSet::default();
+        for n in &rt.tree.nodes {
+            if n.is_secure() {
+                secure_node_ids.insert(n.id.0);
+            }
+        }
+
         let initial_map: HashMap<u32, [i32; 5]> =
             clip.initial_quantized().iter().copied().collect();
         let el_total = clip.names.len();
@@ -245,10 +258,19 @@ pub(crate) fn prepare_runecap_core(
         let mut clip_id_to_local: HashMap<u32, u32> = HashMap::default();
         for raw_id in 0..el_cap {
             let cid = raw_id as u32;
+            let node_id = clip.node_id(cid);
+            let local_id = match node_id {
+                Some(nid) => ids.intern(nid),
+                None => ids.intern((1u64 << 62) | u64::from(cid)),
+            };
+            let is_secure = secure_local_ids.contains(&local_id)
+                || node_id.is_some_and(|nid| secure_node_ids.contains(&nid));
             let raw_name = clip.name(cid);
             let is_static = clip.is_static_name(cid);
             let (static_name, suppressed) = if raw_name.is_empty() {
                 (None, false)
+            } else if is_secure {
+                (None, true)
             } else if is_static {
                 (Some(raw_name.to_owned()), false)
             } else if opts.privacy.allows_key(raw_name) {
@@ -259,10 +281,6 @@ pub(crate) fn prepare_runecap_core(
             if suppressed {
                 omitted.unmarked_keys = omitted.unmarked_keys.saturating_add(1);
             }
-            let local_id = match clip.node_id(cid) {
-                Some(nid) => ids.intern(nid),
-                None => ids.intern((1u64 << 62) | u64::from(cid)),
-            };
             clip_id_to_local.insert(cid, local_id);
             timeline_elements.push(TimelineElement {
                 id: local_id,

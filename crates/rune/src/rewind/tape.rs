@@ -4,6 +4,8 @@
 
 use std::collections::VecDeque;
 
+use zeroize::Zeroize;
+
 use crate::runtime::HashMap;
 
 /// An element's presented state, quantized: x, y, w, h in hundredths of a point and opacity in
@@ -83,7 +85,8 @@ impl Tape {
 
     /// One element as this frame presents it, distinguishing compile-time `static_name` tags
     /// from dynamic runtime keys/paths. When `privacy_safe` is enabled (or `secure` is true),
-    /// `dynamic_name` is never invoked or stored.
+    /// `dynamic_name` is never invoked or stored. If an already-interned node transitions to
+    /// `secure`, its stored name is cleared and zeroized in place.
     #[inline]
     pub(crate) fn sample_tagged(
         &mut self,
@@ -94,7 +97,12 @@ impl Tape {
         dynamic_name: impl FnOnce() -> String,
     ) {
         let id = match self.ids.get(&node) {
-            Some(&id) => id,
+            Some(&id) => {
+                if secure {
+                    self.scrub_name(id);
+                }
+                id
+            }
             None => {
                 // Always keep secure nodes anonymous (neither dynamic keys nor static trace names).
                 if secure {
@@ -111,6 +119,27 @@ impl Tape {
             }
         };
         self.record_sample(id, q);
+    }
+
+    /// Clears and zeroizes an already-interned element's name when it transitions to secure,
+    /// even on frames where the node is not drawn or no longer carries a key or trace name.
+    #[inline]
+    pub(crate) fn scrub_node_name(&mut self, node: u64) {
+        if let Some(&id) = self.ids.get(&node) {
+            self.scrub_name(id);
+        }
+    }
+
+    fn scrub_name(&mut self, id: u32) {
+        let i = id as usize;
+        self.static_names[i] = false;
+        let slot = &mut self.names[i];
+        if !slot.is_empty() {
+            self.name_bytes = self.name_bytes.saturating_sub(slot.len());
+            slot.zeroize();
+            *slot = String::new();
+            self.omitted_dynamic_names = self.omitted_dynamic_names.saturating_add(1);
+        }
     }
 
     fn intern(&mut self, node: u64, name: String, is_static: bool) -> u32 {
