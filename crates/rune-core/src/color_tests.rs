@@ -514,3 +514,83 @@ fn extended_srgb_encode_and_decode_preserve_negative_and_wide_gamut_channels() {
     .to_p3();
     assert!((round_trip[0] - 1.0).abs() < 1e-5 && round_trip[1].abs() < 1e-5 && round_trip[2].abs() < 1e-5);
 }
+
+#[test]
+fn achromatic_oklch_and_oklab_have_exact_neutral_channels_across_hues() {
+    let hues = [0.0_f32, -0.0, 30.0, 90.0, 120.0, 180.0, 240.0, 270.0, 360.0, -45.0, 720.0];
+    let non_finite_hues = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+
+    // Pure white and pure black are bit-exact (no 1-ULP blue rounding or signed-zero drift).
+    for h in hues.into_iter().chain(non_finite_hues) {
+        for c in [0.0_f32, -0.0] {
+            let white = oklch(1.0, c, h);
+            assert_eq!(white, Color::WHITE, "oklch(1.0, {c}, {h}) drifted");
+            assert_eq!(white.b.to_bits(), 1.0_f32.to_bits());
+            assert_eq!(oklch_mapped(1.0, c, h), Color::WHITE);
+            assert_eq!(oklch_wide(1.0, c, h), Color::WHITE);
+            assert_eq!(oklcha(1.0, c, h, 0.4), Color { r: 1.0, g: 1.0, b: 1.0, a: 0.4 });
+            assert_eq!(oklcha_mapped(1.0, c, h, 0.4), Color { r: 1.0, g: 1.0, b: 1.0, a: 0.4 });
+            assert_eq!(oklcha_wide(1.0, c, h, 0.4), Color { r: 1.0, g: 1.0, b: 1.0, a: 0.4 });
+
+            for l_zero in [0.0_f32, -0.0] {
+                let black = oklch(l_zero, c, h);
+                assert_eq!(black, Color::BLACK, "oklch({l_zero}, {c}, {h}) drifted");
+                assert_eq!(
+                    [black.r.to_bits(), black.g.to_bits(), black.b.to_bits()],
+                    [0.0_f32.to_bits(); 3],
+                    "expected canonical +0.0 bits for oklch({l_zero}, {c}, {h})"
+                );
+                assert_eq!(oklch_mapped(l_zero, c, h), Color::BLACK);
+                assert_eq!(oklch_wide(l_zero, c, h), Color::BLACK);
+            }
+        }
+    }
+
+    // Neutral greys share identical r == g == b == L^3 bits across constructors and hues.
+    let lightnesses = [0.001_f32, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 0.985, 0.999];
+    for l in lightnesses {
+        let expected_y = l * l * l;
+        let expected = Color { r: expected_y, g: expected_y, b: expected_y, a: 1.0 };
+        for h in hues.into_iter().chain(non_finite_hues) {
+            let clamped = oklch(l, 0.0, h);
+            let mapped = oklch_mapped(l, 0.0, h);
+            let wide = oklch_wide(l, 0.0, h);
+            assert_eq!(clamped, expected, "oklch({l}, 0.0, {h})");
+            assert_eq!(mapped, clamped, "oklch_mapped({l}, 0.0, {h})");
+            assert_eq!(wide, clamped, "oklch_wide({l}, 0.0, {h})");
+            assert_eq!(clamped.r.to_bits(), clamped.g.to_bits());
+            assert_eq!(clamped.g.to_bits(), clamped.b.to_bits());
+        }
+    }
+
+    // Direct OKLab entry points normalize signed-zero a/b and tiny negative L underflow.
+    for (a_zero, b_zero) in [(0.0_f32, 0.0_f32), (-0.0, 0.0), (0.0, -0.0), (-0.0, -0.0)] {
+        assert_eq!(
+            Color::from_oklab([1.0, a_zero, b_zero, 0.65]),
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.65 }
+        );
+        assert_eq!(
+            Color::from_oklab_mapped([1.0, a_zero, b_zero, 0.65]),
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.65 }
+        );
+        assert_eq!(
+            Color::from_oklab_unclamped([1.0, a_zero, b_zero, 0.65]),
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.65 }
+        );
+        let mid = Color::from_oklab([0.5, a_zero, b_zero, 1.0]);
+        assert_eq!(mid, Color { r: 0.125, g: 0.125, b: 0.125, a: 1.0 });
+        assert_eq!(Color::from_oklab_mapped([0.5, a_zero, b_zero, 1.0]), mid);
+        assert_eq!(Color::from_oklab_unclamped([0.5, a_zero, b_zero, 1.0]), mid);
+        let underflow = Color::from_oklab([-1e-20, a_zero, b_zero, 1.0]);
+        assert_eq!(
+            [underflow.r.to_bits(), underflow.g.to_bits(), underflow.b.to_bits()],
+            [0.0_f32.to_bits(); 3]
+        );
+    }
+
+    // Extended-range neutral endpoints preserve exact L^3 while clamped constructors saturate.
+    assert_eq!(oklch(1.5, 0.0, 90.0), Color::WHITE);
+    assert_eq!(oklch_wide(1.5, 0.0, 90.0), Color { r: 3.375, g: 3.375, b: 3.375, a: 1.0 });
+    assert_eq!(oklch(-0.5, 0.0, 90.0), Color::BLACK);
+    assert_eq!(oklch_wide(-0.5, 0.0, 90.0), Color { r: -0.125, g: -0.125, b: -0.125, a: 1.0 });
+}
