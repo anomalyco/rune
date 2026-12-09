@@ -22,9 +22,9 @@ use crate::{
 
 /// Minimum recorded command-list high-water mark before a drop in list count
 /// can trigger `ID3D12CommandAllocator` recreation. A plain single-pass Rune
-/// frame emits ~4 lists in `wgpu-core`, so `12` avoids churning routine
-/// multi-pass frames while still catching real burst spikes.
-const LIST_SPIKE_MIN: u32 = 12;
+/// frame emits ~1-4 lists in `wgpu-core`, so `6` avoids churning routine frames
+/// while catching transient multi-pass spikes promptly.
+const LIST_SPIKE_MIN: u32 = 6;
 /// A submission must record at most `peak.lists / LIST_SHRINK_FACTOR` lists to
 /// count as cooled down after a list-count spike.
 const LIST_SHRINK_FACTOR: u32 = 2;
@@ -36,8 +36,8 @@ const COMMAND_SPIKE_MIN: u32 = 512;
 const COMMAND_SHRINK_FACTOR: u32 = 4;
 /// Consecutive cooled-down resets required before releasing and recreating a
 /// bloated `ID3D12CommandAllocator`. Prevents recreation churn on alternating
-/// busy/quiet frames while reclaiming peak driver slabs after transient bursts.
-const COOLDOWN_RESETS: u32 = 32;
+/// busy/quiet frames while reclaiming peak driver slabs promptly after bursts.
+const COOLDOWN_RESETS: u32 = 8;
 /// Scratch-buffer capacities retained across allocator recreation without churn.
 const TEMP_BARRIER_RETAIN_CAPACITY: usize = 64;
 const INTERMEDIATE_BUF_RETAIN_CAPACITY: usize = 4;

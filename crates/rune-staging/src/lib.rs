@@ -67,14 +67,14 @@ pub fn set_direct_texture_rect(direct: DirectTextureRect) {
 /// The size of a new chunk; a larger write up to `KEEP_CHUNK_MAX` gets its next power of two.
 const CHUNK: u64 = 128 * 1024;
 /// Returned normal chunks kept for reuse during active frames, by count and in bytes.
-const KEEP_CHUNKS: usize = 8;
-const KEEP_BYTES: u64 = 4 << 20;
+const KEEP_CHUNKS: usize = 3;
+const KEEP_BYTES: u64 = 1 << 20;
 const KEEP_CHUNK_MAX: u64 = KEEP_BYTES;
 /// Returned normal chunks kept warm across idle `trim_oversized` calls (smallest first), so
-/// typical frames (<= 512 KiB) reuse mapped memory with zero allocations while idle 2-4 MiB
+/// typical frames (<= 256 KiB) reuse mapped memory with zero allocations while idle 1 MiB
 /// burst chunks are released back to the OS/driver.
 const IDLE_KEEP_CHUNKS: usize = 2;
-const IDLE_KEEP_BYTES: u64 = 1 << 20;
+const IDLE_KEEP_BYTES: u64 = 512 << 10;
 const _: () = assert!(IDLE_KEEP_BYTES <= KEEP_CHUNK_MAX);
 /// Staged bytes past which a write first submits what is pending, so a caller that never
 /// flushes can't grow the chunks without bound.
@@ -429,8 +429,8 @@ impl Staging {
         !self.lock().pending.is_empty()
     }
 
-    /// Whether any recyclable oversized (> 4 MiB) staging chunks are currently in flight on the
-    /// GPU awaiting return via `map_buffer_on_submit`.
+    /// Whether any recyclable oversized (> `KEEP_CHUNK_MAX`) staging chunks are currently in
+    /// flight on the GPU awaiting return via `map_buffer_on_submit`.
     pub fn has_oversized_in_flight(&self) -> bool {
         self.oversized_in_flight.load(Ordering::Acquire) > 0
     }
@@ -488,15 +488,15 @@ impl Staging {
         s.free.clear();
     }
 
-    /// Frees retained oversized (> 4 MiB) chunks, resets the oversized pool, and trims idle
-    /// normal chunks down to `IDLE_KEEP_CHUNKS` / `IDLE_KEEP_BYTES` (2 chunks, 1 MiB total),
+    /// Frees retained oversized (> `KEEP_CHUNK_MAX`) chunks, resets the oversized pool, and trims
+    /// idle normal chunks down to `IDLE_KEEP_CHUNKS` / `IDLE_KEEP_BYTES` (2 chunks, 512 KiB total),
     /// keeping the smallest chunks warm so the next typical frame allocates nothing while
-    /// releasing 2-4 MiB burst chunks.
+    /// releasing larger burst chunks.
     pub fn trim_oversized(&self) {
         let mut s = self.lock();
         // Reset the oversized pool and invalidate in-flight oversized callbacks without running
-        // `receive()`, then drain `returned` directly so neither a stale 2-4 MiB chunk in `free`
-        // nor an earlier 2-4 MiB chunk in FIFO order inside `returned` can discard a returning
+        // `receive()`, then drain `returned` directly so neither a stale 1 MiB chunk in `free`
+        // nor an earlier 1 MiB chunk in FIFO order inside `returned` can discard a returning
         // small warm chunk. Oversized and `> IDLE_KEEP_BYTES` chunks drop immediately.
         s.step_oversized_no_receive(self, oversized::Event::Trim);
         while let Ok(mut chunk) = s.returned.try_recv() {

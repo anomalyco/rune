@@ -77,6 +77,117 @@ pub(super) fn index_in_scopes(idx: u32, scopes: &[(u32, u32)]) -> bool {
     pos < scopes.len() && scopes[pos].0 <= idx
 }
 
+/// Quiet duration after the last UI upload before `Renderer::trim_unused` demotes
+/// `Baseline::Shadow` (`128 B/instance`) to compact `Baseline::Hashes` (`24 B` / 64 instances).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const SHADOW_QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Explicit CPU tracking state for what the GPU instance buffer currently holds.
+///
+/// Active UI frames stay in [`Baseline::Shadow`] (zero block hashing per frame; exact per-instance
+/// spans and `Damage` / `arm_loop` baselines). Visible idle rest (`give_back(false)`), periodic
+/// active trims (`trim_unused`) after [`SHADOW_QUIET_AFTER`] without a UI upload, UI baseline
+/// invalidation, and non-UI uploads transition once to [`Baseline::Hashes`] (`24 B` per 64
+/// instances, `0 B` `Vec<Instance>`) so subsequent frames still skip unchanged GPU blocks.
+#[derive(Default)]
+pub(super) enum Baseline {
+    /// GPU instance buffer contents are unknown (initial, forgotten, or hidden rest).
+    #[default]
+    Empty,
+    /// Active UI frame: exact last-uploaded instances for `Damage` / `arm_loop`, zero hashing.
+    Shadow {
+        instances: Vec<Instance>,
+        held_paint: Option<u64>,
+        #[cfg(not(target_arch = "wasm32"))]
+        last_used: crate::time::Instant,
+    },
+    /// Compact per-64-instance digests of what the GPU instance buffer holds (`0 B` shadow).
+    Hashes {
+        digests: Vec<BlockDigest>,
+        gpu_len: usize,
+    },
+}
+
+impl Baseline {
+    pub(super) fn shadow(instances: Vec<Instance>, held_paint: Option<u64>) -> Self {
+        Self::Shadow {
+            instances,
+            held_paint,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_used: crate::time::now(),
+        }
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Shadow { instances, .. } => instances.capacity() * std::mem::size_of::<Instance>(),
+            Self::Hashes { digests, .. } => digests.capacity() * std::mem::size_of::<BlockDigest>(),
+        }
+    }
+
+    /// Transitions `Shadow` -> `Hashes` lazily (computing per-64-instance digests once and freeing
+    /// the `Vec<Instance>` shadow); leaves `Empty` and `Hashes` intact.
+    pub(super) fn demote_to_hashes(&mut self) -> bool {
+        if let Self::Shadow { instances, .. } = self {
+            let gpu_len = instances.len();
+            let digests = digest_all(instances);
+            *self = Self::Hashes { digests, gpu_len };
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn shadow_instances(&self) -> Option<&[Instance]> {
+        match self {
+            Self::Shadow { instances, .. } => Some(&instances[..]),
+            Self::Empty | Self::Hashes { .. } => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn shrink_digests(&mut self) {
+        if let Self::Hashes { digests, .. } = self {
+            let blocks_target = digests.len().max(16);
+            if digests.capacity() > blocks_target.saturating_mul(2) {
+                digests.shrink_to(blocks_target);
+            }
+        }
+    }
+
+    /// Demotes `Shadow` -> `Hashes` when no UI upload has touched the shadow for at least
+    /// [`SHADOW_QUIET_AFTER`], leaving active streaming or animating frames untouched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn demote_if_quiet(&mut self, now: crate::time::Instant) -> bool {
+        let quiet = matches!(
+            self,
+            Self::Shadow { last_used, .. } if now.saturating_duration_since(*last_used) >= SHADOW_QUIET_AFTER
+        );
+        quiet && self.demote_to_hashes()
+    }
+
+    pub(super) fn diff_non_ui(
+        &mut self,
+        buffer: &wgpu::Buffer,
+        promoted: &mut Vec<Instance>,
+        staging: &Staging,
+        instances: &[Instance],
+        batched: bool,
+    ) -> DiffOutcome {
+        self.demote_to_hashes();
+        let (mut digests, prev_len) = match std::mem::take(self) {
+            Self::Hashes { digests, gpu_len } => (digests, gpu_len),
+            Self::Empty => (Vec::new(), 0),
+            Self::Shadow { .. } => unreachable!(),
+        };
+        let mut res = diff_with_hashes(buffer, &mut digests, promoted, staging, instances, prev_len);
+        if !batched { res.rebatch = true; }
+        *self = Self::Hashes { digests, gpu_len: instances.len() };
+        res
+    }
+}
+
 /// Instances compared or hashed as one upload block (`64 * 128 B = 8 KiB`).
 pub(super) const BLOCK: usize = 64;
 

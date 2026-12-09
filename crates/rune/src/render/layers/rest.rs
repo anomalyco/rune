@@ -663,31 +663,32 @@ impl Renderer {
     }
 
     /// Drops retained `wgpu::ShaderModule` handles on this renderer and its device pipeline cache
-    /// (so one window resting releases device-cached shader modules while keeping all compiled
-    /// `RenderPipeline`s and layouts warm; any uncached pipeline recreates its module lazily).
-    /// On Windows DX12, also clears `wgpu-hal`'s internal `shader_cache` via the attached GPU.
+    /// (keeping compiled `RenderPipeline`s and layouts warm; uncached pipelines rebuild lazily),
+    /// and clears `wgpu-hal`'s DX12 `shader_cache` on Windows via `device` or the attached GPU.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn drop_shader_modules(&mut self) {
+    pub(in crate::render) fn drop_shader_modules_on(&mut self, device: Option<&wgpu::Device>) {
         self.shader = None;
-        if let Some(blur) = &mut self.backdrop_blur {
-            blur.drop_shader_module();
-        }
+        if let Some(blur) = &mut self.backdrop_blur { blur.drop_shader_module(); }
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
             cache.drop_shader_modules();
         }
         #[cfg(target_os = "windows")]
-        if let Some(handle) = self.gpu_handle() {
+        if let Some(device) = device {
+            Self::clear_dx12_shader_cache(device);
+        } else if let Some(handle) = self.gpu_handle() {
             handle.with(|device, _| Self::clear_dx12_shader_cache(device));
         }
+        #[cfg(not(target_os = "windows"))]
+        let _ = device;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drop_shader_modules(&mut self) { self.drop_shader_modules_on(None); }
+
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
-    /// unshown `El::cache` textures untouched for at least [`RETAINED_TRIM_GRACE_FRAMES`] frames
-    /// (removing evicted nodes from `resident`), releases dead blur/shader scratches on retained,
-    /// cached-hit, and parked targets, trims spare layer targets down to [`WARM_SPARE_BYTES`]
-    /// (4 MiB instead of draining to 0 mid-animation), prunes GPU textures for image atlas pages
-    /// emptied by `ImageAtlas::trim_unused`, clears inactive backdrop copies and any unused blur
-    /// pyramid, and trims oversized staging chunks.
+    /// expired `El::cache` textures, trims spares to [`WARM_SPARE_BYTES`], prunes emptied image
+    /// atlas textures and unused backdrops, trims staging chunks, demotes quiet UI upload shadows
+    /// to compact block hashes, and releases retained `ShaderModule`s and DX12 shader caches.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
         let stamp = self.layers.frame_stamp;
@@ -715,6 +716,8 @@ impl Renderer {
             self.drop_inactive_backdrops();
         }
         self.uploads.trim_oversized();
+        if self.uploads.trim_unused_shadow(crate::time::now()) { self.clear_damage_loop_units(); }
+        self.drop_shader_modules();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }
