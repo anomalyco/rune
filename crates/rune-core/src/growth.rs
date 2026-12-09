@@ -596,7 +596,7 @@ impl GrowTrack {
             self.v = 0.0;
             self.a = 0.0;
             self.stage = Stage::Free;
-        } else if self.at_rest(rem) {
+        } else if !self.stage.is_set() && self.at_rest(rem) {
             self.h = self.target;
             self.v = 0.0;
             self.a = 0.0;

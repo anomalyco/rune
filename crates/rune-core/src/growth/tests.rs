@@ -458,6 +458,7 @@ fn has_lift_and_ride_to_landing_keep_screen_step_under_one_point() {
     let mut prev_screen_shift = tall.h + tall.lift();
     let mut prev_step = 0.0_f32;
     let mut frames = 0;
+    let mut landed = false;
     while tall.moving() && frames < 120 {
         let was_staged = tall.staged();
         for dt in substeps(1.0 / 120.0) {
@@ -467,6 +468,7 @@ fn has_lift_and_ride_to_landing_keep_screen_step_under_one_point() {
         let step = shift - prev_screen_shift;
         assert!(step >= -1e-3, "frame {frames}: screen shift reversed by {step}");
         if was_staged && !tall.staged() {
+            landed = true;
             assert!(
                 (step - prev_step).abs() < 1.5,
                 "7,028 pt fold landed with screen-velocity jump {prev_step} -> {step}"
@@ -476,6 +478,13 @@ fn has_lift_and_ride_to_landing_keep_screen_step_under_one_point() {
         prev_screen_shift = shift;
         frames += 1;
     }
+    assert!(landed, "staged RideTo handoff must clear stage and run landing check");
+    assert!(!tall.staged(), "settled RideTo must clear stage");
     assert!(!tall.moving() && !tall.has_lift());
     assert_eq!(tall.h, 7028.0);
+    assert!(
+        (tall.restore - 6864.0).abs() < 2.0,
+        "expected ~6,864 pt handed off to restore, got {}",
+        tall.restore
+    );
 }
