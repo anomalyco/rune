@@ -292,15 +292,15 @@ impl RuntimeCore {
         let target_in_list = target_y - list_top;
 
         // If paging past the list's ends into a mounted header/footer, let mounted paging handle it.
-        let total_h = v.pad_top + v.prefix(v.keys.len());
+        let total_h = f64::from(v.pad_top) + v.prefix(v.keys.len());
         if !down && target_in_list < v.pad_top && texts.first().is_some_and(|&t| t < list_node) {
             return None;
         }
-        if down && target_in_list > total_h && texts.last().is_some_and(|&t| t > self.tree.subtree_end(list_node)) {
+        if down && f64::from(target_in_list) > total_h && texts.last().is_some_and(|&t| t > self.tree.subtree_end(list_node)) {
             return None;
         }
 
-        let mut target_row = v.row_at(target_in_list)?;
+        let mut target_row = v.row_at(f64::from(target_in_list))?;
         if let Some(cr) = cur_row && target_row == cr {
             if down && cr + 1 < v.keys.len() && self.tree.nodes[focus_node].target[3] < target_y {
                 target_row = cr + 1;
@@ -382,10 +382,10 @@ impl RuntimeCore {
                 let down = mov == CaretMove::PageDown;
                 let vp_h = self.live(&v.scroll_path)
                     .map_or(v.viewport.max(1.0), |vp| (self.tree.nodes[vp].target[3] - self.tree.nodes[vp].target[1]).max(1.0));
-                let cur_y = v.pad_top + v.prefix(cur_row) + v.height(&t.row_key) * 0.5;
-                let target_y = cur_y + if down { vp_h } else { -vp_h };
+                let cur_y = f64::from(v.pad_top) + v.prefix(cur_row) + f64::from(v.height(&t.row_key)) * 0.5;
+                let target_y = cur_y + if down { f64::from(vp_h) } else { -f64::from(vp_h) };
                 let r = v.row_at(target_y).unwrap_or(cur_row);
-                (r, Landing::PageAt { goal_x: 0.0, list_y: target_y, down }, if down { 1 } else { -1 })
+                (r, Landing::PageAt { goal_x: 0.0, list_y: target_y as f32, down }, if down { 1 } else { -1 })
             }
             CaretMove::LineStart => (cur_row, Landing::Start, 0),
             CaretMove::LineEnd => (cur_row, Landing::End, 0),
@@ -532,7 +532,7 @@ impl RuntimeCore {
             self.commit.virtuals.get(list_path).map(|v| {
                 (
                     v.scroll_path.clone(),
-                    f64::from(v.top + v.pad_top + v.prefix(row_index)),
+                    f64::from(v.top) + f64::from(v.pad_top) + v.prefix(row_index),
                     f64::from(v.height(row_key)).max(1.0),
                     f64::from(v.viewport).max(1.0),
                     v.range.contains(&row_index),

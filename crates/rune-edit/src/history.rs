@@ -547,6 +547,7 @@ impl TextEdit {
     /// Text bytes `at..at + len` become `with`, and the rest of the document `meta`.
     fn restore(&mut self, (at, len, with): (usize, usize, &str), meta: &Meta, shifts: &[TransformShift], reverse: bool) {
         self.text.replace_range(at..at + len, with);
+        self.content_rev.bump();
         self.shift_display_transforms_for_restore((at, len, with.len()), shifts, reverse);
         self.anchor = meta.anchor;
         self.focus = meta.focus;

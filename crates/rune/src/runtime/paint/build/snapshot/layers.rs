@@ -229,6 +229,8 @@ impl RuntimeCore {
             && visible
             && effective_opacity > 0.001;
         let has_cutouts = !skip_paint && paint_visible_alpha && !n.vis.cutouts.is_empty();
+        let has_linear_mask = !skip_paint && paint_visible_alpha && w > 0.0 && h > 0.0
+            && n.vis.cold.get().is_some_and(|vc| vc.mask.is_some());
         let has_continuous = continuous
             && (radii.iter().any(|&v| v > 0.0)
                 || own_round.is_some_and(|(_, cr)| cr.iter().any(|&v| v != 0.0)))
@@ -254,6 +256,9 @@ impl RuntimeCore {
             }
             if has_cutouts {
                 rec.warn("cutout", key);
+            }
+            if has_linear_mask {
+                rec.warn("mask_linear", key);
             }
             if p.blur > 0.0 && visible && effective_opacity > 0.001 {
                 rec.warn("layer_blur", key);

@@ -2,15 +2,25 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::ffi::CStr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
+use std::rc::{Rc, Weak};
 
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{DefinedClass, define_class, msg_send};
 use objc2_app_kit::{NSResponder, NSView};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSObject;
+
+use super::super::NativeViewId;
+use super::super::focus::{FocusDir, FocusInbox, PlatformFocusEvent};
+use super::focus::{is_guard_active, link_key_views_for_container};
+use super::watch::FirstResponderWatch;
+
+/// Objective-C class name for Rune's zero-size key-view exit sentinel views.
+pub(super) const TAB_STOP_CLASS_NAME: &CStr = c"RuneNativeViewTabStop";
 
 /// `NSViewWidthSizable (1 << 1) | NSViewHeightSizable (1 << 4)`.
 pub(super) const AUTORESIZE_WIDTH_HEIGHT: usize = 18;
@@ -61,18 +71,43 @@ pub(super) unsafe fn resize_subviews_to_bounds(container: &NSView) {
     }
 }
 
+pub(super) struct HostIvars {
+    pub(super) watch: Weak<RefCell<Option<FirstResponderWatch>>>,
+}
+
 define_class!(
     /// Transparent, flipped overlay host added above `CAMetalLayer`. Passes clicks on empty areas
-    /// straight through to winit's content view.
+    /// straight through to winit's content view and detaches the window KVO observer before
+    /// moving off an `NSWindow`.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[name = "RuneNativeViewHost"]
-    #[ivars = ()]
+    #[ivars = HostIvars]
     pub(super) struct HostView;
 
     impl HostView {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(viewWillMoveToWindow:))]
+        fn view_will_move_to_window(&self, new_window: *mut AnyObject) {
+            drop(catch_unwind(AssertUnwindSafe(|| {
+                if let Some(watch) = self.ivars().watch.upgrade()
+                    && let Ok(mut slot) = watch.try_borrow_mut()
+                {
+                    let keep = slot
+                        .as_ref()
+                        .is_some_and(|w| !new_window.is_null() && w.watches_ptr(new_window));
+                    if !keep {
+                        *slot = None;
+                    }
+                }
+                // SAFETY: `HostView` inherits `NSView::viewWillMoveToWindow:` on the main thread.
+                unsafe {
+                    let _: () = msg_send![super(self), viewWillMoveToWindow: new_window];
+                }
+            })));
         }
 
         #[unsafe(method(hitTest:))]
@@ -93,8 +128,77 @@ define_class!(
     }
 );
 
+pub(super) struct TabStopIvars {
+    pub(super) view_id: NativeViewId,
+    pub(super) dir: FocusDir,
+    pub(super) hit_enabled: Rc<Cell<bool>>,
+    pub(super) inbox: Rc<RefCell<Option<Weak<FocusInbox>>>>,
+}
+
+define_class!(
+    /// Zero-size, hit-test- and accessibility-transparent sentinel `NSView` linked before and
+    /// after a hosted container's key views to capture `Tab` / `Shift+Tab` exits back to Rune.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[name = "RuneNativeViewTabStop"]
+    #[ivars = TabStopIvars]
+    pub(super) struct TabStopView;
+
+    impl TabStopView {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            catch_unwind(AssertUnwindSafe(|| self.ivars().hit_enabled.get())).unwrap_or(false)
+        }
+
+        #[unsafe(method(canBecomeKeyView))]
+        fn can_become_key_view(&self) -> bool {
+            catch_unwind(AssertUnwindSafe(|| self.ivars().hit_enabled.get())).unwrap_or(false)
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            catch_unwind(AssertUnwindSafe(|| {
+                if !self.ivars().hit_enabled.get() {
+                    return false;
+                }
+                if is_guard_active() {
+                    return true;
+                }
+                let inbox = self
+                    .ivars()
+                    .inbox
+                    .borrow()
+                    .as_ref()
+                    .and_then(Weak::upgrade);
+                if let Some(inbox) = inbox {
+                    inbox.push(PlatformFocusEvent::TabbedOut {
+                        view: self.ivars().view_id,
+                        dir: self.ivars().dir,
+                    });
+                }
+                true
+            }))
+            .unwrap_or(false)
+        }
+
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: CGPoint) -> *mut AnyObject {
+            ptr::null_mut()
+        }
+
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(accessibilityIsIgnored))]
+        fn accessibility_is_ignored(&self) -> bool {
+            true
+        }
+    }
+);
+
 pub(super) struct ClipIvars {
-    pub(super) hit_enabled: Cell<bool>,
+    pub(super) hit_enabled: Rc<Cell<bool>>,
 }
 
 define_class!(
@@ -225,6 +329,7 @@ define_class!(
                             let _: () = msg_send![child, setFrame: bounds];
                         }
                     }
+                    link_key_views_for_container(self);
                 }
             }))
             .is_err()

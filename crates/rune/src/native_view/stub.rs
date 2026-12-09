@@ -8,7 +8,7 @@ pub(crate) struct Backend;
 
 impl Backend {
     #[inline]
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(_id: super::NativeViewId) -> Self {
         Self
     }
 

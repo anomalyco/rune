@@ -107,7 +107,7 @@ impl RuntimeCore {
                     let list = std::iter::successors(self.tree.nodes[j].parent, |&p| self.tree.nodes[p].parent).find(|&p| role(p) == "list").unwrap_or(j);
                     // Ordered when the list sets `list_start`, or its first item's marker is a number.
                     let ordered = self.tree.nodes[list].a11y.more.as_deref().is_some_and(|m| m.list_start.is_some())
-                        || self.tree.nodes.get(j + 1).and_then(|n| n.text.as_ref()).is_some_and(|t| { let c = t.content_str(); c.trim_end_matches('.').chars().all(|ch| ch.is_ascii_digit()) && !c.is_empty() });
+                        || self.tree.nodes.get(j + 1).filter(|n| n.input.is_none()).and_then(|n| n.text.as_ref()).is_some_and(|t| { let c = t.content_str(); c.trim_end_matches('.').chars().all(|ch| ch.is_ascii_digit()) && !c.is_empty() });
                     return Block::Item { list, item: j, ordered };
                 }
                 "cell" | "gridcell" | "columnheader" | "rowheader" => {

@@ -299,3 +299,25 @@ fn default_tx_window_flags() {
     assert!(!tx.window_maximized());
     assert_eq!(tx.window_key(), None);
 }
+
+#[test]
+fn settle_keep_scroll_lands_and_snaps_without_pinning_bottom() {
+    let mut tx = Tx::default();
+    tx.settle_keep_scroll();
+    assert_eq!(tx.commit, Commit::SettleKeepScroll);
+    assert!(tx.commit.snaps());
+    assert!(tx.commit.lands());
+    assert!(!tx.commit.pins_bottom());
+
+    // A later `instant()` in the same handler keeps `SettleKeepScroll`.
+    tx.instant();
+    assert_eq!(tx.commit, Commit::SettleKeepScroll);
+    assert!(!tx.commit.pins_bottom());
+
+    // Merging with `Animate` or `Instant` preserves `SettleKeepScroll`; merging with `Settle` upgrades to pin bottom.
+    assert_eq!(Commit::SettleKeepScroll.merge(Commit::Animate), Commit::SettleKeepScroll);
+    assert_eq!(Commit::SettleKeepScroll.merge(Commit::Instant), Commit::SettleKeepScroll);
+    assert_eq!(Commit::SettleKeepScroll.merge(Commit::SettleKeepScroll), Commit::SettleKeepScroll);
+    assert_eq!(Commit::SettleKeepScroll.merge(Commit::Settle), Commit::Settle);
+    assert_eq!(Commit::Settle.merge(Commit::SettleKeepScroll), Commit::Settle);
+}

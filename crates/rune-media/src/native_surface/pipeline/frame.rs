@@ -15,16 +15,21 @@ struct Uniforms {
     radii: [f32; 4],
     clip: [f32; 4],
     fade: [u32; 4],
-    // format (0 RGB single-plane [BGRA/Rgba16Float], 1 video YCbCr [NV12/P010], 2 full YCbCr [NV12/P010]), matrix+gamut (bit 0: 0 BT.601 / 1 BT.709|BT.2020 fallback; bit 1: 0 sRGB|BT.2020 fallback / 2 Display P3), transfer (0 sRGB->lin, 1 BT.709->lin, 2 passthrough / sRGB blend + sRGB src, 3 sRGB blend + BT.709 src), alpha
+    // format (0 RGB [BGRA/Rgba16Float], 1 NV12 video, 2 NV12 full, 3 P010 video, 4 P010 full),
+    // matrix+gamut flags (bit 0 BT.709, bit 1 Display P3, bit 2 BT.2020 matrix, bit 3 BT.2020 gamut),
+    // transfer (0/1 lin sRGB/BT.709, 2/3 srgb_blend sRGB/BT.709, 4/5 lin/srgb Linear, 6/7 lin/srgb PQ, 8/9 lin/srgb HLG),
+    // alpha.
     color: [f32; 4],
     // Exact mapping flag, source dimensions, horizontal mirror flag.
     sampling: [f32; 4],
     // `Orient`: centred upright to centred buffer coordinates.
     orient: [f32; 4],
+    // [content_edr, target_edr, src_max_pq, dst_max_pq] for PQ/HLG BT.2390 EETF tone mapping.
+    hdr: [f32; 4],
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Uniforms>() == 144);
+    assert!(std::mem::size_of::<Uniforms>() == 160);
     assert!(std::mem::offset_of!(Uniforms, viewport) == 0);
     assert!(std::mem::offset_of!(Uniforms, node) == 16);
     assert!(std::mem::offset_of!(Uniforms, image) == 32);
@@ -34,25 +39,32 @@ const _: () = {
     assert!(std::mem::offset_of!(Uniforms, color) == 96);
     assert!(std::mem::offset_of!(Uniforms, sampling) == 112);
     assert!(std::mem::offset_of!(Uniforms, orient) == 128);
+    assert!(std::mem::offset_of!(Uniforms, hdr) == 144);
 };
 
 pub(super) const UNIFORM_BYTES: usize = std::mem::size_of::<Uniforms>();
 
+#[inline]
+fn is_float_target(format: wgpu::TextureFormat) -> bool {
+    matches!(format, wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba32Float)
+}
+
 pub(super) fn color_uniform(format: Format, color: ColorInfo, srgb_blend: bool, opacity: f32) -> [f32; 4] {
-    // `video.wgsl` is intentionally left untouched here (zero `.wgsl` edits; adding exact
-    // 10-bit P010 range constants, BT.2020 matrix/gamut coefficients, unclamped HDR / PQ / HLG
-    // shading, and regenerating precompiled DXBC is tracked together with #4627).
     [
         match format {
             Format::Bgra | Format::Rgba16Float => 0.0,
-            Format::Nv12Video | Format::P010Video => 1.0,
-            Format::Nv12Full | Format::P010Full => 2.0,
+            Format::Nv12Video => 1.0,
+            Format::Nv12Full => 2.0,
+            Format::P010Video => 3.0,
+            Format::P010Full => 4.0,
         },
         match color.matrix {
             Matrix::Bt601 => 0.0,
-            Matrix::Bt709 | Matrix::Bt2020 => 1.0,
+            Matrix::Bt709 => 1.0,
+            Matrix::Bt2020 => 4.0,
         } + match color.gamut {
             ColorGamut::DisplayP3 => 2.0,
+            ColorGamut::Bt2020 => 8.0,
             _ => 0.0,
         },
         match (srgb_blend, color.transfer) {
@@ -60,11 +72,12 @@ pub(super) fn color_uniform(format: Format, color: ColorInfo, srgb_blend: bool, 
             (false, Transfer::Bt709) => 1.0,
             (true, Transfer::Srgb) => 2.0,
             (true, Transfer::Bt709) => 3.0,
-            // `video.wgsl` is intentionally left untouched here (unclamped HDR / PQ / HLG shader
-            // support and DXBC regeneration are tracked in #4627). Code `2.0` passes sRGB-gamut
-            // values through without applying an SDR decode curve (`video.wgsl` still clamps to
-            // 0..=1 until #4627).
-            (_, Transfer::Linear) => 2.0,
+            (false, Transfer::Linear) => 4.0,
+            (true, Transfer::Linear) => 5.0,
+            (false, Transfer::Pq) => 6.0,
+            (true, Transfer::Pq) => 7.0,
+            (false, Transfer::Hlg) => 8.0,
+            (true, Transfer::Hlg) => 9.0,
         },
         opacity,
     ]
@@ -191,6 +204,11 @@ impl SurfaceRenderer {
                 color: color_uniform(f.format, f.color, self.srgb_blend, d.opacity),
                 sampling: [if exact { 1.0 } else { 0.0 }, sampling_dims[0], sampling_dims[1], if mirrored { 1.0 } else { 0.0 }],
                 orient: f.orient.0.map(f32::from),
+                hdr: hdr::hdr_uniform(
+                    f.color.transfer,
+                    f.hdr_peak_nits,
+                    if !self.srgb_blend && is_float_target(self.format) { self.edr_headroom } else { 1.0 },
+                ),
             };
             let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u);
             // The same draw with a new picture keeps its uniform buffer, and its bind group too
@@ -450,6 +468,8 @@ impl SurfaceRenderer {
         if frames.is_empty() {
             return self.importer.submit_in_flight(queue, encoder, direct, Some(&self.completion));
         }
+        #[cfg(target_os = "macos")]
+        self.importer.clear_pending_wake();
         #[cfg(target_os = "windows")]
         let direct_decoded: Vec<(Arc<windows::DecodedPlanes>, u64)> = direct
             .iter()
@@ -481,11 +501,14 @@ impl SurfaceRenderer {
             // is timestamp metadata only, never a readback or wait on the video pixel path.
             encoder.on_submitted_work_done(move || {
                 let completed_at = rune_core::time::now();
+                // The video render submission has finished on the GPU, so drop imported frame
+                // references now instead of holding pooled surfaces through timestamp readback.
+                drop(direct);
+                let timings: Vec<_> = frames.into_iter().map(|(s, _imported, t)| (s, t)).collect();
                 // The renderer is gone (its device lost and replaced, or the app closing): nothing
                 // resolves the times.
                 if queue.strong_count() == 0 {
-                    drop(direct);
-                    for (s, _, mut t) in frames {
+                    for (s, mut t) in timings {
                         t.completed_at = Some(completed_at);
                         s.report(t);
                     }
@@ -516,8 +539,7 @@ impl SurfaceRenderer {
                     }
                     // The sample pair must survive both GPU submissions and CPU mapping.
                     drop(queries);
-                    drop(direct);
-                    for (s, _, mut t) in frames {
+                    for (s, mut t) in timings {
                         t.completed_at = Some(completed_at);
                         if let Some((a, b)) = times {
                             t.gpu_start_seconds = Some(a);
@@ -539,7 +561,8 @@ impl SurfaceRenderer {
         } else {
             encoder.on_submitted_work_done(move || {
                 drop(direct);
-                for (s, _, mut t) in frames {
+                let timings: Vec<_> = frames.into_iter().map(|(s, _imported, t)| (s, t)).collect();
+                for (s, mut t) in timings {
                     t.completed_at = Some(rune_core::time::now());
                     s.report(t);
                 }
@@ -618,6 +641,7 @@ mod abi_tests {
             ("color", std::mem::offset_of!(Uniforms, color)),
             ("sampling", std::mem::offset_of!(Uniforms, sampling)),
             ("orient", std::mem::offset_of!(Uniforms, orient)),
+            ("hdr", std::mem::offset_of!(Uniforms, hdr)),
         ];
         assert_eq!(members.len(), expected.len());
         for (member, &(field, offset)) in members.iter().zip(expected) {

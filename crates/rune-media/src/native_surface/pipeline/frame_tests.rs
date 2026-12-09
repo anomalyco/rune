@@ -91,7 +91,7 @@ fn uniform_cache_target_viewport_coherence_and_staging_lost_recovery() {
     assert!(!cache.update_full(full, 0));
 
     // Staging::lost() increments: target() must upload its 16 bytes, AND the next prepare()
-    // must still re-upload all 144 bytes (not treat staging_lost as synced by a partial write).
+    // must still re-upload all UNIFORM_BYTES (160) bytes (not treat staging_lost as synced by a partial write).
     assert!(cache.update_viewport(win_vp, 1), "target() must re-upload after staging.lost() grew");
     assert!(cache.update_full(full, 1), "prepare() must still resend full uniforms after staging.lost()");
     assert!(!cache.update_full(full, 1), "steady after full resend at new staging_lost");
@@ -503,23 +503,29 @@ fn rgba16float_and_linear_color_uniform_mapping() {
     assert_eq!(color_uniform(Format::Nv12Video, bt709_p3, false, 1.0), [1.0, 3.0, 1.0, 1.0]);
     assert_eq!(color_uniform(Format::Nv12Full, bt709_p3, true, 0.75), [2.0, 3.0, 3.0, 0.75]);
 
-    // Rgba16Float uses single-plane RGB format code 0.0; Transfer::Linear selects passthrough code 2.0.
-    assert_eq!(color_uniform(Format::Rgba16Float, linear_srgb, false, 1.0), [0.0, 1.0, 2.0, 1.0]);
-    assert_eq!(color_uniform(Format::Rgba16Float, linear_srgb, true, 0.25), [0.0, 1.0, 2.0, 0.25]);
+    // Rgba16Float uses single-plane RGB format code 0.0; Transfer::Linear uses 4.0 (linear) / 5.0 (srgb_blend).
+    assert_eq!(color_uniform(Format::Rgba16Float, linear_srgb, false, 1.0), [0.0, 1.0, 4.0, 1.0]);
+    assert_eq!(color_uniform(Format::Rgba16Float, linear_srgb, true, 0.25), [0.0, 1.0, 5.0, 0.25]);
     assert_eq!(color_uniform(Format::Rgba16Float, bt601_srgb, false, 1.0), [0.0, 0.0, 0.0, 1.0]);
 }
 
 #[test]
-fn p010_and_bt2020_color_uniform_mapping() {
+fn p010_bt2020_pq_and_hlg_color_uniform_mapping() {
     let bt2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 };
     let bt601_srgb = ColorInfo { matrix: Matrix::Bt601, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
     let bt2020_p3 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::DisplayP3 };
+    let pq_2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 };
+    let hlg_2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Hlg, gamut: ColorGamut::Bt2020 };
 
-    // Until video.wgsl adds 10-bit range + BT.2020 shader coefficients (#4627), P010Video/P010Full
-    // map to limited/full codes 1.0/2.0, Matrix::Bt2020 to bit 0 (1.0), and ColorGamut::Bt2020 leaves
-    // Display P3 bit 1 clear (0.0).
-    assert_eq!(color_uniform(Format::P010Video, bt2020, false, 1.0), [1.0, 1.0, 1.0, 1.0]);
-    assert_eq!(color_uniform(Format::P010Full, bt2020, true, 0.5), [2.0, 1.0, 3.0, 0.5]);
-    assert_eq!(color_uniform(Format::P010Video, bt601_srgb, false, 1.0), [1.0, 0.0, 0.0, 1.0]);
-    assert_eq!(color_uniform(Format::Nv12Video, bt2020_p3, false, 1.0), [1.0, 3.0, 1.0, 1.0]);
+    // P010Video/P010Full map to 3.0/4.0; Matrix::Bt2020 sets bit 2 (4.0); ColorGamut::Bt2020 sets bit 3 (8.0).
+    assert_eq!(color_uniform(Format::P010Video, bt2020, false, 1.0), [3.0, 12.0, 1.0, 1.0]);
+    assert_eq!(color_uniform(Format::P010Full, bt2020, true, 0.5), [4.0, 12.0, 3.0, 0.5]);
+    assert_eq!(color_uniform(Format::P010Video, bt601_srgb, false, 1.0), [3.0, 0.0, 0.0, 1.0]);
+    assert_eq!(color_uniform(Format::Nv12Video, bt2020_p3, false, 1.0), [1.0, 6.0, 1.0, 1.0]);
+
+    // PQ uses transfer codes 6.0 (linear) / 7.0 (srgb_blend); HLG uses 8.0 (linear) / 9.0 (srgb_blend).
+    assert_eq!(color_uniform(Format::P010Video, pq_2020, false, 1.0), [3.0, 12.0, 6.0, 1.0]);
+    assert_eq!(color_uniform(Format::P010Video, pq_2020, true, 1.0), [3.0, 12.0, 7.0, 1.0]);
+    assert_eq!(color_uniform(Format::P010Video, hlg_2020, false, 0.5), [3.0, 12.0, 8.0, 0.5]);
+    assert_eq!(color_uniform(Format::P010Full, hlg_2020, true, 0.5), [4.0, 12.0, 9.0, 0.5]);
 }

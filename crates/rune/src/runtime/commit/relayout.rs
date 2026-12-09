@@ -319,7 +319,7 @@ impl Measurement<'_> {
             let scroll = self.path_ids.get(&v.scroll_path).and_then(|id| self.scrolls.get(id));
             let sticky = || self.nodes.iter().find(|n| n.path == v.scroll_path).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
             let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
-            let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset as f32) } else { scroll.map_or(0.0, |s| s.offset as f32) };
+            let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset) } else { scroll.map_or(0.0, |s| s.offset) };
             let (offset, pinned) = v.locate(raw, held);
             v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset.min(v.max_offset()), |_| true) };
         }
@@ -344,7 +344,7 @@ impl Measurement<'_> {
     pub(super) fn windows_move(&self) -> bool {
         self.virtuals.values().any(|v| {
             self.path_ids.get(&v.scroll_path).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
-                let (offset, pinned) = if v.horizontal { v.at(s.x.offset as f32, false) } else { v.at(s.offset as f32, s.pinned()) };
+                let (offset, pinned) = if v.horizontal { v.at(s.x.offset, false) } else { v.at(s.offset, s.pinned()) };
                 v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
             })
         }) || self.virtual_items.iter().any(|(path, c)| c.wants_window(path, self.focused))
@@ -652,7 +652,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
         let mut layout = text.layout_for_spec(&spec.as_text_input(scale, false), scale, col_w_px, line_alignment(spec));
         let mut elided = None;
         let col_w_unslacked = crate::text::ColumnLayout::column_width_for(Some(w * scale), cols, scale).unwrap_or(0.0);
-        if let Some((cut, e)) = clamped(text, spec, scale, col_w_unslacked, &layout) {
+        if let Some((cut, e)) = clamped(text, spec, spec.content_str(), scale, col_w_unslacked, &layout) {
             (layout, elided) = (cut, Some(e));
         }
         let col_h = (cols.column_policy() == crate::text::ColumnPolicy::Sequential && n.local.h > 0.0)
@@ -670,7 +670,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
         return;
     }
     if !live && text.has_measurer() {
-        let input = spec.as_text_input(scale, is_input);
+        let input = spec.as_text_input_with(n.input.as_deref(), scale);
         let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
         let pw = super::text_layout::plain_wrap(spec);
         if let Some(custom) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
@@ -685,7 +685,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     let mut layout = if live {
         text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))
     } else {
-        match text.layout_text(&spec.as_text_input(scale, is_input), is_input, scale, wrap, line_alignment(spec), n.text_layout.as_ref()) {
+        match text.layout_text(&spec.as_text_input_with(n.input.as_deref(), scale), is_input, scale, wrap, line_alignment(spec), n.text_layout.as_ref()) {
             TextLayout::Single(l) => l,
             TextLayout::Columns(c) => {
                 n.text_layout = Some(TextLayout::Columns(c));
@@ -710,11 +710,12 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     };
     let mut elided = None;
     let trunc_w = layout.get(0).map_or(layout.full_width(), |l| l.metrics().indent + l.metrics().advance);
+    let content = spec.display_str(n.input.as_deref());
     if spec.truncate && trunc_w > w * scale + 0.5 {
-        if let Some((cut, e)) = truncated(text, spec, scale, w * scale) {
+        if let Some((cut, e)) = truncated(text, spec, content, scale, w * scale) {
             (layout, elided) = (cut, Some(e));
         }
-    } else if let Some((cut, e)) = clamped(text, spec, scale, w * scale, &layout) {
+    } else if let Some((cut, e)) = clamped(text, spec, content, scale, w * scale, &layout) {
         (layout, elided) = (cut, Some(e));
     }
     n.text_layout = Some(TextLayout::Single(layout));

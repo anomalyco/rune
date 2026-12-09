@@ -40,7 +40,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 use macos as backend;
 #[cfg(any(target_os = "windows", test))]
-mod nv12;
+pub(crate) mod nv12;
 #[cfg(any(target_os = "windows", test))]
 mod pcm;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

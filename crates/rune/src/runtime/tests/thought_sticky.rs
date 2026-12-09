@@ -249,7 +249,7 @@ fn check_section_collapse(shape: CollapseShape) {
         if rt.motion.grows[&rt.tree.nodes[a].id].shutting_fold() { closing_frames += 1; }
         let section_bottom = if matches!(shape, CollapseShape::VirtualSections) {
             let v = &rt.commit.virtuals[&rt.tree.nodes[p].path];
-            rt.scroll.sticky_frame[p][2] - 2.0 * v.before + v.section_end(0).unwrap()
+            (f64::from(rt.scroll.sticky_frame[p][2]) - 2.0 * f64::from(v.before) + v.section_end(0).unwrap()) as f32
         } else {
             rt.scroll.sticky_frame[p][3]
         };

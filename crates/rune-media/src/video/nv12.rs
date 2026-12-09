@@ -1,10 +1,14 @@
 //! Pure-Rust NV12/P010/BGRA/Rgba16Float to upright sRGB RGBA8 conversion for video thumbnails.
 //!
 //! Colour equations (8-bit NV12 and 10-bit left-aligned P010 limited/full range,
-//! BT.601/BT.709/BT.2020 NCL matrix, sRGB/BT.709/Linear transfer, sRGB/Display P3/BT.2020 gamut)
-//! match `native_surface::nv12_reference` / `p010_reference`.
+//! BT.601/BT.709/BT.2020 NCL matrix, sRGB/BT.709/Linear/PQ/HLG transfer, sRGB/Display P3/BT.2020
+//! gamut) match `native_surface::nv12_reference` / `p010_reference` (with PQ and HLG tone-mapped
+//! to SDR via ITU-R BT.2390 at `DEFAULT_HDR_PEAK_NITS`, matching `video.wgsl` on SDR targets).
 
-use crate::native_surface::{ByteFrame, ColorGamut, Format, Orient, Transfer, gamut_to_linear_srgb, matrix_kr_kb};
+use crate::native_surface::{
+    ByteFrame, ColorGamut, DEFAULT_HDR_PEAK_NITS, Format, Orient, Transfer, gamut_to_linear_srgb,
+    hlg_to_linear_edr_rgb, matrix_kr_kb, tone_map_bt2390,
+};
 use std::sync::LazyLock;
 
 const LUT_STEPS: usize = 4096;
@@ -42,11 +46,28 @@ fn encode_channel(v: f32, transfer: Transfer, lut: &[u8; LUT_STEPS + 1]) -> u8 {
         Transfer::Srgb => (x * 255.0).round() as u8,
         Transfer::Bt709 => lut[(x * LUT_STEPS as f32).round() as usize],
         Transfer::Linear => (rune_core::color::srgb_encode(x).clamp(0.0, 1.0) * 255.0).round() as u8,
+        Transfer::Pq | Transfer::Hlg => {
+            let lin = crate::native_surface::linear(x, transfer);
+            let mapped = tone_map_bt2390([lin; 3], DEFAULT_HDR_PEAK_NITS, 1.0)[0];
+            (rune_core::color::srgb_encode(mapped.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round() as u8
+        }
     }
 }
 
 #[inline]
 fn encode_rgb(rgb: [f32; 3], transfer: Transfer, gamut: ColorGamut, lut: &[u8; LUT_STEPS + 1]) -> [u8; 3] {
+    if matches!(transfer, Transfer::Pq | Transfer::Hlg) {
+        let clamped = rgb.map(|c| c.clamp(0.0, 1.0));
+        let lin = match transfer {
+            Transfer::Pq => clamped.map(|c| crate::native_surface::linear(c, Transfer::Pq)),
+            Transfer::Hlg => hlg_to_linear_edr_rgb(clamped, gamut),
+            _ => unreachable!(),
+        };
+        let mapped = tone_map_bt2390(lin, DEFAULT_HDR_PEAK_NITS, 1.0);
+        let srgb_lin = gamut_to_linear_srgb(mapped, gamut);
+        return srgb_lin
+            .map(|c| (rune_core::color::srgb_encode(c.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
     if gamut == ColorGamut::Srgb {
         return [
             encode_channel(rgb[0], transfer, lut),
@@ -54,7 +75,11 @@ fn encode_rgb(rgb: [f32; 3], transfer: Transfer, gamut: ColorGamut, lut: &[u8; L
             encode_channel(rgb[2], transfer, lut),
         ];
     }
-    let lin = rgb.map(|c| crate::native_surface::linear(c.clamp(0.0, 1.0), transfer));
+    let lin = if transfer == Transfer::Linear {
+        rgb
+    } else {
+        rgb.map(|c| crate::native_surface::linear(c.clamp(0.0, 1.0), transfer))
+    };
     let srgb_lin = gamut_to_linear_srgb(lin, gamut);
     srgb_lin.map(|c| (rune_core::color::srgb_encode(c.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round() as u8)
 }

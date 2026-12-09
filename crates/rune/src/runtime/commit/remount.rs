@@ -113,7 +113,7 @@ impl Measurement<'_> {
             let sticky = self.nodes[scroll_idx].scroll.unwrap().stick_bottom;
             let old_scroll = self.scrolls.get(&scroll_id);
             let held = !horizontal && sticky && old_scroll.map_or(true, |s| s.pinned());
-            let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset as f32) } else { old_scroll.map_or(0.0, |s| s.offset as f32) };
+            let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
             v.viewport = if horizontal { self.nodes[scroll_idx].local.w } else { self.nodes[scroll_idx].local.h };
             let (mut offset, pinned) = v.locate(offset, held);
             v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset, |_| true) };
@@ -163,7 +163,7 @@ impl Measurement<'_> {
                 .then(|| self.memo.flattened_lists.get(&rows.id.get()))
                 .flatten()
                 .map(|f| (rows.id.get(), f.inherited, f.hover_within.clone()));
-            let pinned_top = v.pinned_header.map_or(0.0, |h| v.pad_top + v.prefix(h));
+            let pinned_top = v.pinned_header.map_or(0.0, |h| (f64::from(v.pad_top) + v.prefix(h)) as f32);
             plans.push(Plan::List(ListPlan {
                 path: path.clone(),
                 old_list_idx,

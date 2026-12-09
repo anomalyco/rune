@@ -91,7 +91,7 @@ impl Host {
         if retry_at.is_some() { crate::marks::mark("gpu.window.retry"); }
         let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else { *job = GpuJob::Failed; return };
         let slot = Arc::new(Mutex::new(None));
-        let (out, handle, srgb, wide_color, vsync, size) = (slot.clone(), self.native_handle.clone(), self.app.rt().srgb_blend(), self.wide_color, self.vsync, (w.config.width, w.config.height));
+        let (out, handle, srgb, wide_color, wide_color_blend, vsync, size) = (slot.clone(), self.native_handle.clone(), self.app.rt().srgb_blend(), self.wide_color, self.wide_color_blend, self.vsync, (w.config.width, w.config.height));
         // What the window draws, for the GPU thread's first frame of its own (`warm_frame`): each CPU
         // frame until then replaces it.
         let latest = Arc::new(Mutex::new(warm_instances(&self.app.rt().instances)));
@@ -100,7 +100,7 @@ impl Host {
         let hwnd = hwnd as isize;
         let spawned = std::thread::Builder::new().name("rune-gpu-window".into()).spawn(move || {
             if below { lower_priority(); }
-            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, vsync, features, &instances, defer_software, from_software_deferred));
+            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, wide_color_blend, vsync, features, &instances, defer_software, from_software_deferred));
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
             handle.send(WakeEvent::GpuReady);
         });
@@ -166,8 +166,11 @@ impl Host {
         }
         self.meter.configured();
         if is_wide_color_config(&config) {
-            self.app.rt_mut().set_srgb_blend(false);
-            renderer.set_srgb_blend(false);
+            let effective = effective_srgb_blend_for_config(&config, self.app.rt().srgb_blend());
+            if self.wide_color_blend == crate::WideColorBlend::Linear || !effective {
+                self.app.rt_mut().set_srgb_blend(false);
+                renderer.set_srgb_blend(false);
+            }
         }
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
             if !reblend_core(&surface, &gpu, &mut config, &mut renderer, &mut w.alpha, self.app.rt_mut(), Some(&mut self.meter)) {
@@ -249,6 +252,9 @@ impl Host {
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
             let Some(surface) = l.surface.as_ref() else { return };
             let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.app.rt_mut(), Some(&mut self.meter));
+            if ok && is_wide_color_config(&l.config) {
+                self.wide_color_blend = if self.app.rt().srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear };
+            }
             l.native.slot.reconfigured(ok);
             if !ok {
                 l.surface_ok = false;
@@ -300,6 +306,7 @@ impl Host {
             let rt = self.app.rt_mut();
             renderer.set_fade_stops(rt.fade_stops());
             renderer.set_element_shaders(rt.element_shaders());
+            renderer.set_layer_masks(rt.layer_masks());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             renderer.draw(&mut enc, &view, rt.clear_color());
         }

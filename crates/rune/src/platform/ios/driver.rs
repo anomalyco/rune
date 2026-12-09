@@ -98,6 +98,8 @@ pub(super) trait IosApp {
     fn drain_background_remote_notifications(&mut self);
     fn take_haptics(&mut self) -> Vec<Haptic>;
     fn native_view_draws(&self) -> (&[crate::NativeViewDraw], f32);
+    fn take_native_view_focus_command(&mut self) -> Option<crate::native_view::focus::ResponderCommand>;
+    fn apply_native_view_focus_events(&mut self, events: Vec<crate::native_view::focus::PlatformFocusEvent>) -> bool;
     #[cfg(feature = "accessibility")]
     fn runtime_core_mut(&mut self) -> Option<(&mut RuntimeCore, &str)>;
     #[cfg(feature = "accessibility")]
@@ -122,6 +124,7 @@ pub(super) struct BoxedApp<S: 'static> {
     shared: Arc<Shared<S>>,
     color_scheme: ColorScheme,
     wide_color: bool,
+    wide_color_blend: crate::WideColorBlend,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
@@ -157,6 +160,7 @@ impl<S: 'static> BoxedApp<S> {
         let remote_notifications = RemoteNotificationHost::from_app(&mut app);
         let color_scheme = app.color_scheme;
         let wide_color = app.wide_color;
+        let wide_color_blend = app.wide_color_blend;
         let compositor = app.compositor.take();
         let on_window = app.on_window.take();
         let on_window_released = app.on_window_released.take();
@@ -179,6 +183,7 @@ impl<S: 'static> BoxedApp<S> {
             shared,
             color_scheme,
             wide_color,
+            wide_color_blend,
             compositor,
             on_window,
             on_window_released,
@@ -298,6 +303,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
                 wake,
                 Some(pending.runtime_config),
                 self.wide_color,
+                self.wide_color_blend,
             )
         }?
         .with_system_clipboard();
@@ -642,6 +648,18 @@ impl<S: 'static> IosApp for BoxedApp<S> {
 
     fn native_view_draws(&self) -> (&[crate::NativeViewDraw], f32) {
         self.host.as_ref().map_or((&[], 1.0), |h| crate::native_view::present_draws(h.runtime().core()))
+    }
+
+    fn take_native_view_focus_command(&mut self) -> Option<crate::native_view::focus::ResponderCommand> {
+        self.host.as_mut()?.runtime_mut().core_mut().take_native_view_focus_command()
+    }
+
+    fn apply_native_view_focus_events(&mut self, events: Vec<crate::native_view::focus::PlatformFocusEvent>) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return false;
+        };
+        let (core, mut app) = host.runtime_mut().split_mut();
+        core.apply_native_view_focus_events(&mut app, events)
     }
 
     #[cfg(feature = "accessibility")]

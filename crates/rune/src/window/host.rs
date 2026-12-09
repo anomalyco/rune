@@ -98,8 +98,10 @@ pub(in crate::window) struct Host {
     pub(in crate::window) aspect_ratio: Option<(f32, f32)>,
     /// Optional macOS swap-chain frame latency (`App::frame_latency`).
     pub(in crate::window) frame_latency: Option<u32>,
-    /// Opt-in wide-color extended-range linear sRGB surface (`App::wide_color`).
+    /// Opt-in wide-color extended-range sRGB surface (`App::wide_color`).
     pub(in crate::window) wide_color: bool,
+    /// Blending transfer space for wide-color surfaces (`App::wide_color_blend`).
+    pub(in crate::window) wide_color_blend: crate::WideColorBlend,
     /// Swap-chain vsync on desktop platforms (`App::vsync`, default `true`).
     pub(in crate::window) vsync: bool,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.

@@ -649,4 +649,71 @@ impl El {
         self.set_clip([left, top, right, bottom].map(|w| -w.clamp(0.0, 65504.0)));
         self
     }
+
+    /// Multiplies this element and its entire subtree's premultiplied alpha by a linear gradient
+    /// evaluated over the element's laid-out box.
+    ///
+    /// `angle` is in radians following CSS convention (matching [`Self::linear_gradient`]): `0.0`
+    /// runs bottom-to-top, `FRAC_PI_2` runs left-to-right, and `PI` runs top-to-bottom. Mirrors
+    /// horizontally in right-to-left containers. `stops` are up to 16 `(position, alpha)` pairs in
+    /// `0.0..=1.0` (sorted stably so coincident positions form hard steps). `NaN` stops are skipped,
+    /// infinite positions/alphas clamp to `0.0..=1.0`, and a non-finite `angle`, empty stop list,
+    /// or uniformly opaque (`1.0`) mask is a zero-cost no-op that clears any previous mask without
+    /// allocating an offscreen layer.
+    pub fn mask_linear(mut self, angle: f32, stops: impl AsRef<[(f32, f32)]>) -> Self {
+        self.set_mask_linear(angle, stops);
+        self
+    }
+
+    /// [`El::mask_linear`] in place.
+    pub fn set_mask_linear(&mut self, angle: f32, stops: impl AsRef<[(f32, f32)]>) -> &mut Self {
+        let mask = normalize_alpha_mask_stops(angle, stops.as_ref()).map(Box::new);
+        if mask.is_some() || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().mask = mask;
+        }
+        self
+    }
+
+    /// Fades this element and its subtree horizontally at the start and end edges using normalized
+    /// box fractions in `0.0..=1.0` (e.g. `.mask_fade_x(0.1, 0.1)` for a carousel row). Mirrors in
+    /// right-to-left containers; zero/negative/NaN widths on both sides are a zero-cost no-op.
+    pub fn mask_fade_x(self, start: f32, end: f32) -> Self {
+        match edge_fade_stops(start, end) {
+            Some((stops, len)) => self.mask_linear(std::f32::consts::FRAC_PI_2, &stops[..len]),
+            None => self.clear_mask(),
+        }
+    }
+
+    /// Fades this element and its subtree vertically at the top and bottom edges using normalized
+    /// box fractions in `0.0..=1.0`. Zero/negative/NaN widths on both sides are a zero-cost no-op.
+    pub fn mask_fade_y(self, top: f32, bottom: f32) -> Self {
+        match edge_fade_stops(top, bottom) {
+            Some((stops, len)) => self.mask_linear(std::f32::consts::PI, &stops[..len]),
+            None => self.clear_mask(),
+        }
+    }
+
+    /// Removes any linear alpha mask set by [`Self::mask_linear`], [`Self::mask_fade_x`], or
+    /// [`Self::mask_fade_y`]. No-op without cold allocation when no mask is set.
+    pub fn clear_mask(mut self) -> Self {
+        if let Some(cold) = self.vis.cold.get_mut_if_some() {
+            cold.mask = None;
+        }
+        self
+    }
+
+    /// Applies this element's soft clip fade ramps ([`Self::clip_fade`], [`Self::clip_fade_linear`])
+    /// only while a descendant in its subtree is animating `prop::OFFSET` or `prop::PRESENCE`,
+    /// falling back to a hard rectangular clip at rest.
+    #[doc(hidden)]
+    pub fn clip_fade_while_moving(mut self) -> Self {
+        if self.vis.clip_to_content
+            && let Some(viewport) = self.children.first_mut()
+        {
+            viewport.vis.cold_mut().clip_fade_while_moving = true;
+        } else {
+            self.vis.cold_mut().clip_fade_while_moving = true;
+        }
+        self
+    }
 }

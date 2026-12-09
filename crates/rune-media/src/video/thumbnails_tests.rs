@@ -606,6 +606,9 @@ fn reference_wgsl_convert(y_u8: u8, cb_u8: u8, cr_u8: u8, format: Format, color:
             Transfer::Linear => {
                 if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
             }
+            Transfer::Pq | Transfer::Hlg => rune_core::color::srgb_encode(
+                crate::native_surface::tone_map_bt2390([crate::native_surface::linear(x, color.transfer); 3], crate::native_surface::DEFAULT_HDR_PEAK_NITS, 1.0)[0].clamp(0.0, 1.0),
+            ),
         };
         (out.clamp(0.0, 1.0) * 255.0).round() as u8
     };

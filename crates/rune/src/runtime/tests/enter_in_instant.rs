@@ -251,3 +251,93 @@ fn enter_in_instant_respects_reduced_motion_instant_changes_delay_and_default_tr
     let bare_op = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("bare")).unwrap().opacity;
     assert!(bare_op < 0.5, "default Transition::opacity plays with bare enter_in_instant: {bare_op}");
 }
+
+#[test]
+fn settle_keep_scroll_lands_enter_in_instant_and_preserves_scrolled_up_virtual_anchor() {
+    #[derive(Default)]
+    struct Tabs {
+        tab: usize,
+        open_thought: bool,
+    }
+
+    fn tabs_view(s: &Tabs, _: &mut Cx<Tabs>) -> El {
+        let id = s.tab;
+        let open_thought = s.open_thought;
+        let stack = col()
+            .key(format!("list-{id}"))
+            .w_full()
+            .growth(crate::GrowthSpec::default())
+            .virtual_rows(
+                80,
+                40.0,
+                move |_: &Tabs, i| format!("r-{id}-{i}").into(),
+                move |_: &Tabs, i| {
+                    let mut row = col().w_full().h(40.0).fill(Color::WHITE);
+                    if open_thought && i == 20 {
+                        row = row.child(
+                            el().key(format!("thought-{id}"))
+                                .size(120.0, 20.0)
+                                .fill(Color::WHITE)
+                                .transition(Transition::scale(0.9).combined(Transition::opacity()))
+                                .enter_in_instant(),
+                        );
+                    }
+                    row
+                },
+            );
+        col()
+            .key(format!("scroll-{id}"))
+            .size(300.0, 200.0)
+            .scroll(crate::ScrollSpec { stick_bottom: true })
+            .child(stack)
+    }
+
+    let mut rt = Runtime::new(Tabs::default(), tabs_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // Tab 0 starts pinned to bottom; scroll Tab 0 mid-history so row 20 sits at y = 32 pt.
+    rt.update(|_, tx| tx.scroll_key_to("r-0-20", 32.0));
+    rt.frame(1.0 / 120.0);
+    let y_before = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r-0-20")).unwrap().rect[1];
+    assert!((y_before - 32.0).abs() <= 0.5, "anchored at 32 pt before switch: {y_before}");
+
+    // 1. In-place `tx.settle_keep_scroll()` on the scrolled-up `stick_bottom` viewport lands an
+    // `.enter_in_instant()` child immediately without re-pinning `scroll-0` to `r-0-79`.
+    rt.update(|s, tx| {
+        s.open_thought = true;
+        tx.settle_keep_scroll();
+    });
+    rt.frame(1.0 / 120.0);
+    let thought = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("thought-0")).expect("thought-0 mounted in place");
+    assert_eq!(thought.opacity, 1.0);
+    assert!((thought.scale - 1.0).abs() < 1e-4);
+    let y_inplace = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r-0-20")).unwrap().rect[1];
+    assert!((y_inplace - y_before).abs() <= 0.5, "in-place settle_keep_scroll kept scrolled-up anchor: {y_before} -> {y_inplace}");
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("r-0-79")), "must not re-pin to tail");
+    assert!(!rt.animating);
+
+    // Reset `open_thought` and switch to Tab 1 (pinned to bottom via `tx.settle()`).
+    rt.update(|s, tx| {
+        s.open_thought = false;
+        s.tab = 1;
+        tx.settle();
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("r-1-79")), "tab 1 pinned at bottom");
+
+    // 2. Return to scrolled-up Tab 0 with `tx.settle_keep_scroll()` + `tx.scroll_key_to("r-0-20", 32.0)`
+    // while mounting `.enter_in_instant()` (`thought-0`).
+    rt.update(|s, tx| {
+        s.tab = 0;
+        s.open_thought = true;
+        tx.settle_keep_scroll();
+        tx.scroll_key_to("r-0-20", 32.0);
+    });
+    rt.frame(1.0 / 120.0);
+
+    let thought = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("thought-0")).expect("thought-0 mounted");
+    assert_eq!(thought.opacity, 1.0, "settle_keep_scroll must land enter_in_instant opacity immediately");
+    assert!((thought.scale - 1.0).abs() < 1e-4, "settle_keep_scroll must land enter_in_instant scale immediately");
+    let y_after = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r-0-20")).unwrap().rect[1];
+    assert!((y_after - y_before).abs() <= 0.5, "held row stayed within <= 0.5 px: {y_before} -> {y_after}");
+    assert!(!rt.animating, "zero post-switch animation frames (sources={:#x})", rt.motion.anim_sources);
+}

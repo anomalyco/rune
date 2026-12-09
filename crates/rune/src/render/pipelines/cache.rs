@@ -264,6 +264,14 @@ pub(crate) struct DamageBlitBase {
     pub module: wgpu::ShaderModule,
 }
 
+/// Immutable bind-group layout, pipeline layout, and shader for `pass::blit::BackdropBlit`.
+#[derive(Clone)]
+pub(crate) struct BackdropBlitBase {
+    pub layout: wgpu::BindGroupLayout,
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub module: wgpu::ShaderModule,
+}
+
 /// Immutable pipeline layout and shader for `damaged::Clear`.
 #[derive(Clone)]
 pub(crate) struct DamageClearBase {
@@ -321,6 +329,8 @@ struct Store {
     backdrop_blur_base: BoundedList<(wgpu::TextureFormat, bool), BackdropBlurBase>,
     backdrop_composite_base: BoundedList<(UberKey, bool), BackdropCompositeBase>,
     backdrop_composite_pipelines: BoundedList<(UberKey, wgpu::TextureFormat, bool), BackdropCompositePipelines>,
+    backdrop_blit_base: Option<BackdropBlitBase>,
+    backdrop_blit: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners_shader: Option<wgpu::ShaderModule>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -411,6 +421,7 @@ cached_pipelines! {
     backdrop_blur_base: get_backdrop_blur_base / put_backdrop_blur_base (format: wgpu::TextureFormat, precompiled: bool) -> BackdropBlurBase;
     backdrop_composite_base: get_backdrop_composite_base / put_backdrop_composite_base (uber: UberKey, precompiled: bool) -> BackdropCompositeBase;
     backdrop_composite_pipelines: get_backdrop_composite_pipeline / put_backdrop_composite_pipeline (uber: UberKey, format: wgpu::TextureFormat, precompiled: bool) -> BackdropCompositePipelines;
+    backdrop_blit: get_backdrop_blit / put_backdrop_blit (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners: get_csd_corners / put_csd_corners (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     damage_blit: get_damage_blit / put_damage_blit (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
@@ -420,6 +431,7 @@ cached_pipelines! {
     =>
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> wgpu::ShaderModule;
+    backdrop_blit_base: get_backdrop_blit_base / put_backdrop_blit_base -> BackdropBlitBase;
     damage_blit_base: get_damage_blit_base / put_damage_blit_base -> DamageBlitBase;
     damage_clear_base: get_damage_clear_base / put_damage_clear_base -> DamageClearBase;
 }

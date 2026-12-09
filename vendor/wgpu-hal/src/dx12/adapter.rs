@@ -1097,11 +1097,13 @@ impl crate::Adapter for super::Adapter {
         let idle_event = super::Event::create(false, false)?;
 
         let drain = Arc::clone(&device.shared.drain);
+        let barrier_pool = Mutex::new(super::BarrierPool::new(self.device.clone()));
         Ok(crate::OpenDevice {
             device,
             queue: super::Queue {
                 raw: queue,
                 temp_lists: Mutex::new(Vec::new()),
+                barrier_pool,
                 idle_fence,
                 idle_event,
                 idle_fence_value: AtomicU64::new(0),

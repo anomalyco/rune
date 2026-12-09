@@ -856,7 +856,7 @@ impl RuntimeCore {
                     if !list.horizontal { return None; }
                     let id = *self.tree.path_ids.get(&list.scroll_path)?;
                     let v = *self.tree.node_index.get(&id)?;
-                    let left = f64::from(list.top + list.pad_left + list.item_offset(index));
+                    let left = f64::from(list.top) + f64::from(list.pad_left) + list.item_offset(index);
                     let width = f64::from(list.item_extent(index));
                     Some((v, left, width, f64::from(list.viewport)))
                 });

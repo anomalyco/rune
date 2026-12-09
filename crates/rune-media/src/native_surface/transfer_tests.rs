@@ -68,6 +68,80 @@ pub(super) fn render_into(
     render_into_bpp(gpu, renderer, draws, size, format, bpp)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn render_into_on(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut SurfaceRenderer,
+    draws: &[SurfaceDraw],
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+) -> Vec<u8> {
+    let bpp = if format == wgpu::TextureFormat::Rgba16Float { 8 } else { 4 };
+    renderer.prepare(device, queue, draws, size);
+    for d in draws {
+        assert_eq!(d.surface.last_error(), None);
+    }
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("transfer-test-offscreen-on"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let padded_row = (size.0 * bpp).div_ceil(256) * 256;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("transfer-test-readback-on"),
+        size: (padded_row * size.1) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })],
+            timestamp_writes: renderer.timestamp_writes(),
+            ..Default::default()
+        });
+        for i in 0..renderer.len() {
+            renderer.draw(&mut pass, i);
+        }
+    }
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(size.1) },
+        },
+        wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+    );
+    renderer.submit(queue, encoder);
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    let row = (size.0 * bpp) as usize;
+    let stride = padded_row as usize;
+    let pixels = {
+        let data = slice.get_mapped_range().expect("mapped range");
+        let mut out = Vec::with_capacity(row * size.1 as usize);
+        for y in 0..size.1 as usize {
+            out.extend_from_slice(&data[y * stride..y * stride + row]);
+        }
+        out
+    };
+    buffer.unmap();
+    pixels
+}
+
 fn render_into_bpp(
     gpu: &Gpu,
     renderer: &mut SurfaceRenderer,

@@ -187,7 +187,7 @@ impl RuntimeCore {
                 || vn.vis.clip.is_some_and(|f| f != [0.0; 4])
                 || !vn.vis.cutouts.is_empty() || vn.vis.effect.is_some()
                 || vn.vis.backdrop_blur > 0.0 || vn.vis_flags.cache()
-                || vn.vis.cold.get().is_some_and(|c| c.shader.is_some())
+                || vn.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some())
             {
                 continue;
             }

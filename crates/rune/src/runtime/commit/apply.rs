@@ -656,7 +656,7 @@ impl RuntimeCore {
             if let Some(spec) = &nodes[i].text
                 && spec.reveal >= 0.0
             {
-                let content = spec.content.as_str();
+                let content = spec.display_str(nodes[i].input.as_deref());
                 let now = if time_scaled { self.scene.store().node_time(id) } else { now };
                 let fade = if self.reduced_motion { spec.reveal.min(0.15) } else { spec.reveal };
                 let snapped = (tx.commit.snaps() && !matches!(tx.commit, Commit::Unprompted)) || first || concealing || self.enters_unseen(&nodes, &unseen, i);

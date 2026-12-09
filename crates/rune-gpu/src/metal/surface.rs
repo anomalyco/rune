@@ -30,6 +30,7 @@ use super::{MetalDevice, Obj, Shared, send_sync};
 struct ConfiguredSurface {
     shared: Arc<Shared>,
     format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
     /// When `configure` explicitly tags the layer (`Srgb`, `DisplayP3`, `Extended*`, `Bt2100*`),
     /// keeps the layer's pre-override `colorspace` (`Some(cs)` or `None` for unmanaged) so a later
     /// `SurfaceColorSpace::Auto` reconfigure restores it instead of leaving an HDR tag behind.
@@ -617,6 +618,7 @@ impl SurfaceInterface for MetalSurface {
             *guard = Some(ConfiguredSurface {
                 shared: device.shared.clone(),
                 format: config.format,
+                usage: config.usage,
                 overridden_auto_colorspace: saved,
             });
             (target, action.wants_edr())
@@ -651,9 +653,9 @@ impl SurfaceInterface for MetalSurface {
     }
 
     fn get_current_texture(&self) -> (Option<DispatchTexture>, wgpu::SurfaceStatus, DispatchSurfaceOutputDetail) {
-        let (shared, format) = match self.configured.lock().as_ref() {
-            Some(cfg) => (Some(cfg.shared.clone()), cfg.format),
-            None => (None, wgpu::TextureFormat::Bgra8Unorm),
+        let (shared, format, usage) = match self.configured.lock().as_ref() {
+            Some(cfg) => (Some(cfg.shared.clone()), cfg.format, cfg.usage),
+            None => (None, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT),
         };
         let none = |status, shared| (None, status, DispatchSurfaceOutputDetail::custom(MetalOutput { drawable: None, transaction: false, shared }));
         if occluded(&self.layer) { return none(wgpu::SurfaceStatus::Occluded, shared) }
@@ -669,7 +671,7 @@ impl SurfaceInterface for MetalSurface {
         }) else {
             return none(wgpu::SurfaceStatus::Timeout, shared);
         };
-        let texture = MetalTexture { raw: Arc::new(TextureRaw::drawable(raw_texture, format)), shared: None };
+        let texture = MetalTexture { raw: Arc::new(TextureRaw::drawable(raw_texture, format, usage)), shared: None };
         let output = MetalOutput { drawable: Some(drawable), transaction: self.layer.presentsWithTransaction(), shared };
         (Some(DispatchTexture::custom(texture)), wgpu::SurfaceStatus::Good, DispatchSurfaceOutputDetail::custom(output))
     }

@@ -194,6 +194,8 @@ pub struct App<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) wide_color: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) wide_color_blend: crate::WideColorBlend,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
     pub(crate) gpu: Option<crate::render::Gpu>,
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
@@ -322,6 +324,7 @@ impl<S: 'static> App<S> {
             window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None,
             wide_color: false,
+            wide_color_blend: crate::WideColorBlend::Linear,
             vsync: true,
             gpu: None,
             compositor: None,
@@ -486,6 +489,22 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn flash_wait(mut self, wait: Option<std::time::Duration>) -> Self {
         self.flash_wait = wait.filter(|d| !d.is_zero());
+        self
+    }
+
+    /// Blending transfer space used when [`Self::wide_color`] is enabled (default
+    /// [`WideColorBlend::Linear`](crate::WideColorBlend::Linear)).
+    ///
+    /// Pass [`WideColorBlend::Srgb`](crate::WideColorBlend::Srgb) to keep gamma-space sRGB
+    /// blending (`Rgba16Float` with `EXTENDED_SRGB`, `srgb_blend = true`) matching SDR CSS and
+    /// Core Animation compositing while preserving out-of-sRGB-gamut Display P3 UI colours
+    /// ([`Color::p3`](crate::Color::p3), [`oklch_wide`](crate::oklch_wide)). Ignored when
+    /// `wide_color` is `false`. On surfaces that only advertise `EXTENDED_SRGB_LINEAR` (such as
+    /// DX12 scRGB), wide-color surfaces fall back to linear-light blending (`srgb_blend = false`).
+    /// Note: Display P3 raster images and video currently clamp to the sRGB gamut while gamma
+    /// blending is active.
+    pub fn wide_color_blend(mut self, blend: crate::WideColorBlend) -> Self {
+        self.wide_color_blend = blend;
         self
     }
 

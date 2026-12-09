@@ -109,6 +109,11 @@ impl RuntimeCore {
     pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] {
         self.paint.element_shaders()
     }
+    /// Linear-gradient alpha masks emitted for the current frame's `instances`.
+    #[inline]
+    pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] {
+        self.paint.layer_masks()
+    }
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     pub fn invalidate(&mut self) {

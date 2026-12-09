@@ -1,0 +1,15 @@
+[package]
+name = "rune-paint"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Resolved 128-byte device-pixel paint ABI, WGSL-derived shader constants, and pure packing/bounds helpers for Rune."
+
+[dependencies]
+bytemuck = { workspace = true }
+half = { workspace = true }
+rune-core = { workspace = true }
+rune-motion = { workspace = true }
+
+[lints]
+workspace = true

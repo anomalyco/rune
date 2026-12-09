@@ -276,6 +276,7 @@ impl super::Renderer {
         self.prepare_surfaces(device, queue, &rt.surfaces, size);
         self.set_fade_stops(rt.fade_stops());
         self.set_element_shaders(rt.element_shaders());
+        self.set_layer_masks(rt.layer_masks());
         self.uploads.invalidate_ui_baseline();
         self.prepare_ui(device, queue, &mut rt.text.atlas, &rt.instances, size);
         self.uploads.invalidate_ui_baseline();
@@ -290,6 +291,7 @@ impl super::Renderer {
             target.texture(),
             can_copy,
             self.format(),
+            self.srgb_blend(),
             size,
             rt.env.scale,
             captures,

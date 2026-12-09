@@ -480,7 +480,7 @@ impl Renderer<'_> {
             let total: f32 = widths.iter().sum();
             let card = total + 2.0 * inset;
             let rows_w = if stationary_body { total } else { card };
-            if stationary_body && !s.table_full_width {
+            if !s.table_full_width {
                 decor = decor.max_w(card);
             }
             // Centred, the frame and its scroll viewport are only as wide as the table, so they
@@ -499,6 +499,8 @@ impl Renderer<'_> {
             let mut viewport = col().key("scroll").w_full();
             if let Some(cap) = prose_cap {
                 viewport = viewport.max_w(cap).self_center();
+            } else if !s.table_full_width {
+                viewport = viewport.max_w(card);
             }
             let mut viewport = viewport.scroll_x();
             if s.table_fade > 0.0 {

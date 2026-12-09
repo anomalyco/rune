@@ -404,8 +404,9 @@ pub(super) fn static_ok(n: &Node) -> bool {
     let vis_cold_ok = n.vis.cold.get().is_none_or(|vc| {
         vc.backdrop_blur <= 0.0
             && !vc.clip_in_scroll
+            && !vc.clip_fade_while_moving
             && vc.effect.is_none()
-            && vc.shader.is_none()
+            && vc.shader.is_none() && vc.mask.is_none()
             && vc.web_image.is_none()
     });
     let text_cold_ok = n.text.as_ref().and_then(|t| t.cold.get()).is_none_or(|tc| {
@@ -597,7 +598,7 @@ impl state::PaintState {
         !self.keep.off_once
             && self.keep.moved.is_empty()
             && self.paint_rank.is_none()
-            && self.element_shaders.is_empty()
+            && self.element_shaders.is_empty() && self.layer_masks.is_empty()
             && self.scale_frame.is_none()
             && !self.pixel_snap.easing()
     }
@@ -684,6 +685,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_vec(&mut ps.inh_cold, 32);
     shrink_vec(&mut ps.drawn, nf);
     shrink_vec(&mut ps.element_shaders, 16);
+    shrink_vec(&mut ps.layer_masks, 16);
     shrink_vec(&mut ps.row_dy, nf);
     shrink_vec(&mut ps.row_h, nf);
     shrink_vec(&mut ps.row_mask, nf);

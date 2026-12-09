@@ -104,6 +104,9 @@ impl<S: 'static> Runtime<S> {
     /// Custom element shaders emitted for the current frame's `instances`.
     #[inline(always)]
     pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] { self.core().element_shaders() }
+    /// Linear-gradient alpha masks emitted for the current frame's `instances`.
+    #[inline(always)]
+    pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] { self.core().layer_masks() }
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     #[inline(always)]

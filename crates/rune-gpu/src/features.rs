@@ -38,6 +38,7 @@ pub(crate) const METAL_FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUER
     .union(wgpu::Features::DEPTH_CLIP_CONTROL)
     .union(wgpu::Features::PIPELINE_CACHE)
     .union(wgpu::Features::CLEAR_TEXTURE)
+    .union(wgpu::Features::EXTERNAL_TEXTURE)
     .union(wgpu::Features::FLOAT32_FILTERABLE)
     .union(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
     .union(wgpu::Features::SHADER_F16)

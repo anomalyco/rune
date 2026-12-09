@@ -499,6 +499,7 @@ impl RuntimeCore {
             && !vbox.turned
             && n.vis.slant == 0.0
             && n.vis.cutouts.is_empty()
+            && n.vis.cold.get().is_none_or(|c| c.mask.is_none())
             && blur <= 0.0
             && parent_fade == [0.0; 4]
             && !mask_feathered
@@ -646,7 +647,7 @@ impl RuntimeCore {
             }
         }
         if n.vis.surface.is_some()
-            || cold.is_some_and(|c| c.web_image.is_some() || c.shader.is_some() || c.grid.is_some())
+            || cold.is_some_and(|c| c.web_image.is_some() || c.shader.is_some() || c.mask.is_some() || c.grid.is_some())
             || n.vis.effect.is_some()
         {
             has_non_uniform = true;

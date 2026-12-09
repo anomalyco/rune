@@ -26,7 +26,8 @@ const BASELINE: wgpu::Features = wgpu::Features::IMMEDIATES
     .union(wgpu::Features::DEPTH32FLOAT_STENCIL8)
     .union(wgpu::Features::DEPTH_CLIP_CONTROL)
     .union(wgpu::Features::PIPELINE_CACHE)
-    .union(wgpu::Features::CLEAR_TEXTURE);
+    .union(wgpu::Features::CLEAR_TEXTURE)
+    .union(wgpu::Features::EXTERNAL_TEXTURE);
 
 const ALL_SAMPLES: SampleCounts = SampleCounts {
     x2: true,
@@ -122,6 +123,7 @@ fn desc_2d(
 #[test]
 fn metal_features_constant_includes_baseline_float_f16_and_compression_features() {
     assert!(METAL_FEATURES.contains(BASELINE));
+    assert!(METAL_FEATURES.contains(wgpu::Features::EXTERNAL_TEXTURE));
     assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY));
     assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS));
     assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES));

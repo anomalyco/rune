@@ -1,9 +1,10 @@
 //! The rows every panel shares (the side panel, the floating one, a storybook's column): a
 //! group's preset tray and its card of knobs. Rows lay out for the card width they're given.
 
-use rune::{Color, Drag, El, Phase, TextStyle, Tx, col, el, row, spacer, text};
+use rune::{Color, Drag, El, Phase, TextStyle, Tx, col, el, icon, row, spacer, text};
 
-use crate::{DEFAULT, Group, Knob, Knobs, Style};
+use crate::menu::{Event as MenuEvent, choice_anchor_key};
+use crate::{DEFAULT, Group, Knob, Knobs, Style, icons};
 
 pub(crate) const PAD: f32 = 10.0;
 pub(crate) const ROW: f32 = 32.0;
@@ -12,12 +13,12 @@ pub(crate) const LABEL: TextStyle = TextStyle::new(12.0, 450.0).lh(16.0);
 pub(crate) const VALUE: TextStyle = TextStyle::new(11.5, 450.0).lh(16.0).features("'tnum' 1");
 pub(crate) const TITLE: TextStyle = TextStyle::new(13.0, 600.0).lh(18.0).tracking(-0.13);
 pub(crate) const CHIP: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
-const CHIP_ON: TextStyle = TextStyle::new(12.0, 600.0).lh(16.0);
 /// The number key over each option of the keyboard's choice.
 const DIGIT: TextStyle = TextStyle::new(8.5, 600.0).lh(10.0).features("'tnum' 1");
 
-/// More options than this get a stepper, with the whole list a click away.
-const LONG: usize = 10;
+/// Choices with more options than this (or options that don't fit on one row beside the label)
+/// render as a compact single-row dropdown instead of a wide or wrapped strip.
+const MAX_SEGMENTED: usize = 4;
 /// Option cells: their padding, the gap between them and the well's inset.
 const OPT_PAD: f32 = 7.0;
 const OPT_GAP: f32 = 2.0;
@@ -85,9 +86,8 @@ fn hovers<S: 'static>(e: El, lens: fn(&mut S) -> &mut Knobs, id: Id, d: Knob) ->
 
 /// Knobs `show` of `g` (group `gi` of the panel's) on one card; `mark` is the keyboard's knob.
 pub(crate) fn card<S: 'static>(mut cx: Ctx<'_, S>, g: &Group, gi: usize, show: &[usize], mark: Option<usize>) -> El {
-    // The rows that choose a layout by width (a choice: beside its label, or a grid) read the
-    // card's laid-out width; `cx.w` is where the first frame starts. The read is rounded, so
-    // only a real resize rebuilds.
+    // Rows that choose between an inline segmented control and a dropdown read the card's
+    // laid-out width; `cx.w` is where the first frame starts. Rounded so only a real resize rebuilds.
     if let Some(w) = rune::memo::layout_with("knobs-card", |r| r[2].round()) {
         cx.w = w;
     }
@@ -95,8 +95,9 @@ pub(crate) fn card<S: 'static>(mut cx: Ctx<'_, S>, g: &Group, gi: usize, show: &
     for (n, &i) in show.iter().enumerate() {
         let d = &g.knobs[i];
         let id = Id { group: g.name, g: gi, i };
-        let mut r = if d.labels.is_empty() { slider(cx, id, *d) } else { choice(cx, id, *d) };
-        if mark == Some(i) {
+        let keyed = mark == Some(i);
+        let mut r = if d.labels.is_empty() { slider(cx, id, *d) } else { choice(cx, id, *d, keyed) };
+        if keyed {
             r = r.fill(cx.st.fill_hover);
         }
         if n > 0 {
@@ -137,7 +138,7 @@ pub(crate) fn presets<S: 'static>(cx: Ctx<'_, S>, g: &Group) -> El {
                 tx.instant();
                 lens(s).apply(&g1, &n1);
             })
-            .child(text(shown).font(if on { CHIP_ON } else { CHIP }).color(if on { st.fg } else { st.fg2 }));
+            .child(text(shown).font(CHIP).color(if on { st.fg } else { st.fg2 }));
         if drifted {
             chip = chip.child(el().key("drift").w(4.0).h(4.0).radius(2.0).fill(st.fg3));
         }
@@ -196,6 +197,7 @@ fn slider<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob) -> El {
             let span = d.max - d.min;
             match g.phase {
                 Phase::Down => {
+                    k.close_menu();
                     k.checkpoint();
                     touch(k, id);
                     g.data = k.get(&d);
@@ -243,157 +245,159 @@ fn slider<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob) -> El {
 }
 
 /// How a choice lays out at a card width.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shape {
-    /// The options beside the label.
-    Inline,
-    /// The label over a grid of equal cells, `cols` across.
-    Grid { cols: usize },
-    /// The label and a stepper over the current option; the grid shows when expanded.
-    Long { cols: usize },
-}
-
-/// The narrowest cell that fits every option, the settled dot included.
-fn cell_w(d: &Knob, dot: bool) -> f32 {
-    d.labels.iter().map(|l| text_w(l, CHIP_ON)).fold(0.0, f32::max) + 2.0 * OPT_PAD + if dot { 9.0 } else { 0.0 }
-}
-
-/// Columns for `n` cells of at least `cell` in `room`, balanced so the rows come out even
-/// (six options in rows of three, not four and two).
-fn columns(n: usize, cell: f32, room: f32) -> usize {
-    let fit = (((room - 2.0 * WELL + OPT_GAP) / (cell + OPT_GAP)).floor() as usize).clamp(1, n.max(1));
-    let rows = n.div_ceil(fit);
-    n.div_ceil(rows)
+    /// Few short options that fit beside the label on one row: a segmented control.
+    Segmented,
+    /// Many options, or options too wide for one row: a compact single-row dropdown menu.
+    Dropdown,
 }
 
 pub(crate) fn shape(d: &Knob, w: f32, dot: bool) -> Shape {
     let n = d.labels.len();
-    let inline_need: f32 = d.labels.iter().map(|l| text_w(l, CHIP_ON) + 2.0 * OPT_PAD).sum::<f32>() + OPT_GAP * (n.saturating_sub(1)) as f32 + 2.0 * WELL + if dot { 9.0 } else { 0.0 };
-    if inline_need + text_w(d.title(), LABEL) + 2.0 * PAD + 16.0 <= w {
-        return Shape::Inline;
+    if n <= MAX_SEGMENTED {
+        let inline_need: f32 = d.labels.iter().map(|l| text_w(l, CHIP) + 2.0 * OPT_PAD).sum::<f32>()
+            + OPT_GAP * (n.saturating_sub(1)) as f32
+            + 2.0 * WELL
+            + if dot { 9.0 } else { 0.0 };
+        if inline_need + text_w(d.title(), LABEL) + (2.0 * PAD - 4.0) + 16.0 <= w {
+            return Shape::Segmented;
+        }
     }
-    let cols = columns(n, cell_w(d, dot), w - 2.0 * (PAD - 6.0));
-    if n > LONG { Shape::Long { cols } } else { Shape::Grid { cols } }
+    Shape::Dropdown
 }
 
-fn choice<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob) -> El {
+fn choice<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
     let lens = cx.lens;
     // A click anywhere on the row, not only on an option, puts the keyboard on it for ←→.
-    hovers(choice_row(cx, id, d), lens, id, d).on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    hovers(choice_row(cx, id, d, keyed), lens, id, d).on_press_tx(move |s: &mut S, tx: &mut Tx| {
         tx.instant();
         touch(lens(s), id);
     })
 }
 
-fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob) -> El {
+fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
     let i = id.i;
     let (k, st, lens, w) = (cx.k, cx.st, cx.lens, cx.w);
     let at = k.get(&d).round() as usize;
     let settled = k.settled.as_ref().and_then(|m| m.get(d.name)).map(|v| d.clamp(*v).round() as usize);
     let shape = shape(&d, w, settled.is_some());
-    // The keyboard's choice numbers its options for 1–9, in the chip's left padding so nothing moves.
-    let keyed = k.at() == Some(crate::tree::Node::Knob(id.g, id.i));
-    let option = |j: usize, label: &'static str, cell: Option<f32>| {
-        let on = j == at;
-        let mut o = row()
-            .key(format!("opt-{j}"))
-            .role("button")
-            .label(label)
-            .h(22.0)
-            .px(OPT_PAD)
-            .gap(5.0)
-            .center()
-            .radius(5.0)
-            .fill(if on { st.raised } else { Color::TRANSPARENT })
-            .hover(st.fill_hover)
-            .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
-                tx.instant();
-                let k = lens(s);
-                if inside {
-                    k.hot = Some(d.name.to_owned());
-                    k.hot_opt = Some((d.name.to_owned(), j));
-                } else if k.hot_opt.as_ref().is_some_and(|(n, o)| *n == d.name && *o == j) {
-                    k.hot_opt = None;
-                }
-            })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                tx.instant();
-                let k = lens(s);
-                k.checkpoint();
-                touch(k, id);
-                k.set(&d, j as f32);
-            })
-            .child(text(label).font(CHIP).color(if on { st.fg } else { st.fg2 }).truncate_fade().shrink())
-            .children((settled == Some(j)).then(|| el().key("current").w(4.0).h(4.0).radius(2.0).fill(st.fg3)))
-            .children((keyed && j < 9).then(|| text((j + 1).to_string()).key("digit").font(DIGIT).color(st.fg3).absolute(1.5, 1.5)));
-        if let Some(cw) = cell {
-            o = o.w(cw);
-        }
-        o
-    };
-    let grid = |cols: usize| {
-        let room = w - 2.0 * (PAD - 6.0) - 2.0 * WELL;
-        let cw = (room - OPT_GAP * (cols - 1) as f32) / cols as f32;
-        let mut g = col().key("seg").w_full().padding(WELL).gap(OPT_GAP).radius(7.0).fill(st.inset);
-        for (r, chunk) in d.labels.chunks(cols).enumerate() {
-            let mut line = row().key(format!("line-{r}")).gap(OPT_GAP);
-            for (c, label) in chunk.iter().enumerate() {
-                line = line.child(option(r * cols + c, label, Some(cw)));
-            }
-            g = g.child(line);
-        }
-        g
-    };
-    let title = text(d.title()).font(LABEL).color(st.fg2).truncate_fade().shrink();
+    let open = k.choice_open(id.group, d.name);
+    let title = text(d.title()).font(LABEL).color(st.fg2).truncate_fade().shrink().min_w(0.0);
+
     match shape {
-        Shape::Inline => {
-            let mut seg = row().key("seg").h(26.0).padding(WELL).gap(OPT_GAP).radius(7.0).fill(st.inset);
-            for (j, label) in d.labels.iter().enumerate() {
-                seg = seg.child(option(j, label, None));
+        Shape::Segmented => {
+            let seg_key = if open { choice_anchor_key(id.g, id.i) } else { "seg".to_owned() };
+            let mut seg = row().key(seg_key).h(26.0).padding(WELL).gap(OPT_GAP).radius(7.0).fill(st.inset);
+            for (j, &label) in d.labels.iter().enumerate() {
+                let on = j == at;
+                let opt = row()
+                    .key(format!("opt-{j}"))
+                    .role("button")
+                    .label(label)
+                    .h(22.0)
+                    .px(OPT_PAD)
+                    .gap(5.0)
+                    .center()
+                    .radius(5.0)
+                    .fill(if on { st.raised } else { Color::TRANSPARENT })
+                    .hover(st.fill_hover)
+                    .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
+                        tx.instant();
+                        let k = lens(s);
+                        if inside {
+                            k.hot = Some(d.name.to_owned());
+                            k.hot_opt = Some((d.name.to_owned(), j));
+                        } else if k.hot_opt.as_ref().is_some_and(|(n, o)| *n == d.name && *o == j) {
+                            k.hot_opt = None;
+                        }
+                    })
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        tx.instant();
+                        let k = lens(s);
+                        k.close_menu();
+                        k.change(&d, j as f32);
+                        touch(k, id);
+                    })
+                    .child(text(label).font(CHIP).color(if on { st.fg } else { st.fg2 }).truncate_fade().shrink())
+                    .children((settled == Some(j)).then(|| el().key("current").w(4.0).h(4.0).radius(2.0).fill(st.fg3)))
+                    .children((keyed && j < 9).then(|| text((j + 1).to_string()).key("digit").font(DIGIT).color(st.fg3).absolute(1.5, 1.5)));
+                seg = seg.child(opt);
             }
-            row().key(format!("knobs-knob-{i}")).w_full().h(ROW + 4.0).pl(PAD).pr(PAD - 4.0).gap(8.0).center_y().child(title).child(spacer()).child(seg)
+            row()
+                .key(format!("knobs-knob-{i}"))
+                .w_full()
+                .h(ROW + 4.0)
+                .pl(PAD)
+                .pr(PAD - 4.0)
+                .gap(8.0)
+                .center_y()
+                .child(title)
+                .child(spacer())
+                .child(seg)
         }
-        Shape::Grid { cols } => col().key(format!("knobs-knob-{i}")).w_full().px(PAD - 6.0).pb(6.0).child(row().key("head").w_full().h(ROW - 4.0).px(6.0).center_y().child(title)).child(grid(cols)),
-        Shape::Long { cols } => {
-            let open = k.expanded.as_deref() == Some(d.name);
-            let n = d.labels.len();
-            let step = move |by: i32| {
-                move |s: &mut S, tx: &mut Tx| {
+        Shape::Dropdown => {
+            let anchor = choice_anchor_key(id.g, id.i);
+            let current_label = d.labels.get(at).copied().unwrap_or("");
+            let changed = (k.get(&d) - d.default).abs() > 1e-4;
+            let max_trigger_w = ((w - 2.0 * PAD - 48.0).max(88.0)).min(w * 0.64);
+            let trigger = row()
+                .key(anchor)
+                .role("button")
+                .label(format!("{}: {current_label}", d.title()))
+                .expanded(open)
+                .h(26.0)
+                .max_w(max_trigger_w)
+                .pl(9.0)
+                .pr(7.0)
+                .gap(6.0)
+                .center_y()
+                .radius(7.0)
+                .fill(if open { st.fill_selected } else { st.inset })
+                .hover(st.fill_hover)
+                .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
                     tx.instant();
                     let k = lens(s);
-                    let at = k.get(&d).round() as i32;
-                    k.checkpoint();
-                    touch(k, id);
-                    k.set(&d, (at + by).rem_euclid(n as i32) as f32);
-                }
-            };
-            let arrow = |key: &str, glyph: &'static str, by: i32| {
-                row().key(key).role("button").label(if by < 0 { "Previous" } else { "Next" }).w(22.0).h(22.0).center().radius(5.0).hover(st.fill_hover).on_press_tx(step(by)).child(text(glyph).font(CHIP).color(st.fg2))
-            };
-            let name = d.name;
-            let current = row()
-                .key("current")
-                .role("button")
-                .label("Show all options")
-                .help("Show all options")
-                .h(22.0)
-                .px(8.0)
-                .gap(6.0)
-                .center()
-                .radius(5.0)
-                .fill(if open { st.raised } else { Color::TRANSPARENT })
-                .hover(st.fill_hover)
+                    if inside {
+                        k.hot = Some(d.name.to_owned());
+                        k.hot_opt = Some((d.name.to_owned(), at));
+                    } else if k.hot_opt.as_ref().is_some_and(|(n, o)| *n == d.name && *o == at) {
+                        k.hot_opt = None;
+                    }
+                })
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     let k = lens(s);
-                    k.expanded = if k.expanded.as_deref() == Some(name) { None } else { Some(name.to_owned()) };
+                    let cur = k.get(&d).round() as usize;
+                    touch(k, id);
+                    k.step_menu(MenuEvent::ToggleChoice {
+                        group: id.group,
+                        knob: d.name,
+                        current: cur,
+                    });
                 })
-                .child(text(d.labels.get(at).copied().unwrap_or("")).font(CHIP).color(st.fg))
-                .child(text(format!("{}/{n}", at + 1)).font(VALUE).color(st.fg3));
-            let stepper = row().key("stepper").h(26.0).padding(WELL).gap(OPT_GAP).center_y().radius(7.0).fill(st.inset).child(arrow("prev", "‹", -1)).child(current).child(arrow("next", "›", 1));
-            let head = row().key("head").w_full().h(ROW + 4.0).pl(6.0).gap(8.0).center_y().child(title).child(spacer()).child(stepper);
-            let c = col().key(format!("knobs-knob-{i}")).w_full().px(PAD - 6.0).child(head);
-            if open { c.pb(6.0).child(grid(cols)) } else { c }
+                .child(
+                    text(current_label)
+                        .font(CHIP)
+                        .color(if open || changed { st.fg } else { st.fg2 })
+                        .truncate_fade()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .children((settled == Some(at)).then(|| el().key("current").w(4.0).h(4.0).radius(2.0).fill(st.fg3)))
+                .child(icon(&icons::CARET_DOWN, 11.0).color(if open { st.fg } else { st.fg3 }));
+
+            row()
+                .key(format!("knobs-knob-{i}"))
+                .w_full()
+                .h(ROW + 4.0)
+                .pl(PAD)
+                .pr(PAD - 4.0)
+                .gap(8.0)
+                .center_y()
+                .child(title)
+                .child(spacer())
+                .child(trigger)
         }
     }
 }

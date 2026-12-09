@@ -304,6 +304,12 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     let scroll_top = unsafe {
         top::ScrollToTopSentinel::attach(&*view, Arc::clone(&slot), frame.size.width as f32)
     };
+    let native_views = {
+        let nv = crate::native_view::ios::NativeViews::default();
+        let wake_nv = waker.clone();
+        nv.set_wake(std::rc::Rc::new(move || wake_nv()));
+        nv
+    };
     let cell = Box::into_raw(Box::new(ViewCell {
         slot,
         pump: EventPump::new(),
@@ -316,7 +322,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             display_link: DisplayLink::default(),
             pacer: TargetPacer::default(),
             haptics: HapticEngine::default(),
-            native_views: crate::native_view::ios::NativeViews::default(),
+            native_views,
             observers,
             scroll_top,
             active_picker: None,

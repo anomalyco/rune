@@ -817,7 +817,12 @@ impl RuntimeCore {
     /// `view` when nothing the view reads has changed since the last commit.
     pub(in crate::runtime) fn commit_virtual_scroll(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
         self.commit.set_state_unchanged(!self.commit.dirty && !self.commit.relayout && self.commit.commits > 0);
-        self.commit_for(app, tx, CommitWhy::VIRTUAL);
+        if self.settled && !tx.commit.lands() {
+            let settled_tx = Tx { commit: tx.commit.merge(Commit::SettleKeepScroll), ..Tx::default() };
+            self.commit_for(app, &settled_tx, CommitWhy::VIRTUAL);
+        } else {
+            self.commit_for(app, tx, CommitWhy::VIRTUAL);
+        }
     }
 
     /// Restores any nodes moved out of `self.nodes` and recycles `measured`'s buffers before a

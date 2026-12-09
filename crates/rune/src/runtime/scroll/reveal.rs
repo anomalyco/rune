@@ -262,9 +262,9 @@ impl RuntimeCore {
             let (v, index) = self.resolve_virtual_row(scope, key)?;
             if v.horizontal { return None; }
             estimated = true;
-            let top = f64::from(v.top + v.pad_top + v.item_offset(index));
+            let top = f64::from(v.top) + f64::from(v.pad_top) + v.item_offset(index);
             let height = f64::from(v.item_extent(index));
-            let end = f64::from(v.top + v.pad_top + v.prefix(v.row_count()) + v.pad_bottom);
+            let end = f64::from(v.top) + f64::from(v.pad_top) + v.prefix(v.row_count()) + f64::from(v.pad_bottom);
             Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
         });
         let Some((path, top, height, viewport, laid_top, laid_h, laid_end)) = geometry else { return (false, None) };

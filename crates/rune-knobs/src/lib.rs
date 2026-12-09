@@ -1,11 +1,14 @@
 //! Live tuning for any Rune app, in the look of a web knobs panel.
-//! Knobs live in groups, each tied to the keyed element it tunes. ⌘⇧K opens the panel on the
-//! last group used. [`side`] makes it a right-hand side panel that slides in and pushes the page
-//! over, every group a section in one scroll; [`layer`] floats it over the window with a tab per
-//! group. Hovering a group's tab or header outlines its part of the window. The
-//! target button picks a part by pointing at it. With the panel focused (click in it), ↑/↓ pick
-//! a knob, ←/→ step it (⇧ for 10×), Tab or [ ] switch groups. Each group has Random, Reset, Undo, Copy (`name = value` lines)
-//! and presets, both declared in code and saved from the panel. Esc closes.
+//! Knobs live in groups, each tied to the keyed element it tunes. ⌃⌥⌘K (`Ctrl+Alt+Shift+K` on
+//! Windows and Linux) opens the panel on the last group used. [`side`] makes it a right-hand side
+//! panel that slides in and pushes the page over, every group a section in one scroll; [`layer`]
+//! floats it over the window with a searchable group and knob picker. Hovering a group row or
+//! header outlines its part of the window. The target button picks a part by pointing at it. With
+//! the panel focused (click in it), ↑/↓ pick a knob, ←/→ step it (⇧ for 10×), `/` filters groups
+//! and knobs, and Tab or `[` `]` switch groups. Multi-choice knobs with many options open an
+//! anchored dropdown menu instead of wrapping across rows. Each group has Random, Reset, Undo,
+//! Copy (`name = value` lines) and presets, both declared in code and saved from the panel. Esc
+//! closes an open menu first, then the panel.
 //!
 //! Values are plain `name -> f32`; the app saves `values`, `saved` and `kept` with its other
 //! state. [`Knobs::change`] makes an undoable change ([`Knobs::undo`], [`Knobs::redo`]);
@@ -36,10 +39,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rune::KeyEvent;
-
 #[cfg(feature = "panel")]
 mod icons;
+mod keys;
+mod menu;
 #[cfg(feature = "panel")]
 mod rows;
 #[cfg(feature = "panel")]
@@ -51,6 +54,9 @@ mod tree;
 #[cfg(feature = "panel")]
 mod view;
 
+pub use keys::key;
+pub use keys::keybind;
+pub use keys::side_key;
 #[cfg(feature = "panel")]
 pub use side::side;
 pub use style::Style;
@@ -61,7 +67,7 @@ pub use view::inline;
 #[cfg(feature = "panel")]
 pub use view::layer;
 
-/// The spring the side panel slides in and out on by default; send ⌘⇧K's commit on
+/// The spring the side panel slides in and out on by default; send ⌃⌥⌘K's commit on
 /// [`Knobs::slide`] (`tx.motion(s.knobs.slide())`), so the page moves over with the panel.
 pub const SLIDE: rune::Spring = rune::Spring::new(0.3, 0.0);
 /// [`SLIDE`] as knobs, for a story that tunes it.
@@ -85,7 +91,7 @@ pub struct Action<S> {
 }
 
 /// A tunable number. `step` snaps it (0 is continuous); `labels` make it a choice between
-/// `min`, `min + 1`, … shown as a segmented control.
+/// `min`, `min + 1`, … shown as a segmented control when compact or a dropdown menu otherwise.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Knob {
     /// The knob's key: values and presets are stored under it, so it never changes.
@@ -300,9 +306,10 @@ pub struct Knobs {
     pub tab: Option<String>,
     /// The side panel's keyboard row.
     at: Option<tree::Node>,
-    /// The long choice showing all its options under its stepper.
-    expanded: Option<String>,
-    /// The group whose region is outlined: under the pointer while picking, or its tab hovered.
+    /// Exclusive popover state for the searchable group picker and multi-choice dropdown menu.
+    menu: menu::Menu,
+    /// The group whose region is outlined: under the pointer while picking, or hovered in the
+    /// group picker or side header.
     hover: Option<String>,
     /// The active knob for the keyboard, and whether the keyboard is driving the panel.
     cursor: usize,
@@ -335,7 +342,6 @@ impl Knobs {
         self.values.insert(k.name.to_owned(), k.clamp(v));
     }
 
-    /// Opens on the last group used, or the first.
     /// The side panel's width, open or not.
     pub fn side_w(&self) -> f32 {
         if self.width > 0.0 { self.width.clamp(SIDE_MIN, SIDE_MAX) } else { SIDE_W }
@@ -381,10 +387,11 @@ impl Knobs {
         self.open = true;
         self.picking = false;
         self.kbd = false;
-        self.hover = None;
+        self.close_menu();
     }
     /// Starts picking a region of the window with the pointer.
     pub fn pick_region(&mut self) {
+        self.close_menu();
         self.picking = true;
         self.hover = None;
     }
@@ -402,6 +409,7 @@ impl Knobs {
     }
     /// Sets the filter's text, in the field and in `query`.
     pub fn set_query(&mut self, q: &str) {
+        self.close_menu();
         self.query = q.to_owned();
         self.sync_edit();
     }
@@ -418,6 +426,7 @@ impl Knobs {
         self.start_filter();
     }
     pub(crate) fn start_filter(&mut self) {
+        self.close_menu();
         self.sync_edit();
         self.filtering = true;
         self.edit.focused = true;
@@ -446,9 +455,9 @@ impl Knobs {
     pub fn close(&mut self) {
         self.open = false;
         self.picking = false;
-        self.hover = None;
         self.kbd = false;
         self.stop_filter();
+        self.close_menu();
         self.hot = None;
         self.hot_opt = None;
         self.drag = None;
@@ -464,47 +473,7 @@ impl Knobs {
         self.group = Some(group.to_owned());
         self.set_folded(group, false);
         self.picking = false;
-        self.hover = None;
-    }
-
-    /// Keys for the panel while it has focus: ↑/↓ pick a knob, ←/→ step it (⇧ for 10×; a choice
-    /// moves one option), Tab, ⇧Tab, `[` and `]` switch groups, Esc closes. True if taken.
-    pub fn panel_key(&mut self, groups: &[Group], ev: &KeyEvent) -> bool {
-        use rune::Key;
-        // Focus left the filter field without the panel hearing of it.
-        if self.filtering && !self.edit.focused {
-            self.filtering = false;
-        }
-        if ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || self.filtering {
-            return false;
-        }
-        if ev.key == Key::Escape {
-            self.close();
-            return true;
-        }
-        let Some(g) = self.current(groups).or(groups.first().copied()) else { return false };
-        let n = g.knobs.len();
-        match &ev.key {
-            Key::Up | Key::Down if n > 0 => {
-                let at = self.cursor.min(n - 1) as i32 + if ev.key == Key::Down { 1 } else { -1 };
-                self.cursor = at.rem_euclid(n as i32) as usize;
-            }
-            Key::Left | Key::Right if n > 0 => self.step(&g.knobs[self.cursor.min(n - 1)], ev.key == Key::Right, ev.mods.shift),
-            Key::Tab | Key::Text(_) => {
-                let back = match &ev.key {
-                    Key::Tab => ev.mods.shift,
-                    Key::Text(t) if t == "[" => true,
-                    Key::Text(t) if t == "]" => false,
-                    _ => return false,
-                };
-                let i = groups.iter().position(|x| x.name == g.name).unwrap_or(0) as i32;
-                let next = (i + if back { -1 } else { 1 }).rem_euclid(groups.len() as i32) as usize;
-                self.pick(groups[next].name);
-            }
-            _ => return false,
-        }
-        self.kbd = true;
-        true
+        self.close_menu();
     }
 
     /// One step of `d` up or down (⇧ for 10×; a choice moves one option), undoable.
@@ -612,7 +581,6 @@ impl Knobs {
         }
     }
 
-    /// Back to the active preset, or, already there, to the defaults.
     /// Puts one knob back to its default, undoably.
     pub fn reset_knob(&mut self, d: &Knob) {
         if self.values.contains_key(d.name) {
@@ -621,6 +589,7 @@ impl Knobs {
         }
     }
 
+    /// Back to the active preset, or, already there, to the defaults.
     pub fn reset(&mut self, g: &Group) {
         let at = self.active.get(g.name).cloned();
         match at {
@@ -711,35 +680,6 @@ fn trim(v: f32) -> String {
     let s = format!("{v:.3}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s == "-0" { "0".into() } else { s.to_owned() }
-}
-
-/// ⌘⇧K toggles the layer and Esc closes it. Returns true when it took the key.
-pub fn key(k: &mut Knobs, ev: &KeyEvent) -> bool {
-    if !cfg!(feature = "panel") {
-        return false;
-    }
-    match ev.key {
-        rune::Key::Command('k' | 'K') if ev.mods.shift => k.toggle(),
-        rune::Key::Escape if k.open => k.close(),
-        _ => return false,
-    }
-    true
-}
-
-/// [`Knobs::panel_key`] as the keys of a playground story's side column, for
-/// `rune::Story::side_keys` beside [`inline`]: ↑ ↓ pick a knob, ← → step it (⇧ for 10×), `[`
-/// and `]` switch groups. It leaves Esc and Tab to the playground, which leaves the column.
-pub fn side_key<S: 'static>(groups: &'static [Group], lens: fn(&mut S) -> &mut Knobs) -> impl Fn(&mut S, &KeyEvent, &mut rune::Tx) -> bool + 'static {
-    move |s, ev, tx| {
-        if matches!(ev.key, rune::Key::Escape | rune::Key::Tab) {
-            return false;
-        }
-        let taken = lens(s).panel_key(groups, ev);
-        if taken {
-            tx.instant();
-        }
-        taken
-    }
 }
 
 /// Without the `panel` feature the layer is an empty element.

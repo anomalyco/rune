@@ -70,6 +70,79 @@ fn normalize_gradient_stops(geometry: GradientGeometry, raw: &[(f32, Color)]) ->
     Some(RadialGradient { geometry, stops })
 }
 
+/// A linear-gradient alpha mask over an element and its subtree (`El::mask_linear`,
+/// `El::mask_fade_x`, `El::mask_fade_y`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LinearMask {
+    /// CSS gradient angle in radians (`0.0` bottom-to-top, `FRAC_PI_2` left-to-right, `PI` top-to-bottom).
+    pub(crate) angle: f32,
+    /// Sorted `(position, alpha)` stops in `0.0..=1.0`, `2..=MAX_GRADIENT_STOPS`.
+    pub(crate) stops: Vec<(f32, f32)>,
+}
+
+impl LinearMask {
+    /// Returns `Some(alpha)` when every stop carries the exact same alpha value.
+    #[inline]
+    pub(crate) fn uniform_alpha(&self) -> Option<f32> {
+        let first = self.stops.first()?.1;
+        self.stops.iter().all(|&(_, a)| a == first).then_some(first)
+    }
+}
+
+#[inline]
+fn clamp_unit_zero(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c == 0.0 { 0.0 } else { c }
+}
+
+fn normalize_alpha_mask_stops(angle: f32, raw: &[(f32, f32)]) -> Option<LinearMask> {
+    if !angle.is_finite() {
+        return None;
+    }
+    let angle = if angle == 0.0 { 0.0 } else { angle };
+    let mut stops: Vec<(f32, f32)> = raw
+        .iter()
+        .copied()
+        .filter(|(t, a)| !t.is_nan() && !a.is_nan())
+        .map(|(t, a)| (clamp_unit_zero(t), clamp_unit_zero(a)))
+        .collect();
+    if stops.is_empty() {
+        return None;
+    }
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    stops.truncate(MAX_GRADIENT_STOPS);
+    if stops.iter().all(|&(_, a)| a >= 1.0) {
+        return None;
+    }
+    if stops.len() == 1 {
+        let a = stops[0].1;
+        stops = vec![(0.0, a), (1.0, a)];
+    }
+    Some(LinearMask { angle, stops })
+}
+
+fn edge_fade_stops(start: f32, end: f32) -> Option<([(f32, f32); 4], usize)> {
+    let s = if start.is_nan() { 0.0 } else { clamp_unit_zero(start) };
+    let e = if end.is_nan() { 0.0 } else { clamp_unit_zero(end) };
+    if s <= 0.0 && e <= 0.0 {
+        return None;
+    }
+    let z = (0.0, 0.0);
+    if e <= 0.0 {
+        return Some(([(0.0, 0.0), (s, 1.0), z, z], 2));
+    }
+    if s <= 0.0 {
+        return Some(([(1.0 - e, 1.0), (1.0, 0.0), z, z], 2));
+    }
+    let sum = s + e;
+    if sum <= 1.0 {
+        Some(([(0.0, 0.0), (s, 1.0), (1.0 - e, 1.0), (1.0, 0.0)], 4))
+    } else {
+        // Overlapping ramps intersect at min(t / s, (1 - t) / e).
+        Some(([(0.0, 0.0), (s / sum, clamp_unit_zero(1.0 / sum)), (1.0, 0.0), z], 3))
+    }
+}
+
 impl Shadow {
     /// A CALayer shadow: `shadowRadius` `radius`, `shadowOffset` (`x`, `y`) with y down as in a
     /// flipped view, and `shadowColor` at `shadowOpacity` folded into `color`. Core Animation's

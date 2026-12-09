@@ -231,6 +231,79 @@ impl RuntimeCore {
         true
     }
 
+    /// Advances Rune's keyboard focus out of hosted `NativeView` `view` after the user tabbed past
+    /// its last key view (`Forward`) or Shift+Tabbed before its first (`Backward`). Returns `true`
+    /// when focus or pending handoff state changed and a repaint is warranted.
+    pub(super) fn step_native_view_tab_out(
+        &mut self,
+        app: &mut dyn AppDriver,
+        view: crate::NativeViewId,
+        dir: crate::native_view::focus::FocusDir,
+    ) -> bool {
+        let back = dir.is_backward();
+        let trap_modal = self.modal_tab_scope();
+        let layer_scope = self.active_key_layer();
+        let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
+            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.clone()),
+            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.clone()),
+            option_tab: false,
+        };
+        let order = self.filtered_tab_order(&tab_ctx);
+        if order.is_empty() {
+            self.set_focus(app, None, true);
+            self.kbd.native_view_focus.request_reclaim(Some(view));
+            return true;
+        }
+        let matches_view = |idx: usize| {
+            self.tree.nodes[idx]
+                .native_view
+                .as_ref()
+                .is_some_and(|nv| nv.id() == view)
+        };
+        let host_pos = self
+            .focused_index()
+            .filter(|&fi| matches_view(fi))
+            .and_then(|fi| order.iter().position(|&i| i == fi))
+            .or_else(|| order.iter().rposition(|&i| matches_view(i)));
+        let Some(pos) = host_pos else {
+            self.kbd.native_view_focus.request_reclaim(Some(view));
+            return false;
+        };
+        if order.len() == 1 {
+            // Sole Tab stop in scope: wrap back into its first (or last) key view on next pass.
+            self.kbd.native_view_focus.request_wrap_self(view, dir);
+            return false;
+        }
+        let next = if back {
+            (pos + order.len() - 1) % order.len()
+        } else {
+            (pos + 1) % order.len()
+        };
+        let target = if self.commit.defaults.tab_into_view {
+            self.tab_into_view(&order, next, Some(order[pos]), back, &tab_ctx)
+        } else {
+            order[next]
+        };
+        if target == order[pos] {
+            self.kbd.native_view_focus.request_wrap_self(view, dir);
+            return false;
+        }
+        let mut tx = self.transaction(app);
+        tx.local_only = true;
+        if let Some(caret_host) = self
+            .caret_row_stops_host_of(target)
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+        {
+            self.enter_caret_row_stops_host(app, caret_host, back, &tab_ctx, &mut tx);
+        } else {
+            self.kbd.native_view_focus.set_next_entry_dir(dir);
+            self.focus_and_reveal(app, target, &mut tx);
+            self.edit.enter_links(&self.tree.nodes[target], back);
+        }
+        self.finish_focus_tx(app, &mut tx);
+        true
+    }
+
     /// Tab stops filtered by the active modal trap, key layer, and keyboard navigation policy.
     pub(in crate::runtime) fn filtered_tab_order(&self, ctx: &crate::runtime::selectable::caret_browse::TabFilterCtx) -> Vec<usize> {
         let mut order = self.tab_order();
@@ -472,6 +545,9 @@ impl RuntimeCore {
             {
                 self.enter_caret_row_stops_host(app, host, ev.mods.shift, &tab_ctx, tx);
             } else {
+                self.kbd
+                    .native_view_focus
+                    .set_next_entry_dir(crate::native_view::focus::FocusDir::from_back(ev.mods.shift));
                 self.focus_and_reveal(app, target, tx);
                 self.edit.enter_links(&self.tree.nodes[target], ev.mods.shift);
             }

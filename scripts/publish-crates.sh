@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 13-crate development build
-# (`rune-ui` plus twelve `rune-ui-*` internal crates) to crates.io without modifying any
+# Stage, package, verify, and (optionally) publish Rune's 14-crate development build
+# (`rune-ui` plus thirteen `rune-ui-*` internal crates) to crates.io without modifying any
 # committed manifest in the repository.
 #
 # Usage:
@@ -18,8 +18,8 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 13-crate core closure (rune-ui + twelve rune-ui-*
-internal crates), scans for public-repo hygiene and secrets, packages all 13
+staged manifests for the 14-crate core closure (rune-ui + thirteen rune-ui-*
+internal crates), scans for public-repo hygiene and secrets, packages all 14
 .crate archives in dependency order, verifies an isolated unpacked consumer
 build, and publishes only when --publish is explicitly passed.
 
@@ -157,7 +157,7 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 13-crate minimal core closure in topological publish order:
+# 14-crate minimal core closure in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
@@ -166,6 +166,7 @@ CRATES=(
   "crates/procwatch|procwatch|rune-ui-procwatch|rune_ui_procwatch|MIT"
   "vendor/tiny-skia-path|rune-tiny-skia-path|rune-ui-tiny-skia-path|rune_ui_tiny_skia_path|BSD-3-Clause"
   "crates/rune-core|rune-core|rune-ui-core|rune_ui_core|MIT"
+  "crates/rune-paint|rune-paint|rune-ui-paint|rune_ui_paint|MIT"
   "crates/rune-gpu|rune-gpu|rune-ui-gpu|rune_ui_gpu|MIT"
   "crates/rune-image|rune-image|rune-ui-image|rune_ui_image|MIT"
   "crates/rune-spell|rune-spell|rune-ui-spell|rune_ui_spell|MIT"
@@ -260,6 +261,25 @@ if [ "$rewritten_count" -lt 7 ]; then
   exit 1
 fi
 
+# Copy canonical WGSL shader sources into staged crates/rune-paint/shaders/ so rune-paint's
+# build.rs derives shader_consts strictly inside the packaged .crate archive.
+echo "==> Copying WGSL shader sources into staged rune-ui-paint"
+PAINT_SHADER_FILES=(
+  "clip.wgsl"
+  "shader.wgsl"
+  "outline.wgsl"
+  "layer_blur.wgsl"
+  "backdrop_blur.wgsl"
+  "backdrop_composite.wgsl"
+)
+mkdir -p "$SRC/crates/rune-paint/shaders"
+for rel in "${PAINT_SHADER_FILES[@]}"; do
+  src_f="$SRC/crates/rune/src/shaders/$rel"
+  dst_f="$SRC/crates/rune-paint/shaders/$rel"
+  [ -f "$src_f" ] || { printf 'error: expected shader source missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
+  cp "$src_f" "$dst_f"
+done
+
 # Copy MIT LICENSE into each MIT crate folder so every .crate tarball includes its license text.
 [ -f "$SRC/LICENSE" ] || { echo "error: missing root LICENSE file" >&2; exit 1; }
 for entry in "${CRATES[@]}"; do
@@ -279,7 +299,7 @@ awk -v ver="$VERSION" -v rev="$FULL_SHA" '
   }
 ' "$README_TEMPLATE" > "$SRC/crates/rune/README.crates-io.md"
 
-# 3. Rewrite staged root Cargo.toml to include only the 13 staged members and map
+# 3. Rewrite staged root Cargo.toml to include only the 14 staged members and map
 #    internal [workspace.dependencies] entries to their published rune-ui* names with exact =<ver>.
 echo "==> Rewriting staged manifests"
 awk -v ver="$VERSION" '
@@ -295,6 +315,7 @@ awk -v ver="$VERSION" '
     map["rune-image"] = "rune-ui-image"
     map["rune-media"] = "rune-ui-media"
     map["rune-motion"] = "rune-ui-motion"
+    map["rune-paint"] = "rune-ui-paint"
     map["rune-spell"] = "rune-ui-spell"
     map["rune-staging"] = "rune-ui-staging"
     map["rune-taffy"] = "rune-ui-taffy"
@@ -308,6 +329,7 @@ awk -v ver="$VERSION" '
     print "    \"crates/procwatch\","
     print "    \"vendor/tiny-skia-path\","
     print "    \"crates/rune-core\","
+    print "    \"crates/rune-paint\","
     print "    \"crates/rune-gpu\","
     print "    \"crates/rune-image\","
     print "    \"crates/rune-spell\","
@@ -400,7 +422,7 @@ awk -v ver="$VERSION" '
 ' "$SRC/vendor/tiny-skia-path/Cargo.toml" > "$SRC/vendor/tiny-skia-path/Cargo.toml.tmp"
 mv "$SRC/vendor/tiny-skia-path/Cargo.toml.tmp" "$SRC/vendor/tiny-skia-path/Cargo.toml"
 
-# Rewrite each of the 12 crates/* staged Cargo.toml manifests.
+# Rewrite each of the 13 crates/* staged Cargo.toml manifests.
 rewrite_crate_manifest() {
   local dir="$1"
   local pub_name="$2"
@@ -559,9 +581,9 @@ for entry in "${CRATES[@]}"; do
 done
 scan_tree "staged sources" "${STAGED_SCAN_DIRS[@]}"
 
-# 5. Package all 13 workspace crates with cargo package --workspace --no-verify --allow-dirty
+# 5. Package all 14 workspace crates with cargo package --workspace --no-verify --allow-dirty
 #    (resolves sibling unpublished crates and validates all crates.io dependencies/features).
-echo "==> Packaging 13 crates (workspace topological order)"
+echo "==> Packaging 14 crates (workspace topological order)"
 STAGE_MANIFEST_HOST="$(to_host_path "$SRC/Cargo.toml")"
 cargo package --manifest-path "$STAGE_MANIFEST_HOST" --workspace --no-verify --allow-dirty
 
@@ -613,7 +635,7 @@ for row in "${MANIFEST_ROWS[@]}"; do
 done
 printf '\nArchives written to: %s\n' "$CRATES_OUT"
 
-# 6. Unpack all 13 .crate archives, re-scan unpacked contents, and generate the isolated consumer crate.
+# 6. Unpack all 14 .crate archives, re-scan unpacked contents, and generate the isolated consumer crate.
 echo "==> Unpacking .crate archives into isolated consumer workspace"
 for entry in "${CRATES[@]}"; do
   IFS='|' read -r _dir _repo_pkg pub_name _lib_name _lic <<< "$entry"
@@ -788,14 +810,14 @@ compute_rate_limit_sleep() {
   printf '%s\n' "$default_secs"
 }
 
-echo "==> Publishing 13 crates to crates.io in topological order"
+echo "==> Publishing 14 crates to crates.io in topological order"
 idx=0
 for entry in "${CRATES[@]}"; do
   idx=$((idx + 1))
   IFS='|' read -r _dir _repo_pkg pub_name _lib_name _lic <<< "$entry"
 
   if crate_already_published "$pub_name" "$VERSION"; then
-    printf '  [%2d/13] SKIP %s %s (already published on crates.io)\n' "$idx" "$pub_name" "$VERSION"
+    printf '  [%2d/14] SKIP %s %s (already published on crates.io)\n' "$idx" "$pub_name" "$VERSION"
     continue
   fi
 
@@ -803,7 +825,7 @@ for entry in "${CRATES[@]}"; do
   while :; do
     attempt=$((attempt + 1))
     pub_log="$(mktemp)"
-    printf '  [%2d/13] cargo publish -p %s (attempt %d)\n' "$idx" "$pub_name" "$attempt"
+    printf '  [%2d/14] cargo publish -p %s (attempt %d)\n' "$idx" "$pub_name" "$attempt"
     rc=0
     cargo publish --manifest-path "$STAGE_MANIFEST_HOST" --no-verify --allow-dirty -p "$pub_name" >"$pub_log" 2>&1 || rc=$?
     cat "$pub_log"
@@ -816,7 +838,7 @@ for entry in "${CRATES[@]}"; do
 
     if grep -qi 'already uploaded\|already exists' "$pub_log"; then
       rm -f "$pub_log"
-      printf '  [%2d/13] SKIP %s %s (already uploaded)\n' "$idx" "$pub_name" "$VERSION"
+      printf '  [%2d/14] SKIP %s %s (already uploaded)\n' "$idx" "$pub_name" "$VERSION"
       break
     fi
 
@@ -844,4 +866,4 @@ for entry in "${CRATES[@]}"; do
   done
 done
 
-printf '\n==> Published all 13 crates at %s (commit %s).\n' "$VERSION" "$SHORT_SHA"
+printf '\n==> Published all 14 crates at %s (commit %s).\n' "$VERSION" "$SHORT_SHA"

@@ -254,6 +254,7 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) window_backdrop: crate::WindowBackdrop,
     pub(crate) frame_latency: Option<u32>,
     pub(crate) wide_color: bool,
+    pub(crate) wide_color_blend: crate::WideColorBlend,
     pub(crate) vsync: bool,
     pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
     pub(crate) pointer_dispatch: crate::PointerDispatch,

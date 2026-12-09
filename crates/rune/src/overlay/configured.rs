@@ -419,11 +419,18 @@ impl<T: 'static> ConfiguredOverlay<T> {
         self.frame_latency = Some(latency.clamp(1, 2));
         self
     }
-    /// Opt into wide-color extended-range linear sRGB output (`Rgba16Float` with
-    /// `EXTENDED_SRGB_LINEAR` when advertised by the surface), like
-    /// [`App::wide_color`](crate::App::wide_color). Off by default (standard 8-bit sRGB).
+    /// Opt into wide-color extended-range sRGB output (`Rgba16Float` with
+    /// `EXTENDED_SRGB_LINEAR` by default, or `EXTENDED_SRGB` with [`Self::wide_color_blend`]),
+    /// like [`App::wide_color`](crate::App::wide_color). Off by default (standard 8-bit sRGB).
     pub fn wide_color(mut self, enabled: bool) -> Self {
         self.wide_color = enabled;
+        self
+    }
+    /// Blending transfer space when [`Self::wide_color`] is enabled, like
+    /// [`App::wide_color_blend`](crate::App::wide_color_blend). Defaults to
+    /// [`WideColorBlend::Linear`](crate::WideColorBlend::Linear).
+    pub fn wide_color_blend(mut self, blend: crate::WideColorBlend) -> Self {
+        self.wide_color_blend = blend;
         self
     }
     /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
@@ -602,7 +609,7 @@ impl<T: 'static> OverlaySpec<T> {
             setup: None, runtime: crate::app::RuntimeConfig::default(), font_smoothing: None, wheel_glide: None,
             wheel_curve: None, wheel_line: None, trackpad_momentum: None, in_window_popup_menus: None, macos_level: None,
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
-            frame_latency: None, wide_color: false, vsync: true, keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched, on_materials: None, animate_reveal: false, release_after: None,
+            frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, vsync: true, keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched, on_materials: None, animate_reveal: false, release_after: None,
             renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
             outside_namespace: None, outside_all_outputs: false, outside_layer: None, outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None,
             wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),

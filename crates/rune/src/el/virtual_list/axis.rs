@@ -309,7 +309,7 @@ impl super::VirtualList {
     }
 
     #[inline]
-    pub(crate) fn item_offset(&self, item: usize) -> f32 {
+    pub(crate) fn item_offset(&self, item: usize) -> f64 {
         self.prefix(self.row_of_item(item))
     }
 

@@ -103,15 +103,16 @@ impl RuntimeCore {
         };
         if n.is_secure() { return false; }
         if n.elided.is_some() { return true; }
+        let content = spec.display_str(Some(input));
         let waiting = matches!(tl, crate::text::TextLayout::Paragraphs(p) if p.waiting());
-        if waiting || input.edit.text.len() > RUN_MAX_BYTES || spec.content.len() > RUN_MAX_BYTES {
+        if waiting || input.edit.text.len() > RUN_MAX_BYTES || content.len() > RUN_MAX_BYTES {
             return true;
         }
         let Some(drawn_len) = self.a11y_drawn_len(i) else { return false };
-        if drawn_len > RUN_MAX_BYTES || spec.content.len() != drawn_len {
+        if drawn_len > RUN_MAX_BYTES || content.len() != drawn_len {
             return true;
         }
-        runs::layout_end_byte(tl.view(), &spec.content) != Some(drawn_len)
+        runs::layout_end_byte(tl.view(), content) != Some(drawn_len)
     }
 
     fn a11y_long_content_key(&self, i: usize) -> u64 {
@@ -128,7 +129,7 @@ impl RuntimeCore {
         let mut h = rustc_hash::FxHasher::default();
         n.text_layout.as_ref().map(crate::text::TextLayout::address).hash(&mut h);
         self.a11y_long_content_key(i).hash(&mut h);
-        n.text.as_deref().map_or(0, |t| t.content.len()).hash(&mut h);
+        n.text.as_deref().map_or(0, |t| t.display_str(n.input.as_deref()).len()).hash(&mut h);
         self.paint.drawn[i].map(f32::to_bits).hash(&mut h);
         w.shift.map(f32::to_bits).hash(&mut h);
         w.clip_y.map(f32::to_bits).hash(&mut h);
@@ -236,9 +237,9 @@ impl RuntimeCore {
             return Vec::new();
         };
         if n.elided.is_some() { return Vec::new(); }
-        // `spec.content` is already the laid-out display string (including any IME preedit), so no
+        // `spec.display_str` is already the laid-out display string (borrowing `edit.text` when plain), so no
         // copy of a multi-megabyte buffer is ever made here.
-        let content = spec.content.as_str();
+        let content = spec.display_str(Some(input));
         let layout = tl.view();
         let (origin, px) = self.a11y_text_origin(i, spec, layout);
         let layout_h = layout.spec_height_with_mode(spec.style, self.env.scale, spec.exact_lines, spec.cold.line_height_mode);

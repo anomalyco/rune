@@ -419,7 +419,8 @@ impl El {
         t.cold.overlines = overlines;
         let mut line_widgets = Vec::with_capacity(inp.line_widgets.len());
         if !inp.line_widgets.is_empty() && !inp.edit.is_secure() && !inp.single_line {
-            let content_len = t.content.len();
+            let content = t.display_str(Some(inp));
+            let content_len = content.len();
             let dmap = (inp.edit.has_concealed() || inp.edit.preedit().is_some()).then(|| inp.edit.display_map());
             for &w in &inp.line_widgets {
                 let model_at = (w.at as usize).min(inp.edit.text.len());
@@ -427,7 +428,7 @@ impl El {
                     Some(m) => m.model_to_display(model_at),
                     None => model_at,
                 };
-                let at = t.content.floor_char_boundary(disp.min(content_len));
+                let at = content.floor_char_boundary(disp.min(content_len));
                 line_widgets.push(crate::text::LineWidgetRun { at: at as u32, ..w });
             }
         }
