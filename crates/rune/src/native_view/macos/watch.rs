@@ -15,6 +15,7 @@ use std::thread::ThreadId;
 use objc2::rc::{Retained, Weak as ObjcWeak};
 use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 use objc2::{ClassType, MainThreadMarker, msg_send, sel};
+use objc2_app_kit::{NSView, NSWindow};
 use objc2_foundation::{NSObject, NSString};
 
 use super::super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
@@ -33,8 +34,8 @@ thread_local! {
 pub(super) struct DispatchState {
     host_id: u64,
     inbox: Rc<FocusInbox>,
-    content_view: RefCell<Option<Retained<AnyObject>>>,
-    host_view: RefCell<Option<Retained<AnyObject>>>,
+    content_view: RefCell<Option<Retained<NSView>>>,
+    host_view: RefCell<Option<Retained<NSView>>>,
     slots: RefCell<Vec<(NativeViewId, RcWeak<NativeViewInner>)>>,
     pending: Cell<Option<ResponderCommand>>,
     armed: Cell<bool>,
@@ -63,8 +64,8 @@ impl DispatchState {
 
     pub(super) fn set_views(
         &self,
-        content_view: Option<Retained<AnyObject>>,
-        host_view: Option<Retained<AnyObject>>,
+        content_view: Option<Retained<NSView>>,
+        host_view: Option<Retained<NSView>>,
     ) {
         *self.content_view.borrow_mut() = content_view;
         *self.host_view.borrow_mut() = host_view;
@@ -116,10 +117,7 @@ impl DispatchState {
             }
             return;
         };
-        // SAFETY: main-thread `-[NSView window]` read on retained content view.
-        let win_ptr: *mut AnyObject = unsafe { msg_send![&*content_view, window] };
-        // SAFETY: `win_ptr` is either null or a live `NSWindow *` on the main thread.
-        let Some(window) = (unsafe { Retained::retain(win_ptr) }) else {
+        let Some(window) = content_view.window() else {
             if let ResponderCommand::Enter { view, seq, .. } = cmd {
                 self.inbox.push(PlatformFocusEvent::Refused { view, seq });
             }
@@ -141,14 +139,13 @@ impl DispatchState {
                 } else {
                     self.last_active_hosted.set(None);
                     let scope = self.host_view.borrow().clone();
-                    // SAFETY: main-thread reclaim after refusal so focus never stays in a prior host.
                     let _restored =
-                        unsafe { reclaim_to_content_view(&window, &content_view, scope.as_deref()) };
+                        reclaim_to_content_view(&window, &content_view, scope.as_deref());
                     self.inbox.push(PlatformFocusEvent::Refused { view, seq });
                 }
             }
             ResponderCommand::Reclaim { view } => {
-                let scope: Option<Retained<AnyObject>> = view
+                let scope: Option<Retained<NSView>> = view
                     .and_then(|target| {
                         self.slots
                             .borrow()
@@ -158,9 +155,7 @@ impl DispatchState {
                             .and_then(|slot| slot.backend.clip_retained())
                     })
                     .or_else(|| self.host_view.borrow().clone());
-                // SAFETY: main-thread first-responder restoration onto retained content view.
-                let restored =
-                    unsafe { reclaim_to_content_view(&window, &content_view, scope.as_deref()) };
+                let restored = reclaim_to_content_view(&window, &content_view, scope.as_deref());
                 if restored {
                     self.last_active_hosted.set(None);
                 }
@@ -178,29 +173,20 @@ impl DispatchState {
         else {
             return false;
         };
-        // SAFETY: main-thread `window` / `firstResponder` queries on retained views.
-        unsafe {
-            let win: *mut AnyObject = msg_send![&*content_view, window];
-            let Some(win) = win.as_ref() else {
-                return false;
-            };
-            let resp: *mut AnyObject = msg_send![win, firstResponder];
-            is_responder_inside_view(resp, &host_view)
-        }
+        let Some(win) = content_view.window() else {
+            return false;
+        };
+        is_responder_inside_view(win.firstResponder().as_deref(), &host_view)
     }
 
     /// Called by [`FirstResponderWatch`] when `NSWindow.firstResponder` changes outside Rune's
     /// own `enter` / `reclaim` guards.
-    fn note_window_first_responder_changed(&self, window: &AnyObject) {
+    fn note_window_first_responder_changed(&self, window: &NSWindow) {
         if is_guard_active() {
             return;
         }
-        // SAFETY: main-thread `-[NSWindow firstResponder]` read on strongly retained `window`.
-        let resp: *mut AnyObject = unsafe { msg_send![window, firstResponder] };
-        // SAFETY: `resp` is either null or a live `NSResponder *` owned by `window`.
-        if let Some(resp_ref) = (unsafe { resp.as_ref() })
-            && is_tab_stop(resp_ref)
-        {
+        let resp = window.firstResponder();
+        if resp.as_deref().is_some_and(|r| is_tab_stop(r)) {
             // Sentinel transitions report `TabbedOut` directly from `becomeFirstResponder`.
             return;
         }
@@ -210,7 +196,7 @@ impl DispatchState {
             let Some(inner) = weak.upgrade() else {
                 continue;
             };
-            if inner.backend.contains_active_responder(resp) {
+            if inner.backend.contains_active_responder(resp.as_deref()) {
                 inner.backend.relink_key_views();
                 found = Some(id);
                 break;
@@ -251,7 +237,7 @@ fn run_deferred(host_id: u64) {
 
 struct KvoContext {
     thread: ThreadId,
-    window: ObjcWeak<AnyObject>,
+    window: ObjcWeak<NSWindow>,
     dispatch: RcWeak<DispatchState>,
 }
 
@@ -315,7 +301,7 @@ fn kvo_observer_object() -> Option<Retained<AnyObject>> {
 /// `makeFirstResponder:`) into hosted native views.
 pub(super) struct FirstResponderWatch {
     window_ptr: usize,
-    target: ObjcWeak<AnyObject>,
+    target: ObjcWeak<NSWindow>,
     key_path: Retained<NSString>,
     observer: Retained<AnyObject>,
     context: *mut KvoContext,
@@ -324,7 +310,7 @@ pub(super) struct FirstResponderWatch {
 impl FirstResponderWatch {
     /// Registers a KVO observer on `window` for `"firstResponder"`.
     pub(super) fn attach(
-        window: &Retained<AnyObject>,
+        window: &Retained<NSWindow>,
         dispatch: &Rc<DispatchState>,
     ) -> Option<Self> {
         let observer = kvo_observer_object()?;
@@ -356,7 +342,7 @@ impl FirstResponderWatch {
     }
 
     #[inline]
-    pub(super) fn watches_ptr(&self, window: *const AnyObject) -> bool {
+    pub(super) fn watches_ptr(&self, window: *const NSWindow) -> bool {
         self.window_ptr == window as usize
     }
 }

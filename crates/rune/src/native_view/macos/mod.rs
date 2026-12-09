@@ -29,8 +29,8 @@ use std::rc::{Rc, Weak};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
-use objc2::{MainThreadMarker, msg_send};
-use objc2_core_foundation::CGRect;
+use objc2::{ClassType, MainThreadMarker, msg_send};
+use objc2_app_kit::{NSView, NSWindowOrderingMode};
 
 use crate::system_material::{PresentFlag, STATIC_SETTLE_FRAMES, material_sync_flag};
 
@@ -43,8 +43,6 @@ pub(crate) use self::backend::Backend;
 use self::views::{AUTORESIZE_WIDTH_HEIGHT, HostIvars, HostView, Transaction};
 use self::watch::{DispatchState, FirstResponderWatch};
 
-/// `NSWindowOrderingMode::NSWindowAbove`.
-const NS_WINDOW_ABOVE: isize = 1;
 /// Above `system_material::macos`'s `CAMetalLayer` (`zPosition = 1.0`).
 const HOST_Z_POSITION: f64 = 2.0;
 
@@ -57,7 +55,7 @@ struct Tracked {
 /// Per-window macOS coordinator for hosted [`El::native_view`](crate::El::native_view) containers.
 pub(crate) struct NativeViews {
     active: bool,
-    view: Option<Retained<AnyObject>>,
+    view: Option<Retained<NSView>>,
     host: Option<Retained<HostView>>,
     metal: Option<Retained<AnyObject>>,
     flag: Rc<Cell<PresentFlag>>,
@@ -121,9 +119,7 @@ impl NativeViews {
         let Some(parent) = self.view.as_ref() else {
             return;
         };
-        // SAFETY: main-thread `-[NSView window]` read on retained content view.
-        let win_ptr: *mut AnyObject = unsafe { msg_send![&**parent, window] };
-        let Some(window) = (unsafe { Retained::retain(win_ptr) }) else {
+        let Some(window) = parent.window() else {
             *self.watch.borrow_mut() = None;
             return;
         };
@@ -196,12 +192,6 @@ impl NativeViews {
                 return false;
             }
             let Some(view) = crate::platform::macos::content_view(window) else {
-                return false;
-            };
-            // SAFETY: winit's content view outlives this retain, which only adds a reference.
-            let Some(view) =
-                (unsafe { Retained::retain(Retained::as_ptr(&view).cast::<AnyObject>().cast_mut()) })
-            else {
                 return false;
             };
             self.view = Some(view);
@@ -291,13 +281,8 @@ impl NativeViews {
             self.active = false;
             return present();
         }
-        if self.view.is_none()
-            && let Some(view) = crate::platform::macos::content_view(window)
-        {
-            // SAFETY: winit's content view outlives this retain.
-            self.view = unsafe {
-                Retained::retain(Retained::as_ptr(&view).cast::<AnyObject>().cast_mut())
-            };
+        if self.view.is_none() {
+            self.view = crate::platform::macos::content_view(window);
         }
         self.active = !draws.is_empty();
         if self.host.is_some()
@@ -324,10 +309,7 @@ impl NativeViews {
                 }
             }
             if MainThreadMarker::new().is_some() {
-                // SAFETY: removes the host view added by this struct on the main thread.
-                unsafe {
-                    let _: () = msg_send![&*host, removeFromSuperview];
-                }
+                host.removeFromSuperview();
             }
         } else {
             self.tracked.clear();
@@ -344,25 +326,25 @@ impl NativeViews {
         let mtm = MainThreadMarker::new()?;
         let parent = self.view.clone()?;
         if self.host.is_none() {
-            // SAFETY: main-thread `NSView` allocation & insertion above winit's subviews.
-            unsafe {
-                let bounds: CGRect = msg_send![&*parent, bounds];
-                let host: Retained<HostView> = msg_send![
+            let bounds = parent.bounds();
+            // SAFETY: `mtm` proves AppKit main thread; `initWithFrame:` is `NSView`'s designated
+            // initializer immediately following `set_ivars`.
+            let host: Retained<HostView> = unsafe {
+                msg_send![
                     super(mtm.alloc::<HostView>().set_ivars(HostIvars {
                         watch: Rc::downgrade(&self.watch),
                     })),
                     initWithFrame: bounds
-                ];
-                let _: () = msg_send![&*host, setAutoresizingMask: AUTORESIZE_WIDTH_HEIGHT];
-                let _: () = msg_send![&*host, setWantsLayer: true];
-                let _: () = msg_send![
-                    &*parent,
-                    addSubview: &*host,
-                    positioned: NS_WINDOW_ABOVE,
-                    relativeTo: ptr::null::<AnyObject>()
-                ];
-                self.host = Some(host);
-            }
+                ]
+            };
+            host.setAutoresizingMask(AUTORESIZE_WIDTH_HEIGHT);
+            host.setWantsLayer(true);
+            parent.addSubview_positioned_relativeTo(
+                host.as_super(),
+                NSWindowOrderingMode::Above,
+                None,
+            );
+            self.host = Some(host);
         }
         let host = self.host.clone()?;
         // Keep the host layer strictly above `system_material`'s Metal layer (`zPosition = 1.0`).
@@ -373,10 +355,8 @@ impl NativeViews {
                 let _: () = msg_send![layer, setZPosition: HOST_Z_POSITION];
             }
         }
-        // SAFETY: retains our live `HostView` as `AnyObject` for deferred responder dispatch.
-        let host_obj =
-            unsafe { Retained::retain(Retained::as_ptr(&host).cast::<AnyObject>().cast_mut()) };
-        self.dispatch.set_views(Some(parent), host_obj);
+        let host_view = Retained::into_super(Retained::clone(&host));
+        self.dispatch.set_views(Some(parent), Some(host_view));
         self.ensure_responder_watch();
         Some(host)
     }
@@ -407,7 +387,7 @@ impl NativeViews {
         };
         let winners = dedup_last_indices(draws);
         let mut next_shown = Vec::with_capacity(winners.len());
-        let mut visible_clips: Vec<*mut AnyObject> = Vec::with_capacity(winners.len());
+        let mut visible_clips: Vec<Retained<NSView>> = Vec::with_capacity(winners.len());
         let mut seen_ids: Vec<NativeViewId> = Vec::with_capacity(winners.len());
 
         for idx in winners {
@@ -421,10 +401,7 @@ impl NativeViews {
             let state = AppliedState::from_draw(draw, scale);
             let was_in_host = inner.backend.is_in_host(&host);
             if !was_in_host {
-                // SAFETY: attaches `clip` to `host` on the main thread.
-                unsafe {
-                    let _: () = msg_send![&*host, addSubview: &**clip];
-                }
+                host.addSubview(clip.as_super());
             }
             let prev = if let Some(entry) = self.tracked.iter_mut().find(|t| t.id == draw.view_id) {
                 let prev = if was_in_host { entry.applied } else { None };
@@ -450,7 +427,7 @@ impl NativeViews {
             if went_inert {
                 needs_reclaim = true;
             }
-            visible_clips.push(Retained::as_ptr(clip).cast::<AnyObject>().cast_mut());
+            visible_clips.push(Retained::into_super(Retained::clone(clip)));
             seen_ids.push(draw.view_id);
             next_shown.push(state);
         }
@@ -468,20 +445,11 @@ impl NativeViews {
         }
 
         // Match AppKit subview stacking to Rune's paint order only when the order differs.
-        if visible_clips.len() > 1 && !subview_order_matches(&host, &visible_clips) {
-            let mut prev: *const AnyObject = ptr::null();
-            for clip_ptr in visible_clips {
-                // SAFETY: every pointer in `visible_clips` is a live `ClipView` subview of `host`
-                // held by a live `NativeViewInner` during this frame.
-                unsafe {
-                    let _: () = msg_send![
-                        &*host,
-                        addSubview: clip_ptr,
-                        positioned: NS_WINDOW_ABOVE,
-                        relativeTo: prev
-                    ];
-                }
-                prev = clip_ptr;
+        if visible_clips.len() > 1 && !subview_order_matches(host.as_super(), &visible_clips) {
+            let mut prev: Option<&NSView> = None;
+            for clip in &visible_clips {
+                host.addSubview_positioned_relativeTo(clip, NSWindowOrderingMode::Above, prev);
+                prev = Some(&**clip);
             }
         }
 
@@ -500,13 +468,12 @@ impl NativeViews {
     #[cfg(test)]
     pub(super) fn sync_into_view(
         &mut self,
-        parent: &AnyObject,
+        parent: &NSView,
         draws: &[NativeViewDraw],
         scale: f32,
     ) {
         if self.view.is_none() {
-            // SAFETY: test passes a live offscreen `NSView` on the main thread.
-            self.view = unsafe { Retained::retain((parent as *const AnyObject).cast_mut()) };
+            self.view = Some(objc2::Message::retain(parent));
         }
         self.active = !draws.is_empty();
         let mut tx = Transaction::begin();
@@ -515,8 +482,8 @@ impl NativeViews {
     }
 
     #[cfg(test)]
-    pub(super) fn host_ptr(&self) -> Option<*mut AnyObject> {
-        self.host.as_ref().map(|h| Retained::as_ptr(h).cast::<AnyObject>().cast_mut())
+    pub(super) fn host_view(&self) -> Option<Retained<NSView>> {
+        self.host.clone().map(Retained::into_super)
     }
 
     #[cfg(test)]
@@ -525,26 +492,19 @@ impl NativeViews {
     }
 }
 
-fn subview_order_matches(host: &HostView, wanted: &[*mut AnyObject]) -> bool {
-    // SAFETY: main-thread read of `-[NSView subviews]`.
-    unsafe {
-        let subviews: *mut AnyObject = msg_send![host, subviews];
-        let Some(subviews) = subviews.as_ref() else {
-            return false;
-        };
-        let count: usize = msg_send![subviews, count];
-        let mut cursor = 0usize;
-        for i in 0..count {
-            if cursor == wanted.len() {
-                return true;
-            }
-            let child: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
-            if child == wanted[cursor] {
-                cursor += 1;
-            }
+fn subview_order_matches(host: &NSView, wanted: &[Retained<NSView>]) -> bool {
+    let subviews = host.subviews();
+    let mut cursor = 0usize;
+    for i in 0..subviews.count() {
+        if cursor == wanted.len() {
+            return true;
         }
-        cursor == wanted.len()
+        let child = subviews.objectAtIndex(i);
+        if ptr::eq(Retained::as_ptr(&child), Retained::as_ptr(&wanted[cursor])) {
+            cursor += 1;
+        }
     }
+    cursor == wanted.len()
 }
 
 impl Drop for NativeViews {

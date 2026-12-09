@@ -5,12 +5,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::rc::{Rc, Weak};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{DefinedClass, MainThreadMarker, msg_send, sel};
+use objc2::{ClassType, DefinedClass, MainThreadMarker, msg_send, sel};
+use objc2_app_kit::{NSResponder, NSView, NSWindow};
+use objc2_foundation::NSObjectProtocol;
 use winit::raw_window_handle::{AppKitWindowHandle, HandleError, RawWindowHandle, WindowHandle};
 
 use super::super::focus::{FocusDir, FocusInbox};
@@ -22,12 +24,6 @@ use super::views::{
     ClipIvars, ClipView, ContainerView, HostView, TabStopIvars, TabStopView, cg_rect,
     resize_subviews_to_bounds,
 };
-
-#[inline]
-fn as_obj<T: objc2::Message>(v: &Retained<T>) -> &AnyObject {
-    // SAFETY: every Objective-C `Message` object shares `AnyObject`'s layout.
-    unsafe { &*Retained::as_ptr(v).cast::<AnyObject>() }
-}
 
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {
@@ -68,17 +64,6 @@ impl Backend {
                 })),
                 initWithFrame: zero
             ];
-            let _: () = msg_send![&*clip, setWantsLayer: true];
-            let _: () = msg_send![&*clip, setHidden: true];
-            let has_clips: bool = msg_send![&*clip, respondsToSelector: sel!(setClipsToBounds:)];
-            if has_clips {
-                let _: () = msg_send![&*clip, setClipsToBounds: true];
-            }
-            let clip_layer: *mut AnyObject = msg_send![&*clip, layer];
-            if let Some(layer) = clip_layer.as_ref() {
-                let _: () = msg_send![layer, setMasksToBounds: true];
-            }
-
             let before: Retained<TabStopView> = msg_send![
                 super(mtm.alloc::<TabStopView>().set_ivars(TabStopIvars {
                     view_id: id,
@@ -90,7 +75,6 @@ impl Backend {
             ];
             let container: Retained<ContainerView> =
                 msg_send![super(mtm.alloc::<ContainerView>().set_ivars(())), initWithFrame: zero];
-            let _: () = msg_send![&*container, setWantsLayer: true];
             let after: Retained<TabStopView> = msg_send![
                 super(mtm.alloc::<TabStopView>().set_ivars(TabStopIvars {
                     view_id: id,
@@ -100,13 +84,26 @@ impl Backend {
                 })),
                 initWithFrame: zero
             ];
-            // Mount sentinels inside `clip` as siblings of `container` so `container.subviews`
-            // remains strictly application-owned and `has_subviews()` never counts sentinels.
-            let _: () = msg_send![&*clip, addSubview: &*before];
-            let _: () = msg_send![&*clip, addSubview: &*container];
-            let _: () = msg_send![&*clip, addSubview: &*after];
             (clip, before, container, after)
         };
+        clip.setWantsLayer(true);
+        clip.setHidden(true);
+        if clip.as_super().respondsToSelector(sel!(setClipsToBounds:)) {
+            clip.setClipsToBounds(true);
+        }
+        // SAFETY: main-thread `CALayer` `masksToBounds` write on our layer-backed `ClipView`.
+        unsafe {
+            let clip_layer: *mut AnyObject = msg_send![&*clip, layer];
+            if let Some(layer) = clip_layer.as_ref() {
+                let _: () = msg_send![layer, setMasksToBounds: true];
+            }
+        }
+        container.setWantsLayer(true);
+        // Mount sentinels inside `clip` as siblings of `container` so `container.subviews`
+        // remains strictly application-owned and `has_subviews()` never counts sentinels.
+        clip.addSubview(before.as_super());
+        clip.addSubview(container.as_super());
+        clip.addSubview(after.as_super());
         Self {
             alive: Cell::new(true),
             clip: Some(clip),
@@ -121,10 +118,8 @@ impl Backend {
         *self.inbox.borrow_mut() = Some(inbox);
     }
 
-    pub(super) fn clip_retained(&self) -> Option<Retained<AnyObject>> {
-        let clip = self.clip.as_ref()?;
-        // SAFETY: retains our live `ClipView` as `AnyObject` on the main thread.
-        unsafe { Retained::retain(Retained::as_ptr(clip).cast::<AnyObject>().cast_mut()) }
+    pub(super) fn clip_retained(&self) -> Option<Retained<NSView>> {
+        self.clip.clone().map(Retained::into_super)
     }
 
     pub(super) fn relink_key_views(&self) {
@@ -133,14 +128,13 @@ impl Backend {
         else {
             return;
         };
-        // SAFETY: main-thread key-view linking among live retained sibling views.
-        unsafe { link_key_views(as_obj(before), as_obj(container), as_obj(after)) };
+        link_key_views(before.as_super(), container.as_super(), after.as_super());
     }
 
     pub(super) fn enter_in_window(
         &self,
-        window: &AnyObject,
-        content_view: &AnyObject,
+        window: &NSWindow,
+        content_view: &NSView,
         dir: FocusDir,
     ) -> bool {
         if !self.is_backed() {
@@ -157,53 +151,38 @@ impl Backend {
         if !clip.ivars().hit_enabled.get() {
             return false;
         }
-        // SAFETY: main-thread key-view selection on live retained `NSView`s in `window`.
-        unsafe {
-            enter_container(
-                window,
-                content_view,
-                as_obj(clip),
-                as_obj(before),
-                as_obj(container),
-                as_obj(after),
-                dir,
-            )
-        }
+        enter_container(
+            window,
+            content_view,
+            clip.as_super(),
+            before.as_super(),
+            container.as_super(),
+            after.as_super(),
+            dir,
+        )
     }
 
-    pub(super) fn contains_active_responder(&self, responder: *mut AnyObject) -> bool {
+    pub(super) fn contains_active_responder(&self, responder: Option<&NSResponder>) -> bool {
         if !self.is_backed() {
             return false;
         }
         let (Some(clip), Some(container)) = (self.clip.as_ref(), self.container.as_ref()) else {
             return false;
         };
-        if !clip.ivars().hit_enabled.get() {
+        if !clip.ivars().hit_enabled.get() || clip.isHidden() {
             return false;
         }
-        // SAFETY: main-thread `isHidden` and ancestry query on live views.
-        unsafe {
-            let hidden: bool = msg_send![&**clip, isHidden];
-            if hidden {
-                return false;
-            }
-            is_responder_inside_container(responder, as_obj(container))
-        }
+        is_responder_inside_container(responder, container.as_super())
     }
 
     pub(super) fn holds_first_responder(&self) -> bool {
         let Some(clip) = self.clip.as_ref() else {
             return false;
         };
-        // SAFETY: main-thread `window` / `firstResponder` ancestry query on live `ClipView`.
-        unsafe {
-            let win: *mut AnyObject = msg_send![&**clip, window];
-            let Some(win) = win.as_ref() else {
-                return false;
-            };
-            let resp: *mut AnyObject = msg_send![win, firstResponder];
-            is_responder_inside_view(resp, as_obj(clip))
-        }
+        let Some(win) = clip.window() else {
+            return false;
+        };
+        is_responder_inside_view(win.firstResponder().as_deref(), clip.as_super())
     }
 
     #[inline]
@@ -215,30 +194,14 @@ impl Backend {
         if !self.is_backed() {
             return false;
         }
-        let Some(container) = self.container.as_ref() else {
-            return false;
-        };
-        // SAFETY: main-thread `-[NSView window]` query on a live retained container.
-        let win: *mut AnyObject = unsafe { msg_send![&**container, window] };
-        !win.is_null()
+        self.container.as_ref().is_some_and(|c| c.window().is_some())
     }
 
     pub(crate) fn has_subviews(&self) -> bool {
         if !self.is_backed() {
             return false;
         }
-        let Some(container) = self.container.as_ref() else {
-            return false;
-        };
-        // SAFETY: main-thread `-[NSView subviews]` count query on a live retained container.
-        unsafe {
-            let subviews: *mut AnyObject = msg_send![&**container, subviews];
-            let Some(subviews) = subviews.as_ref() else {
-                return false;
-            };
-            let count: usize = msg_send![subviews, count];
-            count > 0
-        }
+        self.container.as_ref().is_some_and(|c| c.subviews().count() > 0)
     }
 
     pub(crate) fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
@@ -261,26 +224,26 @@ impl Backend {
             return;
         };
         clip.ivars().hit_enabled.set(next.hit_enabled);
-        // SAFETY: AppKit `NSView` and `CALayer` setters on the main thread.
-        unsafe {
-            if prev.is_none() {
-                let _: () = msg_send![&**clip, setHidden: false];
-            }
-            if prev.is_none_or(|p| p.alpha != next.alpha) {
-                let _: () = msg_send![&**clip, setAlphaValue: next.alpha];
-            }
-            let clip_changed = prev.is_none_or(|p| p.clip_frame != next.clip_frame);
-            if clip_changed {
-                let _: () = msg_send![&**clip, setFrame: cg_rect(next.clip_frame)];
-            }
-            let inner_changed = prev.is_none_or(|p| p.inner_frame != next.inner_frame);
-            if inner_changed {
-                let _: () = msg_send![&**container, setFrame: cg_rect(next.inner_frame)];
-                resize_subviews_to_bounds(container);
-            }
-            let corner_changed =
-                prev.is_none_or(|p| p.radius != next.radius || p.continuous != next.continuous);
-            if corner_changed {
+        if prev.is_none() {
+            clip.setHidden(false);
+        }
+        if prev.is_none_or(|p| p.alpha != next.alpha) {
+            clip.setAlphaValue(next.alpha);
+        }
+        let clip_changed = prev.is_none_or(|p| p.clip_frame != next.clip_frame);
+        if clip_changed {
+            clip.setFrame(cg_rect(next.clip_frame));
+        }
+        let inner_changed = prev.is_none_or(|p| p.inner_frame != next.inner_frame);
+        if inner_changed {
+            container.setFrame(cg_rect(next.inner_frame));
+            resize_subviews_to_bounds(container);
+        }
+        let corner_changed =
+            prev.is_none_or(|p| p.radius != next.radius || p.continuous != next.continuous);
+        if corner_changed {
+            // SAFETY: main-thread `CALayer` corner property setters on our layer-backed container.
+            unsafe {
                 let layer: *mut AnyObject = msg_send![&**container, layer];
                 if let Some(layer) = layer.as_ref() {
                     let _: () = msg_send![layer, setCornerRadius: next.radius];
@@ -293,9 +256,9 @@ impl Backend {
                     let _: () = msg_send![layer, setMasksToBounds: next.radius > 0.0];
                 }
             }
-            if clip_changed || inner_changed {
-                let _: () = msg_send![&**clip, layoutSubtreeIfNeeded];
-            }
+        }
+        if clip_changed || inner_changed {
+            clip.layoutSubtreeIfNeeded();
         }
     }
 
@@ -307,10 +270,7 @@ impl Backend {
             return false;
         }
         let had_responder = self.holds_first_responder();
-        // SAFETY: main-thread `-[NSView setHidden:]` on our live wrapper still inside `host`.
-        unsafe {
-            let _: () = msg_send![&**clip, setHidden: true];
-        }
+        clip.setHidden(true);
         had_responder
     }
 
@@ -322,10 +282,7 @@ impl Backend {
             return false;
         }
         let had_responder = self.holds_first_responder();
-        // SAFETY: main-thread removal of our live wrapper from `host`.
-        unsafe {
-            let _: () = msg_send![&**clip, removeFromSuperview];
-        }
+        clip.removeFromSuperview();
         had_responder
     }
 
@@ -333,25 +290,25 @@ impl Backend {
         let Some(clip) = self.clip.as_ref() else {
             return false;
         };
-        // SAFETY: main-thread pointer identity check against `-[NSView superview]`.
-        let sup: *mut AnyObject = unsafe { msg_send![&**clip, superview] };
-        let host_ptr = (host as *const HostView).cast::<AnyObject>().cast_mut();
-        sup == host_ptr
+        // SAFETY: `clip` is a live `NSView` on the main thread; its superview (when attached) is
+        // live for the duration of this call.
+        let sup = unsafe { clip.superview() };
+        sup.as_deref().is_some_and(|s| ptr::eq(s, host.as_super()))
     }
 
     #[cfg(test)]
-    pub(in crate::native_view) fn clip_ptr(&self) -> Option<*mut AnyObject> {
-        self.clip.as_ref().map(|c| Retained::as_ptr(c).cast::<AnyObject>().cast_mut())
+    pub(in crate::native_view) fn clip_view(&self) -> Option<Retained<NSView>> {
+        self.clip.clone().map(Retained::into_super)
     }
 
     #[cfg(test)]
-    pub(in crate::native_view) fn before_stop_ptr(&self) -> Option<*mut AnyObject> {
-        self.before.as_ref().map(|v| Retained::as_ptr(v).cast::<AnyObject>().cast_mut())
+    pub(in crate::native_view) fn before_stop_view(&self) -> Option<Retained<NSView>> {
+        self.before.clone().map(Retained::into_super)
     }
 
     #[cfg(test)]
-    pub(in crate::native_view) fn after_stop_ptr(&self) -> Option<*mut AnyObject> {
-        self.after.as_ref().map(|v| Retained::as_ptr(v).cast::<AnyObject>().cast_mut())
+    pub(in crate::native_view) fn after_stop_view(&self) -> Option<Retained<NSView>> {
+        self.after.clone().map(Retained::into_super)
     }
 }
 
@@ -362,11 +319,7 @@ impl Drop for Backend {
         if MainThreadMarker::new().is_some()
             && let Some(clip) = self.clip.as_ref()
         {
-            // SAFETY: main-thread teardown detaches `clip` (and its child `container` /
-            // sentinels) when the last `NativeView` clone drops.
-            unsafe {
-                let _: () = msg_send![&**clip, removeFromSuperview];
-            }
+            clip.removeFromSuperview();
         }
         self.after = None;
         self.container = None;
