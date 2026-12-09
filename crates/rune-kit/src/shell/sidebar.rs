@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use rune::{Anim, Color, Drag, El, GrowthSpec, Icon, Key, Phase, PointerEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input};
+use rune::{Anim, Color, Drag, El, GrowthSpec, Icon, Key, Phase, PointerEvent, ScrollFade, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input};
 
 use super::reorder::Reorder;
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
@@ -121,8 +121,9 @@ impl Sidebar {
     }
     /// A virtualised list of `count` rows for long histories: only the rows near the viewport
     /// are built. `key(s, i)` names row `i` and `build(s, i)` builds it, typically a
-    /// [`SidebarRow`], or a [`SidebarHeader`] in a flattened list of sections. `El::virtual_rows`
-    /// has the rules. Replaces any sections, children or [`Self::body`].
+    /// [`SidebarRow`], or a [`SidebarHeader`] in a flattened list of sections (flattened headers
+    /// scroll with their rows rather than sticking). `El::virtual_rows` has the rules. Replaces
+    /// any sections, children or [`Self::body`].
     pub fn virtual_rows<S: 'static>(
         mut self,
         count: usize,
@@ -159,6 +160,7 @@ impl Sidebar {
 
     pub fn build(self, k: &Kit) -> El {
         let inset = self.inset;
+        let row_height = self.row_height.unwrap_or_else(|| k.text_size(ROW_HEIGHT));
         let middle = match self.body {
             Body::Custom(body) => col()
                 .key("sidebar-body")
@@ -166,11 +168,11 @@ impl Sidebar {
                 .grow(1.0)
                 .min_h(0.0)
                 .child(body.w_full().grow(1.0).min_h(0.0)),
-            Body::Items(items) => sidebar_scroll_list(self.label, inset, |list| {
+            Body::Items(items) => sidebar_scroll_list(self.label, inset, row_height, |list| {
                 list.pb(INSET).gap(self.row_gap).children(items.into_iter().map(|f| f(k)))
             }),
-            Body::Virtual(rows) => sidebar_scroll_list(self.label, inset, |list| {
-                rows(list.growth(GrowthSpec::default()), self.row_height.unwrap_or_else(|| k.text_size(ROW_HEIGHT)))
+            Body::Virtual(rows) => sidebar_scroll_list(self.label, inset, row_height, |list| {
+                rows(list.growth(GrowthSpec::default()), row_height)
             }),
         };
         let mut root = col().key("sidebar").w_full().h_full().min_h(0.0);
@@ -192,7 +194,7 @@ impl Default for Sidebar {
     }
 }
 
-fn sidebar_scroll_list(label: String, inset: f32, populate: impl FnOnce(El) -> El) -> El {
+fn sidebar_scroll_list(label: String, inset: f32, row_height: f32, populate: impl FnOnce(El) -> El) -> El {
     let list = populate(col().key("sidebar-list").role("list").label(label).focus_group().focus_follows().w_full().px(inset));
     col()
         .key("sidebar-scroll")
@@ -200,7 +202,7 @@ fn sidebar_scroll_list(label: String, inset: f32, populate: impl FnOnce(El) -> E
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
-        .scroll_edge_fade(16.0)
+        .scroll_fade(ScrollFade::strength(row_height).below_sticky().with_end(ScrollFade::strength(16.0)))
         .child(list)
 }
 
@@ -284,7 +286,8 @@ impl SidebarHeader {
 }
 
 /// A titled group of rows that collapses: `SidebarSection::new("Today").collapsed(..)
-/// .on_toggle(..).row(..)`. Rows below it move on the kit's disclosure spring as it opens.
+/// .on_toggle(..).row(..)`. Its header stays pinned at the list's top while its rows scroll
+/// past, and rows below it move on the kit's disclosure spring as it opens.
 pub struct SidebarSection {
     key: String,
     header: SidebarHeader,
@@ -331,7 +334,14 @@ impl SidebarSection {
 
     pub fn build(self, k: &Kit) -> El {
         let title = self.header.title.clone();
-        let mut s = col().key(self.key).role("group").label(title).w_full().gap(2.0).motion(k.motion.disclosure).child(self.header.build(k));
+        let mut s = col()
+            .key(self.key)
+            .role("group")
+            .label(title)
+            .w_full()
+            .gap(2.0)
+            .motion(k.motion.disclosure)
+            .child(self.header.build(k).sticky_top(0.0));
         if !self.collapsed {
             s = s.children(self.rows);
         }

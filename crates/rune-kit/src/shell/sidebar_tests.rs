@@ -1,10 +1,11 @@
 use std::borrow::Cow;
 
+use rune::render::unpack_fade;
 use rune::runtime::ElementInfo;
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
+use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
 
 use super::super::{PaneState, SplitView};
-use super::{INSET, Sidebar, SidebarRow, SidebarSection};
+use super::{INSET, ROW_HEIGHT, Sidebar, SidebarRow, SidebarSection};
 use crate::{FileNode, FileTree, Kit, Tree, TreeItem, TreeModel};
 
 fn sample_files(count: usize) -> TreeModel<FileNode<()>> {
@@ -307,4 +308,179 @@ fn body_bounds_tree_inside_split_view_sidebar_pane() {
     assert_rect_eq(tree.rect, body.rect, "files-tree in split view");
     let mounted = els.iter().filter(|e| e.role == "treeitem").count();
     assert!(mounted > 0 && mounted < 80, "expected virtualised rows in split view, got {mounted}");
+}
+
+#[test]
+fn section_headers_stick_while_rows_scroll_and_hand_off_without_bleed_through() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let first_rows = (0..30).map(|i| {
+            SidebarRow::new(format!("First {i:02}"))
+                .trailing(el().key("marker").size(12.0, 12.0).fill(Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }))
+                .build(&k)
+                .key(format!("first-{i}"))
+        });
+        let second_rows = (0..30).map(|i| {
+            SidebarRow::new(format!("Second {i:02}"))
+                .trailing(el().key("marker").size(12.0, 12.0).fill(Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }))
+                .build(&k)
+                .key(format!("second-{i}"))
+        });
+        col().w_full().h_full().child(
+            Sidebar::new()
+                .label("Sections")
+                .header(el().key("top-chrome").w_full().h(24.0))
+                .section(SidebarSection::new("First").key("sec-first").rows(first_rows))
+                .section(SidebarSection::new("Second").key("sec-second").rows(second_rows))
+                .build(&k),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (240.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let header_of = |els: &[ElementInfo], sec_key: &str| -> ElementInfo {
+        let needle = format!("{sec_key}/section-header");
+        els.iter()
+            .find(|e| e.key.as_deref() == Some("section-header") && e.path.ends_with(&needle))
+            .unwrap_or_else(|| panic!("missing section header for {sec_key}"))
+            .clone()
+    };
+
+    // At rest: first header sits flush at the scroll viewport's top and is not stuck.
+    let els = rt.elements();
+    let scroll_top = expect_el(&els, "sidebar-scroll").rect[1];
+    let first_rest = header_of(&els, "sec-first");
+    let second_rest = header_of(&els, "sec-second");
+    let first_row0 = expect_el(&els, "first-0");
+    assert!((first_rest.rect[1] - scroll_top).abs() < 0.5, "first header rests at list top: {:?}", first_rest.rect);
+    assert_eq!(first_rest.stuck, 0.0);
+    assert!((first_row0.rect[1] - (first_rest.rect[1] + first_rest.rect[3] + 2.0)).abs() < 0.5);
+    let sec_second_offset = second_rest.rect[1] - scroll_top;
+
+    // Scrolled 10 rows into the first section: the first header stays pinned at the list's top
+    // and rows underneath clip and fade below the pinned header's bottom edge.
+    let ten_rows = 10.0 * (ROW_HEIGHT + 2.0);
+    rt.update(move |_, tx| tx.scroll_to_instant("sidebar-scroll", 0.0, ten_rows));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let first_stuck = header_of(&els, "sec-first");
+    assert!((first_stuck.rect[1] - scroll_top).abs() < 0.5, "first header pins at list top: {:?}", first_stuck.rect);
+    assert!(first_stuck.stuck > 0.0);
+    let pinned_bottom = scroll_top + first_stuck.rect[3];
+    let is_green = |i: &rune::render::Instance| i.fill[0] == 0.0 && i.fill[1] > 0.9 && i.fill[2] == 0.0;
+    let first_markers: Vec<_> = rt.instances.iter().filter(|i| is_green(i)).collect();
+    assert!(!first_markers.is_empty(), "visible first-section rows should paint markers");
+    for m in &first_markers {
+        assert!(m.clip[1] >= pinned_bottom - 0.5, "row marker crossed pinned header bottom {pinned_bottom}: {:?}", m.clip);
+        let top_fade = unpack_fade(m.fade).0[1];
+        assert!(top_fade > 0.0, "first-section rows should fade below the pinned header");
+    }
+
+    // Scrolled until the second header sits half a header below the list's top: the first header
+    // is pushed upward directly above it, and no row of the first section paints above the first
+    // header's bottom edge.
+    let handoff = sec_second_offset - ROW_HEIGHT * 0.5;
+    rt.update(move |_, tx| tx.scroll_to_instant("sidebar-scroll", 0.0, handoff));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let first_pushed = header_of(&els, "sec-first");
+    let second_incoming = header_of(&els, "sec-second");
+    let first_bottom = first_pushed.rect[1] + first_pushed.rect[3];
+    assert!(
+        (second_incoming.rect[1] - (scroll_top + ROW_HEIGHT * 0.5)).abs() < 0.5,
+        "second header sits half a header below top: {:?}",
+        second_incoming.rect,
+    );
+    assert!(
+        (first_bottom - second_incoming.rect[1]).abs() < 0.5,
+        "first header bottom ({first_bottom}) meets incoming second header ({})",
+        second_incoming.rect[1],
+    );
+    assert_eq!(second_incoming.stuck, 0.0, "incoming header has not stuck yet");
+    for m in rt.instances.iter().filter(|i| is_green(i)) {
+        assert!(
+            m.clip[1] >= first_bottom - 0.5,
+            "first-section row bled above pushed header bottom {first_bottom}: {:?}",
+            m.clip,
+        );
+    }
+
+    // Scrolled past the handoff into the second section: the second header pins at the list's top.
+    let into_second = sec_second_offset + ten_rows;
+    rt.update(move |_, tx| tx.scroll_to_instant("sidebar-scroll", 0.0, into_second));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let first_gone = header_of(&els, "sec-first");
+    let second_stuck = header_of(&els, "sec-second");
+    assert!(first_gone.rect[1] + first_gone.rect[3] <= scroll_top + 0.5, "first header scrolled out of view: {:?}", first_gone.rect);
+    assert!((second_stuck.rect[1] - scroll_top).abs() < 0.5, "second header pins at list top: {:?}", second_stuck.rect);
+    assert!(second_stuck.stuck > 0.0);
+}
+
+#[test]
+fn empty_collapsed_unlabelled_and_non_sticky_sidebar_lists_stay_clean() {
+    // 1. Empty, collapsed, and unlabelled sections inside a scrolling sidebar.
+    fn sections_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let collapsed_rows = (0..10).map(|i| SidebarRow::new(format!("Hidden {i}")).build(&k).key(format!("hid-{i}")));
+        let unnamed_rows = (0..25).map(|i| SidebarRow::new(format!("Item {i}")).build(&k).key(format!("item-{i}")));
+        col().w_full().h_full().child(
+            Sidebar::new()
+                .label("Mixed")
+                .section(SidebarSection::new("Empty").key("sec-empty"))
+                .section(SidebarSection::new("Collapsed").key("sec-collapsed").collapsed(true).rows(collapsed_rows))
+                .section(SidebarSection::new("").key("sec-unnamed").rows(unnamed_rows))
+                .build(&k),
+        )
+    }
+    let mut rt = Runtime::new((), sections_view, (240.0, 260.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("sidebar-scroll", 0.0, 120.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let scroll_top = expect_el(&els, "sidebar-scroll").rect[1];
+    let find_hdr = |sec: &str| {
+        let needle = format!("{sec}/section-header");
+        els.iter().find(|e| e.key.as_deref() == Some("section-header") && e.path.ends_with(&needle)).unwrap()
+    };
+    assert_eq!(find_hdr("sec-empty").stuck, 0.0, "empty section header never sticks");
+    assert_eq!(find_hdr("sec-collapsed").stuck, 0.0, "collapsed section header never sticks");
+    assert!(find_hdr("sec-empty").rect[1] < scroll_top, "empty section scrolls away");
+    assert!(find_hdr("sec-collapsed").rect[1] < scroll_top, "collapsed section scrolls away");
+    let unnamed = find_hdr("sec-unnamed");
+    assert!((unnamed.rect[1] - scroll_top).abs() < 0.5, "unlabelled section header sticks cleanly: {:?}", unnamed.rect);
+    assert!(unnamed.stuck > 0.0);
+
+    // 2. Non-sticky plain child rows keep a hard top edge at rest and 16 pt bottom fade, then
+    // fade at the top once scrolled.
+    fn plain_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut sb = Sidebar::new().label("Plain");
+        for i in 0..25 {
+            sb = sb.child(
+                SidebarRow::new(format!("Plain {i}"))
+                    .trailing(el().key("dot").size(10.0, 10.0).fill(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }))
+                    .build(&k)
+                    .key(format!("plain-{i}")),
+            );
+        }
+        col().w_full().h_full().child(sb.build(&k))
+    }
+    let mut plain_rt = Runtime::new((), plain_view, (240.0, 220.0), Env::new(true, 1.0));
+    plain_rt.frame(0.0);
+    let red_fades = |rt: &Runtime<()>| -> (f32, f32) {
+        let inst = rt.instances.iter().find(|i| i.fill[0] > 0.9 && i.fill[1] == 0.0 && i.fill[2] == 0.0).expect("red dot");
+        let w = unpack_fade(inst.fade).0;
+        (w[1], w[3])
+    };
+    let (top_rest, bot_rest) = red_fades(&plain_rt);
+    assert_eq!(top_rest, 0.0, "at rest top edge is hard");
+    assert!((bot_rest - 16.0).abs() < 0.5, "overflowing bottom keeps 16 pt fade: {bot_rest}");
+
+    plain_rt.update(|_, tx| tx.scroll_to_instant("sidebar-scroll", 0.0, 120.0));
+    plain_rt.frame(0.0);
+    let (top_scrolled, bot_scrolled) = red_fades(&plain_rt);
+    assert!((top_scrolled - ROW_HEIGHT).abs() < 0.5, "scrolled plain list fades top over row height: {top_scrolled}");
+    assert!((bot_scrolled - 16.0).abs() < 0.5, "scrolled plain list keeps 16 pt bottom fade: {bot_scrolled}");
 }
