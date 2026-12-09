@@ -1,0 +1,392 @@
+//! Pure geometry, port anchor calculation, Bézier/step routing, and distance hit-testing.
+
+use rune::Path;
+
+use super::types::{
+    EdgeStyle, GraphNode, GraphNodeId, GraphPortId, PortEndpoint, PortSide, PortSpec,
+};
+
+/// Number of linear segments used when sampling a cubic Bézier for hit testing.
+const HIT_TEST_SAMPLES: usize = 24;
+
+/// Snaps `point` to a square grid of `spacing` world points when `spacing` is finite and positive.
+pub fn snap_point(point: [f32; 2], spacing: Option<f32>) -> [f32; 2] {
+    let Some(step) = spacing.filter(|s| s.is_finite() && *s > 0.0) else {
+        return [point[0] + 0.0, point[1] + 0.0];
+    };
+    [(point[0] / step).round() * step + 0.0, (point[1] / step).round() * step + 0.0]
+}
+
+/// Normalizes two opposite corners into `[min_x, min_y, width, height]`.
+pub fn normalize_rect(a: [f32; 2], b: [f32; 2]) -> [f32; 4] {
+    let min_x = a[0].min(b[0]);
+    let min_y = a[1].min(b[1]);
+    let max_x = a[0].max(b[0]);
+    let max_y = a[1].max(b[1]);
+    [min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0)]
+}
+
+/// Returns `true` when axis-aligned rectangles `[x, y, w, h]` intersect (inclusive of edges).
+pub fn rects_intersect(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] <= b[0] + b[2]
+        && a[0] + a[2] >= b[0]
+        && a[1] <= b[1] + b[3]
+        && a[1] + a[3] >= b[1]
+}
+
+/// Computes the local anchor offset `[x, y]` of `port_id` relative to `node`'s top-left corner.
+pub fn port_local_anchor(node: &GraphNode, port_id: &GraphPortId) -> Option<[f32; 2]> {
+    let spec = node.find_port(port_id)?;
+    let fraction = if let Some(explicit) = spec.offset {
+        explicit.clamp(0.0, 1.0)
+    } else {
+        let mut same_side_count = 0usize;
+        let mut index_on_side = 0usize;
+        for p in &node.ports {
+            if p.side == spec.side && p.offset.is_none() {
+                if &p.id == port_id {
+                    index_on_side = same_side_count;
+                }
+                same_side_count += 1;
+            }
+        }
+        if same_side_count == 0 {
+            0.5
+        } else {
+            // Keep auto-placed side ports below the header strip on Left/Right for balanced cards.
+            let raw = (index_on_side as f32 + 1.0) / (same_side_count as f32 + 1.0);
+            match spec.side {
+                PortSide::Left | PortSide::Right if node.size[1] >= 72.0 => {
+                    let top_pad = 36.0 / node.size[1];
+                    let bottom_pad = 10.0 / node.size[1];
+                    let span = (1.0 - top_pad - bottom_pad).max(0.15);
+                    (top_pad + raw * span).clamp(0.08, 0.92)
+                }
+                _ => raw,
+            }
+        }
+    };
+    let [w, h] = node.size;
+    let pos = match spec.side {
+        PortSide::Left => [0.0, h * fraction],
+        PortSide::Right => [w, h * fraction],
+        PortSide::Top => [w * fraction, 0.0],
+        PortSide::Bottom => [w * fraction, h],
+    };
+    Some(pos)
+}
+
+/// Returns cubic Bézier control points `(c1, c2)` in world points connecting `from` (exiting
+/// along `from_side`) to `to` (entering along `to_side`).
+pub fn cubic_bezier_controls(
+    from: [f32; 2],
+    from_side: PortSide,
+    to: [f32; 2],
+    to_side: PortSide,
+) -> ([f32; 2], [f32; 2]) {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let dist = dx.hypot(dy);
+    let handle = (dist * 0.45).clamp(32.0, 180.0);
+    let n1 = from_side.outward_normal();
+    let n2 = to_side.outward_normal();
+    let c1 = [from[0] + n1[0] * handle, from[1] + n1[1] * handle];
+    let c2 = [to[0] + n2[0] * handle, to[1] + n2[1] * handle];
+    (c1, c2)
+}
+
+/// Evaluates a cubic Bézier curve at parameter `t` in `0.0..=1.0`.
+pub fn eval_cubic(p0: [f32; 2], c1: [f32; 2], c2: [f32; 2], p3: [f32; 2], t: f32) -> [f32; 2] {
+    let u = 1.0 - t;
+    let b0 = u * u * u;
+    let b1 = 3.0 * u * u * t;
+    let b2 = 3.0 * u * t * t;
+    let b3 = t * t * t;
+    [
+        b0 * p0[0] + b1 * c1[0] + b2 * c2[0] + b3 * p3[0],
+        b0 * p0[1] + b1 * c1[1] + b2 * c2[1] + b3 * p3[1],
+    ]
+}
+
+/// Computes orthogonal step polyline vertices in world points between `from` and `to`.
+pub fn step_edge_points(
+    from: [f32; 2],
+    from_side: PortSide,
+    to: [f32; 2],
+    to_side: PortSide,
+) -> Vec<[f32; 2]> {
+    let stub = 20.0;
+    let n1 = from_side.outward_normal();
+    let n2 = to_side.outward_normal();
+    let s1 = [from[0] + n1[0] * stub, from[1] + n1[1] * stub];
+    let s2 = [to[0] + n2[0] * stub, to[1] + n2[1] * stub];
+    let mid_x = (s1[0] + s2[0]) * 0.5;
+    let mid_y = (s1[1] + s2[1]) * 0.5;
+    let horizontal_from = matches!(from_side, PortSide::Left | PortSide::Right);
+    let horizontal_to = matches!(to_side, PortSide::Left | PortSide::Right);
+    if horizontal_from && horizontal_to {
+        let going_forward = (to[0] - from[0]) * n1[0] >= stub * 2.0;
+        if going_forward {
+            vec![from, [mid_x, from[1]], [mid_x, to[1]], to]
+        } else {
+            vec![from, s1, [s1[0], mid_y], [s2[0], mid_y], s2, to]
+        }
+    } else if !horizontal_from && !horizontal_to {
+        let going_forward = (to[1] - from[1]) * n1[1] >= stub * 2.0;
+        if going_forward {
+            vec![from, [from[0], mid_y], [to[0], mid_y], to]
+        } else {
+            vec![from, s1, [mid_x, s1[1]], [mid_x, s2[1]], s2, to]
+        }
+    } else if horizontal_from {
+        vec![from, s1, [s2[0], s1[1]], s2, to]
+    } else {
+        vec![from, s1, [s1[0], s2[1]], s2, to]
+    }
+}
+
+/// Builds a vector [`Path`] for an edge in world coordinates.
+pub fn edge_path(
+    style: EdgeStyle,
+    from: [f32; 2],
+    from_side: PortSide,
+    to: [f32; 2],
+    to_side: PortSide,
+) -> Path {
+    projected_edge_path(style, from, from_side, to, to_side, |p| p)
+}
+
+/// Builds a vector [`Path`] whose control points / vertices are computed in world space and then
+/// mapped through `project` so painted curves match [`distance_to_edge`] at every zoom scale.
+pub(crate) fn projected_edge_path(
+    style: EdgeStyle,
+    from_world: [f32; 2],
+    from_side: PortSide,
+    to_world: [f32; 2],
+    to_side: PortSide,
+    project: impl Fn([f32; 2]) -> [f32; 2],
+) -> Path {
+    match style {
+        EdgeStyle::Bezier => {
+            let (c1, c2) = cubic_bezier_controls(from_world, from_side, to_world, to_side);
+            Path::new()
+                .move_to(project(from_world))
+                .cubic_to(project(c1), project(c2), project(to_world))
+        }
+        EdgeStyle::Straight => Path::new().move_to(project(from_world)).line_to(project(to_world)),
+        EdgeStyle::Step => {
+            let pts = step_edge_points(from_world, from_side, to_world, to_side);
+            let mut path = Path::new();
+            if let Some((&first, rest)) = pts.split_first() {
+                path = path.move_to(project(first));
+                for &pt in rest {
+                    path = path.line_to(project(pt));
+                }
+            }
+            path
+        }
+    }
+}
+
+/// Computes the visual midpoint of an edge in world coordinates (for placing label badges).
+pub fn edge_midpoint(
+    style: EdgeStyle,
+    from: [f32; 2],
+    from_side: PortSide,
+    to: [f32; 2],
+    to_side: PortSide,
+) -> [f32; 2] {
+    match style {
+        EdgeStyle::Bezier => {
+            let (c1, c2) = cubic_bezier_controls(from, from_side, to, to_side);
+            eval_cubic(from, c1, c2, to, 0.5)
+        }
+        EdgeStyle::Straight => [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5],
+        EdgeStyle::Step => {
+            let pts = step_edge_points(from, from_side, to, to_side);
+            polyline_midpoint(&pts)
+        }
+    }
+}
+
+fn polyline_midpoint(pts: &[[f32; 2]]) -> [f32; 2] {
+    if pts.is_empty() {
+        return [0.0, 0.0];
+    }
+    if pts.len() == 1 {
+        return pts[0];
+    }
+    let total: f32 = pts.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+    if total <= f32::EPSILON {
+        return pts[0];
+    }
+    let half = total * 0.5;
+    let mut walked = 0.0;
+    for w in pts.windows(2) {
+        let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+        if walked + len >= half && len > f32::EPSILON {
+            let t = (half - walked) / len;
+            return [w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t];
+        }
+        walked += len;
+    }
+    pts[pts.len() - 1]
+}
+
+/// Shortest Euclidean distance from `p` to line segment `a`–`b`.
+pub fn distance_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= f32::EPSILON {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a[0] + abx * t;
+    let proj_y = a[1] + aby * t;
+    (p[0] - proj_x).hypot(p[1] - proj_y)
+}
+
+/// Approximate shortest distance from world point `point` to a routed edge curve.
+pub fn distance_to_edge(
+    point: [f32; 2],
+    style: EdgeStyle,
+    from: [f32; 2],
+    from_side: PortSide,
+    to: [f32; 2],
+    to_side: PortSide,
+) -> f32 {
+    match style {
+        EdgeStyle::Straight => distance_to_segment(point, from, to),
+        EdgeStyle::Step => {
+            let pts = step_edge_points(from, from_side, to, to_side);
+            pts.windows(2)
+                .map(|w| distance_to_segment(point, w[0], w[1]))
+                .fold(f32::INFINITY, f32::min)
+        }
+        EdgeStyle::Bezier => {
+            let (c1, c2) = cubic_bezier_controls(from, from_side, to, to_side);
+            let mut min_d = f32::INFINITY;
+            let mut prev = from;
+            for i in 1..=HIT_TEST_SAMPLES {
+                let t = i as f32 / HIT_TEST_SAMPLES as f32;
+                let curr = eval_cubic(from, c1, c2, to, t);
+                let d = distance_to_segment(point, prev, curr);
+                if d < min_d {
+                    min_d = d;
+                }
+                prev = curr;
+            }
+            min_d
+        }
+    }
+}
+
+/// Computes a conservative world-space bounding box `[x, y, w, h]` containing an edge curve.
+pub(crate) fn edge_bounds(
+    style: EdgeStyle,
+    from: [f32; 2],
+    from_side: PortSide,
+    to: [f32; 2],
+    to_side: PortSide,
+    pad: f32,
+) -> [f32; 4] {
+    let mut min_x = from[0].min(to[0]);
+    let mut min_y = from[1].min(to[1]);
+    let mut max_x = from[0].max(to[0]);
+    let mut max_y = from[1].max(to[1]);
+    match style {
+        EdgeStyle::Bezier => {
+            let (c1, c2) = cubic_bezier_controls(from, from_side, to, to_side);
+            for p in [c1, c2] {
+                min_x = min_x.min(p[0]);
+                min_y = min_y.min(p[1]);
+                max_x = max_x.max(p[0]);
+                max_y = max_y.max(p[1]);
+            }
+        }
+        EdgeStyle::Step => {
+            for p in step_edge_points(from, from_side, to, to_side) {
+                min_x = min_x.min(p[0]);
+                min_y = min_y.min(p[1]);
+                max_x = max_x.max(p[0]);
+                max_y = max_y.max(p[1]);
+            }
+        }
+        EdgeStyle::Straight => {}
+    }
+    [
+        min_x - pad,
+        min_y - pad,
+        (max_x - min_x) + pad * 2.0,
+        (max_y - min_y) + pad * 2.0,
+    ]
+}
+
+/// Returns the opposite node side for a free-floating draft wire's entry tangent.
+pub(crate) fn opposite_side(side: PortSide) -> PortSide {
+    match side {
+        PortSide::Left => PortSide::Right,
+        PortSide::Right => PortSide::Left,
+        PortSide::Top => PortSide::Bottom,
+        PortSide::Bottom => PortSide::Top,
+    }
+}
+
+/// Looks up a node and port spec by endpoint.
+pub(crate) fn lookup_endpoint<'a>(
+    nodes: &'a [GraphNode],
+    ep: &PortEndpoint,
+) -> Option<(&'a GraphNode, &'a PortSpec)> {
+    let node = nodes.iter().find(|n| n.id == ep.node)?;
+    let port = node.find_port(&ep.port)?;
+    Some((node, port))
+}
+
+/// Computes a node's world position by walking parent-relative offsets with a cycle guard.
+pub(crate) fn resolve_world_position(nodes: &[GraphNode], id: &GraphNodeId) -> Option<[f32; 2]> {
+    let mut current = nodes.iter().find(|n| &n.id == id)?;
+    let mut pos = current.position;
+    let mut hops = 0usize;
+    let limit = nodes.len();
+    while let Some(parent_id) = &current.parent {
+        if hops >= limit {
+            break;
+        }
+        let Some(parent) = nodes.iter().find(|n| &n.id == parent_id) else {
+            break;
+        };
+        pos[0] += parent.position[0];
+        pos[1] += parent.position[1];
+        current = parent;
+        hops += 1;
+    }
+    Some(pos)
+}
+
+/// Returns `true` when `node_id` has any ancestor satisfying `predicate` (with cycle guard).
+pub(crate) fn has_ancestor_in(
+    nodes: &[GraphNode],
+    node_id: &GraphNodeId,
+    predicate: impl Fn(&GraphNodeId) -> bool,
+) -> bool {
+    let Some(mut current) = nodes.iter().find(|n| &n.id == node_id) else {
+        return false;
+    };
+    let mut hops = 0usize;
+    let limit = nodes.len();
+    while let Some(parent_id) = &current.parent {
+        if hops >= limit {
+            return false;
+        }
+        if predicate(parent_id) {
+            return true;
+        }
+        let Some(parent) = nodes.iter().find(|n| &n.id == parent_id) else {
+            return false;
+        };
+        current = parent;
+        hops += 1;
+    }
+    false
+}

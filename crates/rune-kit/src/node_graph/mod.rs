@@ -1,0 +1,74 @@
+//! First-party interactive node graph editor ([`NodeGraph`], [`NodeGraphState`]) built on
+//! [`ZoomPan`](crate::ZoomPan) in unbounded mode, [`LiveShape`](rune::LiveShape) vector layers,
+//! typed input/output ports, cubic Bézier / straight / orthogonal edge routing, multi-selection,
+//! marquee box selection, cycle detection, and keyboard accessibility.
+//!
+//! All colours, typography, radii, and elevation come from semantic [`Kit`](crate::Kit) tokens.
+//! Continuous interactions emit typed [`NodeGraphChange`] events tagged with [`ChangePhase`]
+//! (`Begin`, `Update`, `Commit`, `Cancel`) so applications own graph state and undo/redo history.
+
+mod card;
+mod geometry;
+mod interaction;
+mod layers;
+mod machine;
+mod state;
+mod types;
+mod validation;
+mod view;
+
+pub use card::node_el_key;
+pub use card::port_el_key;
+pub use geometry::cubic_bezier_controls;
+pub use geometry::distance_to_edge;
+pub use geometry::distance_to_segment;
+pub use geometry::edge_midpoint;
+pub use geometry::edge_path;
+pub use geometry::eval_cubic;
+pub use geometry::normalize_rect;
+pub use geometry::port_local_anchor;
+pub use geometry::rects_intersect;
+pub use geometry::snap_point;
+pub use geometry::step_edge_points;
+pub use machine::NodeGraphEffect;
+pub use machine::NodeGraphEvent;
+pub use machine::NodeGraphKeyAction;
+pub use machine::NodeGraphPhase;
+pub use machine::decode_node_graph_key;
+pub use machine::step_phase;
+pub use state::NodeGraphState;
+pub use types::COARSE_NUDGE_MULTIPLIER;
+pub use types::ChangePhase;
+pub use types::ConnectionError;
+pub use types::ConnectionRequest;
+pub use types::DEFAULT_EDGE_HIT_TOLERANCE;
+pub use types::DEFAULT_GRID_SPACING;
+pub use types::DEFAULT_NODE_SIZE;
+pub use types::DEFAULT_NUDGE_STEP;
+pub use types::DEFAULT_PORT_RADIUS;
+pub use types::DEFAULT_PORT_SNAP_RADIUS;
+pub use types::EdgeStyle;
+pub use types::GraphEdge;
+pub use types::GraphEdgeId;
+pub use types::GraphNode;
+pub use types::GraphNodeId;
+pub use types::GraphPortId;
+pub use types::GridStyle;
+pub use types::NodeGraphChange;
+pub use types::NodeMove;
+pub use types::NodeRenderCtx;
+pub use types::PortDirection;
+pub use types::PortEndpoint;
+pub use types::PortSide;
+pub use types::PortSpec;
+pub use types::PortTone;
+pub use types::ViewportSnapshot;
+pub use validation::ConnectionRules;
+pub use validation::connection_count;
+pub use validation::has_cycle;
+pub use validation::validate_connection;
+pub use validation::would_create_cycle;
+pub use view::NodeGraph;
+
+#[cfg(test)]
+mod tests;
