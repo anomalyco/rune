@@ -192,8 +192,10 @@ impl DiffState {
         {
             built.keys[r] = super::edit::edit_row_key(file);
         }
+        if self.keys_rev == 0 || self.keys != built.keys {
+            self.keys_rev = built.keys_rev;
+        }
         self.keys = built.keys;
-        self.keys_rev = built.keys_rev;
         self.prune_cursor();
     }
 }

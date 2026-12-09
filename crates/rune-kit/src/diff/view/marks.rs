@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use rune::TextHighlight;
 
-use super::{DiffView, View};
+use super::{DiffView, MarkedLineFn, View};
 use crate::FindHighlightColors;
 use crate::diff::state::{DiffState, Row};
 use crate::diff::{DiffMode, LineRef, Side};
@@ -121,6 +121,12 @@ pub(super) fn clamp_char_range(code: &str, range: Range<usize>) -> Option<Range<
     (start < end).then_some(start..end)
 }
 
+pub(super) fn row_marked<S: 'static>(cb: Option<&MarkedLineFn<S>>, s: &dyn Any, d: &DiffState, r: Row) -> (bool, bool) {
+    let Some((cb, s)) = cb.zip(s.downcast_ref::<S>()) else { return (false, false) };
+    let check = |side: Side| d.row_line(r, side).is_some_and(|n| cb(s, r.file(), side, n));
+    (check(Side::Old), check(Side::New))
+}
+
 impl View {
     pub(super) fn row_highlights(&self, s: &dyn Any, st: &DiffState, r: Row) -> RowHighlights {
         if !self.bind.has_highlights() {
@@ -221,6 +227,11 @@ impl<S: 'static> DiffView<S> {
     /// ```
     pub fn text_highlights(mut self, f: impl Fn(&S, usize, LineRef) -> Vec<TextHighlight> + 'static) -> Self {
         self.handlers.text_highlights = Some(Rc::new(f));
+        self
+    }
+    /// Mark lines (such as commented lines) per `(file, side, line)` across unified and split modes.
+    pub fn marked_line(mut self, f: impl Fn(&S, usize, Side, u32) -> bool + 'static) -> Self {
+        self.handlers.marked_line = Some(Rc::new(f));
         self
     }
 }

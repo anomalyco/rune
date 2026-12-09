@@ -297,7 +297,7 @@ pub(super) struct Look {
 pub(super) struct LookSpec {
     look: Option<DiffLook>,
     syntax_theme: Option<SyntaxTheme>,
-    code_font: Option<TextStyle>,
+    pub(super) code_font: Option<TextStyle>,
 }
 
 /// A line height of 0 means 1.25 × size in [`TextStyle`]; rows need the number.
