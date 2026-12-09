@@ -119,9 +119,67 @@ fn send_rpc(
 
 fn step_cpu_frame(win: &mut HostedWindow, dt: f64) {
     win.inspect.redraw = false;
+    win.inspect.woken = false;
     let animating = win.app.frame(dt);
     win.idle = !animating && win.frame_anim.is_none();
     win.inspect.record_present();
+}
+
+type WakeMsg = (&'static str, mpsc::Sender<&'static str>);
+
+struct WakePollState {
+    label: &'static str,
+    polls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    rx: mpsc::Receiver<WakeMsg>,
+}
+
+fn default_wake_poll_state() -> WakePollState {
+    let (_tx, rx) = mpsc::channel();
+    WakePollState {
+        label: "initial",
+        polls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        rx,
+    }
+}
+
+fn wake_poll_view(s: &WakePollState, _: &mut Cx<WakePollState>) -> El {
+    el().key("wake-root")
+        .size(160.0, 100.0)
+        .child(el().key(s.label).size(80.0, 24.0).child(text(s.label)))
+}
+
+fn wake_poll_step(s: &mut WakePollState, _clock: f64, _tx: &mut crate::Tx) -> bool {
+    s.polls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let mut changed = false;
+    while let Ok((next, reply)) = s.rx.try_recv() {
+        s.label = next;
+        changed = true;
+        reply.send(next).ok();
+    }
+    changed
+}
+
+fn make_wake_poll_app(
+    windowless: bool,
+) -> (
+    App<WakePollState>,
+    crate::AppHandle<WakePollState>,
+    mpsc::Sender<WakeMsg>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let (tx, rx) = mpsc::channel();
+    let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let polls_app = std::sync::Arc::clone(&polls);
+    let mut spec = AppSpec::new("main", (160.0, 100.0), default_wake_poll_state, wake_poll_view);
+    spec.poll = Some(wake_poll_step);
+    let app = App::new(spec).init(move || WakePollState {
+        label: "initial",
+        polls: polls_app,
+        rx,
+    });
+    let app = if windowless { app.windowless() } else { app };
+    let handle = app.handle();
+    (app, handle, tx, polls)
 }
 
 #[test]
@@ -523,6 +581,103 @@ fn headless_dispatch_close_request_finishes_window_cleanly() {
     let resp = close_rx.try_recv().unwrap();
     assert_eq!(resp["result"]["dispatched"], 1);
     assert_eq!(resp["result"]["presented"], false);
+}
+
+#[test]
+fn headless_drain_requests_propagates_wake_and_urgent_for_visible_and_hidden() {
+    use std::sync::atomic::Ordering;
+
+    let _opened = OpenedGuard::new();
+    let args = Args::parse_from(["--scale", "1"].map(String::from).into());
+    let desktop = try_desktop(&args, None).unwrap();
+    let wake = HeadlessWake::default();
+
+    let (app_vis, handle_vis, tx_vis, polls_vis) = make_wake_poll_app(false);
+    let mut w_vis = HostedWindow::from_app(
+        "main".into(),
+        app_vis,
+        WindowOptions::default(),
+        None,
+        false,
+        &args,
+        true,
+        true,
+        1.0,
+        true,
+        wake.clone(),
+    )
+    .expect("build visible wake window");
+    step_cpu_frame(&mut w_vis, 0.0);
+
+    let (app_hid, handle_hid, tx_hid, polls_hid) = make_wake_poll_app(true);
+    let w_hid = HostedWindow::from_app(
+        "hidden".into(),
+        app_hid,
+        WindowOptions::default(),
+        None,
+        true,
+        &args,
+        false,
+        false,
+        1.0,
+        true,
+        wake.clone(),
+    )
+    .expect("build hidden wake window");
+
+    let mut pool = WindowPool::new(vec![w_vis, w_hid], &args, &desktop, 1.0, true, wake).unwrap();
+    let now = crate::time::now();
+    let mut clocks = vec![FrameClock::new(now), FrameClock::new(now)];
+    assert!(pool.windows[0].visible());
+    assert!(!pool.windows[1].visible());
+    assert!(pool.windows[0].is_inspect_idle());
+    assert!(!super::window_needs_immediate_work(&pool.windows[0]));
+    assert!(!super::window_needs_immediate_work(&pool.windows[1]));
+
+    // Visible AppHandle::wake sets woken across repeated drains until rendered, then settles.
+    let (rtx, rrx) = mpsc::channel();
+    tx_vis.send(("vis-wake", rtx)).unwrap();
+    handle_vis.wake();
+    pool.drain_all(&args, &desktop, 0.01, None).unwrap();
+    assert!(pool.windows[0].inspect.woken);
+    assert!(!pool.windows[0].is_inspect_idle());
+    assert!(super::window_needs_immediate_render(&pool.windows[0]));
+    assert!(super::window_should_render_now(&pool.windows[0], &clocks[0], None, now));
+    pool.drain_all(&args, &desktop, 0.01, None).unwrap();
+    assert!(pool.windows[0].inspect.woken, "second drain must preserve pending wake");
+    step_cpu_frame(&mut pool.windows[0], 0.0);
+    assert_eq!(rrx.try_recv().unwrap(), "vis-wake");
+    assert_eq!(polls_vis.load(Ordering::Acquire), 2);
+    assert!(pool.windows[0].is_inspect_idle());
+    assert!(!super::window_needs_immediate_work(&pool.windows[0]));
+    pool.drain_all(&args, &desktop, 0.01, None).unwrap();
+    assert!(!pool.windows[0].inspect.woken, "drained wake must not re-arm");
+
+    // Visible AppHandle::wake_urgent also triggers immediate render.
+    let (utx, urx) = mpsc::channel();
+    tx_vis.send(("vis-urgent", utx)).unwrap();
+    handle_vis.wake_urgent();
+    pool.drain_all(&args, &desktop, 0.02, None).unwrap();
+    assert!(pool.windows[0].inspect.woken);
+    assert!(super::window_needs_immediate_render(&pool.windows[0]));
+    step_cpu_frame(&mut pool.windows[0], 0.0);
+    assert_eq!(urx.try_recv().unwrap(), "vis-urgent");
+    assert!(!super::window_needs_immediate_work(&pool.windows[0]));
+
+    // Hidden AppHandle::wake schedules immediate hidden poll without rendering, then settles.
+    let (htx, hrx) = mpsc::channel();
+    tx_hid.send(("hid-wake", htx)).unwrap();
+    handle_hid.wake();
+    pool.drain_all(&args, &desktop, 0.03, None).unwrap();
+    assert!(pool.windows[1].inspect.woken);
+    assert!(!super::window_needs_immediate_render(&pool.windows[1]));
+    assert!(super::window_needs_immediate_work(&pool.windows[1]));
+    assert!(std::mem::take(&mut pool.windows[1].inspect.woken));
+    super::poll_hidden_window(&mut pool.windows[1], &mut clocks[1], now + Duration::from_millis(50));
+    assert_eq!(hrx.try_recv().unwrap(), "hid-wake");
+    assert_eq!(polls_hid.load(Ordering::Acquire), 1);
+    assert!(!super::window_needs_immediate_work(&pool.windows[1]));
+    assert!(pool.windows[1].app.rt().stale());
 }
 
 #[cfg(any(unix, windows))]
@@ -970,5 +1125,158 @@ mod e2e_gpu {
             !sock.exists(),
             "Unix socket must be unlinked after duration exit"
         );
+    }
+
+    #[test]
+    fn headless_gpu_inspect_socket_app_handle_wake_polls_visible_and_hidden() {
+        if !crate::render::Gpu::test_adapter_available() {
+            return;
+        }
+        let _turn = headless_run::test_turn();
+
+        // 1. Visible window: background AppHandle::wake / wake_urgent runs poll and updates tree
+        // with no incoming input/action/snap RPC, and rests without busy-spinning once drained.
+        {
+            let sock = temp_socket_path("wake-vis");
+            let sock_arg = sock.to_string_lossy().into_owned();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let host_thread = std::thread::spawn(move || {
+                let (app, handle, tx, polls) = make_wake_poll_app(false);
+                ready_tx.send((handle, tx, polls)).unwrap();
+                let args = Args::parse_from(vec![
+                    "--realtime".into(),
+                    "--inspect-socket".into(),
+                    sock_arg,
+                    "--size".into(),
+                    "160x100".into(),
+                    "--scale".into(),
+                    "1".into(),
+                    "--max-duration".into(),
+                    "15".into(),
+                ]);
+                try_headless(app, args)
+            });
+
+            let mut client = SocketClient::connect(&sock, Duration::from_secs(10));
+            let (handle, tx, polls) = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let tree0 = client.call(&json!({"jsonrpc":"2.0","id":1,"method":"tree"}));
+            let frame0 = tree0["result"]["frame"].as_u64().unwrap();
+            assert!(tree0["result"]["tree"].to_string().contains("initial"));
+
+            let (rtx, rrx) = mpsc::channel();
+            let h_bg = handle.clone();
+            let tx_bg = tx.clone();
+            let bg = std::thread::spawn(move || {
+                tx_bg.send(("bg-woken", rtx)).unwrap();
+                h_bg.wake();
+            });
+            bg.join().unwrap();
+            assert_eq!(
+                rrx.recv_timeout(Duration::from_secs(3))
+                    .expect("AppHandle::wake must run AppSpec::poll without socket input"),
+                "bg-woken"
+            );
+
+            let tree1 = client.call(&json!({"jsonrpc":"2.0","id":2,"method":"tree"}));
+            assert!(tree1["result"]["frame"].as_u64().unwrap() > frame0);
+            assert!(tree1["result"]["tree"].to_string().contains("bg-woken"));
+
+            let polls_settled = polls.load(Ordering::Acquire);
+            std::thread::sleep(Duration::from_millis(80));
+            assert_eq!(
+                polls.load(Ordering::Acquire),
+                polls_settled,
+                "host must rest without busy-spinning once wake is drained"
+            );
+
+            let (utx, urx) = mpsc::channel();
+            tx.send(("bg-urgent", utx)).unwrap();
+            handle.wake_urgent();
+            assert_eq!(urx.recv_timeout(Duration::from_secs(3)).unwrap(), "bg-urgent");
+            let tree2 = client.call(&json!({"jsonrpc":"2.0","id":3,"method":"tree"}));
+            assert!(tree2["result"]["tree"].to_string().contains("bg-urgent"));
+
+            let quit = client.call(&json!({
+                "jsonrpc":"2.0","id":4,"method":"input","params":{"quit_request":true}
+            }));
+            assert_eq!(quit["result"]["dispatched"], 1);
+            drop(client);
+            host_thread
+                .join()
+                .unwrap()
+                .map_err(|e| e.message())
+                .expect("visible wake host exited cleanly");
+        }
+
+        // 2. Hidden (windowless) window: AppHandle::wake runs AppSpec::poll while hidden with no
+        // socket traffic, does not spin, and showing later renders the state updated while hidden.
+        {
+            let sock = temp_socket_path("wake-hid");
+            let sock_arg = sock.to_string_lossy().into_owned();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let host_thread = std::thread::spawn(move || {
+                let (app, handle, tx, polls) = make_wake_poll_app(true);
+                ready_tx.send((handle, tx, polls)).unwrap();
+                let args = Args::parse_from(vec![
+                    "--realtime".into(),
+                    "--inspect-socket".into(),
+                    sock_arg,
+                    "--scale".into(),
+                    "1".into(),
+                    "--max-duration".into(),
+                    "15".into(),
+                ]);
+                try_headless(app, args)
+            });
+
+            let mut client = SocketClient::connect(&sock, Duration::from_secs(10));
+            let (handle, tx, polls) = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let wins = client.call(&json!({"jsonrpc":"2.0","id":1,"method":"windows"}));
+            assert_eq!(wins["result"]["windows"][0]["shown"], false);
+            assert_eq!(polls.load(Ordering::Acquire), 0);
+
+            let (htx, hrx) = mpsc::channel();
+            let h_bg = handle.clone();
+            let bg = std::thread::spawn(move || {
+                tx.send(("hidden-woken", htx)).unwrap();
+                h_bg.wake();
+            });
+            bg.join().unwrap();
+            assert_eq!(
+                hrx.recv_timeout(Duration::from_secs(3))
+                    .expect("AppHandle::wake must run AppSpec::poll on hidden windows"),
+                "hidden-woken"
+            );
+            assert_eq!(polls.load(Ordering::Acquire), 1);
+
+            std::thread::sleep(Duration::from_millis(80));
+            assert_eq!(
+                polls.load(Ordering::Acquire),
+                1,
+                "hidden window must not busy-spin once wake is drained"
+            );
+
+            handle.show();
+            let waited = client.call(&json!({
+                "jsonrpc":"2.0","id":2,"method":"wait",
+                "params":{"key":"hidden-woken","timeout":5}
+            }));
+            assert_eq!(waited["result"]["matched"], true);
+            let tree = client.call(&json!({"jsonrpc":"2.0","id":3,"method":"tree"}));
+            assert!(tree["result"]["tree"].to_string().contains("hidden-woken"));
+
+            let quit = client.call(&json!({
+                "jsonrpc":"2.0","id":4,"method":"input","params":{"quit_request":true}
+            }));
+            assert_eq!(quit["result"]["dispatched"], 1);
+            drop(client);
+            host_thread
+                .join()
+                .unwrap()
+                .map_err(|e| e.message())
+                .expect("hidden wake host exited cleanly");
+        }
     }
 }
