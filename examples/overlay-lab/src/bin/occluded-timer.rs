@@ -64,12 +64,12 @@ fn main() {
             report(app.handle(), move || handle.update(arm));
             // Side by side, so neither covers the other.
             let x = if std::env::var_os("OCCLUDED_TIMER_BOTTOM").is_some() { 900 } else { 100 };
-            return vec![WindowSpec::from_app("occluded-timer", app).options(WindowOptions { position: Some((x, 200)), ..Default::default() })];
+            return vec![WindowSpec::from_app("occluded-timer", app).options(WindowOptions::default().position((x, 200)))];
         }
         app = app.windowless();
         let input = if std::env::var_os("OCCLUDED_TIMER_REGIONS").is_some() { OverlayInput::Regions } else { OverlayInput::All };
         let edge = if std::env::var_os("OCCLUDED_TIMER_BOTTOM").is_some() { ScreenEdge::Bottom } else { ScreenEdge::Top };
-        let overlay = app.overlay(OverlaySpec { edge, ..OverlaySpec::new("Occluded timer", (220.0, 60.0), view) }.options(OverlayOptions {
+        let overlay = app.overlay(OverlaySpec::new("Occluded timer", (220.0, 60.0), view).edge(edge).options(OverlayOptions {
             input, prewarm: std::env::var_os("OCCLUDED_TIMER_PREWARM").is_some(), ..Default::default()
         }).poll(poll), State::default());
         overlay.show();

@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use rune::tok::{self, radius, space, type_};
 use rune::{
-    App, AppHandle, Availability, Cx, El, Key, KeyEvent, OverlayHandle, OverlayOptions, TextEdit,
+    App, AppHandle, Availability, Cx, El, Key, KeyEvent, OverlayHandle, TextEdit,
     Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col, el, row, text, text_input,
 };
 
@@ -236,18 +236,9 @@ fn main() {
     // `--hud-large` covers most of the screen, to check that clicks pass through it.
     let size = if std::env::args().any(|a| a == "--hud-large") { (1200.0, 700.0) } else { (240.0, 44.0) };
     let overlay = app.overlay(
-        rune::OverlaySpec {
-            name: "background-hud",
-            size,
-            edge: rune::ScreenEdge::Top,
-            margin: 16.0,
-            align: rune::Align::Center,
-            inset: 0.0,
-            interactive: false,
-            view: hud,
-        }
-        .options(OverlayOptions::default())
-        .on_availability(on_hud_availability),
+        rune::OverlaySpec::new("background-hud", size, hud)
+            .margin(16.0)
+            .on_availability(on_hud_availability),
         Hud::new(app.handle()),
     );
     let hud_for_cb = overlay.clone();
@@ -257,16 +248,11 @@ fn main() {
     // A clickable capsule in the top-right corner, like a meeting offer: clicks reach it, focus
     // stays where it was.
     let capsule = app.overlay(
-        rune::OverlaySpec {
-            name: "background-capsule",
-            size: (220.0, 48.0),
-            edge: rune::ScreenEdge::Top,
-            margin: 40.0,
-            align: rune::Align::End,
-            inset: 12.0,
-            interactive: true,
-            view: capsule,
-        },
+        rune::OverlaySpec::new("background-capsule", (220.0, 48.0), capsule)
+            .margin(40.0)
+            .align(rune::Align::End)
+            .inset(12.0)
+            .interactive(true),
         0,
     );
     let ticker = app.handle();

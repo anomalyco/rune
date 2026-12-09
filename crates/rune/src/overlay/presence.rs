@@ -19,7 +19,7 @@ pub(super) enum Release {
 }
 
 impl Release {
-    /// From `ConfiguredOverlay`'s release delay. macOS honours only `release_gpu_when_hidden`:
+    /// From `OverlaySpec`'s release delay. macOS honours only `release_gpu_when_hidden`:
     /// a prewarmed panel with `release_gpu_after` (a HUD) retains its pixels.
     pub(super) fn new(after: Option<Duration>) -> Release {
         match after {

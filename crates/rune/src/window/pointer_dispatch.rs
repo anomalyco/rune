@@ -13,7 +13,7 @@
 ///
 /// Configure per window with [`App::pointer_dispatch`](crate::App::pointer_dispatch) or
 /// [`WindowSpec::pointer_dispatch`](crate::WindowSpec::pointer_dispatch), and per input-taking
-/// overlay with [`ConfiguredOverlay::pointer_dispatch`](crate::ConfiguredOverlay::pointer_dispatch).
+/// overlay with [`OverlaySpec::pointer_dispatch`](crate::OverlaySpec::pointer_dispatch).
 ///
 /// # What immediate dispatch covers
 ///
@@ -71,7 +71,7 @@ pub enum PointerDispatch {
 impl PointerDispatch {
     /// Environment variable overriding [`App::pointer_dispatch`](crate::App::pointer_dispatch),
     /// [`WindowSpec::pointer_dispatch`](crate::WindowSpec::pointer_dispatch), and
-    /// [`ConfiguredOverlay::pointer_dispatch`](crate::ConfiguredOverlay::pointer_dispatch)
+    /// [`OverlaySpec::pointer_dispatch`](crate::OverlaySpec::pointer_dispatch)
     /// without a rebuild.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) const ENV_VAR: &str = "RUNE_POINTER_DISPATCH";

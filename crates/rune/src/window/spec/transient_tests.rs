@@ -69,18 +69,18 @@ fn transient_builders_forward_across_window_options_app_and_window_spec() {
     let configured = WindowOptions::default()
         .transient_for(TransientParent::wayland_xdg_foreign("tok-1"))
         .modal(true);
-    assert!(configured.transient.has_parent());
-    assert!(configured.transient.is_modal());
+    assert!(configured.transient_spec().has_parent());
+    assert!(configured.transient_spec().is_modal());
 
-    let app = App::new(spec()).configured_options(configured);
+    let app = App::new(spec()).window_options(configured);
     assert!(matches!(
         app.transient.parent,
         Some(TransientParent::WaylandXdgForeign(ref s)) if s == "tok-1"
     ));
     assert!(app.transient.is_modal());
 
-    // Merging a ConfiguredWindowOptions without transient settings preserves prior transient state.
-    let kept = app.configured_options(WindowOptions { transparent: true, ..Default::default() }.into());
+    // Applying WindowOptions without transient settings preserves prior transient state.
+    let kept = app.window_options(WindowOptions::default().transparent(true));
     assert!(kept.transient.has_parent());
     assert!(kept.transient.is_modal());
 
@@ -100,20 +100,12 @@ fn transient_builders_forward_across_window_options_app_and_window_spec() {
 }
 
 #[test]
-fn window_options_literal_stays_backwards_compatible() {
-    let opts = WindowOptions {
-        transparent: false,
-        borderless: false,
-        click_through: false,
-        always_on_top: false,
-        visible: false,
-        position: None,
-        physical_size: None,
-        min_size: None,
-        max_size: None,
-        resizable: true,
-    };
-    let configured = opts.modal(true).transient_for(TransientParent::x11_window(0x42));
-    assert!(matches!(configured.transient.parent, Some(TransientParent::X11Window(0x42))));
-    assert!(configured.transient.is_modal());
+fn window_options_transient_builders_chain_in_any_order() {
+    let configured = WindowOptions::default()
+        .visible(false)
+        .modal(true)
+        .transient_for(TransientParent::x11_window(0x42));
+    assert!(!configured.visible);
+    assert!(matches!(configured.transient_spec().parent, Some(TransientParent::X11Window(0x42))));
+    assert!(configured.transient_spec().is_modal());
 }

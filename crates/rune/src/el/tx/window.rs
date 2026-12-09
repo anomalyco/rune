@@ -108,7 +108,7 @@ impl Tx {
 
     /// Minimize this window after this handler, as its minimize button would (winit's
     /// `set_minimized` off macOS). On Windows and Linux, resizable borderless windows
-    /// (`WindowOptions { borderless: true, ..Default::default() }`) minimize when
+    /// (`WindowOptions::default().borderless(true)`) minimize when
     /// `WindowButtons::MINIMIZE` is enabled; does nothing (logging in debug builds) for a
     /// hidden window, a panel or launcher, a click-through overlay, a non-resizable
     /// borderless window, a borderless window on macOS, or a window without a minimize button.

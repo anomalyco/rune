@@ -97,7 +97,7 @@ fn shell_close_from_hide_blur_does_not_linger_or_abort_a_fade() {
 }
 
 /// Native platforms (macOS, Windows) still deliver `WindowEvent::Focused(false)` when the panel or
-/// window hides. Both `ConfiguredOverlay::on_focus` and `El::on_window_focus` must hear each edge
+/// window hides. Both `OverlaySpec::on_focus` and `El::on_window_focus` must hear each edge
 /// exactly once across show -> hide -> native blur -> show.
 #[test]
 fn native_blur_after_hide_does_not_double_report_focus_loss() {

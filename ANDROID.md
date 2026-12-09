@@ -149,7 +149,7 @@ Without this permission, `BiometricPrompt` throws a `SecurityException` which Ru
 
 ### Translucent surfaces
 
-Pass `WindowOptions { transparent: true, ..Default::default() }` via `App::window_options` or `WindowSpec::options` (and leave the root element without an opaque fill) to composite per-pixel alpha over what sits behind the `RuneView`:
+Pass `WindowOptions::default().transparent(true)` via `App::window_options` or `WindowSpec::options` (and leave the root element without an opaque fill) to composite per-pixel alpha over what sits behind the `RuneView`:
 
 - `RuneView` automatically switches its `SurfaceHolder` format to `PixelFormat.TRANSLUCENT` (`setSurfaceTranslucent(true)`).
 - Rune clears the surface to transparent black (`[0, 0, 0, 0]`) and configures a translucent swapchain composite alpha mode (`PreMultiplied`, `PostMultiplied` with straight-alpha conversion, or `Inherit` on Vulkan; premultiplied EGL buffer compositing on GLES).

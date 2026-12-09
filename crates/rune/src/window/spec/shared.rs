@@ -1,6 +1,6 @@
 //! Secondary native windows that share an existing app's state `S`.
 
-use super::{ConfiguredWindowOptions, MacWindowOptions, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
+use super::{MacWindowOptions, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
 use crate::{Chrome, CloseResponse, ColorScheme, Cx, El, FontSmoothing, Ime, KeyEvent, Mods, Titlebar, Tx, WindowBackdrop, WindowHandle};
 
 /// Description of a secondary native window that renders and mutates an existing app's shared
@@ -173,26 +173,18 @@ impl<S: 'static> SharedWindowSpec<S> {
         self
     }
 
-    /// Sets portable window creation options.
+    /// Replaces this window's portable and platform options (including presets such as
+    /// `WindowOptions::launcher_panel()`), preserving prior `resize_edges` and `transient_for` /
+    /// `modal` settings unless `options` sets them explicitly.
     pub fn options(mut self, options: WindowOptions) -> Self {
-        self.options = options;
+        options.apply_to(
+            &mut self.options,
+            &mut self.macos_window,
+            &mut self.windows_window,
+            &mut self.resize_edges,
+            &mut self.transient,
+        );
         self.placement.override_from_options(&self.options);
-        self.macos_window = MacWindowOptions::default();
-        self.windows_window = WindowsWindowOptions::default();
-        self
-    }
-
-    /// Sets portable plus platform-specific window creation options.
-    pub fn configured_options(mut self, options: ConfiguredWindowOptions) -> Self {
-        let ConfiguredWindowOptions { options, native, windows, resize_edges, transient } = options;
-        self.options = options;
-        self.placement.override_from_options(&self.options);
-        self.macos_window = native;
-        self.windows_window = windows;
-        if let Some(edges) = resize_edges {
-            self.resize_edges = edges;
-        }
-        self.transient.merge_from(transient);
         self
     }
 

@@ -2,7 +2,7 @@
 //! full-screen area pickers, with optional capture exclusion.
 
 use std::sync::{Arc, Mutex};
-use rune::{Align, App, AppSpec, Color, ContentSizing, Cx, Display, DisplayTarget, El, Key, KeyEvent, KeyPolicy, OverlayHandle, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, Phase, PointerButton, PointerInput, RendererKind, RunOptions, ScreenEdge, Tx, WindowHandle, WindowSpec, WindowsWindowOptions, col, el, row, text};
+use rune::{Align, App, AppSpec, Color, ContentSizing, Cx, Display, DisplayTarget, El, Key, KeyEvent, KeyPolicy, OverlayHandle, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, Phase, PointerButton, PointerInput, RendererKind, RunOptions, ScreenEdge, Tx, WindowHandle, WindowSpec, col, el, row, text};
 
 const BLUE: Color = Color { r: 0.25, g: 0.55, b: 1.0, a: 1.0 };
 const DARK: Color = Color { r: 0.055, g: 0.065, b: 0.085, a: 0.97 };
@@ -267,16 +267,26 @@ fn main() {
                 let handle = app.handle();
                 std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(seconds)); handle.quit(); });
             }
-            let options = displays.iter().find(|d| d.primary).or_else(|| displays.first()).map(|display| rune::WindowOptions {
-                borderless: true, position: Some(display.position), physical_size: Some(display.size), ..Default::default()
-            }).unwrap_or_default();
+            let options = displays
+                .iter()
+                .find(|d| d.primary)
+                .or_else(|| displays.first())
+                .map(|display| {
+                    rune::WindowOptions::default()
+                        .borderless(true)
+                        .position(display.position)
+                        .physical_size(display.size)
+                })
+                .unwrap_or_default();
             let native = std::env::var_os("OVERLAY_LAB_NATIVE_WINDOW").is_some();
             let options = if native {
                 options
-                    .macos(rune::MacWindowOptions::default().shadow(false).level(24).collection_behavior(1 | 16 | 64 | 256))
+                    .macos(|m| m.shadow(false).level(24).collection_behavior(1 | 16 | 64 | 256))
                     .windows(|w| w.undecorated_shadow(true))
-            } else { options.into() };
-            let mut window = WindowSpec::from_app("underlay", app).configured_options(options);
+            } else {
+                options
+            };
+            let mut window = WindowSpec::from_app("underlay", app).options(options);
             if native { window = window.exclude_from_capture(true); }
             vec![window]
         });
@@ -300,10 +310,12 @@ fn main() {
                 let handle = app.handle();
                 std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(seconds)); handle.quit(); });
             }
-            let options = rune::WindowOptions { borderless: true, always_on_top: true, ..Default::default() }
-                .windows(WindowsWindowOptions::default().undecorated_shadow(true).no_activate(no_activate).tool_window(tool_window));
+            let options = rune::WindowOptions::default()
+                .borderless(true)
+                .always_on_top(true)
+                .windows(|w| w.undecorated_shadow(true).no_activate(no_activate).tool_window(tool_window));
             vec![WindowSpec::from_app("native-window", app)
-                .configured_options(options)
+                .options(options)
                 .exclude_from_capture(exclude)
                 .on_created(move |handle| { handles.lock().unwrap().window = Some(handle); })]
         });
@@ -332,10 +344,13 @@ fn main() {
         state.handles = handles.clone();
         state.candidates = candidates_mode;
         state.work_area = displays.iter().find(|d| d.primary).or_else(|| displays.first()).map(format_work_area).unwrap_or_default();
-        let mut pill_cfg = OverlaySpec {
-            margin: 40.0,
-            ..OverlaySpec::new("Rune pill", if candidates_mode { (0.0, 0.0) } else { (680.0, 160.0) }, view)
-        }.options(OverlayOptions {
+        let mut pill_cfg = OverlaySpec::new(
+            "Rune pill",
+            if candidates_mode { (0.0, 0.0) } else { (680.0, 160.0) },
+            view,
+        )
+        .margin(40.0)
+        .options(OverlayOptions {
             display: DisplayTarget::UnderPointer, follow_pointer: true,
             input: OverlayInput::Regions, exclude_from_capture: exclude, level: OverlayLevel::AboveOverlays, prewarm: true, ..Default::default()
         }).renderer(overlay_renderer).on_created(|created| eprintln!("overlay-lab pill created {created:?}"));
@@ -359,6 +374,6 @@ fn main() {
                 app_handle.quit();
             });
         }
-        vec![WindowSpec::from_app("lab", app).options(rune::WindowOptions { transparent: true, ..Default::default() })]
+        vec![WindowSpec::from_app("lab", app).options(rune::WindowOptions::default().transparent(true))]
     });
 }

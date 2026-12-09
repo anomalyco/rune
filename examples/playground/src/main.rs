@@ -221,7 +221,7 @@ fn main() {
                         .variant("Half done", |u| u.progress = 48),
                 )
                 .story(
-                    Story::overlay("Toasts/Sync toast", &TOAST, || Toast { message: "Synced 3 devices", failed: false })
+                    Story::overlay("Toasts/Sync toast", &toast(), || Toast { message: "Synced 3 devices", failed: false })
                         .trigger('e', "Fail", |s, _| { s.message = "Sync failed, retrying"; s.failed = true; })
                         .variant("Synced", |_| {})
                         .variant("Failed", |s| { s.message = "Sync failed, retrying"; s.failed = true; }),

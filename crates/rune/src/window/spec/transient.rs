@@ -6,7 +6,6 @@ use std::fmt;
 /// dialog) attaches to before mapping.
 ///
 /// Pass to [`WindowOptions::transient_for`](crate::WindowOptions::transient_for),
-/// [`ConfiguredWindowOptions::transient_for`](crate::ConfiguredWindowOptions::transient_for),
 /// [`App::transient_for`](crate::App::transient_for), or
 /// [`WindowSpec::transient_for`](crate::WindowSpec::transient_for). Pair with `.modal(true)` to
 /// mark the window modal to its parent (`xdg_wm_dialog_v1` on Wayland, `_NET_WM_STATE_MODAL` on
@@ -22,7 +21,7 @@ use std::fmt;
 /// if let Some(parent) = TransientParent::parse_foreign("wayland:exported-handle") {
 ///     let options = WindowOptions::default().transient_for(parent).modal(true);
 ///     App::new(AppSpec::new("Chooser", (640.0, 480.0), || (), |_, _| el()))
-///         .configured_options(options)
+///         .window_options(options)
 ///         .on_window(|window| {
 ///             let _outcome = window.transient_outcome();
 ///         })
@@ -187,37 +186,22 @@ impl TransientSpec {
 
 impl super::WindowOptions {
     /// Makes this window transient for `parent` (a foreign Wayland/X11 portal handle or another
-    /// Rune [`WindowHandle`](crate::WindowHandle)) without adding fields to existing
-    /// `WindowOptions` struct literals.
+    /// Rune [`WindowHandle`](crate::WindowHandle)), preserving any preset, `.macos(...)`,
+    /// `.windows(...)`, or `.resize_edges(...)` settings already configured.
     ///
     /// Applied on Linux/BSD (Wayland `zxdg_importer_v2` / `xdg_toplevel.set_parent`, X11
     /// `WM_TRANSIENT_FOR`) before the window maps on every native creation, including recreations.
-    /// Pair with [`.modal(true)`](super::ConfiguredWindowOptions::modal) for modal dialog hints.
-    /// Ignored on other platforms (reporting [`TransientOutcome::Unsupported`]).
-    pub fn transient_for(self, parent: impl Into<TransientParent>) -> super::ConfiguredWindowOptions {
-        super::ConfiguredWindowOptions::from(self).transient_for(parent)
-    }
-
-    /// Marks this window as modal to its transient parent (`xdg_wm_dialog_v1` `set_modal` on
-    /// Wayland, `_NET_WM_STATE_MODAL` on X11) without adding fields to existing `WindowOptions`
-    /// struct literals. Ignored on other platforms.
-    pub fn modal(self, modal: bool) -> super::ConfiguredWindowOptions {
-        super::ConfiguredWindowOptions::from(self).modal(modal)
-    }
-}
-
-impl super::ConfiguredWindowOptions {
-    /// Sets this window's transient parent, preserving any preset, `.macos(...)`, `.windows(...)`,
-    /// or `.resize_edges(...)` settings already configured.
+    /// Pair with [`.modal(true)`](Self::modal) for modal dialog hints. Ignored on other
+    /// platforms (reporting [`TransientOutcome::Unsupported`]).
     pub fn transient_for(mut self, parent: impl Into<TransientParent>) -> Self {
-        self.transient.parent = Some(parent.into());
+        self.extra_mut().transient.parent = Some(parent.into());
         self
     }
 
     /// Marks this window as modal to its transient parent (`xdg_wm_dialog_v1` `set_modal` on
-    /// Wayland, `_NET_WM_STATE_MODAL` on X11).
+    /// Wayland, `_NET_WM_STATE_MODAL` on X11). Ignored on other platforms.
     pub fn modal(mut self, modal: bool) -> Self {
-        self.transient.modal = Some(modal);
+        self.extra_mut().transient.modal = Some(modal);
         self
     }
 }

@@ -1,5 +1,5 @@
 //! Opt-in permanent CPU presentation path for transparent overlays on Windows
-//! (`ConfiguredOverlay::renderer(RendererKind::Cpu)`).
+//! (`OverlaySpec::renderer(RendererKind::Cpu)`).
 //!
 //! Keeps the default `RendererKind::Gpu` overlay path untouched (`overlay/draw.rs` and
 //! `overlay/surface.rs` take zero new branches for GPU overlays). On Windows, a CPU overlay creates

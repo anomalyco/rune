@@ -5,7 +5,7 @@
 //! The `IOKit/hidsystem/ev_keymap.h` `NX_KEYTYPE_*` decoder and runtime delivery helper live in
 //! portable Rust so every platform tests them; on macOS a thin local `NSEvent` monitor is
 //! installed only when the app opts in via `App::media_keys`, `WindowSpec::media_keys`, or
-//! `ConfiguredOverlay::media_keys`.
+//! `OverlaySpec::media_keys`.
 
 use crate::edit::{MediaKey, Mods};
 

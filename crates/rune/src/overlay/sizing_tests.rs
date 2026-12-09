@@ -4,14 +4,14 @@ use std::rc::Rc;
 use super::*;
 use crate::color::Color;
 use crate::el::{Align, col, el, text};
-use crate::overlay::options::{ConfiguredOverlay, OverlayOptions};
+use crate::overlay::options::OverlayOptions;
 use crate::overlay::{OverlaySpec, Placement, Presence, ScreenEdge};
 use crate::runtime::{Cx, Env, Runtime};
 use crate::{El, Pixels};
 
 #[test]
 fn content_sizing_defaults_to_fixed_and_fit_content_height_matches_fit_height() {
-    let default_cfg: ConfiguredOverlay<()> = OverlaySpec::new("hud", (200.0, 80.0), |_: &(), _| el()).into();
+    let default_cfg: OverlaySpec<()> = OverlaySpec::new("hud", (200.0, 80.0), |_: &(), _| el());
     assert_eq!(default_cfg.sizing, ContentSizing::Fixed);
     assert!(default_cfg.sizing.is_fixed());
     assert!(!default_cfg.sizing.fits_any());
@@ -245,13 +245,11 @@ fn headless_overlay_host_seam_proves_zero_flash_first_show_live_resize_prewarm_a
 
     let spec = crate::tooling::AppSpec::new("host", (400.0, 300.0), || (), |_, _| el());
     let (mut overlay, handle) = crate::overlay::app::Overlay::new(
-        OverlaySpec {
-            edge: ScreenEdge::Bottom,
-            align: Align::End,
-            margin: 16.0,
-            inset: 16.0,
-            ..OverlaySpec::new("candidates", (0.0, 0.0), view)
-        }
+        OverlaySpec::new("candidates", (0.0, 0.0), view)
+            .edge(ScreenEdge::Bottom)
+            .align(Align::End)
+            .margin(16.0)
+            .inset(16.0)
         .options(OverlayOptions { prewarm: true, ..Default::default() })
         .sizing(ContentSizing::Fit)
         .max_size((420.0, 320.0)),

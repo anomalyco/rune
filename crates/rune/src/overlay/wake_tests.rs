@@ -46,10 +46,7 @@ fn overlay_pixels_wake_only_while_shown_and_catch_up_on_show() {
 fn hidden_overlay_update_wakes_once_without_a_surface() {
     fn view(_: &Vec<f64>, _: &mut Cx<Vec<f64>>) -> El { crate::el() }
     let app = AppSpec { families: ("sans-serif", "monospace"), ..AppSpec::new("timer test", (20.0, 20.0), Vec::<f64>::new, view) };
-    let spec = OverlaySpec {
-        name: "timer test", size: (20.0, 20.0), edge: ScreenEdge::Top,
-        margin: 0.0, align: Align::Center, inset: 0.0, interactive: false, view,
-    };
+    let spec = OverlaySpec::new("timer test", (20.0, 20.0), view);
     let (mut overlay, handle) = Overlay::new(spec.options(Default::default()).poll(|seen, now, _| { seen.push(now); false }), Vec::new(), &app);
     // The runtime's virtual clock makes scheduling exact; the host maps it to wall time.
     overlay.rt.wall_start = None;

@@ -5,7 +5,7 @@
 //! Companion guards live in:
 //! - `app_spec_compat.rs` (`AppSpec`)
 //! - `env_compat.rs` (`Env`)
-//! - `window_panel_compat.rs` (`AppSpec`, `OverlaySpec`, `WindowOptions`, `WindowSpec`)
+//! - `window_panel_compat.rs` (`AppSpec`, `WindowSpec`, plus `WindowOptions` / `OverlaySpec` builders)
 //! - `crates/rune-kit/tests/integration/palette_seed_compat.rs` (`PaletteSeed`)
 //!
 //! `rune_kit::Elevation` is no longer literal-constructible (`pub(crate) input`); its

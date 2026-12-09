@@ -141,7 +141,13 @@ impl Host {
         keeps_loop: bool,
         incoming: crate::open_url::incoming::Listeners,
     ) -> Self {
-        let WindowSpec { mut app, options, key, on_created } = window_spec;
+        let WindowSpec { mut app, mut options, key, on_created } = window_spec;
+        options.apply_pending_extra(
+            &mut app.macos_window,
+            &mut app.windows_window,
+            &mut app.resize_edges,
+            &mut app.transient,
+        );
         let mut args = app.resolve_args(args);
         if let Some(hook) = app.on_display_close.take() {
             cx.on_display_close.push(hook);

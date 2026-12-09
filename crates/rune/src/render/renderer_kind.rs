@@ -1,9 +1,9 @@
 //! Active rendering backend identifier (`RendererKind`), selected per overlay via
-//! `ConfiguredOverlay::renderer` and queried inside views via `Cx::renderer_kind`.
+//! `OverlaySpec::renderer` and queried inside views via `Cx::renderer_kind`.
 
 /// Which rendering backend is actively presenting a window or overlay.
 ///
-/// Select per overlay with [`ConfiguredOverlay::renderer`](crate::ConfiguredOverlay::renderer)
+/// Select per overlay with [`OverlaySpec::renderer`](crate::OverlaySpec::renderer)
 /// (defaults to [`RendererKind::Gpu`]), and query inside any view with
 /// [`Cx::renderer_kind`](crate::Cx::renderer_kind) to adapt GPU-only effects such as
 /// [`El::blur`](crate::El::blur).

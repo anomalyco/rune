@@ -1,5 +1,5 @@
-//! Declarative content-driven sizing for overlays (`ContentSizing`, `ConfiguredOverlay::sizing`,
-//! `min_size`, `max_size`, and `ConfiguredOverlay::fit_content_height`), pure clamping/rounding
+//! Declarative content-driven sizing for overlays (`ContentSizing`, `OverlaySpec::sizing`,
+//! `min_size`, `max_size`, and `OverlaySpec::fit_content_height`), pure clamping/rounding
 //! helpers, an explicit Wayland layer-shell `PendingConfigure` state machine, and `OverlayCore`
 //! pre-show measurement and same-frame resize integration.
 
@@ -10,11 +10,11 @@ use crate::OverlayPlacement;
 
 /// How an overlay derives its surface size from its layout content.
 ///
-/// Pass to [`ConfiguredOverlay::sizing`](crate::ConfiguredOverlay::sizing) (default
+/// Pass to [`OverlaySpec::sizing`](crate::OverlaySpec::sizing) (default
 /// [`ContentSizing::Fixed`]), optionally bounded by
-/// [`ConfiguredOverlay::min_size`](crate::ConfiguredOverlay::min_size) and
-/// [`ConfiguredOverlay::max_size`](crate::ConfiguredOverlay::max_size).
-/// [`ConfiguredOverlay::fit_content_height`](crate::ConfiguredOverlay::fit_content_height) is
+/// [`OverlaySpec::min_size`](crate::OverlaySpec::min_size) and
+/// [`OverlaySpec::max_size`](crate::OverlaySpec::max_size).
+/// [`OverlaySpec::fit_content_height`](crate::OverlaySpec::fit_content_height) is
 /// shorthand for `.sizing(ContentSizing::FitHeight)`.
 ///
 /// ```no_run

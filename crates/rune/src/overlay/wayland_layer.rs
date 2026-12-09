@@ -1,14 +1,14 @@
 //! Wayland `zwlr_layer_shell_v1` bar and dock configuration: layer choice, exclusive zone,
 //! full-edge spanning, and per-axis compositor-sizing helpers.
 
-use crate::overlay::options::ConfiguredOverlay;
+use crate::overlay::OverlaySpec;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::overlay::Placement;
 use crate::{OverlayPlacement, ScreenEdge};
 
 /// Which `zwlr_layer_shell_v1` layer a Wayland layer-shell overlay sits on.
 ///
-/// Pass to [`ConfiguredOverlay::wayland_layer`] (default [`Self::Overlay`]) or update live with
+/// Pass to [`OverlaySpec::wayland_layer`] (default [`Self::Overlay`]) or update live with
 /// [`OverlayHandle::set_wayland_layer`](crate::OverlayHandle::set_wayland_layer). Ignored on
 /// non-Wayland platforms and on Wayland compositors without `zwlr_layer_shell_v1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -28,7 +28,7 @@ pub enum WaylandLayer {
 /// How a Wayland `zwlr_layer_shell_v1` overlay interacts with compositor exclusive zones
 /// (`zwlr_layer_surface_v1.set_exclusive_zone`).
 ///
-/// Pass to [`ConfiguredOverlay::exclusive_zone`] (default [`Self::Auto`]) or update live with
+/// Pass to [`OverlaySpec::exclusive_zone`] (default [`Self::Auto`]) or update live with
 /// [`OverlayHandle::set_exclusive_zone`](crate::OverlayHandle::set_exclusive_zone). Ignored on
 /// non-Wayland platforms and on Wayland compositors without `zwlr_layer_shell_v1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -137,7 +137,7 @@ pub(crate) struct WaylandLayerDelta {
     pub insets_changed: bool,
 }
 
-/// Owned Wayland layer-shell bar/dock configuration stored on `ConfiguredOverlay`,
+/// Owned Wayland layer-shell bar/dock configuration stored on `OverlaySpec`,
 /// `OverlayCore`, and `LayerSurface`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct WaylandLayerConfig {
@@ -296,7 +296,7 @@ pub(crate) fn stretched_base_size(
     (w, h)
 }
 
-impl<T: 'static> ConfiguredOverlay<T> {
+impl<T: 'static> OverlaySpec<T> {
     /// Selects the Wayland `zwlr_layer_shell_v1` layer for this overlay (default
     /// [`WaylandLayer::Overlay`]).
     ///
@@ -306,16 +306,13 @@ impl<T: 'static> ConfiguredOverlay<T> {
     /// other platforms.
     ///
     /// ```no_run
-    /// use rune::{ExclusiveZone, OverlayOptions, OverlaySpec, ScreenEdge, WaylandLayer, el};
+    /// use rune::{ExclusiveZone, OverlaySpec, ScreenEdge, WaylandLayer, el};
     ///
-    /// let _bar = OverlaySpec {
-    ///     edge: ScreenEdge::Top,
-    ///     ..OverlaySpec::new("status-bar", (0.0, 36.0), |_: &(), _| el())
-    /// }
-    /// .options(OverlayOptions::default())
-    /// .wayland_layer(WaylandLayer::Top)
-    /// .exclusive_zone(ExclusiveZone::Reserve(36))
-    /// .span_edge(true);
+    /// let _bar = OverlaySpec::new("status-bar", (0.0, 36.0), |_: &(), _| el())
+    ///     .edge(ScreenEdge::Top)
+    ///     .wayland_layer(WaylandLayer::Top)
+    ///     .exclusive_zone(ExclusiveZone::Reserve(36))
+    ///     .span_edge(true);
     /// ```
     pub fn wayland_layer(mut self, layer: WaylandLayer) -> Self {
         self.wayland_layer.layer = layer;

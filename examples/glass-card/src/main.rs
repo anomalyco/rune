@@ -28,7 +28,7 @@
 use std::time::Duration;
 
 use rune::{
-    App, AppSpec, Color, Cx, DisplayTarget, El, Key, KeyEvent, KeyPolicy, LoopSpec, MacWindowOptions,
+    App, AppSpec, Color, Cx, DisplayTarget, El, Key, KeyEvent, KeyPolicy, LoopSpec,
     OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Spring, SystemMaterial, TextStyle, Tx,
     WindowOptions, WindowSpec, col, el, oklch, row, text,
 };
@@ -291,7 +291,7 @@ fn run_overlay_probe() {
         if !rune::is_headless() && let Ok(seconds) = rune::env::var("GLASS_CARD_SECONDS").unwrap_or_default().parse::<f64>() {
             std::thread::spawn(move || { std::thread::sleep(Duration::from_secs_f64(seconds)); handle.quit(); });
         }
-        let at = WindowOptions { borderless: true, position: Some(origin), resizable: false, ..Default::default() };
+        let at = WindowOptions::default().borderless(true).position(origin).resizable(false);
         vec![WindowSpec::from_app("pattern", pattern).options(at).into()] as Vec<rune::AnyWindowSpec>
     });
 }
@@ -325,12 +325,16 @@ fn main() {
         if !rune::is_headless() && let Ok(seconds) = rune::env::var("GLASS_CARD_SECONDS").unwrap_or_default().parse::<f64>() {
             std::thread::spawn(move || { std::thread::sleep(Duration::from_secs_f64(seconds)); handle.quit(); });
         }
-        let at = WindowOptions { borderless: true, position: Some(origin), resizable: false, always_on_top: true, ..Default::default() };
+        let at = WindowOptions::default()
+            .borderless(true)
+            .position(origin)
+            .resizable(false)
+            .always_on_top(true);
         // Rune draws the card's shadow, so the window has none of its own.
-        let over = WindowOptions { transparent: true, ..at.clone() }.macos(MacWindowOptions::default().shadow(false));
+        let over = at.clone().transparent(true).macos(|m| m.shadow(false));
         vec![
             WindowSpec::from_app("pattern", pattern).options(at).into(),
-            WindowSpec::from_app("card", card).configured_options(over).into(),
+            WindowSpec::from_app("card", card).options(over).into(),
         ] as Vec<rune::AnyWindowSpec>
     });
 }

@@ -341,13 +341,13 @@ fn centered_builders_preserve_default_and_override_precedence() {
     assert!(!app.placement.centered);
 
     // App::centered clears prior physical and logical positions, and survives later
-    // WindowOptions without an explicit position (including configured_options).
+    // WindowOptions without an explicit position (including platform builders).
     let app = make()
-        .window_options(WindowOptions { position: Some((10, 20)), ..Default::default() })
+        .window_options(WindowOptions::default().position((10, 20)))
         .logical_position((100.0, 200.0))
         .centered()
-        .window_options(WindowOptions { transparent: true, ..Default::default() })
-        .configured_options(WindowOptions { borderless: true, ..Default::default() }.windows(crate::WindowsWindowOptions::default()));
+        .window_options(WindowOptions::default().transparent(true))
+        .window_options(WindowOptions::default().borderless(true).windows(|w| w));
     assert!(app.placement.centered);
     assert_eq!(app.window_options.position, None);
     assert_eq!(app.placement.logical_position, None);
@@ -522,10 +522,7 @@ fn shared_window_placement_builders_preserve_hooks_positions_and_override_preced
         .options(WindowOptions { position: Some((10, 20)), ..Default::default() })
         .logical_position((-500.0, -1300.0))
         .options(WindowOptions { transparent: true, ..Default::default() })
-        .configured_options(
-            WindowOptions { borderless: true, ..Default::default() }
-                .windows(crate::WindowsWindowOptions::default()),
-        );
+        .options(WindowOptions::default().borderless(true).windows(|w| w));
     assert_eq!(spec.options.position, None);
     assert_eq!(spec.placement.logical_position, Some((-500.0, -1300.0)));
     assert!(!spec.placement.centered);
@@ -545,10 +542,7 @@ fn shared_window_placement_builders_preserve_hooks_positions_and_override_preced
     assert_eq!(spec.placement.logical_position, None);
     assert_eq!(spec.open_as, OpenAs::Maximized);
 
-    let spec = spec.configured_options(
-        WindowOptions { position: Some((7, 8)), ..Default::default() }
-            .windows(crate::WindowsWindowOptions::default()),
-    );
+    let spec = spec.options(WindowOptions::default().position((7, 8)).windows(|w| w));
     assert!(!spec.placement.centered);
     assert_eq!(spec.options.position, Some((7, 8)));
 }

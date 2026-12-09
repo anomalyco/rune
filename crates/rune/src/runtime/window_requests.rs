@@ -107,7 +107,7 @@ pub(crate) struct HostState {
     /// macOS document edited dot (`MacWindowOptions::document_edited`, `Tx::set_document_edited`).
     pub(crate) document_edited: Latched<bool>,
     /// How the root fits its content (`App::fit_content_height` sets `ContentSizing::FitHeight`;
-    /// `ConfiguredOverlay::sizing` / `fit_content_height` sets any `ContentSizing` mode).
+    /// `OverlaySpec::sizing` / `fit_content_height` sets any `ContentSizing` mode).
     pub(crate) content_sizing: crate::ContentSizing,
     /// Optional root `(min_size, max_size)` bounds in window points for content-sized overlays.
     pub(crate) content_limits: crate::overlay::sizing::SizeLimits,

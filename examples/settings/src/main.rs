@@ -319,13 +319,13 @@ fn main() {
     let cli_resize_sync = parse_resize_sync_arg(rune::extra_args());
     let mut base = App::new(spec)
         .color_scheme(ColorScheme::System)
-        .resize_sync(cli_resize_sync)
-        .macos_window(MacWindowOptions::default().color_space(color_space));
+        .resize_sync(cli_resize_sync);
     if let Some(backdrop) = cli_backdrop {
         base = base
-            .window_options(WindowOptions { transparent: true, ..Default::default() })
+            .window_options(WindowOptions::default().transparent(true))
             .window_backdrop(backdrop);
     }
+    base = base.macos_window(MacWindowOptions::default().color_space(color_space));
     rune::set_app_id("dev.rune.settings");
     let app = native_menu_items().into_iter().fold(base, App::menu_item);
     let handle = app.handle();

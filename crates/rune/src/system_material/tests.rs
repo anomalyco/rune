@@ -595,7 +595,7 @@ fn apps_read_the_frames_material_rects_without_native_views() {
     assert_eq!(frame.draws()[0].points(frame.scale()), ([30.0, 20.0, 120.0, 60.0], 18.0));
 }
 
-/// Contract for an overlay driving an external backdrop from `ConfiguredOverlay::on_materials`:
+/// Contract for an overlay driving an external backdrop from `OverlaySpec::on_materials`:
 /// - called on every animating frame (both plain and under `El::cache()`);
 /// - never called once the overlay rests (no frames drawn at rest);
 /// - always lists exactly one entry while the pill is visible;

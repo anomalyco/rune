@@ -482,9 +482,9 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
             assert_eq!(displays[0].size, (240, 160), "one display the backdrop's size");
             [crate::WindowSpec::new("back", fill()).state(red).options(crate::WindowOptions {
                 position: Some((40, 40)), physical_size: Some((100, 60)), ..Default::default()
-            }), crate::WindowSpec::new("panel", fill()).state(blue).configured_options(crate::WindowOptions {
-                borderless: true, position: Some((160, 100)), physical_size: Some((40, 40)), ..Default::default()
-            }.macos(crate::MacWindowOptions::default().shadow(false)))]
+            }), crate::WindowSpec::new("panel", fill()).state(blue).options(
+                crate::WindowOptions::default().borderless(true).position((160, 100)).physical_size((40, 40)).macos(|m| m.shadow(false)),
+            )]
         }).unwrap().expect("desktop run returns headless report");
         (std::fs::read(snap).unwrap(), run)
     };
@@ -668,7 +668,7 @@ fn open_other(p: &mut Pair, visible: bool, tx: &mut crate::Tx) -> bool {
 
 /// A `keep_running` window that closes on any key, with `hook` as its `on_reopen`.
 fn closer_with(name: &'static str, color: crate::Color, other: Option<crate::AppHandle<Pair>>,
-    hook: fn(&mut Pair, bool, &mut crate::Tx) -> bool, options: crate::ConfiguredWindowOptions) -> (crate::AnyWindowSpec, crate::AppHandle<Pair>) {
+    hook: fn(&mut Pair, bool, &mut crate::Tx) -> bool, options: crate::WindowOptions) -> (crate::AnyWindowSpec, crate::AppHandle<Pair>) {
     let spec = AppSpec {
         on_key: Some(|_: &mut Pair, _: &crate::KeyEvent, tx: &mut crate::Tx| { tx.close_window(); true }),
         ..AppSpec::new("closer", (1.0, 1.0), || Pair { name: "", color: crate::Color::TRANSPARENT, other: None, act: |_, _| {} },
@@ -676,11 +676,11 @@ fn closer_with(name: &'static str, color: crate::Color, other: Option<crate::App
     };
     let app = crate::App::new(spec).init(move || Pair { name, color, other, act: |_, _| {} }).keep_running().on_reopen(hook);
     let handle = app.handle();
-    (crate::WindowSpec::from_app(name, app).configured_options(options).boxed(), handle)
+    (crate::WindowSpec::from_app(name, app).options(options).boxed(), handle)
 }
 
 /// `closer_with` that records reopens, handling them when `handles`.
-fn closer(name: &'static str, color: crate::Color, handles: bool, options: crate::ConfiguredWindowOptions) -> crate::AnyWindowSpec {
+fn closer(name: &'static str, color: crate::Color, handles: bool, options: crate::WindowOptions) -> crate::AnyWindowSpec {
     closer_with(name, color, None, if handles { handle } else { record }, options).0
 }
 
@@ -708,8 +708,8 @@ fn desktop_reopen_shows_the_window_closed_last_with_the_keyboard() {
     // Enter closes `b` (on top, with the keyboard), then `a`; reopening brings back `a`.
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "type": "key", "name": "Enter"},
         {"t": 0.3, "reopen": true}]"#;
-    let run = reopen_case(script, false, || vec![closer("a", RED, false, left().macos(Default::default())),
-        closer("b", BLUE, false, right().macos(Default::default()))]);
+    let run = reopen_case(script, false, || vec![closer("a", RED, false, left()),
+        closer("b", BLUE, false, right())]);
     assert_eq!((focus_of(run, 0.2, "a"), focus_of(run, 0.2, "b")), ((false, false), (false, false)));
     assert_eq!((focus_of(run, 0.3, "a"), focus_of(run, 0.3, "b")), ((true, true), (false, false)));
     assert_eq!(*REOPENED.lock().unwrap(), [("a", false), ("b", false)], "every hook runs, before the default");
@@ -721,8 +721,8 @@ fn desktop_reopen_with_a_window_showing_changes_nothing() {
     if !crate::render::Gpu::test_adapter_available() { return; }
     let _turn = headless_run::test_turn();
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "reopen": true}]"#;
-    let run = reopen_case(script, false, || vec![closer("a", RED, false, left().macos(Default::default())),
-        closer("b", BLUE, false, right().macos(Default::default()))]);
+    let run = reopen_case(script, false, || vec![closer("a", RED, false, left()),
+        closer("b", BLUE, false, right())]);
     assert_eq!((focus_of(run, 0.2, "a"), focus_of(run, 0.2, "b")), ((true, true), (false, false)));
     assert_eq!(*REOPENED.lock().unwrap(), [("a", true), ("b", true)]);
 }
@@ -736,8 +736,8 @@ fn desktop_reopen_default_sees_what_the_hooks_did() {
     let script = r#"[{"t": 0.1, "type": "tap", "x": 30, "y": 25}, {"t": 0.2, "type": "key", "name": "Enter"},
         {"t": 0.3, "type": "key", "name": "Enter"}, {"t": 0.4, "reopen": true}]"#;
     let run = reopen_case(script, false, || {
-        let (a, handle) = closer_with("a", RED, None, record, left().macos(Default::default()));
-        let (b, _) = closer_with("b", BLUE, Some(handle), open_other, right().macos(Default::default()));
+        let (a, handle) = closer_with("a", RED, None, record, left());
+        let (b, _) = closer_with("b", BLUE, Some(handle), open_other, right());
         vec![a, b]
     });
     assert_eq!((focus_of(run, 0.3, "a"), focus_of(run, 0.3, "b")), ((false, false), (false, false)), "both closed");
@@ -750,7 +750,7 @@ fn desktop_reopen_hook_that_handles_it_skips_the_default() {
     if !crate::render::Gpu::test_adapter_available() { return; }
     let _turn = headless_run::test_turn();
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "reopen": true}]"#;
-    let run = reopen_case(script, false, || vec![closer("a", RED, true, left().macos(Default::default()))]);
+    let run = reopen_case(script, false, || vec![closer("a", RED, true, left())]);
     assert_eq!(focus_of(run, 0.2, "a"), (false, false));
     assert_eq!(*REOPENED.lock().unwrap(), [("a", false)]);
 }
@@ -761,14 +761,13 @@ fn desktop_reopen_never_brings_back_a_launcher_or_an_accessory_app_window() {
     let _turn = headless_run::test_turn();
     // The launcher closes last, so a launcher-blind rule would pick it; `a` comes back.
     let launcher = || {
-        let mut options = crate::WindowOptions::launcher_panel();
         let (position, physical_size) = (right().position, right().physical_size);
-        options.options = crate::WindowOptions { visible: true, position, physical_size, ..options.options };
+        let options = crate::WindowOptions { visible: true, position, physical_size, ..crate::WindowOptions::launcher_panel() };
         closer("launcher", BLUE, false, options)
     };
     let script = r#"[{"t": 0.1, "type": "tap", "x": 30, "y": 25}, {"t": 0.2, "type": "key", "name": "Enter"},
         {"t": 0.3, "type": "tap", "x": 95, "y": 35}, {"t": 0.4, "type": "key", "name": "Enter"}, {"t": 0.5, "reopen": true}]"#;
-    let run = reopen_case(script, false, move || vec![closer("a", RED, false, left().macos(Default::default())), launcher()]);
+    let run = reopen_case(script, false, move || vec![closer("a", RED, false, left()), launcher()]);
     assert_eq!((focus_of(run, 0.4, "a"), focus_of(run, 0.4, "launcher")), ((false, false), (false, false)), "both closed");
     assert_eq!((focus_of(run, 0.5, "a"), focus_of(run, 0.5, "launcher")), ((true, true), (false, false)));
 
@@ -779,7 +778,7 @@ fn desktop_reopen_never_brings_back_a_launcher_or_an_accessory_app_window() {
 
     // An accessory app's hooks run, but nothing comes back.
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "reopen": true}]"#;
-    let run = reopen_case(script, true, || vec![closer("a", RED, false, left().macos(Default::default()))]);
+    let run = reopen_case(script, true, || vec![closer("a", RED, false, left())]);
     assert_eq!(focus_of(run, 0.2, "a"), (false, false));
     assert_eq!(*REOPENED.lock().unwrap(), [("a", false)]);
 }

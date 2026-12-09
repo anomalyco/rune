@@ -43,7 +43,7 @@ A Rust GPU UI framework (wgpu, winit) for apps that feel like SwiftUI on iOS at 
 - Before adding to a file over the cap, move the area you touch into its own module, in its own PR.
 - A feature owns its state, keys and registrations so it plugs in with one line. New runtime state goes in the owning subsystem's struct, not a flat `Runtime` field.
 - In `lib.rs`, keep `mod` and `pub use` lists one item per line, sorted.
-- Apps build these types as literals, so adding a pub field breaks them: `AppSpec`, `Env`, `PaletteSeed`, `OverlaySpec`, `TextStyle`, `RunOptions`, `ScrollSpec`, `Span`, `ByteFrame`, `SurfaceDraw`, `LayerSpec`, `WindowOptions`, `WindowSpec<S>`. Add a builder method instead.
+- Apps build these types as literals, so adding a pub field breaks them: `AppSpec`, `Env`, `PaletteSeed`, `TextStyle`, `RunOptions`, `ScrollSpec`, `Span`, `ByteFrame`, `SurfaceDraw`, `LayerSpec`, `WindowSpec<S>`. Add a builder method instead. Extensible configuration inputs (`WindowOptions`, `OverlaySpec<T>`) are `#[non_exhaustive]` with `pub(crate)` internal fields (retaining existing `pub` fields for reads/mutation) and are constructed via `WindowOptions::default()` / presets or `OverlaySpec::new(...)` plus builder methods.
 
 ## State
 

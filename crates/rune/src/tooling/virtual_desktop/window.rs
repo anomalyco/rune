@@ -321,7 +321,13 @@ impl Window {
     }
 
     pub(crate) fn try_new<S: 'static>(spec: WindowSpec<S>, handle: Option<WindowHandle>, args: &Args, selected: bool, main: bool, scale: f32) -> Result<Self, crate::tooling::StartError> {
-        let WindowSpec { key, mut app, options, .. } = spec;
+        let WindowSpec { key, mut app, mut options, .. } = spec;
+        options.apply_pending_extra(
+            &mut app.macos_window,
+            &mut app.windows_window,
+            &mut app.resize_edges,
+            &mut app.transient,
+        );
         let own = app.try_resolve_args(inherited_window_args(args, selected))?;
         let (initial_gpu, frame_sink, comp) = (app.gpu.take().map(Arc::new), app.frame_sink.take(), app.compositor.take());
         let on_ready = app.on_ready.take().filter(|_| args.realtime);

@@ -4,13 +4,13 @@ use winit::dpi::{LogicalSize, Size};
 #[test]
 fn launcher_preset_is_hidden_and_preserves_ordinary_defaults() {
     let preset = WindowOptions::launcher_panel();
-    assert!(preset.native.nonactivating_panel && preset.native.launcher);
-    assert!(!preset.options.visible && preset.options.borderless && preset.options.transparent);
+    assert!(preset.macos_options().nonactivating_panel && preset.macos_options().launcher);
+    assert!(!preset.visible && preset.borderless && preset.transparent);
     assert!(!MacWindowOptions::default().nonactivating_panel(true).launcher);
-    assert!(!preset.native.nonactivating_panel(false).launcher);
+    assert!(!preset.macos_options().nonactivating_panel(false).launcher);
     assert!(WindowOptions::default().visible);
     let spec = AppSpec::new("launcher", (300.0, 100.0), || (), |_, _| crate::el());
-    let app = App::new(spec).configured_options(WindowOptions::launcher_panel());
+    let app = App::new(spec).window_options(WindowOptions::launcher_panel());
     assert!(app.macos_window.launcher);
     assert!(!app.window_options.visible);
     let window = WindowSpec::from_app("launcher", app);
@@ -20,11 +20,11 @@ fn launcher_preset_is_hidden_and_preserves_ordinary_defaults() {
 #[test]
 fn amending_a_preset_keeps_its_launcher_behaviour() {
     let preset = WindowOptions::launcher_panel().macos(|native| native.corner_radius(16.0).shadow(true));
-    assert!(preset.native.launcher && preset.native.nonactivating_panel);
-    assert_eq!((preset.native.corner_radius, preset.native.shadow), (Some(16.0), Some(true)));
-    assert!(!preset.options.visible && preset.options.transparent);
+    assert!(preset.macos_options().launcher && preset.macos_options().nonactivating_panel);
+    assert_eq!((preset.macos_options().corner_radius, preset.macos_options().shadow), (Some(16.0), Some(true)));
+    assert!(!preset.visible && preset.transparent);
     let spec = AppSpec::new("launcher", (300.0, 100.0), || (), |_, _| crate::el());
-    let app = App::new(spec).configured_options(preset);
+    let app = App::new(spec).window_options(preset);
     assert!(app.macos_window.launcher);
     assert_eq!(app.macos_window.corner_radius, Some(16.0));
 }
@@ -399,25 +399,27 @@ fn windows_window_options_defaults_and_builders() {
 }
 
 #[test]
-fn configured_options_chains_windows_and_macos_without_clobbering() {
-    let from_windows = WindowOptions { borderless: true, ..Default::default() }
-        .windows(WindowsWindowOptions::default().undecorated_shadow(true).tool_window(true))
-        .macos(|mac| mac.shadow(false).exclude_from_capture(true));
-    assert!(from_windows.options.borderless);
-    assert_eq!(from_windows.windows.undecorated_shadow, Some(true));
-    assert!(from_windows.windows.tool_window && !from_windows.windows.no_activate);
-    assert_eq!(from_windows.native.shadow, Some(false));
-    assert_eq!(from_windows.native.exclude_from_capture, Some(true));
+fn window_options_chains_windows_and_macos_without_clobbering() {
+    let from_windows = WindowOptions::default()
+        .borderless(true)
+        .windows(|win| win.undecorated_shadow(true).tool_window(true))
+        .windows(|win| win.skip_taskbar(true))
+        .macos(|mac| mac.shadow(false))
+        .macos(|mac| mac.exclude_from_capture(true));
+    assert!(from_windows.borderless);
+    assert_eq!(from_windows.windows_options().undecorated_shadow, Some(true));
+    assert!(from_windows.windows_options().tool_window && from_windows.windows_options().skip_taskbar && !from_windows.windows_options().no_activate);
+    assert_eq!(from_windows.macos_options().shadow, Some(false));
+    assert_eq!(from_windows.macos_options().exclude_from_capture, Some(true));
 
     let from_launcher = WindowOptions::launcher_panel()
         .windows(|win| win.no_activate(true).skip_taskbar(true).exclude_from_capture(true));
-    assert!(from_launcher.native.launcher && from_launcher.native.nonactivating_panel);
-    assert!(from_launcher.windows.no_activate);
-    assert!(from_launcher.windows.skip_taskbar && !from_launcher.windows.tool_window);
-    assert_eq!(from_launcher.windows.exclude_from_capture, Some(true));
+    assert!(from_launcher.macos_options().launcher && from_launcher.macos_options().nonactivating_panel);
+    assert!(from_launcher.windows_options().no_activate);
+    assert!(from_launcher.windows_options().skip_taskbar && !from_launcher.windows_options().tool_window);
+    assert_eq!(from_launcher.windows_options().exclude_from_capture, Some(true));
 
-    let plain: ConfiguredWindowOptions = WindowOptions::default().into();
-    assert_eq!(plain.windows, WindowsWindowOptions::default());
+    assert_eq!(WindowOptions::default().windows_options(), WindowsWindowOptions::default());
 }
 
 #[test]
@@ -447,9 +449,10 @@ fn app_and_window_spec_forward_windows_window_and_exclude_from_capture() {
     assert_eq!(reset.app.windows_window, WindowsWindowOptions::default());
     assert_eq!(reset.app.exclude_from_capture, Some(true));
 
-    let configured = WindowSpec::new("configured", spec()).configured_options(
-        WindowOptions { borderless: true, ..Default::default() }
-            .windows(win_opts.clone()),
+    let configured = WindowSpec::new("configured", spec()).options(
+        WindowOptions::default()
+            .borderless(true)
+            .windows(|_| win_opts.clone()),
     );
     assert_eq!(configured.app.windows_window, win_opts);
     assert!(configured.options.borderless);
@@ -670,19 +673,7 @@ fn app_and_window_spec_cpu_first_default_auto_and_retain_builder_value() {
     let back_to_auto = reset.cpu_first(crate::CpuFirst::Auto);
     assert_eq!(back_to_auto.app.cpu_first, crate::CpuFirst::Auto);
 
-    // Literal construction of WindowOptions stays unchanged.
-    let _literal = WindowOptions {
-        min_size: None,
-        max_size: None,
-        resizable: true,
-        borderless: false,
-        transparent: false,
-        visible: true,
-        always_on_top: false,
-        click_through: false,
-        position: None,
-        physical_size: None,
-    };
+    let _defaults = WindowOptions::default();
 }
 
 #[test]
@@ -788,8 +779,8 @@ fn mac_window_options_document_and_first_mouse_defaults_and_retention() {
     assert_eq!(via_spec.app.macos_window.accepts_first_mouse, Some(false));
     assert!(via_spec.app.macos_window.show_title);
 
-    let configured = WindowSpec::new("cfg", spec()).configured_options(
-        WindowOptions::default().macos(opts.clone()),
+    let configured = WindowSpec::new("cfg", spec()).options(
+        WindowOptions::default().macos(|_| opts.clone()),
     );
     assert_eq!(configured.app.macos_window.accepts_first_mouse, Some(false));
     assert_eq!(configured.app.macos_window.represented_file, opts.represented_file);
@@ -799,8 +790,8 @@ fn mac_window_options_document_and_first_mouse_defaults_and_retention() {
 
     // Amending launcher_panel keeps launcher behavior while setting accepts_first_mouse.
     let amended = WindowOptions::launcher_panel().macos(|m| m.accepts_first_mouse(false));
-    assert!(amended.native.launcher && amended.native.nonactivating_panel);
-    assert_eq!(amended.native.accepts_first_mouse, Some(false));
+    assert!(amended.macos_options().launcher && amended.macos_options().nonactivating_panel);
+    assert_eq!(amended.macos_options().accepts_first_mouse, Some(false));
 
     // Runtime document overlay keeps other MacWindowOptions fields intact and applies updates/clears.
     let updated_path = Some(std::path::PathBuf::from("/tmp/rune-notes/ideas.md"));
@@ -900,14 +891,14 @@ fn mac_window_options_color_space_defaults_to_srgb_and_retains_override() {
     // Replacing WindowOptions via WindowSpec::options resets MacWindowOptions back to defaults.
     assert_eq!(via_spec.options(WindowOptions::default()).app.macos_window.color_space, MacColorSpace::Srgb);
 
-    let configured = WindowSpec::new("cfg", spec()).configured_options(
-        WindowOptions::default().macos(unmanaged.clone()),
+    let configured = WindowSpec::new("cfg", spec()).options(
+        WindowOptions::default().macos(|_| unmanaged.clone()),
     );
     assert_eq!(configured.app.macos_window.color_space, MacColorSpace::Unmanaged);
 
     let amended = WindowOptions::launcher_panel().macos(|m| m.color_space(MacColorSpace::Unmanaged));
-    assert!(amended.native.launcher && amended.native.nonactivating_panel);
-    assert_eq!(amended.native.color_space, MacColorSpace::Unmanaged);
+    assert!(amended.macos_options().launcher && amended.macos_options().nonactivating_panel);
+    assert_eq!(amended.macos_options().color_space, MacColorSpace::Unmanaged);
 
     assert_eq!(unmanaged.with_portable_exclude(Some(true)).color_space, MacColorSpace::Unmanaged);
     assert_eq!(unmanaged.with_runtime_document(None, Some(&true)).color_space, MacColorSpace::Unmanaged);

@@ -3,7 +3,7 @@ use std::cell::Cell;
 use super::*;
 use crate::color::Color;
 use crate::memo::memo;
-use crate::overlay::options::{ConfiguredOverlay, OverlayOptions};
+use crate::overlay::options::OverlayOptions;
 use crate::overlay::OverlaySpec;
 use crate::render::cpu_boot::{NeedsGpu, attach_text};
 use crate::render::{Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_RECT, LayerSpec, NO_CLIP};
@@ -140,8 +140,8 @@ fn selection_policy_covers_platforms_compositor_and_one_shot_failure() {
 }
 
 #[test]
-fn configured_overlay_renderer_defaults_to_gpu_and_builder_sets_cpu() {
-    let default_cfg: ConfiguredOverlay<()> = OverlaySpec::new("hud", (200.0, 80.0), |_: &(), _| el()).into();
+fn overlay_spec_renderer_defaults_to_gpu_and_builder_sets_cpu() {
+    let default_cfg: OverlaySpec<()> = OverlaySpec::new("hud", (200.0, 80.0), |_: &(), _| el());
     assert_eq!(default_cfg.renderer, RendererKind::Gpu);
     assert!(default_cfg.renderer.is_gpu());
     assert!(!default_cfg.renderer.is_cpu());

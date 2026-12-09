@@ -67,7 +67,7 @@ mod mac {
         let spec = AppSpec { poll: Some(poll), ..AppSpec::new("launcher wakes", (240.0, 80.0), || State { label: "initial".into() }, view) };
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let app = App::new(spec).args(Vec::new()).keep_running()
-            .configured_options(WindowOptions::launcher_panel())
+            .window_options(WindowOptions::launcher_panel())
             .on_ready(move |_| { ready_tx.send(()).ok(); });
         let handle = app.handle();
         HANDLE.set(handle.clone()).ok();

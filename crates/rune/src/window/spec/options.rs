@@ -6,6 +6,15 @@ use super::Display;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const DEFAULT_MIN_SIZE: (f32, f32) = (420.0, 400.0);
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WindowOptionsExtra {
+    pub(crate) native: Option<MacWindowOptions>,
+    pub(crate) windows: Option<WindowsWindowOptions>,
+    pub(crate) resize_edges: Option<super::ResizeEdges>,
+    pub(crate) transient: super::TransientSpec,
+}
+
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
     /// Allow the window, Android `RuneView` surface, or web canvas to composite translucent pixels
@@ -51,55 +60,95 @@ pub struct WindowOptions {
     /// use [`App::titlebar`](crate::App::titlebar) (or `Titlebar::new(h).controls(false)`) for
     /// a custom-titlebar window with OS edge resizing.
     pub resizable: bool,
+    pub(crate) extra: Option<Box<WindowOptionsExtra>>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<WindowOptions>() <= 64);
 
 impl Default for WindowOptions {
     fn default() -> Self {
         Self {
             transparent: false, borderless: false, click_through: false,
             always_on_top: false, visible: true, position: None, physical_size: None,
-            min_size: None, max_size: None, resizable: true,
+            min_size: None, max_size: None, resizable: true, extra: None,
         }
     }
 }
 
 impl WindowOptions {
+    pub fn transparent(mut self, enabled: bool) -> Self { self.transparent = enabled; self }
+    pub fn borderless(mut self, enabled: bool) -> Self { self.borderless = enabled; self }
+    pub fn click_through(mut self, enabled: bool) -> Self { self.click_through = enabled; self }
+    pub fn always_on_top(mut self, enabled: bool) -> Self { self.always_on_top = enabled; self }
+    pub fn visible(mut self, visible: bool) -> Self { self.visible = visible; self }
+    pub fn position(mut self, position: (i32, i32)) -> Self { self.position = Some(position); self }
+    pub fn physical_size(mut self, size: (u32, u32)) -> Self { self.physical_size = Some(size); self }
+    pub fn min_size(mut self, size: (f32, f32)) -> Self { self.min_size = Some(size); self }
+    pub fn max_size(mut self, size: (f32, f32)) -> Self { self.max_size = Some(size); self }
+    pub fn resizable(mut self, enabled: bool) -> Self { self.resizable = enabled; self }
+
     /// A hidden, retained launcher. On macOS, prepares its first frame at alpha zero;
     /// show/open takes keys without activating the app and moves the panel onto the active
     /// Space (including full-screen Spaces) rather than joining all Spaces. Override the
     /// Spaces policy with `.macos(|m| m.collection_behavior(...))`, and use `on_ready` to
     /// register a shortcut. Other platforms use an ordinary initially hidden window.
-    pub fn launcher_panel() -> ConfiguredWindowOptions {
-        let mut native = MacWindowOptions::default().nonactivating_panel(true);
-        native.launcher = true;
-        Self { visible: false, borderless: true, transparent: true, resizable: false,
-            min_size: Some((0.0, 0.0)), ..Default::default() }.macos(native)
+    pub fn launcher_panel() -> Self {
+        Self::default()
+            .visible(false).borderless(true).transparent(true).resizable(false).min_size((0.0, 0.0))
+            .macos(|native| { let mut n = native.nonactivating_panel(true); n.launcher = true; n })
     }
-    /// Optional AppKit settings without adding fields to existing WindowOptions literals.
-    /// Ignored on other platforms.
-    pub fn macos(self, native: MacWindowOptions) -> ConfiguredWindowOptions {
-        ConfiguredWindowOptions { options: self, native, windows: WindowsWindowOptions::default(), resize_edges: None, transient: super::TransientSpec::default() }
+    /// Amends AppKit settings in place, preserving preset or prior `.macos(...)` calls. Ignored elsewhere.
+    pub fn macos(mut self, amend: impl FnOnce(MacWindowOptions) -> MacWindowOptions) -> Self {
+        let extra = self.extra_mut();
+        let native = extra.native.take().unwrap_or_default();
+        extra.native = Some(amend(native));
+        self
     }
-    /// Optional Win32 settings without adding fields to existing `WindowOptions` literals.
-    /// Ignored on other platforms.
+    /// Amends Win32 settings in place, preserving preset or prior `.windows(...)` calls. Ignored elsewhere.
     ///
     /// ```no_run
-    /// use rune::{WindowOptions, WindowsWindowOptions};
+    /// use rune::WindowOptions;
     ///
-    /// let configured = WindowOptions { borderless: true, ..Default::default() }
-    ///     .windows(WindowsWindowOptions::default().undecorated_shadow(true));
-    /// let _ = configured;
+    /// let opts = WindowOptions::default()
+    ///     .borderless(true)
+    ///     .macos(|m| m.shadow(true))
+    ///     .windows(|w| w.undecorated_shadow(true).tool_window(true));
+    /// let _ = opts;
     /// ```
-    pub fn windows(self, windows: WindowsWindowOptions) -> ConfiguredWindowOptions {
-        ConfiguredWindowOptions { options: self, native: MacWindowOptions::default(), windows, resize_edges: None, transient: super::TransientSpec::default() }
+    pub fn windows(mut self, amend: impl FnOnce(WindowsWindowOptions) -> WindowsWindowOptions) -> Self {
+        let extra = self.extra_mut();
+        let windows = extra.windows.take().unwrap_or_default();
+        extra.windows = Some(amend(windows));
+        self
     }
     /// One transparent, borderless, topmost, click-through overlay covering this display.
     pub fn overlay(display: &Display) -> Self {
         Self {
             transparent: true, borderless: true, click_through: true, always_on_top: true,
             visible: true, position: Some(display.position), physical_size: Some(display.size),
-            min_size: Some((0.0, 0.0)), max_size: None, resizable: true,
+            min_size: Some((0.0, 0.0)), max_size: None, resizable: true, extra: None,
         }
+    }
+    pub(crate) fn extra_mut(&mut self) -> &mut WindowOptionsExtra { self.extra.get_or_insert_with(Default::default) }
+    pub(crate) fn apply_to(
+        mut self, target: &mut WindowOptions, mac: &mut MacWindowOptions,
+        win: &mut WindowsWindowOptions, edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
+    ) {
+        *mac = MacWindowOptions::default();
+        *win = WindowsWindowOptions::default();
+        self.apply_pending_extra(mac, win, edges, tr);
+        *target = self;
+    }
+    pub(crate) fn apply_pending_extra(
+        &mut self, mac: &mut MacWindowOptions, win: &mut WindowsWindowOptions,
+        edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
+    ) {
+        let Some(extra) = self.extra.take() else { return };
+        if let Some(n) = extra.native { *mac = n; }
+        if let Some(w) = extra.windows { *win = w; }
+        if let Some(e) = extra.resize_edges { *edges = e; }
+        tr.merge_from(extra.transient);
     }
 
     /// The window's minimum and maximum content sizes, with `AppSpec::min_size` as the
@@ -743,45 +792,19 @@ pub(crate) fn represented_path_is_dir(path: &std::path::Path) -> bool {
 mod windows;
 pub use windows::WindowsWindowOptions;
 
-/// Ordinary options plus native builders, accepted by WindowSpec::configured_options.
-#[derive(Clone, Debug)]
-pub struct ConfiguredWindowOptions {
-    pub(crate) options: WindowOptions,
-    pub(crate) native: MacWindowOptions,
-    pub(crate) windows: WindowsWindowOptions,
-    pub(crate) resize_edges: Option<super::ResizeEdges>,
-    pub(crate) transient: super::TransientSpec,
-}
-
-impl From<WindowOptions> for ConfiguredWindowOptions {
-    fn from(options: WindowOptions) -> Self {
-        Self { options, native: MacWindowOptions::default(), windows: WindowsWindowOptions::default(), resize_edges: None, transient: super::TransientSpec::default() }
+#[cfg(test)]
+impl WindowOptions {
+    pub(crate) fn macos_options(&self) -> MacWindowOptions {
+        self.extra.as_ref().and_then(|e| e.native.clone()).unwrap_or_default()
     }
-}
-
-impl ConfiguredWindowOptions {
-    /// Amends the AppKit settings in place, keeping what a preset already set:
-    /// `WindowOptions::launcher_panel().macos(|native| native.corner_radius(16.0))` stays a
-    /// launcher. Ignored on other platforms.
-    pub fn macos(mut self, amend: impl FnOnce(MacWindowOptions) -> MacWindowOptions) -> Self {
-        self.native = amend(self.native);
-        self
+    pub(crate) fn windows_options(&self) -> WindowsWindowOptions {
+        self.extra.as_ref().and_then(|e| e.windows.clone()).unwrap_or_default()
     }
-
-    /// Amends the Win32 settings in place, keeping what a preset or prior `.macos(...)` call
-    /// already set. Ignored on other platforms.
-    ///
-    /// ```no_run
-    /// use rune::{MacWindowOptions, WindowOptions};
-    ///
-    /// let opts = WindowOptions { borderless: true, ..Default::default() }
-    ///     .macos(MacWindowOptions::default().shadow(true))
-    ///     .windows(|win| win.undecorated_shadow(true).tool_window(true));
-    /// let _ = opts;
-    /// ```
-    pub fn windows(mut self, amend: impl FnOnce(WindowsWindowOptions) -> WindowsWindowOptions) -> Self {
-        self.windows = amend(self.windows);
-        self
+    pub(crate) fn resize_edges_override(&self) -> Option<super::ResizeEdges> {
+        self.extra.as_ref().and_then(|e| e.resize_edges)
+    }
+    pub(crate) fn transient_spec(&self) -> super::TransientSpec {
+        self.extra.as_ref().map(|e| e.transient.clone()).unwrap_or_default()
     }
 }
 

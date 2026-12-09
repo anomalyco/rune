@@ -94,11 +94,14 @@ mod mac {
         std::thread::spawn(|| { std::thread::sleep(Duration::from_secs(60)); eprintln!("timeout"); std::process::exit(2) });
         count_invalidations();
         let spec = AppSpec::new("corners", (240.0, 160.0), || State { frame: 0 }, view);
-        let options = WindowOptions { transparent: true, borderless: true, min_size: Some((0.0, 0.0)), ..Default::default() }
-            .macos(MacWindowOptions::default().shadow(true).corner_radius(16.0));
+        let options = WindowOptions::default()
+            .transparent(true)
+            .borderless(true)
+            .min_size((0.0, 0.0))
+            .macos(|m| m.shadow(true).corner_radius(16.0));
         let window = &WINDOW;
         let (ready_tx, ready_rx) = mpsc::channel();
-        let app = App::new(spec).args(Vec::new()).keep_running().configured_options(options)
+        let app = App::new(spec).args(Vec::new()).keep_running().window_options(options)
             .on_ready(move |w| { window.set(w.clone()).ok(); ready_tx.send(()).ok(); });
         let handle = app.handle();
         let result = std::sync::Arc::new(Mutex::new(None));

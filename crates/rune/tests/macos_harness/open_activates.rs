@@ -73,9 +73,9 @@ mod mac {
             .accessory().windowless();
         let main = app.handle();
         let (_, settings) = app.window(WindowSpec::new("settings", AppSpec::new(SETTINGS_TITLE, (240.0, 120.0), || (), view))
-            .options(WindowOptions { visible: false, ..Default::default() }));
+            .options(WindowOptions::default().visible(false)));
         let (_, launcher) = app.window(WindowSpec::new("launcher", AppSpec::new("open activates launcher", (240.0, 80.0), || (), view))
-            .configured_options(WindowOptions::launcher_panel()));
+            .options(WindowOptions::launcher_panel()));
         let overlay = app.overlay(OverlaySpec::new("open activates overlay", (200.0, 60.0), view), ());
         let result = std::sync::Arc::new(Mutex::new(None));
         let out = result.clone();

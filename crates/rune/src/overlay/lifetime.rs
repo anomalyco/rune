@@ -63,7 +63,7 @@ pub(super) fn resolve_wayland_output(
 }
 
 impl OverlayCore {
-    /// An overlay that fits its content (`ConfiguredOverlay::fit_content_height`) about to
+    /// An overlay that fits its content (`OverlaySpec::fit_content_height`) about to
     /// show: when its state, input or width changed since its last commit, or it has none,
     /// measures its content at its width and takes that height, so the first frame shown
     /// draws at it. It measures without committing: the first visible frame builds as any
@@ -267,7 +267,7 @@ impl OverlayCore {
         }
     }
 
-    /// Updates availability via atomic swap and invokes `ConfiguredOverlay::on_availability`
+    /// Updates availability via atomic swap and invokes `OverlaySpec::on_availability`
     /// only when the value actually changed.
     pub(super) fn set_availability_notify(&mut self, app: &mut dyn OverlayApp, a: Availability) -> bool {
         let next = Self::availability_code(a);
@@ -284,7 +284,7 @@ impl OverlayCore {
     }
 
     /// Marks the overlay `Unavailable` and keeps why, for `OverlayHandle::failure`, then fires
-    /// `ConfiguredOverlay::on_availability` when availability changed.
+    /// `OverlaySpec::on_availability` when availability changed.
     pub(super) fn fail(&mut self, app: &mut dyn OverlayApp, reason: String) {
         self.reset_frame_hold();
         eprintln!("rune: overlay {} can't show: {reason}", self.name);

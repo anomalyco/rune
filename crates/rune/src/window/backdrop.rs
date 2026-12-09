@@ -4,14 +4,14 @@
 ///
 /// On Windows 11 Build 22621 (22H2) and later, Rune applies this through the documented Win32
 /// attribute `DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ...)` when the window is
-/// transparent (`WindowOptions { transparent: true, .. }` or an overlay) and presenting on a
+/// transparent (`WindowOptions::default().transparent(true)` or an overlay) and presenting on a
 /// hardware GPU through DirectComposition (`Dx12SwapchainKind::DxgiFromVisual`,
 /// `CompositeAlphaMode::PreMultiplied`). Rune never calls undocumented APIs such as
 /// `SetWindowCompositionAttribute`, accent policies, or pre-22H2 `DWMWA_MICA_EFFECT`.
 ///
 /// Configure at creation with [`App::window_backdrop`](crate::App::window_backdrop),
 /// [`WindowSpec::window_backdrop`](crate::WindowSpec::window_backdrop), or
-/// [`ConfiguredOverlay::window_backdrop`](crate::ConfiguredOverlay::window_backdrop), update at
+/// [`OverlaySpec::window_backdrop`](crate::OverlaySpec::window_backdrop), update at
 /// runtime with [`Tx::set_window_backdrop`](crate::Tx::set_window_backdrop),
 /// [`WindowHandle::set_window_backdrop`](crate::WindowHandle::set_window_backdrop), or
 /// [`OverlayHandle::set_window_backdrop`](crate::OverlayHandle::set_window_backdrop), and read
@@ -82,7 +82,7 @@
 ///
 /// struct State { focused: bool }
 ///
-/// let opts = WindowOptions { transparent: true, ..Default::default() };
+/// let opts = WindowOptions::default().transparent(true);
 /// let spec = AppSpec::new("Notes", (800.0, 600.0), || State { focused: true }, |s, cx| {
 ///     let base = rune::tok::theme(cx.system_dark()).bg;
 ///     // Wayland blur is untinted (draw a translucent fill); Windows draws its own flat

@@ -11,7 +11,7 @@ mod transient;
 
 pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement};
 pub use erased::{AnyWindowSpec, open_window};
-pub use options::{ConfiguredWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions, WindowOptions, WindowsWindowOptions};
+pub use options::{MacColorSpace, MacTabbingMode, MacWindowOptions, WindowOptions, WindowsWindowOptions};
 pub use resize_edges::ResizeEdges;
 pub use shared::SharedWindowSpec;
 pub use transient::{TransientOutcome, TransientParent};
@@ -177,26 +177,6 @@ impl<S: 'static> WindowSpec<S> {
         maximized(maximized: bool);
         /// Open this window full screen, like `App::full_screen`.
         full_screen(full_screen: bool);
-        /// AppKit native window policy, like [`App::macos_window`]. Ignored on other platforms.
-        ///
-        /// ```no_run
-        /// use rune::{AppSpec, MacWindowOptions, WindowSpec, el};
-        ///
-        /// let spec = WindowSpec::new("doc", AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
-        ///     .macos_window(MacWindowOptions::default().accepts_first_mouse(false).show_title(true));
-        /// let _ = spec;
-        /// ```
-        macos_window(options: crate::MacWindowOptions);
-        /// Win32 native window policy, like `App::windows_window`. Ignored on other platforms.
-        ///
-        /// ```no_run
-        /// use rune::{AppSpec, WindowSpec, WindowsWindowOptions, el};
-        ///
-        /// let spec = WindowSpec::new("panel", AppSpec::new("Panel", (300.0, 200.0), || (), |_, _| el()))
-        ///     .windows_window(WindowsWindowOptions::default().tool_window(true));
-        /// let _ = spec;
-        /// ```
-        windows_window(options: crate::WindowsWindowOptions);
         /// Exclude this window from screen captures on Windows and macOS, like `App::exclude_from_capture`.
         ///
         /// ```no_run
@@ -237,7 +217,7 @@ impl<S: 'static> WindowSpec<S> {
         /// use rune::{AppSpec, WindowBackdrop, WindowOptions, WindowSpec, el};
         ///
         /// let spec = WindowSpec::new("notes", AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
-        ///     .options(WindowOptions { transparent: true, ..Default::default() })
+        ///     .options(WindowOptions::default().transparent(true))
         ///     .window_backdrop(WindowBackdrop::Mica);
         /// let _ = spec;
         /// ```
@@ -314,22 +294,6 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         resize_sync(mode: crate::ResizeSync);
-        /// Configure interior resize bands for Wayland `DecorationMode::Server` windows, like
-        /// [`App::resize_edges`].
-        ///
-        /// ```no_run
-        /// use rune::{AppSpec, ResizeEdges, WindowSpec, el};
-        ///
-        /// let spec = WindowSpec::new("editor", AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
-        ///     .resize_edges(ResizeEdges::Never);
-        /// let _ = spec;
-        /// ```
-        resize_edges(edges: crate::ResizeEdges);
-        /// Makes this window transient for `parent`, applied before it maps on Linux/BSD, like
-        /// [`App::transient_for`].
-        transient_for(parent: impl Into<crate::TransientParent>);
-        /// Marks this window as modal to its transient parent on Linux/BSD, like [`App::modal`].
-        modal(modal: bool);
         /// Name the effect pipelines this window compiles ahead of their first use, like [`App::prewarm_effects`].
         ///
         /// ```no_run
@@ -613,26 +577,88 @@ impl<S: 'static> WindowSpec<S> {
         /// This window's playground, like `App::playground`.
         playground(playground: crate::Playground<S>);
     }
+    fn flush_pending_options(&mut self) {
+        self.options.apply_pending_extra(
+            &mut self.app.macos_window,
+            &mut self.app.windows_window,
+            &mut self.app.resize_edges,
+            &mut self.app.transient,
+        );
+    }
+    /// AppKit native window policy, like [`App::macos_window`]. Ignored on other platforms.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, MacWindowOptions, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("doc", AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
+    ///     .macos_window(MacWindowOptions::default().accepts_first_mouse(false).show_title(true));
+    /// let _ = spec;
+    /// ```
+    pub fn macos_window(mut self, options: crate::MacWindowOptions) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.macos_window(options);
+        self
+    }
+    /// Win32 native window policy, like `App::windows_window`. Ignored on other platforms.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, WindowsWindowOptions, el};
+    ///
+    /// let spec = WindowSpec::new("panel", AppSpec::new("Panel", (300.0, 200.0), || (), |_, _| el()))
+    ///     .windows_window(WindowsWindowOptions::default().tool_window(true));
+    /// let _ = spec;
+    /// ```
+    pub fn windows_window(mut self, options: crate::WindowsWindowOptions) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.windows_window(options);
+        self
+    }
+    /// Configure interior resize bands for Wayland `DecorationMode::Server` windows, like
+    /// [`App::resize_edges`].
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, ResizeEdges, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("editor", AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
+    ///     .resize_edges(ResizeEdges::Never);
+    /// let _ = spec;
+    /// ```
+    pub fn resize_edges(mut self, edges: crate::ResizeEdges) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.resize_edges(edges);
+        self
+    }
+    /// Makes this window transient for `parent`, applied before it maps on Linux/BSD, like
+    /// [`App::transient_for`].
+    pub fn transient_for(mut self, parent: impl Into<crate::TransientParent>) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.transient_for(parent);
+        self
+    }
+    /// Marks this window as modal to its transient parent on Linux/BSD, like [`App::modal`].
+    pub fn modal(mut self, modal: bool) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.modal(modal);
+        self
+    }
     /// Configure the underlying `App` directly for any per-window builder not forwarded here.
     pub fn map_app(mut self, f: impl FnOnce(App<S>) -> App<S>) -> Self {
+        self.flush_pending_options();
         self.app = f(self.app);
         self
     }
+    /// Replaces this window's portable and platform options (including presets such as
+    /// `WindowOptions::launcher_panel()`), preserving prior `resize_edges` and `transient_for` /
+    /// `modal` settings unless `options` sets them explicitly.
     pub fn options(mut self, options: WindowOptions) -> Self {
-        self.options = options;
+        options.apply_to(
+            &mut self.options,
+            &mut self.app.macos_window,
+            &mut self.app.windows_window,
+            &mut self.app.resize_edges,
+            &mut self.app.transient,
+        );
         self.app.placement.override_from_options(&self.options);
-        self.app.macos_window = MacWindowOptions::default();
-        self.app.windows_window = WindowsWindowOptions::default();
-        self
-    }
-    pub fn configured_options(mut self, options: ConfiguredWindowOptions) -> Self {
-        let ConfiguredWindowOptions { options, native, windows, resize_edges, transient } = options;
-        self.options = options;
-        self.app.placement.override_from_options(&self.options);
-        self.app.macos_window = native;
-        self.app.windows_window = windows;
-        if let Some(edges) = resize_edges { self.app.resize_edges = edges; }
-        self.app.transient.merge_from(transient);
         self
     }
     pub fn state(mut self, state: S) -> Self { self.app = self.app.init(move || state); self }
