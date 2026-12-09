@@ -3,6 +3,7 @@ use super::{
     SHADER_F16_MIN_MSL, SampleCounts, clamp_copy_size_to_mip_virtual, is_mapped_texture_format,
     is_supported_texture_format, is_supported_vertex_format, max_color_attachment_bytes_per_sample,
     max_color_attachments, metal_features, pack_block_rows, supports_float32_filterable,
+    supports_indirect_first_instance,
     supports_rg11b10ufloat_renderable, supports_shader_f16, supports_texture_compression_astc,
     supports_texture_compression_astc_hdr, supports_texture_compression_astc_sliced_3d,
     supports_texture_compression_bc, supports_texture_compression_etc2,
@@ -127,6 +128,8 @@ fn metal_features_constant_includes_baseline_float_f16_and_compression_features(
     assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY));
     assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS));
     assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES));
+    assert!(METAL_FEATURES.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE));
+    assert!(!METAL_FEATURES.contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT));
     assert!(!METAL_FEATURES.contains(wgpu::Features::PIPELINE_STATISTICS_QUERY));
     assert!(METAL_FEATURES.contains(ALL_THREE));
     assert!(METAL_FEATURES.contains(ALL_COMPRESSION));
@@ -157,6 +160,7 @@ fn apple_silicon_m3_and_m4_macos_offer_all_features_including_compression() {
     assert_eq!(offered, apple_silicon_expected);
     assert!(supports_timestamp_query_inside_encoders(m3_max));
     assert!(!supports_timestamp_query_inside_passes(m3_max));
+    assert!(supports_indirect_first_instance(m3_max));
     assert!(supports_float32_filterable(m3_max));
     assert!(supports_rg11b10ufloat_renderable(m3_max));
     assert!(supports_shader_f16(m3_max));
@@ -291,6 +295,7 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
     let a8_features = metal_features(a8);
     assert!(!a8_features.contains(F::TIMESTAMP_QUERY));
     assert!(!a8_features.contains(F::FLOAT32_FILTERABLE));
+    assert!(!a8_features.contains(F::INDIRECT_FIRST_INSTANCE));
     assert!(!a8_features.contains(F::RG11B10UFLOAT_RENDERABLE));
     assert!(a8_features.contains(F::SHADER_F16));
     assert!(a8_features.contains(F::TEXTURE_COMPRESSION_ETC2 | F::TEXTURE_COMPRESSION_ASTC));
@@ -330,7 +335,8 @@ fn intel_amd_and_legacy_mac_gpus_never_falsely_advertise_unsupported_features() 
         msl_version: (3, 1),
     };
     let intel_features = metal_features(intel_mac2);
-    assert!(intel_features.contains(ALL_THREE));
+    assert!(intel_features.contains(ALL_THREE | F::INDIRECT_FIRST_INSTANCE));
+    assert!(!intel_features.contains(F::MULTI_DRAW_INDIRECT_COUNT));
     assert!(intel_features.contains(F::TEXTURE_COMPRESSION_BC | F::TEXTURE_COMPRESSION_BC_SLICED_3D));
     assert!(!intel_features.intersects(
         F::TEXTURE_COMPRESSION_ETC2

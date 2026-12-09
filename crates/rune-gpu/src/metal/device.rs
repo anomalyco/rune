@@ -65,7 +65,13 @@ pub(crate) struct Shared {
     shared_textures: AtomicBool,
     /// Active per-device color render target limit (`<= 8` on `Apple2+`/`Mac2`/`Metal3`, `<= 4` on `Apple1`).
     pub(super) max_color_attachments: usize,
-    /// Features enabled when this device was requested (used by blit mipgen and query checks).
+    /// Active per-device total color attachment bytes-per-sample limit.
+    pub(super) max_color_attachment_bytes_per_sample: u32,
+    /// Supported MSAA texture sample counts probed from `device`.
+    pub(super) sample_counts: crate::features::SampleCounts,
+    /// Whether `device` supports native indirect draw/dispatch argument buffers (`Apple3+`, `Mac2`, or `Metal3`).
+    pub(super) supports_indirect: bool,
+    /// Features enabled when this device was requested (used by blit mipgen, bundle, and query checks).
     pub(super) device_features: wgpu::Features,
     /// Hardware counter-sampling points probed from `device`.
     pub(super) counter_caps: super::query::CounterCaps,
@@ -454,6 +460,18 @@ pub(super) fn new(
     };
     let hw_max_color = crate::features::max_color_attachments(caps);
     let max_color_attachments = desc.required_limits.max_color_attachments.min(hw_max_color);
+    let apple4 = device.supportsFamily(MTLGPUFamily::Apple4);
+    let hw_max_bytes = crate::features::max_color_attachment_bytes_per_sample(apple4, caps);
+    let max_color_attachment_bytes_per_sample = desc
+        .required_limits
+        .max_color_attachment_bytes_per_sample
+        .min(hw_max_bytes);
+    let sample_counts = crate::features::SampleCounts {
+        x2: device.supportsTextureSampleCount(2),
+        x4: device.supportsTextureSampleCount(4),
+        x8: device.supportsTextureSampleCount(8),
+    };
+    let supports_indirect = crate::features::supports_indirect_first_instance(caps);
     let msl = AtomicU16::new(crate::msl_version::encode_msl_version(caps.msl_version));
     let shared = Arc::new(Shared {
         queue,
@@ -462,6 +480,9 @@ pub(super) fn new(
         builtin_disabled: AtomicBool::new(false),
         shared_textures,
         max_color_attachments: max_color_attachments as usize,
+        max_color_attachment_bytes_per_sample,
+        sample_counts,
+        supports_indirect,
         device_features: desc.required_features,
         counter_caps,
         timestamp_period,
@@ -598,8 +619,8 @@ impl DeviceInterface for MetalDevice {
     fn create_command_encoder(&self, desc: &wgpu::CommandEncoderDescriptor<'_>) -> DispatchCommandEncoder {
         DispatchCommandEncoder::custom(MetalEncoder::new(self.shared.clone(), desc.label))
     }
-    fn create_render_bundle_encoder(&self, _: &wgpu::RenderBundleEncoderDescriptor<'_>) -> DispatchRenderBundleEncoder {
-        super::unsupported!("render bundles")
+    fn create_render_bundle_encoder(&self, desc: &wgpu::RenderBundleEncoderDescriptor<'_>) -> DispatchRenderBundleEncoder {
+        DispatchRenderBundleEncoder::custom(super::bundle::MetalRenderBundleEncoder::create(&self.shared, desc))
     }
     fn set_device_lost_callback(&self, callback: BoxDeviceLostCallback) {
         let mut lost = self.shared.lost.lock();
