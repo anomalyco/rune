@@ -46,6 +46,8 @@
 //! widget callbacks to the first 128 KiB (cut at a line end) and 32,768 coloured ranges, caching
 //! results per highlighter, language, and code (every source the last two commits drew, plus others
 //! up to a memory budget) and streaming growing code blocks through a bounded [`SyntaxSession`] LRU.
+//! Live streaming fences can call [`Highlighter::highlight_streaming`] to reuse that session LRU
+//! without inserting superseded prefixes into the settled cache.
 
 mod paths;
 #[cfg(feature = "syntax")]
@@ -443,12 +445,12 @@ pub(crate) fn hash_of(v: impl Hash) -> u64 {
     h.finish()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "syntax"))]
 pub(crate) fn cache_stats() -> (usize, usize) {
     CACHE.with_borrow(|c| (c.keys().count(), c.bytes()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "syntax"))]
 pub(crate) fn cache_contains(lang: Option<&str>, code: &str) -> bool {
     let code = &code[..coloured_len(code)];
     let key = hash_of((0u64, lang, code));

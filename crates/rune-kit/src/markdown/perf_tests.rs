@@ -377,7 +377,7 @@ fn capturing_link_callbacks_with_keys_memoise_blocks_and_chunks_and_invalidate_o
         "Read [Docs](https://docs.example.test/guide) now.\n\n\
          ## See [Spec](https://spec.example.test/v1)\n\n\
          - Item with [Crate](https://crate.example.test/a)\n\n\
-         | Col | Link |\n| --- | --- |\n| row | [Cell](https://cell.example.test/r) |\n\n",
+         | Col | Destination Link |\n| --- | --- |\n| row | [Cell](https://cell.example.test/r) |\n\n",
     );
     for i in 4..66 {
         src.push_str(&format!("Plain settled paragraph {i}.\n\n"));
@@ -482,6 +482,12 @@ fn capturing_link_callbacks_with_keys_memoise_blocks_and_chunks_and_invalidate_o
     rt.pointer_up(lx, ly);
     rt.frame(6.0 / 60.0);
     assert_eq!(rt.state.clicks.last(), Some(&(2, "https://docs.example.test/guide".into())));
+    let (cx, cy) = rt.find("https://cell.example.test/r").expect("table cell link");
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(6.5 / 60.0);
+    assert_eq!(rt.state.clicks.last(), Some(&(2, "https://cell.example.test/r".into())));
 
     // Changing on_link_secondary_key invalidates c0 and updates the right-click closure.
     reset_block_builds();
@@ -624,5 +630,50 @@ fn streaming_open_code_fence_keeps_settled_syntax_cache_clean_until_closed() {
     assert!(
         crate::syntax::cache_contains(Some("rust"), &expected_second),
         "closed second code fence must be cached once settled"
+    );
+}
+
+#[test]
+fn swapping_capturing_link_closure_type_with_same_key_invalidates_via_type_id() {
+    struct State {
+        use_b: bool,
+        tag: u64,
+        events: Vec<(&'static str, u64, String)>,
+        style: MarkdownStyle,
+    }
+    let mut rt = Runtime::new(
+        State { use_b: false, tag: 1, events: Vec::new(), style: MarkdownStyle::neutral(true) },
+        |s: &State, _| {
+            let tag = s.tag;
+            let md = Markdown::new("Open [Site](https://typeid.example.test/x).\n\nTail:").streaming(true);
+            let md = if s.use_b {
+                md.on_link_tx(move |st: &mut State, url, _| st.events.push(("b", tag, url.to_owned())))
+            } else {
+                md.on_link_tx(move |st: &mut State, url, _| st.events.push(("a", tag, url.to_owned())))
+            };
+            col().w(480.0).child(md.on_link_key(tag).render(&s.style).key("md"))
+        },
+        (520.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (x, y) = rt.find("https://typeid.example.test/x").expect("link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [("a", 1, "https://typeid.example.test/x".into())]);
+
+    // Same key (1), different closure type -> must invalidate via TypeId and run closure B.
+    rt.update(|s, _| s.use_b = true);
+    rt.frame(2.0 / 60.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(
+        rt.state.events,
+        [
+            ("a", 1, "https://typeid.example.test/x".into()),
+            ("b", 1, "https://typeid.example.test/x".into()),
+        ]
     );
 }

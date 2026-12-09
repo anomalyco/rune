@@ -415,7 +415,8 @@ fn lexers_interleave_concurrent_streams_and_bound_cache_and_rest() {
         if procwatch::gauges_enabled() {
             let expected_lease: usize = l.whole.heap_bytes()
                 + l.streams.iter().map(CachedStream::extra_bytes).sum::<usize>()
-                + l.last.iter().map(|(_, s)| s.capacity()).sum::<usize>();
+                + l.last.iter().map(|(_, s)| s.capacity()).sum::<usize>()
+                + l.single_line_bytes();
             assert_eq!(l.gauge.bytes(), expected_lease, "Lexers.gauge must not double-count SyntaxSession");
         }
     });
@@ -579,4 +580,126 @@ fn highlight_streaming_matches_reference_reuses_midline_rc_and_never_evicts_sett
     let b = custom.highlight_streaming(Some("custom"), "let a = 1;\n");
     assert!(Rc::ptr_eq(&a, &b));
     assert_eq!(calls.get(), 1);
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn highlight_streaming_fast_paths_edits_samples_cap_and_rest() {
+    reset_lexers_and_count();
+    let (entries_start, bytes_start) = cache_stats();
+
+    // 1. Single-line prefix (no '\n'): repeated redraws reuse Rc with 0 mapped tokens;
+    //    growing or switching language updates output cleanly.
+    let s1 = Highlighter::builtin().highlight_streaming(Some("rust"), "let x = 1");
+    assert_eq!(s1.as_ref(), reference_builtin(Some("rust"), "let x = 1").as_slice());
+    take_mapped_tokens();
+    let s1_again = Highlighter::builtin().highlight_streaming(Some("rust"), "let x = 1");
+    assert!(Rc::ptr_eq(&s1, &s1_again), "unchanged single-line prefix must reuse Rc");
+    assert_eq!(take_mapped_tokens(), 0, "unchanged single-line prefix must map 0 tokens");
+
+    let s1_ts = Highlighter::builtin().highlight_streaming(Some("ts"), "let x = 1");
+    assert_eq!(s1_ts.as_ref(), reference_builtin(Some("ts"), "let x = 1").as_slice());
+    assert!(!Rc::ptr_eq(&s1, &s1_ts), "language switch must not reuse wrong-language Rc");
+
+    // 2. Non-'\n'-terminated multiline prefix (as Markdown passes `code[..src.coloured]`):
+    //    repeated mid-line frames reuse Rc with 0 mapped tokens, while same-length edits re-lex.
+    let ml = "fn a() {}\nfn b()";
+    let m1 = Highlighter::builtin().highlight_streaming(Some("rust"), ml);
+    assert_eq!(m1.as_ref(), reference_builtin(Some("rust"), ml).as_slice());
+    take_mapped_tokens();
+    let m1_again = Highlighter::builtin().highlight_streaming(Some("rust"), ml);
+    assert!(Rc::ptr_eq(&m1, &m1_again), "unchanged non-newline multiline prefix must reuse Rc");
+    assert_eq!(take_mapped_tokens(), 0, "unchanged non-newline multiline prefix must map 0 tokens");
+
+    let ml_edited = "fn a() {}\nlet c1";
+    assert_eq!(ml_edited.len(), ml.len());
+    let m2 = Highlighter::builtin().highlight_streaming(Some("rust"), ml_edited);
+    assert_eq!(m2.as_ref(), reference_builtin(Some("rust"), ml_edited).as_slice());
+    assert!(!Rc::ptr_eq(&m1, &m2), "same-length tail edit must re-lex");
+
+    // 3. Direct highlight_streaming over STREAM_SAMPLES (char-by-char and non-'\n' line prefixes).
+    for &(lang, src) in STREAM_SAMPLES {
+        let ends: Vec<usize> = src.char_indices().map(|(i, _)| i).skip(1).chain([src.len()]).collect();
+        for &end in &ends {
+            let prefix = &src[..end];
+            let got = Highlighter::builtin().highlight_streaming(Some(lang), prefix);
+            assert_eq!(got.as_ref(), reference_builtin(Some(lang), prefix).as_slice(), "stream {lang} char {end}");
+        }
+        for (i, b) in src.bytes().enumerate() {
+            if b == b'\n' && i > 0 {
+                let prefix = &src[..i];
+                let got = Highlighter::builtin().highlight_streaming(Some(lang), prefix);
+                assert_eq!(got.as_ref(), reference_builtin(Some(lang), prefix).as_slice(), "stream {lang} line {i}");
+            }
+        }
+    }
+
+    // 4. Non-append edit / truncation when streams are at the count or byte bound reuses the
+    //    existing same-language stream in place without evicting other active languages.
+    reset_lexers_and_count();
+    let seed = [
+        ("ts", "const a = 1;\nconst b = 2;"),
+        ("python", "def a():\n    return 1"),
+        ("c", "int a = 1;\nint b = 2;"),
+        ("rust", "fn first() {}\nfn second() {}"),
+    ];
+    for &(lang, src) in &seed {
+        let _ = Highlighter::builtin().highlight_streaming(Some(lang), src);
+    }
+    let langs_before: Vec<&'static str> = LEXERS.with_borrow(|l| {
+        assert!(l.streams.len() >= 2 && l.streams.len() <= MAX_STREAMS);
+        l.streams.iter().map(|s| s.lang().name()).collect()
+    });
+    assert!(langs_before.contains(&"rust"));
+    let replaced_rust = "fn replaced() {}\nlet z = 9;";
+    let got_replaced = Highlighter::builtin().highlight_streaming(Some("rust"), replaced_rust);
+    assert_eq!(got_replaced.as_ref(), reference_builtin(Some("rust"), replaced_rust).as_slice());
+    LEXERS.with_borrow(|l| {
+        let mut langs_after: Vec<&'static str> = l.streams.iter().map(|s| s.lang().name()).collect();
+        let mut expected = langs_before.clone();
+        langs_after.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(langs_after, expected, "same-language non-append edit must reuse its stream without evicting other languages");
+    });
+
+    // 5. MAX_SOURCE steady reuse: repeated calls past 128 KiB return Rc::ptr_eq with 0 mapped tokens.
+    let line = "let value = compute(alpha, beta) + 1;\n";
+    let huge = line.repeat((MAX_SOURCE / line.len()) + 10);
+    assert!(huge.len() > MAX_SOURCE);
+    let h1 = Highlighter::builtin().highlight_streaming(Some("rust"), &huge);
+    take_mapped_tokens();
+    let h2 = Highlighter::builtin().highlight_streaming(Some("rust"), &huge);
+    assert!(Rc::ptr_eq(&h1, &h2), "repeated >MAX_SOURCE streaming prefix must reuse Rc");
+    assert_eq!(take_mapped_tokens(), 0, "repeated >MAX_SOURCE streaming prefix must map 0 tokens");
+
+    // Zero CACHE entries added across all streaming calls above.
+    assert_eq!(cache_stats(), (entries_start, bytes_start));
+
+    // 6. Account CachedStream::rc + single_line in gauge and clear on Lexers::rest().
+    let _ = Highlighter::builtin().highlight_streaming(Some("rust"), "let single = 42;");
+    LEXERS.with_borrow(|l| {
+        assert!(l.single_line.is_some());
+        assert!(l.single_line_bytes() > 0);
+        if procwatch::gauges_enabled() {
+            let expected: usize = l.whole.heap_bytes()
+                + l.streams.iter().map(CachedStream::extra_bytes).sum::<usize>()
+                + l.last.iter().map(|(_, s)| s.capacity()).sum::<usize>()
+                + l.single_line_bytes();
+            assert_eq!(l.gauge.bytes(), expected);
+        }
+    });
+    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+    rt.invalidate();
+    rt.frame(0.01);
+    rt.invalidate();
+    rt.frame(0.01);
+    LEXERS.with_borrow_mut(Lexers::rest);
+    LEXERS.with_borrow(|l| {
+        assert!(l.single_line.is_none(), "rest() clears single_line slot");
+        assert!(l.streams.is_empty(), "rest() drops stale streams");
+        assert_eq!(l.single_line_bytes(), 0);
+        if procwatch::gauges_enabled() {
+            assert_eq!(l.gauge.bytes(), 0);
+        }
+    });
 }
