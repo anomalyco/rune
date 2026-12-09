@@ -405,6 +405,7 @@ fn dev_reference_matches_non_reentrant_lifecycle_walk() {
                     Some(DragOperation::Move) => 2,
                     Some(DragOperation::Link) => 4,
                     Some(DragOperation::Ask) | None => 0,
+                    Some(_) => 0,
                 };
                 want & allowed
             }

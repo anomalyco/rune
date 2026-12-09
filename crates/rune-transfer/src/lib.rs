@@ -1,0 +1,21 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+//! Cross-platform clipboard, drag-and-drop payload codecs, and bounded OS byte transport for Rune.
+//!
+//! Seat, window, gesture, and runtime ownership remain in the host (`rune`), which registers narrow
+//! platform callbacks where OS transport needs window-owned devices (focused Wayland
+//! `wl_data_device`, Android JNI clipboard bridge, macOS `NSView`, Windows `HWND` drop-target
+//! muting, and `wasm32` browser file handles).
+
+pub mod clipboard;
+pub mod drag_out;
+#[doc(hidden)]
+pub mod pipe;
+#[doc(hidden)]
+pub mod pipe_write;
+
+pub use clipboard::{
+    ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardSubscription, ClipboardWrite,
+    CopyError, CopyImageError, SecretCopy, SecretState, WebFile,
+};
+pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile};

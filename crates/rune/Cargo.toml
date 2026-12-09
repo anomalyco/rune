@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "jspi", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
+default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "jspi", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default", "rune-transfer/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -88,7 +88,7 @@ web-video = ["rune-media/web-video"]
 # encodes `ClipboardImage::from_rgba` / `DragImage::from_rgba` with a tiny stored-block PNG
 # writer, and omits `image`, `png`, `fdeflate`/`flate2`/`miniz_oxide` and `moxcms`. No effect
 # on native targets, which always link the Rust raster codecs.
-png = ["rune-image/png", "rune-text/png", "dep:image", "dep:png"]
+png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:image", "dep:png"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes), and
 # scalable Linux app icons, rasterized by resvg. Off, those images resolve to `Image::error`.
 svg = ["rune-image/svg", "rune-text/svg"]
@@ -140,7 +140,7 @@ dbus = ["dep:async-channel", "dep:async-executor", "dep:async-io", "dep:futures-
 # windows and overlays are Wayland only, and the clipboard and primary-selection fallback go
 # through Wayland's data-control protocol (wl-clipboard-rs: text, HTML, files and PNG images).
 # No effect on other platforms.
-x11 = ["winit/x11", "dep:x11rb", "dep:arboard"]
+x11 = ["winit/x11", "dep:x11rb", "rune-transfer/x11"]
 # macOS and iOS: Rune's native Metal backend (research/34). Mac apps draw with it by default; an
 # app opts out with `App::gpu_backend(GpuBackend::Wgpu)`, or a launch with `RUNE_GPU_BACKEND=wgpu`,
 # and an app built with `default-features = false` draws with wgpu unless it adds this feature.
@@ -185,6 +185,7 @@ rune-spell = { workspace = true, default-features = false }
 rune-staging = { workspace = true }
 rune-taffy = { workspace = true }
 rune-text = { workspace = true }
+rune-transfer = { workspace = true }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
 wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
 # Wayland client-side decorations are gated behind the default `wayland-csd-frame` and
@@ -208,22 +209,6 @@ libc = { workspace = true }
 image = { workspace = true, features = ["png"] }
 png = { workspace = true }
 pollster = { workspace = true }
-
-[target.'cfg(target_os = "macos")'.dependencies.arboard]
-version = "3.6"
-default-features = false
-
-# Pasted images on Windows and Linux; macOS reads the pasteboard's PNG or TIFF itself.
-[target.'cfg(target_os = "windows")'.dependencies.arboard]
-version = "3.6"
-default-features = false
-features = ["image-data"]
-
-# Linux and the BSDs: arboard (X11 and Wayland) with the `x11` feature; without it the clipboard
-# goes through wl-clipboard-rs, which arboard uses for Wayland anyway.
-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-arboard = { version = "3.6", default-features = false, features = ["wayland-data-control", "image-data"], optional = true }
-wl-clipboard-rs = "0.9"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 image = { workspace = true, features = ["png"], optional = true }

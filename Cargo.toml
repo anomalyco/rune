@@ -13,6 +13,7 @@ members = [
     "crates/rune-preview",
     "crates/rune-spell",
     "crates/rune-text",
+    "crates/rune-transfer",
     "crates/rune-ref",
     "crates/rune-justify",
     "crates/rune-motion",
@@ -92,6 +93,7 @@ default-members = [
     "crates/rune-preview",
     "crates/rune-spell",
     "crates/rune-text",
+    "crates/rune-transfer",
     "crates/rune-justify",
     "crates/rune-motion",
     "crates/rune-staging",
@@ -247,6 +249,7 @@ rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-staging = { path = "crates/rune-staging" }
 rune-taffy = { path = "crates/rune-taffy" }
 rune-text = { path = "crates/rune-text", default-features = false }
+rune-transfer = { path = "crates/rune-transfer", default-features = false }
 rune-theme-opencode = { path = "themes/opencode" }
 
 # Shared external crates.

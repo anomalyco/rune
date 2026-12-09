@@ -8,31 +8,11 @@
 use super::*;
 use crate::platform::wayland::primary_selection::wire::{ClaimDispatch, ReadDispatch};
 
-#[cfg(not(wayland_only))]
-type Board = arboard::Clipboard;
-#[cfg(wayland_only)]
-type Board = super::wayland::Clipboard;
-
-#[cfg(not(wayland_only))]
-fn open() -> Option<Board> { arboard::Clipboard::new().ok() }
-#[cfg(wayland_only)]
+use std::sync::Mutex;
+type Board = rune_transfer::clipboard::native::PrimaryBoard;
 fn open() -> Option<Board> { Board::open() }
-
-#[cfg(not(wayland_only))]
-fn write(board: &mut Board, text: String) {
-    use arboard::{LinuxClipboardKind, SetExtLinux};
-    board.set().clipboard(LinuxClipboardKind::Primary).text(text).ok();
-}
-#[cfg(wayland_only)]
-fn write(board: &mut Board, text: String) { board.write_primary(text); }
-
-#[cfg(not(wayland_only))]
-fn read(board: &mut Board) -> Option<String> {
-    use arboard::{GetExtLinux, LinuxClipboardKind};
-    board.get().clipboard(LinuxClipboardKind::Primary).text().ok().filter(|t| !t.is_empty())
-}
-#[cfg(wayland_only)]
-fn read(board: &mut Board) -> Option<String> { board.read_primary() }
+fn write(board: &mut Board, text: String) { board.write(text); }
+fn read(board: &mut Board) -> Option<String> { board.read() }
 
 enum Request {
     Write(String),
@@ -108,7 +88,7 @@ fn try_retire(id: u64, requests: &mpsc::Receiver<Request>, idle_since: Instant) 
     if slot.worker.as_ref().is_none_or(|w| w.id != id) {
         return Some(None);
     }
-    let due = super::native::keep_alive().and_then(|d| idle_since.checked_add(d))?;
+    let due = rune_transfer::clipboard::keep_alive().and_then(|d| idle_since.checked_add(d))?;
     if crate::time::now() < due {
         return None;
     }
@@ -129,7 +109,7 @@ fn run(id: u64, requests: mpsc::Receiver<Request>) {
             req
         } else {
             let retire_at = (!owns_primary)
-                .then(|| super::native::keep_alive().and_then(|d| idle_since.checked_add(d)))
+                .then(|| rune_transfer::clipboard::keep_alive().and_then(|d| idle_since.checked_add(d)))
                 .flatten();
             if let Some(at) = retire_at && crate::time::now() >= at {
                 match try_retire(id, &requests, idle_since) {

@@ -55,16 +55,7 @@ const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// What the clipboard worker (`clipboard::wayland`) asks of the data device on compositors
 /// without data-control (GNOME); the UI thread answers in `take`.
-pub(crate) enum ClipboardCmd {
-    /// Owns the selection with these formats, served on request.
-    Write { offer: ClipboardOffer, secret: bool, reply: mpsc::Sender<Result<(), String>> },
-    /// The selection's formats.
-    Formats { reply: mpsc::Sender<Vec<String>> },
-    /// The selection in `mime`, read on a worker thread.
-    Read { mime: String, max_bytes: usize, reply: mpsc::Sender<Option<Vec<u8>>> },
-    /// Gives up the selection (a secret's time ran out).
-    Clear { reply: mpsc::Sender<Result<(), String>> },
-}
+pub(crate) use rune_transfer::clipboard::wayland::WaylandClipboardCmd as ClipboardCmd;
 
 /// Hands `cmd` to the data device a window holds for the clipboard and wakes the UI thread to
 /// run it; `false` when no window holds one.
@@ -212,6 +203,7 @@ pub(crate) fn ensure_clipboard_for_display(display: RawDisplayHandle) {
 /// spawning the clipboard worker, or `false` (leaving `offer`'s `on_lost` notice armed) so the
 /// caller falls back to the clipboard worker when off Wayland, unfocused, or on a dead display.
 pub(crate) fn try_write_focused(offer: &ClipboardOffer, secret: bool) -> bool {
+    crate::clipboard::ensure_host_hooks();
     CONTROLLERS.try_with(|map| {
         let Ok(mut map) = map.try_borrow_mut() else { return false };
         for controller in map.values_mut() {

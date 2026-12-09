@@ -90,6 +90,7 @@ impl XdndAction {
             DragOperation::Move => Self::Move,
             DragOperation::Link => Self::Link,
             DragOperation::Ask => Self::Ask,
+            _ => Self::Ask,
         }
     }
 

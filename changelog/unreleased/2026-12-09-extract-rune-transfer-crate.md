@@ -1,0 +1,1 @@
+- Extract clipboard and drag-and-drop payload codecs, bounded pipe transport, and standalone OS board/promise backends into the `rune-transfer` workspace crate while keeping seat, window, and runtime ownership in `rune`.
