@@ -13,8 +13,35 @@ use super::pairs;
 ///
 /// Returned entries have [`DiffBacking::PatchOnly`](super::DiffBacking::PatchOnly) because full
 /// file texts are absent; call [`FileDiff::fold`] on a single full-context hunk to attach whole
-/// texts.
+/// texts, or [`parse_folded`] to parse and fold in a single pairing pass.
 pub fn parse(patch: &str) -> Vec<FileDiff> {
+    let mut files = parse_unpaired(patch);
+    for f in &mut files {
+        pairs::pair_lines(&mut f.hunks);
+    }
+    files
+}
+
+/// Parses a unified diff like [`parse`] and immediately folds every eligible single-hunk
+/// whole-file entry with `context` unchanged lines around each change (matching
+/// `parse(patch).into_iter().map(|f| f.fold(context)).collect()`), running
+/// [`pair_lines`](super::pair_lines) only once on each file's final hunks.
+///
+/// Eligible entries become [`DiffBacking::SourceBacked`](super::DiffBacking::SourceBacked);
+/// ineligible entries (multiple hunks, binary files, or a hunk starting past line 1) stay
+/// [`DiffBacking::PatchOnly`](super::DiffBacking::PatchOnly) and are still paired once.
+pub fn parse_folded(patch: &str, context: u32) -> Vec<FileDiff> {
+    parse_unpaired(patch)
+        .into_iter()
+        .map(|f| {
+            let mut f = f.fold_unpaired(context);
+            pairs::pair_lines(&mut f.hunks);
+            f
+        })
+        .collect()
+}
+
+fn parse_unpaired(patch: &str) -> Vec<FileDiff> {
     let mut files: Vec<FileDiff> = Vec::new();
     let lines: Vec<&str> = patch
         .split('\n')
@@ -79,7 +106,6 @@ pub fn parse(patch: &str) -> Vec<FileDiff> {
                 _ => FileStatus::Modified,
             };
         }
-        pairs::pair_lines(&mut f.hunks);
     }
     files
 }

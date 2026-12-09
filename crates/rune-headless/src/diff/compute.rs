@@ -14,33 +14,31 @@ impl FileDiff {
     /// unchanged lines each side, and the texts it holds stay with the diff, so every folded
     /// range can be expanded. The lines pair as they did in the patch. A diff of any other shape
     /// (more than one hunk, or one that starts past the first line) comes back as it was.
-    pub fn fold(mut self, context: u32) -> FileDiff {
+    ///
+    /// Because [`Self::hunks`], [`Hunk::lines`], and [`Line`] fields are public and directly
+    /// mutable, this method always recomputes line pairing and word changes on folded hunks so
+    /// edited lines never retain stale partner indices or word byte ranges. When parsing and
+    /// folding a patch in one step, use [`parse_folded`](super::parse_folded) to pair each final
+    /// hunk only once.
+    pub fn fold(self, context: u32) -> FileDiff {
+        self.fold_with_pairing(context, true)
+    }
+
+    /// Folds an eligible whole-file single hunk without calling [`pairs::pair_lines`].
+    /// Used by [`parse_folded`](super::parse_folded) so freshly parsed hunks are paired once
+    /// after folding (and ineligible files are paired once as-is).
+    pub(super) fn fold_unpaired(self, context: u32) -> FileDiff {
+        self.fold_with_pairing(context, false)
+    }
+
+    fn fold_with_pairing(mut self, context: u32, repair: bool) -> FileDiff {
         let [h] = self.hunks.as_slice() else {
             return self;
         };
         if self.binary || h.first(Side::Old) > 1 || h.first(Side::New) > 1 {
             return self;
         }
-        let build_text = |side: Side| {
-            let kept = |l: &&Line| {
-                l.kind == LineKind::Context
-                    || l.kind
-                        == if side == Side::Old {
-                            LineKind::Removed
-                        } else {
-                            LineKind::Added
-                        }
-            };
-            h.lines.iter().filter(kept).fold(String::new(), |mut s, l| {
-                s.push_str(&l.text);
-                if !l.no_newline {
-                    s.push('\n');
-                }
-                s
-            })
-        };
-        let old = Arc::new(Source::from_string(build_text(Side::Old)));
-        let new = Arc::new(Source::from_string(build_text(Side::New)));
+        let (old, new) = build_sources(&h.lines);
         let lines = std::mem::take(&mut self.hunks)
             .pop()
             .map(|h| h.lines)
@@ -59,40 +57,102 @@ impl FileDiff {
                 }
                 out
             });
-        let before = |side: Side, i: usize| {
-            lines[..i]
-                .iter()
-                .filter(|l| l.number(side).is_some())
-                .count() as u32
-        };
-        self.hunks = ranges
-            .into_iter()
-            .map(|(start, end)| {
-                let slice = lines[start..=end].to_vec();
-                let count =
-                    |side: Side| slice.iter().filter(|l| l.number(side).is_some()).count() as u32;
-                let (ob, nb, oc, nc) = (
-                    before(Side::Old, start),
-                    before(Side::New, start),
-                    count(Side::Old),
-                    count(Side::New),
-                );
-                Hunk {
-                    old_start: if oc == 0 { ob } else { ob.saturating_add(1) },
-                    old_count: oc,
-                    new_start: if nc == 0 { nb } else { nb.saturating_add(1) },
-                    new_count: nc,
-                    section: section(&old, ob),
-                    lines: slice,
-                }
-            })
-            .collect();
-        // A run of changes never splits across hunks, so pairing again pairs the same lines;
-        // it only renumbers each line's partner within its new hunk.
-        pairs::pair_lines(&mut self.hunks);
+        // `ranges` are strictly increasing and disjoint (`prev_end + 1 < next_start`), so a single
+        // monotone pass computes prefix line counts in O(L) and moves kept `Line` values out
+        // without cloning line text or word-change vectors.
+        let mut hunks = Vec::with_capacity(ranges.len());
+        let mut iter = lines.into_iter();
+        let mut cursor = 0usize;
+        let (mut old_before, mut new_before) = (0usize, 0usize);
+        for (start, end) in ranges {
+            for line in iter.by_ref().take(start - cursor) {
+                old_before += usize::from(line.number(Side::Old).is_some());
+                new_before += usize::from(line.number(Side::New).is_some());
+            }
+            let len = end - start + 1;
+            let mut slice = Vec::with_capacity(len);
+            let (mut old_count, mut new_count) = (0usize, 0usize);
+            for line in iter.by_ref().take(len) {
+                old_count += usize::from(line.number(Side::Old).is_some());
+                new_count += usize::from(line.number(Side::New).is_some());
+                slice.push(line);
+            }
+            let (ob, nb, oc, nc) = (
+                old_before as u32,
+                new_before as u32,
+                old_count as u32,
+                new_count as u32,
+            );
+            old_before += old_count;
+            new_before += new_count;
+            cursor = end + 1;
+            hunks.push(Hunk {
+                old_start: if oc == 0 { ob } else { ob.saturating_add(1) },
+                old_count: oc,
+                new_start: if nc == 0 { nb } else { nb.saturating_add(1) },
+                new_count: nc,
+                section: section(&old, ob),
+                lines: slice,
+            });
+        }
+        self.hunks = hunks;
+        if repair {
+            // Recompute pairing for arbitrary public inputs: callers can mutate `FileDiff::hunks`,
+            // `Hunk::lines`, or `Line` fields directly, so shifting cached `pair` indices without
+            // re-diffing could underflow or preserve stale `changes` byte ranges.
+            pairs::pair_lines(&mut self.hunks);
+        }
         self.sources = Sources::Both { old, new };
         self
     }
+}
+
+/// Reconstructs exact-capacity old and new whole-file [`Source`] buffers from a single whole-file
+/// hunk. Both sides preserve relative line order across [`pairs::pair_lines`], so output is
+/// identical whether called before or after pairing.
+fn build_sources(lines: &[Line]) -> (Arc<Source>, Arc<Source>) {
+    let (mut old_cap, mut new_cap) = (0usize, 0usize);
+    for l in lines {
+        let len = l.text.len() + usize::from(!l.no_newline);
+        match l.kind {
+            LineKind::Context => {
+                old_cap += len;
+                new_cap += len;
+            }
+            LineKind::Removed => old_cap += len,
+            LineKind::Added => new_cap += len,
+        }
+    }
+    let mut old = String::with_capacity(old_cap);
+    let mut new = String::with_capacity(new_cap);
+    for l in lines {
+        match l.kind {
+            LineKind::Context => {
+                old.push_str(&l.text);
+                new.push_str(&l.text);
+                if !l.no_newline {
+                    old.push('\n');
+                    new.push('\n');
+                }
+            }
+            LineKind::Removed => {
+                old.push_str(&l.text);
+                if !l.no_newline {
+                    old.push('\n');
+                }
+            }
+            LineKind::Added => {
+                new.push_str(&l.text);
+                if !l.no_newline {
+                    new.push('\n');
+                }
+            }
+        }
+    }
+    (
+        Arc::new(Source::from_string(old)),
+        Arc::new(Source::from_string(new)),
+    )
 }
 
 /// Hunks of `old` to `new` with `options.context` lines around each change, merged when their
