@@ -684,3 +684,97 @@ fn dual_window_retained_only_and_update_retained_redraw_second_window() {
         "window 2 must redraw after update_retained when region is owned by window 1"
     );
 }
+
+struct PortalRegionState {
+    open: bool,
+    label: &'static str,
+    pop_region: RetainedRegion,
+    builds: Arc<AtomicUsize>,
+}
+
+const TEST_POPOVERS: crate::OverlayTarget = crate::OverlayTarget::new("test-popovers");
+
+fn portal_region_view(s: &PortalRegionState, _: &mut Cx<PortalRegionState>) -> El {
+    let builds = Arc::clone(&s.builds);
+    let mut trigger = el().key("trigger").size(80.0, 28.0);
+    if s.open {
+        trigger = trigger.portal(
+            TEST_POPOVERS,
+            s.pop_region
+                .view("pop-region", move |s: &PortalRegionState, _| {
+                    builds.fetch_add(1, Ordering::Relaxed);
+                    text(format!("pop:{}", s.label))
+                        .key("pop-txt")
+                        .size(120.0, 24.0)
+                })
+                .size(120.0, 24.0),
+        );
+    }
+    col()
+        .size(300.0, 200.0)
+        .child(trigger)
+        .child(el().key("pop-layer").size(300.0, 200.0).overlay_target(TEST_POPOVERS))
+}
+
+#[test]
+fn retained_region_inside_el_portal_expands_mounts_at_portal_path_and_updates() {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let mut rt = Runtime::new(
+        PortalRegionState {
+            open: true,
+            label: "v1",
+            pop_region: RetainedRegion::new(),
+            builds: Arc::clone(&builds),
+        },
+        portal_region_view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    assert_eq!(builds.load(Ordering::Relaxed), 1, "portal retained builder must run once");
+    assert!(rt.state.pop_region.is_mounted(), "portal retained region must be mounted");
+    let els = rt.elements();
+    let host = find_live(&els, "pop-region").expect("portal retained host mounted");
+    assert!(
+        host.path.contains("/#p") && host.path.ends_with("/pop-region"),
+        "expected resolved portal path ending in /pop-region, got {}",
+        host.path
+    );
+    assert_eq!(
+        find_live(&els, "pop-txt").and_then(|e| e.text.as_deref()),
+        Some("pop:v1"),
+        "portal retained child content must not be blank"
+    );
+
+    // Invalidating a portal-root retained region falls back cleanly and updates rendered content.
+    let unmounted = Arc::new(AtomicUsize::new(0));
+    let u = Arc::clone(&unmounted);
+    let _ = rt.state.pop_region.on_unmount(move || {
+        u.fetch_add(1, Ordering::Relaxed);
+    });
+    rt.update_retained(|s, tx| {
+        s.label = "v2";
+        tx.instant();
+        let _ = s.pop_region.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        find_live(&rt.elements(), "pop-txt").and_then(|e| e.text.as_deref()),
+        Some("pop:v2")
+    );
+    assert_eq!(
+        rt.retained_stats().last_fallback,
+        Some(RetainedFallbackReason::UnsupportedSubtree)
+    );
+    assert_eq!(unmounted.load(Ordering::Relaxed), 0, "same portal path keeps mount generation");
+
+    // Closing the portal disconnects the mounted region immediately.
+    rt.update(|s, tx| {
+        s.open = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.pop_region.is_mounted());
+    assert_eq!(unmounted.load(Ordering::Relaxed), 1);
+}

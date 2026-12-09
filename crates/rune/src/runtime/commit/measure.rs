@@ -276,9 +276,7 @@ impl Measurement<'_> {
         self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, false, None, false, keep_windows, false);
         // Expand any retained regions constructed lazily inside virtual rows (`O(1)` no-op otherwise).
         self.expand_retained(&mut root, cx);
-        portal::relocate_portals(self, &mut root, tx, force_all, (bound_w, bound), keep_windows, portal_marks);
-        // Expand any retained regions attached inside relocated portal content (`O(1)` no-op otherwise).
-        self.expand_retained(&mut root, cx);
+        portal::relocate_portals(self, &mut root, cx, tx, force_all, (bound_w, bound), keep_windows, portal_marks);
         root
     }
 

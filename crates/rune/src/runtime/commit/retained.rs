@@ -60,6 +60,29 @@ impl Measurement<'_> {
         let _ = crate::memo::take_retained_seen();
     }
 
+    /// Cheap scan (`O(1)` across memo placeholders without retained descendants) checking whether
+    /// `el` contains any unexpanded [`El::retained`](crate::El::retained) container directly in
+    /// its subtree (excluding nested `El::portal` attachments, handled when those finalize).
+    pub(super) fn may_have_retained_in(el: &El) -> bool {
+        el.cold.get().is_some_and(|c| c.retained.is_some())
+            || el.memo.as_ref().is_some_and(|b| b.has_retained)
+            || el.children.iter().any(Self::may_have_retained_in)
+    }
+
+    /// Expands any [`El::retained`](crate::El::retained) containers under `el` using `parent` and
+    /// `index` as its resolved tree path prefix (used inside `finalize_portal_content` because
+    /// portal content lives outside `el.children` during the initial root expansion pass).
+    pub(super) fn expand_retained_subtree(
+        &mut self,
+        el: &mut El,
+        parent: &str,
+        index: usize,
+        cx_out: &mut cx::CxCore,
+    ) {
+        self.expand_retained_node(el, parent, index, cx_out, 0);
+        let _ = crate::memo::take_retained_seen();
+    }
+
     fn expand_retained_node(
         &mut self,
         el: &mut El,
