@@ -681,3 +681,41 @@ fn slanted_rect_border_and_linear_gradient_clip_opposite_corners() {
     assert!(check_uv([0.0, 0.0, 4.0, 0.0]).is_err(), "zero radial ry must stay rejected");
     assert!(check_uv([0.0, 0.0, 4.0, -1.0]).is_err(), "negative radial ry must stay rejected");
 }
+
+#[test]
+fn rendering_without_provenance_matches_hash_and_leaves_owners_none() {
+    for seed in 0..8 {
+        let scene = generate::seeded(seed, 8);
+        let with = render(&scene);
+        let mut without = Frame::new(scene.width, scene.height, false);
+        without.render(&scene);
+        assert!(without.owners.is_none(), "seed {seed}");
+        assert_eq!(without.rgba, with.rgba, "seed {seed}");
+        assert_eq!(without.hash(), with.hash(), "seed {seed}");
+    }
+
+    let mut scene = generate::scene(&[]);
+    scene.width = 48;
+    scene.height = 48;
+    scene.clear = [0.0, 0.0, 0.0, 1.0];
+    let mut turned = layer(8.0, 0.0);
+    turned.rect = [8.0, 8.0, 16.0, 16.0];
+    turned.turn = Some([0.4, 24.0, 24.0]);
+    let mut child = plain_prim(0.0);
+    child.node = 9;
+    child.source = "turned-child".into();
+    child.rect = [8.0, 8.0, 16.0, 16.0];
+    child.fill = [0.2, 0.7, 0.4, 1.0];
+    scene.primitives = vec![turned, child, layer(9.0, 0.0)];
+
+    let with = render(&scene);
+    let mut without = Frame::new(scene.width, scene.height, false);
+    without.render(&scene);
+    assert!(without.owners.is_none());
+    assert!(without.blame(&scene, 18, 12).is_none());
+    assert_eq!(without.rgba, with.rgba);
+    assert_eq!(without.hash(), with.hash());
+    let owner = with.blame(&scene, 18, 12).unwrap();
+    assert_eq!(owner.node, 9);
+    assert_eq!(owner.source, "turned-child");
+}

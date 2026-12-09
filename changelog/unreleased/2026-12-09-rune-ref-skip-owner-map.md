@@ -1,0 +1,1 @@
+- **Reference renderer CLI (`rune-ref`):** Parse requested CLI outputs before constructing `Frame` so hash-only and `--save` renders pass `provenance = false` and skip allocating or populating the per-pixel `owners` map (and any isolated layer provenance buffers), while keeping provenance enabled for `--blame` and GPU `--diff` with identical `blake3` hashes (Fixes #4688).
