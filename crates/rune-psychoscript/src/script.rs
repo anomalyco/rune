@@ -13,7 +13,7 @@ use crate::bridge::{HostCtx, Session, Val};
 use crate::options::{EventRouter, ScriptOptions, Shadows};
 use crate::scroll::{PendingScroll, ScrollState};
 use crate::sources::{Compiled, Sources};
-use crate::task::{self, Sched};
+use crate::task;
 use crate::ui::host::HostNode;
 use crate::ui::view::{mix, mix_salt, prefixed_id};
 use crate::ui::{Callback, Event, Palette};
@@ -284,7 +284,7 @@ impl Script {
             && let Ok(mut session) = vm.session.try_borrow_mut()
         {
             vm.trim_host_tables(self.inner.dark.get(), self.inner.effective_reduced_motion());
-            session.with_user_data_mut::<Sched, _>(Sched::trim);
+            vm.sched.borrow_mut().trim();
             session.collect_garbage();
         }
         crate::ui::clear_arena_pool();
@@ -505,7 +505,7 @@ impl Inner {
         let vm = self.vm()?;
         let out = self.timed(&vm, |vm, session| {
             let out = f(vm, session);
-            task::drain_defers(session);
+            task::drain_defers(session, &vm.sched);
             out
         });
         if let Err(e) = &out {
@@ -520,9 +520,11 @@ impl Inner {
             self.bump();
         }
         let mut session = vm.session.borrow_mut();
-        task::collect_unhandled_rejections(&mut session);
+        task::collect_unhandled_rejections(&mut session, &vm.sched);
         session.gc_step();
-        let sched = session.with_user_data_mut::<Sched, _>(|s| {
+        drop(session);
+        let (errors, deadline, wait, has_defers, changed) = {
+            let mut s = vm.sched.borrow_mut();
             let errors = std::mem::take(&mut s.errors);
             let deadline = s.next_deadline();
             (
@@ -532,10 +534,6 @@ impl Inner {
                 s.has_defers(),
                 s.take_changed(),
             )
-        });
-        drop(session);
-        let Some((errors, deadline, wait, has_defers, changed)) = sched else {
-            return;
         };
         for e in errors {
             self.log(LogLevel::Error, &e.message);
@@ -565,11 +563,9 @@ impl Inner {
     }
 
     pub(crate) fn note_schedule(&self, vm: &Vm) {
-        let session = vm.session.borrow();
-        let Some((changed, deadline, defers)) = session.with_user_data_mut::<Sched, _>(|s| {
+        let (changed, deadline, defers) = {
+            let mut s = vm.sched.borrow_mut();
             (s.take_changed(), s.next_deadline(), s.has_defers())
-        }) else {
-            return;
         };
         if changed || defers {
             self.deadline.set(if defers {
@@ -671,9 +667,7 @@ impl Inner {
         let task_due = arrived || now >= self.deadline.get();
         if !task_due && pending_scroll.is_empty() {
             if let Some(vm) = self.vm() {
-                vm.session
-                    .borrow()
-                    .with_user_data_mut::<Sched, _>(|s| s.set_clock(now));
+                vm.sched.borrow_mut().set_clock(now);
             }
             return reloaded;
         }
@@ -681,13 +675,11 @@ impl Inner {
         let scrolled = if pending_scroll.is_empty() {
             false
         } else {
-            vm.session
-                .borrow()
-                .with_user_data_mut::<Sched, _>(|s| s.set_clock(now));
+            vm.sched.borrow_mut().set_clock(now);
             self.deliver_scroll(&vm, pending_scroll, tx)
         };
         let resumed = if task_due {
-            let resumed = self.timed(&vm, |_, session| task::poll(session, now));
+            let resumed = self.timed(&vm, |vm, session| task::poll(session, &vm.sched, now));
             self.settle(&vm, Some(tx), resumed > 0);
             resumed
         } else {

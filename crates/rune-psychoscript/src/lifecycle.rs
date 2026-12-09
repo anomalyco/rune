@@ -103,7 +103,7 @@ impl Inner {
             })?;
         }
 
-        self.timed(&vm, |_, session| task::drain_defers(session));
+        self.timed(&vm, |vm, session| task::drain_defers(session, &vm.sched));
         *self.vm.borrow_mut() = Some(vm);
         staging.commit();
         *self.compiled.borrow_mut() = Some(compiled);

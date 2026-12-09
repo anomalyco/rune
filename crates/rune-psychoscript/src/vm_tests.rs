@@ -924,9 +924,10 @@ module.exports = {
     let (parked, jobs) = rt
         .state
         .with_ctx(|ctx| {
-            ctx.with_user_data::<crate::task::Sched, _>(|s| (s.parked_len(), s.jobs_len()))
+            let sched = ctx.sched().expect("sched");
+            let s = sched.borrow();
+            (s.parked_len(), s.jobs_len())
         })
-        .flatten()
         .expect("sched");
     assert_eq!(
         parked, 0,

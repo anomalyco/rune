@@ -3,6 +3,8 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
+use crate::task::Sched;
+
 use super::ctx::HostCtx;
 use super::{DirectArgs, JsonParseRoot, SlotKind, UserDataMap, UserDataTable, Val};
 
@@ -31,9 +33,10 @@ fn invoke_direct<'a>(
     args: psychoscript::Args<'a>,
     vm_id: u64,
     garbage: &Weak<RefCell<Vec<psychoscript::Root>>>,
+    sched: &Option<Weak<RefCell<Sched>>>,
     call: impl FnOnce(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>,
 ) -> Result<psychoscript::Val<'a>, psychoscript::Val<'a>> {
-    let mut raw = RawCtx::new(inner, vm_id, garbage.clone());
+    let mut raw = RawCtx::new(inner, vm_id, garbage.clone(), sched.clone());
     let this_val = raw.intern(args.this());
     let len = args.len();
     let mut stack_args = [Val::Undefined; 8];
@@ -139,6 +142,7 @@ pub(crate) struct RawCtx<'a, 'b> {
     vals: ValBuf<'a>,
     vm_id: u64,
     garbage: Weak<RefCell<Vec<psychoscript::Root>>>,
+    sched: Option<Weak<RefCell<Sched>>>,
 }
 
 impl<'a, 'b> RawCtx<'a, 'b> {
@@ -146,6 +150,7 @@ impl<'a, 'b> RawCtx<'a, 'b> {
         inner: &'b mut psychoscript::HostCtx<'a>,
         vm_id: u64,
         garbage: Weak<RefCell<Vec<psychoscript::Root>>>,
+        sched: Option<Weak<RefCell<Sched>>>,
     ) -> Self {
         RawCtx {
             inner,
@@ -153,6 +158,7 @@ impl<'a, 'b> RawCtx<'a, 'b> {
             vals: ValBuf::new(),
             vm_id,
             garbage,
+            sched,
         }
     }
 
@@ -220,6 +226,7 @@ impl<'a, 'b> RawCtx<'a, 'b> {
 pub(crate) trait RawHost {
     fn vm_id(&self) -> u64;
     fn garbage(&self) -> Weak<RefCell<Vec<psychoscript::Root>>>;
+    fn sched(&self) -> Option<Rc<RefCell<Sched>>>;
     fn is_fatal(&self) -> bool;
     fn type_of_other(&self, v: Val) -> &'static str;
     fn text(&self, v: Val) -> Option<String>;
@@ -268,6 +275,11 @@ impl RawHost for RawCtx<'_, '_> {
     #[inline]
     fn garbage(&self) -> Weak<RefCell<Vec<psychoscript::Root>>> {
         self.garbage.clone()
+    }
+
+    #[inline]
+    fn sched(&self) -> Option<Rc<RefCell<Sched>>> {
+        self.sched.as_ref().and_then(Weak::upgrade)
     }
 
     fn is_fatal(&self) -> bool {
@@ -472,8 +484,9 @@ impl RawHost for RawCtx<'_, '_> {
     fn new_local_fn(&mut self, name: &str, f: LocalDirectFn) -> Val {
         let vm_id = self.vm_id;
         let garbage = self.garbage.clone();
+        let sched = self.sched.clone();
         let made = self.inner.local_fn(name, move |inner, args| {
-            invoke_direct(inner, args, vm_id, &garbage, |ctx, a| f(ctx, a))
+            invoke_direct(inner, args, vm_id, &garbage, &sched, |ctx, a| f(ctx, a))
         });
         match made {
             Ok(v) => self.intern_with_kind(v, SlotKind::Function),
@@ -484,8 +497,9 @@ impl RawHost for RawCtx<'_, '_> {
     fn new_static_fn(&mut self, name: &str, f: StaticDirectFn) -> Val {
         let vm_id = self.vm_id;
         let garbage = self.garbage.clone();
+        let sched = self.sched.clone();
         let made = self.inner.local_fn(name, move |inner, args| {
-            invoke_direct(inner, args, vm_id, &garbage, f)
+            invoke_direct(inner, args, vm_id, &garbage, &sched, f)
         });
         match made {
             Ok(v) => self.intern_with_kind(v, SlotKind::Function),
@@ -496,8 +510,11 @@ impl RawHost for RawCtx<'_, '_> {
     fn new_indexed_fn(&mut self, name: &str, index: usize, f: IndexedDirectFn) -> Val {
         let vm_id = self.vm_id;
         let garbage = self.garbage.clone();
+        let sched = self.sched.clone();
         let made = self.inner.local_fn(name, move |inner, args| {
-            invoke_direct(inner, args, vm_id, &garbage, |ctx, a| f(ctx, a, index))
+            invoke_direct(inner, args, vm_id, &garbage, &sched, |ctx, a| {
+                f(ctx, a, index)
+            })
         });
         match made {
             Ok(v) => self.intern_with_kind(v, SlotKind::Function),

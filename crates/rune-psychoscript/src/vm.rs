@@ -72,6 +72,7 @@ fn prelude_runtime(
 
 pub(crate) struct Vm {
     pub(crate) session: RefCell<Session>,
+    pub(crate) sched: Rc<RefCell<Sched>>,
     pub(crate) id: u64,
     pub(crate) module: RefCell<Option<ValHandle>>,
     pub(crate) view: Option<ValHandle>,
@@ -202,6 +203,7 @@ pub(crate) struct Setup {
 /// Prewarmed VM state before script files are loaded (reusable across hot reloads).
 pub(crate) struct Base {
     session: Session,
+    sched: Rc<RefCell<Sched>>,
     id: u64,
     view: Option<ValHandle>,
     modules: Rc<RefCell<FxHashMap<String, ValHandle>>>,
@@ -213,10 +215,11 @@ pub(crate) struct Base {
 impl Base {
     pub(crate) fn new(setup: Setup) -> Result<Base, ScriptError> {
         let rt = prelude_runtime(setup.memory_limit, setup.slice_ms)?;
-        let mut session = Session::start_with_runtime(&rt).map_err(ScriptError::from)?;
+        let sched = Rc::new(RefCell::new(Sched::new(setup.shared, 0.0)));
+        let mut session = Session::start_with_runtime(&rt, Some(Rc::clone(&sched)))
+            .map_err(ScriptError::from)?;
 
         let id = session.vm_id();
-        session.set_user_data(Sched::new(setup.shared, 0.0));
 
         let modules: Rc<RefCell<FxHashMap<String, ValHandle>>> = Rc::default();
         let signals: Rc<RefCell<FxHashMap<String, FnHandle>>> = Rc::default();
@@ -278,7 +281,7 @@ impl Base {
                     })?;
                     let dispose_signal = ctx.pin_val(dispose_sig_val);
 
-                    ctx.with_user_data_mut::<Sched, _>(|s| s.set_prelude_async(async_fn));
+                    sched.borrow_mut().set_prelude_async(async_fn);
 
                     ctx.set_global("task", task_val);
                     ctx.set_global("console", console_val);
@@ -390,6 +393,7 @@ impl Base {
 
         Ok(Base {
             session,
+            sched,
             id,
             view,
             modules,
@@ -402,12 +406,13 @@ impl Base {
     /// Aborts this prewarmed base's disposal `AbortSignal` (`task.signal`) when discarded without
     /// being promoted into a live [`Vm`].
     pub(crate) fn abort_dispose(&mut self, reason: &str) -> Vec<ScriptError> {
-        abort_dispose_session(&mut self.session, self.dispose_abort, reason)
+        abort_dispose_session(&mut self.session, &self.sched, self.dispose_abort, reason)
     }
 }
 
 fn abort_dispose_session(
     session: &mut Session,
+    sched: &RefCell<Sched>,
     dispose_abort: FnHandle,
     reason: &str,
 ) -> Vec<ScriptError> {
@@ -418,10 +423,8 @@ fn abort_dispose_session(
             ctx.call_fn_val(f, Val::UNDEFINED, &[msg]).ok();
         })
         .ok();
-    task::clear_defers(session);
-    session
-        .with_user_data_mut::<Sched, _>(|s| std::mem::take(&mut s.errors))
-        .unwrap_or_default()
+    task::clear_defers(session, sched);
+    std::mem::take(&mut sched.borrow_mut().errors)
 }
 
 impl Vm {
@@ -432,6 +435,7 @@ impl Vm {
     ) -> Result<(Vm, Rc<ModuleLoader>), ScriptError> {
         let Base {
             mut session,
+            sched,
             id,
             view,
             modules,
@@ -439,7 +443,7 @@ impl Vm {
             run_task,
             dispose_abort,
         } = base;
-        session.with_user_data_mut::<Sched, _>(|s| s.set_clock(clock));
+        sched.borrow_mut().set_clock(clock);
         let loader = ModuleLoader::new(compiled.clone(), modules);
         let entry = compiled.entry.clone();
         session
@@ -450,6 +454,7 @@ impl Vm {
             .map_err(ScriptError::from)?;
         let vm = Vm {
             session: RefCell::new(session),
+            sched,
             id,
             module: RefCell::new(None),
             view,
@@ -474,7 +479,7 @@ impl Vm {
         let Ok(mut session) = self.session.try_borrow_mut() else {
             return Vec::new();
         };
-        abort_dispose_session(&mut session, self.dispose_abort, reason)
+        abort_dispose_session(&mut session, &self.sched, self.dispose_abort, reason)
     }
 
     /// Accepts what `init.js` / `init.ts` returned (inside an active `HostCtx`): an exports object,

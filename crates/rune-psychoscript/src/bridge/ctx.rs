@@ -5,7 +5,7 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 
 use super::raw::{ObjEntries, RawHost};
 
@@ -98,6 +98,11 @@ impl<'a> HostCtx<'a> {
     #[inline]
     pub(crate) fn garbage(&self) -> Weak<RefCell<Vec<psychoscript::Root>>> {
         self.raw.borrow().garbage()
+    }
+
+    #[inline]
+    pub(crate) fn sched(&self) -> Option<Rc<RefCell<Sched>>> {
+        self.raw.borrow().sched()
     }
 
     /// Whether a fatal VM condition (e.g. slice/memory limit) has ended this session.
@@ -279,30 +284,10 @@ impl<'a> HostCtx<'a> {
 
     // ---- Objects & Arrays ---------------------------------------------------------------------
 
-    /// Interns a host-known property `name` into the bounded global [`Key`] table.
-    ///
-    /// # Panics
-    ///
-    /// Panics in both debug and release builds if inserting `name` would exceed
-    /// [`MAX_INTERNED_KEYS`](crate::bridge::MAX_INTERNED_KEYS) or
-    /// [`MAX_INTERNED_BYTES`](crate::bridge::MAX_INTERNED_BYTES). Use [`Self::try_key`] for
-    /// fallible interning, [`Key::new`] for compile-time static names, and [`Self::obj_get_str`] /
-    /// [`Self::obj_set_str`] for dynamic or untrusted keys.
+    /// Wraps a compile-time static property `name` as a [`Key`].
     #[inline]
-    pub fn key(&mut self, name: &str) -> Key {
-        Key::intern(name)
-    }
-
-    /// Fallibly interns a host-known property `name`, returning `None` if inserting a new entry
-    /// would exceed [`MAX_INTERNED_KEYS`](crate::bridge::MAX_INTERNED_KEYS) or
-    /// [`MAX_INTERNED_BYTES`](crate::bridge::MAX_INTERNED_BYTES).
-    ///
-    /// Already-interned keys always return `Some` even after the table is full. For dynamic or
-    /// untrusted keys, prefer [`Self::obj_get_str`] and [`Self::obj_set_str`].
-    #[inline]
-    #[must_use]
-    pub fn try_key(&self, name: &str) -> Option<Key> {
-        Key::try_intern(name)
+    pub const fn key(&self, name: &'static str) -> Key {
+        Key::new(name)
     }
 
     #[inline]
@@ -473,10 +458,10 @@ impl<'a> HostCtx<'a> {
         name: &str,
         f: impl Fn(&mut HostCtx<'_>, DirectArgs<'_>, Completer) -> Result<(), Val> + 'static,
     ) -> Val {
-        let Some((shared, prelude_async)) = self
-            .with_user_data::<Sched, _>(|s| Some((s.shared.clone(), s.prelude_async()?)))
-            .flatten()
-        else {
+        let Some((sched_weak, shared, prelude_async)) = self.sched().and_then(|sched| {
+            let s = sched.borrow();
+            Some((Rc::downgrade(&sched), s.shared.clone(), s.prelude_async()?))
+        }) else {
             return self.new_local_fn(name, |ctx, _| {
                 Err(ctx.error("async_fn requires a Script VM session"))
             });
@@ -485,13 +470,16 @@ impl<'a> HostCtx<'a> {
             let Some(settle) = ctx.pin_fn(args.get(0)) else {
                 return Err(ctx.type_error("async submit missing settle"));
             };
+            let Some(sched) = sched_weak.upgrade() else {
+                ctx.unpin_fn(settle);
+                return Err(ctx.error("async_fn requires a Script VM session"));
+            };
             let done = shared.job_for(ctx.vm_id());
             let job_id = done.id();
-            ctx.with_user_data_mut::<Sched, _>(|s| s.register_job(job_id, settle));
+            sched.borrow_mut().register_job(job_id, settle);
             if let Err(err) = f(ctx, args.tail(), done) {
-                if let Some(Some(handle)) =
-                    ctx.with_user_data_mut::<Sched, _>(|s| s.cancel_job(job_id))
-                {
+                let cancelled = sched.borrow_mut().cancel_job(job_id);
+                if let Some(handle) = cancelled {
                     ctx.unpin_fn(handle);
                 }
                 return Err(err);
