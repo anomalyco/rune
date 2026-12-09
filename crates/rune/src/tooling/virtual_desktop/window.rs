@@ -135,6 +135,7 @@ pub(super) trait DesktopApp {
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
     fn render_compositor(&mut self, args: DesktopRenderArgs<'_>) -> bool;
+    fn drop_compositor(&mut self);
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
     #[cfg(test)]
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
@@ -237,6 +238,11 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
     fn render_compositor(&mut self, args: DesktopRenderArgs<'_>) -> bool {
         let Some(comp) = self.comp.as_deref_mut() else { return false };
         self.rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
+    }
+    fn drop_compositor(&mut self) {
+        if let Some(mut c) = self.comp.take() {
+            c.release_gpu();
+        }
     }
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))
@@ -552,6 +558,8 @@ impl Window {
             self.app.cancel_file_dialogs();
             self.app.cancel_shares();
             self.app.cancel_user_presence();
+            self.app.drop_compositor();
+            self.renderer = None;
             self.life.finish();
         }
     }

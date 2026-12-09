@@ -320,6 +320,7 @@ impl HostedWindow {
             self.app.cancel_file_dialogs();
             self.app.cancel_shares();
             self.app.cancel_user_presence();
+            self.app.drop_compositor();
             self.life.finish();
         }
     }

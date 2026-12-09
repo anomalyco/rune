@@ -89,6 +89,8 @@ pub struct SharedWindowSpec<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[allow(clippy::type_complexity)]
     pub(crate) on_frame_observation: Option<(crate::FrameGate, Box<dyn FnMut(crate::FrameObservation<'_>) + Send>)>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S> + Send>>,
 }
 
 impl<S: 'static> SharedWindowSpec<S> {
@@ -150,6 +152,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             on_frame_drawn: None,
             on_frame_stage: None,
             on_frame_observation: None,
+            compositor: None,
         }
     }
 
@@ -552,5 +555,28 @@ impl<S: 'static> SharedWindowSpec<S> {
     ) -> Self {
         self.on_frame_observation = Some((gate, Box::new(f)));
         self
+    }
+
+    /// Draws every frame of this shared window (and headless / virtual-desktop renders) through
+    /// `compositor` instead of Rune's default pass, sharing the app's `wgpu` device when its
+    /// requested [`Compositor::features`](crate::Compositor::features) and surface alpha mode are
+    /// satisfied (see [`compose`](crate::compose)).
+    ///
+    /// Closing an ephemeral shared window (without [`Self::keep_running`]) calls
+    /// [`Compositor::release_gpu`](crate::Compositor::release_gpu) on this window's compositor and
+    /// drops it without affecting the primary window's compositor or shared GPU device.
+    ///
+    /// Requires `Send` so [`SharedWindowSpec`] stays `Send` for
+    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window). On `wasm32`,
+    /// shared native windows are unsupported.
+    pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S> + Send) -> Self {
+        self.compositor = Some(Box::new(compositor));
+        self
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_compositor(&mut self) -> Option<Box<dyn crate::compose::Compositor<S>>> {
+        let comp: Box<dyn crate::compose::Compositor<S>> = self.compositor.take()?;
+        Some(comp)
     }
 }
