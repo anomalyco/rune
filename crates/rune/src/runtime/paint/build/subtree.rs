@@ -2,22 +2,12 @@
 //! a translated, standalone `Instance` stream at `(0, 0)` without disturbing the live frame.
 
 use super::*;
+use crate::render::SubtreeCapture;
 
 /// Maximum width or height (device pixels) of a single isolated subtree capture.
 pub(crate) const MAX_CAPTURE_DIM: u32 = 16_384;
 /// Maximum raw RGBA byte budget (256 MiB, e.g. 8K) of a single isolated subtree capture.
 pub(crate) const MAX_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Isolated paint stream for a single keyed element subtree, translated so its top-left sits at
-/// `(0, 0)` in a `size` (device pixels) transparent target.
-pub(crate) struct SubtreeCapture {
-    pub(crate) instances: Vec<Instance>,
-    pub(crate) size: (u32, u32),
-    pub(crate) srgb_blend: bool,
-    pub(crate) fade_stops: [f32; 2],
-    pub(crate) font_smoothing: crate::text::FontSmoothing,
-    pub(crate) has_surfaces: bool,
-}
 
 /// Marks every node in `nodes` belonging to the subtree rooted at `root_idx` (including `root_idx`
 /// itself) in O(N) time, regardless of whether exiting children sit after their parent.

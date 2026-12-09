@@ -8,6 +8,7 @@ members = [
     "crates/rune-gpu",
     "crates/rune-image",
     "crates/rune-media",
+    "crates/rune-paint",
     "crates/rune-spell",
     "crates/rune-text",
     "crates/rune-ref",
@@ -85,6 +86,7 @@ default-members = [
     "crates/rune-gpu",
     "crates/rune-image",
     "crates/rune-media",
+    "crates/rune-paint",
     "crates/rune-spell",
     "crates/rune-text",
     "crates/rune-justify",
@@ -232,6 +234,7 @@ rune-mermaid = { path = "crates/rune-mermaid" }
 rune-justify = { path = "crates/rune-justify" }
 rune-motion = { path = "crates/rune-motion" }
 rune-notify = { path = "crates/rune-notify" }
+rune-paint = { path = "crates/rune-paint" }
 rune-perf = { path = "crates/rune-perf" }
 rune-perf-monitor = { path = "crates/rune-perf-monitor" }
 rune-ref = { path = "crates/rune-ref" }

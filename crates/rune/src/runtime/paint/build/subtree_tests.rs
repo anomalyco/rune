@@ -276,3 +276,87 @@ fn gpu_renderer_capture_subtree_isolates_keyed_element() {
         .expect("GPU subtree capture must succeed");
     assert_isolated_card_pixels(&pixels, 2);
 }
+
+#[test]
+fn hosted_prepare_pending_resolves_invalid_and_oversized_same_turn() {
+    #[derive(Default)]
+    struct App {
+        card: Option<Result<Pixels, String>>,
+        missing: Option<Result<Pixels, String>>,
+        wide: Option<Result<Pixels, String>>,
+    }
+
+    let mut rt = Runtime::new(
+        App::default(),
+        |_: &App, _| {
+            el().w_full()
+                .h_full()
+                .child(el().key("card").size(20.0, 10.0).fill(Color::WHITE))
+                .child(el().key("wide").size(80.0, 10.0).fill(Color::WHITE))
+        },
+        (120.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().set_subtree_capture_hosted(true);
+    rt.frame(0.0);
+
+    rt.update(|_, tx| {
+        tx.capture_subtree("card", |s: &mut App, res, _| s.card = Some(res));
+        tx.capture_subtree("missing", |s: &mut App, res, _| s.missing = Some(res));
+        tx.capture_subtree("wide", |s: &mut App, res, _| s.wide = Some(res));
+    });
+    rt.frame(0.0);
+    assert!(rt.core().has_pending_subtree_captures());
+
+    let (prepared, resolved_now) = rt.core_mut().prepare_pending_subtree_captures(64);
+    assert!(resolved_now, "missing and oversized requests must resolve same-turn");
+    assert!(!rt.core().has_pending_subtree_captures());
+    assert_eq!(prepared.len(), 1);
+    let (card_id, card_capture) = &prepared[0];
+    assert_eq!(card_capture.size, (20, 10));
+
+    // Next frame delivers only the two immediate validation failures; `card` waits for backend.
+    rt.frame(0.0);
+    assert!(rt.state.card.is_none());
+    assert!(rt.state.missing.as_ref().is_some_and(Result::is_err));
+    let wide_err = rt.state.wide.as_ref().expect("wide error delivered").as_ref().unwrap_err();
+    assert!(
+        wide_err.contains("exceeds GPU max texture size 64"),
+        "expected max texture error, got: {wide_err}"
+    );
+
+    let fake_pixels = Pixels::new();
+    fake_pixels.set(20, 10, vec![255u8; 20 * 10 * 4]);
+    assert!(!rt.core_mut().resolve_subtree_captures(std::iter::empty()));
+    assert!(rt.core_mut().resolve_subtree_captures([(*card_id, Ok(fake_pixels))]));
+    rt.frame(0.0);
+    assert_eq!(rt.state.card.as_ref().unwrap().as_ref().unwrap().size(), (20, 10));
+}
+
+#[test]
+fn hosted_cancel_pending_and_empty_readback_queue_contract() {
+    use crate::render::subtree_readback::SubtreeReadbackQueue;
+
+    let mut queue = SubtreeReadbackQueue::default();
+    assert!(queue.is_empty());
+    assert!(queue.poll(None, true).is_empty());
+    assert!(queue.fail_all("GPU device lost").is_empty());
+
+    let mut rt = Runtime::new(
+        Option::<Result<Pixels, String>>::None,
+        |_, _| el().key("card").size(16.0, 16.0).fill(Color::WHITE),
+        (32.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().set_subtree_capture_hosted(true);
+    rt.frame(0.0);
+    assert!(!rt.core_mut().cancel_pending_subtree_captures("GPU device lost"));
+
+    rt.update(|_, tx| {
+        tx.capture_subtree("card", |s: &mut Option<Result<Pixels, String>>, res, _| *s = Some(res));
+    });
+    rt.frame(0.0);
+    assert!(rt.core_mut().cancel_pending_subtree_captures("GPU device lost"));
+    rt.frame(0.0);
+    assert_eq!(rt.state.as_ref().unwrap().as_ref().unwrap_err().as_str(), "GPU device lost");
+}

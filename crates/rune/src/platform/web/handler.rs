@@ -200,10 +200,12 @@ impl ApplicationHandler<Wake> for Browser {
                 self.poll_handover_timeout();
                 if let Some(r) = &mut *self.running.borrow_mut()
                     && let Some(side) = r.draw.gpu_mut()
-                    && side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost(), r.app.rt_mut())
                 {
-                    r.full_redraw = true;
-                    if let Some(window) = self.window.as_ref() { window.request_redraw(); }
+                    let completed = side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost());
+                    if r.app.rt_mut().resolve_subtree_captures(completed) {
+                        r.full_redraw = true;
+                        if let Some(window) = self.window.as_ref() { window.request_redraw(); }
+                    }
                 }
             }
             Wake::Live => {

@@ -2,7 +2,8 @@
 //! damage and isolated layers count (`damage_quad_bounds`, `layer_bounds`) and the pixels it
 //! covers (`pixel_bounds`).
 
-use super::*;
+use crate::instance::{Instance, KIND_GLYPH, KIND_SLOT_LUT, Kind, kind_slot};
+use crate::shader_consts;
 
 /// Sentinel index for `None` (invalid `params[1]` with `<= 11.5` or NaN) in the 15-entry `Kind`
 /// tables. Every `None` entry inside `KIND_SLOT_LUT[0..30]` sits at `slot <= 23` (`<= 7.5`),
@@ -99,14 +100,14 @@ const DAMAGE_GROW: GrowTable = build_grow_table(GrowMode::Damage);
 /// affine transform (distinct from `0.0` plain layers, `1.0` `El::cache`, and `2.0` `El::shader`).
 /// `border` stores row-major `[a, b, c, d]` and `uv[0..2]` stores `[tx, ty]` in device pixels:
 /// `(x, y) -> (a*x + b*y + tx, c*x + d*y + ty)`.
-pub(crate) const LAYER_AFFINE_PARAM: f32 = 3.0;
+pub const LAYER_AFFINE_PARAM: f32 = 3.0;
 
 /// Relative determinant tolerance below which a 2×2 linear transform is treated as singular.
 const SINGULAR_DET_REL: f64 = 1e-12;
 
 /// Composite transform attached to a `Kind::Layer` scope marker or planned layer.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum LayerTransform {
+pub enum LayerTransform {
     /// Pure clockwise rotation of `angle` radians about `pivot` (device pixels).
     Rotate { angle: f32, pivot: [f32; 2] },
     /// General row-major 2×3 affine `[a, b, c, d, tx, ty]` in device pixels:
@@ -116,7 +117,7 @@ pub(crate) enum LayerTransform {
 
 impl LayerTransform {
     #[inline]
-    pub(crate) fn is_finite(self) -> bool {
+    pub fn is_finite(self) -> bool {
         match self {
             Self::Rotate { angle, pivot } => angle.is_finite() && pivot[0].is_finite() && pivot[1].is_finite(),
             Self::Affine(m) => m.iter().all(|v| v.is_finite()),
@@ -124,7 +125,7 @@ impl LayerTransform {
     }
 
     #[inline]
-    pub(crate) fn is_singular(self) -> bool {
+    pub fn is_singular(self) -> bool {
         match self {
             Self::Rotate { .. } => !self.is_finite(),
             Self::Affine(m) => invert_affine_2x3(m).is_none(),
@@ -132,7 +133,7 @@ impl LayerTransform {
     }
 
     #[inline]
-    pub(crate) fn to_matrix(self) -> [f32; 6] {
+    pub fn to_matrix(self) -> [f32; 6] {
         match self {
             Self::Rotate { angle, pivot: p } => {
                 let (sn, c) = angle.sin_cos();
@@ -143,7 +144,7 @@ impl LayerTransform {
     }
 
     #[inline]
-    pub(crate) fn forward_bounds(self, r: [f32; 4]) -> [f32; 4] {
+    pub fn forward_bounds(self, r: [f32; 4]) -> [f32; 4] {
         match self {
             Self::Rotate { angle, pivot } => turned_bounds(r, angle, pivot),
             Self::Affine(m) => affine_bounds(r, m),
@@ -151,7 +152,7 @@ impl LayerTransform {
     }
 
     #[inline]
-    pub(crate) fn inverse_bounds(self, r: [f32; 4]) -> Option<[f32; 4]> {
+    pub fn inverse_bounds(self, r: [f32; 4]) -> Option<[f32; 4]> {
         match self {
             Self::Rotate { angle, pivot } => {
                 self.is_finite().then(|| turned_bounds(r, -angle, pivot))
@@ -162,7 +163,7 @@ impl LayerTransform {
 
     /// Canonical bitwise representation for layer-hazard equality and enclosing-layer signatures.
     #[inline]
-    pub(crate) fn hash_bits(self) -> [u32; 7] {
+    pub fn hash_bits(self) -> [u32; 7] {
         let bits = |v: f32| if v == 0.0 { 0 } else { v.to_bits() };
         match self {
             Self::Rotate { angle, pivot } => [1, bits(angle), bits(pivot[0]), bits(pivot[1]), 0, 0, 0],
@@ -173,7 +174,7 @@ impl LayerTransform {
 
 /// Inverts a row-major 2×3 affine `[a, b, c, d, tx, ty]` in `f64`, returning `None` when any
 /// component is non-finite, the matrix is singular / near-singular, or the inverse overflows `f32`.
-pub(crate) fn invert_affine_2x3(m: [f32; 6]) -> Option<[f32; 6]> {
+pub fn invert_affine_2x3(m: [f32; 6]) -> Option<[f32; 6]> {
     if !m.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -192,7 +193,7 @@ pub(crate) fn invert_affine_2x3(m: [f32; 6]) -> Option<[f32; 6]> {
 
 /// Applies the exact inverse of row-major 2×3 affine `m` to point `q` in `f64`, avoiding
 /// translation cancellation at large coordinates. Returns `None` for singular or non-finite input.
-pub(crate) fn unturn_point_2x3(m: [f32; 6], [qx, qy]: [f32; 2]) -> Option<[f32; 2]> {
+pub fn unturn_point_2x3(m: [f32; 6], [qx, qy]: [f32; 2]) -> Option<[f32; 2]> {
     if !qx.is_finite() || !qy.is_finite() || !m.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -211,7 +212,7 @@ pub(crate) fn unturn_point_2x3(m: [f32; 6], [qx, qy]: [f32; 2]) -> Option<[f32; 
 /// The upright bounds of edges `r` (`[x0, y0, x1, y1]`) transformed by row-major 2×3 affine `m`.
 #[cold]
 #[inline(never)]
-pub(crate) fn affine_bounds(r: [f32; 4], m: [f32; 6]) -> [f32; 4] {
+pub fn affine_bounds(r: [f32; 4], m: [f32; 6]) -> [f32; 4] {
     let [a, b, c, d, tx, ty] = m;
     let mut out = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
     for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
@@ -224,7 +225,7 @@ pub(crate) fn affine_bounds(r: [f32; 4], m: [f32; 6]) -> [f32; 4] {
 /// The upright bounds of edges `r` (`[x0, y0, x1, y1]`) turned `angle` radians clockwise about `p`.
 #[cold]
 #[inline(never)]
-pub(crate) fn turned_bounds(r: [f32; 4], angle: f32, p: [f32; 2]) -> [f32; 4] {
+pub fn turned_bounds(r: [f32; 4], angle: f32, p: [f32; 2]) -> [f32; 4] {
     let (sn, c) = angle.sin_cos();
     let mut out = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
     for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
@@ -372,17 +373,12 @@ impl Instance {
         Some((lo0, lo1, hi0, hi1))
     }
 
-    /// Axis-aligned device-pixel bounds `[x0, y0, x1, y1]` of the quad the uber vertex shader
-    /// (`shader.wgsl` `base_vs`) emits for this instance, before clipping.
-    ///
-    /// Returns `None` for records that rasterize no uber-shader quad (`Kind::LayerEnd`,
-    /// `Kind::Effect`, `Kind::BackdropBlur`, and out-of-range values with `params[1] > 11.5`).
-    #[inline]
     /// Transform this `Kind::Layer` scope's composite by the row-major 2×3 affine matrix
     /// `[a, b, c, d, tx, ty]` in device pixels: `(x, y) -> (a*x + b*y + tx, c*x + d*y + ty)`.
     /// Stored inside the existing 128-byte `Instance` ABI using `params[3] = 3.0`,
     /// `border = [a, b, c, d]`, and `uv[0..2] = [tx, ty]` (preserving `uv[2..4]` for cached
     /// content-size scaling).
+    #[inline]
     pub fn affine(mut self, mat: [f32; 6]) -> Self {
         self.params[3] = LAYER_AFFINE_PARAM;
         self.border = [mat[0], mat[1], mat[2], mat[3]];
@@ -392,7 +388,8 @@ impl Instance {
     }
 
     #[inline]
-    pub(crate) fn with_layer_transform(self, transform: LayerTransform) -> Self {
+    #[doc(hidden)]
+    pub fn with_layer_transform(self, transform: LayerTransform) -> Self {
         match transform {
             LayerTransform::Rotate { angle, pivot } => self.turned(angle, pivot),
             LayerTransform::Affine(mat) => self.affine(mat),
@@ -409,7 +406,8 @@ impl Instance {
 
     /// Decodes the composite transform attached to a `Kind::Layer` record, if any.
     #[inline]
-    pub(crate) fn layer_transform(&self) -> Option<LayerTransform> {
+    #[doc(hidden)]
+    pub fn layer_transform(&self) -> Option<LayerTransform> {
         if self.is_affine_layer() {
             Some(LayerTransform::Affine([
                 self.border[0], self.border[1], self.border[2], self.border[3],
@@ -422,6 +420,12 @@ impl Instance {
         }
     }
 
+    /// Axis-aligned device-pixel bounds `[x0, y0, x1, y1]` of the quad the uber vertex shader
+    /// (`shader.wgsl` `base_vs`) emits for this instance, before clipping.
+    ///
+    /// Returns `None` for records that rasterize no uber-shader quad (`Kind::LayerEnd`,
+    /// `Kind::Effect`, `Kind::BackdropBlur`, and out-of-range values with `params[1] > 11.5`).
+    #[inline]
     pub fn quad_bounds(&self) -> Option<[f32; 4]> {
         let (x0, y0, x1, y1) = self.bounds_core::<false>(0.0)?;
         Some([x0, y0, x1, y1])
@@ -430,7 +434,8 @@ impl Instance {
     /// Pre-clip bounds for retained damage planning (`window/surface/damage.rs`): `quad_bounds`
     /// plus `Kind::Effect` (`params[2].max(0) + 1`) and `Kind::BackdropBlur` (`1`).
     #[inline(always)]
-    pub(crate) fn damage_quad_bounds(&self) -> Option<(f32, f32, f32, f32)> {
+    #[doc(hidden)]
+    pub fn damage_quad_bounds(&self) -> Option<(f32, f32, f32, f32)> {
         self.bounds_core::<true>(0.0)
     }
 
@@ -438,7 +443,8 @@ impl Instance {
     /// `Kind::LayerEnd` (`render/layers.rs`, `render/cpu_boot/bin.rs`). Fast-paths the two
     /// dominant kinds (`Glyph` and `Rect`) without LUT loads or `uv` reads on glyphs.
     #[inline(always)]
-    pub(crate) fn layer_bounds_non_scope(&self) -> (f32, f32, f32, f32) {
+    #[doc(hidden)]
+    pub fn layer_bounds_non_scope(&self) -> (f32, f32, f32, f32) {
         let bits = self.params[1].to_bits();
         let (x0, y0, x1, y1) = if let Some(fast) = self.fast_rect_or_glyph_bounds::<true, true>(bits, 0.0) {
             fast
@@ -470,7 +476,8 @@ impl Instance {
     /// The pixels `[x0, y0, x1, y1)` whose centres lie in the quad `shader.wgsl` (`base_vs`) draws
     /// for this instance, within the reach of its clip and a `w × h` target. Empty (`[0; 4]`) for
     /// records that rasterize nothing in the uber shader.
-    pub(crate) fn pixel_bounds(&self, w: i32, h: i32) -> [i32; 4] {
+    #[doc(hidden)]
+    pub fn pixel_bounds(&self, w: i32, h: i32) -> [i32; 4] {
         // A rotated glyph gets a 1 px margin for trig rounding between CPU and GPU.
         let Some((x0, y0, x1, y1)) = self.bounds_core::<false>(1.0) else { return [0; 4] };
         // Centres in [lo, hi): the rasterizer's top-left rule.

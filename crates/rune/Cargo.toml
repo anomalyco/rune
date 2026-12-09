@@ -179,6 +179,7 @@ rune-gpu = { workspace = true }
 rune-image = { workspace = true }
 rune-media = { workspace = true }
 rune-motion = { workspace = true }
+rune-paint = { workspace = true }
 rune-spell = { workspace = true, default-features = false }
 rune-staging = { workspace = true }
 rune-taffy = { workspace = true }

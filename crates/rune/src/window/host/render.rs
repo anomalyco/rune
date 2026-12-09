@@ -656,7 +656,9 @@ pub(super) fn submit_and_present_window(
         submit_gpu_subtree_captures(host);
         host.app.rt_mut().record_gpu_present_damage(present_rect.as_deref(), whole_why);
     } else {
-        host.subtree_readbacks.fail_all(host.app.rt_mut(), "GPU device lost");
+        let rt = host.app.rt_mut();
+        rt.resolve_subtree_captures(host.subtree_readbacks.fail_all("GPU device lost"));
+        rt.cancel_pending_subtree_captures("GPU device lost");
     }
     #[cfg(feature = "frame-profile")]
     profile.build_frame(
@@ -708,7 +710,8 @@ pub(in crate::window) fn poll_subtree_captures(host: &mut Host) -> bool {
     }
     let device = host.gpu.as_ref().map(|(g, _)| &g.device);
     let lost = host.gpu.as_ref().is_none_or(|(g, _)| g.is_lost());
-    let done = host.subtree_readbacks.poll(device, lost, host.app.rt_mut());
+    let completed = host.subtree_readbacks.poll(device, lost);
+    let done = host.app.rt_mut().resolve_subtree_captures(completed);
     if done && let Some(w) = host.win.as_ref() {
         w.request_redraw();
     }
@@ -723,10 +726,19 @@ pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
         return;
     }
     let Some((gpu, renderer)) = host.gpu.as_mut() else { return };
-    let handle = host.native_handle.clone();
-    let resolved_now = host.subtree_readbacks.submit(gpu, renderer, host.app.rt_mut(), move || {
-        handle.send(crate::window::WakeEvent::App);
-    });
+    let rt = host.app.rt_mut();
+    let resolved_now = if gpu.is_lost() {
+        rt.cancel_pending_subtree_captures("GPU device lost")
+    } else {
+        let (prepared, mut resolved) = rt.prepare_pending_subtree_captures(renderer.max_texture_dim());
+        if !prepared.is_empty() {
+            let handle = host.native_handle.clone();
+            let wake = move || { handle.send(crate::window::WakeEvent::App); };
+            let imm = host.subtree_readbacks.submit(gpu, renderer, &mut rt.images, &mut rt.text.atlas, &prepared, wake);
+            resolved |= rt.resolve_subtree_captures(imm);
+        }
+        resolved
+    };
     if resolved_now && let Some(w) = host.win.as_ref() {
         w.request_redraw();
     }

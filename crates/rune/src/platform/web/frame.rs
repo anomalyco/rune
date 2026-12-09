@@ -604,14 +604,22 @@ impl FrameHost for WebFrameHost<'_> {
                 let _ = gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify());
                 self.drawn = true;
                 let rt = self.r.app.rt_mut();
-                if side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost(), rt) {
+                if rt.resolve_subtree_captures(side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost())) {
                     self.r.full_redraw = true;
                 }
                 if rt.has_pending_subtree_captures() {
-                    let proxy = self.proxy.clone();
-                    let resolved_now = side.subtree_readbacks.submit(&side.gpu, &mut side.renderer, rt, move || {
-                        proxy.send_event(Wake::App).ok();
-                    });
+                    let resolved_now = if side.gpu.is_lost() {
+                        rt.cancel_pending_subtree_captures("GPU device lost")
+                    } else {
+                        let (prepared, mut resolved) = rt.prepare_pending_subtree_captures(side.renderer.max_texture_dim());
+                        if !prepared.is_empty() {
+                            let proxy = self.proxy.clone();
+                            let wake = move || { proxy.send_event(Wake::App).ok(); };
+                            let imm = side.subtree_readbacks.submit(&side.gpu, &mut side.renderer, &mut rt.images, &mut rt.text.atlas, &prepared, wake);
+                            resolved |= rt.resolve_subtree_captures(imm);
+                        }
+                        resolved
+                    };
                     if resolved_now || (web_math::needs_device_poll(side.backend) && !side.subtree_readbacks.is_empty()) {
                         self.r.full_redraw = true;
                     }

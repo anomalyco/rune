@@ -144,6 +144,7 @@ pub(crate) use instance::{LayerTransform, affine_bounds, invert_affine_2x3, untu
 pub(crate) use instance::LAYER_AFFINE_PARAM;
 pub(crate) use instance::unpack_u64_f32;
 pub(crate) use instance::word;
+pub(crate) use subtree_readback::SubtreeCapture;
 pub(crate) use element_shader::{ElementShaderDraw, LAYER_SHADER_PARAM};
 pub(crate) use layers::MAX_CACHE_DIM;
 #[cfg(not(target_arch = "wasm32"))]
@@ -190,6 +191,7 @@ pub use instance::KIND_SEGMENT;
 pub use instance::KIND_SHADOW;
 pub use instance::KIND_TRIANGLE;
 pub use instance::Kind;
+pub use instance::LayerSpec;
 pub use instance::NO_CLIP;
 pub(crate) use instance::STOP_FADE_BIAS;
 pub(crate) use instance::f16_bits_to_f32;
@@ -249,24 +251,6 @@ pub(crate) fn blend_state(blend: Blend) -> wgpu::BlendState {
             wgpu::BlendState { color: add, alpha: add }
         }
     }
-}
-
-/// Composition properties of an isolated subtree. Filters can extend this contract without
-/// changing painter-stream scopes or the target pool.
-#[derive(Clone, Copy, Debug)]
-pub struct LayerSpec {
-    pub opacity: f32,
-    pub blend: Blend,
-    /// Gaussian standard deviation in device pixels, clamped to 64. Zero bypasses filtering.
-    pub blur: f32,
-    /// Radius of the rounded `clip` rectangle, in device pixels; zero is rectangular and a
-    /// negative radius rounds with continuous corners (`El::continuous_corners`). Applied to
-    /// the completed layer after filtering. The caller supplies finite clip edges.
-    pub clip_radius: f32,
-}
-
-impl Default for LayerSpec {
-    fn default() -> Self { Self { opacity: 1.0, blend: Blend::SourceOver, blur: 0.0, clip_radius: 0.0 } }
 }
 
 /// WGSL for clipping like Rune does: `sd_rounded`, `sd_slanted`, `ramp` and `clip_alpha(p, clip, fade)`. `p` is

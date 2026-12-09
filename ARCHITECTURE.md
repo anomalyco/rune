@@ -34,6 +34,7 @@ rune-core ─────────┼─────────────�
   │  rune-text ◄───┘ (also depends on rune-motion)
   │     │
   ├──► rune-edit (depends on rune-core, rune-text)
+  ├──► rune-paint (depends on rune-core, rune-motion)
   ├──► rune-spell (depends on rune-core)
   └──► rune-media (depends on rune-core, rune-gpu, rune-image, rune-staging)
                    │
@@ -42,6 +43,7 @@ rune-core ─────────┼─────────────�
 ```
 
 - `crates/rune-core`: foundation primitives with no GPU or windowing dependencies—colours, design tokens, themes, vector shapes, state machines (`machine`), clocks, off-UI tasks (`task`), tracked reads, growth curves, live values (`Live`), latest-wins requests (`Latest`), launch marks, app directories, and preferences.
+- `crates/rune-paint`: resolved 128-byte device-pixel `Instance` ABI, WGSL-derived `shader_consts`, `LayerSpec`, packing helpers, geometry bounds, and point-translation tables with no GPU, runtime, or windowing dependencies.
 - `crates/rune-gpu`: GPU adapter selection, backend dispatch, device error logging, analytic GPU springs (`springs.rs`), and Rune's native Apple Metal backend (`metal-backend`).
 - `crates/rune-image`: content-addressed image decoding, linear-light mip generation, shelf pixel atlas, optional SVG/AVIF/JXL codecs, and OS app icon rasterization.
 - `crates/rune-spell`: platform spellchecking (Windows `ISpellChecker`, macOS `NSSpellChecker`, Linux and web Hunspell).

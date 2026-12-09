@@ -15,6 +15,8 @@ use crate::machine::Effects;
 const _: () = {
     assert!(shader_consts::PINNED_KIND < 0.0);
     assert!(!shader_consts::OUTLINE_SUBPIXEL);
+    // Keep `crates/rune/build.rs`'s `PINNED_KINDS` table locked to `Kind` discriminants.
+    assert!(Kind::Rect.as_u8() == 0 && Kind::Shadow.as_u8() == 1 && Kind::Glyph.as_u8() == 2);
 };
 
 /// Windfoil's WGSL: shader.wgsl with outline.wgsl's glyph branch, joined when Rune builds
