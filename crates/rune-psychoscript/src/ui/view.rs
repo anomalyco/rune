@@ -10,18 +10,20 @@ use super::nodes::take_node_or_fragment;
 use super::props::{self, Value};
 use super::{top, wrap_handle};
 
+/// Maximum nesting depth for array memo version keys (also stops cyclic JS arrays).
+const MAX_VERSION_DEPTH: usize = 8;
+/// Maximum total elements visited across one memo version key (guards sparse or DAG arrays).
+const MAX_VERSION_ITEMS: usize = 4096;
+
 /// `view.Memo(key, version, build)`: caches the rendered subtree by `(key, version)`.
 pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
-    let key_str = match props::read(ctx, args.get(0)).as_ref() {
-        Value::Str(s) => s.to_owned(),
-        Value::Num(n) => props::format_num(n),
-        other => {
-            return Err(ctx.error(&format!(
-                "view.Memo key must be a string or number, got {}",
-                props::name(other)
-            )));
-        }
-    };
+    let key_val = args.get(0);
+    if !key_val.is_str() && key_val.as_f64().is_none() {
+        let what = props::with_value(ctx, key_val, props::name);
+        return Err(ctx.error(&format!(
+            "view.Memo key must be a string or number, got {what}"
+        )));
+    }
     let version = version_hash(ctx, args.get(1)).map_err(|m| ctx.error(&m))?;
     let build_fn = args.get(2);
     if !ctx.is_fn(build_fn) {
@@ -42,10 +44,15 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
         return Err(ctx.error("view.Memo can only be called while rendering"));
     };
 
+    let memo_key = prefixed_val_id(ctx, key_val, &prefix, event_tag).map_err(|what| {
+        ctx.error(&format!(
+            "view.Memo key must be a string or number, got {what}"
+        ))
+    })?;
     let mut failed: Option<String> = None;
-    let memo_key = prefixed_id(&prefix, &key_str, event_tag);
     let el = rune::memo::memo_with_hash(memo_key, mix(version, salt), || {
-        let id = prefixed_id(&prefix, &key_str, event_tag);
+        // `key_val` is `args.get(0)` (rooted on the JS call stack) and read before invoking JS.
+        let id = prefixed_val_id(ctx, key_val, &prefix, event_tag).unwrap_or_default();
         build_el(ctx, build_fn, &[], &mut failed, "view.Memo build").key(id)
     });
     if let Some(message) = failed {
@@ -99,41 +106,39 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         return Err(ctx.error("ui.each can only be called while rendering"));
     };
 
-    let key_field = ctx.as_str(key_by);
-    let ver_field = ctx.as_str(ver_by);
     const MAX_ITEMS: usize = 100_000;
     let len = ctx.array_len(items).unwrap_or(0);
     if len > MAX_ITEMS {
         return Err(ctx.error(&format!("ui.each: too many items ({len}; max {MAX_ITEMS})")));
     }
+    if len == 0 {
+        return Ok(ctx.new_array_from(&[]));
+    }
+    let key_field = ctx.as_str(key_by);
+    let ver_field = ctx.as_str(ver_by);
+    let each_prefix = format!("{prefix}{surface}:each:{each_seq}:");
+    let mut id_buf = String::with_capacity(each_prefix.len() + 32);
     let mut handles: Vec<u64> = Vec::with_capacity(len.min(1024));
 
     for i in 0..len {
         let item = ctx.array_get(items, i).unwrap_or(Val::UNDEFINED);
         let key_val =
             eval_picker(ctx, item, i, key_by, key_field.as_deref()).map_err(|m| ctx.error(&m))?;
-        let item_key = match props::read(ctx, key_val).as_ref() {
-            Value::Str(s) => s.to_owned(),
-            Value::Num(n) => props::format_num(n),
-            other => {
-                return Err(ctx.error(&format!(
-                    "ui.each: item {i}'s key must be a string or a number, got {}",
-                    props::name(other)
-                )));
-            }
-        };
+        write_prefixed_val_id(&mut id_buf, ctx, key_val, &each_prefix, event_tag).map_err(
+            |what| {
+                ctx.error(&format!(
+                    "ui.each: item {i}'s key must be a string or a number, got {what}"
+                ))
+            },
+        )?;
         let ver_val =
             eval_picker(ctx, item, i, ver_by, ver_field.as_deref()).map_err(|m| ctx.error(&m))?;
         let version = version_hash(ctx, ver_val)
             .map_err(|e| ctx.error(&format!("ui.each: item {i}: {e}")))?;
 
         let mut failed: Option<String> = None;
-        let memo_id = tag_id(
-            format!("{prefix}{surface}:each:{each_seq}:{item_key}"),
-            event_tag,
-        );
-        let id = memo_id.clone();
-        let el = rune::memo::memo_with_hash(memo_id, mix(version, salt), || {
+        let el = rune::memo::memo_with_hash(id_buf.as_str(), mix(version, salt), || {
+            let id = String::from(id_buf.as_str());
             build_el(
                 ctx,
                 build_fn,
@@ -198,32 +203,82 @@ fn build_el(
     }
 }
 
-/// Hashes a memo version value: null/undefined, boolean, number, or string.
+/// Canonical IEEE-754 bit pattern so `-0.0` hashes identically to `+0.0` (matching JS `===`)
+/// and any `NaN` payload hashes consistently across frames.
+#[inline]
+fn canonical_f64_bits(n: f64) -> u64 {
+    if n == 0.0 {
+        0.0_f64.to_bits()
+    } else if n.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        n.to_bits()
+    }
+}
+
+/// Hashes a memo version value: null/undefined, boolean, number, string, or nested JS arrays
+/// thereof (up to [`MAX_VERSION_DEPTH`] nesting levels and [`MAX_VERSION_ITEMS`] total elements).
+///
+/// Every value kind uses a distinct domain-separation tag and length prefix for strings and
+/// arrays so `[1, 23] != [12, 3]`, `"12" != 12`, `[1, "a"] != "1:a"`, and `["ab", "c"] != ["a", "bc"]`.
 pub(crate) fn version_hash(ctx: &HostCtx<'_>, v: Val) -> Result<u64, String> {
     let mut h = rustc_hash::FxHasher::default();
+    let mut budget = MAX_VERSION_ITEMS;
+    hash_version(ctx, v, 0, &mut budget, &mut h)?;
+    Ok(h.finish())
+}
+
+fn hash_version(
+    ctx: &HostCtx<'_>,
+    v: Val,
+    depth: usize,
+    budget: &mut usize,
+    h: &mut rustc_hash::FxHasher,
+) -> Result<(), String> {
+    if ctx.is_array(v) {
+        if depth >= MAX_VERSION_DEPTH {
+            return Err(format!(
+                "a memo version array exceeds max nesting depth ({MAX_VERSION_DEPTH})"
+            ));
+        }
+        let len = ctx.array_len(v).unwrap_or(0);
+        if len > *budget {
+            return Err(format!(
+                "a memo version array exceeds max element budget ({MAX_VERSION_ITEMS})"
+            ));
+        }
+        *budget -= len;
+        (4u8, len).hash(h);
+        for i in 0..len {
+            let item = ctx.array_get(v, i).unwrap_or(Val::UNDEFINED);
+            hash_version(ctx, item, depth + 1, budget, h)?;
+        }
+        0xFEu8.hash(h);
+        return Ok(());
+    }
     props::with_value(ctx, v, |val| match val {
         Value::Nil => {
-            0u8.hash(&mut h);
+            0u8.hash(h);
             Ok(())
         }
         Value::Bool(b) => {
-            (1u8, b).hash(&mut h);
+            (1u8, b).hash(h);
             Ok(())
         }
         Value::Num(n) => {
-            (2u8, n.to_bits()).hash(&mut h);
+            (2u8, canonical_f64_bits(n)).hash(h);
             Ok(())
         }
         Value::Str(s) => {
-            (3u8, s).hash(&mut h);
+            (3u8, s.len()).hash(h);
+            h.write(s.as_bytes());
             Ok(())
         }
         other => Err(format!(
-            "a memo version must be null, undefined, a boolean, a number or a string, got {}",
+            "a memo version must be null, undefined, a boolean, a number, a string, or an array of them, got {}",
             props::name(other)
         )),
-    })?;
-    Ok(h.finish())
+    })
 }
 
 pub(crate) fn mix(version: u64, salt: u64) -> u64 {
@@ -238,27 +293,77 @@ pub(crate) fn mix_salt(salt: u64, dark: bool, reduced_motion: bool, event_tag: O
     h.finish()
 }
 
-/// Appends `@<tag>` to a memo ID when `event_tag` is active so rendering the same surface or
-/// memo key under two different tags in the same frame never collides in `rune::memo`.
-pub(crate) fn tag_id(base: String, event_tag: Option<u64>) -> String {
-    match event_tag {
-        Some(tag) => format!("{base}@{tag}"),
-        None => base,
-    }
-}
-
 /// Builds `<prefix><name>` (plus `@<tag>` when `event_tag` is active) in a single allocation
 /// without `format!` overhead, so rendering the same surface or memo key under two different tags
 /// in the same frame never collides in `rune::memo`.
 pub(crate) fn prefixed_id(prefix: &str, name: &str, event_tag: Option<u64>) -> String {
-    use std::fmt::Write as _;
     let extra = if event_tag.is_some() { 21 } else { 0 };
     let mut out = String::with_capacity(prefix.len() + name.len() + extra);
     out.push_str(prefix);
     out.push_str(name);
+    append_event_tag(&mut out, event_tag);
+    out
+}
+
+/// Builds `<prefix><key>` (plus optional `@<tag>`) directly from a borrowed JS string or number
+/// in a single allocation, without intermediate `String` copies.
+fn prefixed_val_id(
+    ctx: &HostCtx<'_>,
+    key_val: Val,
+    prefix: &str,
+    event_tag: Option<u64>,
+) -> Result<String, &'static str> {
+    props::with_value(ctx, key_val, |val| match val {
+        Value::Str(s) => Ok(prefixed_id(prefix, s, event_tag)),
+        Value::Num(n) => {
+            let extra = if event_tag.is_some() { 21 } else { 0 };
+            let mut out = String::with_capacity(prefix.len() + 24 + extra);
+            out.push_str(prefix);
+            props::push_num(&mut out, n);
+            append_event_tag(&mut out, event_tag);
+            Ok(out)
+        }
+        other => Err(props::name(other)),
+    })
+}
+
+/// Writes `<prefix><key>` (plus optional `@<tag>`) into a reusable scratch buffer from a borrowed
+/// JS string or number.
+fn write_prefixed_val_id(
+    out: &mut String,
+    ctx: &HostCtx<'_>,
+    key_val: Val,
+    prefix: &str,
+    event_tag: Option<u64>,
+) -> Result<(), &'static str> {
+    props::with_value(ctx, key_val, |val| match val {
+        Value::Str(s) => {
+            out.clear();
+            out.push_str(prefix);
+            out.push_str(s);
+            append_event_tag(out, event_tag);
+            Ok(())
+        }
+        Value::Num(n) => {
+            out.clear();
+            out.push_str(prefix);
+            props::push_num(out, n);
+            append_event_tag(out, event_tag);
+            Ok(())
+        }
+        other => Err(props::name(other)),
+    })
+}
+
+#[inline]
+fn append_event_tag(out: &mut String, event_tag: Option<u64>) {
+    use std::fmt::Write as _;
     if let Some(tag) = event_tag {
         out.push('@');
         write!(out, "{tag}").ok();
     }
-    out
 }
+
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod tests;

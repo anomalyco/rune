@@ -5,7 +5,7 @@ use crate::bridge::{HostCtx, Val};
 use rune::{Anim, Color, Curve, Easing, El, LoopSpec, Spring};
 
 use super::Env;
-use super::values::{Value, name, read};
+use super::values::{Value, name, with_value};
 
 /// The most stops `El::linear_gradient` and `El::radial_gradient` take.
 const MAX_STOPS: usize = 16;
@@ -55,13 +55,13 @@ impl Gradient {
         let mut colors = Vec::with_capacity(len);
         for i in 0..len {
             let item = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
-            let res = match read(ctx, item).as_ref() {
+            let res = with_value(ctx, item, |val| match val {
                 Value::Str(s) => env.resolve(s),
                 other => Err(format!(
                     "gradient[{i}] must be a color token or ui.hex(...), got {}",
                     name(other)
                 )),
-            };
+            });
             colors.push(res?);
         }
         self.colors = colors;

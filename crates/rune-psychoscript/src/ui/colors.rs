@@ -1,0 +1,61 @@
+//! Generation-stamped O(1) colour lookup cache reused across renders on a VM.
+
+use rune::Color;
+use rustc_hash::FxHashMap;
+
+/// Upper bound on cached colour entries per VM so dynamic `#rrggbb` strings stay bounded.
+pub(crate) const COLOR_CACHE_CAP: usize = 512;
+
+/// Generation-stamped O(1) colour lookup cache reused across renders on a VM so active token
+/// `Box<str>` keys are reused in place while preserving dynamic [`super::Palette`] semantics.
+#[derive(Default)]
+pub(crate) struct ColorCache {
+    entries: FxHashMap<Box<str>, (u64, Color)>,
+    last_render: u64,
+}
+
+impl ColorCache {
+    #[inline]
+    pub(crate) fn get(&self, name: &str, render: u64) -> Option<Color> {
+        self.entries
+            .get(name)
+            .and_then(|&(r, c)| (r == render).then_some(c))
+    }
+
+    pub(crate) fn insert(&mut self, name: &str, render: u64, color: Color) {
+        self.last_render = render;
+        if let Some(slot) = self.entries.get_mut(name) {
+            *slot = (render, color);
+            return;
+        }
+        if self.entries.len() >= COLOR_CACHE_CAP {
+            self.entries.retain(|_, (r, _)| *r == render);
+            if self.entries.len() >= COLOR_CACHE_CAP {
+                return;
+            }
+        }
+        self.entries.insert(Box::from(name), (render, color));
+    }
+
+    /// Drops one-off entries unused on the most recent render and shrinks with 2× hysteresis.
+    pub(crate) fn trim(&mut self) {
+        let keep = self.last_render;
+        self.entries.retain(|_, (r, _)| *r == keep);
+        let cap = self.entries.len().saturating_mul(2).max(16);
+        if self.entries.capacity() > cap {
+            self.entries.shrink_to(cap);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key_addr(&self, name: &str) -> Option<usize> {
+        self.entries
+            .get_key_value(name)
+            .map(|(k, _)| k.as_ptr() as usize)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}

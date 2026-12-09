@@ -653,7 +653,8 @@ impl Inner {
             each_seq: Cell::new(0),
             nodes: self.nodes.clone(),
             warned: self.warned.clone(),
-            colors: RefCell::new(Vec::new()),
+            colors: vm.colors.clone(),
+            text_color: Cell::new(None),
             templates: vm.templates.clone(),
             recording: RefCell::new(None),
         })

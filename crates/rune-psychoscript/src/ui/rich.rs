@@ -28,8 +28,7 @@ pub(crate) struct Rich {
 pub(crate) fn ui_rich(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
     let items = args.get(0);
     if !ctx.is_array(items) {
-        let owned = props::read(ctx, items);
-        let what = name(owned.as_ref());
+        let what = props::with_value(ctx, items, name);
         return Err(ctx.error(&format!("ui.rich needs a list of segments, got {what}")));
     }
     let a1 = args.get(1);
@@ -81,16 +80,20 @@ pub(crate) fn read_segments(
             )?;
             continue;
         }
-        match props::read(ctx, item).as_ref() {
-            Value::Str(s) => content.push_str(s),
-            Value::Num(n) => props::push_num(&mut content, n),
-            other => {
-                return Err(format!(
-                    "ui.rich: segment {i} must be a string, number or object, got {}",
-                    name(other)
-                ));
+        props::with_value(ctx, item, |val| match val {
+            Value::Str(s) => {
+                content.push_str(s);
+                Ok(())
             }
-        }
+            Value::Num(n) => {
+                props::push_num(&mut content, n);
+                Ok(())
+            }
+            other => Err(format!(
+                "ui.rich: segment {i} must be a string, number or object, got {}",
+                name(other)
+            )),
+        })?;
     }
     #[cfg(test)]
     let rich = Rich {

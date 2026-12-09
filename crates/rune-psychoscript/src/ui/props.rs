@@ -9,7 +9,7 @@ pub use super::atoms::prop_names;
 pub(crate) use super::atoms::{Atom, NAMES, atom};
 use super::effects::{self, Gradient};
 use super::motion::{self, Presence};
-pub(crate) use super::values::{OwnedValue, Value, format_num, name, push_num, read, with_value};
+pub(crate) use super::values::{Value, format_num, name, push_num, with_value};
 use super::values::{
     Size, finite, non_neg, non_neg_int, numbers, parse_cursor, parse_size, pos_int, positive, role,
     weight, xy_pair,

@@ -4,7 +4,12 @@
 //! decoded once per VM via [`Templates`].
 
 pub(crate) mod atoms;
+mod colors;
 pub(crate) mod effects;
+
+pub(crate) use colors::ColorCache;
+#[cfg(test)]
+pub(crate) use colors::COLOR_CACHE_CAP;
 pub(crate) mod host;
 pub(crate) mod motion;
 pub(crate) mod nodes;
@@ -102,7 +107,8 @@ pub(crate) struct Env {
     pub(crate) each_seq: Cell<u32>,
     pub(crate) nodes: Rc<[host::HostNode]>,
     pub(crate) warned: Rc<RefCell<FxHashSet<String>>>,
-    pub(crate) colors: RefCell<Resolved>,
+    pub(crate) colors: Rc<RefCell<ColorCache>>,
+    pub(crate) text_color: Cell<Option<Color>>,
     pub(crate) templates: Rc<RefCell<Templates>>,
     pub(crate) recording: RefCell<Option<Resolved>>,
 }
@@ -693,23 +699,21 @@ impl Env {
             self.warn_once(format!("unknown colour {name}"));
             Color::TRANSPARENT
         };
-        self.colors.borrow_mut().push((name.into(), c));
+        self.colors.borrow_mut().insert(name, self.render, c);
         self.note(name, c);
         Ok(c)
     }
 
+    #[inline]
     fn note(&self, name: &str, c: Color) {
         if let Some(r) = self.recording.borrow_mut().as_mut() {
             r.push((name.into(), c));
         }
     }
 
+    #[inline]
     fn cached(&self, name: &str) -> Option<Color> {
-        self.colors
-            .borrow()
-            .iter()
-            .find(|(n, _)| &**n == name)
-            .map(|(_, c)| *c)
+        self.colors.borrow().get(name, self.render)
     }
 
     pub(crate) fn color(&self, name: &str) -> Option<Color> {
@@ -718,17 +722,18 @@ impl Env {
             return Some(c);
         }
         let c = (self.palette)(name, self.dark)?;
-        self.colors.borrow_mut().push((name.into(), c));
+        self.colors.borrow_mut().insert(name, self.render, c);
         self.note(name, c);
         Some(c)
     }
 
     pub(crate) fn text_color(&self) -> Color {
-        self.color("text").unwrap_or(if self.dark {
-            Color::WHITE
-        } else {
-            Color::BLACK
-        })
+        if let Some(c) = self.text_color.get() && self.recording.borrow().is_none() {
+            return c;
+        }
+        let c = self.color("text").unwrap_or(if self.dark { Color::WHITE } else { Color::BLACK });
+        self.text_color.set(Some(c));
+        c
     }
 
     pub(crate) fn warn_once(&self, message: String) {

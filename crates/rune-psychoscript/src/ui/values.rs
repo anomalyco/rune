@@ -13,52 +13,6 @@ pub(crate) enum Value<'a> {
     Other(&'static str),
 }
 
-/// Owned prop value read from a JS [`Val`]. Call [`OwnedValue::as_ref`] to borrow as [`Value`].
-#[derive(Clone)]
-pub(crate) enum OwnedValue {
-    Nil,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Func,
-    Other(&'static str),
-}
-
-impl OwnedValue {
-    #[inline]
-    pub(crate) fn as_ref(&self) -> Value<'_> {
-        match self {
-            OwnedValue::Nil => Value::Nil,
-            OwnedValue::Bool(b) => Value::Bool(*b),
-            OwnedValue::Num(n) => Value::Num(*n),
-            OwnedValue::Str(s) => Value::Str(s.as_str()),
-            OwnedValue::Func => Value::Func,
-            OwnedValue::Other(t) => Value::Other(t),
-        }
-    }
-}
-
-/// Classifies `v` into an [`OwnedValue`].
-#[inline]
-pub(crate) fn read(ctx: &HostCtx<'_>, v: Val) -> OwnedValue {
-    if v.is_nullish() {
-        return OwnedValue::Nil;
-    }
-    if let Some(b) = v.as_bool() {
-        return OwnedValue::Bool(b);
-    }
-    if let Some(n) = v.as_f64() {
-        return OwnedValue::Num(n);
-    }
-    if let Some(s) = ctx.as_str(v) {
-        return OwnedValue::Str(s);
-    }
-    if ctx.is_fn(v) {
-        return OwnedValue::Func;
-    }
-    OwnedValue::Other(ctx.type_name(v))
-}
-
 /// Classifies `v` into a borrowed [`Value`] without allocating a `String` for JS string values.
 ///
 /// Note: `f` must not mutably borrow `ctx` while running.
