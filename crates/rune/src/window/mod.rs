@@ -154,11 +154,11 @@ pub use surface::WideColorBlend;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
     Backoff, BackoffEffect, BackoffEvent, ConfigureError, HiddenPace, acquire_checked, blend_target, configure,
-    effective_srgb_blend_for_config, frame_latency, is_wide_color_config, reblend_core, poll_timer_deadline_core,
+    effective_srgb_blend_for_config, frame_latency, is_wide_color_config, reblend_core, poll_timer_deadline_core, window_frame_latency,
     surface_generation, timer_deadline_core, timer_wants_frame_core,
 };
 #[cfg(target_os = "macos")]
-pub(crate) use surface::wide_color_space_of;
+pub(crate) use surface::{wide_color_space_of, window_frame_latency_if_known};
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android"), allow(unused_imports))]
 pub(crate) use surface::{pacing_for_present_mode, poll_pace};
@@ -214,7 +214,7 @@ use host::setup_waker;
 pub(crate) use host::app::{TypedWindowApp, WindowApp};
 #[cfg(test)]
 use state::{WakeFacts, WakeWork};
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use surface::LaunchDrawables;
 #[cfg(test)]
 use surface::{SurfaceRetries, composing};

@@ -406,34 +406,31 @@ fn give_back_unseen_drops_retained_damage_texture_and_wakes_cleanly() {
     #[cfg(feature = "test-gpu-counters")]
     assert_eq!(gpu.device.get_internal_counters().hal.textures.read(), base_textures + 1);
 
-    // Visible idle rest (give_back(false)) keeps the retained damage texture warm.
+    // Periodic active soft trim (trim_unused) keeps the retained damage texture warm.
     {
         let core = rt.core_mut();
-        renderer.give_back(false, &mut core.text.atlas.resident_caches, &core.images);
+        renderer.trim_unused(&mut core.text.atlas.resident_caches, &core.images);
     }
-    assert!(renderer.has_retained_damage(), "visible idle rest keeps retained damage texture");
+    assert!(renderer.has_retained_damage(), "trim_unused keeps retained damage texture");
 
-    // Out-of-sight rest (give_back(true)) drops the retained full-window damage texture.
-    {
-        let core = rt.core_mut();
-        renderer.give_back(true, &mut core.text.atlas.resident_caches, &core.images);
+    // Visible idle rest drops retained damage on macOS (which polls first) and keeps it warm
+    // elsewhere (no idle poll); out-of-sight give_back(true) drops it everywhere.
+    for all in [false, true] {
+        { let core = rt.core_mut(); renderer.give_back(all, &mut core.text.atlas.resident_caches, &core.images); }
+        if all || cfg!(target_os = "macos") {
+            gpu.queue.submit(std::iter::empty());
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("rest retire poll");
+            assert!(!renderer.has_retained_damage(), "give_back({all}) drops retained damage texture");
+            #[cfg(feature = "test-gpu-counters")]
+            assert_eq!(gpu.device.get_internal_counters().hal.textures.read(), base_textures, "give_back({all}) frees HAL texture");
+            let (after_wake, d_wake) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), true);
+            assert_eq!(d_wake, Ok(KeptDraw::Whole), "first armed frame after give_back({all}) redraws whole");
+            assert_eq!(after_wake, before_hide, "wake catch-up after give_back({all}) matches pre-rest pixels");
+            assert!(renderer.has_retained_damage());
+        } else {
+            assert!(renderer.has_retained_damage(), "non-macOS visible idle rest keeps retained damage warm");
+        }
     }
-    gpu.queue.submit(std::iter::empty());
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("unseen retire poll");
-    assert!(!renderer.has_retained_damage(), "give_back(true) drops retained damage texture");
-    #[cfg(feature = "test-gpu-counters")]
-    assert_eq!(
-        gpu.device.get_internal_counters().hal.textures.read(),
-        base_textures,
-        "give_back(true) frees the retained damage HAL texture"
-    );
-
-    // Wake without rebuilding rt: first armed frame catches up whole and matches before_hide,
-    // and the following armed frame resumes partial redraws cleanly.
-    let (after_wake, d3) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), true);
-    assert_eq!(d3, Ok(KeptDraw::Whole), "first armed frame after unseen give_back redraws whole");
-    assert_eq!(after_wake, before_hide, "wake catch-up matches pre-hide pixels");
-    assert!(renderer.has_retained_damage());
 
     rt.update(|p, tx| {
         *p = 1;

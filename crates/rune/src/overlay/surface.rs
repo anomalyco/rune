@@ -297,7 +297,10 @@ impl OverlayCore {
             wide_color: self.wide_color,
             wide_color_blend: self.wide_color_blend,
             vsync: self.vsync,
-            frame_latency: crate::window::frame_latency(self.frame_latency),
+            frame_latency: backing.window().map_or_else(
+                || crate::window::frame_latency(self.frame_latency),
+                |w| crate::window::window_frame_latency(self.frame_latency, w),
+            ),
             prewarm_effects: self.prewarm_effects,
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -608,6 +611,12 @@ impl OverlayCore {
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         {
             (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);
+        }
+        #[cfg(target_os = "macos")]
+        if self.frame_latency.is_none()
+            && let Some(latency) = live.backing.window().and_then(|w| crate::window::window_frame_latency_if_known(w))
+        {
+            live.config.desired_maximum_frame_latency = latency;
         }
         live.settle();
         // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable

@@ -24,6 +24,10 @@ pub(in crate::window) fn clear_surface_cover_on_resize(
 impl Host {
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     pub(super) fn on_moved(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        let pending_latency = self.stage_display_frame_latency();
+        #[cfg(target_os = "macos")]
+        let mut resized = false;
         let Some(l) = self.win.as_mut() else { return };
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let app = &mut *self.app;
@@ -56,7 +60,11 @@ impl Host {
             l.damage.reset();
             let size = l.window.inner_size();
             if size.width > 0 && size.height > 0 {
-                l.resize_surface(gpu, size, &mut self.meter);
+                let did_resize = l.resize_surface(gpu, size, &mut self.meter);
+                #[cfg(target_os = "macos")]
+                { resized = did_resize; }
+                #[cfg(not(target_os = "macos"))]
+                let _ = did_resize;
                 #[cfg(target_os = "macos")]
                 if let Some(surface) = &l.surface {
                     crate::platform::macos::sync_contents_scale(surface, scale);
@@ -77,6 +85,10 @@ impl Host {
                 #[cfg(not(target_os = "macos"))]
                 l.request_redraw();
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(next) = pending_latency && !resized {
+            self.apply_frame_latency(next);
         }
         #[cfg(target_os = "windows")]
         self.sync_subpixel_order();
@@ -197,6 +209,10 @@ impl Host {
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     pub(super) fn on_scale_factor_changed(&mut self, event_loop: &ActiveEventLoop, scale_factor: f64) {
+        #[cfg(target_os = "macos")]
+        let pending_latency = self.stage_display_frame_latency();
+        #[cfg(target_os = "macos")]
+        let mut surface_resized = false;
         let Some(l) = self.win.as_mut() else { return };
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let app = &mut *self.app;
@@ -222,6 +238,8 @@ impl Host {
         };
         if size.width > 0 && size.height > 0 {
             let resized = l.resize_surface(gpu, size, &mut self.meter);
+            #[cfg(target_os = "macos")]
+            { surface_resized = resized; }
             #[cfg(target_os = "macos")]
             if let Some(surface) = &l.surface {
                 crate::platform::macos::sync_contents_scale(surface, scale);
@@ -256,6 +274,10 @@ impl Host {
             if self.wayland && self.options.transparent {
                 self.sync_window_backdrop(false);
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(next) = pending_latency && !surface_resized {
+            self.apply_frame_latency(next);
         }
         #[cfg(any(target_os = "windows", all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
         self.sync_subpixel_order();

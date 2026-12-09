@@ -374,23 +374,70 @@ impl WindowFrame<'_> {
     #[cfg(target_os = "macos")]
     fn settle_launch_drawables(&mut self, now: Instant) {
         let Some(l) = self.host.win.as_mut() else { return };
-        if self.state.hidden { return; }
-        let Some(latency) = l.native.launch_drawables.settle(self.host.idle, now) else { return };
-        l.config.desired_maximum_frame_latency = latency;
-        let configured = match (l.surface.as_ref(), self.host.gpu.as_ref()) {
-            (Some(surface), Some((gpu, _))) => Some(configure(surface, gpu, &l.config)),
-            _ => None,
+        if self.state.hidden || !l.native.launch_drawables.is_capped() { return; }
+        let Some(steady) = l.native.launch_drawables.settle(self.host.idle, now) else { return };
+        // Re-resolve auto latency when leaving the launch cap: a window created while hidden may
+        // have had no NSScreen during surface setup and fallen back to steady latency 2.
+        let latency = if self.host.frame_latency.is_none() {
+            crate::window::window_frame_latency(None, &l.window)
+        } else {
+            steady
         };
-        match configured {
-            Some(Ok(())) => {
+        if latency != l.config.desired_maximum_frame_latency {
+            self.host.apply_frame_latency(latency);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Host {
+    /// Reconciles `desired_maximum_frame_latency` against the current macOS display without
+    /// calling `configure`, returning `Some(next)` when the caller must configure the surface
+    /// (unless an upcoming `resize_surface` already does). Skips hidden, shrunk (`1×1`),
+    /// minimized, zero-sized, or unconfigured surfaces so hidden drawables are never expanded.
+    pub(in crate::window) fn stage_display_frame_latency(&mut self) -> Option<u32> {
+        if self.frame_latency.is_some() || !self.life.shown() { return None; }
+        let l = self.win.as_mut()?;
+        if !l.surface_ok
+            || l.surface.is_none()
+            || self.gpu.is_none()
+            || l.minimized()
+            || l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk
+            || l.config.width == 0
+            || l.config.height == 0
+        {
+            return None;
+        }
+        let target = crate::window::window_frame_latency_if_known(&l.window)?;
+        let next = l.native.launch_drawables.sync_target(target, l.config.desired_maximum_frame_latency)?;
+        l.config.desired_maximum_frame_latency = next;
+        Some(next)
+    }
+
+    pub(in crate::window) fn apply_frame_latency(&mut self, latency: u32) {
+        let Some(l) = self.win.as_mut() else { return };
+        l.config.desired_maximum_frame_latency = latency;
+        if !l.surface_ok || l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk || l.config.width == 0 || l.config.height == 0 { return; }
+        let (Some(surface), Some((gpu, _))) = (l.surface.as_ref(), self.gpu.as_ref()) else { return };
+        match configure(surface, gpu, &l.config) {
+            Ok(()) => {
                 l.note_surface_configured();
-                self.host.meter.configured();
+                self.meter.configured();
             }
-            Some(Err(error)) => {
+            Err(error) => {
                 eprintln!("rune: a window's surface refused its frame latency: {error}");
                 l.surface_ok = false;
             }
-            None => {}
+        }
+    }
+
+    /// Updates `desired_maximum_frame_latency` when an auto-latency window moves between
+    /// standard (`<= 65 Hz`, 2 drawables) and high-refresh (`> 65 Hz`, 3 drawables) displays.
+    /// No-ops while hidden/shrunk/minimized/zero-sized, when an explicit `.frame_latency(...)` is
+    /// set, when no display refresh rate is reported, or when the resolved latency is unchanged.
+    pub(in crate::window) fn sync_display_frame_latency(&mut self) {
+        if let Some(next) = self.stage_display_frame_latency() {
+            self.apply_frame_latency(next);
         }
     }
 }

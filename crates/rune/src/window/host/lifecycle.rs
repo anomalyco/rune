@@ -730,16 +730,13 @@ impl Host {
             crate::platform::display_link::DisplayLink::rebuild_or_create_slot(&mut l.native.pacing, &l.window, &self.frame_wake, |p| self.pacing_config.apply(p));
         }
         if was {
-            self.app.rt_mut().settle_reveal();
-            l.request_redraw();
-            self.reset_frame_hold();
+            self.app.rt_mut().settle_reveal(); l.request_redraw(); self.reset_frame_hold();
         } else if self.app.rt().stale() {
-            l.request_redraw();
-            self.reset_frame_hold();
+            l.request_redraw(); self.reset_frame_hold();
         } else {
-            self.release_frame_hold();
-            self.note_edr_screen_change();
+            self.release_frame_hold(); self.note_edr_screen_change();
         }
+        #[cfg(target_os = "macos")] self.sync_display_frame_latency();
     }
 
     pub(in crate::window) fn rest_step(&mut self, event: RestEvent) {
