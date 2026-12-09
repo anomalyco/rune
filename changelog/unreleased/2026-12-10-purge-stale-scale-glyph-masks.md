@@ -1,0 +1,1 @@
+- `text` / `runtime`: purge stale-scale glyph and icon masks, quad caches, and outline records on display scale factor changes (`ScaleFactorChanged`) and `Cx::zoom` while preserving GPU sparse backing, reclaiming overflow GPU atlas pages and bumping `atlas_content_gen` cleanly on reset.

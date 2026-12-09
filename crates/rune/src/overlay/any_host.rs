@@ -344,6 +344,13 @@ impl AnyHost for OverlayHost {
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                #[cfg(target_os = "linux")]
+                if !crate::window::is_wayland(event_loop) {
+                    crate::platform::text_scale::refresh_x11_dpi();
+                    if app.rt_mut().set_system_text_scale(crate::platform::text_scale::cached()) {
+                        core.dirty = true;
+                    }
+                }
                 core.release_frame_hold();
                 if core.sizing.mode.fits_any() {
                     let (area, _) = core.target_metrics(event_loop);

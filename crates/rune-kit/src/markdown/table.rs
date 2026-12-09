@@ -330,7 +330,7 @@ impl Renderer<'_> {
                 None => frame = frame.radius(6.0).fill(fill),
             }
         }
-        if self.streaming {
+        if self.has_streaming_motion() {
             match fixed {
                 Some(_) => {
                     decor = decor.growth_card(0.0, 38.0);
@@ -375,7 +375,7 @@ impl Renderer<'_> {
             // stationary viewport when `fixed` is set).
             let r = if round { (6.0 - inset).max(0.0) } else { 0.0 };
             let clip_head = round && !stationary_body;
-            let live_cols = self.streaming && t.open;
+            let live_cols = self.has_streaming_motion() && t.open;
             let head_extra = hash_of((1u8, clip_head, r.to_bits(), live_cols));
             let style_head = |h: El| if clip_head { h.clip_corners([r, r, 0.0, 0.0]) } else { h.clip_soft(0.0) };
             let head = self.memoized_table_row(
@@ -407,7 +407,7 @@ impl Renderer<'_> {
                     );
                     rows = rows.child(row);
                 }
-                let rows = if self.streaming { rows.growth_card(inset, 0.0) } else { rows };
+                let rows = if self.has_streaming_motion() { rows.growth_card(inset, 0.0) } else { rows };
                 if fixed.is_some() {
                     // Keep the raised `bg_base` body card stationary inside `decor` behind the
                     // horizontal scroll viewport—spanning `tbc`'s exact laid-out vertical bounds—so
@@ -420,12 +420,12 @@ impl Renderer<'_> {
                         .radius(body.radius)
                         .fill(body.fill)
                         .a11y_hidden();
-                    let card_bg = if self.streaming { card_bg.growth_card(inset, 0.0) } else { card_bg };
+                    let card_bg = if self.has_streaming_motion() { card_bg.growth_card(inset, 0.0) } else { card_bg };
                     decor = decor.child(body.shadows.iter().fold(card_bg, |c, sh| c.box_shadow(*sh)));
                     frame = frame.child(rows.clip_in_scroll());
                 } else {
                     let card = col().key("tb").w_full().radius(body.radius).fill(body.fill);
-                    let card = if self.streaming { card.growth_card(inset, 0.0) } else { card };
+                    let card = if self.has_streaming_motion() { card.growth_card(inset, 0.0) } else { card };
                     frame = frame.child(body.shadows.iter().fold(card, |c, sh| c.box_shadow(*sh)).child(rows));
                 }
             }
@@ -440,7 +440,7 @@ impl Renderer<'_> {
             // frame's corners, so it rounds by the radius left inside the inset.
             let r = (6.0 - inset).max(0.0);
             let b = if t.rows.is_empty() { r } else { 0.0 };
-            let live_cols = self.streaming && t.open;
+            let live_cols = self.has_streaming_motion() && t.open;
             let head_extra = hash_of((3u8, ring.is_some(), r.to_bits(), b.to_bits(), live_cols));
             let style_head = |h: El| {
                 let h = h.fill(s.table_head_fill);
@@ -523,7 +523,7 @@ impl Renderer<'_> {
         };
         let mut viewport = col().key("scroll").w_full().scroll_x();
         viewport = if corners == [0.0; 4] { viewport.clip_soft(0.0) } else { viewport.clip_corners(corners) };
-        if self.streaming {
+        if self.has_streaming_motion() {
             viewport = viewport.growth_card(0.0, 38.0);
         }
         if self.s.table_fade > 0.0 {
@@ -596,7 +596,7 @@ impl Renderer<'_> {
             };
             // Clipped: a word wider than a shrunk column (or a row still streaming in) must
             // not run into the next column.
-            let live_cols = self.streaming && t.open;
+            let live_cols = self.has_streaming_motion() && t.open;
             let col_spring = rune::Spring::new(0.20, 0.0);
             let mut cell = cell
                 .pl(self.pad_left(j, pad_x))

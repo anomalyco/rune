@@ -472,6 +472,10 @@ pub struct Renderer {
     /// Post-first-frame background effect-pipeline warmer: listed first so its Drop drains
     /// any active worker before GPU resources on this renderer drop.
     effect_warm: effect_warm::EffectWarm,
+    /// Background pinned-pipeline worker (`variant::start_pinned`): listed ahead of GPU handles so
+    /// its Drop cancels remaining slots and joins every worker before GPU resources or the process
+    /// tear down.
+    pinned_building: variant::PinnedState,
     first_frame_submitted: std::sync::atomic::AtomicBool,
     surfaces: Option<crate::native_surface::SurfaceRenderer>,
     /// Per-device native surface texture importer for compositors (`surface_texture`), adopted
@@ -506,9 +510,6 @@ pub struct Renderer {
     pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
     /// Those of the formats `extra` keeps a frame pipeline for, so a switch back makes none.
     pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
-    /// The pinned pipelines being made on their thread (`variant::start_pinned`), for this format.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pinned_building: Option<(wgpu::TextureFormat, std::sync::mpsc::Receiver<Vec<Option<wgpu::RenderPipeline>>>)>,
     /// Each instance's pipeline-selection class, as batched: where a run of one pipeline starts and ends.
     kinds: Vec<RunKind>,
     lcd_frame: bool,

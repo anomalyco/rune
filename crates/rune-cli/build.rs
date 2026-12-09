@@ -47,7 +47,9 @@ fn main() {
     let (build_rev, default_rev) = if let Some(rev) = env_rev {
         (rev.clone(), rev)
     } else {
-        let head = git_rev::git_head_rev(&manifest_dir).unwrap_or_default();
+        let head = git_rev::git_head_rev(&manifest_dir)
+            .or_else(|| git_rev::cargo_git_checkout_rev(&manifest_dir))
+            .unwrap_or_default();
         let upstream = git_rev::upstream_dev_rev(&manifest_dir);
         for path in &upstream.watch_paths {
             println!("cargo:rerun-if-changed={}", path.display());

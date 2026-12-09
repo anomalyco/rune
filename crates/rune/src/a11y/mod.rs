@@ -62,6 +62,8 @@ pub(crate) mod tree;
 #[cfg(test)]
 mod tree_tests;
 #[cfg(test)]
+mod unix_tests;
+#[cfg(test)]
 mod virtual_set_pos_tests;
 
 #[cfg(any(all(feature = "accessibility", target_os = "macos"), test))]

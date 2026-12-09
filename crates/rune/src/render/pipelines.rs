@@ -196,7 +196,7 @@ impl Renderer {
             lcd: variant::Lcd::Unbuilt,
             pinned: None,
             pinned_extra: Vec::new(),
-            pinned_building: None,
+            pinned_building: variant::PinnedState::default(),
             kinds: Vec::new(),
             lcd_frame: false,
             frame_wake: None,
@@ -571,7 +571,10 @@ impl Renderer {
         self.invalidate_damage();
         self.lcd = variant::Lcd::Unbuilt;
         match self.pinned_extra.iter().position(|(f, _)| *f == format) {
-            Some(i) => self.pinned = Some(self.pinned_extra.swap_remove(i).1),
+            Some(i) => {
+                self.pinned_building.cancel_active();
+                self.pinned = Some(self.pinned_extra.swap_remove(i).1);
+            }
             None => self.start_pinned(device),
         }
         self.srgb_blend = default_srgb_blend(format);

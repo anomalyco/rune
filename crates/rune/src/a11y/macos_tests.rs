@@ -288,6 +288,7 @@ fn vendored_accesskit_macos_exposes_outline_row_ax_attributes_and_patch_preserve
         );
     }
 }
+
 const MACOS_ADAPTER_RS: &str = include_str!("../../../../vendor/accesskit_macos/src/adapter.rs");
 
 #[test]
@@ -527,4 +528,104 @@ fn macos_app_ax_registry_activates_open_and_new_windows_and_respects_direct_view
     // Dropping registrations cleans up the registry.
     drop((reg_a, reg_b, reg_c));
     assert_eq!(registry.registered_count(), 0);
+}
+
+#[test]
+fn table_and_grid_headers_emit_accesskit_roles_indices_and_spans_for_macos() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(480.0, 320.0).child(
+            col().key("metrics").role("grid").label("Metrics").row_count(3).column_count(3)
+                .child(
+                    col().key("thead").role("rowgroup").child(
+                        row().key("hdr-row").role("row").row_index(1)
+                            .child(
+                                text("Region").key("col-region").role("columnheader")
+                                    .column_index(1).size(120.0, 24.0),
+                            )
+                            .child(
+                                text("Totals").key("col-totals").role("columnheader")
+                                    .column_index(2).column_span(2).size(240.0, 24.0),
+                            ),
+                    ),
+                )
+                .child(
+                    col().key("tbody").role("rowgroup")
+                        .child(
+                            row().key("row-emea").role("row").row_index(2)
+                                .child(
+                                    text("EMEA").key("rh-emea").role("rowheader")
+                                        .column_index(1).row_span(2).size(120.0, 24.0),
+                                )
+                                .child(
+                                    text("100").key("c-rev").role("gridcell")
+                                        .column_index(2).size(120.0, 24.0),
+                                )
+                                .child(
+                                    text("40").key("c-cost").role("gridcell")
+                                        .column_index(3).size(120.0, 24.0),
+                                ),
+                        )
+                        .child(
+                            row().key("row-emea-sub").role("row").row_index(3)
+                                .child(
+                                    text("60").key("c-net").role("gridcell")
+                                        .column_index(2).column_span(2).size(240.0, 24.0),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (480.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+
+    let by_key = |key: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(key))
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| panic!("missing a11y node {key}"))
+    };
+
+    assert_eq!(by_key("metrics").role(), Role::Grid);
+    assert_eq!(by_key("thead").role(), Role::RowGroup);
+
+    let col_totals = by_key("col-totals");
+    assert_eq!(col_totals.role(), Role::ColumnHeader);
+    assert_eq!(col_totals.column_index(), Some(1));
+    assert_eq!(col_totals.column_span(), Some(2));
+
+    let rh_emea = by_key("rh-emea");
+    assert_eq!(rh_emea.role(), Role::RowHeader);
+    assert_eq!(rh_emea.column_index(), Some(0));
+    assert_eq!(rh_emea.row_span(), Some(2));
+
+    let c_net = by_key("c-net");
+    assert_eq!(c_net.role(), Role::GridCell);
+    assert_eq!(c_net.column_index(), Some(1));
+    assert_eq!(c_net.column_span(), Some(2));
+}
+
+#[test]
+fn vendored_accesskit_macos_exposes_table_header_ax_attributes_and_patch_preserves_them() {
+    for snippet in [
+        "#[method_id(accessibilityColumnHeaderUIElements)]",
+        "#[method_id(accessibilityRowHeaderUIElements)]",
+        "#[method_id(accessibilityHeader)]",
+        "if selector == sel!(accessibilityColumnHeaderUIElements)",
+        "|| selector == sel!(accessibilityRowHeaderUIElements)",
+        "if selector == sel!(accessibilityHeader)",
+        "fn table_headers_for_node<'a>(",
+        "fn table_header<'a>(",
+    ] {
+        assert!(
+            MACOS_NODE_RS.contains(snippet),
+            "vendor/accesskit_macos/src/node.rs must include {snippet}"
+        );
+        assert!(
+            MACOS_PATCH.contains(&format!("+{snippet}")) || MACOS_PATCH.contains(snippet),
+            "vendor/accesskit_macos.patch must preserve {snippet}"
+        );
+    }
 }

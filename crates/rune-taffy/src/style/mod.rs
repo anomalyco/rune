@@ -11,7 +11,7 @@ use taffy::style::{
     AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety, BlockContainerStyle,
     BlockItemStyle, BoxGenerationMode, BoxSizing, CompactLength, Contain, CoreStyle, Dimension, Direction, Display,
     FlexDirection, FlexWrap, FlexboxContainerStyle, FlexboxItemStyle, GridAutoFlow, GridContainerStyle, GridItemStyle,
-    GridPlacement, GridTemplateComponent, JustifyContent, LengthPercentage, LengthPercentageAuto, OofItemStyle, Overflow, Position,
+    GridPlacement, GridTemplateComponent, JustifyContent, JustifyItems, JustifySelf, LengthPercentage, LengthPercentageAuto, OofItemStyle, Overflow, Position,
     RepetitionCount, Style, TextAlign,
 };
 use taffy::style_helpers::{TaffyAuto, TaffyZero, fr, length, line, minmax, repeat, span};
@@ -549,6 +549,26 @@ impl CompactStyle {
     #[inline(always)]
     pub fn align_self(&self) -> Option<AlignSelf> {
         unpack_align_self(self.align_self_u8)
+    }
+
+    #[inline(always)]
+    pub fn align_content(&self) -> AlignContent {
+        unpack_align_content(self.align_content_u8)
+    }
+
+    #[inline(always)]
+    pub fn justify_items(&self) -> JustifyItems {
+        GridContainerStyle::justify_items(self)
+    }
+
+    #[inline(always)]
+    pub fn justify_self(&self) -> Option<JustifySelf> {
+        GridItemStyle::justify_self(self)
+    }
+
+    #[inline(always)]
+    pub fn grid_auto_flow(&self) -> GridAutoFlow {
+        GridContainerStyle::grid_auto_flow(self)
     }
 
     #[inline(always)]

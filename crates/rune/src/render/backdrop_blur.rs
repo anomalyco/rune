@@ -88,6 +88,8 @@ const _: () = {
     assert!(std::mem::offset_of!(Level, place) == 48);
 };
 
+static NEXT_PYRAMID_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// One record's pyramid run, prepared with its uniforms and batch placement.
 #[derive(Clone, Copy)]
 struct Record {
@@ -98,6 +100,8 @@ struct Record {
     batch_pos: u32,
     /// The up chain starts at this level (at least 1).
     levels: usize,
+    /// Blend share of the coarsest level `levels`.
+    share: f32,
     /// Window device pixels blurred: the rect plus the blur's reach, inside the viewport.
     region: [f32; 4],
     /// The tile's window origin, aligned to a texel of level `levels` (shifted left/up by
@@ -111,10 +115,32 @@ struct Record {
     batched: bool,
 }
 
+impl Record {
+    fn cache_key(&self) -> plan::CachedRecord {
+        plan::CachedRecord {
+            at: self.at,
+            levels: self.levels as u8,
+            batched: self.batched,
+            share_bits: damaged::f32_bits(self.share),
+            region_bits: damaged::f32x4_bits(self.region),
+            origin_bits: [damaged::f32_bits(self.origin[0]), damaged::f32_bits(self.origin[1])],
+            tile_origin: self.tile_origin,
+            tile_size: self.tile_size,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Batch {
     /// Exclusive end index inside `BackdropBlur::batch_members` / `batch_regions`.
     end: u32,
+}
+
+struct EncodedBatch {
+    epoch: u64,
+    format: wgpu::TextureFormat,
+    in_layer: bool,
+    records: Vec<plan::CachedRecord>,
 }
 
 struct Pyramid {
@@ -131,6 +157,8 @@ struct Pyramid {
     /// 1x1 opaque white texture bound with `result_layout` so the composite shader emits
     /// `vec4(cov)` when attenuating translucent destinations before adding the blurred sample.
     mask: wgpu::BindGroup,
+    /// Exact single-batch contents currently resident in `up[0]` (`None` until encoded).
+    encoded: std::sync::Mutex<Option<EncodedBatch>>,
 }
 
 pub(super) struct BackdropBlur {
@@ -155,6 +183,8 @@ pub(super) struct BackdropBlur {
     inputs: Vec<plan::PreparedInput>,
     surface_positions: Vec<u32>,
     levels: Vec<u8>,
+    #[cfg(test)]
+    encoded_passes: std::sync::atomic::AtomicU64,
 }
 
 impl BackdropBlur {
@@ -205,6 +235,8 @@ impl BackdropBlur {
             inputs: Vec::new(),
             surface_positions: Vec::new(),
             levels: Vec::new(),
+            #[cfg(test)]
+            encoded_passes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -390,12 +422,22 @@ impl BackdropBlur {
         });
         let result = result_bind("backdrop blur result", &up[0]);
         let mask = result_bind("backdrop blur mask", &self.white_view);
-        self.pyramid = Some(Pyramid { size, down, up, down_binds, up_binds, result, mask });
+        self.pyramid = Some(Pyramid { size, down, up, down_binds, up_binds, result, mask, encoded: std::sync::Mutex::new(None) });
+    }
+
+    fn record_matches_pyramid(&self, record: &Record, format: wgpu::TextureFormat, expected_epoch: u64) -> bool {
+        if self.batches.len() != 1 { return false; }
+        let Some(pyramid) = &self.pyramid else { return false };
+        let guard = pyramid.encoded.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(enc) = guard.as_ref() else { return false };
+        if enc.in_layer || enc.format != format || enc.epoch != expected_epoch { return false; }
+        let key = record.cache_key();
+        enc.records.binary_search_by_key(&key.at, |r| r.at).ok().is_some_and(|i| enc.records[i] == key)
     }
 
     /// Records one down pass and one up pass per mip level across all `members` of a batch,
     /// scissoring each member to its disjoint tile inside the shared pyramid texture.
-    fn encode_batch(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, members: &[u32]) {
+    fn encode_batch(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, in_layer: bool, members: &[u32]) {
         let (Some(pyramid), Some((_, first))) = (&self.pyramid, self.first.iter().find(|(f, _)| *f == format)) else { return };
         let Some(max_n) = members.iter().map(|&idx| self.records[idx as usize].levels).max() else { return };
         fn open_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, dst: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
@@ -448,6 +490,11 @@ impl BackdropBlur {
                 pass.draw(0..3, 0..1);
             }
         }
+        #[cfg(test)]
+        self.encoded_passes.fetch_add(plan::batch_pyramid_passes(max_n) as u64, std::sync::atomic::Ordering::Relaxed);
+        let epoch = NEXT_PYRAMID_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let records = members.iter().map(|&idx| self.records[idx as usize].cache_key()).collect();
+        *pyramid.encoded.lock().unwrap_or_else(|e| e.into_inner()) = Some(EncodedBatch { epoch, format, in_layer, records });
     }
 }
 
@@ -506,6 +553,26 @@ impl Renderer {
 
     pub(super) fn has_backdrop_blur_at(&self, at: u32) -> bool {
         self.backdrop_blur.as_ref().is_some_and(|b| b.records.binary_search_by_key(&at, |r| r.at).is_ok())
+    }
+
+    pub(super) fn is_backdrop_blur_single_batch(&self) -> bool {
+        self.backdrop_blur.as_ref().is_some_and(|b| b.batches.len() == 1)
+    }
+
+    pub(super) fn backdrop_blur_pyramid_epoch(&self) -> Option<u64> {
+        let pyr = self.backdrop_blur.as_ref()?.pyramid.as_ref()?;
+        pyr.encoded.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|e| e.epoch)
+    }
+
+    pub(super) fn has_cached_backdrop_blur(&self, at: u32, format: wgpu::TextureFormat, expected_epoch: u64) -> bool {
+        let Some(blur) = &self.backdrop_blur else { return false };
+        let Ok(k) = blur.records.binary_search_by_key(&at, |r| r.at) else { return false };
+        blur.record_matches_pyramid(&blur.records[k], format, expected_epoch)
+    }
+
+    #[cfg(test)]
+    pub(super) fn backdrop_blur_encoded_passes(&self) -> u64 {
+        self.backdrop_blur.as_ref().map_or(0, |b| b.encoded_passes.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Builds what this frame's backdrop blur records need, batches independent sibling blurs
@@ -634,6 +701,7 @@ impl Renderer {
                 batch: 0,
                 batch_pos: 0,
                 levels: 1,
+                share: 0.0,
                 region: [0.0; 4],
                 origin: [0.0; 2],
                 tile_origin: [0; 2],
@@ -656,6 +724,7 @@ impl Renderer {
                     batch: batch_idx as u32,
                     batch_pos,
                     levels: inp.plan.levels,
+                    share: inp.plan.share,
                     region: inp.plan.region,
                     origin: tile.origin,
                     tile_origin: tile.tile_origin,
@@ -691,20 +760,23 @@ impl Renderer {
         let (origin, size) = self.target_frame(target);
         let (r, c) = (instance.rect, instance.clip);
         let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
-        let (x0, y0) = (edge(r[0].max(c[0]).floor(), origin[0], size[0]), edge(r[1].max(c[1]).floor(), origin[1], size[1]));
-        let (x1, y1) = (edge((r[0] + r[2]).min(c[2]).ceil(), origin[0], size[0]), edge((r[1] + r[3]).min(c[3]).ceil(), origin[1], size[1]));
+        let (mut x0, mut y0) = (edge(r[0].max(c[0]).floor(), origin[0], size[0]), edge(r[1].max(c[1]).floor(), origin[1], size[1]));
+        let (mut x1, mut y1) = (edge((r[0] + r[2]).min(c[2]).ceil(), origin[0], size[0]), edge((r[1] + r[3]).min(c[3]).ceil(), origin[1], size[1]));
         if x1 <= x0 || y1 <= y0 { return; }
         let scope = pass.scissor();
-        let [sx, sy, sw, sh] = scope.unwrap_or([0, 0, size[0], size[1]]);
-        let (x0, y0, x1, y1) = (x0.max(sx), y0.max(sy), x1.min(sx + sw), y1.min(sy + sh));
+        for [sx, sy, sw, sh] in [scope, pass.bound()].into_iter().flatten() {
+            (x0, y0, x1, y1) = (x0.max(sx), y0.max(sy), x1.min(sx + sw), y1.min(sy + sh));
+        }
         if x1 <= x0 || y1 <= y0 { return; }
-        if pass.blur_batch() != Some(record.batch) {
+        if let Some(epoch) = pass.cached_blur_epoch() {
+            if target.is_some() || !blur.record_matches_pyramid(record, format, epoch) { return; }
+        } else if pass.blur_batch() != Some(record.batch) {
             let batch_end = blur.batches[record.batch as usize].end as usize;
             let start = record.batch_pos as usize;
             let members = &blur.batch_members[start..batch_end];
             let regions = &blur.batch_regions[start..batch_end];
             let split = pass.split(self, format, origin, size, target.is_some(), Some(regions), |encoder, backdrop| {
-                blur.encode_batch(encoder, backdrop.format, members);
+                blur.encode_batch(encoder, backdrop.format, target.is_some(), members);
             });
             if split.is_none() { return; }
             pass.set_blur_batch(Some(record.batch));

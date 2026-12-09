@@ -1,0 +1,1 @@
+- **Accessibility `a11y_clip` stamp range caching (`rune`):** Cached top-level `El::a11y_clip` preorder subtree ranges on `StampKey` misses so steady-frame accessibility stamp checks iterate only over clipped subtrees instead of scanning the full node tree on every frame (#5095).
