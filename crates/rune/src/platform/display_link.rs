@@ -583,9 +583,7 @@ impl DisplayLink {
                     self.callback.arm_active();
                     self.sync_promotion(crate::time::now());
                 }
-                LinkEffect::ArmCoast { .. } | LinkEffect::StopLink => {}
-                #[cfg(test)]
-                LinkEffect::WakeToStop => {}
+                LinkEffect::ArmCoast { .. } | LinkEffect::StopLink | LinkEffect::WakeToStop => {}
             }
         }
         true
