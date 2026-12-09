@@ -508,7 +508,10 @@ fn instance_perspective_abi_opacity_translate_hash_and_end_layer() {
     // scale_opacity must only scale fill[3], never corrupting bottom homography row fill[0..3].
     let mut faded = inst;
     faded.scale_opacity(0.5);
-    assert_eq!(faded.fill[0..3].map(f32::to_bits), inst.fill[0..3].map(f32::to_bits));
+    assert_eq!(
+        [faded.fill[0], faded.fill[1], faded.fill[2]].map(f32::to_bits),
+        [inst.fill[0], inst.fill[1], inst.fill[2]].map(f32::to_bits),
+    );
     assert!(approx(faded.fill[3], 0.4, 1e-6));
 
     // quad_bounds matches perspective_bounds inflated by GROW_FLAT (1.0).
