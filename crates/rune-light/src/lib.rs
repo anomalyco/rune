@@ -26,6 +26,7 @@ mod targets;
 mod timing;
 
 pub use glass::Glass;
+pub use glass::GlassCapacityError;
 pub use glass::GlassLight;
 pub use glass::GlassRenderer;
 pub use glass::GlassSettings;
