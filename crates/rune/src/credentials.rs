@@ -49,7 +49,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 #[cfg(not(test))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use zeroize::Zeroizing;
@@ -220,6 +221,10 @@ thread_local!(static HEADLESS_RUNTIME: std::cell::Cell<bool> = const { std::cell
 // Thread-local scope for fallible `try_run*` headless runs across all builds (including
 // integration tests and downstream `cargo test`, where `cfg!(test)` inside `rune` is false).
 thread_local!(static SCOPED_HEADLESS_RUNTIME: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+// Count of active `HeadlessRuntimeGuard` instances across all threads so worker threads calling
+// standalone `open_path` / `reveal_path` during a scoped `try_run*` stay suppressed without
+// weakening thread-local `headless_runtime_noted()` isolation.
+static ACTIVE_SCOPED_HEADLESS: AtomicUsize = AtomicUsize::new(0);
 
 /// Scopes headless runtime and headless audio flags to the current thread, restoring both on drop
 /// (including during unwind) without latching the process-wide atomics.
@@ -235,6 +240,7 @@ impl HeadlessRuntimeGuard {
     pub(crate) fn enter() -> Self {
         let prev_runtime = SCOPED_HEADLESS_RUNTIME.with(|slot| slot.replace(Some(true)));
         let prev_audio = crate::audio::swap_headless_audio_for_thread(Some(true));
+        ACTIVE_SCOPED_HEADLESS.fetch_add(1, Ordering::Relaxed);
         Self { prev_runtime, prev_audio }
     }
 }
@@ -243,6 +249,7 @@ impl Drop for HeadlessRuntimeGuard {
     fn drop(&mut self) {
         crate::audio::set_headless_audio_for_thread(self.prev_audio);
         SCOPED_HEADLESS_RUNTIME.with(|slot| slot.set(self.prev_runtime));
+        ACTIVE_SCOPED_HEADLESS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -275,6 +282,11 @@ pub(crate) fn headless_runtime_noted() -> bool {
     { HEADLESS_RUNTIME.load(Ordering::Relaxed) }
     #[cfg(test)]
     { HEADLESS_RUNTIME.with(std::cell::Cell::get) }
+}
+
+/// Whether any thread currently holds a [`HeadlessRuntimeGuard`] (scoped headless `try_run*`).
+pub(crate) fn any_scoped_headless_active() -> bool {
+    ACTIVE_SCOPED_HEADLESS.load(Ordering::Relaxed) > 0
 }
 
 fn headless() -> bool {

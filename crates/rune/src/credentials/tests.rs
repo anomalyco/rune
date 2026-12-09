@@ -628,7 +628,8 @@ mod secret_service_seam_tests {
     use std::task::{Context, Poll, Waker};
 
     use super::super::secret_service::{
-        SCHEMA, SecretOps, SecretPayload, delete_all_with, read_with, write_with,
+        DeleteItemOutcome, SCHEMA, SecretOps, SecretPayload, delete_all_with, read_with,
+        write_with,
     };
     use super::CredentialError;
 
@@ -803,8 +804,12 @@ mod secret_service_seam_tests {
             Ok(SecretPayload::new(it.secret.clone()))
         }
 
-        async fn delete_item(&self, item: &str) -> Result<Option<String>, CredentialError> {
-            Ok(self.0.borrow_mut().items.remove(item).map(|_| "/".into()))
+        async fn delete_item(&self, item: &str) -> Result<DeleteItemOutcome, CredentialError> {
+            Ok(if self.0.borrow_mut().items.remove(item).is_some() {
+                DeleteItemOutcome::Deleted("/".into())
+            } else {
+                DeleteItemOutcome::Missing
+            })
         }
 
         async fn prompt_unit(&self, _prompt: &str) -> Result<(), CredentialError> {

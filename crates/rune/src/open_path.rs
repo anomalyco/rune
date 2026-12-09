@@ -10,8 +10,8 @@
 //! - macOS: `NSWorkspace` (`openURL:configuration:completionHandler:` / `openURL:` and
 //!   `activateFileViewerSelectingURLs:`), resolving and checking the path on a background worker
 //!   thread first so the UI thread never stats the filesystem.
-//! - Windows: a background STA worker thread running `ShellExecuteExW` (explicit `"open"` verb and
-//!   `SEE_MASK_FLAG_NO_UI`) for open and `ILCreateFromPathW` + `SHOpenFolderAndSelectItems` for
+//! - Windows: a background STA worker thread running `ShellExecuteExW` (explicit `"open"` verb,
+//!   `SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC`) for open and `ILCreateFromPathW` + `SHOpenFolderAndSelectItems` for
 //!   reveal.
 //! - Linux: the shared portal worker (`org.freedesktop.portal.OpenURI.OpenFile` for open,
 //!   `org.freedesktop.FileManager1.ShowItems` then `OpenURI.OpenDirectory` for reveal), falling
@@ -141,11 +141,12 @@ impl crate::Tx {
 /// **not** enforce application-level root confinement or executable blocking — callers must verify
 /// untrusted paths before calling this function.
 ///
-/// Returning `Ok(())` means the request passed validation and was accepted for off-thread dispatch
-/// (not that the target existed or opened successfully). Under headless runs, tests, and offscreen
-/// dialog suppression, this validates `path` and returns `Ok(())` without launching an external
-/// program. When a [`crate::Tx`] is available, prefer [`crate::Tx::open_path`] so headless runtimes
-/// record the request for [`crate::Runtime::take_path_requests`].
+/// Returning `Ok(())` means the request was queued for off-thread launch (not that the target
+/// existed or opened successfully); on macOS, `NSWorkspace` dispatch requires a running main queue.
+/// Under headless runs (including background worker threads while any scoped headless `try_run*` is
+/// active), tests, and offscreen dialog suppression, this validates `path` and returns `Ok(())`
+/// without launching an external program. When a [`crate::Tx`] is available, prefer
+/// [`crate::Tx::open_path`] so headless runtimes record requests for [`crate::Runtime::take_path_requests`].
 pub fn open_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
     dispatch_path_for_platform(
         path.as_ref(),
@@ -174,6 +175,7 @@ pub fn reveal_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
 fn headless() -> bool {
     cfg!(test)
         || crate::credentials::headless_runtime_noted()
+        || crate::credentials::any_scoped_headless_active()
         || crate::tooling::headless_run().is_some()
         || crate::is_headless()
         || crate::compose::offscreen_dialogs_suppressed()
@@ -316,8 +318,11 @@ fn xdg_open_arg(path: &Path) -> OsString {
     }
 }
 
-/// Explicit NUL-terminated UTF-16 `"open"` verb passed to `ShellExecuteExW` so Windows never
-/// invokes an arbitrary non-open default Shell verb.
+/// Explicit NUL-terminated UTF-16 `"open"` verb passed to `ShellExecuteExW` (matching downstream
+/// safe-launch policy) so Windows never invokes arbitrary non-open default Shell verbs such as
+/// `runas`, `install`, `print`, or `edit`. File types without a registered `"open"` verb (such as
+/// `.ttf`, `.otf`, `.iso`, or `.icc`) return `ERROR_NO_ASSOCIATION` instead of running a custom
+/// default verb.
 #[cfg(any(target_os = "windows", test))]
 static WINDOWS_OPEN_VERB: [u16; 5] = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
 
@@ -412,13 +417,16 @@ fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
 
 #[cfg(target_os = "windows")]
 fn build_shell_execute_info(wide_target: &[u16]) -> windows::Win32::UI::Shell::SHELLEXECUTEINFOW {
-    use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::PCWSTR;
 
+    debug_assert_eq!(wide_target.last(), Some(&0));
+    // `SEE_MASK_NOASYNC` is required on the STA worker because it blocks on `rx.recv()` without
+    // pumping a Win32 message loop (otherwise DDE launches can fail).
     SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_FLAG_NO_UI,
+        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
         lpVerb: PCWSTR(WINDOWS_OPEN_VERB.as_ptr()),
         lpFile: PCWSTR(wide_target.as_ptr()),
         nShow: SW_SHOWNORMAL.0,

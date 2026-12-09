@@ -15,13 +15,31 @@ use super::{Credential, CredentialError};
 /// The `xdg:schema` attribute of every item Rune stores, as libsecret names its schemas.
 pub(super) const SCHEMA: &str = "dev.rune.Credential";
 
-/// Whether a D-Bus error name reports that a Secret Service item object path no longer exists
-/// (for example, when removed concurrently after `SearchItems` returned it).
+/// Whether a D-Bus error name unambiguously reports that a Secret Service item object path no
+/// longer exists (for example, when removed concurrently after `SearchItems` returned it).
 pub(super) fn is_missing_object_error_name(name: &str) -> bool {
     matches!(
         name,
         "org.freedesktop.Secret.Error.NoSuchObject" | "org.freedesktop.DBus.Error.UnknownObject"
     )
+}
+
+/// Whether a D-Bus error name is `org.freedesktop.DBus.Error.UnknownMethod`. GDBus (used by
+/// `gnome-keyring`) returns `UnknownMethod` ("Object does not exist at path") when an item is
+/// unexported concurrently between `SearchItems` and `Item.Delete`.
+pub(super) fn is_unknown_method_error_name(name: &str) -> bool {
+    name == "org.freedesktop.DBus.Error.UnknownMethod"
+}
+
+/// Outcome of attempting to delete a single Secret Service item object path.
+pub(super) enum DeleteItemOutcome {
+    /// The daemon accepted the delete (`"/"` when no prompt is required).
+    Deleted(String),
+    /// The daemon unambiguously reported the item path absent (`NoSuchObject` / `UnknownObject`).
+    Missing,
+    /// The daemon returned `org.freedesktop.DBus.Error.UnknownMethod`; callers re-run
+    /// `SearchItems` to distinguish concurrent unexport from a real daemon error.
+    MaybeMissing(CredentialError),
 }
 
 /// Plaintext secret bytes that zero themselves on drop, including across early returns, future
@@ -63,9 +81,9 @@ pub(super) trait SecretOps {
     async fn item_modified(&self, item: &str) -> Result<u64, CredentialError>;
     async fn item_account(&self, item: &str) -> Result<String, CredentialError>;
     async fn get_secret(&self, item: &str) -> Result<SecretPayload, CredentialError>;
-    /// Deletes `item`, returning `Ok(Some(prompt))` when the daemon accepted the deletion (`"/"`
-    /// when no prompt is required) or `Ok(None)` when `item` was already absent.
-    async fn delete_item(&self, item: &str) -> Result<Option<String>, CredentialError>;
+    /// Deletes `item`, distinguishing accepted deletion, unambiguous absence, and
+    /// `org.freedesktop.DBus.Error.UnknownMethod` requiring a `SearchItems` re-check.
+    async fn delete_item(&self, item: &str) -> Result<DeleteItemOutcome, CredentialError>;
     async fn prompt_unit(&self, prompt: &str) -> Result<(), CredentialError>;
 }
 
@@ -125,6 +143,15 @@ async fn collection_with<O: SecretOps>(ops: &O) -> Result<String, CredentialErro
     Ok(path)
 }
 
+async fn item_exists_with<O: SecretOps>(
+    ops: &O,
+    service: &str,
+    item: &str,
+) -> Result<bool, CredentialError> {
+    let (unlocked, locked) = ops.search_items(service).await?;
+    Ok(unlocked.iter().chain(locked.iter()).any(|p| p == item))
+}
+
 /// Deletes the service's items, or with `keep_path`, every unlocked item for the service whose
 /// object path is not `keep_path` (a write's tidy-up, which removes duplicates in other
 /// collections even when they carry the same account, without prompting to unlock locked ones).
@@ -138,8 +165,15 @@ async fn delete_with<O: SecretOps>(
         if keep_path == Some(item.as_str()) {
             continue;
         }
-        let Some(prompt) = ops.delete_item(&item).await? else {
-            continue;
+        let prompt = match ops.delete_item(&item).await? {
+            DeleteItemOutcome::Deleted(prompt) => prompt,
+            DeleteItemOutcome::Missing => continue,
+            DeleteItemOutcome::MaybeMissing(err) => {
+                if item_exists_with(ops, service, &item).await? {
+                    return Err(err);
+                }
+                continue;
+            }
         };
         if prompt != "/" {
             ops.prompt_unit(&prompt).await?;
@@ -206,8 +240,8 @@ mod dbus {
     use zbus::{Connection, Proxy, fdo};
 
     use super::{
-        SCHEMA, SecretOps, SecretPayload, delete_all_with, is_missing_object_error_name, read_with,
-        write_with,
+        DeleteItemOutcome, SCHEMA, SecretOps, SecretPayload, delete_all_with,
+        is_missing_object_error_name, is_unknown_method_error_name, read_with, write_with,
     };
     use crate::credentials::{Credential, CredentialError};
     use crate::platform::portal::timeout;
@@ -241,6 +275,20 @@ mod dbus {
         }
     }
 
+    pub(in super::super) fn is_unknown_method(e: &zbus::Error) -> bool {
+        match e {
+            zbus::Error::FDO(fdo) => matches!(**fdo, fdo::Error::UnknownMethod(_)),
+            zbus::Error::MethodError(name, _, _) => is_unknown_method_error_name(name.as_str()),
+            _ => false,
+        }
+    }
+
+    enum Existing<T> {
+        Present(T),
+        Missing,
+        MaybeMissing(CredentialError),
+    }
+
     async fn rpc<T>(future: impl Future<Output = zbus::Result<T>>) -> Result<T, CredentialError> {
         timeout(RPC, future)
             .await
@@ -250,10 +298,11 @@ mod dbus {
 
     async fn rpc_existing<T>(
         future: impl Future<Output = zbus::Result<T>>,
-    ) -> Result<Option<T>, CredentialError> {
+    ) -> Result<Existing<T>, CredentialError> {
         match timeout(RPC, future).await {
-            Some(Ok(value)) => Ok(Some(value)),
-            Some(Err(e)) if is_missing_object(&e) => Ok(None),
+            Some(Ok(value)) => Ok(Existing::Present(value)),
+            Some(Err(e)) if is_missing_object(&e) => Ok(Existing::Missing),
+            Some(Err(e)) if is_unknown_method(&e) => Ok(Existing::MaybeMissing(map_dbus(e))),
             Some(Err(e)) => Err(map_dbus(e)),
             None => Err(CredentialError::Failed("the Secret Service didn't answer".into())),
         }
@@ -391,12 +440,17 @@ mod dbus {
             Ok(SecretPayload::new(secret))
         }
 
-        async fn delete_item(&self, item: &str) -> Result<Option<String>, CredentialError> {
-            let Some(proxy) = rpc_existing(Proxy::new(self.conn, DEST, item.to_owned(), ITEM)).await? else {
-                return Ok(None);
+        async fn delete_item(&self, item: &str) -> Result<DeleteItemOutcome, CredentialError> {
+            let proxy = match rpc_existing(Proxy::new(self.conn, DEST, item.to_owned(), ITEM)).await? {
+                Existing::Present(proxy) => proxy,
+                Existing::Missing => return Ok(DeleteItemOutcome::Missing),
+                Existing::MaybeMissing(err) => return Ok(DeleteItemOutcome::MaybeMissing(err)),
             };
-            let prompt = rpc_existing(proxy.call::<_, _, OwnedObjectPath>("Delete", &())).await?;
-            Ok(prompt.map(|p| p.to_string()))
+            match rpc_existing(proxy.call::<_, _, OwnedObjectPath>("Delete", &())).await? {
+                Existing::Present(prompt) => Ok(DeleteItemOutcome::Deleted(prompt.to_string())),
+                Existing::Missing => Ok(DeleteItemOutcome::Missing),
+                Existing::MaybeMissing(err) => Ok(DeleteItemOutcome::MaybeMissing(err)),
+            }
         }
 
         async fn prompt_unit(&self, prompt: &str) -> Result<(), CredentialError> {
@@ -441,4 +495,4 @@ mod dbus {
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 pub(super) use dbus::{delete, read, write};
 #[cfg(all(test, target_os = "linux", feature = "dbus"))]
-pub(super) use dbus::is_missing_object;
+pub(super) use dbus::{is_missing_object, is_unknown_method};

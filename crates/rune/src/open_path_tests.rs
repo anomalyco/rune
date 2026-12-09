@@ -248,6 +248,20 @@ fn dispatch_path_for_platform_routes_live_and_suppresses_headless() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scoped_headless_guard_suppresses_worker_threads_without_leaking_thread_local() {
+    let _guard = crate::credentials::HeadlessRuntimeGuard::enter();
+    let seen = std::thread::spawn(|| {
+        (
+            crate::credentials::any_scoped_headless_active(),
+            crate::credentials::headless_runtime_noted(),
+        )
+    })
+    .join();
+    assert_eq!(seen.ok(), Some((true, false)));
+}
+
 #[test]
 fn windows_open_verb_is_explicit_open() {
     assert_eq!(WINDOWS_OPEN_VERB.last(), Some(&0));
@@ -260,7 +274,7 @@ fn windows_open_verb_is_explicit_open() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_shell_execute_info_uses_explicit_open_and_no_ui() {
-    use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let wide: Vec<u16> = "C:\\docs\\report.pdf".encode_utf16().chain([0]).collect();
@@ -268,7 +282,7 @@ fn windows_shell_execute_info_uses_explicit_open_and_no_ui() {
     let (cb_size, f_mask, lp_verb, lp_file, n_show) =
         (info.cbSize, info.fMask, info.lpVerb.0, info.lpFile.0, info.nShow);
     assert_eq!(cb_size, std::mem::size_of::<SHELLEXECUTEINFOW>() as u32);
-    assert_eq!(f_mask, SEE_MASK_FLAG_NO_UI);
+    assert_eq!(f_mask, SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC);
     assert!(!lp_verb.is_null(), "must pass explicit \"open\" verb, never NULL");
     assert_eq!(lp_verb, WINDOWS_OPEN_VERB.as_ptr());
     assert_eq!(lp_file, wide.as_ptr());
