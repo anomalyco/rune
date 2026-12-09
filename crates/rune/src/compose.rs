@@ -355,6 +355,8 @@ impl std::fmt::Debug for GpuHandle {
 }
 
 impl<S: 'static> Frame<'_, S> {
+    /// Key of the window rendering this frame ([`Runtime::window_key`], [`Cx::window_key`](crate::Cx::window_key), [`Tx::window_key`](crate::Tx::window_key)).
+    pub fn window_key(&self) -> Option<&str> { self.rt.window_key() }
     /// The device `device` is, as a key that changes whenever the frame moves to another one.
     pub fn device_key(&self) -> DeviceKey {
         self.ui.device_key()

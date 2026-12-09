@@ -315,7 +315,7 @@ impl<S: 'static> TypedWindowApp<S> {
 
     #[cfg(test)]
     pub(crate) fn from_shared_spec(
-        spec: crate::SharedWindowSpec<S>,
+        mut spec: crate::SharedWindowSpec<S>,
         shared_state: std::rc::Rc<crate::runtime::SharedState<S>>,
         waker: crate::runtime::Waker,
     ) -> Self {
@@ -330,13 +330,15 @@ impl<S: 'static> TypedWindowApp<S> {
             None,
             false,
         );
+        let comp = spec.take_compositor();
+        shared_rt.core_mut().track_marks = comp.is_some();
         let turn_scope = shared_rt.take_turn_scope();
         Self {
             rt: HostRuntime::Shared(shared_rt),
             shared,
             shared_waker: waker,
             shared_defaults: None,
-            comp: None,
+            comp,
             on_frame_drawn: None,
             on_close_request: spec.on_close_request,
             on_quit_request: None,

@@ -161,7 +161,7 @@ impl PageEntry {
     }
 
     pub(crate) fn from_shared_spec<S: 'static>(
-        spec: crate::SharedWindowSpec<S>,
+        mut spec: crate::SharedWindowSpec<S>,
         shared_state: Rc<SharedState<S>>,
         handle: WindowHandle,
     ) -> Self {
@@ -172,6 +172,7 @@ impl PageEntry {
         let color_scheme = spec.color_scheme;
         let on_close_request = spec.on_close_request;
         let on_close = spec.on_close;
+        let compositor = spec.take_compositor();
         let on_created = spec
             .on_created
             .map(|f| Box::new(f) as Box<dyn FnOnce(WindowHandle)>);
@@ -189,7 +190,7 @@ impl PageEntry {
             shared: Arc::default(),
             shared_waker: Arc::new(|| {}),
             shared_defaults: Some(defaults),
-            compositor: None,
+            compositor,
             on_created,
             on_window: None,
             on_window_released: None,

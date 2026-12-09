@@ -81,6 +81,7 @@ impl HostedWindow {
         let shared_core = shared.core.clone();
         let shortcuts_core = shared.shortcuts.core.clone();
         let limits = (spec.options.min_size.or(spec.min_size).unwrap_or((0.0, 0.0)), spec.options.max_size);
+        let comp = spec.take_compositor();
         let on_ready = spec
             .on_ready
             .filter(|_| args.realtime)
@@ -90,7 +91,7 @@ impl HostedWindow {
             shared,
             shared_waker: wake.waker(),
             shared_defaults: Some(defaults),
-            comp: None,
+            comp,
             on_close_request: spec.on_close_request,
             on_quit_request: None,
             on_close: spec.on_close,
@@ -105,6 +106,8 @@ impl HostedWindow {
             on_services: Default::default(),
             settle_ready: None,
         });
+        let has_comp = typed.has_compositor();
+        typed.rt_mut().track_marks = has_comp;
         typed.rt_mut().headless_chrome(spec.chrome, spec.titlebar, spec.options.borderless);
         typed.rt_mut().transparent = transparent;
         typed.rt_mut().host.set_fit_height(spec.fit_content_height);

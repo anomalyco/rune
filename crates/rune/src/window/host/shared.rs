@@ -126,6 +126,7 @@ impl Host {
         shared_rt.core.set_resize_edges_config(spec.resize_edges, spec.options.borderless);
         shared_rt.core.set_trackpad_momentum(defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
 
+        let comp = spec.take_compositor();
         let SharedWindowSpec {
             size,
             min_size,
@@ -194,7 +195,7 @@ impl Host {
             shared,
             shared_waker: prepared.waker.clone(),
             shared_defaults: Some(defaults.clone()),
-            comp: None,
+            comp,
             on_frame_drawn,
             on_close_request,
             on_quit_request: None,
@@ -293,3 +294,7 @@ impl Host {
 #[cfg(test)]
 #[path = "shared_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "shared_compositor_tests.rs"]
+mod compositor_tests;

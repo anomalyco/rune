@@ -37,6 +37,8 @@ pub(super) trait HeadlessApp {
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool;
+    fn release_compositor_gpu(&mut self) {}
+    fn drop_compositor(&mut self) {}
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler;
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler);
@@ -245,6 +247,16 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool {
         let Some(comp) = self.comp.as_deref_mut() else { return false };
         self.rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
+    }
+    fn release_compositor_gpu(&mut self) {
+        if let Some(c) = self.comp.as_mut() {
+            c.release_gpu();
+        }
+    }
+    fn drop_compositor(&mut self) {
+        if let Some(mut c) = self.comp.take() {
+            c.release_gpu();
+        }
     }
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))

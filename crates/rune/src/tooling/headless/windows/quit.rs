@@ -64,6 +64,9 @@ impl HostedWindow {
         self.app.cancel_user_presence();
         self.app.rt_mut().shell_request = None;
         let _ = self.app.rt_mut().take_user_close_request();
+        if !self.life.finished() {
+            self.app.release_compositor_gpu();
+        }
         self.life.finish();
     }
 }
