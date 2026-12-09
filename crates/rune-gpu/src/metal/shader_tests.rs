@@ -62,8 +62,8 @@ fn reel_part(name: &str) -> String {
 
 fn cases() -> Vec<Case> {
     let mut cases = vec![
-        case("rune uber", &["rune/src/shaders/clip.wgsl", "rune/src/shaders/shader.wgsl", "rune-gpu/src/springs.wgsl"],
-            format!("{CLIP}\n{}\n{}", include_str!("../../../rune/src/shaders/shader.wgsl"), include_str!("../springs.wgsl"))),
+        case("rune uber", &["rune/src/shaders/clip.wgsl", "rune/src/shaders/shader.wgsl"],
+            format!("{CLIP}\n{}", include_str!("../../../rune/src/shaders/shader.wgsl"))),
         case("rune backdrop blur", &["rune/src/shaders/backdrop_blur.wgsl"], include_str!("../../../rune/src/shaders/backdrop_blur.wgsl").into()),
         case("rune backdrop composite", &["rune/src/shaders/clip.wgsl", "rune/src/shaders/backdrop_composite.wgsl"],
             format!("{CLIP}\n{}", include_str!("../../../rune/src/shaders/backdrop_composite.wgsl"))),
@@ -269,7 +269,7 @@ fn every_wgsl_shader_compiles_to_a_metal_library() {
     }
     let passed = files.iter().filter(|(_, ok)| *ok).count();
     println!("{passed}/{} WGSL files compile in every module they are part of", files.len());
-    assert_eq!(files.len(), 29, "a WGSL file was added or removed: update this test");
+    assert_eq!(files.len(), 28, "a WGSL file was added or removed: update this test");
     assert!(failures.is_empty(), "failed: {failures:?}");
 }
 

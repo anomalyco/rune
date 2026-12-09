@@ -45,8 +45,8 @@ impl Layers {
 
 impl Renderer {
     /// Encode isolated scopes before opening a compositor render pass that calls `draw_range`.
-    /// `draw`/`draw_timed` do this automatically. Contents are redrawn each presentation so GPU
-    /// springs and newly latched native surfaces stay live; textures, not content, are pooled.
+    /// `draw`/`draw_timed` do this automatically. Contents are redrawn each presentation so newly
+    /// latched native surfaces stay live; textures, not content, are pooled.
     pub fn encode_layers(&self, encoder: &mut wgpu::CommandEncoder) {
         self.encode_layers_timed(encoder, None, &mut |_, _| {});
     }
@@ -181,7 +181,6 @@ impl Renderer {
                         &self.layers.additive.as_ref().expect("prepared dissolve").1
                     } else { &self.layers.pipelines.iter().find(|(f, _)| *f == format).expect("Renderer::add_format first").1 };
                     pass.set_pipeline(pipeline);
-                    if let Some(properties) = &self.springs { pass.set_bind_group(1, &properties.group, &[]); }
                     pass.set_bind_group(0, &t.composite, &[]);
                     pass.set_vertex_buffer(0, t.quad.slice(..));
                     pass.draw(0..4, 0..1);

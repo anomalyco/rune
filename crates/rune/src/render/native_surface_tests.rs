@@ -48,11 +48,11 @@ fn the_element_carries_its_placement_to_the_draw() {
 }
 
 on_each_backend!(
-    video_interleaves_with_renderer_springs_and_external_timing,
-    video_interleaves_with_renderer_springs_and_external_timing_on_metal,
-    video_interleaves_with_renderer_springs_and_external_timing_on
+    video_interleaves_with_renderer_and_external_timing,
+    video_interleaves_with_renderer_and_external_timing_on_metal,
+    video_interleaves_with_renderer_and_external_timing_on
 );
-fn video_interleaves_with_renderer_springs_and_external_timing_on(gpu: Gpu) {
+fn video_interleaves_with_renderer_and_external_timing_on(gpu: Gpu) {
     let surface = NativeSurface::new();
     surface
         .push_bytes(
@@ -93,19 +93,6 @@ fn video_interleaves_with_renderer_springs_and_external_timing_on(gpu: Gpu) {
     assert_eq!(&p[0..4], &[0, 0, 0, 255], "border must paint over video");
     assert_eq!(&p[(3 * 16 + 3) * 4..(3 * 16 + 3) * 4 + 4], &[0, 0, 0, 255], "child must paint over video");
     assert_eq!(&p[(4 * 16 + 10) * 4..(4 * 16 + 10) * 4 + 4], &[255; 4], "video must paint over background");
-
-    // A video pipeline switch must also restore the retained-springs bind group before
-    // painting the border and child. Identity tracks should exactly match ordinary rendering.
-    let zero = crate::gpu::springs::Track::constant(0.0);
-    let node = crate::gpu::springs::Node { x: zero, y: zero, opacity: crate::gpu::springs::Track::constant(1.0) };
-    let mut sprung = Renderer::with_springs(&gpu.device, OFFSCREEN_FORMAT, &[node], &vec![0; rt.instances.len()]);
-    sprung.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (16, 8));
-    sprung.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (16, 8));
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    sprung.draw(&mut encoder, &target.view, [0.0; 4]);
-    target.copy(&mut encoder);
-    sprung.submit(&gpu.queue, encoder);
-    assert_eq!(target.read(&gpu.device), p, "retained-springs binding must survive the video draw");
 
     // A custom compositor can omit video. Preparing it alone must not report a submission.
     let submitted = surface.counts().0;

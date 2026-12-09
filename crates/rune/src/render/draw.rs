@@ -126,8 +126,8 @@ impl Renderer {
     /// Uploads `scaled`, encodes its isolated layers, and draws `range` into `view` (registering
     /// `format` automatically) using grayscale text blending when `scaled.grayscale_text` is true.
     ///
-    /// Restores the renderer's prior `srgb_blend`, `fade_stops`, pending element shaders, spring
-    /// bindings, and `lcd_frame`, and invalidates the cached instance diff so a subsequent
+    /// Restores the renderer's prior `srgb_blend`, `fade_stops`, pending element shaders, and
+    /// `lcd_frame`, and invalidates the cached instance diff so a subsequent
     /// window-scale draw (such as [`Frame::draw_ui`](crate::Frame::draw_ui)) on the same `encoder`
     /// stays unaffected.
     #[allow(clippy::too_many_arguments)]
@@ -150,8 +150,6 @@ impl Renderer {
         let prev_fade_stops = self.fade_stops;
         let prev_shaders = std::mem::take(&mut self.layers.pending_shaders);
         let prev_masks = std::mem::take(&mut self.layers.pending_masks);
-        let prev_springs = self.springs.take();
-        let prev_spring_instances = self.spring_instances;
         let prev_lcd = self.lcd_frame;
 
         self.set_srgb_blend(scaled.srgb_blend);
@@ -179,8 +177,6 @@ impl Renderer {
         self.set_fade_stops(prev_fade_stops);
         self.layers.pending_shaders = prev_shaders;
         self.layers.pending_masks = prev_masks;
-        self.springs = prev_springs;
-        self.spring_instances = prev_spring_instances;
         self.lcd_frame = prev_lcd;
         self.uploads.forget_instances();
     }
@@ -238,8 +234,7 @@ impl Renderer {
         if range.is_empty() {
             return;
         }
-        let cull_active = self.springs.is_none()
-            && self.layer_blend(target) != Blend::PlusLighter
+        let cull_active = self.layer_blend(target) != Blend::PlusLighter
             && !self.layer_has_shader(target)
             && !self.uploads.occlusion.is_empty();
         let frame_pipeline = self.draw_pipeline(format, target);
@@ -280,7 +275,6 @@ impl Renderer {
             let span = batch.start.max(range.start)..batch.end.min(range.end);
             let mut draw_vis = |vis: std::ops::Range<u32>| {
                 if !vertex_bound {
-                    if let Some(properties) = &self.springs { pass.set_bind_group(1, &properties.group, &[]); }
                     pass.set_vertex_buffer(0, self.instances.slice(..));
                     vertex_bound = true;
                 }
@@ -379,12 +373,6 @@ impl Renderer {
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4]) {
         if self.armed() && self.draw_armed(encoder, view) { return; }
         self.draw_timed(encoder, view, clear, None);
-    }
-
-    /// Constant-time scheduler check. Present the terminal frame, then stop the display link.
-    /// Deadlines are recomputed only on commits, so no per-node CPU sampling occurs on ticks.
-    pub fn springs_animating(&self, time: f64) -> bool {
-        self.springs.as_ref().is_some_and(|p| time < p.settle_at)
     }
 
     /// Draws over what `view` already holds instead of clearing it (headless overlays).

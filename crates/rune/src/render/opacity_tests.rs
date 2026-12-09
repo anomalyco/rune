@@ -1,24 +1,19 @@
-//! Regression tests proving layer opacity flattening (`end_layer`) and GPU springs
-//! (`vs_springs`) scale only colour/opacity fields on every `Kind`, leaving non-colour payloads
-//! (wrapped image placement rects in `border`, Windfoil outline glyph records in `border`,
-//! effect marks, layer pivots, etc.) intact.
+//! Regression tests proving layer opacity flattening (`end_layer`) scales only colour/opacity
+//! fields on every `Kind`, leaving non-colour payloads (wrapped image placement rects in `border`,
+//! Windfoil outline glyph records in `border`, effect marks, layer pivots, etc.) intact.
 
 use super::instance::OpacityFields;
 use super::{
-    Gpu, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH, KIND_GRADIENT,
-    KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_SHADOW,
-    KIND_TRIANGLE, Kind, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR,
-    Offscreen, Renderer, cpu_boot, end_layer,
+    Gpu, Instance, KIND_IMAGE, KIND_LAYER, Kind, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT,
+    OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, cpu_boot, end_layer,
 };
 
 #[test]
-fn faded_wrapped_and_tiled_images_keep_exact_placement_in_end_layer_springs_and_cpu_boot() {
+fn faded_wrapped_and_tiled_images_keep_exact_placement_in_end_layer_and_cpu_boot() {
     use crate::el::{El, el, row};
-    use crate::gpu::springs::{Node, Track};
     use crate::pixels::Pixels;
     use crate::runtime::{Cx, Env, Runtime};
     use crate::{ImageFilter, PixelsWrap};
-    use rune_motion::Spring;
 
     let (w, h) = (96u32, 24u32);
     // 4x4 asymmetric tile: every (x, y) has a distinct (R, G) colour so any shift or shrink
@@ -101,92 +96,6 @@ fn faded_wrapped_and_tiled_images_keep_exact_placement_in_end_layer_springs_and_
                         "{format:?} ({x},{y}) ch {c}: full={a:?} half={b:?} want={want}",
                     );
                 }
-            }
-        }
-
-        // GPU springs shader path: animating opacity (Spring from 1.0 -> 0.25 sampled mid-flight
-        // at t = 0.08) must match CPU end_layer placement to the pixel.
-        let zero = Track::constant(0.0);
-        let spring = Spring::DEFAULT;
-        let anim_t = 0.08;
-        let anim_alpha = spring.sample(1.0, 0.0, 0.25, anim_t as f32).0.clamp(0.0, 1.0);
-        assert!(anim_alpha > 0.3 && anim_alpha < 0.9, "mid-fade alpha={anim_alpha}");
-        let mut rt_anim = Runtime::new((tile.clone(), anim_alpha), view, (w as f32, h as f32), Env::new(true, 1.0));
-        rt_anim.frame(0.0);
-        let px_cpu_anim = draw_rt(&mut rt_anim);
-
-        let node = Node { x: zero, y: zero, opacity: Track::new(spring, 0.0, 1.0, 0.25, 0.0, 0.001) };
-        let ids = vec![0u32; rt_full.instances.len()];
-        let mut r_spring = Renderer::with_springs(&gpu.device, format, &[node], &ids);
-        r_spring.prepare(&gpu.device, &gpu.queue, &mut rt_full.text.atlas, &rt_full.instances, (w, h));
-        r_spring.upload_images(&gpu.device, &gpu.queue, &mut rt_full.images);
-        let target = Offscreen::with_format(&gpu.device, w, h, format);
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        r_spring.present_at(&gpu.queue, (w, h), anim_t);
-        r_spring.draw(&mut enc, &target.view, clear);
-        target.copy(&mut enc);
-        r_spring.submit(&gpu.queue, enc);
-        let px_spring_anim = target.read(&gpu.device);
-
-        for y in 0..h {
-            for x in 0..w {
-                let at = ((y * w + x) * 4) as usize;
-                let a = &px_cpu_anim[at..at + 4];
-                let b = &px_spring_anim[at..at + 4];
-                let diff = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap();
-                assert!(diff <= 2, "GPU springs vs end_layer {format:?} ({x},{y}): cpu={a:?} spring={b:?}");
-            }
-        }
-
-        // GPU springs translation + opacity together: shifting a wrapped image by (+4, +2) at
-        // opacity 0.5 must translate both `rect.xy` and `border.xy` together without shrinking.
-        let shifted_instances: Vec<Instance> = rt_half
-            .instances
-            .iter()
-            .map(|inst| {
-                let mut out = *inst;
-                out.rect[0] += 4.0;
-                out.rect[1] += 2.0;
-                if out.params[1] == KIND_IMAGE && out.params[3] > 1.5 {
-                    out.border[0] += 4.0;
-                    out.border[1] += 2.0;
-                }
-                out
-            })
-            .collect();
-        let (sw, sh) = (w + 8, h + 4);
-        let mut r_shifted = Renderer::new(&gpu.device, format);
-        r_shifted.prepare(&gpu.device, &gpu.queue, &mut rt_half.text.atlas, &shifted_instances, (sw, sh));
-        r_shifted.upload_images(&gpu.device, &gpu.queue, &mut rt_half.images);
-        let t_shifted = Offscreen::with_format(&gpu.device, sw, sh, format);
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        r_shifted.draw(&mut enc, &t_shifted.view, clear);
-        t_shifted.copy(&mut enc);
-        r_shifted.submit(&gpu.queue, enc);
-        let px_shifted = t_shifted.read(&gpu.device);
-
-        let moved_node = Node {
-            x: Track::constant(4.0),
-            y: Track::constant(2.0),
-            opacity: Track::constant(0.5),
-        };
-        let mut r_moved = Renderer::with_springs(&gpu.device, format, &[moved_node], &ids);
-        r_moved.prepare(&gpu.device, &gpu.queue, &mut rt_full.text.atlas, &rt_full.instances, (sw, sh));
-        r_moved.upload_images(&gpu.device, &gpu.queue, &mut rt_full.images);
-        let t_moved = Offscreen::with_format(&gpu.device, sw, sh, format);
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        r_moved.draw(&mut enc, &t_moved.view, clear);
-        t_moved.copy(&mut enc);
-        r_moved.submit(&gpu.queue, enc);
-        let px_moved = t_moved.read(&gpu.device);
-
-        for y in 0..sh {
-            for x in 0..sw {
-                let at = ((y * sw + x) * 4) as usize;
-                let a = &px_shifted[at..at + 4];
-                let b = &px_moved[at..at + 4];
-                let diff = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap();
-                assert!(diff <= 1, "GPU springs translate+fade {format:?} ({x},{y}): cpu={a:?} spring={b:?}");
             }
         }
     }
@@ -310,174 +219,6 @@ fn every_kind_declares_opacity_fields_and_end_layer_preserves_non_colour_payload
     assert_eq!(surfaces[0].before_instance, 0);
     assert_eq!(surfaces[0].rect, [10.0, 12.0, 140.0, 70.0]);
     assert_eq!(surfaces[0].clip, [4.0, 6.0, 156.0, 84.0]);
-}
-
-#[test]
-fn springs_wgsl_opacity_rules_match_kind_opacity_fields_and_gpu_parity() {
-    use crate::gpu::springs::{Node, Track, SHADER as SPRINGS_SHADER};
-
-    // Guard against reintroducing a blocklist `border *= alpha` fallback in `springs.wgsl`.
-    let border_scales = SPRINGS_SHADER.matches("i.border *= alpha;").count();
-    assert_eq!(
-        border_scales, 3,
-        "springs.wgsl must allowlist border scaling only on Rect, Gradient, and Dashed/Radial",
-    );
-    assert!(
-        SPRINGS_SHADER.contains("else if (kind > 9.5 && kind < 11.5)"),
-        "springs.wgsl must positively allowlist Dashed (10) and Radial (11) for border scaling",
-    );
-
-    // Real-GPU parity: draw every rasterized primitive kind with non-zero sentinel `border`
-    // values (including wrapped Repeat/Mirror/Extend images and outline-like glyph `border`)
-    // through both `end_layer` and `Renderer::with_springs` at opacity 0.5.
-    let Some(gpu) = Gpu::test_headless() else { return };
-    let (w, h) = (192u32, 128u32);
-    let mut atlas = crate::text::Atlas::new();
-    atlas.data.resize((crate::text::ATLAS_SIZE * 16) as usize, 0);
-    for y in 0..16usize {
-        for x in 0..16usize {
-            atlas.data[y * crate::text::ATLAS_SIZE as usize + x] = ((x + y) * 8).min(255) as u8;
-        }
-    }
-    let mut images = crate::pixels::ImageAtlas::default();
-    let tile = crate::pixels::Pixels::new();
-    let mut tile_rgba = Vec::with_capacity(4 * 4 * 4);
-    for y in 0..4u8 {
-        for x in 0..4u8 {
-            tile_rgba.extend_from_slice(&[x * 75 + 20, y * 75 + 20, 40, 255]);
-        }
-    }
-    tile.set(4, 4, tile_rgba);
-    let placed = images.place(&tile, [4.0, 4.0]).expect("places tile");
-
-    let base = [
-        // Kinds whose `border` IS a colour: Rect, Gradient, Dashed, Radial.
-        Instance {
-            rect: [4.0, 4.0, 32.0, 24.0], radii: [4.0; 4],
-            fill: [0.8, 0.2, 0.2, 0.9], border: [0.2, 0.9, 0.3, 1.0],
-            params: [2.0, KIND_RECT, 0.5, 1.0], uv: [0.0; 4], clip: NO_CLIP, fade: [0; 4],
-        },
-        Instance {
-            rect: [40.0, 4.0, 32.0, 24.0], radii: [4.0; 4],
-            fill: [0.1, 0.2, 0.7, 0.8], border: [0.9, 0.8, 0.2, 1.0],
-            params: [2.0, KIND_GRADIENT, 0.5, 1.0], uv: [0.7, 0.2, 0.9, 0.9], clip: NO_CLIP, fade: [0; 4],
-        },
-        Instance {
-            rect: [76.0, 4.0, 32.0, 24.0], radii: [4.0; 4],
-            fill: [0.9, 0.7, 0.1, 1.0], border: [0.2, 0.8, 0.9, 1.0],
-            params: [3.0, KIND_DASHED, 0.0, 1.0], uv: [6.0, 4.0, 0.0, 0.0], clip: NO_CLIP, fade: [0; 4],
-        },
-        Instance {
-            rect: [112.0, 4.0, 32.0, 24.0], radii: [4.0; 4],
-            fill: [0.9, 0.3, 0.2, 1.0], border: [0.1, 0.4, 0.9, 0.8],
-            params: [0.0, KIND_RADIAL, 0.0, 1.0], uv: [16.0, 12.0, 16.0, 12.0], clip: NO_CLIP, fade: [0; 4],
-        },
-        // Non-colour `border` kinds carrying non-zero sentinels: Shadow, Inset, Segment, Triangle, Glyph.
-        Instance {
-            rect: [4.0, 36.0, 32.0, 24.0], radii: [4.0; 4],
-            fill: [0.1, 0.1, 0.2, 0.8], border: [99.0, 88.0, 77.0, 66.0],
-            params: [0.0, KIND_SHADOW, 4.0, 0.0], uv: [0.0; 4], clip: NO_CLIP, fade: [0; 4],
-        },
-        Instance {
-            rect: [40.0, 36.0, 32.0, 24.0], radii: [4.0; 4],
-            fill: [0.1, 0.2, 0.4, 0.8], border: [99.0, 88.0, 77.0, 66.0],
-            params: [2.0, KIND_INSET, 3.0, 0.0], uv: [1.0, 2.0, 0.0, 0.0], clip: NO_CLIP, fade: [0; 4],
-        },
-        Instance {
-            rect: [76.0, 36.0, 32.0, 24.0], radii: [80.0, 40.0, 104.0, 56.0],
-            fill: [0.9, 0.5, 0.2, 1.0], border: [99.0, 88.0, 77.0, 66.0],
-            params: [2.5, KIND_SEGMENT, 1.0, 0.0], uv: [0.0; 4], clip: NO_CLIP, fade: [0; 4],
-        },
-        Instance {
-            rect: [112.0, 36.0, 32.0, 24.0], radii: [116.0, 56.0, 136.0, 40.0],
-            fill: [0.5, 0.3, 0.9, 0.9], border: [99.0, 88.0, 77.0, 66.0],
-            params: [7.0, KIND_TRIANGLE, 0.0, 0.0], uv: [140.0, 56.0, 0.0, 0.0], clip: NO_CLIP, fade: [0; 4],
-        },
-        Instance {
-            rect: [152.0, 36.0, 16.0, 16.0], radii: [0.0; 4],
-            fill: [0.95, 0.95, 0.85, 1.0], border: [4172.0, 128.0, 0.25, 1.0],
-            params: [0.0, KIND_GLYPH, 0.0, 1.45], uv: [0.0, 0.0, 16.0, 16.0], clip: NO_CLIP, fade: [0; 4],
-        },
-        // Wrapped images (Repeat, Mirror, Extend) + non-rasterized Effect slot sentinel.
-        Instance {
-            rect: [4.0, 72.0, 40.0, 40.0], radii: [4.0; 4],
-            fill: [0.0, 0.0, 0.0, 1.0], border: [12.0, 80.0, 16.0, 16.0],
-            params: [placed.page as f32, KIND_IMAGE, 4.0, 3.0],
-            uv: placed.rect.map(|v| v as f32), clip: NO_CLIP, fade: [0; 4],
-        },
-        Instance {
-            rect: [52.0, 72.0, 40.0, 40.0], radii: [4.0; 4],
-            fill: [0.0, 0.0, 0.0, 1.0], border: [60.0, 80.0, 16.0, 16.0],
-            params: [placed.page as f32, KIND_IMAGE, 4.0, 4.0],
-            uv: placed.rect.map(|v| v as f32), clip: NO_CLIP, fade: [0; 4],
-        },
-        Instance {
-            rect: [100.0, 72.0, 40.0, 40.0], radii: [4.0; 4],
-            fill: [0.0, 0.0, 0.0, 1.0], border: [108.0, 80.0, 16.0, 16.0],
-            params: [placed.page as f32, KIND_IMAGE, 4.0, 2.0],
-            uv: placed.rect.map(|v| v as f32), clip: NO_CLIP, fade: [0; 4],
-        },
-        Instance {
-            rect: [148.0, 72.0, 32.0, 32.0], radii: [0.0; 4],
-            fill: [0.0, 0.0, 0.0, 1.0], border: [123.0, 456.0, 0.0, 0.0],
-            params: [0.0, KIND_EFFECT, 0.0, 2.0], uv: [1.0, 2.0, 3.0, 4.0], clip: NO_CLIP, fade: [0; 4],
-        },
-        // Non-rasterized BackdropBlur placeholder (size 0 in uber shader when drawn directly) is
-        // exercised by `every_kind_declares_opacity_fields_and_end_layer_preserves_non_colour_payloads`.
-        Instance {
-            rect: [0.0; 4], radii: [0.0; 4],
-            fill: [0.0, 0.0, 0.0, 0.0], border: [0.0; 4],
-            params: [0.0, KIND_BACKDROP_BLUR, 0.0, 1.0], uv: [0.0; 4], clip: NO_CLIP, fade: [0; 4],
-        },
-    ];
-
-    let alpha = 0.5f32;
-    let folded: Vec<Instance> = base
-        .iter()
-        .map(|&inst| {
-            let mut out = inst;
-            out.scale_opacity(alpha);
-            out
-        })
-        .collect();
-    let clear = [0.05, 0.07, 0.11, 1.0];
-    let zero = Track::constant(0.0);
-    let node = Node { x: zero, y: zero, opacity: Track::constant(alpha) };
-    let ids = vec![0u32; base.len()];
-
-    for format in [OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR] {
-        atlas.dirty = Some((0, 16));
-        let mut r_cpu = Renderer::new(&gpu.device, format);
-        r_cpu.upload_images(&gpu.device, &gpu.queue, &mut images);
-        r_cpu.prepare(&gpu.device, &gpu.queue, &mut atlas, &folded, (w, h));
-        let t_cpu = Offscreen::with_format(&gpu.device, w, h, format);
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        r_cpu.draw(&mut enc, &t_cpu.view, clear);
-        t_cpu.copy(&mut enc);
-        r_cpu.submit(&gpu.queue, enc);
-        let px_cpu = t_cpu.read(&gpu.device);
-
-        atlas.dirty = Some((0, 16));
-        let mut r_spring = Renderer::with_springs(&gpu.device, format, &[node], &ids);
-        r_spring.upload_images(&gpu.device, &gpu.queue, &mut images);
-        r_spring.prepare(&gpu.device, &gpu.queue, &mut atlas, &base, (w, h));
-        let t_spring = Offscreen::with_format(&gpu.device, w, h, format);
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        r_spring.draw(&mut enc, &t_spring.view, clear);
-        t_spring.copy(&mut enc);
-        r_spring.submit(&gpu.queue, enc);
-        let px_spring = t_spring.read(&gpu.device);
-
-        for y in 0..h {
-            for x in 0..w {
-                let i = ((y * w + x) * 4) as usize;
-                let a = &px_cpu[i..i + 4];
-                let b = &px_spring[i..i + 4];
-                let diff = (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap();
-                assert!(diff <= 1, "all-kind spring parity {format:?} ({x},{y}): cpu={a:?} spring={b:?}");
-            }
-        }
-    }
 }
 
 #[test]

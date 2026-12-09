@@ -4,7 +4,7 @@
 //! their outlines: its WGSL, layout and precompiled libraries are unchanged, so a Mac that keeps
 //! the default text path draws exactly what it drew before. `Windfoil` is shader.wgsl with
 //! outline.wgsl, whose glyphs can also draw from the outline store (binding 4). Renderers start
-//! with Windfoil except on macOS (and with GPU springs, which keep Classic); a Classic renderer
+//! with Windfoil except on macOS; a Classic renderer
 //! builds Windfoil the first time text asks for outlines. A Windfoil that can't be built leaves
 //! the renderer Classic for good (`Unavailable`), and text falls back to its other rasterisers.
 
@@ -355,7 +355,6 @@ impl Renderer {
                                 c.put_uber(uber_key, cache::CachedUber {
                                     bind_layout: b.bind_layout.clone(),
                                     layout: b.layout.clone(),
-                                    spring_layout: None,
                                     shader: b.shader.clone(),
                                     source: b.source,
                                 });
@@ -399,9 +398,6 @@ impl Renderer {
     /// that shader and layout (the atlas fill pass's pipeline) while the pipeline is made
     /// ([`beside`]); it runs again for each shader tried.
     pub(super) fn build_windfoil(device: &wgpu::Device, format: wgpu::TextureFormat, vertex_entry: &'static str, with: &With<'_>) -> Result<Built, String> {
-        if vertex_entry != "vs" {
-            return Err("GPU springs draw the classic shader".into());
-        }
         #[cfg(test)]
         if super::shader_check::refuse_windfoil() {
             return Err("windfoil shader refused by test hook".into());

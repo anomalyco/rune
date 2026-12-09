@@ -61,7 +61,6 @@ fn instance_word_indices_match_field_offsets() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn wgsl_uniform_and_storage_layouts_match_rust() {
-    use crate::gpu::springs;
     use wgpu::naga::{Module, TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
 
     let parse = |label: &str, source: &str| -> (Module, Layouter) {
@@ -141,22 +140,6 @@ fn wgsl_uniform_and_storage_layouts_match_rust() {
 
     let (lb, lb_layout) = parse("layer_blur.wgsl", layer_blur::WGSL);
     check_struct("layer_blur.wgsl", &lb, &lb_layout, "Uniforms", size_of::<layer_blur::Uniforms>(), layer_blur_fields);
-
-    let springs_src = format!("{}\n{}", uber_wgsl::classic(), springs::SHADER);
-    let (sp, sp_layout) = parse("CLASSIC+springs.wgsl", &springs_src);
-    check_struct("CLASSIC+springs.wgsl", &sp, &sp_layout, "Globals", size_of::<Globals>(), globals_fields);
-    check_struct(
-        "CLASSIC+springs.wgsl",
-        &sp,
-        &sp_layout,
-        "SpringNode",
-        size_of::<springs::Node>(),
-        &[
-            ("x", offset_of!(springs::Node, x)),
-            ("y", offset_of!(springs::Node, y)),
-            ("opacity", offset_of!(springs::Node, opacity)),
-        ],
-    );
 }
 
 /// Exact `shader.wgsl` `base_vs` quad corners -> pixel centres `[x0, y0, x1, y1)` inside clip & target.
@@ -565,9 +548,7 @@ fn pipeline_runs_matches_reference_across_valid_unknown_and_out_of_bounds_spans(
 }
 
 #[test]
-fn gpu_spring_opacity_folding_matches_cpu_across_all_kinds() {
-    use crate::gpu::springs::{Node, Track};
-
+fn opacity_folding_matches_cpu_boot_across_all_kinds() {
     let (w, h) = (192u32, 128u32);
     let mut atlas = crate::text::Atlas::new();
     atlas.data.resize((crate::text::ATLAS_SIZE * crate::text::ATLAS_SIZE) as usize, 0);
@@ -587,7 +568,7 @@ fn gpu_spring_opacity_folding_matches_cpu_across_all_kinds() {
     );
     let placed = images.place(&px, [24.0, 24.0]).expect("place test image");
 
-    // Non-overlapping grid covering every primitive kind a GPU spring can drive.
+    // Non-overlapping grid covering every primitive kind folded by `end_layer`.
     let base_instances = vec![
         // (8..44, 8..40): KIND_RECT, opaque fill + opaque border, rounded (checks border_over hide + shrink)
         Instance {
@@ -751,65 +732,28 @@ fn gpu_spring_opacity_folding_matches_cpu_across_all_kinds() {
             })
             .collect();
 
-        for (format, srgb_blend) in [(OFFSCREEN_FORMAT_LINEAR, false), (wgpu::TextureFormat::Bgra8Unorm, true)] {
-            atlas.dirty = Some((0, 16));
-            let mut r_cpu = Renderer::new(&gpu.device, format);
-            r_cpu.set_srgb_blend(srgb_blend);
-            r_cpu.upload_images(&gpu.device, &gpu.queue, &mut images);
-            r_cpu.prepare(&gpu.device, &gpu.queue, &mut atlas, &cpu_folded, (w, h));
-            let t_cpu = Offscreen::with_format(&gpu.device, w, h, format);
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            r_cpu.draw(&mut enc, &t_cpu.view, clear);
-            t_cpu.copy(&mut enc);
-            r_cpu.submit(&gpu.queue, enc);
-            let px_cpu = t_cpu.read(&gpu.device);
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        atlas.dirty = Some((0, 16));
+        let mut r_cpu = Renderer::new(&gpu.device, format);
+        r_cpu.set_srgb_blend(true);
+        r_cpu.upload_images(&gpu.device, &gpu.queue, &mut images);
+        r_cpu.prepare(&gpu.device, &gpu.queue, &mut atlas, &cpu_folded, (w, h));
+        let t_cpu = Offscreen::with_format(&gpu.device, w, h, format);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        r_cpu.draw(&mut enc, &t_cpu.view, clear);
+        t_cpu.copy(&mut enc);
+        r_cpu.submit(&gpu.queue, enc);
+        let px_cpu = t_cpu.read(&gpu.device);
 
-            atlas.dirty = Some((0, 16));
-            let zero = Track::constant(0.0);
-            let node = Node { x: zero, y: zero, opacity: Track::constant(alpha) };
-            let ids = vec![0u32; base_instances.len()];
-            let mut r_spring = Renderer::with_springs(&gpu.device, format, &[node], &ids);
-            r_spring.set_srgb_blend(srgb_blend);
-            r_spring.upload_images(&gpu.device, &gpu.queue, &mut images);
-            r_spring.prepare(&gpu.device, &gpu.queue, &mut atlas, &base_instances, (w, h));
-            let t_spring = Offscreen::with_format(&gpu.device, w, h, format);
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            r_spring.draw(&mut enc, &t_spring.view, clear);
-            t_spring.copy(&mut enc);
-            r_spring.submit(&gpu.queue, enc);
-            let px_spring = t_spring.read(&gpu.device);
-
-            let mut max_diff = 0u8;
-            let mut worst = None;
-            for y in 0..h {
-                for x in 0..w {
-                    let i = ((y * w + x) * 4) as usize;
-                    let a = [px_cpu[i], px_cpu[i + 1], px_cpu[i + 2], px_cpu[i + 3]];
-                    let b = [px_spring[i], px_spring[i + 1], px_spring[i + 2], px_spring[i + 3]];
-                    let d = (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap();
-                    if d > max_diff {
-                        max_diff = d;
-                        worst = Some((x, y, a, b));
-                    }
-                }
-            }
-            assert!(
-                max_diff <= 1,
-                "GPU spring opacity={alpha} format={format:?} drifted from CPU fold: max_diff={max_diff} worst={worst:?}"
-            );
-
-            if srgb_blend {
-                let scene = cpu_boot::Scene::new(&cpu_folded, &atlas, &images, (w, h), clear)
-                    .srgb_blend(true);
-                let mut boot = vec![0u8; (w * h * 4) as usize];
-                cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut boot, w, h), 1).expect("cpu_boot paints");
-                let d = cpu_boot::drift(
-                    cpu_boot::Pixels::bgra(&boot, w, h, w as usize * 4),
-                    cpu_boot::Pixels::bgra(&px_spring, w, h, w as usize * 4),
-                );
-                assert!(d.max <= 1, "GPU spring opacity={alpha} drifted from cpu_boot: {d:?}");
-            }
-        }
+        let scene = cpu_boot::Scene::new(&cpu_folded, &atlas, &images, (w, h), clear)
+            .srgb_blend(true);
+        let mut boot = vec![0u8; (w * h * 4) as usize];
+        cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut boot, w, h), 1).expect("cpu_boot paints");
+        let d = cpu_boot::drift(
+            cpu_boot::Pixels::bgra(&boot, w, h, w as usize * 4),
+            cpu_boot::Pixels::bgra(&px_cpu, w, h, w as usize * 4),
+        );
+        assert!(d.max <= 1, "opacity={alpha} drifted from cpu_boot: {d:?}");
     }
 }
 

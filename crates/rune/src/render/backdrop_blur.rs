@@ -524,7 +524,7 @@ impl Renderer {
             for bd in &self.backdrops { blur.bind_backdrop(device, bd.format, &bd.view); }
             self.backdrop_blur = Some(blur);
         }
-        let allow_batching = self.springs.is_none();
+        let allow_batching = true;
         let max_tex_dim = device.limits().max_texture_dimension_2d;
         let (max_dim, max_area) = plan::pack_area_limit(vw, vh, max_tex_dim);
         let layers = &self.layers;

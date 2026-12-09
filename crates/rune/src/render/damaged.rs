@@ -571,15 +571,14 @@ impl Renderer {
 
     fn in_place_besides_effects(&self) -> Result<(), &'static str> {
         if self.has_backdrop_blur() { return Err("backdrop blur"); }
-        if self.springs.is_some() { return Err("springs"); }
         if !self.layers.in_place() { return Err("layer"); }
         if self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing()) { return Err("surface"); }
         Ok(())
     }
 
     /// Whether this frame can redraw only part of its target: nothing draws there but its own
-    /// instances (no turned or blurred layer, effect slot, backdrop blur, native surface or GPU
-    /// spring moves pixels the instances don't say). With `slots`, effect slots may draw there
+    /// instances (no turned or blurred layer, effect slot, backdrop blur or native surface moves
+    /// pixels the instances don't say). With `slots`, effect slots may draw there
     /// too: their hook paints what it painted in the last frame (`Compositor::partial_frames`),
     /// unless one asks for a backdrop, which needs the whole target up to it.
     pub(crate) fn redraws_in_place(&self, slots: bool) -> Result<(), &'static str> {

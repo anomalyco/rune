@@ -485,9 +485,6 @@ impl Renderer {
         if blocked_effect {
             return Err("effect");
         }
-        if self.springs.is_some() {
-            return Err("springs");
-        }
         if self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing()) {
             return Err("surface");
         }

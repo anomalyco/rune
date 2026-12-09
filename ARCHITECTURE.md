@@ -25,7 +25,7 @@ All workspace members live in the root [`Cargo.toml`](Cargo.toml). Apps depend o
 rune-motion   rune-justify   rune-staging   rune-taffy
     │              │              │              │
     ▼              │              │              │
-rune-core ─────────┼──────────────┼──► rune-gpu (also depends on rune-motion, rune-staging)
+rune-core ─────────┼──────────────┼──► rune-gpu (also depends on rune-staging)
   │   │   │        │              │       │
   │   │   ▼        │              │       │
   │   │ rune-image │              │       │
@@ -44,7 +44,7 @@ rune-core ─────────┼─────────────�
 
 - `crates/rune-core`: foundation primitives with no GPU or windowing dependencies—colours, design tokens, themes, vector shapes, state machines (`machine`), clocks, off-UI tasks (`task`), tracked reads, growth curves, live values (`Live`), latest-wins requests (`Latest`), launch marks, app directories, and preferences.
 - `crates/rune-paint`: resolved 128-byte device-pixel `Instance` ABI, WGSL-derived `shader_consts`, `LayerSpec`, packing helpers, geometry bounds, and point-translation tables with no GPU, runtime, or windowing dependencies.
-- `crates/rune-gpu`: GPU adapter selection, backend dispatch, device error logging, analytic GPU springs (`springs.rs`), and Rune's native Apple Metal backend (`metal-backend`).
+- `crates/rune-gpu`: GPU adapter selection, backend dispatch, device error logging, and Rune's native Apple Metal backend (`metal-backend`).
 - `crates/rune-image`: content-addressed image decoding, linear-light mip generation, shelf pixel atlas, optional SVG/AVIF/JXL codecs, and OS app icon rasterization.
 - `crates/rune-spell`: platform spellchecking (Windows `ISpellChecker`, macOS `NSSpellChecker`, Linux and web Hunspell).
 - `crates/rune-text`: text shaping and layout (Parley), font discovery, glyph rasterization (including CoreGraphics-matched font smoothing, DirectWrite on Windows, and Windfoil outlines), and icon rendering.
@@ -132,7 +132,6 @@ Every host drives a `Runtime<S>` (or multiple runtimes) through the same commit/
 
 - **wgpu**: D3D12 on Windows (with WARP software fallback), Vulkan on Linux, Vulkan and GLES on Android, Metal on Apple, and WebGPU (or optional WebGL2) on `wasm32`.
 - **Native Apple Metal backend** (`metal-backend` feature, default on in `rune` and `rune-gpu`): plugs Rune's native `objc2-metal` implementation into wgpu's `custom` backend on Apple targets. macOS apps use it by default (opt out with `App::gpu_backend(GpuBackend::Wgpu)` or `RUNE_GPU_BACKEND=wgpu`); iOS apps default to wgpu unless they choose `GpuBackend::Metal`.
-- **Analytic GPU springs** (`crates/rune-gpu/src/springs.rs`): opt-in retained translation/opacity tracks evaluated on the GPU while layout, hit testing, and presence stay CPU-owned.
 
 ### Shaders and uber-quad variants
 

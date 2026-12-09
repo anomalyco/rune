@@ -230,8 +230,6 @@ impl Renderer {
         let prev_fade_stops = self.fade_stops;
         let prev_shaders = std::mem::take(&mut self.layers.pending_shaders);
         let prev_masks = std::mem::take(&mut self.layers.pending_masks);
-        let prev_springs = self.springs.take();
-        let prev_spring_instances = self.spring_instances;
         let prev_lcd = self.lcd_frame;
 
         self.set_srgb_blend(capture.srgb_blend);
@@ -284,8 +282,6 @@ impl Renderer {
         self.set_fade_stops(prev_fade_stops);
         self.layers.pending_shaders = prev_shaders;
         self.layers.pending_masks = prev_masks;
-        self.springs = prev_springs;
-        self.spring_instances = prev_spring_instances;
         self.lcd_frame = prev_lcd;
         self.uploads.forget_instances();
 

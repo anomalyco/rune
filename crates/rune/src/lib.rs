@@ -307,7 +307,6 @@ pub use gpu::memory::GpuMemoryPolicy;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 #[doc(hidden)]
 pub use gpu::metal::bench::dispatch_overhead as __metal_dispatch_overhead;
-pub use gpu::springs as gpu_springs;
 pub use gradient::Gradient;
 pub use growth::GROWTH;
 pub use growth::StreamEdge;

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::pixels::Pixels;
 
 #[test]
-fn gpu_pages_interleave_with_video_and_retained_springs() {
+fn gpu_pages_interleave_with_video() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};
     use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
     use crate::{Cx, El, Env, Runtime, el};
@@ -31,9 +31,7 @@ fn gpu_pages_interleave_with_video_and_retained_springs() {
     rt.frame(0.0);
     assert_eq!(rt.images.pages.len(), 2);
     let Some(gpu) = Gpu::test_headless() else { return };
-    let zero = crate::gpu::springs::Track::constant(0.0);
-    let node = crate::gpu::springs::Node { x: zero, y: zero, opacity: crate::gpu::springs::Track::constant(1.0) };
-    let mut renderer = Renderer::with_springs(&gpu.device, OFFSCREEN_FORMAT, &[node], &vec![0; rt.instances.len()]);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (8, 8));
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (8, 8));

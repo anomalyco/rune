@@ -122,8 +122,7 @@ impl Kind {
     }
 
     /// Which fields of an [`Instance`] of this kind carry colour or opacity and scale when
-    /// flattened into an enclosing layer's opacity or animated by GPU springs
-    /// (`crates/rune-gpu/src/springs.wgsl`).
+    /// flattened into an enclosing layer's opacity.
     ///
     /// Every variant is matched explicitly with no wildcard arm so adding a new `Kind` forces
     /// declaring which fields are colours before it can corrupt non-colour payloads.
@@ -283,7 +282,7 @@ pub const KIND_BACKDROP_BLUR: f32 = Kind::BackdropBlur.as_f32();
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Globals {
     pub viewport: [f32; 2],
-    /// Split presentation timestamp `[t_hi, t_lo]` for GPU springs (`springs.wgsl`).
+    /// Padding to 16-byte alignment for `flags`.
     pub pad: [f32; 2],
     /// `[srgb_blend, byte_source, 0.0, 0.0]`.
     pub flags: [f32; 4],
@@ -728,7 +727,7 @@ impl Instance {
 
     /// Scales only the colour and opacity fields of this instance by `opacity`, leaving
     /// non-colour payloads (outline glyph records, wrapped-image placement rects, layer pivots,
-    /// effect marks, wrap modes, etc.) untouched. Mirrors `crates/rune-gpu/src/springs.wgsl`.
+    /// effect marks, wrap modes, etc.) untouched.
     #[doc(hidden)]
     pub fn scale_opacity(&mut self, opacity: f32) {
         if opacity == 1.0 {

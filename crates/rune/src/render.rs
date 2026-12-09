@@ -412,8 +412,6 @@ pub struct Renderer {
     image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
     instances: rune_staging::GrowBuffer,
     count: u32,
-    springs: Option<crate::gpu::springs::Bindings>,
-    spring_instances: usize,
     layers: layers::Layers,
     srgb_blend: bool,
     fade_stops: [f32; 2],
@@ -492,7 +490,7 @@ impl Renderer {
     }
 
     pub(crate) fn try_new_classified(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Renderer, ShaderError> {
-        Self::try_create(device, format, None, cfg!(target_os = "macos"))
+        Self::try_create(device, format, cfg!(target_os = "macos"))
     }
 
     /// Overrides whether colours are sRGB-encoded for blending (`true` by default for
@@ -556,19 +554,6 @@ impl Renderer {
         self.fade_stops
     }
 
-    /// Opt-in retained geometry. IDs map instances to shared translation/opacity nodes.
-    /// Upload geometry once with `prepare`, then use `present_at` without rebuilding instances.
-    /// Panics if the GPU rejects the spring uber shader or pipeline; use [`Self::try_with_springs`]
-    /// to handle that failure.
-    pub fn with_springs(device: &wgpu::Device, format: wgpu::TextureFormat, nodes: &[crate::gpu::springs::Node], ids: &[u32]) -> Renderer {
-        Self::try_with_springs(device, format, nodes, ids).unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    /// Like [`Self::with_springs`], returning an error if the GPU rejects the shader or pipeline.
-    pub fn try_with_springs(device: &wgpu::Device, format: wgpu::TextureFormat, nodes: &[crate::gpu::springs::Node], ids: &[u32]) -> Result<Renderer, String> {
-        Self::try_create(device, format, Some((nodes, ids)), true).map_err(Into::into)
-    }
-
     /// A renderer that starts with the Classic uber shader, as on macOS, and builds Windfoil when
     /// text first draws from outlines (render/variant.rs); for checking that path elsewhere.
     #[doc(hidden)]
@@ -580,7 +565,7 @@ impl Renderer {
     /// pipeline.
     #[doc(hidden)]
     pub fn try_new_classic(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Renderer, String> {
-        Self::try_create(device, format, None, true).map_err(Into::into)
+        Self::try_create(device, format, true).map_err(Into::into)
     }
 }
 

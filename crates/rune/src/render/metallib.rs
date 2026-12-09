@@ -7,7 +7,7 @@
 //!
 //! On wgpu's backend, other shaders stay on WGSL (Rune's own backend precompiles them too, in
 //! `gpu/metal/builtin.rs`):
-//! - `Renderer::with_springs`, `rune-fx`, and `rune-light` bind runtime-sized `var<storage>`
+//! - `rune-fx` and `rune-light` bind runtime-sized `var<storage>`
 //!   arrays (`_mslBufferSizes`), and `wgpu-hal` 30's `ShaderModuleSource::Passthrough` leaves
 //!   `CompiledShader::sized_bindings` empty.
 //! - `layer_blur` specializes WGSL `override` constants (`MODE`, `ADDITIVE`) per pipeline, which
@@ -82,10 +82,10 @@ pub(super) const fn uber_bind_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
     ]
 }
 
-pub(super) fn uber_pipeline_layout<'a>(layouts: &'a [Option<&'a wgpu::BindGroupLayout>; 2], springs: bool) -> wgpu::PipelineLayoutDescriptor<'a> {
+pub(super) fn uber_pipeline_layout<'a>(layouts: &'a [Option<&'a wgpu::BindGroupLayout>; 1]) -> wgpu::PipelineLayoutDescriptor<'a> {
     wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &layouts[..if springs { 2 } else { 1 }],
+        bind_group_layouts: layouts,
         immediate_size: 0,
     }
 }
@@ -125,8 +125,7 @@ pub(super) const fn abi_hash_of(entries: &[wgpu::BindGroupLayoutEntry]) -> u64 {
 
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
 const fn layout_hash(entries: &[wgpu::BindGroupLayoutEntry], vertex: &wgpu::VertexBufferLayout<'_>, primitive: wgpu::PrimitiveState) -> u64 {
-    // The normal uber pipeline has one group and no immediates; the springs pipeline has a
-    // second group and never uses the precompiled shaders.
+    // The uber pipeline has one bind group and no immediates.
     descriptor_hash(entries, vertex, primitive, 1, 0)
 }
 
@@ -381,8 +380,8 @@ fn uber_msl_with(wgsl_src: &str, bind_entries: &[wgpu::BindGroupLayoutEntry], at
     // Follow HAL's per-stage allocation, using the renderer's actual entries. Fail closed if
     // the shader gains storage/arrays: passthrough cannot provide their sized-binding metadata.
     let resources = |stage: wgpu::ShaderStages| {
-        let groups = [None, None];
-        let layout = uber_pipeline_layout(&groups, false);
+        let groups = [None];
+        let layout = uber_pipeline_layout(&groups);
         assert_eq!(layout.immediate_size, 0, "audit Metal immediate-data mapping before precompiling");
         let mut result = msl::EntryPointResources::default();
         let (mut buffer, mut texture) = (0, 0);

@@ -165,9 +165,8 @@ fn pill(s: &Recorder, _: &mut Cx<Recorder>) -> El {
   `--strip`, `--video`, and `--html` on a deterministic virtual clock; `App::playground` story
   galleries; `scripts/motion-audit` smoothness/snap/hitch checks; `crates/rune-ref` CPU reference
   differential tests ([12](research/12-research-rendering.md), [14](research/14-research-determinism-verification.md),
-  [24](research/24-reference-renderer.md)); zero-cost idle windows; `CpuFirst` instant desktop/web
-  startup ([13](research/13-research-latency-startup.md)); and opt-in GPU spring tracks
-  (`crates/rune-gpu/src/springs.rs`, [17](research/17-research-perf-architecture.md)).
+  [24](research/24-reference-renderer.md)); zero-cost idle windows; and `CpuFirst` instant
+  desktop/web startup ([13](research/13-research-latency-startup.md)).
 - **Target ([09](research/09-agent-native-and-perf-targets.md), [16](research/16-research-agent-generative-ui.md)):**
   live inspector socket over a running window, pixel-to-`file:line` provenance buffer in
   `rune-ref`, deterministic session record/replay files, scene layout/locale fuzzing across window

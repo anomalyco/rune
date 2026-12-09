@@ -1,4 +1,4 @@
-//! GPU adapter selection, backend dispatch, device error logging, analytic GPU springs and
+//! GPU adapter selection, backend dispatch, device error logging and
 //! Rune's native Apple Metal backend. On macOS and iOS, `metal-backend` (on by default) provides
 //! the native Metal backend (`metal`) alongside wgpu's: a Mac app draws with the native one
 //! unless `GpuBackend::Wgpu` or `RUNE_GPU_BACKEND=wgpu` selects wgpu's, and an iOS app draws with
@@ -38,7 +38,6 @@ pub mod present_policy;
 mod query_check;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
-pub mod springs;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod surface_hdr;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
