@@ -1,0 +1,1 @@
+- **macOS display link build fix (`rune`).** Removed the stale `#[cfg(test)]` gate on `LinkEffect::WakeToStop` in `DisplayLink::start` so non-test macOS builds compile cleanly after extracting `rune-present`.
