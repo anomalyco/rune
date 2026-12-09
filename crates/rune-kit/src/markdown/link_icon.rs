@@ -20,7 +20,7 @@ pub static GITHUB: Icon = Icon {
 };
 
 /// What an app draws before an external link: the site's favicon, once it has it.
-pub(super) type FaviconWire = Rc<dyn Fn(&str) -> Option<Pixels>>;
+pub(super) type FaviconWire = (Rc<dyn Fn(&str) -> Option<Pixels>>, std::any::TypeId);
 
 /// The host of an `http` or `https` URL, lowercased, without its user, port or path.
 pub(super) fn link_host(url: &str) -> Option<String> {
@@ -50,7 +50,16 @@ impl Markdown {
     /// globe: the site's favicon, once the app has fetched and decoded it (`None` until then,
     /// and for sites it won't ask). GitHub links keep GitHub's mark.
     pub fn link_favicon(mut self, f: impl Fn(&str) -> Option<Pixels> + 'static) -> Self {
-        self.link_favicon = Some(Rc::new(f));
+        let tid = links::type_id_of(&f);
+        self.link_favicon = Some((Rc::new(f), tid));
+        self
+    }
+    /// Cache key for [`Self::link_favicon`]: pass everything the favicon callback depends on
+    /// beyond the URL (such as a loaded-favicon revision counter) so settled blocks and chunks
+    /// with links stay memoised without re-querying every URL per frame, rebuilding only when
+    /// the key changes.
+    pub fn link_favicon_key(mut self, key: impl Hash) -> Self {
+        self.link_keys.link_favicon = Some(crate::syntax::hash_of(key));
         self
     }
 }
@@ -64,7 +73,7 @@ impl Renderer<'_> {
             if inl.text.get(*a..*b).is_none_or(|t| t.trim().is_empty()) {
                 continue;
             }
-            let icon = match self.link_favicon.as_ref().filter(|_| host != "github.com").and_then(|f| f(url)) {
+            let icon = match self.link_favicon.as_ref().filter(|_| host != "github.com").and_then(|(f, _)| f(url)) {
                 Some(pixels) => InlineIcon::image(pixels).radius(2.0),
                 None => InlineIcon::glyph(if host == "github.com" { &GITHUB } else { &GLOBE }).color(self.s.accent),
             };

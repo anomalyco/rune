@@ -393,7 +393,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     } = r;
     let Markdown {
         src: _, style: _, block_keys: _, highlights, dialect, input_transform: _, reveal, streaming,
-        on_link, on_link_secondary, on_link_hover, link_menu, link_look: _, link_help: _,
+        on_link: _, on_link_secondary: _, on_link_hover: _, link_keys: _, link_menu, link_look: _, link_help: _,
         on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, text_links: _, selectable, copy_source: _,
         scroll_wide, wrap_code: _, wrap_anywhere, tentative: _, highlighter: _,
         #[cfg(feature = "mermaid")]
@@ -405,8 +405,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         trailing_last_line: _, justify, reveal_lines,
     } = *cfg;
     let mut h = PairHasher::new();
-    (s, highlights, reveal.to_bits(), *dialect, [*streaming, *tasks_read_only, *selectable, *scroll_wide, *wrap_anywhere, *link_menu, *justify], reveal_lines.map(f32::to_bits), *missing_image,
-        on_link.as_ref().map(|w| w.1), on_link_secondary.as_ref().map(|w| w.1), on_link_hover.as_ref().map(|w| w.1)).hash(&mut h);
+    (s, highlights, reveal.to_bits(), *dialect, [*streaming, *tasks_read_only, *selectable, *scroll_wide, *wrap_anywhere, *link_menu, *justify], reveal_lines.map(f32::to_bits), *missing_image).hash(&mut h);
     h.finish128()
 }
 
@@ -486,13 +485,6 @@ fn hash_block_map(root: &BlockMap, h: &mut impl Hasher) {
 }
 
 impl Renderer<'_> {
-    pub(super) fn can_memo_links(&self, has_links: bool) -> bool {
-        !has_links
-            || (!self.on_link.as_ref().is_some_and(|w| w.1.is_none())
-                && !self.on_link_secondary.as_ref().is_some_and(|w| w.1.is_none())
-                && !self.on_link_hover.as_ref().is_some_and(|w| w.1.is_none()))
-    }
-
     pub(super) fn can_memo_flags(&self, flags: u8) -> bool {
         if flags & HAS_MATH != 0 { return false; }
         if flags & HAS_CODE != 0
@@ -525,11 +517,12 @@ impl Renderer<'_> {
             }
         }
         if let Some(ring) = &self.link_ring { ring(url).map(|(c, w)| (c, w.to_bits())).hash(h); }
-        if let Some(help) = &self.link_help { help(url).hash(h); }
-        if self.s.link_icon.is_some()
+        if self.link_keys.link_help.is_none() && let Some((help, _)) = &self.link_help { help(url).hash(h); }
+        if self.link_keys.link_favicon.is_none()
+            && self.s.link_icon.is_some()
             && let Some(host) = super::link_icon::link_host(url)
             && host != "github.com"
-            && let Some(fav) = &self.link_favicon
+            && let Some((fav, _)) = &self.link_favicon
         {
             match fav(url) {
                 None => 0u8.hash(h),
@@ -538,16 +531,29 @@ impl Renderer<'_> {
         }
     }
 
+    fn hash_pre_links(&self, links: &[Rc<str>], h: &mut PairHasher) {
+        if links.is_empty() { return; }
+        self.hash_link_keys(h);
+        if self.has_unkeyed_link_url_callbacks() {
+            for url in links { self.hash_link_url(url, h); }
+        }
+    }
+
     pub(super) fn hash_inline_direct(&self, inl: &Inline, h: &mut PairHasher) -> bool {
         if inl.spans.iter().any(|s| matches!(s.2, Style::Math)) { return false; }
         let resolved = self.resolve_links(inl);
-        if !self.can_memo_links(!resolved.links.is_empty()) { return false; }
+        let has_links = !resolved.links.is_empty();
+        if !self.can_memo_links(has_links) { return false; }
         (1u8, &*resolved).hash(h);
         self.hash_emoji(inl, h);
-        let code_ranges = self.code_link_ranges(&resolved);
-        for (a, b, url) in &resolved.links {
-            self.code_link_color_in(*a, *b, &code_ranges, &resolved.links).hash(h);
-            self.hash_link_url(url, h);
+        if has_links {
+            self.hash_link_keys(h);
+            let code_ranges = self.code_link_ranges(&resolved);
+            let per_url = self.has_unkeyed_link_url_callbacks();
+            for (a, b, url) in &resolved.links {
+                self.code_link_color_in(*a, *b, &code_ranges, &resolved.links).hash(h);
+                if per_url { self.hash_link_url(url, h); }
+            }
         }
         true
     }
@@ -625,7 +631,7 @@ impl Renderer<'_> {
                         }
                         #[cfg(feature = "mermaid")]
                         if p.flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(h); }
-                        for url in &p.links { self.hash_link_url(url, h); }
+                        self.hash_pre_links(&p.links, h);
                     }
                     None => if !self.hash_block_direct(b, Some(map), h) { return false; },
                 }
@@ -654,7 +660,7 @@ impl Renderer<'_> {
                         }
                         #[cfg(feature = "mermaid")]
                         if p.flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(h); }
-                        for url in &p.links { self.hash_link_url(url, h); }
+                        self.hash_pre_links(&p.links, h);
                     }
                     None => {
                         item.len().hash(h);
@@ -750,7 +756,7 @@ impl Renderer<'_> {
             Some(p) => {
                 if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return None; }
                 p.digest.hash(&mut h);
-                for url in &p.links { self.hash_link_url(url, &mut h); }
+                self.hash_pre_links(&p.links, &mut h);
             }
             None => {
                 cells.len().hash(&mut h);

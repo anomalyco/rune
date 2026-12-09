@@ -360,7 +360,15 @@ impl Renderer<'_> {
             return Vec::new();
         }
         let Some(prefix) = code.get(..src.coloured) else { return Vec::new() };
-        self.s.syntax.spans(&self.highlighter.highlight(lang, prefix), 0)
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let highlights = if self.streaming && src.open {
+            self.highlighter.highlight_streaming(lang, prefix)
+        } else {
+            self.highlighter.highlight(lang, prefix)
+        };
+        self.s.syntax.spans(&highlights, 0)
     }
 
     /// One row per line, so added and removed lines are tinted edge to edge.

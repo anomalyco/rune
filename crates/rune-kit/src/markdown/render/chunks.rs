@@ -310,13 +310,6 @@ pub(super) fn note_memo_lookup() {
 }
 
 impl Renderer<'_> {
-    fn has_link_url_callbacks(&self) -> bool {
-        self.link_look.is_some()
-            || self.link_ring.is_some()
-            || self.link_help.is_some()
-            || (self.s.link_icon.is_some() && self.link_favicon.is_some())
-    }
-
     fn settled_chunk_digest(
         &self,
         tag: u8,
@@ -340,7 +333,7 @@ impl Renderer<'_> {
             return None;
         }
         let has_link = summary.meta_flags & CHUNK_LINK != 0;
-        if has_link && (self.link_targets.is_some() || self.has_link_url_callbacks()) {
+        if has_link && (self.link_targets.is_some() || self.has_unkeyed_link_url_callbacks()) {
             return None;
         }
         if !self.can_memo_flags(summary.flags) || !self.can_memo_links(has_link) {
@@ -363,6 +356,9 @@ impl Renderer<'_> {
             summary.content_digest,
         )
             .hash(&mut h);
+        if has_link {
+            self.hash_link_keys(&mut h);
+        }
         if summary.flags & memo::HAS_CODE != 0 {
             let keys = self.code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key));
             (self.wrap_code_default(), keys).hash(&mut h);
