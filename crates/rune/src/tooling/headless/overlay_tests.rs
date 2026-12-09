@@ -512,7 +512,7 @@ fn gpu_desktop_overlay_composites_above_window_and_fades_out() {
             .w_full()
             .h_full()
             .fill(RED)
-            .on_press_tx(|h: &mut HandleSlot, _| {
+            .on_press(|h: &mut HandleSlot| {
                 if let Some(ov) = h.as_ref() {
                     ov.fade_out(Duration::from_millis(200));
                 }
