@@ -436,8 +436,9 @@ impl Backend for arboard::Clipboard {
         general_pasteboard().and_then(|pb| macos::read(&pb, all))
     }
     /// Text, HTML, and with `all` an image, files, and (on Windows) advertised MIME formats; RTF
-    /// isn't read here. Windows and Linux images come through arboard as pixels (Windows `PNG` or
-    /// `CF_DIBV5`, Linux `image/png`), encoded as PNG again.
+    /// isn't read here. Windows reads `PNG` verbatim or decodes `CF_DIBV5`/`CF_DIB` directly
+    /// (falling back to arboard only for size-validated legacy bit depths/RLE); Linux reads
+    /// pixels through arboard (`image/png`), encoded as PNG again.
     #[cfg(not(target_os = "macos"))]
     fn content(&mut self, all: bool) -> Option<ClipboardContent> {
         let text = self.text();
@@ -445,7 +446,22 @@ impl Backend for arboard::Clipboard {
         let html = super::windows::win32::read_html().or_else(|| self.get().html().ok());
         #[cfg(not(target_os = "windows"))]
         let html = self.get().html().ok();
-        #[cfg(any(target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android")))))]
+        #[cfg(target_os = "windows")]
+        let image = if all {
+            match super::windows::win32::read_image() {
+                super::windows::win32::ImageRead::Image(img) => Some(img),
+                super::windows::win32::ImageRead::Unsupported => self.get_image().ok().and_then(|i| {
+                    u32::try_from(i.width)
+                        .ok()
+                        .zip(u32::try_from(i.height).ok())
+                        .and_then(|(w, h)| ClipboardImage::from_rgba(w, h, &i.bytes))
+                }),
+                super::windows::win32::ImageRead::None => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(all(unix, not(any(target_os = "ios", target_os = "android"))))]
         let image = all.then(|| self.get_image().ok()).flatten()
             .and_then(|i| u32::try_from(i.width).ok().zip(u32::try_from(i.height).ok()).and_then(|(w, h)| ClipboardImage::from_rgba(w, h, &i.bytes)));
         #[cfg(not(any(target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android"))))))]

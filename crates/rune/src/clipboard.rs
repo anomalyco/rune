@@ -45,6 +45,8 @@ pub(crate) mod watch;
 mod write;
 #[cfg(any(target_os = "windows", test))]
 mod windows;
+#[cfg(test)]
+mod windows_tests;
 #[cfg(any(x11, test))]
 mod x11;
 #[cfg(target_os = "macos")]
