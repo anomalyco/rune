@@ -608,3 +608,120 @@ mod windows_roundtrip {
         drop(rebound);
     }
 }
+
+#[test]
+fn hello_payload_advertises_rune_version_and_rev() {
+    use super::protocol::hello_result;
+    use super::{RUNE_BUILD_REV, RUNE_PKG_VERSION};
+
+    let hello = hello_result(Some("main"), vec![], 1);
+    assert_eq!(hello["runeVersion"], RUNE_PKG_VERSION);
+    if RUNE_BUILD_REV.is_empty() {
+        assert!(hello["runeRev"].is_null());
+    } else {
+        assert_eq!(hello["runeRev"], RUNE_BUILD_REV);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_long_socket_path_bind_connect_stale_replace_and_cleanup() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::protocol::{Method, hello_result};
+    use super::transport::InspectServer;
+    use super::unix::{bind_unix_listener, connect_unix_stream};
+
+    let root = std::env::temp_dir().join(format!(
+        "rune-insp-long-{}",
+        std::process::id()
+    ));
+    let deep_dir = root
+        .join("nested-checkout-alpha")
+        .join("workspace-deep-nesting-gamma")
+        .join("target")
+        .join("verify-long-unix-socket-server")
+        .join("scratch")
+        .join("runtime-beta");
+    std::fs::create_dir_all(&deep_dir).expect("create deep dir");
+    let long_sock = deep_dir.join("inspect.sock");
+    assert!(
+        long_sock.as_os_str().len() > 120,
+        "expected >120-byte socket path, got {} bytes",
+        long_sock.as_os_str().len()
+    );
+    std::fs::remove_file(&long_sock).ok();
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_bg = Arc::clone(&wakes);
+    let server = InspectServer::bind(
+        &long_sock,
+        true,
+        Arc::new(move || {
+            wakes_bg.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .expect("bind >120-byte inspect socket");
+
+    let mode = std::fs::symlink_metadata(&long_sock)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "long-path socket must be owner-only 0600");
+
+    // Duplicate live bind on the same long path must fail.
+    assert!(InspectServer::bind(&long_sock, true, Arc::new(|| {})).is_err());
+
+    // Roundtrip `hello` over the >120-byte socket path.
+    let sock_clone = long_sock.clone();
+    let client = std::thread::spawn(move || {
+        let mut s = connect_unix_stream(&sock_clone).expect("connect >120-byte socket");
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"hello\"}\n")
+            .unwrap();
+        let mut resp = String::new();
+        BufReader::new(s).read_line(&mut resp).unwrap();
+        serde_json::from_str::<Value>(&resp).unwrap()
+    });
+
+    let deadline = crate::time::now() + Duration::from_secs(3);
+    let incoming = loop {
+        if let Some(req) = server.try_recv() {
+            break req;
+        }
+        assert!(crate::time::now() < deadline, "timed out waiting for hello");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(matches!(incoming.request.method, Method::Hello));
+    incoming.reply.send_ok(hello_result(Some("main"), vec![], 1));
+
+    let resp = client.join().unwrap();
+    assert_eq!(resp["id"], 7);
+    assert_eq!(resp["result"]["protocol"], super::PROTOCOL_NAME);
+    assert_eq!(resp["result"]["runeVersion"], super::RUNE_PKG_VERSION);
+
+    // Dropping server unblocks accept thread over the long path and unlinks the socket.
+    drop(server);
+    assert!(!long_sock.exists(), "long-path socket must be removed on drop");
+
+    // Stale socket at a >120-byte path is detected and replaced cleanly.
+    {
+        let _stale = bind_unix_listener(&long_sock).expect("bind stale long socket");
+    }
+    assert!(long_sock.exists());
+    let server2 = InspectServer::bind(&long_sock, true, Arc::new(|| {}))
+        .expect("replace stale long-path socket");
+    drop(server2);
+    assert!(!long_sock.exists());
+
+    // Regular file at a >120-byte path is refused.
+    std::fs::write(&long_sock, b"keep").unwrap();
+    assert!(InspectServer::bind(&long_sock, true, Arc::new(|| {})).is_err());
+    assert_eq!(std::fs::read(&long_sock).unwrap(), b"keep");
+
+    std::fs::remove_dir_all(&root).ok();
+}
