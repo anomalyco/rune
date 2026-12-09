@@ -1,0 +1,1 @@
+- Fixed macOS clipboard image pasting for JPEG-, HEIC-, and GIF-only pasteboards via ImageIO, applying EXIF orientation so rotated photos paste upright, checking pixel dimensions before decoding, and sharing the same ImageIO conversion for dropped TIFF files (Fixes #5016).
