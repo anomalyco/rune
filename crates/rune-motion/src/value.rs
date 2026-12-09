@@ -273,10 +273,6 @@ pub struct Color {
     pub a: f32,
 }
 
-/// Explicit name for [`Color`], clarifying that RGB channels hold encoded sRGB rather than linear
-/// light.
-pub type SrgbColor = Color;
-
 impl Color {
     pub const TRANSPARENT: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
     pub const BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -364,13 +360,13 @@ pub fn premul_oklab_lanes(lab: [f32; 3], alpha: f32) -> [f32; 4] {
 }
 
 /// Un-premultiplies four animation lanes `[L·α, a·α, b·α, α]` into straight OKLab `[L, a, b]` and
-/// clamped straight alpha (`0.0..=1.0`), returning `None` when `α <= 1e-6`.
+/// clamped straight alpha (`0.0..=1.0`), returning `None` when `α` is non-finite or `<= 1e-6`.
 ///
 /// Divides by the raw alpha lane rather than the clamped alpha so spring overshoot above `1.0`
 /// recovers the original lightness and chroma instead of brightening the colour.
 #[inline]
 pub fn unpremul_oklab_lanes([pl, pa, pb, raw_alpha]: [f32; 4]) -> Option<([f32; 3], f32)> {
-    if raw_alpha <= PREMUL_ALPHA_EPS {
+    if !raw_alpha.is_finite() || raw_alpha <= PREMUL_ALPHA_EPS {
         return None;
     }
     Some(([pl / raw_alpha, pa / raw_alpha, pb / raw_alpha], raw_alpha.clamp(0.0, 1.0)))
@@ -550,16 +546,15 @@ mod tests {
     #[test]
     fn premul_oklab_lanes_handle_encoded_srgb_alpha_zero_and_overshoot() {
         assert_eq!(core::mem::size_of::<Color>(), 16);
-        assert_eq!(core::mem::size_of::<SrgbColor>(), 16);
 
         // Encoded mid-gray 0.5 decodes to ~0.214 linear before OKLab conversion.
-        let mid: SrgbColor = Color::rgba(0.5, 0.5, 0.5, 1.0);
+        let mid = Color::rgba(0.5, 0.5, 0.5, 1.0);
         let lin_mid = srgb_decode(0.5);
         assert!((lin_mid - 0.214_041_14).abs() < 1e-6);
         assert_eq!(mid.to_oklab().map(f32::to_bits), linear_to_oklab(lin_mid, lin_mid, lin_mid).map(f32::to_bits));
 
-        // Zero / sub-epsilon / negative alpha collapses to transparent.
-        for a in [-0.5_f32, -0.0, 0.0, 1e-7, 1e-6] {
+        // Zero / sub-epsilon / negative / non-finite alpha collapses to transparent.
+        for a in [-0.5_f32, -0.0, 0.0, 1e-7, 1e-6, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(unpremul_oklab_lanes([0.5, 0.1, -0.1, a]), None);
             assert_eq!(Color::read_lanes(&[0.5, 0.1, -0.1, a]), Color::TRANSPARENT);
         }

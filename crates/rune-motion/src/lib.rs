@@ -142,7 +142,6 @@ pub use value::Corners;
 pub use value::MAX_LANES;
 pub use value::Rect;
 pub use value::Sides;
-pub use value::SrgbColor;
 pub use value::Transform;
 pub use value::Vec2;
 pub use value::linear_to_oklab;

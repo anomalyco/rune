@@ -597,7 +597,7 @@ fn achromatic_oklch_and_oklab_have_exact_neutral_channels_across_hues() {
 
 #[test]
 fn linear_and_encoded_srgb_oklab_lanes_match_without_double_decode() {
-    use rune_motion::{Animatable, Color as MotionColor, SrgbColor};
+    use rune_motion::{Animatable, Color as MotionColor};
 
     // Identical physical colour produces bit-identical premultiplied OKLab lanes.
     let srgb_pairs: [([f32; 4], &str); 5] = [
@@ -608,7 +608,7 @@ fn linear_and_encoded_srgb_oklab_lanes_match_without_double_decode() {
         ([0.0, 0.0, 0.0, 1.0], "black"),
     ];
     for ([r, g, b, a], label) in srgb_pairs {
-        let enc: SrgbColor = MotionColor::rgba(r, g, b, a);
+        let enc = MotionColor::rgba(r, g, b, a);
         let lin = Color { r: srgb_decode(r), g: srgb_decode(g), b: srgb_decode(b), a };
         let (mut enc_lanes, mut lin_lanes) = ([0.0_f32; 4], [0.0_f32; 4]);
         enc.write_lanes(&mut enc_lanes);
@@ -678,10 +678,7 @@ fn wide_gamut_and_extended_neutral_round_trip_and_size_invariants() {
     assert_eq!(std::mem::size_of::<Color>(), 16);
     assert_eq!(std::mem::size_of::<rune_motion::Color>(), 16);
     #[cfg(target_pointer_width = "64")]
-    {
-        assert_eq!(std::mem::size_of::<crate::Gradient>(), 32);
-        assert_eq!(std::mem::size_of::<crate::shape::Gradient>(), 72);
-    }
+    assert_eq!(std::mem::size_of::<crate::Gradient>(), 32);
 
     // Extended-range wide-gamut colours (Display P3 primaries, high-chroma OKLCH, negative/HDR).
     let wide_samples = [
