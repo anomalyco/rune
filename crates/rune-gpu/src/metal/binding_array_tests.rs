@@ -152,6 +152,7 @@ fn clear_pass<'a>(enc: &'a mut wgpu::CommandEncoder, view: &'a wgpu::TextureView
 }
 
 const GRID_64_WGSL: &str = r#"
+enable wgpu_binding_array;
 @group(0) @binding(0) var textures: binding_array<texture_2d<f32>, 64>;
 @group(0) @binding(1) var samp: sampler;
 
@@ -344,6 +345,7 @@ fn sampler_array_and_vertex_fragment_shared_texture_array_match_wgpu() {
     }
     let wgpu = wgpu_metal_adapter();
     let wgsl = r#"
+        enable wgpu_binding_array;
         @group(0) @binding(0) var texs: binding_array<texture_2d<f32>, 2>;
         @group(0) @binding(1) var samps: binding_array<sampler, 2>;
         struct VsOut {
@@ -476,6 +478,7 @@ fn compute_texture_storage_texture_and_buffer_binding_arrays_match_wgpu() {
     }
     let wgpu = wgpu_metal_adapter();
     let wgsl = r#"
+        enable wgpu_binding_array;
         struct DynBuf {
             values: array<u32>,
         }
@@ -703,6 +706,7 @@ fn lazy_init_and_foreign_owner_retention_work_for_texture_binding_arrays() {
     let foreign_view = foreign_tex.create_view(&Default::default());
 
     let wgsl = r#"
+        enable wgpu_binding_array;
         @group(0) @binding(0) var texs: binding_array<texture_2d<f32>, 2>;
         @group(0) @binding(1) var<storage, read_write> out: vec4<f32>;
         @compute @workgroup_size(1) fn main() {
@@ -849,7 +853,7 @@ fn binding_array_validation_and_oom_report_into_error_scopes_without_panicking()
     let unbounded = dev.create_shader_module(ShaderModuleDescriptor {
         label: None,
         source: ShaderSource::Wgsl(
-            "@group(0) @binding(0) var t: binding_array<texture_2d<f32>>; @compute @workgroup_size(1) fn main() { let _c = textureLoad(t[0], vec2<i32>(0, 0), 0); }".into(),
+            "enable wgpu_binding_array; @group(0) @binding(0) var t: binding_array<texture_2d<f32>>; @compute @workgroup_size(1) fn main() { let _c = textureLoad(t[0], vec2<i32>(0, 0), 0); }".into(),
         ),
     });
     let s = dev.push_error_scope(ErrorFilter::Validation);
@@ -882,7 +886,7 @@ fn binding_array_validation_and_oom_report_into_error_scopes_without_panicking()
     let arr_cs = dev.create_shader_module(ShaderModuleDescriptor {
         label: None,
         source: ShaderSource::Wgsl(
-            "@group(0) @binding(0) var t: binding_array<texture_2d<f32>, 2>; @compute @workgroup_size(1) fn main() { let _c = textureLoad(t[0], vec2<i32>(0, 0), 0); }".into(),
+            "enable wgpu_binding_array; @group(0) @binding(0) var t: binding_array<texture_2d<f32>, 2>; @compute @workgroup_size(1) fn main() { let _c = textureLoad(t[0], vec2<i32>(0, 0), 0); }".into(),
         ),
     });
     let internal = dev.push_error_scope(ErrorFilter::Internal);
