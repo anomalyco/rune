@@ -132,21 +132,12 @@ impl MetalComputePass {
     }
 
     pub(super) fn begin(rec: Arc<Mutex<Rec>>, desc: &wgpu::ComputePassDescriptor<'_>) -> Self {
-        let valid_ts = desc.timestamp_writes.as_ref().is_none_or(|ts| ts.query_set.as_custom::<query::QuerySet>().expect("a Metal query set").raw.0.is_some());
-        if !valid_ts { return Self::new(rec, None, Keep::default()) }
         let shared = rec.lock().shared_arc();
         let d = MTLComputePassDescriptor::new();
         let mut keep = shared.keep_list();
-        if let Some(ts) = &desc.timestamp_writes {
-            let set = ts.query_set.as_custom::<query::QuerySet>().expect("a Metal query set").raw.clone();
-            // SAFETY: attachment 0 exists on every descriptor; the indices are within the query set, as wgpu validated.
-            unsafe {
-                let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
-                attachment.setSampleBuffer(set.0.as_deref());
-                attachment.setStartOfEncoderSampleIndex(query::index(ts.beginning_of_pass_write_index));
-                attachment.setEndOfEncoderSampleIndex(query::index(ts.end_of_pass_write_index));
-            }
-            keep.push(set);
+        if !query::attach_compute_timestamps(&shared, &d, &mut keep, desc.timestamp_writes.as_ref()) {
+            shared.recycle(keep);
+            return Self::new(rec, None, Keep::default());
         }
         let open = {
             let mut guard = rec.lock();
@@ -286,7 +277,9 @@ impl ComputePassInterface for MetalComputePass {
     fn insert_debug_marker(&mut self, _: &str) {}
     fn push_debug_group(&mut self, _: &str) {}
     fn pop_debug_group(&mut self) {}
-    fn write_timestamp(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "timestamps inside passes") }
+    fn write_timestamp(&mut self, set: &DispatchQuerySet, query_index: u32) {
+        query::encode_compute_pass_timestamp(&self.rec, self.raw.as_deref(), &mut self.keep, set, query_index);
+    }
     fn begin_pipeline_statistics_query(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
     fn end_pipeline_statistics_query(&mut self) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
     fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {

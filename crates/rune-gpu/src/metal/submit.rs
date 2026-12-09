@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
+    MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
     MTLComputePassDescriptor, MTLDrawable, MTLEvent, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLSharedEvent,
 };
 use objc2_quartz_core::CAMetalDrawable;
@@ -198,6 +198,16 @@ impl Shared {
         #[cfg(test)]
         if self.take_fault(super::device::fault::BLIT_ENCODER) { return None }
         autoreleasepool(|_| cb.blitCommandEncoder())
+    }
+
+    pub(super) fn blit_encoder_with_descriptor(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        d: &MTLBlitPassDescriptor,
+    ) -> Option<Obj<dyn MTLBlitCommandEncoder>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::BLIT_ENCODER) { return None }
+        autoreleasepool(|_| cb.blitCommandEncoderWithDescriptor(d))
     }
 
     pub(super) fn clear_encoder(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>, d: &MTLRenderPassDescriptor) -> Option<Obj<dyn MTLRenderCommandEncoder>> {
@@ -717,7 +727,7 @@ impl QueueInterface for MetalQueue {
         self.0.retire();
         last
     }
-    fn get_timestamp_period(&self) -> f32 { 1.0 }
+    fn get_timestamp_period(&self) -> f32 { self.0.timestamp_period }
     fn on_submitted_work_done(&self, callback: BoxSubmittedWorkDoneCallback) { self.0.after(Callback::Done(callback)) }
     fn compact_blas(&self, _: &DispatchBlas) -> (Option<u64>, DispatchBlas) { super::unsupported!("ray tracing") }
     fn present(&self, detail: &DispatchSurfaceOutputDetail) {

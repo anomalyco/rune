@@ -440,13 +440,13 @@ fn query_set_failures_report_into_error_scopes() {
         sh.set_faults(fault::COUNTER_BUFFER_OOM);
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let oom_set = device.create_query_set(&desc);
-        assert!(oom_set.as_custom::<super::query::QuerySet>().unwrap().raw.0.is_none());
+        assert!(!oom_set.as_custom::<super::query::QuerySet>().unwrap().raw.is_valid());
         assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
 
         sh.set_faults(fault::COUNTER_BUFFER_INVALID);
         let val = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let bad_set = device.create_query_set(&desc);
-        assert!(bad_set.as_custom::<super::query::QuerySet>().unwrap().raw.0.is_none());
+        assert!(!bad_set.as_custom::<super::query::QuerySet>().unwrap().raw.is_valid());
         assert!(matches!(pollster::block_on(val.pop()), Some(wgpu::Error::Validation { .. })));
     }
     assert!(lost.lock().unwrap().is_empty());

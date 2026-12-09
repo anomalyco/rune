@@ -23,8 +23,11 @@
 //! CAMetalLayer through `gpu::with_layer`. Video planes from CoreVideo wrap as textures
 //! (`texture_from_raw`) whose owner the bind groups and command buffers using them keep.
 //! Pipeline caches (`PIPELINE_CACHE`) keep pipelines' GPU code in an `MTLBinaryArchive` (`cache`).
-//! Compute passes (including indirect dispatches), timestamps at pass boundaries
-//! (`TIMESTAMP_QUERY`), immediates (`IMMEDIATES`, set as inline vertex and fragment bytes,
+//! Compute passes (including indirect dispatches), occlusion queries (`QueryType::Occlusion`),
+//! pass-boundary and between-pass timestamps (`TIMESTAMP_QUERY`,
+//! `TIMESTAMP_QUERY_INSIDE_ENCODERS`, and `TIMESTAMP_QUERY_INSIDE_PASSES` when hardware supports
+//! draw/dispatch boundary sampling), `mach_absolute_time` presentation timestamps, immediates
+//! (`IMMEDIATES`, set as inline vertex and fragment bytes,
 //! up to Metal's 4 KB), and per-device capability-gated `FLOAT32_FILTERABLE`,
 //! `RG11B10UFLOAT_RENDERABLE`, `SHADER_F16`, and BC/ETC2/ASTC compressed textures (`crate::features`, `format`) are as wgpu-hal's. New textures read as zero, as wgpu promises. A
 //! pipeline without a layout derives one from its shaders, as wgpu-core does (`derive`).
@@ -72,6 +75,8 @@ mod mipmap_tests;
 mod pass;
 mod pipeline;
 mod query;
+#[cfg(all(test, target_os = "macos"))]
+mod query_tests;
 mod resource;
 mod shader;
 #[cfg(test)]
@@ -408,6 +413,6 @@ impl AdapterInterface for MetalAdapter {
         };
         crate::features::texture_format_features(format, self.features, samples)
     }
-    fn get_presentation_timestamp(&self) -> wgpu::PresentationTimestamp { wgpu::PresentationTimestamp(0) }
+    fn get_presentation_timestamp(&self) -> wgpu::PresentationTimestamp { query::presentation_timestamp() }
     fn cooperative_matrix_properties(&self) -> Vec<wgpu::wgt::CooperativeMatrixProperties> { Vec::new() }
 }

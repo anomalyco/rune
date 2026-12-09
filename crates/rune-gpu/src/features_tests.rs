@@ -5,7 +5,9 @@ use super::{
     max_color_attachments, metal_features, pack_block_rows, supports_float32_filterable,
     supports_rg11b10ufloat_renderable, supports_shader_f16, supports_texture_compression_astc,
     supports_texture_compression_astc_hdr, supports_texture_compression_astc_sliced_3d,
-    supports_texture_compression_bc, supports_texture_compression_etc2, texture_format_features,
+    supports_texture_compression_bc, supports_texture_compression_etc2,
+    supports_timestamp_query_inside_encoders, supports_timestamp_query_inside_passes,
+    texture_format_features,
     validate_compressed_texture,
 };
 
@@ -121,6 +123,9 @@ fn desc_2d(
 fn metal_features_constant_includes_baseline_float_f16_and_compression_features() {
     assert!(METAL_FEATURES.contains(BASELINE));
     assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY));
+    assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS));
+    assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES));
+    assert!(!METAL_FEATURES.contains(wgpu::Features::PIPELINE_STATISTICS_QUERY));
     assert!(METAL_FEATURES.contains(ALL_THREE));
     assert!(METAL_FEATURES.contains(ALL_COMPRESSION));
     assert_eq!(SHADER_F16_MIN_MSL, (2, 3));
@@ -130,6 +135,10 @@ fn metal_features_constant_includes_baseline_float_f16_and_compression_features(
 fn apple_silicon_m3_and_m4_macos_offer_all_features_including_compression() {
     let m3_max = MetalCapabilities {
         timestamp_query: true,
+        timestamp_at_blit_boundary: false,
+        timestamp_at_draw_boundary: false,
+        timestamp_at_dispatch_boundary: false,
+        statistic_counter_set: false,
         apple1: true,
         apple2: true,
         apple3: true,
@@ -142,7 +151,10 @@ fn apple_silicon_m3_and_m4_macos_offer_all_features_including_compression() {
         msl_version: (4, 0),
     };
     let offered = metal_features(m3_max);
-    assert_eq!(offered, METAL_FEATURES);
+    let apple_silicon_expected = METAL_FEATURES - wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+    assert_eq!(offered, apple_silicon_expected);
+    assert!(supports_timestamp_query_inside_encoders(m3_max));
+    assert!(!supports_timestamp_query_inside_passes(m3_max));
     assert!(supports_float32_filterable(m3_max));
     assert!(supports_rg11b10ufloat_renderable(m3_max));
     assert!(supports_shader_f16(m3_max));
@@ -157,6 +169,10 @@ fn apple_silicon_m3_and_m4_macos_offer_all_features_including_compression() {
 fn apple_silicon_m1_and_m2_macos_and_capture_proxy_offer_all_features() {
     let m1 = MetalCapabilities {
         timestamp_query: true,
+        timestamp_at_blit_boundary: false,
+        timestamp_at_draw_boundary: false,
+        timestamp_at_dispatch_boundary: false,
+        statistic_counter_set: false,
         apple1: true,
         apple2: true,
         apple3: true,
@@ -168,7 +184,8 @@ fn apple_silicon_m1_and_m2_macos_and_capture_proxy_offer_all_features() {
         bc_texture_compression: Some(true),
         msl_version: (3, 2),
     };
-    assert_eq!(metal_features(m1), METAL_FEATURES);
+    let expected = METAL_FEATURES - wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+    assert_eq!(metal_features(m1), expected);
 
     // Under CaptureMTLDevice the proxy may not declare `supports32BitFloatFiltering` or
     // `supportsBCTextureCompression`; `Mac2` guarantees both per Metal Feature Set Tables.
@@ -177,7 +194,7 @@ fn apple_silicon_m1_and_m2_macos_and_capture_proxy_offer_all_features() {
         bc_texture_compression: None,
         ..m1
     };
-    assert_eq!(metal_features(capture_proxy), METAL_FEATURES);
+    assert_eq!(metal_features(capture_proxy), expected);
 }
 
 #[test]
@@ -187,6 +204,10 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
     // A17 Pro / A18 (Apple9) without Mac2 or BC: offers ETC2, ASTC, ASTC HDR, ASTC 3D, not BC.
     let a17 = MetalCapabilities {
         timestamp_query: true,
+        timestamp_at_blit_boundary: false,
+        timestamp_at_draw_boundary: false,
+        timestamp_at_dispatch_boundary: false,
+        statistic_counter_set: false,
         apple1: true,
         apple2: true,
         apple3: true,
@@ -211,6 +232,10 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
     // A14-A16 (Apple7/Apple8) on iOS: lacks 32-bit float filtering & BC, has ETC2 + ASTC HDR/3D.
     let a15 = MetalCapabilities {
         timestamp_query: true,
+        timestamp_at_blit_boundary: false,
+        timestamp_at_draw_boundary: false,
+        timestamp_at_dispatch_boundary: false,
+        statistic_counter_set: false,
         apple1: true,
         apple2: true,
         apple3: true,
@@ -246,6 +271,10 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
     // A8 (Apple2): supports ETC2 and ASTC LDR, lacks ASTC 3D (Apple3+), ASTC HDR, BC, RG11, f32 filter.
     let a8 = MetalCapabilities {
         timestamp_query: false,
+        timestamp_at_blit_boundary: false,
+        timestamp_at_draw_boundary: false,
+        timestamp_at_dispatch_boundary: false,
+        statistic_counter_set: false,
         apple1: true,
         apple2: true,
         apple3: false,
@@ -283,6 +312,10 @@ fn intel_amd_and_legacy_mac_gpus_never_falsely_advertise_unsupported_features() 
     // Modern Intel/AMD Mac2 GPU: supports BC (and BC 3D), never ETC2 or ASTC.
     let intel_mac2 = MetalCapabilities {
         timestamp_query: true,
+        timestamp_at_blit_boundary: true,
+        timestamp_at_draw_boundary: true,
+        timestamp_at_dispatch_boundary: true,
+        statistic_counter_set: true,
         apple1: false,
         apple2: false,
         apple3: false,
@@ -332,6 +365,10 @@ fn paravirtual_gpu_and_low_msl_version_gating() {
 
     let pv_no_filter = MetalCapabilities {
         timestamp_query: false,
+        timestamp_at_blit_boundary: false,
+        timestamp_at_draw_boundary: false,
+        timestamp_at_dispatch_boundary: false,
+        statistic_counter_set: false,
         apple1: true,
         apple2: true,
         apple3: true,
@@ -857,4 +894,45 @@ fn max_color_attachments_and_bytes_per_sample_match_metal_gpu_families() {
 
     let metal3_only = MetalCapabilities { metal3: true, ..empty };
     assert_eq!(max_color_attachments(metal3_only), 8);
+}
+
+#[test]
+fn timestamp_and_pipeline_statistics_features_gate_by_counter_sampling_caps() {
+    use wgpu::Features as F;
+    let ts_all = F::TIMESTAMP_QUERY | F::TIMESTAMP_QUERY_INSIDE_ENCODERS | F::TIMESTAMP_QUERY_INSIDE_PASSES;
+
+    // Missing stage-boundary timestamp set disables all timestamp features even if other bits set.
+    let no_stage = MetalCapabilities {
+        timestamp_query: false,
+        timestamp_at_blit_boundary: true,
+        timestamp_at_draw_boundary: true,
+        timestamp_at_dispatch_boundary: true,
+        statistic_counter_set: true,
+        ..MetalCapabilities::default()
+    };
+    assert!(!metal_features(no_stage).intersects(ts_all | F::PIPELINE_STATISTICS_QUERY));
+
+    // Apple Silicon: stage-boundary only -> TIMESTAMP_QUERY + TIMESTAMP_QUERY_INSIDE_ENCODERS.
+    let stage_only = MetalCapabilities { timestamp_query: true, ..MetalCapabilities::default() };
+    let sf = metal_features(stage_only);
+    assert!(sf.contains(F::TIMESTAMP_QUERY | F::TIMESTAMP_QUERY_INSIDE_ENCODERS));
+    assert!(!sf.intersects(F::TIMESTAMP_QUERY_INSIDE_PASSES | F::PIPELINE_STATISTICS_QUERY));
+
+    // Draw without dispatch (or vice versa) must NOT advertise TIMESTAMP_QUERY_INSIDE_PASSES.
+    let draw_only = MetalCapabilities { timestamp_at_draw_boundary: true, ..stage_only };
+    let dispatch_only = MetalCapabilities { timestamp_at_dispatch_boundary: true, ..stage_only };
+    assert!(!metal_features(draw_only).contains(F::TIMESTAMP_QUERY_INSIDE_PASSES));
+    assert!(!metal_features(dispatch_only).contains(F::TIMESTAMP_QUERY_INSIDE_PASSES));
+
+    // Full desktop AMD/Intel boundary sampling unlocks INSIDE_PASSES, never PIPELINE_STATISTICS.
+    let full = MetalCapabilities {
+        timestamp_at_blit_boundary: true,
+        timestamp_at_draw_boundary: true,
+        timestamp_at_dispatch_boundary: true,
+        statistic_counter_set: true,
+        ..stage_only
+    };
+    let ff = metal_features(full);
+    assert!(ff.contains(ts_all));
+    assert!(!ff.contains(F::PIPELINE_STATISTICS_QUERY));
 }

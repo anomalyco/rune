@@ -44,6 +44,8 @@ pub(super) mod fault {
     pub(crate) const CLEAR_ENCODER: u32 = 1 << 12;
     pub(crate) const RENDER_ENCODER: u32 = 1 << 13;
     pub(crate) const COMPUTE_ENCODER: u32 = 1 << 14;
+    pub(crate) const OCCLUSION_BUFFER: u32 = 1 << 15;
+    pub(crate) const TIMESTAMP_SCRATCH: u32 = 1 << 16;
 }
 
 /// The device, its one queue, the event every command buffer signals on completion, and the
@@ -63,8 +65,12 @@ pub(crate) struct Shared {
     shared_textures: AtomicBool,
     /// Active per-device color render target limit (`<= 8` on `Apple2+`/`Mac2`/`Metal3`, `<= 4` on `Apple1`).
     pub(super) max_color_attachments: usize,
-    /// Features enabled when this device was requested (used by blit mipgen capability checks).
+    /// Features enabled when this device was requested (used by blit mipgen and query checks).
     pub(super) device_features: wgpu::Features,
+    /// Hardware counter-sampling points probed from `device`.
+    pub(super) counter_caps: super::query::CounterCaps,
+    /// Nanoseconds per timestamp counter tick (`83.333` on Intel Macs, `1.0` elsewhere).
+    pub(super) timestamp_period: f32,
     pub(super) state: Mutex<State>,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
@@ -77,6 +83,8 @@ pub(crate) struct Shared {
     pub(super) recording: AtomicUsize,
     /// What new textures are zeroed from, made with the first.
     pub(super) zeros: OnceLock<Zeros>,
+    /// Tiny scratch buffer touched by stage-boundary blit timestamp passes on Apple Silicon.
+    timestamp_scratch: OnceLock<Arc<super::query::TimestampScratch>>,
     /// Default depth-stencil state (compare `Always`, writes off, stencil off), bound when
     /// resetting a render pass instead of passing `nil` to `setDepthStencilState:`.
     default_depth_stencil: OnceLock<Obj<dyn MTLDepthStencilState>>,
@@ -249,6 +257,26 @@ impl Shared {
         self.zeros.get()
     }
 
+    /// Tiny shared scratch buffer written inside stage-boundary blit timestamp passes so Apple
+    /// Silicon does not elide an empty blit encoder. Reports `OutOfMemory` and returns `None` if
+    /// allocation fails, retrying on later calls.
+    pub(super) fn timestamp_scratch(&self) -> Option<Arc<super::query::TimestampScratch>> {
+        if let Some(scratch) = self.timestamp_scratch.get() {
+            return Some(Arc::clone(scratch));
+        }
+        let Some(scratch) = super::query::TimestampScratch::new(self) else {
+            self.report(
+                wgpu::ErrorFilter::OutOfMemory,
+                "Metal could not create timestamp scratch buffer".to_owned(),
+            );
+            return None;
+        };
+        if let Err(other) = self.timestamp_scratch.set(Arc::new(scratch)) {
+            drop(other);
+        }
+        self.timestamp_scratch.get().map(Arc::clone)
+    }
+
     /// Current MSL `(major, minor)` version used for runtime WGSL-to-MSL compilation.
     pub(super) fn msl_lang(&self) -> (u8, u8) {
         crate::msl_version::decode_msl_version(self.msl.load(Ordering::Relaxed))
@@ -341,8 +369,13 @@ pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::Meta
     let raw = &**device;
     let float32_filtering = probe_float32_filtering(raw);
     let bc_texture_compression = probe_bc_texture_compression(raw);
+    let counter = super::query::probe_counter_caps(raw);
     crate::features::MetalCapabilities {
-        timestamp_query: super::query::supported(device),
+        timestamp_query: counter.timestamp_stage,
+        timestamp_at_blit_boundary: counter.blit_boundary,
+        timestamp_at_draw_boundary: counter.draw_boundary,
+        timestamp_at_dispatch_boundary: counter.dispatch_boundary,
+        statistic_counter_set: counter.statistic_set,
         apple1: raw.supportsFamily(MTLGPUFamily::Apple1),
         apple2: raw.supportsFamily(MTLGPUFamily::Apple2),
         apple3: raw.supportsFamily(MTLGPUFamily::Apple3),
@@ -379,10 +412,19 @@ pub(super) fn new(
         queue.setLabel(Some(&NSString::from_str("rune metal queue")));
         event.setLabel(Some(&NSString::from_str("rune metal event")));
     }
+    let device_name = device.name().to_string();
+    let timestamp_period = crate::query_check::timestamp_period_for_device(&device_name);
     let shared_textures = AtomicBool::new(crate::shared_texture::device_supports_shared_textures(
         caps.apple1,
-        &device.name().to_string(),
+        &device_name,
     ));
+    let counter_caps = super::query::CounterCaps {
+        timestamp_stage: caps.timestamp_query,
+        blit_boundary: caps.timestamp_at_blit_boundary,
+        draw_boundary: caps.timestamp_at_draw_boundary,
+        dispatch_boundary: caps.timestamp_at_dispatch_boundary,
+        statistic_set: caps.statistic_counter_set,
+    };
     let hw_max_color = crate::features::max_color_attachments(caps);
     let max_color_attachments = desc.required_limits.max_color_attachments.min(hw_max_color);
     let msl = AtomicU16::new(crate::msl_version::encode_msl_version(caps.msl_version));
@@ -394,6 +436,8 @@ pub(super) fn new(
         shared_textures,
         max_color_attachments: max_color_attachments as usize,
         device_features: desc.required_features,
+        counter_caps,
+        timestamp_period,
         state: Mutex::new(State::default()),
         buffers: Arc::default(),
         bind_groups: Arc::default(),
@@ -401,6 +445,7 @@ pub(super) fn new(
         render_pipelines: Arc::default(),
         recording: AtomicUsize::new(0),
         zeros: OnceLock::new(),
+        timestamp_scratch: OnceLock::new(),
         default_depth_stencil: OnceLock::new(),
         builtin: OnceLock::new(),
         lost: Mutex::new(Lost::default()),

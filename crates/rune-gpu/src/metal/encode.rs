@@ -701,11 +701,13 @@ impl CommandEncoderInterface for MetalEncoder {
     fn insert_debug_marker(&self, _: &str) {}
     fn push_debug_group(&self, _: &str) {}
     fn pop_debug_group(&self) {}
-    fn write_timestamp(&self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "timestamps between passes") }
+    fn write_timestamp(&self, set: &DispatchQuerySet, query_index: u32) {
+        super::query::encode_write_timestamp(self, set, query_index);
+    }
     fn resolve_query_set(&self, set: &DispatchQuerySet, first: u32, count: u32, destination: &DispatchBuffer, offset: wgpu::BufferAddress) {
-        let set = set.as_custom::<QuerySet>().expect("a Metal query set");
+        let Some(set) = set.as_custom::<QuerySet>() else { return };
         let destination = buffer(destination);
-        if set.raw.0.is_none() || !destination.store.is_valid() { return }
+        if !set.raw.is_valid() || !destination.store.is_valid() { return }
         let side = BufferSide { size: destination.store.size(), usage: destination.usage };
         if let Err(err) = check_resolve_query_set(set.count, first, count, side, offset) {
             return refuse(&self.rec, "resolve_query_set", "resolve", err);
@@ -714,11 +716,8 @@ impl CommandEncoderInterface for MetalEncoder {
         let set = set.raw.clone();
         let Some(dst) = destination.store.gpu_write() else { return };
         self.with_rec(|rec| {
-            let Some(sample_buf) = &set.0 else { return };
             let Some(blit) = rec.blit() else { return };
-            // SAFETY: `check_resolve_query_set` bounded the range by the set and its bytes by the
-            // destination.
-            unsafe { blit.resolveCounters_inRange_destinationBuffer_destinationOffset(sample_buf, NSRange::new(first as usize, count as usize), &dst.raw, offset as usize) };
+            super::query::resolve_on_blit(blit, &set, first, count, &dst.raw, offset);
             rec.keep([set as _, dst as _]);
         });
     }
