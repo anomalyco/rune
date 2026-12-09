@@ -15,7 +15,8 @@ use super::frame::{
 use super::geom::PresentRect;
 use super::machine::PresentState;
 use super::patch::{PatchApplyError, ScenePatch, SceneSnapshot};
-use super::query::{HitOutcome, HitQuery};
+use super::query::{HitOutcome, HitQuery, HitRejectReason, HitTimestampTrust};
+use super::registry::TargetRegistry;
 use super::types::{DeviceGeneration, FrameId, ResourceFence, SurfaceGeneration};
 
 /// Synchronous single-thread presenter sharing identical state transitions with native
@@ -188,6 +189,14 @@ impl InlinePresenter {
         self.engine.hit_test(query)
     }
 
+    pub(crate) fn select_frame_for_query(
+        &self,
+        query: &HitQuery,
+    ) -> Result<(Arc<PresentedFrame>, HitTimestampTrust, &TargetRegistry), HitRejectReason> {
+        let (frame, trust) = self.engine.history().select_frame_for_query(query)?;
+        Ok((frame, trust, self.engine.targets()))
+    }
+
     /// Next required wake timestamp in seconds, or `None` when settled (zero idle wakeups).
     #[inline]
     pub fn next_wake_time(&self) -> Option<f64> {
@@ -243,8 +252,26 @@ impl InlinePresenter {
         self.engine.drain_feedback()
     }
 
+    /// `true` when un-drained released GPU resource fences spilled past `4,096` into overflow.
+    #[inline]
+    pub fn has_fence_backpressure(&self) -> bool {
+        self.engine.released_fences().has_backpressure()
+    }
+
+    /// Number of pending released GPU resource fence tokens across primary and overflow buffers.
+    #[inline]
+    pub fn pending_released_fence_count(&self) -> usize {
+        self.engine.released_fences().pending_len()
+    }
+
+    /// Drains all unpinned released resource fences losslessly (primary + overflow).
     pub fn drain_released_fences(&mut self) -> Vec<ResourceFence> {
         self.engine.drain_released_fences()
+    }
+
+    /// Drains up to `max_count` unpinned released resource fences without discarding the rest.
+    pub fn drain_released_fences_batch(&mut self, max_count: usize) -> Vec<ResourceFence> {
+        self.engine.drain_released_fences_batch(max_count)
     }
 
     pub fn snapshot_at(&self, next_seq: u64, now_s: f64) -> SceneSnapshot {

@@ -42,6 +42,7 @@ impl Host {
         }
         drop(w.surface.take());
         self.frame_presented.reset();
+        self.note_retained_present_device_lost();
         self.recover_wake.disconnect();
         let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
             drop(renderer);

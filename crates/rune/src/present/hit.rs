@@ -363,6 +363,43 @@ impl PresentedFrameRing {
     }
 
     /// Resolves `query` against the frame actually shown to the user at `query.event_time_s`.
+    /// Selects the exact eligible [`PresentedFrame`] and timestamp trust for `query` using the
+    /// same rules as [`Self::hit_test`], without running target iteration.
+    pub(crate) fn select_frame_for_query(
+        &self,
+        query: &HitQuery,
+    ) -> Result<(Arc<PresentedFrame>, HitTimestampTrust), HitRejectReason> {
+        if !query.point.x.is_finite()
+            || !query.point.y.is_finite()
+            || !query.event_time_s.is_finite()
+        {
+            return Err(HitRejectReason::InvalidInput);
+        }
+        if let Some(expected) = query.expected_device_gen
+            && expected != self.current_device_gen
+        {
+            return Err(HitRejectReason::StaleDeviceGeneration {
+                expected,
+                actual: self.current_device_gen,
+            });
+        }
+        if let Some(expected) = query.expected_surface_gen
+            && expected != self.current_surface_gen
+        {
+            return Err(HitRejectReason::StaleSurfaceGeneration {
+                expected,
+                actual: self.current_surface_gen,
+            });
+        }
+        let slot = self.select_slot(query)?;
+        let trust = if slot.is_confirmed() {
+            HitTimestampTrust::Confirmed
+        } else {
+            HitTimestampTrust::Predicted
+        };
+        Ok((Arc::clone(&slot.frame), trust))
+    }
+
     pub fn hit_test(&self, query: &HitQuery, targets: &TargetRegistry) -> HitOutcome {
         if !query.point.x.is_finite()
             || !query.point.y.is_finite()
@@ -632,11 +669,13 @@ impl PresentedFrameRing {
             if t > query.event_time_s {
                 continue;
             }
+            // Prefer the newest eligible FrameId so an earlier frame with a late host target
+            // deadline can never mask a newer eligible frame while idle or unconfirmed.
             let better = |cur: Option<&RingSlot>| match cur {
                 None => true,
                 Some(prev) => {
-                    let pt = prev.display_time_s();
-                    t > pt || (t == pt && slot.frame.frame_id > prev.frame.frame_id)
+                    slot.frame.frame_id > prev.frame.frame_id
+                        || (slot.frame.frame_id == prev.frame.frame_id && t > prev.display_time_s())
                 }
             };
             match slot.status {

@@ -332,6 +332,7 @@ pub(crate) struct CommitCorrectionOutcome {
     pub(crate) accepted: bool,
     pub(crate) clamped_edges: ClampedEdges,
     pub(crate) emit_report: bool,
+    pub(crate) velocity: Vec2,
 }
 
 /// Scroll offset, decay momentum, [`PopulatedRange`] clamp, epoch fence, and cumulative delta
@@ -429,13 +430,16 @@ impl ScrollTrack {
     }
 
     /// Applies an interactive scroll delta strictly clamped to [`PopulatedRange`].
+    ///
+    /// Returns `(moved, clamped_edges)` where `moved` includes any momentum advancement sampled up
+    /// to `now_s` before applying `delta` so cumulative `ScrollReport` delivery never misses motion.
     pub(crate) fn apply_delta(
         &mut self,
         delta: Vec2,
         now_s: f64,
         viewport: Vec2,
     ) -> (bool, ClampedEdges) {
-        let _ = self.sample(now_s, viewport);
+        let pre = self.sample(now_s, viewport);
         let d = sanitize_vec2(delta);
         if d.x != 0.0 {
             self.momentum_x = AxisMomentum::Rest;
@@ -452,21 +456,25 @@ impl ScrollTrack {
         self.presenter_delta_total[0] += actual_dx;
         self.presenter_delta_total[1] += actual_dy;
         self.last_clamped = edges;
-        (actual_dx.abs() > 0.0 || actual_dy.abs() > 0.0, edges)
+        (
+            pre.moved || actual_dx.abs() > 0.0 || actual_dy.abs() > 0.0,
+            pre.clamped_edges.union(edges),
+        )
     }
 
     /// Starts exponential scroll momentum from the current clamped offset.
     ///
     /// Velocity pushing past an already-reached populated boundary is immediately zeroed so
     /// the presenter never schedules useless wakeups pinned against an edge.
+    /// Returns pre-sample movement, clamped edges, and post-clamp impulse velocity.
     pub(crate) fn start_momentum(
         &mut self,
         velocity: Vec2,
         decay: Option<Decay>,
         now_s: f64,
         viewport: Vec2,
-    ) -> ClampedEdges {
-        let _ = self.sample(now_s, viewport);
+    ) -> (bool, ClampedEdges, Vec2) {
+        let pre = self.sample(now_s, viewport);
         if let Some(d) = decay {
             self.decay = d;
         }
@@ -498,7 +506,7 @@ impl ScrollTrack {
         self.momentum_x = AxisMomentum::start(self.offset.x, vx, self.decay, now_s);
         self.momentum_y = AxisMomentum::start(self.offset.y, vy, self.decay, now_s);
         self.last_clamped = edges;
-        edges
+        (pre.moved, pre.clamped_edges.union(edges), Vec2::new(vx, vy))
     }
 
     /// Cancels active momentum on both axes after sampling up to `now_s`, returning the final
@@ -570,9 +578,10 @@ impl ScrollTrack {
                         accepted: false,
                         clamped_edges: ClampedEdges::NONE,
                         emit_report: false,
+                        velocity: Vec2::ZERO,
                     };
                 }
-                let _ = self.sample(now_s, viewport);
+                let pre = self.sample(now_s, viewport);
                 self.last_acked_seq = correction.acked_seq;
 
                 let ack_x = if correction.acked_presenter_delta[0].is_finite() {
@@ -613,10 +622,24 @@ impl ScrollTrack {
                 } else {
                     self.momentum_y.shift_origin(shift_y);
                 }
+                let reported_edges = pre.clamped_edges.union(edges);
+                let vel = Vec2::new(
+                    if edges.left() || edges.right() {
+                        0.0
+                    } else {
+                        pre.velocity.x
+                    },
+                    if edges.top() || edges.bottom() {
+                        0.0
+                    } else {
+                        pre.velocity.y
+                    },
+                );
                 CommitCorrectionOutcome {
                     accepted: true,
-                    clamped_edges: edges,
-                    emit_report: edges.is_any(),
+                    clamped_edges: reported_edges,
+                    emit_report: pre.moved || reported_edges.is_any(),
+                    velocity: vel,
                 }
             }
             ScrollCommitMode::AuthoritativeJump => {
@@ -625,6 +648,7 @@ impl ScrollTrack {
                         accepted: false,
                         clamped_edges: ClampedEdges::NONE,
                         emit_report: false,
+                        velocity: Vec2::ZERO,
                     };
                 }
                 self.momentum_x = AxisMomentum::Rest;
@@ -639,6 +663,7 @@ impl ScrollTrack {
                     accepted: true,
                     clamped_edges: edges,
                     emit_report: true,
+                    velocity: Vec2::ZERO,
                 }
             }
         }

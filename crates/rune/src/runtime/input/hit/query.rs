@@ -26,7 +26,7 @@ impl RuntimeCore {
     /// Node `i`'s edges as drawn this frame (points, x0 y0 x1 y1), or its layout box before
     /// it draws.
     pub(in crate::runtime) fn drawn_edges(&self, i: usize) -> [f32; 4] {
-        self.paint.drawn.get(i).map_or_else(|| self.target_box_in_window(i), |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
+        self.offset_rect_for_presented(i, self.paint.drawn.get(i).map_or_else(|| self.target_box_in_window(i), |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]]))
     }
 
     /// Window point (x, y) as node `i`'s handlers see it.
@@ -55,7 +55,7 @@ impl RuntimeCore {
         };
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
         if self.paint.turn_scratch.is_empty() {
-            return [(x - d[0]) / k, (y - d[1]) / k];
+            let [ox, oy] = self.presented_origin_for(i, d[0], d[1]); return [(x - ox) / k, (y - oy) / k];
         }
         let (b, ux, uy) = self.unturned_box_and_point(i, x, y);
         [(ux - b[0]) / k, (uy - b[1]) / k]

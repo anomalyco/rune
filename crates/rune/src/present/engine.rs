@@ -11,8 +11,8 @@ use std::sync::Arc;
 use crate::machine::{Attempt, Seq};
 
 use super::feedback::{
-    MAX_FEEDBACK_QUEUE, MAX_RELEASED_FENCES, PresenterFeedback, drain_fences_with_hysteresis,
-    push_feedback_bounded, push_released_fences_bounded,
+    MAX_FEEDBACK_QUEUE, MAX_RELEASED_FENCES, PresenterFeedback, ReleasedFenceQueue,
+    push_feedback_bounded,
 };
 use super::frame::{PresentCadenceStats, PresentedFrame, PresenterConfig};
 use super::geom::PresentRect;
@@ -23,7 +23,6 @@ use super::machine::{PresentEffect, PresentEvent, PresentState, step_present};
 use super::patch::{PatchApplyError, ScenePatch, SceneSnapshot};
 use super::query::{HitOutcome, HitQuery};
 use super::registry::FenceTracker;
-#[cfg(not(target_arch = "wasm32"))]
 use super::registry::TargetRegistry;
 use super::scene::CommittedScene;
 use super::types::{DeviceGeneration, FrameId, ResourceFence, SurfaceGeneration};
@@ -47,7 +46,7 @@ pub(crate) struct PresenterEngine {
     next_target_present_s: Option<f64>,
     stats: PresentCadenceStats,
     feedback: VecDeque<PresenterFeedback>,
-    released_fences: Vec<ResourceFence>,
+    released_fences: ReleasedFenceQueue,
 }
 
 impl PresenterEngine {
@@ -82,7 +81,7 @@ impl PresenterEngine {
             next_target_present_s: None,
             stats: PresentCadenceStats::default(),
             feedback: VecDeque::new(),
-            released_fences: Vec::new(),
+            released_fences: ReleasedFenceQueue::default(),
         }
     }
 
@@ -208,6 +207,10 @@ impl PresenterEngine {
 
     pub(crate) fn hit_test(&self, query: &HitQuery) -> HitOutcome {
         self.history.hit_test(query, self.scene.targets())
+    }
+
+    pub(crate) fn targets(&self) -> &TargetRegistry {
+        self.scene.targets()
     }
 
     /// Clamps incoming timestamps monotonically to `>= last_sample_time_s`.
@@ -616,10 +619,26 @@ impl PresenterEngine {
         out
     }
 
-    /// Returns only fences whose current reference count is strictly `0`.
+    #[inline]
+    pub(crate) fn released_fences(&self) -> &ReleasedFenceQueue {
+        &self.released_fences
+    }
+
+    /// Returns all released fences whose current reference count is strictly `0` without loss.
     pub(crate) fn drain_released_fences(&mut self) -> Vec<ResourceFence> {
         let fences_ref = &self.fences;
-        drain_fences_with_hysteresis(&mut self.released_fences, |f| fences_ref.ref_count(f) == 0)
+        self.released_fences
+            .drain_all(|f| fences_ref.ref_count(f) == 0)
+    }
+
+    /// Secondary bounded drain returning up to `max_count` unpinned released fence tokens.
+    pub(crate) fn drain_released_fences_batch(&mut self, max_count: usize) -> Vec<ResourceFence> {
+        let fences_ref = &self.fences;
+        self.released_fences.drain_batch(
+            max_count,
+            |f| fences_ref.ref_count(f) == 0,
+            MAX_RELEASED_FENCES,
+        )
     }
 
     fn settle_if_frame_stationary(&mut self, frame: &PresentedFrame, now_s: f64, interval_s: f64) {
@@ -771,6 +790,10 @@ impl PresenterEngine {
     }
 
     fn record_released_fences(&mut self, released: Vec<ResourceFence>) {
-        push_released_fences_bounded(&mut self.released_fences, released, MAX_RELEASED_FENCES);
+        let fences_ref = &self.fences;
+        self.released_fences
+            .push_filtering(released, MAX_RELEASED_FENCES, |f| {
+                fences_ref.ref_count(f) == 0
+            });
     }
 }

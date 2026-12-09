@@ -392,9 +392,7 @@ impl CommittedScene {
             PropertyUpdate::SetPopulatedRange { populated, .. } => {
                 if let Some(scroll) = &mut layer.scroll {
                     let (moved, edges) = scroll.set_populated(populated, viewport);
-                    if edges.is_any() {
-                        out.scroll_clamps = out.scroll_clamps.saturating_add(1);
-                    }
+                    out.scroll_clamps = out.scroll_clamps.saturating_add(u64::from(edges.is_any()));
                     if moved || edges.is_any() {
                         out.scroll_reports
                             .push(scroll.make_report(layer.id, Vec2::ZERO));
@@ -418,9 +416,7 @@ impl CommittedScene {
                 }
                 if let Some(scroll) = &mut layer.scroll {
                     let (moved, edges) = scroll.apply_delta(delta, now_s, viewport);
-                    if edges.is_any() {
-                        out.scroll_clamps = out.scroll_clamps.saturating_add(1);
-                    }
+                    out.scroll_clamps = out.scroll_clamps.saturating_add(u64::from(edges.is_any()));
                     if moved || edges.is_any() {
                         out.scroll_reports
                             .push(scroll.make_report(layer.id, Vec2::ZERO));
@@ -430,13 +426,14 @@ impl CommittedScene {
             PropertyUpdate::ScrollImpulse {
                 velocity, decay, ..
             } => {
-                if layer.pinned_for_composition {
-                    return;
-                }
-                if let Some(scroll) = &mut layer.scroll {
-                    let edges = scroll.start_momentum(velocity, decay, now_s, viewport);
-                    if edges.is_any() {
-                        out.scroll_clamps = out.scroll_clamps.saturating_add(1);
+                if !layer.pinned_for_composition
+                    && let Some(scroll) = &mut layer.scroll
+                {
+                    let (moved, edges, vel) =
+                        scroll.start_momentum(velocity, decay, now_s, viewport);
+                    out.scroll_clamps = out.scroll_clamps.saturating_add(u64::from(edges.is_any()));
+                    if moved {
+                        out.scroll_reports.push(scroll.make_report(layer.id, vel));
                     }
                 }
             }
@@ -463,12 +460,12 @@ impl CommittedScene {
                         e
                     });
                     if res.accepted {
-                        if res.clamped_edges.is_any() {
-                            out.scroll_clamps = out.scroll_clamps.saturating_add(1);
-                        }
+                        out.scroll_clamps = out
+                            .scroll_clamps
+                            .saturating_add(u64::from(res.clamped_edges.is_any()));
                         if res.emit_report {
                             out.scroll_reports
-                                .push(scroll.make_report(layer.id, Vec2::ZERO));
+                                .push(scroll.make_report(layer.id, res.velocity));
                         }
                     }
                 }

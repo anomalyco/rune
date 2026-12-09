@@ -75,6 +75,7 @@ impl RuntimeCore {
     }
 
     pub(super) fn loop_step_with_check(&mut self, dt: f64, check: bool) -> Result<Vec<u32>, &'static str> {
+        if self.paint.has_active_retained_layers() { return Err("retained present"); }
         // Checked on the virtual clock (headless), the step is due where the frame will be.
         let virtual_check = check && self.wall_start.is_none();
         let wall = if virtual_check { self.clock + dt } else { self.now_clock() };

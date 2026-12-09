@@ -90,7 +90,7 @@ impl paint_state::PaintState {
         // Exiting descendants are appended to storage. Bring them back into their subtree
         // only when isolation requires it; the ordinary painter stream stays byte-identical.
         // Matched flights paint last (see `update_layer_paint_order`).
-        ((flying || tree.has_sticky || tree.has_raise || tree.has_paint_order || !self.lifted_anchors.is_empty()) && !self.layer_paint_order.is_empty()) || self.layer_paint_order.windows(2).any(|pair| {
+        ((flying || tree.has_sticky || tree.has_raise || tree.has_paint_order || tree.has_retained_layer || !self.lifted_anchors.is_empty()) && !self.layer_paint_order.is_empty()) || self.layer_paint_order.windows(2).any(|pair| {
             let n = &tree.nodes[pair[0]];
             tree.nodes[pair[1]].parent() == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.group_opacity.is_some() || n.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.affine.is_some() || vc.mask.is_some() || vc.rotate_y != 0.0) || n.group_fade() || n.collapsing()
                 || n.vis.layer_opacity < 1.0 || fades(n.looping.as_deref().copied())
@@ -127,6 +127,9 @@ impl paint_state::PaintState {
                 sink.nodes, sink.instances, sink.surfaces, sink.marks, sink.track_marks, sink.text,
                 sink.commit_gen, ac, start, surface_start, sink.glyph_count,
             );
+        } else if self.retained_drained_after(start) {
+            sink.instances.push(Instance::end_layer());
+            if let Some(&mark) = sink.marks.get(start) { sink.marks.push(mark); }
         } else {
             self.end_paint_layer(sink.nodes, sink.instances, sink.surfaces, sink.marks, start, surface_start);
         }
@@ -273,6 +276,19 @@ impl RuntimeCore {
         glyph_count: &mut usize,
     ) {
         if self.paint.is_snapshot() { self.snapshot_close_layers(to_parent); return; }
+        if self.retained_capture_exits(to_parent) {
+            let depth = self.retained_capture_layer_depth();
+            let mut inner_sink = LayerSink {
+                nodes: &self.tree.nodes, instances: &mut self.instances, surfaces: &mut self.surfaces,
+                marks: &mut self.marks, track_marks: self.track_marks, text: &mut self.text,
+                commit_gen: self.commit.commit_gen(), layers, active_cache, glyph_count,
+            };
+            while inner_sink.layers.len() > depth {
+                let (_, start, surface_start) = inner_sink.layers.pop().unwrap();
+                self.paint.close_one_layer(&mut inner_sink, start, surface_start);
+            }
+            self.close_open_retained_capture();
+        }
         let mut sink = LayerSink {
             nodes: &self.tree.nodes,
             instances: &mut self.instances,

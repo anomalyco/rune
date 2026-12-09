@@ -1,0 +1,607 @@
+//! Snapshot and minimal incremental `ScenePatch` commit diffing for [`PresentBridge`].
+
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::Ordering;
+
+use rune_motion::Vec2;
+use rustc_hash::FxHashMap;
+
+use super::{CapturedLayer, CommittedLayerMeta, Executor, PresentBridge};
+use crate::present::content::{RetainedLayerContent, RetainedLayerSpec, RetainedTargetBinding};
+use crate::present::feedback::{MAX_FEEDBACK_QUEUE, PresenterFeedback, push_feedback_bounded};
+use crate::present::frame::PresentedFrame;
+use crate::present::geom::PresentRect;
+use crate::present::patch::{
+    FallbackRejection, PatchApplyError, PropertyUpdate, ScenePatch, SceneSnapshot, StructuralOp,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::present::threaded::SubmitError;
+use crate::present::types::{
+    FallbackReason, HitRegion, LayerTraits, RetainedLayerDesc, RetainedLayerId, ScrollConfig,
+    TargetGeneration, TargetId, sanitize_scale,
+};
+
+impl PresentBridge {
+    /// Commits the current paint pass's captured eligible & fallback layers into the presenter via
+    /// either an authoritative [`SceneSnapshot`] or a minimal incremental [`ScenePatch`].
+    pub(crate) fn commit_captures(
+        &mut self,
+        viewport: PresentRect,
+        dpi_scale: f32,
+        now_s: f64,
+    ) -> Option<Arc<PresentedFrame>> {
+        let scale = sanitize_scale(dpi_scale);
+        let captures = core::mem::take(&mut self.frame_captures);
+        let want_threaded = captures.iter().any(|c| match c {
+            CapturedLayer::Eligible { spec, .. } => spec.prefer_threaded,
+            CapturedLayer::Fallback { .. } => false,
+        });
+        if !captures.is_empty() {
+            self.ensure_executor_mode(want_threaded);
+        }
+
+        let viewport_changed =
+            self.viewport != viewport || self.dpi_scale.to_bits() != scale.to_bits();
+        self.viewport = viewport;
+        self.dpi_scale = scale;
+
+        // Swap old live contents into `prev_contents` for next-frame `Arc<[Instance]>` reuse.
+        self.prev_contents.clear();
+        for old in self.contents.drain(..) {
+            self.prev_contents.insert(old.layer_id, old);
+        }
+
+        let mut eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)> = Vec::new();
+        let mut fallbacks: Vec<(RetainedLayerId, LayerTraits, FallbackReason)> = Vec::new();
+        for cap in captures {
+            match cap {
+                CapturedLayer::Eligible { spec, content } => eligible.push((spec, content)),
+                CapturedLayer::Fallback { id, traits, reason } => {
+                    fallbacks.push((id, traits, reason));
+                }
+            }
+        }
+
+        // Preserve any prior `prev_contents` entry for fast lookup, updating `self.contents` & mask.
+        let mut mask = 0u32;
+        let mut next_order = Vec::with_capacity(eligible.len());
+        for (_, content) in &eligible {
+            mask |= content.glyph_pages_mask;
+            next_order.push(content.layer_id);
+        }
+        self.glyph_pages = mask;
+
+        if self.executor_needs_snapshot() {
+            self.needs_snapshot = true;
+        }
+
+        let emitted = if self.needs_snapshot {
+            self.commit_as_snapshot(eligible, fallbacks, viewport, scale, now_s)
+        } else {
+            self.commit_as_patch(
+                eligible,
+                fallbacks,
+                viewport,
+                scale,
+                viewport_changed,
+                now_s,
+            )
+        };
+        self.committed_order = next_order;
+        self.built_this_frame = true;
+        self.update_gauge();
+        emitted
+    }
+
+    fn executor_needs_snapshot(&self) -> bool {
+        match &self.executor {
+            Executor::Inline(p) => p.state().needs_snapshot(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Executor::Threaded(t) => t.state().needs_snapshot(),
+        }
+    }
+
+    fn build_hit_regions(targets: &[RetainedTargetBinding]) -> Vec<HitRegion> {
+        targets
+            .iter()
+            .map(|t| HitRegion::new(t.target, t.generation, t.local_rect))
+            .collect()
+    }
+
+    fn make_layer_desc(
+        spec: &RetainedLayerSpec,
+        content: &RetainedLayerContent,
+        generation: TargetGeneration,
+        hit_regions: Vec<HitRegion>,
+    ) -> RetainedLayerDesc {
+        let mut desc =
+            RetainedLayerDesc::new(spec.id, generation, content.base_bounds, content.base_clip)
+                .with_content_id(content.key.0)
+                .with_translation(spec.translation)
+                .with_opacity(spec.opacity)
+                .with_force_isolated(spec.force_isolated)
+                .with_pinned_for_composition(spec.pinned_for_composition)
+                .with_hit_regions(hit_regions)
+                .with_traits(LayerTraits::SUPPORTED_2D);
+        if let Some(scroll) = spec.scroll {
+            desc = desc.with_scroll(scroll);
+        }
+        for &fence in &spec.resource_fences {
+            desc = desc.with_resource_fence(fence);
+        }
+        desc
+    }
+
+    fn commit_as_snapshot(
+        &mut self,
+        eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)>,
+        fallbacks: Vec<(RetainedLayerId, LayerTraits, FallbackReason)>,
+        viewport: PresentRect,
+        dpi_scale: f32,
+        now_s: f64,
+    ) -> Option<Arc<PresentedFrame>> {
+        self.scene_gen = self.scene_gen.next();
+        let mut descs = Vec::with_capacity(eligible.len());
+        let mut next_committed = FxHashMap::default();
+        let mut pending_impulses: Vec<(RetainedLayerId, Vec2)> = Vec::new();
+
+        for (spec, content) in eligible {
+            let prev = self.committed.get(&spec.id);
+            let generation = match prev {
+                Some(m) => m.generation,
+                None => self.layer_generation_for(spec.id, false),
+            };
+            let hit_regions = Self::build_hit_regions(&content.targets);
+            let desc = Self::make_layer_desc(&spec, &content, generation, hit_regions.clone());
+            descs.push(desc);
+            if let Some((seq, vel)) = spec.scroll_impulse
+                && prev.and_then(|m| m.last_scroll_impulse_seq) != Some(seq)
+                && spec.scroll.is_some()
+            {
+                pending_impulses.push((spec.id, vel));
+            }
+            next_committed.insert(
+                spec.id,
+                CommittedLayerMeta {
+                    generation,
+                    content_key: content.key,
+                    content_hash: content.content_hash,
+                    base_bounds: content.base_bounds,
+                    base_clip: content.base_clip,
+                    translation: spec.translation,
+                    opacity: spec.opacity,
+                    force_isolated: spec.force_isolated,
+                    pinned_for_composition: spec.pinned_for_composition,
+                    populated: spec.scroll.map(|s| s.populated),
+                    has_scroll: spec.scroll.is_some(),
+                    last_scroll_impulse_seq: spec.scroll_impulse.map(|(s, _)| s),
+                    resource_fences: spec.resource_fences,
+                    hit_regions,
+                },
+            );
+            self.contents.push(content);
+        }
+
+        // Record removed layers' generations so recycled IDs cannot alias stale events.
+        let removed_ids: Vec<RetainedLayerId> = self
+            .committed
+            .keys()
+            .copied()
+            .filter(|id| !next_committed.contains_key(id))
+            .collect();
+        for id in removed_ids {
+            if let Some(old) = self.committed.get(&id) {
+                let targets: Vec<TargetId> = old.hit_regions.iter().map(|r| r.target).collect();
+                for tid in targets {
+                    self.bump_target_generation(tid);
+                }
+            }
+            let _ = self.layer_generation_for(id, true);
+        }
+        self.committed = next_committed;
+
+        for (id, _traits, reason) in fallbacks {
+            push_feedback_bounded(
+                &mut self.local_feedback,
+                PresenterFeedback::LayerFallback(FallbackRejection { layer: id, reason }),
+                MAX_FEEDBACK_QUEUE,
+            );
+        }
+
+        let snap = SceneSnapshot::new(
+            self.scene_gen,
+            self.surface_gen,
+            self.device_gen,
+            self.next_seq,
+            viewport,
+            dpi_scale,
+            descs,
+        );
+        self.needs_snapshot = false;
+        let frame = self.submit_snapshot_inner(snap, now_s);
+        if !pending_impulses.is_empty() {
+            let mut patch = self.begin_patch();
+            for (id, velocity) in pending_impulses {
+                patch = patch.with_property(PropertyUpdate::ScrollImpulse {
+                    id,
+                    velocity,
+                    decay: None,
+                });
+            }
+            if let Some(f) = self.submit_patch_inner(patch, now_s) {
+                return Some(f);
+            }
+        }
+        frame
+    }
+
+    fn commit_as_patch(
+        &mut self,
+        eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)>,
+        fallbacks: Vec<(RetainedLayerId, LayerTraits, FallbackReason)>,
+        viewport: PresentRect,
+        dpi_scale: f32,
+        viewport_changed: bool,
+        now_s: f64,
+    ) -> Option<Arc<PresentedFrame>> {
+        let mut ops_added = false;
+        let mut patch = ScenePatch::new(
+            self.next_seq,
+            self.scene_gen.next(),
+            self.surface_gen,
+            self.device_gen,
+        );
+
+        if viewport_changed {
+            patch = patch.with_structural(StructuralOp::SetViewport {
+                viewport,
+                dpi_scale,
+            });
+            ops_added = true;
+        }
+
+        // Route any previously-retained layer that gained an excluded trait through
+        // `StructuralOp::Insert` carrying `traits` so the presenter removes the stale layer and
+        // emits `PresenterFeedback::LayerFallback` cleanly (no double-draw!).
+        let mut handled_removed: Vec<RetainedLayerId> = Vec::new();
+        for (id, traits, reason) in fallbacks {
+            if let Some(old) = self.committed.remove(&id) {
+                for r in &old.hit_regions {
+                    self.bump_target_generation(r.target);
+                }
+                let generation = self.layer_generation_for(id, true);
+                let desc = RetainedLayerDesc::new(id, generation, old.base_bounds, old.base_clip)
+                    .with_traits(traits);
+                patch = patch.with_structural(StructuralOp::Insert {
+                    layer: Box::new(desc),
+                    index: None,
+                });
+                handled_removed.push(id);
+                ops_added = true;
+            } else {
+                push_feedback_bounded(
+                    &mut self.local_feedback,
+                    PresenterFeedback::LayerFallback(FallbackRejection { layer: id, reason }),
+                    MAX_FEEDBACK_QUEUE,
+                );
+            }
+        }
+
+        // Remove retained layers that disappeared from the view.
+        let live_ids: Vec<RetainedLayerId> = eligible.iter().map(|(s, _)| s.id).collect();
+        let gone: Vec<RetainedLayerId> = self
+            .committed
+            .keys()
+            .copied()
+            .filter(|id| !live_ids.contains(id) && !handled_removed.contains(id))
+            .collect();
+        for id in gone {
+            if let Some(old) = self.committed.remove(&id) {
+                for r in &old.hit_regions {
+                    self.bump_target_generation(r.target);
+                }
+            }
+            let _ = self.layer_generation_for(id, true);
+            patch = patch.with_structural(StructuralOp::Remove { id });
+            ops_added = true;
+        }
+
+        // Insert new layers or emit minimal property/content diffs for existing layers.
+        for (idx, (spec, content)) in eligible.into_iter().enumerate() {
+            let hit_regions = Self::build_hit_regions(&content.targets);
+            let existing = self.committed.get(&spec.id).cloned();
+            let needs_reinsert = match &existing {
+                None => true,
+                Some(old) => {
+                    old.base_bounds != content.base_bounds
+                        || old.base_clip != content.base_clip
+                        || old.force_isolated != spec.force_isolated
+                        || old.has_scroll != spec.scroll.is_some()
+                }
+            };
+            if needs_reinsert {
+                let bump = existing.is_some();
+                let generation = self.layer_generation_for(spec.id, bump);
+                let desc = Self::make_layer_desc(&spec, &content, generation, hit_regions.clone());
+                patch = patch.with_structural(StructuralOp::Insert {
+                    layer: Box::new(desc),
+                    index: Some(idx),
+                });
+                if let Some((seq, velocity)) = spec.scroll_impulse
+                    && existing.as_ref().and_then(|m| m.last_scroll_impulse_seq) != Some(seq)
+                    && spec.scroll.is_some()
+                {
+                    patch = patch.with_property(PropertyUpdate::ScrollImpulse {
+                        id: spec.id,
+                        velocity,
+                        decay: None,
+                    });
+                }
+                self.committed.insert(
+                    spec.id,
+                    CommittedLayerMeta {
+                        generation,
+                        content_key: content.key,
+                        content_hash: content.content_hash,
+                        base_bounds: content.base_bounds,
+                        base_clip: content.base_clip,
+                        translation: spec.translation,
+                        opacity: spec.opacity,
+                        force_isolated: spec.force_isolated,
+                        pinned_for_composition: spec.pinned_for_composition,
+                        populated: spec.scroll.map(|s| s.populated),
+                        has_scroll: spec.scroll.is_some(),
+                        last_scroll_impulse_seq: spec.scroll_impulse.map(|(s, _)| s),
+                        resource_fences: spec.resource_fences,
+                        hit_regions,
+                    },
+                );
+                ops_added = true;
+            } else if let Some(mut meta) = existing {
+                if meta.content_hash != content.content_hash || meta.content_key != content.key {
+                    patch = patch.with_structural(StructuralOp::MarkContentDirty {
+                        id: spec.id,
+                        content_id: Some(content.key.0),
+                    });
+                    meta.content_hash = content.content_hash;
+                    meta.content_key = content.key;
+                    ops_added = true;
+                }
+                if meta.resource_fences != spec.resource_fences {
+                    patch = patch.with_structural(StructuralOp::UpdateResourceFences {
+                        id: spec.id,
+                        fences: spec.resource_fences.clone(),
+                    });
+                    meta.resource_fences = spec.resource_fences;
+                    ops_added = true;
+                }
+                if meta.hit_regions != hit_regions {
+                    let generation = self.layer_generation_for(spec.id, true);
+                    patch = patch.with_structural(StructuralOp::ReplaceHitRegions {
+                        id: spec.id,
+                        generation,
+                        hit_regions: hit_regions.clone(),
+                    });
+                    meta.generation = generation;
+                    meta.hit_regions = hit_regions;
+                    ops_added = true;
+                }
+                if meta.translation.x.to_bits() != spec.translation.x.to_bits()
+                    || meta.translation.y.to_bits() != spec.translation.y.to_bits()
+                {
+                    patch = patch.with_property(PropertyUpdate::SetTranslation {
+                        id: spec.id,
+                        target: spec.translation,
+                        spring: spec.translation_spring,
+                    });
+                    meta.translation = spec.translation;
+                    ops_added = true;
+                }
+                if meta.opacity.to_bits() != spec.opacity.to_bits() {
+                    patch = patch.with_property(PropertyUpdate::SetOpacity {
+                        id: spec.id,
+                        target: spec.opacity,
+                        spring: spec.opacity_spring,
+                    });
+                    meta.opacity = spec.opacity;
+                    ops_added = true;
+                }
+                if meta.pinned_for_composition != spec.pinned_for_composition {
+                    patch = patch.with_property(PropertyUpdate::SetPinnedForComposition {
+                        id: spec.id,
+                        pinned: spec.pinned_for_composition,
+                    });
+                    meta.pinned_for_composition = spec.pinned_for_composition;
+                    ops_added = true;
+                }
+                let next_pop = spec.scroll.map(|s| s.populated);
+                if let Some(pop) = next_pop
+                    && meta.populated != Some(pop)
+                {
+                    patch = patch.with_property(PropertyUpdate::SetPopulatedRange {
+                        id: spec.id,
+                        populated: pop,
+                    });
+                    meta.populated = Some(pop);
+                    ops_added = true;
+                }
+                if let Some((seq, velocity)) = spec.scroll_impulse
+                    && meta.last_scroll_impulse_seq != Some(seq)
+                    && spec.scroll.is_some()
+                {
+                    patch = patch.with_property(PropertyUpdate::ScrollImpulse {
+                        id: spec.id,
+                        velocity,
+                        decay: None,
+                    });
+                    meta.last_scroll_impulse_seq = Some(seq);
+                    ops_added = true;
+                }
+                self.committed.insert(spec.id, meta);
+            }
+            self.contents.push(content);
+        }
+
+        // Preserve painter-order reorderings across existing retained layers.
+        if self.committed_order != live_ids && live_ids.len() > 1 {
+            for (new_index, &id) in live_ids.iter().enumerate() {
+                patch = patch.with_structural(StructuralOp::Reorder { id, new_index });
+            }
+            ops_added = true;
+        }
+
+        if !ops_added {
+            return self.sample_or_latest(now_s);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.scene_gen = self.scene_gen.next();
+        match self.submit_patch_checked(patch, now_s) {
+            Ok(frame) => frame.or_else(|| self.latest_frame()),
+            Err(()) => {
+                // Sequence gap or bounded channel overflow: recover via authoritative snapshot.
+                self.needs_snapshot = true;
+                self.rebuild_snapshot_from_live(now_s)
+            }
+        }
+    }
+
+    fn rebuild_snapshot_from_live(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> {
+        self.scene_gen = self.scene_gen.next();
+        let mut descs = Vec::with_capacity(self.contents.len());
+        for content in &self.contents {
+            if let Some(meta) = self.committed.get(&content.layer_id) {
+                let mut desc = RetainedLayerDesc::new(
+                    content.layer_id,
+                    meta.generation,
+                    meta.base_bounds,
+                    meta.base_clip,
+                )
+                .with_content_id(meta.content_key.0)
+                .with_translation(meta.translation)
+                .with_opacity(meta.opacity)
+                .with_force_isolated(meta.force_isolated)
+                .with_pinned_for_composition(meta.pinned_for_composition)
+                .with_hit_regions(meta.hit_regions.clone());
+                if let Some(pop) = meta.populated {
+                    desc =
+                        desc.with_scroll(ScrollConfig::vertical(pop, content.base_scroll_offset.y));
+                }
+                for &f in &meta.resource_fences {
+                    desc = desc.with_resource_fence(f);
+                }
+                descs.push(desc);
+            }
+        }
+        let snap = SceneSnapshot::new(
+            self.scene_gen,
+            self.surface_gen,
+            self.device_gen,
+            self.next_seq,
+            self.viewport,
+            self.dpi_scale,
+            descs,
+        );
+        self.needs_snapshot = false;
+        self.submit_snapshot_inner(snap, now_s)
+    }
+
+    fn begin_patch(&mut self) -> ScenePatch {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.scene_gen = self.scene_gen.next();
+        ScenePatch::new(seq, self.scene_gen, self.surface_gen, self.device_gen)
+    }
+
+    fn submit_snapshot_inner(
+        &mut self,
+        snap: SceneSnapshot,
+        now_s: f64,
+    ) -> Option<Arc<PresentedFrame>> {
+        match &mut self.executor {
+            Executor::Inline(p) => p.apply_snapshot(snap, now_s),
+            #[cfg(not(target_arch = "wasm32"))]
+            Executor::Threaded(t) => {
+                let _ = t.submit_snapshot(snap, now_s);
+                let _ = t.sync();
+                t.latest_frame()
+            }
+        }
+    }
+
+    fn submit_patch_inner(&mut self, patch: ScenePatch, now_s: f64) -> Option<Arc<PresentedFrame>> {
+        self.submit_patch_checked(patch, now_s).ok().flatten()
+    }
+
+    fn submit_patch_checked(
+        &mut self,
+        patch: ScenePatch,
+        now_s: f64,
+    ) -> Result<Option<Arc<PresentedFrame>>, ()> {
+        match &mut self.executor {
+            Executor::Inline(p) => p.apply_patch(patch, now_s).map_err(|_| ()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Executor::Threaded(t) => match t.submit_patch(patch, now_s) {
+                Ok(()) => {
+                    let _ = t.sync();
+                    Ok(t.latest_frame())
+                }
+                Err(SubmitError::ChannelFullNeedsSnapshot | SubmitError::Disconnected) => Err(()),
+            },
+        }
+    }
+
+    /// Submits an imperative [`PropertyUpdate`] directly to the live presenter.
+    pub(crate) fn send_property(
+        &mut self,
+        update: PropertyUpdate,
+        now_s: f64,
+    ) -> Option<Arc<PresentedFrame>> {
+        if self.contents.is_empty() {
+            self.manual_active = true;
+        }
+        let patch = self.begin_patch().with_property(update);
+        self.submit_patch_inner(patch, now_s)
+    }
+
+    /// Submits a caller-authored [`ScenePatch`] directly to the live presenter.
+    pub(crate) fn apply_external_patch(
+        &mut self,
+        patch: ScenePatch,
+        now_s: f64,
+    ) -> Result<Option<Arc<PresentedFrame>>, PatchApplyError> {
+        if self.contents.is_empty() {
+            self.manual_active = true;
+        }
+        self.next_seq = patch.end_seq.wrapping_add(1);
+        self.scene_gen = patch.scene_gen;
+        match &mut self.executor {
+            Executor::Inline(p) => p.apply_patch(patch, now_s),
+            #[cfg(not(target_arch = "wasm32"))]
+            Executor::Threaded(t) => match t.submit_patch(patch, now_s) {
+                Ok(()) => {
+                    let _ = t.sync();
+                    Ok(t.latest_frame())
+                }
+                Err(_) => Err(PatchApplyError::AwaitingSnapshot),
+            },
+        }
+    }
+
+    /// Advances `InlinePresenter` if a tick is due at `now_s`, or reads the latest frame emitted by
+    /// native `ThreadedPresenter` (clearing the coalesced wake latch).
+    pub(crate) fn sample_or_latest(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.wake_pending.store(false, Ordering::Release);
+        match &mut self.executor {
+            Executor::Inline(p) => {
+                if !p.is_idle() {
+                    let _ = p.advance_to(now_s);
+                }
+                p.latest_frame()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Executor::Threaded(t) => t.latest_frame(),
+        }
+    }
+}

@@ -31,6 +31,9 @@
 
 #![forbid(unsafe_code)]
 
+mod bridge;
+mod composite;
+mod content;
 mod engine;
 mod feedback;
 mod frame;
@@ -55,10 +58,28 @@ mod executor_tests;
 #[cfg(test)]
 mod hit_tests;
 #[cfg(test)]
+mod host_wiring_tests;
+#[cfg(test)]
 mod recovery_tests;
+#[cfg(test)]
+mod review_fixes_tests;
 #[cfg(test)]
 mod scene_tests;
 
+pub(crate) use bridge::CapturedLayer;
+pub(crate) use bridge::OpenRetainedCapture;
+pub(crate) use bridge::PresentBridge;
+pub use composite::append_sampled_layer_instances;
+pub(crate) use composite::normalize_outer_clip;
+pub use composite::sample_translation_px;
+pub use content::LayerContentKey;
+pub(crate) use content::MAX_OVERLAY_OCCLUDERS;
+pub use content::RetainedLayerContent;
+pub use content::RetainedLayerSpec;
+pub use content::RetainedTargetBinding;
+pub(crate) use content::glyph_pages_mask;
+pub(crate) use content::hash_retained_content;
+pub(crate) use content::instances_bytes_eq;
 pub use feedback::PresenterFeedback;
 pub use frame::DamageReason;
 pub use frame::DamageRect;

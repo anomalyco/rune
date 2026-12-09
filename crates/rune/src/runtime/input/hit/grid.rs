@@ -423,6 +423,7 @@ impl RuntimeCore {
     /// Walks `hits` matching `(x, y)` in reverse paint order, returning the first `Some(T)`.
     #[inline]
     pub(in crate::runtime) fn find_hit_at<T>(&self, x: f32, y: f32, mut f: impl FnMut(NodeId, [f32; 4]) -> Option<T>) -> Option<T> {
+        if self.paint.has_active_retained_layers() { return self.find_hit_with_presented(x, y, |_, id, r| f(id, r)); }
         let slice = &self.hit.hits;
         if !self.should_use_grid(slice.len(), x, y) {
             return slice.iter().rev().find_map(|&(id, r)| f(id, r));
@@ -446,6 +447,7 @@ impl RuntimeCore {
     /// Walks `hits` matching `(x, y)` in reverse paint order with each entry's index.
     #[inline]
     fn find_hit_index_at<T>(&self, x: f32, y: f32, mut f: impl FnMut(usize, NodeId, [f32; 4]) -> Option<T>) -> Option<T> {
+        if self.paint.has_active_retained_layers() { return self.find_hit_with_presented(x, y, f); }
         let slice = &self.hit.hits;
         if !self.should_use_grid(slice.len(), x, y) {
             return slice.iter().enumerate().rev().find_map(|(k, &(id, r))| f(k, id, r));
@@ -481,6 +483,7 @@ impl RuntimeCore {
     /// Visits `hits` candidates at `(x, y)` in reverse paint order until `Break`.
     #[inline]
     pub(super) fn for_each_hit_rev_at(&self, x: f32, y: f32, mut f: impl FnMut(NodeId, [f32; 4]) -> ControlFlow<()>) {
+        if self.paint.has_active_retained_layers() { self.for_each_hit_rev_with_presented(x, y, f); return; }
         let slice = &self.hit.hits;
         if !self.should_use_grid(slice.len(), x, y) {
             for &(id, r) in slice.iter().rev() {
@@ -507,6 +510,7 @@ impl RuntimeCore {
     /// Visits `hits` candidates at `(x, y)` in ascending paint order.
     #[inline]
     pub(super) fn for_each_hit_at(&self, x: f32, y: f32, mut f: impl FnMut(NodeId, [f32; 4])) {
+        if self.paint.has_active_retained_layers() { self.for_each_hit_with_presented(x, y, f); return; }
         let slice = &self.hit.hits;
         if !self.should_use_grid(slice.len(), x, y) {
             for &(id, r) in slice {
@@ -750,6 +754,7 @@ impl RuntimeCore {
     /// Whether `id` has any hit rects this frame, and if so whether any contains `(x, y)`.
     #[inline]
     pub(in crate::runtime) fn has_node_hit_at(&self, id: NodeId, x: f32, y: f32) -> Option<bool> {
+        if let Some(hit) = self.has_retained_node_hit_at(id, x, y) { return Some(hit); }
         if self.node_in_hits_at(id, x, y) {
             return Some(true);
         }

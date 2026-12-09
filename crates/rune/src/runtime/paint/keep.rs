@@ -464,6 +464,7 @@ impl RuntimeCore {
             return;
         }
         let (own, keep) = scan::own_and_keep(self, i);
+        let keep = keep && !self.paint.is_capturing_retained();
         let rec = PaintRec {
             id: self.tree.nodes[i].id,
             epoch: self.tree.nodes[i].epoch,

@@ -98,7 +98,11 @@ impl Host {
         outcomes: &[(u64, PresentedOutcome)],
         allow_retry: bool,
     ) {
-        if outcomes.is_empty() || self.after_presented.is_empty() {
+        if outcomes.is_empty() {
+            return;
+        }
+        self.apply_retained_present_outcomes(outcomes);
+        if self.after_presented.is_empty() {
             return;
         }
         let mut completed = Vec::new();
@@ -120,7 +124,11 @@ impl Host {
         &mut self,
         outcomes: &[(u64, PresentedOutcome)],
     ) {
-        if outcomes.is_empty() || self.after_presented.is_empty() {
+        if outcomes.is_empty() {
+            return;
+        }
+        self.apply_retained_present_outcomes(outcomes);
+        if self.after_presented.is_empty() {
             return;
         }
         let mut completed = Vec::new();
@@ -138,7 +146,7 @@ impl Host {
     /// [`PresentedOutcome::Discarded`].
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn drain_macos_after_presented_only(&mut self) {
-        if !self.after_presented.has_pending_drawable() {
+        if !self.after_presented.has_pending_drawable() && !self.app.rt().has_pending_present_confirmations() {
             return;
         }
         let Some(log) = self.win.as_ref().and_then(|w| w.native.present_log.clone()) else {
@@ -153,7 +161,7 @@ impl Host {
                 .collect();
             self.apply_drawable_after_presented(&outcomes);
         }
-        if !self.after_presented.has_pending_drawable() {
+        if !self.after_presented.has_pending_drawable() && !self.app.rt().has_pending_present_confirmations() {
             log.set_after_presented_active(false);
             self.maybe_detach_macos_launch_hook();
         }
@@ -163,6 +171,7 @@ impl Host {
     /// (for example `DXGI_ERROR_UNSUPPORTED`).
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn resolve_dxgi_after_presented_without_clock(&mut self) {
+        self.clear_retained_present_pending();
         if !self.after_presented.has_pending_drawable() {
             return;
         }
@@ -213,15 +222,20 @@ impl Host {
 
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn poll_dxgi_present(&mut self) {
-        if !self.frame_presented.has_pending() && !self.after_presented.has_pending_drawable() {
+        let has_retained = self.app.rt().has_pending_present_confirmations();
+        if !self.frame_presented.has_pending() && !self.after_presented.has_pending_drawable() && !has_retained {
             if let Some(w) = self.win.as_mut() { w.native.dxgi_present.clear_waiting(); }
             return;
+        }
+        let mut retained_drawables = Vec::new();
+        if has_retained {
+            self.collect_waiting_retained_drawables(&mut retained_drawables);
         }
         let Some(w) = self.win.as_mut() else { return };
         let Some(surface) = w.surface.as_ref() else { return };
         let hz = super::draw::display_hz(w);
         let mut after_comps = Vec::new();
-        let stopped = w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, &self.after_presented, crate::time::now(), hz, &mut after_comps);
+        let stopped = w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, &self.after_presented, &retained_drawables, crate::time::now(), hz, &mut after_comps);
         let outcomes: Vec<_> = after_comps.into_iter().map(|(seq, at)| (seq, PresentedOutcome::Presented(at))).collect();
         self.apply_drawable_after_presented(&outcomes);
         if stopped { self.resolve_dxgi_after_presented_without_clock(); }
@@ -234,7 +248,7 @@ impl Host {
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::window) fn poll_wayland_present_with(&mut self, allow_retry: bool) {
-        let waiting = self.frame_presented.wanted() || self.after_presented.has_in_flight_wayland_presentation();
+        let waiting = self.frame_presented.wanted() || self.after_presented.has_in_flight_wayland_presentation() || self.app.rt().has_pending_present_confirmations();
         let Some(wp) = self.win.as_mut().filter(|_| self.wayland).and_then(|w| w.native.wayland_present.as_mut()).filter(|wp| waiting || wp.needs_wake_on_read()) else { return };
         let mut outcomes = Vec::new();
         wp.poll_outcomes(&mut outcomes);

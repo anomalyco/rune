@@ -155,9 +155,9 @@ impl AnyHost for Host {
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
             .chain(wayland_activation_deadline(win))
-            .chain(dxgi_present_deadline(win, self.frame_presented.has_pending() || self.after_presented.has_pending_drawable()))
+            .chain(dxgi_present_deadline(win, self.frame_presented.has_pending() || self.after_presented.has_pending_drawable() || self.app.rt().has_pending_present_confirmations()))
             .chain(win.and_then(|w| w.a11y.as_ref().and_then(crate::a11y::Adapter::sync_deadline)))
-            .chain(self.window_script.as_ref().and_then(|s| s.next_at()))
+            .chain(self.window_script.as_ref().and_then(|s| s.next_at())).chain(self.retained_present_wake_deadline())
             .min()
     }
 
@@ -771,7 +771,7 @@ impl Host {
                 comps.push((seq, crate::frame::present_time::metal_drawable_outcome(at)));
             });
             self.apply_drawable_after_presented(&comps);
-            if self.after_presented.has_pending_drawable() && !self.frame_presented.has_pending() {
+            if (self.after_presented.has_pending_drawable() || self.app.rt().has_pending_present_confirmations()) && !self.frame_presented.has_pending() {
                 self.drain_macos_after_presented_only();
             }
         }
@@ -787,7 +787,7 @@ impl Host {
     pub(in crate::window) fn reset_frame_presented(&mut self) {
         self.frame_reports.clear_input();
         self.drain_frame_presented_with(false);
-        self.frame_presented.reset();
+        self.frame_presented.reset(); self.clear_retained_present_pending();
         #[cfg(target_os = "windows")]
         if let Some(w) = self.win.as_mut() {
             w.native.dxgi_present.reset();

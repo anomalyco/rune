@@ -648,6 +648,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        self.shutdown_retained_present();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.flush_wayland_external_links(None);
         self.notify_window_released();

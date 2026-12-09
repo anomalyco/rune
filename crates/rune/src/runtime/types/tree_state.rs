@@ -20,6 +20,8 @@ pub(crate) struct TreeState {
     /// Some element is a relocated `El::portal` root.
     pub(in crate::runtime) has_portal: bool,
     pub(in crate::runtime) has_cache: bool,
+    /// Some element carries `El::retained_layer` (independent presentation).
+    pub(in crate::runtime) has_retained_layer: bool,
     /// Some picture sizes a side from its image's ratio (`pixel_aspect`).
     pub(in crate::runtime) has_pixel_aspect: bool,
     pub(in crate::runtime) has_drawn_layout: bool,
@@ -194,6 +196,7 @@ impl TreeState {
             has_above: false,
             has_portal: false,
             has_cache: false,
+            has_retained_layer: false,
             has_pixel_aspect: false,
             has_drawn_layout: false,
             has_mount: false,

@@ -9,7 +9,6 @@ use crate::time::now;
 use super::engine::PresenterEngine;
 use super::feedback::{
     MAX_FEEDBACK_QUEUE, MAX_RELEASED_FENCES, PresenterFeedback, push_feedback_bounded,
-    push_released_fences_bounded,
 };
 use super::frame::PresentedFrame;
 use super::machine::PresentState;
@@ -224,11 +223,15 @@ fn publish_state(
     guard.stats = engine.stats().clone();
     guard.active_fences = engine.active_fence_count();
     guard.worker_wakeups = worker_wakeups;
-    push_released_fences_bounded(&mut guard.released_fences, new_fences, MAX_RELEASED_FENCES);
+    guard
+        .released_fences
+        .push_filtering(new_fences, MAX_RELEASED_FENCES, |f| {
+            engine.fence_ref_count(f) == 0
+        });
     // Filter out any previously buffered released token that a newer snapshot/patch re-pinned.
     guard
         .released_fences
-        .retain(|&f| engine.fence_ref_count(f) == 0);
+        .retain(|f| engine.fence_ref_count(f) == 0, MAX_RELEASED_FENCES);
     for item in new_feedback {
         push_feedback_bounded(&mut guard.feedback, item, MAX_FEEDBACK_QUEUE);
     }

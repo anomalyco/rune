@@ -320,6 +320,11 @@ pub(in crate::runtime) struct IconSlot {
 }
 
 impl CyclePaint {
+    #[inline]
+    pub(in crate::runtime::paint) fn bump_paint(&mut self) {
+        self.paint = self.paint.wrapping_add(1);
+    }
+
     pub(in crate::runtime) fn rest(&mut self) {
         use crate::runtime::rest::shrink_vec;
         shrink_vec(&mut self.slots, 16);
