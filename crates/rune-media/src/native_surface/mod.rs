@@ -26,6 +26,8 @@ pub mod linux;
 #[cfg(test)]
 mod observer_tests;
 #[cfg(test)]
+mod orient_tests;
+#[cfg(test)]
 mod place_tests;
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -191,8 +193,16 @@ pub struct Frame {
 }
 
 /// How a frame's buffer turns into its upright picture: a quarter-turn rotation and/or flip,
-/// applied while sampling. The matrix maps centred upright coordinates to centred buffer
-/// coordinates: `buffer = [m0 m1; m2 m3] * upright`.
+/// applied while sampling without rotating the element's layout or hit-testing box. The matrix
+/// maps centred upright screen coordinates (`y` down) to centred buffer coordinates:
+/// `buffer = [m0 m1; m2 m3] * upright`.
+///
+/// Only the eight signed 2×2 permutation matrices (`is_valid`) are accepted by oriented push
+/// methods. When [`Self::swaps`] is true, width and height trade places: placement (`SurfaceFit`,
+/// `SurfacePlace`, and unscaled 1:1 sampling) fits `orient.upright([buf_w, buf_h])` inside the
+/// element rectangle, so size the element to the upright dimensions (divided by display scale)
+/// to avoid letterboxing or cropping. [`NativeSurface::set_mirrored`] flips horizontally in
+/// upright (post-`orient`) image space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Orient(pub [i8; 4]);
 
@@ -203,12 +213,26 @@ impl Default for Orient {
 }
 
 impl Orient {
+    /// Upright identity (`buffer = upright`).
     pub const UP: Self = Self([1, 0, 0, 1]);
+    /// Buffer turned 90° clockwise to stand upright (buffer top-left -> upright top-right).
+    pub const ROTATE_90_CW: Self = Self([0, 1, -1, 0]);
+    /// Buffer turned 180° to stand upright (buffer top-left -> upright bottom-right).
+    pub const ROTATE_180: Self = Self([-1, 0, 0, -1]);
+    /// Buffer turned 270° clockwise / 90° counter-clockwise (buffer top-left -> upright bottom-left).
+    pub const ROTATE_270_CW: Self = Self([0, -1, 1, 0]);
+    /// Horizontal mirror (buffer top-left -> upright top-right).
+    pub const FLIP_H: Self = Self([-1, 0, 0, 1]);
+    /// Vertical flip (buffer top-left -> upright bottom-left).
+    pub const FLIP_V: Self = Self([1, 0, 0, -1]);
+    /// Reflection across the main diagonal (`buffer = (y, x)`).
+    pub const TRANSPOSE: Self = Self([0, 1, 1, 0]);
+    /// Reflection across the anti-diagonal (`buffer = (w - 1 - y, h - 1 - x)`).
+    pub const TRANSVERSE: Self = Self([0, -1, -1, 0]);
 
     /// From an affine transform taking buffer to upright coordinates (`x' = a x + c y`,
     /// `y' = b x + d y`), such as AVFoundation's `preferredTransform`. Anything but a quarter
     /// turn or flip is drawn upright as is.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn from_transform(a: f64, b: f64, c: f64, d: f64) -> Self {
         let m = [a, b, c, d].map(|v| v.round());
         let unit = m.iter().all(|v| v.abs() <= 1.0) && m.iter().zip([a, b, c, d]).all(|(r, v)| (r - v).abs() < 1e-3);
@@ -217,14 +241,27 @@ impl Orient {
         if unit && quarter { Self(m.map(|v| v as i8)) } else { Self::UP }
     }
 
+    /// Whether this matrix is one of the eight quarter-turn rotations and/or flips.
+    pub const fn is_valid(self) -> bool {
+        matches!(self.0, [1 | -1, 0, 0, 1 | -1] | [0, 1 | -1, 1 | -1, 0])
+    }
+
     /// Whether width and height trade places.
-    pub fn swaps(self) -> bool {
+    pub const fn swaps(self) -> bool {
         self.0[0] == 0
     }
 
     /// The upright size of a buffer of `size`.
-    pub fn upright(self, [w, h]: [u32; 2]) -> [u32; 2] {
+    pub const fn upright(self, [w, h]: [u32; 2]) -> [u32; 2] {
         if self.swaps() { [h, w] } else { [w, h] }
+    }
+}
+
+fn validate_orient(orient: Orient) -> Result<(), String> {
+    if orient.is_valid() {
+        Ok(())
+    } else {
+        Err("video orientation must be a quarter-turn rotation or flip".into())
     }
 }
 
@@ -378,7 +415,9 @@ impl NativeSurface {
     pub fn push_bytes_with_peak_nits(&self, frame: ByteFrame, frame_id: u64, peak_nits: f32) -> Result<(), String> {
         self.push_bytes_oriented_with_peak(frame, frame_id, Orient::UP, Some(hdr::sanitize_peak_nits(peak_nits)))
     }
-    pub(crate) fn push_bytes_oriented(&self, frame: ByteFrame, frame_id: u64, orient: Orient) -> Result<(), String> {
+    /// Like [`Self::push_bytes`], turning or flipping the frame with `orient` while sampling.
+    /// Placement uses `orient.upright([frame.width, frame.height])`; see [`Orient`].
+    pub fn push_bytes_oriented(&self, frame: ByteFrame, frame_id: u64, orient: Orient) -> Result<(), String> {
         self.push_bytes_oriented_with_peak(frame, frame_id, orient, None)
     }
     fn push_bytes_oriented_with_peak(
@@ -388,6 +427,7 @@ impl NativeSurface {
         orient: Orient,
         hdr_peak_nits: Option<f32>,
     ) -> Result<(), String> {
+        validate_orient(orient)?;
         let [w, h] = [frame.width, frame.height];
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return Err("video size must be 1..16384".into());
@@ -414,8 +454,11 @@ impl NativeSurface {
     pub fn push(&self, buffer: macos::PixelBuffer, frame_id: u64) -> Result<(), String> {
         self.push_oriented(buffer, frame_id, Orient::UP)
     }
+    /// Like [`Self::push`], turning or flipping the frame with `orient` while sampling.
+    /// Placement uses `orient.upright(size)`; see [`Orient`].
     #[cfg(target_os = "macos")]
-    pub(crate) fn push_oriented(&self, buffer: macos::PixelBuffer, frame_id: u64, orient: Orient) -> Result<(), String> {
+    pub fn push_oriented(&self, buffer: macos::PixelBuffer, frame_id: u64, orient: Orient) -> Result<(), String> {
+        validate_orient(orient)?;
         let (size, format, color) = buffer.info()?;
         let hdr_peak_nits = matches!(color.transfer, Transfer::Pq | Transfer::Hlg)
             .then(|| buffer.hdr_peak_nits())
@@ -427,40 +470,37 @@ impl NativeSurface {
     /// device the first time it draws.
     #[cfg(target_os = "windows")]
     pub fn push_shared(&self, texture: windows::SharedTexture, frame_id: u64) -> Result<(), String> {
+        self.push_shared_oriented(texture, frame_id, Orient::UP)
+    }
+    /// Like [`Self::push_shared`], turning or flipping the frame with `orient` while sampling.
+    /// Placement uses `orient.upright(size)`; see [`Orient`].
+    #[cfg(target_os = "windows")]
+    pub fn push_shared_oriented(&self, texture: windows::SharedTexture, frame_id: u64, orient: Orient) -> Result<(), String> {
+        validate_orient(orient)?;
         let size = texture.size();
         if size.contains(&0) || size.iter().any(|v| *v > 16384) {
             return Err("video size must be 1..16384".into());
         }
-        self.replace(Frame {
-            id: frame_id,
-            size,
-            format: Format::Bgra,
-            color: ColorInfo::default(),
-            orient: Orient::UP,
-            hdr_peak_nits: None,
-            source: Source::Shared(texture),
-        });
+        self.replace(Frame { id: frame_id, size, format: Format::Bgra, color: ColorInfo::default(), orient, hdr_peak_nits: None, source: Source::Shared(texture) });
         Ok(())
     }
     /// Shows the frame in a dmabuf (`linux::Dmabuf`), read on Rune's Vulkan device the first time
     /// it draws.
     #[cfg(target_os = "linux")]
     pub fn push_dmabuf(&self, frame: linux::Dmabuf, frame_id: u64) -> Result<(), String> {
+        self.push_dmabuf_oriented(frame, frame_id, Orient::UP)
+    }
+    /// Like [`Self::push_dmabuf`], turning or flipping the frame with `orient` while sampling.
+    /// Placement uses `orient.upright(size)`; see [`Orient`].
+    #[cfg(target_os = "linux")]
+    pub fn push_dmabuf_oriented(&self, frame: linux::Dmabuf, frame_id: u64, orient: Orient) -> Result<(), String> {
+        validate_orient(orient)?;
         let size = frame.size();
         if size.contains(&0) || size.iter().any(|v| *v > 16384) {
             return Err("video size must be 1..16384".into());
         }
-        let format = frame.format();
-        let color = frame.color();
-        self.replace(Frame {
-            id: frame_id,
-            size,
-            format,
-            color,
-            orient: Orient::UP,
-            hdr_peak_nits: None,
-            source: Source::Dmabuf(frame),
-        });
+        let (format, color) = (frame.format(), frame.color());
+        self.replace(Frame { id: frame_id, size, format, color, orient, hdr_peak_nits: None, source: Source::Dmabuf(frame) });
         Ok(())
     }
     /// Shows a decoded NV12 picture (`video::windows`), sampled in place once its fence reaches
