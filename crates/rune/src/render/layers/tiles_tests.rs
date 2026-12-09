@@ -393,14 +393,17 @@ fn runtime_elides_oversized_el_cache_only_when_all_visible_tiles_are_resident() 
 
     let mut rt = crate::Runtime::new((), view, (600.0, 600.0), crate::Env::new(true, 1.0));
     rt.frame(0.0);
-    let (_, node, sig, elided) = find_cache_marker(&rt.instances).expect("oversized El::cache emits cache marker");
+    let (start, node, sig, elided) = find_cache_marker(&rt.instances).expect("oversized El::cache emits cache marker");
     assert!(!elided, "cold frame must emit children");
+    // `cached_bounds` expands `Kind::Rect` fills by 1 px `GROW_RECT_PAD` on each side.
+    let layer_size = [rt.instances[start].rect[2] as u32, rt.instances[start].rect[3] as u32];
+    assert_eq!(layer_size, [602, 8002]);
 
-    // Partial tile residency (only row 0, missing row 1 [512..600)) must NOT elide.
+    // Partial tile residency (only row 0, missing row 1 [511..600)) must NOT elide.
     rt.text.atlas.resident_caches.insert(node, sig);
     rt.text.atlas.resident_cache_tiles.insert(
         node,
-        (sig, 512, [600, 8000], vec![pack_tile_coord(0, 0), pack_tile_coord(1, 0)]),
+        (sig, 512, layer_size, vec![pack_tile_coord(0, 0), pack_tile_coord(1, 0)]),
     );
     rt.invalidate();
     rt.frame(1.0 / 60.0);
@@ -414,7 +417,7 @@ fn runtime_elides_oversized_el_cache_only_when_all_visible_tiles_are_resident() 
         (
             sig,
             512,
-            [600, 8000],
+            layer_size,
             vec![
                 pack_tile_coord(0, 0),
                 pack_tile_coord(1, 0),
@@ -450,6 +453,7 @@ fn tiled_cache_signature_preserves_integer_scroll_and_changes_on_subpixel_phase(
             crate::el()
                 .absolute(ox, oy)
                 .size(600.0, 8000.0)
+                .motion(crate::Spring::NONE)
                 .pixel_snap(false)
                 .cache()
                 .fill(crate::Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 })
@@ -467,29 +471,31 @@ fn tiled_cache_signature_preserves_integer_scroll_and_changes_on_subpixel_phase(
     let (_, _, sig_zero, _) = find_cache_marker(&rt.instances).expect("tiled cache marker at origin");
 
     // Integer scroll keeps the exact same snapped-origin phase -> warm hit signature.
-    rt.update(|p, _| *p = (-12.0, -250.0));
+    rt.update(|p, tx| { *p = (-12.0, -250.0); tx.motion(crate::Spring::NONE); });
     rt.frame(1.0 / 60.0);
     let (_, _, sig_int, _) = find_cache_marker(&rt.instances).expect("tiled cache marker after int scroll");
     assert_eq!(sig_int, sig_zero, "integer-snapped scroll must preserve tiled cache signature");
 
     // Fractional Y shift changes snapped-origin subpixel phase -> distinct signature.
-    rt.update(|p, _| *p = (-12.0, -250.5));
+    // `Kind::Rect` fill adds 1 px `GROW_RECT_PAD`, so `-250.5 - 1.0 = -251.5` floors to `-252.0`.
+    rt.update(|p, tx| { *p = (-12.0, -250.5); tx.motion(crate::Spring::NONE); });
     rt.frame(1.0 / 60.0);
     let (idx_fy, _, sig_frac_y, _) = find_cache_marker(&rt.instances).expect("tiled cache marker after frac y");
-    assert_eq!(rt.instances[idx_fy].rect[1], -251.0, "fractional origin must floor to -251 without snapping away");
+    assert_eq!(rt.instances[idx_fy].rect[1], -252.0, "fractional origin with 1 px rect AA pad must floor to -252");
     assert_ne!(sig_frac_y, sig_zero, "fractional Y phase shift must change tiled cache signature");
 
     // Integer step keeping the same fractional Y phase preserves that phase's signature.
-    rt.update(|p, _| *p = (-12.0, -512.5));
+    rt.update(|p, tx| { *p = (-12.0, -512.5); tx.motion(crate::Spring::NONE); });
     rt.frame(1.0 / 60.0);
     let (_, _, sig_frac_y_int, _) = find_cache_marker(&rt.instances).expect("tiled cache marker after same-phase scroll");
     assert_eq!(sig_frac_y_int, sig_frac_y, "integer step at identical subpixel Y phase must preserve signature");
 
     // Fractional X shift changes snapped-origin subpixel phase -> distinct signature.
-    rt.update(|p, _| *p = (-12.25, -250.0));
+    // `-12.25 - 1.0 = -13.25` floors to `-14.0`.
+    rt.update(|p, tx| { *p = (-12.25, -250.0); tx.motion(crate::Spring::NONE); });
     rt.frame(1.0 / 60.0);
     let (idx_fx, _, sig_frac_x, _) = find_cache_marker(&rt.instances).expect("tiled cache marker after frac x");
-    assert_eq!(rt.instances[idx_fx].rect[0], -13.0, "fractional X origin must floor to -13 without snapping away");
+    assert_eq!(rt.instances[idx_fx].rect[0], -14.0, "fractional X origin with 1 px rect AA pad must floor to -14");
     assert_ne!(sig_frac_x, sig_zero, "fractional X phase shift must change tiled cache signature");
 }
 
@@ -501,6 +507,7 @@ fn gpu_tiled_el_cache_matches_uncached_across_seam_and_reuses_on_scroll() {
         let mut sheet = crate::el()
             .absolute(0.0, -scroll_y)
             .size(640.0, 6000.0)
+            .motion(crate::Spring::NONE)
             .opacity(0.75)
             .fill(crate::Color { r: 0.15, g: 0.25, b: 0.45, a: 1.0 })
             // Spans the vertical x=512 tile seam and horizontal y=512 tile seam.
@@ -530,7 +537,8 @@ fn gpu_tiled_el_cache_matches_uncached_across_seam_and_reuses_on_scroll() {
     rt.set_srgb_blend(true);
     rt_ref.set_srgb_blend(true);
 
-    // Frame 1: cold 640x6000 cached layer in 640x640 viewport -> 2x2 = 4 tiles (512x512 + 128x512 per row).
+    // Frame 1: cold 640x6000 cached layer (642x6002 with 1 px rect AA pad) in 640x640 viewport
+    // -> 2x2 = 4 tiles: 512x512 + 130x512 (rounded to 192x512 64-px bucket) per row.
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_cached, &mut rt);
     assert!(
@@ -539,7 +547,7 @@ fn gpu_tiled_el_cache_matches_uncached_across_seam_and_reuses_on_scroll() {
         renderer.layers.planner.dispositions,
     );
     let s1 = renderer.layer_stats();
-    let row_bytes = (512u64 + 128) * 512 * 4;
+    let row_bytes = (512u64 + 192) * 512 * 4;
     assert_eq!(s1.targets, 4);
     assert_eq!(s1.bytes, 2 * row_bytes, "must allocate only visible 2x2 tiles");
     assert_eq!(s1.extra_passes, 4);
@@ -574,14 +582,14 @@ fn gpu_tiled_el_cache_matches_uncached_across_seam_and_reuses_on_scroll() {
     assert_eq!(renderer.layer_stats().allocations, allocs_after_f1);
 
     // Frame 3: small scroll inside rows 0..2 reuses all 4 tiles with zero raster passes.
-    rt.update(|s, _| s.1 = 100.0);
+    rt.update(|s, tx| { s.1 = 100.0; tx.motion(crate::Spring::NONE); });
     rt.frame(1.0 / 60.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_cached, &mut rt);
     assert_eq!(renderer.layer_stats().extra_passes, 0);
     assert_eq!(renderer.layer_stats().allocations, allocs_after_f1);
 
-    // Frame 4: scroll revealing row 2 (y = 1024..1536) rasterizes ONLY the 2 new row-2 tiles.
-    rt.update(|s, _| s.1 = 450.0);
+    // Frame 4: scroll revealing row 2 (y = 1023..1535) rasterizes ONLY the 2 new row-2 tiles.
+    rt.update(|s, tx| { s.1 = 450.0; tx.motion(crate::Spring::NONE); });
     rt.frame(1.0 / 60.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_cached, &mut rt);
     let s4 = renderer.layer_stats();
@@ -589,7 +597,7 @@ fn gpu_tiled_el_cache_matches_uncached_across_seam_and_reuses_on_scroll() {
     assert_eq!(s4.targets, 6);
     assert_eq!(s4.bytes, 3 * row_bytes);
 
-    rt_ref.update(|s, _| s.1 = 450.0);
+    rt_ref.update(|s, tx| { s.1 = 450.0; tx.motion(crate::Spring::NONE); });
     rt_ref.frame(1.0 / 60.0);
     ref_renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_ref, &mut rt_ref);
     let px_c4 = out_cached.read(&gpu.device);
@@ -607,13 +615,16 @@ fn gpu_tiled_el_cache_matches_uncached_across_seam_and_reuses_on_scroll() {
 
 #[test]
 fn gpu_tiled_el_cache_evicts_lru_and_recycles_within_tight_budget() {
-    const W: u32 = 512;
-    const H: u32 = 512;
+    // 500x12000 expands to 502x12002 with 1 px `GROW_RECT_PAD`, fitting in a single 512x512
+    // column/row tile bucket per 512 px scroll step inside the 500x500 viewport.
+    const W: u32 = 500;
+    const H: u32 = 500;
     fn view(scroll_y: &f32, _: &mut crate::Cx<f32>) -> crate::El {
         crate::el().size(W as f32, H as f32).child(
             crate::el()
                 .absolute(0.0, -*scroll_y)
-                .size(512.0, 12_000.0)
+                .size(W as f32, 12_000.0)
+                .motion(crate::Spring::NONE)
                 .cache()
                 .fill(crate::Color { r: 0.2, g: 0.5, b: 0.8, a: 1.0 }),
         )
@@ -630,9 +641,13 @@ fn gpu_tiled_el_cache_evicts_lru_and_recycles_within_tight_budget() {
 
     let mut allocs_at_cap = 0u64;
     for row in 0..6u32 {
-        rt.update(|y, _| *y = (row * 512) as f32);
+        rt.update(|y, tx| { *y = (row * 512) as f32; tx.motion(crate::Spring::NONE); });
         rt.frame(1.0 / 60.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
+        assert!(
+            renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
+            "row {row}: oversized cache must use Disposition::Tiled",
+        );
         let stats = renderer.layer_stats();
         assert!(stats.bytes <= budget, "row {row}: bytes {} exceeded budget {budget}", stats.bytes);
         assert!(stats.targets <= 3, "row {row}: targets {} exceeded 3", stats.targets);

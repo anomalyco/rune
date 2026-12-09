@@ -115,7 +115,7 @@ impl LayerMaskDraw {
         }
         MaskUniforms {
             box_center_axis: [center[0], center[1], axis[0], axis[1]],
-            meta: [count as u32, 0, 0, 0],
+            mask_meta: [count as u32, 0, 0, 0],
             stops: packed,
         }
     }
@@ -160,7 +160,7 @@ pub(crate) struct MaskUniforms {
     /// `[center_x, center_y, dx / span, dy / span]` in device pixels.
     pub(crate) box_center_axis: [f32; 4],
     /// `[stop_count, 0, 0, 0]`.
-    pub(crate) meta: [u32; 4],
+    pub(crate) mask_meta: [u32; 4],
     /// Packed `(t0, a0, t1, a1)` pairs for up to 16 stops.
     pub(crate) stops: [[f32; 4]; MAX_MASK_STOPS / 2],
 }
@@ -168,7 +168,7 @@ pub(crate) struct MaskUniforms {
 const _: () = {
     assert!(size_of::<MaskUniforms>() == 160);
     assert!(offset_of!(MaskUniforms, box_center_axis) == 0);
-    assert!(offset_of!(MaskUniforms, meta) == 16);
+    assert!(offset_of!(MaskUniforms, mask_meta) == 16);
     assert!(offset_of!(MaskUniforms, stops) == 32);
 };
 
@@ -188,7 +188,7 @@ struct Globals {
 
 struct MaskUniforms {
     box_center_axis: vec4<f32>,
-    meta: vec4<u32>,
+    mask_meta: vec4<u32>,
     stops: array<vec4<f32>, 8>,
 };
 
@@ -246,7 +246,7 @@ fn mask_stop(idx: u32) -> vec2<f32> {
 }
 
 fn eval_mask_alpha(screen: vec2<f32>) -> f32 {
-    let count = min(m.meta.x, 16u);
+    let count = min(m.mask_meta.x, 16u);
     if (count == 0u) { return 1.0; }
     let first = mask_stop(0u);
     if (count == 1u) { return clamp(first.y, 0.0, 1.0); }

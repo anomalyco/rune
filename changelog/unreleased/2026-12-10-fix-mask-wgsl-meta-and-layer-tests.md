@@ -1,0 +1,1 @@
+- **Render (`rune`):** Renamed the reserved WGSL field `MaskUniforms.meta` to `mask_meta` in `mask_layer` so linear-gradient `El::mask` shaders parse in Naga, updated `motion_blur_tests` for the 192-byte `Node` invariant, and fixed tiled `El::cache` tests for 1 px rect AA padding and instant scroll updates.
