@@ -299,6 +299,10 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     crate::platform::portal_appearance::begin();
     let event_loop = builder.build().inspect_err(|_| { let _ = crate::render::shutdown_prewarm(); }).map_err(event_loop_error)?;
+    #[cfg(target_os = "linux")]
+    crate::platform::text_scale::set_linux_display(
+        winit::platform::wayland::EventLoopExtWayland::is_wayland(&event_loop),
+    );
     #[cfg(target_os = "macos")]
     if !beside.session() {
         let _ = crate::render::shutdown_prewarm();

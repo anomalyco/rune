@@ -2,7 +2,9 @@
 //! (`UISettings.TextScaleFactor` / `HKCU\Software\Microsoft\Accessibility\TextScaleFactor`),
 //! iOS Dynamic Type (`UIFont` body text size / `UIApplication.preferredContentSizeCategory`),
 //! Linux `org.gnome.desktop.interface` `text-scaling-factor` (XDG Settings portal with
-//! off-UI-thread GSettings fallback), and `1.0` on macOS and headless runs.
+//! off-UI-thread GSettings fallback; suppressed to `1.0` on X11/XWayland whenever `Xft/DPI` or
+//! `Xft.dpi` already folds `text-scaling-factor` into `winit`'s `window.scale_factor()`), and
+//! `1.0` on macOS and headless runs.
 //!
 //! Headless captures and checks can override the scale with `RUNE_TEXT_SCALE=<factor>`.
 //! Native windows and overlays sample `current()` on creation, focus and `WM_SETTINGCHANGE`,
@@ -84,14 +86,28 @@ pub(crate) fn preset() -> Option<f32> {
     rune_core::env::var("RUNE_TEXT_SCALE").as_deref().and_then(parse_env)
 }
 
+/// Resolves the effective text-size scale factor with strict override precedence:
+/// test override > `RUNE_TEXT_SCALE` preset > OS preference.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn resolve_with_overrides(
+    test_override: Option<f32>,
+    env_preset: Option<f32>,
+    platform: impl FnOnce() -> f32,
+) -> f32 {
+    if let Some(v) = test_override { return v; }
+    if let Some(p) = env_preset { return p; }
+    platform()
+}
+
 /// Samples the system text-size scale factor freshly (on window creation, focus, or OS settings
 /// broadcast). Honors test overrides and `RUNE_TEXT_SCALE` ahead of the OS.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn current() -> f32 {
     #[cfg(test)]
-    if let Some(v) = test_overrides::get() { return v; }
-    if let Some(p) = preset() { return p; }
-    platform_current()
+    let override_scale = test_overrides::get();
+    #[cfg(not(test))]
+    let override_scale = None;
+    resolve_with_overrides(override_scale, preset(), platform_current)
 }
 
 /// Reads the cached system text-size scale factor without touching disk, registry, or D-Bus on
@@ -99,9 +115,208 @@ pub(crate) fn current() -> f32 {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn cached() -> f32 {
     #[cfg(test)]
-    if let Some(v) = test_overrides::get() { return v; }
-    if let Some(p) = preset() { return p; }
-    platform_cached()
+    let override_scale = test_overrides::get();
+    #[cfg(not(test))]
+    let override_scale = None;
+    resolve_with_overrides(override_scale, preset(), platform_cached)
+}
+
+/// Active Linux display backend for system text-scale resolution.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinuxDisplay {
+    /// Display backend not yet recorded (headless runs or before the event loop builds).
+    Unknown,
+    /// Native Wayland session (`wl_output` / `wp_fractional_scale_v1` reports display scale only).
+    Wayland,
+    /// X11 or XWayland session (`winit` derives `scale_factor` from XSETTINGS `Xft/DPI` /
+    /// `RESOURCE_MANAGER` `Xft.dpi` unless overridden by `WINIT_X11_SCALE_FACTOR`).
+    X11,
+}
+
+/// Whether `WINIT_X11_SCALE_FACTOR` bypasses `winit`'s `Xft/DPI` / `Xft.dpi` lookup.
+/// Matches `vendor/winit/src/platform_impl/linux/x11/util/randr.rs`: any non-empty value
+/// (`"randr"` or a numeric scale factor) overrides `get_xft_dpi()`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn winit_x11_scale_override(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| !v.is_empty())
+}
+
+/// Resolves the effective Linux `Cx::system_text_scale()` from the active display backend,
+/// optional `Xft/DPI` / `Xft.dpi` value reported by X11, whether `WINIT_X11_SCALE_FACTOR`
+/// bypasses `Xft.dpi`, and the raw OS `text-scaling-factor` (portal / GSettings).
+///
+/// On X11 and XWayland, desktops such as GNOME multiply `text-scaling-factor` into `Xft/DPI` /
+/// `Xft.dpi`, which `winit` divides by `96.0` for `window.scale_factor()`. Reporting the same
+/// `text-scaling-factor` again via `Cx::system_text_scale()` would square text scaling
+/// (`1.25 -> 1.5625`, `1.5 -> 2.25`). When `Xft.dpi` is active (positive finite DPI and not
+/// bypassed by `WINIT_X11_SCALE_FACTOR`), return `1.0`. On Wayland—and on X11 without `Xft.dpi`
+/// or with `WINIT_X11_SCALE_FACTOR` set—preserve the sanitized OS `text-scaling-factor`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn resolve_linux_scale(
+    display: LinuxDisplay,
+    xft_dpi: Option<f64>,
+    winit_scale_override: bool,
+    os_scale: f32,
+) -> f32 {
+    let clean = sanitize(os_scale).unwrap_or(DEFAULT);
+    let xft_scales_window = display == LinuxDisplay::X11
+        && !winit_scale_override
+        && xft_dpi.is_some_and(|dpi| dpi.is_finite() && dpi > 0.0);
+    if xft_scales_window { DEFAULT } else { clean }
+}
+
+/// Lock-free tracker for the active Linux display backend and whether X11 `Xft/DPI` / `Xft.dpi`
+/// is currently folded into `winit`'s `window.scale_factor()`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) struct LinuxDisplayState {
+    display: std::sync::atomic::AtomicU8,
+    xft_dpi: std::sync::atomic::AtomicU8,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl LinuxDisplayState {
+    const DISPLAY_UNKNOWN: u8 = 0;
+    const DISPLAY_WAYLAND: u8 = 1;
+    const DISPLAY_X11: u8 = 2;
+
+    const XFT_UNKNOWN: u8 = 0;
+    const XFT_ABSENT: u8 = 1;
+    const XFT_ACTIVE: u8 = 2;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            display: std::sync::atomic::AtomicU8::new(Self::DISPLAY_UNKNOWN),
+            xft_dpi: std::sync::atomic::AtomicU8::new(Self::XFT_UNKNOWN),
+        }
+    }
+
+    pub(crate) fn display(&self) -> LinuxDisplay {
+        match self.display.load(std::sync::atomic::Ordering::Acquire) {
+            Self::DISPLAY_WAYLAND => LinuxDisplay::Wayland,
+            Self::DISPLAY_X11 => LinuxDisplay::X11,
+            _ => LinuxDisplay::Unknown,
+        }
+    }
+
+    pub(crate) fn set_display(
+        &self,
+        wayland: bool,
+        left_to_app: bool,
+        winit_scale_override: bool,
+        read_xft_dpi: impl FnOnce() -> Option<f64>,
+    ) {
+        use std::sync::atomic::Ordering;
+        if wayland {
+            self.xft_dpi.store(Self::XFT_ABSENT, Ordering::Release);
+            self.display.store(Self::DISPLAY_WAYLAND, Ordering::Release);
+        } else {
+            self.xft_dpi.store(Self::XFT_UNKNOWN, Ordering::Release);
+            self.display.store(Self::DISPLAY_X11, Ordering::Release);
+            if !left_to_app {
+                self.refresh_x11_dpi(winit_scale_override, read_xft_dpi);
+            }
+        }
+    }
+
+    pub(crate) fn refresh_x11_dpi(
+        &self,
+        winit_scale_override: bool,
+        read_xft_dpi: impl FnOnce() -> Option<f64>,
+    ) {
+        use std::sync::atomic::Ordering;
+        if self.display() != LinuxDisplay::X11 || winit_scale_override {
+            self.xft_dpi.store(Self::XFT_ABSENT, Ordering::Release);
+            return;
+        }
+        let active = read_xft_dpi().is_some_and(|dpi| dpi.is_finite() && dpi > 0.0);
+        self.xft_dpi.store(if active { Self::XFT_ACTIVE } else { Self::XFT_ABSENT }, Ordering::Release);
+    }
+
+    pub(crate) fn resolve_current(
+        &self,
+        left_to_app: bool,
+        winit_scale_override: bool,
+        read_xft_dpi: impl FnOnce() -> Option<f64>,
+        read_os_scale: impl FnOnce() -> f32,
+    ) -> f32 {
+        use std::sync::atomic::Ordering;
+        if left_to_app {
+            return DEFAULT;
+        }
+        let disp = self.display();
+        if disp == LinuxDisplay::X11 {
+            if winit_scale_override {
+                self.xft_dpi.store(Self::XFT_ABSENT, Ordering::Release);
+            } else {
+                let active = match self.xft_dpi.load(Ordering::Acquire) {
+                    Self::XFT_ACTIVE => true,
+                    Self::XFT_ABSENT => false,
+                    _ => {
+                        self.refresh_x11_dpi(false, read_xft_dpi);
+                        self.xft_dpi.load(Ordering::Acquire) == Self::XFT_ACTIVE
+                    }
+                };
+                if active {
+                    return resolve_linux_scale(disp, Some(96.0), false, DEFAULT);
+                }
+            }
+        }
+        resolve_linux_scale(disp, None, winit_scale_override, read_os_scale())
+    }
+
+    pub(crate) fn resolve_cached(
+        &self,
+        left_to_app: bool,
+        read_os_scale: impl FnOnce() -> f32,
+    ) -> f32 {
+        use std::sync::atomic::Ordering;
+        if left_to_app {
+            return DEFAULT;
+        }
+        let disp = self.display();
+        if disp == LinuxDisplay::X11 && self.xft_dpi.load(Ordering::Acquire) == Self::XFT_ACTIVE {
+            return resolve_linux_scale(disp, Some(96.0), false, DEFAULT);
+        }
+        resolve_linux_scale(disp, None, false, read_os_scale())
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_DISPLAY: LinuxDisplayState = LinuxDisplayState::new();
+
+#[cfg(target_os = "linux")]
+fn read_x11_xft_dpi() -> Option<f64> {
+    #[cfg(x11)]
+    { crate::platform::x11::query::xft_dpi(None) }
+    #[cfg(not(x11))]
+    { None }
+}
+
+#[cfg(target_os = "linux")]
+fn env_winit_x11_scale_override() -> bool {
+    winit_x11_scale_override(rune_core::env::var("WINIT_X11_SCALE_FACTOR").as_deref())
+}
+
+/// Records the active Linux display backend once the winit event loop has been built and
+/// samples X11 `Xft/DPI` / `Xft.dpi` when running on X11/XWayland.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_linux_display(wayland: bool) {
+    LINUX_DISPLAY.set_display(
+        wayland,
+        crate::platform::preferences::left_to_app(),
+        env_winit_x11_scale_override(),
+        read_x11_xft_dpi,
+    );
+}
+
+/// Re-samples X11 `Xft/DPI` / `Xft.dpi` after a live `ScaleFactorChanged` event on X11.
+#[cfg(target_os = "linux")]
+pub(crate) fn refresh_x11_dpi() {
+    if crate::platform::preferences::left_to_app() {
+        return;
+    }
+    LINUX_DISPLAY.refresh_x11_dpi(env_winit_x11_scale_override(), read_x11_xft_dpi);
 }
 
 /// Registers `window` to redraw whenever the OS notifies a live text-size change.
@@ -129,18 +344,30 @@ fn platform_current() -> f32 { win::current() }
 fn platform_cached() -> f32 { win::cached() }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-fn platform_current() -> f32 { crate::platform::portal_appearance::text_scale() }
-
-#[cfg(all(target_os = "linux", feature = "dbus"))]
-fn platform_cached() -> f32 { crate::platform::portal_appearance::text_scale() }
+fn raw_linux_text_scale() -> f32 { crate::platform::portal_appearance::text_scale() }
 
 #[cfg(all(target_os = "linux", not(feature = "dbus")))]
-fn platform_current() -> f32 {
+fn raw_linux_text_scale() -> f32 {
     CACHED_LINUX.get_or_init_notifying(read_linux_fallback, crate::platform::preferences::redraw_fallback_windows)
 }
 
-#[cfg(all(target_os = "linux", not(feature = "dbus")))]
-fn platform_cached() -> f32 { platform_current() }
+#[cfg(target_os = "linux")]
+fn platform_current() -> f32 {
+    LINUX_DISPLAY.resolve_current(
+        crate::platform::preferences::left_to_app(),
+        env_winit_x11_scale_override(),
+        read_x11_xft_dpi,
+        raw_linux_text_scale,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn platform_cached() -> f32 {
+    LINUX_DISPLAY.resolve_cached(
+        crate::platform::preferences::left_to_app(),
+        raw_linux_text_scale,
+    )
+}
 
 #[cfg(target_os = "ios")]
 fn platform_current() -> f32 { ios::current() }
