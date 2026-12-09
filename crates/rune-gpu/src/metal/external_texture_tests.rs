@@ -900,7 +900,10 @@ fn external_texture_validation_and_oom_report_errors_without_panicking() {
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let oom_ext = device.create_external_texture(&rgba_desc, &[&good_view]);
     assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
-    // Rendering with the invalid external texture skips cleanly without panicking.
+    // Rendering with the invalid external texture skips cleanly, leaving the opaque Color::BLACK clear untouched.
     let skipped = render_external_resource(&device, &queue, wgpu::BindingResource::ExternalTexture(&oom_ext), wgpu::FilterMode::Nearest, 2, 2);
-    assert!(skipped.iter().all(|&b| b == 0));
+    assert!(
+        skipped.chunks_exact(4).all(|px| px == [0, 0, 0, 255]),
+        "expected untouched Color::BLACK clear pixels, got {skipped:?}",
+    );
 }
