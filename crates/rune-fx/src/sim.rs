@@ -31,6 +31,11 @@ const MAX_GRID_AXIS: u32 = 512;
 const MAX_REUSE_CELL_RATIO: f64 = 1.75;
 /// Maximum allocated-to-desired cell count ratio allowed when reusing a grid after shrinking.
 const MAX_REUSE_AREA_RATIO: u64 = 3;
+/// Consecutive frames a mismatched grid's desired size must stay unchanged before silently
+/// warming a crisp replacement grid in the background.
+const REFINE_STABLE_FRAMES: u32 = 12;
+/// Coarsening threshold above which a settled reused grid refines back to `desired_n`.
+const REFINE_CELL_RATIO: f64 = 1.2;
 const SLOTS: usize = 80;
 const SLOT: usize = 256;
 
@@ -86,58 +91,97 @@ impl Claim {
 }
 
 #[inline]
-fn safe_dim(v: f32) -> f64 {
-    if v.is_finite() { f64::from(v).max(1.0) } else { 1.0 }
-}
+fn safe_dim(v: f32) -> f64 { if v.is_finite() { f64::from(v).max(1.0) } else { 1.0 } }
 
 /// Cell size (pt) that covers `domain` using an existing grid of resolution `cand_n`, or `None`
-/// when reusing `cand_n` would stretch cells past `MAX_REUSE_CELL_RATIO` or keep more than
-/// `MAX_REUSE_AREA_RATIO`× as many cells as `desired_n`.
+/// when reusing `cand_n` would exceed `MAX_REUSE_CELL_RATIO` or `MAX_REUSE_AREA_RATIO`.
 fn reuse_cell(domain: Rect, cand_n: [u32; 2], desired_n: [u32; 2], desired_cell: f32) -> Option<f32> {
-    if cand_n == desired_n {
-        return Some(desired_cell);
-    }
-    let w = safe_dim(domain.w);
-    let h = safe_dim(domain.h);
-    let needed = (w / f64::from(cand_n[0])).max(h / f64::from(cand_n[1]));
-    let cell = needed.max(MIN_CELL_PT);
+    if cand_n == desired_n { return Some(desired_cell); }
+    let (w, h) = (safe_dim(domain.w), safe_dim(domain.h));
+    let cell = (w / f64::from(cand_n[0])).max(h / f64::from(cand_n[1])).max(MIN_CELL_PT);
     let desired = f64::from(desired_cell);
-    if !cell.is_finite() || !desired.is_finite() || cell > desired * MAX_REUSE_CELL_RATIO {
-        return None;
-    }
+    if !cell.is_finite() || !desired.is_finite() || cell > desired * MAX_REUSE_CELL_RATIO { return None; }
     let cand_cells = u64::from(cand_n[0]) * u64::from(cand_n[1]);
     let desired_cells = u64::from(desired_n[0]) * u64::from(desired_n[1]);
-    if cand_cells > desired_cells.saturating_mul(MAX_REUSE_AREA_RATIO) {
-        return None;
-    }
+    if cand_cells > desired_cells.saturating_mul(MAX_REUSE_AREA_RATIO) { return None; }
     let cell_f32 = cell as f32;
     (cell_f32.is_finite() && cell_f32 > 0.0).then_some(cell_f32)
 }
 
-/// The grid a fire with `key` at `origin` takes this frame: an unclaimed compatible grid with the
-/// same `(seed, style)`, preferring nearest origin, then exact dimension match, then recency.
-/// Returns `(index, cell)` or `None` to allocate a new grid at `desired_n`.
-fn pick(
-    claims: impl Iterator<Item = Claim>,
+#[derive(Clone, Copy)]
+struct PickQuery {
     key: (u32, u32),
     origin: [f32; 2],
     domain: Rect,
     desired_n: [u32; 2],
     desired_cell: f32,
     frame: u64,
-) -> Option<(usize, f32)> {
-    let dist = |c: &Claim| (c.origin[0] - origin[0]).powi(2) + (c.origin[1] - origin[1]).powi(2);
+    /// Require `c.n == desired_n` (used for frozen / `reduced_motion` layers so a settled 0-step
+    /// pose is never stretched when resized).
+    exact_size: bool,
+}
+
+/// The grid a fire matching `q` takes this frame: an unclaimed compatible grid with the same
+/// `(seed, style)`, preferring nearest origin, then exact dimension match, then recency.
+/// Returns `(index, cell)` or `None` to allocate a new grid at `q.desired_n`.
+fn pick(claims: impl Iterator<Item = Claim>, q: PickQuery) -> Option<(usize, f32)> {
+    let dist = |c: &Claim| (c.origin[0] - q.origin[0]).powi(2) + (c.origin[1] - q.origin[1]).powi(2);
     claims
         .enumerate()
-        .filter(|(_, c)| c.key == key && c.used != frame)
-        .filter_map(|(i, c)| reuse_cell(domain, c.n, desired_n, desired_cell).map(|cell| (i, c, cell)))
+        .filter(|(_, c)| c.key == q.key && c.used != q.frame && (!q.exact_size || c.n == q.desired_n))
+        .filter_map(|(i, c)| reuse_cell(q.domain, c.n, q.desired_n, q.desired_cell).map(|cell| (i, c, cell)))
         .min_by(|a, b| {
             dist(&a.1)
                 .total_cmp(&dist(&b.1))
-                .then_with(|| (a.1.n != desired_n).cmp(&(b.1.n != desired_n)))
-                .then_with(|| frame.saturating_sub(a.1.used).cmp(&frame.saturating_sub(b.1.used)))
+                .then_with(|| (a.1.n != q.desired_n).cmp(&(b.1.n != q.desired_n)))
+                .then_with(|| q.frame.saturating_sub(a.1.used).cmp(&q.frame.saturating_sub(b.1.used)))
         })
         .map(|(i, _, cell)| (i, cell))
+}
+
+/// Placed world-space rect for a planned fire grid sampled by `fire.wgsl`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GridPlacement {
+    pub index: usize,
+    pub origin: [f32; 2],
+    pub extent: [f32; 2],
+    pub fade_w: f32,
+}
+
+/// Center horizontally and pin bottom when a reused grid's world extent exceeds `domain`, so
+/// animating flame height or width does not push existing flames sideways or downward. Exact-size
+/// matches return `([domain.x, domain.y], extent, domain.w)` verbatim.
+fn grid_placement(domain: Rect, n: [u32; 2], desired_n: [u32; 2], cell: f32) -> ([f32; 2], [f32; 2], f32) {
+    let extent = [n[0] as f32 * cell, n[1] as f32 * cell];
+    if n == desired_n {
+        return ([domain.x, domain.y], extent, domain.w);
+    }
+    let dx = if domain.w.is_finite() && extent[0].is_finite() { (extent[0] - domain.w).max(0.0) * 0.5 } else { 0.0 };
+    let dy = if domain.h.is_finite() && extent[1].is_finite() { (extent[1] - domain.h).max(0.0) } else { 0.0 };
+    ([domain.x - dx, domain.y - dy], extent, domain.w + 2.0 * dx)
+}
+
+/// Whether a reused grid has drifted enough from `(desired_n, desired_cell)` to refine once stable.
+fn needs_refine(n: [u32; 2], cell: f32, desired_n: [u32; 2], desired_cell: f32) -> bool {
+    if n == desired_n { return false; }
+    let cur = u64::from(n[0]) * u64::from(n[1]);
+    let want = u64::from(desired_n[0]) * u64::from(desired_n[1]);
+    f64::from(cell) > f64::from(desired_cell) * REFINE_CELL_RATIO || cur.saturating_mul(2) > want.saturating_mul(3)
+}
+
+/// Remaining per-frame warmup budget for a background replacement (`live + refine <= warmup_budget`).
+#[inline]
+fn refine_step_budget(warmup_budget: usize, live_steps: usize) -> usize { warmup_budget.saturating_sub(live_steps) }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ResizeSettle { desired_n: [u32; 2], stable_frames: u32 }
+
+impl ResizeSettle {
+    fn observe(&mut self, desired_n: [u32; 2]) -> bool {
+        if self.desired_n == desired_n { self.stable_frames = self.stable_frames.saturating_add(1); } else { self.desired_n = desired_n; self.stable_frames = 1; }
+        self.stable_frames >= REFINE_STABLE_FRAMES
+    }
+    fn reset(&mut self) { *self = Self::default(); }
 }
 
 /// Choose cell size (pt) and grid resolution `[nx, ny]` covering `domain`.
@@ -221,6 +265,13 @@ fn step_time(anchor: f32, tail_steps: usize, k: usize) -> f32 {
 /// always settle in a single pass using the full `WARMUP_STEPS` budget and then stop. Non-finite
 /// `target` values fall back to the last finite clock time (or `0.0`) to prevent poisoning. Once
 /// settled (`warmup_remaining == 0`), hitches run at most `MAX_STEPS` and skip the rest.
+fn warmup_batch(start: Start, anchor: f32, tail_steps: usize, budget: usize) -> Scheduled {
+    let steps = tail_steps.min(budget);
+    let rem = tail_steps - steps;
+    let t_end = anchor - rem as f32 * DT;
+    Scheduled { steps, start, anchor, tail_steps, next: SimClock { t: Some(t_end), target: Some(anchor), warmup_remaining: rem } }
+}
+
 fn schedule(clock: SimClock, target: f32, frozen: bool, warmup_budget: usize) -> Scheduled {
     let target = if target.is_finite() {
         target
@@ -229,64 +280,23 @@ fn schedule(clock: SimClock, target: f32, frozen: bool, warmup_budget: usize) ->
     };
     let budget = if frozen { WARMUP_STEPS } else { warmup_budget.clamp(1, WARMUP_STEPS) };
     match (clock.t, clock.target) {
-        (Some(t), _) if frozen && clock.warmup_remaining == 0 => Scheduled {
-            steps: 0,
-            start: Start::Continue,
-            anchor: t,
-            tail_steps: 0,
-            next: clock,
-        },
+        (Some(t), _) if frozen && clock.warmup_remaining == 0 => {
+            Scheduled { steps: 0, start: Start::Continue, anchor: t, tail_steps: 0, next: clock }
+        }
         (Some(t), tgt) if frozen => {
-            let tail_steps = clock.warmup_remaining;
-            let anchor = tgt.filter(|v| v.is_finite()).unwrap_or(t + tail_steps as f32 * DT);
-            let steps = tail_steps.min(budget);
-            let rem = tail_steps - steps;
-            let t_end = anchor - rem as f32 * DT;
-            Scheduled {
-                steps,
-                start: Start::Continue,
-                anchor,
-                tail_steps,
-                next: SimClock { t: Some(t_end), target: Some(anchor), warmup_remaining: rem },
-            }
+            let tail = clock.warmup_remaining;
+            let anchor = tgt.filter(|v| v.is_finite()).unwrap_or(t + tail as f32 * DT);
+            warmup_batch(Start::Continue, anchor, tail, budget)
         }
         (Some(_), Some(pt)) if clock.warmup_remaining > 0 && target >= pt - 1e-4 => {
-            let tail_steps = clock.warmup_remaining;
-            let anchor = target.max(pt);
-            let steps = tail_steps.min(budget);
-            let rem = tail_steps - steps;
-            let t_end = anchor - rem as f32 * DT;
-            Scheduled {
-                steps,
-                start: Start::Continue,
-                anchor,
-                tail_steps,
-                next: SimClock { t: Some(t_end), target: Some(anchor), warmup_remaining: rem },
-            }
+            warmup_batch(Start::Continue, target.max(pt), clock.warmup_remaining, budget)
         }
         (Some(t), _) if clock.warmup_remaining == 0 && target >= t - 1e-4 => {
-            let due = ((target - t) / DT + 1e-3).floor().max(0.0) as usize;
-            let steps = due.min(MAX_STEPS);
-            let next = if steps == 0 {
-                clock
-            } else {
-                SimClock { t: Some(target), target: Some(target), warmup_remaining: 0 }
-            };
+            let steps = (((target - t) / DT + 1e-3).floor().max(0.0) as usize).min(MAX_STEPS);
+            let next = if steps == 0 { clock } else { SimClock { t: Some(target), target: Some(target), warmup_remaining: 0 } };
             Scheduled { steps, start: Start::Continue, anchor: target, tail_steps: steps, next }
         }
-        _ => {
-            let tail_steps = WARMUP_STEPS;
-            let steps = tail_steps.min(budget);
-            let rem = tail_steps - steps;
-            let t_end = target - rem as f32 * DT;
-            Scheduled {
-                steps,
-                start: Start::Reset,
-                anchor: target,
-                tail_steps,
-                next: SimClock { t: Some(t_end), target: Some(target), warmup_remaining: rem },
-            }
-        }
+        _ => warmup_batch(Start::Reset, target, WARMUP_STEPS, budget),
     }
 }
 
@@ -313,6 +323,99 @@ struct Grid {
     cur: usize,
     clock: SimClock,
     phase: Phase,
+    /// Tracks consecutive stable `desired_n` frames while this grid is reused at a scaled `cell`.
+    settle: ResizeSettle,
+    /// Optional replacement grid silently warming up at `desired_n` within the same step budget;
+    /// swapped into `self` inside `Sims::record` as soon as its warmup completes.
+    refine: Option<Box<Grid>>,
+}
+
+impl Grid {
+    fn own_final_view(&self) -> &wgpu::TextureView {
+        let steps = match self.phase {
+            Phase::Planned(p) => p.steps,
+            Phase::Idle | Phase::Stepped => 0,
+        };
+        &self.views[self.cur ^ (steps & 1)]
+    }
+
+    fn refine_ready_this_frame(&self) -> bool {
+        self.refine.as_ref().is_some_and(|r| match r.phase {
+            Phase::Planned(p) => p.next.warmup_remaining == 0,
+            Phase::Idle | Phase::Stepped => r.clock.warmup_remaining == 0,
+        })
+    }
+
+    fn is_warming(&self) -> bool {
+        match self.phase {
+            Phase::Planned(plan) => plan.next.warmup_remaining > 0 || self.clock.warmup_remaining > 0 || plan.start.is_reset(),
+            Phase::Idle | Phase::Stepped => self.clock.warmup_remaining > 0,
+        }
+    }
+}
+
+fn make_uniform(layer: &FxLayer, p: &FireParams, n: [u32; 2], cell: f32, grid_origin: [f32; 2]) -> SimUniform {
+    let s = layer.shape;
+    let r = s.rect;
+    let speed = (p.speed / 1.5).max(0.05);
+    // Rise speed and buoyancy set how fast it climbs; cooling sets where the visible tips end
+    // (the flame is visible until T falls to ~0.15, after about 1.9 / cooling seconds).
+    let rise = (p.height * 2.2).clamp(20.0, 140.0) * speed.sqrt();
+    // Visible until T falls to ~0.35: ln(1 / 0.35) / (height / rise).
+    let cooling = 1.15 * rise / p.height.max(4.0);
+    SimUniform {
+        dims: [n[0] as f32, n[1] as f32, cell, DT],
+        origin: [grid_origin[0], grid_origin[1], 0.0, 0.0],
+        shape: [r.x + r.w * 0.5, r.y + r.h * 0.5, r.w * 0.5, r.h * 0.5],
+        shape2: [s.radius, (layer.seed % 65_536) as f32, rise, p.scale.max(2.0)],
+        fire: [rise * 3.0, cooling, p.smoke.max(0.0) * 0.6, 0.25 + 0.6 * p.warp],
+        fire2: [rise * (0.3 + 1.5 * p.swirl), speed, 1.4, 2.0],
+    }
+}
+
+fn set_phase(g: &mut Grid, s: Scheduled, u: SimUniform) {
+    g.phase = if s.steps == 0 { Phase::Idle } else { Phase::Planned(Plan { steps: s.steps, start: s.start, anchor: s.anchor, tail_steps: s.tail_steps, next: s.next, u }) };
+}
+
+fn upload_grid(bytes: &mut Vec<u8>, staging: Option<&rune_staging::Staging>, queue: &wgpu::Queue, g: &Grid) {
+    let Phase::Planned(plan) = g.phase else { return };
+    bytes.clear();
+    bytes.resize(plan.steps * SLOT, 0);
+    for k in 0..plan.steps {
+        let mut u = plan.u;
+        u.origin[2] = step_time(plan.anchor, plan.tail_steps, k);
+        u.origin[3] = if plan.start.is_reset() && k == 0 { 1.0 } else { 0.0 };
+        bytes[k * SLOT..k * SLOT + std::mem::size_of::<SimUniform>()].copy_from_slice(bytemuck::bytes_of(&u));
+    }
+    match staging {
+        Some(s) => s.write_buffer(&g.uniforms, 0, bytes),
+        None => queue.write_buffer(&g.uniforms, 0, bytes),
+    }
+}
+
+fn encode_grid(pipes: &[wgpu::ComputePipeline; PIPELINE_COUNT], pass: &mut wgpu::ComputePass<'_>, g: &mut Grid) {
+    let Phase::Planned(plan) = g.phase else { return };
+    let wg = [g.n[0].div_ceil(8), g.n[1].div_ceil(8)];
+    for k in 0..plan.steps {
+        let off = (k * SLOT) as u32;
+        let b = &g.binds[g.cur];
+        let mut run = |pipe: usize, bind: &wgpu::BindGroup| {
+            pass.set_pipeline(&pipes[pipe]);
+            pass.set_bind_group(0, bind, &[off]);
+            pass.dispatch_workgroups(wg[0], wg[1], 1);
+        };
+        run(CURL, &b[0]);
+        run(FORCES, &b[1]);
+        run(DIV, &b[2]);
+        for j in 0..JACOBI {
+            run(JAC, &b[3 + (j & 1)]);
+        }
+        run(PROJECT, &b[5]);
+        run(ADVECT, &b[6]);
+        g.cur ^= 1;
+    }
+    g.clock = plan.next;
+    g.phase = Phase::Stepped;
 }
 
 /// What a grid is doing this frame. `begin_frame` puts every grid back to `Idle`.
@@ -421,11 +524,7 @@ impl Sims {
 
     pub fn warming_up(&self) -> bool {
         self.grids.iter().any(|g| {
-            g.claim.used == self.frame
-                && match g.phase {
-                    Phase::Planned(plan) => plan.next.warmup_remaining > 0 || g.clock.warmup_remaining > 0 || plan.start.is_reset(),
-                    Phase::Idle | Phase::Stepped => g.clock.warmup_remaining > 0,
-                }
+            g.claim.used == self.frame && (g.is_warming() || g.refine.as_deref().is_some_and(Grid::is_warming))
         })
     }
 
@@ -435,18 +534,21 @@ impl Sims {
         self.grids.retain(|g| g.claim.alive(f));
         for g in &mut self.grids {
             g.phase = Phase::Idle;
+            if let Some(r) = g.refine.as_deref_mut() {
+                r.phase = Phase::Idle;
+            }
         }
     }
 
     /// Find or make the grid for a fire layer covering `domain` (pt) and plan this frame's steps.
     /// Call once per fire per frame, after `begin_frame`.
-    /// Returns the grid index (see `final_view`) and the grid's extent in pt (whole cells, so a
-    /// little larger than `domain`).
-    pub fn plan(&mut self, device: &wgpu::Device, layer: &FxLayer, p: &FireParams, domain: Rect, frozen: bool) -> (usize, [f32; 2]) {
+    /// Returns the grid index (see `final_view`) and world-space placement covering `domain`.
+    pub fn plan(&mut self, device: &wgpu::Device, layer: &FxLayer, p: &FireParams, domain: Rect, frozen: bool) -> GridPlacement {
         let (desired_n, desired_cell) = grid_layout(domain);
         let key = (layer.seed, p.style as u32);
         let origin = [domain.x + domain.w * 0.5, domain.y + domain.h];
-        let (idx, n, cell) = match pick(self.grids.iter().map(|g| g.claim), key, origin, domain, desired_n, desired_cell, self.frame) {
+        let query = PickQuery { key, origin, domain, desired_n, desired_cell, frame: self.frame, exact_size: frozen };
+        let (idx, mut n, mut cell) = match pick(self.grids.iter().map(|g| g.claim), query) {
             Some((i, cell)) => (i, self.grids[i].n, cell),
             None => {
                 let claim = Claim { key, n: desired_n, origin, used: self.frame };
@@ -455,52 +557,80 @@ impl Sims {
             }
         };
         let warmup_budget = self.warmup_budget();
+        let sched = schedule(self.grids[idx].clock, layer.time, frozen, warmup_budget);
+        // If a reused mismatched grid is resetting anyway (e.g. rewind), replace it at `desired_n`.
+        if n != desired_n && sched.start.is_reset() {
+            let claim = Claim { key, n: desired_n, origin, used: self.frame };
+            self.grids[idx] = self.grid(device, desired_n, claim);
+            n = desired_n;
+            cell = desired_cell;
+        }
+        let want_refine = !frozen && sched.next.warmup_remaining == 0 && needs_refine(n, cell, desired_n, desired_cell);
+        let spawn_refine = if want_refine {
+            let g = &mut self.grids[idx];
+            let ready = g.settle.observe(desired_n);
+            if g.refine.as_ref().is_some_and(|r| r.n != desired_n) {
+                g.refine = None;
+            }
+            ready && g.refine.is_none()
+        } else {
+            let g = &mut self.grids[idx];
+            g.settle.reset();
+            g.refine = None;
+            false
+        };
+        if spawn_refine {
+            let r_claim = Claim { key, n: desired_n, origin, used: self.frame };
+            let r = Box::new(self.grid(device, desired_n, r_claim));
+            self.grids[idx].refine = Some(r);
+        }
         let g = &mut self.grids[idx];
         g.claim = Claim { key, n, origin, used: self.frame };
-        let sched = schedule(g.clock, layer.time, frozen, warmup_budget);
-        let s = layer.shape;
-        let r = s.rect;
-        let speed = (p.speed / 1.5).max(0.05);
-        // Rise speed and buoyancy set how fast it climbs; cooling sets where the visible tips end
-        // (the flame is visible until T falls to ~0.15, after about 1.9 / cooling seconds).
-        let rise = (p.height * 2.2).clamp(20.0, 140.0) * speed.sqrt();
-        // Visible until T falls to ~0.35: ln(1 / 0.35) / (height / rise).
-        let cooling = 1.15 * rise / p.height.max(4.0);
-        let u = SimUniform {
-            dims: [n[0] as f32, n[1] as f32, cell, DT],
-            origin: [domain.x, domain.y, 0.0, 0.0],
-            shape: [r.x + r.w * 0.5, r.y + r.h * 0.5, r.w * 0.5, r.h * 0.5],
-            shape2: [s.radius, (layer.seed % 65_536) as f32, rise, p.scale.max(2.0)],
-            fire: [rise * 3.0, cooling, p.smoke.max(0.0) * 0.6, 0.25 + 0.6 * p.warp],
-            fire2: [rise * (0.3 + 1.5 * p.swirl), speed, 1.4, 2.0],
-        };
-        g.phase = if sched.steps == 0 {
-            Phase::Idle
+        let (g_origin, g_ext, g_fade_w) = grid_placement(domain, n, desired_n, cell);
+        if let Some(r) = g.refine.as_deref_mut() {
+            r.claim = Claim { key, n: desired_n, origin, used: self.frame };
+            let r_full = schedule(r.clock, layer.time, false, warmup_budget);
+            let r_origin = [domain.x, domain.y];
+            let r_u = make_uniform(layer, p, desired_n, desired_cell, r_origin);
+            if r_full.next.warmup_remaining == 0 {
+                // Replacement finishes warmup this frame: skip stepping the coarse grid and swap
+                // seamlessly inside `record()`.
+                g.phase = Phase::Idle;
+                set_phase(r, r_full, r_u);
+                let r_ext = [desired_n[0] as f32 * desired_cell, desired_n[1] as f32 * desired_cell];
+                return GridPlacement { index: idx, origin: r_origin, extent: r_ext, fade_w: domain.w };
+            }
+            set_phase(g, sched, make_uniform(layer, p, n, cell, g_origin));
+            let r_budget = refine_step_budget(warmup_budget, sched.steps);
+            if r_budget > 0 {
+                let r_sched = schedule(r.clock, layer.time, false, r_budget);
+                set_phase(r, r_sched, r_u);
+            } else {
+                r.phase = Phase::Idle;
+            }
         } else {
-            Phase::Planned(Plan {
-                steps: sched.steps,
-                start: sched.start,
-                anchor: sched.anchor,
-                tail_steps: sched.tail_steps,
-                next: sched.next,
-                u,
-            })
-        };
-        (idx, [n[0] as f32 * cell, n[1] as f32 * cell])
+            set_phase(g, sched, make_uniform(layer, p, n, cell, g_origin));
+        }
+        GridPlacement { index: idx, origin: g_origin, extent: g_ext, fade_w: g_fade_w }
     }
 
     /// The state view a grid's layer should sample this frame (after its planned steps).
     pub fn final_view(&self, i: usize) -> &wgpu::TextureView {
         let g = &self.grids[i];
-        let steps = match g.phase {
-            Phase::Planned(p) => p.steps,
-            Phase::Idle | Phase::Stepped => 0,
-        };
-        &g.views[g.cur ^ (steps & 1)]
+        if g.refine_ready_this_frame()
+            && let Some(r) = g.refine.as_deref()
+        {
+            r.own_final_view()
+        } else {
+            g.own_final_view()
+        }
     }
 
     pub fn pending(&self) -> bool {
-        self.grids.iter().any(|g| matches!(g.phase, Phase::Planned(_)))
+        self.grids.iter().any(|g| {
+            matches!(g.phase, Phase::Planned(_))
+                || g.refine.as_ref().is_some_and(|r| matches!(r.phase, Phase::Planned(_)))
+        })
     }
 
     pub fn record(&mut self, staging: Option<&rune_staging::Staging>, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>) -> bool {
@@ -508,46 +638,27 @@ impl Sims {
             return false;
         }
         for g in &self.grids {
-            let Phase::Planned(plan) = g.phase else { continue };
-            let bytes = &mut self.bytes;
-            bytes.clear();
-            bytes.resize(plan.steps * SLOT, 0);
-            for k in 0..plan.steps {
-                let mut u = plan.u;
-                u.origin[2] = step_time(plan.anchor, plan.tail_steps, k);
-                u.origin[3] = if plan.start.is_reset() && k == 0 { 1.0 } else { 0.0 };
-                bytes[k * SLOT..k * SLOT + std::mem::size_of::<SimUniform>()].copy_from_slice(bytemuck::bytes_of(&u));
-            }
-            match staging {
-                Some(s) => s.write_buffer(&g.uniforms, 0, bytes),
-                None => queue.write_buffer(&g.uniforms, 0, bytes),
+            upload_grid(&mut self.bytes, staging, queue, g);
+            if let Some(r) = g.refine.as_deref() {
+                upload_grid(&mut self.bytes, staging, queue, r);
             }
         }
         if let Some(s) = staging { s.flush(encoder); }
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("fx firesim"), timestamp_writes: timestamps });
-        for g in &mut self.grids {
-            let Phase::Planned(plan) = g.phase else { continue };
-            let wg = [g.n[0].div_ceil(8), g.n[1].div_ceil(8)];
-            for k in 0..plan.steps {
-                let off = (k * SLOT) as u32;
-                let b = &g.binds[g.cur];
-                let mut run = |pipe: usize, bind: &wgpu::BindGroup| {
-                    pass.set_pipeline(&self.pipes[pipe]);
-                    pass.set_bind_group(0, bind, &[off]);
-                    pass.dispatch_workgroups(wg[0], wg[1], 1);
-                };
-                run(CURL, &b[0]);
-                run(FORCES, &b[1]);
-                run(DIV, &b[2]);
-                for j in 0..JACOBI {
-                    run(JAC, &b[3 + (j & 1)]);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("fx firesim"), timestamp_writes: timestamps });
+            for g in &mut self.grids {
+                encode_grid(&self.pipes, &mut pass, g);
+                if let Some(r) = g.refine.as_deref_mut() {
+                    encode_grid(&self.pipes, &mut pass, r);
                 }
-                run(PROJECT, &b[5]);
-                run(ADVECT, &b[6]);
-                g.cur ^= 1;
             }
-            g.clock = plan.next;
-            g.phase = Phase::Stepped;
+        }
+        for g in &mut self.grids {
+            if g.refine.as_ref().is_some_and(|r| r.clock.warmup_remaining == 0)
+                && let Some(r) = g.refine.take()
+            {
+                *g = *r;
+            }
         }
         true
     }
@@ -621,6 +732,8 @@ impl Sims {
             cur: 0,
             clock: SimClock { t: None, target: None, warmup_remaining: WARMUP_STEPS },
             phase: Phase::Idle,
+            settle: ResizeSettle::default(),
+            refine: None,
         }
     }
 }
@@ -630,9 +743,10 @@ mod tests {
     use super::*;
 
     /// `Sims::plan`'s bookkeeping without the GPU.
-    fn claim_domain(grids: &mut Vec<Claim>, key: (u32, u32), origin: [f32; 2], domain: Rect, frame: u64) -> (usize, f32) {
+    fn claim_domain_mode(grids: &mut Vec<Claim>, key: (u32, u32), origin: [f32; 2], domain: Rect, frame: u64, exact_size: bool) -> (usize, f32) {
         let (desired_n, desired_cell) = grid_layout(domain);
-        let (i, n, cell) = match pick(grids.iter().copied(), key, origin, domain, desired_n, desired_cell, frame) {
+        let q = PickQuery { key, origin, domain, desired_n, desired_cell, frame, exact_size };
+        let (i, n, cell) = match pick(grids.iter().copied(), q) {
             Some((i, cell)) => (i, grids[i].n, cell),
             None => {
                 grids.push(Claim { key, n: desired_n, origin, used: frame });
@@ -641,6 +755,10 @@ mod tests {
         };
         grids[i] = Claim { key, n, origin, used: frame };
         (i, cell)
+    }
+
+    fn claim_domain(grids: &mut Vec<Claim>, key: (u32, u32), origin: [f32; 2], domain: Rect, frame: u64) -> (usize, f32) {
+        claim_domain_mode(grids, key, origin, domain, frame, false)
     }
 
     const DISPATCHES_PER_STEP: usize = 5 + JACOBI;
@@ -708,6 +826,82 @@ mod tests {
         let (sn, sc) = grid_layout(small);
         assert!(reuse_cell(small, bn, sn, sc).is_none(), "drastic shrink must reallocate");
         assert!(reuse_cell(big, sn, bn, bc).is_none(), "drastic growth must reallocate");
+    }
+
+    #[test]
+    fn frozen_resize_reallocates_instead_of_stretching() {
+        let key = (3, 0);
+        let mut grids: Vec<Claim> = Vec::new();
+        let d1 = Rect::new(0.0, 0.0, 260.0, 156.0);
+        let d2 = Rect::new(0.0, -120.0, 260.0, 276.0);
+        let origin = [130.0, 156.0];
+        let (n1, c1) = grid_layout(d1);
+        let (n2, c2) = grid_layout(d2);
+        assert_ne!(n1, n2);
+        // Active (non-frozen) mode would reuse d1's grid for d2.
+        assert!(reuse_cell(d2, n1, n2, c2).is_some());
+        // Frozen (reduced_motion) mode requires exact dimensions so a 0-step pose never stretches.
+        let (i1, cell1) = claim_domain_mode(&mut grids, key, origin, d1, 1, true);
+        assert_eq!((grids[i1].n, cell1), (n1, c1));
+        let (i2, cell2) = claim_domain_mode(&mut grids, key, origin, d2, 2, true);
+        assert_ne!(i1, i2, "frozen resize must allocate a fresh exact-size grid");
+        assert_eq!((grids[i2].n, cell2), (n2, c2));
+        // Fresh frozen grid runs a full synchronous 72-step warmup to settle the new pose.
+        let s = schedule(SimClock::default(), 1.0, true, WARMUP_STEPS_PER_FRAME);
+        assert!(s.start.is_reset() && s.steps == WARMUP_STEPS && s.next == settled(1.0));
+        // Returning to d1 within the grace window still finds the exact d1 grid cleanly.
+        assert_eq!(claim_domain_mode(&mut grids, key, origin, d1, 3, true).0, i1);
+    }
+
+    #[test]
+    fn reused_grid_centers_horizontally_and_refines_within_budget_after_settling() {
+        // Horizontal centering + bottom pinning on mismatched grid; exact match stays verbatim.
+        let dom = Rect::new(100.0, 50.0, 509.5, 364.4);
+        let (desired_n, desired_cell) = grid_layout(dom);
+        assert_eq!(grid_placement(dom, desired_n, desired_n, desired_cell), ([dom.x, dom.y], [desired_n[0] as f32 * desired_cell, desired_n[1] as f32 * desired_cell], dom.w));
+
+        let coarse_n = [212, 76];
+        let coarse_cell = reuse_cell(dom, coarse_n, desired_n, desired_cell).expect("within tolerance");
+        let (orig, ext, fade_w) = grid_placement(dom, coarse_n, desired_n, coarse_cell);
+        assert!(((orig[0] + ext[0] * 0.5) - (dom.x + dom.w * 0.5)).abs() < 1e-3, "horizontally centered");
+        assert!(((orig[0] + fade_w * 0.5) - (dom.x + dom.w * 0.5)).abs() < 1e-3, "fade window symmetric");
+        assert!(((orig[1] + ext[1]) - (dom.y + dom.h)).abs() < 1e-2, "bottom edge pinned");
+        assert!(needs_refine(coarse_n, coarse_cell, desired_n, desired_cell), "coarsened grid should refine");
+
+        // Settle counter requires REFINE_STABLE_FRAMES consecutive identical desired_n values.
+        let mut settle = ResizeSettle::default();
+        for f in 1..REFINE_STABLE_FRAMES {
+            assert!(!settle.observe(desired_n), "frame {f} too early");
+        }
+        assert!(settle.observe(desired_n));
+        // Changing desired_n resets the counter.
+        assert!(!settle.observe([desired_n[0], desired_n[1] + 1]));
+
+        // Combined live + refine steps stay within WARMUP_STEPS_PER_FRAME every frame until complete.
+        let mut live = settled(1.0);
+        let mut refine = SimClock::default();
+        let mut t = 1.0_f32;
+        let mut frames = 0usize;
+        while refine.t.is_none() || refine.warmup_remaining > 0 {
+            t += DT;
+            let r_full = schedule(refine, t, false, WARMUP_STEPS_PER_FRAME);
+            let total_steps = if r_full.next.warmup_remaining == 0 {
+                refine = r_full.next;
+                r_full.steps
+            } else {
+                let g_s = schedule(live, t, false, WARMUP_STEPS_PER_FRAME);
+                live = g_s.next;
+                let rb = refine_step_budget(WARMUP_STEPS_PER_FRAME, g_s.steps);
+                assert!(rb > 0);
+                let r_s = schedule(refine, t, false, rb);
+                refine = r_s.next;
+                g_s.steps + r_s.steps
+            };
+            assert!(total_steps <= WARMUP_STEPS_PER_FRAME, "frame {frames} exceeded budget: {total_steps}");
+            frames += 1;
+        }
+        assert_eq!(refine, settled(t));
+        assert_eq!(frames, 15, "72 steps at 5/frame (14x5 + 2) at 60 Hz");
     }
 
     #[test]

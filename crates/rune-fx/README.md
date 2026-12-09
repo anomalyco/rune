@@ -81,7 +81,8 @@ confinement, expansion at the fuel line, cooling into smoke, monotone cubic adve
 noise. Call `fx.simulate(&queue, &mut encoder, None)` after `prepare` and before drawing. Steps are
 fixed 1/60 s (at most 4 per frame in steady state); a new or time-jumped grid amortizes its 1.2 s
 (72-step) warmup across 12 frames (at most 6 steps per frame), reuses its grid across animated height
-changes and gentle resizes within tolerance by scaling `cell`, and stays alive across an 8-frame
+changes and gentle resizes within tolerance by scaling `cell` (centered horizontally, pinning the
+bottom edge, and silently refining to a crisp replacement grid once stable), and stays alive across an 8-frame
 occlusion grace window. Call `fx.set_fire_sim_sync_warmup(true)` for single-frame deterministic
 headless warmup, and poll `fx.fire_sim_warming_up()` to check whether warmup steps remain; reduced
 motion settles its full 72-step pose in one pass and then steps nothing. Flames are blackbody light (1000–2700 K) with a
