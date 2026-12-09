@@ -4,6 +4,8 @@
 //! and a new pass re-opens with `LoadOp::Load`.
 mod blit;
 
+#[cfg(test)]
+pub(super) use blit::BACKDROP_BLIT_WGSL;
 use super::*;
 
 /// Consecutive prepared frames an unused pooled backdrop copy or blur pyramid stays warm before
@@ -80,9 +82,11 @@ pub(super) struct Backdrop {
 impl Backdrop {
     fn select_copy_path(&self, src_tex: &wgpu::Texture) -> Option<blit::BackdropCopyPath> {
         match &self.copy {
-            blit::BackdropCopyMode::PreferBlit(_) => {
-                blit::backdrop_copy_path(src_tex.usage(), wgpu::Backend::Metal, src_tex.sample_count() == 1)
-            }
+            blit::BackdropCopyMode::PreferBlit(_) => blit::backdrop_copy_path(
+                src_tex.usage(),
+                wgpu::Backend::Metal,
+                blit::is_sampleable_d2_source(src_tex, self.format),
+            ),
             blit::BackdropCopyMode::CopyTexture => {
                 src_tex.usage().contains(wgpu::TextureUsages::COPY_SRC).then_some(blit::BackdropCopyPath::CopyTexture)
             }
@@ -315,7 +319,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         match path {
             blit::BackdropCopyPath::RenderPassBlit => {
                 if let blit::BackdropCopyMode::PreferBlit(blit) = &bd.copy {
-                    blit.encode(encoder, view, &bd.view, bd_size, in_layer, plan, origin, src_size, bd.origin);
+                    blit.encode(encoder, src_tex, bd.format, &bd.view, bd_size, in_layer, plan, origin, src_size, bd.origin);
                 }
             }
             blit::BackdropCopyPath::CopyTexture => {
@@ -460,18 +464,9 @@ impl Renderer {
     /// The pooled backdrop of `format` sits at `origin` in the window and is `size` device
     /// pixels (`Renderer::backdrop_frame`): kept when it has that size, made again otherwise.
     pub(super) fn ensure_backdrop(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, origin: [u32; 2], size: [u32; 2]) {
-        let prefer_blit = blit::is_metal_device(self.gpu_adapter(), device)
-            && blit::supports_render_pass_blit(format);
-        if let Some(index) = self.backdrops.iter().position(|b| b.format == format)
-            && [self.backdrops[index].texture.width(), self.backdrops[index].texture.height()] == size
+        if let Some(b) = self.backdrops.iter_mut().find(|b| b.format == format)
+            && [b.texture.width(), b.texture.height()] == size
         {
-            if prefer_blit && matches!(self.backdrops[index].copy, blit::BackdropCopyMode::CopyTexture) {
-                let shared_base = self.backdrops.iter().find_map(|b| b.copy.base()).cloned();
-                self.backdrops[index].copy = blit::BackdropCopyMode::PreferBlit(
-                    blit::BackdropBlit::new(device, format, shared_base),
-                );
-            }
-            let b = &mut self.backdrops[index];
             b.origin = origin;
             let _ = b.retention.step(BackdropRetentionEvent::Used);
             return;
@@ -481,23 +476,12 @@ impl Renderer {
             .iter_mut()
             .find(|b| b.format == format)
             .map(|b| std::mem::replace(&mut b.copy, blit::BackdropCopyMode::CopyTexture));
-        let copy = if prefer_blit {
-            match existing_copy {
-                Some(mode @ blit::BackdropCopyMode::PreferBlit(_)) => mode,
-                _ => {
-                    let shared_base = self.backdrops.iter().find_map(|b| b.copy.base()).cloned();
-                    blit::BackdropCopyMode::PreferBlit(blit::BackdropBlit::new(device, format, shared_base))
-                }
+        let copy = match existing_copy {
+            Some(mode @ blit::BackdropCopyMode::PreferBlit(_)) => mode,
+            _ if blit::should_prefer_blit(self.gpu_adapter()) && blit::supports_render_pass_blit(format) => {
+                blit::BackdropCopyMode::PreferBlit(blit::BackdropBlit::new(device, format))
             }
-        } else {
-            #[cfg(test)]
-            if let Some(mode @ blit::BackdropCopyMode::PreferBlit(_)) = existing_copy {
-                mode
-            } else {
-                blit::BackdropCopyMode::CopyTexture
-            }
-            #[cfg(not(test))]
-            blit::BackdropCopyMode::CopyTexture
+            _ => blit::BackdropCopyMode::CopyTexture,
         };
         let (width, height) = (size[0].max(1), size[1].max(1));
         let texture = device.create_texture(&wgpu::TextureDescriptor {

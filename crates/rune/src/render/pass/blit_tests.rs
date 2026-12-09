@@ -6,16 +6,18 @@ use super::{
 use super::super::{ActivePass, CopyRect, clamp_copy_rect};
 use super::super::super::*;
 
+fn supports_first_instance(gpu: &Gpu) -> bool {
+    gpu.adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::BASE_VERTEX)
+}
+
 fn force_backdrop_mode(renderer: &mut Renderer, device: &wgpu::Device, prefer_blit: bool) {
-    let mut shared = None;
     for bd in &mut renderer.backdrops {
         bd.last_copy.clear();
         bd.copy = if prefer_blit {
-            let blit = BackdropBlit::new(device, bd.format, shared.clone());
-            if shared.is_none() {
-                shared = Some(blit.base.clone());
-            }
-            BackdropCopyMode::PreferBlit(blit)
+            BackdropCopyMode::PreferBlit(BackdropBlit::new(device, bd.format))
         } else {
             BackdropCopyMode::CopyTexture
         };
@@ -323,6 +325,7 @@ fn half_bits(v: f32) -> u16 {
 #[test]
 fn gpu_backdrop_blit_matches_copy_texture_byte_for_byte_across_formats() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    if !supports_first_instance(&gpu) { return; }
     let sentinel = wgpu::Color { r: 0.2, g: 0.4, b: 0.6, a: 0.8 };
     let disjoint = [[4.0, 6.0, 14.0, 16.0], [50.0, 44.0, 62.0, 58.0]];
     let shifted_pair = [[70.0, 60.0, 96.0, 82.0], [100.0, 62.0, 118.0, 86.0]];
@@ -331,6 +334,7 @@ fn gpu_backdrop_blit_matches_copy_texture_byte_for_byte_across_formats() {
         wgpu::TextureFormat::Rgba8Unorm,
         wgpu::TextureFormat::Bgra8Unorm,
         wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
         wgpu::TextureFormat::Rgba16Float,
     ] {
         let src_data = pattern_bytes(format, 64, 64);
@@ -361,6 +365,7 @@ fn gpu_backdrop_blit_matches_copy_texture_byte_for_byte_across_formats() {
 #[test]
 fn gpu_backdrop_blit_mixed_srgb_texture_and_unorm_view_matches_copy() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    if !supports_first_instance(&gpu) { return; }
     let src_data = pattern_bytes(OFFSCREEN_FORMAT, 64, 48);
     let sentinel = wgpu::Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 };
     let (blit_px, blit_path) = run_split_case(
@@ -397,8 +402,83 @@ fn gpu_backdrop_blit_mixed_srgb_texture_and_unorm_view_matches_copy() {
 }
 
 #[test]
+fn gpu_backdrop_blit_shares_cached_pipeline_and_handles_restricted_view_usage() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    if !supports_first_instance(&gpu) { return; }
+    let (device, queue) = (&gpu.device, &gpu.queue);
+
+    // Two BackdropBlit instances on the same device share the DevicePipelineCache entry.
+    let first = BackdropBlit::new(device, OFFSCREEN_FORMAT);
+    let second = BackdropBlit::new(device, OFFSCREEN_FORMAT);
+    assert_eq!(first.pipeline, second.pipeline);
+    assert_eq!(first.layout, second.layout);
+    if let Some(cache) = super::super::super::pipelines::cache::for_device(device) {
+        assert!(cache.get_backdrop_blit_base().is_some());
+        assert!(cache.get_backdrop_blit(OFFSCREEN_FORMAT).is_some());
+    }
+
+    // Caller supplies a TextureView restricted to RENDER_ATTACHMENT on a sampleable texture.
+    let src_data = pattern_bytes(OFFSCREEN_FORMAT, 32, 32);
+    let src_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("restricted view src"),
+        size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        src_tex.as_image_copy(),
+        &src_data,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: None },
+        wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+    );
+    let restricted_view = src_tex.create_view(&wgpu::TextureViewDescriptor {
+        usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
+        ..Default::default()
+    });
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.ensure_backdrop(device, OFFSCREEN_FORMAT, [0, 0], [32, 32]);
+    force_backdrop_mode(&mut renderer, device, true);
+    let readback = rune_staging::Readback::new(device, "restricted view readback", 32, 32, 4);
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let pass = encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("active"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &restricted_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
+        .forget_lifetime();
+    let mut active = ActivePass::owned(pass, &mut encoder, &restricted_view);
+    assert!(active.split(&renderer, OFFSCREEN_FORMAT, [0.0, 0.0], [32, 32], false, None, |enc, bd| {
+        readback.copy_from(enc, &bd.texture);
+    }).is_some());
+    drop(active);
+    queue.submit([encoder.finish()]);
+    let err = pollster::block_on(scope.pop());
+    assert!(err.is_none(), "restricted RENDER_ATTACHMENT view must blit via transient D2 view: {err:?}");
+    assert_eq!(last_copy_for(&renderer, OFFSCREEN_FORMAT), Some(BackdropCopyPath::RenderPassBlit));
+    assert_eq!(readback.read(device), src_data);
+}
+
+#[test]
 fn gpu_backdrop_blur_render_pass_blit_matches_copy_and_falls_back_without_texture_binding() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    if !supports_first_instance(&gpu) { return; }
     let (device, queue) = (&gpu.device, &gpu.queue);
     let size = (160u32, 96u32);
     let view = |_: &(), _: &mut crate::Cx<()>| {

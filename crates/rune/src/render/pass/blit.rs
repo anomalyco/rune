@@ -19,7 +19,8 @@ pub(super) const OFFSET_BIAS: i32 = 32_768;
 /// Exact-texel sub-rectangle copy shader: reads `textureLoad(source, dst_px + offset, 0)` with
 /// no filtering and no blending. Both views carry the active pass's `format`, so mixed
 /// `*Srgb`-texture / `*Unorm`-view targets copy raw channel values without extra sRGB conversion.
-const BACKDROP_BLIT_WGSL: &str = r#"
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const BACKDROP_BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var source: texture_2d<f32>;
 
 struct VsOut {
@@ -82,18 +83,37 @@ pub(super) fn supports_render_pass_blit(format: wgpu::TextureFormat) -> bool {
     matches!(format.sample_type(None, None), Some(wgpu::TextureSampleType::Float { .. }))
 }
 
-/// Whether `device` (and optional attached `adapter`) runs on `wgpu::Backend::Metal`.
+/// Whether `src_tex` can be sampled through a single-layer, mip-0 `D2` `TEXTURE_BINDING` view
+/// matching `view_format`.
 ///
-/// Called only when allocating or upgrading a pooled [`super::Backdrop`], never per frame.
-pub(super) fn is_metal_device(adapter: Option<&wgpu::Adapter>, device: &wgpu::Device) -> bool {
+/// Checking geometry and format family up front lets `BackdropBlit::encode` construct a clean
+/// transient `D2` view with `usage: Some(TEXTURE_BINDING)`, avoiding validation failures when
+/// the caller's render-pass `TextureView` restricts usage to `RENDER_ATTACHMENT` or wraps the
+/// single layer as `D2Array`.
+#[inline]
+pub(super) fn is_sampleable_d2_source(src_tex: &wgpu::Texture, view_format: wgpu::TextureFormat) -> bool {
+    src_tex.dimension() == wgpu::TextureDimension::D2
+        && src_tex.sample_count() == 1
+        && src_tex.depth_or_array_layers() == 1
+        && src_tex.mip_level_count() >= 1
+        && src_tex.format().remove_srgb_suffix() == view_format.remove_srgb_suffix()
+}
+
+/// Whether `adapter` (or standalone target default when no adapter is attached) runs on
+/// `wgpu::Backend::Metal` with non-zero `first_instance` drawing support
+/// (`DownlevelFlags::BASE_VERTEX`).
+///
+/// Older Apple GPU families without base-instance drawing reject the biased `first_instance`
+/// range used by [`BACKDROP_BLIT_WGSL`]. Called only when creating a pooled [`super::Backdrop`],
+/// never on the steady-state per-frame reuse fast path.
+pub(super) fn should_prefer_blit(adapter: Option<&wgpu::Adapter>) -> bool {
     if let Some(adapter) = adapter {
-        return matches!(adapter.get_info().backend, wgpu::Backend::Metal);
+        return matches!(adapter.get_info().backend, wgpu::Backend::Metal)
+            && adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::BASE_VERTEX);
     }
-    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    if crate::gpu::metal::device_identity(device).is_some() {
-        return true;
-    }
-    let _ = device;
     cfg!(target_vendor = "apple")
 }
 
@@ -260,28 +280,20 @@ pub(super) fn plan_copy<'a>(
     }
 }
 
-/// Format-independent layouts and shader module shared across sibling pooled backdrops.
-#[derive(Clone)]
-pub(super) struct BackdropBlitBase {
-    layout: wgpu::BindGroupLayout,
-    pipeline_layout: wgpu::PipelineLayout,
-    module: wgpu::ShaderModule,
-}
-
 /// Per-format exact-texel `textureLoad` render pipeline owned by a Metal pooled [`super::Backdrop`].
+///
+/// Shader module, layouts, and per-format pipeline are cached in `DevicePipelineCache` (storing
+/// no `wgpu::Device` inside the cache), mirroring `damaged::Blit`.
 pub(super) struct BackdropBlit {
     device: wgpu::Device,
-    base: BackdropBlitBase,
+    layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
 }
 
 impl BackdropBlit {
-    pub(super) fn new(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        shared_base: Option<BackdropBlitBase>,
-    ) -> Self {
-        let base = shared_base.unwrap_or_else(|| {
+    pub(super) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let cache = super::super::pipelines::cache::for_device(device);
+        let base = cache.as_ref().and_then(|c| c.get_backdrop_blit_base()).unwrap_or_else(|| {
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("backdrop blit source"),
                 entries: &[wgpu::BindGroupLayoutEntry {
@@ -304,40 +316,65 @@ impl BackdropBlit {
                 label: Some("backdrop blit"),
                 source: wgpu::ShaderSource::Wgsl(BACKDROP_BLIT_WGSL.into()),
             });
-            BackdropBlitBase { layout, pipeline_layout, module }
+            let base = super::super::pipelines::cache::BackdropBlitBase { layout, pipeline_layout, module };
+            if let Some(c) = &cache {
+                c.put_backdrop_blit_base(base.clone());
+            }
+            base
         });
-        let pipeline = super::super::pipelines::fullscreen::fullscreen_pipeline(
-            device,
-            super::super::pipelines::fullscreen::FullscreenPipeline::new(
-                "backdrop blit",
-                &base.pipeline_layout,
-                &base.module,
-                &base.module,
-                format,
-            ),
-        );
-        Self { device: device.clone(), base, pipeline }
+        let pipeline = cache.as_ref().and_then(|c| c.get_backdrop_blit(format)).unwrap_or_else(|| {
+            let p = super::super::pipelines::fullscreen::fullscreen_pipeline(
+                device,
+                super::super::pipelines::fullscreen::FullscreenPipeline::new(
+                    "backdrop blit",
+                    &base.pipeline_layout,
+                    &base.module,
+                    &base.module,
+                    format,
+                ),
+            );
+            if let Some(c) = &cache {
+                c.put_backdrop_blit(format, p.clone());
+            }
+            p
+        });
+        Self { device: device.clone(), layout: base.layout, pipeline }
     }
 
-    fn bind(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
+    fn bind_source(&self, src_tex: &wgpu::Texture, view_format: wgpu::TextureFormat) -> wgpu::BindGroup {
+        // Build a transient D2 TEXTURE_BINDING view so caller pass views with restricted
+        // RENDER_ATTACHMENT-only usage or a 1-layer D2Array dimension still sample cleanly.
+        let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("backdrop blit source view"),
+            format: Some(view_format),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+        });
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("backdrop blit source"),
-            layout: &self.base.layout,
+            layout: &self.layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(view),
+                resource: wgpu::BindingResource::TextureView(&src_view),
             }],
         })
     }
 
     /// Encodes `plan` (and optional `in_layer` transparent clear) in a single render pass.
     ///
-    /// Caller must verify `plan.all_offsets_packable(...)` before calling.
+    /// Caller must verify `is_sampleable_d2_source(src_tex, view_format)` and
+    /// `plan.all_offsets_packable(...)` before calling.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        src_view: &wgpu::TextureView,
+        src_tex: &wgpu::Texture,
+        view_format: wgpu::TextureFormat,
         dst_view: &wgpu::TextureView,
         dst_size: [u32; 2],
         in_layer: bool,
@@ -350,8 +387,8 @@ impl BackdropBlit {
             return;
         }
         let load = blit_load_op(in_layer, plan.covers_full_dst(dst_size));
-        // Transient per-split bind group so swapchain drawables are never pinned across frames.
-        let bind = (!plan.is_empty()).then(|| self.bind(src_view));
+        // Transient per-split view + bind group so swapchain drawables are never pinned across frames.
+        let bind = (!plan.is_empty()).then(|| self.bind_source(src_tex, view_format));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(if plan.is_empty() { "backdrop clear" } else { "backdrop blit" }),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -384,15 +421,6 @@ pub(super) enum BackdropCopyMode {
     /// `wgpu::Backend::Metal`: holds the exact-texel `textureLoad` pipeline and prefers it when
     /// the source texture exposes `TEXTURE_BINDING`, falling back to `COPY_SRC` otherwise.
     PreferBlit(BackdropBlit),
-}
-
-impl BackdropCopyMode {
-    pub(super) fn base(&self) -> Option<&BackdropBlitBase> {
-        match self {
-            Self::PreferBlit(blit) => Some(&blit.base),
-            Self::CopyTexture => None,
-        }
-    }
 }
 
 /// Zero-sized in non-test builds; records the most recent copy path used for a pooled backdrop.
