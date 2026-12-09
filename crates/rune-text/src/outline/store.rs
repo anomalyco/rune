@@ -410,6 +410,15 @@ impl OutlineStore {
         self.glyphs.iter().find_map(|(&k, v)| v.filter(|g| g.record == record).map(|_| k))
     }
 
+    /// Collects every distinct font blob ID still referenced by a live outline record.
+    pub(crate) fn live_font_ids(&self, out: &mut rune_core::HashSet<u64>) {
+        for (key, glyph) in &self.glyphs {
+            if glyph.is_some() {
+                out.insert(key.font);
+            }
+        }
+    }
+
     /// Collects `(record -> Key)` mappings for every record in `wanted` in one pass over `glyphs`.
     pub(crate) fn collect_keys_for_records(
         &self,

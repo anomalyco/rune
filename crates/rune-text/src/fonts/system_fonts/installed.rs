@@ -86,7 +86,19 @@ impl InstalledFamily {
 /// ```
 pub fn installed_families() -> &'static [InstalledFamily] {
     static FAMILIES: OnceLock<Vec<InstalledFamily>> = OnceLock::new();
-    FAMILIES.get_or_init(|| finalize(super::platform::installed_families()))
+    static GAUGE: OnceLock<procwatch::Lease> = OnceLock::new();
+    FAMILIES.get_or_init(|| {
+        let list = finalize(super::platform::installed_families());
+        if procwatch::gauges_enabled() {
+            let bytes = list.capacity() * std::mem::size_of::<InstalledFamily>()
+                + list
+                    .iter()
+                    .map(|f| f.name.capacity() + f.weights.capacity() * std::mem::size_of::<u16>())
+                    .sum::<usize>();
+            GAUGE.get_or_init(|| crate::fonts::FONTS_GAUGE.track(bytes));
+        }
+        list
+    })
 }
 
 /// How many entries in `chars` the installed font family's default (regular, or first available)
@@ -300,12 +312,12 @@ const MAX_FACE_CACHE_ENTRIES: usize = 512;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_FACE_CACHE_BYTES: usize = 128 * 1024;
 
-/// Bounded FIFO cache of positive path-backed [`FamilyFace`] resolutions keyed by lowercase family
-/// name, avoiding repeated platform registry locks during per-character [`family_maps`] loops
-/// without pinning font blobs outside `blobs.rs`.
+/// Bounded FIFO cache of path-backed positive and negative (`None`) [`FamilyFace`] resolutions
+/// keyed by lowercase family name, avoiding repeated platform registry locks (and Linux
+/// `fontconfig::SYSTEM` rebuilds after rest) without pinning font blobs outside `blobs.rs`.
 #[cfg(not(target_arch = "wasm32"))]
 struct DefaultFaceCache {
-    map: HashMap<String, FamilyFace>,
+    map: HashMap<String, Option<FamilyFace>>,
     order: std::collections::VecDeque<String>,
     bytes: usize,
     max_entries: usize,
@@ -324,18 +336,23 @@ impl DefaultFaceCache {
         }
     }
 
-    fn entry_bytes(key: &str, face: &FamilyFace) -> Option<usize> {
-        let FamilyFaceSource::Path(path) = &face.source else {
-            return None;
-        };
-        Some(key.len() + path.as_os_str().len() + std::mem::size_of::<FamilyFace>())
+    fn entry_bytes(key: &str, face: &Option<FamilyFace>) -> Option<usize> {
+        match face {
+            Some(face) => {
+                let FamilyFaceSource::Path(path) = &face.source else {
+                    return None;
+                };
+                Some(key.len() + path.as_os_str().len() + std::mem::size_of::<Option<FamilyFace>>())
+            }
+            None => Some(key.len() + std::mem::size_of::<Option<FamilyFace>>()),
+        }
     }
 
-    fn get(&self, key: &str) -> Option<FamilyFace> {
+    fn get(&self, key: &str) -> Option<Option<FamilyFace>> {
         self.map.get(key).cloned()
     }
 
-    fn insert(&mut self, key: String, face: FamilyFace) {
+    fn insert(&mut self, key: String, face: Option<FamilyFace>) {
         if self.map.contains_key(&key) {
             return;
         }
@@ -389,14 +406,14 @@ fn resolve_default_face(name: &str) -> Option<FamilyFace> {
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
     {
-        return Some(hit);
+        return hit;
     }
-    let resolved = resolve_default_face_uncached(name)?;
+    let resolved = resolve_default_face_uncached(name);
     default_face_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, resolved.clone());
-    Some(resolved)
+    resolved
 }
 
 #[cfg(not(target_arch = "wasm32"))]

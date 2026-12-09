@@ -266,6 +266,16 @@ fn write_texture_rect_in_place(texture: &wgpu::Texture, x: u32, y: u32, width: u
     let Some(tex) = texture.as_custom::<resource::MetalTexture>() else { return false };
     let Some(shared) = &tex.shared else { return false };
     if !tex.raw.wait_idle(shared) { return false }
+    if let Some(lazy) = &tex.raw.lazy_init && lazy.has_uninit() {
+        encode::zero_shared_texture(&tex.raw);
+        let effects = lazy.step(crate::lazy_init::Event::WriteFull(crate::lazy_init::SubresourceRange {
+            base_mip: 0,
+            mips: tex.raw.mips,
+            base_layer: 0,
+            layers: tex.raw.layers,
+        }));
+        debug_assert!(effects.is_empty());
+    }
     encode::replace_texture_rect(&tex.raw, x, y, width, height, data)
 }
 

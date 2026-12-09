@@ -442,16 +442,22 @@ fn collection_path_coverage_reuses_shared_blob_cache_and_selects_ttc_regular() {
 #[test]
 fn default_face_cache_enforces_entry_and_byte_bounds_and_skips_memory_blobs() {
     let mut cache = DefaultFaceCache::new(2, 4096);
-    cache.insert("a".into(), FamilyFace::from_path(std::path::PathBuf::from("a.ttf"), 0));
-    cache.insert("b".into(), FamilyFace::from_path(std::path::PathBuf::from("b.ttf"), 1));
+    cache.insert("a".into(), Some(FamilyFace::from_path(std::path::PathBuf::from("a.ttf"), 0)));
+    cache.insert("b".into(), Some(FamilyFace::from_path(std::path::PathBuf::from("b.ttf"), 1)));
     assert_eq!(cache.len(), 2);
 
     // Third insert evicts oldest ("a").
-    cache.insert("c".into(), FamilyFace::from_path(std::path::PathBuf::from("c.ttf"), 2));
+    cache.insert("c".into(), Some(FamilyFace::from_path(std::path::PathBuf::from("c.ttf"), 2)));
     assert_eq!(cache.len(), 2);
     assert!(cache.get("a").is_none());
-    assert_eq!(cache.get("b").map(|f| f.face_index()), Some(1));
-    assert_eq!(cache.get("c").map(|f| f.face_index()), Some(2));
+    assert_eq!(cache.get("b").flatten().map(|f| f.face_index()), Some(1));
+    assert_eq!(cache.get("c").flatten().map(|f| f.face_index()), Some(2));
+
+    // Negative lookups (None) are cached so missing families do not re-query platform registries.
+    let mut neg_cache = DefaultFaceCache::new(4, 4096);
+    neg_cache.insert("missing".into(), None);
+    assert_eq!(neg_cache.len(), 1);
+    assert!(matches!(neg_cache.get("missing"), Some(None)));
 
     // In-memory blobs are never retained in the face cache.
     let mem_face = FamilyFace {
@@ -459,13 +465,13 @@ fn default_face_cache_enforces_entry_and_byte_bounds_and_skips_memory_blobs() {
         index: 0,
         charmap_index: None,
     };
-    cache.insert("mem".into(), mem_face);
+    cache.insert("mem".into(), Some(mem_face));
     assert!(cache.get("mem").is_none());
     assert_eq!(cache.len(), 2);
 
     // Oversized entry exceeding max_bytes is ignored without panicking.
     let mut tiny = DefaultFaceCache::new(8, 8);
-    tiny.insert("huge".into(), FamilyFace::from_path(std::path::PathBuf::from("long-path.ttf"), 0));
+    tiny.insert("huge".into(), Some(FamilyFace::from_path(std::path::PathBuf::from("long-path.ttf"), 0)));
     assert_eq!(tiny.len(), 0);
     assert_eq!(tiny.bytes(), 0);
 }

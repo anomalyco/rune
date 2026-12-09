@@ -114,6 +114,16 @@ pub(crate) fn font_trak(traks: &mut Traks, data: &Blob<u8>, index: u32) -> Optio
         .clone()
 }
 
+pub(crate) fn traks_heap_bytes(traks: &Traks) -> usize {
+    let table = traks.capacity() * (std::mem::size_of::<((u64, u32), Option<Rc<Trak>>)>() + 1);
+    let inner: usize = traks
+        .values()
+        .filter_map(|t| t.as_ref())
+        .map(|t| std::mem::size_of::<Trak>() + t.sizes.capacity() * std::mem::size_of::<(f32, f32)>())
+        .sum();
+    table + inner
+}
+
 #[cfg(test)]
 #[path = "trak_tests.rs"]
 mod tests;

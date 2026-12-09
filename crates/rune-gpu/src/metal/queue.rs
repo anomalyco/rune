@@ -10,7 +10,7 @@ use objc2::runtime::ProtocolObject;
 use wgpu::custom::*;
 
 use crate::lazy_init::{Event, SubresourceRange};
-use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, is_full_mip, place, replace_texture};
+use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, is_full_mip, place, replace_texture, zero_shared_texture};
 use super::resource::{BufferRaw, MetalBuffer, MetalTexture};
 use super::submit::{Callback, Held, Keep, Pending};
 use super::surface::MetalOutput;
@@ -54,7 +54,7 @@ impl QueueInterface for MetalQueue {
         };
         let Some(target) = store.gpu_write() else { return };
         let staging = Arc::new(staging);
-        self.0.upload(|blit| {
+        self.0.upload("write_buffer", |blit| {
             // SAFETY: both ranges are in bounds, checked by `check_write_buffer` above.
             unsafe { blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&staging.raw, 0, &target.raw, offset as usize, data.len()) }
         }, [staging.clone() as _, target.clone() as _], None);
@@ -82,6 +82,26 @@ impl QueueInterface for MetalQueue {
             && self.0.recording.load(Ordering::Acquire) == 0
             && texture.wait_idle(&self.0)
         {
+            if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
+                let range = if is_full_mip(&texture, dst.mip_level, dst.origin, size) {
+                    SubresourceRange {
+                        base_mip: dst.mip_level,
+                        mips: 1,
+                        base_layer: dst.origin.z,
+                        layers: size.depth_or_array_layers,
+                    }
+                } else {
+                    zero_shared_texture(&texture);
+                    SubresourceRange {
+                        base_mip: 0,
+                        mips: texture.mips,
+                        base_layer: 0,
+                        layers: texture.layers,
+                    }
+                };
+                let effects = lazy.step(Event::WriteFull(range));
+                debug_assert!(effects.is_empty());
+            }
             replace_texture(&texture, dst.mip_level, dst.origin, data, span, size);
             return;
         }
@@ -131,6 +151,7 @@ impl QueueInterface for MetalQueue {
         let staging = Arc::new(staging);
         let uses = texture.uses.clone();
         self.0.upload(
+            "write_texture",
             |blit| buffer_to_texture(blit, &staging.raw, span, TextureCopy { texture: &texture, aspect: dst.aspect, mip: dst.mip_level, origin: dst.origin }, size),
             [staging.clone() as _, texture.clone() as _],
             uses.as_ref(),

@@ -203,15 +203,17 @@ impl std::fmt::Debug for State {
 impl Shared {
     pub(super) fn lock(&self) -> MutexGuard<'_, State> { self.state.lock() }
 
-    fn note_blit_encoder(&self) {
+    /// Records an `MTLBlitCommandEncoder` creation. When multiple operations share one open blit
+    /// encoder (`Rec::blit` or `Shared::upload`), `reason` names the first caller that opened it.
+    fn note_blit_encoder(&self, reason: &'static str) {
         let total = BLIT_ENCODERS_CREATED.fetch_add(1, Ordering::Relaxed) + 1;
         let device = self.blit_encoders.fetch_add(1, Ordering::Relaxed) + 1;
         if gpu_log_enabled() {
-            eprintln!("rune: metal blit encoder #{total} (device #{device})");
+            eprintln!("rune: metal blit encoder #{total} ({reason}, device #{device})");
         }
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(super) fn blit_encoders(&self) -> u64 {
         self.blit_encoders.load(Ordering::Relaxed)
     }
@@ -225,11 +227,15 @@ impl Shared {
         autoreleasepool(|_| self.queue.commandBufferWithUnretainedReferences())
     }
 
-    pub(super) fn blit_encoder(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<Obj<dyn MTLBlitCommandEncoder>> {
+    pub(super) fn blit_encoder(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        reason: &'static str,
+    ) -> Option<Obj<dyn MTLBlitCommandEncoder>> {
         #[cfg(test)]
         if self.take_fault(super::device::fault::BLIT_ENCODER) { return None }
         let blit = autoreleasepool(|_| cb.blitCommandEncoder())?;
-        self.note_blit_encoder();
+        self.note_blit_encoder(reason);
         Some(blit)
     }
 
@@ -237,11 +243,12 @@ impl Shared {
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         d: &MTLBlitPassDescriptor,
+        reason: &'static str,
     ) -> Option<Obj<dyn MTLBlitCommandEncoder>> {
         #[cfg(test)]
         if self.take_fault(super::device::fault::BLIT_ENCODER) { return None }
         let blit = autoreleasepool(|_| cb.blitCommandEncoderWithDescriptor(d))?;
-        self.note_blit_encoder();
+        self.note_blit_encoder(reason);
         Some(blit)
     }
 
@@ -373,6 +380,7 @@ impl Shared {
     /// Encodes a staged write into the blit buffer the next submit commits first.
     pub(super) fn upload(
         &self,
+        reason: &'static str,
         encode: impl FnOnce(&ProtocolObject<dyn MTLBlitCommandEncoder>),
         keep: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>,
         texture_use: Option<&Arc<AtomicUsize>>,
@@ -386,7 +394,7 @@ impl Shared {
                     if lost { self.dispatch(); }
                     return;
                 };
-                let Some(blit) = self.blit_encoder(&cb) else {
+                let Some(blit) = self.blit_encoder(&cb, reason) else {
                     drop(cb);
                     let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a blit encoder".to_owned());
                     drop(st);

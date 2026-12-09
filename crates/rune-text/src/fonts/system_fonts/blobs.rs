@@ -29,6 +29,7 @@ struct BlobCache {
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+    gauge: procwatch::Lease,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,7 +41,19 @@ impl BlobCache {
             bytes: 0,
             max_entries,
             max_bytes,
+            gauge: procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE),
         }
+    }
+
+    fn sync_gauge(&mut self) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
+        // Count Rust heap table/path metadata only (never OS-mapped font bytes).
+        let map_table = self.map.capacity() * (std::mem::size_of::<(PathBuf, Option<Blob<u8>>)>() + 1);
+        let order_buf = self.order.capacity() * std::mem::size_of::<PathBuf>();
+        let paths: usize = self.map.keys().map(|p| p.as_os_str().len() * 2).sum();
+        self.gauge.set(map_table + order_buf + paths);
     }
 
     fn entry_bytes(path: &Path, blob: &Option<Blob<u8>>) -> usize {
@@ -70,6 +83,7 @@ impl BlobCache {
         self.bytes = self.bytes.saturating_add(cost);
         self.order.push_back(path.clone());
         self.map.insert(path, blob);
+        self.sync_gauge();
     }
 
     fn shrink_tables(&mut self) {
@@ -80,6 +94,7 @@ impl BlobCache {
         if self.order.capacity() > cap {
             self.order.shrink_to(cap);
         }
+        self.sync_gauge();
     }
 
     /// Evicts oldest unreferenced entries (`Blob::strong_count() == 1`, or negative `None`

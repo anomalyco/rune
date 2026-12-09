@@ -255,6 +255,7 @@ impl TextSystem {
         text.load_installed(&config.mono);
         text.sync_cjk_fallbacks();
         text.load_slot_fallbacks();
+        text.sync_fonts_gauge();
         text
     }
 
@@ -292,6 +293,7 @@ impl TextSystem {
             self.fallbacks.clear_color_family_cache();
             self.sync_cjk_fallbacks();
             self.drop_shaped();
+            self.sync_fonts_gauge();
         }
         names
     }

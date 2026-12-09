@@ -71,6 +71,7 @@ fn sampled_atlases_follow_device_shared_texture_support() {
     use TextureUsages as U;
 
     let glyph_atlas = desc(TextureFormat::R8Unorm, U::TEXTURE_BINDING | U::COPY_DST, 1);
+    let windfoil_atlas = desc(TextureFormat::R8Unorm, U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT, 1);
     let image_atlas = desc(TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST, 1);
     let outline_store = desc(TextureFormat::Rgba32Uint, U::TEXTURE_BINDING | U::COPY_DST, 1);
     let stand_in = desc(TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING, 1);
@@ -78,15 +79,27 @@ fn sampled_atlases_follow_device_shared_texture_support() {
     let apple_silicon = device_supports_shared_textures(true, "Apple M4");
     let paravirtual = device_supports_shared_textures(true, "Apple Paravirtual device");
 
-    for sampled in [&glyph_atlas, &image_atlas, &outline_store, &stand_in] {
+    for sampled in [&glyph_atlas, &windfoil_atlas, &image_atlas, &outline_store, &stand_in] {
         assert!(use_shared_texture(apple_silicon, sampled));
         assert!(!use_shared_texture(paravirtual, sampled));
     }
 
-    // GPU-written, copy-source, multisampled, and depth-stencil textures always stay Private.
+    // Colour render targets, pure GPU R8 render targets, storage, copy-source, multisampled,
+    // non-2D renderable R8, and depth-stencil textures always stay Private.
+    let r8_3d_render = TextureDescriptor {
+        dimension: TextureDimension::D3,
+        ..desc(TextureFormat::R8Unorm, U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT, 1)
+    };
     let always_private = [
+        desc(TextureFormat::R8Unorm, U::TEXTURE_BINDING | U::RENDER_ATTACHMENT, 1),
         desc(TextureFormat::R8Unorm, U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT | U::COPY_SRC, 1),
+        desc(TextureFormat::R8Unorm, U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT | U::STORAGE_BINDING, 1),
+        desc(TextureFormat::R8Unorm, U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT, 4),
+        r8_3d_render,
+        desc(TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_DST, 1),
+        desc(TextureFormat::Bgra8Unorm, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_DST, 1),
         desc(TextureFormat::Bgra8Unorm, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC, 1),
+        desc(TextureFormat::Rgba16Float, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_DST, 1),
         desc(TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::STORAGE_BINDING, 1),
         desc(TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC, 1),
         desc(TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST, 4),

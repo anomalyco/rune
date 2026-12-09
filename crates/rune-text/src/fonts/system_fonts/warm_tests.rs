@@ -163,8 +163,8 @@ fn warm_slot_prewarm_and_then_runs_follow_up_on_same_worker_once() {
         THREAD_NAMES.get().unwrap().send((init_name, after_name)).unwrap();
     }
 
-    SLOT.prewarm_and_then("rune-font-prewarm", || true, init, after);
-    SLOT.prewarm_and_then("rune-font-prewarm", || true, init, after);
+    SLOT.prewarm_and_then("rune-font-prewarm", || true, init, after, || {});
+    SLOT.prewarm_and_then("rune-font-prewarm", || true, init, after, || {});
 
     let (init_name, after_name) = rx.recv_timeout(Duration::from_secs(2)).expect("after ran");
     assert_eq!(init_name, "rune-font-prewarm");
@@ -273,4 +273,79 @@ fn fontconfig_zh_hits_prewarmed_cjk_synchronously_without_async_dispatch() {
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(wakes.load(Ordering::SeqCst), 0, "prewarmed zh CJK must not dispatch an async job");
     assert!(!ts.async_fallbacks_ready());
+}
+
+#[test]
+fn warm_slot_evict_drops_idle_value_and_rebuilds_lazily() {
+    static SLOT: WarmSlot<usize> = WarmSlot::new();
+    static INITS: AtomicUsize = AtomicUsize::new(0);
+
+    fn init() -> usize {
+        INITS.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    let mut evicted_cb = 0usize;
+    assert!(!SLOT.evict(|| evicted_cb += 1), "evicting an empty slot returns false");
+    assert_eq!(evicted_cb, 0);
+    assert_eq!(SLOT.with(init, |v| *v), 1);
+    assert!(SLOT.is_initialized());
+
+    assert!(SLOT.evict(|| evicted_cb += 1), "evicting an idle initialized slot drops the value");
+    assert_eq!(evicted_cb, 1, "on_evict callback must run under lock when value drops");
+    assert!(!SLOT.is_initialized());
+    assert!(!SLOT.evict(|| evicted_cb += 1), "second evict on already-empty slot returns false");
+    assert_eq!(evicted_cb, 1);
+
+    // A later uncached query lazily rebuilds the slot.
+    assert_eq!(SLOT.with(init, |v| *v), 2);
+    assert!(SLOT.is_initialized());
+    assert_eq!(INITS.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn warm_slot_evict_defers_while_prewarm_worker_is_active_and_evicts_on_finish() {
+    static SLOT: WarmSlot<u32> = WarmSlot::new();
+    static EVICTS: AtomicUsize = AtomicUsize::new(0);
+    static ENTERED: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+    static RELEASE: OnceLock<std::sync::Mutex<mpsc::Receiver<()>>> = OnceLock::new();
+    static DONE: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+
+    let (enter_tx, enter_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    ENTERED.set(enter_tx).unwrap();
+    RELEASE.set(std::sync::Mutex::new(release_rx)).unwrap();
+    DONE.set(done_tx).unwrap();
+
+    fn init() -> u32 {
+        42
+    }
+    fn after() {
+        ENTERED.get().unwrap().send(()).unwrap();
+        RELEASE.get().unwrap().lock().unwrap().recv().unwrap();
+        DONE.get().unwrap().send(()).unwrap();
+    }
+    fn on_evict() {
+        EVICTS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    SLOT.prewarm_and_then("rune-warm-evict-guard", || true, init, after, on_evict);
+    enter_rx.recv_timeout(Duration::from_secs(2)).expect("prewarm reached after()");
+    assert!(SLOT.is_initialized());
+
+    // While `after()` is running, `evict()` must not drop yet, and must arm deferred eviction.
+    assert!(!SLOT.evict(on_evict), "evict must defer while prewarm worker is active");
+    assert!(SLOT.is_initialized());
+    assert_eq!(EVICTS.load(Ordering::SeqCst), 0);
+
+    release_tx.send(()).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(2)).expect("prewarm finished");
+    // Once the prewarm worker exits, deferred eviction drops the slot automatically with no
+    // second `evict()` call required.
+    let deadline = rune_core::time::now() + Duration::from_secs(2);
+    while rune_core::time::now() < deadline && SLOT.is_initialized() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!SLOT.is_initialized(), "deferred eviction must drop slot automatically when prewarm exits");
+    assert_eq!(EVICTS.load(Ordering::SeqCst), 1, "deferred eviction must invoke on_evict once");
 }

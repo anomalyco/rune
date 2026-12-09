@@ -29,6 +29,15 @@ pub(crate) type ColorFaces = faces::Faces<core_text::Face>;
 #[derive(Default)]
 pub(crate) struct ColorFaces;
 
+#[cfg(not(target_os = "ios"))]
+impl ColorFaces {
+    pub(crate) fn clear(&mut self) {}
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        0
+    }
+}
+
 /// Converts premultiplied RGBA8 pixels (as Core Graphics draws them) to straight RGBA8 in place,
 /// matching the layout of `colr::rasterize` and `bitmap::rasterize_color`.
 #[cfg(any(test, target_os = "ios"))]

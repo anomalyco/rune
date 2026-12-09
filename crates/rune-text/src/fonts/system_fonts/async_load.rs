@@ -606,6 +606,7 @@ impl TextSystem {
         }
         if changed {
             self.drop_shaped();
+            self.sync_fonts_gauge();
         }
         changed
     }

@@ -427,7 +427,7 @@ impl TextSystem {
         shrink_vec(&mut self.coords_scratch, 32);
         let idle_rest = !keep_held;
         self.atlas.trim_unused();
-        self.masks.trim(idle_rest);
+        self.trim_masks(idle_rest);
         self.paths.trim();
         self.windows.trim(idle_rest);
         self.apple.trim();
@@ -442,9 +442,14 @@ impl TextSystem {
         self.animated_icons.trim(keep_held);
         self.dynamic_icons.trim();
         self.glyph_cache.trim(idle_rest);
-        if idle_rest && !self.isolated {
-            crate::fonts::system_fonts::blobs::trim_idle();
+        if idle_rest {
+            self.color_faces.clear();
+            if !self.isolated {
+                crate::fonts::system_fonts::blobs::trim_idle();
+                crate::fonts::system_fonts::rest_platform();
+            }
         }
+        self.sync_fonts_gauge();
         crate::measure::rest();
     }
 

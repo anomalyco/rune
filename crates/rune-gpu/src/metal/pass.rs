@@ -108,25 +108,30 @@ fn resolve_lazy_load_op<V>(
     store_op: wgpu::StoreOp,
     zero: V,
 ) -> wgpu::LoadOp<V> {
-    if let Some(tex) = &target.texture && let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
-        let load = match load_op {
-            wgpu::LoadOp::Clear(_) => LoadKind::Clear,
-            wgpu::LoadOp::Load => LoadKind::Load,
-            wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
-        };
-        let store = match store_op {
-            wgpu::StoreOp::Store => StoreKind::Store,
-            wgpu::StoreOp::Discard => StoreKind::Discard,
-        };
+    if let Some(tex) = &target.texture && let Some(lazy) = &tex.lazy_init {
         let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
-        let mut promote = false;
-        for effect in lazy.step(Event::Attach { sub, load, store }) {
-            if let Effect::PromoteLoadToClear = effect {
-                promote = true;
+        if lazy.has_uninit() {
+            let load = match load_op {
+                wgpu::LoadOp::Clear(_) => LoadKind::Clear,
+                wgpu::LoadOp::Load => LoadKind::Load,
+                wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
+            };
+            let store = match store_op {
+                wgpu::StoreOp::Store => StoreKind::Store,
+                wgpu::StoreOp::Discard => StoreKind::Discard,
+            };
+            let mut promote = false;
+            for effect in lazy.step(Event::Attach { sub, load, store }) {
+                if let Effect::PromoteLoadToClear = effect {
+                    promote = true;
+                }
+            }
+            if promote {
+                load_op = wgpu::LoadOp::Clear(zero);
             }
         }
-        if promote {
-            load_op = wgpu::LoadOp::Clear(zero);
+        if store_op == wgpu::StoreOp::Discard && tex.is_shared() {
+            lazy.mark_discarded(sub);
         }
     }
     load_op

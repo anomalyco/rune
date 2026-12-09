@@ -544,7 +544,7 @@ pub(super) fn encode_write_timestamp(
     if shared.counter_caps.blit_boundary {
         encoder.with_rec(|rec| {
             let Some(sample_buf) = raw_arc.timestamp() else { return };
-            let Some(blit) = rec.blit() else { return };
+            let Some(blit) = rec.blit("write_timestamp") else { return };
             // SAFETY: `validate_query_index` verified `query_index < set.count`, `sample_buf` is
             // kept alive in `rec.keep`, and `blit_boundary` verified `AtBlitBoundary` support.
             unsafe {
@@ -571,7 +571,7 @@ pub(super) fn encode_write_timestamp(
             attachment.setStartOfEncoderSampleIndex(MTLCounterDontSample);
             attachment.setEndOfEncoderSampleIndex(query_index as usize);
         }
-        let Some(blit) = shared.blit_encoder_with_descriptor(cb, &d) else {
+        let Some(blit) = shared.blit_encoder_with_descriptor(cb, &d, "write_timestamp") else {
             rec.poison("Metal could not create a timestamp blit command encoder");
             return;
         };

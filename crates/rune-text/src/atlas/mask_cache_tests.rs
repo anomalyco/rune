@@ -336,3 +336,42 @@ fn mask_snapshot_skips_unmapped_record_or_hint_instead_of_writing_blank_masks() 
     let decoded_hint = decode(&snap_missing_hint.encode(), Some(89)).expect("valid cache");
     assert!(decoded_hint.entries.is_empty(), "unmapped non-zero hint fills must be skipped");
 }
+
+#[test]
+fn trim_masks_retires_unreferenced_font_blobs_and_preserves_live_ones() {
+    use parley::fontique::Blob;
+
+    let mut ts = TextSystem::default();
+    ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    ts.atlas.outlines.set_support(outline::Support::Drawn);
+    let style = TextStyle::new(15.0, 400.0);
+    let layout = ts.layout_rich("Live glyphs", &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    ts.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+    assert!(!ts.masks.fonts.is_empty(), "live Windfoil glyphs record their font blob");
+
+    let live_ids: Vec<u64> = ts.masks.fonts.keys().copied().collect();
+    let stale_blob = Blob::new(Arc::new(vec![0u8; 64]));
+    let stale_id = stale_blob.id();
+    ts.masks.fonts.insert(stale_id, (stale_blob.clone(), Some(1234)));
+    assert_eq!(stale_blob.strong_count(), 2);
+
+    ts.trim_masks(true);
+    assert!(
+        ts.mask_font_blob(stale_id).is_none(),
+        "unreferenced font blob must be retired from masks.fonts on trim_masks",
+    );
+    assert_eq!(stale_blob.strong_count(), 1, "retired blob strong ref must be released");
+    for id in &live_ids {
+        assert!(
+            ts.mask_font_blob(*id).is_some(),
+            "font blob referenced by live atlas masks/outlines must be preserved",
+        );
+    }
+
+    // Once atlas masks and outlines clear, the previously live font blobs retire on trim_masks too.
+    ts.atlas.map.clear();
+    ts.atlas.outlines.release();
+    ts.trim_masks(true);
+    assert!(ts.masks.fonts.is_empty(), "all unreferenced font blobs retire once atlas & outlines clear");
+}

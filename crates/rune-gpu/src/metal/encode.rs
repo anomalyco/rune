@@ -162,11 +162,11 @@ impl Rec {
         self.cb()
     }
 
-    pub(super) fn blit(&mut self) -> Option<&ProtocolObject<dyn MTLBlitCommandEncoder>> {
+    pub(super) fn blit(&mut self, reason: &'static str) -> Option<&ProtocolObject<dyn MTLBlitCommandEncoder>> {
         if !matches!(self.open, Open::Blit(..)) {
             self.cb()?;
             let Open::Buffer(cb) = &self.open else { return None };
-            let Some(blit) = self.shared.blit_encoder(cb) else {
+            let Some(blit) = self.shared.blit_encoder(cb, reason) else {
                 self.poison("Metal could not create a blit command encoder");
                 return None;
             };
@@ -584,7 +584,7 @@ impl CommandEncoderInterface for MetalEncoder {
         self.with_rec(|rec| {
             if rec.cb().is_none() { return }
             let (Some(src), Some(dst)) = (source.raw(), destination.store.gpu_write()) else { return };
-            let Some(blit) = rec.blit() else { return };
+            let Some(blit) = rec.blit("copy_buffer_to_buffer") else { return };
             // SAFETY: `check_buffer_copy` bounded both ranges by their buffers' sizes.
             unsafe { blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&src.raw, from as usize, &dst.raw, to as usize, size as usize) };
             rec.keep([src as _, dst as _]);
@@ -611,7 +611,7 @@ impl CommandEncoderInterface for MetalEncoder {
                 };
                 if !clear_on_encoder(rec, &dst, lazy.step(event)) { return }
             }
-            let Some(blit) = rec.blit() else { return };
+            let Some(blit) = rec.blit("copy_buffer_to_texture") else { return };
             buffer_to_texture(blit, &src.raw, span, TextureCopy { texture: &dst, aspect: destination.aspect, mip: destination.mip_level, origin: destination.origin }, size);
             rec.drawable |= dst.drawable;
             if let Some(uses) = &dst.uses { rec.keep.use_texture(uses); }
@@ -633,7 +633,7 @@ impl CommandEncoderInterface for MetalEncoder {
                 let effects = lazy.step(Event::Read(copy_range(source.mip_level, source.origin, size)));
                 if !clear_on_encoder(rec, &src, effects) { return }
             }
-            let Some(blit) = rec.blit() else { return };
+            let Some(blit) = rec.blit("copy_texture_to_buffer") else { return };
             texture_to_buffer(blit, TextureCopy { texture: &src, aspect: source.aspect, mip: source.mip_level, origin: source.origin }, &dst.raw, span, size);
             if let Some(uses) = &src.uses { rec.keep.use_texture(uses); }
             rec.keep([src as _, dst as _]);
@@ -661,7 +661,7 @@ impl CommandEncoderInterface for MetalEncoder {
                 };
                 if !clear_on_encoder(rec, &dst, lazy.step(event)) { return }
             }
-            let Some(blit) = rec.blit() else { return };
+            let Some(blit) = rec.blit("copy_texture_to_texture") else { return };
             for ((from_slice, from_z), (to_slice, to_z), depth) in slice_pairs(&src, source.origin, &dst, destination.origin, size) {
                 // SAFETY: `check_texture_copy` bounded the region by both textures.
                 unsafe {
@@ -717,7 +717,7 @@ impl CommandEncoderInterface for MetalEncoder {
         let Some(raw) = target.store.gpu_write() else { return };
         if size == 0 { return }
         self.with_rec(|rec| {
-            let Some(blit) = rec.blit() else { return };
+            let Some(blit) = rec.blit("clear_buffer") else { return };
             blit.fillBuffer_range_value(&raw.raw, NSRange::new(offset as usize, size as usize), 0);
             rec.keep([raw as _]);
         });
@@ -740,7 +740,7 @@ impl CommandEncoderInterface for MetalEncoder {
         let set = set.raw.clone();
         let Some(dst) = destination.store.gpu_write() else { return };
         self.with_rec(|rec| {
-            let Some(blit) = rec.blit() else { return };
+            let Some(blit) = rec.blit("resolve_query_set") else { return };
             super::query::resolve_on_blit(blit, &set, first, count, &dst.raw, offset);
             rec.keep([set as _, dst as _]);
         });
