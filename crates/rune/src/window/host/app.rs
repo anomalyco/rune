@@ -18,10 +18,15 @@ pub(crate) type CompositorFrame<'a> = crate::frame::compositor::CompositorArgs<'
 
 /// Runs the runtime and app half of [`crate::window::RestEffect::TrimUnused`]: trims Rune's own
 /// unused caches first, then invokes the window's opt-in `on_active_trim` callback (if any) and
-/// returns whether the view became stale and needs a redraw.
+/// returns whether the view became stale and needs a redraw. When the callback returns `false`,
+/// flushes pending `Tx::wake_after` / keyed wakes so they do not stall on a loop-only window.
 pub(in crate::window) fn trim_unused_app(app: &mut dyn WindowApp) -> bool {
     app.rt_mut().trim_unused();
-    app.run_on_active_trim()
+    let stale = app.run_on_active_trim();
+    if !stale {
+        app.rt_mut().schedule_pending_wakes();
+    }
+    stale
 }
 
 /// Everything the non-generic window host needs of its typed app state `S`.

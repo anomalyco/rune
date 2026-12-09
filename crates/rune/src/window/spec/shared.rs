@@ -474,8 +474,10 @@ impl<S: 'static> SharedWindowSpec<S> {
     ///
     /// Defaults to unset (`None`) so secondary windows sharing `S` do not redundantly sweep
     /// application-wide caches unless explicitly opted in; when multiple shared windows register
-    /// this hook, deduplicate shared-cache work inside the callback. Calling again replaces any
-    /// earlier hook; call [`Self::clear_on_active_trim`] to remove it.
+    /// this hook, deduplicate shared-cache work inside the callback. `SharedWindowSpec` has no
+    /// `on_rest` callback of its own (register full rest cleanup on the primary
+    /// [`App::on_rest`](crate::App::on_rest) if needed). Calling again replaces any earlier hook;
+    /// call [`Self::clear_on_active_trim`] to remove it.
     pub fn on_active_trim(mut self, f: fn(&mut S, &mut Tx) -> bool) -> Self {
         self.on_active_trim = Some(f);
         self

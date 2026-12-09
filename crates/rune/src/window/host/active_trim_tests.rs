@@ -56,6 +56,7 @@ struct StreamState {
     events: Vec<&'static str>,
     dirty_on_trim: bool,
     local_only_on_trim: bool,
+    wake_after_on_trim: Option<Duration>,
     panic_on_trim: bool,
     panic_phases: Vec<PanicPhase>,
     seen_keys: Vec<Option<String>>,
@@ -100,6 +101,9 @@ fn on_trim(s: &mut StreamState, tx: &mut Tx) -> bool {
     s.seen_clocks.push(tx.clock());
     if s.cache.len() > 8 {
         s.cache.truncate(8);
+    }
+    if let Some(delay) = s.wake_after_on_trim {
+        tx.wake_after(delay);
     }
     if s.local_only_on_trim {
         tx.local_only();
@@ -650,5 +654,35 @@ fn per_window_isolation_and_shared_window_opt_in_and_drop() {
     assert!(
         plain.sync_shared_state(),
         "returning true notifies peer shared windows"
+    );
+}
+
+#[test]
+fn wake_after_with_false_return_is_scheduled_immediately() {
+    let app = App::new(stream_spec()).on_active_trim(on_trim);
+    let mut win = TypedWindowApp::from_app(app, noop_waker());
+    assert!(render_frame(&mut win, 0.0), "spinner loop animates");
+    assert_eq!(win.rt().wake_deadline(), None);
+
+    // Returning false without tx.wake_after schedules no spurious wake.
+    assert!(!trim_unused_app(&mut win));
+    assert!(!win.rt().needs_commit());
+    assert_eq!(win.rt().wake_deadline(), None);
+
+    // Returning false after tx.wake_after flushes the wake deadline immediately so a loop-only
+    // window does not stall waiting for a commit or poll.
+    let delay = Duration::from_secs(5);
+    win.rt
+        .with_state_mut(|s| s.wake_after_on_trim = Some(delay));
+    assert!(!trim_unused_app(&mut win));
+    assert!(!win.rt().needs_commit());
+    let seen_clock = win.rt.with_state_ref(|s| *s.seen_clocks.last().unwrap());
+    let due = win
+        .rt()
+        .wake_deadline()
+        .expect("tx.wake_after must be scheduled when on_active_trim returns false");
+    assert!(
+        due >= seen_clock + delay.as_secs_f64() - 1e-6,
+        "scheduled wake {due} must be at least seen_clock ({seen_clock}) + 5 s",
     );
 }
