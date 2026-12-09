@@ -233,6 +233,18 @@ impl RuntimeCore {
     }
 
     pub(super) fn set_focus_entry(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, pass: focus_machine::FocusPass, select_all: bool) -> bool {
+        self.set_focus_entry_with_inputs(app, path, keyboard, pass, select_all, None)
+    }
+
+    pub(super) fn set_focus_entry_with_inputs(
+        &mut self,
+        app: &mut dyn AppDriver,
+        path: Option<String>,
+        keyboard: bool,
+        pass: focus_machine::FocusPass,
+        select_all: bool,
+        known_inputs: Option<&[usize]>,
+    ) -> bool {
         let (keep_entry, sync_all) = pass.flags();
         self.edit.on_input_focus_change(path.as_deref());
         let moved = self.kbd.focus.path() != path.as_deref();
@@ -312,8 +324,21 @@ impl RuntimeCore {
         };
         let mut reveal_caret = false;
         let mut saw_revealed = false;
-        for n in &mut self.tree.nodes {
-            if n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.input.is_some()) && let Some(input) = n.cold.rare_mut().input.as_deref_mut() {
+        let mut visit_node = |n: &mut Node| {
+            #[cfg(test)]
+            note_focus_input_visit();
+            let Some(input_ref) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()) else {
+                return;
+            };
+            let p = n.path.as_str();
+            let endpoint = prev == Some(p) || next == Some(p);
+            if !sync_all && !endpoint {
+                if input_ref.edit.masking() == crate::edit::Masking::Shown {
+                    saw_revealed = true;
+                }
+                return;
+            }
+            if let Some(input) = n.cold.rare_mut().input.as_deref_mut() {
                 let focused = next == Some(n.path.as_str());
                 if moved && focused && input.reveal_caret_on_focus {
                     reveal_caret = true;
@@ -323,7 +348,23 @@ impl RuntimeCore {
                     saw_revealed = true;
                 }
             }
+        };
+        if let Some(inputs) = known_inputs {
+            for &i in inputs {
+                visit_node(&mut self.tree.nodes[i]);
+            }
+        } else if self.tree.input_indices.is_fresh(self.tree.nodes_gen(), &self.tree.nodes) {
+            let nodes = &mut self.tree.nodes;
+            let inputs = &self.tree.input_indices.inputs;
+            for &i in inputs {
+                visit_node(&mut nodes[i]);
+            }
+        } else {
+            for n in &mut self.tree.nodes {
+                visit_node(n);
+            }
         }
+        drop(visit_node);
         if saw_revealed {
             self.commit.note_revealed();
         }
@@ -380,7 +421,7 @@ impl RuntimeCore {
         // Focus that stayed where it was, shown as it was (every commit's focus pass, most of
         // the time), moves no group: the frame's own interaction pass sees the rest.
         let regrouped = moved || shown != (self.kbd.focus.keyboard(), self.kbd.focus.shown());
-        if regrouped && (self.tree.has_group_motion || self.tree.has_hover_scale || self.tree.has_group_scale || self.tree.nodes.iter().any(|n| n.vis_flags.hover_group())) {
+        if regrouped && (self.tree.has_group_motion || self.tree.has_hover_scale || self.tree.has_group_scale || self.tree.has_hover_group) {
             changed |= self.update_interaction(None);
         }
         changed

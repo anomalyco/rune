@@ -300,3 +300,94 @@ fn revealed_top_inset_tracks_slide_notch_multi_monitor_and_content_layout_fallba
     let fallback_hidden = TopInsetSample { content_layout_rect: [0.0, 0.0, 1440.0, 900.0], ..fallback };
     assert_eq!(revealed_top_inset(State::FullScreen, true, fallback_hidden), 0.0);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn vendored_winit_macos_fullscreen_hide_defers_order_out_and_patch_matches() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fullscreen_hide = std::fs::read_to_string(
+        manifest.join("../../vendor/winit/src/platform_impl/macos/fullscreen_hide.rs"),
+    )
+    .expect("read vendor/winit macOS fullscreen_hide.rs")
+    .replace("\r\n", "\n");
+    let delegate = std::fs::read_to_string(
+        manifest.join("../../vendor/winit/src/platform_impl/macos/window_delegate.rs"),
+    )
+    .expect("read vendor/winit macOS window_delegate.rs")
+    .replace("\r\n", "\n");
+    let winit_macos = std::fs::read_to_string(
+        manifest.join("../../vendor/winit/src/platform/macos.rs"),
+    )
+    .expect("read vendor/winit macOS platform/macos.rs")
+    .replace("\r\n", "\n");
+    let rune_macos = std::fs::read_to_string(
+        manifest.join("src/platform/macos.rs"),
+    )
+    .expect("read crates/rune/src/platform/macos.rs")
+    .replace("\r\n", "\n");
+    let patch = std::fs::read_to_string(manifest.join("../../vendor/winit.patch"))
+        .expect("read vendor/winit.patch")
+        .replace("\r\n", "\n");
+
+    for needle in [
+        "pub(crate) enum FullscreenHideState {",
+        "pub(crate) enum FullscreenHideEvent {",
+        "pub(crate) enum FullscreenHideAction {",
+        "FullscreenHideAction::ExitFullScreen",
+        "FullscreenHideAction::OrderOut",
+        "FullscreenHideEvent::DidExitFullScreen",
+        "FullscreenHideEvent::DidFailToExitFullScreen",
+        "FullscreenHideEvent::DidFailToEnterFullScreen",
+        "fn normal_windowed_hide_orders_out_immediately()",
+        "fn fullscreen_hide_exits_space_before_ordering_out()",
+        "fn show_cancels_pending_hide_mid_exit_and_mid_enter()",
+        "fn did_fail_to_exit_fullscreen_falls_back_without_wedging()",
+    ] {
+        assert!(
+            fullscreen_hide.contains(needle),
+            "vendor/winit macOS fullscreen_hide.rs must define `{needle}`",
+        );
+    }
+
+    for needle in [
+        "fullscreen_hide: Cell<FullscreenHideState>,",
+        "self.step_fullscreen_hide(FullscreenHideEvent::WillEnterFullScreen)",
+        "self.step_fullscreen_hide(FullscreenHideEvent::WillExitFullScreen)",
+        "self.step_fullscreen_hide(FullscreenHideEvent::DidEnterFullScreen)",
+        "self.step_fullscreen_hide(FullscreenHideEvent::DidExitFullScreen)",
+        "self.step_fullscreen_hide(FullscreenHideEvent::DidFailToEnterFullScreen)",
+        "#[method(windowDidFailToExitFullScreen:)]",
+        "self.step_fullscreen_hide(FullscreenHideEvent::DidFailToExitFullScreen)",
+        "pub fn cancel_pending_hide(&self)",
+        "self.window().styleMask().contains(NSWindowStyleMask::FullScreen)",
+        "FullscreenHideAction::ExitFullScreen => {",
+        "FullscreenHideAction::OrderOut => self.window().orderOut(None),",
+    ] {
+        assert!(
+            delegate.contains(needle),
+            "WindowDelegate must wire `{needle}` so hiding a native full-screen window exits its Space before orderOut:",
+        );
+    }
+
+    assert!(
+        winit_macos.contains("fn cancel_pending_hide(&self);"),
+        "WindowExtMacOS must expose cancel_pending_hide for non-activating show paths",
+    );
+    assert!(
+        rune_macos.contains("window.cancel_pending_hide();"),
+        "Rune macOS show_without_focus / order_front must cancel pending deferred hides",
+    );
+
+    for needle in [
+        "diff --git a/src/platform_impl/macos/fullscreen_hide.rs b/src/platform_impl/macos/fullscreen_hide.rs",
+        "+    fullscreen_hide: Cell<FullscreenHideState>,",
+        "+        #[method(windowDidFailToExitFullScreen:)]",
+        "+    pub fn cancel_pending_hide(&self) {",
+        "+    fn cancel_pending_hide(&self);",
+    ] {
+        assert!(
+            patch.contains(needle),
+            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves the fix",
+        );
+    }
+}

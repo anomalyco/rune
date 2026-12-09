@@ -30,6 +30,7 @@ impl RuntimeCore {
         let lists = self.node_lists();
         for &i in &lists.on_scroll_offset {
             let n = &self.tree.nodes[i];
+            if n.hidden { continue; }
             let Some(h) = n.handlers.get() else { continue };
             let Some(f) = h.on_scroll_offset.as_ref() else { continue };
             let Some(st) = self.scroll.scrolls.get_mut(&n.id) else { continue };

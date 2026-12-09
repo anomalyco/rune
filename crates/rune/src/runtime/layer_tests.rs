@@ -615,7 +615,7 @@ fn pinned_layer_composite_matches_uber_shader_pixels() {
     for format in [OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR] {
         let mut renderer = Renderer::new(device, format);
         let target = Offscreen::with_format(device, 48, 32, format);
-        renderer.pinned_building = None;
+        renderer.pinned_building.cancel_and_join();
         renderer.pinned = Some(Vec::new());
         renderer.prepare(device, queue, &mut atlas, &instances, (48, 32));
         let reference = pixels(&gpu, &renderer, &target);

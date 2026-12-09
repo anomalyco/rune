@@ -422,3 +422,135 @@ fn auto_fit_and_auto_fill_columns_lay_out_in_single_pass_and_resize() {
     // Existing equal_columns(3) default preserved.
     assert!((rect(&rt2, "eq0")[2] - 100.0).abs() < 0.05 && (rect(&rt2, "eq1")[0] - 100.0).abs() < 0.05);
 }
+
+#[test]
+fn align_content_packs_wrapped_flex_lines_and_grid_tracks() {
+    use rune::{AlignContent, GridTrack};
+
+    let cases: &[(AlignContent, f32, f32)] = &[
+        (AlignContent::Normal, 0.0, 50.0),
+        (AlignContent::Stretch, 0.0, 50.0),
+        (AlignContent::Start, 0.0, 20.0),
+        (AlignContent::FlexStart, 0.0, 20.0),
+        (AlignContent::End, 60.0, 80.0),
+        (AlignContent::FlexEnd, 60.0, 80.0),
+        (AlignContent::Center, 30.0, 50.0),
+        (AlignContent::SpaceBetween, 0.0, 80.0),
+        (AlignContent::SpaceAround, 15.0, 65.0),
+        (AlignContent::SpaceEvenly, 20.0, 60.0),
+    ];
+
+    fn wrap_view(ac: &AlignContent, _: &mut Cx<AlignContent>) -> El {
+        let mut in_place = row().key("ip").size(100.0, 100.0).flex_wrap().align_content(AlignContent::Start)
+            .child(el().key("ip0").size(40.0, 20.0))
+            .child(el().key("ip1").size(40.0, 20.0))
+            .child(el().key("ip2").size(40.0, 20.0));
+        in_place.set_align_content(*ac);
+
+        row().gap(10.0)
+            .child(
+                row().key("wrap").size(100.0, 100.0).flex_wrap().align_content(*ac)
+                    .child(el().key("a").size(40.0, 20.0))
+                    .child(el().key("b").size(40.0, 20.0))
+                    .child(el().key("c").size(40.0, 20.0))
+                    .child(el().key("d").size(40.0, 20.0)),
+            )
+            .child(in_place)
+            .child(
+                el().key("grid").size(100.0, 100.0)
+                    .grid_rows(&[GridTrack::fixed(20.0), GridTrack::fixed(20.0)])
+                    .align_content(*ac)
+                    .child(el().key("g0"))
+                    .child(el().key("g1")),
+            )
+    }
+
+    for &(ac, y0, y1) in cases {
+        let mut rt = Runtime::new(ac, wrap_view, (400.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!((rect(&rt, "a")[1] - y0).abs() < 0.01, "{ac:?} a: {:?}", rect(&rt, "a"));
+        assert!((rect(&rt, "b")[1] - y0).abs() < 0.01, "{ac:?} b: {:?}", rect(&rt, "b"));
+        assert!((rect(&rt, "c")[1] - y1).abs() < 0.01, "{ac:?} c: {:?}", rect(&rt, "c"));
+        assert!((rect(&rt, "d")[1] - y1).abs() < 0.01, "{ac:?} d: {:?}", rect(&rt, "d"));
+        assert!((rect(&rt, "ip0")[1] - y0).abs() < 0.01, "{ac:?} ip0: {:?}", rect(&rt, "ip0"));
+        assert!((rect(&rt, "ip2")[1] - y1).abs() < 0.01, "{ac:?} ip2: {:?}", rect(&rt, "ip2"));
+        if matches!(ac, AlignContent::Start | AlignContent::Center | AlignContent::End | AlignContent::SpaceBetween) {
+            assert!((rect(&rt, "g0")[1] - y0).abs() < 0.01, "{ac:?} g0: {:?}", rect(&rt, "g0"));
+            assert!((rect(&rt, "g1")[1] - y1).abs() < 0.01, "{ac:?} g1: {:?}", rect(&rt, "g1"));
+        }
+    }
+}
+
+#[test]
+fn grid_justify_items_justify_self_and_grid_auto_flow_match_css() {
+    use rune::{GridAutoFlow, GridTrack, JustifyItems, JustifySelf, ScrollSpec};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut reset_item = el().key("e").size(40.0, 20.0).justify_self(JustifySelf::Start);
+        reset_item.set_justify_self(JustifySelf::Auto);
+
+        let mut ip_justify = el().key("ip_jgrid").w(200.0).equal_columns(2)
+            .child(el().key("ip_a").size(40.0, 20.0));
+        ip_justify.set_justify_items(JustifyItems::Center);
+
+        let mut ip_flow = el().key("ip_fgrid").size(200.0, 100.0)
+            .grid_columns(&[GridTrack::fixed(100.0), GridTrack::fixed(100.0)])
+            .grid_rows(&[GridTrack::fixed(50.0), GridTrack::fixed(50.0)])
+            .grid_auto_flow(GridAutoFlow::Column)
+            .child(el().key("ip_f0"))
+            .child(el().key("ip_f1"));
+        ip_flow.set_grid_auto_flow(GridAutoFlow::Row);
+
+        col().w(300.0).gap(10.0)
+            .child(
+                el().key("jgrid").w(200.0).equal_columns(2).justify_items(JustifyItems::End)
+                    .child(el().key("a").size(40.0, 20.0))
+                    .child(el().key("b").size(40.0, 20.0).justify_self(JustifySelf::Start))
+                    .child(el().key("c").size(40.0, 20.0).justify_self(JustifySelf::Center))
+                    .child(el().key("d").h(20.0).justify_self(JustifySelf::Stretch))
+                    .child(reset_item),
+            )
+            .child(ip_justify)
+            .child(
+                el().key("col_flow").size(200.0, 100.0)
+                    .grid_columns(&[GridTrack::fixed(100.0), GridTrack::fixed(100.0)])
+                    .grid_rows(&[GridTrack::fixed(50.0), GridTrack::fixed(50.0)])
+                    .grid_auto_flow(GridAutoFlow::Column)
+                    .child(el().key("cf0"))
+                    .child(el().key("cf1"))
+                    .child(el().key("cf2"))
+                    .child(el().key("cf3")),
+            )
+            .child(ip_flow)
+            .child(
+                el().key("scroll_grid").size(200.0, 60.0).scroll(ScrollSpec { stick_bottom: false })
+                    .equal_columns(2).justify_items(JustifyItems::Center)
+                    .child(el().key("sg0").size(40.0, 20.0))
+                    .child(el().key("sg1").size(40.0, 20.0).justify_self(JustifySelf::End)),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let r = |key: &str| rect(&rt, key);
+
+    assert_eq!((r("a")[0], r("a")[2]), (60.0, 40.0));
+    assert_eq!((r("b")[0], r("b")[2]), (100.0, 40.0));
+    assert_eq!((r("c")[0], r("c")[2]), (30.0, 40.0));
+    assert_eq!((r("d")[0], r("d")[2]), (100.0, 100.0));
+    assert_eq!((r("e")[0], r("e")[2]), (60.0, 40.0));
+    assert_eq!((r("ip_a")[0], r("ip_a")[2]), (30.0, 40.0));
+
+    let cf_y = r("col_flow")[1];
+    assert_eq!((r("cf0")[0], r("cf0")[1] - cf_y), (0.0, 0.0));
+    assert_eq!((r("cf1")[0], r("cf1")[1] - cf_y), (0.0, 50.0));
+    assert_eq!((r("cf2")[0], r("cf2")[1] - cf_y), (100.0, 0.0));
+    assert_eq!((r("cf3")[0], r("cf3")[1] - cf_y), (100.0, 50.0));
+
+    let ip_fy = r("ip_fgrid")[1];
+    assert_eq!((r("ip_f0")[0], r("ip_f0")[1] - ip_fy), (0.0, 0.0));
+    assert_eq!((r("ip_f1")[0], r("ip_f1")[1] - ip_fy), (100.0, 0.0));
+
+    assert_eq!((r("sg0")[0], r("sg0")[2]), (30.0, 40.0));
+    assert_eq!((r("sg1")[0], r("sg1")[2]), (160.0, 40.0));
+}

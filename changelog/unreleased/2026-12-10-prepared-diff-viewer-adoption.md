@@ -1,0 +1,1 @@
+- Added worker-prepared `PreparedDiff` adoption, zero-clone shared `FileDiff` ownership, non-blocking highlight provider, nonmonotonic hunk lookup fallback, and deferred gap-fetch/row hooks to `rune_kit::diff`.

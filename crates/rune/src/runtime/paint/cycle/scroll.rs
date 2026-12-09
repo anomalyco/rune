@@ -26,6 +26,7 @@ struct PaintedScrollBase {
     v_inh: [f32; 4],
     drawn: Vec<[f32; 2]>,
     inh: Vec<[f32; 4]>,
+    sticky_frame: Vec<[f32; 8]>,
     hits: Vec<[f32; 4]>,
     wheel: Vec<[f32; 4]>,
     overlay: Vec<[f32; 4]>,
@@ -163,12 +164,57 @@ impl RuntimeCore {
         content_w - f64::from(view[2] - view[0])
     }
 
+    /// Node indices whose drawn geometry an external `El::above` / `El::anchored` overlay depends
+    /// on (either as its anchor target or as its `El::anchored_in` boundary).
+    fn collect_above_dep_targets(&self) -> Vec<usize> {
+        let nodes = &self.tree.nodes;
+        let key_index = self.tree.key_index_for(nodes, self.commit.commit_gen());
+        let exiting = |idx: usize| self.subtree_exiting(idx);
+        let mut deps = Vec::new();
+        let mut push_overlay = |ov: usize| {
+            let Some(a) = nodes[ov].above.as_ref() else { return };
+            if !a.backdrop
+                && let Some(j) = crate::runtime::anchor::anchor_index_live_in(nodes, key_index, ov, a, &exiting)
+            {
+                deps.push(j);
+            }
+            if nodes[ov].above_boundary.is_some()
+                && let Some(b) = crate::runtime::anchor::boundary_index_live(nodes, key_index, ov, &exiting)
+            {
+                deps.push(b);
+            }
+        };
+        if let Some(indices) = self.tree.fresh_input_indices() {
+            for &ov in &indices.above_overlays {
+                push_overlay(ov);
+            }
+            // `above_overlays` omits `El::anchored_backdrop` nodes; a backdrop still depends on
+            // its `El::anchored_in` boundary when set, and every resolved overlay is tracked in
+            // `last_anchor_targets`.
+            for id in self.paint.last_anchor_targets.keys() {
+                if let Some(&ov) = self.tree.node_index.get(id)
+                    && nodes[ov].above.as_ref().is_some_and(|a| a.backdrop)
+                    && nodes[ov].above_boundary.is_some()
+                {
+                    push_overlay(ov);
+                }
+            }
+        } else {
+            for (ov, m) in nodes.iter().enumerate() {
+                if m.above.is_some() {
+                    push_overlay(ov);
+                }
+            }
+        }
+        deps
+    }
+
     /// Records rigid-scroll slots for actively scrolling viewports right after `keep_end`.
     /// No-ops on idle frames and bails early as soon as any visible descendant leaves `safe`.
     pub(in crate::runtime::paint) fn record_scroll_slots(&mut self, vp: [f32; 4]) {
-        if !self.paint.keep.recording || self.reduced_motion || self.tree.has_sticky || self.tree.has_above
+        if !self.paint.keep.recording || self.reduced_motion
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
-            || self.paint.has_lifted_anchors() || self.scroll.scrolls.is_empty() || !self.scroll.requests.is_empty()
+            || self.scroll.scrolls.is_empty() || !self.scroll.requests.is_empty()
         {
             return;
         }
@@ -179,11 +225,13 @@ impl RuntimeCore {
         let k = &self.paint.keep;
         let store = self.scene.store();
         let has_active_tracks = store.active_len() > 0;
+        let mut above_deps: Option<Vec<usize>> = None;
         let mut recorded = Vec::new();
         for &v in &lists.scrolls {
             let vn = &self.tree.nodes[v];
             let Some(sp) = vn.scroll else { continue };
             if sp.stick_bottom || vn.virtual_list() || vn.scroll_edges.fade != 0.0
+                || vn.sticky.is_some() || vn.above.is_some() || self.paint.is_lifted_anchor(v)
                 || vn.vis.clip.is_some_and(|f| f != [0.0; 4])
                 || !vn.vis.cutouts.is_empty() || vn.vis.effect.is_some()
                 || vn.vis.backdrop_blur > 0.0 || vn.vis_flags.cache()
@@ -200,6 +248,10 @@ impl RuntimeCore {
             }
             let end = k.recs[v].end as usize;
             if end <= v + 1 || end > self.tree.nodes.len() { continue; }
+            if self.tree.has_above {
+                let deps = above_deps.get_or_insert_with(|| self.collect_above_dep_targets());
+                if deps.iter().any(|&dep| dep >= v && dep < end) { continue; }
+            }
             if k.cycles.track_slots.iter().any(|ts| ts.node >= v && ts.node < end) { continue; }
             let range_hit = |slice: &[usize]| slice.iter().any(|&idx| idx >= v && idx < end);
             if lists.on_scroll_offset.contains(&v) || lists.at_bottom.contains(&v)
@@ -265,7 +317,7 @@ impl RuntimeCore {
                 if m.scroll.is_some() || m.virtual_list() || m.looping.is_some()
                     || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
                     || m.sticky.is_some()
-                    || m.above.is_some() || m.matched.is_some() || m.vis_flags.raise() || m.input.is_some()
+                    || m.above.is_some() || m.matched.is_some() || m.vis_flags.raise() || self.paint.is_lifted_anchor(j) || m.input.is_some()
                     || !m.live.is_empty() || m.handlers.get().is_some_and(|h| h.drawn_rect.is_some() || h.reveal_caret.is_some())
                     || (axes_x && m.text_spec().is_some_and(|t| t.cold.has_nowrap_line_layout()))
                     || (has_active_tracks && store.is_animating(m.id, rune_motion::prop::OPACITY))
@@ -338,10 +390,16 @@ impl RuntimeCore {
                         }
                     }
                 }
+                let sticky_frame = if self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.nodes.len() {
+                    self.scroll.sticky_frame[v + 1..end].to_vec()
+                } else {
+                    Vec::new()
+                };
                 PaintedScrollBase {
                     v_inh: [vinh.dx, vinh.dy, vinh.rigid[0], vinh.rigid[1]],
                     drawn: self.paint.drawn[v + 1..end].iter().map(|d| [d[0], d[1]]).collect(),
                     inh: self.paint.inh_scratch[v + 1..end].iter().map(|h| [h.dx, h.dy, h.rigid[0], h.rigid[1]]).collect(),
+                    sticky_frame,
                     hits: self.hit.hits[hits_r.clone()].iter().map(|&(_, r)| r).collect(),
                     wheel: self.hit.wheel_hits[wheel_r.clone()].iter().map(|&(_, r)| r).collect(),
                     overlay: self.hit.overlay_hits[overlay_r.clone()].to_vec(),
@@ -371,7 +429,7 @@ impl RuntimeCore {
     pub(super) fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Vec<ScrollStep>, &'static str> {
         if (self.motion.anim_sources() & AnimSource::SCROLL) == 0 { return Ok(Vec::new()); }
         if self.paint.keep.cycles.scrolls.is_empty() || self.motion.rewind().is_some()
-            || self.tree.has_sticky || self.tree.has_above || !self.scroll.requests.is_empty()
+            || !self.scroll.requests.is_empty()
             || self.scroll.drag_edge.active() || self.pointer.touch_scroll().is_some()
             || self.pointer.captured() || self.edit.selectable.phase.dragging() || self.autoscroll_cursor().is_some()
         {
@@ -561,6 +619,7 @@ impl RuntimeCore {
                     for (_, r, _) in &mut self.hit.drop_hits[drop_r] { *r = shift_rect(*r, step.ddx, step.ddy); }
                 }
                 self.hit.invalidate_grids();
+                let update_sticky_frame = self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.nodes.len();
                 let mut layer_end = 0usize;
                 for (d, j) in (node + 1..end).enumerate() {
                     if has_layer && (self.paint.keep.shift[j].flags & SELF_LAYER) != 0 {
@@ -614,6 +673,20 @@ impl RuntimeCore {
                             else { let nc = self.paint.inh_cold.len() as u32 + 1; self.paint.inh_cold.push(cold); nc };
                     }
                     self.paint.inh_scratch[j] = h;
+                    if update_sticky_frame {
+                        if let Some(sf) = base.as_ref().and_then(|b| b.sticky_frame.get(d).copied()) {
+                            self.scroll.sticky_frame[j] = [
+                                sf[0], sf[1], sf[2] + step.total_ddy, sf[3] + step.total_ddy,
+                                sf[4], sf[5], sf[6] + step.total_ddx, sf[7] + step.total_ddx,
+                            ];
+                        } else {
+                            let sf = self.scroll.sticky_frame[j];
+                            self.scroll.sticky_frame[j] = [
+                                sf[0], sf[1], sf[2] + step.ddy, sf[3] + step.ddy,
+                                sf[4], sf[5], sf[6] + step.ddx, sf[7] + step.ddx,
+                            ];
+                        }
+                    }
                 }
                 let vh = &mut self.paint.inh_scratch[node];
                 if let Some(ref b) = base {

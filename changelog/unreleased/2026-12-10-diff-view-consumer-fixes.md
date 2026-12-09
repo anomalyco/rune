@@ -1,0 +1,1 @@
+- Fixed `rune_kit::diff` consumer edge cases from #5136: `whole(true)` annotation focus scope (`{key}/rows`), `sticky_headers(false)` suppression in state navigation and redraws, `show_only` isolation in `content_width`/`next_file`/`scroll_to_line`, and merged off-UI disposal with `Rc::ptr_eq` short-circuiting in `adopt_prepared_reusing`.

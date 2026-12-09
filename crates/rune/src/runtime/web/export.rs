@@ -61,7 +61,7 @@ impl RuntimeCore {
         while i < self.tree.nodes.len() {
             let n = &self.tree.nodes[i];
             let end = self.subtree_end(i);
-            if !self.allowed(i) || self.subtree_exiting(i) || n.vis.opacity <= 0.01 {
+            if !self.allowed(i) || n.hidden || self.subtree_exiting(i) || n.vis.opacity <= 0.01 {
                 i = end;
                 continue;
             }
@@ -103,7 +103,7 @@ impl RuntimeCore {
             let n = &self.tree.nodes[i];
             let end = self.subtree_end(i);
             while stack.last().is_some_and(|&(e, _)| i >= e) { stack.pop(); }
-            if !self.allowed(i) || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.is_secure() {
+            if !self.allowed(i) || n.hidden || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.is_secure() {
                 i = end;
                 continue;
             }

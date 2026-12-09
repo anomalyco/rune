@@ -25,7 +25,7 @@ pub use keymap::ActionHandler;
 pub use handles::{A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler, WheelHandler};
 pub use into_press::IntoPressHandler;
 pub use drag_drop::{AcceptsDragHandler, AcceptsPayloadHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler, DropTextHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler};
-pub use observers::{AnyPressHandler, ButtonHandler, DragEndHandler, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, TouchHandler, VisibleRowsHandler};
+pub use observers::{AnyPressHandler, ButtonHandler, DragEndHandler, GestureArenaHandler, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, TouchHandler, VisibleRowsHandler};
 pub use pointer::{PointerEvent, PointerKind, PointerMetrics, PointerPress};
 pub(crate) use pointer::PointerTelemetry;
 #[cfg(any(test, target_os = "ios"))]

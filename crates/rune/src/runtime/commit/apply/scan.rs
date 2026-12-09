@@ -423,6 +423,13 @@ pub(super) fn sync_scroll_viewports(
             ..ScrollState::default()
         });
         e.x.flow = n.flow;
+        if n.hidden {
+            e.halt();
+            e.spring = None;
+            e.x.motion = XMotion::Rest;
+            e.still();
+            continue;
+        }
         if concealed.get(i).copied().unwrap_or(false) {
             e.offset = 0.0;
             e.halt();

@@ -298,16 +298,18 @@ impl RuntimeCore {
         self.motion.keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
         let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock) || self.pointer.mouse_long_press_deadline().is_some_and(|d| d <= self.clock);
+        let due_arena = self.pointer.gesture_arena_deadline().is_some_and(|d| d <= self.clock);
         let due_help = self.pointer.help_wait_due(self.clock);
         let due_repeat = self.pointer.press_repeat_due(self.clock);
         let due_keymap = self.kbd.keymap.pending_due(self.clock);
-        self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_help || due_repeat || due_keymap, live_woke);
+        self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_arena || due_help || due_repeat || due_keymap, live_woke);
         self.frame.drain_due_wakes(due);
         self.fire_hover_delays();
         self.fire_press_repeat();
         self.fire_edge_scroll();
         self.fire_drag_edge_scroll();
         self.fire_autoscroll();
+        self.fire_gesture_arena_clock(app);
         self.fire_touch_hold(app);
         self.fire_mouse_long_press();
         self.fire_keymap_timeout();
@@ -683,6 +685,7 @@ impl RuntimeCore {
         let had_drag = self.pointer.press_held().is_some_and(|h| h.drag_handler.is_some());
         let start = self.frame.queue.len();
         self.cancel_pointer();
+        self.pointer.mark_gesture_arena_cancelled_through();
         let queued = self.frame.queue.split_off(start);
         for q in queued {
             let _input = crate::input::time::scope(q.at);

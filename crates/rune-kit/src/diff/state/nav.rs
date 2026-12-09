@@ -12,7 +12,10 @@ impl DiffState {
 
     /// Scroll `file`'s header to the top.
     pub fn scroll_to_file(&mut self, file: usize, tx: &mut Tx) {
-        let Some(&r) = self.file_rows.get(file) else { return };
+        if self.only.is_some_and(|o| o != file) {
+            return;
+        }
+        let Some(&r) = self.file_rows.get(file).filter(|&&r| (r as usize) < self.rows.len()) else { return };
         self.reveal_at_top(r, tx);
         self.visible = file;
         self.nav = Some(r);
@@ -21,10 +24,13 @@ impl DiffState {
     /// Scroll to `file`'s line `at`, opening the range it's in if it's hidden, and put it
     /// below the header.
     pub fn scroll_to_line(&mut self, file: usize, at: LineRef, tx: &mut Tx) {
+        if self.only.is_some_and(|o| o != file) {
+            return;
+        }
         if self.collapsed(file) {
             self.set_collapsed(file, false);
         }
-        if !self.row_of.contains_key(&(file as u32, at.side, at.line)) {
+        if self.row_of_line(file, at.side, at.line).is_none() {
             let gap = self.gaps.get(file).and_then(|g| {
                 g.iter().position(|g| {
                     let first = if at.side == Side::Old { g.old } else { g.new };
@@ -35,7 +41,7 @@ impl DiffState {
                 self.expand(file, gap, Expand::All);
             }
         }
-        let Some(&r) = self.row_of.get(&(file as u32, at.side, at.line)) else { return };
+        let Some(r) = self.row_of_line(file, at.side, at.line).map(|r| r as u32) else { return };
         self.reveal_below_header(r, tx);
         self.visible = file;
         self.nav = Some(r);
@@ -59,6 +65,9 @@ impl DiffState {
 
     /// Scroll to the next (or previous) file's header.
     pub fn next_file(&mut self, forward: bool, tx: &mut Tx) -> bool {
+        if self.only.is_some() {
+            return false;
+        }
         let Some(&row) = self.rows.get(self.position() as usize) else { return false };
         let at = row.file();
         let target = if forward { at + 1 } else { at.wrapping_sub(1) };
@@ -127,9 +136,9 @@ impl DiffState {
 
     fn focus_in_annotation(&self, tx: &Tx, rows_prefix: &str) -> bool {
         let mut selector = String::new();
-        for key in self.by_line.keys() {
-            let Some(&row) = self.row_of.get(key) else { continue };
-            let Some(row_key) = self.keys.get(row as usize) else { continue };
+        for &(file, side, line) in self.by_line.keys() {
+            let Some(row) = self.row_of_line(file as usize, side, line) else { continue };
+            let Some(row_key) = self.keys.get(row) else { continue };
             selector.clear();
             selector.push_str(rows_prefix);
             selector.push('/');
@@ -154,27 +163,28 @@ impl DiffState {
 
     /// Explicit file header band height from the view, or `None` to use `HEADER_H * text_scale`.
     pub(crate) fn set_header_height(&self, h: Option<f32>) {
-        self.header_h.set(h.and_then(|v| v.is_finite().then(|| if v > 0.0 { v } else { 0.0 })));
+        self.header_h.set(h.and_then(|v| v.is_finite().then_some(if v > 0.0 { v } else { 0.0 })));
+    }
+
+    pub(crate) fn set_sticky_enabled(&self, enabled: bool) {
+        self.sticky_enabled.set(enabled);
     }
 
     pub(crate) fn set_text_scale(&self, s: f32) {
         self.text_scale.set(s);
     }
 
-    pub(crate) fn set_view_scope(&self, root: &str, scroll_path: &str) {
+    pub(crate) fn set_view_scope(&self, root: &str, rows_parent: &str) {
         let mut scope = self.view_scope.borrow_mut();
         if scope.root != root {
             scope.root.clear();
             scope.root.push_str(root);
         }
-        let want_rows_len = scroll_path.len() + "/rows".len();
-        if scope.rows.len() != want_rows_len
-            || !scope.rows.starts_with(scroll_path)
-            || !scope.rows.ends_with("/rows")
-        {
+        let want_rows_len = rows_parent.len() + "/rows".len();
+        if scope.rows.len() != want_rows_len || !scope.rows.starts_with(rows_parent) || !scope.rows.ends_with("/rows") {
             scope.rows.clear();
             scope.rows.reserve(want_rows_len);
-            scope.rows.push_str(scroll_path);
+            scope.rows.push_str(rows_parent);
             scope.rows.push_str("/rows");
         }
     }
@@ -222,10 +232,14 @@ impl DiffState {
     /// The visible file's header has scrolled above the viewport's top, so a copy of it sticks
     /// there.
     pub(crate) fn sticky(&self) -> Option<usize> {
-        if self.files.is_empty() || self.visible_rows.is_empty() || self.header_h() <= 0.0 {
+        if !self.sticky_enabled.get() || self.files.is_empty() || self.visible_rows.is_empty() || self.header_h() <= 0.0
+        {
             return None;
         }
         let f = self.visible;
+        if self.only.is_some_and(|o| o != f) {
+            return None;
+        }
         let header = *self.file_rows.get(f)? as usize;
         (self.visible_rows.start > header).then_some(f)
     }
@@ -269,13 +283,15 @@ impl DiffState {
         if top >= self.rows.len() {
             return;
         }
-        let mut room = 0.0;
-        while top > 0 && room < self.header_h() {
-            if matches!(self.rows[top], Row::File(_)) {
-                break;
+        if self.sticky_enabled.get() {
+            let mut room = 0.0;
+            while top > 0 && room < self.header_h() {
+                if matches!(self.rows[top], Row::File(_)) {
+                    break;
+                }
+                top -= 1;
+                room += self.estimate(top);
             }
-            top -= 1;
-            room += self.estimate(top);
         }
         self.reveal_at_top(top as u32, tx);
     }

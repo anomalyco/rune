@@ -1,0 +1,1 @@
+- Render: allowed uncached static `El::blur` layers (and parents with blurred descendants) to reuse their encoded offscreen target via `LayerRenderSig`, skipping offscreen redraws, Gaussian blur passes, and redundant blur scratch/uniform preparation when content and blur sigma are unchanged (Fixes #5082).

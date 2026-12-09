@@ -155,6 +155,8 @@ pub(super) trait AndroidPage {
         now: crate::time::Instant,
     ) -> Option<crate::a11y::android::SyncOutcome>;
     #[cfg(target_os = "android")]
+    fn drop_renderer(&mut self);
+    #[cfg(target_os = "android")]
     fn draw(
         &mut self,
         surface: &mut AndroidSurface,
@@ -582,6 +584,22 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     }
 
     #[cfg(target_os = "android")]
+    fn drop_renderer(&mut self) {
+        if let Some(c) = self.compositor.as_mut() {
+            c.release_gpu();
+        }
+        self.renderer = None;
+        self.damage.reset();
+        self.renderer_generation = 0;
+        self.renderer_gpu_generation = 0;
+        if let Some(rt) = self.rt.as_mut() {
+            let core = rt.core_mut();
+            core.invalidate_text_atlas();
+            core.images.invalidate();
+        }
+    }
+
+    #[cfg(target_os = "android")]
     fn draw(
         &mut self,
         surface: &mut AndroidSurface,
@@ -600,11 +618,22 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
             .clock
             .get_or_insert_with(|| FrameClock::new(crate::time::now()));
         let generation = surface.generation();
-        if self.renderer.is_none() {
+        let gpu_generation = surface.gpu_generation();
+        if self.renderer.is_none() || self.renderer_gpu_generation != gpu_generation {
+            if self.renderer.is_some() {
+                if let Some(c) = self.compositor.as_mut() {
+                    c.release_gpu();
+                }
+                self.renderer = None;
+                let core = rt.core_mut();
+                core.invalidate_text_atlas();
+                core.images.invalidate();
+            }
             let renderer = surface.new_renderer(rt.core_mut())?;
             self.renderer = Some(renderer);
             self.damage.reset();
             self.renderer_generation = generation;
+            self.renderer_gpu_generation = gpu_generation;
         } else if self.renderer_generation != generation {
             if let Some(renderer) = &mut self.renderer {
                 surface.sync_renderer(renderer, rt.core_mut());

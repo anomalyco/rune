@@ -408,3 +408,260 @@ fn android_auto_prewarm_specs_gate_handles_empty_cpu_only_mixed_and_env_override
         WindowSpec::from_app("main", App::new(make_spec()).cpu_first(CpuFirst::Only)).into();
     assert!(!should_auto_prewarm_specs(&[from_app_only], None));
 }
+
+#[test]
+fn android_attach_recovery_backends_covers_initial_recreate_and_lost_device_policies() {
+    use super::prewarm::android_attach_recovery_backends;
+    use crate::gpu::backend::ANDROID_SURFACE_BACKENDS as BACKENDS;
+
+    // Vulkan healthy before configure (initial or recreate) -> skip Vulkan, probe GL.
+    assert_eq!(
+        android_attach_recovery_backends(&BACKENDS, wgpu::Backend::Vulkan, false, false),
+        &[wgpu::Backends::GL],
+    );
+    assert_eq!(
+        android_attach_recovery_backends(&BACKENDS, wgpu::Backend::Vulkan, false, true),
+        &[wgpu::Backends::GL],
+    );
+    // Unpresented Vulkan GPU already lost (surfaceless prewarm) -> skip Vulkan, probe GL.
+    assert_eq!(
+        android_attach_recovery_backends(&BACKENDS, wgpu::Backend::Vulkan, true, false),
+        &[wgpu::Backends::GL],
+    );
+    // Previously presented Vulkan GPU lost in background -> retry Vulkan first, then GL.
+    assert_eq!(
+        android_attach_recovery_backends(&BACKENDS, wgpu::Backend::Vulkan, true, true),
+        &[wgpu::Backends::VULKAN, wgpu::Backends::GL],
+    );
+    // Previously presented GL GPU lost in background -> recreate GL.
+    assert_eq!(
+        android_attach_recovery_backends(&BACKENDS, wgpu::Backend::Gl, true, true),
+        &[wgpu::Backends::GL],
+    );
+    // GL healthy before configure (or unpresented) -> no further backend.
+    assert!(android_attach_recovery_backends(&BACKENDS, wgpu::Backend::Gl, false, false).is_empty());
+    assert!(android_attach_recovery_backends(&BACKENDS, wgpu::Backend::Gl, false, true).is_empty());
+    assert!(android_attach_recovery_backends(&BACKENDS, wgpu::Backend::Gl, true, false).is_empty());
+    // Unknown backend -> empty.
+    assert!(android_attach_recovery_backends(&BACKENDS, wgpu::Backend::Noop, true, true).is_empty());
+}
+
+#[test]
+fn acquire_android_gpu_and_surface_configured_falls_back_from_prewarmed_vulkan_oom_to_gl() {
+    use super::prewarm::{CachedGpuOrigin, acquire_android_gpu_and_surface_configured};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Tracked {
+        label: String,
+        backend: wgpu::Backend,
+        log: Rc<RefCell<Vec<String>>>,
+    }
+    impl Tracked {
+        fn new(log: &Rc<RefCell<Vec<String>>>, label: impl Into<String>, backend: wgpu::Backend) -> Self {
+            let label = label.into();
+            log.borrow_mut().push(format!("create:{label}"));
+            Self { label, backend, log: Rc::clone(log) }
+        }
+    }
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.log.borrow_mut().push(format!("drop:{}", self.label));
+        }
+    }
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let vk_gpu = Rc::new(Tracked::new(&log, "prewarm:vk", wgpu::Backend::Vulkan));
+    let shared_cache: Rc<RefCell<Option<Rc<Tracked>>>> = Rc::new(RefCell::new(Some(Rc::clone(&vk_gpu))));
+    let probed = RefCell::new(Vec::new());
+    let verified = RefCell::new(Vec::new());
+
+    let acquired = acquire_android_gpu_and_surface_configured(
+        Some((vk_gpu, CachedGpuOrigin::SurfacelessPrewarm)),
+        &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+        |gpu| gpu.backend,
+        |_| false,
+        |_| Ok(Tracked::new(&log, "surface:cached_vk", wgpu::Backend::Vulkan)),
+        |_, _| true,
+        || {
+            log.borrow_mut().push("discard_cached".into());
+            shared_cache.borrow_mut().take();
+        },
+        |backend| {
+            probed.borrow_mut().push(backend);
+            Tracked::new(&log, format!("instance:{backend:?}"), wgpu::Backend::Gl)
+        },
+        |_, backend| Ok(Tracked::new(&log, format!("surface:{backend:?}"), wgpu::Backend::Gl)),
+        |_, _, backend| {
+            assert_eq!(backend, wgpu::Backends::GL, "must skip failed Vulkan and probe GL directly");
+            Ok((Rc::new(Tracked::new(&log, "gpu:gl", wgpu::Backend::Gl)), wgpu::Backend::Gl, true))
+        },
+        |gpu, _| {
+            if gpu.backend == wgpu::Backend::Vulkan {
+                Err("the GPU device was lost (576x1280, Rgba8Unorm, Auto, Mailbox)".into())
+            } else {
+                Ok("gles-configured")
+            }
+        },
+        |gpu| verified.borrow_mut().push(gpu.label.clone()),
+    )
+    .expect("must fall back from prewarmed Vulkan configure OOM to GL");
+
+    assert!(acquired.replaced_gpu);
+    assert_eq!(acquired.gpu.backend, wgpu::Backend::Gl);
+    assert_eq!(acquired.configured, "gles-configured");
+    assert_eq!(*probed.borrow(), [wgpu::Backends::GL]);
+    assert_eq!(*verified.borrow(), ["gpu:gl"], "failed Vulkan GPU must never be stored as verified");
+    assert!(shared_cache.borrow().is_none(), "discard_cached must evict the failed Vulkan GPU");
+
+    let events = log.borrow().clone();
+    let drop_vk_surf = events.iter().position(|e| e == "drop:surface:cached_vk").expect("cached Vulkan surface dropped");
+    let drop_vk_gpu = events.iter().position(|e| e == "drop:prewarm:vk").expect("cached Vulkan GPU dropped");
+    let create_gl_inst = events.iter().position(|e| e == "create:instance:Backends(GL)").expect("GL instance created");
+    let create_gl_surf = events.iter().position(|e| e == "create:surface:Backends(GL)").expect("GL surface created");
+    assert!(drop_vk_surf < drop_vk_gpu, "Vulkan surface must drop before Vulkan GPU teardown: {events:?}");
+    assert!(drop_vk_gpu < create_gl_inst, "failed prewarm Vulkan GPU must drop before GL probe: {events:?}");
+    assert!(drop_vk_surf < create_gl_surf, "Vulkan surface must drop before EGL attaches: {events:?}");
+    drop(acquired);
+}
+
+#[test]
+fn acquire_android_gpu_and_surface_configured_reuses_healthy_vulkan_and_handles_reattach_recovery() {
+    use super::prewarm::{CachedGpuOrigin, acquire_android_gpu_and_surface_configured};
+
+    // 1. Healthy prewarmed Vulkan GPU is reused without probing GL.
+    let mut discarded = 0usize;
+    let mut probed = Vec::new();
+    let mut verified = Vec::new();
+    let healthy = acquire_android_gpu_and_surface_configured::<_, _, _, _>(
+        Some((("vk-prewarm", wgpu::Backend::Vulkan), CachedGpuOrigin::SurfacelessPrewarm)),
+        &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+        |g| g.1,
+        |_| false,
+        |_| Ok("vk-surface"),
+        |_, _| true,
+        || discarded += 1,
+        |b| { probed.push(b); b },
+        |_, _| Ok("fallback-surface"),
+        |_, _, _| Ok((("gl", wgpu::Backend::Gl), wgpu::Backend::Gl, true)),
+        |_, _| Ok("vk-config"),
+        |g| verified.push(g.0),
+    )
+    .expect("healthy prewarmed Vulkan must succeed");
+    assert!(!healthy.replaced_gpu);
+    assert_eq!(healthy.gpu.0, "vk-prewarm");
+    assert_eq!(discarded, 0);
+    assert!(probed.is_empty());
+    assert_eq!(verified, ["vk-prewarm"]);
+
+    // 2. Surface recreate on live Vulkan GPU whose configure OOMs falls back directly to GL.
+    probed.clear();
+    verified.clear();
+    let recreated = acquire_android_gpu_and_surface_configured::<_, _, _, _>(
+        Some((("vk-live", wgpu::Backend::Vulkan), CachedGpuOrigin::SurfaceVerified { has_presented: true })),
+        &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+        |g| g.1,
+        |_| false,
+        |_| Ok("vk-surface"),
+        |_, _| true,
+        || discarded += 1,
+        |b| { probed.push(b); b },
+        |_, _| Ok("gl-surface"),
+        |_, _, _| Ok((("gl-fallback", wgpu::Backend::Gl), wgpu::Backend::Gl, true)),
+        |g, _| {
+            if g.1 == wgpu::Backend::Vulkan {
+                Err("out of memory".into())
+            } else {
+                Ok("gl-config")
+            }
+        },
+        |g| verified.push(g.0),
+    )
+    .expect("recreate Vulkan configure OOM must fall back to GL");
+    assert!(recreated.replaced_gpu);
+    assert_eq!(recreated.gpu.0, "gl-fallback");
+    assert_eq!(discarded, 1);
+    assert_eq!(probed, [wgpu::Backends::GL]);
+    assert_eq!(verified, ["gl-fallback"]);
+
+    // 3. Previously presented Vulkan GPU lost in background retries fresh Vulkan first;
+    // if fresh Vulkan succeeds, stays on Vulkan without probing GL.
+    probed.clear();
+    let recovered_vk = acquire_android_gpu_and_surface_configured::<_, _, _, _>(
+        Some((("vk-lost", wgpu::Backend::Vulkan), CachedGpuOrigin::SurfaceVerified { has_presented: true })),
+        &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+        |g| g.1,
+        |g| g.0 == "vk-lost",
+        |_| unreachable!("lost cached GPU skips make_surface_for_gpu"),
+        |_, _| true,
+        || {},
+        |b| { probed.push(b); b },
+        |_, _| Ok("vk-fresh-surface"),
+        |_, _, b| {
+            assert_eq!(b, wgpu::Backends::VULKAN);
+            Ok((("vk-fresh", wgpu::Backend::Vulkan), wgpu::Backend::Vulkan, true))
+        },
+        |_, _| Ok("vk-fresh-config"),
+        |_| {},
+    )
+    .expect("background-lost healthy Vulkan must recover on Vulkan");
+    assert!(recovered_vk.replaced_gpu);
+    assert_eq!(recovered_vk.gpu.0, "vk-fresh");
+    assert_eq!(probed, [wgpu::Backends::VULKAN]);
+
+    // 4. Previously presented Vulkan GPU lost in background whose fresh Vulkan configure OOMs
+    // falls through to GL.
+    probed.clear();
+    let recovered_gl = acquire_android_gpu_and_surface_configured::<_, _, _, _>(
+        Some((("vk-lost", wgpu::Backend::Vulkan), CachedGpuOrigin::SurfaceVerified { has_presented: true })),
+        &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+        |g| g.1,
+        |g| g.0 == "vk-lost",
+        |_| unreachable!("lost cached GPU skips make_surface_for_gpu"),
+        |_, _| true,
+        || {},
+        |b| { probed.push(b); b },
+        |_, b| Ok(if b == wgpu::Backends::VULKAN { "vk-s" } else { "gl-s" }),
+        |_, _, b| {
+            if b == wgpu::Backends::VULKAN {
+                Ok((("vk-fresh", wgpu::Backend::Vulkan), wgpu::Backend::Vulkan, true))
+            } else {
+                Ok((("gl-fresh", wgpu::Backend::Gl), wgpu::Backend::Gl, true))
+            }
+        },
+        |g, _| {
+            if g.1 == wgpu::Backend::Vulkan {
+                Err("vkCreateSwapchainKHR OOM".into())
+            } else {
+                Ok("gl-fresh-config")
+            }
+        },
+        |_| {},
+    )
+    .expect("background-lost Vulkan must fall back to GL if fresh Vulkan configure OOMs");
+    assert!(recovered_gl.replaced_gpu);
+    assert_eq!(recovered_gl.gpu.0, "gl-fresh");
+    assert_eq!(probed, [wgpu::Backends::VULKAN, wgpu::Backends::GL]);
+
+    // 5. Surfaceless prewarmed Vulkan adapter that does not support the surface re-probes full
+    // `[VULKAN, GL]` so a surface-capable Vulkan adapter can still be selected.
+    probed.clear();
+    let reprobed = acquire_android_gpu_and_surface_configured::<_, _, _, _>(
+        Some((("vk-surfaceless", wgpu::Backend::Vulkan), CachedGpuOrigin::SurfacelessPrewarm)),
+        &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+        |g| g.1,
+        |_| false,
+        |_| Ok("vk-surface"),
+        |_, _| false,
+        || {},
+        |b| { probed.push(b); b },
+        |_, _| Ok("vk-surface-2"),
+        |_, _, _| Ok((("vk-surface-adapter", wgpu::Backend::Vulkan), wgpu::Backend::Vulkan, true)),
+        |_, _| Ok("vk-config"),
+        |_| {},
+    )
+    .expect("unsupported surfaceless prewarm must re-probe Vulkan before GL");
+    assert!(reprobed.replaced_gpu);
+    assert_eq!(reprobed.gpu.0, "vk-surface-adapter");
+    assert_eq!(probed, [wgpu::Backends::VULKAN]);
+}

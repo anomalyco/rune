@@ -8,7 +8,7 @@ use std::sync::{
 };
 
 use crate::color::Color;
-use crate::el::{TextCold, TextSpec, col, el, row, text};
+use crate::el::{Align, Side, TextCold, TextSpec, col, el, row, text};
 use crate::runtime::types::Node;
 use crate::{Cx, El, Env, LiveText, Runtime, Span, Spring, TextCase, TextStyle, Tx};
 
@@ -702,4 +702,294 @@ fn exiting_inline_box_live_text_survives_layout_store_compaction() {
 
     settle(&mut rt, 240);
     assert!(!rt.core().tree.nodes.iter().any(|n| n.key.as_deref() == Some("inline_lbl")));
+}
+
+fn probe_reflow_subroot<S: 'static>(rt: &Runtime<S>, reflow_key: &str) -> Option<(usize, usize)> {
+    let core = rt.core();
+    let present_len = core.commit.memo.present_len.min(core.tree.nodes.len());
+    let id = find_node(rt, reflow_key).id;
+    let reflows = [super::LiveTextReflow { id, instant: true, snap_only: false }];
+    super::reflow::find_reflow_subroot(
+        &core.commit.layout,
+        &core.tree.nodes[..present_len],
+        &core.tree.node_index,
+        core.tree.fresh_input_indices(),
+        core.tree.key_index_for(&core.tree.nodes[..present_len], core.commit.commit_gen()),
+        &core.scene,
+        &reflows,
+    )
+}
+
+fn assert_rect_eq(actual: [f32; 4], expected: [f32; 4], label: &str) {
+    for i in 0..4 {
+        assert!(
+            (actual[i] - expected[i]).abs() < 1e-3,
+            "{label} rect[{i}] mismatch: actual={actual:?}, expected={expected:?}"
+        );
+    }
+}
+
+#[test]
+fn unrelated_above_span_y_and_aspect_fit_outside_subroot_keep_subtree_reflow() {
+    struct S {
+        status: LiveText,
+    }
+    fn build(label: &str, live: Option<&LiveText>) -> El {
+        let mut lbl = text(label).key("lbl").font(TextStyle::new(12.0, 400.0)).color(INK);
+        if let Some(lt) = live {
+            lbl = lbl.live_text_reflow(lt);
+        }
+        let slot = row()
+            .key("slot")
+            .size(300.0, 32.0)
+            .gap(6.0)
+            .child(row().key("pill").px(8.0).fill(PILL_BG).child(lbl))
+            .child(el().key("badge").size(16.0, 16.0).fill(BADGE));
+        let mut root = col()
+            .size(500.0, 800.0)
+            .pt(40.0)
+            .pl(20.0)
+            .child(el().key("root_bg").pin(Some(0.0), Some(0.0), Some(0.0), None).span_y_of("ext_trig"))
+            .child(el().key("ext_trig").size(40.0, 20.0).fill(BADGE))
+            .child(el().key("ext_tip").size(60.0, 18.0).fill(PILL_BG).above("ext_trig", 4.0))
+            .child(el().key("ext_scrim").size(40.0, 40.0).anchored_backdrop("ext_trig"))
+            .child(col().key("ext_pic_box").size(120.0, 80.0).child(el().key("ext_pic").aspect_fit(2.0).fill(BADGE)))
+            .child(
+                col()
+                    .key("ext_span_pane")
+                    .size(120.0, 40.0)
+                    .child(el().key("pane_bg").pin(Some(0.0), Some(0.0), Some(0.0), None).span_y_of("pane_body"))
+                    .child(el().key("pane_body").size(80.0, 20.0).fill(PILL_BG)),
+            )
+            .child(slot);
+        for i in 0..500 {
+            root = root.child(
+                row().key(format!("r{i}")).size(200.0, 10.0).child(el().size(8.0, 8.0).fill(BADGE)),
+            );
+        }
+        root
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El { build("Idle", Some(&s.status)) }
+    fn ref_view(s: &String, _: &mut Cx<String>) -> El { build(s, None) }
+
+    let status = LiveText::new("Idle");
+    let mut rt = Runtime::new(S { status: status.clone() }, view, (500.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.core().tree.nodes.len() > 1000);
+    let supports_subtree = rt.core().commit.layout.supports_subtree_layout();
+    let slot_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("slot")).unwrap();
+    if supports_subtree {
+        let subroot = probe_reflow_subroot(&rt, "lbl");
+        assert_eq!(subroot.map(|(s, _)| s), Some(slot_idx), "unrelated external nodes must not abort subtree reflow");
+    }
+
+    let commits0 = rt.stats.commits;
+    for next in ["Agent inspecting", "Done"] {
+        rt.stats.layout_nodes = 0;
+        assert!(status.set_instant(next));
+        rt.frame(DT);
+        assert_eq!(rt.stats.commits, commits0);
+        if supports_subtree {
+            assert!(
+                rt.stats.layout_nodes > 0 && rt.stats.layout_nodes <= 8,
+                "expected subtree-only layout for {next:?}, got {} of {} nodes",
+                rt.stats.layout_nodes,
+                rt.core().tree.nodes.len()
+            );
+        }
+        let mut ref_rt = Runtime::new(next.to_owned(), ref_view, (500.0, 800.0), Env::new(true, 1.0));
+        ref_rt.frame(0.0);
+        for k in ["pill", "badge", "ext_tip", "ext_scrim", "ext_pic", "pane_bg", "root_bg"] {
+            assert_rect_eq(rect_of(&rt, k), rect_of(&ref_rt, k), k);
+        }
+    }
+}
+
+#[test]
+fn external_above_boundary_and_span_y_targeting_subroot_fall_back_with_exact_geometry() {
+    struct S {
+        status: LiveText,
+        mode: u8,
+    }
+    fn build(mode: u8, label: &str, live: Option<&LiveText>) -> El {
+        match mode {
+            // 0: external El::above anchored to badge inside fixed-size slot.
+            0 => {
+                let mut lbl = text(label).key("lbl").font(TextStyle::new(13.0, 400.0)).color(INK);
+                if let Some(lt) = live { lbl = lbl.live_text_reflow(lt); }
+                col()
+                    .size(500.0, 200.0)
+                    .pt(40.0)
+                    .pl(20.0)
+                    .child(
+                        row()
+                            .key("slot")
+                            .size(360.0, 40.0)
+                            .gap(6.0)
+                            .child(row().key("pill").px(8.0).fill(PILL_BG).child(lbl))
+                            .child(el().key("badge").size(24.0, 20.0).fill(BADGE)),
+                    )
+                    .child(el().key("dep").size(50.0, 16.0).fill(PILL_BG).above("badge", 4.0))
+            }
+            // 1: external El::anchored with El::anchored_in boundary inside fixed-size slot.
+            // 2: external El::anchored_backdrop with El::anchored_in boundary inside fixed-size slot.
+            1 | 2 => {
+                let mut lbl = text(label).key("lbl").font(TextStyle::new(13.0, 400.0)).color(INK);
+                if let Some(lt) = live { lbl = lbl.live_text_reflow(lt); }
+                let dep = if mode == 1 {
+                    el().key("dep")
+                        .size(60.0, 16.0)
+                        .fill(PILL_BG)
+                        .anchored("ext_trig", Side::Bottom, Align::Start, 4.0)
+                        .anchored_in("bound_box")
+                        .anchored_margin(0.0)
+                } else {
+                    el().key("dep").size(40.0, 20.0).fill(PILL_BG).anchored_backdrop("ext_trig").anchored_in("bound_box")
+                };
+                col()
+                    .size(500.0, 200.0)
+                    .pt(20.0)
+                    .pl(20.0)
+                    .child(row().pl(10.0).child(el().key("ext_trig").size(20.0, 20.0).fill(BADGE)))
+                    .child(
+                        row()
+                            .key("slot")
+                            .size(420.0, 40.0)
+                            .gap(6.0)
+                            .child(row().key("pill").px(8.0).fill(PILL_BG).child(lbl))
+                            .child(el().key("bound_box").size(140.0, 30.0).fill(BADGE)),
+                    )
+                    .child(dep)
+            }
+            // 3: external El::span_y_of sibling of fixed-size slot targeting descendant inside slot.
+            _ => {
+                let mut lbl = text(label)
+                    .key("lbl")
+                    .w_full()
+                    .wrap()
+                    .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                    .color(INK);
+                if let Some(lt) = live { lbl = lbl.live_text_reflow(lt); }
+                col()
+                    .size(300.0, 240.0)
+                    .child(el().key("dep").pin(Some(0.0), Some(0.0), Some(0.0), None).span_y_of("inner_body"))
+                    .child(
+                        col()
+                            .key("slot")
+                            .size(140.0, 200.0)
+                            .gap(4.0)
+                            .child(lbl)
+                            .child(el().key("inner_body").size(80.0, 24.0).fill(BADGE)),
+                    )
+            }
+        }
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El { build(s.mode, "Hi", Some(&s.status)) }
+    fn ref_view(s: &(u8, String), _: &mut Cx<(u8, String)>) -> El { build(s.0, &s.1, None) }
+
+    let next_by_mode = [
+        (0u8, "Much longer live status shifting badge"),
+        (1u8, "Much longer live status shifting boundary"),
+        (2u8, "Much longer live status shifting backdrop"),
+        (3u8, "First line wrapping onto a second line and a third line inside the fixed slot"),
+    ];
+    for (mode, next) in next_by_mode {
+        let status = LiveText::new("Hi");
+        let mut rt = Runtime::new(S { status: status.clone(), mode }, view, (500.0, 240.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        if mode == 2 {
+            assert!(rt.core().tree.input_indices.has_backdrop_boundary);
+        }
+        assert_eq!(probe_reflow_subroot(&rt, "lbl"), None, "mode {mode} must abort subtree reflow with fresh indices");
+
+        let dep0 = rect_of(&rt, "dep");
+        let commits0 = rt.stats.commits;
+        assert!(status.set_instant(next));
+        rt.frame(DT);
+        assert_eq!(rt.stats.commits, commits0);
+
+        let dep1 = rect_of(&rt, "dep");
+        let moved = (dep1[0] - dep0[0]).abs() + (dep1[1] - dep0[1]).abs();
+        assert!(moved > 10.0, "mode {mode} external dependent must move: {dep0:?} -> {dep1:?}");
+
+        let mut ref_rt = Runtime::new((mode, next.to_owned()), ref_view, (500.0, 240.0), Env::new(true, 1.0));
+        ref_rt.frame(0.0);
+        assert_rect_eq(dep1, rect_of(&ref_rt, "dep"), &format!("mode {mode} dep"));
+        assert_rect_eq(rect_of(&rt, "lbl"), rect_of(&ref_rt, "lbl"), &format!("mode {mode} lbl"));
+
+        // Stale InputIndices fallback must also detect the external dependency.
+        rt.core_mut().nodes_replaced();
+        assert_eq!(probe_reflow_subroot(&rt, "lbl"), None, "mode {mode} must abort subtree reflow with stale indices");
+    }
+}
+
+#[test]
+fn above_span_y_or_aspect_fit_inside_subroot_falls_back_with_exact_geometry() {
+    struct S {
+        status: LiveText,
+        mode: u8,
+    }
+    fn build(mode: u8, label: &str, live: Option<&LiveText>) -> El {
+        let mut lbl = text(label).key("lbl").font(TextStyle::new(13.0, 400.0).lh(18.0)).color(INK);
+        if mode == 1 {
+            lbl = lbl.w_full().wrap();
+        }
+        if let Some(lt) = live {
+            lbl = lbl.live_text_reflow(lt);
+        }
+        let slot = match mode {
+            // 0: El::above inside fixed-size slot.
+            0 => row()
+                .key("slot")
+                .size(360.0, 60.0)
+                .gap(6.0)
+                .child(row().key("pill").px(8.0).fill(PILL_BG).child(lbl))
+                .child(el().key("badge").size(24.0, 20.0).fill(BADGE))
+                .child(el().key("dep").size(40.0, 14.0).fill(PILL_BG).above("badge", 4.0)),
+            // 1: El::span_y_of inside fixed-size slot.
+            1 => col()
+                .key("slot")
+                .size(140.0, 200.0)
+                .gap(4.0)
+                .child(el().key("dep").pin(Some(0.0), Some(0.0), Some(0.0), None).span_y_of("inner_body"))
+                .child(lbl)
+                .child(el().key("inner_body").size(80.0, 24.0).fill(BADGE)),
+            // 2: El::aspect_fit inside fixed-size slot shrinks when growing pill takes room.
+            _ => row()
+                .key("slot")
+                .size(300.0, 120.0)
+                .gap(6.0)
+                .child(row().key("pill").px(8.0).fill(PILL_BG).child(lbl))
+                .child(col().grow(1.0).min_w(0.0).h_full().child(el().key("dep").aspect_fit(2.0).fill(BADGE))),
+        };
+        col().size(420.0, 240.0).pt(30.0).pl(20.0).child(slot)
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El { build(s.mode, "Hi", Some(&s.status)) }
+    fn ref_view(s: &(u8, String), _: &mut Cx<(u8, String)>) -> El { build(s.0, &s.1, None) }
+
+    let next_by_mode = [
+        (0u8, "Long live status moving interior badge"),
+        (1u8, "First line wrapping onto a second line and a third line inside the fixed slot"),
+        (2u8, "Wide live status squeezing box"),
+    ];
+    for (mode, next) in next_by_mode {
+        let status = LiveText::new("Hi");
+        let mut rt = Runtime::new(S { status: status.clone(), mode }, view, (420.0, 240.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(probe_reflow_subroot(&rt, "lbl"), None, "interior mode {mode} must fall back");
+
+        let dep0 = rect_of(&rt, "dep");
+        let commits0 = rt.stats.commits;
+        assert!(status.set_instant(next));
+        rt.frame(DT);
+        assert_eq!(rt.stats.commits, commits0);
+
+        let dep1 = rect_of(&rt, "dep");
+        let delta = (0..4).map(|i| (dep1[i] - dep0[i]).abs()).sum::<f32>();
+        assert!(delta > 5.0, "interior mode {mode} dep must update: {dep0:?} -> {dep1:?}");
+
+        let mut ref_rt = Runtime::new((mode, next.to_owned()), ref_view, (420.0, 240.0), Env::new(true, 1.0));
+        ref_rt.frame(0.0);
+        assert_rect_eq(dep1, rect_of(&ref_rt, "dep"), &format!("interior mode {mode} dep"));
+    }
 }

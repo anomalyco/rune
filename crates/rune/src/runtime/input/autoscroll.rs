@@ -220,6 +220,15 @@ impl capture::PointerState {
         matches!(self.autoscroll.state, State::Active { attempt: Some(_), .. })
     }
 
+    /// Whether an active autoscroll currently owns viewport `id` on axis `h` (`true` = X).
+    #[inline]
+    pub(in crate::runtime) fn autoscroll_holds(&self, id: NodeId, h: bool) -> bool {
+        match self.autoscroll.state {
+            State::Active { views, .. } => (if h { views.0 } else { views.1 }) == Some(id),
+            State::Idle | State::Swallowing(_) => false,
+        }
+    }
+
     /// The pan cursor while it runs: which way it scrolls, or the axes it can.
     #[inline]
     pub(in crate::runtime) fn autoscroll_cursor(&self) -> Option<crate::el::Cursor> {
@@ -375,20 +384,24 @@ impl RuntimeCore {
     /// Scrolls `views` by `by` (horizontal, vertical) points toward the pointer (positive moves the
     /// viewport right and down, shifting content left and up). True when one moved.
     fn autoscroll_by(&mut self, views: Viewports, by: (f64, f64)) -> bool {
-        let mut moved = false;
-        if let Some(id) = views.0
-            && let Some(st) = self.scroll.scrolls.get_mut(&id)
-        {
-            let before = st.x.offset;
-            st.x.offset = (st.x.offset + st.x.toward(-by.0)).clamp(0.0, st.x.max);
-            st.x.motion = XMotion::Rest;
-            st.moved();
-            if st.x.offset != before {
-                st.note_source(crate::ScrollSource::Direct);
-                moved = true;
-                self.pointer.scroll_cancels_press(&self.tree, id);
+        let mut moved_x = false;
+        if let Some(id) = views.0 {
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                let before = st.x.offset;
+                st.x.offset = (st.x.offset + st.x.toward(-by.0)).clamp(0.0, st.x.max);
+                st.x.motion = XMotion::Rest;
+                st.moved();
+                if st.x.offset != before {
+                    st.note_source(crate::ScrollSource::Direct);
+                    moved_x = true;
+                    self.pointer.scroll_cancels_press(&self.tree, id);
+                }
+            }
+            if moved_x {
+                self.note_continuous_scroll_snap(id, true);
             }
         }
+        let mut moved_y = false;
         if let Some(id) = views.1 {
             let stick = self.tree.node_index.get(&id).and_then(|&i| self.tree.nodes[i].scroll).is_some_and(|s| s.stick_bottom);
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
@@ -398,12 +411,15 @@ impl RuntimeCore {
                 st.land(stick && by.1 >= 0.0);
                 if st.offset != before {
                     st.note_source(crate::ScrollSource::Direct);
-                    moved = true;
+                    moved_y = true;
                     self.pointer.scroll_cancels_press(&self.tree, id);
                 }
             }
+            if moved_y {
+                self.note_continuous_scroll_snap(id, false);
+            }
         }
-        moved
+        moved_x || moved_y
     }
 }
 
