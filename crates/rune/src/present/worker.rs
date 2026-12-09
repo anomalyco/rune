@@ -1,0 +1,242 @@
+//! Presenter worker thread loop, RAII panic exit guard, and O(1) incremental mirror publication.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::sync::lock_unpoisoned;
+use crate::time::now;
+
+use super::engine::PresenterEngine;
+use super::feedback::{
+    MAX_FEEDBACK_QUEUE, MAX_RELEASED_FENCES, PresenterFeedback, push_feedback_bounded,
+    push_released_fences_bounded,
+};
+use super::frame::PresentedFrame;
+use super::machine::PresentState;
+use super::threaded::{Command, FrameObserver, Inbox, Published, ThreadedPacing};
+
+/// RAII guard ensuring any worker-thread exit (including a panic inside `FrameObserver`) marks
+/// both `inbox` and `published` stopped and wakes every waiting `sync()` call without ever
+/// holding both locks simultaneously.
+struct WorkerExitGuard<'a> {
+    inbox: &'a Inbox,
+    published: &'a Published,
+}
+
+impl Drop for WorkerExitGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut guard = lock_unpoisoned(&self.inbox.state);
+            guard.shutdown = true;
+            self.inbox.wake.notify_all();
+        }
+        {
+            let mut guard = lock_unpoisoned(&self.published.state);
+            guard.stopped = true;
+            guard.state = PresentState::Stopped;
+            self.published.changed.notify_all();
+        }
+    }
+}
+
+pub(super) fn run_worker(
+    mut engine: PresenterEngine,
+    pacing: ThreadedPacing,
+    inbox: &Inbox,
+    published: &Published,
+    mut on_frame: Option<FrameObserver>,
+) {
+    let _exit_guard = WorkerExitGuard { inbox, published };
+    let mut batch = Vec::new();
+    let mut emitted_frames: Vec<Arc<PresentedFrame>> = Vec::new();
+    let mut worker_wakeups = 0u64;
+
+    loop {
+        let (shutting_down, due_tick) = {
+            let mut guard = lock_unpoisoned(&inbox.state);
+            loop {
+                if guard.shutdown {
+                    break (true, None);
+                }
+                if !guard.queue.is_empty() {
+                    batch.extend(guard.queue.drain(..));
+                    guard.pending_patches = 0;
+                    break (false, None);
+                }
+                match (pacing, engine.next_wake()) {
+                    (ThreadedPacing::DisplayClock { epoch }, Some((attempt, due_s))) => {
+                        let cur_s = now().saturating_duration_since(epoch).as_secs_f64();
+                        if cur_s + 1e-6 >= due_s {
+                            break (false, Some((attempt, cur_s)));
+                        }
+                        let wait_s = (due_s - cur_s).clamp(0.0, 1.0);
+                        let (next_guard, _) = match inbox
+                            .wake
+                            .wait_timeout(guard, Duration::from_secs_f64(wait_s))
+                        {
+                            Ok(pair) => pair,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        guard = next_guard;
+                    }
+                    // Settled / uninitialized / manual mode: sleep indefinitely (zero idle wakeups).
+                    _ => {
+                        guard = match inbox.wake.wait(guard) {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                    }
+                }
+            }
+        };
+
+        if shutting_down {
+            engine.shutdown();
+            publish_state(&mut engine, published, worker_wakeups, None, true);
+            break;
+        }
+
+        worker_wakeups = worker_wakeups.saturating_add(1);
+        let mut highest_sync: Option<u64> = None;
+        let mut pending_patch_time: Option<f64> = None;
+
+        for cmd in batch.drain(..) {
+            if !matches!(cmd, Command::Patch { .. })
+                && let Some(pt) = pending_patch_time.take()
+                && let Some(frame) = engine.flush_deferred_frame(pt)
+            {
+                emitted_frames.push(frame);
+            }
+            match cmd {
+                Command::Snapshot { snapshot, now_s } => {
+                    if let Some(frame) = engine.apply_snapshot(snapshot, now_s) {
+                        emitted_frames.push(frame);
+                    }
+                }
+                Command::Patch { patch, now_s } => {
+                    // Defer frame sampling across consecutive patches in the same drained batch
+                    // so burst updates emit one PresentedFrame instead of one per patch.
+                    if engine.apply_patch(patch, now_s, false).is_ok() {
+                        pending_patch_time = Some(now_s);
+                    }
+                }
+                Command::Overflow => {
+                    engine.handle_channel_overflow();
+                }
+                Command::AdvanceTo { now_s } => {
+                    emitted_frames.extend(engine.advance_to(now_s));
+                }
+                Command::SurfaceChanged { surface_gen } => {
+                    engine.notify_surface_changed(surface_gen);
+                }
+                Command::DeviceLost { device_gen } => {
+                    engine.notify_device_lost(device_gen);
+                }
+                Command::ConfirmPresented {
+                    frame_id,
+                    actual_present_s,
+                } => {
+                    let _ = engine.confirm_presented(frame_id, actual_present_s);
+                }
+                Command::MarkDiscarded { frame_id } => {
+                    let _ = engine.mark_discarded(frame_id);
+                }
+                Command::SetTargetPresent {
+                    frame_id,
+                    target_present_s,
+                } => {
+                    let _ = engine.set_frame_target_present(frame_id, target_present_s);
+                }
+                Command::RetireGpuFrame { frame_id } => {
+                    engine.retire_gpu_frame(frame_id);
+                }
+                Command::RecordGpuMs { gpu_ms } => {
+                    engine.record_gpu_ms(gpu_ms);
+                }
+                Command::Sync { ticket } => {
+                    highest_sync = Some(highest_sync.map_or(ticket, |prev| prev.max(ticket)));
+                }
+            }
+        }
+
+        if let Some(pt) = pending_patch_time.take()
+            && let Some(frame) = engine.flush_deferred_frame(pt)
+        {
+            emitted_frames.push(frame);
+        }
+
+        if let Some((attempt, tick_s)) = due_tick {
+            if let Some(frame) = engine.tick(attempt, tick_s) {
+                emitted_frames.push(frame);
+            }
+        } else if let ThreadedPacing::DisplayClock { epoch } = pacing
+            && let Some((attempt, due_s)) = engine.next_wake()
+        {
+            // Check due ticks after draining burst commands so steady message streams never starve
+            // display-paced presentation.
+            let cur_s = now().saturating_duration_since(epoch).as_secs_f64();
+            if cur_s + 1e-6 >= due_s
+                && let Some(frame) = engine.tick(attempt, cur_s)
+            {
+                emitted_frames.push(frame);
+            }
+        }
+
+        // Notify observer callbacks with ZERO internal mutexes held before advancing `sync_done`.
+        if let Some(cb) = on_frame.as_mut() {
+            for frame in &emitted_frames {
+                cb(frame);
+            }
+        }
+        emitted_frames.clear();
+
+        publish_state(&mut engine, published, worker_wakeups, highest_sync, false);
+    }
+}
+
+fn publish_state(
+    engine: &mut PresenterEngine,
+    published: &Published,
+    worker_wakeups: u64,
+    highest_sync: Option<u64>,
+    stopped: bool,
+) {
+    let mut new_feedback = engine.drain_feedback();
+    let mut new_fences = Vec::new();
+    new_feedback.retain(|item| match item {
+        PresenterFeedback::ResourcesReleased { fences } => {
+            new_fences.extend_from_slice(fences);
+            false
+        }
+        _ => true,
+    });
+
+    let mut guard = lock_unpoisoned(&published.state);
+    guard.state = *engine.state();
+    for delta in engine.drain_ring_deltas() {
+        guard.history.apply_delta(delta);
+    }
+    let next_targets_gen = engine.targets_gen();
+    if guard.targets_gen != next_targets_gen {
+        guard.targets = Arc::clone(engine.targets_arc());
+        guard.targets_gen = next_targets_gen;
+    }
+    guard.stats = engine.stats().clone();
+    guard.active_fences = engine.active_fence_count();
+    guard.worker_wakeups = worker_wakeups;
+    push_released_fences_bounded(&mut guard.released_fences, new_fences, MAX_RELEASED_FENCES);
+    // Filter out any previously buffered released token that a newer snapshot/patch re-pinned.
+    guard
+        .released_fences
+        .retain(|&f| engine.fence_ref_count(f) == 0);
+    for item in new_feedback {
+        push_feedback_bounded(&mut guard.feedback, item, MAX_FEEDBACK_QUEUE);
+    }
+    if let Some(ticket) = highest_sync {
+        guard.sync_done = guard.sync_done.max(ticket);
+    }
+    if stopped {
+        guard.stopped = true;
+    }
+    published.changed.notify_all();
+}

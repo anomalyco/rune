@@ -1,0 +1,159 @@
+//! Resource lifetime fence reference counting ([`FenceTracker`]) and live target generation
+//! tracking ([`TargetRegistry`]) shared by [`crate::present::CommittedScene`] and
+//! [`crate::present::PresentedFrameRing`].
+
+use rustc_hash::FxHashMap;
+
+use super::query::HitRejectReason;
+use super::types::{HitRegion, ResourceFence, RetainedLayerId, TargetGeneration, TargetId};
+
+/// Deduplicates resource fence slices into a compact sorted `Vec`.
+pub(crate) fn dedup_fences(fences: &[ResourceFence]) -> Vec<ResourceFence> {
+    let mut out = fences.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Reference-counted resource lifetime tracker shared across committed layers and retained
+/// [`crate::present::PresentedFrame`] entries so GPU/atlas resources are only released once the
+/// last retained frame referencing them leaves the history ring.
+#[derive(Clone, Debug, Default)]
+pub struct FenceTracker {
+    counts: FxHashMap<ResourceFence, u32>,
+}
+
+impl FenceTracker {
+    pub fn pin_many(&mut self, fences: &[ResourceFence]) {
+        for &fence in fences {
+            let entry = self.counts.entry(fence).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    pub fn unpin_many(&mut self, fences: &[ResourceFence], released: &mut Vec<ResourceFence>) {
+        for &fence in fences {
+            let remove = match self.counts.get_mut(&fence) {
+                Some(count) => {
+                    if *count <= 1 {
+                        true
+                    } else {
+                        *count -= 1;
+                        false
+                    }
+                }
+                None => false,
+            };
+            if remove {
+                self.counts.remove(&fence);
+                released.push(fence);
+            }
+        }
+        if self.counts.is_empty() && self.counts.capacity() > 64 {
+            self.counts.shrink_to(16);
+        }
+    }
+
+    pub fn clear(&mut self, released: &mut Vec<ResourceFence>) {
+        for (fence, _) in self.counts.drain() {
+            released.push(fence);
+        }
+        released.sort_unstable();
+        released.dedup();
+        if self.counts.capacity() > 64 {
+            self.counts.shrink_to(16);
+        }
+    }
+
+    #[inline]
+    pub fn active_count(&self) -> usize {
+        self.counts.len()
+    }
+
+    #[inline]
+    pub fn ref_count(&self, fence: ResourceFence) -> u32 {
+        self.counts.get(&fence).copied().unwrap_or(0)
+    }
+}
+
+/// Live generation registry validating that hit targets and layers resolved from historical
+/// [`crate::present::PresentedFrame`]s have not been removed or recycled with a newer generation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TargetRegistry {
+    live_layers: FxHashMap<RetainedLayerId, TargetGeneration>,
+    live_targets: FxHashMap<TargetId, TargetGeneration>,
+}
+
+impl TargetRegistry {
+    pub fn check_layer(
+        &self,
+        layer: RetainedLayerId,
+        expected: TargetGeneration,
+    ) -> Result<(), HitRejectReason> {
+        match self.live_layers.get(&layer) {
+            Some(&current) if current == expected => Ok(()),
+            Some(&current) => Err(HitRejectReason::StaleLayerGeneration {
+                layer,
+                expected,
+                current,
+            }),
+            None => Err(HitRejectReason::LayerRemoved { layer, expected }),
+        }
+    }
+
+    pub fn check_target(
+        &self,
+        target: TargetId,
+        expected: TargetGeneration,
+    ) -> Result<(), HitRejectReason> {
+        match self.live_targets.get(&target) {
+            Some(&current) if current == expected => Ok(()),
+            Some(&current) => Err(HitRejectReason::StaleTargetGeneration {
+                target,
+                expected,
+                current,
+            }),
+            None => Err(HitRejectReason::TargetRemoved { target, expected }),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.live_layers.clear();
+        self.live_targets.clear();
+    }
+
+    pub(crate) fn register_layer(
+        &mut self,
+        id: RetainedLayerId,
+        generation: TargetGeneration,
+        hit_regions: &[HitRegion],
+    ) {
+        self.live_layers.insert(id, generation);
+        for region in hit_regions {
+            self.live_targets.insert(region.target, region.generation);
+        }
+    }
+
+    pub(crate) fn unregister_layer(
+        &mut self,
+        id: RetainedLayerId,
+        generation: TargetGeneration,
+        hit_regions: &[HitRegion],
+    ) {
+        if self.live_layers.get(&id) == Some(&generation) {
+            self.live_layers.remove(&id);
+        }
+        for region in hit_regions {
+            if self.live_targets.get(&region.target) == Some(&region.generation) {
+                self.live_targets.remove(&region.target);
+            }
+        }
+    }
+
+    pub(crate) fn approx_heap_bytes(&self) -> usize {
+        self.live_layers.capacity()
+            * (core::mem::size_of::<RetainedLayerId>() + core::mem::size_of::<TargetGeneration>())
+            + self.live_targets.capacity()
+                * (core::mem::size_of::<TargetId>() + core::mem::size_of::<TargetGeneration>())
+    }
+}
