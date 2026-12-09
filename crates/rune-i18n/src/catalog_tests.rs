@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
-use super::{Catalog, Key, LocaleInfo, Messages};
+use super::{Catalog, FallbackChain, Key, LocaleInfo, Messages, fallback_parents, normalize_tag};
 
 const fn span(start: u32, len: u32) -> [u8; 8] {
     let s = start.to_le_bytes();
@@ -305,4 +305,68 @@ fn load_json_retries_after_parse_error_and_preserves_embedded_or_blob_locales() 
     let de_after = MESSAGES[2].get(0).unwrap();
     assert_eq!(de_after, "hallo");
     assert_eq!(de_after.as_ptr(), de.as_ptr());
+}
+
+#[test]
+fn fallback_parents_builds_bcp47_chains_case_and_separator_insensitively() {
+    assert_eq!(normalize_tag("  ZH_Hant-HK  "), "zh-hant-hk");
+    assert_eq!(normalize_tag("de_DE_u_co_phonebk"), "de-de-u-co-phonebk");
+
+    // Multi-step chain + regional locales + child listed before parent + mixed case/underscores
+    let tags = [
+        "en",                 // 0: source
+        "zh-Hant-HK",         // 1 -> 2 -> 3 -> 0
+        "ZH_hant",            // 2 -> 3 -> 0
+        "zh",                 // 3 -> 0
+        "fr",                 // 4 -> 0
+        "FR_ca",              // 5 -> 4 -> 0
+        "pt",                 // 6 -> 0
+        "pt-BR",              // 7 -> 6 -> 0
+        "ar",                 // 8 -> 0
+        "ar-EG",              // 9 -> 8 -> 0
+        "de",                 // 10 -> 0
+        "de-DE",              // 11 -> 10 -> 0
+        "de-DE-u-co-phonebk", // 12 -> 11 -> 10 -> 0 (strips singleton -u-)
+        "en-x-custom",        // 13 -> 0 (strips singleton -x-)
+        "x-private",          // 14 -> 0 (singleton only -> source)
+    ];
+    let parents = fallback_parents(tags);
+    let chain = |idx: usize| FallbackChain::new(&parents, idx).collect::<Vec<_>>();
+
+    assert_eq!(chain(0), vec![0]);
+    assert_eq!(chain(1), vec![1, 2, 3, 0]);
+    assert_eq!(chain(2), vec![2, 3, 0]);
+    assert_eq!(chain(3), vec![3, 0]);
+    assert_eq!(chain(5), vec![5, 4, 0]);
+    assert_eq!(chain(7), vec![7, 6, 0]);
+    assert_eq!(chain(9), vec![9, 8, 0]);
+    assert_eq!(chain(12), vec![12, 11, 10, 0]);
+    assert_eq!(chain(13), vec![13, 0]);
+    assert_eq!(chain(14), vec![14, 0]);
+
+    // Skipped intermediate tag: zh-Hant-HK -> zh -> en when zh-Hant is absent
+    let skipped = fallback_parents(["en", "zh", "zh-Hant-HK"]);
+    assert_eq!(FallbackChain::new(&skipped, 2).collect::<Vec<_>>(), vec![2, 1, 0]);
+}
+
+#[test]
+fn fallback_parents_is_acyclic_for_regional_source_duplicates_and_empty_catalog() {
+    // Source locale 0 is regional ("en-US") while "en" is at index 1: must NOT cycle 0 <-> 1.
+    let regional_source = fallback_parents(["en-US", "en", "en-GB"]);
+    assert_eq!(FallbackChain::new(&regional_source, 0).collect::<Vec<_>>(), vec![0]);
+    assert_eq!(FallbackChain::new(&regional_source, 1).collect::<Vec<_>>(), vec![1, 0]);
+    assert_eq!(FallbackChain::new(&regional_source, 2).collect::<Vec<_>>(), vec![2, 1, 0]);
+    // Out-of-bounds locale falls back directly to source 0.
+    assert_eq!(FallbackChain::new(&regional_source, 99).collect::<Vec<_>>(), vec![0]);
+
+    // Duplicate tags do not point to each other; regional children match first parent occurrence.
+    let dupes = fallback_parents(["en", "ru", "ru", "fr", "fr", "fr-CA", "fr-CA"]);
+    assert_eq!(FallbackChain::new(&dupes, 1).collect::<Vec<_>>(), vec![1, 0]);
+    assert_eq!(FallbackChain::new(&dupes, 2).collect::<Vec<_>>(), vec![2, 0]);
+    assert_eq!(FallbackChain::new(&dupes, 5).collect::<Vec<_>>(), vec![5, 3, 0]);
+    assert_eq!(FallbackChain::new(&dupes, 6).collect::<Vec<_>>(), vec![6, 3, 0]);
+
+    // Empty catalog produces an empty chain without panicking.
+    let empty = fallback_parents(core::iter::empty::<&str>());
+    assert!(FallbackChain::new(&empty, 0).next().is_none());
 }
