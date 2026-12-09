@@ -63,7 +63,16 @@ impl View {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn split<'a>(&self, st: &'a DiffState, i: usize, f: usize, old: Option<Cell<'a>>, new: Option<Cell<'a>>, highlights: RowHighlights, marked: (bool, bool)) -> El {
+    pub(super) fn split<'a>(
+        &self,
+        st: &'a DiffState,
+        i: usize,
+        f: usize,
+        old: Option<Cell<'a>>,
+        new: Option<Cell<'a>>,
+        highlights: RowHighlights,
+        marked: (bool, bool),
+    ) -> El {
         let digits = st.digits(f);
         let single = st.single_column(f);
         let half = |side: Side, c: Option<Cell<'a>>, side_hl: Vec<TextHighlight>, side_marked: bool| -> El {
@@ -114,7 +123,8 @@ impl View {
             Some(Side::New) => line.child(half(Side::New, new, highlights.new, marked.1)),
             None => {
                 let divider = col().key("divider").w(1.0).self_stretch().fill(self.look.border);
-                line.child(half(Side::Old, old, highlights.old, marked.0)).child(divider).child(half(Side::New, new, highlights.new, marked.1))
+                let (o, n) = (half(Side::Old, old, highlights.old, marked.0), half(Side::New, new, highlights.new, marked.1));
+                line.child(o).child(divider).child(n)
             }
         }
     }

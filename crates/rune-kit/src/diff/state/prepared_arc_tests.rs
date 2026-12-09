@@ -1,7 +1,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rune::{Color, Env, Runtime, TouchPhase, col};
+use rune::{Color, Env, Key, KeyEvent, Mods, Runtime, TouchPhase, col, el};
 
 use super::*;
 use crate::Kit;
@@ -228,4 +228,133 @@ fn select_event_lifecycle_touch_tap_marked_line_and_annotation_gutter() {
     g_state.attach_file_text(0, full_1500);
     let split_4 = dv.annotation_gutter_w(&g_state, 0);
     assert!(split_4 > split_3, "attached 1500-line text widens gutter from 3 to 4 digits: {split_3} -> {split_4}");
+}
+
+#[test]
+fn keyboard_escape_clear_and_cross_file_drag_cancel_report_correct_file_and_end_lifecycle() {
+    let f0 = FileDiff::from_texts("a.rs", "a1\na2\n", "a1\nA2\n");
+    let f1 = FileDiff::from_texts("b.rs", "b1\nb2\n", "b1\nB2\n");
+    struct App {
+        diff: DiffState,
+        legacy: Vec<Option<LineRange>>,
+        events: Vec<DiffSelectEvent>,
+    }
+    let mut rt = Runtime::new(
+        App { diff: DiffState::new(vec![f0, f1]), legacy: Vec::new(), events: Vec::new() },
+        |s: &App, _| {
+            let k = Kit::neutral(true);
+            col().w_full().h_full().child(
+                DiffView::new(|a: &App| &a.diff, |a: &mut App| &mut a.diff)
+                    .focusable(true)
+                    .on_select(|a: &mut App, sel, _| a.legacy.push(sel))
+                    .on_select_event(|a: &mut App, ev, _| a.events.push(ev))
+                    .build(s, &k),
+            )
+        },
+        (640.0, 480.0),
+        Env::default(),
+    );
+    rt.frame(1.0 / 60.0);
+
+    // (a) Select file 0 line 1, move cursor into file 1, then press Escape:
+    //     ev.file must report file 0 (the cleared selection's file), not cursor file 1.
+    let f0_l1 = LineRange::line(0, LineRef::new(Side::New, 1));
+    rt.update(|s, tx| {
+        s.diff.set_selection(Some(f0_l1));
+        s.diff.set_cursor(Some(DiffLine { file: 1, at: LineRef::new(Side::New, 1) }));
+        tx.focus("diff", true);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.diff.selection(), None);
+    assert_eq!(
+        rt.state.events,
+        vec![
+            DiffSelectEvent { file: 0, phase: DiffSelectPhase::Active(None) },
+            DiffSelectEvent { file: 0, phase: DiffSelectPhase::Ended(None) },
+        ],
+        "Escape clear must report cleared selection's file index"
+    );
+
+    // (b) Cross-file drag cancel: select file 0 line 1, start gutter press on file 1 line 1,
+    //     then cancel drag with Escape: restores file 0 selection, emits Active+Ended with file==0,
+    //     and leaves legacy on_select untouched.
+    rt.update(|s, _| s.diff.set_selection(Some(f0_l1)));
+    rt.frame(1.0 / 60.0);
+    rt.state.events.clear();
+    rt.state.legacy.clear();
+
+    let (x1, y1) = rt.find("diff/scroll/rows/df1.c1/gutter/nn").expect("file 1 line 1 number");
+    rt.pointer_down(x1, y1);
+    rt.frame(1.0 / 60.0);
+    let f1_l1 = LineRange::line(1, LineRef::new(Side::New, 1));
+    assert_eq!(rt.state.events, vec![DiffSelectEvent { file: 1, phase: DiffSelectPhase::Active(Some(f1_l1)) }]);
+
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.diff.selection(), Some(f0_l1));
+    assert!(rt.state.legacy.is_empty(), "cancelled drag must not fire legacy on_select");
+    assert_eq!(
+        rt.state.events,
+        vec![
+            DiffSelectEvent { file: 1, phase: DiffSelectPhase::Active(Some(f1_l1)) },
+            DiffSelectEvent { file: 0, phase: DiffSelectPhase::Active(Some(f0_l1)) },
+            DiffSelectEvent { file: 0, phase: DiffSelectPhase::Ended(Some(f0_l1)) },
+        ],
+        "cross-file drag cancel must emit Ended with restored range's file index"
+    );
+}
+
+#[test]
+fn sticky_annotation_clamps_and_pins_only_when_unwrapped() {
+    let old = format!("{}\n", "x".repeat(220));
+    let new = format!("{}y\n", "x".repeat(220));
+    let f = FileDiff::from_texts("wide.rs", &old, &new);
+    struct App {
+        diff: DiffState,
+    }
+    let mut rt = Runtime::new(
+        App { diff: DiffState::new(vec![f]) },
+        |s: &App, _| {
+            let k = Kit::neutral(true);
+            col().w_full().h_full().child(
+                DiffView::new(|a: &App| &a.diff, |a: &mut App| &mut a.diff)
+                    .decorate_row(|a: &App, meta, row_el| {
+                        if meta.kind != DiffRowKind::Line || meta.new_line != Some(1) {
+                            return row_el;
+                        }
+                        let note = DiffView::<App>::sticky_annotation(&a.diff, el().key("ann").w_full().h(24.0));
+                        col().w_full().child(row_el.key("line")).child(note)
+                    })
+                    .build(s, &k),
+            )
+        },
+        (400.0, 240.0),
+        Env::default(),
+    );
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    let find_rect = |rt: &Runtime<App>, suffix: &str| {
+        rt.elements().into_iter().find(|e| e.path.ends_with(suffix) && !e.exiting).map(|e| e.rect)
+    };
+    let rows_unwrapped = find_rect(&rt, "diff/scroll/rows").expect("unwrapped rows");
+    let ann_unwrapped = find_rect(&rt, "/ann").expect("unwrapped annotation");
+    assert!(rows_unwrapped[2] > 600.0, "unwrapped wide line overflows viewport: {}", rows_unwrapped[2]);
+    assert!(
+        (ann_unwrapped[2] - 400.0).abs() <= 1.0,
+        "unwrapped sticky_annotation must clamp to viewport width 400, got {}",
+        ann_unwrapped[2]
+    );
+
+    // When wrapped, sticky_annotation does not force an unwrapped viewport width.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.diff.set_wrap(true);
+    });
+    rt.frame(1.0 / 60.0);
+    let rows_wrapped = find_rect(&rt, "diff/scroll/rows").expect("wrapped rows");
+    let ann_wrapped = find_rect(&rt, "/ann").expect("wrapped annotation");
+    assert!((ann_wrapped[2] - rows_wrapped[2]).abs() <= 1.0);
 }

@@ -9,8 +9,11 @@ use crate::diff::state::DiffAction;
 /// Lifecycle phase of a line-selection interaction in [`DiffView`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DiffSelectPhase {
+    /// Selection changed while an interaction is in progress (touch re-tap emits `Active(None)`).
     Active(Option<LineRange>),
+    /// Interaction finished or cancelled with this resulting selection (touch re-tap emits `Ended(None)`).
     Ended(Option<LineRange>),
+    /// Gutter press on an already-selected single line released without dragging, clearing selection to `None`.
     SingleLineReclick(LineRange),
 }
 
@@ -199,27 +202,35 @@ pub(super) fn bind_code_tap<S: 'static>(h: &DiffHandlers<S>, el: El, file: usize
 pub(super) fn bind_root_key<S: 'static>(h: &DiffHandlers<S>, el: El, root_key: String) -> El {
     let (g, sc) = (h.get_mut.clone(), (h.on_select.clone(), h.on_select_event.clone()));
     let (oc, cf) = (h.on_comment.clone(), h.comment_filter.clone());
-    el.on_key(move |s: &mut S, ev, tx| match g(s).handle_key(ev, tx) {
-        DiffAction::Ignored => false,
-        DiffAction::Handled => {
-            if !tx.key_on_focused() && is_cursor_nav_key(&ev.key) {
-                tx.focus(root_key.clone(), true);
+    el.on_key(move |s: &mut S, ev, tx| {
+        let before = g(s).selection();
+        match g(s).handle_key(ev, tx) {
+            DiffAction::Ignored => false,
+            DiffAction::Handled => {
+                if !tx.key_on_focused() && is_cursor_nav_key(&ev.key) {
+                    tx.focus(root_key.clone(), true);
+                }
+                true
             }
-            true
-        }
-        DiffAction::Select(sel) => {
-            if !tx.key_on_focused() && is_cursor_nav_key(&ev.key) {
-                tx.focus(root_key.clone(), true);
+            DiffAction::Select(sel) => {
+                if !tx.key_on_focused() && is_cursor_nav_key(&ev.key) {
+                    tx.focus(root_key.clone(), true);
+                }
+                let st = g(s);
+                let f = sel
+                    .or(before)
+                    .map(|r| r.file)
+                    .or(st.cursor().map(|c| c.file))
+                    .or(st.only())
+                    .unwrap_or(st.visible_file());
+                emit_select(s, tx, f, (&sc.0, &sc.1), (Some(sel), Some(sel), Some(DiffSelectPhase::Ended(sel))));
+                true
             }
-            let st = g(s);
-            let f = sel.map(|r| r.file).or(st.cursor().map(|c| c.file)).or(st.only()).unwrap_or(st.visible_file());
-            emit_select(s, tx, f, (&sc.0, &sc.1), (Some(sel), Some(sel), Some(DiffSelectPhase::Ended(sel))));
-            true
-        }
-        DiffAction::Comment(range) => {
-            let (Some(cb), Some(r)) = (&oc, resolve_comment_action(g(s), range, cf.as_ref())) else { return false };
-            cb(s, r, tx);
-            true
+            DiffAction::Comment(range) => {
+                let (Some(cb), Some(r)) = (&oc, resolve_comment_action(g(s), range, cf.as_ref())) else { return false };
+                cb(s, r, tx);
+                true
+            }
         }
     })
 }
@@ -230,10 +241,14 @@ fn emit_select<S>(s: &mut S, tx: &mut Tx, file: usize, cbs: SelCbs<'_, S>, out: 
     }
     let Some(cb) = cbs.1 else { return };
     if let Some(sel) = out.1 {
-        cb(s, DiffSelectEvent { file, phase: DiffSelectPhase::Active(sel) }, tx);
+        cb(s, DiffSelectEvent { file: sel.map_or(file, |r| r.file), phase: DiffSelectPhase::Active(sel) }, tx);
     }
     if let Some(phase) = out.2 {
-        cb(s, DiffSelectEvent { file, phase }, tx);
+        let f = match phase {
+            DiffSelectPhase::Active(sel) | DiffSelectPhase::Ended(sel) => sel.map_or(file, |r| r.file),
+            DiffSelectPhase::SingleLineReclick(r) => r.file,
+        };
+        cb(s, DiffSelectEvent { file: f, phase }, tx);
     }
 }
 fn number_drag(st: &mut DiffState, d: &Drag, tx: &Tx, drag: GutterDrag) -> SelectOut {
@@ -252,7 +267,10 @@ fn number_drag(st: &mut DiffState, d: &Drag, tx: &Tx, drag: GutterDrag) -> Selec
                 }
             }
         }
-        Phase::Up if d.cancelled() => st.cancel_line(),
+        Phase::Up if d.cancelled() => {
+            st.cancel_line();
+            ended = Some(DiffSelectPhase::Ended(st.selection()));
+        }
         Phase::Up => {
             let sel = st.release_line();
             let ph = unselect.map_or(DiffSelectPhase::Ended(sel), DiffSelectPhase::SingleLineReclick);

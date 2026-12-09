@@ -464,11 +464,11 @@ impl DiffState {
         self.monotonic.get(file).copied().unwrap_or(false)
     }
 
-    /// Consumes `self`, moving heavy owned allocations into a `Send + 'static` drop payload.
+    /// Consumes `self`, moving heavy owned allocations (including `edit`; `Rc<Chunk>` syntax cache stays on the caller thread) into a `Send + 'static` drop payload.
     pub fn into_send_drop(self) -> impl Send + 'static {
         let f = Rc::try_unwrap(self.files).ok().filter(|v| !v.is_empty());
         let a = (self.sole_sides, self.ui, self.side_lines, self.hunks_ordered, self.monotonic, self.gaps, self.digits);
-        let b = (self.rows, self.keys, self.file_rows, self.hunk_rows, self.annotations, self.by_line);
+        let b = (self.rows, self.keys, self.file_rows, self.hunk_rows, self.annotations, self.by_line, self.edit);
         (f, self.attached_texts, self.file_widths.into_inner(), a, b)
     }
     pub fn attached_text(&self, file: usize) -> Option<&Arc<str>> {
