@@ -1,0 +1,1 @@
+- Android: fall back to the GLES backend when Vulkan `Surface::configure` fails (for example `VK_ERROR_OUT_OF_DEVICE_MEMORY` losing the device on PowerVR GE8320) during initial surface attach or surface recreate, tearing down the failed Vulkan surface, cached GPU, and prewarmed renderer before probing EGL (#5147).

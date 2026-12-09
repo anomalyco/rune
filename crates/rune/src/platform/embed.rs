@@ -6,8 +6,7 @@
 
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 use std::ffi::c_void;
-#[cfg(target_os = "android")]
-use std::ptr::NonNull;
+
 #[cfg(target_vendor = "apple")]
 use std::sync::OnceLock;
 use std::sync::Arc;
@@ -35,38 +34,6 @@ fn shared_gpu() -> Result<Arc<Gpu>, String> {
     SHARED_GPU
         .get_or_init(|| Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new))
         .clone()
-}
-
-#[cfg(target_os = "android")]
-pub(crate) unsafe fn create_android_surface(
-    instance: &wgpu::Instance,
-    native_window: *mut c_void,
-) -> Result<wgpu::Surface<'static>, String> {
-    use winit::raw_window_handle::{
-        AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle,
-    };
-    let window = NonNull::new(native_window)
-        .ok_or_else(|| "null ANativeWindow pointer".to_owned())?;
-    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-        raw_display_handle: Some(RawDisplayHandle::Android(AndroidDisplayHandle::new())),
-        raw_window_handle: RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(window)),
-    };
-    // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` that outlives
-    // the returned surface until `LayerHost::detach_surface` or `LayerHost` drop.
-    unsafe {
-        instance
-            .create_surface_unsafe(target)
-            .map_err(|e| format!("create_surface_unsafe(AndroidNdk): {e}"))
-    }
-}
-
-#[cfg(target_os = "android")]
-pub(crate) unsafe fn android_gpu_and_surface(
-    native_window: *mut c_void,
-    transparent: bool,
-) -> Result<(Arc<Gpu>, wgpu::Surface<'static>), String> {
-    // SAFETY: caller upholds `native_window` validity for the returned surface's lifetime.
-    unsafe { crate::platform::android::prewarm::gpu_and_surface(native_window, transparent) }
 }
 
 /// Warms the shared Metal device and compiles the default `Bgra8Unorm` uber pipeline on a
@@ -146,28 +113,43 @@ struct LayerHostCore {
     wide_color: bool,
     wide_color_blend: crate::WideColorBlend,
     surface_health: EmbedSurfaceHealth,
+    #[cfg(target_os = "android")]
+    has_presented: bool,
     #[cfg(target_os = "ios")]
     last_system_text_scale: f32,
 }
 
 impl LayerHostCore {
-    fn from_gpu_and_surface(
-        gpu: Arc<Gpu>,
-        surface: wgpu::Surface<'static>,
+    #[allow(clippy::too_many_arguments)]
+    fn configure_embed_surface(
+        gpu: &Gpu,
+        surface: &wgpu::Surface<'static>,
         viewport: (f32, f32),
         scale: f32,
+        requested_srgb_blend: bool,
+        wide_color: bool,
+        wide_color_blend: crate::WideColorBlend,
+        unsupported_msg: &'static str,
+    ) -> Result<(wgpu::SurfaceConfiguration, embed_frame::EmbedViewport, bool), String> {
+        let vp = embed_frame::sanitize_embed_viewport(viewport, scale, gpu.device.limits().max_texture_dimension_2d);
+        let (config, _) = crate::window::surface_config_with_blend(
+            surface, &gpu.adapter, vp.px, requested_srgb_blend, false, wide_color, wide_color_blend, true,
+        )
+        .ok_or_else(|| unsupported_msg.to_owned())?;
+        crate::window::configure(surface, gpu, &config)?;
+        let srgb_blend = crate::window::effective_srgb_blend_for_config(&config, requested_srgb_blend);
+        Ok((config, vp, srgb_blend))
+    }
+
+    fn finish_from_configured(
+        gpu: Arc<Gpu>,
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+        vp: embed_frame::EmbedViewport,
+        srgb_blend: bool,
         wide_color: bool,
         wide_color_blend: crate::WideColorBlend,
     ) -> Result<(Self, (f32, f32), f32, Instant), String> {
-        let vp = embed_frame::sanitize_embed_viewport(viewport, scale, gpu.device.limits().max_texture_dimension_2d);
-        let ((px_w, px_h), scale) = (vp.px, vp.scale);
-        let requested_srgb_blend = true;
-        let (config, _) = crate::window::surface_config_with_blend(
-            &surface, &gpu.adapter, (px_w, px_h), requested_srgb_blend, false, wide_color, wide_color_blend, true,
-        )
-        .ok_or_else(|| "embedded native surface has no supported wgpu surface configuration".to_owned())?;
-        crate::window::configure(&surface, &gpu, &config)?;
-        let srgb_blend = crate::window::effective_srgb_blend_for_config(&config, requested_srgb_blend);
         let target_format = crate::window::blend_target(config.format, srgb_blend);
         #[cfg(target_os = "android")]
         let mut renderer = match crate::platform::android::prewarm::take_renderer(&gpu, target_format) {
@@ -189,10 +171,34 @@ impl LayerHostCore {
             wide_color,
             wide_color_blend,
             surface_health: EmbedSurfaceHealth::default(),
+            #[cfg(target_os = "android")]
+            has_presented: false,
             #[cfg(target_os = "ios")]
             last_system_text_scale: crate::platform::text_scale::DEFAULT,
         };
-        Ok((core, vp.logical, scale, now))
+        Ok((core, vp.logical, vp.scale, now))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn from_gpu_and_surface(
+        gpu: Arc<Gpu>,
+        surface: wgpu::Surface<'static>,
+        viewport: (f32, f32),
+        scale: f32,
+        wide_color: bool,
+        wide_color_blend: crate::WideColorBlend,
+    ) -> Result<(Self, (f32, f32), f32, Instant), String> {
+        let (config, vp, srgb_blend) = Self::configure_embed_surface(
+            &gpu,
+            &surface,
+            viewport,
+            scale,
+            true,
+            wide_color,
+            wide_color_blend,
+            "embedded native surface has no supported wgpu surface configuration",
+        )?;
+        Self::finish_from_configured(gpu, surface, config, vp, srgb_blend, wide_color, wide_color_blend)
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -226,16 +232,6 @@ impl LayerHostCore {
         Self::from_gpu_and_surface(gpu, surface, viewport, scale, wide_color, wide_color_blend)
     }
 
-    #[cfg(target_os = "android")]
-    unsafe fn from_native_window(
-        native_window: *mut c_void,
-        viewport: (f32, f32),
-        scale: f32,
-    ) -> Result<(Self, (f32, f32), f32, Instant), String> {
-        // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
-        let (gpu, surface) = unsafe { android_gpu_and_surface(native_window, false) }?;
-        Self::from_gpu_and_surface(gpu, surface, viewport, scale, false, crate::WideColorBlend::Linear)
-    }
 
     /// Readies `rt` for this host. Its blend mode is the runtime's own (sRGB unless the app asked
     /// for `App::srgb_blend(false)`): a surface made for sRGB blending is reconfigured for linear
@@ -262,6 +258,7 @@ impl LayerHostCore {
 
     fn detach_surface(&mut self) { self.surface = None; self.suspended = true; self.damage.reset(); }
 
+    #[cfg(not(target_os = "android"))]
     fn attach_surface(
         &mut self,
         rt: &mut RuntimeCore,
@@ -313,20 +310,6 @@ impl LayerHostCore {
         self.attach_surface(rt, surface, viewport, scale, "CAMetalLayer has no supported wgpu surface configuration")
     }
 
-    #[cfg(target_os = "android")]
-    unsafe fn attach_native_window(
-        &mut self,
-        rt: &mut RuntimeCore,
-        native_window: *mut c_void,
-        viewport: (f32, f32),
-        scale: f32,
-    ) -> Result<(), String> {
-        // Drop any previous swapchain before creating a new surface.
-        self.detach_surface();
-        // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
-        let surface = unsafe { create_android_surface(&self.gpu.instance, native_window) }?;
-        self.attach_surface(rt, surface, viewport, scale, "Android ANativeWindow has no supported wgpu surface configuration")
-    }
 
     fn resize(&mut self, rt: &mut RuntimeCore, viewport: (f32, f32), scale: f32) {
         let vp = embed_frame::sanitize_embed_viewport(viewport, scale, self.gpu.device.limits().max_texture_dimension_2d);
@@ -406,6 +389,8 @@ impl LayerHostCore {
         self.gpu.queue.present(prepared.frame);
         crate::render::gpu_events::presented();
         if !self.gpu.is_lost() {
+            #[cfg(target_os = "android")]
+            { self.has_presented = true; }
             self.renderer.warm_effects(&self.gpu.device);
             #[cfg(target_os = "android")]
             crate::render::flush_pipeline_cache_async(&self.gpu.device);
@@ -599,7 +584,13 @@ impl<S: 'static> LayerHost<S> {
         scale: f32,
     ) -> Result<(), String> {
         // SAFETY: caller upholds `attach_native_window`'s safety contract.
-        unsafe { self.core.attach_native_window(self.rt.core_mut(), native_window, viewport, scale) }
+        let gpu_replaced = unsafe {
+            self.core.attach_native_window(self.rt.core_mut(), native_window, viewport, scale)
+        }?;
+        if gpu_replaced && let Some(c) = self.compositor.as_mut() {
+            c.release_gpu();
+        }
+        Ok(())
     }
 
     /// Attaches a custom [`Compositor`] (e.g. for [`El::effect`](crate::El::effect) shader passes)
@@ -765,6 +756,11 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
         f(&mut self.core.clock, rt, &mut app)
     }
 }
+
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+pub(crate) use android::create_android_surface;
 
 #[cfg(desktop_embed)]
 mod desktop;
