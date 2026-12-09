@@ -156,4 +156,46 @@ fn wgsl_uniform_storage_and_flags_match_rust() {
             ("color", std::mem::offset_of!(GlassLight, color)),
         ],
     );
+
+    let pyr_src = crate::glass::section("pyramid");
+    let (pyr_mod, _) = parse("glass.wgsl (pyramid)", &pyr_src);
+    assert!(
+        pyr_mod.entry_points.iter().any(|e| e.name == "vs_down"),
+        "glass.wgsl (pyramid) must define vertex entry point vs_down"
+    );
+    let fs_down = pyr_mod
+        .entry_points
+        .iter()
+        .find(|e| e.name == "fs_down")
+        .expect("glass.wgsl (pyramid) must define fs_down");
+    assert!(
+        !pyr_src.contains("pos.xy * 2.0"),
+        "fs_down must sample via interpolated in.uv rather than pos.xy * 2.0 / sz"
+    );
+    let has_uv_input = fs_down.function.arguments.iter().any(|arg| {
+        matches!(
+            &pyr_mod.types[arg.ty].inner,
+            TypeInner::Struct { members, .. }
+                if members.iter().any(|m| matches!(m.binding, Some(wgpu::naga::Binding::Location { location: 0, .. })))
+        )
+    });
+    assert!(has_uv_input, "fs_down must accept interpolated @location(0) uv from vs_down");
+
+    // Ensure crates/rune-gpu/src/metal/shader_tests.rs's prepended `fn vs` wrapper still validates cleanly.
+    let legacy_wrapped = format!(
+        "@vertex\nfn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {{\n    let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));\n    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);\n}}\n{pyr_src}"
+    );
+    let (wrapped_mod, _) = parse("glass.wgsl (pyramid wrapped)", &legacy_wrapped);
+    assert_eq!(wrapped_mod.entry_points.len(), 3, "wrapped pyramid module should keep vs, vs_down, and fs_down");
+
+    // Validate the reel example's bloom section uses interpolated UVs for both down and up passes.
+    let reel = include_str!("../examples/reel/reel.wgsl");
+    let (_, rest) = reel.split_once("// ---- bloom ----").expect("reel bloom section");
+    let (bloom, _) = rest.split_once("// ---- per-probe mean of a cascade level ----").expect("reel bloom end");
+    let (bloom_mod, _) = parse("reel.wgsl (bloom)", bloom);
+    for ep in ["vs_b", "fs_bdown", "fs_bup"] {
+        assert!(bloom_mod.entry_points.iter().any(|e| e.name == ep), "reel.wgsl (bloom) missing {ep}");
+    }
+    assert!(!bloom.contains("pos.xy * 2.0"), "reel fs_bdown must use interpolated in.uv");
+    assert!(!bloom.contains("pos.xy * 0.5"), "reel fs_bup must use interpolated in.uv");
 }

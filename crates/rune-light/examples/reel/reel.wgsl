@@ -276,10 +276,18 @@ struct BU {
 @group(0) @binding(1) var bsrc: texture_2d<f32>;
 @group(0) @binding(2) var bsamp: sampler;
 
+struct BV {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
 @vertex
-fn vs_b(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
-    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+fn vs_b(@builtin(vertex_index) vi: u32) -> BV {
+    let p = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
+    var o: BV;
+    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = vec2<f32>(p.x, 1.0 - p.y);
+    return o;
 }
 
 fn karis(c: vec3<f32>) -> f32 {
@@ -287,10 +295,9 @@ fn karis(c: vec3<f32>) -> f32 {
 }
 
 @fragment
-fn fs_bdown(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let sz = vec2<f32>(textureDimensions(bsrc, 0));
-    let uv = pos.xy * 2.0 / sz;
-    let t = 1.0 / sz;
+fn fs_bdown(in: BV) -> @location(0) vec4<f32> {
+    let t = 1.0 / vec2<f32>(textureDimensions(bsrc, 0));
+    let uv = in.uv;
     let s = array<vec2<f32>, 13>(
         vec2<f32>(-2.0, -2.0), vec2<f32>(0.0, -2.0), vec2<f32>(2.0, -2.0),
         vec2<f32>(-2.0, 0.0), vec2<f32>(0.0, 0.0), vec2<f32>(2.0, 0.0),
@@ -318,10 +325,9 @@ fn fs_bdown(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 
 @fragment
-fn fs_bup(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_bup(in: BV) -> @location(0) vec4<f32> {
     let sz = vec2<f32>(textureDimensions(bsrc, 0));
-    // The target is twice the source's size.
-    let uv = pos.xy * 0.5 / sz;
+    let uv = in.uv;
     let t = bu.p.y / sz;
     var o = textureSampleLevel(bsrc, bsamp, uv, 0.0).rgb * 4.0;
     o = o + (textureSampleLevel(bsrc, bsamp, uv + vec2<f32>(-t.x, 0.0), 0.0).rgb + textureSampleLevel(bsrc, bsamp, uv + vec2<f32>(t.x, 0.0), 0.0).rgb

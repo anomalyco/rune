@@ -25,9 +25,7 @@ fn gi_section(src: &str, name: &str) -> String {
 fn glass_section(src: &str, name: &str) -> String {
     let (main, pyr) = src.split_once("// ---- pyramid ----").unwrap_or((src, ""));
     if name == "pyramid" {
-        format!(
-            "@vertex\nfn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {{\n    let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));\n    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);\n}}\n{pyr}"
-        )
+        pyr.to_string()
     } else {
         main.to_string()
     }
