@@ -208,7 +208,7 @@ pub(super) fn key_event(
 
 /// Layout-level logical modifier override for an XKB keysym (`ISO_Level3_*` -> `AltGraph`,
 /// `Hyper_L/R` -> `HyperLeft/Right`, `Meta_L/R` -> `MetaLeft/Right` unless level 0 is `Alt_L/R`).
-pub(super) fn modifier_keysym(symbol: u32, base_symbol: Option<u32>) -> Option<crate::Modifier> {
+pub(crate) fn modifier_keysym(symbol: u32, base_symbol: Option<u32>) -> Option<crate::Modifier> {
     match symbol {
         0xfe03..=0xfe05 => Some(crate::Modifier::AltGraph),
         0xffed => Some(crate::Modifier::HyperLeft),
@@ -220,7 +220,7 @@ pub(super) fn modifier_keysym(symbol: u32, base_symbol: Option<u32>) -> Option<c
 }
 
 /// The named key an XKB keysym is, or None for one that types (or nothing Rune names).
-pub(super) fn named_keysym(symbol: u32) -> Option<crate::Key> {
+pub(crate) fn named_keysym(symbol: u32) -> Option<crate::Key> {
     Some(match symbol {
         0xff1b => crate::Key::Escape,
         0xff0d | 0xff8d => crate::Key::Enter,

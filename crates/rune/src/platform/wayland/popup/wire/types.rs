@@ -25,10 +25,13 @@ use super::super::positioner::{
 use super::super::surface::PopupSurfaceFactory;
 use super::super::surface::PopupSurfaceOps;
 use super::dispatch::QueueState;
+use super::input::SeatInputState;
+use crate::input::host_events::WheelInput;
 use crate::platform::layer_shell_machine::frame_callback;
 use crate::popup::{
     PopupAnchorEdge, PopupConstraintAdjustment, PopupFallbackReason, PopupGravity, PopupId,
 };
+use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton};
 
 /// Upper bound on queued wire events per host instance to keep memory strictly bounded.
 pub(crate) const MAX_PENDING_EVENTS_PER_HOST: usize = 256;
@@ -70,7 +73,7 @@ pub(crate) struct OpenWireResult {
 }
 
 /// Non-blocking events drained from a display's popup event queue for one owning `PopupHost`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum WirePopupEvent {
     Configured {
         id: PopupId,
@@ -103,20 +106,58 @@ pub(crate) enum WirePopupEvent {
         id: PopupId,
         scale_factor: f32,
     },
-    KeyboardFocus {
+    PointerEnter {
         id: PopupId,
-        focused: bool,
+        x: f32,
+        y: f32,
     },
-    EscapePressed {
+    PointerMotion {
+        id: PopupId,
+        x: f32,
+        y: f32,
+    },
+    PointerLeave {
         id: PopupId,
     },
     PointerButton {
         id: PopupId,
         seat: u32,
         serial: u32,
+        button: PointerButton,
         pressed: bool,
         x: f32,
         y: f32,
+    },
+    PointerWheel {
+        id: PopupId,
+        x: f32,
+        y: f32,
+        wheel: WheelInput,
+    },
+    /// Pointer button pressed on a surface not owned by the receiving host while popups are open.
+    OutsidePointerPress,
+    KeyboardFocus {
+        id: PopupId,
+        focused: bool,
+    },
+    KeyboardModifiers {
+        id: PopupId,
+        mods: Mods,
+        modifier_state: KeyModifierState,
+    },
+    KeyboardKey {
+        id: PopupId,
+        seat: u32,
+        serial: u32,
+        physical: Option<PhysicalKeyCode>,
+        logical: Option<KeyEvent>,
+        text: Option<String>,
+        consumed_mods: Mods,
+        logical_modifier: Option<Modifier>,
+        mods: Mods,
+        modifier_state: KeyModifierState,
+        pressed: bool,
+        repeat: bool,
     },
     SeatRemoved {
         seat: u32,
@@ -125,20 +166,69 @@ pub(crate) enum WirePopupEvent {
 }
 
 impl WirePopupEvent {
-    /// True for lower-priority/coalescable events evicted before critical lifecycle signals
-    /// (`PopupDone`, `DisplayLost`, `SeatRemoved`, `EscapePressed`, `Repositioned`) when a host's
-    /// mailbox hits [`MAX_PENDING_EVENTS_PER_HOST`].
-    pub(super) const fn is_evictable_first(self) -> bool {
-        matches!(
-            self,
-            Self::PreferredScale { .. }
-                | Self::PreferredFractionalScale { .. }
-                | Self::FrameReady { .. }
-                | Self::PointerButton { .. }
-                | Self::KeyboardFocus { .. }
-                | Self::Configured { .. }
-        )
+    /// Explicit mailbox eviction tier when a host queue reaches [`MAX_PENDING_EVENTS_PER_HOST`].
+    ///
+    /// - [`EvictionTier::Noisy`]: high-rate / coalescable events evicted first.
+    /// - [`EvictionTier::EnterOrPress`]: pointer/keyboard enter and non-Escape presses evicted
+    ///   only when no `Noisy` event exists; never displaces [`EvictionTier::Critical`].
+    /// - [`EvictionTier::Critical`]: lifecycle signals, `Configured`, leaves/blurs, button/key
+    ///   releases, and initial `Escape` presses — never dropped for noisy floods so buttons/keys
+    ///   cannot stick down and un-acked configures are never lost.
+    pub(super) fn eviction_tier(&self) -> EvictionTier {
+        match self {
+            Self::PointerMotion { .. }
+            | Self::PointerWheel { .. }
+            | Self::FrameReady { .. }
+            | Self::PreferredScale { .. }
+            | Self::PreferredFractionalScale { .. }
+            | Self::KeyboardModifiers { .. } => EvictionTier::Noisy,
+            Self::PointerEnter { .. }
+            | Self::PointerButton { pressed: true, .. }
+            | Self::KeyboardFocus { focused: true, .. } => EvictionTier::EnterOrPress,
+            Self::KeyboardKey {
+                pressed: true,
+                repeat,
+                logical,
+                ..
+            } => {
+                let is_escape = !repeat
+                    && matches!(
+                        logical,
+                        Some(KeyEvent {
+                            key: Key::Escape,
+                            ..
+                        })
+                    );
+                if is_escape {
+                    EvictionTier::Critical
+                } else {
+                    EvictionTier::EnterOrPress
+                }
+            }
+            Self::Configured { .. }
+            | Self::Repositioned { .. }
+            | Self::PopupDone { .. }
+            | Self::PointerLeave { .. }
+            | Self::PointerButton { pressed: false, .. }
+            | Self::OutsidePointerPress
+            | Self::KeyboardFocus { focused: false, .. }
+            | Self::KeyboardKey { pressed: false, .. }
+            | Self::SeatRemoved { .. }
+            | Self::DisplayLost => EvictionTier::Critical,
+        }
     }
+}
+
+/// Ordered eviction priority tier for bounded per-host Wayland popup event mailboxes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum EvictionTier {
+    /// High-rate coalescable updates (`PointerMotion`, `PointerWheel`, `FrameReady`, scale hints,
+    /// `KeyboardModifiers`), evicted first.
+    Noisy = 0,
+    /// Enter and non-Escape press edges, evicted only after all `Noisy` events are gone.
+    EnterOrPress = 1,
+    /// Critical lifecycle, `Configured`, release, leave, blur, and initial `Escape` events.
+    Critical = 2,
 }
 
 /// Explicit staged `xdg_popup.configure` payload awaiting `xdg_surface.configure`.
@@ -240,6 +330,7 @@ pub(super) struct SeatEntry {
     pub(super) has_keyboard: bool,
     pub(super) pointer: Option<WlPointer>,
     pub(super) keyboard: Option<WlKeyboard>,
+    pub(super) input: SeatInputState,
 }
 
 pub(super) struct StagedConfigure {

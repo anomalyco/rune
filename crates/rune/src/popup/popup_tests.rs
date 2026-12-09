@@ -69,6 +69,7 @@ struct MockShared {
     force_scale_error: Option<PopupFallbackReason>,
     defer_commit: bool,
     defer_present: bool,
+    defer_for_frame_cb: bool,
     last_families: Option<(String, String)>,
     last_system_dark: Option<bool>,
     last_srgb_blend: Option<bool>,
@@ -189,7 +190,11 @@ impl PopupBackend for MockBackend {
             return Err(err);
         }
         if s.defer_commit {
-            return Ok(PresentOutcome::Deferred);
+            return Ok(if s.defer_for_frame_cb {
+                PresentOutcome::DeferredForFrameCallback
+            } else {
+                PresentOutcome::Deferred
+            });
         }
         Ok(PresentOutcome::Presented)
     }
@@ -224,7 +229,11 @@ impl PopupBackend for MockBackend {
             return Err(err);
         }
         if s.defer_present {
-            return Ok(PresentOutcome::Deferred);
+            return Ok(if s.defer_for_frame_cb {
+                PresentOutcome::DeferredForFrameCallback
+            } else {
+                PresentOutcome::Deferred
+            });
         }
         Ok(PresentOutcome::Presented)
     }
@@ -892,6 +901,7 @@ fn host_notifications_bounded_limits_focus_bubbling_and_default_fallback() {
                 id: root.id(),
                 seat: 1,
                 serial: i as u32,
+                button: crate::PointerButton::Primary,
                 pressed: false,
                 x: 1.0,
                 y: 1.0,
@@ -971,6 +981,9 @@ fn host_notifications_bounded_limits_focus_bubbling_and_default_fallback() {
         PopupOutcome::FallbackInWindow(PopupFallbackReason::UnsupportedPlatform)
     );
 }
+
+#[path = "host_input_tests.rs"]
+mod host_input_tests;
 
 #[path = "host_surface_tests.rs"]
 mod host_surface_tests;
