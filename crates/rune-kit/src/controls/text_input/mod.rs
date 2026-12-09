@@ -178,6 +178,17 @@ macro_rules! rich_forwarders {
             self.edits.visual(move |e| e.line_layouts(layouts));
             self
         }
+        /// See [`El::no_wrap_range`](rune::El::no_wrap_range).
+        pub fn no_wrap_range(mut self, range: std::ops::Range<usize>) -> Self {
+            self.edits.visual(move |e| e.no_wrap_range(range));
+            self
+        }
+        /// See [`El::no_wrap_ranges`](rune::El::no_wrap_ranges).
+        pub fn no_wrap_ranges(mut self, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
+            let ranges: Vec<std::ops::Range<usize>> = ranges.into_iter().collect();
+            self.edits.visual(move |e| e.no_wrap_ranges(ranges));
+            self
+        }
         /// See [`El::pill_icon`](rune::El::pill_icon).
         pub fn pill_icon(mut self, icon: impl Fn(&str) -> Option<&'static Icon> + 'static) -> Self {
             self.edits.visual(move |e| e.pill_icon(icon));
@@ -500,6 +511,8 @@ use rune_headless::EditActs;
 
 #[cfg(test)]
 mod builder_tests;
+#[cfg(test)]
+mod no_wrap_tests;
 #[cfg(test)]
 mod select_all_tests;
 #[cfg(test)]

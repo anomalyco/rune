@@ -280,6 +280,8 @@ pub struct InputSpec {
     pub(crate) line_widgets: Vec<crate::text::LineWidgetRun>,
     /// [`El::line_layouts`] committed per-source-line overrides, remapped across IME preedit.
     pub(crate) line_layouts: Vec<crate::text::LineLayout>,
+    /// [`El::no_wrap_range`] / [`El::no_wrap_ranges`] ranges over `edit.text`, mapped onto the drawn text.
+    pub(crate) no_wrap_ranges: Vec<(u32, u32)>,
     pub(crate) rich_style: crate::edit::RichStyle,
     pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) pill_icon: Option<PillIconFn>,
@@ -403,6 +405,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         line_fills: Vec::new(),
         line_widgets: Vec::new(),
         line_layouts: Vec::new(),
+        no_wrap_ranges: Vec::new(),
         rich_style: crate::edit::RichStyle::default(),
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
         pill_icon: None,

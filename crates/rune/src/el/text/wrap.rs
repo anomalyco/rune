@@ -68,16 +68,18 @@ impl El {
         }
         self
     }
-    /// Prevent soft line breaks strictly inside UTF-8 byte `range` of a wrapped [`text`] or
-    /// [`rich`] element, matching CSS `white-space: nowrap` on an inline span without mutating the
-    /// string (unlike inserting U+00A0 non-breaking spaces, copied text and the accessible name
-    /// stay byte-for-byte identical to the authored string).
+    /// Prevent soft line breaks strictly inside UTF-8 byte `range` of a wrapped [`text`],
+    /// [`rich`], or [`text_input`] element, matching CSS `white-space: nowrap` on an inline span
+    /// without mutating the string (unlike inserting U+00A0 non-breaking spaces, copied text and
+    /// the accessible value stay byte-for-byte identical to the authored string).
     ///
     /// Soft breaks before `range.start` and after `range.end` remain active, explicit `\n` hard
     /// breaks inside `range` still break, and a range wider than the container overflows cleanly.
     /// Out-of-bounds ends clamp to the text length; empty or non-char-boundary ranges are skipped.
     /// Overlapping ranges merge while touching adjacent ranges stay separate so a break at their
-    /// shared boundary remains allowed. Ignored on [`text_input`] fields.
+    /// shared boundary remains allowed. On a [`text_input`], byte offsets are relative to
+    /// `edit.text` and map automatically across concealed ranges, replacements, and active IME
+    /// preedit, as [`El::spans`] do.
     ///
     /// ```
     /// # use rune::{El, text};
@@ -92,11 +94,27 @@ impl El {
     /// Prevent soft line breaks strictly inside each UTF-8 byte range in `ranges` (see
     /// [`El::no_wrap_range`]).
     pub fn no_wrap_ranges(mut self, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
-        if self.cold.input.is_some() {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            let text = &inp.edit.text;
+            let len = text.len().min(u32::MAX as usize);
+            let mut added = false;
+            for r in ranges {
+                let start = r.start.min(len);
+                let end = r.end.min(len);
+                if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+                    continue;
+                }
+                inp.no_wrap_ranges.push((start as u32, end as u32));
+                added = true;
+            }
+            if added {
+                merge_no_wrap_ranges(&mut inp.no_wrap_ranges);
+                self.sync_input_rich();
+            }
             return self;
         }
         let Some(t) = &mut self.text else { return self };
-        let len = t.content.len();
+        let len = t.content.len().min(u32::MAX as usize);
         let mut added = false;
         for r in ranges {
             let start = r.start.min(len);
@@ -108,16 +126,7 @@ impl El {
             added = true;
         }
         if added {
-            let list = &mut t.cold.no_wrap_ranges;
-            list.sort_unstable();
-            list.dedup_by(|next, prev| {
-                if next.0 < prev.1 {
-                    prev.1 = prev.1.max(next.1);
-                    true
-                } else {
-                    false
-                }
-            });
+            merge_no_wrap_ranges(&mut t.cold.no_wrap_ranges);
             t.clear_shape();
         }
         self
@@ -429,6 +438,20 @@ impl El {
             self.drop_widget_children(dropped);
         }
         self
+    }
+}
+
+pub(in crate::el::text) fn merge_no_wrap_ranges(list: &mut Vec<(u32, u32)>) {
+    if list.len() > 1 {
+        list.sort_unstable();
+        list.dedup_by(|next, prev| {
+            if next.0 < prev.1 {
+                prev.1 = prev.1.max(next.1);
+                true
+            } else {
+                false
+            }
+        });
     }
 }
 

@@ -343,6 +343,7 @@ impl El {
             && inp.line_fills.is_empty()
             && inp.line_widgets.is_empty()
             && inp.line_layouts.is_empty()
+            && inp.no_wrap_ranges.is_empty()
         {
             // A plain field lays out and draws exactly as before rich editing existed.
             t.spans.clear();
@@ -354,6 +355,10 @@ impl El {
             t.cold.line_fills.clear();
             t.cold.line_widgets.clear();
             t.cold.line_layouts.clear();
+            if !t.cold.no_wrap_ranges.is_empty() {
+                t.cold.no_wrap_ranges.clear();
+                t.clear_shape();
+            }
             t.cold.blocks.clear();
             t.cold.soft_breaks.clear();
             t.cold.pills.clear();
@@ -448,9 +453,18 @@ impl El {
         };
         let ll_len = crate::text::trim_line_layouts(&line_layouts).len();
         line_layouts.truncate(ll_len);
+        let mut no_wrap_ranges = Vec::with_capacity(inp.no_wrap_ranges.len());
+        for &(start, end) in &inp.no_wrap_ranges {
+            no_wrap_ranges.extend(inp.edit.map_range_to_display(start as usize, end as usize));
+        }
+        super::wrap::merge_no_wrap_ranges(&mut no_wrap_ranges);
         t.cold.line_fills = line_fills;
         t.cold.line_widgets = line_widgets;
         t.cold.line_layouts = line_layouts;
+        if t.cold.no_wrap_ranges != no_wrap_ranges {
+            t.cold.no_wrap_ranges = no_wrap_ranges;
+            t.clear_shape();
+        }
         t.cold.blocks = blocks;
         t.cold.soft_breaks = inp.edit.display_soft_breaks();
         // Replace links generated from `Mark::Link` while keeping any explicit `.link(...)` calls.
