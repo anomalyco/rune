@@ -403,6 +403,9 @@ impl Markdown {
     }
     /// Justify paragraphs and list items total-fit ([`El::justify_total_fit`]), keeping inline
     /// code and links whole. Headings, code, tables and quotes with code stay ragged.
+    /// While [`Self::streaming`] is on without [`Self::reveal_lines`], the still-open trailing
+    /// paragraph uses greedy justified breaks ([`El::justify`] with [`El::wrap_greedy`]) so
+    /// earlier closed lines never reflow on append, upgrading to total-fit once closed.
     pub fn justify(mut self, on: bool) -> Self {
         self.justify = on;
         self

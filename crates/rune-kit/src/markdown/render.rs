@@ -14,7 +14,7 @@ pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};
 pub(super) use code::code_overflows_at;
 #[cfg(test)]
-pub(super) use inline::atoms as atoms_of;
+pub(super) use inline::{ParaJustify, atoms as atoms_of, capture_para_justifies, tail_para_closed};
 pub(super) use source_copy::source_copy;
 
 pub(super) struct Renderer<'a> {

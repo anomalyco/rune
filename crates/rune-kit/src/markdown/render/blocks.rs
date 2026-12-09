@@ -253,7 +253,7 @@ impl Renderer<'_> {
                     None,
                 )
             }
-            _ => self.leaf_block(b, pb, map, top_level),
+            _ => self.leaf_block(b, pb, map, top_level, false),
         }
     }
 
@@ -382,7 +382,7 @@ impl Renderer<'_> {
                                 break;
                             }
                             _ => {
-                                let mut child_el = self.leaf_block(b, pb, map, *top_level);
+                                let mut child_el = self.leaf_block(b, pb, map, *top_level, child_open_tail);
                                 if let (true, Block::Para(_), Some(lines)) = (child_open_tail, b, self.reveal_lines) {
                                     child_el = self.revealing(child_el, lines);
                                 }
@@ -610,7 +610,7 @@ impl Renderer<'_> {
         }
     }
 
-    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool) -> El {
+    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool, open_tail: bool) -> El {
         let s = &self.s;
         // The width a code block or equation actually gets: the text width, less the prose
         // measure where a block is capped by it (top-level under `prose_center`, or inside a
@@ -632,14 +632,14 @@ impl Renderer<'_> {
             _ => None,
         };
         match b {
-            Block::Para(inl) => self.para(inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.justify),
+            Block::Para(inl) => self.para(inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, inl_map)),
             Block::Heading(l, inl) => self
                 .para(
                     inl,
                     inl_map,
                     s.headings[(*l as usize).clamp(1, 4) - 1],
                     s.heading_color.unwrap_or(if *l >= 4 { s.muted } else { s.text }),
-                    false,
+                    super::inline::ParaJustify::Ragged,
                 )
                 .role("heading")
                 .level(u32::from(*l)),
