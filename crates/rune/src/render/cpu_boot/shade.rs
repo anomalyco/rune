@@ -675,7 +675,12 @@ pub(super) fn image(i: &Instance, page: &super::Image<'_>, p: [f32; 2]) -> [f32;
     let flags = if i.params[2].is_finite() { (i.params[2].max(0.0) + 0.5) as u32 } else { 0 };
     let pm = (flags & shader_consts::IMAGE_FLAG_PREMULTIPLIED) != 0;
     let tinted = (flags & shader_consts::IMAGE_FLAG_TINT) != 0;
-    let nearest = (flags & shader_consts::IMAGE_FLAG_NEAREST) != 0;
+    let pixel_centred = p[0].is_finite()
+        && p[1].is_finite()
+        && (p[0] - 0.5) == (p[0] - 0.5).floor()
+        && (p[1] - 0.5) == (p[1] - 0.5).floor();
+    let nearest = (flags & shader_consts::IMAGE_FLAG_NEAREST) != 0
+        || (pixel_centred && crate::render::upload::is_unit_aligned_image(i));
     let display_p3 = (flags & shader_consts::IMAGE_FLAG_DISPLAY_P3) != 0;
     let wrap = if i.params[3].is_finite() { (i.params[3].max(0.0) + 0.5) as u32 } else { 0 };
     let c = if wrap <= 1 {

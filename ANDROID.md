@@ -147,6 +147,12 @@ Apps that call `Tx::request_user_presence` should declare the normal `USE_BIOMET
 
 Without this permission, `BiometricPrompt` throws a `SecurityException` which Rune reports as `UserPresenceError::Failed`. On desktop, iOS, and web, `Tx::request_user_presence` returns `UserPresenceError::Unavailable` in v1.
 
+### Performance & high refresh (120 Hz)
+
+- **Display pacing & refresh vote**: `RuneView` paces frames strictly on demand through `Choreographer.FrameCallback`. On Android 11+ (API 30+), `RuneView` votes the active display's highest supported refresh rate at the current physical resolution via `Surface.setFrameRate` (`FRAME_RATE_COMPATIBILITY_DEFAULT`, plus `CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS` on API 31+) when above 60 Hz, and clears the vote on `onPause` / `surfaceDestroyed` so LTPO panels step down cleanly when backgrounded or idle. `AndroidSurface` configures `PresentMode::Mailbox` when advertised by the Vulkan swapchain (falling back to `AutoVsync`, never `Immediate`) to avoid stacking a redundant FIFO barrier on top of Choreographer.
+- **Image grids**: `Kind::Image` instances that match the device-pixel grid 1:1 (integer origin and width/height matching atlas texels, including `SurfaceFit::Fill` / `surface_unscaled` 1:1 crops within `2^-12` px rounding) are automatically promoted to single-tap sampling during GPU upload, skipping three extra `textureLoad` and `srgb_encode` calls per fragment on `Rgba8Unorm` swapchains while keeping `ImageFilter::Linear` mip selection intact. For large photos in scrolling grids, decode thumbnails to the rendered pixel width via `ImageCache::file_scaled` so tiles hit the 1:1 fast path.
+- **Overdraw & rounded corners**: Avoid opaque root or card background fills behind full-bleed opaque images during full-screen scrolls, and put `El::radius` directly on the image element instead of wrapping each tile in `clip_rounded`.
+
 ### Translucent surfaces
 
 Pass `WindowOptions::default().transparent(true)` via `App::window_options` or `WindowSpec::options` (and leave the root element without an opaque fill) to composite per-pixel alpha over what sits behind the `RuneView`:

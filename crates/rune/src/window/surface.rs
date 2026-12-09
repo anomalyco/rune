@@ -278,10 +278,11 @@ pub(crate) const fn pacing_for_present_mode(
 /// resolves against `modes` in `Immediate -> Mailbox -> Fifo` order (and disables
 /// `CAMetalLayer.displaySyncEnabled` on both Rune's native Metal backend and `wgpu-hal`'s Metal
 /// backend). On mobile platforms (iOS, Android) or when `vsync` is true, keeps the default policy:
-/// surfaces that pace every commit on Wayland's `wl_surface.frame` callback
-/// (`frame_callback_paced == true`) prefer [`wgpu::PresentMode::Mailbox`] when offered (so the
-/// Vulkan WSI driver does not stack a `wp_fifo_v1` FIFO barrier on top of the frame callback),
-/// and all others keep [`wgpu::PresentMode::AutoVsync`].
+/// surfaces that pace every commit on a host frame callback (Wayland's `wl_surface.frame` or
+/// Android's `Choreographer.FrameCallback`, `frame_callback_paced == true`) prefer
+/// [`wgpu::PresentMode::Mailbox`] when offered (so the Vulkan WSI driver does not stack a
+/// blocking FIFO barrier on top of the frame callback), and all others keep
+/// [`wgpu::PresentMode::AutoVsync`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn present_mode_with(
     modes: &[wgpu::PresentMode],
