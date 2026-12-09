@@ -53,33 +53,12 @@ impl RuntimeCore {
             let (pl_text, pl_style, pl_color, pl_wrap, pl_options, pl_indent, pl_vgap, own, spec_align, spec_exact, spec_lhm, node_flow, single_line) = {
                 let n = &self.tree.nodes[i];
                 let (Some(spec), Some(inp)) = (&n.text, &n.input) else { return };
-                let ll0_x = spec.cold.line_layouts.first().map_or(0.0, |l| l.first_line_x);
-                let ti_pt = spec.cold.text_indent + ll0_x;
-                let ti = if ti_pt == 0.0 || !ti_pt.is_finite() { 0.0 } else { (ti_pt * s).clamp(-1e7, 1e7).round() * tk };
-                let code_layout = spec.cold.code_block_style.layout();
-                let pl_code = spec.cold.blocks.first() == Some(&crate::edit::Block::Code);
-                let pl_indent = if pl_code {
-                    let digits = if code_layout.line_numbers { crate::text::code_run_digits(&spec.cold.blocks, 0) } else { 0 };
-                    code_layout.line_geometry(spec.style.size, s, digits).text_x * tk + ti
-                } else {
-                    spec.cold.blocks.first().map_or(0.0, |b| (b.indent_pt(spec.style.size) * s).round() * tk) + ti
-                };
-                let wraps = spec.wrap && !inp.single_line && !spec.cold.line_layouts.first().is_some_and(|l| l.nowrap);
+                let pl_indent = crate::runtime::commit::text_layout::placeholder_indent(spec, s) * tk;
+                let wraps = crate::runtime::commit::text_layout::placeholder_wraps(spec, inp);
                 let wrap = wraps.then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
-                let pl_align = if wraps { crate::runtime::commit::text_layout::line_alignment(spec) } else { parley::Alignment::Start };
                 let own = spec.by_paragraph(true);
-                let options = match spec.dir() {
-                    crate::el::TextDir::ByteOrder => crate::text::RichLayoutOptions::new().byte_order(true),
-                    crate::el::TextDir::Fixed(f) if !own => crate::text::RichLayoutOptions::new().flow(Some(f)),
-                    crate::el::TextDir::Plaintext(Some(f)) if crate::Direction::of(&inp.placeholder).is_none() => {
-                        crate::text::RichLayoutOptions::new().flow(Some(f))
-                    }
-                    _ => crate::text::RichLayoutOptions::new(),
-                }
-                .align(pl_align)
-                .mono_tab_columns(spec.cold.mono_tab_columns)
-                .line_height_mode(spec.cold.line_height_mode);
-                let pl_vgap = if pl_code { (code_layout.margin_y_px(s) + code_layout.layout_pad_y_px(s)) * tk } else { 0.0 };
+                let options = crate::runtime::commit::text_layout::placeholder_options(spec, &inp.placeholder, wraps);
+                let pl_vgap = crate::runtime::commit::text_layout::placeholder_vgap(spec, s) * tk;
                 (
                     Arc::<str>::from(inp.placeholder.as_str()),
                     inp.placeholder_style.unwrap_or(spec.style),

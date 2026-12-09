@@ -191,3 +191,236 @@ fn elision_maps_custom_ellipsis_byte_lengths() {
     let empty_boxes: Vec<(u32, u32)> = empty_e.inline_boxes(&boxes, 6).iter().map(|b| (b.child, b.at)).collect();
     assert_eq!(empty_boxes, vec![(0, 0), (4, 2), (6, 4)]);
 }
+
+mod placeholder {
+    use super::{TextSystem, placeholder_height, placeholder_measure_key};
+    use crate::{Color, Cx, El, Env, Runtime, TextEdit, TextStyle, auto_grow, col, el, text, text_input};
+
+    const HINT: &str = "Describe what changed, why it changed, and how a reviewer can check it carefully across platforms";
+    const INDENT: f32 = 40.0;
+
+    fn style() -> TextStyle {
+        TextStyle::new(13.0, 400.0).lh(18.0)
+    }
+
+    fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element with key {key:?}"))
+            .rect
+    }
+
+    #[test]
+    fn empty_multiline_field_grows_to_wrapped_placeholder_and_scales() {
+        struct S {
+            style: TextStyle,
+            ph_style: Option<TextStyle>,
+        }
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            let mut field = text_input(&TextEdit::new(""), s.style)
+                .placeholder(HINT, Color::WHITE)
+                .key("field")
+                .w(200.0);
+            if let Some(ps) = s.ph_style {
+                field = field.placeholder_font(ps);
+            }
+            let reference = text(HINT)
+                .font(s.ph_style.unwrap_or(s.style))
+                .wrap()
+                .key("ref")
+                .w(200.0);
+            let typed = text_input(&TextEdit::new(HINT), s.style)
+                .key("typed")
+                .w(200.0);
+            col()
+                .items_start()
+                .child(field)
+                .child(el().key("below").size(200.0, 20.0))
+                .child(reference)
+                .child(typed)
+        }
+
+        let mut rt = Runtime::new(S { style: style(), ph_style: None }, view, (400.0, 2000.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let field_1x = rect_of(&rt, "field");
+        let below_1x = rect_of(&rt, "below");
+        let typed_1x = rect_of(&rt, "typed");
+        assert_eq!(field_1x[3], typed_1x[3], "empty field must match same words typed");
+        assert!(field_1x[3] >= 3.0 * 18.0, "expected >= 3 wrapped lines at 200pt, got {}", field_1x[3]);
+        assert!(below_1x[1] >= field_1x[1] + field_1x[3], "sibling below overlapped field: {field_1x:?} vs {below_1x:?}");
+
+        // Doubling the style size/line-height (2x text scale) grows the empty field by at least 2x.
+        let style_2x = TextStyle::new(26.0, 400.0).lh(36.0);
+        rt.update(|s, _| s.style = style_2x);
+        rt.frame(1.0 / 60.0);
+        let field_2x = rect_of(&rt, "field");
+        let below_2x = rect_of(&rt, "below");
+        assert_eq!(field_2x[3], rect_of(&rt, "typed")[3], "2x empty field must match 2x typed text");
+        assert!(field_2x[3] >= field_1x[3] * 2.0, "2x field height {} should be >= 2x base {}", field_2x[3], field_1x[3]);
+        assert!(below_2x[1] >= field_2x[1] + field_2x[3], "2x sibling below overlapped field");
+
+        // Explicit placeholder_font drives the placeholder's wrapped measurement.
+        let big_ph = TextStyle::new(22.0, 400.0).lh(30.0);
+        rt.update(|s, _| {
+            s.style = style();
+            s.ph_style = Some(big_ph);
+        });
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rect_of(&rt, "field")[3], rect_of(&rt, "ref")[3], "placeholder_font must drive measured height");
+        assert!(rect_of(&rt, "field")[3] > field_1x[3], "larger placeholder_font must grow empty field");
+    }
+
+    #[test]
+    fn swapping_placeholder_text_style_or_typing_remeasures() {
+        struct S {
+            edit: TextEdit,
+            hint: &'static str,
+            ph_style: Option<TextStyle>,
+        }
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            let mut field = text_input(&s.edit, style())
+                .placeholder(s.hint, Color::WHITE)
+                .key("field")
+                .w(200.0);
+            if let Some(ps) = s.ph_style {
+                field = field.placeholder_font(ps);
+            }
+            col().items_start().child(field)
+        }
+
+        let mut rt = Runtime::new(
+            S { edit: TextEdit::new(""), hint: "Notes", ph_style: None },
+            view,
+            (400.0, 1200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let short = rect_of(&rt, "field")[3];
+        assert_eq!(short, 18.0);
+
+        rt.update(|s, _| s.hint = HINT);
+        rt.frame(1.0 / 60.0);
+        let long = rect_of(&rt, "field")[3];
+        assert!(long > short, "longer placeholder must invalidate cached measurement: {long} vs {short}");
+
+        rt.update(|s, _| s.hint = "Notes");
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rect_of(&rt, "field")[3], short, "shorter placeholder must shrink field back");
+
+        rt.update(|s, _| s.ph_style = Some(TextStyle::new(24.0, 400.0).lh(32.0)));
+        rt.frame(3.0 / 60.0);
+        assert_eq!(rect_of(&rt, "field")[3], 32.0, "taller placeholder_font must invalidate cached measurement");
+
+        rt.update(|s, _| {
+            s.hint = HINT;
+            s.ph_style = None;
+            s.edit = TextEdit::new("ok");
+        });
+        rt.frame(4.0 / 60.0);
+        assert_eq!(rect_of(&rt, "field")[3], short, "non-empty field must ignore placeholder height");
+    }
+
+    #[test]
+    fn indented_empty_field_holds_placeholder_as_painted() {
+        struct Field {
+            width: f32,
+        }
+        fn view(s: &Field, _: &mut Cx<Field>) -> El {
+            let field = text_input(&TextEdit::new(""), style())
+                .text_indent(INDENT)
+                .placeholder(HINT, Color::WHITE);
+            col()
+                .items_start()
+                .child(field.key("field").w(s.width))
+                .child(text(HINT).font(style()).wrap().key("painted").w(s.width - INDENT))
+                .child(text(HINT).font(style()).wrap().key("unindented").w(s.width))
+        }
+
+        let mut saw_extra_line = false;
+        let mut width = 120.0;
+        while width <= 300.0 {
+            let mut rt = Runtime::new(Field { width }, view, (600.0, 1200.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            let h_field = rect_of(&rt, "field")[3];
+            let h_painted = rect_of(&rt, "painted")[3];
+            let h_unindented = rect_of(&rt, "unindented")[3];
+            assert_eq!(h_field, h_painted, "at {width} points wide");
+            if h_painted > h_unindented {
+                saw_extra_line = true;
+            }
+            width += 3.0;
+        }
+        assert!(saw_extra_line, "sweep must cover a width where indent adds an extra wrapped line");
+    }
+
+    #[test]
+    fn single_line_nowrap_explicit_height_and_max_lines_unchanged() {
+        struct S;
+        fn view(_: &S, _: &mut Cx<S>) -> El {
+            let auto_field = text_input(&TextEdit::new(""), style())
+                .placeholder(HINT, Color::WHITE)
+                .w_full();
+            col()
+                .items_start()
+                .child(text_input(&TextEdit::new(""), style()).single_line().placeholder(HINT, Color::WHITE).key("single").w(200.0))
+                .child(text_input(&TextEdit::new(""), style()).nowrap().placeholder(HINT, Color::WHITE).key("nowrap").w(200.0))
+                .child(text_input(&TextEdit::new(""), style()).placeholder(HINT, Color::WHITE).key("fixed").w(200.0).h(24.0))
+                .child(text_input(&TextEdit::new("ok"), style()).placeholder(HINT, Color::WHITE).key("nonempty").w(200.0))
+                .child(col().w(200.0).child(auto_grow(auto_field, 1, 2).key("autogrow")))
+        }
+
+        let mut rt = Runtime::new(S, view, (400.0, 1200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(rect_of(&rt, "single")[3], 18.0, "single_line field must remain one line tall");
+        assert_eq!(rect_of(&rt, "nowrap")[3], 18.0, "nowrap field must remain one line tall");
+        assert_eq!(rect_of(&rt, "fixed")[3], 24.0, "explicit height must win over wrapped placeholder");
+        assert_eq!(rect_of(&rt, "nonempty")[3], 18.0, "non-empty field must measure its own text");
+        assert_eq!(rect_of(&rt, "autogrow")[3], 36.0, "auto_grow(1, 2) must cap viewport at 2 lines");
+
+        // Direct guard for internal spec.max_lines clamping on placeholder_height.
+        let mut ts = TextSystem::default();
+        let mut field = text_input(&TextEdit::new(""), style()).placeholder(HINT, Color::WHITE);
+        let inp = field.cold.input.as_deref().unwrap();
+        let spec = field.text.as_deref_mut().unwrap();
+        let full = placeholder_height(&mut ts, inp, spec, 1.0, Some(200.0));
+        spec.max_lines = 2;
+        let clamped = placeholder_height(&mut ts, inp, spec, 1.0, Some(200.0));
+        assert!(full > clamped, "unclamped {full} should exceed 2-line clamp {clamped}");
+        assert_eq!(clamped, 36.0);
+    }
+
+    #[test]
+    fn placeholder_measure_key_distinguishes_active_inputs_and_changes() {
+        let base_el = text_input(&TextEdit::new(""), style()).placeholder("Short", Color::WHITE);
+        let base_inp = base_el.cold.input.as_deref().unwrap();
+        let base_spec = base_el.text.as_deref().unwrap();
+        assert_eq!(placeholder_measure_key(None, base_spec, 1.0), 0);
+
+        let single_el = text_input(&TextEdit::new(""), style()).single_line().placeholder("Short", Color::WHITE);
+        assert_eq!(placeholder_measure_key(single_el.cold.input.as_deref(), single_el.text.as_deref().unwrap(), 1.0), 0);
+
+        let empty_ph = text_input(&TextEdit::new(""), style());
+        assert_eq!(placeholder_measure_key(empty_ph.cold.input.as_deref(), empty_ph.text.as_deref().unwrap(), 1.0), 0);
+
+        let nonempty = text_input(&TextEdit::new("x"), style()).placeholder("Short", Color::WHITE);
+        assert_eq!(placeholder_measure_key(nonempty.cold.input.as_deref(), nonempty.text.as_deref().unwrap(), 1.0), 0);
+
+        let k_base = placeholder_measure_key(Some(base_inp), base_spec, 1.0);
+        assert_ne!(k_base, 0);
+
+        let longer = text_input(&TextEdit::new(""), style()).placeholder(HINT, Color::WHITE);
+        assert_ne!(k_base, placeholder_measure_key(longer.cold.input.as_deref(), longer.text.as_deref().unwrap(), 1.0));
+
+        let styled = text_input(&TextEdit::new(""), style())
+            .placeholder("Short", Color::WHITE)
+            .placeholder_font(TextStyle::new(20.0, 400.0).lh(26.0));
+        assert_ne!(k_base, placeholder_measure_key(styled.cold.input.as_deref(), styled.text.as_deref().unwrap(), 1.0));
+
+        let indented = text_input(&TextEdit::new(""), style()).placeholder("Short", Color::WHITE).text_indent(16.0);
+        assert_ne!(k_base, placeholder_measure_key(indented.cold.input.as_deref(), indented.text.as_deref().unwrap(), 1.0));
+
+        let unwrapped = text_input(&TextEdit::new(""), style()).placeholder("Short", Color::WHITE).nowrap();
+        assert_ne!(k_base, placeholder_measure_key(unwrapped.cold.input.as_deref(), unwrapped.text.as_deref().unwrap(), 1.0));
+    }
+}

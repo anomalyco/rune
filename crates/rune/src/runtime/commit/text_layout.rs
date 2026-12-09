@@ -416,6 +416,12 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
             {
                 lw = lw.min(a);
             }
+            if known.height.is_none()
+                && !matches!(l, TextFlow::Custom(_))
+                && let Some(inp) = nodes[i].input.as_deref()
+            {
+                lh = lh.max(placeholder_height(text, inp, spec, scale, w) / scale);
+            }
             Size {
                 width: known.width.unwrap_or(lw),
                 height: known.height.unwrap_or(lh),
@@ -461,13 +467,148 @@ fn picture_size(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ratio: f3
     Size { width, height: known.height.unwrap_or(width / ratio) }
 }
 
-/// The height (device px) of `l` as `spec` shows it: its first `max_lines` lines when set.
-pub(in crate::runtime) fn clamped_height(l: &Layout<Ink>, spec: &TextSpec, scale: f32) -> f32 {
-    let full = crate::text::spec_height_with_mode(l, spec.style, scale, spec.exact_lines, spec.cold.line_height_mode);
+/// Whether an input field currently shows a multi-line placeholder whose wrapped height
+/// contributes to its intrinsic layout height.
+#[inline]
+fn measures_placeholder(inp: &crate::el::InputSpec) -> bool {
+    !inp.single_line
+        && !inp.placeholder.is_empty()
+        && inp.edit.text.is_empty()
+        && inp.edit.preedit().is_none()
+}
+
+/// Whether `inp`'s placeholder wraps at the field's content width (shared by measure, paint and
+/// frame snapshot).
+#[inline]
+pub(in crate::runtime) fn placeholder_wraps(spec: &TextSpec, inp: &crate::el::InputSpec) -> bool {
+    spec.wrap && !inp.single_line && !spec.cold.line_layouts.first().is_some_and(|l| l.nowrap)
+}
+
+/// Horizontal start indent (in unscaled layout device px) applied to a text field's placeholder,
+/// combining first-line `text_indent`, `line_layouts[0].first_line_x`, and first-block indent.
+pub(in crate::runtime) fn placeholder_indent(spec: &TextSpec, scale: f32) -> f32 {
+    let ll0_x = spec.cold.line_layouts.first().map_or(0.0, |l| l.first_line_x);
+    let ti_pt = spec.cold.text_indent + ll0_x;
+    let ti = if ti_pt == 0.0 || !ti_pt.is_finite() {
+        0.0
+    } else {
+        (ti_pt * scale).clamp(-1e7, 1e7).round()
+    };
+    if spec.cold.blocks.first() == Some(&crate::edit::Block::Code) {
+        let code_layout = spec.cold.code_block_style.layout();
+        let digits = if code_layout.line_numbers {
+            crate::text::code_run_digits(&spec.cold.blocks, 0)
+        } else {
+            0
+        };
+        code_layout.line_geometry(spec.style.size, scale, digits).text_x + ti
+    } else {
+        spec.cold.blocks.first().map_or(0.0, |b| (b.indent_pt(spec.style.size) * scale).round()) + ti
+    }
+}
+
+/// Top (and bottom) vertical gap (in unscaled layout device px) reserved for an empty
+/// `Block::Code` field's placeholder.
+#[inline]
+pub(in crate::runtime) fn placeholder_vgap(spec: &TextSpec, scale: f32) -> f32 {
+    if spec.cold.blocks.first() == Some(&crate::edit::Block::Code) {
+        let code_layout = spec.cold.code_block_style.layout();
+        code_layout.margin_y_px(scale) + code_layout.layout_pad_y_px(scale)
+    } else {
+        0.0
+    }
+}
+
+/// [`crate::text::RichLayoutOptions`] used to lay out a field's placeholder (shared by measure,
+/// paint and frame snapshot so line breaks, direction and alignment agree).
+pub(in crate::runtime) fn placeholder_options(
+    spec: &TextSpec,
+    placeholder: &str,
+    wraps: bool,
+) -> crate::text::RichLayoutOptions {
+    let pl_align = if wraps { line_alignment(spec) } else { parley::Alignment::Start };
+    // A by-paragraph field's placeholder is a `dir="auto"` text of its own, as
+    // Desktop's composer draws it: in its own direction, its field's padding with it.
+    let own = spec.by_paragraph(true);
+    match spec.dir() {
+        crate::el::TextDir::ByteOrder => crate::text::RichLayoutOptions::new().byte_order(true),
+        crate::el::TextDir::Fixed(f) if !own => crate::text::RichLayoutOptions::new().flow(Some(f)),
+        crate::el::TextDir::Plaintext(Some(f)) if crate::Direction::of(placeholder).is_none() => {
+            crate::text::RichLayoutOptions::new().flow(Some(f))
+        }
+        _ => crate::text::RichLayoutOptions::new(),
+    }
+    .align(pl_align)
+    .mono_tab_columns(spec.cold.mono_tab_columns)
+    .line_height_mode(spec.cold.line_height_mode)
+}
+
+/// Cache key contribution for an empty multi-line field's placeholder so changing its text,
+/// style, wrapping, indent, vertical code-block gap, `exact_lines` or direction invalidates
+/// Taffy's cached leaf measurement.
+pub(in crate::runtime) fn placeholder_measure_key(
+    inp: Option<&crate::el::InputSpec>,
+    spec: &TextSpec,
+    scale: f32,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let Some(inp) = inp.filter(|i| measures_placeholder(i)) else {
+        return 0;
+    };
+    let bits = |v: f32| if v == 0.0 { 0u32 } else { v.to_bits() };
+    let mut h = rustc_hash::FxHasher::default();
+    inp.placeholder.hash(&mut h);
+    inp.placeholder_style.hash(&mut h);
+    placeholder_wraps(spec, inp).hash(&mut h);
+    bits(placeholder_indent(spec, scale)).hash(&mut h);
+    bits(placeholder_vgap(spec, scale)).hash(&mut h);
+    spec.exact_lines.hash(&mut h);
+    std::mem::discriminant(&spec.dir()).hash(&mut h);
+    h.finish() | 1
+}
+
+/// Laid-out height (device px) of an empty multi-line field's placeholder at `width_pt`, matching
+/// `paint_text_field` (respecting `max_lines`, `line_height_mode`, and `Block::Code` vertical
+/// spacing). Returns `0.0` for single-line, non-empty, IME-composing, or placeholder-less fields.
+fn placeholder_height(
+    text: &mut TextSystem,
+    inp: &crate::el::InputSpec,
+    spec: &TextSpec,
+    scale: f32,
+    width_pt: Option<f32>,
+) -> f32 {
+    if !measures_placeholder(inp) {
+        return 0.0;
+    }
+    let wraps = placeholder_wraps(spec, inp);
+    let wrap = if wraps {
+        let indent = placeholder_indent(spec, scale);
+        width_pt.map(|w| (w * scale - indent).max(0.0) + FIT_SLACK)
+    } else {
+        None
+    };
+    let style = inp.placeholder_style.unwrap_or(spec.style);
+    let options = placeholder_options(spec, &inp.placeholder, wraps);
+    let l = text.layout_rich_with(&inp.placeholder, &[], style, scale, wrap, options);
+    let h = clamped_style_height(&l, style, spec, scale);
+    if spec.max_lines == 0 {
+        h + 2.0 * placeholder_vgap(spec, scale)
+    } else {
+        h
+    }
+}
+
+fn clamped_style_height(l: &Layout<Ink>, style: crate::TextStyle, spec: &TextSpec, scale: f32) -> f32 {
+    let full = crate::text::spec_height_with_mode(l, style, scale, spec.exact_lines, spec.cold.line_height_mode);
     match (spec.max_lines as usize).checked_sub(1).and_then(|last| l.lines().nth(last)).filter(|_| l.len() > spec.max_lines as usize) {
         Some(line) => line.metrics().block_max_coord.ceil().min(full),
         None => full,
     }
+}
+
+/// The height (device px) of `l` as `spec` shows it: its first `max_lines` lines when set.
+pub(in crate::runtime) fn clamped_height(l: &Layout<Ink>, spec: &TextSpec, scale: f32) -> f32 {
+    clamped_style_height(l, spec.style, spec, scale)
 }
 #[cfg(test)]
 #[path = "text_layout_tests.rs"]
