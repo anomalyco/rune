@@ -441,9 +441,10 @@ impl WalkCache {
 
 #[inline]
 fn node_has_relation(n: &Node) -> bool {
-    n.a11y.more.as_deref().is_some_and(|m| {
-        m.labelled_by.is_some() || m.described_by.is_some() || m.controls.is_some() || m.owns.is_some() || m.active.is_some()
-    })
+    n.owns_portal()
+        || n.a11y.more.as_deref().is_some_and(|m| {
+            m.labelled_by.is_some() || m.described_by.is_some() || m.controls.is_some() || m.owns.is_some() || m.active.is_some()
+        })
 }
 
 #[inline]

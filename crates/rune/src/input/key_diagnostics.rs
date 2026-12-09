@@ -212,8 +212,8 @@ mod tests {
         fn memo(key: &str, children: Vec<El>) -> El {
             let mut root = el().key(key);
             let duplicate_keys = memo_children_have_duplicates(&root, &children);
-            let children = std::rc::Rc::new(crate::memo::Shared { children, focused_input: false, duplicate_keys, has_virtual: false, reusable: false, has_path_bind: false, has_pixels: false, has_surface: false });
-            root.memo = Some(std::rc::Rc::new(crate::memo::Built { id: 0, identity: None, reusable: false, has_path_bind: false, has_pixels: false, has_surface: false, region: false, own_bytes: 0, max_subtree_bytes: 0, root: el(), children }));
+            let children = std::rc::Rc::new(crate::memo::Shared { children, focused_input: false, duplicate_keys, has_virtual: false, has_portal: false, has_overlay_target: false, reusable: false, has_path_bind: false, has_pixels: false, has_surface: false });
+            root.memo = Some(std::rc::Rc::new(crate::memo::Built { id: 0, identity: None, reusable: false, has_path_bind: false, has_pixels: false, has_surface: false, has_portal: false, has_overlay_target: false, region: false, own_bytes: 0, max_subtree_bytes: 0, root: el(), children }));
             root
         }
         let clean_memo = || memo("a", vec![el().key("x"), el().key("y").child(el().key("z"))]);

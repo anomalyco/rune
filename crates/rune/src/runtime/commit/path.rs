@@ -17,6 +17,14 @@ pub(crate) fn is_unkeyed_segment(seg: &str) -> bool {
     b.len() > 1 && b[0] == b'#' && b[1..].iter().all(u8::is_ascii_digit)
 }
 
+/// Whether `seg` is a synthetic inline-portal segment (`#p` for keyed portals or `#p<digits>`
+/// for unkeyed / duplicate-keyed portals).
+#[inline]
+pub(crate) fn is_portal_segment(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    b.len() >= 2 && b[0] == b'#' && b[1] == b'p' && b[2..].iter().all(u8::is_ascii_digit)
+}
+
 /// Whether a user key must be escaped to avoid aliasing path separators, positional indices, or
 /// the escape prefix itself.
 #[inline]
@@ -25,7 +33,7 @@ pub(crate) fn key_needs_escape(key: &str) -> bool {
     if b.is_empty() {
         return true;
     }
-    if b[0] == b'#' && (b.get(1) == Some(&b'!') || is_unkeyed_segment(key)) {
+    if b[0] == b'#' && (b.get(1) == Some(&b'!') || is_unkeyed_segment(key) || is_portal_segment(key)) {
         return true;
     }
     b.contains(&b'/')
@@ -109,10 +117,46 @@ pub(in crate::runtime) fn node_path(parent: &str, key: Option<&str>, index: usiz
     path
 }
 
+#[inline]
+fn push_portal_slot(out: &mut String, owner_path: &str, slot: crate::el::PortalSlot) {
+    out.push_str(owner_path);
+    if !out.is_empty() {
+        out.push('/');
+    }
+    out.push_str("#p");
+    match slot {
+        crate::el::PortalSlot::Keyed { dup: 0 } => {}
+        crate::el::PortalSlot::Keyed { dup } => push_usize(out, dup as usize),
+        crate::el::PortalSlot::Unkeyed { ordinal } => push_usize(out, ordinal as usize),
+    }
+}
+
+/// Builds the logical parent prefix (`{owner_path}/#p` for unique keyed portals, or
+/// `{owner_path}/#p{n}` for unkeyed / duplicate-keyed portals).
+pub(super) fn portal_prefix(owner_path: &str, slot: crate::el::PortalSlot) -> String {
+    let mut out = String::with_capacity(owner_path.len() + 14);
+    push_portal_slot(&mut out, owner_path, slot);
+    out
+}
+
+/// Writes a relocated [`El::portal`](crate::El::portal) root's full injective logical path into
+/// `path` (`{owner_path}/#p/{escaped_key}` for unique keyed portals, `{owner_path}/#p{dup}/{key}`
+/// for duplicate keyed portals on one owner, or `{owner_path}/#p{ordinal}/#0` for unkeyed portals).
+pub(in crate::runtime) fn push_portal_root(
+    path: &mut String,
+    owner_path: &str,
+    slot: crate::el::PortalSlot,
+    key: Option<&str>,
+) {
+    path.clear();
+    push_portal_slot(path, owner_path, slot);
+    push_segment(path, key, 0);
+}
+
 /// Decodes one keyed path segment back to the user's key, returning `None` for unkeyed `#<n>`
-/// segments or malformed multi-segment inputs.
+/// or synthetic portal `#p<n>` segments or malformed multi-segment inputs.
 pub(crate) fn decode_key_segment(seg: &str) -> Option<Cow<'_, str>> {
-    if seg.is_empty() || seg.as_bytes().contains(&b'/') || is_unkeyed_segment(seg) {
+    if seg.is_empty() || seg.as_bytes().contains(&b'/') || is_unkeyed_segment(seg) || is_portal_segment(seg) {
         return None;
     }
     let Some(body) = seg.strip_prefix(ESCAPE_PREFIX) else {

@@ -32,6 +32,12 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn live_only_warnings(&self) -> &[String] { self.core().live_only_warnings() }
 
+    /// Diagnostics recorded on the most recent commit for [`El::portal`](crate::El::portal)
+    /// attachments whose [`OverlayTarget`](crate::OverlayTarget) was missing, empty, duplicated,
+    /// cyclic, or exceeded the maximum nesting depth. Cleared automatically once resolved.
+    #[inline(always)]
+    pub fn portal_warnings(&self) -> &[String] { self.core().portal_warnings() }
+
     /// Debug builds: opt into panicking when `PaintKeep`'s self-check detects that a copied
     /// subtree would differ from a fresh paint (unshifted or scroll-shifted).
     ///

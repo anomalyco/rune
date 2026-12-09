@@ -191,6 +191,7 @@ pub use el::DropFeedback;
 pub use el::DropInfo;
 pub use el::El;
 pub use el::ElementShader;
+pub use el::EscapeBand;
 pub use el::FileDragId;
 pub use el::GridRow;
 pub use el::GridTrack;
@@ -209,6 +210,7 @@ pub use el::MAX_SHADER_UNIFORM_FLOATS;
 pub use el::OptionAsAlt;
 pub use el::Orientation;
 pub use el::Outline;
+pub use el::OverlayTarget;
 #[doc(hidden)]
 pub use el::PathBind;
 pub use el::Phase;

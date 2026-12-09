@@ -601,7 +601,7 @@ impl PaintState {
         let rank = |i: usize| {
             let nd = &tree.nodes[i];
             let place = if !tree.has_sticky { 0 }
-                else if nd.above.is_some() || nd.handlers.modal.is_some() { 2 }
+                else if nd.above.is_some() || nd.handlers.modal.is_some() || nd.portal_meta().is_some() { 2 }
                 else if sticky_of(i) { 1 }
                 else { 0 };
             (i32::from(nd.vis.paint_order), place)
@@ -642,13 +642,13 @@ impl PaintState {
         self.order_lifted.dedup();
         self.lifted_anchors.clear();
         self.order_lifted_pos.clear();
-        if !self.order_lifted.is_empty() || tree.has_above { self.order_lifted_pos.resize(n, 0); }
+        if !self.order_lifted.is_empty() || tree.has_above || tree.has_portal { self.order_lifted_pos.resize(n, 0); }
         let mut next_pass = 1u32;
         for &r in &self.order_lifted {
             self.order_lifted_pos[r] = next_pass;
             next_pass += 1;
         }
-        if tree.has_above {
+        if tree.has_above || tree.has_portal {
             // An anchored overlay whose anchor paints after it (either mounted later in tree order,
             // such as a select portal built before its dialog, or inside a `.raise()`/flying
             // subtree) must paint after its anchor so `drawn[anchor]` is populated and the overlay
@@ -667,7 +667,7 @@ impl PaintState {
                 }
             }
             self.order_above.clear();
-            self.order_above.extend((0..n).filter(|&i| tree.nodes[i].above.is_some()));
+            self.order_above.extend((0..n).filter(|&i| tree.nodes[i].above.is_some() || tree.nodes[i].portal_meta().is_some()));
             let pass_of = |mut k: usize, pos: &[u32]| -> u32 {
                 loop {
                     if pos[k] != 0 { return pos[k]; }
@@ -688,15 +688,21 @@ impl PaintState {
             for _ in 0..max_rounds {
                 let mut changed = false;
                 for &i in &self.order_above {
-                    let Some(a) = &tree.nodes[i].above else { continue };
-                    let Some(j) = super::anchor_index_live_in(&tree.nodes, key_index, i, a, &exiting) else { continue };
-                    if (pass_of(j, &self.order_lifted_pos), self.order_base_rank[j]) > (pass_of(i, &self.order_lifted_pos), self.order_base_rank[i]) {
-                        if self.order_lifted_pos[i] == 0 {
-                            self.lifted_anchors.push(i);
+                    let anchor_dep = tree.nodes[i].above.as_ref().and_then(|a| {
+                        super::anchor_index_live_in(&tree.nodes, key_index, i, a, &exiting)
+                    });
+                    let owner_dep = tree.nodes[i].portal_owner_path().and_then(|owner| {
+                        tree.index_of_path(owner).filter(|&j| j != i && !exiting(j) && !tree.is_descendant(j, i))
+                    });
+                    for j in anchor_dep.into_iter().chain(owner_dep) {
+                        if (pass_of(j, &self.order_lifted_pos), self.order_base_rank[j]) > (pass_of(i, &self.order_lifted_pos), self.order_base_rank[i]) {
+                            if self.order_lifted_pos[i] == 0 {
+                                self.lifted_anchors.push(i);
+                            }
+                            self.order_lifted_pos[i] = next_pass;
+                            next_pass += 1;
+                            changed = true;
                         }
-                        self.order_lifted_pos[i] = next_pass;
-                        next_pass += 1;
-                        changed = true;
                     }
                 }
                 // Keep any lifted node after every lifted ancestor so `inh_scratch[parent]` is

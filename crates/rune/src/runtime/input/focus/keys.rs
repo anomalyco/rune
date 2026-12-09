@@ -53,7 +53,12 @@ impl RuntimeCore {
             }
             _ => return false,
         };
-        let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        // Step through a portal root's logical owner so `on_key_preview` aligns with `key_layer`
+        // and `focus_within`, stopping at modal (`allowed`), exiting, or `layer_scope` boundaries.
+        let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| {
+            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent)
+        })
+            .take(self.tree.nodes.len())
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| Some((j, self.tree.nodes[j].focus.key_preview.clone()?)))
             .collect();
@@ -80,7 +85,10 @@ impl RuntimeCore {
     pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let Some(i) = self.focused_index() else { return false };
         if !self.can_focus(i) || self.focused_input().is_some() { return false; }
-        let handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        let handlers: Vec<_> = std::iter::successors(Some(i), |&j| {
+            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent)
+        })
+            .take(self.tree.nodes.len())
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| Some((j, self.tree.nodes[j].focus.key.clone()?)))
             .collect();
@@ -172,15 +180,50 @@ impl RuntimeCore {
                 && !self.subtree_unmounted(i)
                 && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
         };
-        let pick = |i: usize| {
-            if !ok(i) { return None; }
-            Some((i, self.tree.nodes[i].handlers.get()?.on_escape.clone()?))
+        let order = self.paint.layer_paint_order();
+        let order_pos = |i: usize| -> usize {
+            if order.is_empty() {
+                i
+            } else {
+                order.iter().position(|&idx| idx == i).unwrap_or(i)
+            }
         };
-        let found = match self.tree.fresh_input_indices() {
-            Some(indices) => indices.escape_nodes.iter().rev().copied().find_map(pick),
-            None => (0..self.tree.nodes.len()).rev().find_map(pick),
+        let mut best: Option<(usize, i32, bool, usize)> = None;
+        let mut consider = |i: usize| {
+            if !ok(i) { return; }
+            if self.tree.nodes[i].handlers.get().and_then(|h| h.on_escape.as_ref()).is_none() {
+                return;
+            }
+            let explicit = crate::runtime::commit::portal::effective_escape_band(&self.tree, i);
+            let rank = explicit.unwrap_or(crate::EscapeBand::DEFAULT).rank();
+            let pos = order_pos(i);
+            if best.is_none_or(|(_, br, _, bp)| (rank, pos) > (br, bp)) {
+                best = Some((i, rank, explicit.is_some(), pos));
+            }
         };
-        let Some((i, f)) = found else { return false };
+        match self.tree.fresh_input_indices() {
+            Some(indices) => {
+                for &i in &indices.escape_nodes {
+                    consider(i);
+                }
+            }
+            None => {
+                for i in 0..self.tree.nodes.len() {
+                    consider(i);
+                }
+            }
+        }
+        let Some((i, surface_rank, surface_explicit, _)) = best else { return false };
+        if surface_explicit
+            && let Some(modal_idx) = self.escape_modal()
+            && let Some(modal_band) = crate::runtime::commit::portal::effective_escape_band(&self.tree, modal_idx)
+            && modal_band.rank() > surface_rank
+        {
+            return false;
+        }
+        let Some(f) = self.tree.nodes[i].handlers.get().and_then(|h| h.on_escape.clone()) else {
+            return false;
+        };
         if tx.key_repeat { tx.local_only = true; return true; }
         log_event!(self, "escape {}", self.tree.nodes[i].path);
         f(app.states(), tx);

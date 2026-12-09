@@ -80,6 +80,69 @@ impl<'a> Relations<'a> {
         !occluded && rt.a11y_role(j).is_some()
     }
 
+    /// Live, accessible node indices representing [`El::portal`](crate::El::portal) surfaces owned
+    /// by node `i`. Never returns `i` itself, an ancestor of `i`, or a physical descendant of `i`
+    /// (so a portal is never double-registered as both a physical child and an `aria-owns` entry).
+    /// When a portal root is a visible role-omitted container, links its top-level accessible
+    /// descendants instead of emitting a dangling id.
+    pub(super) fn portal_owned(&self, rt: &RuntimeCore, i: usize) -> Vec<usize> {
+        let nodes = &rt.tree.nodes;
+        let Some(owner_node) = nodes.get(i) else { return Vec::new() };
+        if !owner_node.owns_portal() {
+            return Vec::new();
+        }
+        let owner_path = owner_node.path.as_str();
+        let mut out = Vec::new();
+        let mut push_if_valid = |cand: usize| {
+            if self.in_tree(rt, cand)
+                && !rt.tree.is_descendant(cand, i)
+                && !rt.tree.is_descendant(i, cand)
+                && !out.contains(&cand)
+            {
+                out.push(cand);
+            }
+        };
+        let mut collect_root = |root: usize| {
+            if root == i
+                || rt.subtree_exiting(root)
+                || nodes[root].portal_owner_path() != Some(owner_path)
+                || !rt.a11y_in_tree_visible(root)
+            {
+                return;
+            }
+            if rt.a11y_role(root).is_some() {
+                push_if_valid(root);
+                return;
+            }
+            let end = rt.tree.subtree_end(root);
+            let mut j = root + 1;
+            while j <= end {
+                if !rt.a11y_in_tree_visible(j) {
+                    j = rt.tree.subtree_end(j) + 1;
+                    continue;
+                }
+                if rt.a11y_role(j).is_some() {
+                    push_if_valid(j);
+                    j = rt.tree.subtree_end(j) + 1;
+                    continue;
+                }
+                j += 1;
+            }
+        };
+        if let Some(roots) = rt.tree.portal_roots() {
+            for &r in roots {
+                collect_root(r);
+            }
+        } else {
+            for (r, node) in nodes.iter().enumerate() {
+                if node.portal_meta().is_some() {
+                    collect_root(r);
+                }
+            }
+        }
+        out
+    }
+
     /// Indexed equivalent of [`RuntimeCore::a11y_keyed`]: nearest enclosing ancestor scope
     /// starting at `i`'s parent, excluding `i` itself and exiting subtrees.
     pub(super) fn keyed(&self, rt: &RuntimeCore, i: usize, key: &str) -> Option<usize> {

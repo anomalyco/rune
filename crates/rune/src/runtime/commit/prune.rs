@@ -28,7 +28,7 @@ impl RuntimeCore {
             (false, false, false, false, false, false, false, false, false, false, false, false);
         let (mut ordered, mut above, mut link_help, mut icon_help, mut text_help, mut hover_alone, mut hover_share, mut hover_change, mut group_motion, mut hover_or_press, mut live_pixels, mut disabled) =
             (false, false, false, false, false, false, false, false, false, false, false, false);
-        let (mut explicit_cursor, mut hover_scale, mut group_scale) = (false, false, false);
+        let (mut explicit_cursor, mut hover_scale, mut group_scale, mut has_portal) = (false, false, false, false);
         let mut versioned_shape_nodes = std::mem::take(&mut self.tree.versioned_shape_nodes);
         versioned_shape_nodes.clear();
         let mut input_indices = std::mem::take(&mut self.tree.input_indices);
@@ -49,6 +49,10 @@ impl RuntimeCore {
                     if !a.backdrop {
                         input_indices.above_overlays.push(node_idx);
                     }
+                }
+                if c.portal.as_deref().is_some_and(|p| p.meta.is_some()) {
+                    has_portal = true;
+                    input_indices.portal_roots.push(node_idx);
                 }
                 any_loop |= c.looping.is_some();
                 disabled |= c.a11y.disabled;
@@ -154,6 +158,7 @@ impl RuntimeCore {
         self.tree.has_raise = raise;
         self.tree.has_paint_order = ordered;
         self.tree.has_above = above;
+        self.tree.has_portal = has_portal;
         self.tree.fade_stops = fade_stops.unwrap_or([0.0; 2]);
         any_loop
     }
@@ -213,7 +218,6 @@ impl RuntimeCore {
         if prune_paths {
             self.prune_path_ids();
         }
-        self.refresh_modal_index();
         any_loop
     }
 
@@ -245,7 +249,8 @@ impl RuntimeCore {
         remap.clear();
         self.commit.apply_scratch.remap = remap;
         self.prune_detached_tables(false);
-        if !self.paint.layer_paint_order().is_empty() || !self.motion.flying.is_empty() || self.tree.has_sticky || self.tree.has_raise || self.tree.has_paint_order || self.tree.has_above { self.update_layer_paint_order(); }
+        if !self.paint.layer_paint_order().is_empty() || !self.motion.flying.is_empty() || self.tree.has_sticky || self.tree.has_raise || self.tree.has_paint_order || self.tree.has_above || self.tree.has_portal { self.update_layer_paint_order(); }
+        self.refresh_modal_index();
         // A removed element's live sources (a `Pixels` stream) stop waking this window.
         if self.frame.has_live_subscriptions() {
             let keep = self.frame.live.dirty();

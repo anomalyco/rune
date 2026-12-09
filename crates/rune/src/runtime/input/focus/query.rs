@@ -127,7 +127,14 @@ impl RuntimeCore {
         if self.focused_index().is_some() {
             self.focused_modal_layer().or_else(|| self.window_modal())
         } else {
-            self.active_modal()
+            self.kbd.modal_scope.as_ref().and_then(|scope| {
+                scope.layers.iter().enumerate().max_by_key(|&(pos, layer)| {
+                    let rank = crate::runtime::commit::portal::effective_escape_band(&self.tree, layer.index)
+                        .unwrap_or(crate::EscapeBand::DEFAULT)
+                        .rank();
+                    (rank, pos)
+                }).map(|(_, layer)| layer.index)
+            })
         }
     }
 

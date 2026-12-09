@@ -343,7 +343,7 @@ impl RuntimeCore {
                 item.expanded = n.a11y.expanded;
                 item.disabled = if presentational { self.node_disabled(i) } else { n.a11y.disabled };
                 item.busy = busy;
-                item.id = anchor_id(n.key.as_deref());
+                item.id = self.mirror_node_id(i);
                 let pres_text = keep_pres_group
                     .then(|| n.text.as_deref().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content_str().len())))
                     .flatten();
@@ -380,7 +380,7 @@ impl RuntimeCore {
                     item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
                     item.text = label;
                     item.href = Some(href);
-                    item.id = anchor_id(n.key.as_deref());
+                    item.id = self.mirror_node_id(i);
                     item.disabled = n.a11y.disabled;
                     item.busy = busy;
                     item.aria = self.mirror_aria(i);
@@ -587,7 +587,7 @@ impl RuntimeCore {
                     item.test_id = test_id;
                     item.text = plain;
                     item.runs = rich_runs;
-                    item.id = if is_heading { anchor_id(n.key.as_deref()) } else { None };
+                    item.id = if is_heading { self.mirror_node_id(i) } else { None };
                     // Laid out in the drawn text's font, so the browser's Find highlight (and, in a
                     // page, its selection) lands on the glyphs.
                     item.rect = text_rect;
@@ -629,7 +629,7 @@ impl RuntimeCore {
                 item.aria = self.mirror_aria(i);
                 item.test_id = test_id;
                 item.text = lbl;
-                item.id = anchor_id(n.key.as_deref());
+                item.id = self.mirror_node_id(i);
                 push(&mut out, item);
                 last_flow_parent = None;
                 inline = None;
@@ -709,9 +709,22 @@ impl RuntimeCore {
         self.tree.nodes[i].a11y.more.as_ref().and_then(|m| m.value.as_deref()).filter(|s| !s.is_empty())
     }
 
+    fn mirror_node_id(&self, j: usize) -> Option<String> {
+        let n = self.tree.nodes.get(j)?;
+        let key = n.key.as_deref()?;
+        let base = anchor_id(Some(key))?;
+        if !self.tree.has_portal || self.enclosing_portal_owner_index(j).is_none() {
+            return Some(base);
+        }
+        let collides = self.tree.nodes.iter().enumerate().any(|(k, other)| {
+            k != j && !self.subtree_exiting(k) && !other.is_moved_stub() && other.key.as_deref() == Some(key)
+        });
+        Some(if collides { format!("{base}--p{}", n.id.0) } else { base })
+    }
+
     fn mirror_related_id(&self, i: usize, key: Option<&str>) -> Option<String> {
         let j = self.a11y_related_target(i, key?)?;
-        anchor_id(self.tree.nodes[j].key.as_deref())
+        self.mirror_node_id(j)
     }
 
     /// 1-based `(position, optional_size)` for a mirrored ordered-set item or focus proxy:
@@ -761,6 +774,21 @@ impl RuntimeCore {
             aria.column_index = m.column_index;
             if n.role == "list" {
                 aria.list_start = m.list_start.filter(|&s| s != 1);
+            }
+        }
+        // Use non-reparenting `aria-controls` (space-separated unique IDs) in the HTML mirror so
+        // browsers do not reparent mirrored DOM nodes or collide duplicate portal keys.
+        if !secure && n.owns_portal() {
+            let mut tokens: Vec<String> = aria.controls.take()
+                .map(|s| s.split_whitespace().map(str::to_owned).collect())
+                .unwrap_or_default();
+            for j in self.a11y_portal_owned(i) {
+                if let Some(id) = self.mirror_node_id(j) && !tokens.iter().any(|t| t == &id) {
+                    tokens.push(id);
+                }
+            }
+            if !tokens.is_empty() {
+                aria.controls = Some(tokens.join(" "));
             }
         }
         if let Some(inp) = n.input.as_deref() {

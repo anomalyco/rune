@@ -323,6 +323,7 @@ fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || c.stick_bottom_stop.is_some()
         || c.scroll_snap.is_some()
         || c.above.is_some() || c.above_boundary.is_some() || c.span_y_of.is_some() || c.growth.is_some() || c.sticky.is_some()
+        || c.portal.as_deref().is_some_and(|p| p.overlay_target.is_some() || p.meta.is_some() || p.escape_band.is_some() || p.owns_portal)
         || c.trace_name.is_some() || c.ride_bottom.is_some() || c.looping.is_some() || c.loop_times.is_some() || c.frame_motion.is_some() || c.opacity_motion.is_some()
         || c.transition_motion.is_some() || c.transition_opacity_motion.is_some() || c.enter_in_instant || c.matched_motion.is_some()
         || c.lead.is_some() || c.glide.is_some() || c.material.is_some() || c.native_view.is_some()
@@ -346,7 +347,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
         time_scale: meta.time_scale,
         trace_name: None, trace_namespace: meta.trace_namespace, ride_bottom: None, label: None, live: Vec::new(),
         run_layout: None, tabular_layout: None, live_text_seen: None, live_placeholder: None, looping: None, loop_times: None, frame_motion: None, opacity_motion: None, lead: None,
-        transition: None, transition_motion: None, transition_opacity_motion: None, enter_in_instant: false, matched: None, matched_motion: None, above: None, above_boundary: None, span_y_of: None, resolved_anchor: None, scroll: None, scroll_axes: crate::el::ScrollAxes::Y,
+        transition: None, transition_motion: None, transition_opacity_motion: None, enter_in_instant: false, matched: None, matched_motion: None, above: None, above_boundary: None, portal: None, span_y_of: None, resolved_anchor: None, scroll: None, scroll_axes: crate::el::ScrollAxes::Y,
         scroll_edges: crate::el::ScrollEdges::default(), wheel_scrolls: None, stick_bottom_stop: None, scroll_snap: None, sticky: None, growth: None, glide: None,
         a11y: crate::el::A11y::EMPTY, pixel_aspect: meta.pixel_aspect, aspect_fit: meta.aspect_fit,
         material: None, native_view: None, help: None, help_icons: Vec::new(), help_cut: false, help_cut_target: None, help_cut_rest: 0, help_side: None, help_delay: None, help_anchor: None, help_open: false, data: Vec::new(),
@@ -360,6 +361,11 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
 macro_rules! take_field {
     (move, $e:expr) => { $e };
     (clone, $e:expr) => { $e.clone() };
+}
+
+macro_rules! take_portal {
+    (move, $e:expr) => { $e.and_then(|p| (*p).into_node()) };
+    (clone, $e:expr) => { $e.as_deref().and_then(crate::el::ElPortalCold::to_node) };
 }
 
 macro_rules! node_cold_from {
@@ -382,7 +388,7 @@ macro_rules! node_cold_from {
             opacity_motion: take_field!($mode, $c.opacity_motion), lead: $c.lead,
             transition: take_field!($mode, $c.transition), transition_motion: take_field!($mode, $c.transition_motion), transition_opacity_motion: take_field!($mode, $c.transition_opacity_motion),
             enter_in_instant: $c.enter_in_instant,
-            matched, matched_motion: take_field!($mode, $c.matched_motion), above, above_boundary: take_field!($mode, $c.above_boundary), span_y_of: take_field!($mode, $c.span_y_of), resolved_anchor: None,
+            matched, matched_motion: take_field!($mode, $c.matched_motion), above, above_boundary: take_field!($mode, $c.above_boundary), portal: take_portal!($mode, $c.portal), span_y_of: take_field!($mode, $c.span_y_of), resolved_anchor: None,
             scroll: $c.scroll, scroll_axes: $c.scroll_axes, scroll_edges: $c.scroll_edges,
             wheel_scrolls: take_field!($mode, $c.wheel_scrolls),
             stick_bottom_stop: take_field!($mode, $c.stick_bottom_stop),
@@ -474,15 +480,25 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     } else {
         (None, None)
     };
+    let portal_meta = el_ref.cold.get()
+        .and_then(|c| c.portal.as_deref())
+        .and_then(|p| p.meta.as_ref());
     let prev_len = t.path_buf.len();
-    push_segment(t.path_buf, el_ref.key.as_deref(), index);
+    let saved_path = if let Some(meta) = portal_meta {
+        let saved = std::mem::take(t.path_buf);
+        super::path::push_portal_root(t.path_buf, &meta.owner_path, meta.slot, el_ref.key.as_deref());
+        Some(saved)
+    } else {
+        push_segment(t.path_buf, el_ref.key.as_deref(), index);
+        None
+    };
     let me = t.nodes.len();
     let (path, id) = resolve_path_and_id(t.path_buf, me, t.memo_ctx);
-    let motion = el_ref.cold.motion.unwrap_or(motion);
+    let motion = el_ref.cold.motion.or_else(|| portal_meta.and_then(|m| m.owner_motion)).unwrap_or(motion);
     let parent_is_stack = parent.is_some_and(|p| t.nodes[p].growth.is_some());
     let flags = el_ref.flags;
     let animate_layout = flags.has(ElFlags::ANIMATE_LAYOUT);
-    let in_row = if el_ref.cold.above.is_some() && (animate_layout || in_row == RowLayout::Horizontal) {
+    let in_row = if (el_ref.cold.above.is_some() || portal_meta.is_some()) && (animate_layout || in_row == RowLayout::Horizontal) {
         RowLayout::Free
     } else if animate_layout && in_row == RowLayout::Snaps {
         RowLayout::Horizontal
@@ -490,19 +506,34 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         in_row
     };
     let animated_changes = el_ref.cold.animated_changes;
-    let instant_changes = flags.has(ElFlags::INSTANT_CHANGES) || (parent.is_some_and(|p| t.nodes[p].instant_changes()) && !animated_changes);
-    let instant_entrances = el_ref.cold.instant_entrances || parent.is_some_and(|p| t.nodes[p].instant_entrances());
-    let trace_namespace = el_ref.cold.trace_namespace.or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
+    let instant_changes = flags.has(ElFlags::INSTANT_CHANGES)
+        || ((portal_meta.is_some_and(|m| m.owner_instant_changes) || parent.is_some_and(|p| t.nodes[p].instant_changes())) && !animated_changes);
+    let instant_entrances = el_ref.cold.instant_entrances
+        || portal_meta.is_some_and(|m| m.owner_instant_entrances)
+        || parent.is_some_and(|p| t.nodes[p].instant_entrances());
+    let trace_namespace = el_ref.cold.trace_namespace
+        .or_else(|| portal_meta.and_then(|m| m.owner_trace_namespace))
+        .or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
     let memo = el_ref.memo.as_ref().and_then(|b| b.identity.clone()).or_else(|| {
         el_ref.cold.get().and_then(|c| {
             c.expanded_memo.as_ref().and_then(|b| b.identity.clone()).or_else(|| c.memo_identity.clone())
         })
     });
-    let parent_flow = parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow);
+    let parent_flow = match portal_meta {
+        Some(m) if m.owner_directed => m.owner_flow,
+        _ => parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow),
+    };
     let (flow, dir_effect) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
-    let directed = flags.dir().is_some() || parent.is_some_and(|p| t.nodes[p].directed());
-    let inert = flags.has(ElFlags::INERT) || parent.is_some_and(|p| t.nodes[p].inert);
-    let selection_off = crate::el::selection_off(el_ref.cold.selection_enabled, parent.is_some_and(|p| t.nodes[p].selection_off));
+    let directed = flags.dir().is_some()
+        || portal_meta.is_some_and(|m| m.owner_directed)
+        || parent.is_some_and(|p| t.nodes[p].directed());
+    let inert = flags.has(ElFlags::INERT)
+        || portal_meta.is_some_and(|m| m.owner_inert)
+        || parent.is_some_and(|p| t.nodes[p].inert);
+    let selection_off = crate::el::selection_off(
+        el_ref.cold.selection_enabled,
+        portal_meta.is_some_and(|m| m.owner_selection_off) || parent.is_some_and(|p| t.nodes[p].selection_off),
+    );
     let mirror = dir_effect == crate::el::DirEffect::Mirror;
     let (mut s, mut input) = el.new_scratch();
     if let Some(sx) = parent_sx { apply_scroll_x_child(el.style_mut(&mut s), sx); }
@@ -706,7 +737,11 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         if attach_taffy { t.taffy.push_child(kid); }
         children_dirty |= kid_dirty;
     }
-    t.path_buf.truncate(prev_len);
+    if let Some(saved) = saved_path {
+        *t.path_buf = saved;
+    } else {
+        t.path_buf.truncate(prev_len);
+    }
     let (slot, dirty) = t.taffy.sync_node(id.0, me as u32, style.into_owned(), measure, secure_measure, child_mark, children_dirty);
     t.nodes[me].taffy = slot;
     let needs_row_check = record_list.is_some() || record_built.as_ref().is_some_and(|(_, expanded, ..)| *expanded);
