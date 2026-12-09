@@ -161,6 +161,7 @@ impl RuntimeCore {
     /// `keys_queued` to deliver them.
     pub(crate) fn keys_lost(&mut self) {
         self.cancel_pending_keymap();
+        self.cancel_pending_pastes();
         if std::mem::replace(&mut self.kbd.keys_lost, true) { return; }
         self.physical_input(crate::PhysicalInput::FocusLost);
     }
@@ -276,6 +277,7 @@ impl RuntimeCore {
             .chain(self.pointer.help_wake_deadline(self.clock))
             .chain(self.pointer.press_repeat_deadline())
             .chain(self.kbd.keymap.pending_deadline())
+            .chain(self.edit.paste_queue.pending_deadline())
             .min_by(f64::total_cmp)
     }
 

@@ -28,6 +28,7 @@ pub(super) mod keys;
 pub(super) mod long_press;
 pub(super) mod modal_focus;
 pub(super) mod modifier_keys;
+pub(crate) mod paste;
 pub(super) mod physical;
 pub(super) mod pointer;
 pub(super) mod pointer_lock;

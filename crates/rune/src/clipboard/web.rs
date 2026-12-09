@@ -233,7 +233,7 @@ impl Client {
                 }
             }
         }
-        if let Some(target) = pending.paste { self.read_for(paste_purpose(rt, target)); }
+        for paste in pending.pastes { self.read_for(paste_queued_purpose(rt, paste)); }
         for id in pending.reads { self.read_for(Purpose::Read(id)); }
         for id in pending.format_lists {
             if self.sender.send(Reply::Formats { id, formats: Vec::new() }).is_ok() { (self.wake)(); }

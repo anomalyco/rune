@@ -462,7 +462,7 @@ impl RuntimeCore {
         tx: &mut Tx,
         end_of_frame: Option<&mut crate::runtime::frame::EndOfFrameRequests>,
     ) {
-        let wanted_paste = post_tx.cold().is_some_and(|cold| cold.paste);
+        let wanted_paste = post_tx.cold().is_some_and(|cold| cold.paste > 0);
         let mut deferred = crate::runtime::frame::EndOfFrameRequests::take_from(&mut post_tx);
         self.latch_requests(app, &mut post_tx);
         if wanted_paste && self.edit.clipboard().is_some() {

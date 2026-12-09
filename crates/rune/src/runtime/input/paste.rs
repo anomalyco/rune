@@ -1,0 +1,335 @@
+//! Bounded FIFO paste request queue and keystroke ordering barrier.
+//!
+//! Async clipboard reads (`Cmd/Ctrl+V`, `Shift+Insert` off macOS, `EditAction::Paste`,
+//! `Tx::request_paste`) run on a background worker or browser Promise. While one or more paste
+//! reads are in flight, subsequent keyboard and IME actions are buffered in FIFO order behind the
+//! latest pending paste so `Cmd+V` followed immediately by text or `Enter` always delivers the
+//! pasted content before the following keystrokes.
+//!
+//! Back-to-back paste requests with no intervening keystrokes enqueue directly in FIFO order
+//! (bounded to [`MAX_PENDING_PASTES`]). Timeouts run strictly on the runtime logical clock
+//! (`self.clock`, exposed via `poll_wake_deadline_with`), with no wall-clock calls; focus
+//! changes, window blur, and close cancel stale pending pastes cleanly.
+
+use std::collections::VecDeque;
+
+use super::*;
+
+/// Maximum number of queued/in-flight paste requests tracked concurrently.
+pub(crate) const MAX_PENDING_PASTES: usize = 16;
+
+/// Maximum number of subsequent keyboard/IME actions buffered across in-flight pastes before
+/// expiring the stuck paste wait and flushing buffered actions in order without loss.
+pub(crate) const MAX_BUFFERED_ACTIONS: usize = 64;
+
+/// Maximum logical-clock seconds to wait for an in-flight paste read before expiring it and
+/// flushing buffered keyboard/IME actions so a slow clipboard owner never wedges typing.
+pub(crate) const PASTE_WAIT_TIMEOUT_SECS: f64 = 0.5;
+
+/// One outbound clipboard read request for an interactive paste.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PasteRequest {
+    pub(crate) id: u64,
+    pub(crate) target: Option<String>,
+}
+
+struct PendingPaste {
+    id: u64,
+    target: Option<String>,
+    deadline: f64,
+    /// `None` while awaiting clipboard reply; `Some(Some(c))` on content; `Some(None)` on empty/error.
+    resolved: Option<Option<crate::ClipboardContent>>,
+    /// Subsequent keyboard/IME actions that arrived after this paste and before any later paste.
+    buffered: Vec<Queued>,
+}
+
+/// Bounded FIFO paste queue and keystroke ordering barrier owned inside [`TextInputState`].
+#[derive(Default)]
+pub(crate) struct PasteQueue {
+    next_id: u64,
+    outbound: VecDeque<PasteRequest>,
+    pending: VecDeque<PendingPaste>,
+    buffered_count: usize,
+}
+
+fn is_paste_key_action(action: &Action) -> bool {
+    match action {
+        Action::Key { ev, .. } => ev.edit_command() == Some('v'),
+        Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, Some(fb), _) => {
+            fb.key().edit_command() == Some('v')
+        }
+        _ => false,
+    }
+}
+
+fn is_modifier_key_action(action: &Action) -> bool {
+    match action {
+        Action::Key { ev, .. } => matches!(ev.key, crate::Key::Modifier { .. }),
+        Action::Physical(crate::PhysicalInput::Modifiers(_), ..) => true,
+        Action::Physical(crate::PhysicalInput::Key { key, .. }, None, _) => matches!(
+            key,
+            crate::PhysicalKeyCode::ShiftLeft
+                | crate::PhysicalKeyCode::ShiftRight
+                | crate::PhysicalKeyCode::ControlLeft
+                | crate::PhysicalKeyCode::ControlRight
+                | crate::PhysicalKeyCode::AltLeft
+                | crate::PhysicalKeyCode::AltRight
+                | crate::PhysicalKeyCode::SuperLeft
+                | crate::PhysicalKeyCode::SuperRight
+                | crate::PhysicalKeyCode::CapsLock
+                | crate::PhysicalKeyCode::Fn
+        ),
+        _ => false,
+    }
+}
+
+impl PasteQueue {
+    /// Enqueues a new interactive paste request in FIFO order, returning its monotonic id, or
+    /// `None` if [`MAX_PENDING_PASTES`] requests are already in flight.
+    pub(crate) fn enqueue(&mut self, target: Option<String>, now: f64) -> Option<u64> {
+        if self.pending.len() >= MAX_PENDING_PASTES {
+            return None;
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        let id = self.next_id;
+        self.outbound.push_back(PasteRequest {
+            id,
+            target: target.clone(),
+        });
+        self.pending.push_back(PendingPaste {
+            id,
+            target,
+            deadline: now + PASTE_WAIT_TIMEOUT_SECS,
+            resolved: None,
+            buffered: Vec::new(),
+        });
+        Some(id)
+    }
+
+    /// Drains outbound paste requests for the clipboard backend in FIFO order.
+    #[inline]
+    pub(crate) fn take_outbound(&mut self) -> Vec<PasteRequest> {
+        self.outbound.drain(..).collect()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn pop_outbound(&mut self) -> Option<PasteRequest> {
+        self.outbound.pop_front()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_outbound_empty(&self) -> bool {
+        self.outbound.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn outbound_len(&self) -> usize {
+        self.outbound.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn buffered_len(&self) -> usize {
+        self.buffered_count
+    }
+
+    /// Earliest logical-clock timeout deadline among in-flight pastes, if any.
+    #[inline]
+    pub(crate) fn pending_deadline(&self) -> Option<f64> {
+        self.pending.front().map(|p| p.deadline)
+    }
+
+    /// Whether the front in-flight paste has reached its timeout deadline (or is already resolved).
+    #[inline]
+    pub(crate) fn pending_due(&self, clock: f64) -> bool {
+        self.pending
+            .front()
+            .is_some_and(|p| p.resolved.is_some() || p.deadline <= clock)
+    }
+
+    /// Whether `action` must wait behind the in-flight paste barrier to preserve FIFO ordering.
+    ///
+    /// While no keys are buffered yet, back-to-back paste chords (`Cmd/Ctrl+V`, `Shift+Insert`
+    /// off macOS), key releases, and modifier transitions pass through so rapid repeated pastes
+    /// enqueue immediately without a round-trip stall. Once any keystroke or IME action is
+    /// buffered, all subsequent keyboard/IME actions (except `FocusLost`) wait behind it.
+    pub(in crate::runtime) fn should_buffer(&self, action: &Action) -> bool {
+        if self.pending.is_empty() {
+            return false;
+        }
+        if self.buffered_count == 0 {
+            if is_paste_key_action(action) || is_modifier_key_action(action) {
+                return false;
+            }
+            matches!(
+                action,
+                Action::Key { .. }
+                    | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, ..)
+                    | Action::Ime(_)
+                    | Action::FinishIme { .. }
+                    | Action::KeyboardEdit { .. }
+                    | Action::KeyboardClosed(_)
+                    | Action::Keymap(_)
+            )
+        } else {
+            matches!(
+                action,
+                Action::Key { .. }
+                    | Action::KeyUp(_)
+                    | Action::Keymap(_)
+                    | Action::Ime(_)
+                    | Action::FinishIme { .. }
+                    | Action::KeyboardEdit { .. }
+                    | Action::KeyboardClosed(_)
+            ) || matches!(
+                action,
+                Action::Physical(ev, ..) if !matches!(ev, crate::PhysicalInput::FocusLost)
+            )
+        }
+    }
+
+    /// Buffers `queued` behind the latest pending paste. If the buffer has reached
+    /// [`MAX_BUFFERED_ACTIONS`], expires the stuck paste wait and returns all buffered actions
+    /// (plus any already-resolved pastes and `queued`) in FIFO order so no keystrokes are lost.
+    pub(in crate::runtime) fn buffer_or_overflow(&mut self, queued: Queued) -> Option<Vec<Queued>> {
+        if self.buffered_count >= MAX_BUFFERED_ACTIONS {
+            let mut out = Vec::with_capacity(self.buffered_count + 1);
+            self.outbound.clear();
+            while let Some(front) = self.pending.pop_front() {
+                if let Some(Some(content)) = front.resolved {
+                    out.push(Queued::new(Action::Paste(content, Some(front.target))));
+                }
+                out.extend(front.buffered);
+            }
+            self.buffered_count = 0;
+            out.push(queued);
+            return Some(out);
+        }
+        if let Some(last) = self.pending.back_mut() {
+            last.buffered.push(queued);
+            self.buffered_count += 1;
+            None
+        } else {
+            Some(vec![queued])
+        }
+    }
+
+    /// Records the clipboard backend's answer (`Some(content)` or `None` on empty/error) for
+    /// paste request `id`. Returns `None` if `id` is unknown, already cancelled, timed out, or
+    /// already resolved; otherwise drains all newly ready front entries in FIFO order.
+    pub(in crate::runtime) fn resolve(
+        &mut self,
+        id: u64,
+        content: Option<crate::ClipboardContent>,
+    ) -> Option<Vec<Queued>> {
+        let entry = self.pending.iter_mut().find(|p| p.id == id)?;
+        if entry.resolved.is_some() {
+            return None;
+        }
+        entry.resolved = Some(content);
+        self.outbound.retain(|r| r.id != id);
+        let mut out = Vec::new();
+        while self.pending.front().is_some_and(|p| p.resolved.is_some()) {
+            let Some(front) = self.pending.pop_front() else { break };
+            self.buffered_count = self.buffered_count.saturating_sub(front.buffered.len());
+            if let Some(Some(content)) = front.resolved {
+                out.push(Queued::new(Action::Paste(content, Some(front.target))));
+            }
+            out.extend(front.buffered);
+        }
+        Some(out)
+    }
+
+    /// Expires all front pending pastes whose deadline is `<= clock` (and any already-resolved
+    /// entries unblocked behind them), returning their ready pastes and buffered actions in FIFO
+    /// order without losing keystrokes.
+    pub(in crate::runtime) fn expire_due(&mut self, clock: f64) -> Vec<Queued> {
+        let mut out = Vec::new();
+        while self
+            .pending
+            .front()
+            .is_some_and(|p| p.resolved.is_some() || p.deadline <= clock)
+        {
+            let Some(front) = self.pending.pop_front() else { break };
+            self.outbound.retain(|r| r.id != front.id);
+            self.buffered_count = self.buffered_count.saturating_sub(front.buffered.len());
+            if let Some(Some(content)) = front.resolved {
+                out.push(Queued::new(Action::Paste(content, Some(front.target))));
+            }
+            out.extend(front.buffered);
+        }
+        out
+    }
+
+    /// Cancels all outbound and pending pastes and drops stale buffered keystrokes waiting behind
+    /// them. Returns whether anything was cancelled.
+    pub(in crate::runtime) fn cancel_all(&mut self) -> bool {
+        let had = !self.outbound.is_empty() || !self.pending.is_empty();
+        self.outbound.clear();
+        self.pending.clear();
+        self.buffered_count = 0;
+        had
+    }
+}
+
+impl RuntimeCore {
+    /// Queues an interactive paste read for `target` (`Some(path)` for a focused editor, `None`
+    /// for a root `on_paste` handler) on the bounded FIFO paste queue, arming the keystroke
+    /// ordering barrier on the runtime logical clock (`self.now_clock()`).
+    pub(in crate::runtime) fn queue_paste_request(&mut self, target: Option<String>) {
+        let now = self.now_clock();
+        drop(self.edit.paste_queue.enqueue(target, now));
+    }
+
+    /// Cancels all pending/outbound paste reads and discards stale buffered keystrokes waiting
+    /// behind them (called on focus change, window blur/hide, and close).
+    pub(crate) fn cancel_pending_pastes(&mut self) {
+        drop(self.edit.paste_queue.cancel_all());
+    }
+
+    /// Resolves a queued interactive paste read (`Purpose::PasteQueued`) by id. Delivers any
+    /// newly ready pastes and their buffered keystrokes in strict FIFO order ahead of later
+    /// queued actions. Returns `true` when any action was queued for the next frame.
+    pub(crate) fn paste_result_queued(
+        &mut self,
+        id: u64,
+        content: Option<crate::ClipboardContent>,
+    ) -> bool {
+        let Some(ready) = self.edit.paste_queue.resolve(id, content) else {
+            return false;
+        };
+        if ready.is_empty() {
+            return false;
+        }
+        self.frame.queue.insert_paste_resolved(ready);
+        true
+    }
+
+    /// Expires any in-flight paste reads whose logical-clock deadline has elapsed, flushing their
+    /// buffered keyboard/IME actions into the frame queue in FIFO order without loss.
+    pub(in crate::runtime) fn fire_paste_timeout(&mut self) {
+        if !self.edit.paste_queue.pending_due(self.clock) {
+            return;
+        }
+        let flushed = self.edit.paste_queue.expire_due(self.clock);
+        if !flushed.is_empty() {
+            self.frame.queue.insert_paste_resolved(flushed);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "paste_tests.rs"]
+mod paste_tests;

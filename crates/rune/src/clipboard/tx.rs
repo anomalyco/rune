@@ -327,7 +327,10 @@ impl Tx {
     }
 
     /// Read the OS clipboard asynchronously and paste into the focused field or root `on_paste`.
-    pub fn request_paste(&mut self) { self.cold_mut().paste = true; }
+    pub fn request_paste(&mut self) {
+        let paste = &mut self.cold_mut().paste;
+        *paste = paste.saturating_add(1);
+    }
 
     /// Read the clipboard off the event thread and hand what it holds to `f`, as an update,
     /// once it arrives: an empty [`ClipboardContent`](crate::ClipboardContent) when it holds

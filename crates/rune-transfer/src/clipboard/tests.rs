@@ -279,6 +279,21 @@ fn the_worker_answers_reads_with_sanitised_content() {
     assert_eq!((purpose, content.text()), (Purpose::Read(7), "<script>"), "plain text is never rewritten");
     worker.stop();
     assert!(Purpose::Paste(None, Forms::Rich).reply(None).is_none());
+    assert!(matches!(
+        Purpose::PasteQueued { id: 42, forms: Forms::Rich }.reply(None),
+        Some(Reply::PasteEmpty { id: 42 }),
+    ));
+    let Reply::Content { purpose: queued_purpose, content: queued_content } =
+        Purpose::PasteQueued { id: 43, forms: Forms::Text }
+            .reply(Some(ClipboardContent::new("queued")))
+            .unwrap()
+    else {
+        panic!("expected Reply::Content");
+    };
+    assert_eq!(
+        (queued_purpose, queued_content.text()),
+        (Purpose::PasteQueued { id: 43, forms: Forms::Text }, "queued"),
+    );
     let mut board = Board { content: Some(ClipboardContent::new("t").with_html("<b>t</b>")), ..Board::default() };
     let Reply::Content { content: plain, .. } = Purpose::Paste(None, Forms::Text).answer(&mut board).unwrap() else { panic!("expected Reply::Content") };
     assert!(!plain.is_rich() && plain.text() == "t", "a plain target reads only the text, as before");

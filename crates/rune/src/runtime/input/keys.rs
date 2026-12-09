@@ -105,7 +105,7 @@ impl RuntimeCore {
         if ev.edit_command() == Some('v') && let Some(target) = self.paste_target() {
             // Capture the target in event order, before another queued click can
             // change focus. An empty/image clipboard still consumes the command.
-            self.edit.paste_request = Some(Some(target));
+            self.queue_paste_request(Some(target));
             one.local_only = true;
             return Handled;
         }
@@ -178,7 +178,7 @@ impl RuntimeCore {
         }
         one.physical_key = None;
         if ev.edit_command() == Some('v') && self.app_paste_handler().is_some() {
-            self.edit.paste_request = Some(None);
+            self.queue_paste_request(None);
             one.local_only = true;
             return Handled;
         }

@@ -355,6 +355,7 @@ impl Host {
     pub(in crate::window) fn closes(&self) -> bool { self.life.closes(self.keep_running, self.win.is_some()) }
 
     pub(in crate::window) fn close_hook(&mut self) {
+        self.app.rt_mut().cancel_pending_pastes();
         self.app.run_on_close();
         // Before the window hides or the app exits: a lock or clear must reach the worker.
         self.clipboard.flush_core(self.app.rt_mut());
