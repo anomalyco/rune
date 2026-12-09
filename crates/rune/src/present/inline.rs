@@ -5,12 +5,17 @@
 //! memory requirements (works on Web/WASM without COOP/COEP `SharedArrayBuffer` and in
 //! deterministic tests).
 
-use super::engine::{PresenterEngine, PresenterFeedback};
-use super::frame::{PresentCadenceStats, PresentedFrame, PresenterConfig};
-use super::hit::{HitOutcome, HitQuery};
+use std::sync::Arc;
+
+use super::engine::PresenterEngine;
+use super::feedback::PresenterFeedback;
+use super::frame::{
+    FrameStatus, FrameTiming, PresentCadenceStats, PresentedFrame, PresenterConfig,
+};
+use super::geom::PresentRect;
 use super::machine::PresentState;
 use super::patch::{PatchApplyError, ScenePatch, SceneSnapshot};
-use super::geom::PresentRect;
+use super::query::{HitOutcome, HitQuery};
 use super::types::{DeviceGeneration, FrameId, ResourceFence, SurfaceGeneration};
 
 /// Synchronous single-thread presenter sharing identical state transitions with native
@@ -23,13 +28,17 @@ pub struct InlinePresenter {
 impl InlinePresenter {
     /// Creates an inline presenter without wall-clock CPU sampling (deterministic timestamps).
     pub fn new(config: PresenterConfig, viewport: PresentRect, dpi_scale: f32) -> Self {
-        Self { engine: PresenterEngine::new(config, viewport, dpi_scale, false) }
+        Self {
+            engine: PresenterEngine::new(config, viewport, dpi_scale, false),
+        }
     }
 
     /// Creates an inline presenter that also records per-frame CPU sample durations via
     /// [`crate::time::now`] (works natively and on `wasm32`).
     pub fn with_cpu_timing(config: PresenterConfig, viewport: PresentRect, dpi_scale: f32) -> Self {
-        Self { engine: PresenterEngine::new(config, viewport, dpi_scale, true) }
+        Self {
+            engine: PresenterEngine::new(config, viewport, dpi_scale, true),
+        }
     }
 
     #[inline]
@@ -42,7 +51,7 @@ impl InlinePresenter {
         &mut self,
         snapshot: SceneSnapshot,
         now_s: f64,
-    ) -> Option<PresentedFrame> {
+    ) -> Option<Arc<PresentedFrame>> {
         self.engine.apply_snapshot(snapshot, now_s)
     }
 
@@ -51,23 +60,37 @@ impl InlinePresenter {
         &mut self,
         patch: ScenePatch,
         now_s: f64,
-    ) -> Result<Option<PresentedFrame>, PatchApplyError> {
-        self.engine.apply_patch(patch, now_s)
+    ) -> Result<Option<Arc<PresentedFrame>>, PatchApplyError> {
+        self.engine.apply_patch(patch, now_s, true)
+    }
+
+    /// Applies a burst of incremental patches and emits **one** coalesced [`PresentedFrame`] at
+    /// the final patch timestamp.
+    pub fn apply_patch_batch(
+        &mut self,
+        patches: impl IntoIterator<Item = (ScenePatch, f64)>,
+    ) -> Result<Option<Arc<PresentedFrame>>, PatchApplyError> {
+        let mut last_t: Option<f64> = None;
+        for (patch, t) in patches {
+            let _ = self.engine.apply_patch(patch, t, false)?;
+            last_t = Some(t);
+        }
+        Ok(last_t.and_then(|t| self.engine.flush_deferred_frame(t)))
     }
 
     /// Emits a single tick frame if an animation or scroll momentum tick is due at `now_s`.
-    pub fn step_if_due(&mut self, now_s: f64) -> Option<PresentedFrame> {
-        let (attempt, due_s) = self.engine.next_wake()?;
-        if now_s.is_finite() && now_s + 1e-9 >= due_s {
-            self.engine.tick(attempt, now_s)
-        } else {
-            None
-        }
+    pub fn step_if_due(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> {
+        self.engine.sample_at(now_s)
+    }
+
+    /// Emits a single coalesced catch-up frame at `now_s` without stepping intermediate ticks.
+    pub fn sample_at(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> {
+        self.engine.sample_at(now_s)
     }
 
     /// Advances all scheduled ticks up to `now_s`, stopping immediately with zero idle work once
     /// all motion settles.
-    pub fn advance_to(&mut self, now_s: f64) -> Vec<PresentedFrame> {
+    pub fn advance_to(&mut self, now_s: f64) -> Vec<Arc<PresentedFrame>> {
         self.engine.advance_to(now_s)
     }
 
@@ -88,17 +111,58 @@ impl InlinePresenter {
         self.engine.notify_device_lost(device_gen);
     }
 
-    /// Upgrades `frame_id` from predicted submission to host-confirmed scanout.
+    /// Supplies the host display-link target scanout timestamp for the next emitted frame.
+    pub fn set_next_target_present_s(&mut self, target_present_s: f64) {
+        self.engine.set_next_target_present_s(target_present_s);
+    }
+
+    /// Updates the predicted scanout deadline of an already-submitted frame.
+    pub fn set_frame_target_present(&mut self, frame_id: FrameId, target_present_s: f64) -> bool {
+        self.engine
+            .set_frame_target_present(frame_id, target_present_s)
+    }
+
+    /// Opt-in bridge stamping `frame_id`'s predicted scanout target from
+    /// [`crate::FrameEncoded::presents_at`] relative to monotonic `epoch`.
+    pub fn record_frame_encoded_target(
+        &mut self,
+        frame_id: FrameId,
+        encoded: &crate::FrameEncoded,
+        epoch: crate::time::Instant,
+    ) -> bool {
+        match encoded.presents_at() {
+            Some(target) => {
+                let target_s = target.saturating_duration_since(epoch).as_secs_f64();
+                self.set_frame_target_present(frame_id, target_s)
+            }
+            None => false,
+        }
+    }
+
+    /// Upgrades `frame_id` from predicted submission to host-confirmed scanout and retires GPU
+    /// resource fences for strictly older frames while keeping hit-test history intact.
     pub fn confirm_presented(&mut self, frame_id: FrameId, actual_present_s: f64) -> bool {
         self.engine.confirm_presented(frame_id, actual_present_s)
     }
 
-    /// Marks an unconfirmed submitted frame as discarded so hit-testing never selects it.
+    /// Explicitly marks an unconfirmed submitted frame as discarded so hit-testing never selects
+    /// it and immediately releases its GPU resource fences.
     pub fn mark_discarded(&mut self, frame_id: FrameId) -> bool {
         self.engine.mark_discarded(frame_id)
     }
 
+    /// Explicitly retires GPU in-flight resource fences for all frames `<= frame_id` without
+    /// evicting them from the hit-test ring.
+    pub fn retire_gpu_frame(&mut self, frame_id: FrameId) {
+        self.engine.retire_gpu_frame(frame_id);
+    }
+
     /// Opt-in bridge ingesting [`crate::FramePresented`] feedback relative to monotonic `epoch`.
+    ///
+    /// When `presented.presented_at()` is `None`, the frame remains [`FrameStatus::Submitted`]
+    /// rather than being marked discarded, because swap-chain APIs (such as DXGI) can omit
+    /// overwritten timestamps on frames that actually displayed. Call [`Self::mark_discarded`]
+    /// only on an explicit compositor discard event.
     pub fn record_platform_present(
         &mut self,
         frame_id: FrameId,
@@ -110,8 +174,13 @@ impl InlinePresenter {
                 let actual_s = actual.saturating_duration_since(epoch).as_secs_f64();
                 self.confirm_presented(frame_id, actual_s)
             }
-            None => self.mark_discarded(frame_id),
+            None => false,
         }
+    }
+
+    /// Records a host-reported GPU execution duration in milliseconds.
+    pub fn record_gpu_ms(&mut self, gpu_ms: f64) {
+        self.engine.record_gpu_ms(gpu_ms);
     }
 
     /// Resolves a pointer query against the exact [`PresentedFrame`] shown at `query.event_time_s`.
@@ -136,13 +205,23 @@ impl InlinePresenter {
     }
 
     #[inline]
-    pub fn latest_frame(&self) -> Option<&PresentedFrame> {
-        self.engine.history().latest()
+    pub fn latest_frame(&self) -> Option<Arc<PresentedFrame>> {
+        self.engine.history().latest().cloned()
     }
 
     #[inline]
-    pub fn frame(&self, frame_id: FrameId) -> Option<&PresentedFrame> {
-        self.engine.history().get(frame_id)
+    pub fn frame(&self, frame_id: FrameId) -> Option<Arc<PresentedFrame>> {
+        self.engine.history().get(frame_id).cloned()
+    }
+
+    #[inline]
+    pub fn frame_status(&self, frame_id: FrameId) -> Option<FrameStatus> {
+        self.engine.history().status_of(frame_id)
+    }
+
+    #[inline]
+    pub fn frame_timing(&self, frame_id: FrameId) -> Option<FrameTiming> {
+        self.engine.history().timing_of(frame_id)
     }
 
     #[inline]

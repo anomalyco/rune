@@ -16,9 +16,11 @@
 //! - Isolated group opacity ([`CompositingMode::IsolatedGroup`]) — never naive child-alpha multiply.
 //! - Axis-aligned rectangular clips and incremental old+new ink damage calculation.
 //! - Committed scroll momentum strictly clamped to the contiguous [`PopulatedRange`], with
-//!   cumulative delta reconciliation ([`ScrollCommitCorrection`]) preventing double-applied deltas.
-//! - Exact [`PresentedFrame`] hit-testing over a bounded history ring (distinguishing confirmed vs
-//!   predicted timestamps, rejecting discarded frames and stale target generations, never
+//!   epoch-fenced cumulative delta reconciliation ([`ScrollCommitCorrection`]) preventing
+//!   double-applied deltas.
+//! - Exact [`PresentedFrame`] hit-testing over a bounded `Arc<PresentedFrame>` history ring
+//!   (distinguishing confirmed vs predicted scanout deadlines, bounding stale-confirmation lag,
+//!   rejecting explicitly discarded or future frames and stale target generations, never
 //!   extrapolating press/release, and clamping extrapolation to already-captured continuous gestures).
 //!
 //! Excluded in Phase 1 (gracefully rejected via [`FallbackReason`] back to the standard paint path):
@@ -27,28 +29,37 @@
 //! GPU indirect draws, Metal ICBs, and existing paint-cache retirement are intentionally out of
 //! scope for Phase 1.
 
+#![forbid(unsafe_code)]
+
 mod engine;
+mod feedback;
 mod frame;
 mod geom;
 mod hit;
 mod inline;
+mod layer;
 mod machine;
 mod motion;
 mod patch;
+mod query;
 mod registry;
 mod scene;
 #[cfg(not(target_arch = "wasm32"))]
 mod threaded;
 mod types;
+#[cfg(not(target_arch = "wasm32"))]
+mod worker;
 
 #[cfg(test)]
 mod executor_tests;
 #[cfg(test)]
 mod hit_tests;
 #[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
 mod scene_tests;
 
-pub use engine::PresenterFeedback;
+pub use feedback::PresenterFeedback;
 pub use frame::DamageReason;
 pub use frame::DamageRect;
 pub use frame::FrameStatus;
@@ -63,14 +74,6 @@ pub use geom::ClampedEdges;
 pub use geom::PopulatedRange;
 pub use geom::PrefetchHint;
 pub use geom::PresentRect;
-pub use hit::CapturedGesture;
-pub use hit::HitOutcome;
-pub use hit::HitQuery;
-pub use hit::HitRejectReason;
-pub use hit::HitResult;
-pub use hit::HitStalenessPolicy;
-pub use hit::HitTimestampTrust;
-pub use hit::PointerQueryKind;
 pub use hit::PresentedFrameRing;
 pub use inline::InlinePresenter;
 pub use machine::PresentEffect;
@@ -89,6 +92,14 @@ pub use patch::ScrollCommitMode;
 pub use patch::ScrollReport;
 pub use patch::SnapshotReason;
 pub use patch::StructuralOp;
+pub use query::CapturedGesture;
+pub use query::HitOutcome;
+pub use query::HitQuery;
+pub use query::HitRejectReason;
+pub use query::HitResult;
+pub use query::HitStalenessPolicy;
+pub use query::HitTimestampTrust;
+pub use query::PointerQueryKind;
 pub use registry::FenceTracker;
 pub use registry::TargetRegistry;
 pub use scene::CommittedScene;
@@ -104,7 +115,9 @@ pub use types::CompositingMode;
 pub use types::DEFAULT_CHANNEL_CAPACITY;
 pub use types::DEFAULT_HISTORY_CAPACITY;
 pub use types::DEFAULT_MAX_CATCHUP_TICKS;
+pub use types::DEFAULT_MAX_CONFIRM_LAG_S;
 pub use types::DEFAULT_MAX_EXTRAPOLATION_S;
+pub use types::DEFAULT_MAX_IN_FLIGHT_GPU_FRAMES;
 pub use types::DeviceGeneration;
 pub use types::FallbackReason;
 pub use types::FrameId;

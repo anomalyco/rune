@@ -5,10 +5,10 @@ use rune_motion::Vec2;
 
 use super::geom::{ClampedEdges, PopulatedRange, PrefetchHint, PresentRect};
 use super::types::{
-    CompositingMode, DEFAULT_CHANNEL_CAPACITY, DEFAULT_HISTORY_CAPACITY,
-    DEFAULT_MAX_CATCHUP_TICKS, DEFAULT_MAX_EXTRAPOLATION_S, DeviceGeneration, FrameId,
-    HARD_MAX_EXTRAPOLATION_S, MAX_HISTORY_CAPACITY, ResourceFence, RetainedLayerId,
-    SceneGeneration, SnapPolicy, SurfaceGeneration, TargetGeneration, TargetId,
+    CompositingMode, DEFAULT_CHANNEL_CAPACITY, DEFAULT_HISTORY_CAPACITY, DEFAULT_MAX_CATCHUP_TICKS,
+    DEFAULT_MAX_CONFIRM_LAG_S, DEFAULT_MAX_EXTRAPOLATION_S, DEFAULT_MAX_IN_FLIGHT_GPU_FRAMES,
+    DeviceGeneration, FrameId, HARD_MAX_EXTRAPOLATION_S, MAX_HISTORY_CAPACITY, ResourceFence,
+    RetainedLayerId, SceneGeneration, SnapPolicy, SurfaceGeneration, TargetGeneration, TargetId,
 };
 
 /// Number of recent timing samples kept inside [`PresentCadenceStats`] for p50/p99 reporting.
@@ -18,6 +18,8 @@ const STAT_WINDOW: usize = 128;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayerSample {
     pub id: RetainedLayerId,
+    /// Optional opaque host content identifier for pairing retained GPU textures/draw lists.
+    pub content_id: Option<u64>,
     pub local_bounds: PresentRect,
     pub clip_rect: PresentRect,
     pub screen_bounds: PresentRect,
@@ -27,6 +29,8 @@ pub struct LayerSample {
     pub snapped_translation: Vec2,
     pub translation_velocity: Vec2,
     pub scroll_offset: Vec2,
+    /// Device-scale snapped scroll offset used for content origin and hit-test alignment.
+    pub snapped_scroll_offset: Vec2,
     pub scroll_velocity: Vec2,
     pub compositing: CompositingMode,
     pub opacity: f32,
@@ -78,6 +82,7 @@ pub enum DamageReason {
     LayerMoved,
     LayerOpacityChanged,
     LayerScrolled,
+    LayerContentChanged,
     LayerReordered,
     LayerRemoved,
     FullReset,
@@ -101,6 +106,8 @@ pub enum TimestampKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameTiming {
     pub sample_time_s: f64,
+    /// Predicted scanout target timestamp (defaults to `sample_time_s + present_lead_s` unless
+    /// overridden by host feedback such as `FrameEncoded::presents_at()`).
     pub target_present_s: f64,
     pub confirmed_present_s: Option<f64>,
     pub kind: TimestampKind,
@@ -121,7 +128,7 @@ pub enum FrameStatus {
     Submitted,
     /// Host compositor or display API confirmed actual scanout.
     Confirmed,
-    /// Host compositor discarded or skipped this commit; never eligible for hit-testing.
+    /// Host compositor explicitly discarded or skipped this commit; never eligible for hit-testing.
     Discarded,
 }
 
@@ -144,7 +151,7 @@ pub struct PresentedFrame {
     pub damage: Vec<DamageRect>,
     /// Velocity-projected refill advisories for scrollable layers approaching their edge.
     pub prefetch_hints: Vec<PrefetchHint>,
-    /// Resource lifetime tokens pinned while this frame remains retained.
+    /// Resource lifetime tokens referenced by GPU work for this frame.
     pub resource_fences: Vec<ResourceFence>,
     /// `true` when at least one layer still has active spring motion or unclamped scroll momentum.
     pub has_active_motion: bool,
@@ -196,7 +203,11 @@ struct SampleWindow {
 
 impl Default for SampleWindow {
     fn default() -> Self {
-        Self { buf: [0.0; STAT_WINDOW], len: 0, head: 0 }
+        Self {
+            buf: [0.0; STAT_WINDOW],
+            len: 0,
+            head: 0,
+        }
     }
 }
 
@@ -220,13 +231,17 @@ impl SampleWindow {
         sorted[..self.len].copy_from_slice(&self.buf[..self.len]);
         let slice = &mut sorted[..self.len];
         slice.sort_by(f64::total_cmp);
-        let q = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
+        let q = if p.is_finite() {
+            p.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let idx = (((self.len - 1) as f64) * q).round() as usize;
         Some(slice[idx.min(self.len - 1)])
     }
 }
 
-/// Cadence, damage, fallback, and timing telemetry reported by a presenter.
+/// Cadence, damage, fallback, and CPU/GPU timing telemetry reported by a presenter.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PresentCadenceStats {
     pub submitted_frames: u64,
@@ -243,6 +258,7 @@ pub struct PresentCadenceStats {
     pub last_dirty_area: f32,
     pub last_sample_time_s: Option<f64>,
     cpu_ms: SampleWindow,
+    gpu_ms: SampleWindow,
     interval_ms: SampleWindow,
 }
 
@@ -267,12 +283,25 @@ impl PresentCadenceStats {
         }
     }
 
+    /// Records a host-reported GPU execution duration in milliseconds for p50/p99 reporting.
+    pub fn record_gpu_ms(&mut self, gpu_ms: f64) {
+        self.gpu_ms.push(gpu_ms);
+    }
+
     pub fn cpu_p50_ms(&self) -> Option<f64> {
         self.cpu_ms.percentile(0.50)
     }
 
     pub fn cpu_p99_ms(&self) -> Option<f64> {
         self.cpu_ms.percentile(0.99)
+    }
+
+    pub fn gpu_p50_ms(&self) -> Option<f64> {
+        self.gpu_ms.percentile(0.50)
+    }
+
+    pub fn gpu_p99_ms(&self) -> Option<f64> {
+        self.gpu_ms.percentile(0.99)
     }
 
     pub fn interval_p50_ms(&self) -> Option<f64> {
@@ -290,13 +319,22 @@ impl PresentCadenceStats {
 pub struct PresenterConfig {
     /// Display refresh interval in seconds (defaults to 1/120 s).
     pub frame_interval_s: f64,
+    /// Default predicted lead from `sample_time_s` to `target_present_s` when no explicit host
+    /// scanout deadline is supplied (`None` defaults to `frame_interval_s`).
+    pub present_lead_s: Option<f64>,
     /// Number of recent [`PresentedFrame`]s kept for exact pointer hit-testing (clamped `1..=64`).
     pub history_capacity: usize,
+    /// Maximum time (seconds) to prefer an older `Confirmed` frame when a newer `Submitted` frame
+    /// is already at or past its predicted scanout deadline without being discarded.
+    pub max_confirm_lag_s: f64,
+    /// Maximum unconfirmed GPU frames whose [`ResourceFence`] tokens stay pinned simultaneously.
+    /// Decoupled from `history_capacity` so idle hit-test history never pins removed GPU textures.
+    pub max_in_flight_gpu_frames: usize,
     /// Maximum extrapolation window (seconds) for captured continuous gestures (clamped `<= 0.032`).
     pub max_extrapolation_s: f64,
     /// Velocity lookahead horizon (seconds) for scroll [`PrefetchHint`]s.
     pub prefetch_refill_s: f32,
-    /// Device-scale translation snapping rule.
+    /// Device-scale translation and settled-scroll snapping rule.
     pub snap_policy: SnapPolicy,
     /// Maximum incremental `ScenePatch` messages buffered before requesting a full snapshot.
     pub channel_capacity: usize,
@@ -308,7 +346,10 @@ impl Default for PresenterConfig {
     fn default() -> Self {
         Self {
             frame_interval_s: 1.0 / 120.0,
+            present_lead_s: None,
             history_capacity: DEFAULT_HISTORY_CAPACITY,
+            max_confirm_lag_s: DEFAULT_MAX_CONFIRM_LAG_S,
+            max_in_flight_gpu_frames: DEFAULT_MAX_IN_FLIGHT_GPU_FRAMES,
             max_extrapolation_s: DEFAULT_MAX_EXTRAPOLATION_S,
             prefetch_refill_s: 0.050,
             snap_policy: SnapPolicy::WholeDevicePixelWhenSettled,
@@ -327,8 +368,32 @@ impl PresenterConfig {
         self
     }
 
+    /// Overrides the default predicted scanout lead (`target_present_s - sample_time_s`).
+    pub fn with_present_lead_s(mut self, seconds: f64) -> Self {
+        self.present_lead_s = Some(if seconds.is_finite() {
+            seconds.clamp(0.0, 1.0)
+        } else {
+            0.0
+        });
+        self
+    }
+
     pub fn with_history_capacity(mut self, capacity: usize) -> Self {
         self.history_capacity = capacity.clamp(1, MAX_HISTORY_CAPACITY);
+        self
+    }
+
+    pub fn with_max_confirm_lag_s(mut self, seconds: f64) -> Self {
+        self.max_confirm_lag_s = if seconds.is_finite() {
+            seconds.clamp(0.0, 5.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    pub fn with_max_in_flight_gpu_frames(mut self, count: usize) -> Self {
+        self.max_in_flight_gpu_frames = count.clamp(1, MAX_HISTORY_CAPACITY);
         self
     }
 
@@ -342,7 +407,11 @@ impl PresenterConfig {
     }
 
     pub fn with_prefetch_refill_s(mut self, seconds: f32) -> Self {
-        self.prefetch_refill_s = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
+        self.prefetch_refill_s = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            0.0
+        };
         self
     }
 
@@ -371,14 +440,37 @@ impl PresenterConfig {
     }
 
     #[inline]
+    pub(crate) fn safe_present_lead_s(&self) -> f64 {
+        match self.present_lead_s {
+            Some(lead) if lead.is_finite() => lead.clamp(0.0, 1.0),
+            _ => self.safe_interval_s(),
+        }
+    }
+
+    #[inline]
     pub(crate) fn safe_history_capacity(&self) -> usize {
         self.history_capacity.clamp(1, MAX_HISTORY_CAPACITY)
     }
 
     #[inline]
+    pub(crate) fn safe_max_confirm_lag_s(&self) -> f64 {
+        if self.max_confirm_lag_s.is_finite() {
+            self.max_confirm_lag_s.clamp(0.0, 5.0)
+        } else {
+            DEFAULT_MAX_CONFIRM_LAG_S
+        }
+    }
+
+    #[inline]
+    pub(crate) fn safe_max_in_flight_gpu_frames(&self) -> usize {
+        self.max_in_flight_gpu_frames.clamp(1, MAX_HISTORY_CAPACITY)
+    }
+
+    #[inline]
     pub(crate) fn safe_max_extrapolation_s(&self) -> f64 {
         if self.max_extrapolation_s.is_finite() {
-            self.max_extrapolation_s.clamp(0.0, HARD_MAX_EXTRAPOLATION_S)
+            self.max_extrapolation_s
+                .clamp(0.0, HARD_MAX_EXTRAPOLATION_S)
         } else {
             0.0
         }

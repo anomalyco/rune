@@ -23,6 +23,13 @@ pub const DEFAULT_CHANNEL_CAPACITY: usize = 64;
 /// Default maximum catch-up ticks processed in a single `advance_to` call.
 pub const DEFAULT_MAX_CATCHUP_TICKS: usize = 32;
 
+/// Default maximum lag (seconds) before a newer submitted frame past its predicted scanout
+/// time supersedes an older confirmed frame when no discard signal arrived.
+pub const DEFAULT_MAX_CONFIRM_LAG_S: f64 = 0.050;
+
+/// Default maximum unconfirmed GPU frames whose resource fences stay pinned simultaneously.
+pub const DEFAULT_MAX_IN_FLIGHT_GPU_FRAMES: usize = 3;
+
 /// Unique identifier for an opt-in retained 2D presentation layer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RetainedLayerId(pub u64);
@@ -118,7 +125,11 @@ pub(crate) fn clamp_finite(value: f32, lo: f32, hi: f32) -> f32 {
 /// Normalizes a display scale factor so snapping never divides by zero or NaN.
 #[inline]
 pub(crate) fn sanitize_scale(scale: f32) -> f32 {
-    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 /// Normalizes an opacity scalar into `[0.0, 1.0]`, mapping non-finite inputs to `0.0`.
@@ -130,7 +141,10 @@ pub(crate) fn sanitize_opacity(opacity: f32) -> f32 {
 /// Replaces non-finite vector components with `0.0`.
 #[inline]
 pub(crate) fn sanitize_vec2(v: Vec2) -> Vec2 {
-    Vec2::new(if v.x.is_finite() { v.x } else { 0.0 }, if v.y.is_finite() { v.y } else { 0.0 })
+    Vec2::new(
+        if v.x.is_finite() { v.x } else { 0.0 },
+        if v.y.is_finite() { v.y } else { 0.0 },
+    )
 }
 
 /// Explicit Phase 1 exclusions that must route back to the standard paint path instead of
@@ -273,19 +287,23 @@ pub fn composite_isolated_premul(
     }
     let mut group = [0.0f32; 4];
     for child in children_premul {
-        let inv_a = 1.0 - clamp_finite(child[3], 0.0, 1.0);
+        // Clamp alpha into [0, 1] while keeping premultiplied RGB unclamped for HDR linear inputs.
+        let ca = clamp_finite(child[3], 0.0, 1.0);
+        let inv_a = 1.0 - ca;
         group[0] = child[0] + group[0] * inv_a;
         group[1] = child[1] + group[1] * inv_a;
         group[2] = child[2] + group[2] * inv_a;
-        group[3] = child[3] + group[3] * inv_a;
+        group[3] = ca + group[3] * inv_a;
     }
     let scaled = [group[0] * g, group[1] * g, group[2] * g, group[3] * g];
-    let inv_ga = 1.0 - clamp_finite(scaled[3], 0.0, 1.0);
+    let ga = clamp_finite(scaled[3], 0.0, 1.0);
+    let inv_ga = 1.0 - ga;
+    let ba = clamp_finite(backdrop[3], 0.0, 1.0);
     [
         scaled[0] + backdrop[0] * inv_ga,
         scaled[1] + backdrop[1] * inv_ga,
         scaled[2] + backdrop[2] * inv_ga,
-        scaled[3] + backdrop[3] * inv_ga,
+        ga + ba * inv_ga,
     ]
 }
 
@@ -311,9 +329,10 @@ impl SnapPolicy {
             Self::WholeDevicePixelWhenSettled if !moving => {
                 Vec2::new((v.x * s).round() / s, (v.y * s).round() / s)
             }
-            Self::WholeDevicePixelWhenSettled | Self::SubpixelSixtyFourth => {
-                Vec2::new(rune_motion::snap::grid(v.x, s), rune_motion::snap::grid(v.y, s))
-            }
+            Self::WholeDevicePixelWhenSettled | Self::SubpixelSixtyFourth => Vec2::new(
+                rune_motion::snap::grid(v.x, s),
+                rune_motion::snap::grid(v.y, s),
+            ),
             Self::Unsnapped => v,
         }
     }
@@ -361,6 +380,9 @@ pub struct ScrollConfig {
     pub populated: PopulatedRange,
     pub initial_offset: Vec2,
     pub decay: Decay,
+    /// When `true`, snapshot recovery discards prior momentum and starts a fresh scroll epoch
+    /// even if `(layer_id, generation)` matches.
+    pub reset_on_snapshot: bool,
 }
 
 impl ScrollConfig {
@@ -371,6 +393,7 @@ impl ScrollConfig {
             populated,
             initial_offset: Vec2::new(populated.min_x, initial_y),
             decay: Decay::IOS_NORMAL,
+            reset_on_snapshot: false,
         }
     }
 
@@ -379,12 +402,20 @@ impl ScrollConfig {
         self.decay = decay;
         self
     }
+
+    #[inline]
+    pub const fn with_reset_on_snapshot(mut self, reset: bool) -> Self {
+        self.reset_on_snapshot = reset;
+        self
+    }
 }
 
 /// Committed description of a Phase 1 opt-in retained 2D subtree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RetainedLayerDesc {
     pub id: RetainedLayerId,
+    /// Optional opaque host content identifier preserved on [`crate::present::LayerSample`].
+    pub content_id: Option<u64>,
     pub generation: TargetGeneration,
     /// Fixed layout box in window points before translation.
     pub local_bounds: PresentRect,
@@ -415,6 +446,7 @@ impl RetainedLayerDesc {
     ) -> Self {
         Self {
             id,
+            content_id: None,
             generation,
             local_bounds,
             clip_rect,
@@ -427,6 +459,11 @@ impl RetainedLayerDesc {
             resource_fences: Vec::new(),
             traits: LayerTraits::SUPPORTED_2D,
         }
+    }
+
+    pub const fn with_content_id(mut self, content_id: u64) -> Self {
+        self.content_id = Some(content_id);
+        self
     }
 
     pub fn with_translation(mut self, translation: Vec2) -> Self {

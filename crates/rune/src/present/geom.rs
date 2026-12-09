@@ -14,7 +14,12 @@ pub struct PresentRect {
 }
 
 impl PresentRect {
-    pub const ZERO: Self = Self { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    };
 
     /// Creates a rectangle with non-negative sanitized dimensions.
     #[inline]
@@ -34,7 +39,12 @@ impl PresentRect {
         let t = if top.is_finite() { top } else { 0.0 };
         let r = if right.is_finite() { right.max(l) } else { l };
         let b = if bottom.is_finite() { bottom.max(t) } else { t };
-        Self { x: l, y: t, w: r - l, h: b - t }
+        Self {
+            x: l,
+            y: t,
+            w: r - l,
+            h: b - t,
+        }
     }
 
     #[inline]
@@ -74,7 +84,11 @@ impl PresentRect {
 
     #[inline]
     pub fn area(self) -> f32 {
-        if self.is_empty() { 0.0 } else { self.w * self.h }
+        if self.is_empty() {
+            0.0
+        } else {
+            self.w * self.h
+        }
     }
 
     /// Half-open point containment `[x, right) × [y, bottom)`.
@@ -92,7 +106,12 @@ impl PresentRect {
     #[inline]
     pub fn translated(self, delta: Vec2) -> Self {
         let d = sanitize_vec2(delta);
-        Self { x: self.x + d.x, y: self.y + d.y, w: self.w, h: self.h }
+        Self {
+            x: self.x + d.x,
+            y: self.y + d.y,
+            w: self.w,
+            h: self.h,
+        }
     }
 
     /// Exact intersection of two axis-aligned rectangles, or `None` when empty.
@@ -108,7 +127,12 @@ impl PresentRect {
         if x1 <= x0 || y1 <= y0 {
             None
         } else {
-            Some(Self { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+            Some(Self {
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            })
         }
     }
 
@@ -125,7 +149,12 @@ impl PresentRect {
         let y0 = self.y.min(other.y);
         let x1 = self.right().max(other.right());
         let y1 = self.bottom().max(other.bottom());
-        Self { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+        Self {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }
     }
 
     /// Two-edge 1/64 device-pixel snapping matching `rune_motion::snap::snap_rect`.
@@ -219,7 +248,12 @@ impl PopulatedRange {
         let x1 = if max_x.is_finite() { max_x.max(x0) } else { x0 };
         let y0 = if min_y.is_finite() { min_y } else { 0.0 };
         let y1 = if max_y.is_finite() { max_y.max(y0) } else { y0 };
-        Self { min_x: x0, max_x: x1, min_y: y0, max_y: y1 }
+        Self {
+            min_x: x0,
+            max_x: x1,
+            min_y: y0,
+            max_y: y1,
+        }
     }
 
     /// Convenience constructor for a vertically scrolled list with fixed horizontal origin `0`.
@@ -237,13 +271,40 @@ impl PopulatedRange {
     /// Valid `(min_offset, max_offset)` scroll bounds for `viewport` size.
     #[inline]
     pub fn offset_bounds(self, viewport: Vec2) -> (Vec2, Vec2) {
-        let vw = if viewport.x.is_finite() { viewport.x.max(0.0) } else { 0.0 };
-        let vh = if viewport.y.is_finite() { viewport.y.max(0.0) } else { 0.0 };
-        let x0 = if self.min_x.is_finite() { self.min_x } else { 0.0 };
-        let x1 = if self.max_x.is_finite() { self.max_x.max(x0) } else { x0 };
-        let y0 = if self.min_y.is_finite() { self.min_y } else { 0.0 };
-        let y1 = if self.max_y.is_finite() { self.max_y.max(y0) } else { y0 };
-        (Vec2::new(x0, y0), Vec2::new((x1 - vw).max(x0), (y1 - vh).max(y0)))
+        let vw = if viewport.x.is_finite() {
+            viewport.x.max(0.0)
+        } else {
+            0.0
+        };
+        let vh = if viewport.y.is_finite() {
+            viewport.y.max(0.0)
+        } else {
+            0.0
+        };
+        let x0 = if self.min_x.is_finite() {
+            self.min_x
+        } else {
+            0.0
+        };
+        let x1 = if self.max_x.is_finite() {
+            self.max_x.max(x0)
+        } else {
+            x0
+        };
+        let y0 = if self.min_y.is_finite() {
+            self.min_y
+        } else {
+            0.0
+        };
+        let y1 = if self.max_y.is_finite() {
+            self.max_y.max(y0)
+        } else {
+            y0
+        };
+        (
+            Vec2::new(x0, y0),
+            Vec2::new((x1 - vw).max(x0), (y1 - vh).max(y0)),
+        )
     }
 
     /// Clamps `offset` strictly within the contiguous populated scroll bounds for `viewport`.
@@ -303,16 +364,26 @@ impl PopulatedRange {
         if vel.x.abs() < 1.0 && vel.y.abs() < 1.0 {
             return None;
         }
-        let vw = if viewport.x.is_finite() { viewport.x.max(0.0) } else { 0.0 };
-        let vh = if viewport.y.is_finite() { viewport.y.max(0.0) } else { 0.0 };
+        let vw = if viewport.x.is_finite() {
+            viewport.x.max(0.0)
+        } else {
+            0.0
+        };
+        let vh = if viewport.y.is_finite() {
+            viewport.y.max(0.0)
+        } else {
+            0.0
+        };
         let proj_x = offset.x + vel.x * refill_horizon_s;
         let proj_y = offset.y + vel.y * refill_horizon_s;
         let want_min_x = self.min_x.min(proj_x);
         let want_max_x = self.max_x.max(proj_x + vw);
         let want_min_y = self.min_y.min(proj_y);
         let want_max_y = self.max_y.max(proj_y + vh);
-        let needs_x = (vel.x < 0.0 && proj_x < self.min_x) || (vel.x > 0.0 && proj_x + vw > self.max_x);
-        let needs_y = (vel.y < 0.0 && proj_y < self.min_y) || (vel.y > 0.0 && proj_y + vh > self.max_y);
+        let needs_x =
+            (vel.x < 0.0 && proj_x < self.min_x) || (vel.x > 0.0 && proj_x + vw > self.max_x);
+        let needs_y =
+            (vel.y < 0.0 && proj_y < self.min_y) || (vel.y > 0.0 && proj_y + vh > self.max_y);
         if needs_x || needs_y {
             Some(PrefetchHint {
                 layer,
@@ -338,4 +409,3 @@ pub struct PrefetchHint {
     pub desired_max_y: f32,
     pub velocity: Vec2,
 }
-

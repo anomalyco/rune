@@ -4,7 +4,7 @@
 
 use rustc_hash::FxHashMap;
 
-use super::hit::HitRejectReason;
+use super::query::HitRejectReason;
 use super::types::{HitRegion, ResourceFence, RetainedLayerId, TargetGeneration, TargetId};
 
 /// Deduplicates resource fence slices into a compact sorted `Vec`.
@@ -92,9 +92,11 @@ impl TargetRegistry {
     ) -> Result<(), HitRejectReason> {
         match self.live_layers.get(&layer) {
             Some(&current) if current == expected => Ok(()),
-            Some(&current) => {
-                Err(HitRejectReason::StaleLayerGeneration { layer, expected, current })
-            }
+            Some(&current) => Err(HitRejectReason::StaleLayerGeneration {
+                layer,
+                expected,
+                current,
+            }),
             None => Err(HitRejectReason::LayerRemoved { layer, expected }),
         }
     }
@@ -106,9 +108,11 @@ impl TargetRegistry {
     ) -> Result<(), HitRejectReason> {
         match self.live_targets.get(&target) {
             Some(&current) if current == expected => Ok(()),
-            Some(&current) => {
-                Err(HitRejectReason::StaleTargetGeneration { target, expected, current })
-            }
+            Some(&current) => Err(HitRejectReason::StaleTargetGeneration {
+                target,
+                expected,
+                current,
+            }),
             None => Err(HitRejectReason::TargetRemoved { target, expected }),
         }
     }

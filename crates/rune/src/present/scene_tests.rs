@@ -5,18 +5,27 @@ use crate::machine::Seq;
 use super::*;
 
 #[test]
-fn isolated_group_opacity_never_bleeds_overlapping_children() {
+fn isolated_group_opacity_never_bleeds_overlapping_children_and_preserves_hdr() {
     // Opaque red behind opaque blue inside a 0.5-opacity group over transparent black.
     let red = [1.0, 0.0, 0.0, 1.0];
     let blue = [0.0, 0.0, 1.0, 1.0];
     let isolated = composite_isolated_premul([0.0; 4], &[red, blue], 0.5);
-    assert!((isolated[0] - 0.0).abs() < 1e-6, "red must not leak through opaque blue");
+    assert!(
+        (isolated[0] - 0.0).abs() < 1e-6,
+        "red must not leak through opaque blue"
+    );
     assert!((isolated[2] - 0.5).abs() < 1e-6);
     assert!((isolated[3] - 0.5).abs() < 1e-6);
 
     // Contrast against naive child-alpha multiply, which wrongly leaks red = 0.25 and alpha = 0.75.
     let naive_r: f32 = 0.0 + 0.5 * (1.0 - 0.5);
     assert!((naive_r - 0.25).abs() < 1e-6);
+
+    // HDR RGB (> 1.0) remains unclamped while out-of-range alpha clamps into [0, 1].
+    let hdr = composite_isolated_premul([0.0; 4], &[[4.0, 2.0, 0.0, 1.5]], 0.5);
+    assert!((hdr[0] - 2.0).abs() < 1e-6);
+    assert!((hdr[1] - 1.0).abs() < 1e-6);
+    assert!((hdr[3] - 0.5).abs() < 1e-6);
 
     let vp = PresentRect::new(0.0, 0.0, 300.0, 300.0);
     let mut presenter = InlinePresenter::new(PresenterConfig::default(), vp, 1.0);
@@ -26,6 +35,7 @@ fn isolated_group_opacity_never_bleeds_overlapping_children() {
         PresentRect::new(10.0, 10.0, 100.0, 100.0),
         vp,
     )
+    .with_content_id(42)
     .with_opacity(0.5);
     let f = presenter
         .apply_snapshot(
@@ -42,7 +52,11 @@ fn isolated_group_opacity_never_bleeds_overlapping_children() {
         )
         .unwrap();
     let sample = f.layer(RetainedLayerId(1)).unwrap();
-    assert_eq!(sample.compositing, CompositingMode::IsolatedGroup { group_opacity: 0.5 });
+    assert_eq!(sample.content_id, Some(42));
+    assert_eq!(
+        sample.compositing,
+        CompositingMode::IsolatedGroup { group_opacity: 0.5 }
+    );
     assert_eq!(sample.child_opacity_scale(), 1.0);
     assert!(sample.requires_isolation_target());
 }
@@ -51,7 +65,9 @@ fn isolated_group_opacity_never_bleeds_overlapping_children() {
 fn spring_retarget_preserves_position_and_velocity_and_damage_clears_old_ink() {
     let vp = PresentRect::new(0.0, 0.0, 1000.0, 400.0);
     let mut presenter = InlinePresenter::new(
-        PresenterConfig::default().with_refresh_hz(120.0).with_snap_policy(SnapPolicy::Unsnapped),
+        PresenterConfig::default()
+            .with_refresh_hz(120.0)
+            .with_snap_policy(SnapPolicy::Unsnapped),
         vp,
         1.0,
     );
@@ -80,56 +96,87 @@ fn spring_retarget_preserves_position_and_velocity_and_damage_clears_old_ink() {
 
     // Move rightward with a smooth spring.
     let sp = Spring::new(0.5, 0.0);
-    let p1 = ScenePatch::new(1, SceneGeneration(2), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::SetTranslation {
-            id: RetainedLayerId(1),
-            target: Vec2::new(400.0, 0.0),
-            spring: Some(sp),
-        });
+    let p1 = ScenePatch::new(
+        1,
+        SceneGeneration(2),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::SetTranslation {
+        id: RetainedLayerId(1),
+        target: Vec2::new(400.0, 0.0),
+        spring: Some(sp),
+    });
     let _ = presenter.apply_patch(p1, 0.0).unwrap();
     let mid_frames = presenter.advance_to(0.10);
-    let before = mid_frames.last().unwrap().layer(RetainedLayerId(1)).unwrap();
+    let before = mid_frames
+        .last()
+        .unwrap()
+        .layer(RetainedLayerId(1))
+        .unwrap();
     let t_mid = mid_frames.last().unwrap().timing.sample_time_s;
     assert!(before.translation.x > 50.0 && before.translation.x < 350.0);
     assert!(before.translation_velocity.x > 100.0);
 
     // Retarget back toward 0.0 mid-motion: position and velocity must stay continuous at `t_mid`.
-    let p2 = ScenePatch::new(2, SceneGeneration(3), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::SetTranslation {
-            id: RetainedLayerId(1),
-            target: Vec2::new(0.0, 0.0),
-            spring: Some(sp),
-        });
+    let p2 = ScenePatch::new(
+        2,
+        SceneGeneration(3),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::SetTranslation {
+        id: RetainedLayerId(1),
+        target: Vec2::new(0.0, 0.0),
+        spring: Some(sp),
+    });
     let f_retarget = presenter.apply_patch(p2, t_mid).unwrap().unwrap();
     let after = f_retarget.layer(RetainedLayerId(1)).unwrap();
     assert!((after.translation.x - before.translation.x).abs() < 1e-3);
     assert!((after.translation_velocity.x - before.translation_velocity.x).abs() < 1e-2);
 
     // Disjoint jump emits two separate damage rects (old uncovered ink + new ink), not full screen.
-    let p3 = ScenePatch::new(3, SceneGeneration(4), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::SetTranslation {
-            id: RetainedLayerId(1),
-            target: Vec2::new(700.0, 0.0),
-            spring: None,
-        });
+    let p3 = ScenePatch::new(
+        3,
+        SceneGeneration(4),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::SetTranslation {
+        id: RetainedLayerId(1),
+        target: Vec2::new(700.0, 0.0),
+        spring: None,
+    });
     let f_jump = presenter.apply_patch(p3, t_mid + 0.01).unwrap().unwrap();
     assert_eq!(f_jump.damage.len(), 2);
     assert!(f_jump.total_damage_area() < 8_000.0);
 
     // Removing the layer emits old-ink damage so no ghost pixels remain.
-    let p4 = ScenePatch::new(4, SceneGeneration(5), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_structural(StructuralOp::Remove { id: RetainedLayerId(1) });
+    let p4 = ScenePatch::new(
+        4,
+        SceneGeneration(5),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_structural(StructuralOp::Remove {
+        id: RetainedLayerId(1),
+    });
     let f_rm = presenter.apply_patch(p4, t_mid + 0.02).unwrap().unwrap();
     assert_eq!(f_rm.damage.len(), 1);
     assert_eq!(f_rm.damage[0].reason, DamageReason::LayerRemoved);
-    assert_eq!(f_rm.damage[0].rect, PresentRect::new(700.0, 20.0, 60.0, 60.0));
+    assert_eq!(
+        f_rm.damage[0].rect,
+        PresentRect::new(700.0, 20.0, 60.0, 60.0)
+    );
 }
 
 #[test]
 fn scroll_clamps_to_populated_range_and_reconciles_without_double_apply() {
     let vp = PresentRect::new(0.0, 0.0, 400.0, 400.0);
     let mut presenter = InlinePresenter::new(
-        PresenterConfig::default().with_refresh_hz(120.0).with_prefetch_refill_s(0.050),
+        PresenterConfig::default()
+            .with_refresh_hz(120.0)
+            .with_prefetch_refill_s(0.050),
         vp,
         1.0,
     );
@@ -156,17 +203,33 @@ fn scroll_clamps_to_populated_range_and_reconciles_without_double_apply() {
             0.0,
         )
         .unwrap();
+    let r0 = presenter
+        .drain_feedback()
+        .into_iter()
+        .find_map(|fb| match fb {
+            PresenterFeedback::ScrollUpdated(r) => Some(r),
+            _ => None,
+        })
+        .expect("initial snapshot scroll layer emits initial epoch report");
+    assert_eq!(r0.scroll_epoch, 1);
+    assert!((r0.presented_offset.y - 1400.0).abs() < 1e-3);
 
     // Step 1: presenter scrolls +70 px; app reads ScrollReport R1.
-    let d1 = ScenePatch::new(1, SceneGeneration(2), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::ScrollDelta {
-            id: RetainedLayerId(1),
-            delta: Vec2::new(0.0, 70.0),
-        });
+    let d1 = ScenePatch::new(
+        1,
+        SceneGeneration(2),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::ScrollDelta {
+        id: RetainedLayerId(1),
+        delta: Vec2::new(0.0, 70.0),
+    });
     let _ = presenter.apply_patch(d1, 0.01).unwrap();
     let r1 = presenter
         .drain_feedback()
         .into_iter()
+        .rev()
         .find_map(|fb| match fb {
             PresenterFeedback::ScrollUpdated(r) => Some(r),
             _ => None,
@@ -176,19 +239,32 @@ fn scroll_clamps_to_populated_range_and_reconciles_without_double_apply() {
     assert!((r1.cumulative_presenter_delta[1] - 70.0).abs() < 1e-6);
 
     // Step 2: while app is stalled processing R1, presenter scrolls another +50 px (now 1520).
-    let d2 = ScenePatch::new(2, SceneGeneration(3), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::ScrollDelta {
-            id: RetainedLayerId(1),
-            delta: Vec2::new(0.0, 50.0),
-        });
+    let d2 = ScenePatch::new(
+        2,
+        SceneGeneration(3),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::ScrollDelta {
+        id: RetainedLayerId(1),
+        delta: Vec2::new(0.0, 50.0),
+    });
     let f_mid = presenter.apply_patch(d2, 0.02).unwrap().unwrap();
     assert!((f_mid.layer(RetainedLayerId(1)).unwrap().scroll_offset.y - 1520.0).abs() < 1e-3);
 
     // Step 3: app commits R1 (1470) PLUS a +10 px layout anchor shift => 1480.
     // Exact reconciled offset MUST be 1480 + (120 - 70) = 1530 (NOT 1480 + 120 = 1600!).
     let corr = ScrollCommitCorrection::reconcile_from(&r1, Vec2::new(0.0, 1480.0));
-    let commit = ScenePatch::new(3, SceneGeneration(4), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::ScrollCommit { id: RetainedLayerId(1), correction: corr });
+    let commit = ScenePatch::new(
+        3,
+        SceneGeneration(4),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::ScrollCommit {
+        id: RetainedLayerId(1),
+        correction: corr,
+    });
     let f_rec = presenter.apply_patch(commit, 0.03).unwrap().unwrap();
     assert!(
         (f_rec.layer(RetainedLayerId(1)).unwrap().scroll_offset.y - 1530.0).abs() < 1e-3,
@@ -197,12 +273,17 @@ fn scroll_clamps_to_populated_range_and_reconciles_without_double_apply() {
 
     // Step 4: fast upward fling (-12,000 px/s -> 600 px in 50 ms) MUST clamp strictly at min_y=1000.
     let _ = presenter.drain_feedback();
-    let fling = ScenePatch::new(4, SceneGeneration(5), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::ScrollImpulse {
-            id: RetainedLayerId(1),
-            velocity: Vec2::new(0.0, -12_000.0),
-            decay: None,
-        });
+    let fling = ScenePatch::new(
+        4,
+        SceneGeneration(5),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::ScrollImpulse {
+        id: RetainedLayerId(1),
+        velocity: Vec2::new(0.0, -12_000.0),
+        decay: None,
+    });
     let _ = presenter.apply_patch(fling, 0.04).unwrap();
     let frames = presenter.advance_to(0.20);
     let mut saw_prefetch = false;
@@ -217,34 +298,66 @@ fn scroll_clamps_to_populated_range_and_reconciles_without_double_apply() {
             saw_prefetch = true;
         }
     }
-    assert!(saw_prefetch, "fast fling near populated edge must emit a PrefetchHint");
-    let last = presenter.latest_frame().unwrap().layer(RetainedLayerId(1)).unwrap();
+    assert!(
+        saw_prefetch,
+        "fast fling near populated edge must emit a PrefetchHint"
+    );
+    let last = *presenter
+        .latest_frame()
+        .unwrap()
+        .layer(RetainedLayerId(1))
+        .unwrap();
     assert!((last.scroll_offset.y - 1000.0).abs() < 1e-3);
     assert_eq!(last.scroll_velocity.y, 0.0);
-    assert!(presenter.is_idle(), "clamped momentum must settle with zero idle wakeups");
+    assert!(
+        presenter.is_idle(),
+        "clamped momentum must settle with zero idle wakeups"
+    );
 
-    // Step 5: stale acked_seq is ignored; AuthoritativeJump overrides cleanly.
+    // Step 5: stale acked_seq is ignored; AuthoritativeJump overrides, advances epoch, and reports.
     let stale_corr = ScrollCommitCorrection {
         committed_offset: Vec2::new(0.0, 1900.0),
         acked_presenter_delta: [0.0, 0.0],
+        scroll_epoch: r1.scroll_epoch,
         acked_seq: 0,
         mode: ScrollCommitMode::Reconcile,
     };
-    let p_stale = ScenePatch::new(5, SceneGeneration(6), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::ScrollCommit {
-            id: RetainedLayerId(1),
-            correction: stale_corr,
-        });
+    let p_stale = ScenePatch::new(
+        5,
+        SceneGeneration(6),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::ScrollCommit {
+        id: RetainedLayerId(1),
+        correction: stale_corr,
+    });
     let f_stale = presenter.apply_patch(p_stale, 0.21).unwrap().unwrap();
     assert!((f_stale.layer(RetainedLayerId(1)).unwrap().scroll_offset.y - 1000.0).abs() < 1e-3);
 
-    let jump = ScenePatch::new(6, SceneGeneration(7), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::ScrollCommit {
-            id: RetainedLayerId(1),
-            correction: ScrollCommitCorrection::authoritative_jump(Vec2::new(0.0, 1750.0), r1.seq),
-        });
+    let _ = presenter.drain_feedback();
+    let jump = ScenePatch::new(
+        6,
+        SceneGeneration(7),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::ScrollCommit {
+        id: RetainedLayerId(1),
+        correction: ScrollCommitCorrection::authoritative_jump(Vec2::new(0.0, 1750.0), r1.seq),
+    });
     let f_jump = presenter.apply_patch(jump, 0.22).unwrap().unwrap();
     assert!((f_jump.layer(RetainedLayerId(1)).unwrap().scroll_offset.y - 1750.0).abs() < 1e-3);
+    let post_jump = presenter
+        .drain_feedback()
+        .into_iter()
+        .find_map(|fb| match fb {
+            PresenterFeedback::ScrollUpdated(r) => Some(r),
+            _ => None,
+        })
+        .expect("AuthoritativeJump must emit a fresh post-jump ScrollReport");
+    assert!(post_jump.scroll_epoch > r1.scroll_epoch);
+    assert_eq!(post_jump.cumulative_presenter_delta, [0.0, 0.0]);
 }
 
 #[test]
@@ -252,13 +365,41 @@ fn excludes_unsupported_phase1_traits_and_pins_composing_subtree() {
     let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
     let mut presenter = InlinePresenter::new(PresenterConfig::default(), vp, 1.0);
     let cases = [
-        (1, LayerTraits::SUPPORTED_2D.with_backdrop_blur(), FallbackReason::BackdropBlur),
-        (2, LayerTraits::SUPPORTED_2D.with_composing_ime(), FallbackReason::ComposingIme),
-        (3, LayerTraits::SUPPORTED_2D.with_external_surface(), FallbackReason::ExternalSurface),
-        (4, LayerTraits::SUPPORTED_2D.with_projective_3d(), FallbackReason::Projective3D),
-        (5, LayerTraits::SUPPORTED_2D.with_sticky_overlap(), FallbackReason::StickyOverlap),
-        (6, LayerTraits::SUPPORTED_2D.with_live_reflow(), FallbackReason::LiveReflow),
-        (7, LayerTraits::SUPPORTED_2D.with_non_rectangular_clip(), FallbackReason::NonRectangularClip),
+        (
+            1,
+            LayerTraits::SUPPORTED_2D.with_backdrop_blur(),
+            FallbackReason::BackdropBlur,
+        ),
+        (
+            2,
+            LayerTraits::SUPPORTED_2D.with_composing_ime(),
+            FallbackReason::ComposingIme,
+        ),
+        (
+            3,
+            LayerTraits::SUPPORTED_2D.with_external_surface(),
+            FallbackReason::ExternalSurface,
+        ),
+        (
+            4,
+            LayerTraits::SUPPORTED_2D.with_projective_3d(),
+            FallbackReason::Projective3D,
+        ),
+        (
+            5,
+            LayerTraits::SUPPORTED_2D.with_sticky_overlap(),
+            FallbackReason::StickyOverlap,
+        ),
+        (
+            6,
+            LayerTraits::SUPPORTED_2D.with_live_reflow(),
+            FallbackReason::LiveReflow,
+        ),
+        (
+            7,
+            LayerTraits::SUPPORTED_2D.with_non_rectangular_clip(),
+            FallbackReason::NonRectangularClip,
+        ),
     ];
     let mut layers: Vec<RetainedLayerDesc> = cases
         .iter()
@@ -279,6 +420,10 @@ fn excludes_unsupported_phase1_traits_and_pins_composing_subtree() {
             PresentRect::new(10.0, 10.0, 50.0, 50.0),
             vp,
         )
+        .with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 500.0),
+            40.0,
+        ))
         .with_pinned_for_composition(true),
     );
     let frame = presenter
@@ -310,16 +455,30 @@ fn excludes_unsupported_phase1_traits_and_pins_composing_subtree() {
     let expected: Vec<FallbackReason> = cases.iter().map(|c| c.2).collect();
     assert_eq!(fb_reasons, expected);
 
-    // Pinned layer stays frozen in place even when translation patch targets x=200.
-    let p = ScenePatch::new(1, SceneGeneration(2), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::SetTranslation {
-            id: RetainedLayerId(99),
-            target: Vec2::new(200.0, 0.0),
-            spring: Some(Spring::new(0.3, 0.0)),
-        });
+    // Pinned layer stays frozen in place for translation AND ScrollCommit.
+    let p = ScenePatch::new(
+        1,
+        SceneGeneration(2),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::SetTranslation {
+        id: RetainedLayerId(99),
+        target: Vec2::new(200.0, 0.0),
+        spring: Some(Spring::new(0.3, 0.0)),
+    })
+    .with_property(PropertyUpdate::ScrollCommit {
+        id: RetainedLayerId(99),
+        correction: ScrollCommitCorrection::authoritative_jump(Vec2::new(0.0, 200.0), 1),
+    });
     let f_pinned = presenter.apply_patch(p, 0.0).unwrap().unwrap();
-    assert_eq!(f_pinned.layer(RetainedLayerId(99)).unwrap().translation, Vec2::ZERO);
-    assert!(presenter.is_idle(), "frozen pinned layer must not burn animation wakes");
+    let s = f_pinned.layer(RetainedLayerId(99)).unwrap();
+    assert_eq!(s.translation, Vec2::ZERO);
+    assert!((s.scroll_offset.y - 40.0).abs() < 1e-3);
+    assert!(
+        presenter.is_idle(),
+        "frozen pinned layer must not burn animation wakes"
+    );
 }
 
 #[test]
@@ -336,17 +495,24 @@ fn patch_batch_coalesces_properties_without_dropping_structural_ops() {
         target: Vec2::new(25.0, 0.0),
         spring: None,
     });
-    batch.push_property(PropertyUpdate::ScrollDelta { id, delta: Vec2::new(0.0, 12.0) });
-    batch.push_property(PropertyUpdate::ScrollDelta { id, delta: Vec2::new(0.0, 18.0) });
+    batch.push_property(PropertyUpdate::ScrollDelta {
+        id,
+        delta: Vec2::new(0.0, 12.0),
+    });
+    batch.push_property(PropertyUpdate::ScrollDelta {
+        id,
+        delta: Vec2::new(0.0, 18.0),
+    });
     // Intervening AuthoritativeJump acts as a scroll barrier so subsequent delta stays after it.
     batch.push_property(PropertyUpdate::ScrollCommit {
         id,
         correction: ScrollCommitCorrection::authoritative_jump(Vec2::ZERO, 1),
     });
-    batch.push_property(PropertyUpdate::ScrollDelta { id, delta: Vec2::new(0.0, 5.0) });
-    // Structural reorder cannot be dropped or reordered past earlier ops.
+    batch.push_property(PropertyUpdate::ScrollDelta {
+        id,
+        delta: Vec2::new(0.0, 5.0),
+    });
     batch.push_structural(StructuralOp::Reorder { id, new_index: 0 });
-    // Property followed by Remove drops only the superseded pre-remove property.
     batch.push_property(PropertyUpdate::SetOpacity {
         id,
         target: 0.4,
@@ -355,7 +521,12 @@ fn patch_batch_coalesces_properties_without_dropping_structural_ops() {
     });
     batch.push_structural(StructuralOp::Remove { id });
 
-    let patch = batch.finish(1, SceneGeneration(2), SurfaceGeneration(1), DeviceGeneration(1));
+    let patch = batch.finish(
+        1,
+        SceneGeneration(2),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    );
     assert_eq!(patch.coalesced_count, 3);
     assert_eq!(
         patch.ops,
@@ -365,12 +536,18 @@ fn patch_batch_coalesces_properties_without_dropping_structural_ops() {
                 target: Vec2::new(25.0, 0.0),
                 spring: None,
             }),
-            PatchOp::Property(PropertyUpdate::ScrollDelta { id, delta: Vec2::new(0.0, 30.0) }),
+            PatchOp::Property(PropertyUpdate::ScrollDelta {
+                id,
+                delta: Vec2::new(0.0, 30.0)
+            }),
             PatchOp::Property(PropertyUpdate::ScrollCommit {
                 id,
                 correction: ScrollCommitCorrection::authoritative_jump(Vec2::ZERO, 1),
             }),
-            PatchOp::Property(PropertyUpdate::ScrollDelta { id, delta: Vec2::new(0.0, 5.0) }),
+            PatchOp::Property(PropertyUpdate::ScrollDelta {
+                id,
+                delta: Vec2::new(0.0, 5.0)
+            }),
             PatchOp::Structural(StructuralOp::Reorder { id, new_index: 0 }),
             PatchOp::Structural(StructuralOp::Remove { id }),
         ]
@@ -378,10 +555,12 @@ fn patch_batch_coalesces_properties_without_dropping_structural_ops() {
 }
 
 #[test]
-fn resource_fences_stay_pinned_until_last_referencing_frame_evicts() {
+fn resource_fences_decouple_gpu_in_flight_lifetime_from_idle_hit_history() {
     let vp = PresentRect::new(0.0, 0.0, 200.0, 200.0);
     let mut presenter = InlinePresenter::new(
-        PresenterConfig::default().with_history_capacity(2),
+        PresenterConfig::default()
+            .with_history_capacity(16)
+            .with_max_in_flight_gpu_frames(3),
         vp,
         1.0,
     );
@@ -393,7 +572,7 @@ fn resource_fences_stay_pinned_until_last_referencing_frame_evicts() {
         vp,
     )
     .with_resource_fence(fence);
-    let _ = presenter
+    let _f1 = presenter
         .apply_snapshot(
             SceneSnapshot::new(
                 SceneGeneration(1),
@@ -409,16 +588,23 @@ fn resource_fences_stay_pinned_until_last_referencing_frame_evicts() {
         .unwrap();
     assert_eq!(presenter.active_fence_count(), 1);
 
-    // Removing the layer unpins from scene, but frame 1 in the ring still holds the fence!
-    let rm = ScenePatch::new(1, SceneGeneration(2), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_structural(StructuralOp::Remove { id: RetainedLayerId(1) });
-    let _ = presenter.apply_patch(rm, 0.01).unwrap();
+    // Removing the layer unpins from scene, while GPU frame 1 remains in flight.
+    let rm = ScenePatch::new(
+        1,
+        SceneGeneration(2),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_structural(StructuralOp::Remove {
+        id: RetainedLayerId(1),
+    });
+    let f2 = presenter.apply_patch(rm, 0.01).unwrap().unwrap();
     assert_eq!(presenter.active_fence_count(), 1);
     assert!(presenter.drain_released_fences().is_empty());
 
-    // Push frame 3 to evict frame 1 (capacity 2): fence finally releases!
-    let noop = ScenePatch::new(2, SceneGeneration(3), SurfaceGeneration(1), DeviceGeneration(1));
-    let _ = presenter.apply_patch(noop, 0.02).unwrap();
+    // Confirming f2 retires older GPU frame 1 immediately, even though f1 stays in the 16-slot ring!
+    assert!(presenter.confirm_presented(f2.frame_id, 0.02));
+    assert_eq!(presenter.history_len(), 2);
     assert_eq!(presenter.active_fence_count(), 0);
     assert_eq!(presenter.drain_released_fences(), vec![fence]);
 }
@@ -444,7 +630,6 @@ fn full_snapshot_recovery_and_stale_attempt_fencing() {
     let (live_attempt, _) = state.next_wake().unwrap();
     let stale_attempt = crate::machine::Attempt(live_attempt.0.wrapping_add(99));
 
-    // Stale timer attempt changes nothing.
     let stale_effects = step_present(
         &mut seq,
         &mut state,
@@ -459,7 +644,6 @@ fn full_snapshot_recovery_and_stale_attempt_fencing() {
     assert!(stale_effects.is_empty());
     assert!(state.is_animating());
 
-    // Sequence gap transitions to NeedsSnapshot and rejects further incremental patches.
     let vp = PresentRect::new(0.0, 0.0, 320.0, 240.0);
     let mut presenter = InlinePresenter::new(PresenterConfig::default(), vp, 2.0);
     let snap1 = SceneSnapshot::new(
@@ -473,14 +657,23 @@ fn full_snapshot_recovery_and_stale_attempt_fencing() {
     );
     let _ = presenter.apply_snapshot(snap1, 0.0).unwrap();
 
-    let gap = ScenePatch::new(5, SceneGeneration(2), SurfaceGeneration(1), DeviceGeneration(1));
+    let gap = ScenePatch::new(
+        5,
+        SceneGeneration(2),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    );
     assert_eq!(
         presenter.apply_patch(gap, 0.01),
-        Err(PatchApplyError::NeedsSnapshot(SnapshotReason::SequenceGap { expected: 1, got: 5 }))
+        Err(PatchApplyError::NeedsSnapshot(
+            SnapshotReason::SequenceGap {
+                expected: 1,
+                got: 5
+            }
+        ))
     );
     assert!(presenter.state().needs_snapshot());
 
-    // Recover with authoritative snapshot at seq 6.
     let snap2 = SceneSnapshot::new(
         SceneGeneration(2),
         SurfaceGeneration(1),
@@ -494,7 +687,6 @@ fn full_snapshot_recovery_and_stale_attempt_fencing() {
     assert!(presenter.is_idle());
     assert_eq!(presenter.stats().snapshot_recoveries, 1);
 
-    // Device loss requires newer device generation snapshot; older snapshots are rejected.
     presenter.notify_device_lost(DeviceGeneration(2));
     assert!(presenter.state().needs_snapshot());
     let stale_snap = SceneSnapshot::new(
@@ -521,7 +713,7 @@ fn full_snapshot_recovery_and_stale_attempt_fencing() {
 }
 
 #[test]
-fn device_scale_snapping_preserves_fixed_layout_size_and_reports_heap_gauge() {
+fn device_scale_snapping_preserves_fixed_layout_size_scroll_snap_and_heap_gauge() {
     let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
     let mut presenter = InlinePresenter::new(
         PresenterConfig::default().with_snap_policy(SnapPolicy::WholeDevicePixelWhenSettled),
@@ -534,7 +726,11 @@ fn device_scale_snapping_preserves_fixed_layout_size_and_reports_heap_gauge() {
         PresentRect::new(10.0, 10.0, 123.5, 45.0),
         vp,
     )
-    .with_translation(Vec2::new(1.37, 2.71));
+    .with_translation(Vec2::new(1.37, 2.71))
+    .with_scroll(ScrollConfig::vertical(
+        PopulatedRange::vertical(0.0, 400.0),
+        12.37,
+    ));
     let frame = presenter
         .apply_snapshot(
             SceneSnapshot::new(
@@ -550,61 +746,115 @@ fn device_scale_snapping_preserves_fixed_layout_size_and_reports_heap_gauge() {
         )
         .unwrap();
     let sample = frame.layer(RetainedLayerId(1)).unwrap();
-    // At 2x scale, settled whole device pixel lands on 0.5 pt increments while width/height stay fixed.
-    assert!((sample.snapped_translation.x * 2.0 - (sample.snapped_translation.x * 2.0).round()).abs() < 1e-5);
-    assert!((sample.snapped_translation.y * 2.0 - (sample.snapped_translation.y * 2.0).round()).abs() < 1e-5);
+    assert!(
+        (sample.snapped_translation.x * 2.0 - (sample.snapped_translation.x * 2.0).round()).abs()
+            < 1e-5
+    );
+    assert!(
+        (sample.snapped_translation.y * 2.0 - (sample.snapped_translation.y * 2.0).round()).abs()
+            < 1e-5
+    );
+    assert!(
+        (sample.snapped_scroll_offset.y * 2.0 - (sample.snapped_scroll_offset.y * 2.0).round())
+            .abs()
+            < 1e-5
+    );
     assert_eq!(sample.screen_bounds.w, 123.5);
     assert_eq!(sample.screen_bounds.h, 45.0);
 
     if procwatch::gauges_enabled() {
         let gauges = procwatch::gauges();
-        assert!(gauges.iter().any(|(name, bytes)| *name == "rune.present.scene" && *bytes > 0));
-        assert!(gauges.iter().any(|(name, bytes)| *name == "rune.present.history" && *bytes > 0));
+        assert!(
+            gauges
+                .iter()
+                .any(|(name, bytes)| *name == "rune.present.scene" && *bytes > 0)
+        );
+        assert!(
+            gauges
+                .iter()
+                .any(|(name, bytes)| *name == "rune.present.history" && *bytes > 0)
+        );
     }
 }
+
 #[test]
 fn property_only_patch_coalescing_preserves_structural_and_generation_barriers() {
     let id = RetainedLayerId(1);
-    let mut p1 = ScenePatch::new(1, SceneGeneration(2), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::SetTranslation {
-            id,
-            target: Vec2::new(10.0, 0.0),
-            spring: None,
-        });
-    let p2 = ScenePatch::new(2, SceneGeneration(3), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::SetTranslation {
-            id,
-            target: Vec2::new(40.0, 0.0),
-            spring: None,
-        });
+    let mut p1 = ScenePatch::new(
+        1,
+        SceneGeneration(2),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::SetTranslation {
+        id,
+        target: Vec2::new(10.0, 0.0),
+        spring: None,
+    });
+    let p2 = ScenePatch::new(
+        2,
+        SceneGeneration(3),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::SetTranslation {
+        id,
+        target: Vec2::new(40.0, 0.0),
+        spring: None,
+    });
     assert_eq!(p1.try_coalesce_property_only(p2), Ok(1));
     assert_eq!(p1.seq, 1);
     assert_eq!(p1.end_seq, 2);
     assert_eq!(p1.scene_gen, SceneGeneration(3));
     assert_eq!(p1.ops.len(), 1);
 
+    // Inverted range (end_seq < seq) rejected.
+    let mut p3_inv = ScenePatch::new(
+        3,
+        SceneGeneration(4),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    );
+    p3_inv.end_seq = 2;
+    assert!(p1.try_coalesce_property_only(p3_inv).is_err());
+
     // Structural op cannot be coalesced away.
-    let p3_struct = ScenePatch::new(3, SceneGeneration(4), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_structural(StructuralOp::Reorder { id, new_index: 0 });
+    let p3_struct = ScenePatch::new(
+        3,
+        SceneGeneration(4),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_structural(StructuralOp::Reorder { id, new_index: 0 });
     assert!(p1.try_coalesce_property_only(p3_struct).is_err());
 
     // Non-contiguous sequence rejected.
-    let p4_gap = ScenePatch::new(4, SceneGeneration(5), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::SetOpacity {
-            id,
-            target: 0.5,
-            spring: None,
-            force_isolated: None,
-        });
+    let p4_gap = ScenePatch::new(
+        4,
+        SceneGeneration(5),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::SetOpacity {
+        id,
+        target: 0.5,
+        spring: None,
+        force_isolated: None,
+    });
     assert!(p1.try_coalesce_property_only(p4_gap).is_err());
 
     // Mismatched surface generation rejected.
-    let p3_surf = ScenePatch::new(3, SceneGeneration(4), SurfaceGeneration(2), DeviceGeneration(1))
-        .with_property(PropertyUpdate::SetOpacity {
-            id,
-            target: 0.5,
-            spring: None,
-            force_isolated: None,
-        });
+    let p3_surf = ScenePatch::new(
+        3,
+        SceneGeneration(4),
+        SurfaceGeneration(2),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::SetOpacity {
+        id,
+        target: 0.5,
+        spring: None,
+        force_isolated: None,
+    });
     assert!(p1.try_coalesce_property_only(p3_surf).is_err());
 }

@@ -1,22 +1,30 @@
-//! Exact [`PresentedFrame`] hit-testing over a bounded presentation history ring.
+//! Exact [`PresentedFrame`] hit-testing over a bounded `Arc<PresentedFrame>` history ring.
 //!
 //! Hard invariants enforced here:
-//! - Prefer actually confirmed scanout timestamps over unconfirmed predicted submissions.
-//! - Never select a discarded commit.
+//! - Prefer host-confirmed scanout timestamps over unconfirmed predicted submissions, up to a
+//!   bounded confirmation lag (`max_confirm_lag_s`) so post-stall clicks do not stay pinned to a
+//!   stale pre-stall frame when no discard signal arrived.
+//! - Never select an explicitly discarded commit or a future frame (including `frame_hint`).
 //! - Never extrapolate discrete `Press`, `Release`, or `Hover` events.
-//! - Extrapolate ONLY an already-captured continuous gesture (`CapturedMove`), clamped to
-//!   `max_extrapolation_s` (`<= 0.032 s`) and clamped inside `PopulatedRange` for scroll.
+//! - Extrapolate ONLY an already-captured continuous gesture (`CapturedMove`) with non-zero
+//!   unpinned motion, clamped to `max_extrapolation_s` (`<= 0.032 s`) and clamped inside
+//!   `PopulatedRange` for scroll.
 //! - Reject stale or removed target, layer, surface, and device generations.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use rune_motion::Vec2;
 
-use super::frame::{FrameStatus, PresentedFrame, TimestampKind};
+use super::frame::{FrameStatus, FrameTiming, PresentedFrame, TimestampKind};
+use super::query::{
+    CapturedGesture, HitOutcome, HitQuery, HitRejectReason, HitResult, HitStalenessPolicy,
+    HitTimestampTrust, PointerQueryKind,
+};
 use super::registry::TargetRegistry;
 use super::types::{
-    DeviceGeneration, FrameId, HARD_MAX_EXTRAPOLATION_S, MAX_HISTORY_CAPACITY, RetainedLayerId,
-    SceneGeneration, SurfaceGeneration, TargetGeneration, TargetId,
+    DEFAULT_MAX_CONFIRM_LAG_S, DeviceGeneration, FrameId, HARD_MAX_EXTRAPOLATION_S,
+    MAX_HISTORY_CAPACITY, SurfaceGeneration,
 };
 
 static HISTORY_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.present.history");
@@ -31,7 +39,9 @@ impl Default for HistoryGauge {
 
 impl core::fmt::Debug for HistoryGauge {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("HistoryGauge").field(&self.0.bytes()).finish()
+        f.debug_tuple("HistoryGauge")
+            .field(&self.0.bytes())
+            .finish()
     }
 }
 
@@ -44,249 +54,145 @@ impl HistoryGauge {
     }
 }
 
-/// Active pointer capture describing an already-captured continuous gesture eligible for
-/// clamped extrapolation during a main-thread stall.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CapturedGesture {
-    pub target: TargetId,
-    pub target_generation: TargetGeneration,
-    pub layer: RetainedLayerId,
-    pub layer_generation: TargetGeneration,
+/// Incremental O(1) mutation mirroring the canonical ring into the native read-side mirror
+/// without deep-cloning `PresentedFrame` buffers.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub(crate) enum RingDelta {
+    Push(Arc<PresentedFrame>),
+    Confirm {
+        frame_id: FrameId,
+        actual_present_s: f64,
+    },
+    Discard {
+        frame_id: FrameId,
+    },
+    SetTargetPresent {
+        frame_id: FrameId,
+        target_present_s: f64,
+    },
+    InvalidateSurface(SurfaceGeneration),
+    InvalidateDevice(DeviceGeneration),
+    DrainAll,
 }
 
-/// Pointer query phase controlling whether clamped gesture extrapolation is permitted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PointerQueryKind {
-    /// Discrete button/touch press. NEVER extrapolated.
-    Press,
-    /// Discrete button/touch release. NEVER extrapolated.
-    Release,
-    /// Uncaptured hover/move sample. NEVER extrapolated.
-    Hover,
-    /// Continuous move on an already-captured live target. Clamped extrapolation permitted.
-    CapturedMove { capture: CapturedGesture },
+#[derive(Clone, Debug)]
+struct RingSlot {
+    frame: Arc<PresentedFrame>,
+    status: FrameStatus,
+    target_present_s: f64,
+    confirmed_present_s: Option<f64>,
 }
 
-/// Whether hit resolution verifies the resolved target against the current live registry.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum HitStalenessPolicy {
-    /// Reject targets or layers removed or recycled since the sampled frame was presented.
-    #[default]
-    RejectStaleTargets,
-    /// Return raw historical geometry from the selected frame (for debugging or replay tools).
-    AllowHistorical,
-}
-
-/// Input specification for querying pointer hits against recent [`PresentedFrame`]s.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HitQuery {
-    pub point: Vec2,
-    pub event_time_s: f64,
-    pub kind: PointerQueryKind,
-    /// Optional explicit frame to test against (still rejects discarded/evicted/stale frames).
-    pub frame_hint: Option<FrameId>,
-    /// Optional expected `(target, generation)` validated against the live registry.
-    pub expected_target: Option<(TargetId, TargetGeneration)>,
-    pub expected_surface_gen: Option<SurfaceGeneration>,
-    pub expected_device_gen: Option<DeviceGeneration>,
-    /// Fall back to unconfirmed submitted frames (tagged [`HitTimestampTrust::Predicted`]) when
-    /// no confirmed scanout frame exists at or before `event_time_s`.
-    pub allow_predicted_fallback: bool,
-    pub staleness: HitStalenessPolicy,
-}
-
-impl HitQuery {
-    fn base(point: Vec2, event_time_s: f64, kind: PointerQueryKind) -> Self {
+impl RingSlot {
+    fn from_arc(frame: Arc<PresentedFrame>) -> Self {
+        let status = frame.status;
+        let target_present_s = frame.timing.target_present_s;
+        let confirmed_present_s = frame.timing.confirmed_present_s;
         Self {
-            point,
-            event_time_s,
-            kind,
-            frame_hint: None,
-            expected_target: None,
-            expected_surface_gen: None,
-            expected_device_gen: None,
-            allow_predicted_fallback: true,
-            staleness: HitStalenessPolicy::RejectStaleTargets,
+            frame,
+            status,
+            target_present_s,
+            confirmed_present_s,
         }
     }
 
-    pub fn press(point: Vec2, event_time_s: f64) -> Self {
-        Self::base(point, event_time_s, PointerQueryKind::Press)
+    #[inline]
+    fn display_time_s(&self) -> f64 {
+        self.confirmed_present_s.unwrap_or(self.target_present_s)
     }
 
-    pub fn release(point: Vec2, event_time_s: f64) -> Self {
-        Self::base(point, event_time_s, PointerQueryKind::Release)
+    #[inline]
+    fn is_confirmed(&self) -> bool {
+        self.status == FrameStatus::Confirmed
     }
 
-    pub fn hover(point: Vec2, event_time_s: f64) -> Self {
-        Self::base(point, event_time_s, PointerQueryKind::Hover)
+    #[inline]
+    fn is_discarded(&self) -> bool {
+        self.status == FrameStatus::Discarded
     }
 
-    pub fn captured_move(point: Vec2, event_time_s: f64, capture: CapturedGesture) -> Self {
-        Self::base(point, event_time_s, PointerQueryKind::CapturedMove { capture })
+    #[inline]
+    fn timing(&self) -> FrameTiming {
+        FrameTiming {
+            sample_time_s: self.frame.timing.sample_time_s,
+            target_present_s: self.target_present_s,
+            confirmed_present_s: self.confirmed_present_s,
+            kind: if self.is_confirmed() {
+                TimestampKind::Confirmed
+            } else {
+                TimestampKind::Predicted
+            },
+        }
     }
 
-    pub const fn with_frame_hint(mut self, frame_id: FrameId) -> Self {
-        self.frame_hint = Some(frame_id);
-        self
-    }
-
-    pub const fn with_expected_target(
-        mut self,
-        target: TargetId,
-        generation: TargetGeneration,
-    ) -> Self {
-        self.expected_target = Some((target, generation));
-        self
-    }
-
-    pub const fn with_expected_surface(mut self, surface_gen: SurfaceGeneration) -> Self {
-        self.expected_surface_gen = Some(surface_gen);
-        self
-    }
-
-    pub const fn with_expected_device(mut self, device_gen: DeviceGeneration) -> Self {
-        self.expected_device_gen = Some(device_gen);
-        self
-    }
-
-    /// Requires a host-confirmed scanout timestamp; never falls back to predicted frames.
-    pub const fn confirmed_only(mut self) -> Self {
-        self.allow_predicted_fallback = false;
-        self
-    }
-
-    pub const fn with_staleness(mut self, policy: HitStalenessPolicy) -> Self {
-        self.staleness = policy;
-        self
+    #[cfg(not(target_arch = "wasm32"))]
+    fn materialize(&self) -> PresentedFrame {
+        let mut out = (*self.frame).clone();
+        out.status = self.status;
+        out.timing = self.timing();
+        out
     }
 }
 
-/// Trust classification of the timestamp used to resolve a [`HitResult`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum HitTimestampTrust {
-    /// Resolved against a frame with a host-confirmed scanout timestamp (`<= event_time_s`).
-    Confirmed,
-    /// Resolved against an unconfirmed submitted frame using its predicted target timestamp.
-    Predicted,
-    /// Clamped forward extrapolation for an already-captured continuous gesture ONLY.
-    Extrapolated {
-        clamped_dt_s: f64,
-        was_clamped: bool,
-        base_confirmed: bool,
-    },
-}
-
-/// Resolved pointer hit against an actually presented frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HitResult {
-    pub target: TargetId,
-    pub target_generation: TargetGeneration,
-    pub layer: RetainedLayerId,
-    pub layer_generation: TargetGeneration,
-    pub frame_id: FrameId,
-    pub scene_gen: SceneGeneration,
-    pub surface_gen: SurfaceGeneration,
-    pub device_gen: DeviceGeneration,
-    pub dpi_scale: f32,
-    pub window_point: Vec2,
-    pub local_point: Vec2,
-    pub trust: HitTimestampTrust,
-}
-
-/// Explicit rejection reason when a pointer query cannot safely bind to a live target.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum HitRejectReason {
-    InvalidInput,
-    NoPresentedFrame,
-    FrameDiscarded {
-        frame_id: FrameId,
-    },
-    FrameNotFound {
-        frame_id: FrameId,
-    },
-    HistoryEvicted {
-        event_time_s: f64,
-        oldest_time_s: f64,
-    },
-    UnconfirmedFrameOnly,
-    StaleSurfaceGeneration {
-        expected: SurfaceGeneration,
-        actual: SurfaceGeneration,
-    },
-    StaleDeviceGeneration {
-        expected: DeviceGeneration,
-        actual: DeviceGeneration,
-    },
-    StaleTargetGeneration {
-        target: TargetId,
-        expected: TargetGeneration,
-        current: TargetGeneration,
-    },
-    TargetRemoved {
-        target: TargetId,
-        expected: TargetGeneration,
-    },
-    StaleLayerGeneration {
-        layer: RetainedLayerId,
-        expected: TargetGeneration,
-        current: TargetGeneration,
-    },
-    LayerRemoved {
-        layer: RetainedLayerId,
-        expected: TargetGeneration,
-    },
-}
-
-/// Outcome of querying a [`PresentedFrameRing`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum HitOutcome {
-    Hit(HitResult),
-    Miss { frame_id: FrameId, trust: HitTimestampTrust },
-    Rejected(HitRejectReason),
-}
-
-/// Bounded FIFO ring buffer of recent [`PresentedFrame`]s supporting exact historical hit-testing.
+/// Bounded FIFO ring buffer of recent `Arc<PresentedFrame>` snapshots for exact hit-testing.
+///
+/// Status/timing updates (`confirm`, `discard`, `set_target_present`) mutate compact inline
+/// slot metadata with zero frame cloning.
 #[derive(Debug)]
 pub struct PresentedFrameRing {
-    frames: VecDeque<PresentedFrame>,
+    slots: VecDeque<RingSlot>,
     capacity: usize,
     evicted_any: bool,
     current_surface_gen: SurfaceGeneration,
     current_device_gen: DeviceGeneration,
     max_extrapolation_s: f64,
-    track_gauge: bool,
+    max_confirm_lag_s: f64,
+    /// `true` on the canonical ring (counts shared `Arc<PresentedFrame>` payloads once);
+    /// `false` on the threaded read mirror (counts only its own `VecDeque<RingSlot>` table).
+    count_shared_frames: bool,
     gauge: HistoryGauge,
 }
 
 impl PresentedFrameRing {
-    pub fn new(capacity: usize, max_extrapolation_s: f64, track_gauge: bool) -> Self {
+    pub fn new(
+        capacity: usize,
+        max_extrapolation_s: f64,
+        max_confirm_lag_s: f64,
+        count_shared_frames: bool,
+    ) -> Self {
         let cap = capacity.clamp(1, MAX_HISTORY_CAPACITY);
         let max_extrap = if max_extrapolation_s.is_finite() {
             max_extrapolation_s.clamp(0.0, HARD_MAX_EXTRAPOLATION_S)
         } else {
             0.0
         };
+        let max_lag = if max_confirm_lag_s.is_finite() {
+            max_confirm_lag_s.clamp(0.0, 5.0)
+        } else {
+            DEFAULT_MAX_CONFIRM_LAG_S
+        };
         Self {
-            frames: VecDeque::with_capacity(cap),
+            slots: VecDeque::with_capacity(cap),
             capacity: cap,
             evicted_any: false,
             current_surface_gen: SurfaceGeneration(0),
             current_device_gen: DeviceGeneration(0),
             max_extrapolation_s: max_extrap,
-            track_gauge,
+            max_confirm_lag_s: max_lag,
+            count_shared_frames,
             gauge: HistoryGauge::default(),
         }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.frames.len()
+        self.slots.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.frames.is_empty()
+        self.slots.is_empty()
     }
 
     #[inline]
@@ -295,62 +201,68 @@ impl PresentedFrameRing {
     }
 
     #[inline]
-    pub fn latest(&self) -> Option<&PresentedFrame> {
-        self.frames.back()
+    pub fn latest(&self) -> Option<&Arc<PresentedFrame>> {
+        self.slots.back().map(|s| &s.frame)
     }
 
-    pub fn get(&self, frame_id: FrameId) -> Option<&PresentedFrame> {
-        self.frames.iter().rev().find(|f| f.frame_id == frame_id)
+    pub fn get(&self, frame_id: FrameId) -> Option<&Arc<PresentedFrame>> {
+        self.slots
+            .iter()
+            .rev()
+            .find(|s| s.frame.frame_id == frame_id)
+            .map(|s| &s.frame)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &PresentedFrame> {
-        self.frames.iter()
+    pub fn status_of(&self, frame_id: FrameId) -> Option<FrameStatus> {
+        self.slots
+            .iter()
+            .rev()
+            .find(|s| s.frame.frame_id == frame_id)
+            .map(|s| s.status)
     }
 
-    /// Pushes a newly submitted frame, returning the oldest evicted frame if at capacity.
-    pub fn push(&mut self, frame: PresentedFrame) -> Option<PresentedFrame> {
+    pub fn timing_of(&self, frame_id: FrameId) -> Option<FrameTiming> {
+        self.slots
+            .iter()
+            .rev()
+            .find(|s| s.frame.frame_id == frame_id)
+            .map(RingSlot::timing)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn materialize_all(&self) -> Vec<PresentedFrame> {
+        self.slots.iter().map(RingSlot::materialize).collect()
+    }
+
+    /// Pushes a newly submitted frame, evicting the oldest entry if at capacity.
+    pub fn push(&mut self, frame: Arc<PresentedFrame>) -> Option<Arc<PresentedFrame>> {
         if frame.surface_gen > self.current_surface_gen {
             self.current_surface_gen = frame.surface_gen;
         }
         if frame.device_gen > self.current_device_gen {
             self.current_device_gen = frame.device_gen;
         }
-        let evicted = if self.frames.len() >= self.capacity {
+        let evicted = if self.slots.len() >= self.capacity {
             self.evicted_any = true;
-            self.frames.pop_front()
+            self.slots.pop_front().map(|s| s.frame)
         } else {
             None
         };
-        self.frames.push_back(frame);
+        self.slots.push_back(RingSlot::from_arc(frame));
         self.update_gauge();
         evicted
     }
 
-    /// Upgrades a submitted frame to [`FrameStatus::Confirmed`] using actual scanout feedback.
-    pub fn confirm(&mut self, frame_id: FrameId, actual_present_s: f64) -> bool {
-        if !actual_present_s.is_finite() {
+    /// Updates the predicted scanout deadline of an unconfirmed submitted frame (for example from
+    /// `FrameEncoded::presents_at()`).
+    pub fn set_target_present(&mut self, frame_id: FrameId, target_present_s: f64) -> bool {
+        if !target_present_s.is_finite() {
             return false;
         }
-        for frame in self.frames.iter_mut().rev() {
-            if frame.frame_id == frame_id {
-                if frame.is_discarded() {
-                    return false;
-                }
-                frame.status = FrameStatus::Confirmed;
-                frame.timing.confirmed_present_s = Some(actual_present_s);
-                frame.timing.kind = TimestampKind::Confirmed;
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Marks an unconfirmed submitted frame as [`FrameStatus::Discarded`] so it is never hit.
-    pub fn discard(&mut self, frame_id: FrameId) -> bool {
-        for frame in self.frames.iter_mut().rev() {
-            if frame.frame_id == frame_id {
-                if frame.status == FrameStatus::Submitted {
-                    frame.status = FrameStatus::Discarded;
+        for slot in self.slots.iter_mut().rev() {
+            if slot.frame.frame_id == frame_id {
+                if slot.status == FrameStatus::Submitted {
+                    slot.target_present_s = target_present_s;
                     return true;
                 }
                 return false;
@@ -359,54 +271,95 @@ impl PresentedFrameRing {
         false
     }
 
-    /// Updates active surface generation and drains stale-surface frames for fence release.
-    pub fn invalidate_surface(
-        &mut self,
-        surface_gen: SurfaceGeneration,
-        evicted_out: &mut Vec<PresentedFrame>,
-    ) {
+    /// Upgrades a submitted frame to [`FrameStatus::Confirmed`] using actual scanout feedback.
+    pub fn confirm(&mut self, frame_id: FrameId, actual_present_s: f64) -> bool {
+        if !actual_present_s.is_finite() {
+            return false;
+        }
+        for slot in self.slots.iter_mut().rev() {
+            if slot.frame.frame_id == frame_id {
+                if slot.is_discarded() {
+                    return false;
+                }
+                slot.status = FrameStatus::Confirmed;
+                slot.confirmed_present_s = Some(actual_present_s);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Marks an unconfirmed submitted frame as [`FrameStatus::Discarded`] so it is never hit.
+    pub fn discard(&mut self, frame_id: FrameId) -> bool {
+        for slot in self.slots.iter_mut().rev() {
+            if slot.frame.frame_id == frame_id {
+                if slot.status == FrameStatus::Submitted {
+                    slot.status = FrameStatus::Discarded;
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Updates active surface generation and drops stale-surface frames from the ring.
+    pub fn invalidate_surface(&mut self, surface_gen: SurfaceGeneration) {
         if surface_gen > self.current_surface_gen {
             self.current_surface_gen = surface_gen;
         }
-        let mut keep = VecDeque::with_capacity(self.capacity);
-        while let Some(frame) = self.frames.pop_front() {
-            if frame.surface_gen == self.current_surface_gen {
-                keep.push_back(frame);
-            } else {
-                evicted_out.push(frame);
-            }
-        }
-        self.frames = keep;
+        let target = self.current_surface_gen;
+        self.slots.retain(|slot| slot.frame.surface_gen == target);
         self.update_gauge();
     }
 
-    /// Updates active device generation and drains stale-device frames for fence release.
-    pub fn invalidate_device(
-        &mut self,
-        device_gen: DeviceGeneration,
-        evicted_out: &mut Vec<PresentedFrame>,
-    ) {
+    /// Updates active device generation and drops stale-device frames from the ring.
+    pub fn invalidate_device(&mut self, device_gen: DeviceGeneration) {
         if device_gen > self.current_device_gen {
             self.current_device_gen = device_gen;
         }
-        let mut keep = VecDeque::with_capacity(self.capacity);
-        while let Some(frame) = self.frames.pop_front() {
-            if frame.device_gen == self.current_device_gen {
-                keep.push_back(frame);
-            } else {
-                evicted_out.push(frame);
-            }
-        }
-        self.frames = keep;
+        let target = self.current_device_gen;
+        self.slots.retain(|slot| slot.frame.device_gen == target);
         self.update_gauge();
     }
 
-    /// Drains all retained frames (for teardown fence release).
-    pub fn drain_all(&mut self, evicted_out: &mut Vec<PresentedFrame>) {
-        while let Some(frame) = self.frames.pop_front() {
-            evicted_out.push(frame);
-        }
+    /// Clears all retained history entries.
+    pub fn clear(&mut self) {
+        self.slots.clear();
         self.update_gauge();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn apply_delta(&mut self, delta: RingDelta) {
+        match delta {
+            RingDelta::Push(frame) => {
+                let _ = self.push(frame);
+            }
+            RingDelta::Confirm {
+                frame_id,
+                actual_present_s,
+            } => {
+                let _ = self.confirm(frame_id, actual_present_s);
+            }
+            RingDelta::Discard { frame_id } => {
+                let _ = self.discard(frame_id);
+            }
+            RingDelta::SetTargetPresent {
+                frame_id,
+                target_present_s,
+            } => {
+                let _ = self.set_target_present(frame_id, target_present_s);
+            }
+            RingDelta::InvalidateSurface(surface_gen) => {
+                self.invalidate_surface(surface_gen);
+            }
+            RingDelta::InvalidateDevice(device_gen) => {
+                self.invalidate_device(device_gen);
+            }
+            RingDelta::DrainAll => {
+                self.clear();
+            }
+        }
     }
 
     /// Resolves `query` against the frame actually shown to the user at `query.event_time_s`.
@@ -450,16 +403,17 @@ impl PresentedFrameRing {
             }
         }
 
-        let frame = match self.select_frame(query) {
-            Ok(f) => f,
+        let slot = match self.select_slot(query) {
+            Ok(s) => s,
             Err(reason) => return HitOutcome::Rejected(reason),
         };
 
         if let PointerQueryKind::CapturedMove { capture } = query.kind {
-            return self.resolve_captured_move(frame, query, capture);
+            return self.resolve_captured_move(slot, query, capture);
         }
 
-        let trust = if frame.is_confirmed() {
+        let frame = &slot.frame;
+        let trust = if slot.is_confirmed() {
             HitTimestampTrust::Confirmed
         } else {
             HitTimestampTrust::Predicted
@@ -496,41 +450,71 @@ impl PresentedFrameRing {
             });
         }
 
-        HitOutcome::Miss { frame_id: frame.frame_id, trust }
+        HitOutcome::Miss {
+            frame_id: frame.frame_id,
+            trust,
+        }
     }
 
     fn resolve_captured_move(
         &self,
-        frame: &PresentedFrame,
+        slot: &RingSlot,
         query: &HitQuery,
         capture: CapturedGesture,
     ) -> HitOutcome {
-        let base_confirmed = frame.is_confirmed();
-        let base_trust =
-            if base_confirmed { HitTimestampTrust::Confirmed } else { HitTimestampTrust::Predicted };
-        let Some(entry) =
-            frame.hit_order.iter().find(|e| e.layer == capture.layer && e.target == capture.target)
-        else {
-            return HitOutcome::Miss { frame_id: frame.frame_id, trust: base_trust };
+        let frame = &slot.frame;
+        let base_confirmed = slot.is_confirmed();
+        let base_trust = if base_confirmed {
+            HitTimestampTrust::Confirmed
+        } else {
+            HitTimestampTrust::Predicted
         };
-        if entry.layer_generation != capture.layer_generation {
-            return HitOutcome::Rejected(HitRejectReason::StaleLayerGeneration {
-                layer: capture.layer,
-                expected: capture.layer_generation,
-                current: entry.layer_generation,
-            });
-        }
-        if entry.target_generation != capture.target_generation {
-            return HitOutcome::Rejected(HitRejectReason::StaleTargetGeneration {
-                target: capture.target,
-                expected: capture.target_generation,
-                current: entry.target_generation,
-            });
-        }
 
-        let raw_dt = (query.event_time_s - frame.display_time_s()).max(0.0);
+        let base_origin = if let Some(entry) = frame
+            .hit_order
+            .iter()
+            .find(|e| e.layer == capture.layer && e.target == capture.target)
+        {
+            if entry.layer_generation != capture.layer_generation {
+                return HitOutcome::Rejected(HitRejectReason::StaleLayerGeneration {
+                    layer: capture.layer,
+                    expected: capture.layer_generation,
+                    current: entry.layer_generation,
+                });
+            }
+            if entry.target_generation != capture.target_generation {
+                return HitOutcome::Rejected(HitRejectReason::StaleTargetGeneration {
+                    target: capture.target,
+                    expected: capture.target_generation,
+                    current: entry.target_generation,
+                });
+            }
+            entry.local_origin
+        } else if let Some(local_rect) = query.captured_local_rect
+            && let Some(ls) = frame.layer(capture.layer)
+        {
+            if ls.generation != capture.layer_generation {
+                return HitOutcome::Rejected(HitRejectReason::StaleLayerGeneration {
+                    layer: capture.layer,
+                    expected: capture.layer_generation,
+                    current: ls.generation,
+                });
+            }
+            Vec2::new(
+                ls.screen_bounds.x - ls.snapped_scroll_offset.x + local_rect.x,
+                ls.screen_bounds.y - ls.snapped_scroll_offset.y + local_rect.y,
+            )
+        } else {
+            return HitOutcome::Miss {
+                frame_id: frame.frame_id,
+                trust: base_trust,
+            };
+        };
+
+        let raw_dt = (query.event_time_s - slot.display_time_s()).max(0.0);
         let clamped_dt = raw_dt.min(self.max_extrapolation_s);
-        let mut extrapolated_origin = entry.local_origin;
+        let mut extrapolated_origin = base_origin;
+        let mut extrapolated_motion = false;
 
         if clamped_dt > 0.0
             && let Some(ls) = frame.layer(capture.layer)
@@ -545,17 +529,23 @@ impl PresentedFrameRing {
                     ls.scroll_offset.y + ls.scroll_velocity.y * dt,
                 );
                 let (clamped_scroll, _) = pop.clamp_offset(raw_scroll, ls.local_bounds.size());
-                (clamped_scroll.x - ls.scroll_offset.x, clamped_scroll.y - ls.scroll_offset.y)
+                (
+                    clamped_scroll.x - ls.scroll_offset.x,
+                    clamped_scroll.y - ls.scroll_offset.y,
+                )
             } else {
                 (0.0, 0.0)
             };
-            extrapolated_origin = Vec2::new(
-                entry.local_origin.x + trans_dx - scroll_dx,
-                entry.local_origin.y + trans_dy - scroll_dy,
-            );
+            if trans_dx != 0.0 || trans_dy != 0.0 || scroll_dx != 0.0 || scroll_dy != 0.0 {
+                extrapolated_motion = true;
+                extrapolated_origin = Vec2::new(
+                    base_origin.x + trans_dx - scroll_dx,
+                    base_origin.y + trans_dy - scroll_dy,
+                );
+            }
         }
 
-        let trust = if raw_dt > 0.0 && self.max_extrapolation_s > 0.0 {
+        let trust = if extrapolated_motion {
             HitTimestampTrust::Extrapolated {
                 clamped_dt_s: clamped_dt,
                 was_clamped: raw_dt > self.max_extrapolation_s,
@@ -566,10 +556,10 @@ impl PresentedFrameRing {
         };
 
         HitOutcome::Hit(HitResult {
-            target: entry.target,
-            target_generation: entry.target_generation,
-            layer: entry.layer,
-            layer_generation: entry.layer_generation,
+            target: capture.target,
+            target_generation: capture.target_generation,
+            layer: capture.layer,
+            layer_generation: capture.layer_generation,
             frame_id: frame.frame_id,
             scene_gen: frame.scene_gen,
             surface_gen: frame.surface_gen,
@@ -584,44 +574,57 @@ impl PresentedFrameRing {
         })
     }
 
-    fn select_frame(&self, query: &HitQuery) -> Result<&PresentedFrame, HitRejectReason> {
+    fn select_slot(&self, query: &HitQuery) -> Result<&RingSlot, HitRejectReason> {
         if let Some(frame_id) = query.frame_hint {
-            let Some(frame) = self.get(frame_id) else {
+            let Some(slot) = self
+                .slots
+                .iter()
+                .rev()
+                .find(|s| s.frame.frame_id == frame_id)
+            else {
                 return Err(HitRejectReason::FrameNotFound { frame_id });
             };
-            if frame.is_discarded() {
+            if slot.is_discarded() {
                 return Err(HitRejectReason::FrameDiscarded { frame_id });
             }
-            if frame.device_gen != self.current_device_gen {
+            if slot.frame.device_gen != self.current_device_gen {
                 return Err(HitRejectReason::StaleDeviceGeneration {
-                    expected: frame.device_gen,
+                    expected: slot.frame.device_gen,
                     actual: self.current_device_gen,
                 });
             }
-            if frame.surface_gen != self.current_surface_gen {
+            if slot.frame.surface_gen != self.current_surface_gen {
                 return Err(HitRejectReason::StaleSurfaceGeneration {
-                    expected: frame.surface_gen,
+                    expected: slot.frame.surface_gen,
                     actual: self.current_surface_gen,
                 });
             }
-            if !frame.is_confirmed() && !query.allow_predicted_fallback {
+            if !slot.is_confirmed() && !query.allow_predicted_fallback {
                 return Err(HitRejectReason::UnconfirmedFrameOnly);
             }
-            return Ok(frame);
+            let frame_time_s = slot.display_time_s();
+            if frame_time_s > query.event_time_s {
+                return Err(HitRejectReason::FutureFrameHint {
+                    frame_id,
+                    event_time_s: query.event_time_s,
+                    frame_time_s,
+                });
+            }
+            return Ok(slot);
         }
 
-        let mut best_confirmed: Option<&PresentedFrame> = None;
-        let mut best_submitted: Option<&PresentedFrame> = None;
+        let mut best_confirmed: Option<&RingSlot> = None;
+        let mut best_submitted: Option<&RingSlot> = None;
         let mut oldest_time: Option<f64> = None;
 
-        for frame in &self.frames {
-            if frame.status == FrameStatus::Discarded
-                || frame.surface_gen != self.current_surface_gen
-                || frame.device_gen != self.current_device_gen
+        for slot in &self.slots {
+            if slot.is_discarded()
+                || slot.frame.surface_gen != self.current_surface_gen
+                || slot.frame.device_gen != self.current_device_gen
             {
                 continue;
             }
-            let t = frame.display_time_s();
+            let t = slot.display_time_s();
             oldest_time = Some(match oldest_time {
                 Some(prev) => prev.min(t),
                 None => t,
@@ -629,41 +632,37 @@ impl PresentedFrameRing {
             if t > query.event_time_s {
                 continue;
             }
-            match frame.status {
-                FrameStatus::Confirmed => {
-                    let take = match best_confirmed {
-                        None => true,
-                        Some(cur) => {
-                            let ct = cur.display_time_s();
-                            t > ct || (t == ct && frame.frame_id > cur.frame_id)
-                        }
-                    };
-                    if take {
-                        best_confirmed = Some(frame);
-                    }
+            let better = |cur: Option<&RingSlot>| match cur {
+                None => true,
+                Some(prev) => {
+                    let pt = prev.display_time_s();
+                    t > pt || (t == pt && slot.frame.frame_id > prev.frame.frame_id)
                 }
-                FrameStatus::Submitted => {
-                    let take = match best_submitted {
-                        None => true,
-                        Some(cur) => {
-                            let ct = cur.display_time_s();
-                            t > ct || (t == ct && frame.frame_id > cur.frame_id)
-                        }
-                    };
-                    if take {
-                        best_submitted = Some(frame);
-                    }
-                }
-                FrameStatus::Discarded => {}
+            };
+            match slot.status {
+                FrameStatus::Confirmed if better(best_confirmed) => best_confirmed = Some(slot),
+                FrameStatus::Submitted if better(best_submitted) => best_submitted = Some(slot),
+                _ => {}
             }
         }
 
-        if let Some(frame) = best_confirmed {
-            return Ok(frame);
+        if let Some(conf) = best_confirmed {
+            // Bound preference for stale confirmed frames: if a newer submitted frame is already
+            // at or past its predicted scanout deadline and `conf` has aged past `max_confirm_lag_s`
+            // without a discard signal (e.g. overwritten platform feedback after a stall), prefer
+            // the newer frame explicitly tagged `HitTimestampTrust::Predicted`.
+            if query.allow_predicted_fallback
+                && let Some(sub) = best_submitted
+                && sub.frame.frame_id > conf.frame.frame_id
+                && query.event_time_s - conf.display_time_s() > self.max_confirm_lag_s
+            {
+                return Ok(sub);
+            }
+            return Ok(conf);
         }
-        if let Some(frame) = best_submitted {
+        if let Some(sub) = best_submitted {
             if query.allow_predicted_fallback {
-                return Ok(frame);
+                return Ok(sub);
             }
             return Err(HitRejectReason::UnconfirmedFrameOnly);
         }
@@ -679,25 +678,21 @@ impl PresentedFrameRing {
         Err(HitRejectReason::NoPresentedFrame)
     }
 
-    /// Copies the ring contents for non-blocking mirror publication without double-counting gauges.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn copy_from_without_gauge(&mut self, src: &Self) {
-        self.frames.clear();
-        self.frames.extend(src.frames.iter().cloned());
-        self.capacity = src.capacity;
-        self.evicted_any = src.evicted_any;
-        self.current_surface_gen = src.current_surface_gen;
-        self.current_device_gen = src.current_device_gen;
-        self.max_extrapolation_s = src.max_extrapolation_s;
-    }
-
     pub fn approx_heap_bytes(&self) -> usize {
-        let inner: usize = self.frames.iter().map(PresentedFrame::approx_heap_bytes).sum();
-        self.frames.capacity() * core::mem::size_of::<PresentedFrame>() + inner
+        let table = self.slots.capacity() * core::mem::size_of::<RingSlot>();
+        if !self.count_shared_frames {
+            return table;
+        }
+        let shared: usize = self
+            .slots
+            .iter()
+            .map(|s| core::mem::size_of::<PresentedFrame>() + s.frame.approx_heap_bytes())
+            .sum();
+        table + shared
     }
 
     fn update_gauge(&mut self) {
-        if self.track_gauge && procwatch::gauges_enabled() {
+        if procwatch::gauges_enabled() {
             let bytes = self.approx_heap_bytes();
             self.gauge.set(bytes);
         }

@@ -24,6 +24,7 @@ fn build_initial_snapshot(viewport: PresentRect, dpi_scale: f32) -> SceneSnapsho
         TargetGeneration(1),
         PresentRect::new(0.0, 0.0, 120.0, 72.0),
     ))
+    .with_content_id(1001)
     .with_resource_fence(ResourceFence(1));
 
     let card_front = RetainedLayerDesc::new(
@@ -67,35 +68,42 @@ fn build_initial_snapshot(viewport: PresentRect, dpi_scale: f32) -> SceneSnapsho
 
 fn build_motion_patch() -> ScenePatch {
     let spring = Spring::new(0.35, 0.0);
-    ScenePatch::new(1, SceneGeneration(2), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_property(PropertyUpdate::SetTranslation {
-            id: RetainedLayerId(1),
-            target: Vec2::new(320.0, 0.0),
-            spring: Some(spring),
-        })
-        .with_property(PropertyUpdate::SetTranslation {
-            id: RetainedLayerId(2),
-            target: Vec2::new(-320.0, 0.0),
-            spring: Some(spring),
-        })
-        .with_property(PropertyUpdate::ScrollImpulse {
-            id: RetainedLayerId(3),
-            velocity: Vec2::new(0.0, -12_000.0),
-            decay: None,
-        })
+    ScenePatch::new(
+        1,
+        SceneGeneration(2),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_property(PropertyUpdate::SetTranslation {
+        id: RetainedLayerId(1),
+        target: Vec2::new(320.0, 0.0),
+        spring: Some(spring),
+    })
+    .with_property(PropertyUpdate::SetTranslation {
+        id: RetainedLayerId(2),
+        target: Vec2::new(-320.0, 0.0),
+        spring: Some(spring),
+    })
+    .with_property(PropertyUpdate::ScrollImpulse {
+        id: RetainedLayerId(3),
+        velocity: Vec2::new(0.0, -12_000.0),
+        decay: None,
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_native_stall_demo(viewport: PresentRect, dpi_scale: f32) -> Result<(), String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use rune::present::{
         CompositingMode, HitOutcome, HitQuery, StructuralOp, ThreadedPacing, ThreadedPresenter,
     };
 
-    let cfg = PresenterConfig::default().with_refresh_hz(120.0).with_history_capacity(32);
+    let cfg = PresenterConfig::default()
+        .with_refresh_hz(120.0)
+        .with_history_capacity(32);
     let epoch = rune::time::now();
     let frame_count = Arc::new(AtomicU64::new(0));
     let frame_count_w = Arc::clone(&frame_count);
@@ -108,7 +116,10 @@ fn run_native_stall_demo(viewport: PresentRect, dpi_scale: f32) -> Result<(), St
         Some(Box::new(move |frame| {
             frame_count_w.fetch_add(1, Ordering::Relaxed);
             if let Some(front) = frame.layer(RetainedLayerId(2)) {
-                debug_assert!(matches!(front.compositing, CompositingMode::IsolatedGroup { .. }));
+                debug_assert!(matches!(
+                    front.compositing,
+                    CompositingMode::IsolatedGroup { .. }
+                ));
             }
         })),
     )
@@ -139,8 +150,15 @@ fn run_native_stall_demo(viewport: PresentRect, dpi_scale: f32) -> Result<(), St
         .map(|f| presenter.hit_test(&HitQuery::release(Vec2::new(260.0, 76.0), f.display_time_s())));
 
     // Remove front card and verify stale generation rejection.
-    let remove = ScenePatch::new(2, SceneGeneration(3), SurfaceGeneration(1), DeviceGeneration(1))
-        .with_structural(StructuralOp::Remove { id: RetainedLayerId(2) });
+    let remove = ScenePatch::new(
+        2,
+        SceneGeneration(3),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    )
+    .with_structural(StructuralOp::Remove {
+        id: RetainedLayerId(2),
+    });
     presenter
         .submit_patch(remove, presenter.now_s())
         .map_err(|e| format!("remove submit failed: {e:?}"))?;
@@ -161,6 +179,9 @@ fn run_native_stall_demo(viewport: PresentRect, dpi_scale: f32) -> Result<(), St
     );
     if let (Some(p50), Some(p99)) = (stats.cpu_p50_ms(), stats.cpu_p99_ms()) {
         println!("sample CPU ms: p50={p50:.4} p99={p99:.4}");
+    }
+    if let (Some(gp50), Some(gp99)) = (stats.gpu_p50_ms(), stats.gpu_p99_ms()) {
+        println!("reported GPU ms: p50={gp50:.4} p99={gp99:.4}");
     }
     if let Some(HitOutcome::Hit(hit)) = crossing_hit {
         println!(

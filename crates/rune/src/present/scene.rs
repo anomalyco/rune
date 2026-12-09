@@ -1,149 +1,27 @@
-//! Committed retained 2D scene, resource lifetime fence tracking, live target generation registry,
-//! incremental old+new ink damage computation, and frame sampling.
+//! Committed retained 2D scene holding versioned generations, analytic tracks, painter order,
+//! copy-on-write shared [`TargetRegistry`], and incremental old+new ink damage computation.
+
+use std::sync::Arc;
 
 use rune_motion::Vec2;
 use rustc_hash::FxHashMap;
 
 use super::frame::{
-    DamageReason, DamageRect, FrameStatus, FrameTiming, HitEntry, LayerSample, PresentedFrame,
-    TimestampKind,
+    DamageReason, DamageRect, FrameStatus, FrameTiming, LayerSample, PresentedFrame, TimestampKind,
 };
-use super::registry::{FenceTracker, TargetRegistry, dedup_fences};
-use super::motion::{OpacityTrack, ScrollTrack, Vec2Track};
+use super::geom::{ClampedEdges, PrefetchHint, PresentRect};
+use super::layer::{PrevLayerVisual, RetainedLayer, SceneGauge, push_layer_damage};
 use super::patch::{
     FallbackRejection, PatchOp, PropertyUpdate, ScenePatch, SceneSnapshot, ScrollReport,
     StructuralOp,
 };
-use super::geom::{ClampedEdges, PrefetchHint, PresentRect};
+use super::registry::{FenceTracker, TargetRegistry, dedup_fences};
 use super::types::{
-    CompositingMode, DeviceGeneration, FrameId, HitRegion, ResourceFence, RetainedLayerDesc,
-    RetainedLayerId, SceneGeneration, ScrollConfig, SnapPolicy, SurfaceGeneration,
-    TargetGeneration, sanitize_scale,
+    CompositingMode, DeviceGeneration, FrameId, ResourceFence, RetainedLayerDesc, RetainedLayerId,
+    SceneGeneration, SnapPolicy, SurfaceGeneration, sanitize_scale,
 };
 
-static SCENE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.present.scene");
-
-struct SceneGauge(procwatch::Lease);
-
-impl Default for SceneGauge {
-    fn default() -> Self {
-        Self(procwatch::Lease::empty(&SCENE_GAUGE))
-    }
-}
-
-impl core::fmt::Debug for SceneGauge {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("SceneGauge").field(&self.0.bytes()).finish()
-    }
-}
-
-impl SceneGauge {
-    #[inline]
-    fn set(&mut self, bytes: usize) {
-        if procwatch::gauges_enabled() {
-            self.0.set(bytes);
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct RetainedLayer {
-    id: RetainedLayerId,
-    generation: TargetGeneration,
-    local_bounds: PresentRect,
-    clip_rect: PresentRect,
-    translation: Vec2Track,
-    opacity: OpacityTrack,
-    force_isolated: bool,
-    pinned_for_composition: bool,
-    pinned_translation: Vec2,
-    pinned_scroll: Vec2,
-    scroll: Option<ScrollTrack>,
-    hit_regions: Vec<HitRegion>,
-    resource_fences: Vec<ResourceFence>,
-}
-
-impl RetainedLayer {
-    fn from_desc(desc: RetainedLayerDesc) -> Self {
-        let viewport = desc.local_bounds.size();
-        let scroll = desc.scroll.map(|cfg| ScrollTrack::new(cfg, viewport));
-        let pinned_scroll = scroll.map_or(Vec2::ZERO, |s| s.offset());
-        Self {
-            id: desc.id,
-            generation: desc.generation,
-            local_bounds: desc.local_bounds,
-            clip_rect: desc.clip_rect,
-            translation: Vec2Track::at_rest(desc.translation),
-            opacity: OpacityTrack::at_rest(desc.opacity),
-            force_isolated: desc.force_isolated,
-            pinned_for_composition: desc.pinned_for_composition,
-            pinned_translation: desc.translation,
-            pinned_scroll,
-            scroll,
-            hit_regions: desc.hit_regions,
-            resource_fences: dedup_fences(&desc.resource_fences),
-        }
-    }
-
-    fn is_moving(&self, now_s: f64) -> bool {
-        if self.opacity.is_moving(now_s) {
-            return true;
-        }
-        if self.pinned_for_composition {
-            return false;
-        }
-        self.translation.is_moving(now_s)
-            || self.scroll.as_ref().is_some_and(|s| s.is_moving(now_s))
-    }
-
-    fn to_desc_at(&self, now_s: f64) -> RetainedLayerDesc {
-        let (translation, _, _) = if self.pinned_for_composition {
-            (self.pinned_translation, Vec2::ZERO, false)
-        } else {
-            self.translation.sample(now_s)
-        };
-        let scroll = self.scroll.as_ref().map(|s| ScrollConfig {
-            populated: s.populated(),
-            initial_offset: if self.pinned_for_composition {
-                self.pinned_scroll
-            } else {
-                s.peek_offset(now_s, self.local_bounds.size())
-            },
-            decay: s.decay(),
-        });
-        RetainedLayerDesc {
-            id: self.id,
-            generation: self.generation,
-            local_bounds: self.local_bounds,
-            clip_rect: self.clip_rect,
-            translation,
-            opacity: self.opacity.peek(now_s),
-            force_isolated: self.force_isolated,
-            pinned_for_composition: self.pinned_for_composition,
-            scroll,
-            hit_regions: self.hit_regions.clone(),
-            resource_fences: self.resource_fences.clone(),
-            traits: super::types::LayerTraits::SUPPORTED_2D,
-        }
-    }
-
-    fn approx_heap_bytes(&self) -> usize {
-        self.hit_regions.capacity() * core::mem::size_of::<HitRegion>()
-            + self.resource_fences.capacity() * core::mem::size_of::<ResourceFence>()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct PrevLayerVisual {
-    order: usize,
-    screen_bounds: PresentRect,
-    visible_bounds: Option<PresentRect>,
-    scroll_offset: Vec2,
-    opacity: f32,
-    compositing: CompositingMode,
-}
-
-/// Summary returned by [`CommittedScene::apply_patch`].
+/// Summary returned by [`CommittedScene::install_snapshot`] and [`CommittedScene::apply_patch`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PatchSceneResult {
     pub(crate) fallbacks: Vec<FallbackRejection>,
@@ -171,12 +49,15 @@ pub struct CommittedScene {
     dpi_scale: f32,
     snap_policy: SnapPolicy,
     prefetch_refill_s: f32,
+    next_scroll_epoch: u64,
+    next_content_rev: u64,
     layers: Vec<RetainedLayer>,
     index_by_id: FxHashMap<RetainedLayerId, usize>,
     prev_visuals: FxHashMap<RetainedLayerId, PrevLayerVisual>,
     scratch_visuals: FxHashMap<RetainedLayerId, PrevLayerVisual>,
     full_damage_pending: bool,
-    targets: TargetRegistry,
+    targets: Arc<TargetRegistry>,
+    targets_gen: u64,
     gauge: SceneGauge,
 }
 
@@ -199,12 +80,15 @@ impl CommittedScene {
             } else {
                 0.0
             },
+            next_scroll_epoch: 1,
+            next_content_rev: 1,
             layers: Vec::new(),
             index_by_id: FxHashMap::default(),
             prev_visuals: FxHashMap::default(),
             scratch_visuals: FxHashMap::default(),
             full_damage_pending: true,
-            targets: TargetRegistry::default(),
+            targets: Arc::new(TargetRegistry::default()),
+            targets_gen: 0,
             gauge: SceneGauge::default(),
         }
     }
@@ -244,26 +128,124 @@ impl CommittedScene {
         &self.targets
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn targets_arc(&self) -> &Arc<TargetRegistry> {
+        &self.targets
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn targets_gen(&self) -> u64 {
+        self.targets_gen
+    }
+
+    #[inline]
+    fn alloc_content_rev(&mut self) -> u64 {
+        let rev = self.next_content_rev;
+        self.next_content_rev = self.next_content_rev.wrapping_add(1).max(1);
+        rev
+    }
+
     /// Returns `true` when any committed layer has active spring motion or unclamped scroll decay.
     pub fn has_active_motion(&self, now_s: f64) -> bool {
         self.layers.iter().any(|l| l.is_moving(now_s))
     }
 
-    /// Replaces the entire scene from an authoritative [`SceneSnapshot`].
+    /// Replaces the entire scene from an authoritative [`SceneSnapshot`] in O(n).
     ///
-    /// Layers declaring unsupported Phase 1 traits are rejected gracefully and returned in the
-    /// fallback list so the caller keeps them on the standard rendering path.
+    /// - Pins incoming resource lifetime fences **before** unpinning old layers so live shared
+    ///   fences never drop to zero during surface or device recovery.
+    /// - Carries over active spring, opacity, and scroll tracks for matching `(id, generation)`
+    ///   layers so snapshot recovery does not freeze mid-flight motion or break scroll tracking.
+    /// - Rejects layers carrying excluded Phase 1 traits back to the standard paint path.
     pub fn install_snapshot(
         &mut self,
         snapshot: SceneSnapshot,
+        now_s: f64,
         fences: &mut FenceTracker,
         released: &mut Vec<ResourceFence>,
     ) -> Vec<FallbackRejection> {
-        for layer in self.layers.drain(..) {
-            fences.unpin_many(&layer.resource_fences, released);
+        self.install_snapshot_with_reports(snapshot, now_s, fences, released)
+            .fallbacks
+    }
+
+    pub(crate) fn install_snapshot_with_reports(
+        &mut self,
+        snapshot: SceneSnapshot,
+        now_s: f64,
+        fences: &mut FenceTracker,
+        released: &mut Vec<ResourceFence>,
+    ) -> PatchSceneResult {
+        let mut out = PatchSceneResult::default();
+        let old_layers = core::mem::take(&mut self.layers);
+        let old_index = core::mem::take(&mut self.index_by_id);
+
+        // Deduplicate incoming layer IDs in O(n), letting the last occurrence win while
+        // discarding earlier occurrences of an ID whose later entry fails eligibility.
+        let mut accepted: Vec<Option<RetainedLayerDesc>> =
+            Vec::with_capacity(snapshot.layers.len());
+        let mut seen: FxHashMap<RetainedLayerId, usize> = FxHashMap::default();
+        for desc in snapshot.layers {
+            if let Some(prev_slot) = seen.remove(&desc.id) {
+                accepted[prev_slot] = None;
+            }
+            if let Some(reason) = desc.traits.first_unsupported() {
+                out.fallbacks.push(FallbackRejection {
+                    layer: desc.id,
+                    reason,
+                });
+                continue;
+            }
+            let slot = accepted.len();
+            seen.insert(desc.id, slot);
+            accepted.push(Some(desc));
         }
-        self.index_by_id.clear();
-        self.targets.clear();
+
+        let mut next_layers = Vec::with_capacity(seen.len());
+        let mut next_index = FxHashMap::default();
+        next_index.reserve(seen.len());
+        let mut next_targets = TargetRegistry::default();
+        let mut next_epoch = self.next_scroll_epoch;
+        let mut alloc_epoch = || {
+            let e = next_epoch;
+            next_epoch = next_epoch.wrapping_add(1).max(1);
+            e
+        };
+
+        for desc in accepted.into_iter().flatten() {
+            let old = old_index.get(&desc.id).and_then(|&idx| old_layers.get(idx));
+            let content_rev = self.alloc_content_rev();
+            let (layer, report, clamped) = RetainedLayer::from_snapshot_carrying_over(
+                desc,
+                old,
+                now_s,
+                content_rev,
+                &mut alloc_epoch,
+            );
+            if clamped {
+                out.scroll_clamps = out.scroll_clamps.saturating_add(1);
+            }
+            if let Some(r) = report {
+                out.scroll_reports.push(r);
+            }
+            // Pin incoming fences BEFORE unpinning old layers.
+            fences.pin_many(&layer.resource_fences);
+            next_targets.register_layer(layer.id, layer.generation, &layer.hit_regions);
+            let idx = next_layers.len();
+            next_index.insert(layer.id, idx);
+            next_layers.push(layer);
+        }
+        self.next_scroll_epoch = next_epoch;
+
+        for old in old_layers {
+            fences.unpin_many(&old.resource_fences, released);
+        }
+
+        self.layers = next_layers;
+        self.index_by_id = next_index;
+        self.targets = Arc::new(next_targets);
+        self.targets_gen = self.targets_gen.wrapping_add(1);
         self.prev_visuals.clear();
         self.scratch_visuals.clear();
 
@@ -274,16 +256,8 @@ impl CommittedScene {
         self.dpi_scale = sanitize_scale(snapshot.dpi_scale);
         self.full_damage_pending = true;
 
-        let mut fallbacks = Vec::new();
-        for desc in snapshot.layers {
-            if let Some(reason) = desc.traits.first_unsupported() {
-                fallbacks.push(FallbackRejection { layer: desc.id, reason });
-                continue;
-            }
-            self.insert_layer_inner(desc, None, fences, released);
-        }
         self.update_gauge();
-        fallbacks
+        out
     }
 
     /// Applies one validated incremental [`ScenePatch`] in strict authored order.
@@ -304,7 +278,13 @@ impl CommittedScene {
                 PatchOp::Structural(structural) => match structural {
                     StructuralOp::Insert { layer, index } => {
                         if let Some(reason) = layer.traits.first_unsupported() {
-                            out.fallbacks.push(FallbackRejection { layer: layer.id, reason });
+                            // Remove any stale retained layer sharing this ID so it cannot
+                            // double-draw beside the standard fallback path.
+                            self.remove_layer_inner(layer.id, fences, released);
+                            out.fallbacks.push(FallbackRejection {
+                                layer: layer.id,
+                                reason,
+                            });
                             continue;
                         }
                         self.insert_layer_inner(*layer, index, fences, released);
@@ -322,27 +302,52 @@ impl CommittedScene {
                             }
                         }
                     }
-                    StructuralOp::ReplaceHitRegions { id, generation, hit_regions } => {
+                    StructuralOp::ReplaceHitRegions {
+                        id,
+                        generation,
+                        hit_regions,
+                    } => {
                         if let Some(&idx) = self.index_by_id.get(&id) {
+                            let targets = Arc::make_mut(&mut self.targets);
                             let layer = &mut self.layers[idx];
-                            self.targets.unregister_layer(layer.id, layer.generation, &layer.hit_regions);
+                            targets.unregister_layer(
+                                layer.id,
+                                layer.generation,
+                                &layer.hit_regions,
+                            );
                             layer.generation = generation;
                             layer.hit_regions = hit_regions;
-                            self.targets.register_layer(layer.id, layer.generation, &layer.hit_regions);
+                            targets.register_layer(layer.id, layer.generation, &layer.hit_regions);
+                            self.targets_gen = self.targets_gen.wrapping_add(1);
                         }
                     }
-                    StructuralOp::UpdateResourceFences { id, fences: next_fences } => {
+                    StructuralOp::UpdateResourceFences {
+                        id,
+                        fences: next_fences,
+                    } => {
                         if let Some(&idx) = self.index_by_id.get(&id) {
                             let deduped = dedup_fences(&next_fences);
                             fences.pin_many(&deduped);
-                            let old = core::mem::replace(
-                                &mut self.layers[idx].resource_fences,
-                                deduped,
-                            );
+                            let rev = self.alloc_content_rev();
+                            let old =
+                                core::mem::replace(&mut self.layers[idx].resource_fences, deduped);
+                            self.layers[idx].content_rev = rev;
                             fences.unpin_many(&old, released);
                         }
                     }
-                    StructuralOp::SetViewport { viewport, dpi_scale } => {
+                    StructuralOp::MarkContentDirty { id, content_id } => {
+                        if let Some(&idx) = self.index_by_id.get(&id) {
+                            let rev = self.alloc_content_rev();
+                            self.layers[idx].content_rev = rev;
+                            if let Some(cid) = content_id {
+                                self.layers[idx].content_id = Some(cid);
+                            }
+                        }
+                    }
+                    StructuralOp::SetViewport {
+                        viewport,
+                        dpi_scale,
+                    } => {
                         let next_scale = sanitize_scale(dpi_scale);
                         if self.viewport != viewport || (self.dpi_scale - next_scale).abs() > 1e-6 {
                             self.viewport = viewport;
@@ -362,13 +367,19 @@ impl CommittedScene {
         let Some(&idx) = self.index_by_id.get(&prop.layer_id()) else {
             return;
         };
+        let next_epoch_ref = &mut self.next_scroll_epoch;
         let layer = &mut self.layers[idx];
         let viewport = layer.local_bounds.size();
         match prop {
             PropertyUpdate::SetTranslation { target, spring, .. } => {
                 layer.translation.retarget(now_s, target, spring);
             }
-            PropertyUpdate::SetOpacity { target, spring, force_isolated, .. } => {
+            PropertyUpdate::SetOpacity {
+                target,
+                spring,
+                force_isolated,
+                ..
+            } => {
                 if let Some(iso) = force_isolated {
                     layer.force_isolated = iso;
                 }
@@ -379,9 +390,13 @@ impl CommittedScene {
             }
             PropertyUpdate::SetPopulatedRange { populated, .. } => {
                 if let Some(scroll) = &mut layer.scroll {
-                    let edges = scroll.set_populated(populated, viewport);
+                    let (moved, edges) = scroll.set_populated(populated, viewport);
                     if edges.is_any() {
                         out.scroll_clamps = out.scroll_clamps.saturating_add(1);
+                    }
+                    if moved || edges.is_any() {
+                        out.scroll_reports
+                            .push(scroll.make_report(layer.id, Vec2::ZERO));
                     }
                 }
             }
@@ -389,8 +404,10 @@ impl CommittedScene {
                 if pinned && !layer.pinned_for_composition {
                     let (t, _, _) = layer.translation.sample(now_s);
                     layer.pinned_translation = t;
-                    layer.pinned_scroll =
-                        layer.scroll.as_ref().map_or(Vec2::ZERO, |s| s.peek_offset(now_s, viewport));
+                    layer.pinned_scroll = layer
+                        .scroll
+                        .as_ref()
+                        .map_or(Vec2::ZERO, |s| s.peek_offset(now_s, viewport));
                 }
                 layer.pinned_for_composition = pinned;
             }
@@ -404,11 +421,14 @@ impl CommittedScene {
                         out.scroll_clamps = out.scroll_clamps.saturating_add(1);
                     }
                     if moved || edges.is_any() {
-                        out.scroll_reports.push(scroll.make_report(layer.id, Vec2::ZERO));
+                        out.scroll_reports
+                            .push(scroll.make_report(layer.id, Vec2::ZERO));
                     }
                 }
             }
-            PropertyUpdate::ScrollImpulse { velocity, decay, .. } => {
+            PropertyUpdate::ScrollImpulse {
+                velocity, decay, ..
+            } => {
                 if layer.pinned_for_composition {
                     return;
                 }
@@ -421,18 +441,33 @@ impl CommittedScene {
             }
             PropertyUpdate::StopScrollMomentum { .. } => {
                 if let Some(scroll) = &mut layer.scroll {
-                    scroll.stop_momentum(now_s, viewport);
+                    let sample = scroll.stop_momentum(now_s, viewport);
+                    if sample.clamped_edges.is_any() {
+                        out.scroll_clamps = out.scroll_clamps.saturating_add(1);
+                    }
+                    if sample.moved || sample.clamped_edges.is_any() {
+                        out.scroll_reports
+                            .push(scroll.make_report(layer.id, Vec2::ZERO));
+                    }
                 }
             }
             PropertyUpdate::ScrollCommit { correction, .. } => {
+                if layer.pinned_for_composition {
+                    return;
+                }
                 if let Some(scroll) = &mut layer.scroll {
-                    let (accepted, edges) = scroll.apply_commit_correction(correction, now_s, viewport);
-                    if accepted {
-                        if edges.is_any() {
+                    let res = scroll.apply_commit_correction(correction, now_s, viewport, || {
+                        let e = *next_epoch_ref;
+                        *next_epoch_ref = next_epoch_ref.wrapping_add(1).max(1);
+                        e
+                    });
+                    if res.accepted {
+                        if res.clamped_edges.is_any() {
                             out.scroll_clamps = out.scroll_clamps.saturating_add(1);
                         }
-                        if layer.pinned_for_composition {
-                            layer.pinned_scroll = scroll.offset();
+                        if res.emit_report {
+                            out.scroll_reports
+                                .push(scroll.make_report(layer.id, Vec2::ZERO));
                         }
                     }
                 }
@@ -447,12 +482,26 @@ impl CommittedScene {
         fences: &mut FenceTracker,
         released: &mut Vec<ResourceFence>,
     ) {
-        if self.index_by_id.contains_key(&desc.id) {
-            self.remove_layer_inner(desc.id, fences, released);
-        }
-        let layer = RetainedLayer::from_desc(desc);
+        let rev = self.alloc_content_rev();
+        let mut next_epoch = self.next_scroll_epoch;
+        let layer = RetainedLayer::from_desc(desc, rev, &mut || {
+            let e = next_epoch;
+            next_epoch = next_epoch.wrapping_add(1).max(1);
+            e
+        });
+        self.next_scroll_epoch = next_epoch;
+
+        // Pin incoming fences BEFORE removing any replaced layer sharing the same ID.
         fences.pin_many(&layer.resource_fences);
-        self.targets.register_layer(layer.id, layer.generation, &layer.hit_regions);
+        if self.index_by_id.contains_key(&layer.id) {
+            self.remove_layer_inner(layer.id, fences, released);
+        }
+        Arc::make_mut(&mut self.targets).register_layer(
+            layer.id,
+            layer.generation,
+            &layer.hit_regions,
+        );
+        self.targets_gen = self.targets_gen.wrapping_add(1);
         let at = index.map_or(self.layers.len(), |i| i.min(self.layers.len()));
         self.layers.insert(at, layer);
         self.rebuild_indices();
@@ -466,7 +515,12 @@ impl CommittedScene {
     ) {
         if let Some(&idx) = self.index_by_id.get(&id) {
             let removed = self.layers.remove(idx);
-            self.targets.unregister_layer(removed.id, removed.generation, &removed.hit_regions);
+            Arc::make_mut(&mut self.targets).unregister_layer(
+                removed.id,
+                removed.generation,
+                &removed.hit_regions,
+            );
+            self.targets_gen = self.targets_gen.wrapping_add(1);
             fences.unpin_many(&removed.resource_fences, released);
             self.rebuild_indices();
         }
@@ -480,14 +534,13 @@ impl CommittedScene {
     }
 
     /// Evaluates every retained layer at `sample_time_s`, computes old+new dirty rects, builds
-    /// the front-to-back hit-order list, pins resource fences for the frame, and emits scroll
-    /// reconciliation reports and prefetch advisories.
+    /// the front-to-back hit-order list matching drawn bounds, and emits scroll reports and
+    /// prefetch advisories. Caller owns GPU in-flight fence pinning for the returned frame.
     pub(crate) fn sample_frame(
         &mut self,
         frame_id: FrameId,
         sample_time_s: f64,
         target_present_s: f64,
-        fences: &mut FenceTracker,
     ) -> SampleOutcome {
         let mut samples = Vec::with_capacity(self.layers.len());
         let mut damage = Vec::new();
@@ -502,7 +555,10 @@ impl CommittedScene {
         self.full_damage_pending = false;
 
         if full_reset && !self.viewport.is_empty() {
-            damage.push(DamageRect { rect: self.viewport, reason: DamageReason::FullReset });
+            damage.push(DamageRect {
+                rect: self.viewport,
+                reason: DamageReason::FullReset,
+            });
         }
 
         for (order, layer) in self.layers.iter_mut().enumerate() {
@@ -520,7 +576,13 @@ impl CommittedScene {
                 if let Some(scroll) = &mut layer.scroll {
                     let pop = scroll.populated();
                     if layer.pinned_for_composition {
-                        (layer.pinned_scroll, Vec2::ZERO, ClampedEdges::NONE, false, Some(pop))
+                        (
+                            layer.pinned_scroll,
+                            Vec2::ZERO,
+                            ClampedEdges::NONE,
+                            false,
+                            Some(pop),
+                        )
                     } else {
                         let s = scroll.sample(sample_time_s, viewport_size);
                         if s.clamped_edges.is_any() {
@@ -538,7 +600,13 @@ impl CommittedScene {
                         ) {
                             prefetch_hints.push(hint);
                         }
-                        (s.offset, s.velocity, s.clamped_edges, s.still_moving, Some(pop))
+                        (
+                            s.offset,
+                            s.velocity,
+                            s.clamped_edges,
+                            s.still_moving,
+                            Some(pop),
+                        )
                     }
                 } else {
                     (Vec2::ZERO, Vec2::ZERO, ClampedEdges::NONE, false, None)
@@ -548,64 +616,35 @@ impl CommittedScene {
             any_motion |= layer_moving;
 
             let snapped_translation =
-                self.snap_policy.snap_translation(translation, self.dpi_scale, trans_moving);
+                self.snap_policy
+                    .snap_translation(translation, self.dpi_scale, trans_moving);
+            let snapped_scroll_offset = if populated_scroll.is_some() {
+                self.snap_policy
+                    .snap_translation(scroll_offset, self.dpi_scale, scroll_moving)
+            } else {
+                Vec2::ZERO
+            };
             let screen_bounds = layer.local_bounds.translated(snapped_translation);
             let visible_bounds = screen_bounds.intersect(layer.clip_rect);
 
             let visual = PrevLayerVisual {
                 order,
+                generation: layer.generation,
+                content_rev: layer.content_rev,
                 screen_bounds,
                 visible_bounds,
-                scroll_offset,
+                scroll_offset: snapped_scroll_offset,
                 opacity,
                 compositing,
             };
 
             if !full_reset {
-                let new_vis = if opacity > 0.0 {
-                    visible_bounds.and_then(|r| r.intersect(self.viewport))
-                } else {
-                    None
-                };
-                match self.prev_visuals.get(&layer.id) {
-                    None => {
-                        if let Some(rect) = new_vis {
-                            damage.push(DamageRect { rect, reason: DamageReason::LayerInserted });
-                        }
-                    }
-                    Some(prev) => {
-                        let reason = if prev.screen_bounds != visual.screen_bounds
-                            || prev.visible_bounds != visual.visible_bounds
-                        {
-                            Some(DamageReason::LayerMoved)
-                        } else if prev.scroll_offset != visual.scroll_offset {
-                            Some(DamageReason::LayerScrolled)
-                        } else if (prev.opacity - visual.opacity).abs() > 1e-5
-                            || prev.compositing != visual.compositing
-                        {
-                            Some(DamageReason::LayerOpacityChanged)
-                        } else if prev.order != visual.order {
-                            Some(DamageReason::LayerReordered)
-                        } else {
-                            None
-                        };
-                        if let Some(reason) = reason {
-                            let old_vis = if prev.opacity > 0.0 {
-                                prev.visible_bounds.and_then(|r| r.intersect(self.viewport))
-                            } else {
-                                None
-                            };
-                            if let Some(rect) = old_vis {
-                                damage.push(DamageRect { rect, reason });
-                            }
-                            if let Some(rect) = new_vis
-                                && old_vis != Some(rect)
-                            {
-                                damage.push(DamageRect { rect, reason });
-                            }
-                        }
-                    }
-                }
+                push_layer_damage(
+                    self.prev_visuals.get(&layer.id),
+                    &visual,
+                    self.viewport,
+                    &mut damage,
+                );
             }
 
             self.scratch_visuals.insert(layer.id, visual);
@@ -613,6 +652,7 @@ impl CommittedScene {
 
             samples.push(LayerSample {
                 id: layer.id,
+                content_id: layer.content_id,
                 local_bounds: layer.local_bounds,
                 clip_rect: layer.clip_rect,
                 screen_bounds,
@@ -622,6 +662,7 @@ impl CommittedScene {
                 snapped_translation,
                 translation_velocity: trans_vel,
                 scroll_offset,
+                snapped_scroll_offset,
                 scroll_velocity: scroll_vel,
                 compositing,
                 opacity,
@@ -638,7 +679,10 @@ impl CommittedScene {
                     && prev.opacity > 0.0
                     && let Some(rect) = prev.visible_bounds.and_then(|r| r.intersect(self.viewport))
                 {
-                    damage.push(DamageRect { rect, reason: DamageReason::LayerRemoved });
+                    damage.push(DamageRect {
+                        rect,
+                        reason: DamageReason::LayerRemoved,
+                    });
                 }
             }
         }
@@ -646,54 +690,11 @@ impl CommittedScene {
         core::mem::swap(&mut self.prev_visuals, &mut self.scratch_visuals);
         self.scratch_visuals.clear();
 
-        // Build front-to-back hit-order table matching the exact clipped, snapped geometry drawn.
-        let mut hit_order = Vec::new();
-        for (idx, layer) in self.layers.iter().enumerate().rev() {
-            let sample = &samples[idx];
-            let effective_clip = if layer.scroll.is_some() {
-                sample.visible_bounds
-            } else {
-                Some(sample.clip_rect)
-            }
-            .and_then(|c| c.intersect(self.viewport));
-            let Some(clip) = effective_clip else {
-                continue;
-            };
-            let content_origin = Vec2::new(
-                sample.screen_bounds.x - sample.scroll_offset.x,
-                sample.screen_bounds.y - sample.scroll_offset.y,
-            );
-            for region in layer.hit_regions.iter().rev() {
-                if !region.pointer_events {
-                    continue;
-                }
-                if sample.opacity <= 0.0 && !region.hit_test_invisible {
-                    continue;
-                }
-                let screen_rect = PresentRect::new(
-                    content_origin.x + region.local_rect.x,
-                    content_origin.y + region.local_rect.y,
-                    region.local_rect.w,
-                    region.local_rect.h,
-                );
-                let Some(clipped_rect) = screen_rect.intersect(clip) else {
-                    continue;
-                };
-                hit_order.push(HitEntry {
-                    target: region.target,
-                    layer: layer.id,
-                    clipped_rect,
-                    local_origin: screen_rect.origin(),
-                    target_generation: region.generation,
-                    layer_generation: layer.generation,
-                    hit_test_invisible: region.hit_test_invisible,
-                });
-            }
-        }
+        let hit_order = super::layer::build_hit_order(&self.layers, &samples, self.viewport);
 
         frame_fences.sort_unstable();
         frame_fences.dedup();
-        fences.pin_many(&frame_fences);
+        self.update_gauge();
 
         let frame = PresentedFrame {
             frame_id,
@@ -717,7 +718,11 @@ impl CommittedScene {
             has_active_motion: any_motion,
         };
 
-        SampleOutcome { frame, scroll_reports, scroll_clamps }
+        SampleOutcome {
+            frame,
+            scroll_reports,
+            scroll_clamps,
+        }
     }
 
     /// Exports the current scene state as a full authoritative [`SceneSnapshot`].
@@ -741,10 +746,17 @@ impl CommittedScene {
         self.index_by_id.clear();
         self.prev_visuals.clear();
         self.scratch_visuals.clear();
-        self.targets.clear();
+        Arc::make_mut(&mut self.targets).clear();
+        self.targets_gen = self.targets_gen.wrapping_add(1);
         self.full_damage_pending = true;
         if self.layers.capacity() > 64 {
             self.layers.shrink_to(16);
+        }
+        if self.prev_visuals.capacity() > 64 {
+            self.prev_visuals.shrink_to(16);
+        }
+        if self.scratch_visuals.capacity() > 64 {
+            self.scratch_visuals.shrink_to(16);
         }
         self.update_gauge();
     }
@@ -763,7 +775,11 @@ impl CommittedScene {
 
     /// Approximate Rust heap bytes owned by this committed scene.
     pub fn approx_heap_bytes(&self) -> usize {
-        let layers_bytes: usize = self.layers.iter().map(RetainedLayer::approx_heap_bytes).sum();
+        let layers_bytes: usize = self
+            .layers
+            .iter()
+            .map(RetainedLayer::approx_heap_bytes)
+            .sum();
         self.layers.capacity() * core::mem::size_of::<RetainedLayer>()
             + layers_bytes
             + self.index_by_id.capacity()

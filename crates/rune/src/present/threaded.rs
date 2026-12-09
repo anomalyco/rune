@@ -1,28 +1,37 @@
 //! Native display-paced presentation thread (`ThreadedPresenter`).
 //!
 //! Consumes versioned [`ScenePatch`] messages over a strictly bounded queue, coalesces only
-//! contiguous property-only patches under backpressure, triggers full-snapshot recovery on
-//! structural overflow, executes the exact same [`PresenterEngine`] / `step_present` transitions
-//! as [`crate::present::InlinePresenter`], sleeps via `Condvar::wait` with zero idle wakeups
-//! when settled, and joins cleanly on [`Drop`].
+//! contiguous property-only patches under backpressure, triggers ordered full-snapshot recovery on
+//! structural overflow, emits one frame per consecutive drained patch burst, publishes O(1)
+//! `Arc<PresentedFrame>` ring deltas and structural-only `Arc<TargetRegistry>` swaps, guards
+//! against worker-thread unwinds via a RAII exit guard, sleeps via `Condvar::wait` with zero idle
+//! wakeups when settled, and joins cleanly on [`Drop`].
 
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use crate::sync::lock_unpoisoned;
 use crate::time::{Instant, now};
 
-use super::engine::{PresenterEngine, PresenterFeedback};
-use super::frame::{PresentCadenceStats, PresentedFrame, PresenterConfig};
-use super::hit::{HitOutcome, HitQuery, PresentedFrameRing};
+use super::engine::PresenterEngine;
+use super::feedback::{PresenterFeedback, drain_fences_with_hysteresis};
+use super::frame::{
+    FrameStatus, FrameTiming, PresentCadenceStats, PresentedFrame, PresenterConfig,
+};
+use super::geom::PresentRect;
+use super::hit::PresentedFrameRing;
 use super::machine::PresentState;
 use super::patch::{ScenePatch, SceneSnapshot};
+use super::query::{HitOutcome, HitQuery};
 use super::registry::TargetRegistry;
-use super::geom::PresentRect;
 use super::types::{DeviceGeneration, FrameId, ResourceFence, SurfaceGeneration};
+
+/// Hard ceiling on queued non-patch control commands so stalled observers cannot grow memory
+/// without bound. Critical recovery (`Snapshot`, `SurfaceChanged`, `DeviceLost`) and `Sync`
+/// remain accepted via coalescing or evicting obsolete advisory commands.
+const MAX_CONTROL_COMMANDS: usize = 1024;
 
 /// Callback notified on the presenter thread (with zero internal locks held) for each emitted frame.
 pub type FrameObserver = Box<dyn FnMut(&PresentedFrame) + Send + 'static>;
@@ -35,7 +44,7 @@ pub enum SubmitError {
     /// Queued incremental patches were discarded and the presenter entered `NeedsSnapshot`; send
     /// an authoritative [`SceneSnapshot`] via [`ThreadedPresenter::submit_snapshot`] to recover.
     ChannelFullNeedsSnapshot,
-    /// Presenter thread has already shut down.
+    /// Presenter thread has already shut down (or exited after a callback panic).
     Disconnected,
 }
 
@@ -49,47 +58,89 @@ pub enum ThreadedPacing {
     Manual,
 }
 
-enum Command {
-    Snapshot { snapshot: SceneSnapshot, now_s: f64 },
-    Patch { patch: ScenePatch, now_s: f64 },
+pub(super) enum Command {
+    Snapshot {
+        snapshot: SceneSnapshot,
+        now_s: f64,
+    },
+    Patch {
+        patch: ScenePatch,
+        now_s: f64,
+    },
     Overflow,
-    AdvanceTo { now_s: f64 },
-    SurfaceChanged { surface_gen: SurfaceGeneration },
-    DeviceLost { device_gen: DeviceGeneration },
-    ConfirmPresented { frame_id: FrameId, actual_present_s: f64 },
-    MarkDiscarded { frame_id: FrameId },
-    Sync { ticket: u64 },
+    AdvanceTo {
+        now_s: f64,
+    },
+    SurfaceChanged {
+        surface_gen: SurfaceGeneration,
+    },
+    DeviceLost {
+        device_gen: DeviceGeneration,
+    },
+    ConfirmPresented {
+        frame_id: FrameId,
+        actual_present_s: f64,
+    },
+    MarkDiscarded {
+        frame_id: FrameId,
+    },
+    SetTargetPresent {
+        frame_id: FrameId,
+        target_present_s: f64,
+    },
+    RetireGpuFrame {
+        frame_id: FrameId,
+    },
+    RecordGpuMs {
+        gpu_ms: f64,
+    },
+    Sync {
+        ticket: u64,
+    },
 }
 
-struct InboxState {
-    queue: VecDeque<Command>,
-    pending_patches: usize,
+impl Command {
+    fn is_evictable_control(&self) -> bool {
+        matches!(
+            self,
+            Self::ConfirmPresented { .. }
+                | Self::SetTargetPresent { .. }
+                | Self::RecordGpuMs { .. }
+                | Self::RetireGpuFrame { .. }
+        )
+    }
+}
+
+pub(super) struct InboxState {
+    pub(super) queue: VecDeque<Command>,
+    pub(super) pending_patches: usize,
     channel_capacity: usize,
-    shutdown: bool,
+    pub(super) shutdown: bool,
     next_sync_ticket: u64,
 }
 
-struct Inbox {
-    state: Mutex<InboxState>,
-    wake: Condvar,
+pub(super) struct Inbox {
+    pub(super) state: Mutex<InboxState>,
+    pub(super) wake: Condvar,
 }
 
-struct PublishedState {
-    state: PresentState,
-    history: PresentedFrameRing,
-    targets: TargetRegistry,
-    stats: PresentCadenceStats,
-    feedback: VecDeque<PresenterFeedback>,
-    released_fences: Vec<ResourceFence>,
-    active_fences: usize,
-    worker_wakeups: u64,
-    sync_done: u64,
-    stopped: bool,
+pub(super) struct PublishedState {
+    pub(super) state: PresentState,
+    pub(super) history: PresentedFrameRing,
+    pub(super) targets: Arc<TargetRegistry>,
+    pub(super) targets_gen: u64,
+    pub(super) stats: PresentCadenceStats,
+    pub(super) feedback: VecDeque<PresenterFeedback>,
+    pub(super) released_fences: Vec<ResourceFence>,
+    pub(super) active_fences: usize,
+    pub(super) worker_wakeups: u64,
+    pub(super) sync_done: u64,
+    pub(super) stopped: bool,
 }
 
-struct Published {
-    state: Mutex<PublishedState>,
-    changed: Condvar,
+pub(super) struct Published {
+    pub(super) state: Mutex<PublishedState>,
+    pub(super) changed: Condvar,
 }
 
 /// Native dedicated-thread presenter running identical state transitions to
@@ -155,9 +206,11 @@ impl ThreadedPresenter {
                 history: PresentedFrameRing::new(
                     config.safe_history_capacity(),
                     config.safe_max_extrapolation_s(),
+                    config.safe_max_confirm_lag_s(),
                     false,
                 ),
-                targets: TargetRegistry::default(),
+                targets: Arc::new(TargetRegistry::default()),
+                targets_gen: 0,
                 stats: PresentCadenceStats::default(),
                 feedback: VecDeque::new(),
                 released_fences: Vec::new(),
@@ -177,10 +230,16 @@ impl ThreadedPresenter {
             .name("rune present-scene".into())
             .spawn(move || {
                 let engine = PresenterEngine::new(config, viewport, dpi_scale, measure_cpu);
-                run_worker(engine, pacing, &inbox_w, &pub_w, on_frame);
+                super::worker::run_worker(engine, pacing, &inbox_w, &pub_w, on_frame);
             })?;
 
-        Ok(Self { inbox, published, pacing, config, thread: Some(thread) })
+        Ok(Self {
+            inbox,
+            published,
+            pacing,
+            config,
+            thread: Some(thread),
+        })
     }
 
     #[inline]
@@ -203,15 +262,22 @@ impl ThreadedPresenter {
         }
     }
 
-    /// Submits a full authoritative [`SceneSnapshot`]. Control commands bypass incremental patch
-    /// backpressure so recovery snapshots never deadlock against a full queue.
+    /// Submits a full authoritative [`SceneSnapshot`], superseding earlier queued snapshots,
+    /// incremental patches, overflow markers, and pending `AdvanceTo` steps.
     pub fn submit_snapshot(&self, snapshot: SceneSnapshot, now_s: f64) -> Result<(), SubmitError> {
         let mut guard = lock_unpoisoned(&self.inbox.state);
         if guard.shutdown {
             return Err(SubmitError::Disconnected);
         }
-        // Discard stale incremental patches and overflow markers ahead of full recovery.
-        guard.queue.retain(|cmd| !matches!(cmd, Command::Patch { .. } | Command::Overflow));
+        guard.queue.retain(|cmd| {
+            !matches!(
+                cmd,
+                Command::Snapshot { .. }
+                    | Command::Patch { .. }
+                    | Command::Overflow
+                    | Command::AdvanceTo { .. }
+            )
+        });
         guard.pending_patches = 0;
         guard.queue.push_back(Command::Snapshot { snapshot, now_s });
         self.inbox.wake.notify_one();
@@ -222,8 +288,8 @@ impl ThreadedPresenter {
     ///
     /// When the queue is full, contiguous property-only patches coalesce into the tail patch.
     /// Structural deltas are NEVER dropped silently: if the queue cannot fit a non-coalesceable
-    /// patch, queued incremental patches are cleared, `NeedsSnapshot` is signaled, and
-    /// [`SubmitError::ChannelFullNeedsSnapshot`] is returned.
+    /// patch, queued incremental patches are cleared, an in-order overflow barrier is appended,
+    /// and [`SubmitError::ChannelFullNeedsSnapshot`] is returned.
     pub fn submit_patch(&self, patch: ScenePatch, now_s: f64) -> Result<(), SubmitError> {
         let mut guard = lock_unpoisoned(&self.inbox.state);
         if guard.shutdown {
@@ -231,7 +297,10 @@ impl ThreadedPresenter {
         }
         if guard.pending_patches >= guard.channel_capacity {
             let coalesced = match guard.queue.back_mut() {
-                Some(Command::Patch { patch: tail, now_s: tail_t }) => {
+                Some(Command::Patch {
+                    patch: tail,
+                    now_s: tail_t,
+                }) => {
                     if tail.try_coalesce_property_only(patch).is_ok() {
                         *tail_t = now_s;
                         true
@@ -245,9 +314,13 @@ impl ThreadedPresenter {
                 self.inbox.wake.notify_one();
                 return Ok(());
             }
-            guard.queue.retain(|cmd| !matches!(cmd, Command::Patch { .. }));
+            guard
+                .queue
+                .retain(|cmd| !matches!(cmd, Command::Patch { .. }));
             guard.pending_patches = 0;
-            guard.queue.push_back(Command::Overflow);
+            if !matches!(guard.queue.back(), Some(Command::Overflow)) {
+                guard.queue.push_back(Command::Overflow);
+            }
             self.inbox.wake.notify_one();
             return Err(SubmitError::ChannelFullNeedsSnapshot);
         }
@@ -258,20 +331,90 @@ impl ThreadedPresenter {
     }
 
     /// Advances scheduled ticks up to `now_s` on the presenter thread (primarily for deterministic
-    /// [`ThreadedPacing::Manual`] equivalence checks).
+    /// [`ThreadedPacing::Manual`] equivalence checks). Consecutive calls coalesce to `max(now_s)`.
     pub fn advance_to(&self, now_s: f64) -> Result<(), SubmitError> {
-        self.push_control(Command::AdvanceTo { now_s })
+        let mut guard = lock_unpoisoned(&self.inbox.state);
+        if guard.shutdown {
+            return Err(SubmitError::Disconnected);
+        }
+        if let Some(Command::AdvanceTo { now_s: prev }) = guard.queue.back_mut() {
+            if now_s.is_finite() {
+                *prev = prev.max(now_s);
+            }
+            self.inbox.wake.notify_one();
+            return Ok(());
+        }
+        push_bounded_control(&mut guard.queue, Command::AdvanceTo { now_s });
+        self.inbox.wake.notify_one();
+        Ok(())
     }
 
     pub fn notify_surface_changed(
         &self,
         surface_gen: SurfaceGeneration,
     ) -> Result<(), SubmitError> {
-        self.push_control(Command::SurfaceChanged { surface_gen })
+        let mut guard = lock_unpoisoned(&self.inbox.state);
+        if guard.shutdown {
+            return Err(SubmitError::Disconnected);
+        }
+        for cmd in guard.queue.iter_mut().rev() {
+            if let Command::SurfaceChanged { surface_gen: prev } = cmd {
+                *prev = (*prev).max(surface_gen);
+                self.inbox.wake.notify_one();
+                return Ok(());
+            }
+        }
+        guard
+            .queue
+            .push_back(Command::SurfaceChanged { surface_gen });
+        self.inbox.wake.notify_one();
+        Ok(())
     }
 
     pub fn notify_device_lost(&self, device_gen: DeviceGeneration) -> Result<(), SubmitError> {
-        self.push_control(Command::DeviceLost { device_gen })
+        let mut guard = lock_unpoisoned(&self.inbox.state);
+        if guard.shutdown {
+            return Err(SubmitError::Disconnected);
+        }
+        for cmd in guard.queue.iter_mut().rev() {
+            if let Command::DeviceLost { device_gen: prev } = cmd {
+                *prev = (*prev).max(device_gen);
+                self.inbox.wake.notify_one();
+                return Ok(());
+            }
+        }
+        guard.queue.push_back(Command::DeviceLost { device_gen });
+        self.inbox.wake.notify_one();
+        Ok(())
+    }
+
+    pub fn set_frame_target_present(
+        &self,
+        frame_id: FrameId,
+        target_present_s: f64,
+    ) -> Result<(), SubmitError> {
+        self.push_control(Command::SetTargetPresent {
+            frame_id,
+            target_present_s,
+        })
+    }
+
+    /// Opt-in bridge stamping `frame_id`'s predicted scanout target from
+    /// [`crate::FrameEncoded::presents_at`], deriving `epoch` from `DisplayClock`.
+    pub fn record_frame_encoded_target(
+        &self,
+        frame_id: FrameId,
+        encoded: &crate::FrameEncoded,
+    ) -> Result<bool, SubmitError> {
+        let ThreadedPacing::DisplayClock { epoch } = self.pacing else {
+            return Ok(false);
+        };
+        let Some(target) = encoded.presents_at() else {
+            return Ok(false);
+        };
+        let target_s = target.saturating_duration_since(epoch).as_secs_f64();
+        self.set_frame_target_present(frame_id, target_s)?;
+        Ok(true)
     }
 
     pub fn confirm_presented(
@@ -279,31 +422,63 @@ impl ThreadedPresenter {
         frame_id: FrameId,
         actual_present_s: f64,
     ) -> Result<(), SubmitError> {
-        self.push_control(Command::ConfirmPresented { frame_id, actual_present_s })
+        self.push_control(Command::ConfirmPresented {
+            frame_id,
+            actual_present_s,
+        })
     }
 
     pub fn mark_discarded(&self, frame_id: FrameId) -> Result<(), SubmitError> {
         self.push_control(Command::MarkDiscarded { frame_id })
     }
 
-    /// Opt-in bridge ingesting [`crate::FramePresented`] feedback relative to monotonic `epoch`.
+    /// Explicitly retires GPU in-flight resource fences for all frames `<= frame_id`.
+    pub fn retire_gpu_frame(&self, frame_id: FrameId) -> Result<(), SubmitError> {
+        self.push_control(Command::RetireGpuFrame { frame_id })
+    }
+
+    /// Records a host-reported GPU execution duration in milliseconds.
+    pub fn record_gpu_ms(&self, gpu_ms: f64) -> Result<(), SubmitError> {
+        self.push_control(Command::RecordGpuMs { gpu_ms })
+    }
+
+    /// Opt-in bridge ingesting [`crate::FramePresented`] feedback using `DisplayClock`'s epoch.
+    ///
+    /// Leaves the frame [`FrameStatus::Submitted`] when `presented.presented_at()` is `None`
+    /// (does NOT auto-discard, since DXGI can omit overwritten timestamps on displayed frames).
+    /// Returns `Ok(false)` on `Manual` pacing or absent timestamps.
     pub fn record_platform_present(
         &self,
         frame_id: FrameId,
         presented: &crate::FramePresented,
+    ) -> Result<bool, SubmitError> {
+        let ThreadedPacing::DisplayClock { epoch } = self.pacing else {
+            return Ok(false);
+        };
+        self.record_platform_present_with_epoch(frame_id, presented, epoch)
+    }
+
+    /// Variant of [`Self::record_platform_present`] taking an explicit monotonic `epoch` (useful
+    /// when pacing with [`ThreadedPacing::Manual`]).
+    pub fn record_platform_present_with_epoch(
+        &self,
+        frame_id: FrameId,
+        presented: &crate::FramePresented,
         epoch: Instant,
-    ) -> Result<(), SubmitError> {
+    ) -> Result<bool, SubmitError> {
         match presented.presented_at() {
             Some(actual) => {
                 let actual_s = actual.saturating_duration_since(epoch).as_secs_f64();
-                self.confirm_presented(frame_id, actual_s)
+                self.confirm_presented(frame_id, actual_s)?;
+                Ok(true)
             }
-            None => self.mark_discarded(frame_id),
+            None => Ok(false),
         }
     }
 
     /// Blocks until the presenter thread finishes processing all commands submitted before this
-    /// call (including any `FrameObserver` callbacks). Returns `false` if already shut down.
+    /// call (including any `FrameObserver` callbacks). Returns `false` if shut down or if the
+    /// worker thread terminated unexpectedly.
     pub fn sync(&self) -> bool {
         let ticket = {
             let mut guard = lock_unpoisoned(&self.inbox.state);
@@ -324,7 +499,7 @@ impl ThreadedPresenter {
                 Err(poisoned) => poisoned.into_inner(),
             };
         }
-        !pub_guard.stopped || pub_guard.sync_done >= ticket
+        pub_guard.sync_done >= ticket
     }
 
     /// Resolves a pointer query immediately against the published bounded history ring without
@@ -343,14 +518,26 @@ impl ThreadedPresenter {
         self.state().is_idle()
     }
 
-    pub fn latest_frame(&self) -> Option<PresentedFrame> {
+    /// Zero-copy `Arc` handle to the latest published frame.
+    pub fn latest_frame(&self) -> Option<Arc<PresentedFrame>> {
         let guard = lock_unpoisoned(&self.published.state);
         guard.history.latest().cloned()
     }
 
+    pub fn frame_status(&self, frame_id: FrameId) -> Option<FrameStatus> {
+        let guard = lock_unpoisoned(&self.published.state);
+        guard.history.status_of(frame_id)
+    }
+
+    pub fn frame_timing(&self, frame_id: FrameId) -> Option<FrameTiming> {
+        let guard = lock_unpoisoned(&self.published.state);
+        guard.history.timing_of(frame_id)
+    }
+
+    /// Returns owned snapshots of all retained frames materialized with their current status/timing.
     pub fn recent_frames(&self) -> Vec<PresentedFrame> {
         let guard = lock_unpoisoned(&self.published.state);
-        guard.history.iter().cloned().collect()
+        guard.history.materialize_all()
     }
 
     pub fn stats(&self) -> PresentCadenceStats {
@@ -373,10 +560,11 @@ impl ThreadedPresenter {
     pub fn drain_feedback(&self) -> Vec<PresenterFeedback> {
         let mut guard = lock_unpoisoned(&self.published.state);
         let mut out: Vec<PresenterFeedback> = guard.feedback.drain(..).collect();
-        if !guard.released_fences.is_empty() {
-            let mut fences = core::mem::take(&mut guard.released_fences);
-            fences.sort_unstable();
-            fences.dedup();
+        if guard.feedback.capacity() > 256 {
+            guard.feedback.shrink_to(64);
+        }
+        let fences = drain_fences_with_hysteresis(&mut guard.released_fences, |_| true);
+        if !fences.is_empty() {
             out.push(PresenterFeedback::ResourcesReleased { fences });
         }
         out
@@ -384,10 +572,7 @@ impl ThreadedPresenter {
 
     pub fn drain_released_fences(&self) -> Vec<ResourceFence> {
         let mut guard = lock_unpoisoned(&self.published.state);
-        let mut out = core::mem::take(&mut guard.released_fences);
-        out.sort_unstable();
-        out.dedup();
-        out
+        drain_fences_with_hysteresis(&mut guard.released_fences, |_| true)
     }
 
     /// Signals shutdown, releases all resource fences, and joins the presenter thread cleanly.
@@ -407,7 +592,7 @@ impl ThreadedPresenter {
         if guard.shutdown {
             return Err(SubmitError::Disconnected);
         }
-        guard.queue.push_back(cmd);
+        push_bounded_control(&mut guard.queue, cmd);
         self.inbox.wake.notify_one();
         Ok(())
     }
@@ -419,153 +604,17 @@ impl Drop for ThreadedPresenter {
     }
 }
 
-fn run_worker(
-    mut engine: PresenterEngine,
-    pacing: ThreadedPacing,
-    inbox: &Inbox,
-    published: &Published,
-    mut on_frame: Option<FrameObserver>,
-) {
-    let mut batch = Vec::new();
-    let mut emitted_frames = Vec::new();
-    let mut worker_wakeups = 0u64;
-
-    loop {
-        let (shutting_down, due_tick) = {
-            let mut guard = lock_unpoisoned(&inbox.state);
-            loop {
-                if guard.shutdown {
-                    break (true, None);
-                }
-                if !guard.queue.is_empty() {
-                    batch.extend(guard.queue.drain(..));
-                    guard.pending_patches = 0;
-                    break (false, None);
-                }
-                match (pacing, engine.next_wake()) {
-                    (ThreadedPacing::DisplayClock { epoch }, Some((attempt, due_s))) => {
-                        let cur_s = now().saturating_duration_since(epoch).as_secs_f64();
-                        if cur_s + 1e-6 >= due_s {
-                            break (false, Some((attempt, cur_s)));
-                        }
-                        let wait_s = (due_s - cur_s).clamp(0.0, 1.0);
-                        let (next_guard, _) =
-                            match inbox.wake.wait_timeout(guard, Duration::from_secs_f64(wait_s)) {
-                                Ok(pair) => pair,
-                                Err(poisoned) => poisoned.into_inner(),
-                            };
-                        guard = next_guard;
-                    }
-                    // Settled / uninitialized / manual mode: sleep indefinitely (zero idle wakeups).
-                    _ => {
-                        guard = match inbox.wake.wait(guard) {
-                            Ok(g) => g,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                    }
-                }
-            }
-        };
-
-        if shutting_down {
-            engine.shutdown();
-            publish_state(&mut engine, published, worker_wakeups, None, true);
-            break;
+fn push_bounded_control(queue: &mut VecDeque<Command>, cmd: Command) {
+    let control_count = queue
+        .iter()
+        .filter(|c| !matches!(c, Command::Patch { .. }))
+        .count();
+    if control_count >= MAX_CONTROL_COMMANDS {
+        if let Some(pos) = queue.iter().position(Command::is_evictable_control) {
+            queue.remove(pos);
+        } else if cmd.is_evictable_control() {
+            return;
         }
-
-        worker_wakeups = worker_wakeups.saturating_add(1);
-        let mut highest_sync: Option<u64> = None;
-
-        for cmd in batch.drain(..) {
-            match cmd {
-                Command::Snapshot { snapshot, now_s } => {
-                    if let Some(frame) = engine.apply_snapshot(snapshot, now_s) {
-                        emitted_frames.push(frame);
-                    }
-                }
-                Command::Patch { patch, now_s } => {
-                    if let Ok(Some(frame)) = engine.apply_patch(patch, now_s) {
-                        emitted_frames.push(frame);
-                    }
-                }
-                Command::Overflow => {
-                    engine.handle_channel_overflow();
-                }
-                Command::AdvanceTo { now_s } => {
-                    emitted_frames.extend(engine.advance_to(now_s));
-                }
-                Command::SurfaceChanged { surface_gen } => {
-                    engine.notify_surface_changed(surface_gen);
-                }
-                Command::DeviceLost { device_gen } => {
-                    engine.notify_device_lost(device_gen);
-                }
-                Command::ConfirmPresented { frame_id, actual_present_s } => {
-                    let _ = engine.confirm_presented(frame_id, actual_present_s);
-                }
-                Command::MarkDiscarded { frame_id } => {
-                    let _ = engine.mark_discarded(frame_id);
-                }
-                Command::Sync { ticket } => {
-                    highest_sync = Some(highest_sync.map_or(ticket, |prev| prev.max(ticket)));
-                }
-            }
-        }
-
-        if let Some((attempt, tick_s)) = due_tick
-            && let Some(frame) = engine.tick(attempt, tick_s)
-        {
-            emitted_frames.push(frame);
-        }
-
-        // Notify observer callbacks with ZERO internal mutexes held before advancing `sync_done`.
-        if let Some(cb) = on_frame.as_mut() {
-            for frame in &emitted_frames {
-                cb(frame);
-            }
-        }
-        emitted_frames.clear();
-
-        publish_state(&mut engine, published, worker_wakeups, highest_sync, false);
     }
-}
-
-fn publish_state(
-    engine: &mut PresenterEngine,
-    published: &Published,
-    worker_wakeups: u64,
-    highest_sync: Option<u64>,
-    stopped: bool,
-) {
-    let mut new_feedback = engine.drain_feedback();
-    let mut new_fences = Vec::new();
-    new_feedback.retain(|item| match item {
-        PresenterFeedback::ResourcesReleased { fences } => {
-            new_fences.extend_from_slice(fences);
-            false
-        }
-        _ => true,
-    });
-
-    let mut guard = lock_unpoisoned(&published.state);
-    guard.state = *engine.state();
-    guard.history.copy_from_without_gauge(engine.history());
-    guard.targets = engine.targets().clone();
-    guard.stats = engine.stats().clone();
-    guard.active_fences = engine.active_fence_count();
-    guard.worker_wakeups = worker_wakeups;
-    guard.released_fences.append(&mut new_fences);
-    for item in new_feedback {
-        if guard.feedback.len() >= 1024 {
-            guard.feedback.pop_front();
-        }
-        guard.feedback.push_back(item);
-    }
-    if let Some(ticket) = highest_sync {
-        guard.sync_done = guard.sync_done.max(ticket);
-    }
-    if stopped {
-        guard.stopped = true;
-    }
-    published.changed.notify_all();
+    queue.push_back(cmd);
 }

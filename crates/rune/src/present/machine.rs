@@ -50,7 +50,11 @@ impl PresentState {
     #[inline]
     pub const fn next_wake(&self) -> Option<(Attempt, f64)> {
         match *self {
-            Self::Animating { wake_attempt, next_tick_s, .. } => Some((wake_attempt, next_tick_s)),
+            Self::Animating {
+                wake_attempt,
+                next_tick_s,
+                ..
+            } => Some((wake_attempt, next_tick_s)),
             Self::Uninitialized
             | Self::Idle { .. }
             | Self::NeedsSnapshot { .. }
@@ -78,6 +82,22 @@ impl PresentState {
         matches!(*self, Self::Stopped)
     }
 
+    /// Checks whether `state` accepts an authoritative snapshot without mutating scene data.
+    pub(crate) fn accepts_snapshot(
+        &self,
+        surface_gen: SurfaceGeneration,
+        device_gen: DeviceGeneration,
+    ) -> bool {
+        match *self {
+            Self::Stopped => false,
+            Self::Uninitialized => true,
+            Self::Idle { .. } | Self::Animating { .. } | Self::NeedsSnapshot { .. } => {
+                let (cur_sg, cur_dg, _) = self.generations();
+                surface_gen >= cur_sg && device_gen >= cur_dg
+            }
+        }
+    }
+
     /// Checks whether `state` accepts an incremental patch without mutating scene data.
     pub(crate) fn check_patch(
         &self,
@@ -88,21 +108,41 @@ impl PresentState {
     ) -> Result<(), PatchApplyError> {
         match *self {
             Self::Stopped => Err(PatchApplyError::Stopped),
-            Self::Uninitialized => Err(PatchApplyError::NeedsSnapshot(SnapshotReason::Uninitialized)),
+            Self::Uninitialized => Err(PatchApplyError::NeedsSnapshot(
+                SnapshotReason::Uninitialized,
+            )),
             Self::NeedsSnapshot { reason, .. } => Err(PatchApplyError::NeedsSnapshot(reason)),
-            Self::Idle { surface_gen: sg, device_gen: dg, expected_seq, .. }
-            | Self::Animating { surface_gen: sg, device_gen: dg, expected_seq, .. } => {
+            Self::Idle {
+                surface_gen: sg,
+                device_gen: dg,
+                expected_seq,
+                ..
+            }
+            | Self::Animating {
+                surface_gen: sg,
+                device_gen: dg,
+                expected_seq,
+                ..
+            } => {
                 if device_gen != dg {
-                    return Err(PatchApplyError::StaleDevice { expected: dg, got: device_gen });
+                    return Err(PatchApplyError::StaleDevice {
+                        expected: dg,
+                        got: device_gen,
+                    });
                 }
                 if surface_gen != sg {
-                    return Err(PatchApplyError::StaleSurface { expected: sg, got: surface_gen });
+                    return Err(PatchApplyError::StaleSurface {
+                        expected: sg,
+                        got: surface_gen,
+                    });
                 }
                 if seq_end < seq_start || seq_start != expected_seq {
-                    return Err(PatchApplyError::NeedsSnapshot(SnapshotReason::SequenceGap {
-                        expected: expected_seq,
-                        got: seq_start,
-                    }));
+                    return Err(PatchApplyError::NeedsSnapshot(
+                        SnapshotReason::SequenceGap {
+                            expected: expected_seq,
+                            got: seq_start,
+                        },
+                    ));
                 }
                 Ok(())
             }
@@ -124,11 +164,24 @@ impl PresentState {
     fn generations(&self) -> (SurfaceGeneration, DeviceGeneration, u64) {
         match *self {
             Self::Uninitialized | Self::Stopped => (SurfaceGeneration(0), DeviceGeneration(0), 0),
-            Self::Idle { surface_gen, device_gen, expected_seq, .. }
-            | Self::Animating { surface_gen, device_gen, expected_seq, .. }
-            | Self::NeedsSnapshot { surface_gen, device_gen, expected_seq, .. } => {
-                (surface_gen, device_gen, expected_seq)
+            Self::Idle {
+                surface_gen,
+                device_gen,
+                expected_seq,
+                ..
             }
+            | Self::Animating {
+                surface_gen,
+                device_gen,
+                expected_seq,
+                ..
+            }
+            | Self::NeedsSnapshot {
+                surface_gen,
+                device_gen,
+                expected_seq,
+                ..
+            } => (surface_gen, device_gen, expected_seq),
         }
     }
 }
@@ -184,15 +237,34 @@ pub enum PresentEvent {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PresentEffect {
     CommitSnapshot,
-    EmitFrame { now_s: f64 },
-    ScheduleTick { attempt: Attempt, at_s: f64 },
+    EmitFrame {
+        now_s: f64,
+    },
+    ScheduleTick {
+        attempt: Attempt,
+        at_s: f64,
+    },
     CancelTick,
-    RequestSnapshot { reason: SnapshotReason },
-    NotifySettled { frame_id: FrameId, at_s: f64 },
-    RecordConfirmed { frame_id: FrameId, actual_present_s: f64 },
-    RecordDiscarded { frame_id: FrameId },
-    InvalidateSurface { surface_gen: SurfaceGeneration },
-    InvalidateDevice { device_gen: DeviceGeneration },
+    RequestSnapshot {
+        reason: SnapshotReason,
+    },
+    NotifySettled {
+        frame_id: FrameId,
+        at_s: f64,
+    },
+    RecordConfirmed {
+        frame_id: FrameId,
+        actual_present_s: f64,
+    },
+    RecordDiscarded {
+        frame_id: FrameId,
+    },
+    InvalidateSurface {
+        surface_gen: SurfaceGeneration,
+    },
+    InvalidateDevice {
+        device_gen: DeviceGeneration,
+    },
     ReleaseAllResources,
 }
 
@@ -234,8 +306,14 @@ pub fn step_present(
 
     match event {
         PresentEvent::Shutdown => unreachable!(),
-        PresentEvent::PresentConfirmed { frame_id, actual_present_s } => {
-            effects.push(PresentEffect::RecordConfirmed { frame_id, actual_present_s });
+        PresentEvent::PresentConfirmed {
+            frame_id,
+            actual_present_s,
+        } => {
+            effects.push(PresentEffect::RecordConfirmed {
+                frame_id,
+                actual_present_s,
+            });
         }
         PresentEvent::PresentDiscarded { frame_id } => {
             effects.push(PresentEffect::RecordDiscarded { frame_id });
@@ -275,8 +353,18 @@ pub fn step_present(
             }
         }
         PresentEvent::ChannelOverflow => match *state {
-            PresentState::Idle { surface_gen, device_gen, expected_seq, .. }
-            | PresentState::Animating { surface_gen, device_gen, expected_seq, .. } => {
+            PresentState::Idle {
+                surface_gen,
+                device_gen,
+                expected_seq,
+                ..
+            }
+            | PresentState::Animating {
+                surface_gen,
+                device_gen,
+                expected_seq,
+                ..
+            } => {
                 let reason = SnapshotReason::ChannelOverflow { expected_seq };
                 if was_animating {
                     effects.push(PresentEffect::CancelTick);
@@ -289,7 +377,9 @@ pub fn step_present(
                     expected_seq,
                 };
             }
-            PresentState::Uninitialized | PresentState::NeedsSnapshot { .. } | PresentState::Stopped => {}
+            PresentState::Uninitialized
+            | PresentState::NeedsSnapshot { .. }
+            | PresentState::Stopped => {}
         },
         PresentEvent::RequestExplicitSnapshot => {
             let (surface_gen, device_gen, expected_seq) = state.generations();
@@ -335,7 +425,10 @@ pub fn step_present(
                 };
                 effects.push(PresentEffect::CommitSnapshot);
                 effects.push(PresentEffect::EmitFrame { now_s: t });
-                effects.push(PresentEffect::ScheduleTick { attempt, at_s: next_tick_s });
+                effects.push(PresentEffect::ScheduleTick {
+                    attempt,
+                    at_s: next_tick_s,
+                });
             } else {
                 if was_animating {
                     effects.push(PresentEffect::CancelTick);
@@ -390,7 +483,10 @@ pub fn step_present(
                     return effects;
                 }
                 if seq_end < seq_start || seq_start != expected_seq {
-                    let reason = SnapshotReason::SequenceGap { expected: expected_seq, got: seq_start };
+                    let reason = SnapshotReason::SequenceGap {
+                        expected: expected_seq,
+                        got: seq_start,
+                    };
                     if was_animating {
                         effects.push(PresentEffect::CancelTick);
                     }
@@ -418,7 +514,10 @@ pub fn step_present(
                         last_frame,
                     };
                     effects.push(PresentEffect::EmitFrame { now_s: t });
-                    effects.push(PresentEffect::ScheduleTick { attempt, at_s: next_tick_s });
+                    effects.push(PresentEffect::ScheduleTick {
+                        attempt,
+                        at_s: next_tick_s,
+                    });
                 } else {
                     if was_animating {
                         effects.push(PresentEffect::CancelTick);
@@ -434,7 +533,13 @@ pub fn step_present(
                 }
             }
         },
-        PresentEvent::Tick { attempt, now_s, frame_id, still_moving, interval_s } => {
+        PresentEvent::Tick {
+            attempt,
+            now_s,
+            frame_id,
+            still_moving,
+            interval_s,
+        } => {
             let PresentState::Animating {
                 scene_gen,
                 surface_gen,
@@ -462,7 +567,10 @@ pub fn step_present(
                     next_tick_s,
                     last_frame: Some(frame_id),
                 };
-                effects.push(PresentEffect::ScheduleTick { attempt: next_attempt, at_s: next_tick_s });
+                effects.push(PresentEffect::ScheduleTick {
+                    attempt: next_attempt,
+                    at_s: next_tick_s,
+                });
             } else {
                 *state = PresentState::Idle {
                     scene_gen,

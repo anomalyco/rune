@@ -1,11 +1,11 @@
 //! Analytic motion tracks for Phase 1 retained 2D layers: velocity-preserving spring translation,
 //! isolated group opacity, and scroll momentum strictly clamped to [`PopulatedRange`] with
-//! exact commit-correction reconciliation (no double-applied scroll deltas).
+//! epoch-fenced commit reconciliation (no double-applied scroll deltas).
 
 use rune_motion::{Decay, Spring, Vec2};
 
-use super::patch::{ScrollCommitCorrection, ScrollCommitMode, ScrollReport};
 use super::geom::{ClampedEdges, PopulatedRange};
+use super::patch::{ScrollCommitCorrection, ScrollCommitMode, ScrollReport};
 use super::types::{RetainedLayerId, ScrollConfig, sanitize_opacity, sanitize_vec2};
 
 /// Position settle threshold for 2D translation tracks (logical points).
@@ -22,7 +22,11 @@ const MAX_DECAY_SECS: f64 = 120.0;
 
 #[inline]
 fn decay_rate(decay: Decay) -> f64 {
-    if decay.rate.is_finite() { f64::from(decay.rate.max(1e-3)) } else { f64::from(Decay::IOS_NORMAL.rate) }
+    if decay.rate.is_finite() {
+        f64::from(decay.rate.max(1e-3))
+    } else {
+        f64::from(Decay::IOS_NORMAL.rate)
+    }
 }
 
 /// Closed-form single-lane spring track supporting velocity-preserving mid-motion retargeting.
@@ -44,20 +48,41 @@ pub(crate) enum ScalarTrack {
 impl ScalarTrack {
     #[inline]
     pub(crate) fn at_rest(value: f32) -> Self {
-        Self::AtRest { value: if value.is_finite() { value } else { 0.0 } }
+        Self::AtRest {
+            value: if value.is_finite() { value } else { 0.0 },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn target(&self) -> f32 {
+        match *self {
+            Self::AtRest { value } => value,
+            Self::Spring { target, .. } => target,
+        }
     }
 
     /// Evaluates `(position, velocity, still_moving)` at monotonic timestamp `now_s`.
     pub(crate) fn sample(&self, now_s: f64) -> (f32, f32, bool) {
         match *self {
             Self::AtRest { value } => (value, 0.0, false),
-            Self::Spring { spring, start_s, end_s, x0, v0, target } => {
+            Self::Spring {
+                spring,
+                start_s,
+                end_s,
+                x0,
+                v0,
+                target,
+            } => {
                 if !now_s.is_finite() || now_s >= end_s {
                     return (target, 0.0, false);
                 }
                 let dt = (now_s - start_s).max(0.0) as f32;
                 let (x, v) = spring.sample(x0, v0, target, dt);
-                if x.is_finite() && v.is_finite() { (x, v, true) } else { (target, 0.0, false) }
+                if x.is_finite() && v.is_finite() {
+                    (x, v, true)
+                } else {
+                    (target, 0.0, false)
+                }
             }
         }
     }
@@ -77,8 +102,18 @@ impl ScalarTrack {
     }
 
     /// Retargets to `new_target` from the exact `(x, v)` sampled at `now_s`.
-    pub(crate) fn retarget(&mut self, now_s: f64, new_target: f32, spring: Option<Spring>, eps: f32) {
-        let goal = if new_target.is_finite() { new_target } else { 0.0 };
+    pub(crate) fn retarget(
+        &mut self,
+        now_s: f64,
+        new_target: f32,
+        spring: Option<Spring>,
+        eps: f32,
+    ) {
+        let goal = if new_target.is_finite() {
+            new_target
+        } else {
+            0.0
+        };
         let Some(sp) = spring else {
             *self = Self::AtRest { value: goal };
             return;
@@ -97,7 +132,14 @@ impl ScalarTrack {
             *self = Self::AtRest { value: goal };
             return;
         }
-        *self = Self::Spring { spring: sp, start_s: now_s, end_s: now_s + dur, x0, v0, target: goal };
+        *self = Self::Spring {
+            spring: sp,
+            start_s: now_s,
+            end_s: now_s + dur,
+            x0,
+            v0,
+            target: goal,
+        };
     }
 }
 
@@ -112,7 +154,15 @@ impl Vec2Track {
     #[inline]
     pub(crate) fn at_rest(value: Vec2) -> Self {
         let v = sanitize_vec2(value);
-        Self { x: ScalarTrack::at_rest(v.x), y: ScalarTrack::at_rest(v.y) }
+        Self {
+            x: ScalarTrack::at_rest(v.x),
+            y: ScalarTrack::at_rest(v.y),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn target(&self) -> Vec2 {
+        Vec2::new(self.x.target(), self.y.target())
     }
 
     #[inline]
@@ -150,7 +200,14 @@ pub(crate) struct OpacityTrack {
 impl OpacityTrack {
     #[inline]
     pub(crate) fn at_rest(opacity: f32) -> Self {
-        Self { inner: ScalarTrack::at_rest(sanitize_opacity(opacity)) }
+        Self {
+            inner: ScalarTrack::at_rest(sanitize_opacity(opacity)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn target(&self) -> f32 {
+        sanitize_opacity(self.inner.target())
     }
 
     #[inline]
@@ -171,7 +228,8 @@ impl OpacityTrack {
     }
 
     pub(crate) fn retarget(&mut self, now_s: f64, target: f32, spring: Option<Spring>) {
-        self.inner.retarget(now_s, sanitize_opacity(target), spring, OPACITY_EPS);
+        self.inner
+            .retarget(now_s, sanitize_opacity(target), spring, OPACITY_EPS);
     }
 }
 
@@ -203,13 +261,25 @@ impl AxisMomentum {
         if !dur.is_finite() || dur <= 0.0 {
             return Self::Rest;
         }
-        Self::Coasting { start_s: now_s, end_s: now_s + dur, origin: f64::from(origin), v0, k }
+        Self::Coasting {
+            start_s: now_s,
+            end_s: now_s + dur,
+            origin: f64::from(origin),
+            v0,
+            k,
+        }
     }
 
     fn sample(&self, now_s: f64, fallback_pos: f32) -> (f32, f32, bool) {
         match *self {
             Self::Rest => (fallback_pos, 0.0, false),
-            Self::Coasting { start_s, end_s, origin, v0, k } => {
+            Self::Coasting {
+                start_s,
+                end_s,
+                origin,
+                v0,
+                k,
+            } => {
                 if !now_s.is_finite() {
                     return (fallback_pos, 0.0, false);
                 }
@@ -217,7 +287,11 @@ impl AxisMomentum {
                     return (origin as f32, v0 as f32, true);
                 }
                 let finished = now_s >= end_s;
-                let dt = if finished { end_s - start_s } else { now_s - start_s };
+                let dt = if finished {
+                    end_s - start_s
+                } else {
+                    now_s - start_s
+                };
                 let factor = (-k * dt).exp();
                 let pos = origin + (v0 / k) * (1.0 - factor);
                 let vel = if finished { 0.0 } else { v0 * factor };
@@ -252,8 +326,16 @@ pub(crate) struct ScrollSample {
     pub(crate) moved: bool,
 }
 
-/// Scroll offset, decay momentum, [`PopulatedRange`] clamp, and `SyncedProperty`-style
-/// cumulative delta tracking preventing double-application during commit reconciliation.
+/// Result of reconciling an app [`ScrollCommitCorrection`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CommitCorrectionOutcome {
+    pub(crate) accepted: bool,
+    pub(crate) clamped_edges: ClampedEdges,
+    pub(crate) emit_report: bool,
+}
+
+/// Scroll offset, decay momentum, [`PopulatedRange`] clamp, epoch fence, and cumulative delta
+/// tracking preventing double-application during commit reconciliation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ScrollTrack {
     offset: Vec2,
@@ -262,14 +344,17 @@ pub(crate) struct ScrollTrack {
     momentum_x: AxisMomentum,
     momentum_y: AxisMomentum,
     presenter_delta_total: [f64; 2],
+    scroll_epoch: u64,
     last_acked_seq: u64,
     report_seq: u64,
     last_clamped: ClampedEdges,
 }
 
 impl ScrollTrack {
-    pub(crate) fn new(config: ScrollConfig, viewport: Vec2) -> Self {
-        let (offset, clamped) = config.populated.clamp_offset(config.initial_offset, viewport);
+    pub(crate) fn new(config: ScrollConfig, viewport: Vec2, scroll_epoch: u64) -> Self {
+        let (offset, clamped) = config
+            .populated
+            .clamp_offset(config.initial_offset, viewport);
         Self {
             offset,
             populated: config.populated,
@@ -277,6 +362,7 @@ impl ScrollTrack {
             momentum_x: AxisMomentum::Rest,
             momentum_y: AxisMomentum::Rest,
             presenter_delta_total: [0.0, 0.0],
+            scroll_epoch,
             last_acked_seq: 0,
             report_seq: 0,
             last_clamped: clamped,
@@ -291,6 +377,11 @@ impl ScrollTrack {
     #[inline]
     pub(crate) fn decay(&self) -> Decay {
         self.decay
+    }
+
+    #[inline]
+    pub(crate) fn set_decay(&mut self, decay: Decay) {
+        self.decay = decay;
     }
 
     #[inline]
@@ -310,12 +401,23 @@ impl ScrollTrack {
         self.momentum_x.is_moving(now_s) || self.momentum_y.is_moving(now_s)
     }
 
-    /// Updates the contiguous populated range and re-clamps the current scroll offset.
-    pub(crate) fn set_populated(&mut self, populated: PopulatedRange, viewport: Vec2) -> ClampedEdges {
+    /// Updates the contiguous populated range, re-clamps `offset`, and adjusts
+    /// `presenter_delta_total` by `clamped - old` so later reconciliations stay exact.
+    ///
+    /// Returns `(offset_changed, clamped_edges)`.
+    pub(crate) fn set_populated(
+        &mut self,
+        populated: PopulatedRange,
+        viewport: Vec2,
+    ) -> (bool, ClampedEdges) {
         self.populated = populated;
         let old = self.offset;
         let (clamped, edges) = self.populated.clamp_offset(old, viewport);
+        let dx = f64::from(clamped.x) - f64::from(old.x);
+        let dy = f64::from(clamped.y) - f64::from(old.y);
         self.offset = clamped;
+        self.presenter_delta_total[0] += dx;
+        self.presenter_delta_total[1] += dy;
         self.last_clamped = edges;
         if edges.left() || edges.right() {
             self.momentum_x = AxisMomentum::Rest;
@@ -323,11 +425,16 @@ impl ScrollTrack {
         if edges.top() || edges.bottom() {
             self.momentum_y = AxisMomentum::Rest;
         }
-        edges
+        (dx.abs() > 0.0 || dy.abs() > 0.0, edges)
     }
 
     /// Applies an interactive scroll delta strictly clamped to [`PopulatedRange`].
-    pub(crate) fn apply_delta(&mut self, delta: Vec2, now_s: f64, viewport: Vec2) -> (bool, ClampedEdges) {
+    pub(crate) fn apply_delta(
+        &mut self,
+        delta: Vec2,
+        now_s: f64,
+        viewport: Vec2,
+    ) -> (bool, ClampedEdges) {
         let _ = self.sample(now_s, viewport);
         let d = sanitize_vec2(delta);
         if d.x != 0.0 {
@@ -368,13 +475,21 @@ impl ScrollTrack {
         let mut edges = ClampedEdges::NONE;
 
         let vx = if (v.x < 0.0 && self.offset.x <= min.x) || (v.x > 0.0 && self.offset.x >= max.x) {
-            edges = edges.union(if v.x < 0.0 { ClampedEdges::LEFT } else { ClampedEdges::RIGHT });
+            edges = edges.union(if v.x < 0.0 {
+                ClampedEdges::LEFT
+            } else {
+                ClampedEdges::RIGHT
+            });
             0.0
         } else {
             v.x
         };
         let vy = if (v.y < 0.0 && self.offset.y <= min.y) || (v.y > 0.0 && self.offset.y >= max.y) {
-            edges = edges.union(if v.y < 0.0 { ClampedEdges::TOP } else { ClampedEdges::BOTTOM });
+            edges = edges.union(if v.y < 0.0 {
+                ClampedEdges::TOP
+            } else {
+                ClampedEdges::BOTTOM
+            });
             0.0
         } else {
             v.y
@@ -386,11 +501,15 @@ impl ScrollTrack {
         edges
     }
 
-    /// Cancels active momentum on both axes after sampling up to `now_s`.
-    pub(crate) fn stop_momentum(&mut self, now_s: f64, viewport: Vec2) {
-        let _ = self.sample(now_s, viewport);
+    /// Cancels active momentum on both axes after sampling up to `now_s`, returning the final
+    /// sampled delta so callers report any final movement to the app thread.
+    pub(crate) fn stop_momentum(&mut self, now_s: f64, viewport: Vec2) -> ScrollSample {
+        let mut sample = self.sample(now_s, viewport);
         self.momentum_x = AxisMomentum::Rest;
         self.momentum_y = AxisMomentum::Rest;
+        sample.velocity = Vec2::ZERO;
+        sample.still_moving = false;
+        sample
     }
 
     /// Samples momentum at `now_s`, clamps strictly inside [`PopulatedRange`], records only
@@ -399,7 +518,9 @@ impl ScrollTrack {
         let old = self.offset;
         let (raw_x, mut vx, mut mx) = self.momentum_x.sample(now_s, old.x);
         let (raw_y, mut vy, mut my) = self.momentum_y.sample(now_s, old.y);
-        let (clamped, edges) = self.populated.clamp_offset(Vec2::new(raw_x, raw_y), viewport);
+        let (clamped, edges) = self
+            .populated
+            .clamp_offset(Vec2::new(raw_x, raw_y), viewport);
 
         if edges.left() || edges.right() || !mx {
             self.momentum_x = AxisMomentum::Rest;
@@ -430,23 +551,30 @@ impl ScrollTrack {
 
     /// Reconciles an app-side scroll commit without double-applying presenter scroll deltas.
     ///
-    /// Returns `(accepted, clamped_edges)`. Strictly older acknowledgements (`acked_seq < last`)
-    /// are rejected as stale.
+    /// Pre-snapshot or pre-jump acknowledgements with a stale `scroll_epoch`, or strictly older
+    /// `acked_seq < last_acked_seq`, are rejected.
     pub(crate) fn apply_commit_correction(
         &mut self,
         correction: ScrollCommitCorrection,
         now_s: f64,
         viewport: Vec2,
-    ) -> (bool, ClampedEdges) {
-        if correction.acked_seq < self.last_acked_seq {
-            return (false, ClampedEdges::NONE);
-        }
-        let _ = self.sample(now_s, viewport);
-        self.last_acked_seq = correction.acked_seq;
+        next_epoch: impl FnOnce() -> u64,
+    ) -> CommitCorrectionOutcome {
         let committed = sanitize_vec2(correction.committed_offset);
-
         match correction.mode {
             ScrollCommitMode::Reconcile => {
+                if correction.scroll_epoch != self.scroll_epoch
+                    || correction.acked_seq < self.last_acked_seq
+                {
+                    return CommitCorrectionOutcome {
+                        accepted: false,
+                        clamped_edges: ClampedEdges::NONE,
+                        emit_report: false,
+                    };
+                }
+                let _ = self.sample(now_s, viewport);
+                self.last_acked_seq = correction.acked_seq;
+
                 let ack_x = if correction.acked_presenter_delta[0].is_finite() {
                     correction.acked_presenter_delta[0]
                 } else {
@@ -485,24 +613,43 @@ impl ScrollTrack {
                 } else {
                     self.momentum_y.shift_origin(shift_y);
                 }
-                (true, edges)
+                CommitCorrectionOutcome {
+                    accepted: true,
+                    clamped_edges: edges,
+                    emit_report: edges.is_any(),
+                }
             }
             ScrollCommitMode::AuthoritativeJump => {
+                if correction.scroll_epoch != 0 && correction.scroll_epoch < self.scroll_epoch {
+                    return CommitCorrectionOutcome {
+                        accepted: false,
+                        clamped_edges: ClampedEdges::NONE,
+                        emit_report: false,
+                    };
+                }
                 self.momentum_x = AxisMomentum::Rest;
                 self.momentum_y = AxisMomentum::Rest;
                 let (clamped, edges) = self.populated.clamp_offset(committed, viewport);
                 self.offset = clamped;
+                self.presenter_delta_total = [0.0, 0.0];
+                self.scroll_epoch = next_epoch();
+                self.last_acked_seq = self.report_seq;
                 self.last_clamped = edges;
-                (true, edges)
+                CommitCorrectionOutcome {
+                    accepted: true,
+                    clamped_edges: edges,
+                    emit_report: true,
+                }
             }
         }
     }
 
-    /// Emits a monotonic [`ScrollReport`] capturing cumulative presenter delta for app acking.
+    /// Emits a monotonic epoch-tagged [`ScrollReport`] for app-side reconciliation.
     pub(crate) fn make_report(&mut self, layer: RetainedLayerId, velocity: Vec2) -> ScrollReport {
         self.report_seq = self.report_seq.wrapping_add(1);
         ScrollReport {
             layer,
+            scroll_epoch: self.scroll_epoch,
             seq: self.report_seq,
             presented_offset: self.offset,
             cumulative_presenter_delta: self.presenter_delta_total,
