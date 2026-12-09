@@ -85,7 +85,7 @@ Install [MSYS2](https://www.msys2.org), run `pacman -S mingw-w64-ucrt-x86_64-bin
 
 Pinning a `dev` git revision above remains the supported way to use Rune. Maintainers stage, verify,
 and publish `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"` and
-twelve `rune-ui-*` internal crates) using `scripts/publish-crates.sh --version <ver> --rev <rev>`
+fourteen `rune-ui-*` internal crates) using `scripts/publish-crates.sh --version <ver> --rev <rev>`
 (dry run by default; `--publish --wait` uploads in dependency order without modifying committed
 manifests). Consumers of `rune-ui` still add the same workspace `[patch.crates-io]` block pinned to
 that snapshot's commit.

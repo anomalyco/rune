@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 14-crate development build
-# (`rune-ui` plus thirteen `rune-ui-*` internal crates) to crates.io without modifying any
+# Stage, package, verify, and (optionally) publish Rune's 15-crate development build
+# (`rune-ui` plus fourteen `rune-ui-*` internal crates) to crates.io without modifying any
 # committed manifest in the repository.
 #
 # Usage:
@@ -18,8 +18,8 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 14-crate core closure (rune-ui + thirteen rune-ui-*
-internal crates), scans for public-repo hygiene and secrets, packages all 14
+staged manifests for the 15-crate core closure (rune-ui + fourteen rune-ui-*
+internal crates), scans for public-repo hygiene and secrets, packages all 15
 .crate archives in dependency order, verifies an isolated unpacked consumer
 build, and publishes only when --publish is explicitly passed.
 
@@ -157,10 +157,11 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 14-crate minimal core closure in topological publish order:
+# 15-crate minimal core closure in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
+  "crates/rune-justify|rune-justify|rune-ui-justify|rune_ui_justify|MIT"
   "crates/rune-staging|rune-staging|rune-ui-staging|rune_ui_staging|MIT"
   "crates/rune-taffy|rune-taffy|rune-ui-taffy|rune_ui_taffy|MIT"
   "crates/procwatch|procwatch|rune-ui-procwatch|rune_ui_procwatch|MIT"
@@ -175,6 +176,7 @@ CRATES=(
   "crates/rune-media|rune-media|rune-ui-media|rune_ui_media|MIT"
   "crates/rune|rune|rune-ui|rune|MIT"
 )
+CRATE_COUNT="${#CRATES[@]}"
 
 PATCHED_VENDOR_CRATES=(
   "wgpu-hal"
@@ -299,44 +301,33 @@ awk -v ver="$VERSION" -v rev="$FULL_SHA" '
   }
 ' "$README_TEMPLATE" > "$SRC/crates/rune/README.crates-io.md"
 
-# 3. Rewrite staged root Cargo.toml to include only the 14 staged members and map
-#    internal [workspace.dependencies] entries to their published rune-ui* names with exact =<ver>.
+# 3. Rewrite staged root Cargo.toml to include only the staged CRATES members and map
+#    internal [workspace.dependencies] entries to their published rune-ui* names with exact =<ver>,
+#    deriving both the member list and the registry map from the single CRATES inventory above.
 echo "==> Rewriting staged manifests"
-awk -v ver="$VERSION" '
+CRATES_SPEC="$(printf '%s\n' "${CRATES[@]}")"
+CRATES_SPEC="$CRATES_SPEC" awk -v ver="$VERSION" '
   BEGIN {
     in_members = 0
     in_default_members = 0
     in_ws_deps = 0
-    map["procwatch"] = "rune-ui-procwatch"
-    map["rune"] = "rune-ui"
-    map["rune-core"] = "rune-ui-core"
-    map["rune-edit"] = "rune-ui-edit"
-    map["rune-gpu"] = "rune-ui-gpu"
-    map["rune-image"] = "rune-ui-image"
-    map["rune-media"] = "rune-ui-media"
-    map["rune-motion"] = "rune-ui-motion"
-    map["rune-paint"] = "rune-ui-paint"
-    map["rune-spell"] = "rune-ui-spell"
-    map["rune-staging"] = "rune-ui-staging"
-    map["rune-taffy"] = "rune-ui-taffy"
-    map["rune-text"] = "rune-ui-text"
+    member_count = 0
+    n = split(ENVIRON["CRATES_SPEC"], rows, "\n")
+    for (i = 1; i <= n; i++) {
+      if (rows[i] == "") continue
+      split(rows[i], f, "|")
+      member_dirs[++member_count] = f[1]
+      map[f[2]] = f[3]
+      if (f[1] ~ /^crates\//) {
+        expected_ws[f[2]] = 1
+      }
+    }
   }
-  function print_members(key) {
+  function print_members(key,   i) {
     print key " = ["
-    print "    \"crates/rune-motion\","
-    print "    \"crates/rune-staging\","
-    print "    \"crates/rune-taffy\","
-    print "    \"crates/procwatch\","
-    print "    \"vendor/tiny-skia-path\","
-    print "    \"crates/rune-core\","
-    print "    \"crates/rune-paint\","
-    print "    \"crates/rune-gpu\","
-    print "    \"crates/rune-image\","
-    print "    \"crates/rune-spell\","
-    print "    \"crates/rune-text\","
-    print "    \"crates/rune-edit\","
-    print "    \"crates/rune-media\","
-    print "    \"crates/rune\","
+    for (i = 1; i <= member_count; i++) {
+      print "    \"" member_dirs[i] "\","
+    }
     print "]"
   }
   {
@@ -373,11 +364,22 @@ awk -v ver="$VERSION" '
         pat = "^" k "[ \t]*=[ \t]*[{]"
         if ($0 ~ pat) {
           sub(/[{][ \t]*/, "{ package = \"" map[k] "\", version = \"=" ver "\", ")
+          rewritten_ws[k] = 1
           break
         }
       }
     }
     print
+  }
+  END {
+    missing = 0
+    for (k in expected_ws) {
+      if (!(k in rewritten_ws)) {
+        printf "error: staged [workspace.dependencies] missing entry for %s\n", k > "/dev/stderr"
+        missing = 1
+      }
+    }
+    if (missing) exit 1
   }
 ' "$SRC/Cargo.toml" > "$SRC/Cargo.toml.tmp"
 mv "$SRC/Cargo.toml.tmp" "$SRC/Cargo.toml"
@@ -422,7 +424,7 @@ awk -v ver="$VERSION" '
 ' "$SRC/vendor/tiny-skia-path/Cargo.toml" > "$SRC/vendor/tiny-skia-path/Cargo.toml.tmp"
 mv "$SRC/vendor/tiny-skia-path/Cargo.toml.tmp" "$SRC/vendor/tiny-skia-path/Cargo.toml"
 
-# Rewrite each of the 13 crates/* staged Cargo.toml manifests.
+# Rewrite each of the crates/* staged Cargo.toml manifests.
 rewrite_crate_manifest() {
   local dir="$1"
   local pub_name="$2"
@@ -527,6 +529,107 @@ for entry in "${CRATES[@]}"; do
   fi
 done
 
+# Verify every non-dev internal path dependency of every staged crate is rewritten with an
+# exact version and ordered strictly earlier in CRATES (topological publish closure).
+STAGED_MANIFESTS=()
+for entry in "${CRATES[@]}"; do
+  IFS='|' read -r dir _ <<< "$entry"
+  STAGED_MANIFESTS+=("$SRC/$dir/Cargo.toml")
+done
+CRATES_SPEC="$CRATES_SPEC" awk -v ver="$VERSION" -v src_root="$SRC" '
+  BEGIN {
+    n = split(ENVIRON["CRATES_SPEC"], rows, "\n")
+    idx = 0
+    for (i = 1; i <= n; i++) {
+      if (rows[i] == "") continue
+      split(rows[i], f, "|")
+      idx++
+      dir_order[src_root "/" f[1] "/Cargo.toml"] = idx
+      dir_name[idx] = f[1]
+      pkg_order[f[2]] = idx
+      pub_order[f[3]] = idx
+    }
+    errors = 0
+    in_ws_deps = 0
+    in_dep_sec = 0
+  }
+  function extract_quoted(line, key,   s) {
+    if (!match(line, key "[ \t]*=[ \t]*\"[^\"]+\"")) return ""
+    s = substr(line, RSTART, RLENGTH)
+    sub("^" key "[ \t]*=[ \t]*\"", "", s)
+    sub("\"$", "", s)
+    return s
+  }
+  FNR == 1 {
+    is_root = (FILENAME == src_root "/Cargo.toml")
+    cur_idx = is_root ? 0 : dir_order[FILENAME]
+    in_ws_deps = 0
+    in_dep_sec = 0
+  }
+  {
+    line = $0
+    sub(/\r$/, "", line)
+    sub(/#.*/, "", line)
+    gsub(/^[ \t]+|[ \t]+$/, "", line)
+    if (line == "") next
+    if (line ~ /^\[/) {
+      if (is_root) {
+        in_ws_deps = (line ~ /^\[workspace\.dependencies\]$/)
+      } else {
+        in_dep_sec = (line ~ /^\[(target\..+\.)?(build-)?dependencies\]$/)
+      }
+      next
+    }
+    if (is_root && in_ws_deps) {
+      if (match(line, /^[A-Za-z0-9_-]+[ \t]*=[ \t]*\{/)) {
+        k = substr(line, RSTART, RLENGTH)
+        sub(/[ \t]*=[ \t]*\{$/, "", k)
+        if (line ~ /path[ \t]*=[ \t]*"/) {
+          ws_path[k] = 1
+          ws_ver[k] = extract_quoted(line, "version")
+          ws_pkg[k] = extract_quoted(line, "package")
+          if (ws_pkg[k] == "") ws_pkg[k] = k
+        }
+      }
+      next
+    }
+    if (!is_root && in_dep_sec) {
+      if (!match(line, /^[A-Za-z0-9_-]+[ \t]*=[ \t]*\{/)) next
+      k = substr(line, RSTART, RLENGTH)
+      sub(/[ \t]*=[ \t]*\{$/, "", k)
+      dep_pkg = extract_quoted(line, "package")
+      lookup = (dep_pkg != "") ? dep_pkg : k
+      if (line ~ /workspace[ \t]*=[ \t]*true/ && (lookup in ws_path)) {
+        if (ws_ver[lookup] != "=" ver) {
+          printf "error: %s depends on unlisted workspace crate `%s` (add it to CRATES in scripts/publish-crates.sh)\n", dir_name[cur_idx], lookup > "/dev/stderr"
+          errors = 1
+        } else {
+          dep_ord = (ws_pkg[lookup] in pub_order) ? pub_order[ws_pkg[lookup]] : pkg_order[lookup]
+          if (dep_ord == "" || dep_ord >= cur_idx) {
+            printf "error: %s depends on `%s`, which must appear earlier in CRATES\n", dir_name[cur_idx], lookup > "/dev/stderr"
+            errors = 1
+          }
+        }
+      } else if (line ~ /path[ \t]*=[ \t]*"/) {
+        dv = extract_quoted(line, "version")
+        if (dv != "=" ver) {
+          printf "error: %s has unversioned path dependency `%s` (add it to CRATES and rewrite its version)\n", dir_name[cur_idx], lookup > "/dev/stderr"
+          errors = 1
+        } else {
+          dep_ord = (lookup in pub_order) ? pub_order[lookup] : pkg_order[lookup]
+          if (dep_ord == "" || dep_ord >= cur_idx) {
+            printf "error: %s path-depends on `%s`, which must appear earlier in CRATES\n", dir_name[cur_idx], lookup > "/dev/stderr"
+            errors = 1
+          }
+        }
+      }
+    }
+  }
+  END {
+    if (errors) exit 1
+  }
+' "$SRC/Cargo.toml" "${STAGED_MANIFESTS[@]}"
+
 # 4. Scan staged files (and later unpacked .crate files) for public-repo hygiene and secrets.
 # Bracketed letters keep the patterns identical without matching this script itself.
 HYGIENE_RE='[/]Users[/]|[/]private[/]var[/]|\.ts\.net|ses_[A-Za-z0-9]{20}'
@@ -581,9 +684,9 @@ for entry in "${CRATES[@]}"; do
 done
 scan_tree "staged sources" "${STAGED_SCAN_DIRS[@]}"
 
-# 5. Package all 14 workspace crates with cargo package --workspace --no-verify --allow-dirty
+# 5. Package all staged workspace crates with cargo package --workspace --no-verify --allow-dirty
 #    (resolves sibling unpublished crates and validates all crates.io dependencies/features).
-echo "==> Packaging 14 crates (workspace topological order)"
+printf '==> Packaging %d crates (workspace topological order)\n' "$CRATE_COUNT"
 STAGE_MANIFEST_HOST="$(to_host_path "$SRC/Cargo.toml")"
 cargo package --manifest-path "$STAGE_MANIFEST_HOST" --workspace --no-verify --allow-dirty
 
@@ -635,7 +738,7 @@ for row in "${MANIFEST_ROWS[@]}"; do
 done
 printf '\nArchives written to: %s\n' "$CRATES_OUT"
 
-# 6. Unpack all 14 .crate archives, re-scan unpacked contents, and generate the isolated consumer crate.
+# 6. Unpack all staged .crate archives, re-scan unpacked contents, and generate the isolated consumer crate.
 echo "==> Unpacking .crate archives into isolated consumer workspace"
 for entry in "${CRATES[@]}"; do
   IFS='|' read -r _dir _repo_pkg pub_name _lib_name _lic <<< "$entry"
@@ -810,14 +913,14 @@ compute_rate_limit_sleep() {
   printf '%s\n' "$default_secs"
 }
 
-echo "==> Publishing 14 crates to crates.io in topological order"
+printf '==> Publishing %d crates to crates.io in topological order\n' "$CRATE_COUNT"
 idx=0
 for entry in "${CRATES[@]}"; do
   idx=$((idx + 1))
   IFS='|' read -r _dir _repo_pkg pub_name _lib_name _lic <<< "$entry"
 
   if crate_already_published "$pub_name" "$VERSION"; then
-    printf '  [%2d/14] SKIP %s %s (already published on crates.io)\n' "$idx" "$pub_name" "$VERSION"
+    printf '  [%2d/%d] SKIP %s %s (already published on crates.io)\n' "$idx" "$CRATE_COUNT" "$pub_name" "$VERSION"
     continue
   fi
 
@@ -825,7 +928,7 @@ for entry in "${CRATES[@]}"; do
   while :; do
     attempt=$((attempt + 1))
     pub_log="$(mktemp)"
-    printf '  [%2d/14] cargo publish -p %s (attempt %d)\n' "$idx" "$pub_name" "$attempt"
+    printf '  [%2d/%d] cargo publish -p %s (attempt %d)\n' "$idx" "$CRATE_COUNT" "$pub_name" "$attempt"
     rc=0
     cargo publish --manifest-path "$STAGE_MANIFEST_HOST" --no-verify --allow-dirty -p "$pub_name" >"$pub_log" 2>&1 || rc=$?
     cat "$pub_log"
@@ -838,7 +941,7 @@ for entry in "${CRATES[@]}"; do
 
     if grep -qi 'already uploaded\|already exists' "$pub_log"; then
       rm -f "$pub_log"
-      printf '  [%2d/14] SKIP %s %s (already uploaded)\n' "$idx" "$pub_name" "$VERSION"
+      printf '  [%2d/%d] SKIP %s %s (already uploaded)\n' "$idx" "$CRATE_COUNT" "$pub_name" "$VERSION"
       break
     fi
 
@@ -866,4 +969,4 @@ for entry in "${CRATES[@]}"; do
   done
 done
 
-printf '\n==> Published all 14 crates at %s (commit %s).\n' "$VERSION" "$SHORT_SHA"
+printf '\n==> Published all %d crates at %s (commit %s).\n' "$CRATE_COUNT" "$VERSION" "$SHORT_SHA"
