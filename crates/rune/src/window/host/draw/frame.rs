@@ -379,6 +379,7 @@ impl FrameHost for WindowFrame<'_> {
         #[cfg(target_os = "macos")]
         if let Some(l) = self.host.win.as_ref() {
             self.state.drawable = l.native.present.as_ref().and(l.native.present_log.as_ref()).and_then(|log| log.acquired());
+            self.state.transactional = l.native.materials.presents_with_transaction();
         }
         Acquire::Ready(frame)
     }
@@ -575,11 +576,8 @@ impl FrameHost for WindowFrame<'_> {
         let menu_scheme = self.host.effective_menu_scheme();
         let Some(l) = self.host.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
-        {
-            self.state.transactional = l.native.materials.presents_with_transaction();
-            if !self.state.hidden && (self.host.app.rt().has_pending_after_presented() || self.host.app.rt().wants_present_feedback()) && l.native.present.is_some()
-                && let Some(log) = l.native.present_log.as_ref() { log.set_after_presented_active(true); }
-        }
+        if !self.state.hidden && (self.host.app.rt().has_pending_after_presented() || self.host.app.rt().wants_present_feedback()) && l.native.present.is_some()
+            && let Some(log) = l.native.present_log.as_ref() { log.set_after_presented_active(true); }
         l.backoff_step(BackoffEvent::Presented);
         if self.state.hidden { l.hidden_pace.rendered(now); }
         let (update_ms, report_started) = quiet_adjusted_timing(now, crate::time::now(), self.state.quiet_step);
@@ -602,7 +600,7 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn submit_and_present(&mut self, prepared: PreparedWindowFrame, info: &StepInfo) -> Instant {
-        submit_and_present_window(self.host, prepared, self.state.looped.as_ref(), &mut self.state.profile, &mut self.state.encoded, &mut self.state.drawable, &mut self.state.present_returned, info)
+        submit_and_present_window(self.host, prepared, self.state.looped.as_ref(), &mut self.state.profile, &mut self.state.encoded, &mut self.state.drawable, &mut self.state.present_returned, #[cfg(target_os = "macos")] self.state.transactional, info)
     }
 
     fn present_targets(&mut self) -> (Option<&mut FrameClock>, &mut RuntimeCore) {

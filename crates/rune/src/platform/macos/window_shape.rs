@@ -8,9 +8,11 @@
 //! them when the window orders in or changes size, usually before Rune's frame for that state
 //! has landed, and keeps the outline of an empty or older frame. `-[NSWindow invalidateShadow]`
 //! asks it to sample again. [`Resample`] decides when: once, after the first frame presented
-//! since a show, resize, scale change or launcher prewarm has reached the screen, as Metal's
-//! presented handler reports it (`present_time::metal`). Calling earlier would sample the old
-//! pixels again; ordinary frames never call it.
+//! since a show, resize, scale change or launcher prewarm has reached the screen — either when
+//! Metal's presented handler runs (`present_time::metal::Log::landed`, including frames whose
+//! `presentedTime` is `0.0`), or at the start of the next run loop turn once a
+//! `presentsWithTransaction` frame's Core Animation transaction has committed. Calling earlier
+//! would sample the old pixels again; ordinary frames never call it.
 
 use crate::frame::present_time::metal::{wake_main, Log};
 use objc2::msg_send;
@@ -88,51 +90,98 @@ pub(crate) fn resamples(window: &winit::window::Window, transparent: bool) -> bo
     transparent && crate::platform::macos::ns_window(window).is_some_and(|w| w.hasShadow())
 }
 
+/// Pure state machine for [`Shadow`], combining Metal's presented-handler watermark
+/// ([`Log::landed`], which includes `presentedTime == 0.0`) with drawables presented inside a
+/// Core Animation transaction (`presentsWithTransaction = YES`), for which Metal may never
+/// invoke a presented handler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShadowState {
+    resample: Resample,
+    /// The drawable the last frame presented.
+    last: u64,
+    /// Newest drawable presented in a Core Animation transaction during the current run loop turn.
+    tx_pending: u64,
+    /// Newest transactional drawable whose run loop turn has ended and committed.
+    tx_committed: u64,
+}
+
+impl ShadowState {
+    pub(crate) fn shown(&mut self) { self.resample.shown(self.last); }
+    pub(crate) fn redraw(&mut self) { self.resample.redraw(); }
+    pub(crate) fn hidden(&mut self) { self.resample.hidden(); }
+
+    /// Drawable `n` was presented (`transactional`: acquired with `presentsWithTransaction = YES`).
+    pub(crate) fn presented(&mut self, n: u64, transactional: bool) {
+        self.last = n;
+        if transactional { self.tx_pending = self.tx_pending.max(n); }
+        self.resample.presented(n);
+    }
+
+    /// Start of a run loop turn (after the previous turn's Core Animation transaction committed).
+    /// Returns `true` once when `invalidateShadow` should run now.
+    pub(crate) fn turn(&mut self, landed: u64) -> bool {
+        self.tx_committed = self.tx_committed.max(self.tx_pending);
+        self.resample.turn(landed.max(self.tx_committed))
+    }
+
+    /// Whether a drawable is still awaited and `Log::watch` should stay armed.
+    pub(crate) fn watching(self) -> bool { self.resample != Resample::Idle }
+
+    /// Whether the awaited drawable already landed or will commit at the end of this run loop
+    /// turn, so no presented handler will wake the next turn.
+    pub(crate) fn needs_wake(self, landed: u64) -> bool {
+        self.resample.due(landed.max(self.tx_committed).max(self.tx_pending))
+    }
+
+    /// Whether nothing is awaited and no transactional present is waiting to be promoted on turn.
+    fn is_idle(self) -> bool { !self.watching() && self.tx_pending <= self.tx_committed }
+}
+
 /// One window's shadow re-sampling, fed by its hooked layer's [`Log`].
 pub(crate) struct Shadow {
     window: Retained<NSWindow>,
     log: Arc<Log>,
-    state: Cell<Resample>,
-    /// The drawable the last frame presented.
-    last: Cell<u64>,
+    state: Cell<ShadowState>,
 }
 
 impl Shadow {
     /// `first`: the window is on screen (or prewarming) and its first frame is coming.
     pub(crate) fn new(window: &winit::window::Window, log: Arc<Log>, first: bool) -> Option<Self> {
-        let shadow = Shadow { window: crate::platform::macos::ns_window(window)?, log, state: Cell::default(), last: Cell::new(0) };
-        if first { shadow.update(Resample::redraw); }
+        let shadow = Shadow { window: crate::platform::macos::ns_window(window)?, log, state: Cell::default() };
+        if first { shadow.update(ShadowState::redraw); }
         Some(shadow)
     }
 
-    pub(crate) fn shown(&self) { let last = self.last.get(); self.update(|r| r.shown(last)); }
-    pub(crate) fn redraw(&self) { self.update(Resample::redraw); }
-    pub(crate) fn hidden(&self) { self.update(Resample::hidden); }
+    pub(crate) fn shown(&self) { self.update(ShadowState::shown); }
+    pub(crate) fn redraw(&self) { self.update(ShadowState::redraw); }
+    pub(crate) fn hidden(&self) { self.update(ShadowState::hidden); }
 
-    pub(crate) fn presented(&self) {
+    /// Records a presented frame (`transactional`: acquired with `presentsWithTransaction = YES`).
+    pub(crate) fn presented(&self, transactional: bool) {
         let n = self.log.last_acquired();
-        self.last.set(n);
-        self.update(|r| r.presented(n));
+        self.update(|s| s.presented(n, transactional));
     }
 
     /// At the start of each run loop turn.
     pub(crate) fn turn(&self) {
         let mut state = self.state.get();
-        if state == Resample::Idle { return; }
-        if state.turn(self.log.on_screen()) {
+        if state.is_idle() { return; }
+        let invalidate = state.turn(self.log.landed());
+        self.state.set(state);
+        if invalidate {
             self.window.invalidateShadow();
         }
-        self.state.set(state);
-        self.log.watch(state != Resample::Idle);
+        self.log.watch(state.watching());
     }
 
-    fn update(&self, f: impl FnOnce(&mut Resample)) {
+    fn update(&self, f: impl FnOnce(&mut ShadowState)) {
         let mut state = self.state.get();
         f(&mut state);
         self.state.set(state);
-        self.log.watch(state != Resample::Idle);
-        // Its drawable already landed, so no presented handler will wake the next turn.
-        if state.due(self.log.on_screen()) { wake_main(); }
+        self.log.watch(state.watching());
+        // Its drawable already landed (or will commit with this turn's transaction), so no
+        // presented handler will wake the next turn.
+        if state.needs_wake(self.log.landed()) { wake_main(); }
     }
 }
 

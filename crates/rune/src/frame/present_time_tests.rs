@@ -342,3 +342,47 @@ fn metal_log_after_presented_active_records_and_clears_without_present_hook() {
     log.poll_and_watch_with(&mut out, false, || (now, 200.0));
     assert!(out.is_empty());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn metal_log_zero_present_time_advances_landed_and_wakes_shadow_without_polluting_timing() {
+    let _marks = crate::marks::test_scope();
+    let log = metal_log::Log::new(false, true);
+    let now = crate::time::now();
+
+    // Shadow watch armed: a zero presentedTime still advances `landed` and wakes the main loop
+    // without advancing `on_screen`, stamping `frame.first.on_display`, or inventing a timestamp
+    // in pacing/callback telemetry.
+    log.watch(true);
+    assert!(
+        log.record_presented_with(1, 0.0, || (now, 100.0)),
+        "zero presentedTime must wake shadow watch"
+    );
+    assert_eq!(log.landed(), 1);
+    assert_eq!(log.skipped(), 1);
+    assert_eq!(log.on_screen(), 0);
+    assert!(!crate::marks::on_display_recorded());
+
+    let mut pacing = Vec::new();
+    log.poll_pacing_with(|seq, at| pacing.push((seq, at)), || (now, 100.0));
+    assert_eq!(pacing, vec![(1, None)]);
+
+    let mut cb = Vec::new();
+    log.poll_and_watch_with(&mut cb, false, || (now, 100.0));
+    assert_eq!(cb, vec![(1, None)]);
+
+    // A normal positive presentedTime advances both `on_screen` and `landed` and reports a real instant.
+    assert!(log.record_presented_with(2, 100.012, || (now, 100.0)));
+    assert_eq!(log.landed(), 2);
+    assert_eq!(log.on_screen(), 2);
+    assert!(crate::marks::on_display_recorded());
+
+    pacing.clear();
+    log.poll_pacing_with(|seq, at| pacing.push((seq, at)), || (now, 100.0));
+    assert_eq!(pacing, vec![(2, Some(now + Duration::from_millis(12)))]);
+
+    log.watch(false);
+    assert!(!log.record_presented_with(3, 0.0, || (now, 100.0)));
+    assert_eq!(log.landed(), 3);
+    assert_eq!(log.on_screen(), 2);
+}
