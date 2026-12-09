@@ -7,12 +7,15 @@ pub mod fill_bench;
 pub(crate) mod glyph_cache;
 pub(crate) mod glyph_emit;
 pub mod mask_cache;
+mod sparse;
 mod trim;
 #[cfg(test)]
 mod tests;
 
 use super::*;
 use fill::Residency;
+pub use sparse::AtlasBacking;
+use sparse::{SparsePage, clamp_rows, mark_dirty, union_rows};
 
 pub const ATLAS_SIZE: u32 = 2048;
 /// Initial CPU backing rows allocated on a glyph atlas page's first mask (2048 × 128 = 256 KiB);
@@ -157,11 +160,10 @@ pub struct AtlasPage {
     pub data: Vec<u8>,
     /// Rows `[y0, y1)` changed since the last upload.
     pub dirty: Option<(u32, u32)>,
-    /// The columns and rows changed since the last upload, `(x0, y0, x1, y1)`, for the writes
-    /// this atlas made itself. `None` when `dirty` was set from outside, which uploads the full
-    /// width of its rows.
+    /// Tracked dirty rect `(x0, y0, x1, y1)` for writes made by this atlas (`None` when widened).
     dirty_rect: Option<(u32, u32, u32, u32)>,
     shelf: Shelf,
+    sparse: SparsePage,
     /// Monotonic eviction generation for this page, so reusable animated slots detect resets.
     pub(super) epoch: u64,
 }
@@ -169,11 +171,11 @@ pub struct AtlasPage {
 impl AtlasPage {
     pub(super) fn new(age: u64, epoch: u64) -> Self {
         AtlasPage {
-            // Grown lazily in power-of-two row steps from `ATLAS_CPU_START_ROWS` in `Atlas::alloc`.
             data: Vec::new(),
             dirty: None,
             dirty_rect: None,
             shelf: Shelf::new(age),
+            sparse: SparsePage::default(),
             epoch,
         }
     }
@@ -239,14 +241,12 @@ impl ColorGlyph {
 }
 
 pub struct Atlas {
-    /// The first page's CPU copy: empty until its first mask (`alloc`), then grows in
-    /// power-of-two row steps from 2048×128 (256 KiB) up to 2048×2048 (4 MiB).
+    /// Page 0's flat CPU shadow (empty until a CPU mask in `AtlasBacking::Cpu`; released to
+    /// 0 B in `AtlasBacking::Gpu`).
     pub data: Vec<u8>,
     /// Rows `[y0, y1)` changed since the last upload.
     pub dirty: Option<(u32, u32)>,
-    /// The columns and rows changed since the last upload, `(x0, y0, x1, y1)`, for the writes
-    /// this atlas made itself. `None` when `dirty` was set from outside, which uploads the full
-    /// width of its rows.
+    /// Tracked dirty rect `(x0, y0, x1, y1)` for writes made by this atlas (`None` when widened).
     dirty_rect: Option<(u32, u32, u32, u32)>,
     /// `(node_id, signature)` of `El::cache` targets currently resident in the GPU renderer.
     #[doc(hidden)]
@@ -259,6 +259,8 @@ pub struct Atlas {
     pub(crate) resets: u64,
     pub(crate) rasterized: u64,
     shelf: Shelf,
+    backing: AtlasBacking,
+    sparse: SparsePage,
     page0_gen: u64,
     /// Monotonic atlas-wide page generation counter so popped and recreated overflow pages never
     /// collide with stale reusable slot handles (`SlotEntry`).
@@ -315,25 +317,29 @@ impl Atlas {
     /// other pages keep what they uploaded.
     #[doc(hidden)]
     pub fn resend_page(&mut self, page: usize) {
+        let gpu = self.backing == AtlasBacking::Gpu;
         if page == 0 {
             self.dirty = union_rows(self.dirty, self.shelf.used_rows());
             self.dirty_rect = None;
+            self.sparse.resent_by_atlas = true;
+            if self.dirty.is_some() && (gpu || self.sparse.has_masks()) {
+                self.sparse.full_resend = true;
+            }
         } else if let Some(p) = self.pages.get_mut(page - 1) {
             p.dirty = union_rows(p.dirty, p.shelf.used_rows());
             p.dirty_rect = None;
+            p.sparse.resent_by_atlas = true;
+            if p.dirty.is_some() && (gpu || p.sparse.has_masks()) {
+                p.sparse.full_resend = true;
+            }
         }
     }
 
-    /// Marks every placed row dirty at full width, and keeps the rows a caller already marked:
-    /// a renderer's first upload of a texture that holds nothing (an atlas a CPU painter filled
-    /// keeps its masks' texels outside the rectangles this atlas tracked for its own writes).
+    /// Marks every placed row dirty at full width while preserving pending explicit rows.
     #[doc(hidden)]
     pub fn widen_dirty_rows(&mut self) {
-        self.dirty = union_rows(self.dirty, self.shelf.used_rows());
-        self.dirty_rect = None;
-        for page in &mut self.pages {
-            page.dirty = union_rows(page.dirty, page.shelf.used_rows());
-            page.dirty_rect = None;
+        for page in 0..self.page_count() {
+            self.resend_page(page);
         }
     }
 
@@ -365,20 +371,29 @@ impl Atlas {
     /// known.
     #[doc(hidden)]
     pub fn take_dirty_rect(&mut self, page: usize) -> Option<(u32, u32, u32, u32)> {
-        let (dirty, dirty_rect, shelf) = if page == 0 {
-            (&mut self.dirty, &mut self.dirty_rect, &mut self.shelf)
+        if self.page_data(page).is_some_and(|d| !d.is_empty()) {
+            self.merge_sparse_into_cpu_page(page);
+        }
+        let (data_non_empty, dirty, dirty_rect, shelf, sparse) = if page == 0 {
+            (!self.data.is_empty(), &mut self.dirty, &mut self.dirty_rect, &mut self.shelf, &mut self.sparse)
         } else {
             let p = self.pages.get_mut(page - 1)?;
-            (&mut p.dirty, &mut p.dirty_rect, &mut p.shelf)
+            (!p.data.is_empty(), &mut p.dirty, &mut p.dirty_rect, &mut p.shelf, &mut p.sparse)
         };
         let (raw_y0, raw_y1) = dirty.take()?;
         let tracked = dirty_rect.take();
+        let resent = std::mem::take(&mut sparse.resent_by_atlas);
+        sparse.full_resend = false;
         if tracked.is_none() && !shelf.non_empty() {
             shelf.evicted = false;
         }
+        let matched = tracked.filter(|&(_, ry0, _, ry1)| (ry0, ry1) == (raw_y0, raw_y1));
+        if data_non_empty && (!shelf.non_empty() || (matched.is_none() && !resent)) {
+            sparse.external_data = true;
+        }
         let (y0, y1) = clamp_rows(Some((raw_y0, raw_y1)))?;
-        Some(match tracked {
-            Some((x0, ry0, x1, ry1)) if (ry0, ry1) == (raw_y0, raw_y1) && x0 < x1 => (x0, y0, x1, y1),
+        Some(match matched {
+            Some((x0, _, x1, _)) if x0 < x1 => (x0, y0, x1, y1),
             _ => (0, y0, ATLAS_SIZE, y1),
         })
     }
@@ -439,6 +454,8 @@ impl Atlas {
             resets: 0,
             rasterized: 0,
             shelf: Shelf::new(1),
+            backing: AtlasBacking::Cpu,
+            sparse: SparsePage::default(),
             page0_gen: 1,
             next_page_gen: 2,
             upload_gen: 0,
@@ -510,20 +527,21 @@ impl Atlas {
             self.dirty_rect = None;
             self.shelf.reset(age);
             self.shelf.evicted = true;
+            self.sparse.clear_and_free();
             self.page0_gen = next_gen;
         } else if let Some(p) = self.pages.get_mut(page - 1) {
             p.dirty = None;
             p.dirty_rect = None;
             p.shelf.reset(age);
             p.shelf.evicted = true;
+            p.sparse.clear_and_free();
             p.epoch = next_gen;
         }
+        self.sync_gauge();
     }
 
     /// Frees every glyph and icon mask page, placement map, fill queue and outline record,
-    /// leaving one empty page with a fresh generation so no earlier placement or reusable slot
-    /// matches again. Keeps the renderer's outline support and row limit, and the font smoothing
-    /// flags.
+    /// leaving one empty page with a fresh generation. Keeps outline config and smoothing flags.
     pub(crate) fn release_masks(&mut self) {
         self.data = Vec::new();
         self.dirty = None;
@@ -534,6 +552,8 @@ impl Atlas {
         self.clock += 1;
         self.resets += 1;
         self.shelf.reset(self.clock);
+        self.backing = AtlasBacking::Cpu;
+        self.sparse.clear_and_free();
         self.page0_gen = self.alloc_page_gen();
         self.map = GlyphMap::default();
         self.outline_fills = false;
@@ -598,14 +618,19 @@ impl Atlas {
     /// never allocates 4 MiB eagerly.
     pub(super) fn alloc(&mut self, w: u32, h: u32) -> Option<(usize, u32, u32)> {
         let (page, ax, ay) = self.place(w, h)?;
-        let need_rows = (ay + h + 1).min(ATLAS_SIZE);
-        let data = if page == 0 { &mut self.data } else { &mut self.pages[page - 1].data };
-        trim::ensure_rows(data, need_rows);
-        self.sync_gauge();
+        let sparse = self.backing == AtlasBacking::Gpu
+            && !self.sparse(page).is_some_and(|s| s.external_data)
+            && self.page_data(page).is_none_or(<[u8]>::is_empty);
+        if !sparse {
+            let need_rows = (ay + h + 1).min(ATLAS_SIZE);
+            let data = if page == 0 { &mut self.data } else { &mut self.pages[page - 1].data };
+            trim::ensure_rows(data, need_rows);
+            self.sync_gauge();
+        }
         Some((page, ax, ay))
     }
 
-    fn place(&mut self, w: u32, h: u32) -> Option<(usize, u32, u32)> {
+    pub(super) fn place(&mut self, w: u32, h: u32) -> Option<(usize, u32, u32)> {
         if w == 0 || h == 0 || w + 2 > ATLAS_SIZE || h + 2 > ATLAS_SIZE {
             return None;
         }
@@ -662,29 +687,37 @@ impl Atlas {
 
     pub(super) fn put(&mut self, w: u32, h: u32, src: &[u8], left: i32, top: i32) -> Option<AtlasGlyph> {
         let (page, ax, ay) = self.alloc(w, h)?;
-        let (data, dirty, dirty_rect) = if page == 0 {
-            (&mut self.data, &mut self.dirty, &mut self.dirty_rect)
+        let gpu = self.backing == AtlasBacking::Gpu;
+        let (data, dirty, dirty_rect, sparse) = if page == 0 {
+            (&mut self.data, &mut self.dirty, &mut self.dirty_rect, &mut self.sparse)
         } else {
             let p = &mut self.pages[page - 1];
-            (&mut p.data, &mut p.dirty, &mut p.dirty_rect)
+            (&mut p.data, &mut p.dirty, &mut p.dirty_rect, &mut p.sparse)
         };
-        // Zero the 1px border around `[ax..ax+w, ay..ay+h]` so bilinear filtering never samples
-        // stale texels from a previous generation without zeroing the whole 4 MB page on reset.
-        let x0 = (ax - 1) as usize;
-        let x1 = (ax + w + 1) as usize;
-        let top_row = (ay - 1) as usize * ATLAS_SIZE as usize;
-        data[top_row + x0..top_row + x1].fill(0);
-        for row in 0..h {
-            let s = &src[(row * w) as usize..((row + 1) * w) as usize];
-            let line = (ay + row) as usize * ATLAS_SIZE as usize;
-            data[line + x0] = 0;
-            data[line + ax as usize..line + (ax + w) as usize].copy_from_slice(s);
-            data[line + (ax + w) as usize] = 0;
-        }
-        let bot_row = (ay + h) as usize * ATLAS_SIZE as usize;
-        data[bot_row + x0..bot_row + x1].fill(0);
         let (y0, y1) = (ay - 1, ay + h + 1);
-        mark_dirty(dirty, dirty_rect, (x0 as u32, y0, x1 as u32, y1));
+        if gpu && !sparse.external_data && data.is_empty() {
+            sparse.push(ax, ay, w, h, false, src);
+            *dirty = union_rows(*dirty, Some((y0, y1)));
+            self.sync_gauge();
+        } else {
+            // Zero the 1px border around `[ax..ax+w, ay..ay+h]` without zeroing the full page.
+            let x0 = (ax - 1) as usize;
+            let x1 = (ax + w + 1) as usize;
+            let top_row = (ay - 1) as usize * ATLAS_SIZE as usize;
+            data[top_row + x0..top_row + x1].fill(0);
+            for row in 0..h {
+                let s = &src[(row * w) as usize..((row + 1) * w) as usize];
+                let line = (ay + row) as usize * ATLAS_SIZE as usize;
+                data[line + x0] = 0;
+                data[line + ax as usize..line + (ax + w) as usize].copy_from_slice(s);
+                data[line + (ax + w) as usize] = 0;
+            }
+            let bot_row = (ay + h) as usize * ATLAS_SIZE as usize;
+            data[bot_row + x0..bot_row + x1].fill(0);
+            sparse.record_cpu_slot(ax, ay, w, h, false);
+            mark_dirty(dirty, dirty_rect, (x0 as u32, y0, x1 as u32, y1));
+            self.sync_gauge();
+        }
         self.rasterized += 1;
         self.touch(page as u16, w * h);
         Some(AtlasGlyph { page: page as u16, x: ax, y: ay, w, h, left, top, lcd: false })
@@ -703,6 +736,14 @@ impl Atlas {
         let (page, ax, ay) = self.alloc(side, side)?;
         let epoch = self.page_gen(page as u16);
         let slot = AtlasGlyph { page: page as u16, x: ax, y: ay, w: side, h: side, left: 0, top: 0, lcd: false };
+        let record_cpu = !(self.backing == AtlasBacking::Gpu
+            && !self.sparse(page).is_some_and(|s| s.external_data)
+            && self.page_data(page).is_none_or(<[u8]>::is_empty));
+        if record_cpu {
+            if page == 0 { self.sparse.record_cpu_slot(ax, ay, px, px, true); }
+            else { self.pages[page - 1].sparse.record_cpu_slot(ax, ay, px, px, true); }
+            self.sync_gauge();
+        }
         self.write_bordered_pixels(slot, px, cov);
         self.touch(slot.page, side * side);
         self.rasterized += 1;
@@ -720,63 +761,8 @@ impl Atlas {
         true
     }
 
-    fn write_bordered_pixels(&mut self, slot: AtlasGlyph, px: u32, cov: &[u8]) {
-        let (page, ax, ay, side) = (slot.page as usize, slot.x, slot.y, px + 2);
-        let (data, dirty, dirty_rect) = if page == 0 {
-            (&mut self.data, &mut self.dirty, &mut self.dirty_rect)
-        } else {
-            let p = &mut self.pages[page - 1];
-            (&mut p.data, &mut p.dirty, &mut p.dirty_rect)
-        };
-        let x0 = (ax - 1) as usize;
-        let x1 = (ax + side + 1) as usize;
-        // Zero outer gutter rows and top/bottom 1px transparent apron rows.
-        for gy in [ay - 1, ay, ay + px + 1, ay + side] {
-            let row_start = gy as usize * ATLAS_SIZE as usize;
-            data[row_start + x0..row_start + x1].fill(0);
-        }
-        for row in 0..px {
-            let src = &cov[(row * px) as usize..((row + 1) * px) as usize];
-            let line = (ay + 1 + row) as usize * ATLAS_SIZE as usize;
-            data[line + x0] = 0;
-            data[line + ax as usize] = 0;
-            data[line + (ax + 1) as usize..line + (ax + 1 + px) as usize].copy_from_slice(src);
-            data[line + (ax + 1 + px) as usize] = 0;
-            data[line + (ax + side) as usize] = 0;
-        }
-        let (y0, y1) = (ay - 1, ay + side + 1);
-        mark_dirty(dirty, dirty_rect, (x0 as u32, y0, x1 as u32, y1));
-    }
-}
-
-/// Marks the rows `[y0, y1)` dirty, and unions the written rectangle into `rect` unless
-/// `dirty` was already set without a matching rectangle (a resend or an external caller editing
-/// `dirty` directly), in which case `rect` stays `None` so the upload remains full-width.
-fn mark_dirty(dirty: &mut Option<(u32, u32)>, rect: &mut Option<(u32, u32, u32, u32)>, (x0, y0, x1, y1): (u32, u32, u32, u32)) {
-    let prev = *dirty;
-    let d = dirty.get_or_insert((y0, y1));
-    *d = (d.0.min(y0), d.1.max(y1));
-    *rect = match (prev, *rect) {
-        (None, _) => Some((x0, y0, x1, y1)),
-        (Some((py0, py1)), Some((a, b, c, d))) if (b, d) == (py0, py1) => {
-            Some((a.min(x0), b.min(y0), c.max(x1), d.max(y1)))
-        }
-        (Some(_), _) => None,
-    };
-}
-
-/// Clamps a dirty row band `[y0, y1)` to `0..=ATLAS_SIZE`, dropping empty or inverted bands.
-fn clamp_rows(rows: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    let (y0, y1) = rows?;
-    let (y0, y1) = (y0.min(ATLAS_SIZE), y1.min(ATLAS_SIZE));
-    (y1 > y0).then_some((y0, y1))
-}
-
-/// The rows either band covers, clamped to `0..=ATLAS_SIZE` with empty or inverted bands dropped.
-fn union_rows(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    match (clamp_rows(a), clamp_rows(b)) {
-        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
-        (a, b) => a.or(b),
+    pub(super) fn write_bordered_pixels(&mut self, slot: AtlasGlyph, px: u32, cov: &[u8]) {
+        self.write_bordered_pixels_inner(slot, px, cov);
     }
 }
 
@@ -786,14 +772,8 @@ fn union_rows(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> Option<(u32, u32)
 pub(super) struct InPlaceAtlas<'a>(&'a mut Atlas);
 
 impl InPlaceAtlas<'_> {
-    pub(super) fn page_gen(&self, page: u16) -> u64 {
-        self.0.page_gen(page)
-    }
-
-    pub(super) fn upload_gen(&self) -> u64 {
-        self.0.upload_gen
-    }
-
+    pub(super) fn page_gen(&self, page: u16) -> u64 { self.0.page_gen(page) }
+    pub(super) fn upload_gen(&self) -> u64 { self.0.upload_gen }
     pub(super) fn write_bordered(&mut self, slot: AtlasGlyph, page_gen: u64, px: u32, cov: &[u8]) -> bool {
         if slot.w != px + 2 || slot.h != px + 2 || self.0.page_gen(slot.page) != page_gen {
             return false;

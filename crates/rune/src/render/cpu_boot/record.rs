@@ -180,7 +180,7 @@ impl Recording {
     pub fn scene(&self) -> Scene<'_> {
         Scene {
             instances: &self.instances,
-            glyph_pages: self.glyph_pages.iter().map(Vec::as_slice).collect(),
+            glyph_pages: self.glyph_pages.iter().map(|p| std::borrow::Cow::Borrowed(p.as_slice())).collect(),
             outlines: None,
             images: self.images.iter().map(|(width, data)| Image { width: *width, data: std::borrow::Cow::Borrowed(data), dirty: None }).collect(),
             size: self.size,

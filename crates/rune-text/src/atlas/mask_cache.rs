@@ -389,11 +389,7 @@ impl TextSystem {
             match *residency {
                 Residency::Blank => items.push((*key, Item::Blank)),
                 Residency::Uploaded(g) => {
-                    let Some(page) = self.atlas.page_data(g.page as usize) else { continue };
-                    let bytes = (0..g.h).flat_map(|row| {
-                        let at = ((g.y + row) * ATLAS_SIZE + g.x) as usize;
-                        page[at..at + g.w as usize].iter().copied()
-                    }).collect();
+                    let Some(bytes) = self.atlas.copy_mask_bytes(g.page as usize, g.x, g.y, g.w, g.h) else { continue };
                     items.push((*key, Item::Bytes(Mask { w: g.w, h: g.h, left: g.left, top: g.top, lcd: g.lcd, color: false }, bytes)));
                 }
                 Residency::Pending(g, fill) | Residency::Filled(g, fill) => {
@@ -418,12 +414,8 @@ impl TextSystem {
                 icons.push((stable, Item::Blank));
                 continue;
             };
-            let Some(page) = self.atlas.page_data(g.page as usize) else { continue };
             let px = g.w.saturating_sub(2);
-            let bytes = (0..px).flat_map(|row| {
-                let at = ((g.y + 1 + row) * ATLAS_SIZE + g.x + 1) as usize;
-                page[at..at + px as usize].iter().copied()
-            }).collect();
+            let Some(bytes) = self.atlas.copy_mask_bytes(g.page as usize, g.x + 1, g.y + 1, px, px) else { continue };
             icons.push((stable, Item::Bytes(Mask { w: px, h: px, left: 0, top: 0, lcd: false, color: false }, bytes)));
         }
         let store = (!fills.is_empty()).then(|| outline::OutlineStore::from_texels(self.atlas.outlines.used_texels().to_vec()));

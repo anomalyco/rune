@@ -25,16 +25,16 @@ impl Renderer {
         let variant::Uber::Windfoil { outlines, .. } = &mut self.uber else { return };
         store.limit_rows(max_rows);
         // Rows past the device's limit start again next frame (`limit_rows`); none go up.
-        if store.rows() > max_rows { store.take_dirty(); return; }
+        if store.rows() > max_rows { store.clear_dirty(); return; }
         if store.rows() > outlines.height() {
             *outlines = Self::outline_texture(device, store.rows().next_power_of_two().min(max_rows));
             store.invalidate();
             self.rebind_all(device);
         }
         let variant::Uber::Windfoil { outlines, .. } = &self.uber else { return };
-        if let Some((y, rows)) = store.take_dirty() {
-            staging.write_texture_rows(outlines, y, rows);
-        }
+        store.drain_dirty_rects(|x, y, w, h, bytes| {
+            staging.write_texture_rect(outlines, x, y, w, h, bytes);
+        });
     }
 
     /// Every bind group again, for a new shader or outline texture.
