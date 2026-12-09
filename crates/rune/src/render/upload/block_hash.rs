@@ -26,13 +26,29 @@ pub(super) struct DiffOutcome {
     /// Whether any changed instance overlapped a cached top-level layer scope or touched a
     /// `Kind::Layer` / `Kind::LayerEnd` record (or length changed / no valid scope cache).
     pub(super) layers_touched: bool,
+    /// Contiguous instance spans written to the GPU buffer.
+    pub(super) uploaded_spans: u64,
+    /// Total instances written to the GPU buffer.
+    pub(super) uploaded_instances: u64,
 }
 
 impl DiffOutcome {
     /// Conservative outcome for non-shadow paths (`Baseline::Empty` / `Baseline::Hashes`).
     #[inline]
-    pub(super) const fn full(invalidate_occlusion: bool, rebatch: bool) -> Self {
-        Self { rebatch, layer_structure_changed: true, invalidate_occlusion, layers_touched: true }
+    pub(super) const fn full(
+        invalidate_occlusion: bool,
+        rebatch: bool,
+        uploaded_spans: u64,
+        uploaded_instances: u64,
+    ) -> Self {
+        Self {
+            rebatch,
+            layer_structure_changed: true,
+            invalidate_occlusion,
+            layers_touched: true,
+            uploaded_spans,
+            uploaded_instances,
+        }
     }
 }
 
@@ -191,6 +207,8 @@ pub(super) fn diff_with_shadow(
         layer_structure_changed: !same_len || layer_scopes.is_none(),
         invalidate_occlusion: !same_len || !occ_valid,
         layers_touched: !same_len || layer_scopes.is_none(),
+        uploaded_spans: 0,
+        uploaded_instances: 0,
     };
     let scopes = layer_scopes.unwrap_or(&[]);
     held.resize(instances.len(), Instance::zeroed());
@@ -223,10 +241,11 @@ pub(super) fn diff_with_hashes(
     staging: &Staging,
     instances: &[Instance],
     prev_gpu_len: usize,
-) -> (bool, bool) {
+) -> DiffOutcome {
     let new_blocks = instances.len().div_ceil(BLOCK);
     let mut rebatch = instances.len() != prev_gpu_len;
     let mut changed = rebatch;
+    let (mut spans, mut written) = (0u64, 0u64);
     let shared_blocks = new_blocks.min(hashes.len());
     hashes.resize(new_blocks, BlockDigest::ZERO);
     let mut open: Option<std::ops::Range<usize>> = None;
@@ -236,6 +255,8 @@ pub(super) fn diff_with_hashes(
         let bytes_hash = hash_block_bytes(&instances[start..end]);
         if b < shared_blocks && hashes[b].bytes == bytes_hash {
             if let Some(span) = open.take() {
+                spans += 1;
+                written += span.len() as u64;
                 image_fast::write_promoted(buffer, staging, scratch, span.start, &instances[span]);
             }
             continue;
@@ -248,15 +269,19 @@ pub(super) fn diff_with_hashes(
             Some(o) if o.end == start => o.end = end,
             _ => {
                 if let Some(span) = open.replace(start..end) {
+                    spans += 1;
+                    written += span.len() as u64;
                     image_fast::write_promoted(buffer, staging, scratch, span.start, &instances[span]);
                 }
             }
         }
     }
     if let Some(span) = open {
+        spans += 1;
+        written += span.len() as u64;
         image_fast::write_promoted(buffer, staging, scratch, span.start, &instances[span]);
     }
-    (changed, rebatch)
+    DiffOutcome::full(changed, rebatch, spans, written)
 }
 
 /// Writes only `patched` (ascending) loop-only slots against `held` with zero block hashing,
@@ -281,6 +306,8 @@ pub(super) fn write_patched_slots(
         layer_structure_changed: layer_scopes.is_none(),
         invalidate_occlusion: !occ_valid,
         layers_touched: layer_scopes.is_none(),
+        uploaded_spans: 0,
+        uploaded_instances: 0,
     };
     let scopes = layer_scopes.unwrap_or(&[]);
     let mut k = 0;
@@ -312,6 +339,8 @@ pub(super) fn write_patched_slots(
             note_changed_slot((start + offset) as u32, h, i, scopes, &mut outcome);
         }
         held[start..end].copy_from_slice(&instances[start..end]);
+        outcome.uploaded_spans += 1;
+        outcome.uploaded_instances += (end - start) as u64;
         image_fast::write_promoted(buffer, staging, scratch, start, &instances[start..end]);
     }
     outcome
@@ -385,5 +414,7 @@ fn write_shadow_span(
         note_changed_slot((span.start + offset) as u32, h, i, scopes, outcome);
     }
     held[span.clone()].copy_from_slice(&instances[span.clone()]);
+    outcome.uploaded_spans += 1;
+    outcome.uploaded_instances += span.len() as u64;
     image_fast::write_promoted(buffer, staging, scratch, span.start, &instances[span]);
 }

@@ -217,6 +217,11 @@ pub use instance::pack_clip_radii;
 pub use instance::pack_fade;
 pub use instance::unpack_clip_radii;
 pub use instance::unpack_fade;
+pub use draw::{
+    COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES,
+    GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket, GlyphPackRejectReasons,
+    GlyphPackStats, LogicalGlyphStats, WIDE_INSTANCE_BYTES, classify_logical_instances,
+};
 pub use layers::LayerStats;
 pub use offscreen::OFFSCREEN_FORMAT;
 pub use offscreen::OFFSCREEN_FORMAT_LINEAR;
@@ -703,13 +708,43 @@ pub(super) fn pinned_forced() -> Option<bool> {
 #[cfg(feature = "frame-profile")]
 static PINNED_DRAWN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Frame-profile builds with `RUNE_PINNED` set: every 60th frame, how many instances of the window's pass the
-/// pinned pipelines drew and how many went unsplit, so a comparison shows it exercised the pinned path.
+#[cfg(feature = "frame-profile")]
+pub(super) fn glyph_pack_env_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUNE_GLYPH_PACK_STATS").is_some())
+}
+
+#[cfg(feature = "frame-profile")]
+static GLYPH_PACK_REPORT: std::sync::Mutex<GlyphPackStats> =
+    std::sync::Mutex::new(GlyphPackStats::new());
+
+#[cfg(feature = "frame-profile")]
+pub(super) fn record_glyph_pack_report(stats: &GlyphPackStats) {
+    if glyph_pack_env_enabled()
+        && let Ok(mut guard) = GLYPH_PACK_REPORT.lock()
+    {
+        guard.merge(stats);
+    }
+}
+
+/// Frame-profile builds with `RUNE_PINNED` or `RUNE_GLYPH_PACK_STATS` set: every 60th frame,
+/// prints how many instances the pinned pipelines drew and the compact gray-glyph eligibility
+/// summary accumulated since the last report.
 #[cfg(feature = "frame-profile")]
 pub(crate) fn report_pinned() {
     static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let frame = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if std::env::var_os("RUNE_PINNED").is_none() || frame % 60 != 0 { return; }
-    let [whole, split] = [0, 1].map(|i| PINNED_DRAWN[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-    eprintln!("rune-pinned: {split} instances split into runs, {whole} drawn unsplit (frame {frame})");
+    let pinned_env = std::env::var_os("RUNE_PINNED").is_some();
+    let pack_env = glyph_pack_env_enabled();
+    if (!pinned_env && !pack_env) || frame % 60 != 0 { return; }
+    if pinned_env {
+        let [whole, split] = [0, 1].map(|i| PINNED_DRAWN[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+        eprintln!("rune-pinned: {split} instances split into runs, {whole} drawn unsplit (frame {frame})");
+    }
+    if pack_env && let Ok(mut guard) = GLYPH_PACK_REPORT.lock() {
+        let snap = std::mem::take(&mut *guard);
+        if snap.emitted_draws > 0 || snap.actual_upload_spans > 0 {
+            eprintln!("rune-glyph-pack (frame {frame}): {}", snap.format_summary());
+        }
+    }
 }

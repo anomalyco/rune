@@ -99,6 +99,8 @@ pub(super) struct Uploads {
     promoted: Vec<Instance>,
     /// Conservative front-to-back opaque-occluder map for skipping hidden draw subranges.
     pub(super) occlusion: occlude::Occlusion,
+    /// Opt-in emitted-draw and upload telemetry for the compact gray-glyph measurement gate.
+    pub(super) glyph_pack: draw::GlyphPackRecorder,
     gauge: procwatch::Lease,
     #[cfg(test)]
     pub(super) globals_writes: u64,
@@ -109,7 +111,7 @@ pub(super) struct Uploads {
 impl Default for Uploads {
     fn default() -> Uploads {
         static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
-        Uploads { staging: None, frame_writes: None, baseline: Baseline::Empty, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
+        Uploads { staging: None, frame_writes: None, baseline: Baseline::Empty, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), glyph_pack: draw::GlyphPackRecorder::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
             #[cfg(test)] globals_writes: 0, #[cfg(test)] batch_runs: 0 }
     }
 }
@@ -128,6 +130,14 @@ impl Uploads {
         let prev = self.baseline.heap_bytes();
         self.baseline.demote_to_hashes();
         if self.baseline.heap_bytes() != prev { self.sync_gauge(); }
+    }
+
+    #[inline]
+    pub(super) fn shadow_instances(&self) -> Option<&[Instance]> {
+        match &self.baseline {
+            Baseline::Shadow { instances, .. } => Some(&instances[..]),
+            Baseline::Empty | Baseline::Hashes { .. } => None,
+        }
     }
 
     pub(super) fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
@@ -846,6 +856,7 @@ impl Renderer {
         let next = self.uploads.next.take().filter(|(_, _, expected)| *expected == id);
         let matched_ui = next.is_some();
         let keep_ui_shadow = is_ui || matched_ui;
+        let before_staging = self.uploads.glyph_pack.is_enabled().then(|| staging.stats());
         self.uploads.patched = false;
         let (occ_valid, was_batched) = (self.uploads.occlusion.is_valid(), self.uploads.batched);
         let layer_scopes = self.layers.top_scopes_for(instances.len());
@@ -862,6 +873,9 @@ impl Renderer {
             self.uploads.batched &= !diff.rebatch;
             if diff.invalidate_occlusion { self.uploads.occlusion.invalidate(); }
             if self.uploads.promoted.capacity() != prev_promoted_cap { self.uploads.sync_gauge(); }
+            if let Some(before) = before_staging {
+                self.uploads.glyph_pack.record_upload(before, staging.stats(), instances, diff.uploaded_spans, diff.uploaded_instances, self.uploads.baseline.heap_bytes() as u64, self.instances.buffer().size());
+            }
             return (true, diff.layers_touched, was_batched && !diff.layer_structure_changed && layer_scopes.is_some());
         }
         let next_paint = next.map(|n| n.0);
@@ -876,16 +890,17 @@ impl Renderer {
             (Baseline::Empty, true) => {
                 let mut held = Vec::with_capacity(instances.len());
                 held.extend_from_slice(instances);
-                if !instances.is_empty() {
+                let non_empty = !instances.is_empty();
+                if non_empty {
                     image_fast::write_promoted(self.instances.buffer(), staging, &mut self.uploads.promoted, 0, instances);
                 }
                 self.uploads.baseline = Baseline::Shadow { instances: held, held_paint: next_paint };
-                DiffOutcome::full(!instances.is_empty(), true)
+                DiffOutcome::full(non_empty, true, u64::from(non_empty), instances.len() as u64)
             }
             (Baseline::Hashes { digests, gpu_len }, true) => {
-                let (changed, rebatch) = diff_with_hashes(self.instances.buffer(), digests, &mut self.uploads.promoted, staging, instances, *gpu_len);
+                let res = diff_with_hashes(self.instances.buffer(), digests, &mut self.uploads.promoted, staging, instances, *gpu_len);
                 self.uploads.baseline = Baseline::Shadow { instances: instances.to_vec(), held_paint: next_paint };
-                DiffOutcome::full(changed, rebatch)
+                res
             }
             (baseline, false) => {
                 baseline.demote_to_hashes();
@@ -894,28 +909,26 @@ impl Renderer {
                     Baseline::Empty => (Vec::new(), 0),
                     Baseline::Shadow { .. } => unreachable!(),
                 };
-                let (changed, mut rebatch) = diff_with_hashes(
+                let mut res = diff_with_hashes(
                     self.instances.buffer(), &mut digests, &mut self.uploads.promoted, staging, instances, prev_len,
                 );
-                if !self.uploads.batched { rebatch = true; }
+                if !self.uploads.batched { res.rebatch = true; }
                 *baseline = Baseline::Hashes { digests, gpu_len: instances.len() };
-                DiffOutcome::full(changed, rebatch)
+                res
             }
         };
         self.uploads.batched &= !diff.rebatch;
         if diff.invalidate_occlusion { self.uploads.occlusion.invalidate(); }
         let now_bytes = (self.uploads.baseline.heap_bytes(), self.uploads.promoted.capacity());
         if now_bytes != prev_bytes { self.uploads.sync_gauge(); }
+        if let Some(before) = before_staging {
+            self.uploads.glyph_pack.record_upload(before, staging.stats(), instances, diff.uploaded_spans, diff.uploaded_instances, self.uploads.baseline.heap_bytes() as u64, self.instances.buffer().size());
+        }
         (matched_ui, diff.layers_touched, same_shadow_len && was_batched && !diff.layer_structure_changed && layer_scopes.is_some())
     }
 
     /// The last `prepare_ui` frame's instances, shared with `Damage` to avoid a duplicate copy.
-    pub(crate) fn last_instances(&self) -> Option<&[Instance]> {
-        match &self.uploads.baseline {
-            Baseline::Shadow { instances, .. } => Some(&instances[..]),
-            Baseline::Empty | Baseline::Hashes { .. } => None,
-        }
-    }
+    pub(crate) fn last_instances(&self) -> Option<&[Instance]> { self.uploads.shadow_instances() }
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn held_instances(&self, paint: u64, len: usize) -> Option<&[Instance]> {
         match &self.uploads.baseline {
