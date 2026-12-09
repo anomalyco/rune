@@ -121,9 +121,7 @@ pub(crate) struct Templates {
     pub(crate) host: host::HostTemplates,
 }
 
-/// Per-VM ceiling on cached `Object.freeze(...)` style templates and custom host templates,
-/// bounding memory when scripts freeze objects dynamically across many VMs.
-pub(crate) const TEMPLATES_CAP: usize = 256;
+pub(crate) const TEMPLATES_CAP: usize = 1024;
 
 pub(crate) struct Template {
     el: El,
@@ -197,7 +195,7 @@ impl Templates {
         props: props::Props,
         colors: Vec<(Box<str>, Color)>,
     ) {
-        if self.nodes.len() >= TEMPLATES_CAP {
+        if self.nodes.len() >= TEMPLATES_CAP && !self.nodes.contains_key(&key) {
             self.nodes.clear();
         }
         let h = ctx.pin_val(style_val);

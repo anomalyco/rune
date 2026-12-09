@@ -59,29 +59,29 @@ impl ModuleLoader {
     }
 
     fn shrink_after_load(&self) {
-        // Release only slots loaded by this loader (already dropped right after
-        // `eval_compiled` in `load_file`). Unloaded sibling `.psbc` slots in the
-        // shared `Compiled` bundle stay warm so peer VMs loading another entry via
-        // `Compiled::with_entry` avoid synchronous re-decoding; `Script::collect_garbage`
-        // releases any remaining unused slots when the host rests.
-        let mut cache = self.cache.borrow_mut();
-        for path in cache.keys() {
-            if let Some(slot) = self.compiled.module(path) {
-                slot.release_compiled();
+        // Loaded `.psbc` slots are already released immediately after `eval_compiled`
+        // in `load_file`. Keep unloaded sibling slots in the shared `Compiled` bundle
+        // warm for peer VMs via `Compiled::with_entry`; `Script::collect_garbage`
+        // sweeps any remaining cached slots.
+        {
+            let mut loading = self.loading.borrow_mut();
+            if loading.is_empty() && loading.capacity() > 0 {
+                loading.shrink_to_fit();
             }
         }
-        let mut loading = self.loading.borrow_mut();
-        if loading.is_empty() && loading.capacity() > 0 {
-            loading.shrink_to_fit();
+        {
+            let mut cache = self.cache.borrow_mut();
+            let cap = cache.len().saturating_mul(2).max(8);
+            if cache.capacity() > cap {
+                cache.shrink_to(cap);
+            }
         }
-        let cap = cache.len().saturating_mul(2).max(8);
-        if cache.capacity() > cap {
-            cache.shrink_to(cap);
-        }
-        let mut builtins = self.builtins.borrow_mut();
-        let bcap = builtins.len().saturating_mul(2).max(8);
-        if builtins.capacity() > bcap {
-            builtins.shrink_to(bcap);
+        {
+            let mut builtins = self.builtins.borrow_mut();
+            let bcap = builtins.len().saturating_mul(2).max(8);
+            if builtins.capacity() > bcap {
+                builtins.shrink_to(bcap);
+            }
         }
     }
 

@@ -682,20 +682,23 @@ fn non_psbc_and_failed_slots_survive_release_compiled() {
 #[test]
 #[cfg(feature = "runtime")]
 fn dual_entry_psbc_keeps_unloaded_sibling_slot_warm_until_loaded() {
-    let app_js = r#"module.exports = { role() { return "app"; } };"#;
-    let init_js = r#"module.exports = { role() { return "window"; } };"#;
+    let shared_js = r#"module.exports = { tag: "shared-ok" };"#;
+    let app_js = r#"const s = require("./shared"); module.exports = { role() { return "app:" + s.tag; } };"#;
+    let init_js = r#"const s = require("./shared"); module.exports = { role() { return "window:" + s.tag; } };"#;
+    let unused_js = r#"module.exports = { idle: true };"#;
 
     let sources = Sources::new()
+        .with_psbc("shared.js", precompile_module("shared.js", shared_js).expect("shared psbc"))
         .with_psbc("app.js", precompile_module("app.js", app_js).expect("app psbc"))
         .with_psbc("init.js", precompile_module("init.js", init_js).expect("init psbc"));
 
+    // 1. Eager bundle: loading `app.js` releases `app.js` and shared helper `shared.js`
+    //    immediately while keeping sibling `init.js` warm; `init.js` then consumes its warm
+    //    slot and cleanly re-decodes `shared.js`, leaving all slots released.
     let compiled = sources.compile().expect("compile dual-entry bundle");
-    assert_eq!(compiled.compiled_module_count(), 2);
-    assert_eq!(compiled.cached_module_count(), 2);
-    assert!(compiled.module("app.js").expect("app").has_cached_module());
-    assert!(compiled.module("init.js").expect("init").has_cached_module());
+    assert_eq!(compiled.compiled_module_count(), 3);
+    assert_eq!(compiled.cached_module_count(), 3);
 
-    // Loading `app.js` releases `app.js` immediately while leaving `init.js` warm.
     let app_entry = compiled.with_entry("app.js").expect("app entry");
     let app_vm = Script::with_compiled(
         "dual_app",
@@ -704,30 +707,83 @@ fn dual_entry_psbc_keeps_unloaded_sibling_slot_warm_until_loaded() {
         ScriptOptions::new().with_ui(false),
     );
     assert!(app_vm.error().is_none(), "app start: {:?}", app_vm.error());
-    assert_eq!(app_vm.query("role", []).expect("app role"), Data::from("app"));
-    assert_eq!(compiled.compiled_module_count(), 2);
+    assert_eq!(app_vm.query("role", []).expect("app role"), Data::from("app:shared-ok"));
+    assert_eq!(compiled.compiled_module_count(), 3);
     assert_eq!(compiled.cached_module_count(), 1);
-    assert!(
-        !compiled.module("app.js").expect("app").has_cached_module(),
-        "loaded app.js slot must be released after load_entry"
-    );
+    assert!(!compiled.module("app.js").expect("app").has_cached_module());
+    assert!(!compiled.module("shared.js").expect("shared").has_cached_module());
     assert!(
         compiled.module("init.js").expect("init").has_cached_module(),
         "unloaded sibling init.js slot must stay warm until loaded"
     );
 
-    // Loading `init.js` consumes the warm slot and releases it so both slots are dropped.
     let init_entry = compiled.with_entry("init.js").expect("init entry");
     let init_vm = Script::with_compiled(
         "dual_init",
-        sources,
+        sources.clone(),
         init_entry,
         ScriptOptions::new().with_ui(false),
     );
     assert!(init_vm.error().is_none(), "init start: {:?}", init_vm.error());
-    assert_eq!(init_vm.query("role", []).expect("init role"), Data::from("window"));
-    assert_eq!(compiled.compiled_module_count(), 2);
+    assert_eq!(init_vm.query("role", []).expect("init role"), Data::from("window:shared-ok"));
+    assert_eq!(compiled.compiled_module_count(), 3);
     assert_eq!(compiled.cached_module_count(), 0);
     assert!(!compiled.module("app.js").expect("app").has_cached_module());
+    assert!(!compiled.module("shared.js").expect("shared").has_cached_module());
     assert!(!compiled.module("init.js").expect("init").has_cached_module());
+
+    // 2. Lazy bundle: pre-warming `with_entry("init.js")` before loading `app.js` keeps
+    //    `init.js` warm across `app_vm`'s load, then drops both once `init_vm` loads.
+    let lazy = sources.clone().entry("app.js").compile_lazy().expect("compile_lazy");
+    assert_eq!(lazy.cached_module_count(), 1);
+    let lazy_init_entry = lazy.with_entry("init.js").expect("prewarm init.js");
+    assert_eq!(lazy.cached_module_count(), 2);
+
+    let lazy_app = Script::with_compiled(
+        "lazy_dual_app",
+        sources.clone(),
+        lazy.clone(),
+        ScriptOptions::new().with_ui(false),
+    );
+    assert!(lazy_app.error().is_none(), "lazy app: {:?}", lazy_app.error());
+    assert_eq!(lazy_app.query("role", []).expect("lazy app role"), Data::from("app:shared-ok"));
+    assert!(!lazy.module("app.js").expect("app").has_cached_module());
+    assert!(!lazy.module("shared.js").expect("shared").has_cached_module());
+    assert!(
+        lazy.module("init.js").expect("init").has_cached_module(),
+        "pre-warmed lazy init.js slot must stay warm after app.js loads"
+    );
+    assert_eq!(lazy.cached_module_count(), 1);
+
+    let lazy_init = Script::with_compiled(
+        "lazy_dual_init",
+        sources.clone(),
+        lazy_init_entry,
+        ScriptOptions::new().with_ui(false),
+    );
+    assert!(lazy_init.error().is_none(), "lazy init: {:?}", lazy_init.error());
+    assert_eq!(lazy_init.query("role", []).expect("lazy init role"), Data::from("window:shared-ok"));
+    assert_eq!(lazy.cached_module_count(), 0);
+
+    // 3. Private single-VM compiles (`with_options` and `reload`) release unused `.psbc`
+    //    slots immediately without waiting for `collect_garbage()`.
+    let single_sources = sources
+        .with_psbc("unused.js", precompile_module("unused.js", unused_js).expect("unused psbc"));
+    let private_vm = Script::with_options(
+        "private_single",
+        single_sources.clone(),
+        ScriptOptions::new().with_ui(false),
+    );
+    assert!(private_vm.error().is_none(), "private start: {:?}", private_vm.error());
+    assert_eq!(
+        private_vm.inner.compiled.borrow().as_ref().expect("compiled").cached_module_count(),
+        0,
+        "Script::with_options must release unused .psbc slots immediately"
+    );
+    private_vm.reload(single_sources).expect("private reload");
+    assert_eq!(
+        private_vm.inner.compiled.borrow().as_ref().expect("reloaded").cached_module_count(),
+        0,
+        "Script::reload must release unused .psbc slots immediately"
+    );
 }
