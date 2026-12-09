@@ -202,7 +202,7 @@ impl LayerHostCore {
         scale: f32,
     ) -> Result<(Self, (f32, f32), f32, Instant), String> {
         // SAFETY: caller upholds `from_core_animation_layer_with`'s safety contract.
-        unsafe { Self::from_core_animation_layer_with(layer, viewport, scale, false) }
+        unsafe { Self::from_core_animation_layer_with(layer, viewport, scale, false, crate::WideColorBlend::Linear) }
     }
 
     #[cfg(target_vendor = "apple")]
