@@ -1,0 +1,572 @@
+//! Shared Wayland popup wire state types, `PopupProxies` strict-teardown container, and
+//! `xdg_positioner` enum translation helpers.
+
+use std::collections::{HashMap, HashSet};
+
+use wayland_backend::client::Backend;
+use wayland_client::globals::GlobalList;
+use wayland_client::protocol::wl_callback::WlCallback;
+use wayland_client::protocol::wl_keyboard::WlKeyboard;
+use wayland_client::protocol::wl_pointer::WlPointer;
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Proxy, QueueHandle};
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::xdg::shell::client::xdg_popup::XdgPopup;
+use wayland_protocols::xdg::shell::client::xdg_positioner::{self, XdgPositioner};
+use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
+use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+use super::super::positioner::{
+    ParentGeometry, PopupBufferLayout, XDG_SHELL_V3, XdgPositionerParams,
+};
+#[cfg(test)]
+use super::super::surface::PopupSurfaceFactory;
+use super::super::surface::PopupSurfaceOps;
+use super::dispatch::QueueState;
+use crate::platform::layer_shell_machine::frame_callback;
+use crate::popup::{
+    PopupAnchorEdge, PopupConstraintAdjustment, PopupFallbackReason, PopupGravity, PopupId,
+};
+
+/// Upper bound on queued wire events per host instance to keep memory strictly bounded.
+pub(crate) const MAX_PENDING_EVENTS_PER_HOST: usize = 256;
+
+/// How `DisplayPopups::open_popup` creates the popup's owned GPU surface.
+pub(super) enum SurfaceMode {
+    /// Production path: attaches a real Rune-owned `PopupSurface` (`wgpu::Surface<'static>`).
+    Wgpu,
+    /// Test-only path injecting a spy [`PopupSurfaceOps`] implementation.
+    #[cfg(test)]
+    Factory(PopupSurfaceFactory),
+    /// Test-only raw wire path without a GPU surface (for socket-only protocol unit tests).
+    #[cfg(test)]
+    NoneForWireTest,
+}
+
+/// Unique key identifying a popup across multiple `PopupHost` instances on one `wl_display`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct WirePopupKey {
+    pub host_id: u64,
+    pub popup_id: PopupId,
+}
+
+/// Optional grab parameters passed to [`super::open_for_window`] / test raw open helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WireGrabRequest {
+    pub seat: u32,
+    pub serial: u32,
+    pub required: bool,
+}
+
+/// Result returned when creating a native Wayland `xdg_popup`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenWireResult {
+    pub display_ptr: usize,
+    pub grab_attached: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub protocol_version: u32,
+}
+
+/// Non-blocking events drained from a display's popup event queue for one owning `PopupHost`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum WirePopupEvent {
+    Configured {
+        id: PopupId,
+        serial: u32,
+        /// Content-local logical X relative to the immediate parent surface (CSD offset applied).
+        x: i32,
+        /// Content-local logical Y relative to the immediate parent surface (CSD offset applied).
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    Repositioned {
+        id: PopupId,
+        token: u32,
+    },
+    PopupDone {
+        id: PopupId,
+    },
+    FrameReady {
+        id: PopupId,
+    },
+    /// Legacy integer `wl_surface.preferred_buffer_scale` hint (ignored when
+    /// `wp_fractional_scale_v1` is active on the surface).
+    PreferredScale {
+        id: PopupId,
+        scale_factor: f32,
+    },
+    /// Authoritative per-surface scale reported by `wp_fractional_scale_v1.preferred_scale`.
+    PreferredFractionalScale {
+        id: PopupId,
+        scale_factor: f32,
+    },
+    KeyboardFocus {
+        id: PopupId,
+        focused: bool,
+    },
+    EscapePressed {
+        id: PopupId,
+    },
+    PointerButton {
+        id: PopupId,
+        seat: u32,
+        serial: u32,
+        pressed: bool,
+        x: f32,
+        y: f32,
+    },
+    SeatRemoved {
+        seat: u32,
+    },
+    DisplayLost,
+}
+
+impl WirePopupEvent {
+    /// True for lower-priority/coalescable events evicted before critical lifecycle signals
+    /// (`PopupDone`, `DisplayLost`, `SeatRemoved`, `EscapePressed`, `Repositioned`) when a host's
+    /// mailbox hits [`MAX_PENDING_EVENTS_PER_HOST`].
+    pub(super) const fn is_evictable_first(self) -> bool {
+        matches!(
+            self,
+            Self::PreferredScale { .. }
+                | Self::PreferredFractionalScale { .. }
+                | Self::FrameReady { .. }
+                | Self::PointerButton { .. }
+                | Self::KeyboardFocus { .. }
+                | Self::Configured { .. }
+        )
+    }
+}
+
+/// Explicit staged `xdg_popup.configure` payload awaiting `xdg_surface.configure`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum StagedGeometry {
+    #[default]
+    None,
+    Pending {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+}
+
+/// Explicit wire-level lifecycle phase for one `xdg_popup`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WirePopupPhase {
+    /// Initial empty commit sent; awaiting the compositor's first `xdg_surface.configure`.
+    PendingConfigure,
+    /// Received `xdg_surface.configure`, awaiting `ack_configure` + initial buffer commit.
+    Configured { width: i32, height: i32 },
+    /// Acknowledged configure and committed its initial buffer; valid parent for nested popups.
+    Mapped { width: i32, height: i32 },
+    /// Compositor delivered `xdg_popup.popup_done`; refuses further presents or child opens.
+    Done,
+}
+
+impl WirePopupPhase {
+    pub(super) const fn mapped_size(self) -> Option<(i32, i32)> {
+        match self {
+            Self::Mapped { width, height } => Some((width, height)),
+            Self::PendingConfigure | Self::Configured { .. } | Self::Done => None,
+        }
+    }
+
+    pub(super) const fn latest_size(self) -> Option<(i32, i32)> {
+        match self {
+            Self::Configured { width, height } | Self::Mapped { width, height } => {
+                Some((width, height))
+            }
+            Self::PendingConfigure | Self::Done => None,
+        }
+    }
+}
+
+/// Source of fractional scale values when `wp_viewport` is attached to a popup surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FractionalSource {
+    /// Only `wp_viewporter` is bound; use the host/parent window scale factor.
+    ParentScaleOnly,
+    /// `wp_fractional_scale_v1` is bound and is the sole authority for preferred scale.
+    Protocol { preferred_120: Option<u32> },
+}
+
+/// Explicit per-popup Wayland scaling protocol state (no boolean mode flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WireScaleState {
+    /// No `wp_viewport` attached; relies strictly on integer `wl_surface.set_buffer_scale`.
+    Integer { sent_buffer_scale: Option<i32> },
+    /// `wp_viewport` attached (`wl_surface.set_buffer_scale` stays `1` and
+    /// `wp_viewport.set_destination` maps the buffer to logical window geometry).
+    Viewport {
+        fractional_source: FractionalSource,
+        sent_buffer_scale: Option<i32>,
+        sent_destination: Option<(i32, i32)>,
+    },
+}
+
+impl WireScaleState {
+    pub(super) const fn preferred_fractional_120(&self) -> Option<u32> {
+        match *self {
+            Self::Viewport {
+                fractional_source: FractionalSource::Protocol { preferred_120 },
+                ..
+            } => preferred_120,
+            Self::Integer { .. }
+            | Self::Viewport {
+                fractional_source: FractionalSource::ParentScaleOnly,
+                ..
+            } => None,
+        }
+    }
+
+    pub(super) const fn uses_protocol_fractional(&self) -> bool {
+        matches!(
+            self,
+            Self::Viewport {
+                fractional_source: FractionalSource::Protocol { .. },
+                ..
+            }
+        )
+    }
+}
+
+pub(super) struct SeatEntry {
+    pub(super) seat: WlSeat,
+    pub(super) has_pointer: bool,
+    pub(super) has_keyboard: bool,
+    pub(super) pointer: Option<WlPointer>,
+    pub(super) keyboard: Option<WlKeyboard>,
+}
+
+pub(super) struct StagedConfigure {
+    pub(super) parent_popup: Option<PopupId>,
+    pub(super) parent_geometry: Option<ParentGeometry>,
+    pub(super) requested_width: i32,
+    pub(super) requested_height: i32,
+    pub(super) phase: WirePopupPhase,
+    pub(super) pending: StagedGeometry,
+    pub(super) scale_state: WireScaleState,
+    pub(super) frame_state: frame_callback::State,
+}
+
+/// Owns a single popup's GPU surface and Wayland protocol proxies.
+///
+/// Field declaration order enforces that `gpu_surface` drops strictly before `fractional_scale`,
+/// `viewport`, `xdg_popup`, `xdg_surface`, and `wl_surface` even during an unexpected unwind.
+/// Normal teardown uses [`Self::destroy`] to run protocol `.destroy()` requests strictly after
+/// `gpu_surface.teardown(display_dead)` returns.
+pub(super) struct PopupProxies {
+    pub(super) gpu_surface: Option<Box<dyn PopupSurfaceOps>>,
+    pub(super) fractional_scale: Option<WpFractionalScaleV1>,
+    pub(super) viewport: Option<WpViewport>,
+    pub(super) xdg_popup: XdgPopup,
+    pub(super) xdg_surface: XdgSurface,
+    pub(super) wl_surface: WlSurface,
+    pub(super) surface_protocol_id: u32,
+}
+
+impl PopupProxies {
+    /// Drops or abandons `gpu_surface` strictly BEFORE sending `wp_fractional_scale_v1.destroy`,
+    /// `wp_viewport.destroy`, `xdg_popup.destroy`, `xdg_surface.destroy`, and `wl_surface.destroy`.
+    /// When `display_dead` is `true`, skips every `libwayland-client` destroy request.
+    pub(super) fn destroy(
+        mut self,
+        display_dead: bool,
+        backend: &Backend,
+        pending_frame_cb: Option<WlCallback>,
+    ) {
+        if let Some(surface) = self.gpu_surface.take() {
+            surface.teardown(display_dead);
+        }
+        if display_dead {
+            std::mem::forget(pending_frame_cb);
+            return;
+        }
+        if let Some(cb) = pending_frame_cb {
+            backend.destroy_object(&cb.id()).ok();
+        }
+        if let Some(fs) = self.fractional_scale.take() {
+            fs.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+        self.xdg_popup.destroy();
+        self.xdg_surface.destroy();
+        self.wl_surface.destroy();
+    }
+}
+
+pub(super) fn find_singleton_global(globals: &GlobalList, iface: &str) -> Option<(u32, u32)> {
+    globals.contents().with_list(|list| {
+        list.iter()
+            .find(|g| g.interface == iface && g.version >= 1)
+            .map(|g| (g.name, g.version))
+    })
+}
+
+pub(super) fn apply_wire_scale_state(
+    wl_surface: &WlSurface,
+    viewport: Option<&WpViewport>,
+    scale_state: &mut WireScaleState,
+    layout: PopupBufferLayout,
+) {
+    match scale_state {
+        WireScaleState::Integer { sent_buffer_scale } => {
+            if *sent_buffer_scale != Some(layout.buffer_scale) {
+                if wl_surface.version() >= 3 {
+                    wl_surface.set_buffer_scale(layout.buffer_scale);
+                }
+                *sent_buffer_scale = Some(layout.buffer_scale);
+            }
+        }
+        WireScaleState::Viewport {
+            sent_buffer_scale,
+            sent_destination,
+            ..
+        } => {
+            if *sent_buffer_scale != Some(1) {
+                if wl_surface.version() >= 3 {
+                    wl_surface.set_buffer_scale(1);
+                }
+                *sent_buffer_scale = Some(1);
+            }
+            if let Some(dst) = layout.viewport_destination
+                && *sent_destination != Some(dst)
+            {
+                if let Some(vp) = viewport {
+                    vp.set_destination(dst.0, dst.1);
+                }
+                *sent_destination = Some(dst);
+            }
+        }
+    }
+}
+
+pub(super) fn to_wl_anchor(edge: PopupAnchorEdge) -> xdg_positioner::Anchor {
+    match edge {
+        PopupAnchorEdge::None => xdg_positioner::Anchor::None,
+        PopupAnchorEdge::Top => xdg_positioner::Anchor::Top,
+        PopupAnchorEdge::Bottom => xdg_positioner::Anchor::Bottom,
+        PopupAnchorEdge::Left => xdg_positioner::Anchor::Left,
+        PopupAnchorEdge::Right => xdg_positioner::Anchor::Right,
+        PopupAnchorEdge::TopLeft => xdg_positioner::Anchor::TopLeft,
+        PopupAnchorEdge::BottomLeft => xdg_positioner::Anchor::BottomLeft,
+        PopupAnchorEdge::TopRight => xdg_positioner::Anchor::TopRight,
+        PopupAnchorEdge::BottomRight => xdg_positioner::Anchor::BottomRight,
+    }
+}
+
+pub(super) fn to_wl_gravity(gravity: PopupGravity) -> xdg_positioner::Gravity {
+    match gravity {
+        PopupGravity::None => xdg_positioner::Gravity::None,
+        PopupGravity::Top => xdg_positioner::Gravity::Top,
+        PopupGravity::Bottom => xdg_positioner::Gravity::Bottom,
+        PopupGravity::Left => xdg_positioner::Gravity::Left,
+        PopupGravity::Right => xdg_positioner::Gravity::Right,
+        PopupGravity::TopLeft => xdg_positioner::Gravity::TopLeft,
+        PopupGravity::BottomLeft => xdg_positioner::Gravity::BottomLeft,
+        PopupGravity::TopRight => xdg_positioner::Gravity::TopRight,
+        PopupGravity::BottomRight => xdg_positioner::Gravity::BottomRight,
+    }
+}
+
+pub(super) fn to_wl_constraints(
+    adj: PopupConstraintAdjustment,
+) -> xdg_positioner::ConstraintAdjustment {
+    let mut out = xdg_positioner::ConstraintAdjustment::empty();
+    if adj.contains(PopupConstraintAdjustment::SLIDE_X) {
+        out |= xdg_positioner::ConstraintAdjustment::SlideX;
+    }
+    if adj.contains(PopupConstraintAdjustment::SLIDE_Y) {
+        out |= xdg_positioner::ConstraintAdjustment::SlideY;
+    }
+    if adj.contains(PopupConstraintAdjustment::FLIP_X) {
+        out |= xdg_positioner::ConstraintAdjustment::FlipX;
+    }
+    if adj.contains(PopupConstraintAdjustment::FLIP_Y) {
+        out |= xdg_positioner::ConstraintAdjustment::FlipY;
+    }
+    if adj.contains(PopupConstraintAdjustment::RESIZE_X) {
+        out |= xdg_positioner::ConstraintAdjustment::ResizeX;
+    }
+    if adj.contains(PopupConstraintAdjustment::RESIZE_Y) {
+        out |= xdg_positioner::ConstraintAdjustment::ResizeY;
+    }
+    out
+}
+
+pub(super) fn build_positioner(
+    wm_base: &XdgWmBase,
+    qh: &QueueHandle<QueueState>,
+    params: &XdgPositionerParams,
+) -> XdgPositioner {
+    let pos = wm_base.create_positioner(qh, ());
+    pos.set_size(params.width, params.height);
+    pos.set_anchor_rect(
+        params.anchor_x,
+        params.anchor_y,
+        params.anchor_width,
+        params.anchor_height,
+    );
+    pos.set_anchor(to_wl_anchor(params.anchor));
+    pos.set_gravity(to_wl_gravity(params.gravity));
+    pos.set_constraint_adjustment(to_wl_constraints(params.constraints));
+    pos.set_offset(params.offset_x, params.offset_y);
+    if pos.version() >= XDG_SHELL_V3 {
+        if params.reactive {
+            pos.set_reactive();
+        }
+        if let Some((pw, ph)) = params.parent_size {
+            pos.set_parent_size(pw, ph);
+        }
+        if let Some(serial) = params.parent_configure_serial {
+            pos.set_parent_configure(serial);
+        }
+    }
+    pos
+}
+
+/// Collects every popup that must be destroyed strictly before `key` (upper `grab_stack`
+/// entries and all transitive descendants) in strict reverse `creation_order`.
+pub(super) fn collect_unwind_extras(
+    key: WirePopupKey,
+    creation_order: &[WirePopupKey],
+    grab_stack: &[WirePopupKey],
+    staged: &HashMap<WirePopupKey, StagedConfigure>,
+) -> Vec<WirePopupKey> {
+    let mut to_unwind = HashSet::new();
+    to_unwind.insert(key);
+    if let Some(pos) = grab_stack.iter().position(|k| *k == key) {
+        for &upper in &grab_stack[(pos + 1)..] {
+            to_unwind.insert(upper);
+        }
+    }
+    // Single forward pass suffices because every child appears strictly after its parent.
+    for &candidate in creation_order {
+        if let Some(pid) = staged.get(&candidate).and_then(|s| s.parent_popup) {
+            let pkey = WirePopupKey {
+                host_id: candidate.host_id,
+                popup_id: pid,
+            };
+            if to_unwind.contains(&pkey) {
+                to_unwind.insert(candidate);
+            }
+        }
+    }
+    creation_order
+        .iter()
+        .copied()
+        .rev()
+        .filter(|k| *k != key && to_unwind.contains(k))
+        .collect()
+}
+
+pub(super) fn resolve_seat_grab(
+    grab_stack: &[WirePopupKey],
+    seats: &HashMap<u32, SeatEntry>,
+    key: WirePopupKey,
+    parent_popup: Option<PopupId>,
+    grab: Option<WireGrabRequest>,
+) -> Result<Option<(WlSeat, u32)>, PopupFallbackReason> {
+    let Some(req) = grab else {
+        return Ok(None);
+    };
+    let topmost_ok = match (grab_stack.last().copied(), parent_popup) {
+        (None, None) => true,
+        (Some(top), Some(pid)) => {
+            top == WirePopupKey {
+                host_id: key.host_id,
+                popup_id: pid,
+            }
+        }
+        (None, Some(_)) | (Some(_), None) => false,
+    };
+    if !topmost_ok {
+        return if req.required {
+            let reason = if parent_popup.is_some() && grab_stack.is_empty() {
+                PopupFallbackReason::ParentNotGrabbed
+            } else {
+                PopupFallbackReason::GrabNotTopmost
+            };
+            Err(reason)
+        } else {
+            Ok(None)
+        };
+    }
+    match seats.get(&req.seat) {
+        Some(entry) => Ok(Some((entry.seat.clone(), req.serial))),
+        None if req.required => Err(PopupFallbackReason::StaleSerial),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn request_frame_callback(
+    key: WirePopupKey,
+    wl_surface: &WlSurface,
+    qh: &QueueHandle<QueueState>,
+    backend: &Backend,
+    frame_state: &mut frame_callback::State,
+    frame_callbacks: &mut HashMap<WirePopupKey, (u64, WlCallback)>,
+) -> Option<u64> {
+    let mut requested = None;
+    for effect in frame_callback::step(frame_state, frame_callback::Event::Request) {
+        let frame_callback::Effect::Request(cb_id) = effect;
+        if let Some((_, prev)) = frame_callbacks.remove(&key) {
+            backend.destroy_object(&prev.id()).ok();
+        }
+        let cb = wl_surface.frame(qh, (key, cb_id));
+        frame_callbacks.insert(key, (cb_id, cb));
+        requested = Some(cb_id);
+    }
+    requested
+}
+
+pub(super) fn cancel_frame_callback(
+    key: WirePopupKey,
+    cb_id: u64,
+    display_dead: bool,
+    backend: &Backend,
+    frame_state: &mut frame_callback::State,
+    frame_callbacks: &mut HashMap<WirePopupKey, (u64, WlCallback)>,
+) {
+    let _ = frame_callback::step(frame_state, frame_callback::Event::Reset);
+    if frame_callbacks
+        .get(&key)
+        .is_some_and(|(id, _)| *id == cb_id)
+        && let Some((_, cb)) = frame_callbacks.remove(&key)
+    {
+        if display_dead {
+            std::mem::forget(cb);
+        } else {
+            backend.destroy_object(&cb.id()).ok();
+        }
+    }
+}
+
+/// Resolves authoritative parent geometry for `xdg_popup.reposition`: nested popups clamp
+/// against their parent popup's zero-origin configured geometry, never the root toplevel's CSD.
+pub(super) fn reposition_parent_geometry(
+    key: WirePopupKey,
+    staged: &HashMap<WirePopupKey, StagedConfigure>,
+    root_window_geometry: Option<ParentGeometry>,
+) -> Option<ParentGeometry> {
+    match staged.get(&key).and_then(|s| s.parent_popup) {
+        Some(parent_id) => {
+            let pkey = WirePopupKey {
+                host_id: key.host_id,
+                popup_id: parent_id,
+            };
+            staged
+                .get(&pkey)
+                .and_then(|p| p.phase.latest_size())
+                .map(|(w, h)| ParentGeometry::zero_origin(w, h))
+                .or_else(|| staged.get(&key).and_then(|s| s.parent_geometry))
+        }
+        None => root_window_geometry.or_else(|| staged.get(&key).and_then(|s| s.parent_geometry)),
+    }
+}

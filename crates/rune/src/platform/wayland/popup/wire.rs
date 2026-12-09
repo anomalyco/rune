@@ -1,5 +1,6 @@
 //! Wayland wire backend facade for `platform/wayland/popup`: UI-thread ownership guard, per-display
-//! registry cache, waker registration, and press-only serial lookup on winit's shared `wl_display`.
+//! registry cache, waker registration, press-only serial lookup, and Rune-owned GPU surface calls
+//! on winit's shared `wl_display`.
 //!
 //! Kept `pub(crate)` so raw `Copy` window handles never escape to public callers.
 
@@ -17,16 +18,22 @@ use winit::window::Window;
 
 mod controller;
 mod dispatch;
+mod types;
 
 use controller::DisplayPopups;
 #[cfg(test)]
-pub(crate) use dispatch::MAX_PENDING_EVENTS_PER_HOST;
-pub(crate) use dispatch::{OpenWireResult, WireGrabRequest, WirePopupEvent, WirePopupKey};
+pub(crate) use types::MAX_PENDING_EVENTS_PER_HOST;
+use types::SurfaceMode;
+pub(crate) use types::{OpenWireResult, WireGrabRequest, WirePopupEvent, WirePopupKey};
 
-use super::positioner::ParentGeometry;
+use super::positioner::{ParentGeometry, requires_viewport_scale};
+use super::surface;
+#[cfg(test)]
+use super::surface::PopupSurfaceFactory;
 use crate::platform::wayland::drop::watch::wayland_ids;
 use crate::platform::wayland::serial::{InputKind, wire as serial_wire};
-use crate::popup::{PopupFallbackReason, PopupId, PopupInputKind, PopupPlacement};
+use crate::popup::{PopupFallbackReason, PopupId, PopupInputKind, PopupPlacement, PresentOutcome};
+use crate::runtime::RuntimeCore;
 
 /// Maps each live `wl_display` pointer registered by Rune's event loop (or a wire test) to the
 /// exact thread allowed to wrap and touch it.
@@ -38,8 +45,7 @@ fn display_owners() -> &'static Mutex<HashMap<usize, ThreadId>> {
 
 /// Registers the current thread as the sole UI thread allowed to access `display_ptr`.
 pub(crate) fn register_display_thread(display_ptr: usize) {
-    crate::sync::lock_unpoisoned(display_owners())
-        .insert(display_ptr, std::thread::current().id());
+    crate::sync::lock_unpoisoned(display_owners()).insert(display_ptr, std::thread::current().id());
 }
 
 fn unregister_display_thread(display_ptr: usize) {
@@ -75,7 +81,7 @@ pub(super) enum DisplaySlot {
     Live(Box<DisplayPopups>),
 }
 
-/// Parameters for [`open_raw`].
+/// Parameters for opening a Wayland `xdg_popup` on a display controller.
 pub(crate) struct RawOpenParams<'a> {
     pub key: WirePopupKey,
     pub parent_xdg_surface: Option<NonNull<c_void>>,
@@ -113,10 +119,44 @@ pub(crate) fn check_wayland_window(window: &Window) -> Result<usize, PopupFallba
     Ok(display_ptr)
 }
 
-/// Extracts winit's current logical `xdg_surface.set_window_geometry` rect for `window`.
+/// Non-blocking readiness check: true when a live shared GPU exists for attaching popup
+/// `wgpu::Surface` instances and the cached controller (if already opened) is neither dead,
+/// unsupported, nor missing `wp_viewporter` for a fractional `scale_factor`.
+pub(crate) fn is_surface_renderer_ready(display_ptr: usize, scale_factor: f32) -> bool {
+    if !surface::has_live_gpu() {
+        return false;
+    }
+    let needs_vp = requires_viewport_scale(scale_factor);
+    CONTROLLERS
+        .try_with(|cell| {
+            let Ok(map) = cell.try_borrow() else {
+                return false;
+            };
+            match map.get(&display_ptr) {
+                None => true,
+                Some(DisplaySlot::Unsupported) => false,
+                Some(DisplaySlot::Live(c)) => {
+                    !c.dead && (!needs_vp || c.state.viewporter.is_some())
+                }
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// Extracts winit's current logical `xdg_surface.set_window_geometry` rect alongside its inner
+/// logical content size so CSD header and border insets are preserved for `set_parent_size`.
 pub(crate) fn parent_window_geometry(window: &Window) -> Option<ParentGeometry> {
     let (x, y, w, h) = window.wayland_window_geometry()?;
-    Some(ParentGeometry::from_raw(x, y, w, h))
+    let inner = window.inner_size();
+    let scale = window.scale_factor();
+    if inner.width > 0 && inner.height > 0 && scale.is_finite() && scale > 0.0 {
+        let logical = inner.to_logical::<f64>(scale);
+        let cw = logical.width.round().clamp(1.0, f64::from(w.max(1))) as u32;
+        let ch = logical.height.round().clamp(1.0, f64::from(h.max(1))) as u32;
+        Some(ParentGeometry::from_raw_with_content(x, y, w, h, cw, ch))
+    } else {
+        Some(ParentGeometry::from_raw(x, y, w, h))
+    }
 }
 
 /// True when the shared unwatched serial listener already exists on this thread.
@@ -153,7 +193,10 @@ pub(crate) fn set_host_waker(display_ptr: usize, host_id: u64, waker: Option<Rc<
             if let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr) {
                 match waker.as_ref() {
                     Some(w) => {
-                        controller.state.wakers_by_host.insert(host_id, Rc::clone(w));
+                        controller
+                            .state
+                            .wakers_by_host
+                            .insert(host_id, Rc::clone(w));
                     }
                     None => {
                         controller.state.wakers_by_host.remove(&host_id);
@@ -199,8 +242,8 @@ pub(crate) fn drain_pending_and_wake(display_ptr: usize) {
     invoke_wakers(wakers);
 }
 
-/// Opens a Wayland `xdg_popup` parented either to `window`'s `xdg_surface` or to an existing
-/// configured `parent_popup` on the same display, verifying UI-thread ownership first.
+/// Opens a Wayland `xdg_popup` with a real Rune-owned [`surface::PopupSurface`] attached before
+/// `get_popup`, `xdg_popup.grab`, and initial `wl_surface.commit()`.
 #[allow(unsafe_code)]
 pub(crate) fn open_for_window(
     key: WirePopupKey,
@@ -211,6 +254,9 @@ pub(crate) fn open_for_window(
     grab: Option<WireGrabRequest>,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     let _display_ptr = check_wayland_window(window)?;
+    if !surface::has_live_gpu() {
+        return Err(PopupFallbackReason::NoSurfaceRenderer);
+    }
     let display = window
         .display_handle()
         .map_err(|_| PopupFallbackReason::ParentNotAvailable)?;
@@ -227,7 +273,7 @@ pub(crate) fn open_for_window(
     // is borrowed alive for this synchronous call, and `event_loop.rs` / `teardown.rs` mark dead
     // and shut down before `wl_display` disconnects.
     unsafe {
-        open_raw(
+        open_raw_inner(
             display.as_raw(),
             RawOpenParams {
                 key,
@@ -238,22 +284,21 @@ pub(crate) fn open_for_window(
                 scale_factor,
                 grab,
             },
+            SurfaceMode::Wgpu,
         )
     }
 }
 
-/// Low-level entry point for creating an `xdg_popup` from a raw Wayland display handle and parent
-/// `xdg_surface` pointer (used by [`open_for_window`] and Unix-socket-pair wire tests).
-///
 /// # Safety
 /// - When `display` is `RawDisplayHandle::Wayland`, its `wl_display*` must be live and owned by
 ///   the calling thread, and [`mark_display_dead`] or [`shutdown`] must run before it closes.
 /// - When `req.parent_popup` is `None` and `req.parent_xdg_surface` is `Some(ptr)`, `ptr` must
 ///   point to a live `xdg_surface` on `display` for the duration of this call.
 #[allow(unsafe_code)]
-pub(crate) unsafe fn open_raw(
+unsafe fn open_raw_inner(
     display: RawDisplayHandle,
     req: RawOpenParams<'_>,
+    surface_mode: SurfaceMode,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     let RawDisplayHandle::Wayland(wl_display) = display else {
         return Err(PopupFallbackReason::UnsupportedBackend);
@@ -263,19 +308,95 @@ pub(crate) unsafe fn open_raw(
     let (result, wakers) = CONTROLLERS.with(|cell| {
         let mut map = cell.borrow_mut();
         let slot = map.entry(display_ptr).or_insert_with(|| {
-            // SAFETY: guaranteed by `open_raw` caller contract.
+            // SAFETY: guaranteed by `open_raw_inner` caller contract.
             unsafe { DisplayPopups::open(display_ptr) }
         });
         match slot {
-            DisplaySlot::Unsupported => (Err(PopupFallbackReason::MissingCompositorProtocol), Vec::new()),
-            // SAFETY: guaranteed by `open_raw` caller contract.
-            DisplaySlot::Live(controller) => unsafe { controller.open_popup(req) },
+            DisplaySlot::Unsupported => (
+                Err(PopupFallbackReason::MissingCompositorProtocol),
+                Vec::new(),
+            ),
+            // SAFETY: guaranteed by `open_raw_inner` caller contract.
+            DisplaySlot::Live(controller) => unsafe { controller.open_popup(req, surface_mode) },
         }
     });
     invoke_wakers(wakers);
     result
 }
 
+/// Test-only raw socket entry point without a GPU surface (used by wire protocol tests).
+///
+/// # Safety
+/// Same preconditions as `open_raw_inner`.
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn open_raw(
+    display: RawDisplayHandle,
+    req: RawOpenParams<'_>,
+) -> Result<OpenWireResult, PopupFallbackReason> {
+    // SAFETY: forwarded from caller.
+    unsafe { open_raw_inner(display, req, SurfaceMode::NoneForWireTest) }
+}
+
+/// Test-only raw socket entry point with an injected spy [`PopupSurfaceFactory`].
+///
+/// # Safety
+/// Same preconditions as `open_raw_inner`.
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn open_raw_with_surface(
+    display: RawDisplayHandle,
+    req: RawOpenParams<'_>,
+    factory: PopupSurfaceFactory,
+) -> Result<OpenWireResult, PopupFallbackReason> {
+    // SAFETY: forwarded from caller.
+    unsafe { open_raw_inner(display, req, SurfaceMode::Factory(factory)) }
+}
+
+pub(crate) fn commit_configured(
+    display_ptr: usize,
+    key: WirePopupKey,
+    serial: u32,
+    width: f32,
+    height: f32,
+    scale_factor: f32,
+    rt: &mut RuntimeCore,
+) -> Result<PresentOutcome, PopupFallbackReason> {
+    CONTROLLERS
+        .try_with(|cell| {
+            let Ok(mut map) = cell.try_borrow_mut() else {
+                return Err(PopupFallbackReason::BackendError);
+            };
+            let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr) else {
+                return Err(PopupFallbackReason::BackendError);
+            };
+            controller.commit_configured(key, serial, width, height, scale_factor, rt)
+        })
+        .unwrap_or(Err(PopupFallbackReason::BackendError))
+}
+
+pub(crate) fn present_frame(
+    display_ptr: usize,
+    key: WirePopupKey,
+    width: f32,
+    height: f32,
+    scale_factor: f32,
+    rt: &mut RuntimeCore,
+) -> Result<PresentOutcome, PopupFallbackReason> {
+    CONTROLLERS
+        .try_with(|cell| {
+            let Ok(mut map) = cell.try_borrow_mut() else {
+                return Err(PopupFallbackReason::BackendError);
+            };
+            let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr) else {
+                return Err(PopupFallbackReason::BackendError);
+            };
+            controller.present_frame(key, width, height, scale_factor, rt)
+        })
+        .unwrap_or(Err(PopupFallbackReason::BackendError))
+}
+
+#[cfg(test)]
 pub(crate) fn ack_configure(
     display_ptr: usize,
     key: WirePopupKey,
@@ -313,16 +434,22 @@ pub(crate) fn reposition(
         .unwrap_or(Err(PopupFallbackReason::BackendError))
 }
 
-pub(crate) fn set_buffer_scale(display_ptr: usize, key: WirePopupKey, scale_factor: f32) {
+pub(crate) fn set_buffer_scale(
+    display_ptr: usize,
+    key: WirePopupKey,
+    scale_factor: f32,
+) -> Result<(), PopupFallbackReason> {
     CONTROLLERS
         .try_with(|cell| {
-            if let Ok(mut map) = cell.try_borrow_mut()
-                && let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr)
-            {
-                controller.set_buffer_scale(key, scale_factor);
-            }
+            let Ok(mut map) = cell.try_borrow_mut() else {
+                return Err(PopupFallbackReason::BackendError);
+            };
+            let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr) else {
+                return Ok(());
+            };
+            controller.set_buffer_scale(key, scale_factor)
         })
-        .ok();
+        .unwrap_or(Err(PopupFallbackReason::BackendError))
 }
 
 pub(crate) fn destroy_popup(display_ptr: usize, key: WirePopupKey) {
@@ -377,26 +504,27 @@ pub(crate) fn forget_host(display_ptr: usize, host_id: u64) {
         .ok();
 }
 
-/// Marks the popup controller for `display_ptr` dead so `Drop` never touches a freed `wl_display`.
+/// Marks the popup controller for `display_ptr` dead and immediately abandons every live popup's
+/// GPU surface so neither `PopupSurface` nor `DisplayPopups::drop` touches a freed `wl_display`.
 pub(crate) fn mark_display_dead(display_ptr: usize) {
     unregister_display_thread(display_ptr);
-    CONTROLLERS
+    let dropped_watch = CONTROLLERS
         .try_with(|cell| {
-            if let Ok(mut map) = cell.try_borrow_mut()
-                && let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr)
-            {
-                controller.dead = true;
-            }
+            let mut map = cell.try_borrow_mut().ok()?;
+            let DisplaySlot::Live(controller) = map.get_mut(&display_ptr)? else {
+                return None;
+            };
+            controller.mark_dead()
         })
-        .ok();
+        .ok()
+        .flatten();
+    drop(dropped_watch);
 }
 
 /// Tears down all cached per-display Wayland popup controllers strictly before winit closes
 /// `wl_display`.
 pub(crate) fn shutdown() {
-    PENDING_WAKERS
-        .try_with(|map| map.borrow_mut().clear())
-        .ok();
+    PENDING_WAKERS.try_with(|map| map.borrow_mut().clear()).ok();
     let drained = CONTROLLERS
         .try_with(|cell| std::mem::take(&mut *cell.borrow_mut()))
         .unwrap_or_default();

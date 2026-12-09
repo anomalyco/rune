@@ -1,10 +1,11 @@
-//! Opt-in demo for `rune::popup::PopupHost` (out-of-window anchored popups, #1369 Phase 1).
+//! Opt-in demo for `rune::popup::PopupHost` (out-of-window anchored popups, #1369 Phase 1b).
 //!
 //! Demonstrates binding `PopupHost` to a `WindowHandle`, registering a UI-thread wake callback,
+//! opening native Wayland `xdg_popup` surfaces with retained `El` subtrees via `open_with`,
 //! draining `PopupHost::poll_events()` from `AppSpec::poll`, forwarding parent focus and close
 //! transitions, and degrading cleanly to `PopupPlacement::resolve_in_bounds` whenever
-//! `PopupHost::open` returns `PopupOutcome::FallbackInWindow(reason)` (all platforms in Phase 1,
-//! including Wayland `NoSurfaceRenderer` until Phase 1b attaches a GPU popup surface).
+//! `PopupHost::open_with` returns `PopupOutcome::FallbackInWindow(reason)` (or when
+//! `PopupNotification::FallbackRequired` arrives after a runtime surface failure).
 
 use rune::*;
 
@@ -35,6 +36,22 @@ impl Default for State {
     }
 }
 
+fn popup_card(title: &'static str, rect: PopupAnchorRect, scale: f32) -> El {
+    col()
+        .w_full()
+        .h_full()
+        .padding(12.0)
+        .gap(6.0)
+        .radius(10.0)
+        .fill(oklch(0.24, 0.03, 255.0))
+        .child(text(title))
+        .child(text(format!(
+            "{:.0}x{:.0} @{scale:.2}x",
+            rect.width(),
+            rect.height()
+        )))
+}
+
 impl State {
     fn current_placement(&self) -> PopupPlacement {
         let anchor = PopupAnchorRect::new(24.0, 64.0, 160.0, 32.0);
@@ -49,10 +66,23 @@ impl State {
         }
     }
 
+    fn show_fallback(
+        &mut self,
+        placement: PopupPlacement,
+        label: &str,
+        reason: PopupFallbackReason,
+    ) {
+        let bounds = PopupAnchorRect::new(0.0, 0.0, WINDOW_W, WINDOW_H);
+        let resolved = placement.resolve_in_bounds(bounds, self.host.scale_factor());
+        self.in_window_fallback = Some(resolved.rect());
+        self.status = format!("{label}: {reason:?}");
+    }
+
     fn toggle_root(&mut self) {
         if let Some(handle) = self.root.take() {
             self.nested = None;
-            self.host.dismiss(handle.id(), PopupDismissReason::Programmatic);
+            self.host
+                .dismiss(handle.id(), PopupDismissReason::Programmatic);
             self.status = "Dismissed".into();
             return;
         }
@@ -62,16 +92,19 @@ impl State {
         }
         let placement = self.current_placement();
         let spec = PopupSpec::new(placement).grab(PopupGrabPolicy::PreferGrab);
-        match self.host.open(&spec) {
+        match self.host.open_with(&spec, |rect, scale| {
+            popup_card("Native xdg_popup", rect, scale)
+        }) {
             PopupOutcome::Native(handle) => {
-                self.status = format!("Native popup {} (grab={})", handle.id(), handle.grab_attached());
+                self.status = format!(
+                    "Native popup {} (grab={})",
+                    handle.id(),
+                    handle.grab_attached()
+                );
                 self.root = Some(handle);
             }
             PopupOutcome::FallbackInWindow(reason) => {
-                let bounds = PopupAnchorRect::new(0.0, 0.0, WINDOW_W, WINDOW_H);
-                let resolved = placement.resolve_in_bounds(bounds, self.host.scale_factor());
-                self.in_window_fallback = Some(resolved.rect());
-                self.status = format!("FallbackInWindow: {reason:?}");
+                self.show_fallback(placement, "FallbackInWindow", reason);
             }
         }
     }
@@ -82,7 +115,8 @@ impl State {
             return;
         };
         if let Some(child) = self.nested.take() {
-            self.host.dismiss(child.id(), PopupDismissReason::Programmatic);
+            self.host
+                .dismiss(child.id(), PopupDismissReason::Programmatic);
             self.status = "Closed nested popup".into();
             return;
         }
@@ -92,7 +126,9 @@ impl State {
             4.0,
         );
         let spec = PopupSpec::nested(root.id(), child_placement).grab(PopupGrabPolicy::PreferGrab);
-        match self.host.open(&spec) {
+        match self.host.open_with(&spec, |rect, scale| {
+            popup_card("Nested submenu", rect, scale)
+        }) {
             PopupOutcome::Native(handle) => {
                 self.status = format!("Opened nested {}", handle.id());
                 self.nested = Some(handle);
@@ -128,7 +164,12 @@ fn poll_state(s: &mut State, _: f64, _: &mut Tx) -> bool {
     let mut changed = false;
     for note in notes {
         match note {
-            PopupNotification::Placed { id, rect, scale_factor, .. } => {
+            PopupNotification::Placed {
+                id,
+                rect,
+                scale_factor,
+                ..
+            } => {
                 s.status = format!(
                     "Placed {id} at ({:.0}, {:.0}) {:.0}x{:.0} @{scale_factor:.2}x",
                     rect.x(),
@@ -138,7 +179,9 @@ fn poll_state(s: &mut State, _: f64, _: &mut Tx) -> bool {
                 );
                 changed = true;
             }
-            PopupNotification::Repositioned { id, token, rect, .. } => {
+            PopupNotification::Repositioned {
+                id, token, rect, ..
+            } => {
                 s.status = format!(
                     "Repositioned {id} (token {token}) -> ({:.0}, {:.0})",
                     rect.x(),
@@ -150,6 +193,15 @@ fn poll_state(s: &mut State, _: f64, _: &mut Tx) -> bool {
                 s.status = format!("Reposition unsupported for {id}");
                 changed = true;
             }
+            PopupNotification::FallbackRequired { id, reason } => {
+                if s.root.is_some_and(|h| h.id() == id) {
+                    let placement = s.current_placement();
+                    s.show_fallback(placement, "Surface fallback", reason);
+                } else {
+                    s.status = format!("Surface fallback for {id}: {reason:?}");
+                }
+                changed = true;
+            }
             PopupNotification::Dismissed { id, reason } => {
                 if s.nested.is_some_and(|h| h.id() == id) {
                     s.nested = None;
@@ -158,7 +210,9 @@ fn poll_state(s: &mut State, _: f64, _: &mut Tx) -> bool {
                     s.root = None;
                     s.nested = None;
                 }
-                s.status = format!("Dismissed {id}: {reason:?}");
+                if reason != PopupDismissReason::SurfaceFailed {
+                    s.status = format!("Dismissed {id}: {reason:?}");
+                }
                 changed = true;
             }
             PopupNotification::RestoreParentFocus => {
@@ -219,7 +273,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 fn main() {
     let spec = AppSpec {
         poll: Some(poll_state),
-        ..AppSpec::new("Rune PopupHost demo", (WINDOW_W, WINDOW_H), State::default, view)
+        ..AppSpec::new(
+            "Rune PopupHost demo",
+            (WINDOW_W, WINDOW_H),
+            State::default,
+            view,
+        )
     };
     let app = App::new(spec);
     let handle = app.handle();

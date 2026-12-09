@@ -3,6 +3,12 @@
 use std::fmt;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
+mod outcomes;
+
+pub use outcomes::{
+    PopupDismissReason, PopupFallbackReason, PopupHandle, PopupNotification, PopupOutcome,
+};
+
 use super::placement::PopupPlacement;
 
 /// Maximum nesting depth for parent-to-child popup chains (root popup is depth `0`).
@@ -49,17 +55,32 @@ pub struct PopupAnchorRect {
 impl PopupAnchorRect {
     /// Creates a rectangle at `(x, y)` with `(width, height)` in logical points.
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     /// Creates a zero-sized point anchor at `(x, y)` in logical points.
     pub const fn from_point(x: f32, y: f32) -> Self {
-        Self { x, y, width: 0.0, height: 0.0 }
+        Self {
+            x,
+            y,
+            width: 0.0,
+            height: 0.0,
+        }
     }
 
     /// Creates a rectangle from `[x, y, width, height]`.
     pub const fn from_array([x, y, width, height]: [f32; 4]) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     /// Returns `[x, y, width, height]` in logical points.
@@ -67,21 +88,37 @@ impl PopupAnchorRect {
         [self.x, self.y, self.width, self.height]
     }
 
-    pub const fn x(self) -> f32 { self.x }
+    pub const fn x(self) -> f32 {
+        self.x
+    }
 
-    pub const fn y(self) -> f32 { self.y }
+    pub const fn y(self) -> f32 {
+        self.y
+    }
 
-    pub const fn width(self) -> f32 { self.width }
+    pub const fn width(self) -> f32 {
+        self.width
+    }
 
-    pub const fn height(self) -> f32 { self.height }
+    pub const fn height(self) -> f32 {
+        self.height
+    }
 
-    pub fn right(self) -> f32 { self.x + self.width }
+    pub fn right(self) -> f32 {
+        self.x + self.width
+    }
 
-    pub fn bottom(self) -> f32 { self.y + self.height }
+    pub fn bottom(self) -> f32 {
+        self.y + self.height
+    }
 
-    pub fn center_x(self) -> f32 { self.x + self.width * 0.5 }
+    pub fn center_x(self) -> f32 {
+        self.x + self.width * 0.5
+    }
 
-    pub fn center_y(self) -> f32 { self.y + self.height * 0.5 }
+    pub fn center_y(self) -> f32 {
+        self.y + self.height * 0.5
+    }
 
     /// True when all coordinates are finite and neither `width` nor `height` is negative.
     pub fn is_valid(self) -> bool {
@@ -375,7 +412,12 @@ pub struct PopupSerial {
 impl PopupSerial {
     /// Creates a trigger serial record.
     pub const fn new(seat: u32, serial: u32, generation: u64, kind: PopupInputKind) -> Self {
-        Self { seat, serial, generation, kind }
+        Self {
+            seat,
+            serial,
+            generation,
+            kind,
+        }
     }
 
     /// Registry global name of the `wl_seat` (or logical seat id) that emitted the event.
@@ -512,274 +554,28 @@ impl PopupSpec {
     pub const fn get_parent(&self) -> PopupParent {
         self.parent
     }
-
     pub const fn placement(&self) -> &PopupPlacement {
         &self.placement
     }
-
     pub const fn grab_policy(&self) -> PopupGrabPolicy {
         self.grab
     }
-
     pub const fn get_trigger_serial(&self) -> Option<PopupSerial> {
         self.trigger_serial
     }
-
     pub const fn restores_parent_focus(&self) -> bool {
         self.return_focus_on_dismiss
     }
-
     pub const fn dismisses_on_outside_click(&self) -> bool {
         self.dismiss_on_outside_click
     }
-
     pub const fn dismisses_on_escape(&self) -> bool {
         self.dismiss_on_escape
     }
-
     pub const fn dismisses_on_parent_deactivate(&self) -> bool {
         self.dismiss_on_parent_deactivate
     }
-
     pub const fn get_usable_area(&self) -> Option<PopupAnchorRect> {
         self.usable_area
     }
-}
-
-/// Typed reason a popup could not open natively (or reposition natively) and must degrade to
-/// in-window rendering.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PopupFallbackReason {
-    /// This OS target does not yet have a native `PopupHost` backend (macOS, Windows, iOS,
-    /// Android, or web in Phase 1).
-    UnsupportedPlatform,
-    /// The current windowing backend on this OS does not implement `PopupHost` (for example X11).
-    UnsupportedBackend,
-    /// The Wayland compositor did not advertise required globals (`wl_compositor` or `xdg_wm_base`).
-    MissingCompositorProtocol,
-    /// The parent window is unbound, closed, hidden, or has no native `xdg_surface`.
-    ParentNotAvailable,
-    /// The requested parent popup is unknown, dismissing, or already dismissed.
-    ParentPopupNotMapped,
-    /// `xdg_popup.grab` requires a parent that is either an `xdg_toplevel` or another grabbed
-    /// `xdg_popup`, and [`PopupGrabPolicy::RequireGrab`] was requested under an ungrabbed parent.
-    ParentNotGrabbed,
-    /// [`PopupGrabPolicy::RequireGrab`] was requested without any captured input serial.
-    MissingSerial,
-    /// [`PopupGrabPolicy::RequireGrab`] was requested with a stale, invalidated, or rejected serial.
-    StaleSerial,
-    /// The requested placement contains non-finite coordinates, negative anchor extents, or
-    /// non-positive popup dimensions.
-    InvalidPlacement,
-    /// Opening this nested popup would exceed [`MAX_POPUP_DEPTH`].
-    NestingLimitExceeded,
-    /// Opening this popup would exceed [`MAX_POPUPS_PER_HOST`].
-    PopupLimitExceeded,
-    /// The compositor's `xdg_wm_base` is older than version 3 and lacks `xdg_popup.reposition`.
-    RepositionUnsupported,
-    /// A live Wayland backend exists, but Phase 1 has not yet attached a GPU popup surface
-    /// renderer; Rune refuses to map an invisible unbuffered popup or hold an invisible seat grab.
-    NoSurfaceRenderer,
-    /// Opening a grabbing popup would violate Wayland's single display-wide topmost grab stack
-    /// (`xdg_wm_base::error::not_the_topmost_popup`); dismiss down to the target parent first.
-    GrabNotTopmost,
-    /// Called from a thread other than the UI thread owning the native display connection.
-    OffUiThread,
-    /// The native display connection failed or rejected creating the popup surface.
-    BackendError,
-}
-
-impl fmt::Display for PopupFallbackReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let msg = match self {
-            Self::UnsupportedPlatform => "native anchored popups are not implemented on this platform",
-            Self::UnsupportedBackend => "native anchored popups are unsupported on this windowing backend",
-            Self::MissingCompositorProtocol => "compositor does not advertise wl_compositor and xdg_wm_base",
-            Self::ParentNotAvailable => "parent window surface is not currently available",
-            Self::ParentPopupNotMapped => "parent popup is missing or no longer open",
-            Self::ParentNotGrabbed => "grabbing nested popup requires a grabbed parent popup",
-            Self::MissingSerial => "grabbing popup requires a captured user-input serial",
-            Self::StaleSerial => "trigger input serial is stale or was rejected by the compositor",
-            Self::InvalidPlacement => "popup placement contains invalid coordinates or dimensions",
-            Self::NestingLimitExceeded => "popup nesting depth limit exceeded",
-            Self::PopupLimitExceeded => "maximum live popup count for this host exceeded",
-            Self::RepositionUnsupported => "compositor does not support xdg_popup.reposition (xdg_shell v3+)",
-            Self::NoSurfaceRenderer => "native popup GPU surface renderer is not yet attached",
-            Self::GrabNotTopmost => "another grabbing popup is topmost on this display",
-            Self::OffUiThread => "native popup operation called off the UI display thread",
-            Self::BackendError => "native popup backend failed or lost its display connection",
-        };
-        f.write_str(msg)
-    }
-}
-
-impl std::error::Error for PopupFallbackReason {}
-
-/// Result of calling [`PopupHost::open`](super::PopupHost::open).
-#[derive(Clone, Debug, PartialEq)]
-pub enum PopupOutcome {
-    /// Accepted by the native host; initially in [`PopupState::PendingConfigure`](super::PopupState::PendingConfigure).
-    Native(PopupHandle),
-    /// Native popup hosting could not be used; render the popup inside the parent window instead.
-    FallbackInWindow(PopupFallbackReason),
-}
-
-impl PopupOutcome {
-    /// True when a native popup was created.
-    pub const fn is_native(&self) -> bool {
-        matches!(self, Self::Native(_))
-    }
-
-    /// Borrows the [`PopupHandle`] when [`Self::Native`].
-    pub const fn handle(&self) -> Option<&PopupHandle> {
-        match self {
-            Self::Native(handle) => Some(handle),
-            Self::FallbackInWindow(_) => None,
-        }
-    }
-
-    /// Extracts the [`PopupHandle`] when [`Self::Native`].
-    pub fn into_handle(self) -> Option<PopupHandle> {
-        match self {
-            Self::Native(handle) => Some(handle),
-            Self::FallbackInWindow(_) => None,
-        }
-    }
-
-    /// Returns the fallback reason when [`Self::FallbackInWindow`].
-    pub const fn fallback_reason(&self) -> Option<PopupFallbackReason> {
-        match self {
-            Self::Native(_) => None,
-            Self::FallbackInWindow(reason) => Some(*reason),
-        }
-    }
-}
-
-/// Reason a popup closed or began dismissing.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PopupDismissReason {
-    /// Closed explicitly by the application.
-    Programmatic,
-    /// Pointer button pressed outside the popup surface.
-    OutsideClick,
-    /// Escape key pressed while the popup was active.
-    Escape,
-    /// An ancestor popup in the nested chain was dismissed first.
-    ParentPopupDismissed,
-    /// The parent window lost focus/activation to another window.
-    ParentDeactivated,
-    /// The parent window moved and the popup did not stay attached.
-    ParentMoved,
-    /// The parent window resized and dismissed the popup.
-    ParentResized,
-    /// The parent window closed or was hidden.
-    ParentClosed,
-    /// Compositor sent `xdg_popup.popup_done` after mapping.
-    CompositorDone,
-    /// Compositor sent `xdg_popup.popup_done` before first configure on a grabbed popup.
-    GrabRejected,
-    /// Display connection failed or the event loop began exiting.
-    HostShutdown,
-}
-
-impl PopupDismissReason {
-    /// True when dismissing for this reason should return keyboard focus to the parent window
-    /// (provided the popup opted into focus restoration and no ancestor popup remains active).
-    pub const fn should_restore_parent_focus(self) -> bool {
-        !matches!(
-            self,
-            Self::ParentDeactivated | Self::ParentClosed | Self::HostShutdown
-        )
-    }
-}
-
-/// Lightweight handle referring to a popup owned by a [`PopupHost`](super::PopupHost).
-///
-/// Raw OS display and surface handles never escape `PopupHost`; pass `handle.id()` back to the
-/// owning host to reposition, inspect, borrow a scoped raw surface handle, or dismiss.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PopupHandle {
-    id: PopupId,
-    parent: PopupParent,
-    grab_attached: bool,
-    scale_factor: f32,
-}
-
-impl PopupHandle {
-    pub(crate) const fn new(
-        id: PopupId,
-        parent: PopupParent,
-        grab_attached: bool,
-        scale_factor: f32,
-    ) -> Self {
-        Self { id, parent, grab_attached, scale_factor }
-    }
-
-    pub const fn id(&self) -> PopupId { self.id }
-
-    pub const fn parent(&self) -> PopupParent { self.parent }
-
-    /// True when an explicit seat grab (`xdg_popup.grab`) was attached before initial commit.
-    pub const fn grab_attached(&self) -> bool {
-        self.grab_attached
-    }
-
-    /// Parent logical-to-physical scale factor recorded when the popup was opened.
-    pub const fn scale_factor(&self) -> f32 {
-        self.scale_factor
-    }
-}
-
-/// Lifecycle notification emitted by [`PopupHost::poll_events`](super::PopupHost::poll_events)
-/// (and dismissal/reposition helpers) for the owning window host or view layer to consume.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq)]
-pub enum PopupNotification {
-    /// Popup received a configure event and entered [`PopupState::Mapped`](super::PopupState::Mapped).
-    Placed {
-        id: PopupId,
-        rect: PopupAnchorRect,
-        scale_factor: f32,
-        configure_serial: u32,
-    },
-    /// Popup completed a token-matched reposition configure cycle.
-    Repositioned {
-        id: PopupId,
-        token: u32,
-        rect: PopupAnchorRect,
-        scale_factor: f32,
-        configure_serial: u32,
-    },
-    /// Compositor does not support live `xdg_popup.reposition` (`xdg_shell` < v3).
-    RepositionUnsupported {
-        id: PopupId,
-    },
-    /// Popup surface was destroyed and reached [`PopupState::Dismissed`](super::PopupState::Dismissed).
-    Dismissed {
-        id: PopupId,
-        reason: PopupDismissReason,
-    },
-    /// Popup's own surface gained or lost `wl_keyboard` focus.
-    KeyboardFocusChanged {
-        id: PopupId,
-        focused: bool,
-    },
-    /// The last focus-holding popup dismissed and keyboard focus should return to the parent window.
-    RestoreParentFocus,
-    /// A trigger serial was rejected by the compositor (for example immediate `popup_done` on a
-    /// grabbing popup) and marked stale.
-    SerialInvalidated {
-        serial: PopupSerial,
-    },
-    /// A pointer button press or release landed on `id`'s native popup surface.
-    PointerButtonOnPopup {
-        id: PopupId,
-        seat: u32,
-        serial: u32,
-        pressed: bool,
-        x: f32,
-        y: f32,
-    },
 }

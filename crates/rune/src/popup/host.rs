@@ -1,4 +1,5 @@
-//! Per-parent-window [`PopupHost`] coordinating anchored popup chains on a single UI thread.
+//! Per-parent-window [`PopupHost`] coordinating anchored popup chains and retained `El` popup
+//! surfaces on a single UI thread.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -9,16 +10,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::WindowHandle;
 
 mod backend;
+mod content;
 mod effects;
-#[cfg(test)]
-pub(crate) use backend::{BackendEvent, BackendOpenRequest, PopupBackend};
+use backend::HostBackend;
+pub(crate) use backend::PresentOutcome;
+#[cfg(not(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+)))]
+use backend::UnsupportedBackend;
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+use backend::WaylandBackend;
 #[cfg(not(test))]
 use backend::{BackendEvent, BackendOpenRequest};
-use backend::HostBackend;
-#[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-use backend::UnsupportedBackend;
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-use backend::WaylandBackend;
+#[cfg(test)]
+pub(crate) use backend::{BackendEvent, BackendOpenRequest, PopupBackend};
+use content::PopupContent;
 
 use super::machine::{
     PopupEffect, PopupEffects, PopupEvent, PopupState, SerialTracker, SerialValidation, step,
@@ -42,15 +56,40 @@ enum SubtreeFocus {
     RestoreParentOnDismiss,
 }
 
+/// Authoritative HiDPI scale source for a single popup so retained layout/paint scale always
+/// matches the Wayland buffer scale.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum ScaleAuthority {
+    /// Follows parent window `PopupHost::set_scale_factor` and legacy integer
+    /// `wl_surface.preferred_buffer_scale`.
+    #[default]
+    Parent,
+    /// `wp_fractional_scale_v1.preferred_scale` reported an authoritative scale for this popup;
+    /// parent `set_scale_factor` and legacy integer hints do not override it.
+    ProtocolFractional(f32),
+}
+
 struct PopupEntry {
     state: PopupState,
     parent: PopupParent,
     depth: usize,
+    initial_size: (f32, f32),
     dismiss_on_outside_click: bool,
     dismiss_on_escape: bool,
     dismiss_on_parent_deactivate: bool,
     return_focus_on_dismiss: bool,
     subtree_focus: SubtreeFocus,
+    scale_authority: ScaleAuthority,
+    content: Option<Box<PopupContent>>,
+}
+
+impl PopupEntry {
+    fn effective_scale(&self, fallback: f32) -> f32 {
+        match self.scale_authority {
+            ScaleAuthority::ProtocolFractional(scale) => scale,
+            ScaleAuthority::Parent => self.state.scale_factor().unwrap_or(fallback),
+        }
+    }
 }
 
 fn is_notification_evictable_first(n: &PopupNotification) -> bool {
@@ -64,12 +103,15 @@ fn is_notification_evictable_first(n: &PopupNotification) -> bool {
 
 /// UI-thread owner of out-of-window anchored popups for a single parent window.
 ///
-/// Enforces the single-dispatcher invariant (`!Send`, `!Sync`): every open, reposition, event drain,
-/// and dismissal runs synchronously on the main event-loop thread, keeping one source of focus,
-/// scale, and IME per parent window. Raw OS surface handles never escape `PopupHost`.
+/// Enforces the single-dispatcher invariant (`!Send`, `!Sync`): every open, content render,
+/// reposition, event drain, and dismissal runs synchronously on the main event-loop thread,
+/// keeping one source of focus, scale, and IME per parent window. Raw OS surface handles never
+/// escape `PopupHost`.
 pub struct PopupHost {
     parent: Option<WindowHandle>,
     scale_factor: f32,
+    system_dark: bool,
+    srgb_blend: bool,
     next_popup_id: u64,
     next_reposition_token: u32,
     serials: SerialTracker,
@@ -102,9 +144,19 @@ impl PopupHost {
     /// Creates an unbound [`PopupHost`] (call [`Self::bind_window`] before opening native popups).
     pub fn new() -> Self {
         let _host_id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ))]
         let backend = HostBackend::Wayland(WaylandBackend::new(_host_id));
-        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        #[cfg(not(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        )))]
         let backend = HostBackend::Unsupported(UnsupportedBackend);
         Self::from_backend(backend)
     }
@@ -126,6 +178,8 @@ impl PopupHost {
         Self {
             parent: None,
             scale_factor: 1.0,
+            system_dark: true,
+            srgb_blend: true,
             next_popup_id: 1,
             next_reposition_token: 1,
             serials: SerialTracker::new(),
@@ -140,15 +194,17 @@ impl PopupHost {
     }
 
     /// Binds (or rebinds) this host to a parent [`WindowHandle`], dismissing any popups belonging
-    /// to an earlier parent surface and invalidating stale input serials without clearing the
-    /// last-observed wire serial baseline (preventing pre-bind serial resurrection).
+    /// to an earlier parent surface, syncing cached scale factor when available, and invalidating
+    /// stale input serials without clearing `last_observed_wire_serial`.
     pub fn bind_window(&mut self, parent: WindowHandle) {
         if self.has_live_popups() {
             self.dismiss_all(PopupDismissReason::ParentClosed);
         }
         self.serials.invalidate_all();
+        if let Some(scale) = parent.scale() {
+            self.scale_factor = sanitize_scale_factor(scale as f32);
+        }
         self.backend.as_mut().attach_parent(&parent);
-        // Snapshot any already-buffered serial on the new window as baseline without roundtripping.
         if let Some(baseline) = self.backend.as_ref().peek_input_serial(Some(&parent)) {
             self.last_observed_wire_serial = Some(baseline);
         }
@@ -159,7 +215,9 @@ impl PopupHost {
     /// during `ControlFlow::Wait`. When unset, the bound [`WindowHandle`] wakes its app directly.
     pub fn set_waker(&mut self, waker: impl Fn() + 'static) {
         let waker: Rc<dyn Fn()> = Rc::new(waker);
-        self.backend.as_mut().set_waker(self.parent.as_ref(), Some(waker));
+        self.backend
+            .as_mut()
+            .set_waker(self.parent.as_ref(), Some(waker));
     }
 
     /// Clears a custom wake callback, restoring the default bound-window wake hook.
@@ -168,26 +226,44 @@ impl PopupHost {
     }
 
     /// Returns the bound parent [`WindowHandle`], if any.
-    pub fn parent_window(&self) -> Option<&WindowHandle> { self.parent.as_ref() }
+    pub fn parent_window(&self) -> Option<&WindowHandle> {
+        self.parent.as_ref()
+    }
 
-    /// True when the bound parent window can open a rendered native popup surface right now.
-    /// Returns `false` in Phase 1 until GPU popup surface attachment lands (and on non-Wayland
-    /// platforms until each OS backend lands).
+    /// True when the bound parent window can open a rendered native popup surface right now
+    /// (non-blocking: returns `false` on non-Wayland targets, when no live shared GPU exists, or
+    /// when a fractional scale is requested on a cached display lacking `wp_viewporter`).
     pub fn is_native_supported(&self) -> bool {
-        self.backend.as_ref().is_supported(self.parent.as_ref())
+        self.backend
+            .as_ref()
+            .is_supported(self.parent.as_ref(), self.scale_factor)
     }
 
     /// Current parent logical-to-physical HiDPI scale factor.
-    pub const fn scale_factor(&self) -> f32 { self.scale_factor }
+    pub const fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
 
     /// Updates the parent window's HiDPI scale factor and propagates `UpdateBufferScale` effects
-    /// to all open popups.
+    /// (plus rescale buffer presentation when already mapped) to all open popups.
     pub fn set_scale_factor(&mut self, scale_factor: f32) {
         let sanitized = sanitize_scale_factor(scale_factor);
         self.scale_factor = sanitized;
         let ids = self.order.clone();
         for id in ids {
-            self.step_popup(id, PopupEvent::ScaleChanged { scale_factor: sanitized });
+            if self
+                .entries
+                .get(&id)
+                .is_some_and(|e| matches!(e.scale_authority, ScaleAuthority::ProtocolFractional(_)))
+            {
+                continue;
+            }
+            self.step_popup(
+                id,
+                PopupEvent::ScaleChanged {
+                    scale_factor: sanitized,
+                },
+            );
         }
     }
 
@@ -208,11 +284,15 @@ impl PopupHost {
     }
 
     /// Current monotonic serial generation (incremented on invalidation).
-    pub const fn serial_generation(&self) -> u64 { self.serials.generation() }
+    pub const fn serial_generation(&self) -> u64 {
+        self.serials.generation()
+    }
 
     /// Invalidates all previously captured trigger serials (for example after focus loss, leave,
     /// or parent surface recreation).
-    pub fn invalidate_serials(&mut self) { self.serials.invalidate_all(); }
+    pub fn invalidate_serials(&mut self) {
+        self.serials.invalidate_all();
+    }
 
     fn refresh_wire_serial(&mut self) {
         if let Some(raw @ (seat, serial, kind)) = self
@@ -236,7 +316,11 @@ impl PopupHost {
 
     fn push_notification(&mut self, note: PopupNotification) {
         if self.notifications.len() >= MAX_NOTIFICATIONS_PER_HOST {
-            if let Some(idx) = self.notifications.iter().position(is_notification_evictable_first) {
+            if let Some(idx) = self
+                .notifications
+                .iter()
+                .position(is_notification_evictable_first)
+            {
                 let _ = self.notifications.remove(idx);
             } else if is_notification_evictable_first(&note) {
                 return;
@@ -249,6 +333,11 @@ impl PopupHost {
 
     /// Opens an anchored popup described by `spec`, returning either [`PopupOutcome::Native`] or
     /// an explicit typed [`PopupOutcome::FallbackInWindow`].
+    ///
+    /// On Wayland, attaches the Rune-owned GPU surface *before* `xdg_popup.grab` and initial
+    /// empty commit so missing GPUs, unsupported fractional scales, or surface-creation errors
+    /// fall back immediately without holding an invisible grab. Follow with [`Self::set_content`]
+    /// or [`Self::set_content_builder`] (or use [`Self::open_with`]) before `poll_events()`.
     pub fn open(&mut self, spec: &PopupSpec) -> PopupOutcome {
         if !spec.placement().is_valid() {
             return PopupOutcome::FallbackInWindow(PopupFallbackReason::InvalidPlacement);
@@ -260,13 +349,19 @@ impl PopupHost {
         let (parent_popup, depth, parent_grabbed) = match spec.get_parent() {
             PopupParent::RootWindow => (None, 0, true),
             PopupParent::Popup(parent_id) => {
-                // Nested popups require a configured/mapped parent surface (never PendingConfigure).
-                let Some(entry) = self.entries.get(&parent_id).filter(|e| e.state.is_mapped()) else {
-                    return PopupOutcome::FallbackInWindow(PopupFallbackReason::ParentPopupNotMapped);
+                // Nested popups require a buffer-committed mapped parent (never PendingConfigure
+                // or PendingCommit(InitialMap)).
+                let Some(entry) = self.entries.get(&parent_id).filter(|e| e.state.is_mapped())
+                else {
+                    return PopupOutcome::FallbackInWindow(
+                        PopupFallbackReason::ParentPopupNotMapped,
+                    );
                 };
                 let next_depth = entry.depth + 1;
                 if next_depth >= MAX_POPUP_DEPTH {
-                    return PopupOutcome::FallbackInWindow(PopupFallbackReason::NestingLimitExceeded);
+                    return PopupOutcome::FallbackInWindow(
+                        PopupFallbackReason::NestingLimitExceeded,
+                    );
                 }
                 (Some(parent_id), next_depth, entry.state.grab_attached())
             }
@@ -319,11 +414,14 @@ impl PopupHost {
                 state,
                 parent: spec.get_parent(),
                 depth,
+                initial_size: spec.placement().size(),
                 dismiss_on_outside_click: spec.dismisses_on_outside_click(),
                 dismiss_on_escape: spec.dismisses_on_escape(),
                 dismiss_on_parent_deactivate: spec.dismisses_on_parent_deactivate(),
                 return_focus_on_dismiss: spec.restores_parent_focus(),
                 subtree_focus: SubtreeFocus::None,
+                scale_authority: ScaleAuthority::Parent,
+                content: None,
             },
         );
         self.order.push(id);
@@ -397,8 +495,9 @@ impl PopupHost {
         };
         let token = self.next_reposition_token;
         self.next_reposition_token = self.next_reposition_token.wrapping_add(1).max(1);
-        let scale = entry.state.scale_factor().unwrap_or(self.scale_factor);
-        let effects = self.step_state_only(id, PopupEvent::RepositionRequested { placement, token });
+        let scale = entry.effective_scale(self.scale_factor);
+        let effects =
+            self.step_state_only(id, PopupEvent::RepositionRequested { placement, token });
         for effect in effects {
             if let PopupEffect::SendReposition { placement, token } = effect {
                 let res = self.backend.as_mut().reposition(
@@ -426,7 +525,13 @@ impl PopupHost {
             return;
         }
         let live_children = self.direct_live_children(id).len();
-        self.step_popup(id, PopupEvent::DismissRequested { reason, live_children });
+        self.step_popup(
+            id,
+            PopupEvent::DismissRequested {
+                reason,
+                live_children,
+            },
+        );
     }
 
     /// Dismisses all nested descendants of `ancestor` topmost-first while keeping `ancestor` open.
@@ -454,105 +559,33 @@ impl PopupHost {
         }
     }
 
-    /// Handles a pointer button press observed outside all popup surfaces.
-    pub fn handle_outside_click(&mut self) {
-        let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
-        for id in ids {
-            if self
-                .entries
-                .get(&id)
-                .is_some_and(|e| e.state.is_open() && e.dismiss_on_outside_click)
-            {
-                self.dismiss(id, PopupDismissReason::OutsideClick);
-            }
-        }
-    }
-
-    /// Handles a pointer button press at root parent-window content-local coordinates `(x, y)`.
-    ///
-    /// Nested popup rectangles are accumulated across their ancestor popup chain so parent-relative
-    /// `xdg_popup.configure` offsets hit-test accurately. Clicking inside an open ancestor popup
-    /// dismisses only its nested descendants.
-    pub fn handle_parent_pointer_press(&mut self, x: f32, y: f32) {
-        let hit = self
-            .order
-            .iter()
-            .copied()
-            .rev()
-            .find(|&id| self.root_relative_rect(id).is_some_and(|r| r.contains(x, y)));
-        match hit {
-            Some(ancestor) => self.dismiss_descendants(ancestor, PopupDismissReason::OutsideClick),
-            None => self.handle_outside_click(),
-        }
-    }
-
-    /// Handles an Escape key press, dismissing the topmost open popup that opts into Escape
-    /// dismissal. Returns `true` when a popup consumed Escape.
-    pub fn handle_escape(&mut self) -> bool {
-        let target = self.order.iter().copied().rev().find(|id| {
-            self.entries
-                .get(id)
-                .is_some_and(|e| e.state.is_open() && e.dismiss_on_escape)
-        });
-        if let Some(id) = target {
-            self.dismiss(id, PopupDismissReason::Escape);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Notifies the host that its parent window gained or lost OS focus.
-    ///
-    /// Drains already-read backend events first (non-blocking) so a queued `wl_keyboard.enter` on
-    /// our own popup prevents a false `ParentDeactivated` dismissal. Inspects all open popups
-    /// (including nested children even when their root opted out of deactivation dismissal).
-    pub fn handle_parent_focus_changed(&mut self, focused: bool) {
-        if focused {
-            self.pending_parent_focus_restore = false;
-            return;
-        }
-        self.drain_backend_events();
-        if self.owns_keyboard_focus() {
-            return;
-        }
-        self.serials.invalidate_all();
-        let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
-        for id in ids {
-            if self
-                .entries
-                .get(&id)
-                .is_some_and(|e| e.state.is_open() && e.dismiss_on_parent_deactivate)
-            {
-                self.dismiss(id, PopupDismissReason::ParentDeactivated);
-            }
-        }
-    }
-
-    /// Notifies the host that its parent window closed or was hidden; invalidates all serials
-    /// (preserving `last_observed_wire_serial` so pre-close serials cannot resurrect) and
-    /// dismisses every popup without requesting focus return to the closed parent.
-    pub fn handle_parent_closed(&mut self) {
-        self.serials.invalidate_all();
-        self.pending_parent_focus_restore = false;
-        self.dismiss_all(PopupDismissReason::ParentClosed);
-    }
-
     /// Drains non-blocking backend events on the UI thread, advances each popup's state machine,
-    /// runs resulting protocol effects, and returns all accumulated [`PopupNotification`]s.
+    /// runs resulting protocol and surface-commit effects, presents any deferred configure or
+    /// dirty mapped popup, and returns all accumulated [`PopupNotification`]s.
+    ///
+    /// Commits deferred by `wl_surface.frame` wake automatically on `wl_callback.done`; if a
+    /// swapchain acquire miss defers before a frame callback is armed,
+    /// [`Self::has_pending_frames`] remains `true` so the host loop can schedule a retry turn.
     pub fn poll_events(&mut self) -> Vec<PopupNotification> {
-        self.drain_backend_events();
+        let deferred = self.drain_backend_events();
+        self.flush_dirty_popups(&deferred);
         self.notifications.drain(..).collect()
     }
 
-    fn drain_backend_events(&mut self) {
+    fn drain_backend_events(&mut self) -> Vec<PopupId> {
+        let mut deferred = Vec::new();
         let events = self.backend.as_mut().drain_events();
         for ev in events {
             match ev {
                 BackendEvent::Configured { id, serial, rect } => {
-                    self.step_popup(
+                    self.step_popup_tracking(
                         id,
-                        PopupEvent::Configured { rect, serial, scale_factor: None },
+                        PopupEvent::Configured {
+                            rect,
+                            serial,
+                            scale_factor: None,
+                        },
+                        &mut deferred,
                     );
                 }
                 BackendEvent::Repositioned { id, token } => {
@@ -562,8 +595,33 @@ impl PopupHost {
                     let live_children = self.direct_live_children(id).len();
                     self.step_popup(id, PopupEvent::CompositorPopupDone { live_children });
                 }
+                BackendEvent::FrameReady { id } => {
+                    deferred.retain(|&d| d != id);
+                }
                 BackendEvent::PreferredScale { id, scale_factor } => {
-                    self.step_popup(id, PopupEvent::ScaleChanged { scale_factor });
+                    if self.entries.get(&id).is_some_and(|e| {
+                        matches!(e.scale_authority, ScaleAuthority::ProtocolFractional(_))
+                    }) {
+                        continue;
+                    }
+                    self.step_popup_tracking(
+                        id,
+                        PopupEvent::ScaleChanged { scale_factor },
+                        &mut deferred,
+                    );
+                }
+                BackendEvent::PreferredFractionalScale { id, scale_factor } => {
+                    let sanitized = sanitize_scale_factor(scale_factor);
+                    if let Some(entry) = self.entries.get_mut(&id) {
+                        entry.scale_authority = ScaleAuthority::ProtocolFractional(sanitized);
+                    }
+                    self.step_popup_tracking(
+                        id,
+                        PopupEvent::ScaleChanged {
+                            scale_factor: sanitized,
+                        },
+                        &mut deferred,
+                    );
                 }
                 BackendEvent::KeyboardFocus { id, focused } => {
                     if self.entries.contains_key(&id) {
@@ -583,8 +641,14 @@ impl PopupHost {
                         self.dismiss(id, PopupDismissReason::Escape);
                     }
                 }
-                BackendEvent::PointerButton { id, seat, serial, pressed, x, y } => {
-                    // Only press serials are valid for `xdg_popup.grab` (releases are rejected).
+                BackendEvent::PointerButton {
+                    id,
+                    seat,
+                    serial,
+                    pressed,
+                    x,
+                    y,
+                } => {
                     if pressed {
                         let _ = self.serials.record(seat, serial, PopupInputKind::Pointer);
                     }
@@ -606,6 +670,7 @@ impl PopupHost {
                 }
             }
         }
+        deferred
     }
 
     /// Returns and clears buffered notifications without draining the platform queue.
@@ -614,40 +679,19 @@ impl PopupHost {
     }
 
     /// Inspects the current [`PopupState`] of `id` (returns `None` once dismissed and cleaned up).
-    pub fn state(&self, id: PopupId) -> Option<&PopupState> { self.entries.get(&id).map(|e| &e.state) }
+    pub fn state(&self, id: PopupId) -> Option<&PopupState> {
+        self.entries.get(&id).map(|e| &e.state)
+    }
 
-    /// Latest configured rectangle in immediate-parent content-local logical points for `id`.
+    /// Latest committed rectangle in immediate-parent content-local logical points for `id`.
     pub fn configured_rect(&self, id: PopupId) -> Option<PopupAnchorRect> {
         self.entries.get(&id).and_then(|e| e.state.rect())
     }
 
-    /// Latest configured rectangle translated into root parent-window content-local logical points
-    /// by accumulating ancestor popup `(x, y)` configure offsets.
-    pub fn root_relative_rect(&self, id: PopupId) -> Option<PopupAnchorRect> {
-        let leaf = self.entries.get(&id)?;
-        let leaf_rect = leaf.state.rect()?;
-        let mut ox = leaf_rect.x();
-        let mut oy = leaf_rect.y();
-        let mut cursor = leaf.parent;
-        for _ in 0..=MAX_POPUP_DEPTH {
-            match cursor {
-                PopupParent::RootWindow => {
-                    return Some(PopupAnchorRect::new(ox, oy, leaf_rect.width(), leaf_rect.height()));
-                }
-                PopupParent::Popup(parent_id) => {
-                    let parent = self.entries.get(&parent_id)?;
-                    let prect = parent.state.rect()?;
-                    ox += prect.x();
-                    oy += prect.y();
-                    cursor = parent.parent;
-                }
-            }
-        }
-        None
-    }
-
     /// Open popup ids in creation order (roots first, topmost child last).
-    pub fn live_ids(&self) -> Vec<PopupId> { self.order.clone() }
+    pub fn live_ids(&self) -> Vec<PopupId> {
+        self.order.clone()
+    }
 
     /// Direct live children of `parent` in creation order.
     pub fn children_of(&self, parent: PopupParent) -> Vec<PopupId> {
@@ -664,13 +708,17 @@ impl PopupHost {
 
     /// True when at least one popup surface managed by this host currently holds keyboard focus.
     pub fn owns_keyboard_focus(&self) -> bool {
-        self.order
-            .iter()
-            .any(|id| self.entries.get(id).is_some_and(|e| e.state.holds_keyboard_focus()))
+        self.order.iter().any(|id| {
+            self.entries
+                .get(id)
+                .is_some_and(|e| e.state.holds_keyboard_focus())
+        })
     }
 
     /// True when at least one popup is still open or dismissing.
-    pub fn has_live_popups(&self) -> bool { !self.order.is_empty() }
+    pub fn has_live_popups(&self) -> bool {
+        !self.order.is_empty()
+    }
 
     /// Returns and clears whether a completed dismissal asked to restore keyboard focus to the
     /// parent window.
@@ -705,9 +753,13 @@ impl PopupHost {
 
     fn step_popup(&mut self, id: PopupId, event: PopupEvent) {
         let effects = self.step_state_only(id, event);
-        self.apply_effects(id, effects);
+        self.apply_effects(id, effects, None);
     }
 
+    fn step_popup_tracking(&mut self, id: PopupId, event: PopupEvent, deferred: &mut Vec<PopupId>) {
+        let effects = self.step_state_only(id, event);
+        self.apply_effects(id, effects, Some(deferred));
+    }
 }
 
 impl Drop for PopupHost {
