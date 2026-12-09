@@ -302,7 +302,7 @@ impl RuntimeCore {
             ScrollAnchor::CenterSnapped => list.height(&list.keys[index]) * 0.5,
             _ => 0.0,
         };
-        Some((v, f64::from(list.top + list.pad_top + list.prefix(index) + mid - at).max(0.0)))
+        Some((v, (f64::from(list.top) + f64::from(list.pad_top) + list.prefix(index) + f64::from(mid) - f64::from(at)).max(0.0)))
     }
 
     /// Picks the target vertical scroll container for a system "scroll to top" gesture (such as
@@ -519,9 +519,8 @@ impl ScrollState {
     /// changed height, carrying a running glide's target offset along with it and coordinating
     /// with any active [`scroll_touch::TouchScroll`] on this viewport's vertical axis so
     /// rubber-band overscroll is never clamped back to `0.0` and stays aligned with `TouchEffect::Pan`.
-    pub(in crate::runtime) fn shift_anchor(&mut self, delta: f32, touch: scroll_touch::TouchHold) {
+    pub(in crate::runtime) fn shift_anchor(&mut self, delta: f64, touch: scroll_touch::TouchHold) {
         if delta == 0.0 || !delta.is_finite() { return; }
-        let delta = f64::from(delta);
         let before = self.offset;
         self.offset = match touch {
             scroll_touch::TouchHold::Active => {
@@ -545,9 +544,8 @@ impl ScrollState {
 
     /// Anchor-preserving horizontal offset shift for horizontal virtual lists, coordinating with
     /// any active [`scroll_touch::TouchScroll`] on this viewport's horizontal axis.
-    pub(in crate::runtime) fn shift_anchor_x(&mut self, delta: f32, touch: scroll_touch::TouchHold) {
+    pub(in crate::runtime) fn shift_anchor_x(&mut self, delta: f64, touch: scroll_touch::TouchHold) {
         if delta == 0.0 || !delta.is_finite() { return; }
-        let delta = f64::from(delta);
         let before = self.x.offset;
         self.x.offset = match touch {
             scroll_touch::TouchHold::Active => {
@@ -596,7 +594,7 @@ pub(in crate::runtime) fn shift_scroll_anchor(
     touch_scroll: &mut Option<scroll_touch::TouchScroll>,
     id: NodeId,
     horizontal: bool,
-    delta: f32,
+    delta: f64,
 ) {
     if delta == 0.0 || !delta.is_finite() { return; }
     let Some(st) = scrolls.get_mut(&id) else { return };
@@ -609,7 +607,7 @@ pub(in crate::runtime) fn shift_scroll_anchor(
     if matches!(hold, scroll_touch::TouchHold::Active) {
         let _ = scroll_touch::step(
             touch_scroll,
-            scroll_touch::TouchEvent::AnchorShift { id, horizontal, delta: f64::from(delta) },
+            scroll_touch::TouchEvent::AnchorShift { id, horizontal, delta },
         );
     }
 }
