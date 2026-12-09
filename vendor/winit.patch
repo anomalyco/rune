@@ -7687,7 +7687,7 @@ index 366e44c..67c4fc5 100644
          if module == 0 {
              return None;
 diff --git a/src/platform_impl/windows/event_loop.rs b/src/platform_impl/windows/event_loop.rs
-index 6d60c1c..0e750ab 100644
+index 6d60c1c..7ad4ddc 100644
 --- a/src/platform_impl/windows/event_loop.rs
 +++ b/src/platform_impl/windows/event_loop.rs
 @@ -18,8 +18,9 @@ use crate::utils::Lazy;
@@ -7713,20 +7713,22 @@ index 6d60c1c..0e750ab 100644
  };
  use windows_sys::Win32::UI::Input::Pointer::{
      POINTER_FLAG_DOWN, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
-@@ -51,15 +52,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
+@@ -51,15 +52,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
      PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE,
      SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
      WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
 -    WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
 +    WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
      WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
+-    WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
 -    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
 -    WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
 -    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN, WM_POINTERUP,
 -    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
 -    WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED,
 -    WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
++    WM_IME_NOTIFY, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE,
++    WM_KEYDOWN,
 +    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
 +    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
 +    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT,
@@ -7737,7 +7739,7 @@ index 6d60c1c..0e750ab 100644
      WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
  };
  
-@@ -75,7 +77,9 @@ use crate::platform_impl::platform::dark_mode::try_theme;
+@@ -75,7 +78,9 @@ use crate::platform_impl::platform::dark_mode::try_theme;
  use crate::platform_impl::platform::dpi::{become_dpi_aware, dpi_to_scale_factor};
  use crate::platform_impl::platform::drop_handler::FileDropHandler;
  use crate::platform_impl::platform::icon::WinCursor;
@@ -7748,7 +7750,7 @@ index 6d60c1c..0e750ab 100644
  use crate::platform_impl::platform::keyboard::KeyEventBuilder;
  use crate::platform_impl::platform::keyboard_layout::LAYOUT_CACHE;
  use crate::platform_impl::platform::monitor::{self, MonitorHandle};
-@@ -950,6 +954,17 @@ fn create_event_target_window() -> HWND {
+@@ -950,6 +955,17 @@ fn create_event_target_window() -> HWND {
              util::get_instance_handle(),
              ptr::null(),
          );
@@ -7766,7 +7768,7 @@ index 6d60c1c..0e750ab 100644
  
          super::set_window_long(
              window,
-@@ -1137,8 +1152,17 @@ unsafe fn public_window_callback_inner(
+@@ -1137,8 +1153,17 @@ unsafe fn public_window_callback_inner(
  
      let keyboard_callback = || {
          use crate::event::WindowEvent::KeyboardInput;
@@ -7786,7 +7788,7 @@ index 6d60c1c..0e750ab 100644
          for event in events {
              userdata.send_event(Event::WindowEvent {
                  window_id: RootWindowId(WindowId(window)),
-@@ -1165,6 +1189,13 @@ unsafe fn public_window_callback_inner(
+@@ -1165,6 +1190,13 @@ unsafe fn public_window_callback_inner(
                  result = ProcResult::DefWindowProc(wparam);
                  return;
              }
@@ -7800,7 +7802,7 @@ index 6d60c1c..0e750ab 100644
  
              let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
  
-@@ -1217,35 +1248,47 @@ unsafe fn public_window_callback_inner(
+@@ -1217,35 +1249,47 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_NCLBUTTONDOWN => {
@@ -7876,7 +7878,15 @@ index 6d60c1c..0e750ab 100644
          },
  
          WM_CLOSE => {
-@@ -1543,8 +1586,10 @@ unsafe fn public_window_callback_inner(
+@@ -1268,6 +1312,7 @@ unsafe fn public_window_callback_inner(
+         },
+ 
+         WM_NCDESTROY => {
++            ImeContext::remove_window_state(window);
+             unsafe { super::set_window_long(window, GWL_USERDATA, 0) };
+             userdata.userdata_removed.set(true);
+             result = ProcResult::Value(0);
+@@ -1543,8 +1588,10 @@ unsafe fn public_window_callback_inner(
  
                  // Google Japanese Input and ATOK have both flags, so
                  // first, receive composing result if exist.
@@ -7887,7 +7897,7 @@ index 6d60c1c..0e750ab 100644
                          userdata.window_state_lock().ime_state = ImeState::Enabled;
  
                          userdata.send_event(Event::WindowEvent {
-@@ -1559,17 +1604,21 @@ unsafe fn public_window_callback_inner(
+@@ -1559,17 +1606,21 @@ unsafe fn public_window_callback_inner(
                  }
  
                  // Next, receive preedit range for next composing if exist.
@@ -7917,7 +7927,35 @@ index 6d60c1c..0e750ab 100644
                      }
                  }
              }
-@@ -1765,7 +1814,7 @@ unsafe fn public_window_callback_inner(
+@@ -1579,6 +1630,7 @@ unsafe fn public_window_callback_inner(
+         },
+ 
+         WM_IME_ENDCOMPOSITION => {
++            ImeContext::on_end_composition(window);
+             let ime_allowed_or_composing = {
+                 let w = userdata.window_state_lock();
+                 w.ime_allowed || w.ime_state != ImeState::Disabled
+@@ -1611,6 +1663,19 @@ unsafe fn public_window_callback_inner(
+             result = ProcResult::DefWindowProc(wparam);
+         },
+ 
++        WM_IME_NOTIFY => {
++            let (ime_allowed, scale_factor) = {
++                let w = userdata.window_state_lock();
++                (w.ime_allowed, w.scale_factor)
++            };
++            if ime_allowed {
++                unsafe {
++                    ImeContext::handle_ime_notify(window, wparam as u32, lparam, scale_factor);
++                }
++            }
++            result = ProcResult::DefWindowProc(wparam);
++        },
++
+         WM_IME_SETCONTEXT => {
+             // IME UI visibility flags are in lparam.
+             let lparam = lparam & !(ISC_SHOWUICOMPOSITIONWINDOW as isize);
+@@ -1765,7 +1830,7 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -7926,7 +7964,7 @@ index 6d60c1c..0e750ab 100644
                  result = ProcResult::DefWindowProc(wparam);
              }
          },
-@@ -1778,7 +1827,7 @@ unsafe fn public_window_callback_inner(
+@@ -1778,7 +1843,7 @@ unsafe fn public_window_callback_inner(
              }
          },
  
@@ -7935,7 +7973,7 @@ index 6d60c1c..0e750ab 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::Left;
              use crate::event::WindowEvent::MouseInput;
-@@ -1810,7 +1859,7 @@ unsafe fn public_window_callback_inner(
+@@ -1810,7 +1875,7 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::Value(0);
          },
  
@@ -7944,7 +7982,7 @@ index 6d60c1c..0e750ab 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::Right;
              use crate::event::WindowEvent::MouseInput;
-@@ -1842,7 +1891,7 @@ unsafe fn public_window_callback_inner(
+@@ -1842,7 +1907,7 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::Value(0);
          },
  
@@ -7953,7 +7991,7 @@ index 6d60c1c..0e750ab 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::Middle;
              use crate::event::WindowEvent::MouseInput;
-@@ -1874,7 +1923,7 @@ unsafe fn public_window_callback_inner(
+@@ -1874,7 +1939,7 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::Value(0);
          },
  
@@ -7962,7 +8000,7 @@ index 6d60c1c..0e750ab 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::{Back, Forward, Other};
              use crate::event::WindowEvent::MouseInput;
-@@ -2674,3 +2723,198 @@ fn get_pointer_move_kind(
+@@ -2674,3 +2739,198 @@ fn get_pointer_move_kind(
          PointerMoveKind::None
      }
  }
@@ -8162,19 +8200,42 @@ index 6d60c1c..0e750ab 100644
 +    }
 +}
 diff --git a/src/platform_impl/windows/ime.rs b/src/platform_impl/windows/ime.rs
-index eb65abf..f6a40f9 100644
+index eb65abf..33bda3b 100644
 --- a/src/platform_impl/windows/ime.rs
 +++ b/src/platform_impl/windows/ime.rs
-@@ -8,7 +8,7 @@ use windows_sys::Win32::UI::Input::Ime::{
+@@ -1,3 +1,5 @@
++use std::cell::RefCell;
++use std::collections::HashMap;
+ use std::ffi::{c_void, OsString};
+ use std::os::windows::prelude::OsStringExt;
+ use std::ptr::null_mut;
+@@ -8,13 +10,24 @@ use windows_sys::Win32::UI::Input::Ime::{
      ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
      ImmSetCandidateWindow, ImmSetCompositionWindow, ATTR_TARGET_CONVERTED,
      ATTR_TARGET_NOTCONVERTED, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, GCS_COMPATTR,
 -    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, IACE_CHILDREN, IACE_DEFAULT,
 +    GCS_COMPCLAUSE, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, IACE_CHILDREN, IACE_DEFAULT,
++    IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
  };
  use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_IMMENABLED};
  
-@@ -32,38 +32,9 @@ impl ImeContext {
+ use crate::dpi::{Position, Size};
+ use crate::platform::windows::HWND;
+ 
++/// Win32 IMM32 supports up to four candidate list windows (`dwIndex` `0..=3`).
++pub(crate) const MAX_CANDIDATE_LISTS: u32 = 4;
++/// Bitmask covering valid Win32 candidate list indices `0..4`.
++pub(crate) const CANDIDATE_LIST_MASK: u32 = (1u32 << MAX_CANDIDATE_LISTS) - 1;
++
++thread_local! {
++    static CANDIDATE_STATES: RefCell<HashMap<HWND, CandidateWindowState>> =
++        RefCell::new(HashMap::new());
++}
++
+ pub struct ImeContext {
+     hwnd: HWND,
+     himc: HIMC,
+@@ -32,38 +45,9 @@ impl ImeContext {
          let text = unsafe { self.get_composition_string(GCS_COMPSTR) }?;
          let attrs = unsafe { self.get_composition_data(GCS_COMPATTR) }.unwrap_or_default();
  
@@ -8216,7 +8277,7 @@ index eb65abf..f6a40f9 100644
  
          Some((text, first, last))
      }
-@@ -74,7 +45,7 @@ impl ImeContext {
+@@ -74,7 +58,7 @@ impl ImeContext {
  
      unsafe fn get_composition_cursor(&self, text: &str) -> Option<usize> {
          let cursor = unsafe { ImmGetCompositionStringW(self.himc, GCS_CURSORPOS, null_mut(), 0) };
@@ -8225,10 +8286,225 @@ index eb65abf..f6a40f9 100644
      }
  
      unsafe fn get_composition_string(&self, gcs_mode: u32) -> Option<String> {
-@@ -160,3 +131,191 @@ impl Drop for ImeContext {
-         unsafe { ImmReleaseContext(self.hwnd, self.himc) };
+@@ -117,28 +101,98 @@ impl ImeContext {
+             return;
+         }
+ 
+-        let (x, y) = spot.to_physical::<i32>(scale_factor).into();
+-        let (width, height): (i32, i32) = size.to_physical::<i32>(scale_factor).into();
+-        let rc_area = RECT { left: x, top: y, right: x + width, bottom: y + height };
+-        let candidate_form = CANDIDATEFORM {
+-            dwIndex: 0,
+-            dwStyle: CFS_EXCLUDE,
+-            ptCurrentPos: POINT { x, y },
+-            rcArea: rc_area,
+-        };
+-        let composition_form = COMPOSITIONFORM {
+-            dwStyle: CFS_POINT,
+-            ptCurrentPos: POINT { x, y: y + height },
+-            rcArea: rc_area,
++        let mask = if self.hwnd != 0 {
++            CANDIDATE_STATES.with(|states| {
++                states.borrow_mut().entry(self.hwnd).or_default().set_cursor_area(spot, size)
++            })
++        } else {
++            1
+         };
+ 
++        if self.himc == 0 {
++            return;
++        }
++
++        let rc_area = candidate_area_rect(spot, size, scale_factor);
++        let composition_form = build_composition_form(rc_area);
++
+         unsafe {
+             ImmSetCompositionWindow(self.himc, &composition_form);
+-            ImmSetCandidateWindow(self.himc, &candidate_form);
++            for dw_index in candidate_indices(mask) {
++                let candidate_form = build_candidate_form(dw_index, rc_area);
++                ImmSetCandidateWindow(self.himc, &candidate_form);
++            }
++        }
++    }
++
++    /// Updates open candidate list indices from `WM_IME_NOTIFY` (`IMN_OPENCANDIDATE`,
++    /// `IMN_CHANGECANDIDATE`, `IMN_CLOSECANDIDATE`) and immediately re-applies `CANDIDATEFORM`
++    /// placement for all open indices (plus `0`) when a candidate list opens or updates.
++    pub unsafe fn handle_ime_notify(
++        hwnd: HWND,
++        command: u32,
++        lparam: isize,
++        scale_factor: f64,
++    ) {
++        if hwnd == 0 {
++            return;
++        }
++
++        let refresh = CANDIDATE_STATES.with(|states| {
++            let mut states = states.borrow_mut();
++            let entry = states.entry(hwnd).or_default();
++            entry.on_ime_notify(command, lparam)
++        });
++
++        let Some(((spot, size), mask)) = refresh else {
++            return;
++        };
++
++        if !unsafe { ImeContext::system_has_ime() } {
++            return;
++        }
++
++        let ime_context = unsafe { ImeContext::current(hwnd) };
++        if ime_context.himc == 0 {
++            return;
++        }
++
++        let rc_area = candidate_area_rect(spot, size, scale_factor);
++        for dw_index in candidate_indices(mask) {
++            let candidate_form = build_candidate_form(dw_index, rc_area);
++            unsafe { ImmSetCandidateWindow(ime_context.himc, &candidate_form) };
+         }
      }
- }
+ 
++    pub(crate) fn on_end_composition(hwnd: HWND) {
++        if hwnd == 0 {
++            return;
++        }
++        CANDIDATE_STATES.with(|states| {
++            if let Some(state) = states.borrow_mut().get_mut(&hwnd) {
++                state.on_end_composition();
++            }
++        });
++    }
++
++    pub(crate) fn remove_window_state(hwnd: HWND) {
++        if hwnd == 0 {
++            return;
++        }
++        CANDIDATE_STATES.with(|states| {
++            states.borrow_mut().remove(&hwnd);
++        });
++    }
++
+     pub unsafe fn set_ime_allowed(hwnd: HWND, allowed: bool) {
++        if !allowed && hwnd != 0 {
++            CANDIDATE_STATES.with(|states| {
++                if let Some(state) = states.borrow_mut().get_mut(&hwnd) {
++                    state.on_ime_allowed(false);
++                }
++            });
++        }
++
+         if !unsafe { ImeContext::system_has_ime() } {
+             return;
+         }
+@@ -157,6 +211,421 @@ impl ImeContext {
+ 
+ impl Drop for ImeContext {
+     fn drop(&mut self) {
+-        unsafe { ImmReleaseContext(self.hwnd, self.himc) };
++        if self.himc != 0 {
++            unsafe { ImmReleaseContext(self.hwnd, self.himc) };
++        }
++    }
++}
++
++/// Per-window candidate list placement state tracked across `set_ime_cursor_area` and
++/// `WM_IME_NOTIFY` (`IMN_OPENCANDIDATE` / `IMN_CHANGECANDIDATE` / `IMN_CLOSECANDIDATE`).
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub(crate) struct CandidateWindowState {
++    cursor_area: Option<(Position, Size)>,
++    open_mask: u32,
++}
++
++impl CandidateWindowState {
++    /// Records the latest logical/physical cursor area and returns the candidate index bitmask
++    /// to update (always includes `dwIndex: 0` plus any currently open indices in `1..4`).
++    pub(crate) fn set_cursor_area(&mut self, spot: Position, size: Size) -> u32 {
++        self.cursor_area = Some((spot, size));
++        (self.open_mask | 1) & CANDIDATE_LIST_MASK
++    }
++
++    /// Processes a `WM_IME_NOTIFY` command (`wParam`) and candidate bitmask (`lParam`).
++    /// Returns the stored `(spot, size)` and target candidate index bitmask when candidate
++    /// placement must be refreshed immediately.
++    pub(crate) fn on_ime_notify(
++        &mut self,
++        command: u32,
++        lparam: isize,
++    ) -> Option<((Position, Size), u32)> {
++        let bits = (lparam as u32) & CANDIDATE_LIST_MASK;
++        match command {
++            IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE => {
++                self.open_mask |= bits;
++                let target_mask = (self.open_mask | bits | 1) & CANDIDATE_LIST_MASK;
++                self.cursor_area.map(|area| (area, target_mask))
++            },
++            IMN_CLOSECANDIDATE => {
++                self.open_mask &= !bits;
++                None
++            },
++            _ => None,
++        }
++    }
++
++    /// Clears tracked open candidate lists when composition ends, retaining the last cursor area
++    /// for a subsequent composition in the same field.
++    pub(crate) fn on_end_composition(&mut self) {
++        self.open_mask = 0;
++    }
++
++    /// Clears tracked candidate lists and cached cursor area when IME is disallowed on the window.
++    pub(crate) fn on_ime_allowed(&mut self, allowed: bool) {
++        if !allowed {
++            self.open_mask = 0;
++            self.cursor_area = None;
++        }
++    }
++
++    #[cfg(test)]
++    pub(crate) const fn open_mask(&self) -> u32 {
++        self.open_mask
++    }
++}
++
++/// Yields valid Win32 IMM32 candidate list indices (`0..4`) set in `mask`.
++pub(crate) fn candidate_indices(mask: u32) -> impl Iterator<Item = u32> {
++    (0..MAX_CANDIDATE_LISTS).filter(move |&idx| (mask & (1u32 << idx)) != 0)
++}
++
++/// Converts a winit cursor `(spot, size)` and `scale_factor` into a physical client-coordinate
++/// exclusion rectangle, clamping non-positive dimensions to `0` and saturating `i32` bounds.
++pub(crate) fn candidate_area_rect(spot: Position, size: Size, scale_factor: f64) -> RECT {
++    let scale = if scale_factor.is_finite() && scale_factor > 0.0 { scale_factor } else { 1.0 };
++    let (x, y): (i32, i32) = spot.to_physical::<i32>(scale).into();
++    let (raw_w, raw_h): (i32, i32) = size.to_physical::<i32>(scale).into();
++    let width = raw_w.max(0);
++    let height = raw_h.max(0);
++    RECT { left: x, top: y, right: x.saturating_add(width), bottom: y.saturating_add(height) }
++}
++
++/// Builds a Win32 `CANDIDATEFORM` for `dw_index` using `CFS_EXCLUDE` with `ptCurrentPos`
++/// anchored at the bottom-left edge of `rc_area` (`(left, bottom)`) and `rcArea` excluding the
++/// active preedit/caret line.
++pub(crate) const fn build_candidate_form(dw_index: u32, rc_area: RECT) -> CANDIDATEFORM {
++    CANDIDATEFORM {
++        dwIndex: dw_index,
++        dwStyle: CFS_EXCLUDE,
++        ptCurrentPos: POINT { x: rc_area.left, y: rc_area.bottom },
++        rcArea: rc_area,
++    }
++}
++
++/// Builds a Win32 `COMPOSITIONFORM` with `CFS_POINT` anchored at the bottom-left edge of `rc_area`.
++pub(crate) const fn build_composition_form(rc_area: RECT) -> COMPOSITIONFORM {
++    COMPOSITIONFORM {
++        dwStyle: CFS_POINT,
++        ptCurrentPos: POINT { x: rc_area.left, y: rc_area.bottom },
++        rcArea: rc_area,
++    }
++}
 +
 +/// `WM_IME_COMPOSITION` `lParam` flags that signal a preedit text, caret, attribute, or clause
 +/// update.
@@ -8319,9 +8595,138 @@ index eb65abf..f6a40f9 100644
 +
 +#[cfg(test)]
 +mod tests {
-+    use windows_sys::Win32::UI::Input::Ime::{ATTR_CONVERTED, ATTR_INPUT};
++    use windows_sys::Win32::UI::Input::Ime::{
++        ATTR_CONVERTED, ATTR_INPUT, IMN_SETCANDIDATEPOS, IMN_SETOPENSTATUS,
++    };
++
++    use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 +
 +    use super::*;
++
++    #[test]
++    fn candidate_form_uses_bottom_edge_anchor_and_cfs_exclude_rect() {
++        let spot = Position::Logical(LogicalPosition::new(40.0, 50.0));
++        let size = Size::Logical(LogicalSize::new(36.0, 18.0));
++
++        // 1.0x DPI
++        let rect_1x = candidate_area_rect(spot, size, 1.0);
++        assert_eq!((rect_1x.left, rect_1x.top, rect_1x.right, rect_1x.bottom), (40, 50, 76, 68));
++        let cf0 = build_candidate_form(0, rect_1x);
++        let comp = build_composition_form(rect_1x);
++        assert_eq!(cf0.dwIndex, 0);
++        assert_eq!(cf0.dwStyle, CFS_EXCLUDE);
++        assert_eq!((cf0.ptCurrentPos.x, cf0.ptCurrentPos.y), (40, 68));
++        assert_eq!((cf0.ptCurrentPos.x, cf0.ptCurrentPos.y), (comp.ptCurrentPos.x, comp.ptCurrentPos.y));
++        assert_eq!(
++            (cf0.rcArea.left, cf0.rcArea.top, cf0.rcArea.right, cf0.rcArea.bottom),
++            (40, 50, 76, 68),
++        );
++
++        // 1.5x DPI
++        let rect_15x = candidate_area_rect(spot, size, 1.5);
++        assert_eq!((rect_15x.left, rect_15x.top, rect_15x.right, rect_15x.bottom), (60, 75, 114, 102));
++        let cf2 = build_candidate_form(2, rect_15x);
++        assert_eq!(cf2.dwIndex, 2);
++        assert_eq!(cf2.dwStyle, CFS_EXCLUDE);
++        assert_eq!((cf2.ptCurrentPos.x, cf2.ptCurrentPos.y), (60, 102));
++
++        // Negative sizes clamp to 0; non-positive scale falls back to 1.0; huge coordinates saturate.
++        let neg = candidate_area_rect(
++            Position::Logical(LogicalPosition::new(10.0, 20.0)),
++            Size::Logical(LogicalSize::new(-5.0, -8.0)),
++            0.0,
++        );
++        assert_eq!((neg.left, neg.top, neg.right, neg.bottom), (10, 20, 10, 20));
++        let sat = candidate_area_rect(
++            Position::Physical(PhysicalPosition::new(i32::MAX - 5, i32::MAX - 2)),
++            Size::Physical(PhysicalSize::new(100, 100)),
++            1.0,
++        );
++        assert_eq!((sat.left, sat.top, sat.right, sat.bottom), (i32::MAX - 5, i32::MAX - 2, i32::MAX, i32::MAX));
++    }
++
++    #[test]
++    fn candidate_indices_cover_dwindex_0_through_3_and_mask_high_bits() {
++        assert_eq!(candidate_indices(0).collect::<Vec<_>>(), Vec::<u32>::new());
++        assert_eq!(candidate_indices(0b0001).collect::<Vec<_>>(), vec![0]);
++        assert_eq!(candidate_indices(0b0010).collect::<Vec<_>>(), vec![1]);
++        assert_eq!(candidate_indices(0b1010).collect::<Vec<_>>(), vec![1, 3]);
++        assert_eq!(candidate_indices(0b1111).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
++        assert_eq!(candidate_indices(u32::MAX).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
++
++        let rect = RECT { left: 10, top: 20, right: 30, bottom: 40 };
++        for idx in 0..MAX_CANDIDATE_LISTS {
++            let cf = build_candidate_form(idx, rect);
++            assert_eq!(cf.dwIndex, idx);
++            assert_eq!(cf.dwStyle, CFS_EXCLUDE);
++            assert_eq!((cf.ptCurrentPos.x, cf.ptCurrentPos.y), (10, 40));
++        }
++    }
++
++    #[test]
++    fn candidate_window_state_tracks_open_change_close_and_refreshes_indices() {
++        let mut state = CandidateWindowState::default();
++        let area1 = (
++            Position::Logical(LogicalPosition::new(12.0, 24.0)),
++            Size::Logical(LogicalSize::new(2.0, 16.0)),
++        );
++        let area2 = (
++            Position::Logical(LogicalPosition::new(48.0, 24.0)),
++            Size::Logical(LogicalSize::new(32.0, 16.0)),
++        );
++
++        // IMN_OPENCANDIDATE before any cursor area records open bits without refreshing yet.
++        assert_eq!(state.on_ime_notify(IMN_OPENCANDIDATE, 0b0010), None);
++        assert_eq!(state.open_mask(), 0b0010);
++
++        // Subsequent set_cursor_area refreshes index 0 plus the already-open index 1.
++        let mask = state.set_cursor_area(area1.0, area1.1);
++        assert_eq!(candidate_indices(mask).collect::<Vec<_>>(), vec![0, 1]);
++
++        // Opening candidate lists 2 and 3 refreshes 0, 1, 2, 3 immediately.
++        let (refresh_area, refresh_mask) =
++            state.on_ime_notify(IMN_OPENCANDIDATE, 0b1100).expect("refresh on open");
++        assert_eq!(refresh_area, area1);
++        assert_eq!(candidate_indices(refresh_mask).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
++
++        // IMN_CHANGECANDIDATE also refreshes active indices with latest cursor area.
++        let mask2 = state.set_cursor_area(area2.0, area2.1);
++        assert_eq!(candidate_indices(mask2).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
++        let (chg_area, chg_mask) =
++            state.on_ime_notify(IMN_CHANGECANDIDATE, 0b0100).expect("refresh on change");
++        assert_eq!(chg_area, area2);
++        assert_eq!(candidate_indices(chg_mask).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
++
++        // Unrelated IMN notifications (especially IMN_SETCANDIDATEPOS) never trigger refreshes.
++        assert_eq!(state.on_ime_notify(IMN_SETCANDIDATEPOS, 0b1111), None);
++        assert_eq!(state.on_ime_notify(IMN_SETOPENSTATUS, 0b1111), None);
++
++        // Closing list 1 leaves 2 and 3 open; closing all leaves only index 0 for cursor updates.
++        assert_eq!(state.on_ime_notify(IMN_CLOSECANDIDATE, 0b0010), None);
++        assert_eq!(state.open_mask(), 0b1100);
++        let mask3 = state.set_cursor_area(area2.0, area2.1);
++        assert_eq!(candidate_indices(mask3).collect::<Vec<_>>(), vec![0, 2, 3]);
++
++        assert_eq!(state.on_ime_notify(IMN_CLOSECANDIDATE, 0b1111), None);
++        assert_eq!(state.open_mask(), 0);
++        let mask4 = state.set_cursor_area(area2.0, area2.1);
++        assert_eq!(candidate_indices(mask4).collect::<Vec<_>>(), vec![0]);
++
++        // IMN_OPENCANDIDATE with lparam == 0 still refreshes dwIndex 0 defensively.
++        let (_, zero_mask) =
++            state.on_ime_notify(IMN_OPENCANDIDATE, 0).expect("refresh index 0 on lparam == 0");
++        assert_eq!(candidate_indices(zero_mask).collect::<Vec<_>>(), vec![0]);
++
++        // End composition clears open_mask while preserving cursor_area; disallow clears both.
++        state.on_ime_notify(IMN_OPENCANDIDATE, 0b1010);
++        state.on_end_composition();
++        assert_eq!(state.open_mask(), 0);
++        assert!(state.on_ime_notify(IMN_OPENCANDIDATE, 0b0001).is_some());
++
++        state.on_ime_allowed(false);
++        assert_eq!(state.open_mask(), 0);
++        assert_eq!(state.on_ime_notify(IMN_OPENCANDIDATE, 0b0001), None);
++    }
 +
 +    #[test]
 +    fn utf16_cursor_converts_ascii_cjk_surrogate_pairs_and_clamps_oob() {
@@ -8415,8 +8820,8 @@ index eb65abf..f6a40f9 100644
 +            }),
 +            (Some(11), Some(16)),
 +        );
-+    }
-+}
+     }
+ }
 diff --git a/src/platform_impl/windows/keyboard.rs b/src/platform_impl/windows/keyboard.rs
 index 9c10949..467a8d3 100644
 --- a/src/platform_impl/windows/keyboard.rs
