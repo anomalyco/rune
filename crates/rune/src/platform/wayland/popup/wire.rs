@@ -32,7 +32,7 @@ use super::surface;
 use super::surface::PopupSurfaceFactory;
 use crate::platform::wayland::drop::watch::wayland_ids;
 use crate::platform::wayland::serial::{InputKind, wire as serial_wire};
-use crate::popup::{PopupFallbackReason, PopupId, PopupInputKind, PopupPlacement};
+use crate::popup::{PopupFallbackReason, PopupId, PopupInputKind, PopupPlacement, PresentOutcome};
 use crate::runtime::RuntimeCore;
 
 /// Maps each live `wl_display` pointer registered by Rune's event loop (or a wire test) to the
@@ -361,7 +361,7 @@ pub(crate) fn commit_configured(
     height: f32,
     scale_factor: f32,
     rt: &mut RuntimeCore,
-) -> Result<(), PopupFallbackReason> {
+) -> Result<PresentOutcome, PopupFallbackReason> {
     CONTROLLERS
         .try_with(|cell| {
             let Ok(mut map) = cell.try_borrow_mut() else {
@@ -382,7 +382,7 @@ pub(crate) fn present_frame(
     height: f32,
     scale_factor: f32,
     rt: &mut RuntimeCore,
-) -> Result<(), PopupFallbackReason> {
+) -> Result<PresentOutcome, PopupFallbackReason> {
     CONTROLLERS
         .try_with(|cell| {
             let Ok(mut map) = cell.try_borrow_mut() else {

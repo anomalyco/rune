@@ -81,7 +81,20 @@ impl PopupContent {
             scale_factor: scale,
             source: ContentSource::Empty,
         };
-        let mut rt = Runtime::new(state, render_popup_view, size, Env::new(system_dark, scale));
+        // Inherit the active app/thread fonts, families, and emoji preference without calling
+        // `measure::note_fonts*` so opening a popup never overwrites custom fonts or bumps
+        // `font_epoch()`.
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut text = crate::text::TextSystem::for_child_surface();
+        #[cfg(test)]
+        text.set_respect_user_font_smoothing(false);
+        let mut rt = Runtime::with_text(
+            state,
+            render_popup_view,
+            size,
+            Env::new(system_dark, scale),
+            text,
+        );
         rt.set_srgb_blend(srgb_blend);
         rt.set_renderer_kind(crate::RendererKind::Gpu);
         rt.core_mut().transparent = true;
@@ -112,10 +125,48 @@ impl PopupContent {
         self.dirty = ContentDirty::Dirty;
     }
 
+    fn is_mounted_static(&self) -> bool {
+        matches!(
+            &self.rt.state.source,
+            ContentSource::Static { pending, mounted }
+                if pending.borrow().is_none() && *mounted.borrow() == StaticMount::Mounted
+        )
+    }
+
     pub(super) fn mark_dirty(&mut self) {
         if matches!(self.rt.state.source, ContentSource::Builder(_)) {
             self.rt.invalidate();
         }
+        self.dirty = ContentDirty::Dirty;
+    }
+
+    /// Re-queues presentation after a transient `PresentOutcome::Deferred` miss without forcing
+    /// an unnecessary view invalidation.
+    pub(super) fn mark_deferred_dirty(&mut self) {
+        self.dirty = ContentDirty::Dirty;
+    }
+
+    /// Immediately updates `env.system_dark` on the popup's retained runtime (preserving a
+    /// mounted one-shot static `El` without tripping `commit.dirty`) and marks it dirty.
+    pub(super) fn sync_system_dark(&mut self, dark: bool) {
+        let mounted_static = self.is_mounted_static();
+        self.rt.set_system_dark(dark);
+        if mounted_static {
+            self.rt.core_mut().commit.dirty = false;
+        }
+        self.last_dark = dark;
+        self.dirty = ContentDirty::Dirty;
+    }
+
+    /// Immediately updates `srgb_blend` on the popup's retained runtime (preserving a mounted
+    /// one-shot static `El` without leaving `commit.dirty` stuck `true`) and marks it dirty.
+    pub(super) fn sync_srgb_blend(&mut self, enabled: bool) {
+        let mounted_static = self.is_mounted_static();
+        self.rt.set_srgb_blend(enabled);
+        if mounted_static {
+            self.rt.core_mut().commit.dirty = false;
+        }
+        self.last_srgb = enabled;
         self.dirty = ContentDirty::Dirty;
     }
 
@@ -139,20 +190,20 @@ impl PopupContent {
         let dark_changed = self.last_dark != system_dark;
         let srgb_changed = self.last_srgb != srgb_blend;
 
-        let is_mounted_static = matches!(
-            &self.rt.state.source,
-            ContentSource::Static { pending, mounted }
-                if pending.borrow().is_none() && *mounted.borrow() == StaticMount::Mounted
-        );
+        let is_mounted_static = self.is_mounted_static();
         let is_builder = matches!(self.rt.state.source, ContentSource::Builder(_));
 
         if srgb_changed {
             self.rt.set_srgb_blend(srgb_blend);
+            if is_mounted_static {
+                self.rt.core_mut().commit.dirty = false;
+            }
             self.last_srgb = srgb_blend;
         }
         if dark_changed {
-            if !is_mounted_static {
-                self.rt.set_system_dark(system_dark);
+            self.rt.set_system_dark(system_dark);
+            if is_mounted_static {
+                self.rt.core_mut().commit.dirty = false;
             }
             self.last_dark = system_dark;
         }
@@ -168,10 +219,14 @@ impl PopupContent {
             });
             let _ = self.rt.frame(0.0);
         } else if is_mounted_static {
-            // A one-shot static `El` has already been moved into the retained tree; only step on
-            // relayout-only viewport/scale changes and never trigger a view rebuild that would
-            // replace it with an empty element.
-            if (rect_changed || scale_changed) && !self.rt.needs_commit() {
+            // A one-shot static `El` has already been moved into the retained tree. Clear any
+            // `commit.dirty` bit set by `set_srgb_blend`, `set_system_dark`, or renderer
+            // format rebuilds so `frame(0.0)` never re-runs `render_popup_view` (which would
+            // overwrite it with an empty element) while still running relayout and repaint.
+            self.rt.core_mut().commit.dirty = false;
+            if (rect_changed || scale_changed || srgb_changed || dark_changed || self.is_dirty())
+                && !self.rt.needs_commit()
+            {
                 let _ = self.rt.frame(0.0);
             }
         } else if needs_frame {
@@ -190,8 +245,9 @@ impl PopupContent {
 
 impl PopupHost {
     /// Updates the dark/light system appearance forwarded to popup [`Env`](crate::Env) instances
-    /// and marks builder-backed popups dirty for the next [`Self::poll_events`] or
-    /// [`Self::render_popup`].
+    /// (defaults to `true`, matching [`Env::default`]; call this to match a light parent window).
+    /// Immediately updates `env.system_dark` on live popup runtimes and queues a repaint for the
+    /// next [`Self::poll_events`] or [`Self::render_popup`].
     pub fn set_system_dark(&mut self, dark: bool) {
         if self.system_dark == dark {
             return;
@@ -199,13 +255,15 @@ impl PopupHost {
         self.system_dark = dark;
         for entry in self.entries.values_mut() {
             if let Some(content) = entry.content.as_deref_mut() {
-                content.mark_dirty();
+                content.sync_system_dark(dark);
             }
         }
     }
 
-    /// Updates whether popup surfaces blend in gamma-encoded sRGB space (default `true`, matching
-    /// Rune's default `App` windows).
+    /// Updates whether popup surfaces blend in gamma-encoded sRGB space (defaults to `true`,
+    /// matching Rune's default `App` windows; call with `false` for linear-light parent windows).
+    /// Immediately updates `srgb_blend` on live popup runtimes without blocking resize relayout of
+    /// static content.
     pub fn set_srgb_blend(&mut self, enabled: bool) {
         if self.srgb_blend == enabled {
             return;
@@ -213,13 +271,18 @@ impl PopupHost {
         self.srgb_blend = enabled;
         for entry in self.entries.values_mut() {
             if let Some(content) = entry.content.as_deref_mut() {
-                content.mark_dirty();
+                content.sync_srgb_blend(enabled);
             }
         }
     }
 
     /// Opens an anchored popup described by `spec` and attaches a retained `El` view builder
     /// invoked with `(configured_rect, scale_factor)` on configure, resize, rescale, and redraw.
+    ///
+    /// **Handler state note:** Popup subtrees run inside an internal per-popup runtime backed by
+    /// private `PopupViewState`, not the parent window's `AppState`. Do not attach app-state-typed
+    /// handlers (such as `on_press(|s: &mut AppState| ...)` or `on_layout`) expecting the parent
+    /// app's state type; route popup pointer clicks via `PopupNotification::PointerButtonOnPopup`.
     pub fn open_with(
         &mut self,
         spec: &PopupSpec,
@@ -236,6 +299,10 @@ impl PopupHost {
     /// dirty for presentation on the next configure, [`Self::poll_events`], or
     /// [`Self::render_popup`]. Prefer [`Self::open_with`] / [`Self::set_content_builder`] when the
     /// popup adapts to live resizes or theme changes. Returns `false` if `id` is not open.
+    ///
+    /// **Handler state note:** Popup subtrees run inside an internal per-popup runtime backed by
+    /// private `PopupViewState`, not the parent window's `AppState`. Do not attach app-state-typed
+    /// `on_press` or `on_layout` handlers expecting the parent app's state type.
     pub fn set_content(&mut self, id: PopupId, content: El) -> bool {
         let dark = self.system_dark;
         let srgb = self.srgb_blend;
@@ -256,7 +323,8 @@ impl PopupHost {
     }
 
     /// Installs or replaces a retained [`El`] view builder for `id` and marks it dirty. Returns
-    /// `false` if `id` is not open.
+    /// `false` if `id` is not open. Popup subtrees run against internal `PopupViewState`, not
+    /// the parent window's `AppState` (see [`Self::open_with`]).
     pub fn set_content_builder(
         &mut self,
         id: PopupId,
@@ -305,10 +373,12 @@ impl PopupHost {
         }) else {
             return Err(PopupFallbackReason::ParentPopupNotMapped);
         };
-        if let Err(reason) = self.present_mapped_surface(id, rect, scale) {
-            self.fail_popup_surface(id, reason);
-            return Err(reason);
+        match self.present_mapped_surface(id, rect, scale) {
+            Ok(super::PresentOutcome::Presented | super::PresentOutcome::Deferred) => Ok(()),
+            Err(reason) => {
+                self.fail_popup_surface(id, reason);
+                Err(reason)
+            }
         }
-        Ok(())
     }
 }

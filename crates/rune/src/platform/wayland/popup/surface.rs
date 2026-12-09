@@ -17,13 +17,22 @@ use raw_window_handle::{
 
 use super::positioner::PopupBufferLayout;
 use crate::frame::host_step::{create_frame_encoder, draw_ui, prepare_gpu_resources};
-use crate::popup::PopupFallbackReason;
+use crate::popup::{PopupFallbackReason, PresentOutcome};
 use crate::render::surface_alpha::AlphaSurface;
 use crate::render::{Gpu, Renderer};
 use crate::runtime::RuntimeCore;
 
-/// Bounded wait for an in-flight popup GPU submission before dropping its `wgpu::Surface`.
+/// Fast-path retirement hint waited on the popup's last submission before dropping its
+/// `wgpu::Surface`. On a healthy GPU, small popup frames retire well under 50 ms; on a hung Vulkan
+/// device, `wgpu::Surface::drop` still waits via `vkDeviceWaitIdle` so swapchain memory cannot be
+/// freed while in use (safe against use-after-free).
 const POPUP_TEARDOWN_WAIT: Duration = Duration::from_millis(50);
+
+/// Result of acquiring the next popup swapchain drawable.
+enum AcquireDrawable {
+    Ready(wgpu::SurfaceTexture),
+    Deferred,
+}
 
 /// Internal object-safe contract for a Wayland popup's owned GPU surface (implemented by
 /// [`PopupSurface`] in production and spy doubles in mock-compositor wire tests).
@@ -40,7 +49,7 @@ pub(crate) trait PopupSurfaceOps {
         layout: PopupBufferLayout,
         rt: &mut RuntimeCore,
         before_present: &mut dyn FnMut(),
-    ) -> Result<(), PopupFallbackReason>;
+    ) -> Result<PresentOutcome, PopupFallbackReason>;
 
     /// Releases or abandons the GPU surface strictly before any Wayland proxy destroy request runs.
     ///
@@ -100,12 +109,14 @@ pub(crate) fn has_live_gpu() -> bool {
 /// immediately to `PopupOutcome::FallbackInWindow` without ever mapping an unbuffered popup or
 /// holding an invisible grab.
 pub(crate) struct PopupSurface {
-    gpu: Arc<Gpu>,
+    // Field declaration order mirrors `teardown_inner`: release submission handle, straight-alpha
+    // pass, renderer, config, and `wgpu::Surface<'static>` before dropping `Arc<Gpu>` last.
     last_submission: Option<wgpu::SubmissionIndex>,
     alpha: Option<AlphaSurface>,
     renderer: Option<Renderer>,
     config: Option<wgpu::SurfaceConfiguration>,
     surface: Option<wgpu::Surface<'static>>,
+    gpu: Arc<Gpu>,
 }
 
 impl PopupSurface {
@@ -144,12 +155,12 @@ impl PopupSurface {
             return Err(PopupFallbackReason::SurfaceCreationFailed);
         }
         Ok(Box::new(Self {
-            gpu,
             last_submission: None,
             alpha: None,
             renderer: None,
             config: None,
             surface: Some(surface),
+            gpu,
         }))
     }
 
@@ -172,9 +183,12 @@ impl PopupSurface {
             .surface
             .as_ref()
             .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
+        // Popup commits request and gate on `wl_surface.frame` (`frame_callback_paced: true`),
+        // preferring `PresentMode::Mailbox` when offered so Vulkan WSI does not stack a blocking
+        // FIFO barrier on top of the frame callback on hidden or occluded surfaces.
         let params = crate::window::SurfaceParams {
             srgb_blend,
-            frame_callback_paced: false,
+            frame_callback_paced: true,
             wide_color: false,
             wide_color_blend: crate::WideColorBlend::Linear,
             vsync: true,
@@ -226,7 +240,7 @@ impl PopupSurface {
         Ok(())
     }
 
-    fn acquire_drawable(&self) -> Result<wgpu::SurfaceTexture, PopupFallbackReason> {
+    fn acquire_drawable(&self) -> Result<AcquireDrawable, PopupFallbackReason> {
         let surface = self
             .surface
             .as_ref()
@@ -237,17 +251,31 @@ impl PopupSurface {
             .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
         match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Ok(tex),
+            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Ok(AcquireDrawable::Ready(tex)),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                if self.gpu.is_lost() {
+                    return Err(PopupFallbackReason::SurfaceCreationFailed);
+                }
+                // Fatal only if the driver refuses reconfiguration or the GPU device is lost.
                 crate::window::configure(surface, &self.gpu, config)
                     .map_err(|_| PopupFallbackReason::SurfaceCreationFailed)?;
                 match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(tex)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Ok(tex),
-                    _ => Err(PopupFallbackReason::SurfaceCreationFailed),
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
+                        Ok(AcquireDrawable::Ready(tex))
+                    }
+                    _ if self.gpu.is_lost() => Err(PopupFallbackReason::SurfaceCreationFailed),
+                    wgpu::CurrentSurfaceTexture::Timeout
+                    | wgpu::CurrentSurfaceTexture::Occluded
+                    | wgpu::CurrentSurfaceTexture::Outdated
+                    | wgpu::CurrentSurfaceTexture::Lost
+                    | wgpu::CurrentSurfaceTexture::Validation => Ok(AcquireDrawable::Deferred),
                 }
             }
-            _ => Err(PopupFallbackReason::SurfaceCreationFailed),
+            _ if self.gpu.is_lost() => Err(PopupFallbackReason::SurfaceCreationFailed),
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => Ok(AcquireDrawable::Deferred),
         }
     }
 
@@ -308,7 +336,7 @@ impl PopupSurfaceOps for PopupSurface {
         layout: PopupBufferLayout,
         rt: &mut RuntimeCore,
         before_present: &mut dyn FnMut(),
-    ) -> Result<(), PopupFallbackReason> {
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
         if self.gpu.is_lost() {
             return Err(PopupFallbackReason::SurfaceCreationFailed);
         }
@@ -319,7 +347,10 @@ impl PopupSurfaceOps for PopupSurface {
         }
 
         self.ensure_configured(size, rt)?;
-        let frame = self.acquire_drawable()?;
+        let frame = match self.acquire_drawable()? {
+            AcquireDrawable::Ready(tex) => tex,
+            AcquireDrawable::Deferred => return Ok(PresentOutcome::Deferred),
+        };
         let config_format = self
             .config
             .as_ref()
@@ -375,7 +406,7 @@ impl PopupSurfaceOps for PopupSurface {
         if self.gpu.is_lost() {
             return Err(PopupFallbackReason::SurfaceCreationFailed);
         }
-        Ok(())
+        Ok(PresentOutcome::Presented)
     }
 
     fn teardown(mut self: Box<Self>, display_dead: bool) {

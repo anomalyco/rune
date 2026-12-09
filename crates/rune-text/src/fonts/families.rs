@@ -83,6 +83,29 @@ impl TextSystem {
         })
     }
 
+    /// Builds a child-surface [`TextSystem`] (such as an anchored popup owned by a parent window)
+    /// inheriting the app's currently registered fonts, families, and emoji preference without
+    /// calling `measure::note_fonts*`, so opening a child surface never overwrites custom fonts or
+    /// bumps [`measure::font_epoch`].
+    #[doc(hidden)]
+    pub fn for_child_surface() -> Self {
+        let (fonts, snap_families, snap_emoji) = measure::active_fonts_snapshot();
+        CHOSEN.with_borrow(|chosen| {
+            let families = chosen.families.as_ref().map_or(
+                (snap_families.0.as_str(), snap_families.1.as_str()),
+                |(sans, mono)| (sans.as_str(), mono.as_str()),
+            );
+            let emoji = match chosen.emoji.as_ref() {
+                Some(explicit) => explicit.as_deref(),
+                None => snap_emoji.as_deref(),
+            };
+            let mut text = TextSystem::new_local(&fonts, families);
+            text.apply_emoji_family(emoji);
+            text.chosen = chosen.epoch;
+            text
+        })
+    }
+
     /// The sans and mono slots' families (CSS lists), as [`TextSystem::new`] or
     /// [`Self::set_families`] named them.
     pub fn families(&self) -> (&str, &str) {

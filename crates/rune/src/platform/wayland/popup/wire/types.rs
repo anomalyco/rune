@@ -3,7 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use wayland_backend::client::Backend;
 use wayland_client::globals::GlobalList;
+use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
 use wayland_client::protocol::wl_pointer::WlPointer;
 use wayland_client::protocol::wl_seat::WlSeat;
@@ -23,6 +25,7 @@ use super::super::positioner::{
 use super::super::surface::PopupSurfaceFactory;
 use super::super::surface::PopupSurfaceOps;
 use super::dispatch::QueueState;
+use crate::platform::layer_shell_machine::frame_callback;
 use crate::popup::{
     PopupAnchorEdge, PopupConstraintAdjustment, PopupFallbackReason, PopupGravity, PopupId,
 };
@@ -86,6 +89,9 @@ pub(crate) enum WirePopupEvent {
     PopupDone {
         id: PopupId,
     },
+    FrameReady {
+        id: PopupId,
+    },
     PreferredScale {
         id: PopupId,
         scale_factor: f32,
@@ -119,6 +125,7 @@ impl WirePopupEvent {
         matches!(
             self,
             Self::PreferredScale { .. }
+                | Self::FrameReady { .. }
                 | Self::PointerButton { .. }
                 | Self::KeyboardFocus { .. }
                 | Self::Configured { .. }
@@ -235,6 +242,7 @@ pub(super) struct StagedConfigure {
     pub(super) phase: WirePopupPhase,
     pub(super) pending: StagedGeometry,
     pub(super) scale_state: WireScaleState,
+    pub(super) frame_state: frame_callback::State,
 }
 
 /// Owns a single popup's GPU surface and Wayland protocol proxies.
@@ -257,21 +265,31 @@ impl PopupProxies {
     /// Drops or abandons `gpu_surface` strictly BEFORE sending `wp_fractional_scale_v1.destroy`,
     /// `wp_viewport.destroy`, `xdg_popup.destroy`, `xdg_surface.destroy`, and `wl_surface.destroy`.
     /// When `display_dead` is `true`, skips every `libwayland-client` destroy request.
-    pub(super) fn destroy(mut self, display_dead: bool) {
+    pub(super) fn destroy(
+        mut self,
+        display_dead: bool,
+        backend: &Backend,
+        pending_frame_cb: Option<WlCallback>,
+    ) {
         if let Some(surface) = self.gpu_surface.take() {
             surface.teardown(display_dead);
         }
-        if !display_dead {
-            if let Some(fs) = self.fractional_scale.take() {
-                fs.destroy();
-            }
-            if let Some(vp) = self.viewport.take() {
-                vp.destroy();
-            }
-            self.xdg_popup.destroy();
-            self.xdg_surface.destroy();
-            self.wl_surface.destroy();
+        if display_dead {
+            std::mem::forget(pending_frame_cb);
+            return;
         }
+        if let Some(cb) = pending_frame_cb {
+            backend.destroy_object(&cb.id()).ok();
+        }
+        if let Some(fs) = self.fractional_scale.take() {
+            fs.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+        self.xdg_popup.destroy();
+        self.xdg_surface.destroy();
+        self.wl_surface.destroy();
     }
 }
 
@@ -476,5 +494,66 @@ pub(super) fn resolve_seat_grab(
         Some(entry) => Ok(Some((entry.seat.clone(), req.serial))),
         None if req.required => Err(PopupFallbackReason::StaleSerial),
         None => Ok(None),
+    }
+}
+
+pub(super) fn request_frame_callback(
+    key: WirePopupKey,
+    wl_surface: &WlSurface,
+    qh: &QueueHandle<QueueState>,
+    backend: &Backend,
+    frame_state: &mut frame_callback::State,
+    frame_callbacks: &mut HashMap<WirePopupKey, (u64, WlCallback)>,
+) -> Option<u64> {
+    let mut requested = None;
+    for effect in frame_callback::step(frame_state, frame_callback::Event::Request) {
+        let frame_callback::Effect::Request(cb_id) = effect;
+        if let Some((_, prev)) = frame_callbacks.remove(&key) {
+            backend.destroy_object(&prev.id()).ok();
+        }
+        let cb = wl_surface.frame(qh, (key, cb_id));
+        frame_callbacks.insert(key, (cb_id, cb));
+        requested = Some(cb_id);
+    }
+    requested
+}
+
+pub(super) fn cancel_frame_callback(
+    key: WirePopupKey,
+    cb_id: u64,
+    backend: &Backend,
+    frame_state: &mut frame_callback::State,
+    frame_callbacks: &mut HashMap<WirePopupKey, (u64, WlCallback)>,
+) {
+    let _ = frame_callback::step(frame_state, frame_callback::Event::Reset);
+    if frame_callbacks
+        .get(&key)
+        .is_some_and(|(id, _)| *id == cb_id)
+        && let Some((_, cb)) = frame_callbacks.remove(&key)
+    {
+        backend.destroy_object(&cb.id()).ok();
+    }
+}
+
+/// Resolves authoritative parent geometry for `xdg_popup.reposition`: nested popups clamp
+/// against their parent popup's zero-origin configured geometry, never the root toplevel's CSD.
+pub(super) fn reposition_parent_geometry(
+    key: WirePopupKey,
+    staged: &HashMap<WirePopupKey, StagedConfigure>,
+    root_window_geometry: Option<ParentGeometry>,
+) -> Option<ParentGeometry> {
+    match staged.get(&key).and_then(|s| s.parent_popup) {
+        Some(parent_id) => {
+            let pkey = WirePopupKey {
+                host_id: key.host_id,
+                popup_id: parent_id,
+            };
+            staged
+                .get(&pkey)
+                .and_then(|p| p.phase.latest_size())
+                .map(|(w, h)| ParentGeometry::zero_origin(w, h))
+                .or_else(|| staged.get(&key).and_then(|s| s.parent_geometry))
+        }
+        None => root_window_geometry.or_else(|| staged.get(&key).and_then(|s| s.parent_geometry)),
     }
 }

@@ -26,9 +26,9 @@
 //!   Windows, X11, iOS, Android, and web) return [`PopupOutcome::FallbackInWindow`] with a typed
 //!   [`PopupFallbackReason`] so Rune never leaves an invisible unbuffered popup mapped or holding
 //!   a seat grab.
-//! - **Literal compatibility:** Configuration uses standalone builder types ([`PopupSpec`],
-//!   [`PopupPlacement`], [`PopupAnchorRect`]) so existing struct literals (`WindowOptions`,
-//!   `OverlaySpec`, `LayerSpec`, `WindowSpec`) stay 100% compatible.
+//! - **Standalone builder API:** Configuration uses dedicated builder types ([`PopupSpec`],
+//!   [`PopupPlacement`], [`PopupAnchorRect`]) without adding fields to existing window or overlay
+//!   descriptor structs (`LayerSpec`, `WindowSpec`, `WindowOptions`, `OverlaySpec`).
 
 mod host;
 mod machine;
@@ -36,6 +36,13 @@ mod placement;
 mod types;
 
 pub use host::PopupHost;
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+pub(crate) use host::PresentOutcome;
 pub use machine::{
     CommitOrigin, DismissPhase, PopupEffect, PopupEffects, PopupEvent, PopupState, RepositionPhase,
     SerialTracker, SerialValidation, step,

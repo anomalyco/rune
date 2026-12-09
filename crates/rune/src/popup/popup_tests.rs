@@ -5,7 +5,7 @@ use std::rc::Rc;
 use crate::WindowHandle;
 use crate::runtime::RuntimeCore;
 
-use super::host::{BackendEvent, BackendOpenRequest, PopupBackend};
+use super::host::{BackendEvent, BackendOpenRequest, PopupBackend, PresentOutcome};
 use super::{
     CommitOrigin, DismissPhase, MAX_NOTIFICATIONS_PER_HOST, MAX_POPUP_DEPTH, MAX_POPUPS_PER_HOST,
     PopupAnchorEdge, PopupAnchorRect, PopupConstraintAdjustment, PopupDismissReason, PopupEffect,
@@ -67,6 +67,12 @@ struct MockShared {
     force_commit_error: Option<PopupFallbackReason>,
     force_present_error: Option<PopupFallbackReason>,
     force_scale_error: Option<PopupFallbackReason>,
+    defer_commit: bool,
+    defer_present: bool,
+    last_families: Option<(String, String)>,
+    last_system_dark: Option<bool>,
+    last_srgb_blend: Option<bool>,
+    last_first_rect: Option<[f32; 4]>,
     drop_grab_on_open: bool,
     reposition_error: Option<PopupFallbackReason>,
     waker_set_count: usize,
@@ -155,9 +161,18 @@ impl PopupBackend for MockBackend {
         rect: PopupAnchorRect,
         scale_factor: f32,
         rt: Option<&mut RuntimeCore>,
-    ) -> Result<(), PopupFallbackReason> {
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
         let mut s = self.shared.borrow_mut();
-        let instances = rt.map_or(0, |r| r.instances.len());
+        let instances = if let Some(r) = rt {
+            let (sans, mono) = r.text.families();
+            s.last_families = Some((sans.to_owned(), mono.to_owned()));
+            s.last_system_dark = Some(r.env.system_dark);
+            s.last_srgb_blend = Some(r.srgb_blend());
+            s.last_first_rect = r.instances.first().map(|i| i.rect);
+            r.instances.len()
+        } else {
+            0
+        };
         s.ops.push(MockOp::CommitConfigured {
             id,
             serial,
@@ -169,7 +184,10 @@ impl PopupBackend for MockBackend {
         if let Some(err) = s.force_commit_error {
             return Err(err);
         }
-        Ok(())
+        if s.defer_commit {
+            return Ok(PresentOutcome::Deferred);
+        }
+        Ok(PresentOutcome::Presented)
     }
     fn present_frame(
         &mut self,
@@ -177,9 +195,18 @@ impl PopupBackend for MockBackend {
         rect: PopupAnchorRect,
         scale_factor: f32,
         rt: Option<&mut RuntimeCore>,
-    ) -> Result<(), PopupFallbackReason> {
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
         let mut s = self.shared.borrow_mut();
-        let instances = rt.map_or(0, |r| r.instances.len());
+        let instances = if let Some(r) = rt {
+            let (sans, mono) = r.text.families();
+            s.last_families = Some((sans.to_owned(), mono.to_owned()));
+            s.last_system_dark = Some(r.env.system_dark);
+            s.last_srgb_blend = Some(r.srgb_blend());
+            s.last_first_rect = r.instances.first().map(|i| i.rect);
+            r.instances.len()
+        } else {
+            0
+        };
         s.ops.push(MockOp::PresentFrame {
             id,
             width: rect.width(),
@@ -190,7 +217,10 @@ impl PopupBackend for MockBackend {
         if let Some(err) = s.force_present_error {
             return Err(err);
         }
-        Ok(())
+        if s.defer_present {
+            return Ok(PresentOutcome::Deferred);
+        }
+        Ok(PresentOutcome::Presented)
     }
     fn reposition(
         &mut self,

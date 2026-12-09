@@ -14,7 +14,7 @@ use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 use super::super::positioner::PopupBufferLayout;
 use super::super::wire::{
     RawOpenParams, WireGrabRequest, WirePopupEvent, WirePopupKey, commit_configured, destroy_popup,
-    drain_events, mark_display_dead, open_raw_with_surface, register_display_thread,
+    drain_events, mark_display_dead, open_raw_with_surface, present_frame, register_display_thread,
     set_buffer_scale, shutdown,
 };
 use super::surface_mock::{
@@ -22,7 +22,7 @@ use super::surface_mock::{
     spy_factory, wait_for,
 };
 use crate::platform::wayland::wire_test_support::host_read_once;
-use crate::popup::{PopupFallbackReason, PopupId, PopupPlacement};
+use crate::popup::{PopupFallbackReason, PopupId, PopupPlacement, PresentOutcome};
 
 #[test]
 #[allow(unsafe_code)]
@@ -581,24 +581,83 @@ fn fractional_scale_rejected_without_viewporter_and_exact_with_viewporter() -> s
     }));
 
     let mut rt = sample_rt();
-    commit_configured(p2, k_vp, 88, 180.0, 120.0, 1.25, rt.core_mut()).expect("commit fractional");
+    assert_eq!(
+        commit_configured(p2, k_vp, 88, 180.0, 120.0, 1.25, rt.core_mut()),
+        Ok(PresentOutcome::Presented)
+    );
     let dst_ops = wait_for(
         &comp2.op_rx,
-        |op| matches!(op, WireOp::SetDestination { viewport, .. } if *viewport == vp_id),
+        |op| matches!(op, WireOp::SurfaceFrame { surface, .. } if *surface == psurf),
     );
     assert!(dst_ops.contains(&WireOp::SetDestination {
         viewport: vp_id,
         w: 180,
-        h: 120
+        h: 120,
     }));
-    assert!(comp2.timeline.lock().unwrap().iter().any(|e| matches!(
-        e,
-        TimelineEvent::SurfacePresented {
-            surface_id,
-            layout: PopupBufferLayout { logical_width: 180, logical_height: 120, buffer_width: 225, buffer_height: 150, buffer_scale: 1, viewport_destination: Some((180, 120)) },
-            instances,
-        } if *surface_id == psurf && *instances > 0
-    )));
+    let frame_cb = dst_ops
+        .iter()
+        .find_map(|op| match *op {
+            WireOp::SurfaceFrame { surface, callback } if surface == psurf => Some(callback),
+            _ => None,
+        })
+        .expect("wl_surface.frame callback");
+    // While `wl_surface.frame` is unanswered, a second commit defers without stalling or calling WSI.
+    assert_eq!(
+        present_frame(p2, k_vp, 180.0, 120.0, 2.0, rt.core_mut()),
+        Ok(PresentOutcome::Deferred)
+    );
+    comp2
+        .cmd_tx
+        .send(ServerCmd::FrameDone { callback: frame_cb })
+        .ok();
+    let mut saw_frame_ready = false;
+    for _ in 0..10 {
+        host_read_once(&h2);
+        if drain_events(p2, 4).contains(&WirePopupEvent::FrameReady { id: k_vp.popup_id }) {
+            saw_frame_ready = true;
+            break;
+        }
+    }
+    assert!(
+        saw_frame_ready,
+        "wl_callback.done must emit WirePopupEvent::FrameReady"
+    );
+    // Passing legacy integer scale 2.0 still honors authoritative wp_fractional_scale_v1 (150 = 1.25x).
+    assert_eq!(
+        present_frame(p2, k_vp, 180.0, 120.0, 2.0, rt.core_mut()),
+        Ok(PresentOutcome::Presented)
+    );
+    let _ = wait_for(
+        &comp2.op_rx,
+        |op| matches!(op, WireOp::SurfaceFrame { surface, .. } if *surface == psurf),
+    );
+    let presented_225_count = comp2
+        .timeline
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                TimelineEvent::SurfacePresented {
+                    surface_id,
+                    layout: PopupBufferLayout {
+                        logical_width: 180,
+                        logical_height: 120,
+                        buffer_width: 225,
+                        buffer_height: 150,
+                        buffer_scale: 1,
+                        viewport_destination: Some((180, 120)),
+                    },
+                    instances,
+                } if *surface_id == psurf && *instances > 0
+            )
+        })
+        .count();
+    assert_eq!(
+        presented_225_count, 2,
+        "both initial commit and post-FrameDone repaint must use authoritative 120ths scale (225x150)"
+    );
 
     shutdown();
     let _ = wait_for(&comp2.op_rx, |op| matches!(op, WireOp::DestroyWmBase(_)));

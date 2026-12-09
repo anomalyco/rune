@@ -6,10 +6,15 @@ use super::super::types::{
     MAX_POPUP_DEPTH, PopupAnchorRect, PopupFallbackReason, PopupId, PopupNotification, PopupParent,
 };
 use super::content::PopupContent;
-use super::{PopupHost, SubtreeFocus};
+use super::{PopupHost, PresentOutcome, SubtreeFocus};
 
 impl PopupHost {
-    pub(super) fn apply_effects(&mut self, id: PopupId, effects: PopupEffects) {
+    pub(super) fn apply_effects(
+        &mut self,
+        id: PopupId,
+        effects: PopupEffects,
+        mut deferred: Option<&mut Vec<PopupId>>,
+    ) {
         let mut pending_ack: Option<u32> = None;
         let mut pending_geom: Option<(f32, f32)> = None;
         let mut pending_present: Option<(PopupAnchorRect, f32, u32)> = None;
@@ -55,10 +60,21 @@ impl PopupHost {
                         .entries
                         .get(&id)
                         .and_then(|e| e.state.rect().map(|r| (r, e.state.is_mapped())))
-                        && let Err(reason) = self.present_mapped_surface(id, rect, scale_factor)
                     {
-                        self.fail_popup_surface(id, reason);
-                        return;
+                        match self.present_mapped_surface(id, rect, scale_factor) {
+                            Ok(PresentOutcome::Presented) => {}
+                            Ok(PresentOutcome::Deferred) => {
+                                if let Some(list) = deferred.as_deref_mut()
+                                    && !list.contains(&id)
+                                {
+                                    list.push(id);
+                                }
+                            }
+                            Err(reason) => {
+                                self.fail_popup_surface(id, reason);
+                                return;
+                            }
+                        }
                     }
                 }
                 PopupEffect::CascadeDismissChildren { reason } => {
@@ -123,13 +139,20 @@ impl PopupHost {
             let (width, height) = pending_geom.unwrap_or((rect.width(), rect.height()));
             let commit_rect = PopupAnchorRect::new(rect.x(), rect.y(), width, height);
             match self.commit_configured_surface(id, serial, commit_rect, scale_factor) {
-                Ok(()) => {
+                Ok(PresentOutcome::Presented) => {
                     self.step_popup(
                         id,
                         PopupEvent::FrameCommitted {
                             configure_serial: serial,
                         },
                     );
+                }
+                Ok(PresentOutcome::Deferred) => {
+                    if let Some(list) = deferred
+                        && !list.contains(&id)
+                    {
+                        list.push(id);
+                    }
                 }
                 Err(reason) => self.fail_popup_surface(id, reason),
             }
@@ -177,7 +200,7 @@ impl PopupHost {
         serial: u32,
         rect: PopupAnchorRect,
         scale_factor: f32,
-    ) -> Result<(), PopupFallbackReason> {
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
         if !self.prepare_entry_runtime(id, rect, scale_factor) {
             return Err(PopupFallbackReason::ParentPopupNotMapped);
         }
@@ -186,9 +209,19 @@ impl PopupHost {
             .get_mut(&id)
             .and_then(|e| e.content.as_deref_mut())
             .map(PopupContent::core_mut);
-        self.backend
-            .as_mut()
-            .commit_configured(id, serial, rect, scale_factor, rt)
+        let outcome =
+            self.backend
+                .as_mut()
+                .commit_configured(id, serial, rect, scale_factor, rt)?;
+        if outcome == PresentOutcome::Deferred
+            && let Some(content) = self
+                .entries
+                .get_mut(&id)
+                .and_then(|e| e.content.as_deref_mut())
+        {
+            content.mark_deferred_dirty();
+        }
+        Ok(outcome)
     }
 
     pub(super) fn present_mapped_surface(
@@ -196,7 +229,7 @@ impl PopupHost {
         id: PopupId,
         rect: PopupAnchorRect,
         scale_factor: f32,
-    ) -> Result<(), PopupFallbackReason> {
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
         if !self.prepare_entry_runtime(id, rect, scale_factor) {
             return Err(PopupFallbackReason::ParentPopupNotMapped);
         }
@@ -205,18 +238,56 @@ impl PopupHost {
             .get_mut(&id)
             .and_then(|e| e.content.as_deref_mut())
             .map(PopupContent::core_mut);
-        self.backend
+        let outcome = self
+            .backend
             .as_mut()
-            .present_frame(id, rect, scale_factor, rt)
+            .present_frame(id, rect, scale_factor, rt)?;
+        if outcome == PresentOutcome::Deferred
+            && let Some(content) = self
+                .entries
+                .get_mut(&id)
+                .and_then(|e| e.content.as_deref_mut())
+        {
+            content.mark_deferred_dirty();
+        }
+        Ok(outcome)
     }
 
-    pub(super) fn flush_dirty_popups(&mut self) {
-        let dirty_ids: Vec<(PopupId, PopupAnchorRect, f32)> = self
+    pub(super) fn flush_dirty_popups(&mut self, skip: &[PopupId]) {
+        enum PendingWork {
+            CommitConfigured {
+                id: PopupId,
+                serial: u32,
+                rect: PopupAnchorRect,
+                scale: f32,
+            },
+            Repaint {
+                id: PopupId,
+                rect: PopupAnchorRect,
+                scale: f32,
+            },
+        }
+        let work: Vec<PendingWork> = self
             .order
             .iter()
             .copied()
+            .filter(|id| !skip.contains(id))
             .filter_map(|id| {
                 let entry = self.entries.get(&id)?;
+                if let PopupState::PendingCommit {
+                    rect,
+                    scale_factor,
+                    configure_serial,
+                    ..
+                } = entry.state
+                {
+                    return Some(PendingWork::CommitConfigured {
+                        id,
+                        serial: configure_serial,
+                        rect,
+                        scale: scale_factor,
+                    });
+                }
                 if !entry.state.is_mapped() {
                     return None;
                 }
@@ -225,12 +296,33 @@ impl PopupHost {
                 }
                 let rect = entry.state.rect()?;
                 let scale = entry.state.scale_factor().unwrap_or(self.scale_factor);
-                Some((id, rect, scale))
+                Some(PendingWork::Repaint { id, rect, scale })
             })
             .collect();
-        for (id, rect, scale) in dirty_ids {
-            if let Err(reason) = self.present_mapped_surface(id, rect, scale) {
-                self.fail_popup_surface(id, reason);
+        for item in work {
+            match item {
+                PendingWork::CommitConfigured {
+                    id,
+                    serial,
+                    rect,
+                    scale,
+                } => match self.commit_configured_surface(id, serial, rect, scale) {
+                    Ok(PresentOutcome::Presented) => {
+                        self.step_popup(
+                            id,
+                            PopupEvent::FrameCommitted {
+                                configure_serial: serial,
+                            },
+                        );
+                    }
+                    Ok(PresentOutcome::Deferred) => {}
+                    Err(reason) => self.fail_popup_surface(id, reason),
+                },
+                PendingWork::Repaint { id, rect, scale } => {
+                    if let Err(reason) = self.present_mapped_surface(id, rect, scale) {
+                        self.fail_popup_surface(id, reason);
+                    }
+                }
             }
         }
     }

@@ -198,6 +198,16 @@ fn apply_fonts(
     fonts_generation
 }
 
+/// Returns a read-only snapshot of `(fonts, (sans, mono), emoji_family)` currently active on
+/// this thread (override -> thread-local -> process-wide), falling back to default families
+/// without mutating global or thread-local state or bumping [`font_epoch`].
+pub(crate) fn active_fonts_snapshot() -> (Vec<&'static [u8]>, (String, String), Option<String>) {
+    with_state(|slot| match slot.as_ref() {
+        Some(f) => (f.fonts.clone(), f.families.clone(), f.emoji_family.clone()),
+        None => (Vec::new(), ("Inter".to_owned(), "ui-monospace".to_owned()), None),
+    })
+}
+
 /// Called by every [`TextSystem::new`]; the next measurement uses these fonts.
 pub(crate) fn note_fonts(fonts: &[&'static [u8]], families: (&str, &str)) {
     let (_, scripts) = super::fonts::script_fonts::chosen_snapshot();

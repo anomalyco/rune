@@ -8,6 +8,17 @@ use crate::runtime::RuntimeCore;
 use super::super::placement::PopupPlacement;
 use super::super::types::{PopupAnchorRect, PopupFallbackReason, PopupId, PopupInputKind};
 
+/// Explicit result of attempting to render and present a popup GPU frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentOutcome {
+    /// Frame was rendered, submitted, and presented (committing any paired `ack_configure`).
+    Presented,
+    /// Presentation was transiently deferred (awaiting `wl_surface.frame`, or swapchain reported
+    /// `Timeout`, `Occluded`, `Validation`, or transient `Outdated`/`Lost` on a live GPU).
+    /// Keep the popup dirty / `PendingCommit` and retry on the next frame callback or poll.
+    Deferred,
+}
+
 /// Internal backend events surfaced from platform queues to [`super::PopupHost::poll_events`].
 #[cfg_attr(
     not(any(
@@ -33,6 +44,9 @@ pub(crate) enum BackendEvent {
         token: u32,
     },
     PopupDone {
+        id: PopupId,
+    },
+    FrameReady {
         id: PopupId,
     },
     PreferredScale {
@@ -117,7 +131,7 @@ pub(crate) trait PopupBackend {
         rect: PopupAnchorRect,
         scale_factor: f32,
         rt: Option<&mut RuntimeCore>,
-    ) -> Result<(), PopupFallbackReason>;
+    ) -> Result<PresentOutcome, PopupFallbackReason>;
     /// Re-renders and commits a buffer for an already-mapped popup without a new configure serial.
     fn present_frame(
         &mut self,
@@ -125,7 +139,7 @@ pub(crate) trait PopupBackend {
         rect: PopupAnchorRect,
         scale_factor: f32,
         rt: Option<&mut RuntimeCore>,
-    ) -> Result<(), PopupFallbackReason>;
+    ) -> Result<PresentOutcome, PopupFallbackReason>;
     fn reposition(
         &mut self,
         parent: Option<&WindowHandle>,
@@ -328,7 +342,7 @@ impl PopupBackend for WaylandBackend {
         rect: PopupAnchorRect,
         scale_factor: f32,
         rt: Option<&mut RuntimeCore>,
-    ) -> Result<(), PopupFallbackReason> {
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
         let ptr = self.display_ptr.ok_or(PopupFallbackReason::BackendError)?;
         let rt = rt.ok_or(PopupFallbackReason::NoSurfaceRenderer)?;
         crate::platform::wayland::popup::wire::commit_configured(
@@ -348,7 +362,7 @@ impl PopupBackend for WaylandBackend {
         rect: PopupAnchorRect,
         scale_factor: f32,
         rt: Option<&mut RuntimeCore>,
-    ) -> Result<(), PopupFallbackReason> {
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
         let ptr = self.display_ptr.ok_or(PopupFallbackReason::BackendError)?;
         let rt = rt.ok_or(PopupFallbackReason::NoSurfaceRenderer)?;
         crate::platform::wayland::popup::wire::present_frame(
@@ -424,6 +438,7 @@ impl PopupBackend for WaylandBackend {
                     BackendEvent::Repositioned { id, token }
                 }
                 WirePopupEvent::PopupDone { id } => BackendEvent::PopupDone { id },
+                WirePopupEvent::FrameReady { id } => BackendEvent::FrameReady { id },
                 WirePopupEvent::PreferredScale { id, scale_factor } => {
                     BackendEvent::PreferredScale { id, scale_factor }
                 }
@@ -508,7 +523,7 @@ impl PopupBackend for UnsupportedBackend {
         _: PopupAnchorRect,
         _: f32,
         _: Option<&mut RuntimeCore>,
-    ) -> Result<(), PopupFallbackReason> {
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
         Err(PopupFallbackReason::UnsupportedPlatform)
     }
     fn present_frame(
@@ -517,7 +532,7 @@ impl PopupBackend for UnsupportedBackend {
         _: PopupAnchorRect,
         _: f32,
         _: Option<&mut RuntimeCore>,
-    ) -> Result<(), PopupFallbackReason> {
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
         Err(PopupFallbackReason::UnsupportedPlatform)
     }
     fn reposition(

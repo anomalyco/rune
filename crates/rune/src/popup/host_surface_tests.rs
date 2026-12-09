@@ -364,3 +364,184 @@ fn host_nested_parent_relative_hit_test_focus_guard_and_reposition() {
             .any(|n| matches!(n, PopupNotification::Repositioned { token, .. } if *token == tok))
     );
 }
+
+#[test]
+fn host_open_with_preserves_font_epoch_and_inherits_active_families() {
+    // 1. Thread with active custom font families: opening & configuring a popup MUST NOT overwrite
+    //    fonts or bump `font_epoch()`, and MUST inherit the active families.
+    let _guard = crate::text::with_families("PopupCustomSans", "PopupCustomMono");
+    let epoch_before = crate::text::font_epoch();
+    let (mut host, shared) = host_with_mock();
+    let h = host
+        .open_with(&PopupSpec::new(sample_placement()), |rect, _| {
+            el().size(rect.width(), rect.height()).fill(Color::WHITE)
+        })
+        .into_handle()
+        .expect("open_with");
+    map_popup(
+        &mut host,
+        &shared,
+        h.id(),
+        PopupAnchorRect::new(0.0, 0.0, 180.0, 120.0),
+        1,
+    );
+    assert_eq!(
+        crate::text::font_epoch(),
+        epoch_before,
+        "opening a popup must not mutate process-wide/thread-local fonts or bump font_epoch"
+    );
+    assert_eq!(
+        shared.borrow().last_families,
+        Some(("PopupCustomSans".to_owned(), "PopupCustomMono".to_owned()))
+    );
+
+    // 2. Fresh thread where THREAD_FONTS is None: font_epoch() also stays unchanged.
+    std::thread::spawn(|| {
+        let before = crate::text::font_epoch();
+        let (mut host, shared) = host_with_mock();
+        let h = host
+            .open_with(&PopupSpec::new(sample_placement()), |rect, _| {
+                el().size(rect.width(), rect.height()).fill(Color::WHITE)
+            })
+            .into_handle()
+            .expect("open_with");
+        map_popup(
+            &mut host,
+            &shared,
+            h.id(),
+            PopupAnchorRect::new(0.0, 0.0, 140.0, 90.0),
+            1,
+        );
+        assert_eq!(crate::text::font_epoch(), before);
+    })
+    .join()
+    .expect("fresh thread");
+}
+
+#[test]
+fn host_static_el_relayouts_after_srgb_blend_and_syncs_system_dark() {
+    let (mut host, shared) = host_with_mock();
+    let h = host
+        .open(&PopupSpec::new(sample_placement()))
+        .into_handle()
+        .expect("open");
+    assert!(host.set_content(h.id(), el().w_full().h_full().fill(Color::WHITE)));
+    map_popup(
+        &mut host,
+        &shared,
+        h.id(),
+        PopupAnchorRect::new(0.0, 0.0, 180.0, 120.0),
+        1,
+    );
+    assert_eq!(shared.borrow().last_srgb_blend, Some(true));
+    assert_eq!(shared.borrow().last_system_dark, Some(true));
+    assert_eq!(shared.borrow().last_first_rect.map(|r| r[2]), Some(180.0));
+
+    // Toggle both srgb_blend and system_dark on a mounted static El: both propagate immediately,
+    // static tree is preserved (not wiped), and subsequent resize MUST still relayout!
+    host.set_srgb_blend(false);
+    host.set_system_dark(false);
+    let _ = host.poll_events();
+    assert_eq!(shared.borrow().last_srgb_blend, Some(false));
+    assert_eq!(shared.borrow().last_system_dark, Some(false));
+
+    map_popup(
+        &mut host,
+        &shared,
+        h.id(),
+        PopupAnchorRect::new(0.0, 0.0, 260.0, 140.0),
+        2,
+    );
+    assert_eq!(
+        shared.borrow().last_first_rect.map(|r| (r[2], r[3])),
+        Some((260.0, 140.0)),
+        "static El must relayout on resize after set_srgb_blend / set_system_dark"
+    );
+}
+
+#[test]
+fn host_transient_deferred_misses_retry_on_frame_ready_without_dismissing() {
+    let (mut host, shared) = host_with_mock();
+    shared.borrow_mut().defer_commit = true;
+    let rect = PopupAnchorRect::new(10.0, 20.0, 180.0, 120.0);
+    let root = host
+        .open_with(&PopupSpec::new(sample_placement()), |r, _| {
+            el().size(r.width(), r.height()).fill(Color::WHITE)
+        })
+        .into_handle()
+        .expect("root");
+
+    // Initial configure deferred: stays PendingCommit (not Mapped), not dismissed, no double try.
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::Configured {
+            id: root.id(),
+            serial: 1,
+            rect,
+        });
+    let notes = host.poll_events();
+    assert!(
+        notes.is_empty(),
+        "transient defer must emit neither Placed nor Dismissed: {notes:?}"
+    );
+    assert!(
+        host.state(root.id())
+            .is_some_and(|s| s.is_open() && !s.is_mapped())
+    );
+    let commit_attempts = shared
+        .borrow()
+        .ops
+        .iter()
+        .filter(|o| matches!(o, MockOp::CommitConfigured { id, serial: 1, .. } if *id == root.id()))
+        .count();
+    assert_eq!(
+        commit_attempts, 1,
+        "must not retry twice in the same poll_events turn"
+    );
+
+    // Once compositor answers FrameReady and surface clears transient miss, commit completes.
+    shared.borrow_mut().defer_commit = false;
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::FrameReady { id: root.id() });
+    let notes = host.poll_events();
+    assert!(notes.contains(&PopupNotification::Placed {
+        id: root.id(),
+        rect,
+        scale_factor: 1.0,
+        configure_serial: 1,
+    }));
+    assert!(host.state(root.id()).is_some_and(PopupState::is_mapped));
+
+    // Mapped repaint deferred while child is open: keeps both root & child alive, retries on FrameReady.
+    let child = host
+        .open(&PopupSpec::nested(root.id(), sample_placement()))
+        .into_handle()
+        .expect("child");
+    shared.borrow_mut().defer_present = true;
+    assert!(host.request_redraw(root.id()));
+    assert!(host.poll_events().is_empty());
+    assert!(host.state(root.id()).is_some() && host.state(child.id()).is_some());
+
+    shared.borrow_mut().defer_present = false;
+    let before_present = shared
+        .borrow()
+        .ops
+        .iter()
+        .filter(|o| matches!(o, MockOp::PresentFrame { id, .. } if *id == root.id()))
+        .count();
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::FrameReady { id: root.id() });
+    assert!(host.poll_events().is_empty());
+    let after_present = shared
+        .borrow()
+        .ops
+        .iter()
+        .filter(|o| matches!(o, MockOp::PresentFrame { id, .. } if *id == root.id()))
+        .count();
+    assert_eq!(after_present, before_present + 1);
+}

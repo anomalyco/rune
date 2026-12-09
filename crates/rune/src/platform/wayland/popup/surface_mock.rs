@@ -21,7 +21,7 @@ use super::super::surface::{PopupSurfaceFactory, PopupSurfaceOps};
 use crate::platform::wayland::wire_test_support::{
     push_str, push_u32, send_done, send_msg, u32_at,
 };
-use crate::popup::PopupFallbackReason;
+use crate::popup::{PopupFallbackReason, PresentOutcome};
 use crate::runtime::RuntimeCore;
 use crate::{Color, Env, Runtime, el};
 
@@ -124,6 +124,10 @@ pub(super) enum WireOp {
     },
     DestroyFractionalScale(u32),
     DestroyFractionalManager(u32),
+    SurfaceFrame {
+        surface: u32,
+        callback: u32,
+    },
     SurfaceCommit(u32),
     DestroyPopup(u32),
     DestroyXdgSurface(u32),
@@ -161,6 +165,9 @@ pub(super) enum ServerCmd {
     PopupDone {
         popup: u32,
     },
+    FrameDone {
+        callback: u32,
+    },
     PreferredFractionalScale {
         frac: u32,
         scale_120: u32,
@@ -187,7 +194,7 @@ impl PopupSurfaceOps for SpySurface {
         layout: PopupBufferLayout,
         rt: &mut RuntimeCore,
         before_present: &mut dyn FnMut(),
-    ) -> Result<(), PopupFallbackReason> {
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
         if let Some(err) = self.fail_present {
             return Err(err);
         }
@@ -200,7 +207,7 @@ impl PopupSurfaceOps for SpySurface {
                 layout,
                 instances: rt.instances.len(),
             });
-        Ok(())
+        Ok(PresentOutcome::Presented)
     }
 
     fn teardown(self: Box<Self>, display_dead: bool) {
@@ -326,6 +333,9 @@ pub(super) fn spawn_compositor(
                     }
                     ServerCmd::PopupDone { popup } => {
                         send_msg(&mut server, popup, 1, &[]).ok();
+                    }
+                    ServerCmd::FrameDone { callback } => {
+                        send_done(&mut server, callback, 0).ok();
                     }
                     ServerCmd::PreferredFractionalScale { frac, scale_120 } => {
                         let mut p = Vec::new();
@@ -572,6 +582,12 @@ pub(super) fn spawn_compositor(
                         }
                         live_surfaces.remove(&sender);
                         emit(WireOp::DestroyWlSurface(sender));
+                    }
+                    3 if payload.len() >= 4 => {
+                        emit(WireOp::SurfaceFrame {
+                            surface: sender,
+                            callback: u32_at(&payload, 0),
+                        });
                     }
                     6 => {
                         emit(WireOp::SurfaceCommit(sender));

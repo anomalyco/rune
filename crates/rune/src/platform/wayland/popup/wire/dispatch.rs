@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use wayland_client::globals::GlobalListContents;
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
@@ -27,6 +28,7 @@ use super::types::{
     FractionalSource, MAX_PENDING_EVENTS_PER_HOST, SeatEntry, StagedConfigure, StagedGeometry,
     WirePopupEvent, WirePopupKey, WirePopupPhase, WireScaleState,
 };
+use crate::platform::layer_shell_machine::frame_callback;
 
 /// Linux evdev keycode for Escape (`KEY_ESC` in `linux/input-event-codes.h`).
 const EVDEV_KEY_ESC: u32 = 1;
@@ -36,6 +38,7 @@ pub(super) struct QueueState {
     pub(super) viewporter: Option<(u32, WpViewporter)>,
     pub(super) fractional_scale_manager: Option<(u32, WpFractionalScaleManagerV1)>,
     pub(super) staged: HashMap<WirePopupKey, StagedConfigure>,
+    pub(super) frame_callbacks: HashMap<WirePopupKey, (u64, WlCallback)>,
     pub(super) surface_to_popup: HashMap<u32, WirePopupKey>,
     pointer_focus: HashMap<u32, (WirePopupKey, f32, f32)>,
     keyboard_focus: HashMap<u32, WirePopupKey>,
@@ -55,6 +58,7 @@ impl QueueState {
             viewporter: None,
             fractional_scale_manager: None,
             staged: HashMap::new(),
+            frame_callbacks: HashMap::new(),
             surface_to_popup: HashMap::new(),
             pointer_focus: HashMap::new(),
             keyboard_focus: HashMap::new(),
@@ -289,6 +293,40 @@ impl Dispatch<WlRegistry, GlobalListContents> for QueueState {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlCallback, (WirePopupKey, u64)> for QueueState {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        &(key, cb_id): &(WirePopupKey, u64),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if !matches!(event, wl_callback::Event::Done { .. }) {
+            return;
+        }
+        // `wl_callback.done` is a destructor event; libwayland already destroyed the proxy.
+        if state
+            .frame_callbacks
+            .get(&key)
+            .is_some_and(|(pending, _)| *pending == cb_id)
+        {
+            state.frame_callbacks.remove(&key);
+        }
+        if state.tearing_down {
+            return;
+        }
+        if let Some(staged) = state.staged.get_mut(&key) {
+            let was_pending = !staged.frame_state.ready();
+            let _ =
+                frame_callback::step(&mut staged.frame_state, frame_callback::Event::Done(cb_id));
+            if was_pending && staged.frame_state.ready() {
+                state.push_event(key.host_id, WirePopupEvent::FrameReady { id: key.popup_id });
+            }
         }
     }
 }

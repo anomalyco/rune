@@ -13,6 +13,7 @@ mod backend;
 mod content;
 mod effects;
 use backend::HostBackend;
+pub(crate) use backend::PresentOutcome;
 #[cfg(not(all(
     unix,
     not(target_os = "macos"),
@@ -575,7 +576,7 @@ impl PopupHost {
             self.pending_parent_focus_restore = false;
             return;
         }
-        self.drain_backend_events();
+        let _ = self.drain_backend_events();
         if self.owns_keyboard_focus() {
             return;
         }
@@ -607,23 +608,25 @@ impl PopupHost {
     /// runs resulting protocol and surface-commit effects, presents any mapped popup whose
     /// retained content was marked dirty, and returns all accumulated [`PopupNotification`]s.
     pub fn poll_events(&mut self) -> Vec<PopupNotification> {
-        self.drain_backend_events();
-        self.flush_dirty_popups();
+        let deferred = self.drain_backend_events();
+        self.flush_dirty_popups(&deferred);
         self.notifications.drain(..).collect()
     }
 
-    fn drain_backend_events(&mut self) {
+    fn drain_backend_events(&mut self) -> Vec<PopupId> {
+        let mut deferred = Vec::new();
         let events = self.backend.as_mut().drain_events();
         for ev in events {
             match ev {
                 BackendEvent::Configured { id, serial, rect } => {
-                    self.step_popup(
+                    self.step_popup_tracking(
                         id,
                         PopupEvent::Configured {
                             rect,
                             serial,
                             scale_factor: None,
                         },
+                        &mut deferred,
                     );
                 }
                 BackendEvent::Repositioned { id, token } => {
@@ -633,8 +636,15 @@ impl PopupHost {
                     let live_children = self.direct_live_children(id).len();
                     self.step_popup(id, PopupEvent::CompositorPopupDone { live_children });
                 }
+                BackendEvent::FrameReady { id } => {
+                    deferred.retain(|&d| d != id);
+                }
                 BackendEvent::PreferredScale { id, scale_factor } => {
-                    self.step_popup(id, PopupEvent::ScaleChanged { scale_factor });
+                    self.step_popup_tracking(
+                        id,
+                        PopupEvent::ScaleChanged { scale_factor },
+                        &mut deferred,
+                    );
                 }
                 BackendEvent::KeyboardFocus { id, focused } => {
                     if self.entries.contains_key(&id) {
@@ -683,6 +693,7 @@ impl PopupHost {
                 }
             }
         }
+        deferred
     }
 
     /// Returns and clears buffered notifications without draining the platform queue.
@@ -765,7 +776,12 @@ impl PopupHost {
 
     fn step_popup(&mut self, id: PopupId, event: PopupEvent) {
         let effects = self.step_state_only(id, event);
-        self.apply_effects(id, effects);
+        self.apply_effects(id, effects, None);
+    }
+
+    fn step_popup_tracking(&mut self, id: PopupId, event: PopupEvent, deferred: &mut Vec<PopupId>) {
+        let effects = self.step_state_only(id, event);
+        self.apply_effects(id, effects, Some(deferred));
     }
 }
 
