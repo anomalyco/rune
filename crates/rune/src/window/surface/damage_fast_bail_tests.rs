@@ -47,12 +47,12 @@ fn length_delta_gt_many_bails_without_hashing_for_add_and_remove() {
     // new.len() - old.len() == MANY + 1 > MANY -> zero hashing or map allocation.
     let mut s_add = Scratch::default();
     assert_eq!(changed(&small, &big, size, &mut s_add), expected_add);
-    assert_eq!((s_add.old.capacity(), s_add.new.capacity(), s_add.counts.capacity()), (0, 0, 0));
+    assert_eq!((s_add.old.capacity(), s_add.new.capacity(), s_add.counts_capacity()), (0, 0, 0));
 
     // old.len() - new.len() == MANY + 1 > MANY -> zero hashing or map allocation.
     let mut s_rem = Scratch::default();
     assert_eq!(changed(&big, &small, size, &mut s_rem), expected_rem);
-    assert_eq!((s_rem.old.capacity(), s_rem.new.capacity(), s_rem.counts.capacity()), (0, 0, 0));
+    assert_eq!((s_rem.old.capacity(), s_rem.new.capacity(), s_rem.counts_capacity()), (0, 0, 0));
 
     // Spanning (> MOST) add and remove both bail directly to Area::Many ("many changed") with zero hashing.
     let wide: Vec<Instance> = (0..MANY + 20)
@@ -63,12 +63,12 @@ fn length_delta_gt_many_bails_without_hashing_for_add_and_remove() {
     let (out_rem, why_rem, _) = classify_changed(&wide, &[], size, GlyphAtlas::default(), 0, &mut s_wide);
     assert_eq!((out_add, why_add), (Area::All, "many changed"));
     assert_eq!((out_rem, why_rem), (Area::All, "many changed"));
-    assert_eq!((s_wide.old.capacity(), s_wide.new.capacity(), s_wide.counts.capacity()), (0, 0, 0));
+    assert_eq!((s_wide.old.capacity(), s_wide.new.capacity(), s_wide.counts_capacity()), (0, 0, 0));
 
     // Identical slices exit without touching hash scratch.
     let mut s_eq = Scratch::default();
     assert_eq!(changed(&big, &big, size, &mut s_eq), Area::Rects(Vec::new()));
-    assert_eq!((s_eq.old.capacity(), s_eq.new.capacity(), s_eq.counts.capacity()), (0, 0, 0));
+    assert_eq!((s_eq.old.capacity(), s_eq.new.capacity(), s_eq.counts_capacity()), (0, 0, 0));
 }
 
 #[test]
@@ -91,7 +91,7 @@ fn complete_pane_swap_bails_early_and_matches_middle_union() {
     assert_eq!(changed(&old_local, &new_local, size, &mut s), expected);
     assert_eq!(s.old.len(), MANY + 1);
     assert_eq!(s.new.len(), MANY);
-    assert_eq!(s.counts.len(), 2 * MANY + 1);
+    assert_eq!(s.counts_len(), 2 * MANY + 1);
 
     // Window-spanning disjoint 2000 -> 2000 swap (> MOST): returns Area::Many after ~MANY + 1 hashes.
     let old_full: Vec<Instance> = (0..n)
@@ -209,11 +209,15 @@ fn small_shifted_insert_and_boundary_many_preserve_tight_damage() {
 #[test]
 fn scratch_capacity_shrinks_after_hysteresis_and_stays_steady() {
     let size = (1600u32, 1000u32);
+    // Different lengths (one extra leading item in `new`) exercise the streaming multiset hash
+    // path so this test validates hash-buffer shrink hysteresis independently of the same-length
+    // fast path.
     let build_pair = |mid_len: usize| {
         let mut old = Vec::with_capacity(mid_len + 2);
-        let mut new = Vec::with_capacity(mid_len + 2);
+        let mut new = Vec::with_capacity(mid_len + 3);
         old.push(mk_rect(10.0, 10.0, 10.0, 10.0, 1.0));
         new.push(mk_rect(10.0, 10.0, 10.0, 10.0, 2.0));
+        new.push(mk_rect(10.0, 10.0, 10.0, 10.0, 2.5));
         for i in 0..mid_len {
             let inst = mk_glyph(100.0 + (i % 80) as f32 * 8.0, 100.0 + (i / 80) as f32 * 8.0, 10.0 + i as f32);
             old.push(inst);
@@ -230,7 +234,7 @@ fn scratch_capacity_shrinks_after_hysteresis_and_stays_steady() {
 
     let mut s = Scratch::default();
     assert!(matches!(changed(&big_old, &big_new, size, &mut s), Area::Rects(_)));
-    let peak_counts = s.counts.capacity();
+    let peak_counts = s.counts_capacity();
     let peak_old = s.old.capacity();
     let peak_new = s.new.capacity();
     assert!(peak_counts > SCRATCH_MIN_CAP && peak_old > SCRATCH_MIN_CAP && peak_new > SCRATCH_MIN_CAP);
@@ -239,7 +243,7 @@ fn scratch_capacity_shrinks_after_hysteresis_and_stays_steady() {
     for _ in 0..SCRATCH_SHRINK_FRAMES - 1 {
         assert!(matches!(changed(&small_old, &small_new, size, &mut s), Area::Rects(_)));
     }
-    assert_eq!(s.counts.capacity(), peak_counts);
+    assert_eq!(s.counts_capacity(), peak_counts);
     assert_eq!(s.old.capacity(), peak_old);
 
     // One large frame resets the consecutive small-frame counter.
@@ -248,11 +252,11 @@ fn scratch_capacity_shrinks_after_hysteresis_and_stays_steady() {
     for _ in 0..SCRATCH_SHRINK_FRAMES - 1 {
         assert!(matches!(changed(&small_old, &small_new, size, &mut s), Area::Rects(_)));
     }
-    assert_eq!(s.counts.capacity(), peak_counts);
+    assert_eq!(s.counts_capacity(), peak_counts);
 
     // The SCRATCH_SHRINK_FRAMES-th consecutive small frame shrinks all sparse buffers.
     assert!(matches!(changed(&small_old, &small_new, size, &mut s), Area::Rects(_)));
-    assert!(s.counts.capacity() <= SCRATCH_MIN_CAP, "counts cap: {}", s.counts.capacity());
+    assert!(s.counts_capacity() <= SCRATCH_MIN_CAP, "counts cap: {}", s.counts_capacity());
     assert!(s.old.capacity() <= SCRATCH_MIN_CAP, "old cap: {}", s.old.capacity());
     assert!(s.new.capacity() <= SCRATCH_MIN_CAP, "new cap: {}", s.new.capacity());
     assert!(s.each.capacity() <= SCRATCH_MIN_CAP, "each cap: {}", s.each.capacity());
@@ -260,12 +264,12 @@ fn scratch_capacity_shrinks_after_hysteresis_and_stays_steady() {
 
     // Identical frames also advance hysteresis and clear stale counts before shrinking.
     assert!(matches!(changed(&big_old, &big_new, size, &mut s), Area::Rects(_)));
-    assert!(s.counts.capacity() > SCRATCH_MIN_CAP);
+    assert!(s.counts_capacity() > SCRATCH_MIN_CAP);
     for _ in 0..SCRATCH_SHRINK_FRAMES {
         assert_eq!(changed(&small_old, &small_old, size, &mut s), Area::Rects(Vec::new()));
     }
-    assert!(s.counts.capacity() <= SCRATCH_MIN_CAP);
-    assert!(s.counts.is_empty());
+    assert!(s.counts_capacity() <= SCRATCH_MIN_CAP);
+    assert!(s.counts_is_empty());
 
     // Steady-state medium frames (~900 unique hashes) settle without thrashing shrink_to.
     let (huge_old, huge_new) = build_pair(8192);
@@ -274,11 +278,11 @@ fn scratch_capacity_shrinks_after_hysteresis_and_stays_steady() {
     for _ in 0..SCRATCH_SHRINK_FRAMES {
         assert!(matches!(changed(&med_old, &med_new, size, &mut s), Area::Rects(_)));
     }
-    let settled_cap = s.counts.capacity();
+    let settled_cap = s.counts_capacity();
     assert!(settled_cap <= 904 * 4, "settled cap should fit within 4x steady usage: {settled_cap}");
     assert!(matches!(changed(&med_old, &med_new, size, &mut s), Area::Rects(_)));
     assert_eq!(s.small_frames, 0, "settled medium frames must not re-arm shrink hysteresis");
-    assert_eq!(s.counts.capacity(), settled_cap);
+    assert_eq!(s.counts_capacity(), settled_cap);
 }
 
 #[test]

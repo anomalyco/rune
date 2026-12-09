@@ -1,0 +1,227 @@
+use bytemuck::Zeroable;
+
+use super::*;
+use crate::pixels::DirtyAtlasRect;
+use crate::render::{KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_GLYPH, KIND_IMAGE, KIND_RECT, LayerSpec, NO_CLIP};
+
+fn mk_rect(x: f32, y: f32, w: f32, h: f32, tag: f32) -> Instance {
+    Instance {
+        rect: [x, y, w, h],
+        fill: [tag, 0.25, 0.5, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }
+}
+
+fn mk_glyph(x: f32, y: f32, tag: f32) -> Instance {
+    Instance {
+        rect: [x, y, 6.0, 8.0],
+        fill: [tag, 0.75, 1.0, 1.0],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }
+}
+
+fn assert_parity(old: &[Instance], new: &[Instance], size: (u32, u32), label: &str) -> (Area, Scratch) {
+    let mut s_fast = Scratch::default();
+    let mut s_gen = Scratch::default();
+    let fast = changed(old, new, size, &mut s_fast);
+    let general = changed_general(old, new, size, &mut s_gen);
+    assert_eq!(fast, general, "{label}: same-length fast path must match general path byte-for-byte");
+    (fast, s_fast)
+}
+
+#[test]
+fn distant_twin_animations_skip_hash_map_and_match_general_path() {
+    let size = (1600u32, 1000u32);
+    let n = 4096usize;
+    let mut old: Vec<Instance> = (0..n)
+        .map(|i| mk_glyph(120.0 + (i % 80) as f32 * 8.0, 80.0 + (i / 80) as f32 * 10.0, 100.0 + i as f32))
+        .collect();
+    let mut new = old.clone();
+    // Sidebar spinner near index 40 + composer caret near the tail: trimmed span covers ~98% of N.
+    old[40] = mk_rect(20.0, 60.0, 14.0, 14.0, 1.0);
+    new[40] = mk_rect(20.0, 60.0, 14.0, 14.0, 2.0);
+    old[n - 20] = mk_rect(1420.0, 920.0, 2.0, 18.0, 3.0);
+    new[n - 20] = mk_rect(1420.0, 920.0, 2.0, 18.0, 4.0);
+
+    let (area, s) = assert_parity(&old, &new, size, "distant twin animations");
+    assert!(matches!(area, Area::Rects(ref r) if r.len() == 2), "expected 2 tight rects, got {area:?}");
+    assert_eq!(
+        (s.counts_capacity(), s.old.capacity(), s.new.capacity()),
+        (0, 0, 0),
+        "same-length fast path must not allocate HashMap or hash vecs"
+    );
+}
+
+#[test]
+fn medium_same_len_edits_and_duplicates_match_general_path_without_hashmap() {
+    let size = (1600u32, 1000u32);
+    let mut old: Vec<Instance> = (0..1200usize)
+        .map(|i| mk_glyph(60.0 + (i % 50) as f32 * 8.0, 120.0 + (i / 50) as f32 * 10.0, i as f32))
+        .collect();
+    old[2] = mk_rect(16.0, 20.0, 10.0, 14.0, 9000.0);
+    for k in 0..320usize {
+        let idx = 800 + k;
+        old[idx] = mk_rect(20.0 + (k % 80) as f32 * 10.0, 880.0 + (k / 80) as f32 * 14.0, 6.0, 10.0, 4000.0 + k as f32);
+    }
+    let mut new = old.clone();
+
+    // 1. Medium in-place edit (> 16 and > 256 rects -> exercises sort-merge + cluster_many) with 0 HashMap allocs:
+    //    caret at top-left + 320 bars in the bottom strip produce 2 disjoint clustered rects.
+    new[2] = mk_rect(16.0, 20.0, 10.0, 14.0, 9001.0);
+    for k in 0..320usize {
+        let idx = 800 + k;
+        new[idx] = mk_rect(20.0 + (k % 80) as f32 * 10.0, 880.0 + (k / 80) as f32 * 14.0, 6.0, 11.0, 5000.0 + k as f32);
+    }
+    let (area, s) = assert_parity(&old, &new, size, "medium chart + caret");
+    assert!(matches!(area, Area::Rects(ref r) if r.len() == 2), "expected 2 clustered rects, got {area:?}");
+    assert_eq!((s.counts_capacity(), s.old.capacity(), s.new.capacity()), (0, 0, 0));
+
+    // Moving 320 glyphs from the middle viewport to the bottom alongside the top-left caret produces
+    // 3 disjoint regions (caret + old middle location + new bottom location) matching general path.
+    let mut moved = old.clone();
+    moved[2] = mk_rect(16.0, 20.0, 10.0, 14.0, 9002.0);
+    for k in 0..320usize {
+        let idx = 400 + k;
+        moved[idx] = mk_rect(860.0 + (k % 40) as f32 * 10.0, 860.0 + (k / 40) as f32 * 12.0, 6.0, 9.0, 6000.0 + k as f32);
+    }
+    let (area_moved, s_moved) = assert_parity(&old, &moved, size, "medium relocate + caret");
+    assert!(matches!(area_moved, Area::Rects(ref r) if r.len() == 3), "expected 3 clustered rects, got {area_moved:?}");
+    assert_eq!((s_moved.counts_capacity(), s_moved.old.capacity(), s_moved.new.capacity()), (0, 0, 0));
+
+    // 2. Partial cancellation (`counts[dup] = +2 - 1 = +1 != 0`) stays on fast path and matches general path.
+    let dup = mk_rect(100.0, 100.0, 16.0, 16.0, 42.0);
+    let mut p_old = vec![dup, dup, mk_glyph(400.0, 400.0, 1.0), mk_rect(800.0, 500.0, 12.0, 12.0, 2.0)];
+    let mut p_new = vec![
+        mk_rect(100.0, 100.0, 16.0, 16.0, 77.0),
+        mk_rect(140.0, 100.0, 16.0, 16.0, 78.0),
+        mk_glyph(400.0, 400.0, 1.0),
+        dup,
+    ];
+    let (_, s_partial) = assert_parity(&p_old, &p_new, size, "partial cancellation small");
+    assert_eq!(s_partial.counts_capacity(), 0);
+
+    // 3. Duplicate cancellation in the >16 sort-merge branch.
+    for k in 0..20usize {
+        p_old.push(mk_rect(200.0 + k as f32 * 12.0, 200.0, 8.0, 8.0, 300.0 + k as f32));
+        p_new.push(mk_rect(200.0 + k as f32 * 12.0, 200.0, 8.0, 8.0, 600.0 + k as f32));
+    }
+    let (_, s_partial_med) = assert_parity(&p_old, &p_new, size, "partial cancellation medium");
+    assert_eq!(s_partial_med.counts_capacity(), 0);
+}
+
+#[test]
+fn swaps_and_reorders_fall_back_with_exact_parity() {
+    let size = (400u32, 300u32);
+    let a = mk_rect(20.0, 20.0, 20.0, 20.0, 1.0);
+    let b = mk_rect(60.0, 20.0, 20.0, 20.0, 2.0);
+    let mid = mk_glyph(180.0, 140.0, 3.0);
+
+    // Adjacent localized swap -> single middle_union rect.
+    assert_parity(&[a, b], &[b, a], size, "adjacent swap");
+    // Swap separated by unchanged middle item.
+    assert_parity(&[a, mid, b], &[b, mid, a], size, "separated swap");
+    // Move one unchanged instance across a middle item (`[X, A, Y] -> [Z, A, X]`).
+    let y = mk_rect(300.0, 240.0, 20.0, 20.0, 4.0);
+    let z = mk_rect(320.0, 240.0, 20.0, 20.0, 5.0);
+    assert_parity(&[a, mid, y], &[z, mid, a], size, "move across unchanged middle");
+
+    // Wide corner swap spanning > MOST -> Area::All.
+    let tl = mk_rect(0.0, 0.0, 20.0, 20.0, 10.0);
+    let br = mk_rect(380.0, 280.0, 20.0, 20.0, 11.0);
+    let (wide, _) = assert_parity(&[tl, mid, br], &[br, mid, tl], size, "wide corner swap");
+    assert_eq!(wide, Area::All);
+}
+
+#[test]
+fn layer_scopes_backdrop_blur_and_effects_preserve_exact_parity() {
+    let size = (600u32, 400u32);
+    let layer_a = Instance::begin_layer([40.0, 40.0, 120.0, 80.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() });
+    let layer_b = Instance::begin_layer([40.0, 40.0, 120.0, 80.0], NO_CLIP, LayerSpec { opacity: 0.7, ..Default::default() });
+    let inner_1 = mk_rect(50.0, 50.0, 30.0, 20.0, 1.0);
+    let inner_2 = mk_rect(50.0, 50.0, 30.0, 20.0, 2.0);
+    let tail_1 = mk_rect(520.0, 340.0, 20.0, 20.0, 3.0);
+    let tail_2 = mk_rect(520.0, 340.0, 20.0, 20.0, 4.0);
+
+    // 1. Unchanged Kind::Layer scope in the middle while a child inside it and a distant tail edit:
+    //    stays on the zero-HashMap fast path and matches the general path identically.
+    let old_in_layer = [layer_a, inner_1, Instance::end_layer(), mk_glyph(260.0, 180.0, 9.0), tail_1];
+    let new_in_layer = [layer_a, inner_2, Instance::end_layer(), mk_glyph(260.0, 180.0, 9.0), tail_2];
+    let (_, s_unchanged_layer) = assert_parity(&old_in_layer, &new_in_layer, size, "edit inside unchanged layer");
+    assert_eq!(s_unchanged_layer.counts_capacity(), 0);
+
+    // 2. Changed Kind::Layer marker alongside a distant tail edit: delegates to general path for
+    //    exact scope expansion and layer-stack parity.
+    let old_ch_layer = [layer_a, inner_1, Instance::end_layer(), tail_1];
+    let new_ch_layer = [layer_b, inner_1, Instance::end_layer(), tail_2];
+    assert_parity(&old_ch_layer, &new_ch_layer, size, "changed layer opacity + tail");
+
+    // 3. Unclosed changed layer falls back to Area::All.
+    let (unclosed, _) = assert_parity(&[layer_a, inner_1], &[layer_b, inner_1], size, "unclosed changed layer");
+    assert_eq!(unclosed, Area::All);
+
+    // 4. BackdropBlur and Effect: both in-place edit and swap match general path.
+    let blur_a = Instance {
+        rect: [10.0, 10.0, 60.0, 40.0],
+        params: [0.0, KIND_BACKDROP_BLUR, 8.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let blur_b = Instance {
+        rect: [10.0, 10.0, 60.0, 40.0],
+        params: [0.0, KIND_BACKDROP_BLUR, 12.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let effect_a = Instance {
+        rect: [120.0, 10.0, 50.0, 40.0],
+        params: [1.0, KIND_EFFECT, 4.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    assert_parity(&[blur_a, inner_1, tail_1], &[blur_b, inner_1, tail_2], size, "backdrop blur in-place edit");
+    let (blur_swap, _) = assert_parity(&[blur_a, tail_1], &[tail_1, blur_a], size, "backdrop blur swap");
+    assert_eq!(blur_swap, Area::All);
+    let (eff_swap, _) = assert_parity(&[effect_a, tail_1], &[tail_1, effect_a], size, "effect swap");
+    assert_eq!(eff_swap, Area::All);
+}
+
+#[test]
+fn plan_with_images_combines_same_len_fast_diff_with_dirty_image_rects() {
+    let size = (800u32, 600u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let atlas = GlyphAtlas::default();
+    let img = Instance {
+        rect: [300.0, 200.0, 100.0, 80.0],
+        params: [0.0, KIND_IMAGE, 0.0, 1.0],
+        uv: [0.0, 0.0, 100.0, 80.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let mut prev = vec![mk_rect(10.0, 10.0, 12.0, 12.0, 1.0), img];
+    for i in 0..200usize {
+        prev.push(mk_glyph(40.0 + (i % 40) as f32 * 8.0, 40.0 + (i / 40) as f32 * 10.0, i as f32));
+    }
+    prev.push(mk_rect(760.0, 560.0, 10.0, 14.0, 2.0));
+
+    let mut next = prev.clone();
+    next[0] = mk_rect(10.0, 10.0, 12.0, 12.0, 3.0);
+    *next.last_mut().unwrap() = mk_rect(760.0, 560.0, 10.0, 14.0, 4.0);
+
+    let dirty = [DirtyAtlasRect {
+        page: 0,
+        slot: [0, 0, 100, 80],
+        rect: [10, 10, 30, 30],
+    }];
+
+    let mut dmg = Damage::default();
+    assert!(matches!(dmg.plan_with_images_and_whole(None, &prev, size, clear, 1, atlas, true, false, &[]).plan, Plan::All(_)));
+    let planned = dmg.plan_with_images_and_whole(Some(&prev), &next, size, clear, 1, atlas, true, false, &dirty);
+    assert_eq!(planned.first_dirty_image, Some(1));
+    let Plan::Part { draw, .. } = planned.plan else { panic!("expected partial plan with dirty image") };
+    assert_eq!(draw.len(), 3, "expected top-left edit + dirty image sub-rect + bottom-right edit: {draw:?}");
+    assert_eq!(dmg.scratch.counts_capacity(), 0, "same-length fast path must keep HashMap unallocated");
+}

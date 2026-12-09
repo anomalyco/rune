@@ -144,6 +144,7 @@ fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, Dam
         let mut d = poisoned.into_inner();
         d.retained.step(RetainedEvent::DrawFailedOrUnarmed);
         d.armed.clear(); d.hazard_scratch.reset_armed();
+        d.scratch.clear_units_cache();
         d.runs = None;
         (d.layers_reached, d.loop_armed, d.use_copy, d.drawn, d.last_restore) = (false, false, false, None, Default::default());
         #[cfg(not(target_arch = "wasm32"))]
@@ -178,9 +179,13 @@ impl Renderer {
         d.clear_retained();
     }
 
-    /// Clears cached `arm_loop` culling units when visible rest drops the UI instance shadow.
+    /// Clears cached culling units when visible rest drops the UI instance shadow.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn clear_damage_loop_units(&mut self) { self.damage.get_mut().unwrap_or_else(|e| e.into_inner()).loop_units = None; }
+    pub(super) fn clear_damage_loop_units(&mut self) {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        d.loop_units = None;
+        d.scratch.clear_units_cache();
+    }
 
     #[cfg(test)]
     #[cfg(not(target_arch = "wasm32"))]

@@ -8,75 +8,196 @@ pub(super) type Runs = Vec<Vec<std::ops::Range<u32>>>;
 /// A partial frame's rectangles, the runs drawn in each, and whether a layer is among them.
 pub(super) type Cull = (Vec<[u32; 4]>, std::sync::Arc<Runs>, bool);
 
+/// Instances hashed together as one cached-units block (`64 * 128 B = 8 KiB`).
+const UNIT_BLOCK: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnitBlock { digest: [u64; 2], has_layer: bool }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnitsCacheKey { size: (u32, u32), len: usize, has_layers: bool }
+
 /// Reusable per-renderer culling scratch shared across `arm_damage_culled` and `arm_loop`.
+/// Retains computed [`Units`] keyed by `(size, instances.len())` with a per-[`UNIT_BLOCK`]
+/// geometry digest so unchanged/colour-only blocks skip `pixel_bounds` and isolated non-layer
+/// dirty blocks patch in place.
 #[derive(Default)]
 pub(super) struct CullScratch {
     pub(super) units: Units,
+    unit_blocks: Vec<UnitBlock>,
+    units_key: Option<UnitsCacheKey>,
     pub(super) runs: Option<std::sync::Arc<Runs>>,
     pub(super) spare: Runs,
+    #[cfg(test)] pub(super) full_rebuilds: u64,
+    #[cfg(test)] pub(super) patched_blocks: u64,
 }
 
 impl CullScratch {
     const UNITS_TRIM_CAP: usize = 16_384;
 
+    pub(super) fn clear_units_cache(&mut self) {
+        self.units.clear(); self.units.shrink_to_fit();
+        self.unit_blocks.clear(); self.unit_blocks.shrink_to_fit();
+        self.units_key = None;
+    }
+
     pub(super) fn clear_and_shrink(&mut self) {
-        self.units.clear();
-        self.units.shrink_to_fit();
+        self.clear_units_cache();
         self.runs = None;
-        self.spare.clear();
-        self.spare.shrink_to_fit();
+        self.spare.clear(); self.spare.shrink_to_fit();
     }
 
     pub(super) fn stash_runs(&mut self, runs: Option<std::sync::Arc<Runs>>) {
-        if let Some(mut arc) = runs && std::sync::Arc::get_mut(&mut arc).is_some() {
-            self.runs = Some(arc);
-        }
+        if let Some(mut arc) = runs && std::sync::Arc::get_mut(&mut arc).is_some() { self.runs = Some(arc); }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn cull_into(
-        &mut self,
-        fallback: &mut Option<std::sync::Arc<Runs>>,
-        instances: &[Instance],
-        units: &[(std::ops::Range<u32>, [i32; 4])],
-        rects: &[[i32; 4]],
-        always: &[u32],
+        &mut self, fallback: &mut Option<std::sync::Arc<Runs>>, instances: &[Instance],
+        units: &[(std::ops::Range<u32>, [i32; 4])], rects: &[[i32; 4]], always: &[u32],
     ) -> (std::sync::Arc<Runs>, bool) {
-        let mut arc = [&mut self.runs, fallback]
-            .into_iter()
-            .find_map(|slot| {
-                let mut a = slot.take()?;
-                std::sync::Arc::get_mut(&mut a).is_some().then_some(a)
-            })
-            .unwrap_or_else(|| std::sync::Arc::new(Vec::new()));
-        let layers = if let Some(runs) = std::sync::Arc::get_mut(&mut arc) {
-            cull_runs_into(instances, units, rects, always, runs, &mut self.spare)
-        } else {
-            let mut runs = Vec::with_capacity(rects.len());
-            let layers = cull_runs_into(instances, units, rects, always, &mut runs, &mut self.spare);
-            arc = std::sync::Arc::new(runs);
-            layers
-        };
-        (arc, layers)
+        cull_into_slots(&mut self.runs, &mut self.spare, fallback, instances, units, rects, always)
+    }
+
+    fn patch_cached_units(&mut self, instances: &[Instance], size: (u32, u32), has_layers: bool) -> bool {
+        let (total, w, h) = (self.unit_blocks.len(), size.0 as i32, size.1 as i32);
+        let (max_dirty, mut dirty, mut last_layer_unit) = (total.max(4) / 4, 0usize, None);
+        for b in 0..total {
+            let (start, end) = (b * UNIT_BLOCK, ((b + 1) * UNIT_BLOCK).min(instances.len()));
+            let (block, meta) = (&instances[start..end], self.unit_blocks[b]);
+            let digest = hash_block_geom(block, meta.has_layer);
+            if digest == meta.digest { continue; }
+            dirty += 1;
+            if meta.has_layer || dirty > max_dirty || block.iter().any(|i| matches!(i.kind(), Some(Kind::Layer | Kind::LayerEnd))) {
+                return false;
+            }
+            if !has_layers {
+                for (k, inst) in block.iter().enumerate() { self.units[start + k].1 = single_unit_bounds(inst, w, h); }
+            } else {
+                let u_idx = self.units.partition_point(|(r, _)| r.end <= start as u32);
+                let (ref range, ref mut bounds) = self.units[u_idx];
+                if range.end - range.start > 1 {
+                    debug_assert!(range.start <= start as u32 && (end as u32) <= range.end);
+                    if last_layer_unit != Some(u_idx) {
+                        *bounds = layer_scope_bounds(instances, range.start as usize, range.end as usize, w, h);
+                        last_layer_unit = Some(u_idx);
+                    }
+                } else {
+                    for (k, inst) in block.iter().enumerate() {
+                        let u = &mut self.units[u_idx + k];
+                        debug_assert_eq!(u.0, (start + k) as u32..(start + k + 1) as u32);
+                        u.1 = single_unit_bounds(inst, w, h);
+                    }
+                }
+            }
+            self.unit_blocks[b].digest = digest;
+        }
+        #[cfg(test)] { self.patched_blocks += dirty as u64; }
+        true
+    }
+
+    fn sync_units(&mut self, instances: &[Instance], size: (u32, u32)) -> Result<(), &'static str> {
+        if let Some(key) = self.units_key && key.size == size && key.len == instances.len() && self.patch_cached_units(instances, size, key.has_layers) {
+            return Ok(());
+        }
+        self.units_key = None;
+        if let Err(e) = units_into(instances, size, &mut self.units) {
+            self.unit_blocks.clear();
+            return Err(e);
+        }
+        let blocks = instances.len().div_ceil(UNIT_BLOCK);
+        self.unit_blocks.clear();
+        self.unit_blocks.reserve(blocks.saturating_sub(self.unit_blocks.capacity()));
+        let mut has_layers = false;
+        for b in 0..blocks {
+            let block = &instances[b * UNIT_BLOCK..((b + 1) * UNIT_BLOCK).min(instances.len())];
+            let has_layer = block.iter().any(|i| matches!(i.kind(), Some(Kind::Layer | Kind::LayerEnd)));
+            has_layers |= has_layer;
+            self.unit_blocks.push(UnitBlock { digest: hash_block_geom(block, has_layer), has_layer });
+        }
+        self.units_key = Some(UnitsCacheKey { size, len: instances.len(), has_layers });
+        #[cfg(test)] { self.full_rebuilds += 1; }
+        Ok(())
     }
 
     pub(super) fn cull_instances(
-        &mut self,
-        fallback: &mut Option<std::sync::Arc<Runs>>,
-        instances: &[Instance],
-        size: (u32, u32),
-        rects: &[[i32; 4]],
+        &mut self, fallback: &mut Option<std::sync::Arc<Runs>>, instances: &[Instance], size: (u32, u32), rects: &[[i32; 4]],
     ) -> Option<(std::sync::Arc<Runs>, bool)> {
-        let mut u = std::mem::take(&mut self.units);
-        let out = units_into(instances, size, &mut u)
-            .ok()
-            .map(|()| self.cull_into(fallback, instances, &u, rects, &[]));
-        u.clear();
-        if u.capacity() > Self::UNITS_TRIM_CAP && u.capacity() > instances.len().saturating_mul(4) {
-            u.shrink_to(instances.len().saturating_mul(2).max(1024));
+        let out = self.sync_units(instances, size).ok().map(|()| {
+            cull_into_slots(&mut self.runs, &mut self.spare, fallback, instances, &self.units, rects, &[])
+        });
+        if self.units.capacity() > Self::UNITS_TRIM_CAP && self.units.capacity() > instances.len().saturating_mul(4) {
+            self.units.shrink_to(instances.len().saturating_mul(2).max(1024));
+            self.unit_blocks.shrink_to(instances.len().div_ceil(UNIT_BLOCK).saturating_mul(2).max(16));
         }
-        self.units = u;
         out
     }
+}
+
+fn cull_into_slots(
+    runs_slot: &mut Option<std::sync::Arc<Runs>>, spare: &mut Runs, fallback: &mut Option<std::sync::Arc<Runs>>,
+    instances: &[Instance], units: &[(std::ops::Range<u32>, [i32; 4])], rects: &[[i32; 4]], always: &[u32],
+) -> (std::sync::Arc<Runs>, bool) {
+    let mut arc = [runs_slot, fallback]
+        .into_iter()
+        .find_map(|slot| { let mut a = slot.take()?; std::sync::Arc::get_mut(&mut a).is_some().then_some(a) })
+        .unwrap_or_else(|| std::sync::Arc::new(Vec::new()));
+    let layers = if let Some(runs) = std::sync::Arc::get_mut(&mut arc) {
+        cull_runs_into(instances, units, rects, always, runs, spare)
+    } else {
+        let mut runs = Vec::with_capacity(rects.len());
+        let layers = cull_runs_into(instances, units, rects, always, &mut runs, spare);
+        arc = std::sync::Arc::new(runs);
+        layers
+    };
+    (arc, layers)
+}
+
+/// 128-bit digest of the `Instance` fields affecting `units_into` (`rect`, `params`, `uv`, `clip`,
+/// plus `fill` and `border` on actual `Kind::Layer` markers). Four independent `u64` lanes avoid
+/// serial loop-carried dependencies and are folded once at block end; colour, radii, or fade edits
+/// on ordinary instances (even inside a layer block) leave the digest unchanged.
+fn hash_block_geom(block: &[Instance], has_layer: bool) -> [u64; 2] {
+    const K: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xBF58_476D_1CE4_E5B9, 0x94D0_49BB_1331_11EB, 0xA076_1D64_78BD_642F];
+    let mix = |mut x: u64, k: u64| { x = x.wrapping_mul(k); x ^ (x >> 31) };
+    let lane = |h: &mut u64, q: [f32; 4], k: u64| {
+        let a = u64::from(q[0].to_bits()) | (u64::from(q[1].to_bits()) << 32);
+        let b = u64::from(q[2].to_bits()) | (u64::from(q[3].to_bits()) << 32);
+        *h = (*h ^ a).wrapping_mul(k).rotate_left(27).wrapping_add(b);
+    };
+    let len = block.len() as u64;
+    let (mut h0, mut h1) = (len.wrapping_mul(K[0]) ^ 0x243F_6A88_85A3_08D3, len.wrapping_mul(K[1]) ^ 0x1319_8A2E_0370_7344);
+    let (mut h2, mut h3) = (len.wrapping_mul(K[2]) ^ 0xA409_3822_299F_31D0, len.wrapping_mul(K[3]) ^ 0x082E_FA98_EC4E_6C89);
+    for inst in block {
+        lane(&mut h0, inst.rect, K[0]);
+        lane(&mut h1, inst.params, K[1]);
+        lane(&mut h2, inst.uv, K[2]);
+        lane(&mut h3, inst.clip, K[3]);
+        if has_layer && inst.kind() == Some(Kind::Layer) {
+            lane(&mut h0, inst.fill, K[2]);
+            lane(&mut h1, inst.border, K[3]);
+        }
+    }
+    let a = mix(h0 ^ h2.rotate_left(17), K[0]) ^ mix(h1.rotate_left(29) ^ h3, K[1]);
+    let b = mix(h1 ^ h3.rotate_left(23), K[2]) ^ mix(h2.rotate_left(31) ^ h0, K[3]);
+    [mix(a ^ b.rotate_left(29), K[2]), mix(b ^ a.rotate_left(33), K[3])]
+}
+
+#[inline]
+fn single_unit_bounds(inst: &Instance, w: i32, h: i32) -> [i32; 4] {
+    match inst.kind() {
+        Some(Kind::Effect | Kind::BackdropBlur) => effect_pixel_bounds(inst, w, h),
+        Some(Kind::LayerEnd) => [0; 4],
+        _ => inst.pixel_bounds(w, h),
+    }
+}
+
+fn layer_scope_bounds(instances: &[Instance], start: usize, end: usize, w: i32, h: i32) -> [i32; 4] {
+    let mut b = [0; 4];
+    for inst in &instances[start..end] {
+        if inst.kind() != Some(Kind::LayerEnd) { b = rect_union(b, single_unit_bounds(inst, w, h)); }
+    }
+    b
 }
 
 /// What a frame draws, in units: an instance, or a layer's whole scope (its own bounds and all it
