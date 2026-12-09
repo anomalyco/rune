@@ -38,16 +38,18 @@
 //! `multi_draw_indexed_indirect`, and `INDIRECT_FIRST_INSTANCE` on `Apple3+` / `Mac2` /
 //! `Metal3`), recorded/replayed render bundles (`bundle`), and Tier 2 argument-buffer binding
 //! arrays (`arg_buffer`: `TEXTURE_BINDING_ARRAY`, `BUFFER_BINDING_ARRAY`,
-//! `STORAGE_RESOURCE_BINDING_ARRAY`, non-uniform indexing, and `PARTIALLY_BOUND_BINDING_ARRAY`)
-//! are supported. GPU-driven count indirect draws (`MULTI_DRAW_INDIRECT_COUNT`), uniform buffer
-//! non-uniform indexing (`UNIFORM_BUFFER_BINDING_ARRAYS`), acceleration structure binding arrays
-//! (all also unadvertised in `wgpu-hal` on Metal), pipeline statistics queries, mesh shaders, and
-//! ray tracing are not implemented. A command using
+//! `STORAGE_RESOURCE_BINDING_ARRAY`, non-uniform indexing, and `PARTIALLY_BOUND_BINDING_ARRAY`),
+//! and hardware ray queries (`ray_query`: `EXPERIMENTAL_RAY_QUERY`, BLAS/TLAS triangle and AABB
+//! builds, refits, asynchronous BLAS compaction, render and compute `AccelerationStructure`
+//! bindings, with `MTLResidencySet` on macOS 15+ and `useResource` fallback on macOS 13–14) are
+//! supported. GPU-driven count indirect draws (`MULTI_DRAW_INDIRECT_COUNT`), uniform buffer
+//! non-uniform indexing (`UNIFORM_BUFFER_BINDING_ARRAYS`), acceleration structure binding arrays,
+//! ray-tracing pipelines, ray-hit vertex return (all also unadvertised in `wgpu-hal` on Metal),
+//! pipeline statistics queries, and mesh shaders are not implemented. A command using
 //! an unsupported operation is skipped and reported as a validation error naming the way back to
 //! wgpu (`unsupported_call!`), as wgpu reports errors: to the innermost error scope, else
 //! `Device::on_uncaptured_error`'s handler, else as a panic. A call that must return an object
-//! this backend can't make (a mesh pipeline, a ray-tracing acceleration structure) panics naming
-//! it (`unsupported!`).
+//! this backend can't make (a mesh pipeline) panics naming it (`unsupported!`).
 
 mod arg_buffer;
 #[doc(hidden)]
@@ -97,6 +99,9 @@ mod pipeline;
 mod query;
 #[cfg(all(test, target_os = "macos"))]
 mod query_tests;
+mod ray_query;
+#[cfg(all(test, target_os = "macos"))]
+mod ray_query_tests;
 mod resource;
 mod shader;
 #[cfg(test)]
@@ -398,6 +403,7 @@ fn limits(device: &ProtocolObject<dyn MTLDevice>, caps: crate::features::MetalCa
     let threads = device.maxThreadsPerThreadgroup();
     let apple4 = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple4);
     let apple7 = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7);
+    let rq = crate::ray_query::adapter_limits(caps);
     wgpu::Limits {
         max_texture_dimension_1d: 16384, max_texture_dimension_2d: 16384, max_texture_array_layers: 2048,
         max_color_attachments: crate::features::max_color_attachments(caps),
@@ -405,6 +411,11 @@ fn limits(device: &ProtocolObject<dyn MTLDevice>, caps: crate::features::MetalCa
         max_immediate_size: MAX_IMMEDIATE_SIZE,
         max_binding_array_elements_per_shader_stage: crate::binding_array::max_elements_per_shader_stage(apple4, caps),
         max_binding_array_sampler_elements_per_shader_stage: crate::binding_array::max_sampler_elements_per_shader_stage(apple7, caps),
+        max_blas_primitive_count: rq.max_blas_primitive_count,
+        max_blas_geometry_count: rq.max_blas_geometry_count,
+        max_tlas_instance_count: rq.max_tlas_instance_count,
+        max_acceleration_structures_per_shader_stage: rq.max_acceleration_structures_per_shader_stage,
+        max_buffers_and_acceleration_structures_per_shader_stage: crate::ray_query::MAX_BUFFERS_AND_ACCELERATION_STRUCTURES_PER_SHADER_STAGE,
         max_buffer_size: buffer, max_storage_buffer_binding_size: storage, max_uniform_buffer_binding_size: buffer,
         max_compute_workgroup_storage_size: device.maxThreadgroupMemoryLength() as u32,
         max_compute_invocations_per_workgroup: threads.width as u32,

@@ -41,6 +41,8 @@ pub(super) struct Rec {
     pub(super) drawable: bool,
     /// Events set once the buffer's work finished (`super::signal_event_on_finish`).
     signals: Vec<(Obj<dyn MTLEvent>, u64)>,
+    /// Deduplicated BLAS allocations referenced indirectly by TLAS builds/passes on macOS 15+.
+    rt_dependencies: Vec<Arc<super::ray_query::BlasRaw>>,
     /// Set when `poison` recorded the first device loss so callers dispatch outside `Rec`.
     dispatch_lost: bool,
     #[cfg(debug_assertions)]
@@ -112,6 +114,7 @@ impl Rec {
         self.keep.clear();
         self.drawable = false;
         self.signals.clear();
+        self.rt_dependencies.clear();
         let mut st = self.shared.state.lock();
         if self.shared.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, message.to_owned()) {
             self.dispatch_lost = true;
@@ -176,6 +179,14 @@ impl Rec {
 
     fn keep(&mut self, items: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>) { self.keep.extend(items); }
 
+    pub(super) fn add_rt_dependencies(&mut self, deps: &[Arc<super::ray_query::BlasRaw>]) {
+        for dep in deps {
+            if !self.rt_dependencies.iter().any(|existing| Arc::ptr_eq(existing, dep)) {
+                self.rt_dependencies.push(dep.clone());
+            }
+        }
+    }
+
     pub(super) fn shared(&self) -> &Shared { &self.shared }
 
     pub(super) fn shared_arc(&self) -> Arc<Shared> { self.shared.clone() }
@@ -202,6 +213,7 @@ impl MetalEncoder {
                 keep,
                 drawable: false,
                 signals: Vec::new(),
+                rt_dependencies: Vec::new(),
                 dispatch_lost: false,
                 #[cfg(debug_assertions)]
                 label: label.map(Box::from),
@@ -671,6 +683,12 @@ impl CommandEncoderInterface for MetalEncoder {
                 return None;
             }
             std::mem::take(&mut rec.open).close().map(|cb| {
+                if !rec.rt_dependencies.is_empty() && rec.shared.use_residency_set() {
+                    let mut deps = std::mem::take(&mut rec.rt_dependencies);
+                    super::ray_query::attach_residency_set(&rec.shared, &cb, &mut deps, &mut rec.keep);
+                } else {
+                    rec.rt_dependencies.clear();
+                }
                 for (event, value) in signals {
                     cb.encodeSignalEvent_value(&event, value);
                     rec.keep([Arc::new(KeptEvent(event)) as _]);
@@ -721,11 +739,11 @@ impl CommandEncoderInterface for MetalEncoder {
             rec.keep([set as _, dst as _]);
         });
     }
-    fn mark_acceleration_structures_built<'a>(&self, _: &mut dyn Iterator<Item = &'a wgpu::Blas>, _: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
-        super::unsupported_call!(self.rec.lock().shared_arc(), "ray tracing")
+    fn mark_acceleration_structures_built<'a>(&self, blas: &mut dyn Iterator<Item = &'a wgpu::Blas>, tlas: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
+        super::ray_query::mark_built(self, blas, tlas);
     }
-    fn build_acceleration_structures<'a>(&self, _: &mut dyn Iterator<Item = &'a wgpu::BlasBuildEntry<'a>>, _: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
-        super::unsupported_call!(self.rec.lock().shared_arc(), "ray tracing")
+    fn build_acceleration_structures<'a>(&self, blas: &mut dyn Iterator<Item = &'a wgpu::BlasBuildEntry<'a>>, tlas: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
+        super::ray_query::encode_build(self, blas, tlas);
     }
     fn transition_resources<'a>(&mut self, _: &mut dyn Iterator<Item = wgpu::wgt::BufferTransition<&'a DispatchBuffer>>,
         _: &mut dyn Iterator<Item = wgpu::wgt::TextureTransition<&'a DispatchTexture>>) {}

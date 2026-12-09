@@ -41,6 +41,8 @@ pub mod present_policy;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod query_check;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod ray_query;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod surface_hdr;

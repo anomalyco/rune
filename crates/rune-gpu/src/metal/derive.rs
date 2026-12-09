@@ -25,6 +25,7 @@ pub(super) fn layout(
     uses: &[Use<'_>],
     device_features: wgpu::Features,
     device_limits: crate::binding_array::BindingArrayLimits,
+    ray_query_limits: crate::ray_query::RayQueryLimits,
 ) -> Result<Arc<LayoutRaw>, String> {
     let mut groups: BTreeMap<u32, BTreeMap<u32, wgpu::BindGroupLayoutEntry>> = BTreeMap::new();
     let mut immediates = 0;
@@ -95,6 +96,11 @@ pub(super) fn layout(
     crate::binding_array::validate_pipeline_layout_entries(
         group_entries.iter().map(Vec::as_slice),
         device_limits,
+        "derived pipeline layout",
+    )?;
+    crate::ray_query::validate_pipeline_layout_as_counts(
+        group_entries.iter().map(Vec::as_slice),
+        ray_query_limits,
         "derived pipeline layout",
     )?;
     let layouts: Vec<BindGroupLayout> = group_entries
@@ -197,6 +203,10 @@ fn binding_type(
                     wgpu::BindingType::ExternalTexture
                 }
             }
+        }
+        naga::TypeInner::AccelerationStructure { vertex_return } => {
+            crate::ray_query::require_binding_features(device_features, vertex_return, "derived pipeline layout")?;
+            wgpu::BindingType::AccelerationStructure { vertex_return }
         }
         ref other => return Err(super::unsupported_message(format_args!("a binding of type {other:?}"))),
     };

@@ -223,6 +223,16 @@ pub(super) fn compile(
                     shared.device_features,
                 )
                 .map_err(CompileError::Validation)?;
+                super::ray_query::validate_stage_ray_query(
+                    &module,
+                    &info,
+                    &ir.source,
+                    &name,
+                    ep_index,
+                    layout,
+                    shared.device_features,
+                )
+                .map_err(CompileError::Validation)?;
             }
             let start = shared.msl_lang();
             let ((library, msl), used) = crate::msl_version::compile_with_fallback(start, |lang| {
