@@ -437,6 +437,32 @@ impl SubclassingAdapter {
         let mut state = self.associated.ivars().state.borrow_mut();
         state.adapter.update_view_focus_state(is_focused)
     }
+
+    // Rune (vendor/accesskit_macos.patch): transition Inactive -> Placeholder on
+    // host-initiated activation (e.g. NSApplication AXManualAccessibility /
+    // AXEnhancedUserInterface) so the next update_if_active populates the tree
+    // without waiting for an NSView accessibility query.
+    pub fn activate_placeholder(&mut self) -> bool {
+        let Ok(mut state) = self.associated.ivars().state.try_borrow_mut() else {
+            return false;
+        };
+        state.adapter.activate_placeholder()
+    }
+
+    // Rune (vendor/accesskit_macos.patch): reset Placeholder/Active -> Inactive
+    // when all assistive clients deactivate, dropping the old Context outside the
+    // RefCell borrow so synchronous destruction notifications never re-enter it.
+    pub fn deactivate(&mut self) -> bool {
+        let dropped = {
+            let Ok(mut state) = self.associated.ivars().state.try_borrow_mut() else {
+                return false;
+            };
+            state.adapter.take_active_state()
+        };
+        let was_active = dropped.is_some();
+        drop(dropped);
+        was_active
+    }
 }
 
 impl Drop for SubclassingAdapter {

@@ -75,6 +75,7 @@ impl ActionHandler for PlaceholderActionHandler {
 #[derive(Debug)]
 pub struct Adapter {
     state: State,
+    is_view_focused: bool,
 }
 
 impl Adapter {
@@ -100,7 +101,10 @@ impl Adapter {
             action_handler: Rc::new(ActionHandlerWrapper::new(action_handler)),
             mtm,
         };
-        Self { state }
+        Self {
+            state,
+            is_view_focused,
+        }
     }
 
     /// If and only if the tree has been initialized, call the provided function
@@ -149,6 +153,7 @@ impl Adapter {
     /// If a [`QueuedEvents`] instance is returned, the caller must call
     /// [`QueuedEvents::raise`] on it.
     pub fn update_view_focus_state(&mut self, is_focused: bool) -> Option<QueuedEvents> {
+        self.is_view_focused = is_focused;
         match &mut self.state {
             State::Inactive {
                 is_view_focused, ..
@@ -171,6 +176,92 @@ impl Adapter {
         }
     }
 
+    fn make_placeholder_context(view: WeakId<NSView>, mtm: MainThreadMarker) -> Rc<Context> {
+        let placeholder_update = TreeUpdate {
+            nodes: vec![(PLACEHOLDER_ROOT_ID, Node::new(Role::Window))],
+            tree: Some(TreeInfo::new(PLACEHOLDER_ROOT_ID)),
+            tree_id: TreeId::ROOT,
+            focus: PLACEHOLDER_ROOT_ID,
+        };
+        let placeholder_tree = Tree::new(placeholder_update, false);
+        Context::new(
+            view,
+            placeholder_tree,
+            Rc::new(ActionHandlerWrapper::new(PlaceholderActionHandler {})),
+            mtm,
+        )
+    }
+
+    // Rune (vendor/accesskit_macos.patch): transition Inactive -> Placeholder on
+    // host-initiated activation (e.g. NSApplication AXManualAccessibility /
+    // AXEnhancedUserInterface) without re-invoking ActivationHandler, so the
+    // very next update_if_active populates the active tree.
+    pub fn activate_placeholder(&mut self) -> bool {
+        let (placeholder_context, is_view_focused, action_handler) = match &self.state {
+            State::Inactive {
+                view,
+                is_view_focused,
+                action_handler,
+                mtm,
+            } => (
+                Self::make_placeholder_context(view.clone(), *mtm),
+                *is_view_focused,
+                Rc::clone(action_handler),
+            ),
+            State::Placeholder { .. } | State::Active(_) => return false,
+        };
+        self.state = State::Placeholder {
+            placeholder_context,
+            is_view_focused,
+            action_handler,
+        };
+        true
+    }
+
+    // Rune (vendor/accesskit_macos.patch): reset Placeholder/Active -> Inactive
+    // and return the old Context so callers holding a RefCell borrow can drop it
+    // after releasing the borrow (Context::drop posts NSAccessibilityUIElementDestroyedNotification).
+    pub(crate) fn take_active_state(&mut self) -> Option<Rc<Context>> {
+        let (view, action_handler, mtm) = match &self.state {
+            State::Inactive { .. } => return None,
+            State::Placeholder {
+                placeholder_context,
+                action_handler,
+                ..
+            } => (
+                placeholder_context.view.clone(),
+                Rc::clone(action_handler),
+                placeholder_context.mtm,
+            ),
+            State::Active(context) => (
+                context.view.clone(),
+                Rc::clone(&context.action_handler),
+                context.mtm,
+            ),
+        };
+        let prev = std::mem::replace(
+            &mut self.state,
+            State::Inactive {
+                view,
+                is_view_focused: self.is_view_focused,
+                action_handler,
+                mtm,
+            },
+        );
+        match prev {
+            State::Active(context) => Some(context),
+            State::Placeholder {
+                placeholder_context,
+                ..
+            } => Some(placeholder_context),
+            State::Inactive { .. } => None,
+        }
+    }
+
+    pub fn deactivate(&mut self) -> bool {
+        self.take_active_state().is_some()
+    }
+
     fn get_or_init_context<H: ActivationHandler + ?Sized>(
         &mut self,
         activation_handler: &mut H,
@@ -190,19 +281,7 @@ impl Adapter {
                     result
                 }
                 None => {
-                    let placeholder_update = TreeUpdate {
-                        nodes: vec![(PLACEHOLDER_ROOT_ID, Node::new(Role::Window))],
-                        tree: Some(TreeInfo::new(PLACEHOLDER_ROOT_ID)),
-                        tree_id: TreeId::ROOT,
-                        focus: PLACEHOLDER_ROOT_ID,
-                    };
-                    let placeholder_tree = Tree::new(placeholder_update, false);
-                    let placeholder_context = Context::new(
-                        view.clone(),
-                        placeholder_tree,
-                        Rc::new(ActionHandlerWrapper::new(PlaceholderActionHandler {})),
-                        *mtm,
-                    );
+                    let placeholder_context = Self::make_placeholder_context(view.clone(), *mtm);
                     let result = Rc::clone(&placeholder_context);
                     self.state = State::Placeholder {
                         placeholder_context,
