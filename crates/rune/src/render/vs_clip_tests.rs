@@ -380,7 +380,7 @@ fn gpu_vs_clip_matches_cpu_and_unclipped_across_cards_shadows_images_glyphs_and_
                 Instance::end_layer(),
             ]
         };
-        let render = |insts: &[Instance]| {
+        let mut render = |insts: &[Instance]| {
             renderer.prepare(device, queue, &mut text.atlas, insts, (w, h));
             let mut enc = device.create_command_encoder(&Default::default());
             renderer.draw(&mut enc, &target.view, clear);
