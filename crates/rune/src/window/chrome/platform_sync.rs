@@ -32,6 +32,9 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
         if !skip_help {
             l.native.help.sync(&l.window, rt.help_regions(), rt.zoom());
         }
+        if let Some(cmd) = rt.take_native_view_focus_command() {
+            l.native.native_views.schedule_focus(cmd);
+        }
     }
     // The process has one menu theme: the active window's, so its window menu matches it.
     #[cfg(target_os = "windows")]

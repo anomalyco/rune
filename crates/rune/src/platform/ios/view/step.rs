@@ -452,12 +452,19 @@ unsafe fn run_event(
                         pacing::current_media_time(),
                         target_timestamp,
                     );
+                    let nv_events = inner.native_views.take_focus_events();
+                    if !nv_events.is_empty() {
+                        let _ = inner.app.apply_native_view_focus_events(nv_events);
+                    }
                     if let Some(frame) = inner.app.frame_at(paced.target) {
                         let haptics = inner.app.take_haptics();
                         // SAFETY: `view` is a live `RuneView` on UIKit's main thread.
                         unsafe { inner.haptics.flush(view, haptics, frame.drew) };
                         let (nv_draws, nv_scale) = inner.app.native_view_draws();
                         inner.native_views.sync(view, nv_draws, nv_scale);
+                        if let Some(cmd) = inner.app.take_native_view_focus_command() {
+                            inner.native_views.schedule_focus(view, cmd);
+                        }
                         #[cfg(feature = "accessibility")]
                         if let Some((rt, _)) = inner.app.runtime_core_mut() {
                             // SAFETY: `view` is a live `RuneView` on the main thread.

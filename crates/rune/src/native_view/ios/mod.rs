@@ -7,11 +7,13 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::Cell;
+mod focus;
+
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
 use objc2::rc::Retained;
@@ -20,9 +22,14 @@ use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use winit::raw_window_handle::{HandleError, RawWindowHandle, UiKitWindowHandle, WindowHandle};
 
+use super::focus::{FocusDir, FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::{
     AppliedState, NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices,
     shown_matches_draws,
+};
+use self::focus::{
+    IosDispatch, container_presses_began, enter_ios_container, has_first_responder_descendant,
+    register_container, unregister_container,
 };
 
 /// `UIViewAutoresizingFlexibleWidth (1 << 1) | UIViewAutoresizingFlexibleHeight (1 << 4)`.
@@ -203,6 +210,11 @@ fn container_class() -> Option<&'static AnyClass> {
                 sel!(didAddSubview:),
                 container_did_add_subview as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
             );
+            builder.add_method(
+                sel!(pressesBegan:withEvent:),
+                container_presses_began
+                    as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+            );
         }
     })
 }
@@ -211,15 +223,17 @@ pub(crate) struct Backend {
     alive: Cell<bool>,
     clip: Option<Retained<AnyObject>>,
     container: Option<Retained<AnyObject>>,
+    inbox: Rc<RefCell<Option<Weak<FocusInbox>>>>,
 }
 
 impl Backend {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(id: NativeViewId) -> Self {
+        let inbox = Rc::new(RefCell::new(None));
         if MainThreadMarker::new().is_none() {
-            return Self { alive: Cell::new(false), clip: None, container: None };
+            return Self { alive: Cell::new(false), clip: None, container: None, inbox };
         }
         let (Some(clip_cls), Some(cont_cls)) = (clip_class(), container_class()) else {
-            return Self { alive: Cell::new(false), clip: None, container: None };
+            return Self { alive: Cell::new(false), clip: None, container: None, inbox };
         };
         let zero = cg_rect([0.0; 4]);
         // SAFETY: main-thread `UIView` allocation and initialization (`+1` owned `Retained`).
@@ -231,7 +245,7 @@ impl Backend {
             let (Some(clip), Some(container)) =
                 (Retained::from_raw(clip_raw), Retained::from_raw(cont_raw))
             else {
-                return Self { alive: Cell::new(false), clip: None, container: None };
+                return Self { alive: Cell::new(false), clip: None, container: None, inbox };
             };
             let _: () = msg_send![&*clip, setClipsToBounds: true];
             let _: () = msg_send![&*clip, setHidden: true];
@@ -240,7 +254,34 @@ impl Backend {
             let _: () = msg_send![&*clip, addSubview: &*container];
             (clip, container)
         };
-        Self { alive: Cell::new(true), clip: Some(pair.0), container: Some(pair.1) }
+        register_container(Retained::as_ptr(&pair.1) as usize, id, Rc::clone(&inbox));
+        Self { alive: Cell::new(true), clip: Some(pair.0), container: Some(pair.1), inbox }
+    }
+
+    fn set_inbox(&self, inbox: Weak<FocusInbox>) {
+        *self.inbox.borrow_mut() = Some(inbox);
+    }
+
+    pub(super) fn clip_clone(&self) -> Option<Retained<AnyObject>> {
+        self.clip.clone()
+    }
+
+    pub(super) fn enter(&self, dir: FocusDir) -> bool {
+        if !self.is_backed() || !self.in_window() {
+            return false;
+        }
+        let (Some(clip), Some(container)) = (self.clip.as_ref(), self.container.as_ref()) else {
+            return false;
+        };
+        // SAFETY: main-thread UIKit `becomeFirstResponder` on live retained views.
+        unsafe { enter_ios_container(clip, container, dir) }
+    }
+
+    fn holds_first_responder(&self) -> bool {
+        self.clip.as_ref().is_some_and(|c| {
+            // SAFETY: main-thread `isFirstResponder` DFS on live retained `clip`.
+            unsafe { has_first_responder_descendant(c) }
+        })
     }
 
     #[inline]
@@ -342,15 +383,18 @@ impl Backend {
         }
     }
 
-    fn hide_if_in_host(&self, host: &AnyObject) {
+    fn hide_if_in_host(&self, host: &AnyObject) -> bool {
         if let Some(clip) = self.clip.as_ref()
             && self.is_in_host(host)
         {
+            let had = self.holds_first_responder();
             // SAFETY: main-thread hide of our live wrapper still inside `host`.
             unsafe {
                 let _: () = msg_send![&**clip, setHidden: true];
             }
+            return had;
         }
+        false
     }
 
     fn detach_if_in_host(&self, host: &AnyObject) {
@@ -368,6 +412,10 @@ impl Backend {
 impl Drop for Backend {
     fn drop(&mut self) {
         self.alive.set(false);
+        *self.inbox.borrow_mut() = None;
+        if let Some(container) = self.container.as_ref() {
+            unregister_container(Retained::as_ptr(container) as usize);
+        }
         if MainThreadMarker::new().is_some()
             && let Some(clip) = self.clip.as_ref()
         {
@@ -388,14 +436,42 @@ struct Tracked {
 }
 
 /// Per-`RuneView` iOS coordinator for hosted [`El::native_view`](crate::El::native_view) views.
-#[derive(Default)]
 pub(crate) struct NativeViews {
     host: Option<Retained<AnyObject>>,
     tracked: Vec<Tracked>,
     shown: Vec<AppliedState>,
+    inbox: Rc<FocusInbox>,
+    dispatch: Rc<IosDispatch>,
+}
+
+impl Default for NativeViews {
+    fn default() -> Self {
+        let inbox = Rc::new(FocusInbox::default());
+        let dispatch = IosDispatch::new(Rc::clone(&inbox));
+        Self { host: None, tracked: Vec::new(), shown: Vec::new(), inbox, dispatch }
+    }
 }
 
 impl NativeViews {
+    /// Installs the wake callback invoked when a hosted view reports a focus event.
+    pub(crate) fn set_wake(&self, wake: Rc<dyn Fn()>) {
+        self.inbox.set_wake(Some(wake));
+    }
+
+    /// Queues a deferred UIKit first-responder transition onto the main dispatch queue so
+    /// synchronous `becomeFirstResponder` callbacks never double-borrow `ViewCell`.
+    pub(crate) fn schedule_focus(&self, parent: &AnyObject, cmd: ResponderCommand) {
+        // SAFETY: retains live `RuneView` on the main thread.
+        *self.dispatch.parent.borrow_mut() =
+            unsafe { Retained::retain((parent as *const AnyObject).cast_mut()) };
+        self.dispatch.schedule(cmd);
+    }
+
+    /// Drains all inbound focus events emitted by hosted iOS views.
+    pub(crate) fn take_focus_events(&self) -> Vec<PlatformFocusEvent> {
+        self.inbox.take_all()
+    }
+
     /// Synchronizes hosted `UIView` containers inside `parent` (`RuneView`) using an
     /// action-disabled `CATransaction` so frames track layout without implicit UIKit animation.
     pub(crate) fn sync(&mut self, parent: &AnyObject, draws: &[NativeViewDraw], scale: f32) {
@@ -415,14 +491,21 @@ impl NativeViews {
         }
         let mut tx = Transaction::begin();
         if draws.is_empty() {
+            let mut reclaim = false;
             if let Some(host) = self.host.as_deref() {
                 for entry in &mut self.tracked {
                     if entry.applied.take().is_some()
                         && let Some(inner) = entry.weak.upgrade()
+                        && inner.backend.hide_if_in_host(host)
                     {
-                        inner.backend.hide_if_in_host(host);
+                        reclaim = true;
                     }
                 }
+            }
+            *self.dispatch.slots.borrow_mut() =
+                self.tracked.iter().map(|t| (t.id, t.weak.clone())).collect();
+            if reclaim && !self.dispatch.has_pending_enter() {
+                self.schedule_focus(parent, ResponderCommand::Reclaim { view: None });
             }
             self.shown.clear();
             tx.commit();
@@ -465,19 +548,39 @@ impl NativeViews {
                 });
                 None
             };
+            let went_inert = prev.is_some_and(|p| p.hit_enabled)
+                && !state.hit_enabled
+                && inner.backend.holds_first_responder();
+            let weak_inbox = Rc::downgrade(&self.inbox);
+            *inner.inbox.borrow_mut() = Some(weak_inbox.clone());
+            inner.backend.set_inbox(weak_inbox);
             inner.backend.apply_state(prev, state);
+            if went_inert && !self.dispatch.has_pending_enter() {
+                self.schedule_focus(parent, ResponderCommand::Reclaim { view: Some(draw.view_id) });
+            }
             visible_clips.push(Retained::as_ptr(clip).cast_mut());
             seen_ids.push(draw.view_id);
             next_shown.push(state);
         }
 
+        let mut reclaim = false;
         for entry in &mut self.tracked {
             if !seen_ids.contains(&entry.id)
                 && entry.applied.take().is_some()
                 && let Some(inner) = entry.weak.upgrade()
+                && inner.backend.hide_if_in_host(&host)
             {
-                inner.backend.hide_if_in_host(&host);
+                reclaim = true;
             }
+        }
+        *self.dispatch.slots.borrow_mut() =
+            self.tracked.iter().map(|t| (t.id, t.weak.clone())).collect();
+        *self.dispatch.host.borrow_mut() = Some(Retained::clone(&host));
+        // SAFETY: retains live `RuneView` on the main thread.
+        *self.dispatch.parent.borrow_mut() =
+            unsafe { Retained::retain((parent as *const AnyObject).cast_mut()) };
+        if reclaim && !self.dispatch.has_pending_enter() {
+            self.schedule_focus(parent, ResponderCommand::Reclaim { view: None });
         }
 
         if visible_clips.len() > 1 && !subview_order_matches(&host, &visible_clips) {
@@ -511,6 +614,7 @@ impl NativeViews {
         } else {
             self.tracked.clear();
         }
+        self.dispatch.clear();
         self.shown.clear();
     }
 

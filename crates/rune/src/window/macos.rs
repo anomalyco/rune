@@ -246,7 +246,12 @@ mod live {
                 native::Prime::Steady
             };
             let materials = crate::system_material::macos::Materials::new();
-            let native_views = crate::native_view::macos::NativeViews::new(materials.present_flag());
+            let native_views = {
+                let nv = crate::native_view::macos::NativeViews::new(materials.present_flag());
+                let handle = self.native_handle.clone();
+                nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
+                nv
+            };
             let native = Native {
                 // CPU windows pace animations with timer backoff rather than CVDisplayLink.
                 pacing: None,
