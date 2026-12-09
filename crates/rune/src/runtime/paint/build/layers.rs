@@ -378,7 +378,11 @@ impl RuntimeCore {
             } else {
                 let est_w = (est_bounds[2] - est_bounds[0]).ceil();
                 let est_h = (est_bounds[3] - est_bounds[1]).ceil();
-                if est_w <= crate::render::MAX_CACHE_DIM as f32 && est_h <= crate::render::MAX_CACHE_DIM as f32 {
+                let fits_mono = est_w <= crate::render::MAX_CACHE_DIM as f32 && est_h <= crate::render::MAX_CACHE_DIM as f32;
+                let fits_tiled = !fits_mono && !self.host.renderer_kind.is_cpu() && node_turn.is_none()
+                    && p.blur == 0.0 && !dissolve
+                    && crate::render::can_tile_cache_bounds(est_bounds);
+                if fits_mono || fits_tiled {
                     open_cache = true;
                 }
             }
@@ -642,10 +646,27 @@ impl RuntimeCore {
                     }
                     h.finish()
                 };
+                let outer_vis = [
+                    (hit_clip[0] - m).max(vp[0] - m).floor(),
+                    (hit_clip[1] - m).max(vp[1] - m).floor(),
+                    (hit_clip[2] + m).min(vp[2] + m).ceil(),
+                    (hit_clip[3] + m).min(vp[3] + m).ceil(),
+                ];
                 let (scale, pass, frame) =
                     if let Some(entry) = self.paint.node_caches.get(&node_id) {
-                        let is_resident = self.text.atlas.resident_caches.get(&node_id.0) == Some(&entry.signature);
-                        let allow_scale_elide = !entry.has_screen_units && !screen_units.any();
+                        let est_edges = [
+                            (r[0] + entry.rel_bounds[0]).floor(),
+                            (r[1] + entry.rel_bounds[1]).floor(),
+                            (r[0] + entry.rel_bounds[2]).ceil(),
+                            (r[1] + entry.rel_bounds[3]).ceil(),
+                        ];
+                        let oversized = (est_edges[2] - est_edges[0]) > crate::render::MAX_CACHE_DIM as f32
+                            || (est_edges[3] - est_edges[1]) > crate::render::MAX_CACHE_DIM as f32;
+                        let is_tiled = oversized || self.text.atlas.resident_cache_tiles.contains_key(&node_id.0);
+                        let is_resident = self.text.atlas.resident_caches.get(&node_id.0) == Some(&entry.signature)
+                            && (!is_tiled || crate::render::tiled_cache_resident(
+                                &self.text.atlas.resident_cache_tiles, node_id.0, entry.signature, est_edges, outer_vis));
+                        let allow_scale_elide = !is_tiled && !entry.has_screen_units && !screen_units.any();
                         entry.open(eff_scale, s, self.settled, now, self.commit.commit_gen(), is_resident,
                             scale_motion, allow_scale_elide, paint_hash, || self.paint.cache_check_scratch[i], glyph_count)
                     } else {
@@ -662,6 +683,8 @@ impl RuntimeCore {
                     origin: [r[0], r[1]],
                     size: [w, h],
                     outer_clip: hit_clip,
+                    outer_vis,
+                    allow_tiled: !self.host.renderer_kind.is_cpu(),
                     vp,
                     outer_turn: node_turn.copied(),
                     cur_scale: eff_scale,

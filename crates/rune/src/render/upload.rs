@@ -545,6 +545,7 @@ impl Renderer {
             }
         }
         self.sync_resident_caches(&mut atlas.resident_caches);
+        self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
         self.prepare_backdrops(device, viewport);
         // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
         self.prepare_backdrop_blur(device, queue, instances, viewport);

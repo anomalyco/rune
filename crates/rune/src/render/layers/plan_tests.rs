@@ -412,7 +412,7 @@ fn finish(pools: &mut Old, plan: &[Layer], dispositions: &[Disposition], stamp: 
                 // The plan dropped a scratch the layer no longer wants (`Move::Unblur`).
                 if plan[index].blur > 0.0 { t.blur(plan[index].blur, [rect[2], rect[3]]); }
             }
-            Disposition::Skip | Disposition::Inline => {}
+            Disposition::Skip | Disposition::Inline | Disposition::Tiled { .. } => {}
         }
     }
 }

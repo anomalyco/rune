@@ -82,6 +82,7 @@ impl Atlas {
         shrink_map(&mut self.map, 64);
         shrink_map(&mut self.icons, 32);
         shrink_map(&mut self.resident_caches, 16);
+        shrink_map(&mut self.resident_cache_tiles, 8);
         let page_count = self.page_count();
         while self.fills.len() > page_count && self.fills.last().is_some_and(Vec::is_empty) {
             self.fills.pop();

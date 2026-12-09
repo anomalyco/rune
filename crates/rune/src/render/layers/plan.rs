@@ -69,13 +69,15 @@ pub(super) enum Disposition {
     /// Composited from the texture its cache kept, without drawing into it. `cache` is `None` when
     /// the budget only let this frame borrow the texture.
     Cached { rect: [f32; 4], cache: Option<(u64, u64)> },
+    /// Oversized `El::cache` backed by viewport-culled 512 px tiles in `Layers::tiled`.
+    Tiled { rect: [f32; 4] },
 }
 
 impl Disposition {
-    /// The place of the layer's target in the window, for the two that have one.
+    /// The place of the layer's target in the window, for the variants that cover one.
     pub(super) fn rect(self) -> [f32; 4] {
         match self {
-            Self::Render { rect, .. } | Self::Cached { rect, .. } => rect,
+            Self::Render { rect, .. } | Self::Cached { rect, .. } | Self::Tiled { rect } => rect,
             Self::Skip | Self::Inline => [0.0; 4],
         }
     }
@@ -237,7 +239,7 @@ pub(super) fn hide_unclosed(plan: &mut [Layer], open: &mut Vec<usize>, instances
 const BUCKET: u32 = 64;
 
 /// A target's texture size for `bounds`: whole 64-pixel buckets, beside the size it was asked for.
-fn bucket_of(bounds: [f32; 4]) -> ([u32; 2], u32, u32) {
+pub(super) fn bucket_of(bounds: [f32; 4]) -> ([u32; 2], u32, u32) {
     let (width, height) = (bounds[2] as u32, bounds[3] as u32);
     ([width.div_ceil(BUCKET) * BUCKET, height.div_ceil(BUCKET) * BUCKET], width, height)
 }
@@ -446,7 +448,7 @@ impl Planner {
             // A layer inside a cache that composites from its texture, or inside a transparent one,
             // draws nothing: what a cache kept comes from its texture.
             if layer.planned == Planned::Hidden || rect[2] == 0.0 || rect[3] == 0.0
-                || matches!(parent, Some(Disposition::Skip | Disposition::Cached { .. })) {
+                || matches!(parent, Some(Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. })) {
                 self.dispositions[index] = Disposition::Skip;
                 continue;
             }
@@ -523,7 +525,7 @@ impl Planner {
         // a later offscreen layer that needs it, or drops before the replacement is created.
         for (index, layer) in plan.iter().enumerate() {
             let bounds = match self.dispositions[index] {
-                Disposition::Cached { .. } => continue,
+                Disposition::Cached { .. } | Disposition::Tiled { .. } => continue,
                 Disposition::Skip | Disposition::Inline => {
                     self.park_slot(index, pools);
                     continue;

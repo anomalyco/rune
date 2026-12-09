@@ -251,6 +251,7 @@ pub struct Atlas {
     /// `(node_id, signature)` of `El::cache` targets currently resident in the GPU renderer.
     #[doc(hidden)]
     pub resident_caches: HashMap<u64, u64>,
+    #[doc(hidden)] pub resident_cache_tiles: HashMap<u64, (u64, u32, [u32; 2], Vec<u64>)>,
     /// Secondary and overflow shelf pages (`page >= 1` lives at `pages[page - 1]`).
     #[doc(hidden)]
     pub pages: Vec<AtlasPage>,
@@ -293,7 +294,7 @@ impl Atlas {
     /// texture, e.g. after the window's format changed).
     pub fn invalidate(&mut self) {
         self.resend_rows();
-        self.resident_caches.clear();
+        self.resident_caches.clear(); self.resident_cache_tiles.clear();
         self.outlines.invalidate();
     }
 
@@ -430,7 +431,7 @@ impl Atlas {
             data: Vec::new(),
             dirty: None,
             dirty_rect: None,
-            resident_caches: HashMap::new(),
+            resident_caches: HashMap::new(), resident_cache_tiles: HashMap::new(),
             pages: Vec::new(),
             resets: 0,
             rasterized: 0,
@@ -524,7 +525,7 @@ impl Atlas {
         self.data = Vec::new();
         self.dirty = None;
         self.dirty_rect = None;
-        self.resident_caches = HashMap::new();
+        self.resident_caches = HashMap::new(); self.resident_cache_tiles = HashMap::new();
         self.pages = Vec::new();
         self.clock += 1;
         self.resets += 1;
