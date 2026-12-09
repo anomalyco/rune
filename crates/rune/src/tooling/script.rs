@@ -437,6 +437,7 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
                 let dy = e["dy"].as_f64().unwrap_or(0.0) as f32;
                 out.push(Ev { t, kind: Kind::PointerMotion(dx, dy), pos: Pos::Rel(0.0, 0.0) });
             }
+            "pointer-leave" => out.push(Ev { t, kind: Kind::PointerLeave, pos: Pos::Rel(0.0, 0.0) }),
             "fling" => {
                 let v = |k: &str| e[k].as_f64().unwrap_or(0.0) as f32;
                 out.push(Ev { t, kind: Kind::Fling(v("vx"), v("v")), pos });

@@ -298,13 +298,16 @@ impl<T: Default> Default for Tracked<T> {
     }
 }
 
+/// Clones the value into a new cell, recording a read on `self`: the copy's writes don't touch the
+/// original's regions.
 impl<T: Clone> Clone for Tracked<T> {
-    /// A new cell holding a copy: the copy's writes don't touch the original's regions.
     fn clone(&self) -> Self {
-        Tracked::new(self.value.clone())
+        Tracked::new((**self).clone())
     }
 }
 
+/// Formats the value without recording a read, so debug logging never alters reactive
+/// subscriptions.
 impl<T: std::fmt::Debug> std::fmt::Debug for Tracked<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.value.fmt(f)
@@ -592,3 +595,7 @@ impl Drop for ReadScope {
 #[cfg(test)]
 #[path = "tracked_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tracked/clone_tests.rs"]
+mod clone_tests;

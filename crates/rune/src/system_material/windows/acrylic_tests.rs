@@ -20,6 +20,7 @@ fn base_inputs() -> MaterialInputs {
         mode: Mode::Synced,
         has_handover: true,
         composition_topmost: false,
+        has_native_views: false,
         effects: EffectsPolicy::ENABLED,
     }
 }

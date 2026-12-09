@@ -1,0 +1,1 @@
+- Input/Hover: replaced `O(H * depth)` full-window live-hit scans in `hover::within_tracked` and `hover::within_next` with an `O(1)` tracked check and an `O(depth)` ancestor walk backed by cached base hit membership (`HitGrids::present_hits`) and zero-allocation retained-layer hit checks (Fixes #5090).

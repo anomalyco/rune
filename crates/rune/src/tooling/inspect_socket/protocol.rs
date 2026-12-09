@@ -8,7 +8,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
     DEFAULT_WAIT_TIMEOUT_S, MAX_ALLOW_KEYS, MAX_CLOCK_ADVANCE_S, MAX_INPUT_EVENTS,
-    MAX_WAIT_TIMEOUT_S, PROTOCOL_MIN_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, transport_name,
+    MAX_WAIT_TIMEOUT_S, PROTOCOL_MIN_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, RUNE_BUILD_REV,
+    RUNE_PKG_VERSION, transport_name,
 };
 use crate::rewind::capture::{
     DEFAULT_CAPTURE_MAX_BYTES, MAX_DECODE_BYTES, MIN_CAPTURE_MAX_BYTES,
@@ -730,10 +731,13 @@ pub(crate) fn hello_result(
     windows: Vec<Value>,
     frame: u64,
 ) -> Value {
+    let rune_rev = (!RUNE_BUILD_REV.is_empty()).then_some(RUNE_BUILD_REV);
     json!({
         "protocol": PROTOCOL_NAME,
         "version": PROTOCOL_VERSION,
         "minVersion": PROTOCOL_MIN_VERSION,
+        "runeVersion": RUNE_PKG_VERSION,
+        "runeRev": rune_rev,
         "transport": transport_name(),
         "methods": SUPPORTED_METHODS,
         "defaultWindow": default_window,

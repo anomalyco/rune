@@ -1,0 +1,1 @@
+- Eliminated full-tree O(N) scans in `set_focus_entry` and `sync_requested_focus` by iterating `InputIndices::inputs` / pre-collected commit input indices and tracking `TreeState::has_hover_group` (#5093).

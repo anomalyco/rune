@@ -8,6 +8,10 @@
 //! builds Windfoil the first time text asks for outlines. A Windfoil that can't be built leaves
 //! the renderer Classic for good (`Unavailable`), and text falls back to its other rasterisers.
 
+mod pinned;
+
+pub(crate) use pinned::PinnedState;
+
 use super::instance::shader_consts;
 use super::*;
 use crate::machine::Effects;
@@ -627,95 +631,6 @@ impl Renderer {
         Ok(())
     }
 
-    /// Spawns background compilation of per-kind pinned pipelines (shipped DXBC on Windows;
-    /// `wgpu::PipelineCache`-backed WGSL on hardware Vulkan). General shader draws until ready.
-    #[allow(unsafe_code)]
-    pub(super) fn start_pinned(&mut self, device: &wgpu::Device) {
-        self.pinned = None;
-        self.pinned_building = None;
-        #[cfg(target_os = "windows")]
-        if matches!(self.uber, Uber::Windfoil { source: Source::Precompiled, .. }) && self.vertex_entry == "vs" {
-            let device_cache = super::pipelines::cache::for_device(device);
-            if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_pinned(self.format, true)) {
-                self.pinned = Some(cached);
-                return;
-            }
-            let (sent, done) = std::sync::mpsc::channel();
-            let (device, layout, format) = (device.clone(), self.layout.clone(), self.format);
-            let spawned = std::thread::Builder::new()
-                .name("rune-pinned-pipelines".into())
-                // A renderer dropped meanwhile has no receiver: nothing to tell.
-                .spawn(move || {
-                    // Below normal, as the CPU frame's helpers are: on a two-core machine a cold driver cache makes this a
-                    // 150 ms compile, which mustn't compete with the first input.
-                    // SAFETY: this thread's pseudo-handle.
-                    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL) };
-                    let pinned = make_pinned(&device, &layout, format);
-                    if !pinned.is_empty() && let Some(c) = &device_cache {
-                        c.put_pinned(format, true, pinned.clone());
-                    }
-                    sent.send(pinned).ok();
-                });
-            if spawned.is_ok() {
-                self.pinned_building = Some((format, done));
-                return;
-            }
-        }
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        if matches!(self.uber, Uber::Windfoil { .. }) && self.vertex_entry == "vs"
-            && should_build_vulkan_pinned(device.adapter_info().backend, device.adapter_info().device_type)
-        {
-            let device_cache = super::pipelines::cache::for_device(device);
-            if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_pinned(self.format, false)) {
-                self.pinned = Some(cached);
-                return;
-            }
-            let (sent, done) = std::sync::mpsc::channel();
-            let (device, layout, format) = (device.clone(), self.layout.clone(), self.format);
-            if std::thread::Builder::new().name("rune-pinned-pipelines".into()).spawn(move || {
-                let pinned = make_pinned_vulkan(&device, &layout, format);
-                if !pinned.is_empty() && let Some(c) = &device_cache { c.put_pinned(format, false, pinned.clone()); }
-                super::pipelines::cache::flush_pipeline_cache_async(&device);
-                sent.send(pinned).ok();
-            }).is_ok() {
-                self.pinned_building = Some((format, done));
-                return;
-            }
-        }
-        let _ = device;
-        self.pinned = Some(Vec::new());
-    }
-
-    /// Takes the pinned pipelines once their thread has made them for this format (one made for a format the
-    /// renderer has since left is dropped, and that format's next use starts again).
-    pub(super) fn take_pinned(&mut self) {
-        let Some((format, done)) = &self.pinned_building else { return };
-        // Frame-profile builds with `RUNE_PINNED=all` wait for them, so a capture's every frame draws pinned (the
-        // screen comparison forces the split on); every other build never waits.
-        #[cfg(feature = "frame-profile")]
-        let got = if super::pinned_forced() == Some(true) { done.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected) } else { done.try_recv() };
-        #[cfg(not(feature = "frame-profile"))]
-        let got = done.try_recv();
-        match got {
-            Ok(pinned) => {
-                if *format == self.format { self.pinned = Some(pinned); }
-                self.pinned_building = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.pinned = Some(Vec::new());
-                self.pinned_building = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-    }
-    /// Waits for the pinned pipelines a thread is making (`start_pinned`): a process that only
-    /// warms the driver's cache has no later frame to take them in.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub(crate) fn wait_pinned(&mut self) {
-        let Some((format, done)) = self.pinned_building.take() else { return };
-        let pinned = done.recv().unwrap_or_default();
-        if format == self.format { self.pinned = Some(pinned); }
-    }
     /// Takes `built` as the renderer's shader: every pipeline again from it. Bind groups follow
     /// once the outline texture exists (`rebind_all`).
     fn adopt(&mut self, device: &wgpu::Device, built: Built) {
@@ -760,40 +675,4 @@ fn compile(device: &wgpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&dxbc::
         (shader, pipeline)
     })
     .map_err(Into::into)
-}
-
-/// The pinned pipelines for `format` (`Renderer::start_pinned`'s thread): none taken (refused, or every fragment
-/// stale) is none at all, so nothing is split.
-#[cfg(target_os = "windows")]
-fn make_pinned(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat) -> Vec<Option<wgpu::RenderPipeline>> {
-    #[cfg(feature = "frame-profile")]
-    let started = crate::time::now();
-    let pinned: Vec<_> = PINNED.iter().map(|&kind| dxbc::uber_pinned(device, kind, |shader| Renderer::pipeline(device, layout, shader, format, "vs", Blend::SourceOver)).map(|(_, p)| p)).collect();
-    // Frame-profile builds: what making them costs, and what the run-time freshness check before `PINNED_FRESH`
-    // cost (three `pinned_wgsl` and their hashes).
-    #[cfg(feature = "frame-profile")]
-    {
-        let made = started.elapsed();
-        let checked = crate::time::now();
-        let old: usize = PINNED.iter().filter_map(|&kind| super::pinned_wgsl_blake3(kind)).map(|h| h.len()).sum();
-        eprintln!("rune-warm pinned pipelines: {:.0} us to make {} of 3 on their thread (the run-time check they replace: {:.0} us, {old} hex)", made.as_secs_f64() * 1e6, pinned.iter().filter(|p| p.is_some()).count(), checked.elapsed().as_secs_f64() * 1e6);
-    }
-    if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() }
-}
-
-/// Builds Vulkan pinned pipelines (`Rect`, `Shadow`, Windfoil `Glyph`, `Image`, `image_fast`,
-/// outline-free `GlyphAtlas`, outline-free `Layer`) on a background thread using `wgpu::PipelineCache`.
-#[cfg(any(target_os = "android", target_os = "linux"))]
-fn make_pinned_vulkan(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat) -> Vec<Option<wgpu::RenderPipeline>> {
-    let slot = |wgsl: &str, label: &str| compile(device, wgsl, |s| Renderer::pipeline_with(device, layout, s, format, "vs", label, super::blend_state(Blend::SourceOver))).ok().map(|(_, p)| p);
-    let pinned = vec![
-        pinned_classic_wgsl(Kind::Rect.as_u32()).and_then(|w| slot(&w, "uber pinned rect")),
-        pinned_classic_wgsl(Kind::Shadow.as_u32()).and_then(|w| slot(&w, "uber pinned shadow")),
-        pinned_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph")),
-        pinned_classic_wgsl(Kind::Image.as_u32()).and_then(|w| slot(&w, "uber pinned image")),
-        slot(image_fast_wgsl(), "uber pinned image fast"),
-        pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
-        pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
-    ];
-    if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() }
 }

@@ -1,0 +1,1 @@
+- **macOS `El::native_view` shortcut gating (`rune`).** Override `performKeyEquivalent:` on `RuneNativeViewClip` so unfocused, hidden, or `El::inert` hosted native views return `NO` immediately instead of hijacking `Cmd+*` shortcuts meant for Rune or a focused sibling native view. (Fixes #5046)

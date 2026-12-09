@@ -92,6 +92,7 @@ pub(in crate::runtime) enum State {
     /// Stepping one or more scroll viewports while a drag holds the pointer in an edge zone.
     Running {
         attempt: Attempt,
+        keys: (Option<NodeId>, Option<NodeId>),
         last: f64,
         due: f64,
         last_from: (AxisFrom, AxisFrom),
@@ -100,6 +101,7 @@ pub(in crate::runtime) enum State {
     /// rebuild, `Event::Laid` refreshes drop-target hover at the stationary pointer.
     Laying {
         next: Option<Attempt>,
+        keys: (Option<NodeId>, Option<NodeId>),
         last: f64,
         last_from: (AxisFrom, AxisFrom),
         at_end: (AxisEnd, AxisEnd),
@@ -118,11 +120,23 @@ impl edge_pump::EdgeState<NodeId, 2> for State {
     }
 
     fn running(state: edge_pump::Running<NodeId, 2>) -> Self {
-        Self::Running { attempt: state.attempt, last: state.last, due: state.due, last_from: axes(state.from) }
+        Self::Running {
+            attempt: state.attempt,
+            keys: (state.keys[0], state.keys[1]),
+            last: state.last,
+            due: state.due,
+            last_from: axes(state.from),
+        }
     }
 
     fn laying(state: edge_pump::Laying<NodeId, 2>) -> Self {
-        Self::Laying { next: state.next, last: state.last, last_from: axes(state.from), at_end: ends(state.rest) }
+        Self::Laying {
+            next: state.next,
+            keys: (state.keys[0], state.keys[1]),
+            last: state.last,
+            last_from: axes(state.from),
+            at_end: ends(state.rest),
+        }
     }
 
     fn at_end(rest: [Option<edge_pump::Rest<NodeId>>; 2]) -> Self {
@@ -133,16 +147,16 @@ impl edge_pump::EdgeState<NodeId, 2> for State {
     fn parts(&self) -> edge_pump::Parts<NodeId, 2> {
         match *self {
             Self::Idle => edge_pump::Parts::Idle,
-            Self::Running { attempt, last, due, last_from } => edge_pump::Parts::Running(edge_pump::Running {
+            Self::Running { attempt, keys, last, due, last_from } => edge_pump::Parts::Running(edge_pump::Running {
                 attempt,
-                keys: keys(last_from),
+                keys: [keys.0, keys.1],
                 last,
                 due,
                 from: steps(last_from),
             }),
-            Self::Laying { next, last, last_from, at_end } => edge_pump::Parts::Laying(edge_pump::Laying {
+            Self::Laying { next, keys, last, last_from, at_end } => edge_pump::Parts::Laying(edge_pump::Laying {
                 next,
-                keys: keys(last_from),
+                keys: [keys.0, keys.1],
                 last,
                 from: steps(last_from),
                 rest: rests(at_end),
@@ -163,11 +177,6 @@ fn steps(from: (AxisFrom, AxisFrom)) -> [Option<edge_pump::StepFrom<NodeId>>; 2]
         from.0.map(|(key, offset, dir)| edge_pump::StepFrom { key, offset, dir }),
         from.1.map(|(key, offset, dir)| edge_pump::StepFrom { key, offset, dir }),
     ]
-}
-
-/// The viewports a drag's `last_from` pair names.
-fn keys(from: (AxisFrom, AxisFrom)) -> [Option<NodeId>; 2] {
-    [from.0.map(|f| f.0), from.1.map(|f| f.0)]
 }
 
 /// The pump's two resting ends as a drag's `at_end` pair.
@@ -250,6 +259,18 @@ impl DragEdgeScroll {
     #[inline]
     pub(in crate::runtime) fn active(&self) -> bool {
         !matches!(self.state, State::Idle)
+    }
+
+    /// Whether drag edge auto-scroll is actively holding viewport `id` on axis `h` (`true` = X).
+    #[inline]
+    pub(in crate::runtime) fn holds(&self, id: NodeId, h: bool) -> bool {
+        match self.state {
+            State::Idle => false,
+            State::Running { keys, .. } | State::Laying { keys, .. } => {
+                (if h { keys.0 } else { keys.1 }) == Some(id)
+            }
+            State::AtEnd { x, y } => (if h { x } else { y }).is_some_and(|(k, _)| k == id),
+        }
     }
 }
 
@@ -380,25 +401,31 @@ impl RuntimeCore {
                 .get(&id)
                 .and_then(|&i| self.tree.nodes[i].scroll)
                 .is_some_and(|s| s.stick_bottom);
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else {
-            return;
-        };
-        let moved = if horizontal {
-            let before = st.x.offset;
-            st.x.offset = (st.x.offset + by).clamp(0.0, st.x.max);
-            st.x.motion = XMotion::Rest;
-            st.moved();
-            st.x.offset != before
-        } else {
-            st.fold_slack();
-            let before = st.offset;
-            st.offset = (st.offset + by).clamp(0.0, st.max);
-            st.moved();
-            st.land(stick && by >= 0.0);
-            st.offset != before
+        let moved = {
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else {
+                return;
+            };
+            let moved = if horizontal {
+                let before = st.x.offset;
+                st.x.offset = (st.x.offset + by).clamp(0.0, st.x.max);
+                st.x.motion = XMotion::Rest;
+                st.moved();
+                st.x.offset != before
+            } else {
+                st.fold_slack();
+                let before = st.offset;
+                st.offset = (st.offset + by).clamp(0.0, st.max);
+                st.moved();
+                st.land(stick && by >= 0.0);
+                st.offset != before
+            };
+            if moved {
+                st.note_source(crate::ScrollSource::Direct);
+            }
+            moved
         };
         if moved {
-            st.note_source(crate::ScrollSource::Direct);
+            self.note_continuous_scroll_snap(id, horizontal);
         }
     }
 

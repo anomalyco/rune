@@ -10,7 +10,7 @@ pub(crate) use flags::NodeFlags;
 pub(crate) use node_cold::{NodeCold, NodeRare};
 pub(crate) use node_pack::{NodePath, NodeText, ParentIdx};
 pub(crate) use tree_state::TreeState;
-pub(in crate::runtime) use tree_state::HitGeomMeta;
+pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices};
 
 /// A node's place under a growth stack's row. The row's height carries vertical motion there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,7 +74,9 @@ pub(crate) struct Node {
     /// Compact 1-byte accessible role tag (`RoleTag::CUSTOM` reads `NodeCold::custom_role`).
     pub(super) role_tag: crate::el::RoleTag,
     pub(crate) vis_flags: crate::el::VisualFlags,
-    /// Inside an `El::inert` subtree (this element or an ancestor).
+    /// Inside an `El::hidden(true)` subtree (this element or an ancestor).
+    pub(crate) hidden: bool,
+    /// Inside an `El::inert` subtree (this element or an ancestor, including hidden subtrees).
     pub(crate) inert: bool,
     /// Inside an `El::selection_enabled(false)` subtree no `true` reopens: its texts don't select.
     pub(crate) selection_off: bool,
@@ -274,6 +276,7 @@ impl Node {
             parent_idx: old.parent_idx,
             role_tag: crate::el::RoleTag::GROUP,
             vis_flags: crate::el::VisualFlags::default(),
+            hidden: old.hidden,
             inert: false,
             selection_off: old.selection_off,
             flow: old.flow,

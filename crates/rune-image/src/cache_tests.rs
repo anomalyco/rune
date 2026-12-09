@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[test]

@@ -221,6 +221,17 @@ impl EdgeScroll {
 
     /// Stepping, or about to: not idle, nor resting at an end.
     pub(in crate::runtime) fn running(&self) -> bool { matches!(self.state, State::Running { .. } | State::Laying { .. }) }
+
+    /// Whether selection edge auto-scroll is actively holding viewport `id` on axis `h` (`true` = X).
+    #[inline]
+    pub(in crate::runtime) fn holds(&self, id: NodeId, h: bool) -> bool {
+        match self.state {
+            State::Idle => false,
+            State::Running { scroll, .. }
+            | State::Laying { scroll, .. }
+            | State::AtEnd { scroll, .. } => scroll.id == id && scroll.horizontal == h,
+        }
+    }
 }
 
 /// Points a second for a pointer `past` points beyond the edge.
@@ -391,22 +402,28 @@ impl RuntimeCore {
     /// lets go of it even when the step leaves it within the half point the wheel pins in.
     fn edge_scroll_by(&mut self, view: View, by: f64) {
         let id = view.id;
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
-        let delta = if view.horizontal {
-            let before = st.x.offset;
-            st.x.offset = (st.x.offset + by).clamp(0.0, st.x.max);
-            st.x.motion = XMotion::Rest;
-            st.moved();
-            st.x.offset - before
-        } else {
-            let before = st.offset;
-            st.offset = (st.offset + by).clamp(0.0, st.max);
-            st.moved();
-            st.land(false);
-            st.offset - before
+        let delta = {
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
+            let delta = if view.horizontal {
+                let before = st.x.offset;
+                st.x.offset = (st.x.offset + by).clamp(0.0, st.x.max);
+                st.x.motion = XMotion::Rest;
+                st.moved();
+                st.x.offset - before
+            } else {
+                let before = st.offset;
+                st.offset = (st.offset + by).clamp(0.0, st.max);
+                st.moved();
+                st.land(false);
+                st.offset - before
+            };
+            if delta != 0.0 {
+                st.note_source(crate::ScrollSource::Direct);
+            }
+            delta
         };
         if delta != 0.0 {
-            st.note_source(crate::ScrollSource::Direct);
+            self.note_continuous_scroll_snap(id, view.horizontal);
             self.pointer.scroll_cancels_press(&self.tree, id);
             if self.edit.handle_drag.is_host() {
                 self.edit.selectable.edge_scroll_rev = self.edit.selectable.edge_scroll_rev.wrapping_add(1);

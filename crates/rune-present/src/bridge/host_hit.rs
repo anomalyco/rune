@@ -8,7 +8,7 @@ use rune_paint::Instance;
 use rustc_hash::FxHashSet;
 
 use super::{Executor, MAX_PENDING_HOST_FRAMES, PendingHostFrame, PresentBridge, SelectedTargets};
-use crate::composite::{composite_presented_instances, splice_presented_overlay_hits};
+use crate::composite::{composite_presented_instances_with_captures, splice_presented_overlay_hits};
 use crate::content::RetainedLayerContent;
 use crate::feedback::PresenterFeedback;
 use crate::frame::{FrameStatus, FrameTiming, PresentCadenceStats, PresentedFrame};
@@ -55,7 +55,7 @@ impl PresentBridge {
         self.base_mask_offsets.clear();
         self.base_mask_offsets.extend(mask_offsets);
 
-        composite_presented_instances(
+        composite_presented_instances_with_captures(
             &self.base_instances,
             self.base_marks.as_deref(),
             frame,
@@ -63,6 +63,7 @@ impl PresentBridge {
             instances,
             track_marks.then_some(marks),
             &mut self.shifts,
+            Some(&mut self.spliced_captures),
         );
         splice_presented_overlay_hits(&self.base_overlay_hits, frame, &self.contents, overlay_hits);
         self.last_composited_frame_id = Some(frame.frame_id);
@@ -82,7 +83,7 @@ impl PresentBridge {
         if !self.has_base_stream {
             return false;
         }
-        composite_presented_instances(
+        composite_presented_instances_with_captures(
             &self.base_instances,
             self.base_marks.as_deref(),
             frame,
@@ -90,6 +91,7 @@ impl PresentBridge {
             instances,
             track_marks.then_some(marks),
             &mut self.shifts,
+            Some(&mut self.spliced_captures),
         );
         splice_presented_overlay_hits(&self.base_overlay_hits, frame, &self.contents, overlay_hits);
         self.last_composited_frame_id = Some(frame.frame_id);
@@ -504,6 +506,9 @@ impl PresentBridge {
         if self.base_mask_offsets.is_empty() && self.base_mask_offsets.capacity() > 32 {
             self.base_mask_offsets = Vec::new();
         }
+        if self.spliced_captures.is_empty() && self.spliced_captures.capacity() > 32 {
+            self.spliced_captures = Vec::new();
+        }
         if self.last_fallback_poses.is_empty() && self.last_fallback_poses.capacity() > 16 {
             self.last_fallback_poses.shrink_to(0);
         }
@@ -538,6 +543,7 @@ impl PresentBridge {
         self.base_instances = Vec::new();
         self.base_marks = None;
         self.base_overlay_hits = Vec::new();
+        self.spliced_captures.clear();
         self.last_fallback_poses.clear();
         self.committed.clear();
         self.committed_order.clear();
@@ -642,6 +648,7 @@ impl PresentBridge {
         let aux = self.base_surface_offsets.capacity() * 4
             + self.base_shader_offsets.capacity() * 4
             + self.base_mask_offsets.capacity() * 4
+            + self.spliced_captures.capacity() * core::mem::size_of::<(usize, usize, usize, usize)>()
             + self.pending_present.capacity() * core::mem::size_of::<PendingHostFrame>()
             + self.layer_gens.capacity()
                 * core::mem::size_of::<(RetainedLayerId, TargetGeneration)>()

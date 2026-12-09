@@ -30,6 +30,8 @@ pub(in crate::runtime) struct CyclePaint {
     track_slots: Vec<fast::OpacityTrackSlot>,
     scrolls: Vec<scroll::ScrollSlot>,
     mixed: bool,
+    pub(super) retained_conflict: bool,
+    pub(super) retained_capture_counts: [usize; 5],
     /// The node paint last reached, and how many instances it had drawn by then.
     pub(super) opened: (usize, usize),
     /// The sliding window whose subtree paints now.
@@ -369,6 +371,8 @@ impl CyclePaint {
         self.missed = None;
         self.opened = (usize::MAX, 0);
         self.mixed = false;
+        self.retained_conflict = false;
+        self.retained_capture_counts = [0; 5];
         std::mem::swap(&mut self.anchors, &mut self.next_anchors);
         self.next_anchors.clear();
         self.anchor = None;

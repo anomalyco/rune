@@ -251,9 +251,8 @@ pub(crate) fn request_inner_size(window: &winit::window::Window, size: (f32, f32
     let (w, h) = ((f64::from(size.0) * scale).round() as i32, (f64::from(size.1) * scale).round() as i32);
     // SAFETY: Win32 calls on a live window this thread owns.
     unsafe {
-        if IsZoomed(hwnd) != 0 { ShowWindow(hwnd, SW_RESTORE); }
-        let (cx, cy) = outer_size(w, h, borders(hwnd, GetDpiForWindow(hwnd)));
-        SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, cx, cy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        let was_zoomed = super::placement::resize_hwnd_no_activate(hwnd, |target| outer_size(w, h, borders(target, GetDpiForWindow(target))));
+        if was_zoomed && window.is_maximized() { super::placement::notify_restored_size(hwnd); }
     }
     true
 }

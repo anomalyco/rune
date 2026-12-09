@@ -5,9 +5,11 @@
 //! [`crate::inspect_mcp`].
 
 mod args;
+pub mod compat;
 mod parse;
 #[cfg(test)]
 mod tests;
+pub(crate) mod unix_socket;
 
 use std::ffi::OsStr;
 use std::io::{self, Read};
@@ -24,6 +26,10 @@ pub use args::{
     InspectClockArgs, InspectCommand, InspectHelloArgs, InspectInputArgs, InspectJsonSource,
     InspectMcpArgs, InspectSnapArgs, InspectTreeArgs, InspectTreeDiffArgs, InspectWaitArgs,
     InspectWindowsArgs,
+};
+pub use compat::{
+    ClientVersionInfo, CompatDiagnostic, CompatSeverity, INSPECT_PROTOCOL_MIN_VERSION,
+    INSPECT_PROTOCOL_NAME, INSPECT_PROTOCOL_VERSION, check_hello_compatibility,
 };
 pub(crate) use args::INSPECT_HELP;
 pub(crate) use parse::parse_inspect;
@@ -357,13 +363,85 @@ pub fn format_json_output(value: &Value, compact: bool) -> Result<String, CliErr
     .map_err(|e| CliError::new(format!("failed to serialize JSON reply: {e}")))
 }
 
+/// Executes a non-`mcp` [`InspectCommand`] with client/server `hello` compatibility checking.
+///
+/// Always builds CLI parameters (including CWD-relative file paths for `snap`, `capture-save`,
+/// and `--file`) before contacting the server. For `hello`, checks the single `hello` reply
+/// directly; for other subcommands, probes `hello` once to surface protocol/revision mismatches
+/// via `on_warning` and enrich RPC errors with actionable version diagnostics.
+pub(crate) fn execute_rpc_command_checked<R: Read>(
+    cmd: &InspectCommand,
+    stdin: R,
+    client: &ClientVersionInfo<'_>,
+    mut forward: impl FnMut(&Value) -> Result<Value, CliError>,
+    mut on_warning: impl FnMut(&str),
+) -> Result<(Value, bool), CliError> {
+    let (method, params, compact) = build_rpc_call_with_reader(cmd, stdin)?;
+
+    let mut hello_meta: Option<Value> = None;
+    if method != "hello" {
+        let hello_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "hello",
+            "params": {},
+        });
+        let hello_resp = forward(&hello_req)?;
+        if let Some(res) = hello_resp.get("result") {
+            if let Some(diag) = check_hello_compatibility(res, client, Some(&method)) {
+                on_warning(&diag.message);
+            }
+            hello_meta = Some(res.clone());
+        }
+    }
+
+    let resp = if method == "input" {
+        forward_input_rpc(&params, &mut forward)?
+    } else {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        forward(&req)?
+    };
+    if let Some(err) = resp.get("error") {
+        return Err(compat::format_rpc_error_with_compat(
+            &method,
+            err,
+            hello_meta.as_ref(),
+            client,
+        ));
+    }
+    let Some(result) = resp.get("result") else {
+        return Err(CliError::new(
+            "invalid JSON-RPC reply: missing both \"result\" and \"error\"",
+        ));
+    };
+    if method == "hello"
+        && let Some(diag) = check_hello_compatibility(result, client, None)
+    {
+        on_warning(&diag.message);
+    }
+    Ok((result.clone(), compact))
+}
+
 /// Dispatches `rune inspect <subcommand>`.
 pub fn run(cmd: &InspectCommand) -> Result<(), CliError> {
     if let InspectCommand::Mcp(opts) = cmd {
         return crate::inspect_mcp::run(opts);
     }
     let socket = cmd.socket();
-    let (result, compact) = execute_rpc_command(cmd, |rpc| send_inspect_rpc(socket, rpc))?;
+    let client = ClientVersionInfo::current();
+    let stdin = io::stdin();
+    let (result, compact) = execute_rpc_command_checked(
+        cmd,
+        stdin.lock(),
+        &client,
+        |rpc| send_inspect_rpc(socket, rpc),
+        |msg| eprintln!("rune: warning: {msg}"),
+    )?;
     let text = format_json_output(&result, compact)?;
     println!("{text}");
     Ok(())

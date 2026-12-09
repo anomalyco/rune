@@ -2,8 +2,9 @@
 //!
 //! Each [`NativeView`](super::NativeView) owns a pair of flipped `NSView`s on the main thread:
 //! - an outer `RuneNativeViewClip` view positioned at the visible clipped rectangle, which clips
-//!   its child (`clipsToBounds` + `layer.masksToBounds`), applies opacity and `hidden`, and
-//!   suppresses `hitTest:` / accessibility when `El::inert` is active, flanked by two zero-size,
+//!   its child (`clipsToBounds` + `layer.masksToBounds`), applies opacity and `hidden`,
+//!   suppresses `hitTest:` / accessibility when `El::inert` is active, and gates
+//!   `performKeyEquivalent:` to focused, visible, interactive slots, flanked by two zero-size,
 //!   hit-test- and accessibility-transparent `RuneNativeViewTabStop` key-view sentinels;
 //! - an inner `RuneNativeViewContainer` view exposed to the app via `HasWindowHandle`
 //!   (`AppKitWindowHandle`), positioned at `(rect.x - clip.x, rect.y - clip.y, rect.w, rect.h)`
@@ -20,6 +21,8 @@
 
 mod backend;
 mod focus;
+#[cfg(test)]
+mod key_equiv_tests;
 mod views;
 mod watch;
 

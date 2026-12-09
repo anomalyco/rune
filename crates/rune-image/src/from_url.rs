@@ -21,12 +21,21 @@ use super::MAX_SIDE;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use super::{ImageLimits, animated, header};
 
+/// Default browser fetch timeout for URL image loads (milliseconds).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+const FETCH_TIMEOUT_MS: u32 = 30_000;
+
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/src/from_url.js")]
 extern "C" {
-    /// Resolves to `[isSvg, mimeType, Uint8Array]`, the raw bytes fetched from `url`.
+    /// Resolves to `[isSvg, mimeType, Uint8Array]`, the raw bytes fetched from `url`, rejecting
+    /// responses larger than `max_bytes`, aborting after `timeout_ms` ms, and registering an
+    /// `AbortController` under `cancel_id` so dropping the image aborts the in-flight request.
     #[wasm_bindgen(js_name = fetchBytes)]
-    fn fetch_bytes(url: &str) -> js_sys::Promise;
+    fn fetch_bytes(url: &str, max_bytes: f64, timeout_ms: u32, cancel_id: u32) -> js_sys::Promise;
+    /// Aborts an in-flight `fetchBytes` request registered under `cancel_id`, if still active.
+    #[wasm_bindgen(js_name = cancelFetch)]
+    pub(crate) fn cancel_fetch(cancel_id: u32);
     /// Resolves to `[width, height, Uint8Array]`, straight sRGB RGBA the browser decoded from
     /// encoded image bytes (PNG, JPEG, GIF's first frame, WebP, BMP, ICO, AVIF, JPEG XL).
     #[wasm_bindgen(js_name = decodeImage)]
@@ -212,6 +221,30 @@ pub(super) async fn mip_chain_in_slices(
     Some(Ok(steps.finish()))
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn next_fetch_id() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT_FETCH_ID: AtomicU32 = AtomicU32::new(1);
+    loop {
+        let id = NEXT_FETCH_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+struct FetchCancelGuard(u32);
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl Drop for FetchCancelGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            cancel_fetch(self.0);
+        }
+    }
+}
+
 /// Fetches `url` and decodes it in the browser, checking declared dimensions before decoding,
 /// animating GIF, WebP and APNG via WebCodecs `ImageDecoder` when available, and building mips
 /// in main-thread slices. Returns `None` if `keep_going` turns false mid-decode.
@@ -219,9 +252,10 @@ pub(super) async fn mip_chain_in_slices(
 pub(super) async fn fetch_and_land_in_slices(
     url: &str,
     px: u32,
+    state: &std::sync::Weak<crate::State>,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
-    fetch_and_land_in_slices_with_limits(url, px, None, ImageLimits::new(), true, keep_going).await
+    fetch_and_land_in_slices_with_limits(url, px, None, ImageLimits::new(), true, state, keep_going).await
 }
 
 /// Fetches `url` and decodes it scaled to `max_px` under `limits` (`ImageCache::file_scaled` /
@@ -231,10 +265,11 @@ pub(super) async fn fetch_and_land_scaled_in_slices(
     url: &str,
     max_px: u32,
     limits: ImageLimits,
+    state: &std::sync::Weak<crate::State>,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     let allow_anim = animated::web::allow_browser_animation(Some(max_px), limits);
-    fetch_and_land_in_slices_with_limits(url, max_px, Some(max_px), limits, allow_anim, keep_going).await
+    fetch_and_land_in_slices_with_limits(url, max_px, Some(max_px), limits, allow_anim, state, keep_going).await
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -244,16 +279,36 @@ async fn fetch_and_land_in_slices_with_limits(
     max_raster_px: Option<u32>,
     limits: ImageLimits,
     allow_animation: bool,
+    state: &std::sync::Weak<crate::State>,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
+    use std::sync::atomic::Ordering;
     use wasm_bindgen::JsCast;
-    let reply: js_sys::Array = match js_await(url, fetch_bytes(url)).await {
-        Ok(v) => v.unchecked_into(),
-        Err(e) => return Some(Err(e)),
+    let max_bytes = if max_raster_px.is_some() {
+        limits.max_source_alloc()
+    } else {
+        limits.max_alloc()
     };
+    let Some(live_state) = state.upgrade() else {
+        return None;
+    };
+    let cancel_id = next_fetch_id();
+    let promise = fetch_bytes(url, max_bytes as f64, FETCH_TIMEOUT_MS, cancel_id);
+    live_state.fetch_cancel.store(cancel_id, Ordering::Release);
+    drop(live_state);
+    let mut guard = FetchCancelGuard(cancel_id);
+    let reply = js_await(url, promise).await;
+    guard.0 = 0;
+    if let Some(live_state) = state.upgrade() {
+        live_state.fetch_cancel.store(0, Ordering::Release);
+    }
     if !keep_going() {
         return None;
     }
+    let reply: js_sys::Array = match reply {
+        Ok(v) => v.unchecked_into(),
+        Err(e) => return Some(Err(e)),
+    };
     let is_svg = reply.get(0).as_bool().unwrap_or(false);
     let mime = reply.get(1).as_string().unwrap_or_default();
     let bytes = reply.get(2).unchecked_into::<js_sys::Uint8Array>().to_vec();
