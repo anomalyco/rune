@@ -679,3 +679,114 @@ fn text_html_exports_span_letter_spacing_and_omits_uncopied_code_pad() {
     let html_s = super::css::text_html(spaced.text.as_deref().unwrap(), None);
     assert!(html_s.contains("letter-spacing:2.5px"), "expected letter-spacing CSS: {html_s}");
 }
+
+#[test]
+fn html_export_preserves_inert_layout_box_for_non_secure_text_fields() {
+    struct S {
+        field: crate::TextEdit,
+        sec: crate::TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let style = crate::TextStyle::new(14.0, 400.0).lh(20.0);
+        let bg = crate::color::hex("#1a2030").unwrap();
+        let border = crate::color::hex("#2a2f3a").unwrap();
+        crate::col().key("root").w_full().role("main")
+            .child(crate::text("Above").key("above"))
+            .child(
+                crate::text_input(&s.field, style).key("field").w(200.0).h(40.0).padding(6.0)
+                    .radius(8.0).border(1.0, border).fill(bg).label("Note").help("Hint")
+                    .placeholder("Enter text", crate::Color::WHITE).test_id("note-in")
+                    .href("https://example.com/nope").child(crate::text("child-leak")),
+            )
+            .child(crate::text("Below").key("below"))
+            .child(
+                crate::text_input(&s.field, style).key("auto-in").w(160.0).padding(6.0)
+                    .border(1.0, border).border_layout()
+                    .radial_gradient([0.5, 0.5], [40.0, 17.0], [(0.0, bg), (1.0, border)]),
+            )
+            .child(crate::text_input(&s.field, style).key("capped-in").single_line().w(160.0).max_h(12.0))
+            .child(crate::text_input(&s.field, style).key("zero-min").single_line().w(160.0).min_h(0.0))
+            .child(crate::text_input(&s.field, style).key("ratio-in").w(200.0).aspect_ratio(5.0))
+            .child(crate::text_input(&s.field, style).key("fit-in").w(160.0).h_fit())
+            .child(
+                crate::row().key("lnk").href("/go")
+                    .child(crate::text_input(&s.field, style).key("inline-in").w(80.0).h(24.0)),
+            )
+            .child(crate::text_input(&s.sec, style).key("sec-model").w(120.0).h(30.0))
+            .child(crate::text_input(&s.field, style).key("sec-el").w(120.0).h(30.0).secure())
+            .child(
+                crate::col().key("sec-box").secure()
+                    .child(crate::text_input(&s.field, style).key("in-sec").w(120.0).h(30.0)),
+            )
+            .child(crate::text_input(&s.field, style).key("hidden-in").w(120.0).h(30.0).opacity(0.0))
+    }
+
+    let empty = crate::TextEdit::new("");
+    assert!(empty.is_direct_display());
+    let plain = crate::TextEdit::new("draft-secret-alpha\nline two\nline three");
+    assert!(plain.is_direct_display());
+    let mut preedit = crate::TextEdit::new("ab");
+    preedit.set_selection(1, 1);
+    preedit.ime(&crate::Ime::Preedit("preedit-secret".into(), Some((0, 14)), Vec::new()));
+    assert!(!preedit.is_direct_display());
+    let mut concealed = crate::TextEdit::new("concealed-secret-value");
+    concealed.set_concealed([0..9]);
+    assert!(!concealed.is_direct_display());
+
+    let snapshot = |field: crate::TextEdit| {
+        let sec = crate::TextEdit::new("sec-model-secret").secure();
+        let mut rt = Runtime::new(S { field, sec }, view, (400.0, 600.0), Env::default());
+        rt.page_mode();
+        rt.set_viewport((400.0, 600.0), 2.0);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let counts = rt.core().export_omitted_counts();
+        let nodes = rt.export_nodes();
+        let (body, css) = page(&[(400.0, nodes.clone())]);
+        (counts, nodes, body, css)
+    };
+
+    let (counts, base_nodes, base_body, base_css) = snapshot(empty);
+    assert_eq!(counts, (7, 3));
+    for variant in [plain, preedit, concealed] {
+        assert_eq!(snapshot(variant), (counts, base_nodes.clone(), base_body.clone(), base_css.clone()));
+    }
+
+    let pos = |k: &str| base_nodes.iter().position(|n| n.path.ends_with(k)).unwrap_or_else(|| panic!("missing {k}"));
+    assert_eq!(pos("field"), pos("above") + 1);
+    assert_eq!(pos("below"), pos("field") + 1);
+
+    let field = &base_nodes[pos("field")];
+    assert_eq!((field.tag, field.attrs.as_str(), field.inner.as_str(), field.text, field.width), ("div", " aria-hidden=\"true\"", "", false, 0.0));
+    assert!(field.decls.contains(&("width", "200px".into())), "{:?}", field.decls);
+    assert!(field.decls.contains(&("height", "40px".into())), "{:?}", field.decls);
+    assert!(field.decls.contains(&("padding", "6px".into())), "{:?}", field.decls);
+    assert!(field.decls.contains(&("border-radius", "8px".into())), "{:?}", field.decls);
+    assert!(field.decls.contains(&("background", "#1a2030".into())), "{:?}", field.decls);
+    assert!(field.decls.contains(&("box-shadow", "inset 0 0 0 1px #2a2f3a".into())), "{:?}", field.decls);
+    assert!(!field.decls.iter().any(|(k, _)| *k == "min-height"), "{:?}", field.decls);
+
+    let auto_in = &base_nodes[pos("auto-in")];
+    assert!(auto_in.decls.contains(&("min-height", "34px".into())), "{:?}", auto_in.decls);
+    assert!(auto_in.decls.contains(&("background", "radial-gradient(25% 50% at 50% 50%,#1a2030 0%,#2a2f3a 100%)".into())), "{:?}", auto_in.decls);
+    assert!(base_nodes[pos("capped-in")].decls.contains(&("min-height", "12px".into())));
+    let zero_min_h: Vec<&str> = base_nodes[pos("zero-min")].decls.iter().filter(|(k, _)| *k == "min-height").map(|(_, v)| v.as_str()).collect();
+    assert_eq!(zero_min_h, vec!["0"]);
+    assert!(!base_nodes[pos("ratio-in")].decls.iter().any(|(k, _)| *k == "min-height"));
+    assert!(base_nodes[pos("fit-in")].decls.contains(&("height", "fit-content".into())));
+    assert!(base_nodes[pos("fit-in")].decls.contains(&("min-height", "20px".into())));
+    assert_eq!((base_nodes[pos("inline-in")].tag, base_nodes[pos("inline-in")].attrs.as_str()), ("span", " aria-hidden=\"true\""));
+
+    for omitted in ["sec-model", "sec-el", "sec-box", "in-sec", "hidden-in"] {
+        assert!(!base_nodes.iter().any(|n| n.path.ends_with(omitted)), "{omitted} must stay omitted");
+    }
+    for leaked in [
+        "draft-secret-alpha", "line two", "preedit-secret", "concealed-secret",
+        "sec-model-secret", "Enter text", "child-leak", "note-in", "https://example.com/nope",
+        "tabindex", "contenteditable", "role=", "aria-label", "<input", "<textarea",
+    ] {
+        assert!(!base_body.contains(leaked) && !base_css.contains(leaked), "leaked {leaked}: {base_body}");
+    }
+    let opened = base_body.matches('<').count() - base_body.matches("</").count();
+    assert_eq!(opened, base_body.matches("</").count(), "every element closes: {base_body}");
+}

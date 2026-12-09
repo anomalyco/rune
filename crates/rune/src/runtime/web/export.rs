@@ -6,6 +6,8 @@
 
 use std::fmt::Write;
 
+use taffy::style::{CompactLength, Display, Position, Style};
+
 use super::*;
 use crate::a11y::roles;
 use crate::runtime::web_a11y::anchor_id;
@@ -47,8 +49,10 @@ pub(crate) fn escape(s: &str) -> String {
 }
 
 impl RuntimeCore {
-    /// Counts visible, non-exiting subtrees omitted by [`Self::export_nodes`] because they are
-    /// non-secure editable text inputs or secure elements: `(input_subtrees, secure_subtrees)`.
+    /// Counts visible, non-exiting subtrees whose interactive content is omitted by
+    /// [`Self::export_nodes`] because they are non-secure editable text inputs (exported only as
+    /// inert layout-box placeholders) or secure elements (excluded entirely):
+    /// `(input_subtrees, secure_subtrees)`.
     pub(crate) fn export_omitted_counts(&self) -> (usize, usize) {
         let mut inputs = 0usize;
         let mut secure = 0usize;
@@ -98,11 +102,16 @@ impl RuntimeCore {
             let n = &self.tree.nodes[i];
             let end = self.subtree_end(i);
             while stack.last().is_some_and(|&(e, _)| i >= e) { stack.pop(); }
-            if !self.allowed(i) || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.input.is_some() || n.is_secure() {
+            if !self.allowed(i) || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.is_secure() {
                 i = end;
                 continue;
             }
             let inline = stack.iter().any(|&(_, t)| matches!(t, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "span" | "p"));
+            if n.input.is_some() {
+                out.push(self.export_input_placeholder(i, stack.len(), inline, i == root));
+                i = end;
+                continue;
+            }
             let mut node = self.export_node(i, stack.len(), inline, i == root);
             // A page's text selects as the live mirror's will, once the wasm takes over: not
             // inside a control, unless it's `El::selectable`.
@@ -126,6 +135,48 @@ impl RuntimeCore {
             i += 1;
         }
         out
+    }
+
+    /// Exports a visible, non-secure text field as an inert, non-focusable, size/style-only
+    /// placeholder box so sibling layout stays aligned before the live canvas takes over.
+    /// Never reads model text, preedit, placeholder text, children, or measured layout size.
+    fn export_input_placeholder(&self, i: usize, depth: usize, inline: bool, root: bool) -> ExportNode {
+        let n = &self.tree.nodes[i];
+        let tag = if inline { "span" } else { "div" };
+        let style = self.commit.layout.style(n.taffy).to_style();
+        let mut decls = css::layout(&style, root);
+        let fallback_h = if root {
+            None
+        } else if let Some((h, css_val)) = input_fallback_min_height(&style, n.text.as_deref()) {
+            decls.push(("min-height", css_val));
+            Some(h)
+        } else {
+            None
+        };
+        let paint_size = (
+            public_box_dim(
+                style.size.width.into_raw(),
+                style.min_size.width.into_raw(),
+                style.max_size.width.into_raw(),
+            ),
+            public_box_dim(
+                style.size.height.into_raw(),
+                style.min_size.height.into_raw(),
+                style.max_size.height.into_raw(),
+            )
+            .max(fallback_h.unwrap_or(0.0)),
+        );
+        css::paint(&n.vis, paint_size, self.host.system_reduced_transparency, &mut decls);
+        ExportNode {
+            path: n.path.clone(),
+            depth,
+            tag,
+            attrs: " aria-hidden=\"true\"".to_owned(),
+            inner: String::new(),
+            decls,
+            width: 0.0,
+            text: false,
+        }
     }
 
     fn export_node(&self, i: usize, depth: usize, inline: bool, root: bool) -> ExportNode {
@@ -264,6 +315,74 @@ impl RuntimeCore {
         }
         ExportNode { path: n.path.clone(), depth, tag, attrs, inner, decls, width: x1 - x0, text: n.text.is_some() }
     }
+}
+
+fn fixed_px(raw: CompactLength) -> Option<f32> {
+    if raw.tag() == CompactLength::LENGTH_TAG {
+        let v = raw.value();
+        if v.is_finite() {
+            return Some(v.max(0.0));
+        }
+    }
+    None
+}
+
+/// Box dimension derived strictly from authored fixed lengths so `css::paint` (radial
+/// gradients, `slant`) never reflects content-measured input width or height.
+fn public_box_dim(size: CompactLength, min_size: CompactLength, max_size: CompactLength) -> f32 {
+    let mut v = fixed_px(size).unwrap_or(0.0);
+    if let Some(cap) = fixed_px(max_size) {
+        v = v.min(cap);
+    }
+    v.max(fixed_px(min_size).unwrap_or(0.0))
+}
+
+/// Single-line public fallback `min-height` for auto-sized non-secure text fields whose exported
+/// placeholder carries no inner text. Uses only `TextStyle::line_px()` and authored vertical
+/// padding/border lengths — never model text, preedit, or measured layout size.
+fn input_fallback_min_height(style: &Style, spec: Option<&crate::el::TextSpec>) -> Option<(f32, String)> {
+    if matches!(style.display, Display::None) || style.aspect_ratio.is_some() {
+        return None;
+    }
+    let h_tag = style.size.height.into_raw().tag();
+    if h_tag != CompactLength::AUTO_TAG && h_tag != CompactLength::FIT_CONTENT_KEYWORD_TAG {
+        return None;
+    }
+    if style.min_size.height.into_raw().tag() != CompactLength::AUTO_TAG {
+        return None;
+    }
+    if matches!(style.position, Position::Absolute | Position::Fixed)
+        && style.inset.top.into_raw().tag() != CompactLength::AUTO_TAG
+        && style.inset.bottom.into_raw().tag() != CompactLength::AUTO_TAG
+    {
+        return None;
+    }
+    let line_h = spec.map(|s| s.style.line_px()).filter(|v| v.is_finite() && *v > 0.0)?;
+    let inset_y = [
+        style.padding.top.into_raw(),
+        style.padding.bottom.into_raw(),
+        style.border.top.into_raw(),
+        style.border.bottom.into_raw(),
+    ]
+    .into_iter()
+    .filter_map(fixed_px)
+    .sum::<f32>();
+    let mut h = line_h + inset_y;
+    let max_h = style.max_size.height.into_raw();
+    if let Some(cap) = fixed_px(max_h) {
+        h = h.min(cap);
+    }
+    if !h.is_finite() || h <= 0.0 {
+        return None;
+    }
+    let css_val = if max_h.tag() == CompactLength::PERCENT_TAG
+        && let Some(pct) = css::len(max_h)
+    {
+        format!("min({},{pct})", css::px(h))
+    } else {
+        css::px(h)
+    };
+    Some((h, css_val))
 }
 
 #[cfg(test)]
