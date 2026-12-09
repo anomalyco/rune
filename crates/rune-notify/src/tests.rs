@@ -121,6 +121,46 @@ fn windows_toast_xml_honors_sound_option() {
 
 #[cfg(target_os = "windows")]
 #[test]
+fn windows_toast_xml_strips_illegal_xml_1_0_chars() {
+    let note = Notification::new("n-xml", "Title\u{FFFE}\x00\tOK\r\n")
+        .body("Body\u{FFFF}\x0B\x0C\x1F\u{FFFD}&<>")
+        .action("act\u{FFFE}", "Open\u{FFFF}\x07")
+        .reply("rep\u{FFFE}", "Hint\u{FFFF}\x01", "Send\x08");
+    let xml = windows::xml(&note, None);
+    assert!(!xml.contains('\u{FFFE}'));
+    assert!(!xml.contains('\u{FFFF}'));
+    assert!(!xml.contains('\0'));
+    assert!(!xml.contains('\x0B'));
+    assert!(!xml.contains('\x0C'));
+    assert!(!xml.contains('\x1F'));
+    assert!(!xml.contains('\x07'));
+    assert!(!xml.contains('\x01'));
+    assert!(!xml.contains('\x08'));
+    assert!(xml.contains("<text>Title\tOK\r\n</text>"));
+    assert!(xml.contains("<text>Body\u{FFFD}&amp;&lt;&gt;</text>"));
+    assert!(xml.contains("content=\"Open\""));
+    assert!(xml.contains("placeHolderContent=\"Hint\""));
+    assert!(xml.contains("content=\"Send\""));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_set_click_retention_clamps_and_restores_default() {
+    let _exclusive = exclusive();
+    assert_eq!(set_click_retention(0), 1);
+    assert_eq!(set_click_retention(128), 128);
+    assert_eq!(set_click_retention(usize::MAX), MAX_CLICK_RETENTION);
+    assert_eq!(set_click_retention(DEFAULT_CLICK_RETENTION), DEFAULT_CLICK_RETENTION);
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn non_windows_set_click_retention_is_noop() {
+    assert_eq!(set_click_retention(128), 0);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
 fn windows_notification_setting_maps_to_permission() {
     use ::windows::UI::Notifications::NotificationSetting;
     assert_eq!(windows::permission_from_setting(NotificationSetting::Enabled), Permission::Allowed);

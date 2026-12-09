@@ -458,7 +458,9 @@ pub fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
 }
 
 /// Posts `n` now (on macOS and iOS, asking for permission first if the person hasn't been asked).
-/// Returns false when the app can't post at all (not `available`), or Windows refused the toast.
+/// Returns false when the app can't post at all (not `available`), when Windows notifications are
+/// disabled or unavailable per `ToastNotifier::Setting()` (treating `ERROR_NOT_FOUND` for a newly
+/// registered `AppUserModelID` as allowed), or when Windows refused the toast.
 #[cfg_attr(not(any(target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(unused_variables))]
 pub fn post(n: &Notification) -> bool {
     if !available() {
@@ -489,7 +491,8 @@ pub fn post(n: &Notification) -> bool {
 }
 
 /// Takes the app's delivered notifications with these ids out of Notification Center (on
-/// Windows, the notification center; on Linux, the notification server).
+/// Windows, removes them from toast history and detaches their in-process `Activated` handlers;
+/// on Linux, removes them from the notification server).
 pub fn remove(ids: &[&str]) {
     if ids.is_empty() || !available() {
         return;
@@ -594,6 +597,32 @@ pub fn set_badge(count: u32) -> bool {
 /// Clears the app icon's badge count (equivalent to `set_badge(0)`).
 pub fn clear_badge() -> bool {
     set_badge(0)
+}
+
+/// Default number of posted toast handles kept alive on Windows for in-process `Activated` click
+/// callbacks when [`set_click_retention`] has not been called.
+pub const DEFAULT_CLICK_RETENTION: usize = 256;
+
+/// Upper bound enforced by [`set_click_retention`] so in-process Windows toast handle retention
+/// stays bounded.
+pub const MAX_CLICK_RETENTION: usize = 4096;
+
+/// Windows: sets the maximum number of posted `ToastNotification` handles kept alive for
+/// in-process `Activated` click callbacks (default [`DEFAULT_CLICK_RETENTION`], clamped to
+/// `1..=MAX_CLICK_RETENTION`). When full, the oldest tracked toast is evicted and its `Activated`
+/// handler is detached. Lowering the limit below the current tracked count immediately evicts and
+/// detaches the oldest excess entries. Returns the applied limit on Windows, or `0` elsewhere
+/// (where this call does nothing).
+pub fn set_click_retention(max: usize) -> usize {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_click_retention(max)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = max;
+        0
+    }
 }
 
 /// Windows: serves the app's toast activator, COM class `clsid` (`{xxxxxxxx-…}`), in this

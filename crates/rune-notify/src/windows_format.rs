@@ -1,11 +1,12 @@
-//! Platform-independent Windows notification permission-error mapping, WinRT apartment-init
-//! balancing, and `AppUserModelId` registry value updates. Compiled on Windows and in tests on
-//! every host so `HRESULT` classification, RAII uninit balancing, and `IconUri` preservation run
-//! deterministically without WinRT or registry mutation.
+//! Platform-independent Windows notification helpers: XML 1.0 escaping, permission-error mapping,
+//! post gating, WinRT apartment-init balancing, `AppUserModelId` registry value updates, event
+//! registration token detachment, and bounded toast click-handler retention. Compiled on Windows
+//! and in tests on every host so logic runs deterministically without WinRT or registry mutation.
 
+use std::collections::VecDeque;
 use std::marker::PhantomData;
 
-use super::{Identity, Permission};
+use super::{DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Permission};
 
 /// Win32/COM `S_OK` (`0x0000_0000`).
 pub(crate) const HRESULT_S_OK: i32 = 0;
@@ -128,6 +129,180 @@ pub(crate) fn write_app_id_values<E>(
         set_string("IconUri", uri.as_ref()).map_err(|e| format_err("IconUri", e))?;
     }
     Ok(())
+}
+
+/// Minimum configurable Windows toast click-handler retention cap.
+const MIN_CLICK_RETENTION: usize = 1;
+
+/// Returns whether `post()` should proceed to `ToastNotifier::Show` for the mapped [`Permission`]
+/// from `ToastNotifier::Setting()`.
+///
+/// Only `Allowed` (including `ERROR_NOT_FOUND` for freshly registered `AppUserModelID`s that have
+/// no per-app settings key yet) and `Provisional` proceed; `Denied` and `Unavailable` return
+/// `false` so callers can distinguish suppressed notifications from delivered ones.
+pub(crate) const fn should_post_for_permission(permission: Permission) -> bool {
+    permission.is_allowed()
+}
+
+/// Returns whether `c` is a legal XML 1.0 `Char` (W3C XML 1.0 §2.2:
+/// `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`).
+///
+/// Rust `char` already excludes UTF-16 surrogates (`U+D800..=U+DFFF`) and code points above
+/// `U+10FFFF`, leaving illegal C0 controls (below `0x20` except `\t`, `\n`, `\r`) and the BMP
+/// noncharacters `U+FFFE` and `U+FFFF`.
+pub(crate) const fn is_xml_1_0_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x1_0000..=0x10_FFFF
+    )
+}
+
+/// Escapes text for Windows Toast XML elements and attributes, stripping XML 1.0 illegal
+/// characters (`U+FFFE`, `U+FFFF`, and illegal C0 controls) as well as DEL / C1 control characters
+/// (`U+007F..=U+009F`), while preserving `\t`, `\n`, and `\r`.
+pub(crate) fn escape_xml(s: &str) -> String {
+    s.chars()
+        .filter(|&c| is_xml_1_0_char(c) && (!c.is_control() || matches!(c, '\t' | '\n' | '\r')))
+        .fold(String::with_capacity(s.len()), |mut out, c| {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                c => out.push(c),
+            }
+            out
+        })
+}
+
+/// Clamps a requested Windows click-handler retention limit into `1..=MAX_CLICK_RETENTION`.
+pub(crate) const fn clamp_click_retention(limit: usize) -> usize {
+    if limit < MIN_CLICK_RETENTION {
+        MIN_CLICK_RETENTION
+    } else if limit > MAX_CLICK_RETENTION {
+        MAX_CLICK_RETENTION
+    } else {
+        limit
+    }
+}
+
+/// Tracks a WinRT event registration token (`i64` in `windows` 0.62) so `Activated` is detached at
+/// most once across explicit cleanup and `Drop`.
+#[derive(Debug)]
+pub(crate) struct EventToken {
+    token: Option<i64>,
+}
+
+impl EventToken {
+    pub(crate) const fn new(token: i64) -> Self {
+        Self { token: Some(token) }
+    }
+
+    /// Consumes the stored registration token once, passing it to `remove` if still attached.
+    pub(crate) fn detach_with(&mut self, remove: impl FnOnce(i64)) {
+        if let Some(token) = self.token.take() {
+            remove(token);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn is_attached(&self) -> bool {
+        self.token.is_some()
+    }
+}
+
+/// One tracked Windows toast handle paired with its notification id and Windows toast tag.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TrackedToast<T> {
+    pub(crate) id: String,
+    pub(crate) tag: String,
+    pub(crate) handle: T,
+}
+
+/// Bounded FIFO store of active Windows toast handles kept alive for their `Activated` callbacks.
+///
+/// Mutating operations return displaced [`TrackedToast`] values instead of dropping them in place
+/// so callers release mutex locks before invoking WinRT `RemoveActivated` / COM release (avoiding
+/// deadlocks with in-flight `Activated` callbacks).
+#[derive(Debug)]
+pub(crate) struct PostedTracker<T> {
+    entries: VecDeque<TrackedToast<T>>,
+    limit: usize,
+}
+
+impl<T> PostedTracker<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            limit: DEFAULT_CLICK_RETENTION,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn limit(&self) -> usize {
+        self.limit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Updates the retention cap (clamped to `1..=MAX_CLICK_RETENTION`) and returns any oldest
+    /// entries evicted by shrinking the cap, in FIFO eviction order.
+    pub(crate) fn set_limit(&mut self, limit: usize) -> (usize, Vec<TrackedToast<T>>) {
+        let clamped = clamp_click_retention(limit);
+        self.limit = clamped;
+        let mut evicted = Vec::new();
+        while self.entries.len() > self.limit {
+            if let Some(old) = self.entries.pop_front() {
+                evicted.push(old);
+            }
+        }
+        (clamped, evicted)
+    }
+
+    /// Inserts a newly posted toast, replacing any existing entry with the same `tag` before
+    /// enforcing the retention cap (so replacing a toast at capacity never evicts an unrelated
+    /// older toast).
+    ///
+    /// Returns every displaced entry (replaced same-tag entries first, then oldest evicted
+    /// entries) for post-lock detachment.
+    pub(crate) fn insert(&mut self, id: String, tag: String, handle: T) -> Vec<TrackedToast<T>> {
+        let mut displaced = self.remove_tag(&tag);
+        while self.entries.len() >= self.limit {
+            if let Some(old) = self.entries.pop_front() {
+                displaced.push(old);
+            }
+        }
+        self.entries.push_back(TrackedToast { id, tag, handle });
+        displaced
+    }
+
+    /// Removes and returns all tracked entries matching `tag`.
+    pub(crate) fn remove_tag(&mut self, tag: &str) -> Vec<TrackedToast<T>> {
+        let mut removed = Vec::new();
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if self.entries[idx].tag == tag {
+                if let Some(old) = self.entries.remove(idx) {
+                    removed.push(old);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        removed
+    }
+
+    /// Resolves the original notification `id` for `tag`, if still tracked.
+    pub(crate) fn id_for_tag(&self, tag: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.tag == tag)
+            .map(|entry| entry.id.as_str())
+    }
 }
 
 #[cfg(test)]

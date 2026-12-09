@@ -253,3 +253,213 @@ fn write_app_id_values_propagates_errors_without_continuing() {
     assert_eq!(icon_err, Err("IconUri: disk full".to_owned()));
     assert_eq!(written, vec!["DisplayName", "IconUri"]);
 }
+
+#[test]
+fn xml_1_0_char_predicate_matches_spec_boundaries() {
+    for cp in 0x00u32..=0x1F {
+        let c = char::from_u32(cp).expect("valid scalar value");
+        let expected = matches!(cp, 0x09 | 0x0A | 0x0D);
+        assert_eq!(
+            is_xml_1_0_char(c),
+            expected,
+            "unexpected result for U+{cp:04X}"
+        );
+    }
+    assert!(is_xml_1_0_char('\u{0020}'));
+    assert!(is_xml_1_0_char('\u{007E}'));
+    assert!(is_xml_1_0_char('\u{D7FF}'));
+    assert!(is_xml_1_0_char('\u{E000}'));
+    assert!(is_xml_1_0_char('\u{FFFD}'));
+    assert!(!is_xml_1_0_char('\u{FFFE}'));
+    assert!(!is_xml_1_0_char('\u{FFFF}'));
+    assert!(is_xml_1_0_char('\u{10000}'));
+    assert!(is_xml_1_0_char('🚀'));
+    assert!(is_xml_1_0_char('\u{10FFFF}'));
+}
+
+#[test]
+fn escape_xml_strips_illegal_noncharacters_and_controls_while_preserving_whitespace() {
+    let mut input = String::from("a");
+    for cp in 0x00u32..=0x1F {
+        input.push(char::from_u32(cp).expect("C0 scalar"));
+    }
+    input.push_str("b\u{007F}\u{0080}\u{0085}\u{009F}c\u{FFFE}\u{FFFF}\u{FFFD}d");
+    input.push_str("<tag attr=\"v\" & 'q'>\u{10000}🚀");
+
+    assert_eq!(
+        escape_xml(&input),
+        "a\t\n\rbc\u{FFFD}d&lt;tag attr=&quot;v&quot; &amp; &apos;q&apos;&gt;\u{10000}🚀"
+    );
+    assert_eq!(escape_xml(""), "");
+    assert_eq!(escape_xml("\u{FFFE}\u{FFFF}\0\x0B\x0C\x1B"), "");
+}
+
+#[test]
+fn should_post_for_permission_gates_on_setting_and_reuses_error_not_found_mapping() {
+    assert!(should_post_for_permission(Permission::Allowed));
+    assert!(should_post_for_permission(Permission::Provisional));
+    assert!(!should_post_for_permission(Permission::NotDetermined));
+    assert!(!should_post_for_permission(Permission::Denied));
+    assert!(!should_post_for_permission(Permission::Unavailable));
+
+    assert!(should_post_for_permission(
+        permission_from_setting_error_code(HRESULT_ERROR_NOT_FOUND)
+    ));
+    assert!(!should_post_for_permission(
+        permission_from_setting_error_code(HRESULT_E_ACCESSDENIED)
+    ));
+    assert!(!should_post_for_permission(
+        permission_from_setting_error_code(HRESULT_E_FAIL)
+    ));
+}
+
+#[test]
+fn click_retention_default_exceeds_legacy_64_and_clamps_bounds() {
+    assert_eq!(DEFAULT_CLICK_RETENTION, 256);
+    assert!(DEFAULT_CLICK_RETENTION > 64);
+    assert_eq!(clamp_click_retention(0), 1);
+    assert_eq!(clamp_click_retention(1), 1);
+    assert_eq!(clamp_click_retention(128), 128);
+    assert_eq!(
+        clamp_click_retention(DEFAULT_CLICK_RETENTION),
+        DEFAULT_CLICK_RETENTION
+    );
+    assert_eq!(
+        clamp_click_retention(MAX_CLICK_RETENTION),
+        MAX_CLICK_RETENTION
+    );
+    assert_eq!(
+        clamp_click_retention(MAX_CLICK_RETENTION + 1),
+        MAX_CLICK_RETENTION
+    );
+    assert_eq!(clamp_click_retention(usize::MAX), MAX_CLICK_RETENTION);
+}
+
+#[test]
+fn posted_tracker_retains_256_by_default_and_evicts_oldest_fifo() {
+    let mut tracker = PostedTracker::new();
+    assert_eq!(tracker.limit(), DEFAULT_CLICK_RETENTION);
+
+    for i in 0..DEFAULT_CLICK_RETENTION {
+        let displaced = tracker.insert(format!("id-{i}"), format!("tag-{i}"), i as i64);
+        assert!(
+            displaced.is_empty(),
+            "entry {i} should fit within default retention"
+        );
+    }
+    assert_eq!(tracker.len(), DEFAULT_CLICK_RETENTION);
+    assert_eq!(tracker.id_for_tag("tag-0"), Some("id-0"));
+    assert_eq!(tracker.id_for_tag("tag-64"), Some("id-64"));
+
+    let displaced = tracker.insert("id-256".into(), "tag-256".into(), 256);
+    assert_eq!(displaced.len(), 1);
+    assert_eq!(displaced[0].id, "id-0");
+    assert_eq!(displaced[0].tag, "tag-0");
+    assert_eq!(displaced[0].handle, 0);
+    assert_eq!(tracker.len(), DEFAULT_CLICK_RETENTION);
+    assert_eq!(tracker.id_for_tag("tag-0"), None);
+    assert_eq!(tracker.id_for_tag("tag-1"), Some("id-1"));
+    assert_eq!(tracker.id_for_tag("tag-256"), Some("id-256"));
+}
+
+#[test]
+fn posted_tracker_replaces_same_tag_without_evicting_unrelated_entry_at_cap() {
+    let mut tracker = PostedTracker::new();
+    let (applied, evicted) = tracker.set_limit(3);
+    assert_eq!(applied, 3);
+    assert!(evicted.is_empty());
+
+    assert!(tracker.insert("id-a".into(), "tag-a".into(), 10).is_empty());
+    assert!(tracker.insert("id-b".into(), "tag-b".into(), 20).is_empty());
+    assert!(tracker.insert("id-c".into(), "tag-c".into(), 30).is_empty());
+
+    let displaced = tracker.insert("id-a-v2".into(), "tag-a".into(), 11);
+    assert_eq!(displaced.len(), 1);
+    assert_eq!(displaced[0].id, "id-a");
+    assert_eq!(displaced[0].handle, 10);
+    assert_eq!(tracker.len(), 3);
+    assert_eq!(tracker.id_for_tag("tag-a"), Some("id-a-v2"));
+    assert_eq!(tracker.id_for_tag("tag-b"), Some("id-b"));
+    assert_eq!(tracker.id_for_tag("tag-c"), Some("id-c"));
+
+    // Next distinct insert evicts `tag-b` (now oldest because `tag-a` moved to back).
+    let displaced = tracker.insert("id-d".into(), "tag-d".into(), 40);
+    assert_eq!(displaced.len(), 1);
+    assert_eq!(displaced[0].tag, "tag-b");
+    assert_eq!(displaced[0].handle, 20);
+}
+
+#[test]
+fn posted_tracker_set_limit_shrinks_fifo_and_remove_tag_returns_removed() {
+    let mut tracker = PostedTracker::new();
+    for i in 1..=5 {
+        assert!(
+            tracker
+                .insert(format!("long-id-{i}"), format!("t{i}"), i as i64)
+                .is_empty()
+        );
+    }
+
+    let (applied, evicted) = tracker.set_limit(3);
+    assert_eq!(applied, 3);
+    assert_eq!(
+        evicted.iter().map(|e| e.handle).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(tracker.len(), 3);
+    assert_eq!(tracker.id_for_tag("t2"), None);
+    assert_eq!(tracker.id_for_tag("t3"), Some("long-id-3"));
+
+    let removed = tracker.remove_tag("t4");
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].handle, 4);
+    assert!(tracker.remove_tag("missing").is_empty());
+    assert_eq!(tracker.len(), 2);
+
+    // Requesting 0 clamps to 1 and keeps only the newest entry (`t5`).
+    let (applied, evicted) = tracker.set_limit(0);
+    assert_eq!(applied, 1);
+    assert_eq!(
+        evicted.iter().map(|e| e.handle).collect::<Vec<_>>(),
+        vec![3]
+    );
+    assert_eq!(tracker.id_for_tag("t5"), Some("long-id-5"));
+}
+
+#[test]
+fn event_token_detaches_exactly_once_across_replace_remove_and_evict() {
+    let detached = Rc::new(RefCell::new(Vec::new()));
+    let mut token = EventToken::new(42);
+    assert!(token.is_attached());
+    token.detach_with(|t| detached.borrow_mut().push(t));
+    assert!(!token.is_attached());
+    token.detach_with(|t| detached.borrow_mut().push(t));
+    assert_eq!(*detached.borrow(), vec![42]);
+
+    detached.borrow_mut().clear();
+    let mut tracker = PostedTracker::new();
+    let (applied, evicted) = tracker.set_limit(2);
+    assert_eq!(applied, 2);
+    assert!(evicted.is_empty());
+    assert!(
+        tracker
+            .insert("a".into(), "a".into(), EventToken::new(101))
+            .is_empty()
+    );
+    assert!(
+        tracker
+            .insert("b".into(), "b".into(), EventToken::new(102))
+            .is_empty()
+    );
+
+    for mut entry in tracker.insert("a2".into(), "a".into(), EventToken::new(103)) {
+        entry.handle.detach_with(|t| detached.borrow_mut().push(t));
+    }
+    for mut entry in tracker.insert("c".into(), "c".into(), EventToken::new(104)) {
+        entry.handle.detach_with(|t| detached.borrow_mut().push(t));
+    }
+    for mut entry in tracker.remove_tag("c") {
+        entry.handle.detach_with(|t| detached.borrow_mut().push(t));
+    }
+    assert_eq!(*detached.borrow(), vec![101, 102, 104]);
+}
