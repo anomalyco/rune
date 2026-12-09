@@ -158,7 +158,10 @@ fn semantic_fingerprint_tracks_descriptors_not_source_text() {
     changed[0].visibility = wgpu::ShaderStages::VERTEX;
     assert_ne!(layout_hash(&changed, &vertex, primitive), baseline);
     changed = entries;
-    changed[0].binding = 4;
+    changed[0].binding = 9;
+    assert_ne!(layout_hash(&changed, &vertex, primitive), baseline);
+    changed = entries;
+    changed[4].ty = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering);
     assert_ne!(layout_hash(&changed, &vertex, primitive), baseline);
     let mut changed_vertex = uber_vertex_layout();
     changed_vertex.array_stride += 16;

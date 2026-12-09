@@ -157,6 +157,16 @@ pub(super) fn dispatch(
     event: Event,
     pending_window: *mut ndk_sys::ANativeWindow,
 ) -> bool {
+    dispatch_with_target(env, view_obj, event, pending_window, None)
+}
+
+pub(super) fn dispatch_with_target(
+    env: *mut JNIEnv,
+    view_obj: jobject,
+    event: Event,
+    pending_window: *mut ndk_sys::ANativeWindow,
+    frame_target: Option<crate::time::Instant>,
+) -> bool {
     let mut consumed_back = false;
     let mut pending_window = PendingWindowGuard(pending_window);
     // Local refs promoted under the bridge lock: Java code run before these calls (selection UI)
@@ -313,7 +323,7 @@ pub(super) fn dispatch(
                     #[cfg(feature = "accessibility")]
                     let _ = host.stack.a11y_receive(&mut host.a11y);
                     let frame_result = host.surface.as_mut().and_then(|surface| {
-                        host.stack.draw_top(surface)
+                        host.stack.draw_top(surface, frame_target)
                     });
                     if let Some((outcome, pending_haptics, pick_step, presence_step, (editor, window_sync))) = frame_result {
                         if !pending_haptics.is_empty()

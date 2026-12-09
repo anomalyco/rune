@@ -949,7 +949,8 @@ open class RuneView(
 
     override fun doFrame(frameTimeNanos: Long) {
         frameScheduled = false
-        nativeFrame()
+        val lagNanos = if (frameTimeNanos > 0L) System.nanoTime() - frameTimeNanos else 0L
+        nativeFrame(lagNanos)
     }
 
     /** Called by Rust (UI thread) when a redraw is needed on the next vsync. */
@@ -1343,7 +1344,7 @@ open class RuneView(
     )
     private external fun nativeSurfaceChanged(width: Int, height: Int, density: Float)
     private external fun nativeSurfaceDestroyed()
-    private external fun nativeFrame()
+    private external fun nativeFrame(lagNanos: Long)
     private external fun nativeInsets(
         top: Int,
         right: Int,

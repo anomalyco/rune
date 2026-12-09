@@ -62,6 +62,15 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let stand_in = Self::image_texture(device, 1, 1);
+        let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("image linear"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         // Subpixel text waits for the subpixel pipeline (`lcd_ready`), not just the feature.
         if !device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) { crate::text::note_dual_source(false); }
         let vertex_entry = "vs";
@@ -78,7 +87,7 @@ impl Renderer {
         let (uber, windfoil) = if classic {
             (variant::Uber::Classic, None)
         } else {
-            Self::start_windfoil(device, &variant::BuildContext { format, vertex_entry, globals: &globals, stand_in: &stand_in })
+            Self::start_windfoil(device, &variant::BuildContext { format, vertex_entry, globals: &globals, stand_in: &stand_in, image_sampler: &image_sampler })
         };
         let (uber_key, built) = match windfoil {
             Some(built) => (
@@ -157,7 +166,7 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         crate::window::rest::maybe_trim_heap_post_compile();
         let atlas = Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_START_ROWS);
-        let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, None);
+        let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
         let instances = rune_staging::GrowBuffer::new(
             device,
             "instances",
@@ -192,6 +201,7 @@ impl Renderer {
             lcd_frame: false,
             frame_wake: None,
             stand_in,
+            image_sampler,
             atlas_pages: Vec::new(),
             images: Vec::new(),
             image_batches: Vec::new(),
@@ -384,6 +394,7 @@ impl Renderer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -391,6 +402,7 @@ impl Renderer {
         outlines: Option<&wgpu::Texture>,
         atlas: &wgpu::Texture,
         images: &wgpu::Texture,
+        image_sampler: &wgpu::Sampler,
         target: Option<&wgpu::Buffer>,
     ) -> wgpu::BindGroup {
         let atlas_view = atlas.create_view(&Default::default());
@@ -409,13 +421,14 @@ impl Renderer {
                 offset: if target.is_some() { 0 } else { fallback_offset },
                 size: std::num::NonZeroU64::new(16),
             }) },
-            // The Windfoil shader's outline store (render/variant.rs); Classic has no binding 4.
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(image_sampler) },
+            // The Windfoil shader's outline store (render/variant.rs); Classic has no binding 5.
             wgpu::BindGroupEntry {
-                binding: 4,
+                binding: 5,
                 resource: wgpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
             },
         ];
-        let count = if outline_view.is_some() { 5 } else { 4 };
+        let count = if outline_view.is_some() { 6 } else { 5 };
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
     }
 

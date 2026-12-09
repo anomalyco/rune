@@ -501,6 +501,8 @@ pub struct Renderer {
     frame_wake: Option<std::sync::Arc<crate::live::Wake>>,
     /// The 1×1 image the base bind group holds until the first image page.
     stand_in: wgpu::Texture,
+    /// Shared linear clamp sampler for hardware-filtered `KIND_IMAGE` atlas sampling.
+    image_sampler: wgpu::Sampler,
     /// Secondary glyph atlas pages (`1..`).
     atlas_pages: Vec<(wgpu::Texture, wgpu::BindGroup)>,
     /// Stable image pages; the initial bind group uses a 1×1 stand-in.

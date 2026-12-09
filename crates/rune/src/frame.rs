@@ -9,7 +9,7 @@ pub(crate) mod host_step;
 pub(crate) mod live_log;
 pub(crate) mod present_time;
 pub(crate) mod presented;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android", all(test, not(target_arch = "wasm32"))))]
 pub(crate) mod present_worker;
 pub(crate) mod profile;
 pub(crate) mod stage;
