@@ -810,7 +810,7 @@ fn scrolled_up_reader_has_zero_scroll_jump_when_estimates_change_or_known_evicts
     // 6. Modifying an unmeasured row's estimate above the scrolled viewport shifts scroll.offset
     //    by the exact delta so the visible anchor row stays pinned at the same viewport position.
     let anchor_screen_y_before =
-        rt.commit.virtuals["root/scroll/rows"].prefix(12) as f64 - rt.scroll.scrolls[&scroll_id].offset;
+        rt.commit.virtuals["root/scroll/rows"].prefix(12) - rt.scroll.scrolls[&scroll_id].offset;
     let scroll_before_unmeasured = rt.scroll.scrolls[&scroll_id].offset;
     instant_update(&mut rt, |s| {
         s.estimates[2] = Some(265.0); // +100.0 above viewport on unmeasured row 2
@@ -819,7 +819,7 @@ fn scrolled_up_reader_has_zero_scroll_jump_when_estimates_change_or_known_evicts
     assert_eq!(rt.commit.virtuals["root/scroll/rows"].height("m2"), 265.0);
     assert_eq!(rt.scroll.scrolls[&scroll_id].offset, scroll_before_unmeasured + 100.0);
     let anchor_screen_y_after =
-        rt.commit.virtuals["root/scroll/rows"].prefix(12) as f64 - rt.scroll.scrolls[&scroll_id].offset;
+        rt.commit.virtuals["root/scroll/rows"].prefix(12) - rt.scroll.scrolls[&scroll_id].offset;
     assert_eq!(anchor_screen_y_after, anchor_screen_y_before, "visible row stays pinned visually");
 }
 

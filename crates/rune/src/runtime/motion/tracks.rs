@@ -880,7 +880,8 @@ impl RuntimeCore {
         let view = self.tree.nodes[i].target;
         let content_h = self.scroll_children(i).map(|c| {
             let n = &self.tree.nodes[c];
-            f64::from(n.target[1] - view[1]) + self.stack_extent(c).unwrap_or(f64::from(n.target[3] - n.target[1]))
+            let res = self.commit.virtuals.get(&n.path).filter(|v| !v.horizontal).map_or(0.0, crate::el::virtual_list::VirtualList::padding_rounding_residual);
+            f64::from(n.target[1] - view[1]) + self.stack_extent(c).unwrap_or(f64::from(n.target[3] - n.target[1])) + res
         }).reduce(f64::max).unwrap_or(0.0);
         content_h - f64::from(view[3] - view[1])
     }
