@@ -189,8 +189,9 @@ pub enum FileStatus {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DiffBacking {
-    /// Parsed from a unified patch (or marked binary): whole texts are absent, so context gaps
-    /// cannot unfold and the new side is read-only.
+    /// Parsed from a unified patch, marked binary, or stripped via [`FileDiff::strip_sources`] /
+    /// [`FileDiff::into_patch_only`]: whole texts are absent, so context gaps cannot unfold and
+    /// the new side is read-only.
     #[default]
     PatchOnly,
     /// Built from whole texts ([`FileDiff::from_texts`], [`FileDiff::between`], or
@@ -328,6 +329,10 @@ impl Source {
 
     pub(super) fn ends_without_newline(&self) -> bool {
         !self.text.is_empty() && !self.text.ends_with('\n')
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.text.capacity() + self.lines.capacity() * std::mem::size_of::<(u32, u32)>()
     }
 }
 
@@ -557,9 +562,42 @@ impl FileDiff {
         matches!(self.sources, Sources::Both { .. })
     }
 
+    /// Heap capacity in bytes of the stored old and new whole-file source buffers (each side's
+    /// text capacity plus its line-offset table capacity), or `0` when [`DiffBacking::PatchOnly`].
+    ///
+    /// Cloned [`FileDiff`] values share the same underlying `Arc` buffers.
+    pub fn source_bytes(&self) -> usize {
+        match &self.sources {
+            Sources::PatchOnly => 0,
+            Sources::Both { old, new } => old.heap_bytes() + new.heap_bytes(),
+        }
+    }
+
+    /// Drops both stored whole-file `Arc` source buffers without allocating, transitioning
+    /// [`Self::backing`] to [`DiffBacking::PatchOnly`] while preserving all parsed/folded hunks,
+    /// lines, paths, status, modes, similarity, and [`Self::binary`].
+    ///
+    /// Once stripped, [`Self::expandable`], in-place editing (`can_edit`), whole-text accessors,
+    /// and [`Self::sole_side`] reflect [`DiffBacking::PatchOnly`] semantics: read
+    /// [`Self::sole_side`] beforehand if you need empty-side detection on a
+    /// [`FileStatus::Modified`] diff.
+    pub fn strip_sources(&mut self) {
+        self.sources = Sources::PatchOnly;
+    }
+
+    /// Consumes this diff and releases both stored whole-file `Arc` source buffers via
+    /// [`Self::strip_sources`], returning a [`DiffBacking::PatchOnly`] diff.
+    pub fn into_patch_only(mut self) -> Self {
+        self.strip_sources();
+        self
+    }
+
     /// The only side the file has: `New` for an added file, `Old` for a deleted one, `None`
-    /// when it has both. A file diffed from texts counts as added when its old text is empty
-    /// and its new one isn't (and the other way round as deleted), unless it moved.
+    /// when it has both. A source-backed [`FileStatus::Modified`] diff counts as added when its
+    /// old text is empty and its new one isn't (and the other way round as deleted), unless it
+    /// moved. Once sources are stripped via [`Self::strip_sources`] / [`Self::into_patch_only`],
+    /// a `Modified` diff is [`DiffBacking::PatchOnly`] and returns `None`; read `sole_side`
+    /// first if you need that distinction across stripping.
     pub fn sole_side(&self) -> Option<Side> {
         match self.status {
             FileStatus::Added => Some(Side::New),
