@@ -422,6 +422,7 @@ fn headless_runtime_renders_all_four_layouts_and_dispatches_actions() {
         PerfLayout::RightFull,
     ] {
         rt.state.panel.set_layout(layout);
+        rt.invalidate();
         rt.frame(1.0 / 60.0);
         let tree = rt.accessibility_tree();
         let has_region = tree
@@ -433,6 +434,7 @@ fn headless_runtime_renders_all_four_layouts_and_dispatches_actions() {
 
     // Verify BottomFull interactive controls emit expected PerfAction intents on press.
     rt.state.panel.set_layout(PerfLayout::BottomFull);
+    rt.invalidate();
     rt.frame(1.0 / 60.0);
     for (key, expected) in [
         ("ctl-pause", PerfAction::Control(Control::Freeze)),

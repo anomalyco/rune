@@ -224,8 +224,7 @@ pub(crate) fn build_memory_spark(
             .last_rest_reclaim_at_ms
             .filter(|v| v.is_finite())
         && t_span > 0.0
-        && rest_at >= t_min
-        && rest_at <= t_max
+        && (t_min..=t_max).contains(&rest_at)
     {
         let tick_w = hairline(px, w);
         let rx = (pad_x + (((rest_at - t_min) / t_span) as f32) * plot_w)

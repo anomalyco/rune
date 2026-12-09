@@ -224,7 +224,11 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         let tray_ver = (
             ctx.observer.identity(),
             ctx.live_bars,
-            if ctx.live_bars { 0 } else { w.revision },
+            if ctx.live_bars {
+                (0, 0)
+            } else {
+                (ctx.pub_rev, w.revision)
+            },
             f32_canon_bits(ceil),
             *theme,
         );
@@ -341,7 +345,11 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let tray_ver = (
         ctx.observer.identity(),
         ctx.live_bars,
-        if ctx.live_bars { 0 } else { w.revision },
+        if ctx.live_bars {
+            (0, 0)
+        } else {
+            (ctx.pub_rev, w.revision)
+        },
         f32_canon_bits(ceil),
         track_w as i32,
         *theme,

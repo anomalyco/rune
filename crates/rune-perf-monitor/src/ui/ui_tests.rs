@@ -418,7 +418,7 @@ fn live_ring_wraps_cleanly_and_collapses_collinear_points() {
     assert_eq!(ring.max_alloc_bytes(), ((PLOT_CAPACITY + 24) as u64) * 100);
 
     let grid = PixelGrid::for_span(300.0, 2.0);
-    assert!(grid.visible >= 1 && grid.visible <= PLOT_CAPACITY);
+    assert!((1..=PLOT_CAPACITY).contains(&grid.visible));
     assert!(grid.slot_pos(0, 10) < grid.slot_pos(9, 10));
 
     let mut pts = Vec::new();

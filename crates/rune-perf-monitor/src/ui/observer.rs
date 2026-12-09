@@ -270,11 +270,6 @@ impl PerfObserverHandle {
     }
 }
 
-/// Shared multi-window multiplexer over one [`ProcessSampler`] and one [`ProcessHistory`].
-///
-/// Construct one `PerfProcessFeed` per application process and pass `&mut feed` to each open
-/// window's [`PerfPanelState::poll`]. The underlying OS memory worker stays active only while at
-/// least one visible, un-frozen panel holds a [`SamplingLease`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SamplingMode {
     #[default]
@@ -283,6 +278,11 @@ enum SamplingMode {
     Manual,
 }
 
+/// Shared multi-window multiplexer over one [`ProcessSampler`] and one [`ProcessHistory`].
+///
+/// Construct one `PerfProcessFeed` per application process and pass `&mut feed` to each open
+/// window's [`PerfPanelState::poll`]. The underlying OS memory worker stays active only while at
+/// least one visible, un-frozen panel holds a [`SamplingLease`].
 #[derive(Debug, Default)]
 pub struct PerfProcessFeed {
     sampler: ProcessSampler,

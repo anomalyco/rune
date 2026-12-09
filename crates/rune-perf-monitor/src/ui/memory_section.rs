@@ -357,7 +357,7 @@ fn render_byte_gauges(
     theme: &PerfTheme,
 ) -> El {
     let mut ranked: Vec<&PerfByteGauge<'_>> = gauges.iter().collect();
-    ranked.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    ranked.sort_by_key(|g| std::cmp::Reverse(g.bytes));
     let mut gcol = col()
         .key(format!("{key_prefix}-gauges"))
         .w_full()

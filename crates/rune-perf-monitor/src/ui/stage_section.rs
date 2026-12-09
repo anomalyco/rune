@@ -366,7 +366,7 @@ fn render_host_spans(
     theme: &PerfTheme,
 ) -> El {
     let mut ranked: Vec<&PerfSpanEntry<'_>> = spans.iter().collect();
-    ranked.sort_by(|a, b| b.duration_us.cmp(&a.duration_us));
+    ranked.sort_by_key(|sp| std::cmp::Reverse(sp.duration_us));
     let mut box_col = col()
         .key(format!("{key_prefix}-hspans"))
         .w_full()

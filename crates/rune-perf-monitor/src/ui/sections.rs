@@ -257,7 +257,7 @@ pub(crate) fn render_frame_section<S: 'static>(
     let tray_h = exact_plot_h + 6.0;
     let inner_plot_h = (exact_plot_h - 4.0).max(10.0);
     let budget_top = 6.0 + inner_plot_h * (1.0 - budget_f / ceil) - 5.5;
-    let show_budget_tick = budget_top >= 14.0 && budget_top <= tray_h - 23.0;
+    let show_budget_tick = (14.0..=tray_h - 23.0).contains(&budget_top);
 
     let charts_ver = (
         ctx.observer.identity(),
