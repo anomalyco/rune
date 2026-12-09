@@ -507,7 +507,7 @@ impl DisplayPopups {
         // Gate subsequent commits on `wl_surface.frame` so hidden/occluded popups do not stall
         // in Mesa's 1 s FIFO acquire wait when `wp_fifo_v1` is absent.
         if !staged.frame_state.ready() {
-            return Ok(PresentOutcome::Deferred);
+            return Ok(PresentOutcome::DeferredForFrameCallback);
         }
         let Some(proxies) = self.popups.get_mut(&key) else {
             return Err(PopupFallbackReason::ParentPopupNotMapped);
@@ -568,7 +568,7 @@ impl DisplayPopups {
                 }
                 Ok(PresentOutcome::Presented)
             }
-            Ok(PresentOutcome::Deferred) => Ok(PresentOutcome::Deferred),
+            Ok(d @ (PresentOutcome::Deferred | PresentOutcome::DeferredForFrameCallback)) => Ok(d),
             Err(reason) => {
                 if let Some(cb_id) = requested_cb {
                     let dead = foreign_connection_is_dead(&self.conn);

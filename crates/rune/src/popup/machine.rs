@@ -10,7 +10,9 @@ mod serial;
 mod state;
 
 pub use serial::{SerialTracker, SerialValidation};
-pub use state::{CommitOrigin, DismissPhase, PopupState, RepositionPhase};
+pub use state::{
+    CommitOrigin, DismissPhase, PopupState, PriorCommitOrigin, PriorReposition, RepositionPhase,
+};
 
 use crate::machine::Effects;
 
@@ -207,17 +209,7 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                     ..
                 } => {
                     let scale = scale_factor.map_or(cur_scale, sanitize_scale_factor);
-                    let next_origin = match origin {
-                        CommitOrigin::RepositionReactiveAcked {
-                            token,
-                            previous_rect,
-                            ..
-                        } => CommitOrigin::Reposition {
-                            token,
-                            previous_rect,
-                        },
-                        other => other,
-                    };
+                    let next_origin = origin.on_configure();
                     *state = PopupState::PendingCommit {
                         parent,
                         rect: sanitized_rect,
@@ -351,6 +343,9 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                 }
                 CommitOrigin::RepositionReactive {
                     token, requested, ..
+                }
+                | CommitOrigin::RepositionSuperseding {
+                    token, requested, ..
                 } => {
                     *state = PopupState::Repositioning {
                         parent,
@@ -363,6 +358,7 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                         return_focus_on_dismiss,
                         keyboard_focus_held,
                         phase: RepositionPhase::AwaitingToken,
+                        prior: PriorReposition::None,
                     };
                     Effects::one(PopupEffect::NotifyPlaced {
                         rect,
@@ -384,6 +380,7 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                         return_focus_on_dismiss,
                         keyboard_focus_held,
                         phase: RepositionPhase::TokenAcked,
+                        prior: PriorReposition::None,
                     };
                     Effects::one(PopupEffect::NotifyPlaced {
                         rect,
@@ -426,20 +423,26 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                         return_focus_on_dismiss,
                         keyboard_focus_held,
                         phase: RepositionPhase::AwaitingToken,
+                        prior: PriorReposition::None,
                     };
                     Effects::one(PopupEffect::SendReposition { placement, token })
                 }
                 PopupState::Repositioning {
                     parent,
                     current_rect,
+                    requested: prev_requested,
+                    token: prev_token,
                     scale_factor,
                     last_configure_serial,
                     grab_attached,
                     return_focus_on_dismiss,
                     keyboard_focus_held,
+                    phase: prev_phase,
                     ..
                 } => {
-                    // Per `xdg_popup.reposition`, a newer reposition supersedes an in-flight one.
+                    // Per `xdg_popup.reposition`, a newer reposition supersedes an in-flight one;
+                    // preserve the earlier accepted token in `prior` so `RepositionRejected`
+                    // restores it cleanly if sending the newer request fails.
                     *state = PopupState::Repositioning {
                         parent,
                         current_rect,
@@ -451,6 +454,11 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                         return_focus_on_dismiss,
                         keyboard_focus_held,
                         phase: RepositionPhase::AwaitingToken,
+                        prior: PriorReposition::InFlight {
+                            token: prev_token,
+                            requested: prev_requested,
+                            phase: prev_phase,
+                        },
                     };
                     Effects::one(PopupEffect::SendReposition { placement, token })
                 }
@@ -465,14 +473,8 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                     keyboard_focus_held,
                     origin,
                 } => {
-                    let previous_rect = match origin {
-                        CommitOrigin::InitialMap => return Effects::none(),
-                        CommitOrigin::Reconfigure { previous_rect }
-                        | CommitOrigin::Reposition { previous_rect, .. }
-                        | CommitOrigin::RepositionReactive { previous_rect, .. }
-                        | CommitOrigin::RepositionReactiveAcked { previous_rect, .. } => {
-                            previous_rect
-                        }
+                    let Some(next_origin) = origin.with_reposition(placement, token) else {
+                        return Effects::none();
                     };
                     *state = PopupState::PendingCommit {
                         parent,
@@ -483,11 +485,7 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                         trigger_serial,
                         return_focus_on_dismiss,
                         keyboard_focus_held,
-                        origin: CommitOrigin::RepositionReactive {
-                            token,
-                            requested: placement,
-                            previous_rect,
-                        },
+                        origin: next_origin,
                     };
                     Effects::one(PopupEffect::SendReposition { placement, token })
                 }
@@ -503,24 +501,14 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                 PopupState::Repositioning {
                     token: expected,
                     phase,
+                    prior,
                     ..
                 } if *expected == token => {
                     *phase = RepositionPhase::TokenAcked;
+                    *prior = PriorReposition::None;
                 }
                 PopupState::PendingCommit { origin, .. } => {
-                    if let CommitOrigin::RepositionReactive {
-                        token: expected,
-                        requested,
-                        previous_rect,
-                    } = *origin
-                        && expected == token
-                    {
-                        *origin = CommitOrigin::RepositionReactiveAcked {
-                            token: expected,
-                            requested,
-                            previous_rect,
-                        };
-                    }
+                    *origin = origin.ack_token(token);
                 }
                 _ => {}
             }
@@ -537,6 +525,37 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                     grab_attached,
                     return_focus_on_dismiss,
                     keyboard_focus_held,
+                    prior:
+                        PriorReposition::InFlight {
+                            token,
+                            requested,
+                            phase,
+                        },
+                    ..
+                } => {
+                    *state = PopupState::Repositioning {
+                        parent,
+                        current_rect,
+                        requested,
+                        token,
+                        scale_factor,
+                        last_configure_serial,
+                        grab_attached,
+                        return_focus_on_dismiss,
+                        keyboard_focus_held,
+                        phase,
+                        prior: PriorReposition::None,
+                    };
+                }
+                PopupState::Repositioning {
+                    parent,
+                    current_rect,
+                    scale_factor,
+                    last_configure_serial,
+                    grab_attached,
+                    return_focus_on_dismiss,
+                    keyboard_focus_held,
+                    prior: PriorReposition::None,
                     ..
                 } => {
                     *state = PopupState::Mapped {
@@ -549,14 +568,10 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                         keyboard_focus_held,
                     };
                 }
-                PopupState::PendingCommit {
-                    origin:
-                        CommitOrigin::RepositionReactive { previous_rect, .. }
-                        | CommitOrigin::RepositionReactiveAcked { previous_rect, .. },
-                    ..
-                } => {
-                    if let PopupState::PendingCommit { origin, .. } = state {
-                        *origin = CommitOrigin::Reconfigure { previous_rect };
+                PopupState::PendingCommit { origin, .. } => {
+                    let next = origin.reject_reposition();
+                    if let PopupState::PendingCommit { origin: slot, .. } = state {
+                        *slot = next;
                     }
                 }
                 _ => {}

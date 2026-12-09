@@ -24,14 +24,15 @@ use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
 use super::super::positioner::FRACTIONAL_SCALE_DENOMINATOR;
+use super::input::{
+    KeyboardFocusEvent, PointerFocusEvent, SeatInputState, apply_keyboard_focus_event,
+    apply_pointer_focus_event, handle_keyboard_event, handle_pointer_event,
+};
 use super::types::{
     FractionalSource, MAX_PENDING_EVENTS_PER_HOST, SeatEntry, StagedConfigure, StagedGeometry,
     WirePopupEvent, WirePopupKey, WirePopupPhase, WireScaleState,
 };
 use crate::platform::layer_shell_machine::frame_callback;
-
-/// Linux evdev keycode for Escape (`KEY_ESC` in `linux/input-event-codes.h`).
-const EVDEV_KEY_ESC: u32 = 1;
 
 pub(super) struct QueueState {
     pub(super) seats: HashMap<u32, SeatEntry>,
@@ -40,8 +41,6 @@ pub(super) struct QueueState {
     pub(super) staged: HashMap<WirePopupKey, StagedConfigure>,
     pub(super) frame_callbacks: HashMap<WirePopupKey, (u64, WlCallback)>,
     pub(super) surface_to_popup: HashMap<u32, WirePopupKey>,
-    pointer_focus: HashMap<u32, (WirePopupKey, f32, f32)>,
-    keyboard_focus: HashMap<u32, WirePopupKey>,
     pub(super) events_by_host: HashMap<u64, VecDeque<WirePopupEvent>>,
     pub(super) active_hosts: HashMap<u64, usize>,
     pub(super) wakers_by_host: HashMap<u64, Rc<dyn Fn()>>,
@@ -60,8 +59,6 @@ impl QueueState {
             staged: HashMap::new(),
             frame_callbacks: HashMap::new(),
             surface_to_popup: HashMap::new(),
-            pointer_focus: HashMap::new(),
-            keyboard_focus: HashMap::new(),
             events_by_host: HashMap::new(),
             active_hosts: HashMap::new(),
             wakers_by_host: HashMap::new(),
@@ -74,8 +71,25 @@ impl QueueState {
 
     pub(super) fn push_event(&mut self, host_id: u64, event: WirePopupEvent) {
         let queue = self.events_by_host.entry(host_id).or_default();
+        // Coalesce consecutive `PointerMotion` samples for the same popup in place so high-rate
+        // pointer motion never evicts lifecycle signals or allocates intermediate frames.
+        if let WirePopupEvent::PointerMotion { id, x, y } = event
+            && let Some(WirePopupEvent::PointerMotion {
+                id: prev_id,
+                x: prev_x,
+                y: prev_y,
+            }) = queue.back_mut()
+            && *prev_id == id
+        {
+            *prev_x = x;
+            *prev_y = y;
+            if !self.dirty_hosts.contains(&host_id) {
+                self.dirty_hosts.push(host_id);
+            }
+            return;
+        }
         if queue.len() >= MAX_PENDING_EVENTS_PER_HOST {
-            if let Some(idx) = queue.iter().position(|e| e.is_evictable_first()) {
+            if let Some(idx) = queue.iter().position(WirePopupEvent::is_evictable_first) {
                 let _ = queue.remove(idx);
             } else if event.is_evictable_first() {
                 return;
@@ -105,7 +119,19 @@ impl QueueState {
     pub(super) fn broadcast_event(&mut self, event: WirePopupEvent) {
         let hosts: Vec<u64> = self.active_hosts.keys().copied().collect();
         for host_id in hosts {
-            self.push_event(host_id, event);
+            self.push_event(host_id, event.clone());
+        }
+    }
+
+    pub(super) fn broadcast_event_except(&mut self, skip_host: u64, event: WirePopupEvent) {
+        let hosts: Vec<u64> = self
+            .active_hosts
+            .keys()
+            .copied()
+            .filter(|&h| h != skip_host)
+            .collect();
+        for host_id in hosts {
+            self.push_event(host_id, event.clone());
         }
     }
 
@@ -119,7 +145,9 @@ impl QueueState {
         if self.tearing_down || self.seats.contains_key(&name) {
             return;
         }
-        let seat = registry.bind::<WlSeat, _, _>(name, version.min(5), qh, name);
+        // Bind up to v8 (matching `platform::layer_shell`) so `wl_pointer.axis_value120` is
+        // delivered on modern compositors while v5-v7 still emit `axis_discrete` + `frame`.
+        let seat = registry.bind::<WlSeat, _, _>(name, version.min(8), qh, name);
         self.seats.insert(
             name,
             SeatEntry {
@@ -128,6 +156,7 @@ impl QueueState {
                 has_keyboard: false,
                 pointer: None,
                 keyboard: None,
+                input: SeatInputState::default(),
             },
         );
         self.needs_flush = true;
@@ -171,51 +200,70 @@ impl QueueState {
     ) {
         self.input_attached = want_attached && !self.tearing_down;
         let backend = conn.backend();
-        for (&seat_name, entry) in &mut self.seats {
-            let need_ptr = self.input_attached && entry.has_pointer;
-            if need_ptr && entry.pointer.is_none() {
-                entry.pointer = Some(entry.seat.get_pointer(qh, seat_name));
-                self.needs_flush = true;
-            } else if !need_ptr && let Some(ptr) = entry.pointer.take() {
-                if ptr.version() >= 3 {
-                    ptr.release();
-                } else {
-                    backend.destroy_object(&ptr.id()).ok();
+        let seat_names: Vec<u32> = self.seats.keys().copied().collect();
+        for seat_name in seat_names {
+            let mut drop_ptr = false;
+            let mut drop_kb = false;
+            if let Some(entry) = self.seats.get_mut(&seat_name) {
+                let need_ptr = self.input_attached && entry.has_pointer;
+                if need_ptr && entry.pointer.is_none() {
+                    entry.pointer = Some(entry.seat.get_pointer(qh, seat_name));
+                    self.needs_flush = true;
+                } else if !need_ptr && let Some(ptr) = entry.pointer.take() {
+                    if ptr.version() >= 3 {
+                        ptr.release();
+                    } else {
+                        backend.destroy_object(&ptr.id()).ok();
+                    }
+                    drop_ptr = true;
+                    self.needs_flush = true;
                 }
-                self.pointer_focus.remove(&seat_name);
-                self.needs_flush = true;
-            }
 
-            let need_kb = self.input_attached && entry.has_keyboard;
-            if need_kb && entry.keyboard.is_none() {
-                entry.keyboard = Some(entry.seat.get_keyboard(qh, seat_name));
-                self.needs_flush = true;
-            } else if !need_kb && let Some(kb) = entry.keyboard.take() {
-                if kb.version() >= 3 {
-                    kb.release();
-                } else {
-                    backend.destroy_object(&kb.id()).ok();
+                let need_kb = self.input_attached && entry.has_keyboard;
+                if need_kb && entry.keyboard.is_none() {
+                    entry.keyboard = Some(entry.seat.get_keyboard(qh, seat_name));
+                    self.needs_flush = true;
+                } else if !need_kb && let Some(kb) = entry.keyboard.take() {
+                    if kb.version() >= 3 {
+                        kb.release();
+                    } else {
+                        backend.destroy_object(&kb.id()).ok();
+                    }
+                    entry.input.keymap.clear();
+                    drop_kb = true;
+                    self.needs_flush = true;
                 }
-                self.keyboard_focus.remove(&seat_name);
-                self.needs_flush = true;
+            }
+            if drop_ptr {
+                apply_pointer_focus_event(
+                    self,
+                    seat_name,
+                    PointerFocusEvent::Reset {
+                        emit_leave: self.input_attached,
+                    },
+                );
+            }
+            if drop_kb {
+                apply_keyboard_focus_event(
+                    self,
+                    seat_name,
+                    KeyboardFocusEvent::Reset {
+                        emit_leave: self.input_attached,
+                    },
+                );
             }
         }
     }
 
     pub(super) fn remove_seat(&mut self, name: u32, conn: &Connection) {
+        if !self.seats.contains_key(&name) {
+            return;
+        }
+        apply_pointer_focus_event(self, name, PointerFocusEvent::Reset { emit_leave: true });
+        apply_keyboard_focus_event(self, name, KeyboardFocusEvent::Reset { emit_leave: true });
         let Some(entry) = self.seats.remove(&name) else {
             return;
         };
-        self.pointer_focus.remove(&name);
-        if let Some(prev) = self.keyboard_focus.remove(&name) {
-            self.push_event(
-                prev.host_id,
-                WirePopupEvent::KeyboardFocus {
-                    id: prev.popup_id,
-                    focused: false,
-                },
-            );
-        }
         let backend = conn.backend();
         if let Some(ptr) = entry.pointer {
             if ptr.version() >= 3 {
@@ -241,10 +289,11 @@ impl QueueState {
     }
 
     pub(super) fn clear_focus_for_popup(&mut self, key: WirePopupKey) {
-        self.pointer_focus
-            .retain(|_, (focused_key, _, _)| *focused_key != key);
-        self.keyboard_focus
-            .retain(|_, focused_key| *focused_key != key);
+        let seat_names: Vec<u32> = self.seats.keys().copied().collect();
+        for seat_name in seat_names {
+            apply_pointer_focus_event(self, seat_name, PointerFocusEvent::PopupDestroyed { key });
+            apply_keyboard_focus_event(self, seat_name, KeyboardFocusEvent::PopupDestroyed(key));
+        }
     }
 }
 
@@ -641,7 +690,7 @@ impl Dispatch<WlSeat, u32> for QueueState {
 impl Dispatch<WlPointer, u32> for QueueState {
     fn event(
         state: &mut Self,
-        _: &WlPointer,
+        wl_pointer: &WlPointer,
         event: wl_pointer::Event,
         seat_name: &u32,
         _: &Connection,
@@ -650,72 +699,14 @@ impl Dispatch<WlPointer, u32> for QueueState {
         if state.tearing_down {
             return;
         }
-        let seat = *seat_name;
-        match event {
-            wl_pointer::Event::Enter {
-                surface,
-                surface_x,
-                surface_y,
-                ..
-            } => {
-                let sid = surface.id().protocol_id();
-                if let Some(&key) = state.surface_to_popup.get(&sid) {
-                    state
-                        .pointer_focus
-                        .insert(seat, (key, surface_x as f32, surface_y as f32));
-                } else {
-                    state.pointer_focus.remove(&seat);
-                }
-            }
-            wl_pointer::Event::Motion {
-                surface_x,
-                surface_y,
-                ..
-            } => {
-                if let Some((_, x, y)) = state.pointer_focus.get_mut(&seat) {
-                    *x = surface_x as f32;
-                    *y = surface_y as f32;
-                }
-            }
-            wl_pointer::Event::Leave { surface, .. } => {
-                let sid = surface.id().protocol_id();
-                if let Some(&key) = state.surface_to_popup.get(&sid)
-                    && state
-                        .pointer_focus
-                        .get(&seat)
-                        .is_some_and(|(cur, _, _)| *cur == key)
-                {
-                    state.pointer_focus.remove(&seat);
-                }
-            }
-            wl_pointer::Event::Button {
-                serial,
-                state: WEnum::Value(btn_state),
-                ..
-            } => {
-                if let Some(&(key, x, y)) = state.pointer_focus.get(&seat) {
-                    state.push_event(
-                        key.host_id,
-                        WirePopupEvent::PointerButton {
-                            id: key.popup_id,
-                            seat,
-                            serial,
-                            pressed: btn_state == wl_pointer::ButtonState::Pressed,
-                            x,
-                            y,
-                        },
-                    );
-                }
-            }
-            _ => {}
-        }
+        handle_pointer_event(state, wl_pointer, *seat_name, event);
     }
 }
 
 impl Dispatch<WlKeyboard, u32> for QueueState {
     fn event(
         state: &mut Self,
-        _: &WlKeyboard,
+        wl_keyboard: &WlKeyboard,
         event: wl_keyboard::Event,
         seat_name: &u32,
         _: &Connection,
@@ -724,72 +715,6 @@ impl Dispatch<WlKeyboard, u32> for QueueState {
         if state.tearing_down {
             return;
         }
-        let seat = *seat_name;
-        match event {
-            wl_keyboard::Event::Keymap { fd, .. } => {
-                // Close immediately: text/IME stays owned by winit's single parent dispatcher.
-                drop(fd);
-            }
-            wl_keyboard::Event::Enter { surface, .. } => {
-                let sid = surface.id().protocol_id();
-                let next = state.surface_to_popup.get(&sid).copied();
-                let prev = match next {
-                    Some(key) => state.keyboard_focus.insert(seat, key),
-                    None => state.keyboard_focus.remove(&seat),
-                };
-                if prev != next {
-                    if let Some(old) = prev {
-                        state.push_event(
-                            old.host_id,
-                            WirePopupEvent::KeyboardFocus {
-                                id: old.popup_id,
-                                focused: false,
-                            },
-                        );
-                    }
-                    if let Some(new_key) = next {
-                        state.push_event(
-                            new_key.host_id,
-                            WirePopupEvent::KeyboardFocus {
-                                id: new_key.popup_id,
-                                focused: true,
-                            },
-                        );
-                    }
-                }
-            }
-            wl_keyboard::Event::Leave { surface, .. } => {
-                let sid = surface.id().protocol_id();
-                if let Some(&key) = state.surface_to_popup.get(&sid)
-                    && state.keyboard_focus.get(&seat) == Some(&key)
-                {
-                    state.keyboard_focus.remove(&seat);
-                    state.push_event(
-                        key.host_id,
-                        WirePopupEvent::KeyboardFocus {
-                            id: key.popup_id,
-                            focused: false,
-                        },
-                    );
-                }
-            }
-            wl_keyboard::Event::Key {
-                key,
-                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
-                ..
-            } => {
-                if key == EVDEV_KEY_ESC
-                    && let Some(&focused) = state.keyboard_focus.get(&seat)
-                {
-                    state.push_event(
-                        focused.host_id,
-                        WirePopupEvent::EscapePressed {
-                            id: focused.popup_id,
-                        },
-                    );
-                }
-            }
-            _ => {}
-        }
+        handle_keyboard_event(state, wl_keyboard, *seat_name, event);
     }
 }

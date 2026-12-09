@@ -2,8 +2,11 @@
 
 use std::rc::Rc;
 
-use crate::WindowHandle;
+use crate::input::host_events::WheelInput;
 use crate::runtime::RuntimeCore;
+use crate::{
+    KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton, WindowHandle,
+};
 
 use super::super::placement::PopupPlacement;
 use super::super::types::{PopupAnchorRect, PopupFallbackReason, PopupId, PopupInputKind};
@@ -30,10 +33,21 @@ use super::super::types::{PopupAnchorRect, PopupFallbackReason, PopupId, PopupIn
 pub(crate) enum PresentOutcome {
     /// Frame was rendered, submitted, and presented (committing any paired `ack_configure`).
     Presented,
-    /// Presentation was transiently deferred (awaiting `wl_surface.frame`, or swapchain reported
-    /// `Timeout`, `Occluded`, or post-reconfigure `Outdated`/`Lost` on a live GPU). Keep the
-    /// popup dirty / `PendingCommit` and retry on the next frame callback or poll.
+    /// Presentation was transiently deferred by a swapchain acquire miss (`Timeout`, `Occluded`,
+    /// or post-reconfigure `Outdated`/`Lost` on a live GPU) before any `wl_surface.frame`
+    /// callback was armed. Callers should retry via `PopupHost::next_retry_deadline` /
+    /// `PopupHost::schedule_retry_wake`.
     Deferred,
+    /// Presentation was deferred because a `wl_surface.frame` callback is already in flight.
+    /// Wakes automatically when `wl_callback.done` emits [`BackendEvent::FrameReady`]; no timer
+    /// retry is needed while waiting.
+    DeferredForFrameCallback,
+}
+
+impl PresentOutcome {
+    pub(crate) const fn is_deferred(self) -> bool {
+        matches!(self, Self::Deferred | Self::DeferredForFrameCallback)
+    }
 }
 
 /// Internal backend events surfaced from platform queues to [`super::PopupHost::poll_events`].
@@ -49,7 +63,7 @@ pub(crate) enum PresentOutcome {
     )),
     allow(dead_code)
 )]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BackendEvent {
     Configured {
         id: PopupId,
@@ -74,20 +88,57 @@ pub(crate) enum BackendEvent {
         id: PopupId,
         scale_factor: f32,
     },
-    KeyboardFocus {
+    PointerEnter {
         id: PopupId,
-        focused: bool,
+        x: f32,
+        y: f32,
     },
-    EscapePressed {
+    PointerMotion {
+        id: PopupId,
+        x: f32,
+        y: f32,
+    },
+    PointerLeave {
         id: PopupId,
     },
     PointerButton {
         id: PopupId,
         seat: u32,
         serial: u32,
+        button: PointerButton,
         pressed: bool,
         x: f32,
         y: f32,
+    },
+    PointerWheel {
+        id: PopupId,
+        x: f32,
+        y: f32,
+        wheel: WheelInput,
+    },
+    OutsidePointerPress,
+    KeyboardFocus {
+        id: PopupId,
+        focused: bool,
+    },
+    KeyboardModifiers {
+        id: PopupId,
+        mods: Mods,
+        modifier_state: KeyModifierState,
+    },
+    KeyboardKey {
+        id: PopupId,
+        seat: u32,
+        serial: u32,
+        physical: Option<PhysicalKeyCode>,
+        logical: Option<KeyEvent>,
+        text: Option<String>,
+        consumed_mods: Mods,
+        logical_modifier: Option<Modifier>,
+        mods: Mods,
+        modifier_state: KeyModifierState,
+        pressed: bool,
+        repeat: bool,
     },
     SeatRemoved {
         seat: u32,
@@ -466,14 +517,18 @@ impl PopupBackend for WaylandBackend {
                 WirePopupEvent::PreferredFractionalScale { id, scale_factor } => {
                     BackendEvent::PreferredFractionalScale { id, scale_factor }
                 }
-                WirePopupEvent::KeyboardFocus { id, focused } => {
-                    BackendEvent::KeyboardFocus { id, focused }
+                WirePopupEvent::PointerEnter { id, x, y } => {
+                    BackendEvent::PointerEnter { id, x, y }
                 }
-                WirePopupEvent::EscapePressed { id } => BackendEvent::EscapePressed { id },
+                WirePopupEvent::PointerMotion { id, x, y } => {
+                    BackendEvent::PointerMotion { id, x, y }
+                }
+                WirePopupEvent::PointerLeave { id } => BackendEvent::PointerLeave { id },
                 WirePopupEvent::PointerButton {
                     id,
                     seat,
                     serial,
+                    button,
                     pressed,
                     x,
                     y,
@@ -481,9 +536,53 @@ impl PopupBackend for WaylandBackend {
                     id,
                     seat,
                     serial,
+                    button,
                     pressed,
                     x,
                     y,
+                },
+                WirePopupEvent::PointerWheel { id, x, y, wheel } => {
+                    BackendEvent::PointerWheel { id, x, y, wheel }
+                }
+                WirePopupEvent::OutsidePointerPress => BackendEvent::OutsidePointerPress,
+                WirePopupEvent::KeyboardFocus { id, focused } => {
+                    BackendEvent::KeyboardFocus { id, focused }
+                }
+                WirePopupEvent::KeyboardModifiers {
+                    id,
+                    mods,
+                    modifier_state,
+                } => BackendEvent::KeyboardModifiers {
+                    id,
+                    mods,
+                    modifier_state,
+                },
+                WirePopupEvent::KeyboardKey {
+                    id,
+                    seat,
+                    serial,
+                    physical,
+                    logical,
+                    text,
+                    consumed_mods,
+                    logical_modifier,
+                    mods,
+                    modifier_state,
+                    pressed,
+                    repeat,
+                } => BackendEvent::KeyboardKey {
+                    id,
+                    seat,
+                    serial,
+                    physical,
+                    logical,
+                    text,
+                    consumed_mods,
+                    logical_modifier,
+                    mods,
+                    modifier_state,
+                    pressed,
+                    repeat,
                 },
                 WirePopupEvent::SeatRemoved { seat } => BackendEvent::SeatRemoved { seat },
                 WirePopupEvent::DisplayLost => BackendEvent::DisplayLost,
