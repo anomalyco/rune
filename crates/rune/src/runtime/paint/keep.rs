@@ -86,7 +86,7 @@ pub(in crate::runtime) struct PaintKeep {
     sticky_frame: Vec<[f32; 8]>,
     pages: Vec<(u16, u32)>,
     prev_pages: Vec<(u16, u32)>,
-    images: Vec<crate::pixels::Held>,
+    pub(in crate::runtime) images: Vec<crate::pixels::Held>,
     prev_images: Vec<crate::pixels::Held>,
     /// Nodes presented again since the last paint.
     pub(in crate::runtime) moved: Vec<NodeId>,

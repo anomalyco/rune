@@ -538,8 +538,28 @@ fn quiet_idle_skip_still_repaints_on_caret_blink_and_in_place_pixels_and_env_cha
     assert!(presented.as_ref().unwrap().unchanged(&rt, &cfg, anim, None));
     assert_eq!(rt.core().paint_count(), paints_hidden);
 
-    // In-place `Pixels::set` mutates generation without a commit -> must NOT skip build!
+    // Same-size in-place `Pixels::set` refreshes the atlas slot without running full `build()`,
+    // marks the page dirty so `Presented::unchanged` returns false, and updates pixel bytes in place.
     px.set(4, 4, [0, 255, 0, 255].repeat(16));
+    let anim = RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| r.frame(0.02),
+    );
+    assert_eq!(
+        rt.core().paint_count(),
+        paints_hidden,
+        "same-size in-place Pixels update must skip full build()"
+    );
+    assert!(
+        !presented.as_ref().unwrap().unchanged(&rt, &cfg, anim, None),
+        "in-place Pixels update must dirty image pages so the host draws"
+    );
+    simulate_gpu_upload(&mut rt);
+
+    // Dimension-changing `Pixels::set` cannot reuse the slot -> must run full `build()`.
+    px.set(8, 4, [0, 0, 255, 255].repeat(32));
     let _ = RuntimeCore::with_passive_shape_mode_in(
         &mut rt,
         Runtime::core_mut,
@@ -549,7 +569,7 @@ fn quiet_idle_skip_still_repaints_on_caret_blink_and_in_place_pixels_and_env_cha
     assert_eq!(
         rt.core().paint_count(),
         paints_hidden + 1,
-        "in-place Pixels generation bump must invalidate idle build skip"
+        "dimension-changing Pixels update must fall back to full build()"
     );
 
     // Changing scale/srgb_blend/focus must NOT skip build.

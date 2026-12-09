@@ -209,17 +209,22 @@ impl PendingData {
     }
 }
 
+/// Maximum distinct dirty atlas rectangles tracked per page before conservatively falling back
+/// to whole-frame image damage.
+const MAX_PAGE_DIRTY_RECTS: usize = 64;
+
 /// A dirty rectangle queued for direct GPU upload when no CPU page shadow buffer is retained.
 pub(crate) struct PendingWrite {
     pub(crate) x: u32,
     pub(crate) y: u32,
     pub(crate) w: u32,
     pub(crate) h: u32,
-    /// Owning slot's `(x, y, w)` on this page so freeing or fully replacing the slot clears its
-    /// pending sub-rectangle patches as well.
+    /// Owning slot's `(x, y, w, h)` on this page so freeing or fully replacing the slot clears its
+    /// pending sub-rectangle patches and partial-damage tracking knows the full slot bounds.
     pub(crate) slot_x: u32,
     pub(crate) slot_y: u32,
     pub(crate) slot_w: u32,
+    pub(crate) slot_h: u32,
     pub(crate) level: usize,
     pub(crate) frame: usize,
     pub(crate) data: PendingData,
@@ -251,6 +256,12 @@ pub struct ImagePage {
     pub(crate) full_upload: bool,
     /// Dirty slot writes queued since the last GPU upload in GPU-backed mode.
     pub(crate) pending: Vec<PendingWrite>,
+    /// Bounded list of `(dirty_rect, owning_slot)` atlas-texel rectangles written since the last
+    /// upload, used to localize partial damage to the affected `KIND_IMAGE` instances.
+    pub(crate) dirty_rects: Vec<([u32; 4], [u32; 4])>,
+    /// Set when dirty rectangle tracking exceeded `MAX_PAGE_DIRTY_RECTS` so damage falls back to
+    /// whole-frame redraw.
+    pub(crate) dirty_overflow: bool,
     /// Drawn from in the last completed frame.
     pub(crate) shown: bool,
     /// Drawn from in this frame so far; only ever set until the frame ends.
@@ -315,6 +326,8 @@ impl ImagePage {
             active: true,
             full_upload: true,
             pending: Vec::new(),
+            dirty_rects: Vec::new(),
+            dirty_overflow: false,
             shown: false,
             touched: false,
             live_slots: 0,
@@ -329,17 +342,39 @@ impl ImagePage {
         self.dirty = Some(self.dirty.map_or((y0, y1), |(a, b)| (a.min(y0), b.max(y1))));
     }
 
-    /// Copies a sub-rectangle `[rx, ry, rw, rh]` from a `src_w`-wide RGBA frame into `self.data`
-    /// at `(slot_x + rx, slot_y + ry)` and marks its rows dirty.
+    /// Records a modified atlas-texel rectangle `rect` within `slot` for partial-damage planning.
+    /// Must be called before `mark_dirty_rows` so a page whose `dirty` flag was cleared starts
+    /// with a fresh list.
+    pub(crate) fn record_dirty_rect(&mut self, rect: [u32; 4], slot: [u32; 4]) {
+        if self.dirty.is_none() {
+            self.dirty_rects.clear();
+            self.dirty_overflow = false;
+        }
+        if self.full_upload || self.dirty_overflow || rect[2] == 0 || rect[3] == 0 {
+            return;
+        }
+        if self.dirty_rects.iter().any(|&(r, s)| s == slot && crate::pixels::rect_contains(r, rect)) {
+            return;
+        }
+        self.dirty_rects.retain(|&(r, s)| !(s == slot && crate::pixels::rect_contains(rect, r)));
+        if self.dirty_rects.len() >= MAX_PAGE_DIRTY_RECTS {
+            self.dirty_overflow = true;
+            self.dirty_rects.clear();
+        } else {
+            self.dirty_rects.push((rect, slot));
+        }
+    }
+
+    /// Copies a sub-rectangle `[rx, ry, rw, rh]` from a `slot[2]`-wide RGBA frame into `self.data`
+    /// at `(slot[0] + rx, slot[1] + ry)`, records its dirty atlas rect, and marks its rows dirty.
     pub(crate) fn copy_subrect_cpu(
         &mut self,
-        slot_x: u32,
-        slot_y: u32,
-        src_w: u32,
+        slot: [u32; 4],
         [rx, ry, rw, rh]: [u32; 4],
         bytes: &[u8],
         mut on_copy_row: impl FnMut(usize),
     ) {
+        let [slot_x, slot_y, src_w, _] = slot;
         let dst_row = (self.width * 4) as usize;
         let src_row = (src_w * 4) as usize;
         let copy_bytes = (rw * 4) as usize;
@@ -349,10 +384,15 @@ impl ImagePage {
             self.data[dst..dst + copy_bytes].copy_from_slice(&bytes[src..src + copy_bytes]);
             on_copy_row(ry as usize + line);
         }
+        self.record_dirty_rect([slot_x + rx, slot_y + ry, rw, rh], slot);
         self.mark_dirty_rows(slot_y + ry, slot_y + ry + rh);
     }
 
     pub(crate) fn queue_pending(&mut self, write: PendingWrite) {
+        self.record_dirty_rect(
+            [write.x, write.y, write.w, write.h],
+            [write.slot_x, write.slot_y, write.slot_w, write.slot_h],
+        );
         if !write.data.is_patch() {
             // A full-slot write supersedes every earlier full or sub-rect write for this slot.
             self.pending.retain(|p| !p.same_slot(write.slot_x, write.slot_y, write.slot_w));
@@ -383,6 +423,8 @@ impl ImagePage {
         self.dirty = None;
         self.full_upload = false;
         self.pending = Vec::new();
+        self.dirty_rects = Vec::new();
+        self.dirty_overflow = false;
         self.data = Vec::new();
     }
 

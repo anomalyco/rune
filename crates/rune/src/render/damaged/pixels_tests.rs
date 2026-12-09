@@ -1,0 +1,230 @@
+use bytemuck::Zeroable;
+
+use crate::pixels::{ImageAtlas, Pixels};
+use crate::render::{
+    Gpu, Instance, KIND_BACKDROP_BLUR, KIND_IMAGE, KIND_RECT, KeptDraw, LayerSpec, NO_CLIP,
+    OFFSCREEN_FORMAT, Renderer, pack_u64_f32,
+};
+use crate::window::damage::{Damage, GlyphAtlas, Plan};
+
+fn solid_rgba(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
+    c.repeat((w * h) as usize)
+}
+
+fn render_target(gpu: &Gpu, size: (u32, u32)) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pixels-damage-test-target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    (tex, view)
+}
+
+fn pixel_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    let off = ((y * w + x) * 4) as usize;
+    [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+}
+
+#[test]
+fn upload_images_invalidates_cached_layer_sampling_updated_pixels_page() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (96u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));
+    let mut images = ImageAtlas::default();
+    let placed = images.place(&px, [32.0, 32.0]).expect("place pixels");
+    images.end_frame();
+
+    let mut open = Instance::begin_layer([16.0, 16.0, 32.0, 32.0], NO_CLIP, LayerSpec::default());
+    open.params[3] = 1.0;
+    open.radii = pack_u64_f32(7);
+    open.uv = pack_u64_f32(99);
+    let img = Instance {
+        rect: [16.0, 16.0, 32.0, 32.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [placed.page as f32, KIND_IMAGE, 0.0, 1.0],
+        uv: placed.rect.map(|v| v as f32),
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let instances = vec![open, img, Instance::end_layer()];
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::Atlas::new();
+    let (tex, view) = render_target(&gpu, size);
+    let readback = rune_staging::Readback::new(&gpu.device, "cache-px-rb", size.0, size.1, 4);
+
+    // Frame 1: upload red image and populate cached layer.
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
+    assert!(renderer.layers.has_pending_cache_renders(), "frame 1 populates El::cache");
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &view, clear);
+    readback.copy_from(&mut enc, &tex);
+    renderer.submit(&gpu.queue, enc);
+    let frame1 = readback.read(&gpu.device);
+    let c1 = pixel_at(&frame1, size.0, 32, 32);
+    assert!(c1[0] > 200 && c1[1] < 20 && c1[2] < 20, "frame 1 Rgba8 pixel must be red, got {c1:?}");
+
+    // Frame 2: unchanged image -> cached layer is a hit (no re-render).
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
+    assert!(!renderer.layers.has_pending_cache_renders(), "unchanged frame must hit El::cache");
+
+    // Frame 3: in-place same-size update red -> green -> upload_images MUST invalidate the cached layer!
+    px.set(16, 16, solid_rgba(16, 16, [0, 255, 0, 255]));
+    assert!(images.try_refresh_shown_in_place().is_some());
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
+    assert!(
+        renderer.layers.has_pending_cache_renders(),
+        "in-place image upload must invalidate enclosing El::cache so stale pixels are never shown"
+    );
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &view, clear);
+    readback.copy_from(&mut enc, &tex);
+    renderer.submit(&gpu.queue, enc);
+    let frame3 = readback.read(&gpu.device);
+    let c3 = pixel_at(&frame3, size.0, 32, 32);
+    assert!(c3[1] > 200 && c3[0] < 20 && c3[2] < 20, "frame 3 Rgba8 pixel must be green (not stale red), got {c3:?}");
+}
+
+#[test]
+fn in_place_pixels_update_respects_backdrop_blur_halo_and_takes_partial_when_disjoint() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (240u32, 120u32);
+    let clear = [0.05, 0.05, 0.05, 1.0];
+    let near_px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));
+    let far_px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [0, 0, 255, 255]));
+    let mut images = ImageAtlas::default();
+    let p_near = images.place(&near_px, [24.0, 24.0]).expect("near slot");
+    let p_far = images.place(&far_px, [24.0, 24.0]).expect("far slot");
+    images.end_frame();
+
+    let bg = Instance {
+        rect: [0.0, 0.0, size.0 as f32, size.1 as f32],
+        fill: clear,
+        clip: NO_CLIP,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        ..Instance::zeroed()
+    };
+    // Painted BEFORE blur, outside blur's quad `[48..88, 20..60]` but INSIDE its `+3σ` halo (`σ=8` -> +24 px).
+    let near_img = Instance {
+        rect: [28.0, 28.0, 16.0, 16.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [p_near.page as f32, KIND_IMAGE, 0.0, 1.0],
+        uv: p_near.rect.map(|v| v as f32),
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let blur = Instance {
+        rect: [48.0, 20.0, 40.0, 40.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        clip: NO_CLIP,
+        params: [8.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+        ..Instance::zeroed()
+    };
+    // Strictly disjoint from blur's quad and `+3σ` halo (`x = 180 >> 88 + 24`).
+    let far_img = Instance {
+        rect: [180.0, 40.0, 24.0, 24.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [p_far.page as f32, KIND_IMAGE, 0.0, 1.0],
+        uv: p_far.rect.map(|v| v as f32),
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let instances = vec![bg, near_img, blur, far_img];
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::Atlas::new();
+    let mut damage = Damage::default();
+    let (tex, view) = render_target(&gpu, size);
+    let readback = rune_staging::Readback::new(&gpu.device, "blur-px-rb", size.0, size.1, 4);
+
+    // Seed retained frame whole (frame 1).
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.next_instances(1, None, &instances);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
+    assert!(matches!(damage.plan_with_images_and_whole(None, &instances, size, clear, 1, GlyphAtlas::of(&atlas), true, false, &[]).plan, Plan::All(_)));
+    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &instances, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    assert!(renderer.draw_armed(&mut enc, &view));
+    assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+    renderer.submit(&gpu.queue, enc);
+
+    // Frame 2: update ONLY `far_px` (disjoint from blur) -> MUST take `KeptDraw::Partial`!
+    far_px.set(16, 16, solid_rgba(16, 16, [0, 255, 0, 255]));
+    assert!(images.try_refresh_shown_in_place().is_some());
+    let dirty_far = images.dirty_images();
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.next_instances(1, None, &instances);
+    let planned_far = damage.plan_with_images_and_whole(
+        renderer.last_instances(),
+        &instances,
+        size,
+        clear,
+        1,
+        GlyphAtlas::of(&atlas),
+        true,
+        false,
+        dirty_far.as_rects(),
+    );
+    let Plan::Part { draw, .. } = planned_far.plan else {
+        panic!("disjoint Pixels update must plan partial damage");
+    };
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
+    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &instances, &draw, clear, size, OFFSCREEN_FORMAT, true);
+    renderer.note_armed_dirty_image(&instances, planned_far.first_dirty_image);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    assert!(renderer.draw_armed(&mut enc, &view));
+    assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Partial), "disjoint Pixels update must draw partial");
+    readback.copy_from(&mut enc, &tex);
+    renderer.submit(&gpu.queue, enc);
+    let f2 = readback.read(&gpu.device);
+    let far_c = pixel_at(&f2, size.0, 192, 52);
+    assert!(far_c[1] > 200 && far_c[0] < 20 && far_c[2] < 20, "far image must update to green in partial pass, got {far_c:?}");
+
+    // Frame 3: update `near_px` (painted BEFORE blur, inside blur's `+3σ` halo!) ->
+    // `note_armed_dirty_image` must clamp blur prefix so `draw_armed` refuses partial with
+    // `Err("backdrop blur")` and falls back cleanly to a whole-frame redraw!
+    near_px.set(16, 16, solid_rgba(16, 16, [0, 255, 255, 255]));
+    assert!(images.try_refresh_shown_in_place().is_some());
+    let dirty_near = images.dirty_images();
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.next_instances(1, None, &instances);
+    let planned_near = damage.plan_with_images_and_whole(
+        renderer.last_instances(),
+        &instances,
+        size,
+        clear,
+        1,
+        GlyphAtlas::of(&atlas),
+        true,
+        false,
+        dirty_near.as_rects(),
+    );
+    let Plan::Part { draw, .. } = planned_near.plan else {
+        panic!("near Pixels update outside blur quad still plans image rect before hazard check");
+    };
+    assert_eq!(planned_near.first_dirty_image, Some(1));
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
+    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &instances, &draw, clear, size, OFFSCREEN_FORMAT, true);
+    renderer.note_armed_dirty_image(&instances, planned_near.first_dirty_image);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    assert!(!renderer.draw_armed(&mut enc, &view), "blur halo overlap must refuse partial draw");
+    assert_eq!(renderer.damage_drawn(), Err("backdrop blur"));
+    renderer.draw_timed(&mut enc, &view, clear, None);
+    readback.copy_from(&mut enc, &tex);
+    renderer.submit(&gpu.queue, enc);
+    let f3 = readback.read(&gpu.device);
+    let near_c = pixel_at(&f3, size.0, 36, 36);
+    assert!(near_c[1] > 200 && near_c[2] > 200 && near_c[0] < 20, "near image must update to cyan, got {near_c:?}");
+}

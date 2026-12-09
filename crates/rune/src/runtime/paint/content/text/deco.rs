@@ -306,6 +306,7 @@ impl RuntimeCore {
             let drawn = px * tk;
             let (w, h) = pixels.size();
             if w == 0 || h == 0 {
+                self.paint.fast.had_unkeepable_image = true;
                 continue;
             }
             let rect = inline_image_rect(at, [drawn, drawn], [w as f32, h as f32], resting_image);
@@ -313,21 +314,25 @@ impl RuntimeCore {
                 && rect[2] > 0.0 && rect[3] > 0.0
                 && rect[0] + rect[2] > shown_x[0] && rect[0] < shown_x[1]
                 && rect[1] + rect[3] > shown[0] && rect[1] < shown[1];
-            if visible && let Some((image, next)) = self.images.place_at(&pixels, [rect[2], rect[3]], Some(now)) {
-                if let Some(at) = next {
+            if visible {
+                if let Some((image, next)) = self.images.place_at(&pixels, [rect[2], rect[3]], Some(now)) {
+                    if let Some(at) = next {
+                        self.paint.fast.had_unkeepable_image = true;
+                        inline_image_wake = Some(inline_image_wake.map_or(at, |prev| prev.min(at)));
+                    }
+                    self.instances.push(Instance {
+                        rect,
+                        radii: [0.0; 4],
+                        fill: [0.0, 0.0, 0.0, o],
+                        border: [0.0; 4],
+                        params: [image.page as f32, KIND_IMAGE, placed_image_flags(&image) as f32, 1.0],
+                        uv: image.rect.map(|v| v as f32),
+                        clip,
+                        fade: crate::render::pack_fade(fade, clip, clip),
+                    });
+                } else {
                     self.paint.fast.had_unkeepable_image = true;
-                    inline_image_wake = Some(inline_image_wake.map_or(at, |prev| prev.min(at)));
                 }
-                self.instances.push(Instance {
-                    rect,
-                    radii: [0.0; 4],
-                    fill: [0.0, 0.0, 0.0, o],
-                    border: [0.0; 4],
-                    params: [image.page as f32, KIND_IMAGE, placed_image_flags(&image) as f32, 1.0],
-                    uv: image.rect.map(|v| v as f32),
-                    clip,
-                    fade: crate::render::pack_fade(fade, clip, clip),
-                });
             }
         }
         self.paint.pill_images_scratch = pill_images;
@@ -346,34 +351,38 @@ impl RuntimeCore {
                 drawn = [drawn[0] + 2.0 * bleed, drawn[1] + 2.0 * bleed];
             }
             // An image fits its box, keeping its shape; a glyph takes the text's colour.
-            if let Some(pixels) = &b.image
-                && let (w, h) = pixels.size()
-                && w > 0
-                && h > 0
-            {
-                let rect = inline_image_rect(at, drawn, [w as f32, h as f32], resting_image);
-                // An inline image outside its clip or viewport draws nothing and wakes nothing.
-                let visible = shown_x[1] > shown_x[0] && shown[1] > shown[0]
-                    && rect[2] > 0.0 && rect[3] > 0.0
-                    && rect[0] + rect[2] > shown_x[0] && rect[0] < shown_x[1]
-                    && rect[1] + rect[3] > shown[0] && rect[1] < shown[1];
-                if visible && let Some((image, next)) = self.images.place_at(pixels, [rect[2], rect[3]], Some(now)) {
-                    if let Some(at) = next {
-                        self.paint.fast.had_unkeepable_image = true;
-                        inline_image_wake = Some(inline_image_wake.map_or(at, |prev| prev.min(at)));
+            if let Some(pixels) = &b.image {
+                let (w, h) = pixels.size();
+                if w > 0 && h > 0 {
+                    let rect = inline_image_rect(at, drawn, [w as f32, h as f32], resting_image);
+                    // An inline image outside its clip or viewport draws nothing and wakes nothing.
+                    let visible = shown_x[1] > shown_x[0] && shown[1] > shown[0]
+                        && rect[2] > 0.0 && rect[3] > 0.0
+                        && rect[0] + rect[2] > shown_x[0] && rect[0] < shown_x[1]
+                        && rect[1] + rect[3] > shown[0] && rect[1] < shown[1];
+                    if visible {
+                        if let Some((image, next)) = self.images.place_at(pixels, [rect[2], rect[3]], Some(now)) {
+                            if let Some(at) = next {
+                                self.paint.fast.had_unkeepable_image = true;
+                                inline_image_wake = Some(inline_image_wake.map_or(at, |prev| prev.min(at)));
+                            }
+                            self.instances.push(Instance {
+                                rect,
+                                radii: [(b.radius * s * tk).min(rect[2].min(rect[3]) * 0.5); 4],
+                                fill: [0.0, 0.0, 0.0, o],
+                                border: [0.0; 4],
+                                params: [image.page as f32, KIND_IMAGE, placed_image_flags(&image) as f32, 1.0],
+                                uv: image.rect.map(|v| v as f32),
+                                clip,
+                                fade: crate::render::pack_fade(fade, clip, clip),
+                            });
+                        } else {
+                            self.paint.fast.had_unkeepable_image = true;
+                        }
                     }
-                    self.instances.push(Instance {
-                        rect,
-                        radii: [(b.radius * s * tk).min(rect[2].min(rect[3]) * 0.5); 4],
-                        fill: [0.0, 0.0, 0.0, o],
-                        border: [0.0; 4],
-                        params: [image.page as f32, KIND_IMAGE, placed_image_flags(&image) as f32, 1.0],
-                        uv: image.rect.map(|v| v as f32),
-                        clip,
-                        fade: crate::render::pack_fade(fade, clip, clip),
-                    });
+                    continue;
                 }
-                continue;
+                self.paint.fast.had_unkeepable_image = true;
             }
             let Some(icon) = pill.icon else { continue };
             let pill_fg = pill.fg.unwrap_or(color);

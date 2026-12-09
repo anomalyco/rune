@@ -250,8 +250,8 @@ pub(super) fn prepare_window_render(
     if corners > 0. {
         crate::window::surface::corners::prepare(&mut l.corners, &gpu.device, &gpu.queue, size, target_format, corners);
     }
-    // An image's pixels changed where its instances didn't: the whole frame draws (`damage`).
-    let images_changed = host.app.rt().images.pages.iter().any(|p| p.dirty.is_some());
+    // Pending image atlas writes: in-place slot updates route to partial damage; full-page uploads draw whole.
+    let dirty_images = host.app.rt().images.dirty_images();
     {
         let rt = host.app.rt_mut();
         #[cfg(target_os = "windows")]
@@ -287,7 +287,7 @@ pub(super) fn prepare_window_render(
         let copy_dst = crate::render::damage_restore_via_copy(l.config.usage, gpu.backend());
         let whole = if l.alpha.is_some() {
             Some("alpha")
-        } else if images_changed {
+        } else if dirty_images.is_whole() {
             Some("image")
         } else if host.app.compositor_draws_own() && !host.app.compositor_partial_frames() {
             Some("compositor")
@@ -306,7 +306,7 @@ pub(super) fn prepare_window_render(
             Ok(()) => true,
             Err(why) => { profile.set_loop_why(why); false }
         });
-        let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok).and_then(|p| {
+        let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok && dirty_images.is_none()).and_then(|p| {
             match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
                 Ok(rects) => Some(rects),
                 Err(why) => { profile.set_loop_why(why); None }
@@ -315,10 +315,12 @@ pub(super) fn prepare_window_render(
         if let Some(present) = armed {
             (Some(present), None)
         } else {
-            match l.damage.plan(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, whole.is_none()) {
+            let planned = l.damage.plan_with_images(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, whole.is_none(), dirty_images.as_rects());
+            match planned.plan {
                 damage::Plan::All(why) => { let r = whole.unwrap_or(why); profile.set_whole_why(r); (None, Some(r)) }
                 damage::Plan::Part { draw, present } => {
                     renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, rt.clear_color(), size, l.config.format, copy_dst);
+                    renderer.note_armed_dirty_image(&rt.instances, planned.first_dirty_image);
                     (Some(present), None)
                 }
             }
