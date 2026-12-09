@@ -174,7 +174,7 @@ impl Host {
             app.on_frame_encoded.take(),
             app.on_frame_drawn.take(),
         );
-        let observability = crate::frame::stage::HostObservability::new(
+        let observability = crate::frame::stage::new_host_observability(
             app.observability.take(),
             Some(native_handle.key()),
         );

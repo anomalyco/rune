@@ -13,14 +13,14 @@ use std::time::Duration;
 use rune_motion::{Decay, Spring, Vec2};
 use rune_paint::{Instance, Kind};
 
-use super::composite::{CompositeShift, CompositeShifts};
-use super::content::RetainedLayerSpec;
-use super::feedback::PresenterFeedback;
-use super::frame::FrameStatus;
-use super::geom::{PopulatedRange, PresentRect};
-use super::patch::{PropertyUpdate, ScrollReport};
-use super::query::{HitOutcome, HitQuery};
-use super::types::{FallbackReason, LayerTraits, RetainedLayerId, ScrollConfig};
+use rune_present::composite::{CompositeShift, CompositeShifts};
+use super::RetainedLayerSpec;
+use super::PresenterFeedback;
+use super::FrameStatus;
+use super::{PopulatedRange, PresentRect};
+use super::{PropertyUpdate, ScrollReport};
+use super::{HitOutcome, HitQuery};
+use super::{FallbackReason, LayerTraits, RetainedLayerId, ScrollConfig};
 use crate::{Color, Cx, El, Env, Phase, PresentedOutcome, Runtime, col, el};
 
 const BG: Color = Color {
@@ -872,19 +872,19 @@ fn should_fixes_duplicate_id_rotated_sibling_to_local_edge_impulse_and_auto_rest
     // Verify `ScrollImpulse` immediately clamped at edge emits a `ScrollReport`!
     let vp = PresentRect::new(0.0, 0.0, 200.0, 100.0);
     let mut inline =
-        super::inline::InlinePresenter::new(super::frame::PresenterConfig::default(), vp, 1.0);
+        super::InlinePresenter::new(super::PresenterConfig::default(), vp, 1.0);
     let _ = inline.apply_snapshot(
-        super::patch::SceneSnapshot::new(
-            super::types::SceneGeneration(1),
-            super::types::SurfaceGeneration(1),
-            super::types::DeviceGeneration(1),
+        super::SceneSnapshot::new(
+            super::SceneGeneration(1),
+            super::SurfaceGeneration(1),
+            super::DeviceGeneration(1),
             1,
             vp,
             1.0,
             vec![
-                super::types::RetainedLayerDesc::new(
+                super::RetainedLayerDesc::new(
                     RetainedLayerId(1),
-                    super::types::TargetGeneration(1),
+                    super::TargetGeneration(1),
                     vp,
                     vp,
                 )
@@ -899,11 +899,11 @@ fn should_fixes_duplicate_id_rotated_sibling_to_local_edge_impulse_and_auto_rest
     let _ = inline.drain_feedback();
     let _ = inline
         .apply_patch(
-            super::patch::ScenePatch::new(
+            super::ScenePatch::new(
                 1,
-                super::types::SceneGeneration(2),
-                super::types::SurfaceGeneration(1),
-                super::types::DeviceGeneration(1),
+                super::SceneGeneration(2),
+                super::SurfaceGeneration(1),
+                super::DeviceGeneration(1),
             )
             .with_property(PropertyUpdate::ScrollImpulse {
                 id: RetainedLayerId(1),

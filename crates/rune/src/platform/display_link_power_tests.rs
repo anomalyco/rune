@@ -2,6 +2,8 @@
 //! displays, periodic power polling, and visible unfocused-window pacing (`App::unfocused_fps`).
 
 use std::time::Duration;
+use crate::machine::Effects;
+use crate::time::Instant;
 
 use super::*;
 

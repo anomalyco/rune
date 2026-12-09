@@ -1,3 +1,5 @@
+use crate::machine::Effects;
+use crate::time::Instant;
 use std::time::Duration;
 
 use super::*;

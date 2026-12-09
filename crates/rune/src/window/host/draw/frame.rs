@@ -563,7 +563,7 @@ impl FrameHost for WindowFrame<'_> {
                 });
             }
             crate::haptics::flush_live(self.host.app.rt_mut(), false);
-            self.host.frame_reports.skipped(crate::FrameSkip::from_missed(missed));
+            self.host.frame_reports.skipped(crate::frame::encoded::skip_from_missed(missed));
             return;
         }
         self.host.missed_frame(missed, stepped);

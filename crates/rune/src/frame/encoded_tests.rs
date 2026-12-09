@@ -1,5 +1,6 @@
 //! `App::on_frame_encoded`: reports carry what the window said, and reporting decides nothing.
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use super::*;
@@ -80,7 +81,7 @@ fn without_a_hook_nothing_is_timed_or_counted() {
     reports.skipped(FrameSkip::Covered);
     reports.set_refresh(Some(60.0));
     assert!(!reports.wanted());
-    assert!(reports.0.is_none());
+    assert!(reports.is_inactive());
 }
 
 #[test]
@@ -395,10 +396,10 @@ fn skipped_reports_every_frame_skip_reason_and_none_for_drawn_and_unchanged() {
 #[test]
 fn frame_skip_classifies_every_internal_missed_variant() {
     use crate::window::Missed;
-    assert_eq!(FrameSkip::from_missed(Missed::Timeout), FrameSkip::Timeout);
-    assert_eq!(FrameSkip::from_missed(Missed::Occluded), FrameSkip::Covered);
-    assert_eq!(FrameSkip::from_missed(Missed::Outdated), FrameSkip::Surface);
-    assert_eq!(FrameSkip::from_missed(Missed::Unconfigured), FrameSkip::Surface);
+    assert_eq!(skip_from_missed(Missed::Timeout), FrameSkip::Timeout);
+    assert_eq!(skip_from_missed(Missed::Occluded), FrameSkip::Covered);
+    assert_eq!(skip_from_missed(Missed::Outdated), FrameSkip::Surface);
+    assert_eq!(skip_from_missed(Missed::Unconfigured), FrameSkip::Surface);
 }
 
 #[test]

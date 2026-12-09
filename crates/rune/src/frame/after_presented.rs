@@ -34,7 +34,6 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::Tx;
-use crate::time::Instant;
 
 /// Maximum in-flight presentation-callback batches tracked per surface, matching
 /// [`crate::frame::presented::MAX_PENDING`].
@@ -50,48 +49,7 @@ pub(crate) const MAX_PENDING: usize = 64;
 #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub(crate) const MAX_WAYLAND_DISCARD_RETRIES: u8 = 1;
 
-/// Whether a frame registered with [`Tx::after_presented`] or
-/// [`OverlayHandle::after_presented`](crate::OverlayHandle::after_presented) reached the screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PresentedOutcome {
-    /// The frame was presented by the display system.
-    ///
-    /// Carries the actual scanout [`Instant`] when the platform provides one (Wayland
-    /// `wp_presentation_feedback.presented`, macOS Metal drawable presentation timestamp, or
-    /// Windows DXGI frame statistics), or `None` when presentation was confirmed without a
-    /// scanout clock (Wayland `wl_surface.frame` fallback, X11, CPU renderers, web, or headless).
-    Presented(Option<Instant>),
-    /// The frame was skipped by macOS Metal (`presentedTime == 0`), or the overlay or window
-    /// hid, closed, or lost its surface or GPU device before the frame could present.
-    ///
-    /// On Wayland, a `wp_presentation_feedback.discarded` caused by a superseding commit while
-    /// the surface stays shown (such as an input-region update before repaint) keeps the callback
-    /// pending on the superseding commit rather than reporting `Discarded`.
-    Discarded,
-}
-
-impl PresentedOutcome {
-    /// True when the frame was presented (with or without a scanout timestamp).
-    #[inline]
-    pub fn is_presented(self) -> bool {
-        matches!(self, Self::Presented(_))
-    }
-
-    /// True when the frame was discarded or its surface hid, closed, or failed before presenting.
-    #[inline]
-    pub fn is_discarded(self) -> bool {
-        matches!(self, Self::Discarded)
-    }
-
-    /// The actual display scanout timestamp, when the platform reported one.
-    #[inline]
-    pub fn presented_at(self) -> Option<Instant> {
-        match self {
-            Self::Presented(at) => at,
-            Self::Discarded => None,
-        }
-    }
-}
+pub use rune_present::timing::presented::PresentedOutcome;
 
 /// Type-erased one-shot callback run on the UI thread when a frame's presentation resolves.
 pub(crate) type AfterPresentedFn =

@@ -9,16 +9,16 @@ use std::sync::Arc;
 use rune_motion::{Spring, Vec2};
 use rune_paint::{Instance, Kind, NO_CLIP};
 
-use super::composite::{
+use rune_present::composite::{
     CompositeShifts, append_sampled_layer_instances, composite_presented_instances,
     normalize_outer_clip,
 };
-use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
-use super::feedback::PresenterFeedback;
-use super::frame::FrameStatus;
-use super::geom::PresentRect;
-use super::query::{HitOutcome, HitQuery};
-use super::types::{CompositingMode, FallbackReason, LayerTraits, RetainedLayerId};
+use super::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
+use super::PresenterFeedback;
+use super::FrameStatus;
+use super::PresentRect;
+use super::{HitOutcome, HitQuery};
+use super::{CompositingMode, FallbackReason, LayerTraits, RetainedLayerId};
 use crate::{Color, Cx, El, Env, Phase, PresentedOutcome, Runtime, el, text};
 
 const BG: Color = Color {

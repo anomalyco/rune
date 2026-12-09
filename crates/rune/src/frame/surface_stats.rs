@@ -1,300 +1,24 @@
-//! What each window and overlay surface asked for, drew and missed, as totals and per-second
-//! rates. A surface that keeps failing to get drawables, or redraws unpaced, hundreds of times
-//! a second for more than two seconds is a bug (it spins a core and, on wgpu 30.0.1, leaks a
-//! texture id per failed acquisition), so the meter says so once, in release builds too.
+//! Per-surface frame counts and spin-rate guard.
+//!
+//! Pure counters, rolling per-second rates, and spin state machine live in `rune-present`; this
+//! module keeps the host `window::Missed -> SurfaceFailure` conversion and `winit::StartCause`
+//! deadline-sleep check.
 
+pub(crate) use rune_present::timing::surface_stats::read;
+pub use rune_present::timing::surface_stats::{Pacing, SurfaceCounts, SurfaceStats};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::time::Duration;
-use crate::time::Instant;
+pub(crate) use rune_present::timing::surface_stats::{SurfaceFailure, SurfaceMeter};
 
+/// Maps an internal surface-acquisition miss to `rune-present`'s failure category.
 #[cfg(not(target_arch = "wasm32"))]
-use crate::machine::Effects;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::window::Missed;
-
-/// Counts of one surface's frame work.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[non_exhaustive]
-pub struct SurfaceCounts {
-    /// Frames the host set out to draw while shown, once its display link (if running) gave it
-    /// the frame.
-    pub redraws: u64,
-    /// Redraws that waited for nothing: no display tick, vsync, timer or event came first.
-    pub unpaced: u64,
-    /// Frames presented.
-    pub presents: u64,
-    /// Acquisitions skipped because the surface was known to be occluded, so wgpu was never asked.
-    pub skipped: u64,
-    /// `get_current_texture` calls that gave no drawable: occluded.
-    pub occluded: u64,
-    /// ...timed out, or failed some other passing way.
-    pub timeouts: u64,
-    /// ...outdated or lost, after reconfiguring.
-    pub outdated: u64,
-    /// Event-loop turns while the surface's host lived.
-    pub turns: u64,
-    /// Turns a deadline or poll started, rather than an event.
-    pub wakes: u64,
-    /// Successful `wgpu::Surface::configure` calls on this surface.
-    pub configures: u64,
-}
-
-impl SurfaceCounts {
-    /// Every `get_current_texture` call that gave no drawable.
-    pub fn failed(&self) -> u64 { self.occluded + self.timeouts + self.outdated }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn since(&self, earlier: &SurfaceCounts) -> SurfaceCounts {
-        SurfaceCounts {
-            redraws: self.redraws - earlier.redraws,
-            unpaced: self.unpaced - earlier.unpaced,
-            presents: self.presents - earlier.presents,
-            skipped: self.skipped - earlier.skipped,
-            occluded: self.occluded - earlier.occluded,
-            timeouts: self.timeouts - earlier.timeouts,
-            outdated: self.outdated - earlier.outdated,
-            turns: self.turns - earlier.turns,
-            wakes: self.wakes - earlier.wakes,
-            configures: self.configures - earlier.configures,
+#[inline]
+pub(crate) const fn failure_from_missed(missed: crate::window::Missed) -> SurfaceFailure {
+    match missed {
+        crate::window::Missed::Occluded => SurfaceFailure::Occluded,
+        crate::window::Missed::Timeout => SurfaceFailure::Timeout,
+        crate::window::Missed::Outdated | crate::window::Missed::Unconfigured => {
+            SurfaceFailure::Outdated
         }
-    }
-
-    /// Per second over `secs`, rounded.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn per(&self, secs: f64) -> SurfaceCounts {
-        let r = |n: u64| (n as f64 / secs).round() as u64;
-        SurfaceCounts {
-            redraws: r(self.redraws), unpaced: r(self.unpaced), presents: r(self.presents), skipped: r(self.skipped),
-            occluded: r(self.occluded), timeouts: r(self.timeouts), outdated: r(self.outdated), turns: r(self.turns), wakes: r(self.wakes),
-            configures: r(self.configures),
-        }
-    }
-}
-
-/// What paces a surface's frames.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Pacing {
-    /// Not drawing: idle, hidden or occluded.
-    #[default]
-    Idle,
-    /// A running display link (macOS).
-    DisplayLink,
-    /// Moving without vsync or a display link: a frame-interval timer paces it on macOS when no
-    /// display link is running, or the surface opted out via `App::vsync(false)` on Windows/Linux.
-    Unpaced,
-    /// The present queue paces it (platforms without a display link).
-    Vsync,
-    /// The display link couldn't be made (every display asleep, say); CoreVideo's status.
-    Failed(i32),
-}
-
-impl std::fmt::Display for Pacing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Pacing::Idle => f.write_str("idle"),
-            Pacing::DisplayLink => f.write_str("display link"),
-            Pacing::Unpaced => f.write_str("unpaced"),
-            Pacing::Vsync => f.write_str("vsync"),
-            Pacing::Failed(status) => write!(f, "display link failed ({status})"),
-        }
-    }
-}
-
-/// One surface's frame counts: `WindowHandle::surface_stats`, `OverlayHandle::surface_stats`
-/// and `Runtime::surface_stats`. Totals and pacing are current; rates roll over once a second.
-#[derive(Clone, Debug, Default, PartialEq)]
-#[non_exhaustive]
-pub struct SurfaceStats {
-    /// The window's key, or the overlay's name.
-    pub name: String,
-    pub totals: SurfaceCounts,
-    /// Over the last second the surface was busy; zero once it has rested two seconds.
-    pub per_second: SurfaceCounts,
-    pub pacing: Pacing,
-    published: Option<Instant>,
-}
-
-impl SurfaceStats {
-    /// Rates older than two seconds describe a surface that has since gone quiet.
-    fn aged(mut self, now: Instant) -> Self {
-        if self.published.is_none_or(|at| now.saturating_duration_since(at) > STALE) { self.per_second = SurfaceCounts::default(); }
-        self
-    }
-
-    /// One line: `main: 120 presents/s, 0 failed/s (...), pacing: display link`.
-    pub fn summary(&self) -> String {
-        let (t, r) = (&self.totals, &self.per_second);
-        format!(
-            "{}: {} redraws/s ({} unpaced), {} presents/s, {} failed acquires/s (occluded {}, timeout {}, outdated {}), {} skipped/s, {} loop turns/s ({} wakes); totals {} presents, {} failed, {} skipped, {} configures; pacing: {}",
-            self.name, r.redraws, r.unpaced, r.presents, r.failed(), r.occluded, r.timeouts, r.outdated, r.skipped, r.turns, r.wakes,
-            t.presents, t.failed(), t.skipped, t.configures, self.pacing,
-        )
-    }
-}
-
-/// A surface with more failed acquisitions or unpaced redraws a second than this is spinning:
-/// above any display's refresh rate.
-#[cfg(not(target_arch = "wasm32"))]
-const SPIN_RATE: u64 = 400;
-/// Seconds in a row over `SPIN_RATE` before the meter says so.
-#[cfg(not(target_arch = "wasm32"))]
-const SPIN_SECONDS: u32 = 2;
-#[cfg(not(target_arch = "wasm32"))]
-const WINDOW: Duration = Duration::from_secs(1);
-const STALE: Duration = Duration::from_secs(2);
-
-/// Counts one surface's frames, rolls them into per-second rates and publishes them.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct SurfaceMeter {
-    totals: SurfaceCounts,
-    /// `totals` when the current one-second window began.
-    base: SurfaceCounts,
-    started: Instant,
-    pacing: Pacing,
-    /// A timer or event came since the last redraw.
-    waited: bool,
-    spin: Spin,
-    shared: Arc<Mutex<SurfaceStats>>,
-}
-
-/// Whether the surface is spinning, by whole one-second windows.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Spin {
-    /// The last window was under `SPIN_RATE`, or none has rolled.
-    Calm,
-    /// `seconds` windows in a row over `SPIN_RATE`, fewer than `SPIN_SECONDS`.
-    Hot { seconds: u32 },
-    /// The meter said so; it never says so again.
-    Warned,
-}
-
-/// A one-second window rolled over, `spinning` when its rates were over `SPIN_RATE`.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug)]
-struct Rolled {
-    spinning: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpinEffect {
-    /// Say the surface has spun for `seconds`.
-    Warn { seconds: u32 },
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn step(spin: &mut Spin, event: Rolled) -> Effects<SpinEffect> {
-    let seconds = match *spin {
-        Spin::Warned => return Effects::none(),
-        Spin::Calm => 0,
-        Spin::Hot { seconds } => seconds,
-    };
-    // A long quiet window averages low, which also ends a hot streak.
-    let seconds = if event.spinning { seconds + 1 } else { 0 };
-    if seconds >= SPIN_SECONDS {
-        *spin = Spin::Warned;
-        return Effects::one(SpinEffect::Warn { seconds });
-    }
-    *spin = if seconds == 0 { Spin::Calm } else { Spin::Hot { seconds } };
-    Effects::none()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl SurfaceMeter {
-    pub(crate) fn new(name: &str, shared: Arc<Mutex<SurfaceStats>>) -> Self {
-        crate::sync::lock_unpoisoned(&shared).name = name.to_owned();
-        Self {
-            totals: SurfaceCounts::default(), base: SurfaceCounts::default(), started: crate::time::now(), pacing: Pacing::Idle,
-            waited: false, spin: Spin::Calm, shared,
-        }
-    }
-
-    pub(crate) fn shared(&self) -> Arc<Mutex<SurfaceStats>> { self.shared.clone() }
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn totals(&self) -> SurfaceCounts { self.totals }
-
-    /// A redraw. `paced` when a display tick or vsync paces it; otherwise it's unpaced unless
-    /// a timer or event (`waited`) came since the last one.
-    pub(crate) fn redraw(&mut self, paced: bool) {
-        self.totals.redraws += 1;
-        if !paced && !self.waited { self.totals.unpaced += 1; }
-        self.waited = false;
-        self.tick(crate::time::now());
-    }
-
-    /// An event the surface's host handled, which may ask for the next redraw.
-    pub(crate) fn waited(&mut self) { self.waited = true; }
-
-    pub(crate) fn presented(&mut self) {
-        self.totals.presents += 1;
-        self.tick(crate::time::now());
-    }
-
-    /// Records a successful `wgpu::Surface::configure` call on this surface.
-    pub(crate) fn configured(&mut self) {
-        self.totals.configures += 1;
-        self.tick(crate::time::now());
-    }
-
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn skipped(&mut self) {
-        self.totals.skipped += 1;
-        self.tick(crate::time::now());
-    }
-
-    pub(crate) fn failed(&mut self, missed: Missed) {
-        match missed {
-            Missed::Occluded => self.totals.occluded += 1,
-            Missed::Timeout => self.totals.timeouts += 1,
-            #[cfg(not(target_arch = "wasm32"))]
-            Missed::Outdated => self.totals.outdated += 1,
-            Missed::Unconfigured => self.totals.outdated += 1,
-        }
-        self.tick(crate::time::now());
-    }
-
-    /// An event-loop turn, `woke` by a deadline or poll rather than an event. A deadline that
-    /// was still ahead when the loop slept (`waited`) paces the redraw it asks for.
-    pub(crate) fn turn(&mut self, woke: bool, waited: bool) {
-        self.totals.turns += 1;
-        if woke { self.totals.wakes += 1; }
-        self.waited |= waited;
-        self.tick(crate::time::now());
-    }
-
-    pub(crate) fn set_pacing(&mut self, pacing: Pacing) {
-        self.pacing = pacing;
-        crate::sync::lock_unpoisoned(&self.shared).pacing = pacing;
-    }
-
-    /// Publishes the totals, and rolls the rates over once a second has passed; the spin
-    /// warning, if this roll is it.
-    fn tick(&mut self, now: Instant) -> Option<String> {
-        let elapsed = now.saturating_duration_since(self.started);
-        let (summary, effects) = {
-            let mut stats = crate::sync::lock_unpoisoned(&self.shared);
-            stats.totals = self.totals;
-            if elapsed < WINDOW { return None; }
-            stats.per_second = self.totals.since(&self.base).per(elapsed.as_secs_f64());
-            stats.published = Some(now);
-            let rates = stats.per_second;
-            let effects = step(&mut self.spin, Rolled { spinning: rates.failed() > SPIN_RATE || rates.unpaced > SPIN_RATE });
-            (stats.summary(), effects)
-        };
-        self.base = self.totals;
-        self.started = now;
-        let mut warned = None;
-        for effect in effects {
-            let SpinEffect::Warn { seconds } = effect;
-            let warning = format!("rune: surface has spun for {seconds} s, a bug in Rune: {summary}");
-            eprintln!("{warning}");
-            warned = Some(warning);
-        }
-        warned
     }
 }
 
@@ -302,18 +26,64 @@ impl SurfaceMeter {
 /// turns it at once, as a poll does.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn slept(cause: winit::event::StartCause) -> bool {
-    matches!(cause, winit::event::StartCause::ResumeTimeReached { start, requested_resume } if requested_resume > start)
+    matches!(
+        cause,
+        winit::event::StartCause::ResumeTimeReached { start, requested_resume }
+            if requested_resume > start
+    )
 }
 
-/// The published stats, with rates zeroed once they are stale.
-pub(crate) fn read(shared: &Mutex<SurfaceStats>) -> SurfaceStats {
-    crate::sync::lock_unpoisoned(shared).clone().aged(crate::time::now())
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn surface_configure_count_tracks_totals_rates_summary_and_runtime_visibility() {
+        use crate::{Env, Runtime, el};
+
+        let mut meter = SurfaceMeter::new("main", Arc::default());
+        let start = meter.started();
+        let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+        rt.core_mut().host.surface_stats = Some(meter.shared());
+
+        assert_eq!(rt.surface_stats().unwrap().totals.configures, 0);
+
+        meter.configured();
+        meter.configured();
+        let immediate = rt.surface_stats().expect("attached surface stats");
+        assert_eq!(
+            immediate.totals.configures, 2,
+            "configures publish immediately to totals"
+        );
+        assert_eq!(
+            immediate.per_second.configures, 0,
+            "rates wait for a whole second"
+        );
+        assert!(
+            immediate.summary().contains("2 configures"),
+            "{}",
+            immediate.summary()
+        );
+
+        assert!(meter.tick_at(start + Duration::from_secs(1)).is_none());
+        let rolled = meter.shared().lock().unwrap().clone();
+        assert_eq!(rolled.totals.configures, 2);
+        assert_eq!(rolled.per_second.configures, 2);
+
+        for _ in 0..60 {
+            meter.redraw(true);
+            meter.presented();
+        }
+        assert!(meter.tick_at(start + Duration::from_secs(2)).is_none());
+        let steady = meter.shared().lock().unwrap().clone();
+        assert_eq!(steady.totals.configures, 2);
+        assert_eq!(steady.per_second.configures, 0);
+
+        let stale = steady.aged(start + Duration::from_secs(5));
+        assert_eq!(stale.totals.configures, 2);
+        assert_eq!(stale.per_second.configures, 0);
+    }
 }
-
-#[cfg(test)]
-#[path = "surface_stats_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "surface_stats_walk_tests.rs"]
-mod walk_tests;

@@ -411,14 +411,14 @@ fn acquire_checked_with<T>(
     // A lost device configures nothing, and wgpu drops the error that says so: like a surface
     // whose configuration failed, it has no presentation to take a drawable from.
     if gpu_lost || !configured {
-        meter.failed(Missed::Unconfigured);
+        meter.failed(crate::frame::surface_stats::failure_from_missed(Missed::Unconfigured));
         return Err(Missed::Unconfigured);
     }
     // A zero-sized surface cannot produce a swap-chain drawable; skip before calling wgpu so
     // DX12 / wgpu validation errors never turn a minimize or transient 0x0 rect into device-loss
     // or surface-reattach retries.
     if config.width == 0 || config.height == 0 {
-        meter.failed(Missed::Occluded);
+        meter.failed(crate::frame::surface_stats::failure_from_missed(Missed::Occluded));
         return Err(Missed::Occluded);
     }
     if occluded {
@@ -431,7 +431,7 @@ fn acquire_checked_with<T>(
             if skip_occluded_failure && missed == Missed::Occluded {
                 meter.skipped();
             } else {
-                meter.failed(missed);
+                meter.failed(crate::frame::surface_stats::failure_from_missed(missed));
             }
         }
         match status {

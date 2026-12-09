@@ -71,7 +71,7 @@ fn apply_missed_core(
     if !stepped { state.app.covered_wake(); }
     state.clipboard.flush_core(state.app.rt_mut());
     crate::haptics::flush_live(state.app.rt_mut(), false);
-    state.reports.skipped(crate::FrameSkip::from_missed(missed));
+    state.reports.skipped(crate::frame::encoded::skip_from_missed(missed));
     effects
 }
 
@@ -296,7 +296,7 @@ impl WindowFrame<'_> {
                     &mut self.host.meter,
                 );
                 if !l.surface_ok {
-                    self.host.meter.failed(Missed::Unconfigured);
+                    self.host.meter.failed(crate::frame::surface_stats::failure_from_missed(Missed::Unconfigured));
                     return Err(Missed::Unconfigured);
                 }
                 #[cfg(x11)]
@@ -385,7 +385,7 @@ impl WindowFrame<'_> {
             Err(error) => {
                 eprintln!("rune: could not reconfigure a Metal surface for COPY_SRC: {error}");
                 l.surface_ok = false;
-                self.host.meter.failed(Missed::Unconfigured);
+                self.host.meter.failed(crate::frame::surface_stats::failure_from_missed(Missed::Unconfigured));
                 false
             }
         }
