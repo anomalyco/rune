@@ -30,10 +30,12 @@ const fn is_ascii_ws(b: u8) -> bool {
 
 /// Returns `true` for Unicode `White_Space` characters that collapse to a single ASCII space.
 ///
-/// Non-breaking and fixed-width tabular spaces (`U+00A0` NO-BREAK SPACE, `U+2007` FIGURE SPACE,
-/// `U+202F` NARROW NO-BREAK SPACE) are preserved, matching CSS Text Module Level 3 collapsing
-/// rules. Zero-width format controls (`U+200B`..=`U+200D`, `U+FEFF`) are not `White_Space` and
-/// are also preserved.
+/// Matches `char::is_whitespace` (Unicode `White_Space`) excluding non-breaking and fixed-width
+/// tabular spaces (`U+00A0` NO-BREAK SPACE, `U+2007` FIGURE SPACE, `U+202F` NARROW NO-BREAK
+/// SPACE). Unlike CSS Text Module Level 3 (which collapses only ASCII spaces, tabs, and segment
+/// breaks), this also collapses breaking Unicode spaces such as `U+2003` and `U+3000`; unlike
+/// `str::split_whitespace`, it preserves `U+00A0`, `U+2007`, and `U+202F`. Zero-width format
+/// controls (`U+200B`..=`U+200D`, `U+FEFF`) are not `White_Space` and are preserved verbatim.
 #[inline]
 fn is_collapsible_ws(c: char) -> bool {
     c.is_whitespace() && !matches!(c, '\u{00A0}' | '\u{2007}' | '\u{202F}')
@@ -146,9 +148,11 @@ fn collapse_alloc(s: &str) -> String {
     out
 }
 
-/// Collapses runs of collapsible whitespace (including `\r\n`, `\r`, `\n`, `\t`, vertical tab,
-/// form feed, `U+0085`, `U+2028`, `U+2029`, and breaking Unicode spaces) to single ASCII spaces
-/// (`U+0020`) and trims leading/trailing collapsible runs, for single-line labels and previews.
+/// Collapses runs of Unicode `White_Space` (`char::is_whitespace`, excluding `U+00A0`, `U+2007`,
+/// and `U+202F` — i.e. `' '`, `\t`, `\n`, `\x0B`, `\x0C`, `\r`, `\r\n`, `U+0085`, `U+1680`,
+/// `U+2000`..=`U+2006`, `U+2008`..=`U+200A`, `U+2028`, `U+2029`, `U+205F`, and `U+3000`) to
+/// single ASCII spaces (`U+0020`) and trims leading/trailing collapsible runs, for single-line
+/// labels and previews.
 ///
 /// Returns [`Cow::Borrowed`] with zero allocation when `s` is already normalized.
 ///

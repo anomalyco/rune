@@ -95,12 +95,7 @@ impl ClipAxes {
     #[inline(always)]
     pub(crate) fn intersect(self, outer: [f32; 4], rect: [f32; 4]) -> [f32; 4] {
         match self {
-            Self::Both => [
-                outer[0].max(rect[0]),
-                outer[1].max(rect[1]),
-                outer[2].min(rect[2]),
-                outer[3].min(rect[3]),
-            ],
+            Self::Both => crate::runtime::intersect(outer, rect),
             Self::X => [outer[0].max(rect[0]), outer[1], outer[2].min(rect[2]), outer[3]],
             Self::Y => [outer[0], outer[1].max(rect[1]), outer[2], outer[3].min(rect[3])],
         }

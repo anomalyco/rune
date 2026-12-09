@@ -159,7 +159,7 @@ impl RuntimeCore {
     /// Composed drawn clip bounds of clipping ancestors strictly between `cursor` and `root_idx`
     /// (in window points, with `page_top` subtracted from Y). Excludes `root_idx` itself so a
     /// positive `root_margin` can expand past `root_idx`'s own scroll/clip bounds for prefetch.
-    fn intermediate_clip_between(&self, mut cursor: Option<usize>, root_idx: usize, page_top: f32) -> Option<[f32; 4]> {
+    pub(super) fn intermediate_clip_between(&self, mut cursor: Option<usize>, root_idx: usize, page_top: f32) -> Option<[f32; 4]> {
         let mut bounds: Option<[f32; 4]> = None;
         while let Some(a) = cursor {
             if a == root_idx {
@@ -179,7 +179,10 @@ impl RuntimeCore {
                     let raw = [ad[0], ad[1] - page_top, ad[0] + ad[2], ad[1] - page_top + ad[3]];
                     let b = axes.intersect([f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY], raw);
                     bounds = Some(bounds.map_or(b, |cur| intersect(cur, b)));
-                } else if self.paint.row_mask.get(a).copied().is_some_and(|m| m >= 0.0) {
+                }
+                if rect_axes.is_none_or(|ax| !ax.y())
+                    && self.paint.row_mask.get(a).copied().is_some_and(|m| m >= 0.0)
+                {
                     let bottom = ad[1] - page_top + ad[3];
                     bounds = Some(bounds.map_or(
                         [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, bottom],

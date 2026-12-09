@@ -392,7 +392,7 @@ impl RuntimeCore {
             && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
         {
             rec.push(PaintCommand::PushClip(RoundedBox {
-                rect: edges_to_xywh_pt(clip, inv_s),
+                rect: clip_edges_to_xywh_pt(clip, rec.node_open_bounds_px, inv_s),
                 radii: [0.0; 4],
             }));
             pushed_text_clip = true;

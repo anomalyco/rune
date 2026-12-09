@@ -699,3 +699,262 @@ fn scroll_shift_preserves_clip_x_inherited_vertical_bounds() {
         assert_eq!(r.clip, [20.0, 0.0, 140.0, 80.0], "clip={:?}", r.clip);
     }
 }
+
+fn assert_snapshot_balanced(snap: &crate::FrameSnapshot) {
+    let mut depth: i32 = 0;
+    for (idx, cmd) in snap.commands.iter().enumerate() {
+        match cmd {
+            crate::PaintCommand::PushTransform(_)
+            | crate::PaintCommand::PushClip(_)
+            | crate::PaintCommand::PushOpacityGroup(_) => depth += 1,
+            crate::PaintCommand::Pop => {
+                depth -= 1;
+                assert!(depth >= 0, "unmatched Pop at command index {idx}");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(depth, 0, "unclosed Push* commands remaining: depth={depth}");
+}
+
+#[test]
+fn frame_snapshot_emits_viewport_clamped_push_clip_for_half_open_clips() {
+    use crate::PaintCommand;
+
+    // Unenclosed `clip_x` at 2x DPI clamps open Y edges to the logical viewport [0, 100].
+    let mut rt_x = Runtime::new(
+        (),
+        |_, _| {
+            el().size(200.0, 100.0).child(
+                el().absolute(40.0, 20.0)
+                    .size(80.0, 16.0)
+                    .clip_x()
+                    .child(el().key("leaf").size(120.0, 40.0).fill(Color::WHITE)),
+            )
+        },
+        (200.0, 100.0),
+        Env::new(true, 2.0),
+    );
+    let snap_x = rt_x.frame_snapshot(0.0).snapshot;
+    assert_snapshot_balanced(&snap_x);
+    let clip_pos = snap_x
+        .commands
+        .iter()
+        .position(
+            |c| matches!(c, PaintCommand::PushClip(rb) if rb.rect == [40.0, 0.0, 80.0, 100.0]),
+        )
+        .expect("unenclosed clip_x must emit viewport-clamped PushClip");
+    let fill_pos = snap_x
+        .commands
+        .iter()
+        .position(|c| matches!(c, PaintCommand::Fill { key: Some(k), .. } if k.as_ref() == "leaf"))
+        .expect("leaf fill");
+    assert!(clip_pos < fill_pos);
+
+    // Unenclosed `clip_y` clamps open X edges to the logical viewport [0, 200].
+    let mut rt_y = Runtime::new(
+        (),
+        |_, _| {
+            el().size(200.0, 100.0).child(
+                el().absolute(40.0, 25.0)
+                    .size(80.0, 30.0)
+                    .clip_y()
+                    .child(el().key("leaf-y").size(140.0, 60.0).fill(Color::WHITE)),
+            )
+        },
+        (200.0, 100.0),
+        Env::new(true, 2.0),
+    );
+    let snap_y = rt_y.frame_snapshot(0.0).snapshot;
+    assert_snapshot_balanced(&snap_y);
+    assert!(
+        snap_y.commands.iter().any(
+            |c| matches!(c, PaintCommand::PushClip(rb) if rb.rect == [0.0, 25.0, 200.0, 30.0])
+        ),
+        "unenclosed clip_y must emit viewport-clamped PushClip: {:?}",
+        snap_y.commands
+    );
+
+    // `clip_x` inside a 90° rotated layer off-center in a 200x100 viewport inverse-maps open Y
+    // bounds into the rotated local frame so visible negative-Y ink is not cropped.
+    let mut rt_rot = Runtime::new(
+        (),
+        |_, _| {
+            el().size(200.0, 100.0).child(
+                el().absolute(100.0, 20.0)
+                    .size(40.0, 20.0)
+                    .rotate(std::f32::consts::FRAC_PI_2)
+                    .child(
+                        el().size(40.0, 20.0).clip_x().child(
+                            el().key("rot-leaf")
+                                .absolute(0.0, -50.0)
+                                .size(60.0, 120.0)
+                                .fill(Color::WHITE),
+                        ),
+                    ),
+            )
+        },
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    let snap_rot = rt_rot.frame_snapshot(0.0).snapshot;
+    assert_snapshot_balanced(&snap_rot);
+    let tx_pos = snap_rot
+        .commands
+        .iter()
+        .position(|c| matches!(c, PaintCommand::PushTransform(_)))
+        .expect("rotated PushTransform");
+    let (rot_clip_pos, rot_rect) = snap_rot
+        .commands
+        .iter()
+        .enumerate()
+        .find_map(|(idx, c)| match c {
+            PaintCommand::PushClip(rb) => Some((idx, rb.rect)),
+            _ => None,
+        })
+        .expect("clip_x inside rotated layer must emit PushClip");
+    let rot_fill_pos = snap_rot
+        .commands
+        .iter()
+        .position(
+            |c| matches!(c, PaintCommand::Fill { key: Some(k), .. } if k.as_ref() == "rot-leaf"),
+        )
+        .expect("rot-leaf fill");
+    assert!(tx_pos < rot_clip_pos && rot_clip_pos < rot_fill_pos);
+    assert!(rot_rect.iter().all(|v| v.is_finite() && v.abs() < 1e4));
+    assert!((rot_rect[0] - 100.0).abs() < 1e-2 && (rot_rect[2] - 40.0).abs() < 1e-2);
+    // Child spans local y = 20 - 50 = -30 .. 90; inverse viewport covers y = -50 .. 150.
+    assert!(
+        rot_rect[1] <= -30.0 && rot_rect[1] + rot_rect[3] >= 90.0,
+        "{rot_rect:?}"
+    );
+
+    // Raised descendant under an unenclosed `clip_x` replays its ancestor's rectangular clip.
+    let mut rt_raised = Runtime::new(
+        (),
+        |_, _| {
+            el().size(200.0, 100.0)
+                .child(
+                    el().absolute(30.0, 20.0).size(70.0, 16.0).clip_x().child(
+                        el().key("raised-leaf")
+                            .raise()
+                            .size(120.0, 16.0)
+                            .fill(Color::WHITE),
+                    ),
+                )
+                .child(el().key("after").size(10.0, 10.0).fill(Color::BLACK))
+        },
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    let snap_raised = rt_raised.frame_snapshot(0.0).snapshot;
+    assert_snapshot_balanced(&snap_raised);
+    let mut active_clips: Vec<[f32; 4]> = Vec::new();
+    let mut kind_stack: Vec<bool> = Vec::new();
+    let mut clip_at_raised: Option<[f32; 4]> = None;
+    for cmd in &snap_raised.commands {
+        match cmd {
+            PaintCommand::PushClip(rb) => {
+                active_clips.push(rb.rect);
+                kind_stack.push(true);
+            }
+            PaintCommand::PushTransform(_) | PaintCommand::PushOpacityGroup(_) => {
+                kind_stack.push(false);
+            }
+            PaintCommand::Pop => {
+                if kind_stack.pop() == Some(true) {
+                    active_clips.pop();
+                }
+            }
+            PaintCommand::Fill { key: Some(k), .. } if k.as_ref() == "raised-leaf" => {
+                clip_at_raised = active_clips.last().copied();
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(clip_at_raised, Some([30.0, 0.0, 70.0, 100.0]));
+
+    // Unenclosed overflowing `truncate` text narrower than its ellipsis also emits `PushClip`.
+    let mut rt_trunc = Runtime::new(
+        (),
+        |_, _| {
+            el().size(200.0, 80.0).child(
+                text("Overflowing")
+                    .key("narrow")
+                    .font(TextStyle::new(16.0, 400.0))
+                    .color(Color::WHITE)
+                    .absolute(10.0, 10.0)
+                    .size(4.0, 20.0)
+                    .truncate(),
+            )
+        },
+        (200.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    let snap_trunc = rt_trunc.frame_snapshot(0.0).snapshot;
+    assert_snapshot_balanced(&snap_trunc);
+    assert!(
+        snap_trunc
+            .commands
+            .iter()
+            .any(|c| matches!(c, PaintCommand::PushClip(rb) if rb.rect == [10.0, 0.0, 4.0, 80.0])),
+        "narrow overflowing truncate text must emit PushClip: {:?}",
+        snap_trunc.commands
+    );
+}
+
+#[test]
+fn intermediate_clip_between_intersects_clip_x_with_row_mask_bottom() {
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            col().key("root").size(200.0, 200.0).child(
+                el().key("grow")
+                    .absolute(20.0, 10.0)
+                    .size(100.0, 40.0)
+                    .clip_x()
+                    .child(el().key("child").size(100.0, 80.0)),
+            )
+        },
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let root = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("root"))
+        .expect("root node");
+    let grow = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("grow"))
+        .expect("grow node");
+    rt.paint.row_mask[grow] = 40.0;
+
+    let got = rt
+        .core()
+        .intermediate_clip_between(Some(grow), root, 0.0)
+        .expect("expected combined clip_x + row_mask bounds");
+    assert_eq!(got, [20.0, f32::NEG_INFINITY, 120.0, 50.0]);
+}
+
+#[test]
+fn clip_fade_and_clip_fade_linear_sanitize_nan_and_negative_zero() {
+    let eased = el().clip_fade(f32::NAN, -2.0, -0.0, 99_999.0);
+    let ev = eased.vis.clip.expect("clip_fade sets clip");
+    assert_eq!(ev[0].to_bits(), 0);
+    assert_eq!(ev[1].to_bits(), 0);
+    assert_eq!(ev[2].to_bits(), 0);
+    assert_eq!(ev[3], 65504.0);
+
+    let linear = el().clip_fade_linear(f32::NAN, -2.0, -0.0, 99_999.0);
+    let lv = linear.vis.clip.expect("clip_fade_linear sets clip");
+    assert_eq!(lv[0].to_bits(), 0);
+    assert_eq!(lv[1].to_bits(), 0);
+    assert_eq!(lv[2].to_bits(), 0);
+    assert_eq!(lv[3], -65504.0);
+}

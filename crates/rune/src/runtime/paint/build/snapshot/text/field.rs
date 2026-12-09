@@ -114,7 +114,7 @@ impl RuntimeCore {
                 let extra_clip = pl_clip != clip && is_finite_clip(pl_clip);
                 if extra_clip {
                     rec.push(PaintCommand::PushClip(RoundedBox {
-                        rect: edges_to_xywh_pt(pl_clip, inv_s),
+                        rect: clip_edges_to_xywh_pt(pl_clip, rec.node_open_bounds_px, inv_s),
                         radii: [0.0; 4],
                     }));
                 }
