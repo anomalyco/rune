@@ -207,9 +207,9 @@ impl AllocatorTrimState {
 /// materialized an `ID3D12GraphicsCommandList`.
 ///
 /// Stores non-owning bitwise copies of `D3D12_RESOURCE_BARRIER` (`ManuallyDrop` COM pointers).
-/// `wgpu-hal`'s safety contract keeps every referenced resource alive until the enclosing
-/// `CommandBuffer` finishes GPU execution; unsubmitted batches are dropped without reading
-/// the pointers.
+/// `wgpu-hal` command buffers are single-use (`wgpu-core` consumes each via `take_finished`) and
+/// keep every referenced resource alive until GPU completion or `reset_all` / `Drop`; unsubmitted
+/// batches are cleared/dropped without reading the pointers.
 #[derive(Default)]
 pub(super) struct BarrierBatch {
     barriers: Vec<Direct3D12::D3D12_RESOURCE_BARRIER>,
@@ -513,6 +513,13 @@ impl super::CommandEncoder {
         has_label: bool,
         pending: Option<BarrierBatch>,
     ) -> Result<(), crate::DeviceError> {
+        if self.shared.drain.is_removed() {
+            if let Some(batch) = pending {
+                self.recycle_barrier_batch(batch);
+            }
+            self.temp.label.clear();
+            return Err(crate::DeviceError::Lost);
+        }
         self.close_deferred_open();
 
         let reused = loop {
@@ -739,13 +746,13 @@ impl super::CommandEncoder {
     fn update_root_elements(&mut self) {
         use super::PassKind as Pk;
 
-        self.current_submission
-            .record_commands(1 + self.pass.dirty_root_elements.count_ones());
-
         let Some(list) = self.encoding.active_list() else {
             self.pass.dirty_root_elements = 0;
             return;
         };
+
+        self.current_submission
+            .record_commands(1 + self.pass.dirty_root_elements.count_ones());
         while self.pass.dirty_root_elements != 0 {
             let index = self.pass.dirty_root_elements.trailing_zeros();
             self.pass.dirty_root_elements ^= 1 << index;
@@ -1063,6 +1070,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     type A = super::Api;
 
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
+        debug_assert!(matches!(self.encoding, EncodingState::Idle));
         // Ensure clean state even if the last encoding did not complete normally.
         self.temp.clear();
         self.pass.clear();
@@ -1452,9 +1460,6 @@ impl crate::CommandEncoder for super::CommandEncoder {
                             src: &super::Texture,
                             dst: &super::Buffer,
                             r: crate::BufferTextureCopy| {
-            if !this.ensure_list() {
-                return;
-            }
             let list = this.encoding.active_list().unwrap();
 
             let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
@@ -1482,6 +1487,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
 
         for r in regions {
+            if !self.ensure_list() {
+                return;
+            }
             let is_offset_aligned = r.buffer_layout.offset % offset_alignment == 0;
             if is_offset_aligned {
                 copy_aligned(self, src, dst, r)
@@ -2129,6 +2137,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
             unsafe { self.prepare_draw(0, 0) };
         }
 
+        let Some(list) = self.encoding.active_list() else {
+            return;
+        };
         let cmd_signature = &self
             .pass
             .layout
@@ -2137,17 +2148,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
             .unwrap_or_else(|| self.shared.cmd_signatures.get(&self.device))
             .draw;
-        if let Some(list) = self.encoding.active_list() {
-            unsafe {
-                list.ExecuteIndirect(
-                    cmd_signature,
-                    draw_count,
-                    &buffer.resource,
-                    offset,
-                    None,
-                    0,
-                )
-            }
+        unsafe {
+            list.ExecuteIndirect(
+                cmd_signature,
+                draw_count,
+                &buffer.resource,
+                offset,
+                None,
+                0,
+            )
         }
     }
     unsafe fn draw_indexed_indirect(
@@ -2170,6 +2179,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
             unsafe { self.prepare_draw(0, 0) };
         }
 
+        let Some(list) = self.encoding.active_list() else {
+            return;
+        };
         let cmd_signature = &self
             .pass
             .layout
@@ -2178,17 +2190,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
             .unwrap_or_else(|| self.shared.cmd_signatures.get(&self.device))
             .draw_indexed;
-        if let Some(list) = self.encoding.active_list() {
-            unsafe {
-                list.ExecuteIndirect(
-                    cmd_signature,
-                    draw_count,
-                    &buffer.resource,
-                    offset,
-                    None,
-                    0,
-                )
-            }
+        unsafe {
+            list.ExecuteIndirect(
+                cmd_signature,
+                draw_count,
+                &buffer.resource,
+                offset,
+                None,
+                0,
+            )
         }
     }
     unsafe fn draw_mesh_tasks_indirect(
@@ -2344,6 +2354,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
             self.prepare_dispatch([0; 3]);
         }
 
+        let Some(list) = self.encoding.active_list() else {
+            return;
+        };
         let cmd_signature = &self
             .pass
             .layout
@@ -2352,17 +2365,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
             .unwrap_or_else(|| self.shared.cmd_signatures.get(&self.device))
             .dispatch;
-        if let Some(list) = self.encoding.active_list() {
-            unsafe {
-                list.ExecuteIndirect(
-                    cmd_signature,
-                    1,
-                    &buffer.resource,
-                    offset,
-                    None,
-                    0,
-                )
-            }
+        unsafe {
+            list.ExecuteIndirect(
+                cmd_signature,
+                1,
+                &buffer.resource,
+                offset,
+                None,
+                0,
+            )
         }
     }
 
@@ -2928,6 +2939,10 @@ mod allocator_trim_tests {
         let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
             return;
         };
+        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`).
+        if encoder.shared.vendor_id == NVIDIA_VENDOR_ID {
+            return;
+        }
 
         let spike_lists = LIST_SPIKE_MIN as usize + 4;
         let initial_ptr = encoder.allocator.as_raw();
@@ -3081,6 +3096,10 @@ mod allocator_trim_tests {
         let Some((_instance, open, mut encoder)) = open_test_encoder() else {
             return;
         };
+        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`).
+        if encoder.shared.vendor_id == NVIDIA_VENDOR_ID {
+            return;
+        }
 
         // SAFETY: creating a fence on a live DX12 device with no external handles.
         let fence = unsafe { open.device.create_fence() }.unwrap();
@@ -3405,6 +3424,80 @@ mod allocator_trim_tests {
         unsafe {
             open.device.destroy_buffer(buf);
             open.device.destroy_fence(fence);
+        }
+    }
+
+    #[test]
+    fn dx12_barrier_pool_uses_private_fence_caps_idle_and_removed_fails_early() {
+        use crate::{CommandEncoder as _, Device as _, Queue as _};
+        let Some((_instance, open, mut encoder)) = open_test_encoder() else {
+            return;
+        };
+        let caller_fence = unsafe { open.device.create_fence() }.unwrap();
+        let buf = unsafe {
+            open.device.create_buffer(&crate::BufferDescriptor {
+                label: Some("bp-fence-buf"),
+                size: 256,
+                usage: wgt::BufferUses::COPY_DST | wgt::BufferUses::VERTEX,
+                memory_flags: crate::MemoryFlags::empty(),
+            })
+        }
+        .unwrap();
+
+        // Direct HAL caller passing `(&caller_fence, 0)` must still advance BarrierPool's
+        // private monotonic fence (values 1, 2, ...), never retiring prematurely against 0.
+        for i in 0..3u64 {
+            let (from, to) = if i % 2 == 0 {
+                (wgt::BufferUses::COPY_DST, wgt::BufferUses::VERTEX)
+            } else {
+                (wgt::BufferUses::VERTEX, wgt::BufferUses::COPY_DST)
+            };
+            let cb = unsafe {
+                encoder.begin_encoding(Some("zero-fence-barrier")).unwrap();
+                encoder.transition_buffers(core::iter::once(crate::BufferBarrier {
+                    buffer: &buf,
+                    usage: crate::StateTransition { from, to },
+                }));
+                encoder.end_encoding().unwrap()
+            };
+            unsafe {
+                open.queue.submit(&[&cb], &[], (&caller_fence, 0)).unwrap();
+                open.queue.wait_for_idle().unwrap();
+                encoder.reset_all(core::iter::once(cb));
+            }
+            let pool = open.queue.barrier_pool.lock();
+            assert!(pool.fence.is_some());
+            assert_eq!(pool.next_fence_value, i + 1);
+            assert!(pool.in_flight.is_empty());
+        }
+
+        // Idle free list is capped at `MAX_IDLE_BARRIER_ALLOCATORS` after a multi-batch burst.
+        {
+            let mut pool = open.queue.barrier_pool.lock();
+            let burst = super::super::MAX_IDLE_BARRIER_ALLOCATORS + 3;
+            let mut batches = Vec::with_capacity(burst);
+            for _ in 0..burst {
+                let (b, _) = pool.acquire(&open.queue.drain).unwrap();
+                batches.push(b);
+            }
+            for b in batches {
+                pool.recycle_unsubmitted(b, &open.queue.drain);
+            }
+            assert_eq!(pool.free.len(), super::super::MAX_IDLE_BARRIER_ALLOCATORS);
+        }
+
+        // Materializing on a removed device latches `DeviceError::Lost` immediately.
+        open.queue.drain.mark_removed();
+        let err = unsafe {
+            encoder.begin_encoding(Some("after-loss")).unwrap();
+            encoder.clear_buffer(&buf, 0..256);
+            encoder.end_encoding()
+        };
+        assert!(matches!(err, Err(crate::DeviceError::Lost)));
+
+        unsafe {
+            open.device.destroy_buffer(buf);
+            open.device.destroy_fence(caller_fence);
         }
     }
 }

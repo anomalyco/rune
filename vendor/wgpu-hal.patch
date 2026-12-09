@@ -37,7 +37,7 @@ index 621eea4..73f87a1 100644
          })
      }
 diff --git a/src/dx12/command.rs b/src/dx12/command.rs
-index 9e90e26..6c52761 100644
+index 9e90e26..80be650 100644
 --- a/src/dx12/command.rs
 +++ b/src/dx12/command.rs
 @@ -1,6 +1,7 @@
@@ -241,9 +241,9 @@ index 9e90e26..6c52761 100644
 +/// materialized an `ID3D12GraphicsCommandList`.
 +///
 +/// Stores non-owning bitwise copies of `D3D12_RESOURCE_BARRIER` (`ManuallyDrop` COM pointers).
-+/// `wgpu-hal`'s safety contract keeps every referenced resource alive until the enclosing
-+/// `CommandBuffer` finishes GPU execution; unsubmitted batches are dropped without reading
-+/// the pointers.
++/// `wgpu-hal` command buffers are single-use (`wgpu-core` consumes each via `take_finished`) and
++/// keep every referenced resource alive until GPU completion or `reset_all` / `Drop`; unsubmitted
++/// batches are cleared/dropped without reading the pointers.
 +#[derive(Default)]
 +pub(super) struct BarrierBatch {
 +    barriers: Vec<Direct3D12::D3D12_RESOURCE_BARRIER>,
@@ -436,7 +436,7 @@ index 9e90e26..6c52761 100644
  
          let mut rtv_pool = self.rtv_pool.lock();
          for handle in self.temp_rtv_handles.drain(..) {
-@@ -87,8 +460,179 @@ impl Drop for super::CommandEncoder {
+@@ -87,8 +460,186 @@ impl Drop for super::CommandEncoder {
  }
  
  impl super::CommandEncoder {
@@ -493,6 +493,13 @@ index 9e90e26..6c52761 100644
 +        has_label: bool,
 +        pending: Option<BarrierBatch>,
 +    ) -> Result<(), crate::DeviceError> {
++        if self.shared.drain.is_removed() {
++            if let Some(batch) = pending {
++                self.recycle_barrier_batch(batch);
++            }
++            self.temp.label.clear();
++            return Err(crate::DeviceError::Lost);
++        }
 +        self.close_deferred_open();
 +
 +        let reused = loop {
@@ -617,7 +624,7 @@ index 9e90e26..6c52761 100644
          self.pass.kind = kind;
          if let Some(label) = label {
              let (wide_label, size) = self.temp.prepare_marker(label);
-@@ -103,10 +647,14 @@ impl super::CommandEncoder {
+@@ -103,10 +654,14 @@ impl super::CommandEncoder {
                  Some(self.shared.sampler_heap.heap().clone()),
              ])
          };
@@ -633,7 +640,7 @@ index 9e90e26..6c52761 100644
          unsafe { list.SetDescriptorHeaps(&[]) };
          if self.pass.has_label {
              unsafe { list.EndEvent() };
-@@ -115,8 +663,11 @@ impl super::CommandEncoder {
+@@ -115,8 +670,11 @@ impl super::CommandEncoder {
      }
  
      unsafe fn prepare_vertex_buffers(&mut self) {
@@ -646,23 +653,23 @@ index 9e90e26..6c52761 100644
              let index = self.pass.dirty_vertex_buffers.trailing_zeros();
              self.pass.dirty_vertex_buffers ^= 1 << index;
              unsafe {
-@@ -188,8 +739,14 @@ impl super::CommandEncoder {
+@@ -188,8 +746,14 @@ impl super::CommandEncoder {
      fn update_root_elements(&mut self) {
          use super::PassKind as Pk;
  
-+        self.current_submission
-+            .record_commands(1 + self.pass.dirty_root_elements.count_ones());
-+
 +        let Some(list) = self.encoding.active_list() else {
 +            self.pass.dirty_root_elements = 0;
 +            return;
 +        };
++
++        self.current_submission
++            .record_commands(1 + self.pass.dirty_root_elements.count_ones());
          while self.pass.dirty_root_elements != 0 {
 -            let list = self.list.as_ref().unwrap();
              let index = self.pass.dirty_root_elements.trailing_zeros();
              self.pass.dirty_root_elements ^= 1 << index;
  
-@@ -383,70 +940,188 @@ impl super::CommandEncoder {
+@@ -383,70 +947,189 @@ impl super::CommandEncoder {
  
          (t, buffer)
      }
@@ -818,6 +825,7 @@ index 9e90e26..6c52761 100644
 +    type A = super::Api;
 +
 +    unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
++        debug_assert!(matches!(self.encoding, EncodingState::Idle));
          // Ensure clean state even if the last encoding did not complete normally.
          self.temp.clear();
          self.pass.clear();
@@ -894,7 +902,7 @@ index 9e90e26..6c52761 100644
      }
  
      unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
-@@ -494,14 +1169,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -494,14 +1177,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          }
  
@@ -910,7 +918,7 @@ index 9e90e26..6c52761 100644
      }
  
      unsafe fn transition_textures<'a, T>(&mut self, barriers: T)
-@@ -593,26 +1261,28 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -593,26 +1269,28 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          }
  
@@ -948,7 +956,7 @@ index 9e90e26..6c52761 100644
      }
  
      unsafe fn copy_buffer_to_buffer<T>(
-@@ -623,8 +1293,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -623,8 +1301,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
      ) where
          T: Iterator<Item = crate::BufferCopy>,
      {
@@ -962,7 +970,7 @@ index 9e90e26..6c52761 100644
              unsafe {
                  list.CopyBufferRegion(
                      &dst.resource,
-@@ -634,6 +1308,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -634,6 +1316,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      r.size.get(),
                  )
              };
@@ -973,7 +981,7 @@ index 9e90e26..6c52761 100644
          }
      }
  
-@@ -646,9 +1324,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -646,9 +1332,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
      ) where
          T: Iterator<Item = crate::TextureCopy>,
      {
@@ -988,7 +996,7 @@ index 9e90e26..6c52761 100644
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
                  Type: Direct3D12::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-@@ -676,6 +1358,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -676,6 +1366,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      Some(&src_box),
                  )
              };
@@ -999,7 +1007,7 @@ index 9e90e26..6c52761 100644
          }
      }
  
-@@ -688,8 +1374,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -688,8 +1382,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
          T: Iterator<Item = crate::BufferTextureCopy>,
      {
          let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
@@ -1012,7 +1020,7 @@ index 9e90e26..6c52761 100644
              let is_offset_aligned = naive_copy_region.buffer_layout.offset % offset_alignment == 0;
              let (final_copy_region, src) = if is_offset_aligned {
                  (naive_copy_region, src)
-@@ -715,7 +1405,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -715,7 +1413,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  (intermediate_to_dst_region, intermediate_buf)
              };
  
@@ -1021,7 +1029,7 @@ index 9e90e26..6c52761 100644
  
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
-@@ -744,7 +1434,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -744,7 +1442,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      Some(&src_box),
                  )
              };
@@ -1031,19 +1039,16 @@ index 9e90e26..6c52761 100644
      }
  
      unsafe fn copy_texture_to_buffer<T>(
-@@ -760,7 +1452,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -760,7 +1460,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                              src: &super::Texture,
                              dst: &super::Buffer,
                              r: crate::BufferTextureCopy| {
 -            let list = this.list.as_ref().unwrap();
-+            if !this.ensure_list() {
-+                return;
-+            }
 +            let list = this.encoding.active_list().unwrap();
  
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
-@@ -781,6 +1476,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -781,11 +1481,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe {
                  list.CopyTextureRegion(&dst_location, 0, 0, 0, &src_location, Some(&src_box))
              };
@@ -1051,7 +1056,15 @@ index 9e90e26..6c52761 100644
          };
  
          let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
-@@ -816,24 +1512,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
+ 
+         for r in regions {
++            if !self.ensure_list() {
++                return;
++            }
+             let is_offset_aligned = r.buffer_layout.offset % offset_alignment == 0;
+             if is_offset_aligned {
+                 copy_aligned(self, src, dst, r)
+@@ -816,24 +1520,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
  
      unsafe fn begin_query(&mut self, set: &super::QuerySet, index: u32) {
@@ -1090,7 +1103,7 @@ index 9e90e26..6c52761 100644
                  &set.raw,
                  Direct3D12::D3D12_QUERY_TYPE_TIMESTAMP,
                  index,
-@@ -845,9 +1550,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -845,9 +1558,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
          acceleration_structure: &super::AccelerationStructure,
          buf: &super::Buffer,
      ) {
@@ -1105,7 +1118,7 @@ index 9e90e26..6c52761 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -874,8 +1582,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -874,8 +1590,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
          offset: wgt::BufferAddress,
          _stride: wgt::BufferSize,
      ) {
@@ -1118,7 +1131,7 @@ index 9e90e26..6c52761 100644
                  &set.raw,
                  set.raw_ty,
                  range.start,
-@@ -893,6 +1604,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -893,6 +1612,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
          desc: &crate::RenderPassDescriptor<super::QuerySet, super::TextureView>,
      ) -> Result<(), crate::DeviceError> {
          unsafe { self.begin_pass(super::PassKind::Render, desc.label) };
@@ -1128,7 +1141,7 @@ index 9e90e26..6c52761 100644
  
          // Start timestamp if any (before all other commands but after debug marker)
          if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
-@@ -950,7 +1664,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -950,7 +1672,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          });
  
@@ -1137,7 +1150,7 @@ index 9e90e26..6c52761 100644
          unsafe {
              list.OMSetRenderTargets(
                  desc.color_attachments.len() as u32,
-@@ -1044,7 +1758,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1044,7 +1766,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
  
      unsafe fn end_render_pass(&mut self) {
          if !self.pass.resolves.is_empty() {
@@ -1149,7 +1162,7 @@ index 9e90e26..6c52761 100644
              self.temp.barriers.clear();
  
              // All the targets are expected to be in `COLOR_TARGET` state,
-@@ -1214,29 +1931,40 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1214,29 +1939,40 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
  
      unsafe fn insert_debug_marker(&mut self, label: &str) {
@@ -1196,7 +1209,7 @@ index 9e90e26..6c52761 100644
  
          if self.pass.layout.signature != pipeline.layout.signature {
              // D3D12 requires full reset on signature change
-@@ -1274,7 +2002,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1274,7 +2010,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
              Format: auxil::dxgi::conv::map_index_format(format),
          };
  
@@ -1207,7 +1220,7 @@ index 9e90e26..6c52761 100644
      }
      unsafe fn set_vertex_buffer<'a>(
          &mut self,
-@@ -1288,6 +2018,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1288,6 +2026,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
  
      unsafe fn set_viewport(&mut self, rect: &crate::Rect<f32>, depth_range: Range<f32>) {
@@ -1217,7 +1230,7 @@ index 9e90e26..6c52761 100644
          let raw_vp = Direct3D12::D3D12_VIEWPORT {
              TopLeftX: rect.x,
              TopLeftY: rect.y,
-@@ -1296,32 +2029,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1296,32 +2037,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
              MinDepth: depth_range.start,
              MaxDepth: depth_range.end,
          };
@@ -1261,7 +1274,7 @@ index 9e90e26..6c52761 100644
      }
  
      unsafe fn draw(
-@@ -1332,13 +2062,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1332,13 +2070,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
          instance_count: u32,
      ) {
          unsafe { self.prepare_draw(first_vertex as i32, first_instance) };
@@ -1284,7 +1297,7 @@ index 9e90e26..6c52761 100644
          }
      }
      unsafe fn draw_indexed(
-@@ -1350,14 +2082,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1350,14 +2090,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
          instance_count: u32,
      ) {
          unsafe { self.prepare_draw(base_vertex, first_instance) };
@@ -1309,7 +1322,7 @@ index 9e90e26..6c52761 100644
          }
      }
      unsafe fn draw_mesh_tasks(
-@@ -1367,8 +2101,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1367,8 +2109,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
          group_count_z: u32,
      ) {
          self.prepare_dispatch([group_count_x, group_count_y, group_count_z]);
@@ -1322,67 +1335,51 @@ index 9e90e26..6c52761 100644
          unsafe {
              cmd_list6.DispatchMesh(group_count_x, group_count_y, group_count_z);
          }
-@@ -1399,17 +2135,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1393,16 +2137,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+             unsafe { self.prepare_draw(0, 0) };
+         }
+ 
++        let Some(list) = self.encoding.active_list() else {
++            return;
++        };
+         let cmd_signature = &self
+             .pass
+             .layout
              .special_constants
              .as_ref()
              .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
 -            .unwrap_or_else(|| &self.shared.cmd_signatures)
 +            .unwrap_or_else(|| self.shared.cmd_signatures.get(&self.device))
              .draw;
--        unsafe {
+         unsafe {
 -            self.list.as_ref().unwrap().ExecuteIndirect(
--                cmd_signature,
--                draw_count,
--                &buffer.resource,
--                offset,
--                None,
--                0,
--            )
-+        if let Some(list) = self.encoding.active_list() {
-+            unsafe {
-+                list.ExecuteIndirect(
-+                    cmd_signature,
-+                    draw_count,
-+                    &buffer.resource,
-+                    offset,
-+                    None,
-+                    0,
-+                )
-+            }
++            list.ExecuteIndirect(
+                 cmd_signature,
+                 draw_count,
+                 &buffer.resource,
+@@ -1432,16 +2179,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+             unsafe { self.prepare_draw(0, 0) };
          }
-     }
-     unsafe fn draw_indexed_indirect(
-@@ -1438,17 +2176,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+ 
++        let Some(list) = self.encoding.active_list() else {
++            return;
++        };
+         let cmd_signature = &self
+             .pass
+             .layout
              .special_constants
              .as_ref()
              .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
 -            .unwrap_or_else(|| &self.shared.cmd_signatures)
 +            .unwrap_or_else(|| self.shared.cmd_signatures.get(&self.device))
              .draw_indexed;
--        unsafe {
+         unsafe {
 -            self.list.as_ref().unwrap().ExecuteIndirect(
--                cmd_signature,
--                draw_count,
--                &buffer.resource,
--                offset,
--                None,
--                0,
--            )
-+        if let Some(list) = self.encoding.active_list() {
-+            unsafe {
-+                list.ExecuteIndirect(
-+                    cmd_signature,
-+                    draw_count,
-+                    &buffer.resource,
-+                    offset,
-+                    None,
-+                    0,
-+                )
-+            }
-         }
-     }
-     unsafe fn draw_mesh_tasks_indirect(
-@@ -1458,9 +2198,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
++            list.ExecuteIndirect(
+                 cmd_signature,
+                 draw_count,
+                 &buffer.resource,
+@@ -1458,9 +2208,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
          draw_count: u32,
      ) {
          self.prepare_dispatch([0; 3]);
@@ -1397,7 +1394,7 @@ index 9e90e26..6c52761 100644
              panic!("Feature `MESH_SHADING` not enabled");
          };
          unsafe {
-@@ -1476,15 +2218,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1476,15 +2228,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
          max_count: u32,
      ) {
          unsafe { self.prepare_draw(0, 0) };
@@ -1424,7 +1421,7 @@ index 9e90e26..6c52761 100644
          }
      }
      unsafe fn draw_indexed_indirect_count(
-@@ -1496,15 +2240,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1496,15 +2250,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
          max_count: u32,
      ) {
          unsafe { self.prepare_draw(0, 0) };
@@ -1451,7 +1448,7 @@ index 9e90e26..6c52761 100644
          }
      }
      unsafe fn draw_mesh_tasks_indirect_count(
-@@ -1516,9 +2262,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1516,9 +2272,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
          max_count: u32,
      ) {
          self.prepare_dispatch([0; 3]);
@@ -1466,7 +1463,7 @@ index 9e90e26..6c52761 100644
              panic!("Feature `MESH_SHADING` not enabled");
          };
          unsafe {
-@@ -1558,7 +2306,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1558,7 +2316,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
  
      unsafe fn set_compute_pipeline(&mut self, pipeline: &super::ComputePipeline) {
@@ -1477,7 +1474,7 @@ index 9e90e26..6c52761 100644
  
          if self.pass.layout.signature != pipeline.layout.signature {
              // D3D12 requires full reset on signature change
-@@ -1571,7 +2321,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1571,7 +2331,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
  
      unsafe fn dispatch_workgroups(&mut self, count @ [x, y, z]: [u32; 3]) {
          self.prepare_dispatch(count);
@@ -1488,37 +1485,29 @@ index 9e90e26..6c52761 100644
      }
  
      unsafe fn dispatch_workgroups_indirect(
-@@ -1598,17 +2350,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1592,16 +2354,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+             self.prepare_dispatch([0; 3]);
+         }
+ 
++        let Some(list) = self.encoding.active_list() else {
++            return;
++        };
+         let cmd_signature = &self
+             .pass
+             .layout
              .special_constants
              .as_ref()
              .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
 -            .unwrap_or_else(|| &self.shared.cmd_signatures)
 +            .unwrap_or_else(|| self.shared.cmd_signatures.get(&self.device))
              .dispatch;
--        unsafe {
+         unsafe {
 -            self.list.as_ref().unwrap().ExecuteIndirect(
--                cmd_signature,
--                1,
--                &buffer.resource,
--                offset,
--                None,
--                0,
--            )
-+        if let Some(list) = self.encoding.active_list() {
-+            unsafe {
-+                list.ExecuteIndirect(
-+                    cmd_signature,
-+                    1,
-+                    &buffer.resource,
-+                    offset,
-+                    None,
-+                    0,
-+                )
-+            }
-         }
-     }
- 
-@@ -1626,11 +2380,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
++            list.ExecuteIndirect(
+                 cmd_signature,
+                 1,
+                 &buffer.resource,
+@@ -1626,11 +2391,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
              >,
          >,
      {
@@ -1535,7 +1524,7 @@ index 9e90e26..6c52761 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -1794,10 +2551,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1794,10 +2562,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
          &mut self,
          _barriers: crate::AccelerationStructureBarrier,
      ) {
@@ -1551,7 +1540,7 @@ index 9e90e26..6c52761 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -1820,9 +2580,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1820,9 +2591,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
          dst: &super::AccelerationStructure,
          copy: wgt::AccelerationStructureCopy,
      ) {
@@ -1566,7 +1555,7 @@ index 9e90e26..6c52761 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -1866,3 +2629,782 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1866,3 +2640,864 @@ impl crate::CommandEncoder for super::CommandEncoder {
          unreachable!("Ray tracing pipelines not supported")
      }
  }
@@ -1869,6 +1858,10 @@ index 9e90e26..6c52761 100644
 +        let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
 +            return;
 +        };
++        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`).
++        if encoder.shared.vendor_id == NVIDIA_VENDOR_ID {
++            return;
++        }
 +
 +        let spike_lists = LIST_SPIKE_MIN as usize + 4;
 +        let initial_ptr = encoder.allocator.as_raw();
@@ -2022,6 +2015,10 @@ index 9e90e26..6c52761 100644
 +        let Some((_instance, open, mut encoder)) = open_test_encoder() else {
 +            return;
 +        };
++        // Allocator recreation is intentionally disabled on NVIDIA (`0x10DE`).
++        if encoder.shared.vendor_id == NVIDIA_VENDOR_ID {
++            return;
++        }
 +
 +        // SAFETY: creating a fence on a live DX12 device with no external handles.
 +        let fence = unsafe { open.device.create_fence() }.unwrap();
@@ -2346,6 +2343,80 @@ index 9e90e26..6c52761 100644
 +        unsafe {
 +            open.device.destroy_buffer(buf);
 +            open.device.destroy_fence(fence);
++        }
++    }
++
++    #[test]
++    fn dx12_barrier_pool_uses_private_fence_caps_idle_and_removed_fails_early() {
++        use crate::{CommandEncoder as _, Device as _, Queue as _};
++        let Some((_instance, open, mut encoder)) = open_test_encoder() else {
++            return;
++        };
++        let caller_fence = unsafe { open.device.create_fence() }.unwrap();
++        let buf = unsafe {
++            open.device.create_buffer(&crate::BufferDescriptor {
++                label: Some("bp-fence-buf"),
++                size: 256,
++                usage: wgt::BufferUses::COPY_DST | wgt::BufferUses::VERTEX,
++                memory_flags: crate::MemoryFlags::empty(),
++            })
++        }
++        .unwrap();
++
++        // Direct HAL caller passing `(&caller_fence, 0)` must still advance BarrierPool's
++        // private monotonic fence (values 1, 2, ...), never retiring prematurely against 0.
++        for i in 0..3u64 {
++            let (from, to) = if i % 2 == 0 {
++                (wgt::BufferUses::COPY_DST, wgt::BufferUses::VERTEX)
++            } else {
++                (wgt::BufferUses::VERTEX, wgt::BufferUses::COPY_DST)
++            };
++            let cb = unsafe {
++                encoder.begin_encoding(Some("zero-fence-barrier")).unwrap();
++                encoder.transition_buffers(core::iter::once(crate::BufferBarrier {
++                    buffer: &buf,
++                    usage: crate::StateTransition { from, to },
++                }));
++                encoder.end_encoding().unwrap()
++            };
++            unsafe {
++                open.queue.submit(&[&cb], &[], (&caller_fence, 0)).unwrap();
++                open.queue.wait_for_idle().unwrap();
++                encoder.reset_all(core::iter::once(cb));
++            }
++            let pool = open.queue.barrier_pool.lock();
++            assert!(pool.fence.is_some());
++            assert_eq!(pool.next_fence_value, i + 1);
++            assert!(pool.in_flight.is_empty());
++        }
++
++        // Idle free list is capped at `MAX_IDLE_BARRIER_ALLOCATORS` after a multi-batch burst.
++        {
++            let mut pool = open.queue.barrier_pool.lock();
++            let burst = super::super::MAX_IDLE_BARRIER_ALLOCATORS + 3;
++            let mut batches = Vec::with_capacity(burst);
++            for _ in 0..burst {
++                let (b, _) = pool.acquire(&open.queue.drain).unwrap();
++                batches.push(b);
++            }
++            for b in batches {
++                pool.recycle_unsubmitted(b, &open.queue.drain);
++            }
++            assert_eq!(pool.free.len(), super::super::MAX_IDLE_BARRIER_ALLOCATORS);
++        }
++
++        // Materializing on a removed device latches `DeviceError::Lost` immediately.
++        open.queue.drain.mark_removed();
++        let err = unsafe {
++            encoder.begin_encoding(Some("after-loss")).unwrap();
++            encoder.clear_buffer(&buf, 0..256);
++            encoder.end_encoding()
++        };
++        assert!(matches!(err, Err(crate::DeviceError::Lost)));
++
++        unsafe {
++            open.device.destroy_buffer(buf);
++            open.device.destroy_fence(caller_fence);
 +        }
 +    }
 +}
@@ -3162,7 +3233,7 @@ index fdb63bc..90f0874 100644
 +    }
 +}
 diff --git a/src/dx12/mod.rs b/src/dx12/mod.rs
-index 285d635..e32e418 100644
+index 285d635..a95e221 100644
 --- a/src/dx12/mod.rs
 +++ b/src/dx12/mod.rs
 @@ -92,7 +92,14 @@ mod suballocation;
@@ -3577,7 +3648,7 @@ index 285d635..e32e418 100644
      counters: Arc<wgt::HalCounters>,
      limits: wgt::Limits,
  }
-@@ -802,14 +1135,186 @@ impl Drop for Device {
+@@ -802,14 +1135,223 @@ impl Drop for Device {
  unsafe impl Send for Device {}
  unsafe impl Sync for Device {}
  
@@ -3643,19 +3714,29 @@ index 285d635..e32e418 100644
 +    }
 +}
 +
++/// Maximum number of already-retired idle barrier allocators retained in `BarrierPool::free`.
++/// Excess completed allocators are dropped after transient multi-submit bursts; in-flight
++/// allocators are never dropped before their private fence value completes.
++const MAX_IDLE_BARRIER_ALLOCATORS: usize = 4;
++
 +struct InFlightBarrierBatch {
 +    batch: ActiveBarrierBatch,
-+    fence: Direct3D12::ID3D12Fence,
 +    fence_value: u64,
 +}
 +
-+/// Queue-owned pool of barrier-only command allocators retired via submission fences.
++/// Queue-owned pool of barrier-only command allocators retired via a private monotonic fence.
 +///
-+/// Retiring completed entries on every submit bounds allocator count to strictly the
-+/// number of GPU-in-flight submissions that actually needed a standalone barrier list,
-+/// even when callers keep many idle `CommandEncoder`s pooled across windows.
++/// Retiring completed entries on every `acquire()` and `wait_for_idle()` bounds allocator count
++/// to the number of GPU-in-flight submissions that actually needed a standalone barrier list
++/// (plus up to [`MAX_IDLE_BARRIER_ALLOCATORS`] cached idle allocators), even when callers keep
++/// many idle `CommandEncoder`s pooled across windows. Using a private lazy `ID3D12Fence` with a
++/// strictly increasing counter guarantees direct HAL callers passing `(&fence, 0)` or reusing
++/// an external fence cannot prematurely reset an in-flight GPU barrier allocator.
 +struct BarrierPool {
 +    device: Direct3D12::ID3D12Device,
++    /// Created lazily on the first `acquire()`; never shares `Queue::idle_fence`.
++    fence: Option<Direct3D12::ID3D12Fence>,
++    next_fence_value: u64,
 +    free: Vec<BarrierAllocator>,
 +    in_flight: VecDeque<InFlightBarrierBatch>,
 +    /// Parked batches on a removed device or after a failed `Signal` so allocators
@@ -3667,9 +3748,17 @@ index 285d635..e32e418 100644
 +    fn new(device: Direct3D12::ID3D12Device) -> Self {
 +        Self {
 +            device,
++            fence: None,
++            next_fence_value: 0,
 +            free: Vec::new(),
 +            in_flight: VecDeque::new(),
 +            parked: Vec::new(),
++        }
++    }
++
++    fn push_free(&mut self, alloc: BarrierAllocator) {
++        if self.free.len() < MAX_IDLE_BARRIER_ALLOCATORS {
++            self.free.push(alloc);
 +        }
 +    }
 +
@@ -3677,30 +3766,44 @@ index 285d635..e32e418 100644
 +        if drain.is_removed() {
 +            return;
 +        }
-+        let mut i = 0;
-+        while i < self.in_flight.len() {
-+            // SAFETY: `fence` is a live `ID3D12Fence` retained until retirement.
-+            let completed = unsafe { self.in_flight[i].fence.GetCompletedValue() };
-+            if completed == u64::MAX {
-+                // D3D12 reports `u64::MAX` after device removal; never reset.
-+                i += 1;
-+                continue;
++        let Some(ref fence) = self.fence else {
++            return;
++        };
++        // SAFETY: `fence` is a live `ID3D12Fence` owned by `BarrierPool`.
++        let completed = unsafe { fence.GetCompletedValue() };
++        if completed == u64::MAX {
++            // D3D12 reports `u64::MAX` after device removal; never reset.
++            return;
++        }
++        while let Some(front) = self.in_flight.front() {
++            if completed < front.fence_value {
++                break;
 +            }
-+            if completed >= self.in_flight[i].fence_value {
-+                let mut entry = self.in_flight.remove(i).unwrap();
-+                entry.batch.alloc.free_lists.append(&mut entry.batch.used_lists);
-+                // SAFETY: fence reached `fence_value`, so GPU finished all `used_lists`.
-+                if unsafe { entry.batch.alloc.allocator.Reset() }.is_ok() {
-+                    self.free.push(entry.batch.alloc);
-+                }
-+            } else {
-+                i += 1;
++            let mut entry = self.in_flight.pop_front().unwrap();
++            entry.batch.alloc.free_lists.append(&mut entry.batch.used_lists);
++            // SAFETY: private monotonic fence reached `fence_value`, so GPU finished `used_lists`.
++            if unsafe { entry.batch.alloc.allocator.Reset() }.is_ok() {
++                self.push_free(entry.batch.alloc);
 +            }
 +        }
 +    }
 +
-+    fn acquire(&mut self, drain: &DrainTracker) -> Result<ActiveBarrierBatch, crate::DeviceError> {
++    fn acquire(
++        &mut self,
++        drain: &DrainTracker,
++    ) -> Result<(ActiveBarrierBatch, Direct3D12::ID3D12Fence), crate::DeviceError> {
 +        self.retire_completed(drain);
++        let fence = if let Some(ref existing) = self.fence {
++            existing.clone()
++        } else {
++            let created: Direct3D12::ID3D12Fence = unsafe {
++                self.device
++                    .CreateFence(0, Direct3D12::D3D12_FENCE_FLAG_NONE)
++            }
++            .into_device_result("Barrier pool fence creation")?;
++            self.fence = Some(created.clone());
++            created
++        };
 +        let alloc = if let Some(alloc) = self.free.pop() {
 +            alloc
 +        } else {
@@ -3714,10 +3817,23 @@ index 285d635..e32e418 100644
 +                free_lists: Vec::new(),
 +            }
 +        };
-+        Ok(ActiveBarrierBatch {
-+            alloc,
-+            used_lists: Vec::new(),
-+        })
++        Ok((
++            ActiveBarrierBatch {
++                alloc,
++                used_lists: Vec::new(),
++            },
++            fence,
++        ))
++    }
++
++    fn next_signal_value(&mut self) -> Option<u64> {
++        // Reserve `u64::MAX` for D3D12's device-removed sentinel returned by `GetCompletedValue`.
++        let next = self.next_fence_value.checked_add(1)?;
++        if next == u64::MAX {
++            return None;
++        }
++        self.next_fence_value = next;
++        Some(next)
 +    }
 +
 +    fn recycle_unsubmitted(&mut self, mut batch: ActiveBarrierBatch, drain: &DrainTracker) {
@@ -3728,21 +3844,13 @@ index 285d635..e32e418 100644
 +        batch.alloc.free_lists.append(&mut batch.used_lists);
 +        // SAFETY: `batch` was never passed to `ExecuteCommandLists`.
 +        if unsafe { batch.alloc.allocator.Reset() }.is_ok() {
-+            self.free.push(batch.alloc);
++            self.push_free(batch.alloc);
 +        }
 +    }
 +
-+    fn track_submitted(
-+        &mut self,
-+        batch: ActiveBarrierBatch,
-+        fence: Direct3D12::ID3D12Fence,
-+        fence_value: u64,
-+    ) {
-+        self.in_flight.push_back(InFlightBarrierBatch {
-+            batch,
-+            fence,
-+            fence_value,
-+        });
++    fn track_submitted(&mut self, batch: ActiveBarrierBatch, fence_value: u64) {
++        self.in_flight
++            .push_back(InFlightBarrierBatch { batch, fence_value });
 +    }
 +
 +    fn park(&mut self, batch: ActiveBarrierBatch) {
@@ -3764,7 +3872,7 @@ index 285d635..e32e418 100644
  }
  
  impl Queue {
-@@ -861,12 +1366,15 @@ unsafe impl Sync for Queue {}
+@@ -861,12 +1403,15 @@ unsafe impl Sync for Queue {}
  struct Temp {
      marker: Vec<u16>,
      barriers: Vec<Direct3D12::D3D12_RESOURCE_BARRIER>,
@@ -3780,7 +3888,7 @@ index 285d635..e32e418 100644
      }
  }
  
-@@ -991,8 +1499,25 @@ pub struct CommandEncoder {
+@@ -991,8 +1536,25 @@ pub struct CommandEncoder {
      intermediate_copy_bufs: Vec<Buffer>,
  
      null_rtv_handle: descriptor::Handle,
@@ -3808,7 +3916,7 @@ index 285d635..e32e418 100644
      pass: PassState,
      temp: Temp,
  
-@@ -1015,9 +1540,20 @@ impl fmt::Debug for CommandEncoder {
+@@ -1015,9 +1577,26 @@ impl fmt::Debug for CommandEncoder {
      }
  }
  
@@ -3823,6 +3931,12 @@ index 285d635..e32e418 100644
 +    List(Arc<Mutex<command::ListState>>),
 +}
 +
++/// Single-use D3D12 command buffer returned by `CommandEncoder::end_encoding`.
++///
++/// `wgpu-core` consumes each command buffer once (`take_finished`) and keeps all referenced
++/// resources alive until GPU completion or `CommandEncoder::reset_all` / `Drop`. Deferred-open
++/// `List` buffers close on the next materialized encoding on the same encoder, on `Queue::submit`
++/// (absorbing any immediately-following `BarriersOnly` buffers), or on `reset_all` / `Drop`.
  #[derive(Debug)]
  pub struct CommandBuffer {
 -    raw: Direct3D12::ID3D12GraphicsCommandList,
@@ -3830,7 +3944,7 @@ index 285d635..e32e418 100644
  }
  
  impl crate::DynCommandBuffer for CommandBuffer {}
-@@ -1209,6 +1745,8 @@ unsafe impl Sync for QuerySet {}
+@@ -1209,6 +1788,8 @@ unsafe impl Sync for QuerySet {}
  #[derive(Debug)]
  pub struct Fence {
      raw: Direct3D12::ID3D12Fence,
@@ -3839,7 +3953,7 @@ index 285d635..e32e418 100644
  }
  
  impl crate::DynFence for Fence {}
-@@ -1240,6 +1778,7 @@ enum DynamicBuffer {
+@@ -1240,6 +1821,7 @@ enum DynamicBuffer {
  
  #[derive(Debug)]
  struct SamplerIndexBuffer {
@@ -3847,7 +3961,7 @@ index 285d635..e32e418 100644
      buffer: Direct3D12::ID3D12Resource,
      allocation: suballocation::Allocation,
  }
-@@ -1247,7 +1786,7 @@ struct SamplerIndexBuffer {
+@@ -1247,7 +1829,7 @@ struct SamplerIndexBuffer {
  #[derive(Debug)]
  pub struct BindGroup {
      handle_views: Option<descriptor::DualHandle>,
@@ -3856,7 +3970,7 @@ index 285d635..e32e418 100644
      dynamic_buffers: Vec<DynamicBuffer>,
  }
  
-@@ -1466,6 +2005,47 @@ fn map_surface_color_space(
+@@ -1466,6 +2048,47 @@ fn map_surface_color_space(
      }
  }
  
@@ -3904,7 +4018,7 @@ index 285d635..e32e418 100644
  impl crate::Surface for Surface {
      type A = Api;
  
-@@ -1474,16 +2054,9 @@ impl crate::Surface for Surface {
+@@ -1474,16 +2097,9 @@ impl crate::Surface for Surface {
          device: &Device,
          config: &crate::SurfaceConfiguration,
      ) -> Result<(), crate::SurfaceError> {
@@ -3924,7 +4038,7 @@ index 285d635..e32e418 100644
  
          // While `configure`s contract ensures that no work on the GPU's main queues
          // are in flight, we still need to wait for the present queue to be idle.
-@@ -1500,7 +2073,17 @@ impl crate::Surface for Surface {
+@@ -1500,7 +2116,17 @@ impl crate::Surface for Surface {
          // For high latency extra buffers seems excessive, so go with a minimum of 3 and beyond that add 1.
          let swap_chain_buffer = (config.maximum_frame_latency + 1).min(16);
  
@@ -3943,7 +4057,7 @@ index 285d635..e32e418 100644
              //Note: this path doesn't properly re-initialize all of the things
              Some(sc) => {
                  let raw = unsafe { sc.release_resources() };
-@@ -1535,13 +2118,23 @@ impl crate::Surface for Surface {
+@@ -1535,13 +2161,23 @@ impl crate::Surface for Surface {
                      BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
                      BufferCount: swap_chain_buffer,
                      Scaling: Dxgi::DXGI_SCALING_STRETCH,
@@ -3968,7 +4082,7 @@ index 285d635..e32e418 100644
                          profiling::scope!("IDXGIFactory2::CreateSwapChainForComposition");
                          unsafe {
                              self.factory.CreateSwapChainForComposition(
-@@ -1555,19 +2148,24 @@ impl crate::Surface for Surface {
+@@ -1555,19 +2191,24 @@ impl crate::Surface for Surface {
                          profiling::scope!(
                              "IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle"
                          );
@@ -4002,7 +4116,7 @@ index 285d635..e32e418 100644
                          profiling::scope!("IDXGIFactory2::CreateSwapChainForHwnd");
                          unsafe {
                              self.factory.CreateSwapChainForHwnd(
-@@ -1700,8 +2298,10 @@ impl crate::Surface for Surface {
+@@ -1700,8 +2341,10 @@ impl crate::Surface for Surface {
              waitable,
              acquired_count: 0,
              present_mode: config.present_mode,
@@ -4013,7 +4127,7 @@ index 285d635..e32e418 100644
          });
  
          Ok(())
-@@ -1768,6 +2368,34 @@ impl crate::Surface for Surface {
+@@ -1768,6 +2411,34 @@ impl crate::Surface for Surface {
      }
  }
  
@@ -4048,7 +4162,7 @@ index 285d635..e32e418 100644
  impl crate::Queue for Queue {
      type A = Api;
  
-@@ -1777,12 +2405,20 @@ impl crate::Queue for Queue {
+@@ -1777,12 +2448,20 @@ impl crate::Queue for Queue {
          _surface_textures: &[&Texture],
          (signal_fence, signal_value): (&Fence, crate::FenceValue),
      ) -> Result<(), crate::DeviceError> {
@@ -4073,7 +4187,7 @@ index 285d635..e32e418 100644
          // Drain caller-staged waits before ExecuteCommandLists so the
          // GPU queue blocks on each foreign signal before running our
          // command lists. D3D12 queue commands are FIFO - Wait calls
-@@ -1790,25 +2426,179 @@ impl crate::Queue for Queue {
+@@ -1790,25 +2469,198 @@ impl crate::Queue for Queue {
          {
              let mut waits = self.pending_waits.lock();
              for (fence, value) in waits.drain(..) {
@@ -4098,10 +4212,12 @@ index 285d635..e32e418 100644
 +        // immediately preceding still-open command list (`Transit` into `PendingWrites`,
 +        // `Present` into the final pass), and coalesce any remaining consecutive
 +        // `BarriersOnly` runs into a single command list from `self.barrier_pool`.
-+        // Preserves strict submission order and per-call `ResourceBarrier` boundaries.
++        // Assumes single-use command buffers (as guaranteed by `wgpu-core::take_finished`)
++        // and preserves strict submission order and per-call `ResourceBarrier` boundaries.
 +        temp_lists.clear();
 +        let mut temp_markers: Vec<(u32, u32)> = Vec::new();
 +        let mut active_barrier: Option<ActiveBarrierBatch> = None;
++        let mut barrier_fence: Option<Direct3D12::ID3D12Fence> = None;
 +        let mut barrier_device: Option<Direct3D12::ID3D12Device> = None;
 +        let mut barrier_run: Vec<&command::BarrierBatch> = Vec::new();
 +
@@ -4163,9 +4279,10 @@ index 285d635..e32e418 100644
 +                        if active_barrier.is_none() {
 +                            let mut pool = self.barrier_pool.lock();
 +                            let dev = pool.device.clone();
-+                            let acquired = pool.acquire(&self.drain)?;
++                            let (acquired, fence) = pool.acquire(&self.drain)?;
 +                            drop(pool);
 +                            barrier_device = Some(dev);
++                            barrier_fence = Some(fence);
 +                            active_barrier = Some(acquired);
 +                        }
 +                        let (raw, marker) = active_barrier.as_mut().unwrap().record_run(
@@ -4221,24 +4338,40 @@ index 285d635..e32e418 100644
 +        // `ID3D12CommandAllocator` across idle pauses.
 +        clear_temp_lists(&mut temp_lists);
 +
++        // Signal `BarrierPool`'s private monotonic fence while `temp_lists` is held so
++        // retirement order is strictly FIFO and immune to external fence values (e.g. `0`).
++        if let Some(batch) = active_barrier {
++            let fence = barrier_fence.as_ref().unwrap();
++            let barrier_value = self.barrier_pool.lock().next_signal_value();
++            if let Some(value) = barrier_value {
++                match unsafe { self.raw.Signal(fence, value) }
++                    .into_device_result("Signal barrier pool fence")
++                {
++                    Ok(()) => {
++                        self.barrier_pool.lock().track_submitted(batch, value);
++                    }
++                    Err(err) => {
++                        if matches!(err, crate::DeviceError::Lost) {
++                            self.drain.mark_removed();
++                        }
++                        // Lists were already passed to `ExecuteCommandLists`; never reset without
++                        // confirmed GPU fence completion.
++                        self.barrier_pool.lock().park(batch);
++                        return Err(err);
++                    }
++                }
++            } else {
++                self.barrier_pool.lock().park(batch);
++            }
++        }
++
 +        if let Err(err) =
 +            unsafe { self.raw.Signal(&signal_fence.raw, signal_value) }.into_device_result("Signal fence")
 +        {
 +            if matches!(err, crate::DeviceError::Lost) {
 +                self.drain.mark_removed();
 +            }
-+            if let Some(batch) = active_barrier {
-+                // Lists were already passed to `ExecuteCommandLists`, so never reset without a
-+                // confirmed fence completion.
-+                self.barrier_pool.lock().park(batch);
-+            }
 +            return Err(err);
-+        }
-+
-+        if let Some(batch) = active_barrier {
-+            self.barrier_pool
-+                .lock()
-+                .track_submitted(batch, signal_fence.raw.clone(), signal_value);
 +        }
  
          // Drain caller-staged signals after our own Signal so each
@@ -4259,7 +4392,7 @@ index 285d635..e32e418 100644
              }
          }
  
-@@ -1838,9 +2628,24 @@ impl crate::Queue for Queue {
+@@ -1838,9 +2690,24 @@ impl crate::Queue for Queue {
          };
  
          profiling::scope!("IDXGISwapchain3::Present");
@@ -4287,7 +4420,7 @@ index 285d635..e32e418 100644
  
          Ok(())
      }
-@@ -1851,18 +2656,52 @@ impl crate::Queue for Queue {
+@@ -1851,18 +2718,52 @@ impl crate::Queue for Queue {
      }
  
      unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
