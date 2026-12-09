@@ -196,6 +196,8 @@ impl SurfaceImporter {
         }
     }
 
+    pub(super) fn device(&self) -> &wgpu::Device { &self.device }
+
     /// Imports `surface`'s current frame onto this importer's device, reusing cached textures
     /// when the frame has not changed.
     ///
