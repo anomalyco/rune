@@ -4,6 +4,7 @@
 
 use super::ring::decode_f32_le_into;
 use super::{AudioInputDevice, AudioInputError, SharedInput};
+use crate::audio::wasapi::{WasapiSampleFormat, checked_f32_buffer_layout};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -219,6 +220,36 @@ pub(super) fn open_stream(
     }
 }
 
+/// Releases an acquired `IAudioCaptureClient::GetBuffer` packet if dropped early or on unwind.
+struct CaptureBufferGuard<'a> {
+    capture: &'a IAudioCaptureClient,
+    frames: u32,
+    released: bool,
+}
+
+impl<'a> CaptureBufferGuard<'a> {
+    fn new(capture: &'a IAudioCaptureClient, frames: u32) -> Self {
+        Self { capture, frames, released: false }
+    }
+
+    fn release(mut self) -> ::windows::core::Result<()> {
+        self.released = true;
+        // SAFETY: Pairs with the `IAudioCaptureClient::GetBuffer` call that created this guard.
+        unsafe { self.capture.ReleaseBuffer(self.frames) }
+    }
+}
+
+impl Drop for CaptureBufferGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            // SAFETY: Releases the acquired capture packet on early exit or unwind.
+            unsafe {
+                self.capture.ReleaseBuffer(self.frames).ok();
+            }
+        }
+    }
+}
+
 struct CaptureSession {
     client: IAudioClient,
     capture: IAudioCaptureClient,
@@ -260,14 +291,21 @@ fn open_capture(
             .Activate(CLSCTX_ALL, None)
             .map_err(|e| AudioInputError::OpenFailed(e.message()))?;
 
-        let block_align = 4 * channels;
+        if sample_rate == 0 {
+            return Err(AudioInputError::OpenFailed("invalid audio sample rate".to_owned()));
+        }
+        let sample_format = WasapiSampleFormat::ieee_float(channels)
+            .map_err(|_| AudioInputError::OpenFailed("invalid audio channel count".to_owned()))?;
+        let avg_bytes_per_sec = sample_rate
+            .checked_mul(u32::from(sample_format.block_align))
+            .ok_or_else(|| AudioInputError::OpenFailed("audio byte rate overflow".to_owned()))?;
         let format = WAVEFORMATEX {
-            wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
-            nChannels: channels,
+            wFormatTag: sample_format.format_tag,
+            nChannels: sample_format.channels,
             nSamplesPerSec: sample_rate,
-            nAvgBytesPerSec: sample_rate * u32::from(block_align),
-            nBlockAlign: block_align,
-            wBitsPerSample: 32,
+            nAvgBytesPerSec: avg_bytes_per_sec,
+            nBlockAlign: sample_format.block_align,
+            wBitsPerSample: sample_format.bits_per_sample,
             cbSize: 0,
         };
         let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
@@ -333,27 +371,33 @@ impl CaptureSession {
             let mut data_ptr = std::ptr::null_mut();
             let mut frames_available = 0u32;
             let mut flags = 0u32;
-            // SAFETY: Acquires the next WASAPI capture packet; paired with `ReleaseBuffer` below.
+            // SAFETY: Acquires the next WASAPI capture packet; paired with `buf_guard` below.
             unsafe {
                 self.capture
                     .GetBuffer(&mut data_ptr, &mut frames_available, &mut flags, None, None)
                     .map_err(|e| e.message())?;
             }
-            let sample_count = (frames_available as usize).saturating_mul(channels);
-            if sample_count > 0 {
-                let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
+            let buf_guard = CaptureBufferGuard::new(&self.capture, frames_available);
+            let sample_count = if frames_available > 0 {
+                let layout = checked_f32_buffer_layout(frames_available as usize, channels)
+                    .map_err(|_| "WASAPI capture packet size overflow".to_owned())?;
+                let is_silent =
+                    (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
                 if is_silent {
                     scratch.clear();
-                    scratch.resize(sample_count, 0.0);
+                    scratch.resize(layout.samples, 0.0);
                 } else {
-                    // SAFETY: WASAPI guarantees `data_ptr` is valid for `frames_available * channels * 4`
-                    // bytes until `ReleaseBuffer` is called.
-                    let bytes = unsafe { std::slice::from_raw_parts(data_ptr, sample_count * 4) };
+                    // SAFETY: `data_ptr` is non-null, `layout.byte_len` is checked
+                    // `frames_available * channels * 4 <= isize::MAX`, alignment for `u8` is 1,
+                    // and WASAPI guarantees readability until `buf_guard` calls `ReleaseBuffer`.
+                    let bytes = unsafe { std::slice::from_raw_parts(data_ptr, layout.byte_len) };
                     decode_f32_le_into(bytes, scratch);
                 }
-            }
-            // SAFETY: Releases the buffer acquired by `GetBuffer` above.
-            let release_res = unsafe { self.capture.ReleaseBuffer(frames_available) };
+                layout.samples
+            } else {
+                0
+            };
+            let release_res = buf_guard.release();
             if sample_count > 0 && !shared.is_stopped() {
                 shared.push_captured(&scratch[..sample_count.min(scratch.len())]);
             }

@@ -8,6 +8,9 @@
 
 #![allow(unsafe_code)]
 
+use super::wasapi::{
+    RenderBufferGuard, WAVE_FORMAT_IEEE_FLOAT, checked_buffer_bytes, write_wasapi_bytes,
+};
 use super::{
     AudioBackend, AudioOutputError, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE,
     OpenedSink, ReopenSpec, SampleFormat, SinkDevice, SinkError,
@@ -37,8 +40,6 @@ const WAIT_TIMEOUT_MS: u32 = 5;
 
 /// `WAVE_FORMAT_PCM` (`mmreg.h`).
 const WAVE_FORMAT_PCM: u16 = 1;
-/// `WAVE_FORMAT_IEEE_FLOAT` (`mmreg.h`).
-const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 /// `WAVE_FORMAT_EXTENSIBLE` (`mmreg.h`).
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
@@ -262,6 +263,9 @@ impl SinkDevice for WasapiSink {
     }
 
     fn write(&mut self, pcm: &[u8]) -> Result<usize, SinkError> {
+        if self.frame_bytes == 0 {
+            return Err(SinkError::Lost("WASAPI sink has zero frame stride".to_owned()));
+        }
         let want_frames = pcm.len() / self.frame_bytes;
         if want_frames == 0 {
             self.check_default_changed()?;
@@ -274,17 +278,24 @@ impl SinkDevice for WasapiSink {
             return Ok(0);
         }
         self.last_full = to_write == free;
-        let byte_len = to_write * self.frame_bytes;
-        // SAFETY: `GetBuffer(to_write)` returns a writable pointer valid for `to_write` frames
-        // until `ReleaseBuffer(to_write, 0)` runs immediately below.
-        unsafe {
-            let dst = self.render.GetBuffer(to_write as u32).map_err(map_wasapi_error)?;
-            std::ptr::copy_nonoverlapping(pcm.as_ptr(), dst, byte_len);
-            self.render.ReleaseBuffer(to_write as u32, 0).map_err(map_wasapi_error)?;
-            if !self.started {
-                self.client.Start().map_err(map_wasapi_error)?;
-                self.started = true;
-            }
+        let to_write_u32 = u32::try_from(to_write)
+            .map_err(|_| SinkError::Lost("WASAPI render frame count exceeds u32".to_owned()))?;
+        let byte_len = checked_buffer_bytes(to_write, self.frame_bytes)
+            .map_err(|_| SinkError::Lost("WASAPI render buffer byte count overflow".to_owned()))?;
+        // SAFETY: `self.render` is owned by this MTA worker thread and `to_write_u32 <= free`.
+        let dst = unsafe { self.render.GetBuffer(to_write_u32) }.map_err(map_wasapi_error)?;
+        let buf_guard = RenderBufferGuard::new(&self.render);
+        // SAFETY: `GetBuffer(to_write_u32)` succeeded for this stream's frame stride, so when `dst`
+        // is non-null it points to `byte_len` writable bytes valid until `buf_guard` releases it,
+        // disjoint from `pcm`.
+        unsafe { write_wasapi_bytes(dst, to_write, self.frame_bytes, &pcm[..byte_len]) }.map_err(
+            |err| SinkError::Lost(format!("WASAPI render buffer rejected: {err:?}")),
+        )?;
+        buf_guard.release(to_write_u32, 0).map_err(map_wasapi_error)?;
+        if !self.started {
+            // SAFETY: Starts playback on this MTA worker thread's initialized WASAPI client.
+            unsafe { self.client.Start() }.map_err(map_wasapi_error)?;
+            self.started = true;
         }
         Ok(to_write)
     }
@@ -353,8 +364,14 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
             SampleFormat::I16 => 16,
             SampleFormat::F32 => 32,
         };
-        let frame_bytes = spec.format.bytes_per_sample() * usize::from(channels);
-        let block_align = frame_bytes as u16;
+        let frame_bytes = spec
+            .format
+            .bytes_per_sample()
+            .checked_mul(usize::from(channels))
+            .filter(|&n| n > 0)
+            .ok_or_else(|| AudioOutputError::OpenFailed("invalid WASAPI channel count".to_owned()))?;
+        let block_align = u16::try_from(frame_bytes)
+            .map_err(|_| AudioOutputError::OpenFailed("WASAPI block alignment overflow".to_owned()))?;
         let avg_bytes_per_sec = rate.saturating_mul(u32::from(block_align));
         let buffer_ms = spec.target_latency_ms(DEFAULT_PUSH_BUFFER_MS);
         let buffer_hns = (buffer_ms.saturating_mul(10_000)).min(i64::MAX as u64) as i64;
