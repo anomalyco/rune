@@ -107,8 +107,14 @@ impl Host {
                 chrome::sync_chrome_without_wm_query(self.app.rt_mut(), l, self.chrome, self.titlebar);
             }
         }
+        #[cfg(target_os = "windows")]
+        let dm_keep_polling = self.flush_direct_manipulation();
         self.redraw();
         self.shell(event_loop);
+        #[cfg(target_os = "windows")]
+        if dm_keep_polling && let Some(l) = &self.win {
+            l.request_redraw();
+        }
         // What asked for a frame while it painted waits for the turn's end.
         #[cfg(not(target_os = "macos"))]
         if let Some(l) = &self.win { l.redraw_step(RedrawEvent::Painted); }

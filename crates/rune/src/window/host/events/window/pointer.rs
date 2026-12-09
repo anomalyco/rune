@@ -64,6 +64,102 @@ impl Host {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn dispatch_dm_steps(
+        &mut self,
+        steps: Vec<crate::platform::win32::direct_manipulation::GestureStep>,
+        scale: f32,
+    ) -> bool {
+        use crate::platform::win32::direct_manipulation::GestureStep;
+        let mods = map_mods(self.mods);
+        let app = &mut *self.app;
+        let mut dispatched = false;
+        for step in steps {
+            match step {
+                GestureStep::Wheel { dx_px, dy_px, phase, momentum, cancelled } => {
+                    if app.has_pointer_map() && app.rt().pointer_left() {
+                        match phase {
+                            crate::GesturePhase::Began => { app.rt_mut().wheel_began(); dispatched = true; }
+                            crate::GesturePhase::Ended if cancelled => { app.rt_mut().wheel_cancelled(); dispatched = true; }
+                            crate::GesturePhase::Ended => { app.rt_mut().wheel_ended(); dispatched = true; }
+                            crate::GesturePhase::Moved => {}
+                        }
+                    } else if host_events::wheel_precise_step(
+                        app.rt_mut(), dx_px, dy_px, phase, momentum, cancelled, scale, mods,
+                    ) != host_events::WheelOutcome::Ignored
+                    {
+                        dispatched = true;
+                    }
+                }
+                GestureStep::Pinch { delta, phase, cancelled } => {
+                    if host_events::magnify(app.rt_mut(), delta, phase, cancelled) {
+                        dispatched = true;
+                    }
+                }
+            }
+        }
+        dispatched
+    }
+
+    /// Polls Windows `IDirectManipulation` right before a frame paints and dispatches queued
+    /// scroll/inertia or pinch steps. Returns `true` while another frame-paced poll is needed.
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn flush_direct_manipulation(&mut self) -> bool {
+        if self.window_script.is_some() || self.poll_gpu_loss() {
+            return false;
+        }
+        let (steps, scale, keep_polling) = {
+            let Some(l) = self.win.as_ref() else { return false };
+            let Some(dm) = l.native.direct_manipulation.as_ref() else { return false };
+            if !dm.should_poll() {
+                return false;
+            }
+            let (steps, keep_polling) = dm.poll();
+            (steps, l.window.scale_factor() as f32, keep_polling)
+        };
+        if !steps.is_empty() {
+            self.sighted();
+            if let Some(l) = self.win.as_mut() {
+                l.timer_frame.no_longer_quiet();
+                l.loop_frame.touched();
+            }
+            if self.dispatch_dm_steps(steps, scale) {
+                self.reset_frame_hold();
+            }
+        }
+        keep_polling
+    }
+
+    /// Requests a redraw on `about_to_wait` when `DM_POINTERHITTEST` claimed a touchpad contact.
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn wake_direct_manipulation_if_pending(&mut self) {
+        if self.window_script.is_some() || self.poll_gpu_loss() {
+            return;
+        }
+        if let Some(l) = self.win.as_ref()
+            && let Some(dm) = l.native.direct_manipulation.as_ref()
+            && dm.take_wake()
+        {
+            l.request_redraw();
+        }
+    }
+
+    /// Stops any active Windows `IDirectManipulation` gesture (e.g. focus loss or minimize) and
+    /// delivers cancelled `Ended` phase markers so handlers never see a dangling `Began`.
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn cancel_direct_manipulation(&mut self) {
+        let (steps, scale) = {
+            let Some(l) = self.win.as_ref() else { return };
+            let Some(dm) = l.native.direct_manipulation.as_ref() else { return };
+            (dm.cancel(), l.window.scale_factor() as f32)
+        };
+        if !steps.is_empty() && self.dispatch_dm_steps(steps, scale)
+            && let Some(l) = self.win.as_ref()
+        {
+            l.request_redraw();
+        }
+    }
+
     pub(super) fn on_cursor_moved(&mut self, position: winit::dpi::PhysicalPosition<f64>) {
         let Some(l) = self.win.as_mut() else { return };
                 let app = &mut *self.app;

@@ -289,7 +289,7 @@ fn load_user32_proc(name: &std::ffi::CStr) -> Option<unsafe extern "system" fn()
     }
 }
 
-fn query_pointer_type(pointer_id: u32) -> Option<POINTER_INPUT_TYPE> {
+pub(super) fn query_pointer_type(pointer_id: u32) -> Option<POINTER_INPUT_TYPE> {
     type GetPointerTypeFn = unsafe extern "system" fn(u32, *mut POINTER_INPUT_TYPE) -> i32;
     static FN: OnceLock<Option<GetPointerTypeFn>> = OnceLock::new();
     let f = (*FN.get_or_init(|| {
