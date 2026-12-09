@@ -748,3 +748,112 @@ fn cull_runs_into_deterministic_fuzz_matches_naive_bit_for_bit() {
         assert_eq!(runs, exp_runs, "fuzz case {case}: runs mismatch");
     }
 }
+
+#[test]
+fn cached_units_reuses_unchanged_and_color_only_and_patches_isolated_blocks() {
+    let size = (1280u32, 720u32);
+    let rects = [[0i32, 0, 120, 80], [900, 500, 1020, 620]];
+    let mut insts: Vec<Instance> = (0..512usize)
+        .map(|i| rect_inst([(i % 32) as f32 * 36.0, (i / 32) as f32 * 40.0, 20.0, 18.0]))
+        .collect();
+    // Place a multi-block Kind::Layer scope spanning indices 10..200 (blocks 0, 1, 2, 3) so
+    // block 2 (128..192) lies strictly inside the layer scope while blocks 4..8 lie outside.
+    insts[10] = Instance::begin_layer([40.0, 40.0, 100.0, 100.0], NO_CLIP, LayerSpec { opacity: 0.6, ..Default::default() });
+    insts[200] = Instance::end_layer();
+
+    let mut scratch = CullScratch::default();
+    let mut active = None;
+
+    // 1. Cold build populates cached units.
+    let (r1, l1) = scratch.cull_instances(&mut active, &insts, size, &rects).expect("cold");
+    assert_eq!((scratch.full_rebuilds, scratch.patched_blocks), (1, 0));
+    assert_eq!(scratch.units, units(&insts, size).unwrap());
+    let (_, exp_r1, exp_l1) = cull_runs(&insts, &units(&insts, size).unwrap(), &rects, &[]);
+    assert_eq!((&*r1, l1), (&*exp_r1, exp_l1));
+
+    // 2. Identical frame reuses cached units with zero rebuilds and zero block patches.
+    let (r2, l2) = scratch.cull_instances(&mut active, &insts, size, &rects).expect("identical");
+    assert_eq!((scratch.full_rebuilds, scratch.patched_blocks), (1, 0));
+    assert_eq!((&*r2, l2), (&*exp_r1, exp_l1));
+
+    // 3. Colour/radii/fade-only edit in a non-layer block skips pixel_bounds completely.
+    insts[300].fill = [0.2, 0.9, 0.4, 0.8];
+    insts[300].radii = [4.0; 4];
+    insts[300].fade = [1, 2, 3, 4];
+    scratch.cull_instances(&mut active, &insts, size, &rects).expect("color only");
+    assert_eq!((scratch.full_rebuilds, scratch.patched_blocks), (1, 0));
+    assert_eq!(scratch.units, units(&insts, size).unwrap());
+
+    // 4. Geometry move in an isolated non-layer block patches only that 1 block.
+    insts[300].rect = [910.0, 510.0, 40.0, 40.0];
+    let (r4, l4) = scratch.cull_instances(&mut active, &insts, size, &rects).expect("move outside layer");
+    assert_eq!((scratch.full_rebuilds, scratch.patched_blocks), (1, 1));
+    assert_eq!(scratch.units, units(&insts, size).unwrap());
+    let (_, exp_r4, exp_l4) = cull_runs(&insts, &units(&insts, size).unwrap(), &rects, &[]);
+    assert_eq!((&*r4, l4), (&*exp_r4, exp_l4));
+
+    // 5. Geometry move of a child strictly inside a multi-block Kind::Layer scope updates the
+    //    enclosing layer unit's union bounds without a full rebuild.
+    insts[150].rect = [920.0, 520.0, 30.0, 30.0];
+    let (r5, l5) = scratch.cull_instances(&mut active, &insts, size, &rects).expect("move inside layer");
+    assert_eq!((scratch.full_rebuilds, scratch.patched_blocks), (1, 2));
+    assert_eq!(scratch.units, units(&insts, size).unwrap());
+    let (_, exp_r5, exp_l5) = cull_runs(&insts, &units(&insts, size).unwrap(), &rects, &[]);
+    assert_eq!((&*r5, l5), (&*exp_r5, exp_l5));
+}
+
+#[test]
+fn cached_units_rebuilds_cleanly_on_structural_and_viewport_changes() {
+    let size = (800u32, 600u32);
+    let rects = [[0i32, 0, 100, 100]];
+    let mut insts: Vec<Instance> = (0..256usize)
+        .map(|i| rect_inst([(i % 16) as f32 * 40.0, (i / 16) as f32 * 30.0, 20.0, 16.0]))
+        .collect();
+    let mut scratch = CullScratch::default();
+    let mut active = None;
+
+    scratch.cull_instances(&mut active, &insts, size, &rects).expect("init");
+    assert_eq!(scratch.full_rebuilds, 1);
+
+    // 1. Viewport resize invalidates cache and rebuilds.
+    scratch.cull_instances(&mut active, &insts, (640, 480), &rects).expect("resize");
+    assert_eq!(scratch.full_rebuilds, 2);
+    assert_eq!(scratch.units, units(&insts, (640, 480)).unwrap());
+
+    // 2. Length change invalidates cache and rebuilds.
+    insts.push(rect_inst([10.0, 10.0, 20.0, 20.0]));
+    scratch.cull_instances(&mut active, &insts, (640, 480), &rects).expect("grow");
+    assert_eq!(scratch.full_rebuilds, 3);
+    assert_eq!(scratch.units, units(&insts, (640, 480)).unwrap());
+
+    // 3. Turning a plain instance into a balanced Kind::Layer pair triggers a structural rebuild.
+    insts[130] = Instance::begin_layer([10.0, 10.0, 50.0, 50.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() });
+    insts[135] = Instance::end_layer();
+    scratch.cull_instances(&mut active, &insts, (640, 480), &rects).expect("add layer");
+    assert_eq!(scratch.full_rebuilds, 4);
+    assert_eq!(scratch.units, units(&insts, (640, 480)).unwrap());
+
+    // 4. Editing a Kind::Layer marker's transform (border/fill) in a layer block triggers rebuild.
+    insts[130] = insts[130].turned(0.4, [35.0, 35.0]);
+    scratch.cull_instances(&mut active, &insts, (640, 480), &rects).expect("turn layer");
+    assert_eq!(scratch.full_rebuilds, 5);
+    assert_eq!(scratch.units, units(&insts, (640, 480)).unwrap());
+
+    // 5. Unbalanced open layer returns None and clears the cache cleanly.
+    insts[135] = rect_inst([10.0, 10.0, 20.0, 20.0]);
+    assert!(scratch.cull_instances(&mut active, &insts, (640, 480), &rects).is_none());
+    assert!(scratch.units_key.is_none());
+
+    // 6. Restoring valid balanced instances rebuilds cleanly; >25% dirty blocks also full-rebuilds.
+    insts[135] = Instance::end_layer();
+    scratch.cull_instances(&mut active, &insts, (640, 480), &rects).expect("recover");
+    assert_eq!(scratch.full_rebuilds, 6);
+    for inst in &mut insts {
+        if !matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) {
+            inst.rect[0] += 5.0;
+        }
+    }
+    scratch.cull_instances(&mut active, &insts, (640, 480), &rects).expect("many dirty blocks");
+    assert_eq!(scratch.full_rebuilds, 7);
+    assert_eq!(scratch.units, units(&insts, (640, 480)).unwrap());
+}

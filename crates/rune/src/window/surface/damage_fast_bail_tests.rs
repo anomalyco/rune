@@ -209,11 +209,15 @@ fn small_shifted_insert_and_boundary_many_preserve_tight_damage() {
 #[test]
 fn scratch_capacity_shrinks_after_hysteresis_and_stays_steady() {
     let size = (1600u32, 1000u32);
+    // Different lengths (one extra leading item in `new`) exercise the streaming multiset hash
+    // path so this test validates hash-buffer shrink hysteresis independently of the same-length
+    // fast path.
     let build_pair = |mid_len: usize| {
         let mut old = Vec::with_capacity(mid_len + 2);
-        let mut new = Vec::with_capacity(mid_len + 2);
+        let mut new = Vec::with_capacity(mid_len + 3);
         old.push(mk_rect(10.0, 10.0, 10.0, 10.0, 1.0));
         new.push(mk_rect(10.0, 10.0, 10.0, 10.0, 2.0));
+        new.push(mk_rect(10.0, 10.0, 10.0, 10.0, 2.5));
         for i in 0..mid_len {
             let inst = mk_glyph(100.0 + (i % 80) as f32 * 8.0, 100.0 + (i / 80) as f32 * 8.0, 10.0 + i as f32);
             old.push(inst);
