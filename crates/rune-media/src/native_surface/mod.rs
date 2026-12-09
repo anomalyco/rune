@@ -49,6 +49,7 @@ pub use hdr::{
 pub use pipeline::ImportedSurface;
 pub use pipeline::SurfaceImporter;
 pub use pipeline::SurfaceRenderer;
+pub use pipeline::{ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, external_texture_descriptor};
 #[doc(hidden)]
 pub use pipeline::Building;
 pub use rune_image::ColorGamut;
