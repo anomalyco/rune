@@ -209,7 +209,7 @@ impl ApplicationHandler<Wake> for Browser {
                 }
             }
             Wake::Live => {
-                if let Some(r) = &mut *self.running.borrow_mut() && r.app.rt().live_pending() {
+                if let Some(r) = &mut *self.running.borrow_mut() && (r.app.rt().live_pending() || r.in_canvas.has_live_pending()) {
                     r.full_redraw = true;
                     if let Some(window) = self.window.as_ref() { window.request_redraw(); }
                 }
@@ -244,11 +244,15 @@ impl ApplicationHandler<Wake> for Browser {
                 should_end = true;
             } else {
                 warn_native_window(&requests);
+                let (in_canvas_changed, in_canvas_quit) = r.drain_in_canvas();
                 let had_updates = {
                     let _receiving = r.shortcuts.receiving();
                     r.app.drain_updates()
                 };
-                if !had_updates { r.app.rt_mut().invalidate(); }
+                if in_canvas_quit {
+                    should_end = true;
+                }
+                if !had_updates && !in_canvas_changed { r.app.rt_mut().invalidate(); }
                 if web_math::web_wake_covered(!self.shared.is_visible(), r.suspended) {
                     r.app.covered_wake();
                     r.commit_requests(window);
@@ -293,7 +297,7 @@ impl ApplicationHandler<Wake> for Browser {
                 r.resize_surface(window, window.inner_size(), scale_factor as f32);
                 self.resize_redraw.resized();
             }
-            WindowEvent::ThemeChanged(theme) => { r.full_redraw = true; r.app.rt_mut().set_system_dark(theme == winit::window::Theme::Dark); window.request_redraw(); }
+            WindowEvent::ThemeChanged(theme) => { let dark = theme == winit::window::Theme::Dark; r.full_redraw = true; r.app.rt_mut().set_system_dark(dark); r.in_canvas.manager.set_system_dark(dark); window.request_redraw(); }
             _ => {}
         }
     }
@@ -315,7 +319,11 @@ impl ApplicationHandler<Wake> for Browser {
         {
             let rt = r.app.rt();
             let covered = web_math::web_wake_covered(!self.shared.is_visible(), r.suspended);
-            match rt.wake_deadline() {
+            let merged_deadline = match (rt.wake_deadline(), r.in_canvas.earliest_deadline()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            match merged_deadline {
                 Some(deadline) if !covered && deadline <= rt.wall_start.unwrap().elapsed().as_secs_f64() => {
                     if let Some(window) = &self.window { window.request_redraw(); }
                 }
@@ -378,6 +386,7 @@ impl ApplicationHandler<Wake> for Browser {
         INSETS.set([0.0; 4]);
         LARGE_VIEWPORT.set(0.0);
         PRIMARY_POINTER.set(PrimaryPointer::Hover);
+        super::windows::clear_wake();
         page::vacate();
     }
 }

@@ -123,7 +123,8 @@ mod presence;
 #[cfg(not(target_arch = "wasm32"))]
 use presence::{Presence, Release};
 mod requests;
-use requests::{KeyRequest, Requests, Visibility};
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(unused_imports))]
+pub(crate) use requests::{AfterPresented, KeyRequest, Requests, Visibility};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod retire_tests;
 #[cfg(not(target_arch = "wasm32"))]
@@ -145,7 +146,7 @@ use app::OverlayApp;
 pub use handle::OverlayHandle;
 pub use options::OverlaySpec;
 #[allow(unused_imports)]
-pub(in crate::overlay) use handle::{Shared, SharedCore};
+pub(crate) use handle::{Shared, SharedCore};
 #[cfg(test)]
 use crate::compose::{Compositor, Frame};
 #[cfg(test)]

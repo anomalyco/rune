@@ -21,7 +21,6 @@ pub(crate) enum WakeEvent {
     LogicalPosition(usize, (f64, f64)),
     OuterFrame(usize, (f64, f64), (f32, f32)),
     Zoom(usize),
-    #[cfg(not(target_arch = "wasm32"))]
     Level(usize, bool),
     #[cfg(not(target_arch = "wasm32"))]
     ExcludeFromCapture(usize, bool),

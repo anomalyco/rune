@@ -302,6 +302,25 @@ impl CpuCanvas {
         Ok(cost)
     }
 
+    /// Composites visible in-canvas windows and overlays onto `self.buffer`, uploads their
+    /// pixel bounds, and resets tile hashes so the next CPU frame repaints cleanly beneath them.
+    pub(super) fn paint_in_canvas(&mut self, windows: &mut super::windows::WebWindows, size: (u32, u32)) {
+        let (w, h) = (size.0.max(1), size.1.max(1));
+        if self.size != (w, h) { return; }
+        let mut dirty = Vec::new();
+        if !windows.paint_cpu_over(&mut self.buffer, (w, h), &mut dirty) { return; }
+        if let Some(image) = &self.image {
+            for rect in dirty {
+                let Some(upload) = dirty_rect_row_slice(w, h, rect) else { continue };
+                put_cpu_rect(
+                    &self.ctx, image, &self.buffer[upload.byte_start..upload.byte_end],
+                    w, upload.x0, upload.y0, upload.rw, upload.rh, false, self.transparent,
+                ).ok();
+            }
+        }
+        self.painter.forget();
+    }
+
     /// Whether the most recently painted CPU frame used degraded fallback mode.
     pub(super) fn last_degraded(&self) -> bool { self.last_degraded }
 

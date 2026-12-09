@@ -518,7 +518,7 @@ impl IslandManager {
                 input,
                 web_images: Default::default(),
                 clipboard,
-                frame_capture,
+                frame_capture, in_canvas: Default::default(),
             });
             slot.window.request_redraw();
         }

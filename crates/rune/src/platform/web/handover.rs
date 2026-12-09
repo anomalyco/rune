@@ -89,6 +89,7 @@ impl Browser {
                 side.gpu.device.destroy();
                 drop(side);
                 r.app.release_compositor_gpu();
+                r.in_canvas.release_gpu();
                 return false;
             }
             web_math::LossAction::FallbackToCpu { .. } => {}
@@ -177,6 +178,7 @@ impl Browser {
             r.last_presented = None;
             r.draw.enter_terminal_failed();
             r.app.release_compositor_gpu();
+            r.in_canvas.release_gpu();
             r.app.cancel_frame_captures(crate::CaptureError::DeviceLost);
     r.app.cancel_after_presented();
             r.teardown_terminal_input(window.as_ref());

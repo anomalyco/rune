@@ -81,6 +81,7 @@ impl Browser {
         side.gpu.device.destroy();
         drop(side);
         r.app.release_compositor_gpu();
+        r.in_canvas.release_gpu();
         let rt = r.app.rt_mut();
         rt.transparent = self.transparent;
         crate::window::cpu_takes_atlases_back(rt);
@@ -187,6 +188,7 @@ impl Browser {
                         side.gpu.device.destroy();
                         drop(side);
                         r.app.release_compositor_gpu();
+                        r.in_canvas.release_gpu();
                     }
                     web_math::LossAction::FallbackToCpu { .. } => {
                         let warn = format!("rune: the WebGPU device was lost ({why}); drawing on CPU while recovering");
@@ -406,6 +408,7 @@ impl Browser {
                 r.last_presented = None;
                 if r.draw.release_gpu_on_exhausted_fatal() {
                     r.app.release_compositor_gpu();
+                    r.in_canvas.release_gpu();
                 }
             }
             let message = format!("The GPU device was lost ({reason}). Reload the page to draw again.");

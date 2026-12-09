@@ -1,0 +1,523 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use crate::app::CloseResponse;
+use crate::el::Cursor;
+use crate::overlay::{Availability, OverlaySpec};
+use crate::render::cpu_boot::{CpuPainter, Scene, Target};
+use crate::render::{ClipCurve, Instance, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, NO_CLIP};
+use crate::{
+    Align, AnyWindowSpec, App, AppSpec, Color, KeyPolicy, Mods, OverlayInput, OverlayLevel,
+    OverlayOptions, OverlayPlacement, PointerButton, ResizeAnchor, ResizeEdge, ScreenEdge,
+    WindowOptions, WindowSpec, el,
+};
+
+use super::compose::{
+    ChromeStyle, build_window_instances, composite_bgra_over, padded_shadow_bounds_px,
+};
+use super::host::InCanvasManager;
+use super::machine::{
+    InteractionEffect, InteractionEvent, InteractionState, MoveConstraints, step,
+};
+use super::overlay::{PendingWebOverlay, WebOverlayDefaults};
+use super::{
+    CORNER_RADIUS, FrameMetrics, HitRegion, TITLEBAR_HEIGHT, anchored_outer_rect,
+    apply_resize_edge, clamp_content_size, clamp_origin, default_cascade_origin,
+};
+
+fn test_manager(size: (f32, f32), scale: f32) -> (InCanvasManager, Arc<AtomicUsize>) {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = Arc::clone(&wakes);
+    let mgr = InCanvasManager::new(
+        "main",
+        size,
+        scale,
+        true,
+        Arc::new(move || {
+            w.fetch_add(1, Ordering::Relaxed);
+        }),
+        Arc::new(|| {}),
+    );
+    (mgr, wakes)
+}
+
+fn plain_spec(key: &str, size: (f32, f32)) -> WindowSpec<()> {
+    WindowSpec::new(key, AppSpec::new("Test", size, || (), |_, _| el().w_full().h_full().fill(Color::WHITE)))
+}
+
+#[test]
+fn chrome_hit_test_priority_close_corners_edges_titlebar_content() {
+    let metrics = FrameMetrics { titled: true, resizable: true };
+    let outer = [100.0, 50.0, 300.0, 228.0];
+
+    let close = metrics.close_button_rect(outer).expect("titled window has close button");
+    let close_center = (close[0] + close[2] * 0.5, close[1] + close[3] * 0.5);
+    assert_eq!(metrics.hit_test(outer, close_center), Some(HitRegion::CloseButton));
+    assert_eq!(metrics.hit_test(outer, (101.0, 51.0)), Some(HitRegion::Resize(ResizeEdge::NorthWest)));
+    assert_eq!(metrics.hit_test(outer, (399.0, 51.0)), Some(HitRegion::Resize(ResizeEdge::NorthEast)));
+    assert_eq!(metrics.hit_test(outer, (101.0, 276.0)), Some(HitRegion::Resize(ResizeEdge::SouthWest)));
+    assert_eq!(metrics.hit_test(outer, (399.0, 276.0)), Some(HitRegion::Resize(ResizeEdge::SouthEast)));
+    assert_eq!(metrics.hit_test(outer, (200.0, 51.0)), Some(HitRegion::Resize(ResizeEdge::North)));
+    assert_eq!(metrics.hit_test(outer, (200.0, 276.0)), Some(HitRegion::Resize(ResizeEdge::South)));
+    assert_eq!(metrics.hit_test(outer, (101.0, 150.0)), Some(HitRegion::Resize(ResizeEdge::West)));
+    assert_eq!(metrics.hit_test(outer, (399.0, 150.0)), Some(HitRegion::Resize(ResizeEdge::East)));
+    assert_eq!(metrics.hit_test(outer, (200.0, 65.0)), Some(HitRegion::TitleBar));
+    assert_eq!(metrics.hit_test(outer, (200.0, 120.0)), Some(HitRegion::Content));
+    assert_eq!(metrics.hit_test(outer, (99.0, 120.0)), None);
+
+    let bare = FrameMetrics::borderless();
+    assert_eq!(bare.close_button_rect(outer), None);
+    assert_eq!(bare.hit_test(outer, (101.0, 51.0)), Some(HitRegion::Content));
+}
+
+#[test]
+fn bounds_clamping_keeps_titlebar_reachable_and_resize_respects_limits() {
+    let canvas = (800.0, 600.0);
+    // Title bar top never goes negative or below the bottom of the canvas.
+    let (x, y) = clamp_origin((-900.0, -50.0), (300.0, 200.0), canvas, true);
+    assert!(x + 300.0 >= 48.0 - 1e-3);
+    assert_eq!(y, 0.0);
+    let (x2, y2) = clamp_origin((1200.0, 900.0), (300.0, 200.0), canvas, true);
+    assert!(x2 <= 800.0 - 48.0 + 1e-3);
+    assert!((y2 - (600.0 - TITLEBAR_HEIGHT)).abs() < 1e-3);
+
+    // Non-finite inputs clamp cleanly.
+    let c = clamp_content_size((f32::NAN, -10.0), (120.0, 80.0), Some((400.0, 300.0)), None);
+    assert_eq!(c, (120.0, 80.0));
+
+    // Aspect ratio is maintained inside min/max.
+    let ar = clamp_content_size((300.0, 100.0), (100.0, 100.0), Some((400.0, 400.0)), Some((2.0, 1.0)));
+    assert!((ar.0 / ar.1 - 2.0).abs() < 1e-3);
+
+    // West edge resize pins the right edge and respects min width.
+    let start = [200.0, 100.0, 300.0, 200.0 + TITLEBAR_HEIGHT];
+    let shrunk = apply_resize_edge(start, ResizeEdge::West, (250.0, 0.0), canvas, (180.0, 100.0), None, None, true);
+    assert_eq!(shrunk[2], 180.0);
+    assert!((shrunk[0] + shrunk[2] - 500.0).abs() < 1e-3);
+
+    // Resize anchor pins bottom-right when growing.
+    let anchored = anchored_outer_rect([100.0, 100.0, 200.0, 128.0], (260.0, 140.0), ResizeAnchor::BottomRight, true);
+    assert!((anchored[0] + anchored[2] - 300.0).abs() < 1e-3);
+    assert!((anchored[1] + anchored[3] - 228.0).abs() < 1e-3);
+
+    // Cascade wraps cleanly inside small canvases.
+    let o0 = default_cascade_origin((200.0, 150.0), canvas, 0, true);
+    let o1 = default_cascade_origin((200.0, 150.0), canvas, 1, true);
+    assert!(o1.0 > o0.0 && o1.1 > o0.1);
+}
+
+#[test]
+fn interaction_machine_drag_resize_close_press_and_cancel() {
+    let mut state = InteractionState::Idle;
+    let frame = [100.0, 80.0, 320.0, 240.0];
+    let constraints = MoveConstraints {
+        canvas: (800.0, 600.0),
+        min_content: (160.0, 100.0),
+        max_content: Some((500.0, 400.0)),
+        aspect: None,
+        titled: true,
+        close_rect: Some([396.0, 85.0, 18.0, 18.0]),
+    };
+
+    // Drag moves window and clamps top to 0.
+    let down: Vec<_> = step(&mut state, InteractionEvent::PointerDown { slot: 0, hit: HitRegion::TitleBar, pos: (150.0, 90.0), frame }).into_iter().collect();
+    assert!(down.contains(&InteractionEffect::Focus(0)));
+    assert!(down.contains(&InteractionEffect::SetCursor(Cursor::Grabbing)));
+    let mv: Vec<_> = step(&mut state, InteractionEvent::PointerMove { pos: (200.0, -40.0), constraints }).into_iter().collect();
+    assert!(mv.contains(&InteractionEffect::SetFrame { slot: 0, frame: [150.0, 0.0, 320.0, 240.0] }));
+    let _ = step(&mut state, InteractionEvent::PointerUp { pos: (200.0, -40.0), close_rect: None });
+    assert_eq!(state, InteractionState::Idle);
+
+    // Close button press released outside cancels without closing.
+    let _ = step(&mut state, InteractionEvent::PointerDown { slot: 1, hit: HitRegion::CloseButton, pos: (405.0, 92.0), frame });
+    assert_eq!(state.close_pressed_slot(), Some(1));
+    let _ = step(&mut state, InteractionEvent::PointerMove { pos: (200.0, 92.0), constraints });
+    assert_eq!(state.close_pressed_slot(), None);
+    let up_out: Vec<_> = step(&mut state, InteractionEvent::PointerUp { pos: (200.0, 92.0), close_rect: constraints.close_rect }).into_iter().collect();
+    assert!(!up_out.contains(&InteractionEffect::RequestClose(1)));
+
+    // Close button press released inside emits RequestClose.
+    let _ = step(&mut state, InteractionEvent::PointerDown { slot: 1, hit: HitRegion::CloseButton, pos: (405.0, 92.0), frame });
+    let up_in: Vec<_> = step(&mut state, InteractionEvent::PointerUp { pos: (405.0, 92.0), close_rect: constraints.close_rect }).into_iter().collect();
+    assert!(up_in.contains(&InteractionEffect::RequestClose(1)));
+    assert_eq!(state, InteractionState::Idle);
+
+    // WindowRemoved resets active interaction on matching slot only.
+    let _ = step(&mut state, InteractionEvent::PointerDown { slot: 2, hit: HitRegion::Resize(ResizeEdge::SouthEast), pos: (419.0, 319.0), frame });
+    let _ = step(&mut state, InteractionEvent::WindowRemoved { slot: 9 });
+    assert!(state.is_active());
+    let _ = step(&mut state, InteractionEvent::WindowRemoved { slot: 2 });
+    assert_eq!(state, InteractionState::Idle);
+}
+
+#[test]
+fn build_window_instances_translates_clips_and_preserves_layer_end_and_rounded_clip() {
+    let rect = Instance {
+        rect: [10.0, 20.0, 50.0, 40.0],
+        radii: [0.0; 4],
+        fill: [1.0, 0.0, 0.0, 1.0],
+        border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    let mut rounded = rect;
+    rounded.clip = [5.0, 5.0, 40.0, 40.0];
+    rounded.round_clip(4.0, ClipCurve::Circular);
+    let layer_end = Instance::end_layer();
+
+    let style = ChromeStyle {
+        outer: [100.0, 50.0, 200.0, 128.0],
+        content: [100.0, 50.0 + TITLEBAR_HEIGHT, 200.0, 100.0],
+        scale: 2.0,
+        titled: true,
+        shadow: true,
+        transparent: false,
+        focused: true,
+        dark: true,
+        srgb_blend: true,
+        close_hovered: false,
+        close_pressed: false,
+        clear_color: [0.1, 0.1, 0.1, 1.0],
+    };
+    let mut staged = Vec::new();
+    build_window_instances(&[rect, rounded, layer_end], style, &mut staged);
+
+    // Emits drop shadow, rounded frame/titlebar, 2× close segments, translated content, and border ring.
+    assert!(staged.iter().any(|i| i.params[1] == KIND_SHADOW));
+    assert_eq!(staged.iter().filter(|i| i.params[1] == KIND_SEGMENT).count(), 2);
+
+    let translated = staged.iter().find(|i| i.fill == [1.0, 0.0, 0.0, 1.0] && i.fade == [0; 4]).expect("translated rect");
+    let ox = 200.0;
+    let oy = (50.0 + TITLEBAR_HEIGHT) * 2.0;
+    assert_eq!(translated.rect, [ox + 10.0, oy + 20.0, 50.0, 40.0]);
+    assert_eq!(translated.clip, [ox, oy, ox + 400.0, oy + 200.0]);
+
+    let translated_round = staged.iter().find(|i| i.fill == [1.0, 0.0, 0.0, 1.0] && i.fade[3] != 0).expect("rounded clip rect");
+    assert_eq!(translated_round.clip, [ox + 5.0, oy + 5.0, ox + 40.0, oy + 40.0]);
+
+    let end = staged.iter().find(|i| i.kind() == Some(crate::render::Kind::LayerEnd)).expect("layer end preserved");
+    assert_eq!(end.rect, layer_end.rect);
+    assert_eq!(staged.last().expect("outer border").radii, [CORNER_RADIUS * 2.0; 4]);
+}
+
+#[test]
+fn composite_bgra_over_blends_transparent_opaque_and_translucent_pixels() {
+    let mut dst = vec![10, 20, 30, 255, 100, 100, 100, 255, 0, 0, 200, 255];
+    let src = vec![
+        0, 0, 0, 0,         // transparent -> keep dst
+        40, 50, 60, 255,    // opaque -> replace dst
+        0, 128, 0, 128,     // ~50% premultiplied green over blue/red
+    ];
+    composite_bgra_over(&mut dst, (3, 1), &src, (3, 1), (0, 0));
+    assert_eq!(&dst[0..4], &[10, 20, 30, 255]);
+    assert_eq!(&dst[4..8], &[40, 50, 60, 255]);
+    assert_eq!(dst[8], 0);
+    assert_eq!(dst[9], 128);
+    assert!((i16::from(dst[10]) - 100).abs() <= 1);
+    assert_eq!(dst[11], 255);
+}
+
+#[test]
+fn open_window_lifecycle_z_order_focus_routing_and_handle_placement() {
+    let _ = crate::windows::take_opened();
+    let (mut mgr, wakes) = test_manager((1000.0, 700.0), 2.0);
+    let h1 = crate::open_window(
+        plain_spec("first", (300.0, 200.0)).logical_position((40.0, 60.0)),
+    );
+    let h2 = crate::open_window(
+        plain_spec("second", (300.0, 200.0)).logical_position((120.0, 100.0)),
+    );
+
+    let res = mgr.drain_all(None);
+    assert!(res.changed);
+    assert_eq!(mgr.visible_window_keys(), vec!["first", "second"]);
+    assert_eq!(mgr.focused_key(), Some("second"));
+    assert!(!mgr.primary_should_have_focus());
+
+    let _ = mgr.step_all(0.0);
+    let _ = mgr.mark_presented();
+    assert!(h1.is_ready());
+    assert_eq!(h1.scale(), Some(2.0));
+    let pl = h1.placement().expect("in-canvas window reports placement");
+    assert_eq!(pl.position, (80, 120));
+    assert_eq!(pl.content_position, (80, (60 + TITLEBAR_HEIGHT as i32) * 2));
+    assert_eq!(pl.content_size, (600, 400));
+    assert_eq!(h1.outer_size(), Some((300.0, 200.0 + TITLEBAR_HEIGHT)));
+
+    // Clicking exposed area of "first" raises and focuses it.
+    let mut ctrl = false;
+    let _ = mgr.pointer_move((50.0, 120.0));
+    let click = mgr.mouse_button(PointerButton::Primary, true, Mods::default(), false, &mut ctrl);
+    assert!(click.consumed);
+    assert_eq!(mgr.visible_window_keys(), vec!["second", "first"]);
+    assert_eq!(mgr.focused_key(), Some("first"));
+    let _ = mgr.mouse_button(PointerButton::Primary, false, Mods::default(), false, &mut ctrl);
+
+    // Clicking empty canvas restores focus to primary.
+    let _ = mgr.pointer_move((900.0, 650.0));
+    let outside = mgr.mouse_button(PointerButton::Primary, true, Mods::default(), false, &mut ctrl);
+    assert!(!outside.consumed);
+    assert!(outside.focus_changed);
+    assert!(outside.primary_focused);
+    assert_eq!(mgr.focused_key(), None);
+
+    // WindowHandle::set_logical_position wakes host and updates placement.
+    let before = wakes.load(Ordering::Relaxed);
+    h2.set_logical_position((250.0, 180.0));
+    assert!(wakes.load(Ordering::Relaxed) > before);
+    let _ = mgr.drain_all(None);
+    assert_eq!(h2.placement().expect("moved").position, (500, 360));
+
+    // Closing via handle removes dynamic window and marks handle closed.
+    h1.close();
+    let _ = mgr.drain_all(None);
+    assert!(h1.is_closed());
+    assert_eq!(h1.placement(), None);
+    assert_eq!(mgr.visible_window_keys(), vec!["second"]);
+}
+
+#[test]
+fn duplicate_and_empty_window_keys_reject_and_close_handle_with_failure() {
+    let _ = crate::windows::take_opened();
+    let (mut mgr, _) = test_manager((800.0, 600.0), 1.0);
+    let empty = crate::open_window(plain_spec("", (200.0, 150.0)));
+    let main_dup = crate::open_window(plain_spec("main", (200.0, 150.0)));
+    let a1 = crate::open_window(plain_spec("settings", (200.0, 150.0)));
+    let a2 = crate::open_window(plain_spec("settings", (200.0, 150.0)));
+
+    let _ = mgr.drain_all(None);
+    assert!(empty.is_closed() && empty.failure().is_some());
+    assert!(main_dup.is_closed() && main_dup.failure().is_some());
+    assert!(!a1.is_closed() && a1.failure().is_none());
+    assert!(a2.is_closed() && a2.failure().is_some());
+}
+
+#[test]
+fn close_button_honors_on_close_request_defer_and_programmatic_close_bypasses() {
+    let _ = crate::windows::take_opened();
+    static ALLOW_CLOSE: AtomicBool = AtomicBool::new(false);
+    static CLOSED: AtomicBool = AtomicBool::new(false);
+    ALLOW_CLOSE.store(false, Ordering::SeqCst);
+    CLOSED.store(false, Ordering::SeqCst);
+
+    let app = App::new(AppSpec::new("Confirm", (260.0, 180.0), || (), |_, _| el()))
+        .on_close_request(|_, _| {
+            if ALLOW_CLOSE.load(Ordering::SeqCst) { CloseResponse::Close } else { CloseResponse::Defer }
+        })
+        .on_close(|_, _| {
+            CLOSED.store(true, Ordering::SeqCst);
+        });
+    let h = crate::open_window(WindowSpec::from_app("confirm", app).logical_position((100.0, 100.0)));
+
+    let (mut mgr, _) = test_manager((800.0, 600.0), 1.0);
+    let _ = mgr.drain_all(None);
+    let outer = mgr.window_frame("confirm").expect("frame");
+    let cb = FrameMetrics { titled: true, resizable: true }.close_button_rect(outer).expect("close rect");
+    let pt = (cb[0] + cb[2] * 0.5, cb[1] + cb[3] * 0.5);
+
+    // First click deferred by on_close_request.
+    let mut ctrl = false;
+    let _ = mgr.pointer_move(pt);
+    let _ = mgr.mouse_button(PointerButton::Primary, true, Mods::default(), false, &mut ctrl);
+    let _ = mgr.mouse_button(PointerButton::Primary, false, Mods::default(), false, &mut ctrl);
+    assert!(!h.is_closed());
+    assert!(!CLOSED.load(Ordering::SeqCst));
+
+    // Programmatic handle.close() bypasses on_close_request and fires on_close.
+    h.close();
+    let _ = mgr.drain_all(None);
+    assert!(h.is_closed());
+    assert!(CLOSED.load(Ordering::SeqCst));
+}
+
+#[test]
+fn secondary_window_hides_on_close_and_reopens_with_retained_state() {
+    let mut main_app = App::new(AppSpec::new("Main", (800.0, 600.0), || (), |_, _| el()));
+    let sec_spec = WindowSpec::new(
+        "inspector",
+        AppSpec::new("Inspector", (240.0, 160.0), || 7u32, |_, _| el()),
+    );
+    let (sec_app_handle, sec_win_handle) = main_app.window(sec_spec);
+    let raw = std::mem::take(&mut main_app.windows);
+
+    let (mut mgr, _) = test_manager((800.0, 600.0), 1.0);
+    for w in raw {
+        mgr.open_spec(w);
+    }
+    sec_app_handle.update(|n, _| { *n = 42; });
+    let _ = mgr.drain_all(None);
+    assert_eq!(mgr.visible_window_keys(), vec!["inspector"]);
+
+    sec_win_handle.close();
+    let _ = mgr.drain_all(None);
+    assert!(!sec_win_handle.is_closed(), "secondary window hides instead of permanently closing");
+    assert!(mgr.visible_window_keys().is_empty());
+
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_c = Arc::clone(&seen);
+    sec_app_handle.update(move |n, _| { seen_c.store(*n as usize, Ordering::SeqCst); });
+    sec_win_handle.open();
+    let _ = mgr.drain_all(None);
+    assert_eq!(mgr.visible_window_keys(), vec!["inspector"]);
+    assert_eq!(seen.load(Ordering::SeqCst), 42);
+}
+
+#[test]
+fn z_bands_order_always_on_top_and_overlays_above_normal_windows() {
+    let _ = crate::windows::take_opened();
+    let (mut mgr, _) = test_manager((800.0, 600.0), 1.0);
+    let s_normal = mgr.open_spec(AnyWindowSpec::from(plain_spec("normal", (200.0, 150.0)))).expect("normal");
+    let s_top = mgr
+        .open_spec(AnyWindowSpec::from(
+            plain_spec("pinned", (200.0, 150.0)).options(WindowOptions::default().always_on_top(true)),
+        ))
+        .expect("pinned");
+    let (ov_pending, ov_handle) = PendingWebOverlay::new(
+        OverlaySpec::new("hud", (160.0, 40.0), |_: &(), _| el())
+            .options(OverlayOptions { level: OverlayLevel::AboveStatus, ..OverlayOptions::default() }),
+        (),
+        &WebOverlayDefaults::default(),
+    );
+    let s_ov = mgr.add_overlay(ov_pending);
+    ov_handle.show();
+    let _ = mgr.drain_all(None);
+
+    // Even when raising the normal window via focus_window, pinned and overlay remain above it.
+    let ord = crate::app::window_request_order();
+    let _ = mgr.drain_all(Some((ord, "normal".into())));
+    assert_eq!(mgr.focused_key(), Some("normal"));
+    assert_eq!(mgr.z_order_slots(), &[s_normal, s_top, s_ov]);
+}
+
+#[test]
+fn overlay_placement_input_regions_keys_and_outside_press() {
+    struct OvState {
+        avail: Option<Availability>,
+        outside_clicks: usize,
+        presented: usize,
+        hidden: usize,
+    }
+    let mut spec = OverlaySpec::new("capsule", (200.0, 60.0), |_: &OvState, _| {
+        el().size(200.0, 60.0).child(el().size(50.0, 60.0).hit())
+    })
+    .edge(ScreenEdge::Bottom)
+    .margin(20.0)
+    .align(Align::Center)
+    .options(OverlayOptions {
+        input: OverlayInput::Regions,
+        keys: KeyPolicy::OnDemand,
+        ..OverlayOptions::default()
+    })
+    .on_availability(|s, a, _| s.avail = Some(a));
+    spec.on_outside_press = Some(|s, _, _| s.outside_clicks += 1);
+
+    let (pending, handle) = PendingWebOverlay::new(
+        spec,
+        OvState { avail: None, outside_clicks: 0, presented: 0, hidden: 0 },
+        &WebOverlayDefaults::default(),
+    );
+    let (mut mgr, _) = test_manager((800.0, 600.0), 1.0);
+    let slot = mgr.add_overlay(pending);
+    assert_eq!(handle.availability(), Availability::Available);
+    assert!(!mgr.has_visible());
+
+    handle.show();
+    handle.after_presented(|s, _, _| s.presented += 1);
+    let _ = mgr.drain_all(None);
+    let _ = mgr.step_all(0.0);
+    let _ = mgr.mark_presented();
+    assert!(mgr.has_visible());
+
+    // Bottom edge, margin 20, centered in 800x600 => x = 300, y = 520.
+    // Hit region is only the left 50x60 strip (x in 300..350).
+    assert_eq!(mgr.hit_test_top((320.0, 540.0)), Some((slot, HitRegion::Content)));
+    assert_eq!(mgr.hit_test_top((420.0, 540.0)), None);
+
+    // Pressing outside fires on_outside_press.
+    let mut ctrl = false;
+    let _ = mgr.pointer_move((10.0, 10.0));
+    let _ = mgr.mouse_button(PointerButton::Primary, true, Mods::default(), false, &mut ctrl);
+
+    // request_keys / release_keys toggle focus on KeyPolicy::OnDemand overlay.
+    handle.request_keys();
+    let _ = mgr.drain_all(None);
+    assert_eq!(mgr.focused_slot(), Some(slot));
+    handle.release_keys();
+    let _ = mgr.drain_all(None);
+    assert_eq!(mgr.focused_slot(), None);
+
+    // AtPointer placement clamps inside canvas bounds.
+    let _ = mgr.pointer_move((780.0, 590.0));
+    handle.set_placement(Some(OverlayPlacement::AtPointer { offset: (10.0, 10.0) }));
+    let _ = mgr.drain_all(None);
+    assert!(mgr.hit_test_top((610.0, 550.0)).is_some());
+
+    // Hide runs after_hidden and verify state counters.
+    handle.after_hidden(|s, _| s.hidden += 1);
+    handle.hide();
+    let _ = mgr.drain_all(None);
+    let snapshot = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)));
+    let snap_c = Arc::clone(&snapshot);
+    handle.update(move |s, _| {
+        snap_c.0.store(s.outside_clicks, Ordering::SeqCst);
+        snap_c.1.store(s.presented, Ordering::SeqCst);
+        snap_c.2.store(s.hidden, Ordering::SeqCst);
+    });
+    let _ = mgr.drain_all(None);
+    assert_eq!(snapshot.0.load(Ordering::SeqCst), 1);
+    assert_eq!(snapshot.1.load(Ordering::SeqCst), 1);
+    assert_eq!(snapshot.2.load(Ordering::SeqCst), 1);
+
+    // Canvas resize repositions edge-anchored overlays and clamps titled windows.
+    handle.set_placement(None);
+    handle.show();
+    let _ = mgr.drain_all(None);
+    mgr.set_canvas_size((500.0, 400.0), 1.0);
+    // Centered in 500x400 bottom margin 20 => x = 150, y = 320.
+    assert_eq!(mgr.hit_test_top((170.0, 340.0)), Some((slot, HitRegion::Content)));
+}
+
+#[test]
+fn cpu_painter_composites_in_canvas_window_over_primary_buffer() {
+    let (mut mgr, _) = test_manager((160.0, 120.0), 1.0);
+    let spec = WindowSpec::new(
+        "card",
+        AppSpec::new("Card", (60.0, 40.0), || (), |_, _| el().size(60.0, 40.0).fill(Color::WHITE)),
+    )
+    .options(WindowOptions::default().borderless(true))
+    .logical_position((40.0, 30.0));
+    let _ = mgr.open_spec(spec.into());
+    let _ = mgr.drain_all(None);
+    let _ = mgr.step_all(0.0);
+
+    // Start with a solid dark-blue primary BGRA8 framebuffer.
+    let mut dst = vec![0u8; 160 * 120 * 4];
+    for px in dst.chunks_exact_mut(4) {
+        px.copy_from_slice(&[180, 20, 10, 255]);
+    }
+    let mut painter = CpuPainter::new(1);
+    let mut staged = Vec::new();
+    mgr.for_each_visible_draw(true, |_, mut style, rt| {
+        let bounds = padded_shadow_bounds_px(style.outer, style.shadow, style.focused, style.scale, (160, 120))
+            .expect("bounds");
+        let (bw, bh) = (bounds[2] - bounds[0], bounds[3] - bounds[1]);
+        style.outer[0] -= bounds[0] as f32;
+        style.outer[1] -= bounds[1] as f32;
+        style.content[0] -= bounds[0] as f32;
+        style.content[1] -= bounds[1] as f32;
+        painter.fill_masks(&mut rt.text.atlas);
+        build_window_instances(&rt.instances, style, &mut staged);
+        let mut src = vec![0u8; bw as usize * bh as usize * 4];
+        let scene = Scene::new(&staged, &rt.text.atlas, &rt.images, (bw, bh), [0.0; 4]).lcd(false);
+        painter.paint(&scene, &mut Target::new(&mut src, bw, bh)).expect("cpu paint succeeds");
+        composite_bgra_over(&mut dst, (160, 120), &src, (bw, bh), (bounds[0], bounds[1]));
+    });
+
+    // Outside the window stays primary dark-blue; inside the window is white.
+    let bg_off = (5 * 160 + 5) * 4;
+    assert_eq!(&dst[bg_off..bg_off + 4], &[180, 20, 10, 255]);
+    let fg_off = (50 * 160 + 70) * 4;
+    assert_eq!(&dst[fg_off..fg_off + 4], &[255, 255, 255, 255]);
+}

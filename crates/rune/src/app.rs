@@ -153,7 +153,7 @@ pub struct App<S: 'static> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
     #[cfg(target_arch = "wasm32")]
-    pub(crate) has_overlays: bool,
+    pub(crate) web_overlays: Vec<crate::platform::web_math::in_canvas::PendingWebOverlay>,
     pub(crate) windows: Vec<crate::AnyWindowSpec>,
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) web_islands: Vec<(WebIsland<S>, IslandHandle)>,
@@ -297,7 +297,7 @@ impl<S: 'static> App<S> {
             #[cfg(not(target_arch = "wasm32"))]
             overlays: Vec::new(),
             #[cfg(target_arch = "wasm32")]
-            has_overlays: false,
+            web_overlays: Vec::new(),
             windows: Vec::new(),
             web_islands: Vec::new(),
             on_window: None,
@@ -396,9 +396,26 @@ impl<S: 'static> App<S> {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (spec, state);
-            self.has_overlays = true;
-            crate::overlay::OverlayHandle::disconnected()
+            let defaults = self.web_overlay_defaults();
+            let (pending, handle) = crate::platform::web_math::in_canvas::PendingWebOverlay::new(spec, state, &defaults);
+            self.web_overlays.push(pending);
+            handle
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn web_overlay_defaults(&self) -> crate::platform::web_math::in_canvas::WebOverlayDefaults {
+        crate::platform::web_math::in_canvas::WebOverlayDefaults {
+            fonts: self.spec.fonts,
+            families: self.spec.families,
+            emoji_family: self.runtime.emoji_family.clone(),
+            script_fallbacks: self.runtime.script_fallbacks.clone(),
+            font_smoothing: self.runtime.font_smoothing,
+            wheel_glide: self.runtime.wheel_glide,
+            wheel_curve: self.runtime.wheel_curve,
+            wheel_line: self.runtime.wheel_line,
+            trackpad_momentum: self.runtime.trackpad_momentum,
+            in_window_popup_menus: self.runtime.in_window_popup_menus,
         }
     }
 
