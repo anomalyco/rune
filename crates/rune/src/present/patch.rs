@@ -381,10 +381,8 @@ impl PatchBatch {
     }
 
     fn flush_pending(&mut self) {
-        for item in self.pending.drain(..) {
-            if let Some(prop) = item {
-                self.ops.push(PatchOp::Property(prop));
-            }
+        for prop in self.pending.drain(..).flatten() {
+            self.ops.push(PatchOp::Property(prop));
         }
         self.index.clear();
     }

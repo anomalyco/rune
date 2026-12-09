@@ -15,7 +15,7 @@ fn isolated_group_opacity_never_bleeds_overlapping_children() {
     assert!((isolated[3] - 0.5).abs() < 1e-6);
 
     // Contrast against naive child-alpha multiply, which wrongly leaks red = 0.25 and alpha = 0.75.
-    let naive_r = 0.0 + 0.5 * (1.0 - 0.5);
+    let naive_r: f32 = 0.0 + 0.5 * (1.0 - 0.5);
     assert!((naive_r - 0.25).abs() < 1e-6);
 
     let vp = PresentRect::new(0.0, 0.0, 300.0, 300.0);
