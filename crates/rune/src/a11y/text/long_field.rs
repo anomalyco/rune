@@ -130,7 +130,7 @@ impl RuntimeCore {
         self.a11y_long_content_key(i).hash(&mut h);
         n.text.as_deref().map_or(0, |t| t.content.len()).hash(&mut h);
         self.paint.drawn[i].map(f32::to_bits).hash(&mut h);
-        w.shift.map(f32::to_bits).hash(&mut h);
+        w.shift.map(f64::to_bits).hash(&mut h);
         w.clip_y.map(f32::to_bits).hash(&mut h);
         w.hash_clip(&mut h);
         self.env.scale.to_bits().hash(&mut h);
@@ -194,8 +194,8 @@ impl RuntimeCore {
             line_node.set_author_id(format!("{a}:{b}"));
             line_node.set_text_direction(if l.rtl { TextDirection::RightToLeft } else { TextDirection::LeftToRight });
             let bounds = AkRect {
-                x0: round(l.rect[0] + w.shift[0]), y0: round(l.rect[1] + w.shift[1]),
-                x1: round(l.rect[0] + l.rect[2] + w.shift[0]), y1: round(l.rect[1] + l.rect[3] + w.shift[1]),
+                x0: round(f64::from(l.rect[0]) + w.shift[0]), y0: round(f64::from(l.rect[1]) + w.shift[1]),
+                x1: round(f64::from(l.rect[0] + l.rect[2]) + w.shift[0]), y1: round(f64::from(l.rect[1] + l.rect[3]) + w.shift[1]),
             };
             let (lengths, mut positions, widths) = match preedit_info {
                 Some((sel_a, sel_b, p_len, caret_in_pre))

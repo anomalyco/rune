@@ -74,9 +74,8 @@ impl RuntimeCore {
                 .get(&self.tree.nodes[ci].path)
                 .filter(|v| v.uses_growth_rows())
                 .map_or((0.0, 0.0), |v| (v.before_f64, v.taffy_before()));
-            // Restore the f32 head of `v.before_f64` into `row_dy[ci]`; `scroll_pose::apply_row_dy`
-            // folds the exact `f64` tail against the viewport's wide scroll offset before casting.
-            self.paint.row_dy[ci] += origin as f32;
+            // `v.before_f64` stays out of `f32` `row_dy[ci]` so small animated row shifts are not
+            // swallowed at large offsets; `scroll_pose::apply_row_dy` adds `virtual_origin` in `f64`.
             let mut y = f64::from(stack.pad_top) - f64::from(taffy_before);
             let mut first_row = true;
             let mut settled_prefix = true;

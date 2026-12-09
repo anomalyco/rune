@@ -7,42 +7,41 @@
 //! holds the pixel it drew; a step one way rounds as ever.
 use super::*;
 
-/// Rounds `v` points to the 1/64 device-pixel grid in `f64` so `v * (64 * s)` keeps full
-/// precision near half-quanta while returning the exact `f32` representative of `grid(_, s)`.
+/// Rounds `v` points to the 1/64 device-pixel grid in `f64`: divides in `f32` below `2^24`
+/// quanta so `grid(rounded as f32, s) == rounded as f32` holds bit-for-bit for `PaintKeep`
+/// scroll-shift eligibility, and keeps full `f64` precision at and above `2^24` quanta.
 #[inline]
-fn grid_f64(v: f64, s: f32) -> f32 {
-    let k = (v * (64.0 * f64::from(s))).round();
-    if k.abs() < 16_777_216.0 { (k as f32) / (64.0 * s) } else { grid(v as f32, s) }
-}
-
-/// Rounds `v` points to the 1/64 device-pixel grid in wide `f64` without truncating to `f32`,
-/// preserving sub-point steps past `2^24` points.
-#[inline]
-pub(in crate::runtime) fn grid_f64_wide(v: f64, s: f32) -> f64 {
+fn grid_f64(v: f64, s: f32) -> f64 {
     let q = 64.0 * f64::from(s);
-    if v.is_finite() && q.is_finite() && q > 0.0 {
-        let k = (v * q).round();
-        if k.is_finite() { k / q } else { v }
+    if !v.is_finite() || !q.is_finite() || q <= 0.0 {
+        return v;
+    }
+    let k = (v * q).round();
+    if k.abs() < 16_777_216.0 {
+        f64::from((k as f32) / (64.0 * s))
+    } else if k.is_finite() {
+        k / q
     } else {
         v
     }
 }
 
-/// Where a scroll viewport drew its content's vertical offset last frame.
+/// Where a scroll viewport drew its content's vertical offset last frame, stored in wide `f64`
+/// so sub-point reversal holds and Accessibility/paint shifts stay exact past `2^24` points.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum PixelHold {
     /// Nothing drawn yet.
     #[default]
     Unseen,
     /// Drawn at `drawn`, stepping `dir` (-1, 0 or 1), with `pinned` the mode it stepped in.
-    Stepping { drawn: f32, dir: i8, pinned: bool },
+    Stepping { drawn: f64, dir: i8, pinned: bool },
     /// Held at `drawn` through a reversal at a pinned end, last stepping `dir`.
-    Holding { drawn: f32, dir: i8 },
+    Holding { drawn: f64, dir: i8 },
 }
 
 impl PixelHold {
-    /// The vertical offset the last frame drew at, in points.
-    pub(crate) fn y(self) -> f32 {
+    /// The vertical offset the last frame drew at, in wide `f64` points.
+    pub(crate) fn y(self) -> f64 {
         match self {
             PixelHold::Unseen => 0.0,
             PixelHold::Stepping { drawn, .. } | PixelHold::Holding { drawn, .. } => drawn,
@@ -51,17 +50,14 @@ impl PixelHold {
 
     /// The offset to draw this frame's `exact` content offset at, and the hold after it.
     /// `offset` is the viewport's layout offset, which a held step never draws away from.
-    pub(in crate::runtime) fn draw(self, exact: f64, offset: f64, pinned: bool, s: f32) -> (f32, PixelHold) {
-        // Round to 1/64 of a device pixel in `f64` (avoiding `f32` `v * (64 * s)` mantissa loss
-        // near half-quanta) while dividing in `f32` so `grid(rounded, s) == rounded` holds for
-        // `PaintKeep` scroll-shift eligibility.
+    pub(in crate::runtime) fn draw(self, exact: f64, offset: f64, pinned: bool, s: f32) -> (f64, PixelHold) {
         let rounded = grid_f64(exact, s);
         let (drawn, dir, stepped_pinned) = match self {
             PixelHold::Unseen => (0.0, 0, false),
             PixelHold::Stepping { drawn, dir, pinned } => (drawn, dir, pinned),
             PixelHold::Holding { drawn, dir } => (drawn, dir, true),
         };
-        let step = (rounded - drawn).signum() as i8;
+        let step = if rounded > drawn { 1 } else if rounded < drawn { -1 } else { 0 };
         // Only a step drawn at a pinned end may be reversed into a hold. A direction a gesture
         // or glide left behind is not the settle's, and holding it would swallow the first real
         // step after the end pins.
@@ -69,7 +65,7 @@ impl PixelHold {
             && stepped_pinned
             && rounded != grid_f64(offset, s)
             && step == -dir
-            && ((exact - f64::from(drawn)) * f64::from(s)).abs() < 1.0 / 64.0;
+            && ((exact - drawn) * f64::from(s)).abs() < 1.0 / 64.0;
         if back {
             return (drawn, PixelHold::Holding { drawn, dir });
         }
@@ -190,7 +186,7 @@ pub(in crate::runtime) enum SnapEvent {
         scale: f32,
     },
     /// A pure scroll / animation frame with unchanged `commit_gen`, `pinned`, and `scale`.
-    Still { drawn: f32, exact: f64 },
+    Still { drawn: f64, exact: f64 },
     /// The viewport was concealed.
     Concealed,
 }
@@ -489,11 +485,7 @@ impl SnapPhase {
     }
 
     /// Records a pure scroll frame's drawn and exact offsets without recomputing layout phase.
-    pub(in crate::runtime) fn note_still(&mut self, drawn: f32, exact: f64) {
-        self.note_still_f64(f64::from(drawn), exact);
-    }
-
-    pub(in crate::runtime) fn note_still_f64(&mut self, drawn64: f64, exact: f64) {
+    pub(in crate::runtime) fn note_still(&mut self, drawn64: f64, exact: f64) {
         if let SnapPhase::Active { anchor: Some(a), .. } = self {
             a.drawn = drawn64;
             a.exact = if exact.is_finite() { exact } else { drawn64 };
@@ -730,15 +722,7 @@ impl RuntimeCore {
                 commit_gen, drawn, exact, pinned, s.tail, s.tail_settled, s.tail_h_settled,
                 s.tail_row_dy, s.virtual_before, &sc.rows, &mut sc.matched, &mut sc.prev_map, scale,
             ),
-            None => {
-                st.snap_phase.note_still_f64(drawn, exact);
-                match &st.snap_phase {
-                    SnapPhase::Active { phase_px, quant_px, shift_int, .. } => {
-                        pair_phase_triple(*phase_px, *quant_px, *shift_int)
-                    }
-                    SnapPhase::Unseen => (0.0, 0.0, 0),
-                }
-            }
+            None => st.snap_phase.step_triple(SnapEvent::Still { drawn, exact }),
         }
     }
 
@@ -795,7 +779,7 @@ impl RuntimeCore {
             let n = &self.tree.nodes[j];
             let row_h = self.paint.row_h[j];
             let h_settled = row_h < 0.0 || (row_h - n.local.h).abs() <= 1e-4;
-            let row_dy = f64::from(self.paint.row_dy[j] - (self.virtual_growth_origin(j) as f32));
+            let row_dy = f64::from(self.paint.row_dy[j]);
             let settled = row_dy.abs() <= 1e-4 && h_settled;
             let (row_top, row_bottom) = if use_local {
                 let y = base_y64 + f64::from(n.local.y);
@@ -863,8 +847,8 @@ mod tests {
         // settle's: the first step back is real motion and draws.
         let carried = PixelHold::Stepping { drawn: 100.0, dir: -1, pinned: false };
         let (at, next) = carried.draw(100.006, 100.0, true, 2.0);
-        assert_eq!(at, grid(100.006, 2.0), "the step drew, not held");
-        assert_eq!(next, PixelHold::Stepping { drawn: grid(100.006, 2.0), dir: 1, pinned: true });
+        assert_eq!(at, f64::from(grid(100.006, 2.0)), "the step drew, not held");
+        assert_eq!(next, PixelHold::Stepping { drawn: f64::from(grid(100.006, 2.0)), dir: 1, pinned: true });
     }
 
     #[test]
@@ -876,30 +860,44 @@ mod tests {
         assert_eq!(still, 100.0);
         assert_eq!(next, PixelHold::Stepping { drawn: 100.0, dir: -1, pinned: false });
         let (at, next) = next.draw(100.006, 100.0, true, 2.0);
-        assert_eq!(at, grid(100.006, 2.0), "the first real step drew, not held");
-        assert_eq!(next, PixelHold::Stepping { drawn: grid(100.006, 2.0), dir: 1, pinned: true });
+        assert_eq!(at, f64::from(grid(100.006, 2.0)), "the first real step drew, not held");
+        assert_eq!(next, PixelHold::Stepping { drawn: f64::from(grid(100.006, 2.0)), dir: 1, pinned: true });
     }
 
     #[test]
     fn motion_one_way_rounds_as_before() {
         let (at, next) = drawn(1).draw(100.013, 100.0, true, 2.0);
-        assert_eq!(at, grid(100.013, 2.0));
-        assert_eq!(next, PixelHold::Stepping { drawn: grid(100.013, 2.0), dir: 1, pinned: true });
+        assert_eq!(at, f64::from(grid(100.013, 2.0)));
+        assert_eq!(next, PixelHold::Stepping { drawn: f64::from(grid(100.013, 2.0)), dir: 1, pinned: true });
     }
 
     #[test]
     fn the_layout_offset_always_lands() {
         // No slack or stuck offset: the exact offset is the layout offset, so it draws there.
         let (at, _) = drawn(-1).draw(100.006, 100.006, true, 2.0);
-        assert_eq!(at, grid(100.006, 2.0));
+        assert_eq!(at, f64::from(grid(100.006, 2.0)));
     }
 
     #[test]
     fn a_held_pixel_let_go_lands_where_the_content_is() {
         let held = PixelHold::Holding { drawn: 100.0, dir: 1 };
         let (at, next) = held.draw(100.02, 100.0, true, 2.0);
-        assert_eq!(at, grid(100.02, 2.0), "past one quantum, it steps");
-        assert_eq!(next, PixelHold::Stepping { drawn: grid(100.02, 2.0), dir: 1, pinned: true });
+        assert_eq!(at, f64::from(grid(100.02, 2.0)), "past one quantum, it steps");
+        assert_eq!(next, PixelHold::Stepping { drawn: f64::from(grid(100.02, 2.0)), dir: 1, pinned: true });
+    }
+
+    #[test]
+    fn wide_f64_pinned_end_holds_sub_quantum_reversal_past_320m() {
+        let base = 320_000_001.0_f64;
+        let prev = PixelHold::Stepping { drawn: base, dir: -1, pinned: true };
+        // At scale 2.0, 1 quantum = 1/128 pt = 0.0078125 pt; creep back by 0.006 pt.
+        let (at, next) = prev.draw(base + 0.006, base, true, 2.0);
+        assert_eq!(at, base, "reversal past 2^24 pt holds exact f64 offset");
+        assert_eq!(next, PixelHold::Holding { drawn: base, dir: -1 });
+        // A full 1-pt step advances cleanly without f32 32-pt quantization.
+        let (stepped, next2) = next.draw(base + 1.0, base + 1.0, true, 2.0);
+        assert_eq!(stepped, base + 1.0);
+        assert_eq!(next2, PixelHold::Stepping { drawn: base + 1.0, dir: 1, pinned: true });
     }
 
 }

@@ -166,16 +166,30 @@ impl Measurement<'_> {
         let bounds = crate::el::virtual_list::child_bounds(&el.style, scrolls_y, bound, &el.children);
         // A virtual stack windows against the nearest scroll viewport around it, its rows' lists
         // included: a list in a row windows against the same viewport (`VirtualList::nested`).
+        let scroll_allows_sole = el.cold.scroll.is_some()
+            && el.cold.growth.is_none()
+            && scrolls_y
+            && !matches!(
+                el.style.flex_direction(),
+                taffy::style::FlexDirection::ColumnReverse
+                    | taffy::style::FlexDirection::Row
+                    | taffy::style::FlexDirection::RowReverse
+            );
+        let sole_in_flow_idx = scroll_allows_sole.then(|| sole_in_flow_child_index(&el.children)).flatten();
         let scroll = match el.cold.scroll {
             Some(s) => Some(ScrollCtx::from_el(path.as_str(), s.stick_bottom, el, bound_w, bound)),
-            None => scroll.map(|sc| ScrollCtx { nested: sc.nested || is_virtual, ..sc }),
+            None => scroll.map(|sc| ScrollCtx { nested: sc.nested || is_virtual, sole_child: false, ..sc }),
         };
         let child_sx = el.cold.scroll.is_some() && el.cold.scroll_axes.x();
         let child_group = if el.flags.has(ElFlags::SELECTION_GROUP) { Some(path.as_str()) } else { group };
         for (i, child) in el.children.iter_mut().enumerate() {
             if !child.flags.has(ElFlags::HAS_VIRTUAL) { continue; }
+            let child_scroll = scroll.map(|sc| ScrollCtx {
+                sole_child: sc.sole_child && sole_in_flow_idx == Some(i),
+                ..sc
+            });
             let cb = (bounds_x.of(child), bounds.of(child));
-            self.window_tree(child, &path, i, scroll, tx, force_all, cb, inert, disabled, selection_off, child_group, child_sx, keep_windows, in_region);
+            self.window_tree(child, &path, i, child_scroll, tx, force_all, cb, inert, disabled, selection_off, child_group, child_sx, keep_windows, in_region);
         }
     }
 
@@ -196,7 +210,7 @@ impl Measurement<'_> {
                 format!("missing-scroll:{path}"),
                 format!("virtual stack at {path:?} is not inside a scroll viewport; wrap it in `.scroll(..)` or set `scrollY = true`"),
             );
-            ScrollCtx { path, sticky: false, axes: if horizontal { crate::el::ScrollAxes::X } else { crate::el::ScrollAxes::Y }, bound_w: self.viewport.0, bound: self.viewport.1, exact_w: None, exact_h: None, nested: false, no_anchor: true, anchor: false, resize_proportion: false }
+            ScrollCtx { path, sticky: false, axes: if horizontal { crate::el::ScrollAxes::X } else { crate::el::ScrollAxes::Y }, bound_w: self.viewport.0, bound: self.viewport.1, exact_w: None, exact_h: None, nested: false, sole_child: false, no_anchor: true, anchor: false, resize_proportion: false }
         });
         let ScrollCtx { path: scroll_path, sticky, axes: scroll_axes, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, .. } = scroll_ctx;
         if has_scroll && horizontal && !scroll_axes.x() {
@@ -312,6 +326,9 @@ impl Measurement<'_> {
             0
         };
         v.nested = nested;
+        let next_sole = has_scroll && scroll_ctx.sole_child && el.cold.scroll.is_none();
+        let sole_changed = v.sole_scroll_child != next_sole;
+        v.sole_scroll_child = next_sole;
         v.no_anchor = el.cold.scroll_edges.no_anchor || scroll_no_anchor;
         v.selection.skip_eager_selection = el.cold.virtual_selection_skip_eager;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
@@ -438,7 +455,7 @@ impl Measurement<'_> {
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
-        if self.hold_windows && !restored && same && !overscan_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
+        if self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
             v.hold(offset, pinned);
         } else {
             v.select(offset, pinned, budget.then_some(&shown));
@@ -712,28 +729,44 @@ fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + '_ {
 pub(super) struct ScrollCtx<'a> {
     pub(super) path: &'a str, pub(super) sticky: bool, axes: crate::el::ScrollAxes,
     pub(super) bound_w: f32, pub(super) bound: f32, pub(super) exact_w: Option<f32>, pub(super) exact_h: Option<f32>,
-    nested: bool, no_anchor: bool, pub(super) anchor: bool, pub(super) resize_proportion: bool,
+    nested: bool, sole_child: bool, no_anchor: bool, pub(super) anchor: bool, pub(super) resize_proportion: bool,
 }
 
 impl<'a> ScrollCtx<'a> {
     fn from_el(path: &'a str, sticky: bool, el: &El, bound_w: f32, bound: f32) -> Self {
         let (exact_w, exact_h) = resize_proportion::exact_size(&el.style);
         let e = el.cold.scroll_edges;
-        Self { path, sticky, axes: el.cold.scroll_axes, bound_w, bound, exact_w, exact_h, nested: false, no_anchor: e.no_anchor, anchor: e.anchor, resize_proportion: e.resize_proportion }
+        Self { path, sticky, axes: el.cold.scroll_axes, bound_w, bound, exact_w, exact_h, nested: false, sole_child: true, no_anchor: e.no_anchor, anchor: e.anchor, resize_proportion: e.resize_proportion }
     }
+}
+
+/// Returns `Some(idx)` when `children[idx]` is the unique in-flow child (neither `Display::None`
+/// nor `Position::Absolute`), or `None` when zero or multiple in-flow siblings exist.
+#[inline]
+fn sole_in_flow_child_index(children: &[El]) -> Option<usize> {
+    let mut found = None;
+    for (i, c) in children.iter().enumerate() {
+        let in_flow = c.style.display() != taffy::style::Display::None
+            && c.style.position() != taffy::style::Position::Absolute;
+        if in_flow {
+            if found.is_some() { return None; }
+            found = Some(i);
+        }
+    }
+    found
 }
 
 struct OwnedScrollCtx {
     path: String, sticky: bool, axes: crate::el::ScrollAxes, bound_w: f32, bound: f32,
-    exact_w: Option<f32>, exact_h: Option<f32>, nested: bool, no_anchor: bool, anchor: bool, resize_proportion: bool,
+    exact_w: Option<f32>, exact_h: Option<f32>, nested: bool, sole_child: bool, no_anchor: bool, anchor: bool, resize_proportion: bool,
 }
 
 impl OwnedScrollCtx {
     fn from_ctx(c: ScrollCtx<'_>) -> Self {
-        Self { path: c.path.to_owned(), sticky: c.sticky, axes: c.axes, bound_w: c.bound_w, bound: c.bound, exact_w: c.exact_w, exact_h: c.exact_h, nested: c.nested, no_anchor: c.no_anchor, anchor: c.anchor, resize_proportion: c.resize_proportion }
+        Self { path: c.path.to_owned(), sticky: c.sticky, axes: c.axes, bound_w: c.bound_w, bound: c.bound, exact_w: c.exact_w, exact_h: c.exact_h, nested: c.nested, sole_child: c.sole_child, no_anchor: c.no_anchor, anchor: c.anchor, resize_proportion: c.resize_proportion }
     }
     fn as_ref(&self) -> ScrollCtx<'_> {
-        ScrollCtx { path: self.path.as_str(), sticky: self.sticky, axes: self.axes, bound_w: self.bound_w, bound: self.bound, exact_w: self.exact_w, exact_h: self.exact_h, nested: self.nested, no_anchor: self.no_anchor, anchor: self.anchor, resize_proportion: self.resize_proportion }
+        ScrollCtx { path: self.path.as_str(), sticky: self.sticky, axes: self.axes, bound_w: self.bound_w, bound: self.bound, exact_w: self.exact_w, exact_h: self.exact_h, nested: self.nested, sole_child: self.sole_child, no_anchor: self.no_anchor, anchor: self.anchor, resize_proportion: self.resize_proportion }
     }
 }
 
@@ -765,12 +798,26 @@ fn windowed_lists<'e>(el: &'e El, path: &str, scroll: Option<ScrollCtx<'_>>, bou
     let scrolls_x = el.cold.scroll.is_some() && el.cold.scroll_axes.x();
     let bounds_x = crate::el::virtual_list::child_bounds_x(&el.style, scrolls_x, bound_w, kids);
     let bounds = crate::el::virtual_list::child_bounds(&el.style, scrolls_y, bound, kids);
+    let scroll_allows_sole = el.cold.scroll.is_some()
+        && el.cold.growth.is_none()
+        && scrolls_y
+        && !matches!(
+            el.style.flex_direction(),
+            taffy::style::FlexDirection::ColumnReverse
+                | taffy::style::FlexDirection::Row
+                | taffy::style::FlexDirection::RowReverse
+        );
+    let sole_in_flow_idx = scroll_allows_sole.then(|| sole_in_flow_child_index(kids)).flatten();
     let scroll = match el.cold.scroll {
         Some(s) => Some(ScrollCtx::from_el(path, s.stick_bottom, el, bound_w, bound)),
-        None => scroll.map(|sc| ScrollCtx { nested: sc.nested || is_virtual, ..sc }),
+        None => scroll.map(|sc| ScrollCtx { nested: sc.nested || is_virtual, sole_child: false, ..sc }),
     };
     kids.iter().enumerate().filter(|(_, c)| c.flags.has(ElFlags::HAS_VIRTUAL)).all(|(i, child)| {
-        windowed_lists(child, &node_path(path, child.key.as_deref(), i), scroll, (bounds_x.of(child), bounds.of(child)), child_group, out)
+        let child_scroll = scroll.map(|sc| ScrollCtx {
+            sole_child: sc.sole_child && sole_in_flow_idx == Some(i),
+            ..sc
+        });
+        windowed_lists(child, &node_path(path, child.key.as_deref(), i), child_scroll, (bounds_x.of(child), bounds.of(child)), child_group, out)
     })
 }
 

@@ -17,7 +17,7 @@ mod mounted;
 mod places;
 pub use anchor::ScrollAnchor;
 pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
-pub use extent_index::RowExtentIndex;
+pub(crate) use extent_index::RowExtentIndex;
 pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
 use places::Places;
 
@@ -59,8 +59,9 @@ pub(crate) struct VirtualList {
     pub after: f32,
     pub(crate) before_f64: f64,
     pub(crate) after_f64: f64,
-    /// Authoritative list-local scroll camera origin (`f64`) recorded on `select` / `hold`.
-    pub(crate) camera_origin: f64,
+    /// True only when this list is the direct sole in-flow child of a non-reversed vertical
+    /// scroll viewport (no sibling/footer elements, no second list, no enclosing wrapper).
+    pub(crate) sole_scroll_child: bool,
     /// Leading extent omitted from Taffy `pad_top` when rebased (`0.0` below threshold, else `before_f64`).
     pub(crate) layout_origin: f64,
     /// Trailing extent omitted from Taffy `pad_bottom` when rebased (`0.0` below threshold, else `after_f64`).
@@ -612,7 +613,6 @@ impl VirtualList {
     pub fn select(&mut self, offset: f64, pinned: bool, budget: Option<&HashSet<String>>) {
         let max = self.max_offset();
         let offset = if pinned { max } else { offset.min(max) };
-        self.camera_origin = offset;
         let cols = self.grid_cols.max(1);
         let (pad, gap, vp, est) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.viewport), f64::from(self.estimate));
         let (start, end) = self.overscan(offset);
@@ -677,7 +677,6 @@ impl VirtualList {
     pub fn hold(&mut self, offset: f64, pinned: bool) {
         let max = self.max_offset();
         let offset = if pinned { max } else { offset.min(max) };
-        self.camera_origin = offset;
         let disable = pinned || self.passed || self.no_anchor;
         self.anchor_offset = (!disable).then_some(offset);
         self.anchor = if disable { None } else { self.anchor_at(offset) };
@@ -803,6 +802,9 @@ mod heights_tests;
 
 #[cfg(test)]
 mod overscan_tests;
+
+#[cfg(test)]
+mod rebase_tests;
 
 #[cfg(test)]
 mod rekey_tests;

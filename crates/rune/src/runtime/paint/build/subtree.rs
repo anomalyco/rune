@@ -255,8 +255,9 @@ impl RuntimeCore {
                 pinh.opacity *= shown;
                 pinh.paint_opacity *= shown;
             }
-            pinh.dy += self.paint.row_dy.get(i).copied().unwrap_or(0.0);
-            pinh.grow_rigid(self.paint.row_dy.get(i).copied().unwrap_or(0.0));
+            let rdy = (f64::from(self.paint.row_dy.get(i).copied().unwrap_or(0.0)) + self.virtual_growth_origin(i)) as f32;
+            pinh.dy += rdy;
+            pinh.grow_rigid(rdy);
 
             if !is_root && let Some(a) = self.tree.nodes[i].above.as_ref() {
                 if let Some(j) = anchor_index_live_in(

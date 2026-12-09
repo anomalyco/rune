@@ -44,7 +44,7 @@ pub(super) struct WalkOut<'a> {
     pub(super) slots: &'a mut Vec<Slot>,
     pub(super) kids: &'a mut Vec<(usize, AkId)>,
     pub(super) scrollers: &'a mut Vec<(usize, Walk)>,
-    pub(super) sticky_nodes: &'a mut Vec<(usize, [f32; 2])>,
+    pub(super) sticky_nodes: &'a mut Vec<(usize, [f64; 2])>,
     pub(super) long_fields: &'a mut Vec<(usize, Walk, u64)>,
     pub(super) modal_hidden_live: &'a mut Vec<(u64, u64)>,
     pub(super) spoken: &'a mut rustc_hash::FxHashMap<usize, Option<String>>,
@@ -176,7 +176,7 @@ impl RuntimeCore {
             out.scrollers.push((i, *w));
         } else if w.in_sticky {
             let d = self.paint.drawn[i];
-            out.sticky_nodes.push((i, [d[0] + w.shift[0], d[1] + w.shift[1]]));
+            out.sticky_nodes.push((i, [f64::from(d[0]) + w.shift[0], f64::from(d[1]) + w.shift[1]]));
         }
         if self.a11y_uses_long_field(i) {
             out.long_fields.push((i, *w, self.a11y_lines_box_print(i, w)));
@@ -298,7 +298,7 @@ impl RuntimeCore {
             let Some(i) = s.element else {
                 let mut root = AkNode::new(Role::Window);
                 root.set_transform(Affine::scale(f64::from(self.env.scale)));
-                root.set_bounds(AkRect { x0: 0.0, y0: 0.0, x1: round(self.viewport.0), y1: round(self.viewport.1) });
+                root.set_bounds(AkRect { x0: 0.0, y0: 0.0, x1: round(f64::from(self.viewport.0)), y1: round(f64::from(self.viewport.1)) });
                 let title = self.host.window_title.current().unwrap_or(fallback_name);
                 if !title.is_empty() { root.set_label(title); }
                 let mut kids = std::mem::take(&mut children[bucket]);

@@ -319,7 +319,7 @@ impl RuntimeCore {
             row_index: target_row,
             row_key,
             rel_path: None,
-            landing: Landing::PageAt { goal_x, list_y: target_in_list as f32, down },
+            landing: Landing::PageAt { goal_x, list_y: target_in_list, down },
             shift,
             goal_x: Some(goal_x),
             scan_dir: if down { 1 } else { -1 },
@@ -385,7 +385,7 @@ impl RuntimeCore {
                 let cur_y = f64::from(v.pad_top) + v.prefix(cur_row) + f64::from(v.height(&t.row_key)) * 0.5;
                 let target_y = cur_y + if down { f64::from(vp_h) } else { -f64::from(vp_h) };
                 let r = v.row_at(target_y).unwrap_or(cur_row);
-                (r, Landing::PageAt { goal_x: 0.0, list_y: target_y as f32, down }, if down { 1 } else { -1 })
+                (r, Landing::PageAt { goal_x: 0.0, list_y: target_y, down }, if down { 1 } else { -1 })
             }
             CaretMove::LineStart => (cur_row, Landing::Start, 0),
             CaretMove::LineEnd => (cur_row, Landing::End, 0),
@@ -525,7 +525,7 @@ impl RuntimeCore {
         list_path: &str,
         row_index: usize,
         row_key: &str,
-        page_y: Option<f32>,
+        page_y: Option<f64>,
         down: bool,
     ) {
         let Some((scroll_path, row_top, row_h, viewport, already_mounted, list_top_in_scroll)) =
@@ -560,7 +560,7 @@ impl RuntimeCore {
                 } else {
                     (scroll.offset - actual_vp).clamp(0.0, max)
                 };
-                let target_in_vp = list_top_in_scroll + f64::from(ly);
+                let target_in_vp = list_top_in_scroll + ly;
                 let candidate = scroll_edge::reveal(shifted, row_top, row_h, actual_vp, margin).clamp(0.0, max);
                 if (candidate - shifted).abs() > actual_vp {
                     (target_in_vp - actual_vp * 0.5).clamp(0.0, max)
@@ -669,7 +669,8 @@ impl RuntimeCore {
             }
             Landing::PageAt { goal_x, list_y, down } => {
                 let list_top = self.live(&target.list_path).map_or(0.0, |ln| self.tree.nodes[ln].target[1]);
-                let target_y = list_top + list_y;
+                let origin = self.commit.virtuals.get(&target.list_path).map_or(0.0, |v| v.layout_origin);
+                let target_y = (f64::from(list_top) + (list_y - origin)) as f32;
                 let chosen = row_texts
                     .iter()
                     .copied()

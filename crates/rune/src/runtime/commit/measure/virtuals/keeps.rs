@@ -126,7 +126,6 @@ pub(super) struct NestedSnapshot {
     after: f32,
     before_f64: f64,
     after_f64: f64,
-    camera_origin: f64,
     layout_origin: f64,
     tail_omitted: f64,
     pinned_header: Option<usize>,
@@ -141,7 +140,6 @@ impl NestedSnapshot {
         v.after = self.after;
         v.before_f64 = self.before_f64;
         v.after_f64 = self.after_f64;
-        v.camera_origin = self.camera_origin;
         v.layout_origin = self.layout_origin;
         v.tail_omitted = self.tail_omitted;
         v.pinned_header = self.pinned_header;
@@ -282,7 +280,6 @@ pub(super) fn verify_nested_lists(
             after: v.after,
             before_f64: v.before_f64,
             after_f64: v.after_f64,
-            camera_origin: v.camera_origin,
             layout_origin: v.layout_origin,
             tail_omitted: v.tail_omitted,
             pinned_header: v.pinned_header,

@@ -90,7 +90,7 @@ pub(crate) struct A11yTree {
     /// Emitted non-scroller nodes inside a sticky element's subtree, paired with their last
     /// content-space origin `[drawn[0] + shift[0], drawn[1] + shift[1]]`. Updated directly on
     /// `scrolled_only` turns so sticky headers never force a full `a11y_walk`.
-    sticky_nodes: Vec<(usize, [f32; 2])>,
+    sticky_nodes: Vec<(usize, [f64; 2])>,
     /// The last walk's long fields, whose `lines_box_id` containers rebuild on scroll or lazy fill
     /// without rebuilding the field node or copying its value.
     long_fields: Vec<usize>,
@@ -168,7 +168,7 @@ impl A11yTree {
         let sent_table = self.sent.capacity() * std::mem::size_of::<(u64, Sent)>();
         let sent_nodes: usize = self.sent.values().map(|s| cache::node_heap_bytes(&s.node)).sum();
         let own = self.scrollers.capacity() * std::mem::size_of::<(usize, Walk)>()
-            + self.sticky_nodes.capacity() * std::mem::size_of::<(usize, [f32; 2])>()
+            + self.sticky_nodes.capacity() * std::mem::size_of::<(usize, [f64; 2])>()
             + self.long_fields.capacity() * std::mem::size_of::<usize>()
             + self.stamp_nodes.capacity() * std::mem::size_of::<usize>()
             + self.live_modal.capacity() * std::mem::size_of::<(u64, ModalLive)>()
@@ -253,7 +253,7 @@ pub(super) struct Walk {
     modal_gone: bool,
     /// How far the scroll viewports above carried it, x and y in points: added back so its
     /// bounds stay in its viewport's content space.
-    pub(super) shift: [f32; 2],
+    pub(super) shift: [f64; 2],
     /// Inside a scroll viewport, so it can be scrolled into view.
     pub(super) scrolled: bool,
     /// This element or an ancestor is sticky (`sticky_top` / `sticky_bottom` / `sticky_left`,
@@ -297,7 +297,7 @@ pub(super) struct WalkView<'a> {
     focus: AkId,
     proxy_focus: Option<AkId>,
     scrollers: &'a [(usize, Walk)],
-    sticky_nodes: &'a [(usize, [f32; 2])],
+    sticky_nodes: &'a [(usize, [f64; 2])],
     long_fields: &'a [(usize, Walk, u64)],
     modal_hidden_live: &'a [(u64, u64)],
 }
@@ -310,7 +310,7 @@ struct Found {
     focus: AkId,
     proxy_focus: Option<AkId>,
     scrollers: Vec<(usize, Walk)>,
-    sticky_nodes: Vec<(usize, [f32; 2])>,
+    sticky_nodes: Vec<(usize, [f64; 2])>,
     long_fields: Vec<(usize, Walk, u64)>,
     /// Live roots omitted solely because an open modal hides them: `(ak_id, live_sig)`.
     modal_hidden_live: Vec<(u64, u64)>,
@@ -347,11 +347,11 @@ pub(super) fn hash_str(s: &str) -> u64 {
 /// Folds `v` into `h`, order-sensitively.
 pub(super) fn mix(h: u64, v: u64) -> u64 { (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95) }
 
-pub(super) fn round(v: f32) -> f64 { (f64::from(v) * 32.0).round() / 32.0 }
+pub(super) fn round(v: f64) -> f64 { (v * 32.0).round() / 32.0 }
 
-pub(super) fn rect(r: [f32; 4], shift: [f32; 2]) -> AkRect {
-    let (x, y) = (round(r[0] + shift[0]), round(r[1] + shift[1]));
-    AkRect { x0: x, y0: y, x1: x + round(r[2].max(0.0)), y1: y + round(r[3].max(0.0)) }
+pub(super) fn rect(r: [f32; 4], shift: [f64; 2]) -> AkRect {
+    let (x, y) = (round(f64::from(r[0]) + shift[0]), round(f64::from(r[1]) + shift[1]));
+    AkRect { x0: x, y0: y, x1: x + round(f64::from(r[2].max(0.0))), y1: y + round(f64::from(r[3].max(0.0))) }
 }
 
 impl RuntimeCore {
@@ -699,7 +699,7 @@ impl RuntimeCore {
     fn a11y_stamp(&mut self) -> Stamp {
         let mut scrolls = 0u64;
         for (id, s) in &self.scroll.scrolls {
-            scrolls = scrolls.wrapping_add(id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (s.drawn_x.to_bits() as u64) << 32 ^ s.drawn.y().to_bits() as u64);
+            scrolls = scrolls.wrapping_add(id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (s.drawn_x.to_bits() as u64).rotate_left(32) ^ s.drawn.y().to_bits());
         }
         let key = StampKey {
             commits: self.commit.commits,

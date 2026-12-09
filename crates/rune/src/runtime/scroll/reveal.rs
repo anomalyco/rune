@@ -279,10 +279,8 @@ impl RuntimeCore {
         let Some(&s_idx) = self.tree.node_index.get(&id) else { return (false, None) };
         // Intersect the scroll viewport's vertical span with `visual_viewport_y` / `keyboard_inset`
         // so soft keyboards and shifted visual viewports do not obscure revealed targets.
-        let vp_start = f64::from(
-            scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, s_idx)
-                .fold(self.tree.nodes[s_idx].target[1], |p, o| p - o[1]),
-        );
+        let [_, sy] = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, s_idx);
+        let vp_start = f64::from(self.tree.nodes[s_idx].target[1]) + sy;
         let (top_inset, vis_viewport) = self.visible_viewport_band(vp_start, viewport);
         let vis_cover = (cover - top_inset).max(0.0);
         let top_shift = top_inset + vis_cover;

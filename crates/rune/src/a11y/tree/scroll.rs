@@ -13,7 +13,7 @@ use crate::runtime::RuntimeCore;
 impl Walk {
     /// Active `El::a11y_clip` viewport in the node's content space.
     /// `None` when unclipped, `Some(None)` when nested viewports are disjoint.
-    fn content_clip(&self, shift: [f32; 2]) -> Option<Option<AkRect>> {
+    fn content_clip(&self, shift: [f64; 2]) -> Option<Option<AkRect>> {
         let r = self.clip?;
         if r.x0 > r.x1 || r.y0 > r.y1 {
             return Some(None);
@@ -21,7 +21,7 @@ impl Walk {
         Some(Some(rect([r.x0 as f32, r.y0 as f32, r.width() as f32, r.height() as f32], shift)))
     }
 
-    pub(in crate::a11y) fn clip_bounds(&self, bounds: AkRect, shift: [f32; 2]) -> Option<AkRect> {
+    pub(in crate::a11y) fn clip_bounds(&self, bounds: AkRect, shift: [f64; 2]) -> Option<AkRect> {
         let Some(clip) = self.content_clip(shift) else { return Some(bounds) };
         let clip = clip?;
         let clipped = bounds.intersect(clip);
@@ -92,7 +92,7 @@ impl RuntimeCore {
             if i >= self.tree.nodes.len() { continue; }
             let w = self.a11y_walk_at(i);
             let d = self.paint.drawn[i];
-            let origin = [d[0] + w.shift[0], d[1] + w.shift[1]];
+            let origin = [f64::from(d[0]) + w.shift[0], f64::from(d[1]) + w.shift[1]];
             let omit = self.tree.nodes[i].a11y.more.as_deref().is_some_and(|m| m.proxy.omit_bounds);
             // Clipped by an `El::a11y_clip` viewport or omitted via `El::a11y_omit_bounds`.
             let new_bounds = (!omit).then(|| w.clip_bounds(rect(d, w.shift), w.shift)).flatten();
@@ -292,9 +292,9 @@ impl RuntimeCore {
         w
     }
 
-    pub(super) fn a11y_scroll_shift(&self, i: usize) -> Option<[f32; 2]> {
+    pub(super) fn a11y_scroll_shift(&self, i: usize) -> Option<[f64; 2]> {
         let st = self.scroll.scrolls.get(&self.tree.nodes[i].id)?;
-        Some(self.content_to_window(i, [st.drawn_x, st.drawn.y()]))
+        Some(self.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()]))
     }
 
     /// Steps a walk from parent `p` into one of its children: delegated actions, the vertical

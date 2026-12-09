@@ -88,8 +88,8 @@ impl RuntimeCore {
             let make_run = |k: usize, l: &Line| -> (AkId, AkNode, AkRect) {
                 let id = line_id(n.id, k);
                 let bounds = AkRect {
-                    x0: round(l.rect[0] + w.shift[0]), y0: round(l.rect[1] + w.shift[1]),
-                    x1: round(l.rect[0] + l.rect[2] + w.shift[0]), y1: round(l.rect[1] + l.rect[3] + w.shift[1]),
+                    x0: round(f64::from(l.rect[0]) + w.shift[0]), y0: round(f64::from(l.rect[1]) + w.shift[1]),
+                    x1: round(f64::from(l.rect[0] + l.rect[2]) + w.shift[0]), y1: round(f64::from(l.rect[1] + l.rect[3]) + w.shift[1]),
                 };
                 let mut run = AkNode::new(Role::TextRun);
                 run.set_value(l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default()));
@@ -236,8 +236,8 @@ impl RuntimeCore {
                 link.set_url(url);
             }
             let bounds = AkRect {
-                x0: round(r[0] + w.shift[0]), y0: round(r[1] + w.shift[1]),
-                x1: round(r[2] + w.shift[0]), y1: round(r[3] + w.shift[1]),
+                x0: round(f64::from(r[0]) + w.shift[0]), y0: round(f64::from(r[1]) + w.shift[1]),
+                x1: round(f64::from(r[2]) + w.shift[0]), y1: round(f64::from(r[3]) + w.shift[1]),
             };
             if let Some(bounds) = w.clip_bounds(bounds, w.shift) { link.set_bounds(bounds); }
             let disabled = self.node_disabled(i) || n.inert;
@@ -267,8 +267,8 @@ impl RuntimeCore {
             icon.set_label(label);
             if let Some(help) = b.help.as_deref().filter(|h| *h != label) { icon.set_description(help); }
             let bounds = AkRect {
-                x0: round(r[0] + w.shift[0]), y0: round(r[1] + w.shift[1]),
-                x1: round(r[2] + w.shift[0]), y1: round(r[3] + w.shift[1]),
+                x0: round(f64::from(r[0]) + w.shift[0]), y0: round(f64::from(r[1]) + w.shift[1]),
+                x1: round(f64::from(r[2]) + w.shift[0]), y1: round(f64::from(r[3]) + w.shift[1]),
             };
             if let Some(bounds) = w.clip_bounds(bounds, w.shift) { icon.set_bounds(bounds); }
             let id = icon_id(n.id, k);
@@ -306,8 +306,8 @@ impl RuntimeCore {
             }
             let mut run = AkNode::new(Role::TextRun);
             let bounds = AkRect {
-                x0: round(r[0] + w.shift[0]), y0: round(y + w.shift[1]),
-                x1: round(r[0] + f32::from(g.cols) * cw + w.shift[0]), y1: round(y + ch + w.shift[1]),
+                x0: round(f64::from(r[0]) + w.shift[0]), y0: round(f64::from(y) + w.shift[1]),
+                x1: round(f64::from(r[0] + f32::from(g.cols) * cw) + w.shift[0]), y1: round(f64::from(y + ch) + w.shift[1]),
             };
             let mut positions: Vec<_> = places.iter().map(|&(col, _)| f32::from(col) * cw).collect();
             w.set_run_bounds(&mut run, bounds, &mut positions, false);

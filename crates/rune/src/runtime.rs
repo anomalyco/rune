@@ -168,7 +168,7 @@ use motion::live_check;
 use motion::{content_slide, flights, growth_runs, timer_wake, tracks};
 use motion::props::*;
 use motion::reveal_phase::{Arrival, RevealChain, RevealEffect, RevealEvent, RevealPhase};
-use motion::tracks::{SCROLL_DECAY, mark_ancestors, scroll_offsets};
+use motion::tracks::{SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64, virtual_layout_origin_between_in, virtual_omitted_under_in};
 
 pub(crate) use paint::blend::{apron_key, glyph, icon_inst, icon_inst_filtered, premul};
 use paint::{
@@ -196,7 +196,7 @@ pub(crate) use scroll::trackpad::NATIVE_DEFAULT as NATIVE_TRACKPAD_MOMENTUM;
 pub(crate) use scroll::x::wheel_delta;
 pub(crate) use scroll::x::{SHIFT_TURNS_WHEEL, wheel_delta_routed};
 use scroll::{
-    bottom as scroll_bottom, drawn as scroll_drawn, edge as scroll_edge, mode as scroll_mode, nudge as scroll_nudge,
+    bottom as scroll_bottom, edge as scroll_edge, mode as scroll_mode, nudge as scroll_nudge,
     offset as scroll_offset, requests, sticky, touch as scroll_touch,
     trackpad as scroll_trackpad, watch as scroll_watch,
     wheel as scroll_wheel, x as scroll_x,

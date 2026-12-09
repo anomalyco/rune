@@ -1,10 +1,20 @@
-//! Stable reader scroll anchor (`ScrollAnchor`) and incremental mid-list / prepend splice
-//! operations for [`VirtualList`].
+//! Stable reader scroll anchor (`ScrollAnchor`), rebase/extent-correction helpers, bulk extent
+//! sync, and test-exercised incremental splice primitives for [`VirtualList`].
 
+#[cfg(test)]
 use std::ops::Range;
+#[cfg(test)]
+use std::rc::Rc;
 
-use super::{RowExtentIndex, VIRTUAL_REBASE_THRESHOLD, VirtualList, places::Places};
+#[cfg(test)]
+use super::places::Places;
+use super::{VIRTUAL_REBASE_THRESHOLD, VirtualList, extent_index::ExtentBuilder};
+#[cfg(test)]
 use crate::runtime::HashSet;
+
+/// Row-count threshold above which bulk height/estimate mutations rebuild `RowExtentIndex`
+/// bottom-up in `O(N)` via [`ExtentBuilder`] instead of running per-row `O(log N)` updates.
+pub(super) const BULK_EXTENT_THRESHOLD: usize = 32;
 
 /// Stable reader position inside a virtual list: the anchored row's key plus the wide `f64`
 /// offset of the viewport's leading edge within that row (`camera_origin - row_start`).
@@ -32,14 +42,22 @@ impl ScrollAnchor {
     pub fn new(key: impl Into<String>, local_offset: f64) -> Self {
         Self {
             key: key.into(),
-            local_offset: if local_offset.is_finite() { local_offset } else { 0.0 },
+            local_offset: if local_offset.is_finite() {
+                local_offset
+            } else {
+                0.0
+            },
         }
     }
 
     /// Creates an anchor from a viewport-relative row start offset (`row_start - camera`, matching
     /// [`crate::Tx::read_anchor`]). Non-finite values normalize to `0.0`.
     pub fn from_viewport_offset(key: impl Into<String>, viewport_relative_start: f64) -> Self {
-        let rel = if viewport_relative_start.is_finite() { viewport_relative_start } else { 0.0 };
+        let rel = if viewport_relative_start.is_finite() {
+            viewport_relative_start
+        } else {
+            0.0
+        };
         Self {
             key: key.into(),
             local_offset: if rel == 0.0 { 0.0 } else { -rel },
@@ -62,13 +80,18 @@ impl ScrollAnchor {
     /// (`row_start - camera`, negative when partially scrolled off-screen).
     #[inline]
     pub const fn viewport_relative_start(&self) -> f64 {
-        if self.local_offset == 0.0 { 0.0 } else { -self.local_offset }
+        if self.local_offset == 0.0 {
+            0.0
+        } else {
+            -self.local_offset
+        }
     }
 
     /// Captures the first row ending after `camera_origin` in `index` (with leading container
     /// padding `pad_start`), resolving its key via `key_at`.
-    pub fn capture(
-        index: &RowExtentIndex,
+    #[cfg(test)]
+    pub(crate) fn capture(
+        index: &super::RowExtentIndex,
         camera_origin: f64,
         pad_start: f64,
         key_at: impl FnOnce(usize) -> Option<String>,
@@ -87,9 +110,10 @@ impl ScrollAnchor {
 
     /// Restores the logical `f64` camera origin that keeps `self.key` at its recorded
     /// `local_offset` after splices or extent updates, clamped to `>= 0.0`.
-    pub fn resolve(
+    #[cfg(test)]
+    pub(crate) fn resolve(
         &self,
-        index: &RowExtentIndex,
+        index: &super::RowExtentIndex,
         pad_start: f64,
         index_of: impl FnOnce(&str) -> Option<usize>,
     ) -> Option<f64> {
@@ -105,9 +129,10 @@ impl ScrollAnchor {
 
     /// Signed scroll delta (`new_camera - current_camera`) needed to restore this anchor against
     /// `index`, or `0.0` when `self.key` is absent or inputs are non-finite.
-    pub fn delta(
+    #[cfg(test)]
+    pub(crate) fn delta(
         &self,
-        index: &RowExtentIndex,
+        index: &super::RowExtentIndex,
         pad_start: f64,
         current_camera: f64,
         index_of: impl FnOnce(&str) -> Option<usize>,
@@ -120,6 +145,17 @@ impl ScrollAnchor {
     }
 }
 
+/// Releases excessive spare capacity after large deletions with 4×/2× hysteresis.
+#[cfg(test)]
+#[inline]
+fn shrink_hysteresis<T>(v: &mut Vec<T>) {
+    let len = v.len();
+    if v.capacity() > 256 && v.capacity() > len.saturating_mul(4) {
+        v.shrink_to(len.saturating_mul(2).max(256));
+    }
+}
+
+#[cfg(test)]
 #[inline]
 fn remap_boundary(pos: usize, start: usize, end: usize, inserted: usize) -> usize {
     if pos <= start {
@@ -131,32 +167,175 @@ fn remap_boundary(pos: usize, start: usize, end: usize, inserted: usize) -> usiz
     }
 }
 
+/// Records a dirty row index on the stack up to [`BULK_EXTENT_THRESHOLD`], switching to a full
+/// bottom-up rebuild once exceeded.
+#[inline]
+pub(super) fn note_dirty_row(
+    buf: &mut [usize; BULK_EXTENT_THRESHOLD],
+    len: &mut usize,
+    overflow: &mut bool,
+    row: usize,
+) {
+    if *overflow {
+        return;
+    }
+    if *len < BULK_EXTENT_THRESHOLD {
+        buf[*len] = row;
+        *len += 1;
+    } else {
+        *overflow = true;
+    }
+}
+
 impl VirtualList {
-    /// Captures a [`ScrollAnchor`] for the first anchor-eligible row visible at `camera_origin`
-    /// (in list-local coordinates, matching [`Self::first_visible`]).
-    #[allow(dead_code)]
-    pub(crate) fn capture_anchor(&self, camera_origin: f64) -> Option<ScrollAnchor> {
-        self.capture_anchor_where(camera_origin, |_| true)
+    /// Returns the wide [`ScrollAnchor`] for a viewport scrolled to `scroll_offset` along this
+    /// list's axis (including `self.top`), skipping `El::no_scroll_anchor` rows.
+    pub(crate) fn scroll_anchor_wide(&self, scroll_offset: f64) -> Option<ScrollAnchor> {
+        if self.no_anchor
+            || !scroll_offset.is_finite()
+            || !self.viewport.is_finite()
+            || self.viewport <= 0.0
+        {
+            return None;
+        }
+        let top = f64::from(self.top);
+        let list_offset = (scroll_offset - top).max(0.0);
+        let limit = scroll_offset + f64::from(self.viewport) - top;
+        if !limit.is_finite() || limit <= list_offset {
+            return None;
+        }
+        let pad = self.pad_start_f64();
+        let rows = self.row_count();
+        let first_row = self.extents.first_ending_after_with_pad(pad, list_offset);
+        let cols = self.grid_cols.max(1);
+        for r in first_row..rows {
+            let row_start = pad + self.prefix(r);
+            if !row_start.is_finite() || row_start >= limit {
+                break;
+            }
+            let lo = r * cols;
+            let hi = (lo + cols).min(self.keys.len());
+            if let Some(i) = (lo..hi).find(|&i| !self.is_row_no_anchor(i)) {
+                let rel = top + row_start - scroll_offset;
+                if rel < f64::from(self.viewport) {
+                    return Some(ScrollAnchor::from_viewport_offset(
+                        self.keys[i].clone(),
+                        rel,
+                    ));
+                }
+            }
+        }
+        None
     }
 
-    /// Captures a [`ScrollAnchor`] for the first anchor-eligible row visible at `camera_origin`
-    /// satisfying `keep`.
-    #[allow(dead_code)]
-    pub(crate) fn capture_anchor_where(
-        &self,
-        camera_origin: f64,
-        keep: impl Fn(&str) -> bool,
-    ) -> Option<ScrollAnchor> {
+    /// Synchronizes `self.extents` at `row` from `measured` / `known` / `estimates`.
+    #[inline]
+    pub(super) fn sync_row_extent(&mut self, row: usize) -> bool {
+        match self
+            .measured
+            .get(row)
+            .copied()
+            .flatten()
+            .or_else(|| self.known_height(row))
+            .or_else(|| self.row_estimate(row))
+        {
+            Some(h) => self.extents.set_extent(row, f64::from(h)),
+            None => self.extents.clear_extent(row),
+        }
+    }
+
+    /// Rebuilds `self.extents` bottom-up in `O(N)` with tightly packed B-tree leaves from the
+    /// current `measured` / `known` / `estimates` layers.
+    pub(super) fn rebuild_extents(&mut self) {
+        let rows = self.measured.len();
+        let mut builder = ExtentBuilder::new();
+        for r in 0..rows {
+            let explicit = self.measured[r]
+                .or_else(|| self.known_height(r))
+                .or_else(|| self.row_estimate(r))
+                .map(f64::from);
+            builder.push(explicit);
+        }
+        self.extents = builder.finish(f64::from(self.estimate), f64::from(self.gap));
+    }
+
+    /// Flushes dirty row indices collected via [`note_dirty_row`]: applies `O(log N)` point
+    /// updates when `<= BULK_EXTENT_THRESHOLD`, otherwise rebuilds once bottom-up in `O(N)`.
+    #[inline]
+    pub(super) fn flush_dirty_extents(&mut self, dirty: &[usize], overflow: bool) {
+        if overflow {
+            self.rebuild_extents();
+        } else {
+            for &r in dirty {
+                self.sync_row_extent(r);
+            }
+        }
+    }
+
+    /// Whether this list rebases Taffy padding to window-local coordinates for wide `f64` precision.
+    ///
+    /// Restricted to direct sole in-flow vertical growth-row children of their scroll viewport so
+    /// trailing siblings, footers, second virtual lists, and enclosing styled/padded/growth
+    /// wrappers never collapse or overlap when offscreen spacers are omitted from Taffy.
+    #[inline]
+    pub(crate) fn should_rebase(&self) -> bool {
+        self.sole_scroll_child
+            && self.uses_growth_rows()
+            && !self.nested
+            && (self.before_f64 > VIRTUAL_REBASE_THRESHOLD
+                || self.after_f64 > VIRTUAL_REBASE_THRESHOLD)
+    }
+
+    /// Whether the current mounted window omits giant leading or trailing spacers from Taffy.
+    #[inline]
+    pub(crate) fn is_rebased(&self) -> bool {
+        self.layout_origin != 0.0 || self.tail_omitted != 0.0
+    }
+
+    /// Fast-path guard indicating whether [`Self::layout_extent_correction`] may be non-zero.
+    #[inline]
+    pub(crate) fn has_extent_correction(&self) -> bool {
+        const F32_INT_LIMIT: f64 = 16_777_216.0;
+        self.is_rebased()
+            || f64::from(self.pad_start()) + self.before_f64 >= F32_INT_LIMIT
+            || f64::from(self.pad_end()) + self.after_f64 >= F32_INT_LIMIT
+    }
+
+    /// Canonical `f64` extent omitted from Taffy layout (when rebased) or lost to `f32` padding
+    /// quantization past `2^24` pt (when non-rebased). Returns `0.0` for ordinary lists.
+    #[inline]
+    pub(crate) fn layout_extent_correction(&self) -> f64 {
+        if self.is_rebased() {
+            self.layout_origin + self.tail_omitted
+        } else {
+            self.padding_rounding_residual()
+        }
+    }
+
+    /// Leading spacer handed to Taffy (`0.0` when rebased, else `self.before`).
+    #[inline]
+    pub(crate) fn taffy_before(&self) -> f32 {
+        (self.before_f64 - self.layout_origin) as f32
+    }
+
+    /// Trailing spacer handed to Taffy (`0.0` when rebased, else `self.after`).
+    #[inline]
+    pub(crate) fn taffy_after(&self) -> f32 {
+        (self.after_f64 - self.tail_omitted) as f32
+    }
+
+    /// Captures a [`ScrollAnchor`] for the first anchor-eligible row visible at `camera_origin`.
+    #[cfg(test)]
+    pub(crate) fn capture_anchor(&self, camera_origin: f64) -> Option<ScrollAnchor> {
         if !camera_origin.is_finite() {
             return None;
         }
-        let (key, row_start) = self.first_visible(camera_origin, keep)?;
+        let (key, row_start) = self.first_visible(camera_origin, |_| true)?;
         Some(ScrollAnchor::new(key, camera_origin - row_start))
     }
 
-    /// Captures a [`ScrollAnchor`] restricted to rows starting before
-    /// `camera_origin + self.viewport`.
-    #[allow(dead_code)]
+    /// Captures a [`ScrollAnchor`] restricted to rows starting before `camera_origin + viewport`.
+    #[cfg(test)]
     pub(crate) fn capture_anchor_in_viewport(
         &self,
         camera_origin: f64,
@@ -170,56 +349,18 @@ impl VirtualList {
     }
 
     /// Resolves a list-local [`ScrollAnchor`] to its current `f64` camera origin in `O(log N)`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn resolve_anchor(&self, anchor: &ScrollAnchor) -> Option<f64> {
         let item = self.index_of(&anchor.key)?;
         let row = self.row_of_item(item);
         Some((self.pad_start_f64() + self.prefix(row) + anchor.local_offset).max(0.0))
     }
 
-    /// Returns the wide [`ScrollAnchor`] for a viewport scrolled to `scroll_offset` along this
-    /// list's axis (including `self.top`), skipping `El::no_scroll_anchor` rows.
-    pub(crate) fn scroll_anchor_wide(&self, scroll_offset: f64) -> Option<ScrollAnchor> {
-        if self.no_anchor || !scroll_offset.is_finite() || !(self.viewport > 0.0) {
-            return None;
-        }
-        let top = f64::from(self.top);
-        let list_offset = (scroll_offset - top).max(0.0);
-        let limit = scroll_offset + f64::from(self.viewport) - top;
-        if !(limit > list_offset) {
-            return None;
-        }
-        let pad = self.pad_start_f64();
-        let rows = self.row_count();
-        let first_row = self.extents.first_ending_after_with_pad(pad, list_offset);
-        let cols = self.grid_cols.max(1);
-        for r in first_row..rows {
-            let row_start = pad + self.prefix(r);
-            if !(row_start < limit) {
-                break;
-            }
-            let lo = r * cols;
-            let hi = (lo + cols).min(self.keys.len());
-            if let Some(i) = (lo..hi).find(|&i| !self.is_row_no_anchor(i)) {
-                let rel = top + row_start - scroll_offset;
-                if rel < f64::from(self.viewport) {
-                    return Some(ScrollAnchor::from_viewport_offset(self.keys[i].clone(), rel));
-                }
-            }
-        }
-        None
-    }
-
     /// Replaces `range` with `new_keys` (and optional per-row explicit `f64` extents) on a
-    /// non-grid list, updating [`RowExtentIndex`] in `O(log N + K)` via B-tree split/join.
-    ///
-    /// Preserves measured/known/estimated heights, birth commits, `no_scroll_anchor` flags,
-    /// keyed `focused_row`, `selected_row`, and offscreen `selection` pins for surviving rows.
-    /// Returns `None`, mutating nothing, when `self.is_grid()`, `range` is out of bounds,
-    /// `new_extents` length mismatches `new_keys`, or any new key duplicates another new key or a
-    /// surviving row outside `range`.
-    #[allow(dead_code)]
-    pub fn splice_keys(
+    /// non-grid list, updating [`super::RowExtentIndex`] via B-tree split/join, remapping
+    /// `range`, `pinned_header`, and `sticky_headers`, and shrinking sparse vectors on deletion.
+    #[cfg(test)]
+    pub(crate) fn splice_keys(
         &mut self,
         range: Range<usize>,
         new_keys: Vec<String>,
@@ -236,14 +377,16 @@ impl VirtualList {
         }
         let added = new_keys.len();
         if added == 1 {
-            if self.index_of(&new_keys[0]).is_some_and(|i| !range.contains(&i)) {
+            if self
+                .index_of(&new_keys[0])
+                .is_some_and(|i| !range.contains(&i))
+            {
                 return None;
             }
         } else if added > 1 {
             let mut seen = HashSet::with_capacity_and_hasher(added, Default::default());
             for k in &new_keys {
-                if !seen.insert(k.as_str())
-                    || self.index_of(k).is_some_and(|i| !range.contains(&i))
+                if !seen.insert(k.as_str()) || self.index_of(k).is_some_and(|i| !range.contains(&i))
                 {
                     return None;
                 }
@@ -263,15 +406,19 @@ impl VirtualList {
             None => range.len() < prev_len,
         };
         let is_pure_append = range.start == prev_len && range.end == prev_len;
+        let shrank = added < range.len();
         if let Some(exts) = new_extents {
             self.extents.splice(range.clone(), exts.iter().copied());
         } else {
             self.extents.splice_default(range.clone(), added);
         }
-        self.born.splice(range.clone(), std::iter::repeat_n(commit, added));
-        self.measured.splice(range.clone(), std::iter::repeat_n(None, added));
+        self.born
+            .splice(range.clone(), std::iter::repeat_n(commit, added));
+        self.measured
+            .splice(range.clone(), std::iter::repeat_n(None, added));
         if !self.known.is_empty() {
-            self.known.splice(range.clone(), std::iter::repeat_n(None, added));
+            self.known
+                .splice(range.clone(), std::iter::repeat_n(None, added));
             if !self.known.iter().any(Option::is_some) {
                 self.known.clear();
             }
@@ -285,11 +432,20 @@ impl VirtualList {
                 Some(exts) => {
                     self.estimates.splice(
                         range.clone(),
-                        exts.iter().map(|o| o.map(|v| if !v.is_finite() || v <= 0.0 { 0.0 } else { v as f32 })),
+                        exts.iter().map(|o| {
+                            o.map(|v| {
+                                if !v.is_finite() || v <= 0.0 {
+                                    0.0
+                                } else {
+                                    v as f32
+                                }
+                            })
+                        }),
                     );
                 }
                 None => {
-                    self.estimates.splice(range.clone(), std::iter::repeat_n(None, added));
+                    self.estimates
+                        .splice(range.clone(), std::iter::repeat_n(None, added));
                 }
             }
             if !self.estimates.iter().any(Option::is_some) {
@@ -297,7 +453,8 @@ impl VirtualList {
             }
         }
         if !self.row_no_anchor.is_empty() {
-            self.row_no_anchor.splice(range.clone(), std::iter::repeat_n(false, added));
+            self.row_no_anchor
+                .splice(range.clone(), std::iter::repeat_n(false, added));
             if !self.row_no_anchor.iter().any(|&v| v) {
                 self.row_no_anchor = Vec::new();
             }
@@ -318,9 +475,26 @@ impl VirtualList {
             }
             self.places = places;
         }
+        if shrank {
+            shrink_hysteresis(&mut self.keys);
+            shrink_hysteresis(&mut self.born);
+            shrink_hysteresis(&mut self.measured);
+            shrink_hysteresis(&mut self.known);
+            shrink_hysteresis(&mut self.estimates);
+            shrink_hysteresis(&mut self.row_no_anchor);
+        }
         let new_start = remap_boundary(self.range.start, range.start, range.end, added);
         let new_end = remap_boundary(self.range.end, range.start, range.end, added).max(new_start);
         self.range = new_start.min(self.keys.len())..new_end.min(self.keys.len());
+        self.sticky_headers = self.sticky_headers.take().and_then(|hs| {
+            let remapped: Vec<usize> = hs
+                .iter()
+                .copied()
+                .filter(|h| !range.contains(h))
+                .map(|h| remap_boundary(h, range.start, range.end, added))
+                .collect();
+            (!remapped.is_empty()).then(|| Rc::from(remapped))
+        });
         self.pinned_header = self.pinned_header.and_then(|h| {
             if range.contains(&h) {
                 None
@@ -340,10 +514,9 @@ impl VirtualList {
         Some(anchor)
     }
 
-    /// Prepends `new_keys` (with optional explicit `f64` extents) before row `0`, returning the
-    /// surviving reader [`ScrollAnchor`] at `offset`.
-    #[allow(dead_code)]
-    pub fn prepend_keys(
+    /// Prepends `new_keys` (with optional explicit `f64` extents) before row `0`.
+    #[cfg(test)]
+    pub(crate) fn prepend_keys(
         &mut self,
         new_keys: Vec<String>,
         new_extents: Option<&[Option<f64>]>,
@@ -353,18 +526,16 @@ impl VirtualList {
         self.splice_keys(0..0, new_keys, new_extents, commit, offset)
     }
 
-    /// Viewport-local start offset of item `index`, subtracting `camera_origin` in `f64` before
-    /// casting to `f32`.
-    #[allow(dead_code)]
+    /// Viewport-local start offset of item `index`, subtracting `camera_origin` in `f64` first.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn local_row_offset(&self, index: usize, camera_origin: f64) -> f32 {
         let row = self.row_of_item(index);
         (self.pad_start_f64() + self.prefix(row) - camera_origin) as f32
     }
 
-    /// Viewport-local `(start, end)` bounds of item `index`, subtracting `camera_origin` in `f64`
-    /// before casting to `f32`.
-    #[allow(dead_code)]
+    /// Viewport-local `(start, end)` bounds of item `index`, subtracting `camera_origin` in `f64`.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn local_row_bounds(&self, index: usize, camera_origin: f64) -> Option<(f32, f32)> {
         if index >= self.keys.len() {
@@ -373,58 +544,16 @@ impl VirtualList {
         let row = self.row_of_item(index);
         let ext = self.extents.extent_of(row)?;
         let start = self.pad_start_f64() + self.prefix(row);
-        let end = start + ext;
-        Some(((start - camera_origin) as f32, (end - camera_origin) as f32))
+        Some((
+            (start - camera_origin) as f32,
+            (start + ext - camera_origin) as f32,
+        ))
     }
 
-    /// Synchronizes `self.extents` at `row` from `measured` / `known` / `estimates`.
+    /// Read-only access to the underlying [`super::RowExtentIndex`].
+    #[cfg(test)]
     #[inline]
-    pub(super) fn sync_row_extent(&mut self, row: usize) -> bool {
-        match self.measured.get(row).copied().flatten()
-            .or_else(|| self.known_height(row))
-            .or_else(|| self.row_estimate(row))
-        {
-            Some(h) => self.extents.set_extent(row, f64::from(h)),
-            None => self.extents.clear_extent(row),
-        }
-    }
-
-    /// Whether this list rebases Taffy padding to window-local coordinates for wide `f64` precision.
-    #[inline]
-    pub(crate) fn should_rebase(&self) -> bool {
-        self.uses_growth_rows()
-            && !self.nested
-            && (self.before_f64 > VIRTUAL_REBASE_THRESHOLD || self.after_f64 > VIRTUAL_REBASE_THRESHOLD)
-    }
-
-    /// Whether the current mounted window omits giant leading or trailing spacers from Taffy.
-    #[inline]
-    pub(crate) fn is_rebased(&self) -> bool {
-        self.layout_origin != 0.0 || self.tail_omitted != 0.0
-    }
-
-    /// Leading spacer handed to Taffy (`0.0` when rebased, else `self.before`).
-    #[inline]
-    pub(crate) fn taffy_before(&self) -> f32 {
-        (self.before_f64 - self.layout_origin) as f32
-    }
-
-    /// Trailing spacer handed to Taffy (`0.0` when rebased, else `self.after`).
-    #[inline]
-    pub(crate) fn taffy_after(&self) -> f32 {
-        (self.after_f64 - self.tail_omitted) as f32
-    }
-
-    /// Total extent omitted from Taffy layout padding (`layout_origin + tail_omitted`).
-    #[inline]
-    pub(crate) fn omitted_extent(&self) -> f64 {
-        self.layout_origin + self.tail_omitted
-    }
-
-    /// Read-only access to the underlying [`RowExtentIndex`].
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn extent_index(&self) -> &RowExtentIndex {
+    pub(crate) fn extent_index(&self) -> &super::RowExtentIndex {
         &self.extents
     }
 }

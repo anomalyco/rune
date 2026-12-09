@@ -15,7 +15,7 @@ use crate::el::Flow;
 pub(in crate::runtime) struct UnseenScratch {
     seen: Vec<bool>,
     olds: Vec<Option<usize>>,
-    inner: Vec<([f32; 4], [f32; 2], [f32; 2])>,
+    inner: Vec<([f32; 4], [f64; 2], [f64; 2])>,
     after: Vec<bool>,
     alpha: Vec<f32>,
     /// The answer's buffer, given back once the commit is done with it.
@@ -176,7 +176,7 @@ impl RuntimeCore {
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         // Per node: the swept clip and scroll-offset range its children are under, in points.
         inner.clear();
-        inner.resize(nodes.len(), (window, [0.0f32; 2], [0.0f32; 2]));
+        inner.resize(nodes.len(), (window, [0.0f64; 2], [0.0f64; 2]));
         after.clear();
         after.resize(nodes.len(), false);
         // Per node: the opacity it rests at, its ancestors' included. A live opacity or a loop
@@ -196,11 +196,27 @@ impl RuntimeCore {
             // frame brings it, and everything it holds, back into its viewport (a header's
             // ticking number mounts in sight there).
             let (shift_min, shift_max) = match olds[i].filter(|_| self.tree.has_sticky).and_then(|o| self.scroll.stuck.get(o).copied().filter(|&s| s != [0.0; 2])) {
-                Some([sx, sy]) => ([shift_min[0] - sx, shift_min[1] - sy], [shift_max[0] - sx, shift_max[1] - sy]),
+                Some([sx, sy]) => (
+                    [shift_min[0] - f64::from(sx), shift_min[1] - f64::from(sy)],
+                    [shift_max[0] - f64::from(sx), shift_max[1] - f64::from(sy)],
+                ),
                 None => (shift_min, shift_max),
             };
+            let (virtual_origin, virtual_extra) = if n.virtual_list() && !self.commit.virtuals.is_empty() {
+                self.commit.virtuals
+                    .get(&n.path)
+                    .filter(|v| !v.horizontal)
+                    .map_or((0.0, 0.0), |v| (v.layout_origin, v.layout_extent_correction()))
+            } else {
+                (0.0, 0.0)
+            };
             let t = n.target;
-            let r = [t[0] - shift_max[0], t[1] - shift_max[1], t[2] - shift_min[0], t[3] - shift_min[1]];
+            let r = [
+                (f64::from(t[0]) - shift_max[0]) as f32,
+                (f64::from(t[1]) - shift_max[1]) as f32,
+                (f64::from(t[2]) - shift_min[0]) as f32,
+                (f64::from(t[3]) + virtual_extra - shift_min[1]) as f32,
+            ];
             let drew = olds[i].filter(|&o| { let t = self.tree.nodes[o].target; t[2] > t[0] || t[3] > t[1] });
             let swept = match drew.map(|o| self.drawn_edges(o)) {
                 Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])],
@@ -221,15 +237,28 @@ impl RuntimeCore {
                 (Some(st), Some(sp)) => {
                     let children = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent >= Some(i)).filter(|&j| nodes[j].parent == Some(i));
                     let max_x = match (n.scroll_axes.x(), st.x.flow) {
-                        (false, _) => 0.0,
-                        (true, Flow::Ltr) => children().fold(0.0_f32, |m, c| m.max(nodes[c].target[2] - n.target[2])),
-                        (true, Flow::Rtl) => children().fold(0.0_f32, |m, c| m.max(n.target[0] - nodes[c].target[0])),
+                        (false, _) => 0.0_f64,
+                        (true, Flow::Ltr) => children().fold(0.0_f64, |m, c| m.max(f64::from(nodes[c].target[2] - n.target[2]))),
+                        (true, Flow::Rtl) => children().fold(0.0_f64, |m, c| m.max(f64::from(n.target[0] - nodes[c].target[0]))),
                     };
-                    let max_y = if n.scroll_axes.y() { children().fold(0.0_f32, |m, c| m.max(nodes[c].target[3] - n.target[3])) } else { 0.0 };
-                    let ox0 = st.x.shift() as f32;
+                    let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
+                    let max_y = if n.scroll_axes.y() {
+                        children().fold(0.0_f64, |m, c| {
+                            let extra = if any_corr {
+                                virtual_omitted_under_in(nodes, &self.commit.virtuals, c, &n.path)
+                            } else {
+                                0.0
+                            };
+                            m.max(f64::from(nodes[c].target[3] - n.target[3]) + extra)
+                        })
+                    } else {
+                        0.0
+                    };
+                    let ox0 = st.x.shift();
                     let ox1 = match st.x.flow { Flow::Ltr => ox0.clamp(0.0, max_x), Flow::Rtl => ox0.clamp(-max_x, 0.0) };
-                    let oy0 = (st.offset as f32 + st.slack.height()).max(0.0);
-                    let hi = (max_y + st.slack.height()).max(0.0);
+                    let slack = f64::from(st.slack.height());
+                    let oy0 = (st.offset + slack).max(0.0);
+                    let hi = (max_y + slack).max(0.0);
                     let oy1 = if st.pinned() && sp.stick_bottom { hi } else { oy0.clamp(0.0, hi) };
                     (
                         [shift_min[0] + ox0.min(ox1), shift_min[1] + oy0.min(oy1)],
@@ -237,6 +266,14 @@ impl RuntimeCore {
                     )
                 }
                 _ => (shift_min, shift_max),
+            };
+            let (shift_min, shift_max) = if virtual_origin != 0.0 {
+                (
+                    [shift_min[0], shift_min[1] - virtual_origin],
+                    [shift_max[0], shift_max[1] - virtual_origin],
+                )
+            } else {
+                (shift_min, shift_max)
             };
             inner[i] = (clip, shift_min, shift_max);
         }

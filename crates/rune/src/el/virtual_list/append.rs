@@ -196,6 +196,7 @@ impl VirtualList {
     /// Row `row`'s `(start, end)` bounds (including `pad_start`, excluding trailing gap) relative
     /// to `viewport_origin` in list coordinates, subtracting the origin in `f64` before casting to
     /// local `f32` paint/layout coordinates so sub-pixel and `1 pt` spans stay distinct past 2^24.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn row_local_span(&self, row: usize, viewport_origin: f64) -> (f32, f32) {
         let pad = f64::from(self.pad_start());

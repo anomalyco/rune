@@ -490,3 +490,10 @@ fn ten_million_row_precision_and_sparse_memory() {
     assert_eq!(idx.extent_of(r_c), Some(32.0));
     assert_eq!(idx.extent_of(0), Some(40.0));
 }
+
+#[test]
+#[should_panic(expected = "overflow")]
+fn row_extent_index_append_overflow_panics_instead_of_wrapping() {
+    let mut idx = RowExtentIndex::new(usize::MAX - 4, 32.0);
+    idx.append_default(8);
+}

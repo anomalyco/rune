@@ -3,6 +3,7 @@
 //! heights ([`crate::El::virtual_row_heights`]).
 
 use super::VirtualList;
+use super::anchor::{BULK_EXTENT_THRESHOLD, note_dirty_row};
 use super::heights::KnownHeightsKey;
 
 /// Upper bound on a single unmeasured row estimate in logical points. Rejecting larger finite
@@ -36,6 +37,9 @@ impl VirtualList {
         let len = self.keys.len();
         let mut heights_changed = false;
         let mut any_est = false;
+        let mut dirty = [0usize; BULK_EXTENT_THRESHOLD];
+        let mut dirty_len = 0usize;
+        let mut dirty_overflow = false;
         if !self.estimates.is_empty() && self.estimates.len() != rows {
             self.estimates.resize(rows, None);
         }
@@ -62,24 +66,28 @@ impl VirtualList {
             if new_est.is_some() {
                 any_est = true;
             }
-            if new_est != self.row_estimate(r) {
+            let old_est = self.row_estimate(r);
+            if new_est != old_est {
                 if self.estimates.is_empty() && new_est.is_some() {
                     self.estimates.resize(rows, None);
                 }
                 if !self.estimates.is_empty() {
                     self.estimates[r] = new_est;
                 }
-            }
-            if self.known_height(r).is_none() {
-                heights_changed |= match new_est {
-                    Some(est) => self.extents.set_extent(r, f64::from(est)),
-                    None => self.extents.clear_extent(r),
-                };
+                if self.known_height(r).is_none() {
+                    let old_eff = old_est.unwrap_or(self.estimate);
+                    let new_eff = new_est.unwrap_or(self.estimate);
+                    if old_eff.to_bits() != new_eff.to_bits() {
+                        heights_changed = true;
+                    }
+                    note_dirty_row(&mut dirty, &mut dirty_len, &mut dirty_overflow, r);
+                }
             }
         }
         if !any_est {
             self.estimates = Vec::new();
         }
+        self.flush_dirty_extents(&dirty[..dirty_len], dirty_overflow);
         heights_changed
     }
 
@@ -91,14 +99,21 @@ impl VirtualList {
             return false;
         }
         let mut heights_changed = false;
+        let mut dirty = [0usize; BULK_EXTENT_THRESHOLD];
+        let mut dirty_len = 0usize;
+        let mut dirty_overflow = false;
         for (r, old) in std::mem::take(&mut self.estimates).into_iter().enumerate() {
-            if old.is_some()
+            if let Some(prev) = old
                 && self.measured.get(r).copied().flatten().is_none()
                 && self.known.get(r).copied().flatten().is_none()
             {
-                heights_changed |= self.extents.clear_extent(r);
+                if prev.to_bits() != self.estimate.to_bits() {
+                    heights_changed = true;
+                }
+                note_dirty_row(&mut dirty, &mut dirty_len, &mut dirty_overflow, r);
             }
         }
+        self.flush_dirty_extents(&dirty[..dirty_len], dirty_overflow);
         heights_changed
     }
 
@@ -115,6 +130,9 @@ impl VirtualList {
             self.estimates.resize(rows, None);
         }
         let mut heights_changed = false;
+        let mut dirty = [0usize; BULK_EXTENT_THRESHOLD];
+        let mut dirty_len = 0usize;
+        let mut dirty_overflow = false;
         for r in start..rows {
             if self.measured[r].is_some() {
                 continue;
@@ -122,14 +140,19 @@ impl VirtualList {
             let Some(est) = normalize_row_estimate(estimate_at(r), whole_rows) else {
                 continue;
             };
+            let old_est = self.row_estimate(r);
             if self.estimates.is_empty() {
                 self.estimates.resize(rows, None);
             }
             self.estimates[r] = Some(est);
             if self.known_height(r).is_none() {
-                heights_changed |= self.extents.set_extent(r, f64::from(est));
+                if old_est.unwrap_or(self.estimate).to_bits() != est.to_bits() {
+                    heights_changed = true;
+                }
+                note_dirty_row(&mut dirty, &mut dirty_len, &mut dirty_overflow, r);
             }
         }
+        self.flush_dirty_extents(&dirty[..dirty_len], dirty_overflow);
         heights_changed
     }
 

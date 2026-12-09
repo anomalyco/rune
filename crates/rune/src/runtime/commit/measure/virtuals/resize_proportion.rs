@@ -249,7 +249,7 @@ impl ResizeProportions {
         } else {
             let old_extra = if entry.old_max > 0.0 {
                 let old_content_h = entry.old_max + f64::from(old_h);
-                input.old_list_h.map_or(0.0, |lh| (old_content_h - (f64::from(lh) + v.omitted_extent())).max(0.0))
+                input.old_list_h.map_or(0.0, |lh| (old_content_h - (f64::from(lh) + v.layout_extent_correction())).max(0.0))
             } else {
                 0.0
             };
@@ -331,7 +331,7 @@ impl ResizeProportions {
             return AfterLayout::Inactive;
         }
         entry.phase = Phase::Resized;
-        let actual_max = measured_scroll_max(input.nodes, input.scroll_idx, input.list_path, v.omitted_extent());
+        let actual_max = measured_scroll_max(input.nodes, input.scroll_idx, input.list_path, v.layout_extent_correction());
         entry.last_measured_max = Some(actual_max);
         let target = scaled_offset(entry.old_max, entry.proportion, actual_max);
         if let Some(st) = scrolls.get_mut(&scroll.id) {

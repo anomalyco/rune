@@ -212,7 +212,6 @@ pub use el::PillStyle;
 pub use el::{PointerEvent, PointerKind, PointerMetrics, PointerPress};
 pub use el::PressActivation;
 pub use el::RadialRadius;
-pub use el::RowExtentIndex;
 pub use el::ScaleMode;
 pub use el::ScreenScale;
 pub use el::ScrollAnchor;

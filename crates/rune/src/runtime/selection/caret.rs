@@ -405,7 +405,8 @@ impl RuntimeCore {
                 }
                 let Some((_, r)) = follow_target(self) else { return };
                 let a = usize::from(!horizontal);
-                let mut start = scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, v).fold(self.tree.nodes[v].target[a], |p, o| p - o[a]);
+                let sd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, v);
+                let mut start = (f64::from(self.tree.nodes[v].target[a]) + sd[a]) as f32;
                 let mut end = start + (self.tree.nodes[v].target[a + 2] - self.tree.nodes[v].target[a]);
                 if !horizontal {
                     let (clipped_start, clipped_end) = self.clip_visible_y(f64::from(start), f64::from(end));

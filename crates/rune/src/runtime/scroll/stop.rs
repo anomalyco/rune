@@ -117,7 +117,8 @@ impl RuntimeCore {
     /// including any active `GrowthSpec` row shifts strictly inside `viewport`.
     fn presented_top_in_viewport(&self, viewport: usize, target: usize) -> f64 {
         let nodes = &self.tree.nodes;
-        let mut y = f64::from(nodes[target].target[1]) - f64::from(nodes[viewport].target[1]);
+        let mut y = f64::from(nodes[target].target[1]) - f64::from(nodes[viewport].target[1])
+            + self.virtual_layout_origin_between(target, viewport);
         if self.motion.stacks.is_empty() {
             return y;
         }

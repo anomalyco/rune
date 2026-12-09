@@ -87,7 +87,6 @@ pub(super) fn apply_row_dy(
     if rdy == 0.0 && virtual_origin == 0.0 && virtual_sub_err == 0.0 {
         return;
     }
-    let origin_lo = virtual_origin - f64::from(virtual_origin as f32);
     let cur_cold = paint.inh_cold_of(pinh);
     let need_err = cur_cold.in_scroll
         && (virtual_origin != 0.0
@@ -96,41 +95,37 @@ pub(super) fn apply_row_dy(
             || cur_cold.scroll_rigid_err != 0.0
             || (rdy != 0.0 && grid(rdy, s) != rdy));
     if !need_err {
-        pinh.dy += rdy;
-        pinh.grow_rigid(rdy);
+        let total = (f64::from(rdy) + virtual_origin) as f32;
+        pinh.dy += total;
+        pinh.grow_rigid(total);
         return;
     }
     let pc = pcold_buf.get_or_insert_with(|| *cur_cold);
-    let wide = origin_lo != 0.0
+    let total64 = f64::from(rdy) + virtual_origin;
+    let total32 = total64 as f32;
+    let wide = total64 != f64::from(total32)
         || virtual_origin.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD;
     if virtual_origin != 0.0 && (pinh.scale - 1.0).abs() > 1e-5 {
         // Inside an already-scaled ancestor layer, keep `virtual_origin` non-rigid so its
         // integer device-pixel part does not scale by `pinh.scale` into a fractional rigid shift.
         if wide {
-            let rdy64 = f64::from(rdy) + origin_lo;
-            let rigid_dy = rdy64 - virtual_origin;
-            add_f64_err(&mut pinh.dy, &mut pc.scroll_dy_err, rdy64);
-            if rigid_dy != 0.0 {
-                add_f64_err(&mut pinh.rigid[1], &mut pc.scroll_rigid_err, rigid_dy);
-            }
+            add_f64_err(&mut pinh.dy, &mut pc.scroll_dy_err, total64);
         } else {
-            let rigid_dy = rdy - virtual_origin as f32;
-            add_f32_err(&mut pinh.dy, &mut pc.scroll_dy_err, rdy);
-            if rigid_dy != 0.0 {
-                add_f32_err(&mut pinh.rigid[1], &mut pc.scroll_rigid_err, rigid_dy);
-            }
+            add_f32_err(&mut pinh.dy, &mut pc.scroll_dy_err, total32);
+        }
+        if rdy != 0.0 {
+            add_f32_err(&mut pinh.rigid[1], &mut pc.scroll_rigid_err, rdy);
         }
     } else {
-        if rdy != 0.0 || origin_lo != 0.0 {
+        if rdy != 0.0 || virtual_origin != 0.0 {
             if wide {
-                let rdy64 = f64::from(rdy) + origin_lo;
-                add_f64_err(&mut pinh.dy, &mut pc.scroll_dy_err, rdy64);
-                add_f64_err(&mut pinh.rigid[1], &mut pc.scroll_rigid_err, rdy64);
+                add_f64_err(&mut pinh.dy, &mut pc.scroll_dy_err, total64);
+                add_f64_err(&mut pinh.rigid[1], &mut pc.scroll_rigid_err, total64);
             } else {
-                add_f32_err(&mut pinh.dy, &mut pc.scroll_dy_err, rdy);
+                add_f32_err(&mut pinh.dy, &mut pc.scroll_dy_err, total32);
                 let old_r = pinh.rigid[1];
-                pinh.grow_rigid(rdy);
-                pc.scroll_rigid_err += (f64::from(old_r) + f64::from(rdy)) - f64::from(pinh.rigid[1]);
+                pinh.grow_rigid(total32);
+                pc.scroll_rigid_err += (f64::from(old_r) + f64::from(total32)) - f64::from(pinh.rigid[1]);
             }
         }
         if virtual_origin != 0.0 && s > 0.0 && s.is_finite() {

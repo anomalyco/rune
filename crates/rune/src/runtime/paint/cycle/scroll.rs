@@ -218,7 +218,7 @@ impl RuntimeCore {
             {
                 continue;
             }
-            let (drawn_x, drawn_y) = (st.drawn_x, st.drawn.y());
+            let (drawn_x, drawn_y) = (st.drawn_x, st.drawn.y() as f32);
             if grid(drawn_y, s) != drawn_y || grid(drawn_x, s) != drawn_x { continue; }
             let max_mag = if pow2 { 65536.0 } else { 8192.0 };
             if vinh.dx.abs() >= max_mag || vinh.dy.abs() >= max_mag
@@ -450,7 +450,8 @@ impl RuntimeCore {
             }
             if !x_moving && !y_moving { return Err("motion: a scroll"); }
             let s = sl.s;
-            let (next_drawn_y, next_hold) = if axes_y { st.drawn.draw(next_offset, next_offset, false, s) } else { (st.drawn.y(), st.drawn) };
+            let (next_drawn_y64, next_hold) = if axes_y { st.drawn.draw(next_offset, next_offset, false, s) } else { (st.drawn.y(), st.drawn) };
+            let next_drawn_y = next_drawn_y64 as f32;
             let next_drawn_x = if axes_x { grid(next_x.shift() as f32, s) } else { st.drawn_x };
             if st.snap_phase.needs_sample(commit_gen, false, s) { return Err("motion: a scroll"); }
             let phase_px = st.snap_phase.current_phase();
@@ -529,7 +530,7 @@ impl RuntimeCore {
                     step.next_offset, step.next_mode, step.next_x, step.next_held,
                     step.next_hold, step.next_drawn_x,
                 );
-                st.snap_phase.note_still(step.next_drawn_y, step.next_offset);
+                st.snap_phase.note_still(f64::from(step.next_drawn_y), step.next_offset);
                 if step.moved_hand { st.moved(); }
                 if let Some(src) = step.source_x { st.note_source(src); }
                 if let Some(src) = step.source_y { st.note_source(src); }

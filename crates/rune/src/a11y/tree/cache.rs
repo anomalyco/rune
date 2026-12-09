@@ -128,7 +128,7 @@ struct WalkBuf {
     slots: Vec<Slot>,
     kids: Vec<(usize, AkId)>,
     scrollers: Vec<(usize, Walk)>,
-    sticky: Vec<(usize, [f32; 2])>,
+    sticky: Vec<(usize, [f64; 2])>,
     modal_live: Vec<(u64, u64)>,
 }
 
@@ -206,7 +206,7 @@ impl InhState {
             | (u16::from(self.parent_has_inline_widgets) << 13)
             | (u16::from(direct_parent) << 14)
             | (u16::from(ordered_list) << 15);
-        (bits, parent_role as u8, self.walk.shift.map(f32::to_bits), self.walk.clip_y.map(f32::to_bits)).hash(&mut h);
+        (bits, parent_role as u8, self.walk.shift.map(f64::to_bits), self.walk.clip_y.map(f32::to_bits)).hash(&mut h);
         self.walk.clip.map(|r| [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits)).hash(&mut h);
         h.finish()
     }
@@ -481,8 +481,8 @@ impl RuntimeCore {
         (self.paint.drawn[i].map(f32::to_bits), self.paint.drawn_scale.get(i).copied().map(f32::to_bits)).hash(&mut h);
         if n.scroll.is_some() {
             if let Some(st) = self.scroll.scrolls.get(&n.id) {
-                let c2w = self.content_to_window(i, [st.drawn_x, st.drawn.y()]);
-                (1u8, [st.offset.to_bits(), st.max.to_bits(), st.x.offset.to_bits(), st.x.max.to_bits()], [st.drawn_x, st.drawn.y(), c2w[0], c2w[1]].map(f32::to_bits)).hash(&mut h);
+                let c2w = self.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()]);
+                (1u8, [st.offset.to_bits(), st.max.to_bits(), st.x.offset.to_bits(), st.x.max.to_bits()], [f64::from(st.drawn_x), st.drawn.y(), c2w[0], c2w[1]].map(f64::to_bits)).hash(&mut h);
             } else {
                 0u8.hash(&mut h);
             }

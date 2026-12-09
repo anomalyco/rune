@@ -13,9 +13,9 @@ use std::ops::Range;
 mod tree;
 
 use tree::{
-    DEFAULT_SENTINEL, Node, Root, Run, Summary, build_tree_coalesced, extend_first_if_same,
-    extend_last_if_same, join_opt, normalize_extent, push_coalesced, root_from_coalesced,
-    root_from_opt_node, set_run_in_node, split_tree,
+    DEFAULT_SENTINEL, Node, Root, Run, Summary, build_tree_coalesced, checked_count_add,
+    extend_first_if_same, extend_last_if_same, join_opt, normalize_extent, push_coalesced,
+    root_from_coalesced, root_from_opt_node, set_run_in_node, split_tree,
 };
 
 #[derive(Clone, Copy)]
@@ -76,7 +76,7 @@ impl PartitionKind {
 /// precision collapse past `2^24` pt. Use [`Self::local_offset`] or [`Self::local_bounds`] to
 /// subtract the camera origin in `f64` before casting to viewport-local `f32`.
 #[derive(Clone, Debug, Default)]
-pub struct RowExtentIndex {
+pub(crate) struct RowExtentIndex {
     default_extent: f64,
     gap: f64,
     root: Root,
@@ -85,13 +85,14 @@ pub struct RowExtentIndex {
 impl RowExtentIndex {
     /// Creates an index of `len` rows inheriting `default_extent` with zero inter-row gap.
     /// Allocates zero heap memory regardless of `len`.
-    pub fn new(len: usize, default_extent: f64) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(len: usize, default_extent: f64) -> Self {
         Self::with_gap(len, default_extent, 0.0)
     }
 
     /// Creates an index of `len` rows inheriting `default_extent` and inter-row `gap`.
     /// Allocates zero heap memory regardless of `len`.
-    pub fn with_gap(len: usize, default_extent: f64, gap: f64) -> Self {
+    pub(crate) fn with_gap(len: usize, default_extent: f64, gap: f64) -> Self {
         let root = if len == 0 { Root::Empty } else { Root::Single(Run::default_run(len)) };
         Self {
             default_extent: normalize_extent(default_extent),
@@ -103,7 +104,8 @@ impl RowExtentIndex {
     /// Bulk-loads an index in `O(N)` from per-row optional extents (`None` inherits
     /// `default_extent`, `Some(h)` stores an explicit extent pinned against future
     /// [`Self::set_default_extent`] updates). Adjacent equal runs are coalesced automatically.
-    pub fn from_extents(
+    #[cfg(test)]
+    pub(crate) fn from_extents(
         default_extent: f64,
         gap: f64,
         extents: impl IntoIterator<Item = Option<f64>>,
@@ -134,32 +136,36 @@ impl RowExtentIndex {
 
     /// Number of indexed rows (`O(1)`).
     #[inline]
-    pub fn len(&self) -> usize { self.summary().count }
+    pub(crate) fn len(&self) -> usize { self.summary().count }
 
     /// Whether the index holds zero rows (`O(1)`).
+    #[cfg(test)]
     #[inline]
-    pub fn is_empty(&self) -> bool { matches!(self.root, Root::Empty) }
+    pub(crate) fn is_empty(&self) -> bool { matches!(self.root, Root::Empty) }
 
     /// Number of rows currently inheriting [`Self::default_extent`] (`O(1)`).
+    #[cfg(test)]
     #[inline]
-    pub fn default_count(&self) -> usize { self.summary().default_count }
+    pub(crate) fn default_count(&self) -> usize { self.summary().default_count }
 
     /// Number of rows currently carrying an explicit extent (`O(1)`).
+    #[cfg(test)]
     #[inline]
-    pub fn explicit_count(&self) -> usize {
+    pub(crate) fn explicit_count(&self) -> usize {
         let s = self.summary();
         s.count - s.default_count
     }
 
     /// Fallback extent applied to every default (unmeasured) row, in logical points.
+    #[cfg(test)]
     #[inline]
-    pub fn default_extent(&self) -> f64 { self.default_extent }
+    pub(crate) fn default_extent(&self) -> f64 { self.default_extent }
 
     /// Updates the fallback extent for all default rows in `O(1)`. Rows with explicit extents
     /// set via [`Self::set_extent`] keep their values unchanged. Returns `true` when at least one
     /// default row exists and the value changed.
     #[inline]
-    pub fn set_default_extent(&mut self, extent: f64) -> bool {
+    pub(crate) fn set_default_extent(&mut self, extent: f64) -> bool {
         let next = normalize_extent(extent);
         if next.to_bits() == self.default_extent.to_bits() {
             return false;
@@ -169,13 +175,14 @@ impl RowExtentIndex {
     }
 
     /// Inter-row gap between adjacent rows, in logical points.
+    #[cfg(test)]
     #[inline]
-    pub fn gap(&self) -> f64 { self.gap }
+    pub(crate) fn gap(&self) -> f64 { self.gap }
 
     /// Updates the inter-row gap in `O(1)`. Returns `true` when the gap changed and at least two
     /// rows exist.
     #[inline]
-    pub fn set_gap(&mut self, gap: f64) -> bool {
+    pub(crate) fn set_gap(&mut self, gap: f64) -> bool {
         let next = normalize_extent(gap);
         if next.to_bits() == self.gap.to_bits() {
             return false;
@@ -185,26 +192,29 @@ impl RowExtentIndex {
     }
 
     /// Removes all rows and releases heap allocations in `O(1)`.
+    #[cfg(test)]
     #[inline]
-    pub fn clear(&mut self) { self.root = Root::Empty; }
+    pub(crate) fn clear(&mut self) { self.root = Root::Empty; }
 
     /// Reverts all rows to inherit [`Self::default_extent`] in `O(1)`, keeping [`Self::len`] and
     /// releasing all tree heap allocations.
     #[inline]
-    pub fn reset_all_to_default(&mut self) {
+    pub(crate) fn reset_all_to_default(&mut self) {
         let len = self.len();
         self.root = if len == 0 { Root::Empty } else { Root::Single(Run::default_run(len)) };
     }
 
     /// Total content extent of all rows including inter-row gaps (no trailing gap), in `O(1)`.
+    #[cfg(test)]
     #[inline]
-    pub fn total_extent(&self) -> f64 {
+    pub(crate) fn total_extent(&self) -> f64 {
         let s = self.summary();
         if s.count == 0 { 0.0 } else { s.extent(self.default_extent) + ((s.count - 1) as f64) * self.gap }
     }
 
     /// Number of compressed runs currently stored.
-    pub fn run_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn run_count(&self) -> usize {
         match &self.root {
             Root::Empty => 0,
             Root::Single(_) => 1,
@@ -213,7 +223,8 @@ impl RowExtentIndex {
     }
 
     /// Current B-tree height (`0` for empty, single-run, or root leaf).
-    pub fn tree_height(&self) -> u8 {
+    #[cfg(test)]
+    pub(crate) fn tree_height(&self) -> u8 {
         match &self.root {
             Root::Empty | Root::Single(_) => 0,
             Root::Tree(n) => n.height(),
@@ -221,7 +232,8 @@ impl RowExtentIndex {
     }
 
     /// Approximate heap bytes retained by B-tree nodes and run buffers (`0` while empty or uniform).
-    pub fn heap_bytes(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn heap_bytes(&self) -> usize {
         match &self.root {
             Root::Empty | Root::Single(_) => 0,
             Root::Tree(n) => std::mem::size_of::<Node>() + n.heap_bytes(),
@@ -261,15 +273,16 @@ impl RowExtentIndex {
 
     /// Resolved extent of row `index` in `O(log N)`, or `None` if `index >= self.len()`.
     #[inline]
-    pub fn extent_of(&self, index: usize) -> Option<f64> {
+    pub(crate) fn extent_of(&self, index: usize) -> Option<f64> {
         let raw = self.raw_extent_of(index)?;
         Some(if raw < 0.0 { self.default_extent } else { raw })
     }
 
     /// Whether row `index` carries an explicit extent rather than inheriting
     /// [`Self::default_extent`], in `O(log N)`.
+    #[cfg(test)]
     #[inline]
-    pub fn is_explicit(&self, index: usize) -> bool {
+    pub(crate) fn is_explicit(&self, index: usize) -> bool {
         self.raw_extent_of(index).is_some_and(|raw| raw >= 0.0)
     }
 
@@ -277,13 +290,13 @@ impl RowExtentIndex {
     /// [`Self::set_default_extent`] changes. Negative or non-finite values clamp to `0.0`.
     /// Returns `true` when the resolved numeric extent changed (a default row set to
     /// `default_extent` is still pinned).
-    pub fn set_extent(&mut self, index: usize, extent: f64) -> bool {
+    pub(crate) fn set_extent(&mut self, index: usize, extent: f64) -> bool {
         self.set_raw(index, normalize_extent(extent))
     }
 
     /// Reverts row `index` to inherit [`Self::default_extent`] in `O(log N)`. Returns `true` when
     /// the resolved numeric extent changed.
-    pub fn clear_extent(&mut self, index: usize) -> bool {
+    pub(crate) fn clear_extent(&mut self, index: usize) -> bool {
         self.set_raw(index, DEFAULT_SENTINEL)
     }
 
@@ -336,7 +349,8 @@ impl RowExtentIndex {
     /// # Panics
     ///
     /// Panics if `range.start > range.end` or `range.end > self.len()`.
-    pub fn splice(&mut self, range: Range<usize>, replacement: impl IntoIterator<Item = Option<f64>>) {
+    #[cfg(test)]
+    pub(crate) fn splice(&mut self, range: Range<usize>, replacement: impl IntoIterator<Item = Option<f64>>) {
         let mut runs = Vec::new();
         for ext in replacement {
             push_coalesced(&mut runs, Run::from_opt(1, ext));
@@ -350,31 +364,35 @@ impl RowExtentIndex {
     /// # Panics
     ///
     /// Panics if `range.start > range.end` or `range.end > self.len()`.
-    pub fn splice_default(&mut self, range: Range<usize>, insert_count: usize) {
+    #[cfg(test)]
+    pub(crate) fn splice_default(&mut self, range: Range<usize>, insert_count: usize) {
         let runs = if insert_count == 0 { Vec::new() } else { vec![Run::default_run(insert_count)] };
         self.splice_coalesced(range, runs);
     }
 
     /// Appends `extents` at the end of the index in `O(log N + K)`.
-    pub fn append(&mut self, extents: impl IntoIterator<Item = Option<f64>>) {
+    #[cfg(test)]
+    pub(crate) fn append(&mut self, extents: impl IntoIterator<Item = Option<f64>>) {
         let end = self.len();
         self.splice(end..end, extents);
     }
 
     /// Appends `count` default-height rows at the end in `O(log N)` (`O(1)` while empty/uniform).
-    pub fn append_default(&mut self, count: usize) {
+    pub(crate) fn append_default(&mut self, count: usize) {
         if count == 0 { return; }
         let end = self.len();
         self.splice_coalesced(end..end, vec![Run::default_run(count)]);
     }
 
     /// Prepends `extents` at index `0` in `O(log N + K)`.
-    pub fn prepend(&mut self, extents: impl IntoIterator<Item = Option<f64>>) {
+    #[cfg(test)]
+    pub(crate) fn prepend(&mut self, extents: impl IntoIterator<Item = Option<f64>>) {
         self.splice(0..0, extents);
     }
 
     /// Prepends `count` default-height rows at index `0` in `O(log N)` (`O(1)` while empty/uniform).
-    pub fn prepend_default(&mut self, count: usize) {
+    #[cfg(test)]
+    pub(crate) fn prepend_default(&mut self, count: usize) {
         if count == 0 { return; }
         self.splice_coalesced(0..0, vec![Run::default_run(count)]);
     }
@@ -387,6 +405,9 @@ impl RowExtentIndex {
         );
         let (start, end) = (range.start, range.end);
         if start == end && new_runs.is_empty() { return; }
+        // Validate total length up front so overflow panics without mutating `self.root`.
+        let inserted = new_runs.iter().fold(0usize, |acc, r| checked_count_add(acc, r.count));
+        let _ = checked_count_add(len - (end - start), inserted);
         if start == 0 && end == len {
             self.root = root_from_coalesced(new_runs);
             return;
@@ -431,7 +452,7 @@ impl RowExtentIndex {
     fn try_extend_edge(&mut self, run: Run, back: bool) -> bool {
         match &mut self.root {
             Root::Empty => { self.root = Root::Single(run); true }
-            Root::Single(r) if r.same_extent(run) => { r.count += run.count; true }
+            Root::Single(r) if r.same_extent(run) => { r.count = checked_count_add(r.count, run.count); true }
             Root::Tree(n) => if back { extend_last_if_same(n, run) } else { extend_first_if_same(n, run) },
             Root::Single(_) => false,
         }
@@ -530,7 +551,7 @@ impl RowExtentIndex {
     /// Logical start offset (`f64`) of row `index` in `O(log N)`. For `index >= self.len()`,
     /// returns [`Self::total_extent`] (without a trailing gap after the last row).
     #[inline]
-    pub fn offset_of(&self, index: usize) -> f64 {
+    pub(crate) fn offset_of(&self, index: usize) -> f64 {
         let n = self.len();
         let k = index.min(n);
         if k == 0 {
@@ -545,7 +566,7 @@ impl RowExtentIndex {
     /// Logical end offset (`f64`) of the first `count` rows (trailing edge of row `count - 1`,
     /// excluding the gap after it), in `O(log N)`.
     #[inline]
-    pub fn row_end(&self, count: usize) -> f64 {
+    pub(crate) fn row_end(&self, count: usize) -> f64 {
         let k = count.min(self.len());
         if k == 0 { 0.0 } else { self.sum_extents(k) + ((k - 1) as f64) * self.gap }
     }
@@ -554,7 +575,8 @@ impl RowExtentIndex {
     /// row whose step end (`offset_of(index) + extent + gap`) exceeds `y` (clamped to `len - 1`),
     /// and `local_offset` is `(y - offset_of(index)).max(0.0)`. Returns `(0, 0.0)` when empty.
     #[inline]
-    pub fn index_at_offset(&self, y: f64) -> (usize, f64) {
+    #[cfg(test)]
+    pub(crate) fn index_at_offset(&self, y: f64) -> (usize, f64) {
         self.index_at_offset_with_pad(0.0, y)
     }
 
@@ -575,7 +597,8 @@ impl RowExtentIndex {
 
     /// Smallest row index `r in 0..=len` whose `row_end(r + 1)` exceeds `y`, in `O(log N)`.
     #[inline]
-    pub fn first_ending_after(&self, y: f64) -> usize {
+    #[cfg(test)]
+    pub(crate) fn first_ending_after(&self, y: f64) -> usize {
         self.first_ending_after_with_pad(0.0, y)
     }
 
@@ -586,7 +609,8 @@ impl RowExtentIndex {
 
     /// Smallest row index `r in 0..=len` whose `offset_of(r)` is `>= y`, in `O(log N)`.
     #[inline]
-    pub fn first_starting_at_or_after(&self, y: f64) -> usize {
+    #[cfg(test)]
+    pub(crate) fn first_starting_at_or_after(&self, y: f64) -> usize {
         self.first_starting_at_or_after_with_pad(0.0, y)
     }
 
@@ -596,7 +620,8 @@ impl RowExtentIndex {
     }
 
     /// Row index range intersecting `[camera_origin, camera_origin + viewport_extent)` in `O(log N)`.
-    pub fn visible_range(&self, camera_origin: f64, viewport_extent: f64) -> Range<usize> {
+    #[cfg(test)]
+    pub(crate) fn visible_range(&self, camera_origin: f64, viewport_extent: f64) -> Range<usize> {
         if self.is_empty() || !camera_origin.is_finite() || !viewport_extent.is_finite() {
             return 0..0;
         }
@@ -607,14 +632,16 @@ impl RowExtentIndex {
 
     /// Viewport-local start offset of row `index`, subtracting `camera_origin` in `f64` first.
     #[inline]
-    pub fn local_offset(&self, index: usize, camera_origin: f64) -> f32 {
+    #[cfg(test)]
+    pub(crate) fn local_offset(&self, index: usize, camera_origin: f64) -> f32 {
         (self.offset_of(index) - camera_origin) as f32
     }
 
     /// Viewport-local `(start, end)` bounds of row `index`, subtracting `camera_origin` in `f64`
     /// before casting to `f32`. Returns `None` if `index >= self.len()`.
     #[inline]
-    pub fn local_bounds(&self, index: usize, camera_origin: f64) -> Option<(f32, f32)> {
+    #[cfg(test)]
+    pub(crate) fn local_bounds(&self, index: usize, camera_origin: f64) -> Option<(f32, f32)> {
         let ext = self.extent_of(index)?;
         let start = self.offset_of(index);
         Some(((start - camera_origin) as f32, (start + ext - camera_origin) as f32))
@@ -663,17 +690,17 @@ impl ExtentBuilder {
     pub(super) fn push(&mut self, extent: Option<f64>) {
         if self.runs.is_empty() {
             match extent {
-                None => { self.len += 1; return; }
+                None => { self.len = checked_count_add(self.len, 1); return; }
                 Some(h) => {
                     if self.len > 0 { self.runs.push(Run::default_run(self.len)); }
                     self.runs.push(Run::fixed(1, h));
-                    self.len += 1;
+                    self.len = checked_count_add(self.len, 1);
                     return;
                 }
             }
         }
         push_coalesced(&mut self.runs, Run::from_opt(1, extent));
-        self.len += 1;
+        self.len = checked_count_add(self.len, 1);
     }
 
     #[inline]

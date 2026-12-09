@@ -18,6 +18,15 @@ pub(super) fn normalize_extent(v: f64) -> f64 {
     if !v.is_finite() || v <= 0.0 { 0.0 } else { v }
 }
 
+/// Checked addition for row counts so RLE runs and subtree summaries never wrap on 32-bit targets.
+#[inline]
+pub(super) fn checked_count_add(a: usize, b: usize) -> usize {
+    match a.checked_add(b) {
+        Some(total) => total,
+        None => panic!("RowExtentIndex row count overflow ({a} + {b})"),
+    }
+}
+
 /// Compact 16-byte run of consecutive rows sharing either the default extent or one explicit extent.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Run {
@@ -90,8 +99,8 @@ impl Summary {
     #[inline]
     pub(super) fn add(self, other: Self) -> Self {
         Self {
-            count: self.count + other.count,
-            default_count: self.default_count + other.default_count,
+            count: checked_count_add(self.count, other.count),
+            default_count: checked_count_add(self.default_count, other.default_count),
             custom_extent: self.custom_extent + other.custom_extent,
         }
     }
@@ -153,6 +162,7 @@ impl Node {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn run_count(&self) -> usize {
         match self {
             Self::Leaf { runs, .. } => runs.len(),
@@ -160,6 +170,7 @@ impl Node {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
             Self::Leaf { runs, .. } => runs.capacity() * std::mem::size_of::<Run>(),
@@ -243,7 +254,7 @@ pub(super) fn push_coalesced(runs: &mut Vec<Run>, run: Run) {
     if let Some(last) = runs.last_mut()
         && last.same_extent(run)
     {
-        last.count += run.count;
+        last.count = checked_count_add(last.count, run.count);
     } else {
         runs.push(run);
     }
@@ -312,7 +323,7 @@ pub(super) fn extend_last_if_same(node: &mut Node, run: Run) -> bool {
             if let Some(last) = runs.last_mut()
                 && last.same_extent(run)
             {
-                last.count += run.count;
+                last.count = checked_count_add(last.count, run.count);
                 *summary = sum_runs(runs);
                 true
             } else {
@@ -338,7 +349,7 @@ pub(super) fn extend_first_if_same(node: &mut Node, run: Run) -> bool {
             if let Some(first) = runs.first_mut()
                 && first.same_extent(run)
             {
-                first.count += run.count;
+                first.count = checked_count_add(first.count, run.count);
                 *summary = sum_runs(runs);
                 true
             } else {
@@ -421,6 +432,9 @@ pub(super) fn set_run_in_node(
             if runs.len() > MAX_LEAF {
                 let mid = runs.len() / 2;
                 let right_runs = runs.split_off(mid);
+                if runs.capacity() > MAX_LEAF {
+                    runs.shrink_to(MAX_LEAF);
+                }
                 *summary = sum_runs(runs);
                 return (orig.extent, Some(Node::leaf(right_runs)));
             }
@@ -439,6 +453,9 @@ pub(super) fn set_run_in_node(
                 if children.len() > MAX_INTERNAL {
                     let mid = children.len() / 2;
                     let right_children = children.split_off(mid);
+                    if children.capacity() > MAX_INTERNAL {
+                        children.shrink_to(MAX_INTERNAL);
+                    }
                     *summary = sum_children(children);
                     return (old_raw, Some(Node::internal(*height, right_children)));
                 }
@@ -518,7 +535,7 @@ fn merge_leaves(mut a_runs: Vec<Run>, b_runs: Vec<Run>) -> JoinPair {
         if let Some(last) = a_runs.last_mut()
             && last.same_extent(first)
         {
-            last.count += first.count;
+            last.count = checked_count_add(last.count, first.count);
         } else {
             a_runs.push(first);
         }
@@ -529,19 +546,16 @@ fn merge_leaves(mut a_runs: Vec<Run>, b_runs: Vec<Run>) -> JoinPair {
     } else {
         let mid = a_runs.len() / 2;
         let right = a_runs.split_off(mid);
+        if a_runs.capacity() > MAX_LEAF {
+            a_runs.shrink_to(MAX_LEAF);
+        }
         JoinPair::Two(Node::leaf(a_runs), Node::leaf(right))
     }
 }
 
 fn merge_internals(height: u8, mut a_kids: Vec<Node>, b_kids: Vec<Node>) -> JoinPair {
     a_kids.extend(b_kids);
-    if a_kids.len() <= MAX_INTERNAL {
-        JoinPair::One(Node::internal(height, a_kids))
-    } else {
-        let mid = a_kids.len() / 2;
-        let right = a_kids.split_off(mid);
-        JoinPair::Two(Node::internal(height, a_kids), Node::internal(height, right))
-    }
+    split_or_wrap(height, a_kids)
 }
 
 fn split_or_wrap(height: u8, mut children: Vec<Node>) -> JoinPair {
@@ -550,6 +564,9 @@ fn split_or_wrap(height: u8, mut children: Vec<Node>) -> JoinPair {
     } else {
         let mid = children.len() / 2;
         let right = children.split_off(mid);
+        if children.capacity() > MAX_INTERNAL {
+            children.shrink_to(MAX_INTERNAL);
+        }
         JoinPair::Two(Node::internal(height, children), Node::internal(height, right))
     }
 }

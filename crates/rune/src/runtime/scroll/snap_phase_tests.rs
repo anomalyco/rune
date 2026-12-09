@@ -509,7 +509,7 @@ fn snap_phase_does_not_ratchet_across_repeated_fractional_pinned_reflows() {
         // Mixed reflow (+20 pt) + real viewport shrink (+10 pt => drawn +30 pt) still absorbs only +20 pt.
         let h64 = f64::from(h);
         let before_drawn = grid(base_off + h, scale);
-        let p_before = sp.step(SnapEvent::Still { drawn: before_drawn, exact: base_off64 + h64 });
+        let p_before = sp.step(SnapEvent::Still { drawn: f64::from(before_drawn), exact: base_off64 + h64 });
         let after_drawn = grid(base_off + h + 30.0, scale);
         let p_mixed = sp.step(SnapEvent::Paint {
             commit_gen: commit_gen + 1, drawn: after_drawn, exact: base_off64 + h64 + 30.0, pinned: true,
