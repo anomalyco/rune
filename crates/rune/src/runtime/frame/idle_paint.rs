@@ -241,32 +241,58 @@ impl RuntimeCore {
         }
     }
 
-    /// Attempts to skip [`RuntimeCore::build`] during a quiet resting timer step
-    /// ([`crate::el::PassiveShapeMode::Hold`]) when every input to the paint pass is identical
-    /// to the last completed build.
+    /// Attempts to skip [`RuntimeCore::build`] either during a quiet resting timer step
+    /// ([`crate::el::PassiveShapeMode::Hold`]) when every input to the paint pass is unchanged, or
+    /// during a content-only same-size/same-format `Pixels` update where every shown atlas slot
+    /// refreshes in place without changing any emitted instances.
     pub(super) fn try_skip_idle_build(&mut self, motion_clean: bool) -> bool {
         if self.paint.is_snapshot()
-            || self.paint.passive_shape_mode != crate::el::PassiveShapeMode::Hold
-            || !self.paint.fast.frame_quiet
             || !motion_clean
             || !self.frame.queue.is_empty()
             || !self.scene.changed().is_empty()
-            || self.has_dirty_active_shape()
         {
             return false;
         }
         let Some(prev) = self.paint.fast.idle_stamp else {
             return false;
         };
-        if !self.idle_paint_eligible()
-            || self.text.has_pending_smoothing_change()
-            || !self.images.all_shown_current()
-        {
+        if !self.idle_paint_eligible() || self.text.has_pending_smoothing_change() {
+            return false;
+        }
+        let all_images_current = self.images.all_shown_current();
+        let idle_quiet = self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold
+            && self.paint.fast.frame_quiet
+            && !self.has_dirty_active_shape()
+            && all_images_current;
+        let pixels_in_place = !all_images_current
+            && self.paint.fast.frame_pixels_candidate
+            && !self.has_dirty_shape_for_mode();
+        if !idle_quiet && !pixels_in_place {
             return false;
         }
         let cur = self.compute_idle_paint_stamp();
         if cur != prev {
             return false;
+        }
+        if pixels_in_place {
+            let Some(updated) = self.images.try_refresh_shown_in_place() else {
+                return false;
+            };
+            for held in &mut self.paint.keep.images {
+                for &(id, generation) in &updated {
+                    held.refresh_generation(id, generation);
+                }
+            }
+            if let Some(after) = self.text.mask_cache_frame(false) {
+                self.schedule_wakes([after]);
+            }
+            self.paint.record_idle_skip_hits(self.tree.nodes.len());
+            self.motion.set_anim_sources(0);
+            #[cfg(test)]
+            {
+                self.paint.fast.pixels_build_skips += 1;
+            }
+            return true;
         }
         if let Some(after) = self.text.mask_cache_frame(false) {
             self.schedule_wakes([after]);
@@ -301,3 +327,6 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "idle_paint_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "pixels_fast_tests.rs"]
+mod pixels_fast_tests;

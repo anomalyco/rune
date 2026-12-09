@@ -293,8 +293,10 @@ impl timer_wake::FrameState {
         clock: f64,
         pending: bool,
     ) -> bool {
+        self.last_latch_mutated = false;
         if !self.live.latch_begin(pending, !self.live_subscriptions.is_empty()) { return false; }
         let mut active = false;
+        let mut mutated = false;
         let mut text_changed = false;
         let exiting_any = !scene.exiting().is_empty();
         for &i in live {
@@ -402,6 +404,7 @@ impl timer_wake::FrameState {
                     }
                 }
                 if node_text_changed {
+                    mutated = true;
                     node.epoch = crate::runtime::paint_keep::next_epoch();
                     if !node.is_secure() && scene.contains(node.id) {
                         text_changed = true;
@@ -419,6 +422,7 @@ impl timer_wake::FrameState {
             for bound in &mut cold.live {
                 let (op, active_now) = bound.read(&self.live_clock, clock);
                 active |= active_now;
+                mutated |= active_now || op.is_some();
                 let Some(op) = op else { continue };
                 let (enter, leave) = (bound.enter, bound.leave);
                 use crate::live::{LatchOp, LiveValue, Property};
@@ -616,6 +620,7 @@ impl timer_wake::FrameState {
         if text_changed {
             self.live_text_gen = self.live_text_gen.wrapping_add(1);
         }
+        self.last_latch_mutated = mutated || !self.live_text_reflows.is_empty();
         self.live.latch_end(active)
     }
 }

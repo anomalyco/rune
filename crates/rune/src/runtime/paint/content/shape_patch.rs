@@ -98,6 +98,9 @@ pub(in crate::runtime) struct PaintFastState {
     /// Set by `frame_step` right before `step_motion` when no commit, input, handler, scroll
     /// request, live wake, or spellcheck mark ran on this frame.
     pub(in crate::runtime) frame_quiet: bool,
+    /// Like `frame_quiet`, allowing a live wake that did not mutate any `Live` / `LiveText`
+    /// binding (such as a `Pixels` content update) to take the in-place refresh fast path.
+    pub(in crate::runtime) frame_pixels_candidate: bool,
     /// Set when window-level animated image playback resumes (`true -> false`) so the host paints
     /// once without rebuilding the view, re-anchoring clocks and re-arming image frame deadlines.
     pub(in crate::runtime) image_resume_pending: bool,
@@ -108,6 +111,8 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) last_repaint_spliced: bool,
     #[cfg(test)]
     pub(in crate::runtime) idle_build_skips: u64,
+    #[cfg(test)]
+    pub(in crate::runtime) pixels_build_skips: u64,
 }
 
 impl PaintFastState {

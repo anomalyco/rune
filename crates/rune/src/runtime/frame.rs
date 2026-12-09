@@ -573,6 +573,7 @@ impl RuntimeCore {
         if !self.tree.has_pixel_aspect && !self.text.async_fallbacks_ready() { live_woke |= self.take_live_wake(); }
         let live_pending = live_woke || self.live_pending();
         let live_animating = self.latch_live(live_pending);
+        let live_mutated = self.frame.last_latch_mutated;
         let live_size = self.apply_live_sizes(app);
         if live_size.needs_virtual_commit {
             self.commit_virtual_scroll(app, &Tx::default());
@@ -584,11 +585,15 @@ impl RuntimeCore {
         self.sync_app_drag_preview(app, self.commit.commits != commits0);
         let dt = if self.fit_frame_holds() { 0.0 } else { dt };
         let instant_scroll = tx.commit.snaps() || self.settled;
-        self.paint.fast.frame_quiet = !ran && !handler_ran && !pointer_hover && !drag_cancelled
-            && !ran_layout && !read_moved && !spell_marked && !live_woke && !live_pending
-            && !live_animating && !live_size.relaid_out && !self.settled && self.commit.commits == commits0;
+        let frame_no_commit = !ran && !handler_ran && !pointer_hover && !drag_cancelled
+            && !ran_layout && !read_moved && !spell_marked
+            && !live_animating && !live_size.relaid_out && !live_size.layout_reads_moved
+            && !self.settled && self.commit.commits == commits0;
+        self.paint.fast.frame_quiet = frame_no_commit && !live_woke && !live_pending;
+        self.paint.fast.frame_pixels_candidate = frame_no_commit && !live_mutated;
         let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating || live_size.layout_reads_moved;
         self.paint.fast.frame_quiet = false;
+        self.paint.fast.frame_pixels_candidate = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);
         }

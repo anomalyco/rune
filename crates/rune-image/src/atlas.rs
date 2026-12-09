@@ -12,6 +12,7 @@ use crate::slots::{Slot, Slots};
 mod upload;
 
 pub use crate::shelf::ImagePage;
+pub use upload::{DirtyAtlasRect, DirtyImages};
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
 /// Maximum retained atlas pages when evicting unshown slots across frames.
@@ -365,29 +366,21 @@ impl ImageAtlas {
             { self.copies += 1; }
             let partial = dirty_rects.filter(|_| level == 0 && shown == 0 && prev_gen != 0);
             let page = &mut self.pages[slot.page];
+            let slot_rect = [slot.x, slot.y, slot.w, slot.h];
             if !page.data.is_empty() {
                 if let Some(rects) = partial {
-                    for r in rects {
-                        page.copy_subrect_cpu(slot.x, slot.y, w, r, bytes, &mut on_copy_row);
-                    }
+                    for r in rects { page.copy_subrect_cpu(slot_rect, r, bytes, &mut on_copy_row); }
                 } else {
-                    page.copy_subrect_cpu(slot.x, slot.y, w, [0, 0, w, h], bytes, &mut on_copy_row);
+                    page.copy_subrect_cpu(slot_rect, [0, 0, w, h], bytes, &mut on_copy_row);
                 }
             } else if let Some(rects) = partial {
                 for r in rects {
                     let [rx, ry, rw, rh] = r;
                     let patch = crate::pixels::extract_subrect(bytes, w, r);
                     page.queue_pending(crate::shelf::PendingWrite {
-                        x: slot.x + rx,
-                        y: slot.y + ry,
-                        w: rw,
-                        h: rh,
-                        slot_x: slot.x,
-                        slot_y: slot.y,
-                        slot_w: slot.w,
-                        level: 0,
-                        frame: 0,
-                        data: crate::shelf::PendingData::Patch(patch),
+                        x: slot.x + rx, y: slot.y + ry, w: rw, h: rh,
+                        slot_x: slot.x, slot_y: slot.y, slot_w: slot.w, slot_h: slot.h,
+                        level: 0, frame: 0, data: crate::shelf::PendingData::Patch(patch),
                     });
                     page.mark_dirty_rows(slot.y + ry, slot.y + ry + rh);
                 }
@@ -403,16 +396,9 @@ impl ImageAtlas {
                     crate::shelf::PendingData::Frame(data)
                 };
                 page.queue_pending(crate::shelf::PendingWrite {
-                    x: slot.x,
-                    y: slot.y,
-                    w,
-                    h,
-                    slot_x: slot.x,
-                    slot_y: slot.y,
-                    slot_w: slot.w,
-                    level,
-                    frame: shown,
-                    data: pending_data,
+                    x: slot.x, y: slot.y, w, h,
+                    slot_x: slot.x, slot_y: slot.y, slot_w: slot.w, slot_h: slot.h,
+                    level, frame: shown, data: pending_data,
                 });
                 page.mark_dirty_rows(slot.y, slot.y + h);
             }

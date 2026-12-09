@@ -289,8 +289,13 @@ impl Renderer {
             self.uploads.lost.1 = staging.lost();
             images.invalidate();
         }
-        let mut dropped_or_replaced = self.images.len() > images.pages.len()
-            && self.images[images.pages.len()..].iter().any(Option::is_some);
+        let mut dropped_or_replaced = false;
+        for index in images.pages.len()..self.images.len() {
+            if self.images[index].is_some() {
+                self.layers.invalidate_caches_for_image_page(index);
+                dropped_or_replaced = true;
+            }
+        }
         self.images.resize_with(images.pages.len(), || None);
         self.layers.resize_image_versions(images.pages.len());
         for index in 0..images.pages.len() {
@@ -303,6 +308,7 @@ impl Renderer {
             if !active || width.max(height) > self.max_texture_dim {
                 if self.images[index].take().is_some() {
                     self.layers.clear_image_version(index);
+                    self.layers.invalidate_caches_for_image_page(index);
                     dropped_or_replaced = true;
                 }
                 images.clear_page_uploads(index);
@@ -317,9 +323,14 @@ impl Renderer {
                 self.layers.bump_image_version(index);
             }
             let texture = &self.images[index].as_ref().unwrap().0;
+            let mut uploaded = false;
             images.drain_page_uploads(index, recreated, |x, y, w, h, bytes| {
+                uploaded = true;
                 staging.write_texture_rect(texture, x, y, w, h, bytes);
             });
+            if recreated || uploaded {
+                self.layers.invalidate_caches_for_image_page(index);
+            }
         }
         if !retain_cpu { images.release_cpu_pages(); }
         if dropped_or_replaced { self.layers.prune_stale_image_bindings(); }

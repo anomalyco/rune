@@ -293,6 +293,8 @@ pub(super) struct Target {
     needed_images: Vec<usize>,
     /// Deduplicated secondary glyph page indices drawn directly into this target in the current frame.
     needed_glyphs: Vec<usize>,
+    /// Deduplicated image page indices baked into this target's cached raster (`cache.is_some()`).
+    cached_images: Vec<usize>,
     blur: Option<layer_blur::Scratch>,
     shader: Option<element_shader::Scratch>,
     /// The node and signature of the cached content, if this target is kept.
@@ -627,7 +629,7 @@ impl Renderer {
         Target { texture, view, projection,
             identity: self.layers.allocations, composite_parent: None,
             quad: Self::instance_buffer(device, 1), base, composite, images: Vec::new(), glyphs: Vec::new(),
-            bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(),
+            bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(),
             blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
             #[cfg(test)]

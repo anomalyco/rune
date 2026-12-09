@@ -19,7 +19,10 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use crate::pixels::DirtyAtlasRect;
 use crate::render::{INSTANCE_WORDS, Instance, Kind};
+
+mod images;
 
 /// Above this share of the window, a frame draws all of it.
 const MOST: f32 = 0.6;
@@ -101,6 +104,15 @@ pub(crate) enum Plan {
     Part { draw: Vec<[u32; 4]>, present: Vec<[i32; 4]> },
 }
 
+/// Outcome of [`Damage::plan_with_images`]: the damage [`Plan`] plus the smallest `KIND_IMAGE`
+/// instance index whose atlas texels updated in place, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct ImagePlan {
+    pub(crate) plan: Plan,
+    pub(crate) first_dirty_image: Option<usize>,
+}
+
 impl Damage {
     /// Whether a loop-only frame (`Renderer::arm_loop` / `Renderer::arm_cycle`) may patch only
     /// `patched` instead of going through `plan`: the swap chain, size and clear colour still
@@ -169,6 +181,25 @@ impl Damage {
         self.plan_with(prev, instances, size, clear, swap, atlas, in_place, whole_frames())
     }
 
+    /// Like [`Self::plan`], also incorporating in-place `DirtyAtlasRect` updates so same-slot
+    /// `Pixels` updates damage only the affected `KIND_IMAGE` rects (or sub-rects) instead of
+    /// redrawing the whole window.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn plan_with_images(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        in_place: bool,
+        dirty_images: &[DirtyAtlasRect],
+    ) -> ImagePlan {
+        self.plan_with_images_and_whole(prev, instances, size, clear, swap, atlas, in_place, whole_frames(), dirty_images)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_with(
         &mut self,
@@ -181,9 +212,25 @@ impl Damage {
         in_place: bool,
         whole_frames: bool,
     ) -> Plan {
+        self.plan_with_images_and_whole(prev, instances, size, clear, swap, atlas, in_place, whole_frames, &[]).plan
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_with_images_and_whole(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        in_place: bool,
+        whole_frames: bool,
+        dirty_images: &[DirtyAtlasRect],
+    ) -> ImagePlan {
         if size.0 == 0 || size.1 == 0 {
             self.shape = None;
-            return Plan::All("empty");
+            return ImagePlan { plan: Plan::All("empty"), first_dirty_image: None };
         }
         let shape = Shape { size, clear, swap, atlas_resets: atlas.resets };
         let prev_shape = self.shape;
@@ -191,6 +238,7 @@ impl Damage {
         // Pending GPU fills with no new rasterizations mean existing glyph slots were queued for
         // refill (e.g. `rows_uploaded` or `refill_gpu_masks`) while their instance bytes stay put.
         let glyph_refill = atlas.pending_fills && atlas.rasterized == prev_rasterized;
+        let mut first_dirty_image = None;
         let (now, why) = match (
             in_place && !whole_frames,
             crate::render::supports_clear(clear),
@@ -206,14 +254,26 @@ impl Damage {
             (_, _, _, _, false, _) => (Area::All, "glyph atlas fill"),
             (_, _, _, _, _, None) => (Area::All, "no previous frame"),
             (_, _, _, _, _, Some(last)) => {
-                let (now, why, seen) = classify_changed(last, instances, size, atlas, prev_rasterized, &mut self.scratch);
+                let (now, why, mut seen) = classify_changed(last, instances, size, atlas, prev_rasterized, &mut self.scratch);
+                let (now, why) = if let Area::Rects(existing) = now && !dirty_images.is_empty() {
+                    match images::collect_image_damage(instances, dirty_images, size, &mut self.scratch.clip_stack) {
+                        images::ImageDamage::Whole => { seen = None; (Area::All, "image") }
+                        images::ImageDamage::None => (Area::Rects(existing), why),
+                        images::ImageDamage::Rects { rects, first_idx } => {
+                            first_dirty_image = Some(first_idx);
+                            images::merge_image_rects(existing, rects, size, &mut seen)
+                        }
+                    }
+                } else {
+                    (now, why)
+                };
                 self.seen = seen;
                 (now, why)
             }
         };
         self.shape = Some(shape);
         self.atlas_rasterized = atlas.rasterized;
-        match now {
+        let plan = match now {
             Area::All | Area::Many => Plan::All(why),
             // Nothing changed: one pixel keeps the present, which DWM/Wayland composes again as is.
             Area::Rects(r) if r.is_empty() => Plan::Part { draw: vec![[0, 0, 1, 1]], present: vec![[0, 0, 1, 1]] },
@@ -221,7 +281,8 @@ impl Damage {
                 draw: r.iter().map(|r| [r[0], r[1], r[2] - r[0], r[3] - r[1]]).collect(),
                 present: r.iter().map(|r| r.map(|v| v as i32)).collect(),
             },
-        }
+        };
+        ImagePlan { plan, first_dirty_image }
     }
 
     /// A new swap chain: the next frame draws whole.

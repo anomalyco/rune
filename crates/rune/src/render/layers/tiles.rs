@@ -420,6 +420,35 @@ impl TiledLayers {
         self.active.iter().any(|al| al.tiles.iter().any(|t| t.needs_render))
     }
 
+    /// Evicts any active or retained tile whose cached raster sampled image atlas `page`,
+    /// recycling its GPU texture into `spare`.
+    pub(super) fn invalidate_for_image_page(&mut self, page: usize, spare: &mut Vec<Target>) {
+        let mut i = 0;
+        while i < self.retained.len() {
+            if self.retained[i].target.cached_images.contains(&page) {
+                let mut rt = self.retained.swap_remove(i);
+                rt.target.cache = None;
+                rt.target.clear_page_bindings();
+                spare.push(rt.target);
+            } else {
+                i += 1;
+            }
+        }
+        for al in &mut self.active {
+            let mut j = 0;
+            while j < al.tiles.len() {
+                if al.tiles[j].target.cached_images.contains(&page) {
+                    let mut tile = al.tiles.swap_remove(j);
+                    tile.target.cache = None;
+                    tile.target.clear_page_bindings();
+                    spare.push(tile.target);
+                } else {
+                    j += 1;
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn all_targets(&self) -> impl Iterator<Item = &Target> {
         self.active

@@ -1,8 +1,61 @@
 //! Backing-mode switching, dirty-rect upload draining, and CPU page readback for [`ImageAtlas`].
 
-use super::{Backing, ImageAtlas, ImagePage};
+use std::sync::atomic::Ordering;
+
+use super::{Backing, Held, ImageAtlas, ImagePage};
 use crate::pixels::FrameData;
 use crate::slots::Slot;
+
+/// Modified atlas-texel rectangle `[x, y, w, h]` on an [`ImagePage`] alongside its owning slot
+/// `[x, y, w, h]`, used to localize partial damage to the affected `KIND_IMAGE` instances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtyAtlasRect {
+    pub page: usize,
+    pub rect: [u32; 4],
+    pub slot: [u32; 4],
+}
+
+/// Summary of dirty image atlas writes pending GPU upload, used by partial-damage planning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirtyImages {
+    /// No image page has pending dirty texels.
+    None,
+    /// Only these bounded atlas-texel rectangles were updated in place since the last upload.
+    Rects(Vec<DirtyAtlasRect>),
+    /// At least one page requires a full-page upload or overflowed the dirty-rect bound.
+    Whole,
+}
+
+impl DirtyImages {
+    #[inline]
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub fn is_whole(&self) -> bool {
+        matches!(self, Self::Whole)
+    }
+
+    #[inline]
+    pub fn as_rects(&self) -> &[DirtyAtlasRect] {
+        match self {
+            Self::Rects(rects) => rects.as_slice(),
+            Self::None | Self::Whole => &[],
+        }
+    }
+}
+
+impl Held {
+    /// Advances this token's recorded generation after an in-place same-slot level-0 refresh so
+    /// subsequent `PaintKeep` passes continue to hit cleanly.
+    #[doc(hidden)]
+    pub fn refresh_generation(&mut self, id: u64, generation: u64) {
+        if self.id == id && self.level == 0 {
+            self.generation = generation;
+        }
+    }
+}
 
 impl ImageAtlas {
     /// Current page-backing mode (`Backing::Cpu` or `Backing::Gpu`).
@@ -46,12 +99,139 @@ impl ImageAtlas {
         self.pages.iter().map(ImagePage::cpu_bytes).sum()
     }
 
+    /// Summarizes dirty image atlas writes pending upload for partial-damage planning.
+    #[doc(hidden)]
+    pub fn dirty_images(&self) -> DirtyImages {
+        let mut rects: Option<Vec<DirtyAtlasRect>> = None;
+        for (page_idx, page) in self.pages.iter().enumerate() {
+            if page.dirty.is_none() {
+                continue;
+            }
+            if !page.is_active() || page.full_upload || page.dirty_overflow || page.dirty_rects.is_empty() {
+                return DirtyImages::Whole;
+            }
+            let out = rects.get_or_insert_with(Vec::new);
+            for &(rect, slot) in &page.dirty_rects {
+                out.push(DirtyAtlasRect { page: page_idx, rect, slot });
+            }
+        }
+        match rects {
+            Some(v) if !v.is_empty() => DirtyImages::Rects(v),
+            _ => DirtyImages::None,
+        }
+    }
+
+    /// Refreshes every changed shown static-RGBA slot in place when all shown slots keep their
+    /// existing atlas placement, dimensions, straight-RGBA storage, and colour gamut.
+    ///
+    /// Returns `Some(updated)` containing `(pixels_id, new_generation)` for each refreshed slot,
+    /// or `None` without mutating any slot or page when a full `build()` pass is required.
+    #[doc(hidden)]
+    pub fn try_refresh_shown_in_place(&mut self) -> Option<Vec<(u64, u64)>> {
+        if !self.deferred_this_frame.is_empty() || !self.deferred_prev_frame.is_empty() {
+            return None;
+        }
+        let limit = super::max_side();
+        let mut pending: Vec<(crate::slots::SlotKey, u64, FrameData, Option<Vec<[u32; 4]>>)> = Vec::new();
+        for (&key @ (id, level), slot) in self.slots.iter() {
+            if !slot.shown {
+                continue;
+            }
+            if slot.frame != 0
+                || slot.relocate
+                || slot.w == 0
+                || slot.h == 0
+                || slot.w > limit
+                || slot.h > limit
+                || self.starts.contains_key(&id)
+                || !self.pages.get(slot.page).is_some_and(ImagePage::is_active)
+            {
+                return None;
+            }
+            let inner = slot.live.upgrade()?;
+            let gen_now = inner.generation.load(Ordering::Acquire);
+            if gen_now == slot.generation {
+                continue;
+            }
+            if !slot.static_rgba || level != 0 || slot.generation == 0 {
+                return None;
+            }
+            let (generation, data, dirty_rects) = {
+                let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+                if frame.width != slot.w || frame.height != slot.h {
+                    return None;
+                }
+                let same_format = matches!(
+                    &frame.data,
+                    FrameData::Rgba(_, g) | FrameData::SharedRgba(_, g) if *g == slot.gamut
+                );
+                if !same_format || frame.data.slice(0, 0, slot.w, slot.h).is_none() {
+                    return None;
+                }
+                let dirty_rects = match &frame.data {
+                    FrameData::Rgba(..) if slot.generation != frame.generation => {
+                        frame.dirty.rects_since(slot.generation, frame.width, frame.height)
+                    }
+                    _ => None,
+                };
+                (frame.generation, frame.data.clone(), dirty_rects)
+            };
+            pending.push((key, generation, data, dirty_rects));
+        }
+        let mut updated = Vec::with_capacity(pending.len());
+        for (key @ (id, _), generation, data, dirty_rects) in pending {
+            let Some(slot) = self.slots.get_mut(&key) else { continue };
+            let Some(page) = self.pages.get_mut(slot.page) else { continue };
+            let (sx, sy, sw, sh) = (slot.x, slot.y, slot.w, slot.h);
+            let slot_rect = [sx, sy, sw, sh];
+            slot.generation = generation;
+            slot.last_frame = self.frame;
+            #[cfg(debug_assertions)]
+            {
+                self.copies += 1;
+            }
+            if !page.data.is_empty() {
+                let Some(bytes) = data.slice(0, 0, sw, sh) else { continue };
+                if let Some(rects) = dirty_rects {
+                    for r in rects {
+                        page.copy_subrect_cpu(slot_rect, r, bytes, |_| {});
+                    }
+                } else {
+                    page.copy_subrect_cpu(slot_rect, [0, 0, sw, sh], bytes, |_| {});
+                }
+            } else if let Some(rects) = dirty_rects {
+                let Some(bytes) = data.slice(0, 0, sw, sh) else { continue };
+                for r in rects {
+                    let [rx, ry, rw, rh] = r;
+                    let patch = crate::pixels::extract_subrect(bytes, sw, r);
+                    page.queue_pending(crate::shelf::PendingWrite {
+                        x: sx + rx, y: sy + ry, w: rw, h: rh,
+                        slot_x: sx, slot_y: sy, slot_w: sw, slot_h: sh,
+                        level: 0, frame: 0, data: crate::shelf::PendingData::Patch(patch),
+                    });
+                    page.mark_dirty_rows(sy + ry, sy + ry + rh);
+                }
+            } else {
+                page.queue_pending(crate::shelf::PendingWrite {
+                    x: sx, y: sy, w: sw, h: sh,
+                    slot_x: sx, slot_y: sy, slot_w: sw, slot_h: sh,
+                    level: 0, frame: 0, data: crate::shelf::PendingData::Frame(data),
+                });
+                page.mark_dirty_rows(sy, sy + sh);
+            }
+            updated.push((id, generation));
+        }
+        Some(updated)
+    }
+
     /// Clears pending upload state on an inactive or oversized page.
     pub fn clear_page_uploads(&mut self, index: usize) {
         if let Some(page) = self.pages.get_mut(index) {
             page.dirty = None;
             page.full_upload = false;
             page.pending.clear();
+            page.dirty_rects.clear();
+            page.dirty_overflow = false;
         }
     }
 
@@ -71,6 +251,8 @@ impl ImageAtlas {
             page.dirty = None;
             page.full_upload = false;
             page.pending.clear();
+            page.dirty_rects.clear();
+            page.dirty_overflow = false;
             return;
         }
         let (page_w, page_h) = (page.width, page.height);
@@ -83,6 +265,8 @@ impl ImageAtlas {
             };
             page.full_upload = false;
             page.pending.clear();
+            page.dirty_rects.clear();
+            page.dirty_overflow = false;
             if let Some((y0, y1)) = rows {
                 let row_bytes = page_w as usize * 4;
                 let max_y = (page.data.len() / row_bytes.max(1)) as u32;
@@ -97,6 +281,8 @@ impl ImageAtlas {
         let pending = std::mem::take(&mut page.pending);
         page.full_upload = false;
         page.dirty = None;
+        page.dirty_rects.clear();
+        page.dirty_overflow = false;
         if need_full {
             for (&(_, level), slot) in self.slots.iter_mut() {
                 if slot.page != index || slot.x + slot.w > page_w || slot.y + slot.h > page_h {
@@ -250,6 +436,8 @@ impl ImageAtlas {
             if page.is_active() {
                 page.full_upload = true;
                 page.dirty = Some((0, page.height));
+                page.dirty_rects.clear();
+                page.dirty_overflow = false;
             }
         }
     }

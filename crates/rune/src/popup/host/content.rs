@@ -212,7 +212,8 @@ impl PopupContent {
         }
         let before = self.inner.paint_count();
         let _ = self.inner.frame(0.0);
-        let paint_changed = self.inner.paint_count() != before;
+        let paint_changed = self.inner.paint_count() != before
+            || self.inner.core_mut().images.pages.iter().any(|p| p.dirty.is_some());
         self.last_rect = Some(rect);
         self.last_scale = scale;
 
