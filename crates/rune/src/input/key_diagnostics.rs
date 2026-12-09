@@ -209,9 +209,15 @@ impl KeyDiagnostics {
     }
 
     pub(crate) fn rest(&mut self) {
-        crate::runtime::rest::shrink_vec(&mut self.duplicate_keys, 8);
+        fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
+            let cap = (v.len().saturating_mul(2)).max(floor);
+            if v.capacity() > cap {
+                v.shrink_to(cap);
+            }
+        }
+        shrink_vec(&mut self.duplicate_keys, 8);
         if let Some(warnings) = self.warnings.as_mut() {
-            crate::runtime::rest::shrink_vec(warnings, 8);
+            shrink_vec(warnings, 8);
         }
     }
 }
