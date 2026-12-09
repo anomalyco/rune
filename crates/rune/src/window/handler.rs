@@ -481,11 +481,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             if let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
                 && let winit::raw_window_handle::RawDisplayHandle::Wayland(wl) = display.as_raw()
             {
-                let ptr = wl.display.as_ptr() as usize;
-                crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
-                crate::platform::wayland::drop::mark_display_dead(ptr);
-                crate::platform::wayland::popup::wire::mark_display_dead(ptr);
-                crate::platform::wayland::serial::wire::mark_display_dead(ptr);
+                crate::platform::wayland::teardown::mark_display_dead(wl.display.as_ptr() as usize);
             }
             self.session_lock.mark_display_dead();
         }

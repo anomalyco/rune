@@ -95,4 +95,165 @@ mod wire_tests {
         assert!(started.elapsed() < Duration::from_millis(500));
         Ok(())
     }
+
+    #[test]
+    fn mark_display_dead_and_shutdown_globals_cover_transient_and_foreign() -> std::io::Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wayland_client::globals::{GlobalListContents, registry_queue_init};
+        use wayland_client::protocol::wl_compositor::WlCompositor;
+        use wayland_client::protocol::wl_registry::{self, WlRegistry};
+        use wayland_client::protocol::wl_surface::WlSurface;
+        use wayland_client::{Dispatch, Proxy, QueueHandle};
+        use winit::raw_window_handle::{RawWindowHandle, WaylandWindowHandle};
+
+        use super::super::{mark_display_dead, shutdown_globals};
+        use crate::platform::wayland::transient;
+        use crate::platform::wayland::wire_test_support::{
+            push_str, push_u32, send_done, send_msg, u32_at,
+        };
+        use crate::window::spec::TransientOutcome;
+
+        #[derive(Default)]
+        struct HostState;
+        impl Dispatch<WlRegistry, GlobalListContents> for HostState {
+            fn event(_: &mut Self, _: &WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl Dispatch<WlCompositor, ()> for HostState {
+            fn event(_: &mut Self, _: &WlCompositor, _: <WlCompositor as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+        impl Dispatch<WlSurface, ()> for HostState {
+            fn event(_: &mut Self, _: &WlSurface, _: <WlSurface as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+
+        fn spawn_compositor(mut server: UnixStream) -> (Arc<AtomicUsize>, thread::JoinHandle<()>) {
+            let destroys = Arc::new(AtomicUsize::new(0));
+            let destroys_bg = Arc::clone(&destroys);
+            let handle = thread::spawn(move || {
+                let mut registries = Vec::<u32>::new();
+                let mut importer_id = 0u32;
+                let mut exporter_id = 0u32;
+                let mut children = Vec::<u32>::new();
+                let mut header = [0u8; 8];
+                while server.read_exact(&mut header).is_ok() {
+                    let sender = u32_at(&header, 0);
+                    let word1 = u32_at(&header, 4);
+                    let (size, opcode) = ((word1 >> 16) as usize, (word1 & 0xffff) as u16);
+                    if size < 8 {
+                        break;
+                    }
+                    let mut payload = vec![0u8; size - 8];
+                    if server.read_exact(&mut payload).is_err() {
+                        break;
+                    }
+                    if sender == 1 && opcode == 1 && payload.len() >= 4 {
+                        let reg_id = u32_at(&payload, 0);
+                        registries.push(reg_id);
+                        for (name, iface, ver) in [
+                            (1u32, "wl_compositor", 6u32),
+                            (2, "zxdg_importer_v2", 1),
+                            (3, "zxdg_exporter_v2", 1),
+                        ] {
+                            let mut p = Vec::new();
+                            push_u32(&mut p, name);
+                            push_str(&mut p, iface);
+                            push_u32(&mut p, ver);
+                            send_msg(&mut server, reg_id, 0, &p).ok();
+                        }
+                    } else if sender == 1 && opcode == 0 && payload.len() >= 4 {
+                        send_done(&mut server, u32_at(&payload, 0), 0).ok();
+                    } else if registries.contains(&sender) && opcode == 0 && payload.len() >= 8 {
+                        let name = u32_at(&payload, 0);
+                        let off = 8 + ((u32_at(&payload, 4) as usize + 3) & !3) + 4;
+                        if payload.len() >= off + 4 {
+                            let bound = u32_at(&payload, off);
+                            if name == 2 {
+                                importer_id = bound;
+                            } else if name == 3 {
+                                exporter_id = bound;
+                            }
+                        }
+                    } else if (sender == importer_id && importer_id != 0)
+                        || (sender == exporter_id && exporter_id != 0)
+                    {
+                        if opcode == 0 {
+                            destroys_bg.fetch_add(1, Ordering::AcqRel);
+                        } else if opcode == 1 && payload.len() >= 4 {
+                            children.push(u32_at(&payload, 0));
+                        }
+                    } else if children.contains(&sender) && opcode == 0 {
+                        destroys_bg.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+            });
+            (destroys, handle)
+        }
+
+        shutdown_globals();
+        let (c1, s1) = UnixStream::pair()?;
+        let (c2, s2) = UnixStream::pair()?;
+        let (destroys1, t1) = spawn_compositor(s1);
+        let (destroys2, t2) = spawn_compositor(s2);
+        let (Ok(host1), Ok(host2)) = (Connection::from_socket(c1), Connection::from_socket(c2)) else {
+            return Ok(());
+        };
+        let (g1, q1) = registry_queue_init::<HostState>(&host1).expect("host1 globals");
+        let (g2, q2) = registry_queue_init::<HostState>(&host2).expect("host2 globals");
+        let comp1 = g1.bind::<WlCompositor, _, _>(&q1.handle(), 1..=6, ()).expect("comp1");
+        let comp2 = g2.bind::<WlCompositor, _, _>(&q2.handle(), 1..=6, ()).expect("comp2");
+        let surf1 = comp1.create_surface(&q1.handle(), ());
+        let surf2 = comp2.create_surface(&q2.handle(), ());
+        q1.flush().expect("flush 1");
+        q2.flush().expect("flush 2");
+
+        let ptr1 = host1.display().id().as_ptr() as usize;
+        let ptr2 = host2.display().id().as_ptr() as usize;
+        let disp1 = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+            NonNull::new(host1.display().id().as_ptr().cast()).expect("disp1"),
+        ));
+        let disp2 = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+            NonNull::new(host2.display().id().as_ptr().cast()).expect("disp2"),
+        ));
+        let win1 = RawWindowHandle::Wayland(WaylandWindowHandle::new(
+            NonNull::new(surf1.id().as_ptr().cast()).expect("surf1"),
+        ));
+        let win2 = RawWindowHandle::Wayland(WaylandWindowHandle::new(
+            NonNull::new(surf2.id().as_ptr().cast()).expect("surf2"),
+        ));
+
+        let (guard1, out1) = transient::wire::attach_raw(disp1, win1, None, transient::wire::RawParent::Foreign("h1"), false);
+        let (guard2, out2) = transient::wire::attach_raw(disp2, win2, None, transient::wire::RawParent::Foreign("h2"), false);
+        assert_eq!(out1, TransientOutcome::Applied);
+        assert_eq!(out2, TransientOutcome::Applied);
+        #[cfg(target_os = "linux")]
+        {
+            crate::platform::wayland::foreign::wire::window_focus_raw(disp1, win1, true);
+            assert!(crate::platform::wayland::foreign::wire::has_controller(ptr1));
+        }
+
+        // Only ptr1 is marked dead; ptr2 remains live until shutdown_globals tears it down cleanly.
+        mark_display_dead(ptr1);
+        assert!(transient::wire::is_display_dead(ptr1));
+        assert!(!transient::wire::is_display_dead(ptr2));
+        #[cfg(target_os = "linux")]
+        assert!(crate::platform::wayland::foreign::wire::is_display_dead(ptr1));
+
+        drop(guard2);
+        shutdown_globals();
+        assert!(!transient::wire::has_controller(ptr1));
+        assert!(!transient::wire::has_controller(ptr2));
+        #[cfg(target_os = "linux")]
+        assert!(!crate::platform::wayland::foreign::wire::has_controller(ptr1));
+        drop(guard1);
+
+        host1.roundtrip().expect("roundtrip 1");
+        host2.roundtrip().expect("roundtrip 2");
+        assert_eq!(destroys1.load(Ordering::Acquire), 0, "dead display must send zero destroys");
+        assert!(destroys2.load(Ordering::Acquire) >= 2, "live display must destroy imported + importer");
+
+        drop((surf1, comp1, g1, q1, host1, surf2, comp2, g2, q2, host2));
+        t1.join().unwrap();
+        t2.join().unwrap();
+        Ok(())
+    }
 }

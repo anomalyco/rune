@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
@@ -91,6 +92,7 @@ struct DisplayExporter {
     queue: EventQueue<QueueState>,
     state: QueueState,
     exporter: ZxdgExporterV2,
+    dead: Rc<Cell<bool>>,
 }
 
 impl DisplayExporter {
@@ -115,36 +117,71 @@ impl DisplayExporter {
             queue,
             state: QueueState::default(),
             exporter,
+            dead: Rc::new(Cell::new(false)),
         })))
     }
 
-    fn export_toplevel(&mut self, surface: &WlSurface) -> ZxdgExportedV2 {
+    fn is_dead(&self) -> bool {
+        self.dead.get() || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+    }
+
+    fn mark_dead(&self) {
+        self.dead.set(true);
+    }
+
+    fn export_toplevel(&mut self, surface: &WlSurface) -> Option<ZxdgExportedV2> {
+        if self.is_dead() {
+            self.mark_dead();
+            return None;
+        }
         let exported = self.exporter.export_toplevel(surface, &self.queue.handle(), ());
         self.state.handles.remove(&exported.id());
-        self.queue.flush().ok();
-        exported
+        if self.queue.flush().is_err()
+            && crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+        {
+            self.mark_dead();
+        }
+        Some(exported)
     }
 
     fn destroy_exported(&mut self, exported: ZxdgExportedV2, flush: bool) {
+        if self.is_dead() {
+            self.mark_dead();
+            return;
+        }
         let id = exported.id();
         self.state.handles.remove(&id);
         exported.destroy();
-        let _ = drain_queue(&mut self.queue, &mut self.state);
+        if !drain_queue(&mut self.queue, &mut self.state) {
+            self.mark_dead();
+            return;
+        }
         self.state.handles.remove(&id);
-        if flush {
-            self.queue.flush().ok();
+        if flush
+            && self.queue.flush().is_err()
+            && crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+        {
+            self.mark_dead();
         }
     }
 
     fn take_handle(&mut self, id: &ObjectId) -> Option<String> {
-        let _ = drain_queue(&mut self.queue, &mut self.state);
+        if self.is_dead() {
+            self.mark_dead();
+            return None;
+        }
+        if !drain_queue(&mut self.queue, &mut self.state) {
+            self.mark_dead();
+            return None;
+        }
         self.state.handles.remove(id)
     }
 }
 
 impl Drop for DisplayExporter {
     fn drop(&mut self) {
-        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+        if self.is_dead() {
+            self.mark_dead();
             crate::platform::wayland::forget_foreign_connection(&self.conn);
             return;
         }
@@ -163,6 +200,7 @@ impl Drop for DisplayExporter {
 struct Export {
     state: State,
     display_ptr: usize,
+    dead: Option<Rc<Cell<bool>>>,
     surface: Option<WlSurface>,
     exported: Option<ZxdgExportedV2>,
 }
@@ -171,7 +209,7 @@ impl Export {
     #[allow(unsafe_code)]
     fn new(display: WaylandDisplayHandle, handle: WaylandWindowHandle) -> Self {
         let display_ptr = display.display.as_ptr() as usize;
-        let surface = CONTROLLERS.with(|controllers| {
+        let bound = CONTROLLERS.with(|controllers| {
             let mut controllers = controllers.borrow_mut();
             if !controllers.contains_key(&display_ptr)
                 && let Some(slot) = DisplayExporter::open(display.display.as_ptr().cast())
@@ -181,17 +219,31 @@ impl Export {
             let Some(DisplaySlot::Live(controller)) = controllers.get(&display_ptr) else {
                 return None;
             };
+            if controller.is_dead() {
+                controller.mark_dead();
+                return None;
+            }
             // SAFETY: the pointer is the live `wl_surface` winit made for this window, and the
             // export is dropped when the window hides (or in `shutdown`), before the surface goes.
             let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) }.ok()?;
-            WlSurface::from_id(&controller.conn, id).ok()
+            let surface = WlSurface::from_id(&controller.conn, id).ok()?;
+            Some((surface, Rc::clone(&controller.dead)))
         });
+        let (surface, dead) = match bound {
+            Some((surface, dead)) => (Some(surface), Some(dead)),
+            None => (None, None),
+        };
         Self {
             state: State::default(),
             display_ptr,
+            dead,
             surface,
             exported: None,
         }
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead.as_ref().is_some_and(|dead| dead.get())
     }
 
     fn step(&mut self, event: Event) {
@@ -204,6 +256,10 @@ impl Export {
         if iter.peek().is_none() {
             return;
         }
+        if self.is_dead() {
+            self.exported = None;
+            return;
+        }
         CONTROLLERS.with(|controllers| {
             let mut controllers = controllers.borrow_mut();
             for effect in iter {
@@ -212,21 +268,21 @@ impl Export {
                         if let Some(prev) = self.exported.take() {
                             if let Some(DisplaySlot::Live(controller)) = controllers.get_mut(&self.display_ptr) {
                                 controller.destroy_exported(prev, false);
-                            } else {
+                            } else if !self.is_dead() {
                                 prev.destroy();
                             }
                         }
                         if let (Some(surface), Some(DisplaySlot::Live(controller))) =
                             (self.surface.as_ref(), controllers.get_mut(&self.display_ptr))
                         {
-                            self.exported = Some(controller.export_toplevel(surface));
+                            self.exported = controller.export_toplevel(surface);
                         }
                     }
                     Effect::Destroy => {
                         if let Some(exported) = self.exported.take() {
                             if let Some(DisplaySlot::Live(controller)) = controllers.get_mut(&self.display_ptr) {
                                 controller.destroy_exported(exported, true);
-                            } else {
+                            } else if !self.is_dead() {
                                 exported.destroy();
                             }
                         }
@@ -237,6 +293,9 @@ impl Export {
     }
 
     fn handle(&mut self) -> Option<String> {
+        if self.is_dead() {
+            return None;
+        }
         let incoming = self.exported.as_ref().and_then(|exported| {
             let id = exported.id();
             CONTROLLERS
@@ -250,6 +309,9 @@ impl Export {
                 .ok()
                 .flatten()
         });
+        if self.is_dead() {
+            return None;
+        }
         if let Some(handle) = incoming {
             self.step(Event::Handle(handle));
         }
@@ -260,24 +322,33 @@ impl Export {
 impl Drop for Export {
     fn drop(&mut self) {
         let Some(exported) = self.exported.take() else { return };
+        if self.is_dead() {
+            return;
+        }
         let mut remaining = Some(exported);
         CONTROLLERS
             .try_with(|controllers| {
-                let mut controllers = controllers.borrow_mut();
-                if let Some(DisplaySlot::Live(controller)) = controllers.get_mut(&self.display_ptr)
+                if let Ok(mut controllers) = controllers.try_borrow_mut()
+                    && let Some(DisplaySlot::Live(controller)) = controllers.get_mut(&self.display_ptr)
                     && let Some(exported) = remaining.take()
                 {
                     controller.destroy_exported(exported, false);
                 }
             })
             .ok();
-        if let Some(exported) = remaining {
+        if let Some(exported) = remaining
+            && !self.is_dead()
+        {
             exported.destroy();
         }
     }
 }
 
-fn window_focus_raw(display: RawDisplayHandle, window: RawWindowHandle, focused: bool) {
+pub(in crate::platform::wayland) fn window_focus_raw(
+    display: RawDisplayHandle,
+    window: RawWindowHandle,
+    focused: bool,
+) {
     let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(handle)) = (display, window)
     else {
         return;
@@ -329,18 +400,62 @@ pub(crate) fn parent() -> Option<String> {
     EXPORTS.try_with(|exports| exports.borrow_mut().get_mut(&key).and_then(Export::handle)).ok().flatten()
 }
 
+/// Marks the shared exporter for `display_ptr` dead so `Drop` and active exports skip
+/// `libwayland-client` teardown after a fatal display error or once winit has closed `wl_display`.
+#[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
+pub(crate) fn mark_display_dead(display_ptr: usize) {
+    CONTROLLERS
+        .try_with(|controllers| {
+            if let Ok(controllers) = controllers.try_borrow()
+                && let Some(DisplaySlot::Live(controller)) = controllers.get(&display_ptr)
+            {
+                controller.mark_dead();
+            }
+        })
+        .ok();
+}
+
 /// Drops every export and shared exporter strictly before winit closes `wl_display`.
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
 pub(crate) fn shutdown() {
     FOCUSED.try_with(|f| f.set(None)).ok();
     let exports = EXPORTS
-        .try_with(|exports| std::mem::take(&mut *exports.borrow_mut()))
+        .try_with(|exports| {
+            exports
+                .try_borrow_mut()
+                .map(|mut map| std::mem::take(&mut *map))
+                .unwrap_or_default()
+        })
         .unwrap_or_default();
     drop(exports);
     let controllers = CONTROLLERS
-        .try_with(|controllers| std::mem::take(&mut *controllers.borrow_mut()))
+        .try_with(|controllers| {
+            controllers
+                .try_borrow_mut()
+                .map(|mut map| std::mem::take(&mut *map))
+                .unwrap_or_default()
+        })
         .unwrap_or_default();
     drop(controllers);
+}
+
+#[cfg(test)]
+pub(crate) fn has_controller(display_ptr: usize) -> bool {
+    CONTROLLERS
+        .try_with(|controllers| controllers.borrow().contains_key(&display_ptr))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+pub(crate) fn is_display_dead(display_ptr: usize) -> bool {
+    CONTROLLERS
+        .try_with(|controllers| {
+            matches!(
+                controllers.borrow().get(&display_ptr),
+                Some(DisplaySlot::Live(controller)) if controller.is_dead()
+            )
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -360,7 +475,7 @@ mod tests {
     use wayland_client::protocol::wl_surface::WlSurface;
     use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
-    use super::{parent, shutdown, window_focus_raw, window_hidden_raw};
+    use super::{CONTROLLERS, EXPORTS, has_controller, is_display_dead, mark_display_dead, parent, shutdown, window_focus_raw, window_hidden_raw};
     use crate::platform::wayland::wire_test_support::{
         host_read_once, push_str, push_u32, send_done, send_msg, u32_at,
     };
@@ -644,6 +759,126 @@ mod tests {
         drop(host_queue);
         drop(host);
         server_thread.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn mark_display_dead_skips_wire_destroys_disarms_ops_and_shutdown_clears_for_reentry() -> std::io::Result<()> {
+        shutdown();
+        let (client, server) = UnixStream::pair()?;
+        let mut server_tx = server.try_clone()?;
+        let MockCompositor { log, export_rx, op_rx, thread: server_thread } =
+            spawn_mock_compositor(server, true);
+
+        let host = Connection::from_socket(client).expect("socket connection");
+        let (host_globals, host_queue) = registry_queue_init::<HostState>(&host).expect("host globals");
+        let host_qh = host_queue.handle();
+        let compositor = host_globals.bind::<WlCompositor, _, _>(&host_qh, 1..=6, ()).expect("compositor");
+        let s1 = compositor.create_surface(&host_qh, ());
+        let s2 = compositor.create_surface(&host_qh, ());
+        host_queue.flush().expect("flush surfaces");
+
+        let display = display_handle(&host);
+        let display_ptr = host.display().id().as_ptr() as usize;
+        let w1 = window_handle(&s1);
+        let w2 = window_handle(&s2);
+
+        window_focus_raw(display, w1, true);
+        let (exp1, _) = export_rx.recv_timeout(Duration::from_secs(2)).expect("w1 export");
+        let mut h1 = Vec::new();
+        push_str(&mut h1, "handle-before-dead");
+        send_msg(&mut server_tx, exp1, 0, &h1)?;
+        host_read_once(&host);
+        assert_eq!(parent().as_deref(), Some("handle-before-dead"));
+        assert!(has_controller(display_ptr));
+        assert!(!is_display_dead(display_ptr));
+
+        mark_display_dead(display_ptr);
+        assert!(is_display_dead(display_ptr));
+        assert_eq!(parent(), None);
+
+        window_hidden_raw(w1);
+        window_focus_raw(display, w2, true);
+        shutdown();
+        assert!(!has_controller(display_ptr));
+        assert!(!is_display_dead(display_ptr));
+
+        host.roundtrip().expect("roundtrip after dead teardown");
+        assert!(export_rx.try_recv().is_err(), "dead display must not issue new export_toplevel");
+        assert!(log.lock().unwrap().ops.is_empty(), "dead display must skip destroy requests");
+
+        // Re-entering on the same display pointer after shutdown creates a fresh live exporter.
+        window_focus_raw(display, w2, true);
+        let (exp2, surf2) = export_rx.recv_timeout(Duration::from_secs(2)).expect("w2 re-export");
+        assert_eq!(surf2, s2.id().protocol_id());
+        assert!(has_controller(display_ptr));
+        assert!(!is_display_dead(display_ptr));
+        assert_eq!(log.lock().unwrap().exporter_binds, 2);
+
+        shutdown();
+        let new_exporter_id = log.lock().unwrap().exporter_id;
+        while op_rx.recv_timeout(Duration::from_secs(2)).expect("reentry destroy op")
+            != WireOp::DestroyExporter(new_exporter_id)
+        {}
+        assert!(log.lock().unwrap().ops.contains(&WireOp::DestroyExport(exp2)));
+
+        drop((s1, s2, compositor, host_globals, host_queue, host, server_tx));
+        server_thread.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn dead_export_drop_skips_destroy_when_controllers_clear_first_and_after_host_disconnect() -> std::io::Result<()> {
+        // 1. Reverse TLS teardown order: CONTROLLERS cleared before EXPORTS while socket is open.
+        shutdown();
+        let (client, server) = UnixStream::pair()?;
+        let MockCompositor { log, export_rx, thread: server_thread, .. } =
+            spawn_mock_compositor(server, true);
+        let host = Connection::from_socket(client).expect("socket connection");
+        let (host_globals, host_queue) = registry_queue_init::<HostState>(&host).expect("host globals");
+        let host_qh = host_queue.handle();
+        let compositor = host_globals.bind::<WlCompositor, _, _>(&host_qh, 1..=6, ()).expect("compositor");
+        let s1 = compositor.create_surface(&host_qh, ());
+        host_queue.flush().expect("flush surface");
+
+        let display = display_handle(&host);
+        let display_ptr = host.display().id().as_ptr() as usize;
+        window_focus_raw(display, window_handle(&s1), true);
+        let _ = export_rx.recv_timeout(Duration::from_secs(2)).expect("s1 export");
+
+        mark_display_dead(display_ptr);
+        CONTROLLERS.with(|controllers| controllers.borrow_mut().clear());
+        EXPORTS.with(|exports| exports.borrow_mut().clear());
+        host.roundtrip().expect("roundtrip after reverse clear");
+        assert!(log.lock().unwrap().ops.is_empty());
+        shutdown();
+        drop((s1, compositor, host_globals, host_queue, host));
+        server_thread.join().unwrap();
+
+        // 2. Clean wl_display_disconnect (last_error() stays None) before shutdown.
+        let (client2, server2) = UnixStream::pair()?;
+        let MockCompositor { export_rx: export_rx2, thread: server_thread2, .. } =
+            spawn_mock_compositor(server2, true);
+        let host2 = Connection::from_socket(client2).expect("socket connection 2");
+        let (host_globals2, host_queue2) = registry_queue_init::<HostState>(&host2).expect("host globals 2");
+        let host_qh2 = host_queue2.handle();
+        let compositor2 = host_globals2.bind::<WlCompositor, _, _>(&host_qh2, 1..=6, ()).expect("compositor 2");
+        let s2 = compositor2.create_surface(&host_qh2, ());
+        host_queue2.flush().expect("flush surface 2");
+
+        let display2 = display_handle(&host2);
+        let display_ptr2 = host2.display().id().as_ptr() as usize;
+        window_focus_raw(display2, window_handle(&s2), true);
+        let _ = export_rx2.recv_timeout(Duration::from_secs(2)).expect("s2 export");
+        assert!(host2.backend().last_error().is_none());
+
+        mark_display_dead(display_ptr2);
+        drop((s2, compositor2, host_globals2, host_queue2, host2));
+        server_thread2.join().unwrap();
+
+        shutdown();
+        assert!(!has_controller(display_ptr2));
+        assert_eq!(parent(), None);
         Ok(())
     }
 }

@@ -8,6 +8,8 @@ use std::ffi::c_void;
 use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -137,6 +139,7 @@ struct DisplayTransient {
     state: QueueState,
     importer: Option<ZxdgImporterV2>,
     wm_dialog: Option<XdgWmDialogV1>,
+    dead: Arc<AtomicBool>,
 }
 
 impl DisplayTransient {
@@ -167,7 +170,17 @@ impl DisplayTransient {
             state,
             importer,
             wm_dialog,
+            dead: Arc::new(AtomicBool::new(false)),
         }))
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+    }
+
+    fn mark_dead(&self) {
+        self.dead.store(true, Ordering::Release);
     }
 
     #[allow(unsafe_code)]
@@ -188,7 +201,8 @@ impl DisplayTransient {
 
     #[allow(unsafe_code)]
     fn sync_roundtrip(&mut self, timeout: Duration) -> SyncResult {
-        if self.conn.backend().last_error().is_some() {
+        if self.is_dead() {
+            self.mark_dead();
             return SyncResult::Failed;
         }
         let callback = self.conn.display().sync(&self.queue.handle(), ());
@@ -252,23 +266,45 @@ impl DisplayTransient {
         };
 
         if result != SyncResult::Done {
-            let _ = drain_queue(&mut self.queue, &mut self.state);
+            if self.is_dead() {
+                self.mark_dead();
+                return result;
+            }
+            if !drain_queue(&mut self.queue, &mut self.state) {
+                self.mark_dead();
+                return result;
+            }
             if !self.state.done_callbacks.remove(&cb_id) {
                 self.conn.backend().destroy_object(&cb_id).ok();
             }
-            let _ = drain_queue(&mut self.queue, &mut self.state);
-            self.queue.flush().ok();
+            if !drain_queue(&mut self.queue, &mut self.state) {
+                self.mark_dead();
+                return result;
+            }
+            if self.queue.flush().is_err()
+                && crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+            {
+                self.mark_dead();
+            }
         }
         result
     }
 
     fn set_modal(&mut self, child_toplevel: Option<NonNull<c_void>>) -> Option<XdgDialogV1> {
+        if self.is_dead() {
+            self.mark_dead();
+            return None;
+        }
         let wm_dialog = self.wm_dialog.as_ref()?;
         let toplevel_ptr = child_toplevel?;
         let toplevel = self.wrap_toplevel(toplevel_ptr)?;
         let dialog = wm_dialog.get_xdg_dialog(&toplevel, &self.queue.handle(), ());
         dialog.set_modal();
-        self.queue.flush().ok();
+        if self.queue.flush().is_err()
+            && crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+        {
+            self.mark_dead();
+        }
         Some(dialog)
     }
 
@@ -277,6 +313,10 @@ impl DisplayTransient {
         dialog: Option<XdgDialogV1>,
         imported: Option<ZxdgImportedV2>,
     ) {
+        if self.is_dead() {
+            self.mark_dead();
+            return;
+        }
         if let Some(dialog) = dialog {
             dialog.destroy();
         }
@@ -284,18 +324,27 @@ impl DisplayTransient {
             let id = imported.id();
             self.state.destroyed.remove(&id);
             imported.destroy();
-            let _ = drain_queue(&mut self.queue, &mut self.state);
+            if !drain_queue(&mut self.queue, &mut self.state) {
+                self.mark_dead();
+                return;
+            }
             self.state.destroyed.remove(&id);
-        } else {
-            let _ = drain_queue(&mut self.queue, &mut self.state);
+        } else if !drain_queue(&mut self.queue, &mut self.state) {
+            self.mark_dead();
+            return;
         }
-        self.queue.flush().ok();
+        if self.queue.flush().is_err()
+            && crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+        {
+            self.mark_dead();
+        }
     }
 }
 
 impl Drop for DisplayTransient {
     fn drop(&mut self) {
-        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+        if self.is_dead() {
+            self.mark_dead();
             crate::platform::wayland::forget_foreign_connection(&self.conn);
             return;
         }
@@ -321,6 +370,7 @@ impl Drop for DisplayTransient {
 /// `wl_surface` drop.
 pub(crate) struct TransientGuard {
     display_ptr: usize,
+    dead: Arc<AtomicBool>,
     dialog: Option<XdgDialogV1>,
     imported: Option<ZxdgImportedV2>,
 }
@@ -329,17 +379,21 @@ impl Drop for TransientGuard {
     fn drop(&mut self) {
         let mut dialog = self.dialog.take();
         let mut imported = self.imported.take();
-        if dialog.is_none() && imported.is_none() {
+        if (dialog.is_none() && imported.is_none()) || self.dead.load(Ordering::Acquire) {
             return;
         }
         CONTROLLERS
             .try_with(|controllers| {
-                let mut controllers = controllers.borrow_mut();
-                if let Some(DisplaySlot::Live(controller)) = controllers.get_mut(&self.display_ptr) {
+                if let Ok(mut controllers) = controllers.try_borrow_mut()
+                    && let Some(DisplaySlot::Live(controller)) = controllers.get_mut(&self.display_ptr)
+                {
                     controller.destroy_proxies(dialog.take(), imported.take());
                 }
             })
             .ok();
+        if self.dead.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(dialog) = dialog {
             dialog.destroy();
         }
@@ -349,12 +403,12 @@ impl Drop for TransientGuard {
     }
 }
 
-pub(super) enum RawParent<'a> {
+pub(in crate::platform::wayland) enum RawParent<'a> {
     Foreign(&'a str),
     Toplevel(NonNull<c_void>),
 }
 
-pub(super) fn attach_raw(
+pub(in crate::platform::wayland) fn attach_raw(
     display: RawDisplayHandle,
     child_window: RawWindowHandle,
     child_toplevel: Option<NonNull<c_void>>,
@@ -381,6 +435,10 @@ pub(super) fn attach_raw(
                 let DisplaySlot::Live(controller) = slot else {
                     return (None, TransientOutcome::Unsupported);
                 };
+                if controller.is_dead() {
+                    controller.mark_dead();
+                    return (None, TransientOutcome::Unsupported);
+                }
                 let Some(importer) = controller.importer.as_ref() else {
                     return (None, TransientOutcome::Unsupported);
                 };
@@ -406,6 +464,7 @@ pub(super) fn attach_raw(
                 (
                     Some(TransientGuard {
                         display_ptr,
+                        dead: Arc::clone(&controller.dead),
                         dialog,
                         imported: Some(imported),
                     }),
@@ -428,6 +487,10 @@ pub(super) fn attach_raw(
                 let DisplaySlot::Live(controller) = slot else {
                     return (None, TransientOutcome::Unsupported);
                 };
+                if controller.is_dead() {
+                    controller.mark_dead();
+                    return (None, TransientOutcome::Unsupported);
+                }
                 let (Some(child), Some(parent)) = (
                     controller.wrap_toplevel(child_toplevel_ptr),
                     controller.wrap_toplevel(parent_toplevel),
@@ -440,9 +503,14 @@ pub(super) fn attach_raw(
                 } else {
                     None
                 };
-                controller.queue.flush().ok();
+                if controller.queue.flush().is_err()
+                    && crate::platform::wayland::foreign_connection_is_dead(&controller.conn)
+                {
+                    controller.mark_dead();
+                }
                 let guard = dialog.map(|dialog| TransientGuard {
                     display_ptr,
+                    dead: Arc::clone(&controller.dead),
                     dialog: Some(dialog),
                     imported: None,
                 });
@@ -492,13 +560,52 @@ pub(crate) fn attach(
     }
 }
 
+/// Marks the cached transient controller for `display_ptr` dead so `Drop` and surviving
+/// [`TransientGuard`]s skip `libwayland-client` teardown after a fatal display error or once winit
+/// has closed `wl_display`.
+pub(crate) fn mark_display_dead(display_ptr: usize) {
+    CONTROLLERS
+        .try_with(|controllers| {
+            if let Ok(controllers) = controllers.try_borrow()
+                && let Some(DisplaySlot::Live(controller)) = controllers.get(&display_ptr)
+            {
+                controller.mark_dead();
+            }
+        })
+        .ok();
+}
+
 /// Drops every cached per-display `zxdg_importer_v2` / `xdg_wm_dialog_v1` controller strictly
 /// before winit closes `wl_display`.
 pub(crate) fn shutdown() {
     let controllers = CONTROLLERS
-        .try_with(|controllers| std::mem::take(&mut *controllers.borrow_mut()))
+        .try_with(|controllers| {
+            controllers
+                .try_borrow_mut()
+                .map(|mut map| std::mem::take(&mut *map))
+                .unwrap_or_default()
+        })
         .unwrap_or_default();
     drop(controllers);
+}
+
+#[cfg(test)]
+pub(crate) fn has_controller(display_ptr: usize) -> bool {
+    CONTROLLERS
+        .try_with(|controllers| controllers.borrow().contains_key(&display_ptr))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+pub(crate) fn is_display_dead(display_ptr: usize) -> bool {
+    CONTROLLERS
+        .try_with(|controllers| {
+            matches!(
+                controllers.borrow().get(&display_ptr),
+                Some(DisplaySlot::Live(controller)) if controller.is_dead()
+            )
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
