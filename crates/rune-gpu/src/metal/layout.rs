@@ -209,7 +209,6 @@ fn try_target(entry: &wgpu::BindGroupLayoutEntry, counts: &mut Counts) -> Result
             target.buffer = Some(counts.buffers);
             counts.buffers = next;
         }
-        ref other => return Err(super::unsupported_message(format_args!("binding {other:?}"))),
     }
     Ok(target)
 }

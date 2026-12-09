@@ -836,55 +836,55 @@ fn ray_query_validation_errors_and_oom_report_to_error_scopes_without_panicking(
         ..Default::default()
     }))
     .expect("base device");
-    no_rt.push_error_scope(ErrorFilter::Validation);
+    let scope = no_rt.push_error_scope(ErrorFilter::Validation);
     let inv_blas = no_rt.create_blas(
         &CreateBlasDescriptor { label: None, flags: AsFlags::empty(), update_mode: UpdateMode::Build },
         BlasGeometrySizeDescriptors::Triangles { descriptors: Vec::new() },
     );
     assert!(inv_blas.handle().is_none());
-    assert!(pollster::block_on(no_rt.pop_error_scope()).is_some());
+    assert!(pollster::block_on(scope.pop()).is_some());
 
-    no_rt.push_error_scope(ErrorFilter::Validation);
+    let scope = no_rt.push_error_scope(ErrorFilter::Validation);
     let _inv_tlas = no_rt.create_tlas(&CreateTlasDescriptor {
         label: None,
         max_instances: 1,
         flags: AsFlags::empty(),
         update_mode: UpdateMode::Build,
     });
-    assert!(pollster::block_on(no_rt.pop_error_scope()).is_some());
+    assert!(pollster::block_on(scope.pop()).is_some());
 
-    no_rt.push_error_scope(ErrorFilter::Validation);
+    let scope = no_rt.push_error_scope(ErrorFilter::Validation);
     let _inv_compacted = no_rt_q.compact_blas(&inv_blas);
-    assert!(pollster::block_on(no_rt.pop_error_scope()).is_some());
+    assert!(pollster::block_on(scope.pop()).is_some());
 
     // 2. Device WITH EXPERIMENTAL_RAY_QUERY reports Validation / OOM cleanly.
     let Some((device, queue)) = rt_device(&adapter) else { return };
 
-    device.push_error_scope(ErrorFilter::Validation);
+    let scope = device.push_error_scope(ErrorFilter::Validation);
     let _bad_tlas = device.create_tlas(&CreateTlasDescriptor {
         label: Some("bad_flag"),
         max_instances: 1,
         flags: AsFlags::USE_TRANSFORM,
         update_mode: UpdateMode::Build,
     });
-    assert!(pollster::block_on(device.pop_error_scope()).is_some());
+    assert!(pollster::block_on(scope.pop()).is_some());
 
     let unbuilt = device.create_blas(
         &CreateBlasDescriptor { label: Some("unbuilt"), flags: AsFlags::ALLOW_COMPACTION, update_mode: UpdateMode::Build },
         BlasGeometrySizeDescriptors::Triangles { descriptors: Vec::new() },
     );
-    device.push_error_scope(ErrorFilter::Validation);
+    let scope = device.push_error_scope(ErrorFilter::Validation);
     let got_err = Arc::new(AtomicBool::new(false));
     let got_err_cb = got_err.clone();
     unbuilt.prepare_compaction_async(move |r| {
         if r.is_err() { got_err_cb.store(true, Ordering::Release); }
     });
     assert!(got_err.load(Ordering::Acquire));
-    assert!(pollster::block_on(device.pop_error_scope()).is_some());
+    assert!(pollster::block_on(scope.pop()).is_some());
 
-    device.push_error_scope(ErrorFilter::Validation);
+    let scope = device.push_error_scope(ErrorFilter::Validation);
     let _bad_compact = queue.compact_blas(&unbuilt);
-    assert!(pollster::block_on(device.pop_error_scope()).is_some());
+    assert!(pollster::block_on(scope.pop()).is_some());
 
     let mut tlas = device.create_tlas(&CreateTlasDescriptor {
         label: Some("unbuilt_ref"),
@@ -894,19 +894,19 @@ fn ray_query_validation_errors_and_oom_report_to_error_scopes_without_panicking(
     });
     let identity: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     tlas[0] = Some(TlasInstance::new(&unbuilt, identity, 0, 0xFF));
-    device.push_error_scope(ErrorFilter::Validation);
+    let scope = device.push_error_scope(ErrorFilter::Validation);
     let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
     enc.build_acceleration_structures([], [&tlas]);
-    assert!(pollster::block_on(device.pop_error_scope()).is_some());
+    assert!(pollster::block_on(scope.pop()).is_some());
 
     // Fault-injected OOM on create_blas reports ErrorFilter::OutOfMemory without panicking.
     let md = device.as_custom::<MetalDevice>().expect("native MetalDevice");
     md.shared.set_faults(super::device::fault::ACCELERATION_STRUCTURE);
-    device.push_error_scope(ErrorFilter::OutOfMemory);
+    let scope = device.push_error_scope(ErrorFilter::OutOfMemory);
     let oom_blas = device.create_blas(
         &CreateBlasDescriptor { label: Some("oom"), flags: AsFlags::empty(), update_mode: UpdateMode::Build },
         BlasGeometrySizeDescriptors::Triangles { descriptors: Vec::new() },
     );
     assert!(oom_blas.handle().is_none());
-    assert!(pollster::block_on(device.pop_error_scope()).is_some());
+    assert!(pollster::block_on(scope.pop()).is_some());
 }
