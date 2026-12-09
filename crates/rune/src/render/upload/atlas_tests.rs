@@ -188,7 +188,9 @@ fn give_back_partial_frees_atlas_rect_scratch_and_recovers_on_next_upload() {
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     assert!(renderer.uploads.atlas_rect.capacity() > 0, "subsequent narrow upload reuses fresh scratch");
     renderer.submit_uploads();
-    assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "after give_back(false)");
+    if gpu.backend() != wgpu::Backend::Noop {
+        assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "after give_back(false)");
+    }
 }
 
 /// Hidden / covered rest (`give_back(true)`) frees `Uploads::atlas_rect` scratch memory, and a
@@ -221,7 +223,9 @@ fn give_back_all_frees_atlas_rect_scratch_and_recovers_on_next_upload() {
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     assert!(renderer.uploads.atlas_rect.capacity() > 0, "subsequent narrow upload reuses fresh scratch");
     renderer.submit_uploads();
-    assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "after give_back(true)");
+    if gpu.backend() != wgpu::Backend::Noop {
+        assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "after give_back(true)");
+    }
 }
 
 /// External / legacy callers writing `atlas.data` and `atlas.dirty` directly (without

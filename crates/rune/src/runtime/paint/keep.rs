@@ -192,37 +192,31 @@ impl PaintKeep {
     /// Debug builds: records a self-check mismatch, writes the diagnostic to stderr, and panics
     /// when strict mode is active. Cold path: healthy debug frames never call this, and release
     /// builds compile it out.
+    #[cfg(debug_assertions)]
     #[cold]
     #[inline(never)]
     pub(super) fn record_mismatch(&mut self, shifted: bool, path: &str, differ: &[&str]) {
-        #[cfg(debug_assertions)]
-        {
-            if shifted {
-                self.verify_mismatches += 1;
-            } else {
-                self.check_mismatches += 1;
-            }
-            let kind = if shifted { " (scroll)" } else { "" };
-            let joined = differ.join(", ");
-            eprintln!(
-                "rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)"
-            );
-            #[cfg(test)]
-            let allowed = self.allow_check_mismatch;
-            #[cfg(not(test))]
-            let allowed = false;
-            if !allowed {
-                let env = rune_core::env::var("RUNE_PAINT_KEEP_STRICT");
-                if should_panic_on_mismatch(self.strict_check, cfg!(test), env.as_deref()) {
-                    panic!(
-                        "rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)"
-                    );
-                }
-            }
+        if shifted {
+            self.verify_mismatches += 1;
+        } else {
+            self.check_mismatches += 1;
         }
-        #[cfg(not(debug_assertions))]
-        {
-            let _ = (shifted, path, differ);
+        let kind = if shifted { " (scroll)" } else { "" };
+        let joined = differ.join(", ");
+        eprintln!(
+            "rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)"
+        );
+        #[cfg(test)]
+        let allowed = self.allow_check_mismatch;
+        #[cfg(not(test))]
+        let allowed = false;
+        if !allowed {
+            let env = rune_core::env::var("RUNE_PAINT_KEEP_STRICT");
+            if should_panic_on_mismatch(self.strict_check, cfg!(test), env.as_deref()) {
+                panic!(
+                    "rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)"
+                );
+            }
         }
     }
 }
@@ -249,7 +243,9 @@ fn bits(h: &mut rune_motion::Fx, v: &[f32]) {
     }
 }
 
-pub(super) use inh::{inh_key, inh_keys};
+#[cfg(debug_assertions)]
+pub(super) use inh::inh_key;
+pub(super) use inh::inh_keys;
 pub(super) use shift::inh_key_from_base;
 
 /// Inherited state keys for node `i`, folding the enclosing scroll viewport's sticky band
@@ -810,6 +806,7 @@ impl RuntimeCore {
     }
 
     /// Whether a debug check mismatch is explained by a held image changing after `keep_or_paint`'s `can_hold`.
+    #[cfg(debug_assertions)]
     pub(super) fn held_images_raced(&self, was_images: [u32; 2], differ: &[&str]) -> bool {
         let imgs = was_images[0] as usize..was_images[1] as usize;
         !imgs.is_empty() && differ.contains(&"held images")

@@ -621,12 +621,11 @@ impl state::PaintState {
 
     #[inline]
     pub(in crate::runtime) fn material_flags_bits(&self) -> u8 {
-        let mut bits = (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1);
         #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-        {
-            bits |= (self.windows_acrylic_materials as u8) << 2;
-        }
-        bits
+        let acrylic = (self.windows_acrylic_materials as u8) << 2;
+        #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
+        let acrylic = 0;
+        (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1) | acrylic
     }
 
     /// Whether the next paint has been forced fresh via `PaintKeep::off_once`.

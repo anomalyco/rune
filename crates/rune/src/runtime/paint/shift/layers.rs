@@ -3,11 +3,18 @@
 //! and shares identical rules with `loop_step` rigid scroll patching.
 
 use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END};
-use crate::runtime::paint::inh::{Inh, InhCold};
+use crate::runtime::paint::inh::Inh;
+#[cfg(debug_assertions)]
+use crate::runtime::paint::inh::InhCold;
+#[cfg(debug_assertions)]
 use crate::runtime::paint::keep::PaintRec;
 
-use super::super::reclip::{OPEN_EDGE, near_rect, patch_inh_clips, patch_instance_clip};
-use super::{INNER_CLIP, SELF_LAYER, ShiftPlan, ShiftRec, shift_hit};
+use super::super::reclip::{OPEN_EDGE, patch_inh_clips, patch_instance_clip};
+#[cfg(debug_assertions)]
+use super::super::reclip::near_rect;
+use super::{INNER_CLIP, ShiftPlan};
+#[cfg(debug_assertions)]
+use super::{SELF_LAYER, ShiftRec, shift_hit};
 
 /// True when a `KIND_LAYER` record carries only translation-invariant unblurred scope metadata
 /// (no layer blur, no cache key, no element shader, upright, and no circular cutout hole).
@@ -175,6 +182,7 @@ pub(super) fn patch_visible_inh_clips(h: &mut Inh, plan: &ShiftPlan, has_clip: b
 
 /// Debug check: verifies every visible shifted descendant's `clip` and `paint_clip` match
 /// `patch_visible_inh_clips` with isolated-layer nesting tracked via `SELF_LAYER`.
+#[cfg(debug_assertions)]
 pub(super) fn visible_inh_clips_differ(
     now_inh: &[Inh],
     prev_inh: &[Inh],
@@ -202,6 +210,7 @@ pub(super) fn visible_inh_clips_differ(
 
 /// Debug check: compares freshly painted instances byte-for-byte against shifted kept instances
 /// without allocating a temporary `Vec`.
+#[cfg(debug_assertions)]
 pub(super) fn instances_match_shifted(painted: &[Instance], kept: &[Instance], plan: &ShiftPlan) -> bool {
     if painted.len() != kept.len() {
         return false;
@@ -217,12 +226,14 @@ pub(super) fn instances_match_shifted(painted: &[Instance], kept: &[Instance], p
 }
 
 /// Debug check: verifies translated `El::hit()` overlay hit rectangles match fresh paint.
+#[cfg(debug_assertions)]
 pub(super) fn overlay_hits_differ(now: &[[f32; 4]], was: &[[f32; 4]], plan: &ShiftPlan, pow2: bool) -> bool {
     now.len() != was.len()
         || now.iter().zip(was).any(|(&r1, &r2)| !near_rect(r1, shift_hit(r2, plan), r2, pow2))
 }
 
 /// Debug check: verifies subtree-internal `InhCold::rounded` masks shifted bit-for-bit.
+#[cfg(debug_assertions)]
 pub(super) fn visible_rounded_differ(
     now_inh: &[Inh],
     now_cold: &[InhCold],

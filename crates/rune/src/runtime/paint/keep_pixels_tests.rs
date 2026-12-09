@@ -483,6 +483,7 @@ fn pixels_update_rects_invalidates_paint_keep_and_resumes_copying() {
     assert_eq!(strict.paint_keep_mismatches(), 0);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn keep_check_suppresses_pixels_toctou_without_masking_genuine_mismatches() {
     struct State {
@@ -620,6 +621,7 @@ fn keep_check_suppresses_pixels_toctou_without_masking_genuine_mismatches() {
     assert_eq!(rt.paint_keep_mismatches(), 3, "non-image hits mismatch must not be masked by Pixels race");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn scroll_shifted_check_suppresses_pixels_toctou_and_keeps_genuine_mismatch() {
     struct State {
