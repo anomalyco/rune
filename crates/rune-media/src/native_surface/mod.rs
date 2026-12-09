@@ -13,6 +13,9 @@ mod dmabuf_barrier_tests;
 mod dmabuf_format;
 #[cfg(test)]
 mod dmabuf_format_tests;
+mod fence;
+#[cfg(test)]
+mod fence_tests;
 mod gpu_frame;
 #[cfg(test)]
 mod gpu_frame_tests;
@@ -44,6 +47,7 @@ mod release_tests;
 mod transfer_tests;
 #[cfg(target_os = "windows")]
 pub mod windows;
+pub use fence::{FenceWaitMode, ProducerFence};
 pub use gpu_frame::{GpuFrame, GpuFrameContract, GpuFrameHandle};
 pub use hdr::{
     DEFAULT_HDR_PEAK_NITS, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, hlg_to_linear_edr_rgb, pq_eotf,

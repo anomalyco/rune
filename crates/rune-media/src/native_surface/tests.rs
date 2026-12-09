@@ -231,6 +231,7 @@ pub(super) fn render(gpu: &Gpu, renderer: &mut SurfaceRenderer, draws: &[Surface
     }
     let target = Offscreen::new(&gpu.device, size.0, size.1);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.encode_waits(&mut encoder);
     {
         let mut pass = clear_pass(&mut encoder, &target.view, wgpu::Color::TRANSPARENT, renderer.timestamp_writes());
         for i in 0..renderer.len() {

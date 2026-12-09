@@ -11,6 +11,8 @@
 
 #![allow(unsafe_code)]
 
+mod acquire;
+
 use super::*;
 use ::windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
 use ::windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12Device, ID3D12Fence, ID3D12Resource};
@@ -35,6 +37,7 @@ const COPY_SLOTS: usize = 3;
 pub struct SharedTexture {
     name: String,
     size: [u32; 2],
+    acquire: Option<super::fence::WinFence>,
     release: Option<(String, u64)>,
     on_release: Option<Arc<Mutex<Option<Arc<release::ReleaseGuard>>>>>,
 }
@@ -44,6 +47,7 @@ impl std::fmt::Debug for SharedTexture {
         f.debug_struct("SharedTexture")
             .field("name", &self.name)
             .field("size", &self.size)
+            .field("acquire", &self.acquire)
             .field("release", &self.release)
             .field("has_on_release", &self.has_release())
             .finish()
@@ -60,7 +64,25 @@ impl SharedTexture {
     /// // surface.push_shared(frame, 42)?;
     /// ```
     pub fn named(name: impl Into<String>, width: u32, height: u32) -> Self {
-        Self { name: name.into(), size: [width, height], release: None, on_release: None }
+        Self { name: name.into(), size: [width, height], acquire: None, release: None, on_release: None }
+    }
+
+    /// Wait on the fence shared under `name` (`ID3D11Fence`/`ID3D12Fence`) reaching `value` before
+    /// copying this texture on Rune's D3D12 queue (see [`ProducerFence`]).
+    pub fn acquire_fence(mut self, name: impl Into<String>, value: u64) -> Self {
+        self.acquire = Some(super::fence::WinFence::named(name.into(), value));
+        self
+    }
+
+    /// Attaches a [`ProducerFence`] (named fence or owned NT handle), replacing any prior one.
+    pub fn with_producer_fence(mut self, fence: ProducerFence) -> Self {
+        self.acquire = Some(fence.into_win());
+        self
+    }
+
+    /// Whether this handle carries a producer acquire fence.
+    pub fn has_producer_fence(&self) -> bool {
+        self.acquire.is_some()
     }
 
     /// Signal the fence shared under `name` (`ID3D11Fence` or `ID3D12Fence`, made with a shared
@@ -186,9 +208,10 @@ struct CachedTexture {
 
 struct CachedFence {
     surface: usize,
+    role: acquire::FenceRole,
     name: String,
     fence: ID3D12Fence,
-    /// Whether `ID3D12CommandQueue::Signal` has been called on this fence.
+    /// Whether `Signal` or `Wait` has been queued on this fence.
     signaled: bool,
 }
 
@@ -255,6 +278,7 @@ pub(crate) struct Importer {
     /// `on_submitted_work_done` strictly after the copy submission completes.
     pending_releases: Vec<Arc<release::ReleaseGuard>>,
     /// Release-fence signals to issue on the raw D3D12 queue strictly after `pending_copy` submits.
+    pending_waits: Vec<acquire::PendingWait>,
     pending_signals: Vec<PendingSignal>,
     /// Set when a retirement submission or resize drop happened during `import` so the caller
     /// wakes `CompletionWorker` at the end of `prepare`.
@@ -268,6 +292,7 @@ pub(crate) struct Importer {
 impl Drop for Importer {
     fn drop(&mut self) {
         self.pending_copy = None;
+        self.pending_waits.clear();
         self.pending_signals.clear();
         self.pending_releases.clear();
         let mut retired = std::mem::take(&mut self.pending_retire);
@@ -299,6 +324,7 @@ impl Importer {
             pending_copy: None,
             pending_retire: Vec::new(),
             pending_releases: Vec::new(),
+            pending_waits: Vec::new(),
             pending_signals: Vec::new(),
             needs_poll: false,
             #[cfg(test)]
@@ -349,47 +375,68 @@ impl Importer {
     }
 
     /// Copies `frame` into a pooled texture of Rune's own, submits immediately, and signals its
-    /// release fence. Returns the copied textures and an optional pool lease (None on overflow).
-    pub fn import(&mut self, queue: &wgpu::Queue, surface: usize, frame: &SharedTexture) -> Result<([wgpu::Texture; 2], Option<Arc<()>>), String> {
+    /// release fence (or defers when an unsignaled fence uses `FenceWaitMode::DeferUntilSignaled`).
+    pub fn import(&mut self, queue: &wgpu::Queue, surface: usize, frame: &SharedTexture) -> Result<fence::ImportStep<([wgpu::Texture; 2], Option<Arc<()>>)>, String> {
         let copied = self.import_batched(queue, surface, frame);
         let errors = self.flush_batch(Some(queue));
-        if let Some((_, err)) = errors.into_iter().find(|(s, _)| *s == surface) {
-            return Err(err);
-        }
+        if let Some((_, err)) = errors.into_iter().find(|(s, _)| *s == surface) { return Err(err); }
         copied
     }
 
-    /// Encodes `frame`'s copy into the shared batch encoder and defers submission and release
-    /// fence signaling until `finish_batch` / `flush_batch`.
-    pub(crate) fn import_batched(
-        &mut self,
-        queue: &wgpu::Queue,
-        surface: usize,
-        frame: &SharedTexture,
-    ) -> Result<([wgpu::Texture; 2], Option<Arc<()>>), String> {
+    /// Encodes `frame`'s copy into the shared batch encoder and defers acquire wait, submission,
+    /// and release fence signaling until `finish_batch` / `flush_batch`.
+    pub(crate) fn import_batched(&mut self, queue: &wgpu::Queue, surface: usize, frame: &SharedTexture) -> Result<fence::ImportStep<([wgpu::Texture; 2], Option<Arc<()>>)>, String> {
         self.queue = Some(queue.clone());
+        let wait = self.prepare_acquire(surface, frame.acquire.as_ref())?;
+        let wait = match wait {
+            fence::ImportStep::Deferred(step) => return Ok(fence::ImportStep::Deferred(step)),
+            fence::ImportStep::Ready(w) => w,
+        };
         let import_gen = self.next_import_gen(surface);
         let release = frame.take_release();
         let fence = match &frame.release {
-            Some((name, value)) => Some((self.fence(surface, name)?, name.clone(), *value)),
+            Some((name, value)) => Some((self.fence(surface, name, acquire::FenceRole::Release)?, name.clone(), *value)),
             None => {
-                let retired = self.take_surface_fences(surface, None);
+                let retired = self.take_surface_fences(surface, acquire::FenceRole::Release, None);
                 self.pending_retire.extend(retired);
                 None
             }
         };
         let copied = self.encode_copy(surface, import_gen, frame);
-        if copied.is_ok()
-            && let Some(guard) = release
-        {
-            self.pending_releases.push(guard);
+        if copied.is_ok() {
+            if let Some(guard) = release { self.pending_releases.push(guard); }
+            if let Some(w) = wait {
+                if w.name.is_none() { self.pending_retire.push(self.wrap_retained(w.fence.clone())); }
+                self.pending_waits.push(w);
+            }
         }
         if let Some((fence, name, value)) = fence {
-            // Ordered after the copy's submission (or at once on flush if copy failed), so the
-            // producer never waits on a frame Rune gave up on.
             self.pending_signals.push(PendingSignal { surface, name, fence, value });
         }
-        copied
+        copied.map(fence::ImportStep::Ready)
+    }
+
+    fn prepare_acquire(&mut self, surface: usize, acq: Option<&fence::WinFence>) -> Result<fence::ImportStep<Option<acquire::PendingWait>>, String> {
+        let Some(acq) = acq else {
+            let retired = self.take_surface_fences(surface, acquire::FenceRole::Acquire, None);
+            self.pending_retire.extend(retired);
+            return Ok(fence::ImportStep::Ready(None));
+        };
+        let (d3d, name) = match &acq.kind {
+            fence::WinFenceKind::Named(name) if name.is_empty() => return Err("D3D12 shared fence name must not be empty".into()),
+            fence::WinFenceKind::Named(name) => (self.fence(surface, name, acquire::FenceRole::Acquire)?, Some(name.clone())),
+            fence::WinFenceKind::Handle(h) => {
+                let retired = self.take_surface_fences(surface, acquire::FenceRole::Acquire, None);
+                self.pending_retire.extend(retired);
+                (acquire::open_handle_fence(&self.device, h)?, None)
+            }
+        };
+        let done = acquire::is_fence_completed(&d3d, acq.value)?;
+        match fence::resolve_wait_strategy(true, done, acq.mode, true) {
+            fence::WaitStrategy::ReadyNow => Ok(fence::ImportStep::Ready(None)),
+            fence::WaitStrategy::DeferOffThread => Ok(fence::ImportStep::Deferred(acquire::make_wait_step(d3d, acq.value))),
+            fence::WaitStrategy::GpuWait => Ok(fence::ImportStep::Ready(Some(acquire::PendingWait { surface, name, fence: d3d, value: acq.value }))),
+        }
     }
 
     /// Lets go of decoded plane wrappers whose decoder and pictures are gone, and prunes cached
@@ -443,45 +490,38 @@ impl Importer {
     fn flush_batch(&mut self, queue: Option<&wgpu::Queue>) -> Vec<(usize, String)> {
         let queue = queue.or(self.queue.as_ref());
         let encoder = self.pending_copy.take();
-        let retired = std::mem::take(&mut self.pending_retire);
+        let waits = std::mem::take(&mut self.pending_waits);
+        let mut retired = std::mem::take(&mut self.pending_retire);
         let releases = std::mem::take(&mut self.pending_releases);
         let signals = std::mem::take(&mut self.pending_signals);
-
+        let mut errors = Vec::new();
         let mut submitted_retire = false;
         if let Some(encoder) = encoder {
+            let (waited_named, wait_errs) = acquire::issue_queue_waits(queue, waits);
+            errors.extend(wait_errs);
+            for (s, n, f) in waited_named {
+                if let Some(e) = self.fences.iter_mut().rev().find(|e| e.surface == s && e.role == acquire::FenceRole::Acquire && e.name == n) {
+                    e.signaled = true;
+                } else { retired.push(self.wrap_retained(f)); }
+            }
             if !retired.is_empty() || !releases.is_empty() {
-                // Every fence in `retired` was signaled in an earlier submission, and every guard
-                // in `releases` belongs to a copy recorded in `encoder`, so attaching their drops
-                // to this copy submission retires them strictly after execution with no extra empty
-                // submission.
-                encoder.on_submitted_work_done(move || {
-                    drop(retired);
-                    drop(releases);
-                });
+                encoder.on_submitted_work_done(move || { drop(retired); drop(releases); });
                 submitted_retire = true;
             }
             if let Some(queue) = queue {
                 queue.submit([encoder.finish()]);
                 #[cfg(test)]
-                {
-                    self.submits += 1;
-                }
+                { self.submits += 1; }
             }
         } else {
-            drop(releases);
+            drop((waits, releases));
             if !retired.is_empty() {
                 submitted_retire = retire_fences_on(&self.device, queue, retired);
                 #[cfg(test)]
-                if submitted_retire {
-                    self.submits += 1;
-                }
+                if submitted_retire { self.submits += 1; }
             }
         }
-        if submitted_retire {
-            self.needs_poll = true;
-        }
-
-        let mut errors = Vec::new();
+        if submitted_retire { self.needs_poll = true; }
         let mut post_signal_retire = Vec::new();
         if !signals.is_empty() {
             // SAFETY: the raw queue only gets Signal calls, ordered after work wgpu already submitted.
@@ -500,7 +540,7 @@ impl Importer {
                     .fences
                     .iter_mut()
                     .rev()
-                    .find(|e| e.surface == sig.surface && e.name == sig.name)
+                    .find(|e| e.surface == sig.surface && e.role == acquire::FenceRole::Release && e.name == sig.name)
                 {
                     entry.signaled = true;
                 } else {
@@ -534,18 +574,14 @@ impl Importer {
         RetainedFence { _fence: fence }
     }
 
-    fn take_surface_fences(&mut self, surface: usize, keep_name: Option<&str>) -> Vec<RetainedFence> {
+    fn take_surface_fences(&mut self, surface: usize, role: acquire::FenceRole, keep_name: Option<&str>) -> Vec<RetainedFence> {
         let mut retired = Vec::new();
         let mut i = 0;
         while i < self.fences.len() {
-            if self.fences[i].surface == surface && keep_name != Some(self.fences[i].name.as_str()) {
+            if self.fences[i].surface == surface && self.fences[i].role == role && keep_name != Some(self.fences[i].name.as_str()) {
                 let evicted = self.fences.remove(i);
-                if evicted.signaled {
-                    retired.push(self.wrap_retained(evicted.fence));
-                }
-            } else {
-                i += 1;
-            }
+                if evicted.signaled { retired.push(self.wrap_retained(evicted.fence)); }
+            } else { i += 1; }
         }
         retired
     }
@@ -675,23 +711,21 @@ impl Importer {
         Ok(resource)
     }
 
-    fn fence(&mut self, surface: usize, name: &str) -> Result<ID3D12Fence, String> {
-        if let Some(i) = self.fences.iter().position(|e| e.surface == surface && e.name == name) {
+    fn fence(&mut self, surface: usize, name: &str, role: acquire::FenceRole) -> Result<ID3D12Fence, String> {
+        if let Some(i) = self.fences.iter().position(|e| e.surface == surface && e.role == role && e.name == name) {
             let entry = self.fences.remove(i);
             let fence = entry.fence.clone();
             self.fences.push(entry);
             return Ok(fence);
         }
         let fence: ID3D12Fence = self.open(name)?;
-        let mut retired = self.take_surface_fences(surface, Some(name));
+        let mut retired = self.take_surface_fences(surface, role, Some(name));
         if self.fences.len() >= OPENED {
             let evicted = self.fences.remove(0);
-            if evicted.signaled {
-                retired.push(self.wrap_retained(evicted.fence));
-            }
+            if evicted.signaled { retired.push(self.wrap_retained(evicted.fence)); }
         }
         self.pending_retire.extend(retired);
-        self.fences.push(CachedFence { surface, name: name.to_owned(), fence: fence.clone(), signaled: false });
+        self.fences.push(CachedFence { surface, role, name: name.to_owned(), fence: fence.clone(), signaled: false });
         Ok(fence)
     }
 

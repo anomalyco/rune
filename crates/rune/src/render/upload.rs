@@ -174,6 +174,8 @@ impl Renderer {
     pub(super) fn flush_uploads(&self, encoder: &mut wgpu::CommandEncoder) {
         if let Some(s) = &self.uploads.staging { s.flush(encoder); }
         self.encode_fills(encoder);
+        if let Some(s) = &self.surfaces { s.encode_waits(encoder); }
+        if let Some(i) = &self.surface_importer { i.encode_waits(encoder); }
     }
 
     /// Submits pending uploads (and atlas fills) ahead of commands already recorded.

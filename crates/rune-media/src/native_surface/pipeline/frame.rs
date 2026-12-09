@@ -173,7 +173,7 @@ impl SurfaceRenderer {
                 continue;
             }
             let key = d.surface.key();
-            let Ok(imported) = self.importer.import_for_draw(queue, &d.surface, frame) else {
+            let Ok(Some(imported)) = self.importer.import_for_draw(queue, &d.surface, frame) else {
                 continue;
             };
             let f = &imported.frame;
@@ -215,6 +215,8 @@ impl SurfaceRenderer {
             // when the picture is in textures it bound before with the same filter.
             if let Some(p) = self.draws.get_mut(count).filter(|p| p.surface.key() == d.surface.key() || Arc::ptr_eq(&p.imported, &imported)) {
                 *p.drawn.get_mut() = false;
+                #[cfg(target_os = "macos")]
+                { *p.wait_encoded.get_mut() = false; }
                 if p.uniform_cache
                     .get_mut()
                     .unwrap_or_else(|e| e.into_inner())
@@ -267,6 +269,8 @@ impl SurfaceRenderer {
                 let bind = bind_group(device, &self.layout, sampler, &uniform, &imported.textures);
                 let p = Prepared {
                     drawn: std::sync::atomic::AtomicBool::new(false),
+                    #[cfg(target_os = "macos")]
+                    wait_encoded: std::sync::atomic::AtomicBool::new(false),
                     before: d.before_instance,
                     bind,
                     uniform,
@@ -298,6 +302,29 @@ impl SurfaceRenderer {
             self.importer.remove_for_draw(key);
             self.draws.retain(|p| p.surface.key() != key);
         }
+    }
+
+    /// Encodes producer acquire-fence waits onto `encoder` ahead of the first pass sampling any
+    /// prepared or direct-imported frame (Rune's native Metal backend on macOS; idempotent per
+    /// frame, no-op when no fence is attached or on queue-wait backends).
+    pub fn encode_waits(&self, encoder: &mut wgpu::CommandEncoder) {
+        #[cfg(target_os = "macos")]
+        {
+            let mut seen: Vec<usize> = Vec::new();
+            for p in &self.draws {
+                if p.wait_encoded.load(std::sync::atomic::Ordering::Relaxed) { continue; }
+                let ptr = Arc::as_ptr(&p.imported.frame) as usize;
+                if seen.contains(&ptr) {
+                    p.wait_encoded.store(true, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                if let Source::PixelBuffer(b) = &p.imported.frame.source && b.encode_native_wait(encoder) {
+                    p.wait_encoded.store(true, std::sync::atomic::Ordering::Relaxed);
+                    seen.push(ptr);
+                }
+            }
+        }
+        self.importer.encode_waits(encoder);
     }
 
     pub fn len(&self) -> usize {
@@ -485,6 +512,11 @@ impl SurfaceRenderer {
         for (surface, _, t) in &frames {
             surface.report(t.clone());
         }
+        #[cfg(target_os = "macos")]
+        super::importer::stage_wgpu_waits(
+            queue,
+            frames.iter().map(|(_, imp, _)| imp).chain(direct.iter()),
+        );
         // A caller may use Renderer::draw_timed with its own query set. Never resolve our
         // unwritten counters in that case; CPU submission/completion notifications still work.
         if let Some(queries) =

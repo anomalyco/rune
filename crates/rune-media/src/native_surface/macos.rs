@@ -1,4 +1,6 @@
-//! CoreVideo ownership boundary. Decoder output must be complete and immutable before handoff.
+//! CoreVideo ownership boundary. Decoder output must be complete and immutable before handoff
+//! unless a producer acquire fence (`PixelBuffer::ready_after` / `GpuFrame::with_producer_fence`)
+//! is attached.
 
 #![allow(unsafe_code)]
 
@@ -15,9 +17,10 @@ use std::ptr::{NonNull, null_mut};
 /// buffer referencing it have finished reading the frame.
 #[derive(Clone)]
 pub struct PixelBuffer {
-    // Field order matters: `buffer` releases CoreVideo's retain before `release` notifies the
-    // producer that it may overwrite or recycle the underlying surface.
+    // Field order matters: `buffer` and `fence` release CoreVideo/Metal retains before `release`
+    // notifies the producer that it may overwrite or recycle the underlying surface.
     buffer: CFRetained<CVPixelBuffer>,
+    fence: Option<fence::MetalFence>,
     release: Option<Arc<release::ReleaseGuard>>,
 }
 // SAFETY: CoreVideo retain/release and read-only buffer access are thread-safe, and `ReleaseGuard`
@@ -29,7 +32,7 @@ unsafe impl Send for PixelBuffer {}
 unsafe impl Sync for PixelBuffer {}
 impl PixelBuffer {
     fn from_retained(buffer: CFRetained<CVPixelBuffer>) -> Self {
-        Self { buffer, release: None }
+        Self { buffer, fence: None, release: None }
     }
     /// Retain a borrowed CVPixelBufferRef (does not consume the caller's retain).
     ///
@@ -88,6 +91,45 @@ impl PixelBuffer {
     /// surface.push(buffer, seq)
     /// # }
     /// ```
+    /// Waits for the borrowed `id<MTLSharedEvent>` to reach at least `value` before Rune samples
+    /// this buffer, so an out-of-process or off-queue producer does not need to block on the CPU
+    /// before pushing. Does not consume the caller's retain.
+    ///
+    /// Uses [`FenceWaitMode::GpuOrDefer`] by default. For off-UI-thread waiting (for example when
+    /// an out-of-process producer may exit without signaling), build a [`ProducerFence`] with
+    /// [`ProducerFence::with_wait_mode`] and pass it to [`Self::with_producer_fence`].
+    ///
+    /// # Safety
+    /// `shared_event` must satisfy [`ProducerFence::from_metal_shared_event`].
+    pub unsafe fn ready_after(
+        mut self,
+        shared_event: *mut std::ffi::c_void,
+        value: u64,
+    ) -> Result<Self, String> {
+        // SAFETY: caller upholds `ProducerFence::from_metal_shared_event`'s preconditions.
+        let fence = unsafe { ProducerFence::from_metal_shared_event(shared_event, value) }?;
+        self.fence = Some(fence.into_metal());
+        Ok(self)
+    }
+    /// Attaches a [`ProducerFence`] (`MTLSharedEvent` + target value) that must signal before Rune
+    /// samples this buffer, replacing any previously attached fence.
+    pub fn with_producer_fence(mut self, fence: ProducerFence) -> Self {
+        self.fence = Some(fence.into_metal());
+        self
+    }
+    /// Whether this buffer carries a producer acquire fence.
+    pub fn has_producer_fence(&self) -> bool {
+        self.fence.is_some()
+    }
+    pub(crate) fn needs_gpu_wait(&self) -> bool {
+        self.fence.as_ref().is_some_and(fence::MetalFence::needs_gpu_wait)
+    }
+    pub(crate) fn encode_native_wait(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        self.fence.as_ref().is_some_and(|f| f.encode_native_wait(encoder))
+    }
+    pub(crate) fn stage_wgpu_wait(&self, queue: &wgpu::Queue) -> bool {
+        self.fence.as_ref().is_some_and(|f| f.stage_wgpu_wait(queue))
+    }
     pub fn on_release(mut self, f: impl FnOnce() + Send + 'static) -> Self {
         release::replace(&mut self.release, f);
         self
@@ -463,7 +505,25 @@ impl Importer {
         self.cache.flush(0);
         self.evicted.drain(..).any(|p| p.is_pending())
     }
-    pub fn import(&self, buffer: &PixelBuffer, format: Format, size: [u32; 2]) -> Result<[wgpu::Texture; 2], String> {
+    pub fn import(
+        &self,
+        queue: &wgpu::Queue,
+        buffer: &PixelBuffer,
+        format: Format,
+        size: [u32; 2],
+    ) -> Result<fence::ImportStep<[wgpu::Texture; 2]>, String> {
+        if let Some(acq) = &buffer.fence {
+            match acq.strategy() {
+                fence::WaitStrategy::ReadyNow => {}
+                fence::WaitStrategy::DeferOffThread => {
+                    return Ok(fence::ImportStep::Deferred(acq.make_wait_step()));
+                }
+                fence::WaitStrategy::GpuWait if !self.native => {
+                    fence::MetalFence::ensure_wgpu_strict_sync(queue)?;
+                }
+                fence::WaitStrategy::GpuWait => {}
+            }
+        }
         let plane = |index: usize, width: u32, height: u32, metal_format, format| -> Result<wgpu::Texture, String> {
             let mut raw = null_mut();
             check(
@@ -518,31 +578,32 @@ impl Importer {
                 self.device.create_texture_from_hal::<wgpu::hal::api::Metal>(hal, &desc, wgpu::TextureUses::RESOURCE)
             })
         };
-        match format {
+        let textures = match format {
             Format::Bgra => {
                 let a = plane(0, size[0], size[1], MTLPixelFormat::BGRA8Unorm, wgpu::TextureFormat::Bgra8Unorm)?;
-                Ok([a.clone(), a])
+                [a.clone(), a]
             }
             Format::Rgba16Float => {
                 let a = plane(0, size[0], size[1], MTLPixelFormat::RGBA16Float, wgpu::TextureFormat::Rgba16Float)?;
-                Ok([a.clone(), a])
+                [a.clone(), a]
             }
-            Format::Nv12Video | Format::Nv12Full => Ok([
+            Format::Nv12Video | Format::Nv12Full => [
                 plane(0, size[0], size[1], MTLPixelFormat::R8Unorm, wgpu::TextureFormat::R8Unorm)?,
                 plane(1, size[0] / 2, size[1] / 2, MTLPixelFormat::RG8Unorm, wgpu::TextureFormat::Rg8Unorm)?,
-            ]),
+            ],
             Format::P010Video | Format::P010Full => {
                 if !self.native && !self.device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
                     return Err(
                         "10-bit P010 import requires wgpu::Features::TEXTURE_FORMAT_16BIT_NORM on wgpu devices".into(),
                     );
                 }
-                Ok([
+                [
                     plane(0, size[0], size[1], MTLPixelFormat::R16Unorm, wgpu::TextureFormat::R16Unorm)?,
                     plane(1, size[0] / 2, size[1] / 2, MTLPixelFormat::RG16Unorm, wgpu::TextureFormat::Rg16Unorm)?,
-                ])
+                ]
             }
-        }
+        };
+        Ok(fence::ImportStep::Ready(textures))
     }
 }
 fn check(status: i32, operation: &str) -> Result<(), String> {
