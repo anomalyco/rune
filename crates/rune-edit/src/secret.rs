@@ -7,7 +7,10 @@
 //! leaving un-zeroized plaintext copies alive across view state. [`SecretString`] and
 //! [`SecretInput`] close that gap at the type level:
 //!
-//! - **Non-`Clone` / non-`Copy`:** secrets cannot be implicitly duplicated into events or drafts.
+//! - **Non-`Clone` / non-`Copy`:** secrets cannot be implicitly duplicated into application
+//!   events or drafts. (Note: building a view element via `rune::secret_input` still creates one
+//!   frame-scoped `TextEdit` clone inside `InputSpec`, matching `rune::text_input`, which is
+//!   volatile-zeroized by `TextEdit::drop` at frame teardown.)
 //! - **Redacted:** `Debug` always emits `"Secret(***)"` (never content, byte length, or caret
 //!   offsets), and `Display` / `Deref<Target = str>` / `AsRef<str>` are intentionally absent.
 //! - **Capacity-zeroizing:** every drop, clear, replace, truncate, and growth reallocation wipes
@@ -25,24 +28,23 @@
 //! sites stay protected while migrating incrementally.
 
 use std::fmt;
-use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use parley::Layout;
 use rune_text::{Ink, TextFlow};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::budget::EditOrigin;
 use crate::history::EditKind;
 use crate::{EditOutcome, Ime, InputBudget, KeyEvent, MULTILINE_SECURE_MASK, Masking, TextEdit, wipe};
 
-/// Constant-time-over-content equality for byte slices (no short-circuit exit on the first
-/// differing byte; length mismatch is folded into `diff`).
+/// Constant-time-over-shared-content equality for byte slices: never exits early on the first
+/// differing byte, and folds `a.len() ^ b.len()` into `diff`. Note that iteration stops at
+/// `min(a.len(), b.len())`, so byte length differences are not hidden from a timing observer.
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
-    let shared = a.len().min(b.len());
-    for i in 0..shared {
-        diff |= usize::from(a[i] ^ b[i]);
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= usize::from(x ^ y);
     }
     std::hint::black_box(diff) == 0
 }
@@ -162,7 +164,9 @@ impl SecretString {
         if range.start == range.end && replacement.is_empty() {
             return;
         }
-        let new_len = self.buf.len() - (range.end - range.start) + replacement.len();
+        let Some(new_len) = (self.buf.len() - (range.end - range.start)).checked_add(replacement.len()) else {
+            panic!("SecretString capacity overflow");
+        };
         let mut next = String::with_capacity(new_len);
         next.push_str(&self.buf[..range.start]);
         next.push_str(replacement);
@@ -192,12 +196,12 @@ impl SecretString {
         self.buf = next;
     }
 
-    /// Appends a single Unicode scalar, wiping the temporary stack UTF-8 encoding buffer.
+    /// Appends a single Unicode scalar, wiping the temporary stack UTF-8 encoding buffer even on
+    /// unwind.
     pub fn push(&mut self, ch: char) {
-        let mut enc = [0u8; 4];
-        let s = ch.encode_utf8(&mut enc);
+        let mut enc = Zeroizing::new([0u8; 4]);
+        let s = ch.encode_utf8(enc.as_mut_slice());
         self.push_str(s);
-        enc.zeroize();
     }
 
     /// Ensures room for at least `additional` more bytes without leaving un-wiped plaintext behind
@@ -313,12 +317,18 @@ impl SecretVisibility {
 /// Dedicated non-`Clone`, redacted, always-secure editing model for passwords, tokens, and keys.
 ///
 /// Always initialized in secure mode from birth (never late-`.secure()`), with no `Clone`, no
-/// `Display`, and no public `.text` field. Inspect plaintext only inside
+/// `Display`, no `Hash`, and no public `.text` field. Inspect plaintext only inside
 /// [`expose_secret`](Self::expose_secret) or move ownership out via
 /// [`take_secret`](Self::take_secret). Defaults to single-line mode.
+///
+/// **Memoization.** `Hash` is intentionally omitted (matching [`SecretString`]) so revealed
+/// plaintext is never fed into un-keyed hashers. Key `memo` views on
+/// `(secret.revision(), secret.visibility(), secret.is_focused(), secret.selection_range())`.
+///
+/// **Drop wiping.** Dropping `SecretInput` drops its inner [`TextEdit`], whose `Drop` impl
+/// performs a single volatile full-capacity wipe and cancels composition.
 pub struct SecretInput {
     inner: TextEdit,
-    revision: u64,
 }
 
 const _: fn() = || {
@@ -335,7 +345,9 @@ impl Default for SecretInput {
 impl SecretInput {
     /// Creates an empty single-line secret input with zero heap allocation.
     pub fn empty() -> Self {
-        Self { inner: TextEdit::new(String::new()).secure(), revision: 0 }
+        let mut inner = TextEdit::new(String::new()).secure();
+        inner.content_rev.reset();
+        Self { inner }
     }
 
     /// Creates a single-line secret input initialized from `secret` (zero copy when given an
@@ -343,7 +355,9 @@ impl SecretInput {
     /// chain [`.multiline()`](Self::multiline) for multi-line keys or recovery phrases.
     pub fn new(secret: impl Into<SecretString>) -> Self {
         let text = secret.into().into_inner();
-        Self { inner: TextEdit::new(text).secure(), revision: 0 }
+        let mut inner = TextEdit::new(text).secure();
+        inner.content_rev.reset();
+        Self { inner }
     }
 
     /// Configures single-line password mode (the default): per-character bullet mask and line
@@ -394,10 +408,11 @@ impl SecretInput {
         self.inner.text.capacity()
     }
 
-    /// Monotonic counter incremented whenever content or visibility may have changed via
-    /// [`SecretInput`] methods (lets state machines react to edits without cloning plaintext).
+    /// Monotonic counter incremented whenever content or visibility changes — including live
+    /// user typing routed through `El::on_secret_edit`. Idle frames, focus syncs, and pure
+    /// navigation keys leave `revision` unchanged.
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.inner.content_rev.get()
     }
 
     pub fn is_focused(&self) -> bool {
@@ -441,11 +456,7 @@ impl SecretInput {
     }
 
     pub fn set_visibility(&mut self, visibility: SecretVisibility) {
-        let revealed = visibility.is_revealed();
-        if self.inner.is_revealed() != revealed {
-            self.inner.set_revealed(revealed);
-            self.bump_revision();
-        }
+        self.inner.set_revealed(visibility.is_revealed());
     }
 
     pub fn set_revealed(&mut self, revealed: bool) {
@@ -491,6 +502,7 @@ impl SecretInput {
     /// without cloning into an un-zeroized `String`.
     #[inline]
     pub fn expose_secret<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        assert!(self.inner.is_secure(), "SecretInput inner TextEdit must remain secure");
         f(&self.inner.text)
     }
 
@@ -526,7 +538,6 @@ impl SecretInput {
         let buf = std::mem::take(&mut self.inner.text);
         self.inner.replace_text(String::new());
         self.inner.set_revealed(false);
-        self.bump_revision();
         SecretString { buf }
     }
 
@@ -534,7 +545,6 @@ impl SecretInput {
     pub fn replace(&mut self, next: impl Into<SecretString>) {
         let text = next.into().into_inner();
         self.inner.replace_text(text);
-        self.bump_revision();
     }
 
     /// Replaces the field's value from a borrowed slice after volatile-zeroing the old buffer.
@@ -545,7 +555,6 @@ impl SecretInput {
     /// Volatile-zeroes and frees the backing secret buffer, preserving focus and visibility.
     pub fn clear(&mut self) {
         self.inner.replace_text(String::new());
-        self.bump_revision();
     }
 
     /// Volatile-zeroes and frees the backing secret buffer and resets visibility to
@@ -553,14 +562,12 @@ impl SecretInput {
     pub fn clear_and_hide(&mut self) {
         self.inner.replace_text(String::new());
         self.inner.set_revealed(false);
-        self.bump_revision();
     }
 
     /// For an exiting field: hides visibility, volatile-zeroes the plaintext, and keeps only its
     /// visible mask bullets so exit animations show no plaintext and no placeholder flash.
     pub fn conceal(&mut self) {
         self.inner.conceal();
-        self.bump_revision();
     }
 
     /// Inserts sanitized text at the current selection (stripping line breaks in single-line mode
@@ -575,28 +582,21 @@ impl SecretInput {
             EditKind::Other,
             EditOrigin::Programmatic,
         );
-        self.bump_revision();
     }
 
     /// Routes a keyboard event through secure editing (no undo, copy, cut, or formatting).
     pub fn key(&mut self, ev: &KeyEvent, layout: Option<&Layout<Ink>>) -> EditOutcome {
-        let outcome = self.inner.key(ev, layout);
-        self.bump_revision();
-        outcome
+        self.inner.key(ev, layout)
     }
 
     /// Routes a keyboard event with a generic [`TextFlow`] layout.
     pub fn key_in(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>) -> EditOutcome {
-        let outcome = self.inner.key_in(ev, layout);
-        self.bump_revision();
-        outcome
+        self.inner.key_in(ev, layout)
     }
 
     /// Pastes sanitized text at the current selection (subject to user [`InputBudget`]).
     pub fn paste(&mut self, s: &str) -> EditOutcome {
-        let outcome = self.inner.paste(s);
-        self.bump_revision();
-        outcome
+        self.inner.paste(s)
     }
 
     /// Handles an IME event (always cancels composition and commits nothing on a secret field).
@@ -604,41 +604,28 @@ impl SecretInput {
         self.inner.ime(ev)
     }
 
-    /// Internal runtime bridge for `rune::secret_input`. Always guaranteed `is_secure() == true`.
+    /// Internal runtime bridge for `rune::secret_input`. Always enforces `is_secure() == true`
+    /// even in release builds.
     #[doc(hidden)]
     pub fn as_secure_edit(&self) -> &TextEdit {
-        debug_assert!(self.inner.is_secure());
+        assert!(self.inner.is_secure(), "SecretInput inner TextEdit must remain secure");
         &self.inner
     }
 
-    /// Internal runtime bridge for `El::on_secret_edit`. Always guaranteed `is_secure() == true`.
+    /// Internal runtime bridge for `El::on_secret_edit`. Re-enforces `is_secure() == true` in
+    /// release builds without bumping `revision()` on read-only focus/selection syncs.
     #[doc(hidden)]
     pub fn as_secure_edit_mut(&mut self) -> &mut TextEdit {
-        debug_assert!(self.inner.is_secure());
+        if !self.inner.is_secure() {
+            self.inner.set_secure(true);
+        }
         &mut self.inner
-    }
-
-    fn bump_revision(&mut self) {
-        self.revision = self.revision.saturating_add(1);
     }
 }
 
 impl fmt::Debug for SecretInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Secret(***)")
-    }
-}
-
-impl Hash for SecretInput {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.inner.hash(state);
-    }
-}
-
-impl Drop for SecretInput {
-    fn drop(&mut self) {
-        wipe(&mut self.inner.text);
-        self.inner.cancel_composition();
     }
 }
 

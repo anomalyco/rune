@@ -1,5 +1,8 @@
 use crate::tooling::test_alloc::{ReleaseCheck, watch_release};
-use crate::{SecretInput, SecretString, SecretVisibility, TextStyle, secret_input};
+use crate::{
+    Cx, El, Env, Key, KeyEvent, Mods, Runtime, SecretInput, SecretString, SecretVisibility,
+    TextStyle, col, secret_input,
+};
 
 #[test]
 fn secret_string_wipes_heap_before_release_on_grow_shrink_replace_and_drop() {
@@ -86,4 +89,51 @@ fn secret_input_element_starts_redacted_and_masks_single_line_bullets() {
     let spec_rev = field_rev.text.as_ref().unwrap();
     assert!(spec_rev.redacted);
     assert_eq!(spec_rev.content_str(), "pw12");
+}
+
+#[test]
+fn runtime_typing_via_on_secret_edit_advances_revision_and_idle_frames_do_not() {
+    struct Form {
+        password: SecretInput,
+    }
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        col().size(240.0, 80.0).child(
+            secret_input(&s.password, TextStyle::new(14.0, 400.0))
+                .key("pw")
+                .size(200.0, 32.0)
+                .on_secret_edit(|f: &mut Form| &mut f.password),
+        )
+    }
+    let mut rt = Runtime::new(
+        Form { password: SecretInput::empty() },
+        view,
+        (240.0, 80.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.password.revision(), 0);
+
+    rt.pointer_down(20.0, 16.0);
+    rt.pointer_up(20.0, 16.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.password.revision(),
+        0,
+        "focus sync and idle frame must not bump SecretInput::revision"
+    );
+
+    rt.key(KeyEvent { key: Key::Text("a".into()), mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    let rev_after_a = rt.state.password.revision();
+    assert!(rev_after_a > 0, "typing via El::on_secret_edit must bump revision");
+    assert!(rt.state.password.ct_eq_secret(&SecretString::from("a")));
+
+    // Idle frame must leave revision untouched; subsequent typing advances it strictly.
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.password.revision(), rev_after_a);
+
+    rt.key(KeyEvent { key: Key::Text("b".into()), mods: Mods::default() });
+    rt.frame(3.0 / 60.0);
+    assert!(rt.state.password.revision() > rev_after_a);
+    assert!(rt.state.password.ct_eq_secret(&SecretString::from("ab")));
 }

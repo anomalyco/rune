@@ -5,9 +5,12 @@ use super::*;
 /// Builds an always-secure text field bound to a non-`Clone` [`SecretInput`](crate::SecretInput).
 ///
 /// The field starts redacted and masked (`El::single_line` when `secret.is_single_line()` is
-/// `true`, fixed multi-line mask otherwise) with no undo, copy, cut, or IME. Pair with
-/// [`El::on_secret_edit`] to bind app state and call [`SecretInput::expose_secret`](crate::SecretInput::expose_secret) inside
-/// [`El::on_submit`] instead of cloning plaintext into event payloads.
+/// `true`, fixed multi-line mask otherwise) with no undo, copy, cut, or IME. Internally, the
+/// built element holds a frame-scoped `TextEdit` clone inside `InputSpec` (matching
+/// `text_input`), which `TextEdit::drop` volatile-zeroizes on drop. Pair with
+/// [`El::on_secret_edit`] to bind app state and call
+/// [`SecretInput::expose_secret`](crate::SecretInput::expose_secret) inside [`El::on_submit`]
+/// instead of cloning plaintext into event payloads.
 pub fn secret_input(secret: &crate::edit::SecretInput, style: TextStyle) -> El {
     let field = text_input(secret.as_secure_edit(), style);
     if secret.is_single_line() { field.single_line() } else { field }

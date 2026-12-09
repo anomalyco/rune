@@ -128,7 +128,7 @@ use display_map::PlainMapCache;
 use history::{EditKind, EditedTag, Group};
 use multi_caret::SecondaryCaret;
 use replace::{count_newlines, is_line_break};
-use secure::LineMode;
+use secure::{EditRevision, LineMode};
 use typing::Typing;
 
 #[derive(Clone, Default, PartialEq)]
@@ -172,6 +172,7 @@ pub struct TextEdit {
     allowed_blocks: Option<u16>,
     /// Whether a user has edited the value since `replace_text`.
     edited_tag: EditedTag,
+    pub(super) content_rev: EditRevision,
     /// The column a run of Up and Down keeps.
     column: Column,
     /// Which side of `focus` the caret is drawn on where two runs of different direction meet:
@@ -355,6 +356,7 @@ impl TextEdit {
             allowed_marks: None,
             allowed_blocks: None,
             edited_tag: EditedTag::default(),
+            content_rev: EditRevision::default(),
             column: Column::Free,
             affinity: parley::Affinity::Downstream,
             dir: FieldDir::Natural,
@@ -653,6 +655,7 @@ impl TextEdit {
         let text = text.into();
         wipe(&mut self.text);
         self.text = text;
+        self.content_rev.bump();
         self.anchor = self.text.len();
         self.focus = self.anchor;
         self.secondary.clear();

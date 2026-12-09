@@ -112,8 +112,9 @@ pub enum SessionPhase {
     /// Backing memory was released by [`HighlightSession::evict`]; call
     /// [`HighlightSession::reset`] to reload source text.
     Evicted,
-    /// The underlying lexer trapped on pathological input; lines report [`LineStatus::Plain`]
-    /// until [`HighlightSession::reset`] replaces the document.
+    /// The underlying lexer trapped on pathological input; `line_count()` is `0`,
+    /// `line_status(_)` returns `None`, and `is_viewport_ready(_)` returns `false` until
+    /// [`HighlightSession::reset`] replaces the document.
     Faulted,
 }
 
@@ -124,9 +125,11 @@ pub enum SessionPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineStatus {
     /// Not yet settled at the current revision; upstream lexical state may still change.
+    /// Untouched lines below an edit retain their previous token runs in [`LineTokens::runs`]
+    /// so views can avoid uncolored flashes while background tokenization catches up.
     Pending,
-    /// Intentionally unstyled: [`Lang::PLAIN`], line exceeds [`SessionConfig::max_line_bytes`],
-    /// evicted, or faulted.
+    /// Intentionally unstyled: [`Lang::PLAIN`] or line exceeds [`SessionConfig::max_line_bytes`].
+    /// Evicted and faulted sessions have `line_count() == 0` and return `None`.
     Plain,
     /// Settled and tokenized at the current revision.
     Ready,
@@ -138,7 +141,9 @@ pub struct LineTokens {
     pub revision: u64,
     pub status: LineStatus,
     /// Ordered, non-overlapping `(byte_range, Token)` runs excluding [`Token::NONE`].
-    /// Always empty unless `status == LineStatus::Ready`.
+    /// Empty for [`LineStatus::Plain`] and for freshly loaded or edited [`LineStatus::Pending`]
+    /// lines; untouched [`LineStatus::Pending`] lines below an edit preserve their previous
+    /// settled runs until re-tokenized.
     pub runs: Vec<(Range<usize>, Token)>,
 }
 
@@ -323,4 +328,3 @@ impl fmt::Display for EditError {
 }
 
 impl std::error::Error for EditError {}
-

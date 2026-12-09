@@ -17,13 +17,18 @@ use rune_highlights::{
 
 use super::{Highlight, Paint, SYNTAX_GAUGE, SyntaxTheme, kind, lang_for_path};
 
+/// Scratch capacity threshold (token entries) above which `shrink_to` hysteresis reclaims slack.
+const SCRATCH_SHRINK_THRESHOLD: usize = 4096;
+
 /// Mapped highlight spans for one line at a specific session revision.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineHighlights {
     pub revision: u64,
     pub status: LineStatus,
     /// Ordered, non-overlapping, adjacent-merged `(byte_range, Paint)` runs relative to the start
-    /// of the line (excluding its terminator). Empty unless `status == LineStatus::Ready`.
+    /// of the line (excluding its terminator). Empty for [`LineStatus::Plain`] and for freshly
+    /// loaded or edited [`LineStatus::Pending`] lines; untouched [`LineStatus::Pending`] lines
+    /// below an edit keep their previous mapped runs until re-tokenized.
     pub highlights: Vec<Highlight>,
 }
 
@@ -162,6 +167,26 @@ impl SyntaxSession {
         self.sync_gauge();
     }
 
+    /// Rebuilds the backing live instance when linear memory exceeds hysteresis bounds, updating
+    /// the heap gauge. Returns `true` if compaction ran.
+    pub fn compact_if_bloated(&mut self) -> bool {
+        let compacted = self.inner.compact_if_bloated();
+        if compacted {
+            self.sync_gauge();
+        }
+        compacted
+    }
+
+    /// Rebuilds the backing live instance into a fresh minimal allocation if doing so shrinks
+    /// capacity, updating the heap gauge. Returns `true` when rebuilt.
+    pub fn compact(&mut self) -> bool {
+        let compacted = self.inner.compact();
+        if compacted {
+            self.sync_gauge();
+        }
+        compacted
+    }
+
     /// Releases reusable token-decoding scratch capacity without dropping lexer state.
     pub fn shrink_scratch(&mut self) {
         self.scratch = Vec::new();
@@ -231,9 +256,11 @@ impl SyntaxSession {
         self.inner.text()
     }
 
-    /// Maps `line`'s settled tokens into merged [`Highlight`] runs inside `out`, reusing `self`'s
-    /// internal raw-token scratch buffer. `out` is cleared and left empty unless the returned
-    /// status is [`LineStatus::Ready`].
+    /// Maps `line`'s tokens into merged [`Highlight`] runs inside `out`, reusing `self`'s
+    /// internal raw-token scratch buffer (with `shrink_to` hysteresis above
+    /// `SCRATCH_SHRINK_THRESHOLD`). For [`LineStatus::Pending`], maps any preserved previous runs
+    /// on untouched lines below an edit so views avoid uncolored flashes; for
+    /// [`LineStatus::Plain`], `out` is left empty.
     pub fn line_highlights_into(
         &mut self,
         line: usize,
@@ -241,8 +268,14 @@ impl SyntaxSession {
     ) -> Option<LineStatus> {
         out.clear();
         let status = self.inner.line_tokens_into(line, &mut self.scratch)?;
-        if status == LineStatus::Ready {
+        if matches!(status, LineStatus::Ready | LineStatus::Pending) && !self.scratch.is_empty() {
             merge_line_highlights(out, &self.scratch);
+        }
+        let used = self.scratch.len();
+        let cap = self.scratch.capacity();
+        if cap > SCRATCH_SHRINK_THRESHOLD && used.saturating_mul(4) < cap {
+            self.scratch.clear();
+            self.scratch.shrink_to(used.saturating_mul(2).max(SCRATCH_SHRINK_THRESHOLD));
         }
         self.sync_gauge();
         Some(status)
@@ -264,10 +297,10 @@ impl SyntaxSession {
     ) -> Option<(LineStatus, Vec<Span>)> {
         let mut highlights = Vec::new();
         let status = self.line_highlights_into(line, &mut highlights)?;
-        let spans = if status == LineStatus::Ready {
-            theme.spans(&highlights, base_offset)
-        } else {
+        let spans = if highlights.is_empty() {
             Vec::new()
+        } else {
+            theme.spans(&highlights, base_offset)
         };
         Some((status, spans))
     }
@@ -387,14 +420,37 @@ impl<K: Eq> SyntaxSessionPool<K> {
         &mut self.entries[last].1
     }
 
-    /// Looks up `key`, promoting it to most-recently-used.
+    /// Looks up `key`, promoting it to most-recently-used and enforcing entry/byte budgets so
+    /// earlier growth on other sessions is reclaimed immediately. Prefer
+    /// [`with_session`](Self::with_session) to also enforce budgets immediately after mutating
+    /// the borrowed session.
     pub fn get_mut(&mut self, key: &K) -> Option<&mut SyntaxSession> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
         let back = self.entries.len() - 1;
         if pos != back {
             self.entries[pos..].rotate_left(1);
         }
-        Some(&mut self.entries[back].1)
+        self.enforce_budget();
+        let last = self.entries.len() - 1;
+        Some(&mut self.entries[last].1)
+    }
+
+    /// Promotes `key` to most-recently-used, invokes `f` on its session, and enforces the pool's
+    /// entry and byte budgets immediately afterward (catching linear-memory growth from edits or
+    /// stepping).
+    pub fn with_session<R>(
+        &mut self,
+        key: &K,
+        f: impl FnOnce(&mut SyntaxSession) -> R,
+    ) -> Option<R> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let back = self.entries.len() - 1;
+        if pos != back {
+            self.entries[pos..].rotate_left(1);
+        }
+        let out = f(&mut self.entries[back].1);
+        self.enforce_budget();
+        Some(out)
     }
 
     /// Removes and drops the session for `key`, freeing its memory immediately.
@@ -403,8 +459,10 @@ impl<K: Eq> SyntaxSessionPool<K> {
         Some(self.entries.remove(pos).1)
     }
 
-    /// Evicts least-recently-used entries until entry and byte budgets are met (always leaving
-    /// the single most-recently-used entry when non-empty). Returns how many sessions were dropped.
+    /// Evicts least-recently-used entries until entry and byte budgets are met, compacting a lone
+    /// remaining bloated entry if it still exceeds `max_bytes` (keeping that active MRU entry
+    /// alive). Use [`evict_over_budget`](Self::evict_over_budget) for a hard cap that also drops
+    /// a single oversized session. Returns how many sessions were dropped.
     pub fn enforce_budget(&mut self) -> usize {
         let mut evicted = 0usize;
         while self.entries.len() > self.max_sessions
@@ -412,6 +470,23 @@ impl<K: Eq> SyntaxSessionPool<K> {
         {
             self.entries.remove(0);
             evicted += 1;
+        }
+        if self.entries.len() == 1 && self.total_bytes() > self.max_bytes {
+            let _ = self.entries[0].1.compact_if_bloated();
+        }
+        evicted
+    }
+
+    /// Like [`enforce_budget`](Self::enforce_budget), but also drops the final remaining session
+    /// when it still exceeds `max_bytes` after compaction.
+    pub fn evict_over_budget(&mut self) -> usize {
+        let mut evicted = self.enforce_budget();
+        if self.entries.len() == 1 && self.total_bytes() > self.max_bytes {
+            let _ = self.entries[0].1.compact();
+            if self.total_bytes() > self.max_bytes {
+                self.entries.remove(0);
+                evicted += 1;
+            }
         }
         evicted
     }

@@ -6,10 +6,15 @@ use crate::{Token, Utf16Cursor, Wasm};
 
 use super::edit::{checked_byte_to_utf16, checked_utf16_to_byte};
 use super::types::{FLAG_WIDE32, line_ending_from_flags};
-use super::{EditError, Engine, HighlightSession, LineBytePos, LineEnding, LineStatus, LineTokens, Utf16Pos};
+use super::{
+    EditError, Engine, HighlightSession, LineBytePos, LineEnding, LineStatus, LineTokens, Utf16Pos,
+    mem_slice,
+};
 
 impl HighlightSession {
-    /// Tokenization status of `line`, or `None` when `line >= line_count()`.
+    /// Tokenization status of `line`, or `None` when `line >= line_count()` (including when the
+    /// session is [`SessionPhase::Evicted`](super::SessionPhase::Evicted) or
+    /// [`SessionPhase::Faulted`](super::SessionPhase::Faulted)).
     pub fn line_status(&mut self, line: usize) -> Option<LineStatus> {
         let max_bytes = self.config.max_line_bytes;
         match &mut self.engine {
@@ -31,9 +36,13 @@ impl HighlightSession {
         }
     }
 
-    /// Writes `line`'s settled token runs (line-relative UTF-8 byte ranges, excluding
-    /// [`Token::NONE`]) into `out` after clearing it, returning the line's [`LineStatus`].
-    /// `out` is left empty unless the status is [`LineStatus::Ready`].
+    /// Writes `line`'s token runs (line-relative UTF-8 byte ranges, excluding [`Token::NONE`])
+    /// into `out` after clearing it, returning the line's [`LineStatus`].
+    ///
+    /// For [`LineStatus::Pending`], untouched lines below an edit preserve their previous token
+    /// records (when within `max_line_bytes`) so views avoid uncolored flashes while background
+    /// tokenization catches up; freshly loaded or edited lines yield empty `out`. For
+    /// [`LineStatus::Plain`], `out` is always empty.
     pub fn line_tokens_into(
         &mut self,
         line: usize,
@@ -47,36 +56,35 @@ impl HighlightSession {
                 if line >= *line_count {
                     return None;
                 }
-                if pending.is_some_and(|c| line >= c.next_line) {
-                    return Some(LineStatus::Pending);
-                }
+                let is_pending = pending.is_some_and(|c| line >= c.next_line);
                 let line_i32 = line as i32;
                 let byte_len = wasm.live_line_byte_len(line_i32) as u32 as usize;
                 if max_bytes.is_some_and(|limit| byte_len > limit) {
-                    return Some(LineStatus::Plain);
+                    return Some(if is_pending { LineStatus::Pending } else { LineStatus::Plain });
                 }
+                let status = if is_pending { LineStatus::Pending } else { LineStatus::Ready };
                 let tok_count = wasm.live_line_tok_count(line_i32) as u32 as usize;
                 if tok_count == 0 || byte_len == 0 {
-                    return Some(LineStatus::Ready);
+                    return Some(status);
                 }
                 let utf16_len = wasm.live_line_len(line_i32) as u32 as usize;
                 let wide = (wasm.live_line_flags(line_i32) & FLAG_WIDE32) != 0;
                 let tok_ptr = wasm.live_line_tok_ptr(line_i32) as u32 as usize;
                 let text_ptr = wasm.live_line_text_ptr(line_i32) as u32 as usize;
                 let Some(tok_bytes_len) = tok_count.checked_mul(if wide { 8 } else { 4 }) else {
-                    return Some(LineStatus::Plain);
+                    return Some(if is_pending { LineStatus::Pending } else { LineStatus::Plain });
                 };
-                let Some(tok_bytes) = wasm.mem.get(tok_ptr..tok_ptr + tok_bytes_len) else {
-                    return Some(LineStatus::Plain);
+                let Some(tok_bytes) = mem_slice(&wasm.mem, tok_ptr, tok_bytes_len) else {
+                    return Some(if is_pending { LineStatus::Pending } else { LineStatus::Plain });
                 };
-                let Some(text_bytes) = wasm.mem.get(text_ptr..text_ptr + byte_len) else {
-                    return Some(LineStatus::Plain);
+                let Some(text_bytes) = mem_slice(&wasm.mem, text_ptr, byte_len) else {
+                    return Some(if is_pending { LineStatus::Pending } else { LineStatus::Plain });
                 };
                 let Ok(line_text) = std::str::from_utf8(text_bytes) else {
-                    return Some(LineStatus::Plain);
+                    return Some(if is_pending { LineStatus::Pending } else { LineStatus::Plain });
                 };
                 decode_line_tokens(out, line_text, utf16_len, tok_bytes, wide);
-                Some(LineStatus::Ready)
+                Some(status)
             }
             Engine::Evicted | Engine::Faulted => None,
         }
@@ -175,6 +183,10 @@ impl HighlightSession {
     }
 
     /// Starting whole-document UTF-8 byte offset of `line`, or `None` if out of bounds.
+    ///
+    /// Runs in `O(line)` time for live sessions (summing line lengths without keeping a separate
+    /// offset table). When collecting tokens across many lines, prefer
+    /// [`doc_tokens_in_lines`](Self::doc_tokens_in_lines) or accumulate lengths incrementally.
     pub fn line_byte_offset(&mut self, line: usize) -> Option<usize> {
         match &mut self.engine {
             Engine::Plain(doc) => doc.lines.get(line).map(|l| l.start),
@@ -185,8 +197,9 @@ impl HighlightSession {
                 let mut offset = 0usize;
                 for l in 0..line {
                     let li = l as i32;
-                    offset += wasm.live_line_byte_len(li) as u32 as usize;
-                    offset += line_ending_from_flags(wasm.live_line_flags(li)).len_bytes();
+                    offset = offset.saturating_add(wasm.live_line_byte_len(li) as u32 as usize);
+                    offset = offset
+                        .saturating_add(line_ending_from_flags(wasm.live_line_flags(li)).len_bytes());
                 }
                 Some(offset)
             }
@@ -276,7 +289,7 @@ pub(super) fn live_line_str(wasm: &mut Wasm, line: usize) -> Option<&str> {
         return Some("");
     }
     let ptr = wasm.live_line_text_ptr(li) as u32 as usize;
-    let bytes = wasm.mem.get(ptr..ptr + len)?;
+    let bytes = mem_slice(&wasm.mem, ptr, len)?;
     std::str::from_utf8(bytes).ok()
 }
 
@@ -316,4 +329,3 @@ fn decode_line_tokens(
         }
     }
 }
-

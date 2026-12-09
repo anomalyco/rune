@@ -10,7 +10,7 @@ use super::query::live_line_str;
 use super::types::{EditRange, line_ending_from_flags};
 use super::{
     EditError, EditReport, Engine, HighlightSession, LineBytePos, LineChange, LineEnding,
-    SessionEdit, read_pending,
+    SessionEdit, init_engine, mem_slice, mem_slice_mut, read_pending, should_compact,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,7 +129,14 @@ impl HighlightSession {
                     line_changes: changes,
                 })
             }
-            Engine::Live { wasm, line_count, byte_len, pending } => {
+            Engine::Live {
+                wasm,
+                line_count,
+                byte_len,
+                pending,
+                compact_floor_cap,
+                compact_floor_bytes,
+            } => {
                 let prev_lc = *line_count;
                 if edits.is_empty() {
                     return Ok(EditReport {
@@ -174,27 +181,28 @@ impl HighlightSession {
 
                 let staged = catch_unwind(AssertUnwindSafe(|| {
                     let ptr = wasm.live_stage(total as i32) as u32 as usize;
-                    wasm.mem[ptr..ptr + 4].copy_from_slice(&(merged.len() as u32).to_le_bytes());
+                    let stage = mem_slice_mut(&mut wasm.mem, ptr, total)
+                        .unwrap_or_else(|| crate::rt::trap());
+                    stage[0..4].copy_from_slice(&(merged.len() as u32).to_le_bytes());
                     let mut text_off = header;
                     for (i, e) in merged.iter().enumerate() {
-                        let at = ptr + 4 + i * 24;
-                        wasm.mem[at..at + 4].copy_from_slice(&(e.sl as u32).to_le_bytes());
-                        wasm.mem[at + 4..at + 8].copy_from_slice(&(e.sc_u16 as u32).to_le_bytes());
-                        wasm.mem[at + 8..at + 12].copy_from_slice(&(e.el as u32).to_le_bytes());
-                        wasm.mem[at + 12..at + 16].copy_from_slice(&(e.ec_u16 as u32).to_le_bytes());
-                        wasm.mem[at + 16..at + 20]
-                            .copy_from_slice(&(text_off as u32).to_le_bytes());
-                        wasm.mem[at + 20..at + 24]
+                        let at = 4 + i * 24;
+                        stage[at..at + 4].copy_from_slice(&(e.sl as u32).to_le_bytes());
+                        stage[at + 4..at + 8].copy_from_slice(&(e.sc_u16 as u32).to_le_bytes());
+                        stage[at + 8..at + 12].copy_from_slice(&(e.el as u32).to_le_bytes());
+                        stage[at + 12..at + 16].copy_from_slice(&(e.ec_u16 as u32).to_le_bytes());
+                        stage[at + 16..at + 20].copy_from_slice(&(text_off as u32).to_le_bytes());
+                        stage[at + 20..at + 24]
                             .copy_from_slice(&(e.new_text.len() as u32).to_le_bytes());
                         if !e.new_text.is_empty() {
-                            wasm.mem[ptr + text_off..ptr + text_off + e.new_text.len()]
+                            stage[text_off..text_off + e.new_text.len()]
                                 .copy_from_slice(e.new_text.as_bytes());
                             text_off += e.new_text.len();
                         }
                     }
                     wasm.live_apply_edits(ptr as i32, 0);
                     let new_lc = wasm.live_line_count() as u32 as usize;
-                    let next_pending = read_pending(wasm, false);
+                    let next_pending = read_pending(wasm);
                     let changes = read_changes(wasm);
                     (new_lc, next_pending, changes)
                 }));
@@ -204,16 +212,45 @@ impl HighlightSession {
                         *line_count = new_lc;
                         *byte_len = next_byte_len;
                         *pending = next_pending;
+                        let need_compact = should_compact(
+                            wasm.mem.capacity(),
+                            next_byte_len,
+                            new_lc,
+                            *compact_floor_cap,
+                            *compact_floor_bytes,
+                        );
                         self.revision = self.revision.saturating_add(1);
-                        Ok(EditReport {
-                            revision: self.revision,
-                            changed: true,
-                            previous_line_count: prev_lc,
-                            line_count: new_lc,
-                            pending: next_pending.is_some(),
-                            next_pending_line: next_pending.map(|c| c.next_line),
-                            line_changes,
-                        })
+                        if need_compact {
+                            let current = self.text();
+                            self.engine = init_engine(self.lang, &current);
+                            match &self.engine {
+                                Engine::Live { line_count: clc, pending: cp, .. } => {
+                                    Ok(EditReport {
+                                        revision: self.revision,
+                                        changed: true,
+                                        previous_line_count: prev_lc,
+                                        line_count: *clc,
+                                        pending: cp.is_some(),
+                                        next_pending_line: cp.map(|c| c.next_line),
+                                        line_changes: vec![LineChange {
+                                            old_lines: 0..prev_lc,
+                                            new_lines: 0..*clc,
+                                        }],
+                                    })
+                                }
+                                _ => Err(EditError::Faulted),
+                            }
+                        } else {
+                            Ok(EditReport {
+                                revision: self.revision,
+                                changed: true,
+                                previous_line_count: prev_lc,
+                                line_count: new_lc,
+                                pending: next_pending.is_some(),
+                                next_pending_line: next_pending.map(|c| c.next_line),
+                                line_changes,
+                            })
+                        }
                     }
                     Err(_) => {
                         self.engine = Engine::Faulted;
@@ -226,8 +263,9 @@ impl HighlightSession {
     }
 
     /// Applies an edit addressed by whole-document UTF-8 byte offsets (including original line
-    /// terminators). Offsets that fall between `\r` and `\n` of a CRLF pair are widened cleanly
-    /// to preserve exact byte semantics.
+    /// terminators). Offsets splitting an existing `\r\n` pair, or edits forming a new `\r\n`
+    /// across adjacent `\r` and `\n` terminators, are widened so line breaks coalesce identically
+    /// across `Live`, `Plain`, and fresh sessions.
     pub fn apply_byte_edit(
         &mut self,
         range: Range<usize>,
@@ -246,16 +284,36 @@ impl HighlightSession {
             return Err(EditError::ByteOutOfBounds { offset: range.end, len: total });
         }
         let (start_loc, end_loc) = self.locate_byte_pair(range.start, range.end)?;
-        let (start_pos, prepend_cr) = match start_loc {
+        let (mut start_pos, mut prepend_cr) = match start_loc {
             ByteLoc::InLine(pos) => (pos, false),
             ByteLoc::MidCrlf { line, line_byte_len } => {
                 (LineBytePos::new(line, line_byte_len), true)
             }
         };
-        let (end_pos, append_lf) = match end_loc {
+        let (mut end_pos, mut append_lf) = match end_loc {
             ByteLoc::InLine(pos) => (pos, false),
             ByteLoc::MidCrlf { line, .. } => (LineBytePos::new(line + 1, 0), true),
         };
+        let after_cr = !prepend_cr
+            && start_pos.byte == 0
+            && start_pos.line > 0
+            && self.line_ending(start_pos.line - 1) == Some(LineEnding::Cr);
+        let before_lf = !append_lf
+            && self.line_byte_len(end_pos.line) == Some(end_pos.byte)
+            && self.line_ending(end_pos.line) == Some(LineEnding::Lf);
+        let starts_lf = new_text.starts_with('\n') || (new_text.is_empty() && append_lf);
+        let ends_cr = new_text.ends_with('\r') || (new_text.is_empty() && prepend_cr);
+        let joins_cr_lf = after_cr && before_lf && new_text.is_empty();
+        if after_cr && (starts_lf || joins_cr_lf) {
+            let prev = start_pos.line - 1;
+            let prev_len = self.line_byte_len(prev).unwrap_or(0);
+            start_pos = LineBytePos::new(prev, prev_len);
+            prepend_cr = true;
+        }
+        if before_lf && (ends_cr || joins_cr_lf) {
+            end_pos = LineBytePos::new(end_pos.line + 1, 0);
+            append_lf = true;
+        }
         if !prepend_cr && !append_lf {
             return self.apply_edit(SessionEdit::from_line_bytes(start_pos, end_pos, new_text));
         }
@@ -309,12 +367,13 @@ impl HighlightSession {
                     let li = idx as i32;
                     let len = wasm.live_line_byte_len(li) as u32 as usize;
                     let ending = line_ending_from_flags(wasm.live_line_flags(li));
-                    let next_start = line_start + len + ending.len_bytes();
-                    if start_loc.is_none() && (start < next_start || start == line_start + len) {
+                    let line_end = line_start.saturating_add(len);
+                    let next_start = line_end.saturating_add(ending.len_bytes());
+                    if start_loc.is_none() && (start < next_start || start == line_end) {
                         let s = live_line_str(wasm, idx).ok_or(EditError::Faulted)?;
                         start_loc = check_byte_in_line(idx, line_start, s, ending, start)?;
                     }
-                    if end_loc.is_none() && (end < next_start || end == line_start + len) {
+                    if end_loc.is_none() && (end < next_start || end == line_end) {
                         let s = live_line_str(wasm, idx).ok_or(EditError::Faulted)?;
                         end_loc = check_byte_in_line(idx, line_start, s, ending, end)?;
                         if end_loc.is_some() {
@@ -365,14 +424,17 @@ fn check_byte_in_line(
 
 fn read_changes(wasm: &mut Wasm) -> Vec<LineChange> {
     let base = wasm.live_changes_ptr() as u32 as usize;
-    let Some(header) = wasm.mem.get(base..base + 4) else {
+    let Some(header) = mem_slice(&wasm.mem, base, 4) else {
         return Vec::new();
     };
     let count = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
     let Some(body_len) = count.checked_mul(16) else {
         return Vec::new();
     };
-    let Some(body) = wasm.mem.get(base + 4..base + 4 + body_len) else {
+    let Some(body_start) = base.checked_add(4) else {
+        return Vec::new();
+    };
+    let Some(body) = mem_slice(&wasm.mem, body_start, body_len) else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(count);

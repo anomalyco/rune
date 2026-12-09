@@ -50,12 +50,16 @@ const STAT_LINES_TOKENIZED: i32 = 0;
 const STAT_PENDING: i32 = 9;
 const STAT_NEXT_LINE: i32 = 10;
 
+/// Minimum linear-memory capacity (2 MiB) before automatic arena compaction activates.
+const COMPACT_MIN_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingCursor {
     next_line: usize,
     mid_line: bool,
+    /// Bytes already accounted for on `next_line` while `mid_line` is `true`.
+    scanned_bytes: usize,
 }
-
 
 /// Internal explicit state machine: each variant holds only the state valid in that phase.
 enum Engine {
@@ -67,6 +71,10 @@ enum Engine {
         line_count: usize,
         byte_len: usize,
         pending: Option<PendingCursor>,
+        /// Linear-memory capacity right after the last fresh build (prevents compaction loops).
+        compact_floor_cap: usize,
+        /// Document byte length right after the last fresh build.
+        compact_floor_bytes: usize,
     },
     /// Backing memory dropped by [`HighlightSession::evict`].
     Evicted,
@@ -79,8 +87,10 @@ enum Engine {
 /// Sendable across threads (`Send`) so callers can drive [`step`](Self::step) on a background
 /// worker thread. No whole-document byte or token cap is applied.
 ///
-/// **Line endings.** LF (`\n`) and CRLF (`\r\n`) produce token ranges matching
-/// [`Highlighter::highlight`](crate::Highlighter::highlight) verbatim. Standalone CR (`\r`) is
+/// **Line endings and parity.** LF (`\n`) and CRLF (`\r\n`) match
+/// [`Highlighter::highlight`](crate::Highlighter::highlight) across standard multiline constructs
+/// (rare adversarial line-spanning constructs in languages like Perl `"${\na"`, Dockerfile, or
+/// MDX can differ slightly under line-normalized incremental scanning). Standalone CR (`\r`) is
 /// treated as a line break (normalized to `\n` for the lexer) while preserving original `\r` byte
 /// offsets and terminators; compare lone-CR outputs against `Highlighter::highlight` on
 /// `\r`-to-`\n` normalized text.
@@ -180,6 +190,47 @@ impl HighlightSession {
         }
     }
 
+    /// Rebuilds the backing live instance when its linear memory has grown far beyond the
+    /// document's current size (for example after repeated paste/delete churn or clearing a large
+    /// file), reclaiming monotonic arena pages. Returns `true` if compaction ran; tokenized lines
+    /// restart from [`LineStatus::Pending`] at line `0` and [`revision`](Self::revision) bumps.
+    pub fn compact_if_bloated(&mut self) -> bool {
+        let Engine::Live { wasm, line_count, byte_len, compact_floor_cap, compact_floor_bytes, .. } = &self.engine else {
+            return false;
+        };
+        if !should_compact(
+            wasm.mem.capacity(),
+            *byte_len,
+            *line_count,
+            *compact_floor_cap,
+            *compact_floor_bytes,
+        ) {
+            return false;
+        }
+        self.compact()
+    }
+
+    /// Rebuilds an active live session into a fresh minimal linear-memory allocation while
+    /// preserving document text and language. Returns `true` when a live session was rebuilt.
+    /// Call [`step`](Self::step) or [`flush`](Self::flush) afterward to re-tokenize lines.
+    pub fn compact(&mut self) -> bool {
+        let before_cap = match &self.engine {
+            Engine::Live { wasm, .. } => wasm.mem.capacity(),
+            Engine::Plain(_) | Engine::Evicted | Engine::Faulted => return false,
+        };
+        let current = self.text();
+        let fresh = init_engine(self.lang, &current);
+        let shrunk = match &fresh {
+            Engine::Live { wasm, .. } => wasm.mem.capacity() < before_cap,
+            _ => true,
+        };
+        if shrunk {
+            self.engine = fresh;
+            self.revision = self.revision.saturating_add(1);
+        }
+        shrunk
+    }
+
     pub fn lang(&self) -> Lang {
         self.lang
     }
@@ -253,13 +304,15 @@ impl HighlightSession {
     }
 
     /// Whether every line in `viewport_lines` is already settled (`Ready` or `Plain`).
+    /// Returns `false` when the session is [`SessionPhase::Evicted`] or [`SessionPhase::Faulted`].
     pub fn is_viewport_ready(&self, viewport_lines: Range<usize>) -> bool {
         let lc = self.line_count();
         let vp_start = viewport_lines.start.min(lc);
         let vp_end = viewport_lines.end.min(lc).max(vp_start);
         match self.engine {
             Engine::Live { pending: Some(c), .. } => c.next_line >= vp_end,
-            Engine::Plain(_) | Engine::Live { pending: None, .. } | Engine::Evicted | Engine::Faulted => true,
+            Engine::Plain(_) | Engine::Live { pending: None, .. } => true,
+            Engine::Evicted | Engine::Faulted => false,
         }
     }
 
@@ -280,7 +333,7 @@ impl HighlightSession {
                 revision: rev,
                 lines_processed: 0,
                 bytes_processed: 0,
-                viewport_ready: true,
+                viewport_ready: matches!(self.engine, Engine::Plain(_)),
                 pending: false,
                 next_pending_line: None,
                 settled_lines: None,
@@ -330,25 +383,31 @@ impl HighlightSession {
                     break;
                 }
                 let line_i32 = c.next_line as i32;
-                let line_bytes = wasm.live_line_byte_len(line_i32) as u32 as usize
-                    + line_ending_from_flags(wasm.live_line_flags(line_i32)).len_bytes();
+                let line_bytes = (wasm.live_line_byte_len(line_i32) as u32 as usize)
+                    .saturating_add(line_ending_from_flags(wasm.live_line_flags(line_i32)).len_bytes());
+                let rem_line_bytes = line_bytes.saturating_sub(c.scanned_bytes);
                 let rem_bytes = budget.max_bytes - bytes_done;
 
-                if line_bytes <= rem_bytes {
+                if rem_line_bytes <= rem_bytes {
                     // Passing byte_budget = 0 finishes the whole line (including any previously
                     // paused sub-line scan on this line) with identical token output.
                     let _ = wasm.live_run(1, target_end_i32, 0);
                     lines_done += 1;
-                    bytes_done = bytes_done.saturating_add(line_bytes);
-                    cur = read_pending(wasm, false);
+                    bytes_done = bytes_done.saturating_add(rem_line_bytes);
+                    cur = read_pending(wasm);
                 } else {
                     let chunk = rem_bytes.clamp(1, i32::MAX as usize) as i32;
                     let _ = wasm.live_run(1, target_end_i32, chunk);
-                    bytes_done = bytes_done.saturating_add(rem_bytes);
-                    let next = read_pending(wasm, false);
+                    let slice_bytes = chunk as usize;
+                    bytes_done = bytes_done.saturating_add(slice_bytes);
+                    let next = read_pending(wasm);
                     match next {
                         Some(np) if np.next_line == c.next_line => {
-                            cur = Some(PendingCursor { next_line: np.next_line, mid_line: true });
+                            cur = Some(PendingCursor {
+                                next_line: np.next_line,
+                                mid_line: true,
+                                scanned_bytes: c.scanned_bytes.saturating_add(slice_bytes).min(line_bytes),
+                            });
                         }
                         other => {
                             lines_done += 1;
@@ -379,11 +438,12 @@ impl HighlightSession {
             }
             Err(_) => {
                 self.engine = Engine::Faulted;
+                self.revision = self.revision.saturating_add(1);
                 StepResult {
-                    revision: rev,
+                    revision: self.revision,
                     lines_processed: 0,
                     bytes_processed: 0,
-                    viewport_ready: true,
+                    viewport_ready: false,
                     pending: false,
                     next_pending_line: None,
                     settled_lines: None,
@@ -400,7 +460,7 @@ impl HighlightSession {
                 revision: rev,
                 lines_processed: 0,
                 bytes_processed: 0,
-                viewport_ready: true,
+                viewport_ready: matches!(self.engine, Engine::Plain(_)),
                 pending: false,
                 next_pending_line: None,
                 settled_lines: None,
@@ -436,16 +496,32 @@ impl HighlightSession {
             let s0_before = wasm.live_stats(STAT_LINES_TOKENIZED) as u32 as usize;
             let _ = wasm.live_run(i32::MAX, target_arg, 0);
             let s0_after = wasm.live_stats(STAT_LINES_TOKENIZED) as u32 as usize;
-            (read_pending(wasm, false), s0_after.saturating_sub(s0_before))
+            let next_pending = read_pending(wasm);
+            let lines_processed = s0_after.saturating_sub(s0_before);
+            let after_cursor = next_pending.map_or(lc, |c| c.next_line);
+            let scan_end = before_cursor.saturating_add(lines_processed).min(after_cursor);
+            let mut bytes_processed = 0usize;
+            for l in before_cursor..scan_end {
+                let li = l as i32;
+                let line_len = (wasm.live_line_byte_len(li) as u32 as usize)
+                    .saturating_add(line_ending_from_flags(wasm.live_line_flags(li)).len_bytes());
+                let counted = if l == before_cursor {
+                    line_len.saturating_sub(start_cursor.scanned_bytes)
+                } else {
+                    line_len
+                };
+                bytes_processed = bytes_processed.saturating_add(counted);
+            }
+            (next_pending, lines_processed, bytes_processed)
         }));
         match run {
-            Ok((next_pending, lines_processed)) => {
+            Ok((next_pending, lines_processed, bytes_processed)) => {
                 *pending = next_pending;
                 let after_cursor = next_pending.map_or(lc, |c| c.next_line);
                 StepResult {
                     revision: rev,
                     lines_processed,
-                    bytes_processed: 0,
+                    bytes_processed,
                     viewport_ready: next_pending.is_none_or(|c| c.next_line >= target),
                     pending: next_pending.is_some(),
                     next_pending_line: next_pending.map(|c| c.next_line),
@@ -455,11 +531,12 @@ impl HighlightSession {
             }
             Err(_) => {
                 self.engine = Engine::Faulted;
+                self.revision = self.revision.saturating_add(1);
                 StepResult {
-                    revision: rev,
+                    revision: self.revision,
                     lines_processed: 0,
                     bytes_processed: 0,
-                    viewport_ready: true,
+                    viewport_ready: false,
                     pending: false,
                     next_pending_line: None,
                     settled_lines: None,
@@ -476,7 +553,41 @@ impl HighlightSession {
 
 }
 
-fn init_engine(lang: Lang, src: &str) -> Engine {
+pub(super) fn mem_slice(mem: &[u8], start: usize, len: usize) -> Option<&[u8]> {
+    let end = start.checked_add(len)?;
+    mem.get(start..end)
+}
+
+pub(super) fn mem_slice_mut(mem: &mut [u8], start: usize, len: usize) -> Option<&mut [u8]> {
+    let end = start.checked_add(len)?;
+    mem.get_mut(start..end)
+}
+
+/// Returns `true` when linear-memory capacity exceeds ~2x the estimated fresh footprint for
+/// `(byte_len, line_count)` (and the anti-ping-pong floor recorded on the last fresh build).
+pub(super) fn should_compact(
+    cap: usize,
+    byte_len: usize,
+    line_count: usize,
+    floor_cap: usize,
+    floor_bytes: usize,
+) -> bool {
+    if cap <= COMPACT_MIN_BYTES {
+        return false;
+    }
+    // Fresh live-tokenizer footprint is roughly 2 * byte_len + 144 * line_count + 512 KiB.
+    let est_fresh = byte_len
+        .saturating_mul(2)
+        .saturating_add(line_count.saturating_mul(144))
+        .saturating_add(512 * 1024);
+    let hysteresis = est_fresh.saturating_mul(2).max(COMPACT_MIN_BYTES);
+    // Drop the previous fresh-build floor once the document shrinks by at least half so clearing
+    // or truncating a dense file reclaims memory promptly without ping-ponging on dense lines.
+    let effective_floor = if byte_len <= floor_bytes / 2 { 0 } else { floor_cap.saturating_mul(2) };
+    cap > hysteresis.max(effective_floor)
+}
+
+pub(super) fn init_engine(lang: Lang, src: &str) -> Engine {
     if lang == Lang::PLAIN {
         return Engine::Plain(PlainDoc::new(src));
     }
@@ -488,29 +599,38 @@ fn init_engine(lang: Lang, src: &str) -> Engine {
         let len = src.len() as i32;
         let ptr = wasm.live_stage(len) as u32 as usize;
         if !src.is_empty() {
-            wasm.mem[ptr..ptr + src.len()].copy_from_slice(src.as_bytes());
+            let dst = mem_slice_mut(&mut wasm.mem, ptr, src.len()).unwrap_or_else(|| crate::rt::trap());
+            dst.copy_from_slice(src.as_bytes());
         }
         wasm.live_init_doc(ptr as i32, len, lang.0 as i32);
         let line_count = wasm.live_line_count() as u32 as usize;
-        let pending = read_pending(&mut wasm, false);
+        let pending = read_pending(&mut wasm);
         (line_count, pending)
     }));
     match initialized {
         Ok((line_count, pending)) => {
-            Engine::Live { wasm, line_count, byte_len: src.len(), pending }
+            let floor_cap = wasm.mem.capacity();
+            Engine::Live {
+                wasm,
+                line_count,
+                byte_len: src.len(),
+                pending,
+                compact_floor_cap: floor_cap,
+                compact_floor_bytes: src.len(),
+            }
         }
         Err(_) => Engine::Faulted,
     }
 }
 
-fn read_pending(wasm: &mut Wasm, mid_line: bool) -> Option<PendingCursor> {
+fn read_pending(wasm: &mut Wasm) -> Option<PendingCursor> {
     if wasm.live_stats(STAT_PENDING) == 0 {
         None
     } else {
         Some(PendingCursor {
             next_line: wasm.live_stats(STAT_NEXT_LINE) as u32 as usize,
-            mid_line,
+            mid_line: false,
+            scanned_bytes: 0,
         })
     }
 }
-

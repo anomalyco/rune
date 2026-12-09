@@ -120,10 +120,17 @@ fn editing_opener_near_byte_zero_past_128_kib_recolors_entire_document() {
     assert_eq!(report.revision, 1);
     assert!(report.pending);
     assert_eq!(report.next_pending_line, Some(0));
+    assert_eq!(report.line_changes, vec![LineChange { old_lines: 0..1, new_lines: 0..1 }]);
 
     let lc = session.line_count();
     let far_line = lc - 4;
     assert_eq!(session.line_status(far_line), Some(LineStatus::Pending));
+    // Untouched pending lines below the edit preserve previous tokens to avoid uncolored flashes;
+    // the edited line itself has its previous token record cleared until re-tokenized.
+    assert!(session.line_tokens(0).unwrap().runs.is_empty());
+    let stale = session.line_tokens(far_line).unwrap();
+    assert_eq!(stale.status, LineStatus::Pending);
+    assert!(!stale.runs.is_empty());
 
     // Step only partway first and confirm lines past the cursor remain explicitly Pending.
     let partial = session.step(far_line..lc, StepBudget::lines(100));
@@ -186,6 +193,13 @@ fn disjoint_edits_converge_early_and_viewport_stops_before_background() {
         .unwrap();
     assert!(report.changed);
     assert_eq!(report.revision, 1);
+    assert_eq!(
+        report.line_changes,
+        vec![
+            LineChange { old_lines: 2..3, new_lines: 2..3 },
+            LineChange { old_lines: 150..151, new_lines: 150..151 },
+        ]
+    );
     assert_eq!(session.line_status(0), Some(LineStatus::Ready));
     assert_eq!(session.line_status(1), Some(LineStatus::Ready));
     assert_eq!(session.line_status(2), Some(LineStatus::Pending));
@@ -441,6 +455,9 @@ fn plain_evict_reset_set_lang_and_all_80_languages_parity() {
 
     rs.evict();
     assert!(rs.is_evicted());
+    assert!(!rs.is_viewport_ready(0..1));
+    assert!(!rs.step(0..1, StepBudget::DEFAULT).viewport_ready);
+    assert_eq!(rs.line_status(0), None);
     assert_eq!(rs.memory_bytes(), 0);
     assert_eq!(rs.line_count(), 0);
     assert_eq!(rs.revision(), 1);
@@ -470,4 +487,97 @@ fn plain_evict_reset_set_lang_and_all_80_languages_parity() {
             l.name()
         );
     }
+}
+
+#[test]
+fn apply_byte_edit_coalesces_newly_formed_crlf_across_live_plain_and_fresh() {
+    let cases: &[(&str, Range<usize>, &str, &str, usize, &[LineEnding])] = &[
+        ("a\rb", 2..2, "\n", "a\r\nb", 2, &[LineEnding::Crlf, LineEnding::None]),
+        ("a\nb", 1..1, "\r", "a\r\nb", 2, &[LineEnding::Crlf, LineEnding::None]),
+        ("a\rX\nb", 2..3, "", "a\r\nb", 2, &[LineEnding::Crlf, LineEnding::None]),
+        ("a\r\r\nb", 2..3, "", "a\r\nb", 2, &[LineEnding::Crlf, LineEnding::None]),
+        ("a\r\n\nb", 2..3, "", "a\r\nb", 2, &[LineEnding::Crlf, LineEnding::None]),
+        ("a\rX\nb", 2..3, "\n", "a\r\n\nb", 3, &[LineEnding::Crlf, LineEnding::Lf, LineEnding::None]),
+        ("a\rX\nb", 2..3, "\r", "a\r\r\nb", 3, &[LineEnding::Cr, LineEnding::Crlf, LineEnding::None]),
+        (
+            "a\rX\nb",
+            2..3,
+            "\n\r",
+            "a\r\n\r\nb",
+            3,
+            &[LineEnding::Crlf, LineEnding::Crlf, LineEnding::None],
+        ),
+    ];
+
+    for (initial, range, rep, want_text, want_lines, want_endings) in cases {
+        let mut live = HighlightSession::new(lang("c"), initial);
+        let mut plain = HighlightSession::new(Lang::PLAIN, initial);
+        let mut fresh = HighlightSession::new(lang("c"), want_text);
+        live.flush();
+        fresh.flush();
+
+        let live_rep = live.apply_byte_edit(range.clone(), rep).unwrap();
+        let plain_rep = plain.apply_byte_edit(range.clone(), rep).unwrap();
+        live.flush();
+
+        assert!(live_rep.changed && plain_rep.changed, "{initial:?} {range:?} -> {rep:?}");
+        assert_eq!(live.text(), *want_text, "live text for {initial:?} {range:?}");
+        assert_eq!(plain.text(), *want_text, "plain text for {initial:?} {range:?}");
+        assert_eq!(live.line_count(), *want_lines, "live line_count for {initial:?} {range:?}");
+        assert_eq!(plain.line_count(), *want_lines, "plain line_count for {initial:?} {range:?}");
+        assert_eq!(fresh.line_count(), *want_lines);
+        assert_eq!(live.byte_len(), want_text.len());
+        assert_eq!(plain.byte_len(), want_text.len());
+        for (i, &eol) in want_endings.iter().enumerate() {
+            assert_eq!(live.line_ending(i), Some(eol), "live eol[{i}] for {initial:?} {range:?}");
+            assert_eq!(plain.line_ending(i), Some(eol), "plain eol[{i}] for {initial:?} {range:?}");
+            assert_eq!(fresh.line_ending(i), Some(eol));
+        }
+        assert_eq!(
+            live.doc_tokens_in_lines(0..live.line_count()),
+            fresh.doc_tokens_in_lines(0..fresh.line_count()),
+            "token parity for {initial:?} {range:?}"
+        );
+    }
+}
+
+#[test]
+fn flush_through_and_mid_line_step_report_accurate_bytes_processed() {
+    let src = "let alpha = 1;\nlet beta = 2;\nlet gamma = 3;\n";
+    let mut s = HighlightSession::new(lang("rust"), src);
+    let r = s.flush_through(2);
+    assert_eq!(r.lines_processed, 2);
+    assert_eq!(r.bytes_processed, "let alpha = 1;\nlet beta = 2;\n".len());
+    let rest = s.flush();
+    assert_eq!(rest.bytes_processed, "let gamma = 3;\n".len());
+
+    // Mid-line scan accounting sums to the actual line bytes without double-counting on finish.
+    let long_line = format!("int x = {}0;\n", "1 + ".repeat(2_000));
+    let mut ls = HighlightSession::new(lang("c"), &long_line);
+    let s1 = ls.step(0..1, StepBudget::new(1, 2_048));
+    assert_eq!(s1.bytes_processed, 2_048);
+    assert_eq!(ls.phase(), SessionPhase::Pending { next_line: 0, mid_line: true });
+    let s2 = ls.step(0..1, StepBudget::UNBOUNDED);
+    assert_eq!(s1.bytes_processed + s2.bytes_processed, long_line.len());
+}
+
+#[test]
+fn delete_all_and_paste_delete_churn_reclaim_linear_memory() {
+    let chunk = "let alpha_beta = 12345 + gamma;\n".repeat(16_384); // 512 KiB
+    let mut s = HighlightSession::new(lang("rust"), &chunk);
+    s.flush();
+    let baseline = s.memory_bytes();
+    assert!(baseline > 2 * 1024 * 1024, "expected >2 MiB live memory, got {baseline}");
+
+    // Deleting the entire multi-MiB document triggers compaction back to minimal capacity.
+    let len = s.byte_len();
+    let report = s.apply_byte_edit(0..len, "").unwrap();
+    assert!(report.changed);
+    assert_eq!(s.text(), "");
+    assert_eq!(s.line_count(), 1);
+    assert!(
+        s.memory_bytes() < baseline / 2,
+        "expected delete-all compaction below half of {baseline}, got {}",
+        s.memory_bytes()
+    );
 }

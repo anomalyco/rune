@@ -96,3 +96,64 @@ fn syntax_session_pool_enforces_entry_and_byte_budgets_in_lru_order() {
     assert!(tight.is_empty());
     assert_eq!(tight.total_bytes(), 0);
 }
+
+#[test]
+fn syntax_session_preserves_stale_pending_highlights_and_shrinks_scratch() {
+    let mut s = SyntaxSession::new(Some("rust"), "let a = 1;\nlet b = 2;\n");
+    // Fresh session before stepping has no stale highlights yet.
+    let fresh_l1 = s.line_highlights(1).unwrap();
+    assert_eq!(fresh_l1.status, LineStatus::Pending);
+    assert!(fresh_l1.highlights.is_empty());
+
+    s.flush();
+    let ready_l1 = s.line_highlights(1).unwrap();
+    assert_eq!(ready_l1.status, LineStatus::Ready);
+    assert!(!ready_l1.highlights.is_empty());
+
+    // Editing line 0 keeps line 1's previous mapped highlights while reporting Pending.
+    s.apply_byte_edit(0..0, "/* ").unwrap();
+    let pending_l1 = s.line_highlights(1).unwrap();
+    assert_eq!(pending_l1.status, LineStatus::Pending);
+    assert_eq!(pending_l1.highlights, ready_l1.highlights);
+
+    // Scratch buffer shrinks via hysteresis after highlighting a very token-dense line then a tiny one.
+    let dense = format!("let x = {}0;\nlet y = 1;\n", "1 + ".repeat(6_000));
+    let mut hs = SyntaxSession::with_config(
+        Some("rust"),
+        &dense,
+        SessionConfig::new().with_max_line_bytes(None),
+    );
+    hs.flush();
+    let mut out = Vec::new();
+    let _ = hs.line_highlights_into(0, &mut out);
+    let peak_bytes = hs.memory_bytes();
+    let _ = hs.line_highlights_into(1, &mut out);
+    assert!(
+        hs.memory_bytes() < peak_bytes,
+        "expected scratch hysteresis to shrink below peak {peak_bytes}, got {}",
+        hs.memory_bytes()
+    );
+}
+
+#[test]
+fn syntax_session_pool_evicts_after_session_growth_and_supports_hard_cap() {
+    // Allow two small sessions (~384 KiB each), then grow one past the combined budget.
+    let sample = SyntaxSession::new(Some("rust"), "let a = 1;\n");
+    let one_bytes = sample.memory_bytes();
+    let mut pool = SyntaxSessionPool::new(4, one_bytes.saturating_mul(2) + 64 * 1024);
+    pool.open("old.rs", Some("rust"), "let a = 1;\n");
+    pool.open("grow.rs", Some("rust"), "let b = 2;\n");
+    assert_eq!(pool.len(), 2);
+
+    let big = "let value = 123456;\n".repeat(12_000);
+    pool.with_session(&"grow.rs", |s| {
+        s.apply_byte_edit(0..0, &big).unwrap();
+    })
+    .unwrap();
+    assert_eq!(pool.len(), 1, "with_session must evict LRU when MRU grows past max_bytes");
+    assert!(pool.get_mut(&"grow.rs").is_some());
+
+    // Strict hard cap drops even a lone oversized session.
+    assert_eq!(pool.evict_over_budget(), 1);
+    assert!(pool.is_empty());
+}

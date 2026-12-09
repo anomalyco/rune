@@ -129,37 +129,47 @@ fn secret_input_visibility_eye_toggle_and_zero_clone_display() {
 
 #[test]
 fn secret_input_blocks_copy_cut_undo_and_ime_and_strips_single_line_breaks() {
-    let mut input = SecretInput::new("alpha");
-    input.set_selection(0, input.len());
-
     let primary = Mods {
         cmd: true,
         ctrl: !cfg!(any(target_os = "macos", target_os = "ios")),
         ..Mods::default()
     };
-    // Copy and cut never return plaintext or delete secret bytes.
-    let copy = input.key(&KeyEvent { key: Key::Command('c'), mods: primary }, None);
-    assert_eq!(copy.copy, None);
-    let cut = input.key(&KeyEvent { key: Key::Command('x'), mods: primary }, None);
-    assert_eq!(cut.copy, None);
-    assert!(input.ct_eq_secret(&SecretString::from("alpha")));
+    for vis in [SecretVisibility::Hidden, SecretVisibility::Revealed] {
+        let mut input = SecretInput::new("alpha").with_visibility(vis);
+        input.set_selection(0, input.len());
+        let rev_before = input.revision();
 
-    // Single-line insert and paste strip line breaks.
-    input.set_caret(input.len());
-    input.insert("\r\nbeta\ngamma");
-    assert!(input.ct_eq_secret(&SecretString::from("alphabetagamma")));
+        // Copy and cut never return plaintext, delete secret bytes, or bump revision.
+        let copy = input.key(&KeyEvent { key: Key::Command('c'), mods: primary }, None);
+        assert_eq!(copy.copy, None, "copy leaked in {vis:?}");
+        let cut = input.key(&KeyEvent { key: Key::Command('x'), mods: primary }, None);
+        assert_eq!(cut.copy, None, "cut leaked in {vis:?}");
+        assert!(input.ct_eq_secret(&SecretString::from("alpha")));
+        assert_eq!(input.revision(), rev_before, "blocked chords must not bump revision in {vis:?}");
 
-    let _ = input.paste("1\n2\r3");
-    assert!(input.ct_eq_secret(&SecretString::from("alphabetagamma123")));
+        // Single-line insert and paste strip line breaks and bump revision.
+        input.set_caret(input.len());
+        input.insert("\r\nbeta\ngamma");
+        assert!(input.ct_eq_secret(&SecretString::from("alphabetagamma")));
+        assert!(input.revision() > rev_before);
 
-    // Undo does not restore prior secret states.
-    let _ = input.key(&KeyEvent { key: Key::Command('z'), mods: primary }, None);
-    assert!(input.ct_eq_secret(&SecretString::from("alphabetagamma123")));
+        let rev_after_insert = input.revision();
+        let _ = input.paste("1\n2\r3");
+        assert!(input.ct_eq_secret(&SecretString::from("alphabetagamma123")));
+        assert!(input.revision() > rev_after_insert);
 
-    // IME preedit and commit are ignored on secret inputs.
-    let _ = input.ime(&Ime::Preedit("かな".into(), Some((0, 6)), Vec::new()));
-    let _ = input.ime(&Ime::Commit("仮名".into()));
-    assert!(input.ct_eq_secret(&SecretString::from("alphabetagamma123")));
+        // Undo does not restore prior secret states.
+        let rev_after_paste = input.revision();
+        let _ = input.key(&KeyEvent { key: Key::Command('z'), mods: primary }, None);
+        assert!(input.ct_eq_secret(&SecretString::from("alphabetagamma123")));
+        assert_eq!(input.revision(), rev_after_paste);
+
+        // IME preedit and commit are ignored in both Hidden and Revealed modes.
+        let _ = input.ime(&Ime::Preedit("かな".into(), Some((0, 6)), Vec::new()));
+        let _ = input.ime(&Ime::Commit("仮名".into()));
+        assert!(input.ct_eq_secret(&SecretString::from("alphabetagamma123")));
+        assert_eq!(input.revision(), rev_after_paste);
+    }
 }
 
 #[test]
