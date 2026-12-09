@@ -121,6 +121,7 @@ impl Scene {
         }
         self.to_remove.clear();
         self.exited.end();
+        self.store.seal_events();
         // A node still travelling waits on an active track of its own or an ancestor's, so this
         // covers it, and a frozen one doesn't keep the frames coming.
         let animating = self.store.running();

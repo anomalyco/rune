@@ -64,6 +64,7 @@ impl RuntimeCore {
             | Action::AtBottom(p, _)
             | Action::ScrollSnap(p, _)
             | Action::GrowthSettled(p)
+            | Action::AnimComplete { path: Some(p), .. }
             | Action::FarFromBottom(p, _)
             | Action::VisibleRows(p, _)
             | Action::Layout(p, _)
@@ -128,6 +129,7 @@ impl Action {
             | Action::AtBottom(..)
             | Action::ScrollSnap(..)
             | Action::GrowthSettled(..)
+            | Action::AnimComplete { .. }
             | Action::FarFromBottom(..)
             | Action::SelectionChange(..)
             | Action::WindowFocus(_)
@@ -271,6 +273,7 @@ impl IntoIterator for ActionQueue {
 pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static str> {
     Some(match action {
         Action::WindowFocus(_) => "on_window_focus",
+        Action::AnimComplete { .. } => "on_anim_complete",
         Action::DrawnLayout(..) => "on_drawn_layout_tx",
         Action::Visible(..) => "on_visible",
         Action::Intersection(..) => "on_intersection",
@@ -320,6 +323,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
         | Action::DragEnd(path, _) | Action::LongPress(path, _) | Action::LongPressDrag(path, _) | Action::EdgeDrag(path, _) | Action::Visible(path, _) | Action::Intersection(path, _) => Some(path),
         Action::Wheel { chain, .. } => chain.as_deref().and_then(|c| c.first()).map(String::as_str),
         Action::Gesture(chain, _) => chain.first().map(String::as_str),
+        Action::AnimComplete { path, .. } => path.as_deref(),
         Action::Touch(ev) => ev.path(),
         _ => None,
     }
@@ -361,7 +365,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::WindowFocus(_) | Action::DrawnLayout(..) | Action::Visible(..) | Action::Intersection(..) | Action::Layout(..) | Action::ScreenLayout(..)
         | Action::PointerMove(..) | Action::PointerLockMotion(..) | Action::Hover(_) | Action::HoverChange(..)
         | Action::SelectionChange(..) | Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..)
-        | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..) | Action::LinkHover(..)
+        | Action::AnimComplete { .. } | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..) | Action::LinkHover(..)
         | Action::SecondaryPress(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_)
         | Action::DragEnd(..) | Action::LongPress(..) | Action::LongPressDrag(..) | Action::EdgeDrag(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_)
         | Action::Wheel { .. } | Action::WheelRepost(_) | Action::Gesture(..) | Action::Touch(..) => "a handler",

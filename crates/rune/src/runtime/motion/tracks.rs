@@ -67,6 +67,8 @@ pub(crate) struct MotionState {
     pub(in crate::runtime) motion_scratch: std::cell::RefCell<Vec<(u32, u16, bool)>>,
     /// The recorder `Tx::record_rewind` attached (`runtime/motion/rewind.rs`).
     pub(super) rewind: Option<crate::rewind::Rewind>,
+    /// One-shot `Tx::on_anim_complete` callbacks and drained `MotionEvent::Completed` events.
+    pub(in crate::runtime) completions: completion::CompletionState,
     #[cfg(debug_assertions)]
     pub(super) matched_warned: HashSet<Rc<str>>,
     /// Candidate nodes inspected by `end_unseen_exits`, for tests.
@@ -105,6 +107,7 @@ impl MotionState {
             loop_clock: Default::default(),
             motion_scratch: Default::default(),
             rewind: None,
+            completions: Default::default(),
             #[cfg(debug_assertions)]
             matched_warned: HashSet::default(),
             #[cfg(test)]
@@ -135,6 +138,7 @@ impl MotionState {
         shrink_vec(&mut self.reveals_kept, 16);
         shrink_vec(&mut self.matched, 16);
         shrink_vec(&mut self.handovers, 16);
+        self.completions.rest();
         if let Ok(mut scratch) = self.motion_scratch.try_borrow_mut() {
             shrink_clear(&mut scratch, 32);
         }

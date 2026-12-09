@@ -2,7 +2,7 @@
 //! `Cold<Handlers>`, so elements without callbacks pay one pointer.
 use crate::cold::Empty;
 use crate::el::{
-    A11yActionFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
+    A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
     LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
     SelectionCopy, VirtualDocumentCopy, VisibleRowsFn, WindowFocusFn,
 };
@@ -126,6 +126,8 @@ pub(crate) struct Handlers {
     pub on_at_bottom: Option<AtBottomFn>,
     pub on_scroll_snap: Option<ScrollSnapFn>,
     pub on_growth_settled: Option<PressFn>,
+    /// `El::on_anim_complete`: runs when an animation tagged with `AnimExt::completion(token)` settles or cancels.
+    pub on_anim_complete: Option<AnimCompleteFn>,
     /// `on_far_from_bottom` / `on_scroll_tail_gap`: its distance threshold in points, whether it
     /// clamps against the viewport/frame height or stays fixed, and its handler.
     pub on_far_from_bottom: Option<(f32, FarFromBottomBasis, AtBottomFn)>,
@@ -323,6 +325,7 @@ impl Empty for Handlers {
         on_at_bottom: None,
         on_scroll_snap: None,
         on_growth_settled: None,
+        on_anim_complete: None,
         on_far_from_bottom: None,
         on_visible_rows: None,
         on_layout: None,

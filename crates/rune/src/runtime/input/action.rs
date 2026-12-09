@@ -26,6 +26,7 @@ pub(in crate::runtime) enum Action {
     AtBottom(String, bool),
     ScrollSnap(String, Option<std::rc::Rc<str>>),
     GrowthSettled(String),
+    AnimComplete { path: Option<String>, token: u64, finished: bool },
     FarFromBottom(String, bool),
     VisibleRows(String, std::ops::Range<usize>),
     Layout(String, [f32; 4]),
@@ -333,6 +334,7 @@ impl RuntimeCore {
                 f(app.states(), one);
                 true
             }
+            Action::AnimComplete { path, token, finished } => self.run_anim_complete(app, path, token, finished, one),
             Action::FarFromBottom(path, far) => {
                 let Some((_, _, f)) = self.node(&path).and_then(|n| n.handlers.on_far_from_bottom.clone()) else { return false };
                 f(app.states(), far)

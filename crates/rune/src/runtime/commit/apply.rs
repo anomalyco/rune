@@ -508,7 +508,8 @@ impl RuntimeCore {
                     self.set_or_anim(id, prop::OPACITY, nodes[i].vis.opacity, spring_l, quiet);
                 }
             }
-            let rest_quiet = (lands && !riding) || !was_present || was_exiting || self.reduced_motion;
+            let rest_base_quiet = (lands && !riding) || !was_present || was_exiting;
+            let rest_quiet = rest_base_quiet || self.reduced_motion;
             let shift = nodes[i].vis.offset;
             if !slid.is_empty() && nodes[i].parent().is_some_and(|p| slid[p]) { slid[i] = true; }
             // A moving sequence plays on top of `El::offset` and `El::rotate`; between plays they
@@ -528,7 +529,11 @@ impl RuntimeCore {
                 let lift = sequence_rest.map_or([0.0; 2], |b| b.translate);
                 let to = rune_motion::Vec2::new(shift[0] + lift[0], shift[1] + lift[1]);
                 if rest_quiet && reorder_jump == 0.0 {
-                    self.scene.set(id, prop::OFFSET, to);
+                    if rest_base_quiet {
+                        self.scene.set(id, prop::OFFSET, to);
+                    } else {
+                        self.set_or_complete_reduced(id, prop::OFFSET, to, rune_motion::Vec2::ZERO, nodes[i].vis.offset_motion.as_deref().copied());
+                    }
                 } else if self.scene.store().target(id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO) != to {
                     if row_jump != 0.0 {
                         // The row starts from where it was drawn: a reordered row that drops its
@@ -570,7 +575,7 @@ impl RuntimeCore {
                 let anim = motion.unwrap_or_else(|| spring_l.into());
                 let starting = !rest_quiet && anim.curve != rune_motion::Curve::Instant
                     && self.scene.store().target(id, P_SCALE) != Some(k);
-                self.snap_or_animate(id, P_SCALE, k, rest_quiet, 1.0, motion, spring_l);
+                self.snap_or_animate(id, P_SCALE, k, rest_base_quiet, 1.0, motion, spring_l);
                 if starting && !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Scale) {
                     let target = self.scene.store().target(id, P_SCALE).unwrap_or(k);
                     self.paint.record_static_scale_target(id, target);
@@ -581,13 +586,13 @@ impl RuntimeCore {
                 && !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Rotation)
                 && (turn != 0.0 || (was_present && self.scene.store().has(id, prop::ROTATION)))
             {
-                self.snap_or_animate(id, prop::ROTATION, turn, rest_quiet, 0.0, nodes[i].vis.rotate_motion.as_deref().copied(), spring_l);
+                self.snap_or_animate(id, prop::ROTATION, turn, rest_base_quiet, 0.0, nodes[i].vis.rotate_motion.as_deref().copied(), spring_l);
             }
             let ry = nodes[i].vis.rotate_y;
             if !nodes[i].live.iter().any(|b| b.property == crate::live::Property::RotateY)
                 && (ry != 0.0 || (was_present && self.scene.store().has(id, P_ROTATE_Y)))
             {
-                self.snap_or_animate(id, P_ROTATE_Y, ry, rest_quiet, 0.0, nodes[i].vis.rotate_y_motion.as_deref().copied(), spring_l);
+                self.snap_or_animate(id, P_ROTATE_Y, ry, rest_base_quiet, 0.0, nodes[i].vis.rotate_y_motion.as_deref().copied(), spring_l);
             }
             // A joined row's neighbour only rounds its corner (above); its paint lands with the commit.
             let (instant, vis) = ((instant && !riding) || self.enters_unseen(&nodes, &unseen, i), &nodes[i].vis);
@@ -595,7 +600,9 @@ impl RuntimeCore {
                 && (vis.blur != 0.0 || (was_present && self.scene.store().has(id, prop::BLUR)))
             {
                 if !instant && was_present && let Some(&anim) = vis.blur_motion.as_deref() {
-                    self.scene.animate(id, prop::BLUR, vis.blur, anim);
+                    if self.scene.store().target(id, prop::BLUR).or_else(|| self.scene.get(id, prop::BLUR)) != Some(vis.blur) {
+                        self.scene.animate(id, prop::BLUR, vis.blur, anim);
+                    }
                 } else { self.set_or_anim(id, prop::BLUR, vis.blur, spring_l, instant || !was_present); }
             }
             let (prev_fill, prev_border, prev_text, prev_hover, prev_press, prev_cold) = match paint_tracks::prev_node(&self.tree.nodes, &nodes, old, i) {
@@ -769,18 +776,6 @@ impl RuntimeCore {
         modal_cb || follows_cb || self.kbd.focus_request.is_some()
     }
 
-    /// Sets `prop` to `to` when `quiet`, or animates it from `identity` when its target changed.
-    #[allow(clippy::too_many_arguments)]
-    fn snap_or_animate<T: rune_motion::Animatable + PartialEq>(
-        &mut self, id: NodeId, prop: Prop<T>, to: T, quiet: bool, identity: T, motion: Option<Anim>, spring: Spring,
-    ) {
-        if quiet {
-            self.scene.set(id, prop, to);
-        } else if self.scene.store().target(id, prop) != Some(to) {
-            if !self.scene.store().has(id, prop) { self.scene.set(id, prop, identity); }
-            self.scene.animate(id, prop, to, motion.unwrap_or_else(|| spring.into()));
-        }
-    }
 }
 
 #[cfg(test)]

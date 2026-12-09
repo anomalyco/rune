@@ -175,6 +175,8 @@ tx_cold_fields! {
             primary_format_reads: Vec<(String, ClipboardFormatRead)>,
             frame_captures: Vec<crate::frame::capture::CaptureRequest>,
             after_presented: Vec<crate::frame::after_presented::AfterPresentedRequest>,
+            /// One-shot `Tx::on_anim_complete(token, f)` callbacks latched into `MotionState`.
+            anim_completions: Vec<crate::runtime::AnimCompleteRequest>,
             /// `Tx::invalidate_memos_by_prefix`.
             evict_memos: Vec<String>,
             /// `Tx::invalidate_region` / `Tx::retained_only`, in call order.
