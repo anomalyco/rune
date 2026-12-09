@@ -635,6 +635,7 @@ fn rescue(lost_tab_stop: bool, at: usize, scopes: &[(usize, usize)], item: &dyn 
 #[cfg(test)]
 thread_local! {
     static ANCESTOR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FOCUS_INPUT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -647,6 +648,19 @@ fn count_ancestor_walks<R>(f: impl FnOnce() -> R) -> (R, usize) {
     ANCESTOR_WALKS.with(|c| c.set(0));
     let out = f();
     let count = ANCESTOR_WALKS.with(|c| c.get());
+    (out, count)
+}
+
+#[cfg(test)]
+fn note_focus_input_visit() {
+    FOCUS_INPUT_VISITS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn count_focus_input_visits<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    FOCUS_INPUT_VISITS.with(|c| c.set(0));
+    let out = f();
+    let count = FOCUS_INPUT_VISITS.with(|c| c.get());
     (out, count)
 }
 

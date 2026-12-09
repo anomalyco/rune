@@ -30,6 +30,7 @@ struct FlagsSnapshot {
     has_hover_alone: bool,
     has_hover_share: bool,
     has_hover_change: bool,
+    has_hover_group: bool,
     has_group_motion: bool,
     has_hover_scale: bool,
     has_group_scale: bool,
@@ -76,6 +77,7 @@ fn snapshot_flags(core: &RuntimeCore) -> FlagsSnapshot {
         has_hover_alone: t.has_hover_alone,
         has_hover_share: t.has_hover_share,
         has_hover_change: t.has_hover_change,
+        has_hover_group: t.has_hover_group,
         has_group_motion: t.has_group_motion,
         has_hover_scale: t.has_hover_scale,
         has_group_scale: t.has_group_scale,
@@ -230,7 +232,7 @@ fn removing_flagged_nodes_flips_booleans_and_shrinks_lists_identically() {
             let shape_rev = Rc::clone(&s.shape_rev);
             root = root.child(
                 col().key("flagged").size(160.0, 80.0).on_escape(|_: &mut State, _| {}).on_any_press(|_: &mut State, _, _, _| {}).children([
-                    el().key("st").size(60.0, 20.0).sticky_top(0.0).raise().paint_order(3).disabled(true).hover_scale(1.1),
+                    el().key("st").size(60.0, 20.0).sticky_top(0.0).raise().paint_order(3).disabled(true).hover_group().hover_scale(1.1),
                     el().key("dr").size(60.0, 20.0).drawn_rect_into(&rect_slot).cursor(Cursor::Grab).live_opacity(&live_op),
                     el().key("sh").size(40.0, 20.0).shape_with_rev(shape_rev, |_, _, sh| sh),
                     el().key("lp").size(20.0, 20.0).looping(crate::LoopSpec::rotation(1.0)),
@@ -268,7 +270,7 @@ fn removing_flagged_nodes_flips_booleans_and_shrinks_lists_identically() {
     rt.frame(0.0);
     assert_incremental_matches_fresh(&mut rt, "all flags present", true);
     assert!(rt.core().tree.has_sticky && rt.core().tree.has_raise && rt.core().tree.has_paint_order && rt.core().tree.has_drawn_layout);
-    assert!(rt.core().tree.has_above && rt.core().tree.has_any_press && rt.core().tree.has_hover_scale && rt.core().tree.has_disabled && rt.core().tree.has_explicit_cursor);
+    assert!(rt.core().tree.has_above && rt.core().tree.has_any_press && rt.core().tree.has_hover_group && rt.core().tree.has_hover_scale && rt.core().tree.has_disabled && rt.core().tree.has_explicit_cursor);
 
     rt.update(|s, tx| {
         s.show_flags = false;
@@ -283,6 +285,7 @@ fn removing_flagged_nodes_flips_booleans_and_shrinks_lists_identically() {
     assert!(!rt.core().tree.has_drawn_layout);
     assert!(!rt.core().tree.has_above);
     assert!(!rt.core().tree.has_any_press);
+    assert!(!rt.core().tree.has_hover_group);
     assert!(!rt.core().tree.has_hover_scale);
     assert!(!rt.core().tree.has_disabled);
     assert!(!rt.core().tree.has_explicit_cursor);
