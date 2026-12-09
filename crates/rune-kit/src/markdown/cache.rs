@@ -11,15 +11,22 @@ mod deep_tail;
 mod key;
 mod lists;
 mod ref_def;
+mod source;
 mod table_tail;
+mod verified;
 
+use deep_tail::{detect_eof_deep_tail, replace_eof_deep_tail};
 #[cfg(test)]
 use key::HASHED_SRC_BYTES;
+pub(super) use key::copy_src_string;
 use key::{
-    CacheKey, CacheLookup, CandidateSlot, Candidates, LookupKey, RECENT, RecentEntry, finish_key_hash,
-    prefix_spot_match, write_src_bytes,
+    CacheKey, CacheLookup, CandidateSlot, Candidates, LookupKey, RECENT, RecentEntry, copy_src_rc,
+    finish_key_hash, prefix_spot_match, starts_with_counted, write_src_bytes,
 };
 pub(super) use ref_def::contains_ref_def;
+pub use source::{AppendableSource, MarkdownSource, StreamSourceKey};
+pub(super) use source::CopySourceOwner;
+pub(super) use verified::{doc_cached_verified, stream_cached_verified};
 
 pub(super) static MARKDOWN_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.kit.markdown");
 
@@ -54,6 +61,8 @@ pub(super) struct Parsed {
     pub(super) meta_bytes: usize,
     /// Whether `pulldown-cmark` recorded any CommonMark §4.7 link reference definition for `src`.
     pub(super) has_ref_def: bool,
+    /// Whether a non-identity [`InputTransform`] edited the input that produced this parse.
+    pub(super) edited: bool,
     /// Resumable fence/label scanner state at EOF (maintained while `!has_ref_def`) so streaming
     /// appends inspect only `base_len..src.len()` in `O(delta)`.
     eof_scan: ref_def::ScanState,
@@ -89,6 +98,8 @@ pub(super) fn rc_into_inner<T: Clone>(rc: Rc<T>) -> T {
 
 pub(super) struct Cache {
     pub(super) docs: Budget<CacheKey, Parsed>,
+    /// Hot verified-append streaming entries keyed by `(source_id, dialect, transform_id)`.
+    verified: verified::VerifiedCache,
     /// The sources parsed recently, newest first, which a stream's next string may extend.
     recent: VecDeque<RecentEntry>,
     /// Upper bound on byte length of any key currently in `docs` so strictly longer stream appends
@@ -101,8 +112,11 @@ pub(super) struct Cache {
 impl Cache {
     fn new(bytes: usize) -> Self {
         rune::register_thread_rest_hook(rest_caches);
+        let verified_bytes = (bytes / 4).clamp(1, STREAM_BYTES);
+        let docs_bytes = bytes.saturating_sub(verified_bytes).max(1);
         Cache {
-            docs: Budget::with_gauge(bytes, &MARKDOWN_GAUGE),
+            docs: Budget::with_gauge(docs_bytes, &MARKDOWN_GAUGE),
+            verified: verified::VerifiedCache::new(verified::MAX_VERIFIED_ENTRIES, verified_bytes),
             recent: VecDeque::new(),
             max_len: 0,
             hash_builder: RandomState::new(),
@@ -141,6 +155,7 @@ impl Cache {
 
     fn rest(&mut self) {
         self.docs.rest();
+        self.verified.rest();
         let docs = &self.docs;
         self.recent.retain(|e| docs.peek(&e.key as &dyn CacheLookup).is_some());
         self.max_len = self.docs.keys().map(|k| k.src.len()).max().unwrap_or(0);
@@ -172,62 +187,7 @@ thread_local! {
     pub(super) static REPARSED_BLOCKS: Cell<usize> = const { Cell::new(0) };
 }
 
-pub(super) fn detect_eof_deep_tail(src: &str, blocks: &[Block], maps: &[BlockMap]) -> Option<(usize, usize)> {
-    let mut b = blocks.last()?;
-    let mut m = maps.last()?;
-    loop {
-        match (b, m) {
-            (Block::List { items, .. }, BlockMap::List(imaps)) => {
-                b = items.last()?.last()?;
-                m = imaps.last()?.last()?;
-            }
-            (Block::Quote(inner), BlockMap::Quote(imaps)) => {
-                b = inner.last()?;
-                m = imaps.last()?;
-            }
-            (Block::Para(_), BlockMap::DeepTail { map, .. }) => {
-                let first_src = map.0.first()?.src();
-                let last_src = map.0.last()?.src();
-                if src[last_src.end..].bytes().any(|c| !c.is_ascii_whitespace()) {
-                    return None;
-                }
-                let cut_start = src[..first_src.start].rfind('\n').map_or(0, |i| i + 1);
-                let nl = src[cut_start..].find('\n').map_or(src.len(), |d| cut_start + d);
-                let (cols, blank, fence) = super::parser::line_indent_cols(&src.as_bytes()[cut_start..nl]);
-                return (!blank && !fence && cols >= 4).then_some((cut_start, cols));
-            }
-            _ => return None,
-        }
-    }
-}
 
-fn replace_eof_deep_tail(blocks: &mut [Block], maps: &mut [BlockMap], nb: Block, nm: BlockMap) -> Option<(usize, usize)> {
-    let (Some(mut b), Some(mut m)) = (blocks.last_mut(), maps.last_mut()) else { return None };
-    loop {
-        match (b, m) {
-            (Block::List { items, .. }, BlockMap::List(imaps)) => {
-                let (Some(ib), Some(im)) = (items.last_mut().and_then(|v| v.last_mut()), imaps.last_mut().and_then(|v| v.last_mut())) else {
-                    return None;
-                };
-                b = ib;
-                m = im;
-            }
-            (Block::Quote(inner), BlockMap::Quote(imaps)) => {
-                let (Some(ib), Some(im)) = (inner.last_mut(), imaps.last_mut()) else { return None };
-                b = ib;
-                m = im;
-            }
-            (b_leaf @ Block::Para(_), m_leaf @ BlockMap::DeepTail { .. }) => {
-                let old_bytes = bytes::block_heap_bytes(b_leaf) + bytes::block_map_heap_bytes(m_leaf);
-                let new_bytes = bytes::block_heap_bytes(&nb) + bytes::block_map_heap_bytes(&nm);
-                *b_leaf = nb;
-                *m_leaf = nm;
-                return Some((old_bytes, new_bytes));
-            }
-            _ => return None,
-        }
-    }
-}
 
 /// Invalidates and rebuilds `base_meta`'s trailing `PreBlock` / `PreItem` chain along the spine
 /// whose leaf `DeepTail` block was replaced by `extend_eof_deep_tail`, keeping settled earlier
@@ -395,6 +355,7 @@ fn extend_eof_deep_tail_owned(
         ast_bytes,
         meta_bytes,
         has_ref_def,
+        edited: false,
         eof_scan: if has_ref_def { eof_scan } else { ref_def::scan_from(eof_scan, &src.as_bytes()[base_len..]).0 },
         last_nl: last_newline_after(src.as_bytes(), base_len, last_nl),
         eof_deep_tail: Some((cut_start, min_cols)),
@@ -529,7 +490,7 @@ fn cached_in(
         order[..order_len].sort_unstable_by_key(|&idx| std::cmp::Reverse(c.recent[idx].key.src.len()));
         for &idx in &order[..order_len] {
             let entry = &c.recent[idx];
-            if src.starts_with(&*entry.key.src) {
+            if starts_with_counted(src, &entry.key.src) {
                 if prefix_hasher.is_none() {
                     prefix_hasher = Some((entry.key.src.len(), entry.src_hasher.clone()));
                 }
@@ -567,7 +528,7 @@ fn cached_in(
             ExtendPlan::DeepTail { base_len, cut_start, min_cols, cut_fallback } => {
                 if transform.is_some_and(|t| !t.is_identity(&src[cut_start..])) {
                     let (cut_idx, cut, eof_scan) = cut_fallback?;
-                    extend_owned(owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform)
+                    extend_owned(owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform, false)
                 } else {
                     #[cfg(test)]
                     REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
@@ -578,7 +539,7 @@ fn cached_in(
                 table_tail::extend_table_tail_owned(owned, base_len, open, eof_scan, src, parse, streaming, dialect)
             }
             ExtendPlan::Cut { base_len, cut_idx, cut, eof_scan } => {
-                extend_owned(owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform)
+                extend_owned(owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform, false)
             }
         })
         .unwrap_or_else(|| parse_full(src, parse, streaming, dialect, transform));
@@ -604,7 +565,7 @@ fn cached_in(
             }
         };
         let hash = finish_key_hash(src_hasher.clone(), dialect, transform_id);
-        let key = CacheKey::new(src.into(), dialect, transform_id, hash);
+        let key = CacheKey::new(copy_src_rc(src), dialect, transform_id, hash);
         let bytes = bytes::parsed_heap_bytes(&key, &parsed);
         let key_len = key.src.len();
         let evicted = c.docs.insert(key.clone(), parsed.clone(), bytes);
@@ -678,6 +639,7 @@ fn parse_full(
         ast_bytes,
         meta_bytes,
         has_ref_def,
+        edited,
         eof_scan,
         last_nl,
         eof_deep_tail,
@@ -723,10 +685,14 @@ fn extend_owned(
     streaming: bool,
     dialect: Dialect,
     transform: Option<&InputTransform>,
+    bail_on_edit: bool,
 ) -> Option<Parsed> {
     let tail_src = &src[cut.at..];
     let ((tail, tail_sources, tail_tasks, tail_cuts, tail_starts, shifted_maps), _, edited, patch_start) =
         super::transform::parse_slice(tail_src, cut.at, dialect, parse, transform, true)?;
+    if bail_on_edit && edited {
+        return None;
+    }
     #[cfg(test)]
     PARSES.with(|p| p.set((p.get().0, p.get().1 + 1)));
     #[cfg(test)]
@@ -745,6 +711,7 @@ fn extend_owned(
         chunks: chunks_rc,
         mut ast_bytes,
         mut meta_bytes,
+        edited: base_edited,
         last_nl: base_last_nl,
         ..
     } = base;
@@ -824,6 +791,7 @@ fn extend_owned(
         ast_bytes,
         meta_bytes,
         has_ref_def: false,
+        edited: base_edited || edited,
         eof_scan,
         last_nl: last_newline_after(src.as_bytes(), base_len, base_last_nl),
         eof_deep_tail,
