@@ -2,14 +2,16 @@
 //! monochrome look (flat slider fills with a hairline handle, label left and readout right on one
 //! row, rows sharing one card, a searchable group picker, and a preset tray).
 
+use std::sync::Arc;
+
 use rune::{
     Cursor, Curve, Direction, Drag, El, Icon, Phase, ScrollSpec, TextStyle, Tx, col, el, icon, row,
     spacer, text,
 };
 
 use crate::drag::{
-    Bounds, HEAD_H, HEAD_PAD_BOTTOM, HEADER_STRIP_H, MARGIN, PanelDragEvent, PanelDragOutcome,
-    clamp_panel_offset, sanitize_offset,
+    Bounds, HEAD_H, HEAD_PAD_BOTTOM, HEADER_STRIP_H, MARGIN, PanelDrag, PanelDragEvent,
+    PanelDragStep, clamp_to_bounds,
 };
 use crate::menu::{Host, group_picker, overlays};
 use crate::rows::{Ctx, LABEL, PAD, ROW, TITLE, VALUE, card, presets};
@@ -49,10 +51,8 @@ pub fn layer<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: f
     let layer_size = rune::memo::window_layout_with("knobs-layer", |r| (r[2], r[3]));
     let panel_size = rune::memo::window_layout_with("knobs-panel", |r| (r[2], r[3]));
     let bounds = layer_size.zip(panel_size);
-    let clamped = match bounds {
-        Some((ls, ps)) => clamp_panel_offset(k.panel_offset, ls, ps),
-        None => sanitize_offset(k.panel_offset),
-    };
+    let clamped = clamp_to_bounds(k.panel_offset, bounds);
+    k.panel_drag.sync_layout(clamped, bounds);
     let top = MARGIN + clamped[1];
     let right = MARGIN - clamped[0];
     l.child(
@@ -276,6 +276,10 @@ fn floating_head<S: 'static>(
     // the panel with `Grab`/`Grabbing`, while tool buttons (including disabled ones with `.hit()`)
     // sit above it and keep their own cursor, tooltip, and click behavior.
     let cursor = if k.is_dragging_panel() { Cursor::Grabbing } else { Cursor::Grab };
+    let menu_open = k.menu_open();
+    let fallback_before = k.panel_offset;
+    let drag = k.panel_drag.handle();
+    let double_drag = Arc::clone(&drag);
     let handle = el()
         .key("knobs-head-drag")
         .role("none")
@@ -285,24 +289,63 @@ fn floating_head<S: 'static>(
         .cursor(cursor)
         .help("Drag to move; double-click to reset position")
         .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-            let k = lens(s);
             let event = match d.phase {
-                Phase::Down => PanelDragEvent::Down { clamped },
-                Phase::Move => PanelDragEvent::Move { dx: d.dx, dy: d.dy, bounds },
-                Phase::Up => PanelDragEvent::Up { cancelled: d.cancelled() },
+                Phase::Down => PanelDragEvent::Down {
+                    fallback_clamped: clamped,
+                    fallback_before,
+                    bounds,
+                    menu_open,
+                },
+                Phase::Move => PanelDragEvent::Move {
+                    dx: d.dx,
+                    dy: d.dy,
+                    pin: clamped,
+                    bounds,
+                },
+                Phase::Up => PanelDragEvent::Up {
+                    dx: d.dx,
+                    dy: d.dy,
+                    bounds,
+                    cancelled: d.cancelled(),
+                },
             };
-            match k.step_panel_drag(event) {
-                PanelDragOutcome::Moved => tx.instant(),
-                PanelDragOutcome::Changed => {}
-                PanelDragOutcome::Unchanged => tx.live_only(),
+            match drag.step(event) {
+                PanelDragStep::LiveOnly { live_delta } => {
+                    if let Some(delta) = live_delta {
+                        drag.snap_live(delta);
+                    }
+                    tx.live_only();
+                }
+                PanelDragStep::Promote { live_delta } => {
+                    drag.snap_live(live_delta);
+                    let k = lens(s);
+                    if k.menu_open() {
+                        k.close_menu();
+                    }
+                    tx.instant();
+                }
+                PanelDragStep::Commit { commit_offset } => {
+                    drag.snap_live([0.0, 0.0]);
+                    lens(s).panel_offset = commit_offset;
+                    tx.instant();
+                }
             }
         })
         .on_double_press(move |s: &mut S, tx: &mut Tx| {
+            let stored = match double_drag.state() {
+                PanelDrag::Idle(Some(s)) => s,
+                _ => fallback_before,
+            };
+            if stored == [0.0, 0.0] {
+                tx.live_only();
+                return;
+            }
             let k = lens(s);
             if k.panel_offset != [0.0, 0.0] {
                 tx.motion(k.slide());
                 k.reset_panel_offset();
             } else {
+                k.reset_panel_drag();
                 tx.live_only();
             }
         });
@@ -352,7 +395,7 @@ fn floating_panel<S: 'static>(
         ),
     };
 
-    col()
+    let mut panel = col()
         .key("knobs-panel")
         .w(W)
         .pb(PAD)
@@ -361,13 +404,19 @@ fn floating_panel<S: 'static>(
         .border_gradient(0.5, st.rim, st.border)
         .shadow(8.0, 24.0, st.shadow)
         .shadow(1.0, 3.0, st.shadow)
-        .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
-            tx.instant();
-            let k = lens(s);
-            if inside && k.picking {
-                k.hover = None;
+        .live_offset(k.panel_drag.live());
+    if k.picking {
+        let has_hover = k.hover.is_some();
+        panel = panel.on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
+            if inside && has_hover {
+                tx.instant();
+                lens(s).hover = None;
+            } else {
+                tx.live_only();
             }
-        })
+        });
+    }
+    panel
         .focusable(true)
         .focus_on_press()
         .no_focus_ring()
