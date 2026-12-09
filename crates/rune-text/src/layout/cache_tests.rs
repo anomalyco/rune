@@ -583,3 +583,40 @@ fn touch_kept_layouts_preserves_held_entries_across_end_commit_and_rest() {
     assert_eq!(std::rc::Rc::as_ptr(&resized), kept_ptr, "post-rest resize must reuse the same Rc allocation");
     assert!(resized.len() > 1);
 }
+
+#[test]
+fn fonts_gauge_reports_heap_metadata_without_double_counting_shared_collections() {
+    assert_eq!(crate::fonts::FONTS_GAUGE.name(), "rune.text.fonts");
+    assert_eq!(crate::fonts::FONTS_GAUGE.kind(), procwatch::GaugeKind::Heap);
+
+    let mut isolated = TextSystem::with_config(
+        crate::FontConfig::new()
+            .families("Inter", "Inter")
+            .system_fonts(false),
+    );
+    let initial = isolated.fonts_gauge_bytes();
+    if procwatch::gauges_enabled() {
+        assert!(initial > 0, "isolated TextSystem must report bundled collection metadata on rune.text.fonts");
+        assert!(crate::fonts::FONTS_GAUGE.get() >= initial as i64);
+    }
+
+    // Adding a custom font increases metadata bytes cleanly without counting raw font file bytes.
+    const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+    let added = isolated.add_font_bytes(PLEX.to_vec());
+    assert!(!added.is_empty());
+    let after_add = isolated.fonts_gauge_bytes();
+    if procwatch::gauges_enabled() {
+        assert!(after_add > initial, "adding a font must grow rune.text.fonts metadata");
+        assert!(after_add - initial < PLEX.len(), "gauge must count metadata only, not raw font bytes");
+    }
+
+    // Two windows sharing one SharedDefaultFonts must not double-count the shared Collection.
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::new();
+    let w1 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    let w2 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    if procwatch::gauges_enabled() {
+        assert!(w1.fonts_gauge_bytes() < initial, "shared collection must be leased once, not per window");
+        assert!(w2.fonts_gauge_bytes() < initial, "second shared window must not double-count collection");
+    }
+    drop((w1, w2, isolated));
+}

@@ -90,12 +90,39 @@ fn script_cache() -> &'static Mutex<PathCache<([u8; 4], Option<Language>)>> {
 static EMOJI_CACHE: OnceLock<Option<(String, Vec<PathBuf>)>> = OnceLock::new();
 static MONO_CACHE: OnceLock<Option<(String, Vec<PathBuf>)>> = OnceLock::new();
 
+static SYSTEM_GAUGE: Mutex<procwatch::Lease> =
+    Mutex::new(procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE));
+
+fn set_system_gauge(bytes: usize) {
+    if procwatch::gauges_enabled() {
+        SYSTEM_GAUGE.lock().unwrap_or_else(|e| e.into_inner()).set(bytes);
+    }
+}
+
 fn build_system() -> Collection {
-    Collection::new(CollectionOptions { shared: false, system_fonts: true })
+    let mut col = Collection::new(CollectionOptions { shared: false, system_fonts: true });
+    if procwatch::gauges_enabled() {
+        // Estimate the system fontconfig collection's family-name and metadata heap footprint
+        // without forcing lazy per-family fontconfig resolution for unqueried families.
+        let families = col.family_ids().count();
+        set_system_gauge(families * 512);
+    }
+    col
 }
 
 fn with_system<R>(f: impl FnOnce(&mut Collection) -> R) -> R {
     SYSTEM.with(build_system, f)
+}
+
+/// Drops the process-wide fontconfig system `Collection` on idle rest once prewarming is no longer
+/// running; resolved family, script, emoji, and monospace paths stay in their small caches and
+/// `SYSTEM` rebuilds lazily only on a rare uncached fallback query.
+fn clear_system_gauge() {
+    set_system_gauge(0);
+}
+
+pub(super) fn rest() {
+    SYSTEM.evict(clear_system_gauge);
 }
 
 /// Starts building fontconfig's process-wide system collection and preloading common fallback
@@ -106,6 +133,7 @@ pub(super) fn prewarm() {
         super::system_fonts_enabled,
         build_system,
         preload_common_fallbacks,
+        clear_system_gauge,
     );
 }
 

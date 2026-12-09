@@ -260,6 +260,7 @@ impl TextSystem {
         if self.has_unresolved_fallback {
             self.drop_shaped();
         }
+        self.sync_fonts_gauge();
     }
 
     /// Whether families, the emoji family, or runtime faces changed since this text system last

@@ -190,7 +190,7 @@ pub(super) fn encode_clear_texture(
             }
             let Some(zeros) = shared.zeros() else { return };
             encoder.with_rec(|rec| {
-                let Some(blit) = rec.blit() else { return };
+                let Some(blit) = rec.blit("clear_texture") else { return };
                 let is_3d = tex.dimension == wgpu::TextureDimension::D3;
                 for mip in plan.mips.clone() {
                     let (w, h, depth) = mip_extent(tex.size, tex.dimension, mip);
@@ -333,7 +333,7 @@ pub(super) fn encode_generate_mipmaps(
                 return;
             }
         }
-        let Some(blit) = rec.blit() else { return };
+        let Some(blit) = rec.blit("generate_mipmaps") else { return };
         blit.generateMipmapsForTexture(raw);
         mark_initialized(&tex, &(1..tex.mips), &(0..tex.layers));
         rec.drawable |= tex.drawable;

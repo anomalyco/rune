@@ -160,13 +160,34 @@ fn instance(q: &QueuedFill) -> Instance {
     }
 }
 
+/// Whether Windfoil atlas pages should carry `COPY_SRC` for GPU-to-CPU readback diagnostics
+/// (`Renderer::fill_drift` / `atlas_tests`). Kept off in normal runs so Apple Silicon Metal can
+/// allocate the `R8Unorm` glyph atlas in `MTLStorageMode::Shared` for zero-blit uploads.
+fn atlas_copy_src() -> bool {
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(all(not(test), target_arch = "wasm32"))]
+    {
+        false
+    }
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("RUNE_FILL_DRIFT").is_some())
+    }
+}
+
 impl Renderer {
     /// A glyph atlas page; a Windfoil renderer also draws into its pages (`FillPass`).
     /// A glyph atlas page `rows` texels tall (`ATLAS_SIZE` wide): each starts at
     /// `ATLAS_START_ROWS` and grows with what its shelves hold (`prepare`).
     pub(super) fn atlas_texture(device: &wgpu::Device, filled: bool, rows: u32) -> wgpu::Texture {
-        // A page the GPU fills can be read back to compare its fills with the CPU's (`fill_drift`).
-        let render = if filled { wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() };
+        let mut render = if filled { wgpu::TextureUsages::RENDER_ATTACHMENT } else { wgpu::TextureUsages::empty() };
+        if filled && atlas_copy_src() {
+            render |= wgpu::TextureUsages::COPY_SRC;
+        }
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("glyph atlas"),
             size: wgpu::Extent3d { width: ATLAS_SIZE, height: rows, depth_or_array_layers: 1 },
@@ -239,9 +260,15 @@ pub struct FillDrift {
 impl Renderer {
     /// Reads every atlas page back and compares each mask the GPU filled with what
     /// `text::outline::fill_mask` gives for it, byte for byte. A diagnostic: it blocks on the GPU.
+    ///
+    /// Non-test builds require `RUNE_FILL_DRIFT=1` so Windfoil atlas pages include `COPY_SRC`.
     #[doc(hidden)]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn fill_drift(&self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &crate::text::Atlas) -> FillDrift {
+        assert!(
+            self.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC),
+            "Renderer::fill_drift requires RUNE_FILL_DRIFT=1 (or #[cfg(test)]) so atlas pages include COPY_SRC",
+        );
         self.submit_uploads();
         let pages: Vec<&wgpu::Texture> = std::iter::once(&self.atlas).chain(self.atlas_pages.iter().map(|(t, _)| t)).collect();
         let read = |texture: &wgpu::Texture| -> Vec<u8> {

@@ -21,10 +21,21 @@ use parley::fontique::{Collection, FamilyId, FontInfo};
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 
+struct SharedAliasTable {
+    map: HashMap<String, String>,
+    gauge: procwatch::Lease,
+}
+
+fn alias_map_heap_bytes(map: &HashMap<String, String>) -> usize {
+    let table = map.capacity() * (std::mem::size_of::<(String, String)>() + 1);
+    let strings: usize = map.iter().map(|(k, v)| k.capacity() + v.capacity()).sum();
+    table + strings
+}
+
 struct SharedAliases {
     /// Lock-free mirror of `by_lower.len()` so the common empty case acquires no lock.
     count: AtomicUsize,
-    by_lower: RwLock<HashMap<String, String>>,
+    by_lower: RwLock<SharedAliasTable>,
 }
 
 /// Maps lowercase localized or alternate family names to the canonical family name registered in
@@ -54,8 +65,20 @@ impl FamilyAliases {
         Self {
             inner: FamilyAliasesInner::Shared(Arc::new(SharedAliases {
                 count: AtomicUsize::new(0),
-                by_lower: RwLock::new(HashMap::new()),
+                by_lower: RwLock::new(SharedAliasTable {
+                    map: HashMap::new(),
+                    gauge: procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE),
+                }),
             })),
+        }
+    }
+
+    /// Heap bytes owned privately by this instance (`0` when shared, since `SharedAliases` reports
+    /// its own table once on `rune.text.fonts`).
+    pub(crate) fn private_heap_bytes(&self) -> usize {
+        match &self.inner {
+            FamilyAliasesInner::Private(map) => alias_map_heap_bytes(map),
+            FamilyAliasesInner::Shared(_) => 0,
         }
     }
 
@@ -171,12 +194,16 @@ impl FamilyAliases {
                 true
             }
             FamilyAliasesInner::Shared(shared) => {
-                let mut map = shared.by_lower.write().unwrap_or_else(|e| e.into_inner());
-                if map.contains_key(&key) {
+                let mut table = shared.by_lower.write().unwrap_or_else(|e| e.into_inner());
+                if table.map.contains_key(&key) {
                     return false;
                 }
-                map.insert(key, canonical.to_owned());
-                shared.count.store(map.len(), Ordering::Release);
+                table.map.insert(key, canonical.to_owned());
+                shared.count.store(table.map.len(), Ordering::Release);
+                if procwatch::gauges_enabled() {
+                    let bytes = alias_map_heap_bytes(&table.map);
+                    table.gauge.set(bytes);
+                }
                 true
             }
         }
@@ -201,6 +228,7 @@ impl FamilyAliases {
                         .by_lower
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
+                        .map
                         .get(&lower)
                         .cloned()?;
                     collection.family_id(&canonical)
@@ -225,6 +253,7 @@ impl FamilyAliases {
                 .by_lower
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
+                .map
                 .get(&lower)
                 .cloned()
                 .map(Cow::Owned)
@@ -268,6 +297,7 @@ impl FamilyAliases {
                             .by_lower
                             .read()
                             .unwrap_or_else(|e| e.into_inner())
+                            .map
                             .get(&name.to_lowercase())
                             .cloned()
                         {

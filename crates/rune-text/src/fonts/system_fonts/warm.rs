@@ -2,37 +2,78 @@
 //! backend so the system font collection is built at most once per process and can be warmed off
 //! the UI thread without ever starting a duplicate build.
 
-use std::sync::atomic::AtomicBool;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::Ordering;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Process-wide lazily initialized `T` behind a `Mutex`, with opt-in background prewarming.
+/// Process-wide lazily initialized `T` behind a `Mutex`, with opt-in background prewarming and
+/// safe idle eviction ([`Self::evict`]).
 ///
 /// Concurrent callers of [`Self::with`] and [`Self::prewarm`] coalesce onto a single `init` call
-/// through [`OnceLock::get_or_init`], so layout waiting on an in-flight warm-up never starts a
-/// second build.
+/// under the mutex, so layout waiting on an in-flight warm-up never starts a second build.
 #[cfg_attr(not(any(all(unix, not(target_vendor = "apple"), not(target_os = "android")), test)), allow(dead_code))]
 pub(super) struct WarmSlot<T> {
-    value: OnceLock<Mutex<T>>,
+    value: Mutex<Option<T>>,
     started: AtomicBool,
+    prewarming: AtomicBool,
+    evict_after_prewarm: AtomicBool,
+    present: AtomicBool,
 }
 
 #[cfg_attr(not(any(all(unix, not(target_vendor = "apple"), not(target_os = "android")), test)), allow(dead_code))]
 impl<T: Send + 'static> WarmSlot<T> {
     pub(super) const fn new() -> Self {
         Self {
-            value: OnceLock::new(),
+            value: Mutex::new(None),
             started: AtomicBool::new(false),
+            prewarming: AtomicBool::new(false),
+            evict_after_prewarm: AtomicBool::new(false),
+            present: AtomicBool::new(false),
         }
     }
 
-    /// Runs `f` with mutable access to the shared value, initializing it once with `init` on
-    /// first use (or waiting if another thread is already initializing it).
+    /// Runs `f` with mutable access to the shared value, initializing it with `init` when absent
+    /// (or waiting if another thread is already initializing it).
     pub(super) fn with<R>(&self, init: fn() -> T, f: impl FnOnce(&mut T) -> R) -> R {
-        let mutex = self.value.get_or_init(|| Mutex::new(init()));
-        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
+        let mut guard = self.value.lock().unwrap_or_else(|e| e.into_inner());
+        let val = guard.get_or_insert_with(|| {
+            let built = init();
+            self.present.store(true, Ordering::Release);
+            built
+        });
+        f(val)
+    }
+
+    /// Drops the cached value on idle rest and invokes `on_evict` while holding the slot lock so
+    /// concurrent rebuilds can never race with gauge updates.
+    ///
+    /// If a background prewarm worker is currently active, arms deferred eviction so the worker
+    /// drops the value as soon as prewarming completes. Returns `true` when a live value was
+    /// dropped immediately.
+    pub(super) fn evict(&self, on_evict: impl FnOnce()) -> bool {
+        if self.prewarming.load(Ordering::Acquire) {
+            self.evict_after_prewarm.store(true, Ordering::Release);
+            if self.prewarming.load(Ordering::Acquire) {
+                return false;
+            }
+        }
+        if !self.present.load(Ordering::Acquire) {
+            self.evict_after_prewarm.store(false, Ordering::Release);
+            return false;
+        }
+        let Ok(mut guard) = self.value.try_lock() else {
+            return false;
+        };
+        if self.prewarming.load(Ordering::Acquire) {
+            self.evict_after_prewarm.store(true, Ordering::Release);
+            return false;
+        }
+        self.evict_after_prewarm.store(false, Ordering::Release);
+        let dropped = guard.take().is_some();
+        if dropped {
+            self.present.store(false, Ordering::Release);
+            on_evict();
+        }
+        dropped
     }
 
     /// Starts initializing the shared value on a background thread named `thread_name` when
@@ -43,13 +84,13 @@ impl<T: Send + 'static> WarmSlot<T> {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn prewarm(&'static self, thread_name: &str, enabled: fn() -> bool, init: fn() -> T) {
-        self.prewarm_and_then(thread_name, enabled, init, || {});
+        self.prewarm_and_then(thread_name, enabled, init, || {}, || {});
     }
 
     /// Like [`Self::prewarm`], running `after` on the same background worker immediately after the
     /// shared value is initialized (so common follow-up queries warm without spawning a second
-    /// thread). Still runs when the value was already initialized lazily on another thread if
-    /// `prewarm_and_then` has not yet run.
+    /// thread). If [`Self::evict`] was requested while prewarming ran, drops the value under the
+    /// slot lock and invokes `on_evict` as soon as the worker finishes.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn prewarm_and_then(
         &'static self,
@@ -57,6 +98,7 @@ impl<T: Send + 'static> WarmSlot<T> {
         enabled: fn() -> bool,
         init: fn() -> T,
         after: fn(),
+        on_evict: fn(),
     ) {
         if !enabled() {
             return;
@@ -64,37 +106,60 @@ impl<T: Send + 'static> WarmSlot<T> {
         if self.started.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return;
         }
+        self.evict_after_prewarm.store(false, Ordering::Release);
+        self.prewarming.store(true, Ordering::Release);
         let spawned = std::thread::Builder::new()
             .name(thread_name.into())
             .spawn(move || {
-                // Reset `started` if `enabled()` turned false before the worker ran or if `init`
-                // panics, so a later call can still warm up once enabled.
-                struct ResetOnExit<'a>(&'a AtomicBool, bool);
-                impl Drop for ResetOnExit<'_> {
+                // Clear `prewarming` on every exit, run any deferred eviction under the lock, and
+                // reset `started` if `enabled()` turned false or `init` panicked so a later call
+                // can retry.
+                struct ResetOnExit<T: Send + 'static> {
+                    slot: &'static WarmSlot<T>,
+                    on_evict: fn(),
+                    reset_started: bool,
+                }
+                impl<T: Send + 'static> Drop for ResetOnExit<T> {
                     fn drop(&mut self) {
-                        if self.1 {
-                            self.0.store(false, Ordering::Release);
+                        self.slot.prewarming.store(false, Ordering::Release);
+                        if self.slot.evict_after_prewarm.swap(false, Ordering::AcqRel) {
+                            let mut guard = self.slot.value.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.take().is_some() {
+                                self.slot.present.store(false, Ordering::Release);
+                                (self.on_evict)();
+                            }
+                        }
+                        if self.reset_started {
+                            self.slot.started.store(false, Ordering::Release);
                         }
                     }
                 }
-                let mut reset = ResetOnExit(&self.started, true);
+                let mut reset = ResetOnExit { slot: self, on_evict, reset_started: true };
                 if !enabled() {
                     return;
                 }
-                let _ = self.value.get_or_init(|| Mutex::new(init()));
+                {
+                    let mut guard = self.value.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(init());
+                        self.present.store(true, Ordering::Release);
+                    }
+                }
                 if enabled() {
                     after();
                 }
-                reset.1 = false;
+                reset.reset_started = false;
             });
         if spawned.is_err() {
+            self.prewarming.store(false, Ordering::Release);
+            self.evict_after_prewarm.store(false, Ordering::Release);
             self.started.store(false, Ordering::Release);
         }
     }
 
     #[cfg(test)]
     pub(super) fn is_initialized(&self) -> bool {
-        self.value.get().is_some()
+        self.present.load(Ordering::Acquire)
     }
 }
 

@@ -18,3 +18,33 @@ pub(crate) mod script_fonts;
 pub mod system_fonts;
 pub(crate) mod system_weight;
 pub(crate) mod trak;
+
+/// Rust-heap metadata gauge for loaded font collections, aliases, file tables, installed-family
+/// catalogs, tracking tables, and face caches (never OS-mapped font bytes).
+pub(crate) static FONTS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.fonts");
+
+/// Estimated Rust heap bytes of `collection`'s family and face metadata (excluding OS-mapped font
+/// file bytes and static bundled slices).
+pub(crate) fn collection_heap_bytes(collection: &mut parley::fontique::Collection) -> usize {
+    const FAMILY_OVERHEAD: usize = 256;
+    let ids: Vec<parley::fontique::FamilyId> = collection.family_ids().collect();
+    let mut bytes = 0usize;
+    for id in ids {
+        let Some(family) = collection.family(id) else {
+            continue;
+        };
+        bytes += FAMILY_OVERHEAD + family.name().len() * 2;
+        let fonts = family.fonts();
+        bytes += std::mem::size_of_val(fonts);
+        for font in fonts {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let parley::fontique::SourceKind::Path(path) = &font.source().kind {
+                bytes += path.as_os_str().len() + 32;
+            }
+            if font.axes().len() > 1 {
+                bytes += std::mem::size_of_val(font.axes());
+            }
+        }
+    }
+    bytes
+}

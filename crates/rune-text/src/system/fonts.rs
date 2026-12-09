@@ -160,6 +160,7 @@ impl TextSystem {
         text.load_installed(families.1);
         text.sync_cjk_fallbacks();
         text.load_slot_fallbacks();
+        text.sync_fonts_gauge();
         text
     }
 
@@ -264,6 +265,7 @@ impl TextSystem {
             color_epoch: 0,
             color_bytes: 0,
             color_gauge: procwatch::Lease::empty(&atlas::ATLAS_GAUGE),
+            fonts_gauge: procwatch::Lease::empty(&fonts::FONTS_GAUGE),
             color_placed: 0,
             #[cfg(test)]
             color_lookups: 0,
@@ -395,4 +397,32 @@ impl TextSystem {
         self.load_system_mono_maybe_async()
     }
 
+    /// Updates the `rune.text.fonts` heap gauge for this `TextSystem`'s font metadata without
+    /// counting OS-mapped font bytes or double-counting shared collections/aliases/file tables.
+    pub(crate) fn sync_fonts_gauge(&mut self) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
+        let installed_bytes = self.installed.capacity() * (std::mem::size_of::<String>() + 1)
+            + self.installed.iter().map(String::capacity).sum::<usize>()
+            + self.installed_lists.capacity() * (std::mem::size_of::<String>() + 1)
+            + self.installed_lists.iter().map(String::capacity).sum::<usize>();
+        let mut bytes = fonts::trak::traks_heap_bytes(&self.traks)
+            + self.system_faces.heap_bytes()
+            + self.color_faces.heap_bytes()
+            + self.family_aliases.private_heap_bytes()
+            + self.font_files.private_heap_bytes()
+            + installed_bytes;
+        if let Some(shared) = self.shared_fonts.as_ref() {
+            shared.set_collection_gauge(fonts::collection_heap_bytes(&mut self.font_cx.collection));
+        } else {
+            bytes += fonts::collection_heap_bytes(&mut self.font_cx.collection);
+        }
+        self.fonts_gauge.set(bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fonts_gauge_bytes(&self) -> usize {
+        self.fonts_gauge.bytes()
+    }
 }

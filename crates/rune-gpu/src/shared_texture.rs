@@ -26,15 +26,30 @@ pub(crate) fn device_supports_shared_textures(apple_family: bool, name: &str) ->
 
 /// Whether `desc` should use `MTLStorageMode::Shared` on a Metal device where
 /// [`device_supports_shared_textures`] returned `device_supports`.
+///
+/// Sampled textures (`TEXTURE_BINDING | COPY_DST`) use unified `Shared` memory so idle uploads
+/// run directly via `replaceRegion` without opening an `MTLBlitCommandEncoder`. Single-sample
+/// 2D `R8Unorm` textures that combine `COPY_DST` with `RENDER_ATTACHMENT` (the Windfoil glyph
+/// and icon atlas) also use `Shared` on physical Apple Silicon; colour render targets, pure GPU
+/// render targets without `COPY_DST`, `STORAGE_BINDING`, and `COPY_SRC` textures stay `Private`
+/// to keep lossless GPU compression and lazy clears.
 pub(crate) fn use_shared_texture(device_supports: bool, desc: &wgpu::TextureDescriptor<'_>) -> bool {
     use wgpu::TextureUsages as U;
+    let shared_r8_atlas = desc.format == wgpu::TextureFormat::R8Unorm
+        && desc.dimension == wgpu::TextureDimension::D2
+        && desc.usage.contains(U::COPY_DST);
+    let forbidden = if shared_r8_atlas {
+        U::STORAGE_BINDING | U::COPY_SRC
+    } else {
+        U::RENDER_ATTACHMENT | U::STORAGE_BINDING | U::COPY_SRC
+    };
     device_supports
         && desc.sample_count == 1
         && !desc.format.is_depth_stencil_format()
         && desc.format.block_copy_size(None).is_some()
         && desc.format.block_dimensions() == (1, 1)
         && desc.usage.intersects(U::COPY_DST | U::TEXTURE_BINDING)
-        && !desc.usage.intersects(U::RENDER_ATTACHMENT | U::STORAGE_BINDING | U::COPY_SRC)
+        && !desc.usage.intersects(forbidden)
 }
 
 #[cfg(test)]

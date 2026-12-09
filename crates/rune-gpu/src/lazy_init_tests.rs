@@ -141,3 +141,23 @@ fn depth_attachment_lazy_init_promotion_and_discard() {
     // Subsequent read-only pass preserves stored depth with no promotion.
     assert!(depth.step(Event::Attach { sub: sub(0, 0), load: LoadKind::Load, store: StoreKind::Store }).is_empty());
 }
+
+#[test]
+fn shared_initialized_target_marks_discarded_subresource_for_zero_clear() {
+    let shared = LazyInit::initialized(1, 1);
+    assert!(!shared.has_uninit());
+    assert!(shared.step(Event::Attach { sub: sub(0, 0), load: LoadKind::Load, store: StoreKind::Store }).is_empty());
+
+    // After StoreOp::Discard, a subsequent Load promotes to Clear(0) and marks initialized again.
+    shared.mark_discarded(sub(0, 0));
+    assert!(shared.has_uninit());
+    let promoted = collect(shared.step(Event::Attach { sub: sub(0, 0), load: LoadKind::Load, store: StoreKind::Store }));
+    assert_eq!(promoted, vec![Effect::PromoteLoadToClear]);
+    assert!(!shared.has_uninit());
+
+    // After another Discard, a shader Read emits ClearSubresource before sampling.
+    shared.mark_discarded(sub(0, 0));
+    let effects = collect(shared.step(Event::Read(SubresourceRange::single(0, 0))));
+    assert_eq!(effects, vec![Effect::ClearSubresource(sub(0, 0))]);
+    assert!(!shared.has_uninit());
+}

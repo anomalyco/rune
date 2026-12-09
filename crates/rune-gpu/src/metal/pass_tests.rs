@@ -452,3 +452,101 @@ fn vertex_buffer_switch_offset_rebind_and_mid_pass_swap_render_correctly() {
     assert_eq!(sample(56), [255, 255, 0, 255], "S3 yellow from swapped buf_a @ 0");
     assert_eq!(sample(72), [0, 255, 255, 255], "S4 cyan from rebind()-swapped buf_a @ 0");
 }
+
+#[test]
+fn windfoil_r8_render_target_uses_shared_storage_and_zero_blits() {
+    use objc2_metal::{MTLDevice, MTLGPUFamily, MTLResource, MTLStorageMode};
+    use super::super::resource::MetalTexture;
+    use wgpu::TextureUsages as U;
+
+    let (device, queue) = gpu();
+    let shared = device.as_custom::<MetalDevice>().unwrap().shared.clone();
+    if !shared.device.supportsFamily(MTLGPUFamily::Apple1) {
+        return;
+    }
+    shared.set_shared_textures(true);
+
+    let blits_before = shared.blit_encoders();
+    let atlas = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("glyph atlas"),
+        size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let mtl = atlas.as_custom::<MetalTexture>().unwrap();
+    assert_eq!(mtl.raw.raw.as_ref().unwrap().storageMode(), MTLStorageMode::Shared);
+    assert!(mtl.raw.is_shared());
+    assert!(!mtl.raw.is_lazy(), "Shared R8Unorm atlas is CPU-zeroed on creation, not lazy-cleared");
+
+    // Render into the Shared R8Unorm atlas (like Windfoil FillPass), then upload a CPU icon rect
+    // via Staging::write_texture_rect — zero MTLBlitCommandEncoders created.
+    let view = atlas.create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("windfoil fill"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+    queue.submit([encoder.finish()]);
+
+    let staging = rune_staging::Staging::new(&device, &queue);
+    let patch = vec![200u8; 16 * 16];
+    staging.write_texture_rect(&atlas, 8, 8, 16, 16, &patch);
+    assert_eq!(staging.stats().direct, 1, "Shared R8Unorm atlas upload must go direct via replaceRegion");
+    assert_eq!(staging.stats().chunks, 0, "no staging chunks allocated for direct atlas write");
+    assert_eq!(shared.blit_encoders(), blits_before, "Windfoil Shared R8Unorm atlas must create 0 blit encoders");
+
+    // StoreOp::Discard marks the Shared render target uninitialized so a follow-up LoadOp::Load
+    // promotes to Clear(0) rather than exposing discarded contents.
+    let mut discard_enc = device.create_command_encoder(&Default::default());
+    {
+        let _pass = discard_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("discard r8"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+    queue.submit([discard_enc.finish()]);
+    assert!(mtl.raw.lazy_init.as_ref().is_some_and(|l| l.has_uninit()), "StoreOp::Discard marks Shared R8 target for clear");
+    let mut reload_enc = device.create_command_encoder(&Default::default());
+    {
+        let _pass = reload_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("reload r8"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+    queue.submit([reload_enc.finish()]);
+    assert!(!mtl.raw.lazy_init.as_ref().is_some_and(|l| l.has_uninit()), "follow-up Load promoted to Clear(0) and cleared flag");
+    assert_eq!(shared.blit_encoders(), blits_before, "StoreOp::Discard cycle must still create 0 blit encoders");
+}

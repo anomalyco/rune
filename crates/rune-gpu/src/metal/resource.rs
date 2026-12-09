@@ -341,7 +341,7 @@ impl TextureRaw {
 
     pub(super) fn is_shared(&self) -> bool { self.shared_storage }
 
-    pub(super) fn is_lazy(&self) -> bool { self.lazy_init.is_some() }
+    pub(super) fn is_lazy(&self) -> bool { !self.shared_storage && self.lazy_init.is_some() }
 
     /// Waits for committed GPU work referencing this shared texture to complete so CPU
     /// `replaceRegion` can update it in place without a `MTLBlitCommandEncoder` fallback.
@@ -408,7 +408,18 @@ impl MetalTexture {
         };
         let size = texture_extent(&mtl, desc.dimension, layers);
         let uses = (is_shared && desc.usage.contains(wgpu::TextureUsages::COPY_DST)).then(|| Arc::new(AtomicUsize::new(0)));
-        let lazy_init = lazy_clear_texture(desc, is_shared).then(|| LazyInit::new(desc.mip_level_count, layers));
+        let lazy_init = if lazy_clear_texture(desc, is_shared) {
+            Some(LazyInit::new(desc.mip_level_count, layers))
+        } else if is_shared
+            && desc.dimension == wgpu::TextureDimension::D2
+            && desc.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            // Shared render targets are CPU-zeroed on creation (`!is_lazy()`) and track
+            // `StoreOp::Discard` so a subsequent load/sample/partial write still sees zeros.
+            Some(LazyInit::initialized(desc.mip_level_count, layers))
+        } else {
+            None
+        };
         let raw = TextureRaw { raw: Some(mtl), size, format: desc.format, dimension: desc.dimension, raw_type, sample_count, layers,
             mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: is_shared, uses, lazy_init, owner: None, live: Some(Live::new(&shared.textures)) };
         MetalTexture { raw: Arc::new(raw), shared: Some(shared.clone()) }
@@ -518,7 +529,7 @@ impl TextureInterface for MetalTexture {
                             ),
                         );
                     }
-                    let texture = t.is_lazy().then(|| self.raw.clone());
+                    let texture = t.lazy_init.is_some().then(|| self.raw.clone());
                     let range = SubresourceRange { base_mip: desc.base_mip_level, mips, base_layer: desc.base_array_layer, layers };
                     let device_id = self.shared.as_deref().map(Shared::device_id);
                     return DispatchTextureView::custom(MetalView { raw: Arc::new(ViewRaw {
@@ -576,7 +587,7 @@ impl TextureInterface for MetalTexture {
                 }
             }
         };
-        let texture = t.is_lazy().then(|| self.raw.clone());
+        let texture = t.lazy_init.is_some().then(|| self.raw.clone());
         let range = SubresourceRange { base_mip: desc.base_mip_level, mips, base_layer: desc.base_array_layer, layers };
         let device_id = self.shared.as_deref().map(Shared::device_id);
         DispatchTextureView::custom(MetalView { raw: Arc::new(ViewRaw {

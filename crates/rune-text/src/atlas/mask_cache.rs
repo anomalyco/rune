@@ -375,6 +375,18 @@ impl Masks {
             self.offered = None;
         }
     }
+
+    /// Retires font blobs whose masks, colour glyphs, and outline records are no longer live.
+    pub(crate) fn retain_fonts(&mut self, live: &FxHashSet<u64>) {
+        if self.fonts.is_empty() {
+            return;
+        }
+        self.fonts.retain(|id, _| live.contains(id));
+        let cap = self.fonts.len().saturating_mul(2).max(8);
+        if self.fonts.capacity() > cap {
+            self.fonts.shrink_to(cap);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -443,6 +455,24 @@ impl TextSystem {
     /// Returns the font blob previously recorded for `font_id`, if any.
     pub(crate) fn mask_font_blob(&self, font_id: u64) -> Option<&parley::fontique::Blob<u8>> {
         self.masks.fonts.get(&font_id).map(|(blob, _)| blob)
+    }
+
+    /// Trims boot-time mask snapshots and retires unreferenced font blobs from `masks.fonts`
+    /// while preserving every font referenced by live atlas masks, colour glyphs, or outline records.
+    pub(crate) fn trim_masks(&mut self, idle_rest: bool) {
+        self.masks.trim(idle_rest);
+        if self.masks.fonts.is_empty() {
+            return;
+        }
+        let mut live = FxHashSet::default();
+        for key in self.atlas.map.keys() {
+            live.insert(key.font);
+        }
+        for key in self.color_glyphs.keys() {
+            live.insert(key.font);
+        }
+        self.atlas.outlines.live_font_ids(&mut live);
+        self.masks.retain_fonts(&live);
     }
 
     /// `face`'s font's identity, worked out once.

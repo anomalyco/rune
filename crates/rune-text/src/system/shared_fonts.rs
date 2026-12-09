@@ -36,7 +36,6 @@ fn slice_identity(data: &'static [u8]) -> (usize, usize) {
 
 /// Coordinates collection-wide mutations across every `TextSystem` sharing one
 /// `fontique::Collection` (either the default store or a cached custom `&'static [u8]` font set).
-#[derive(Default)]
 pub(crate) struct SharedCollectionState {
     /// Count of runtime-added faces (`full_faces::ARRIVED`) already swapped into the shared
     /// collection, so `add_font` / `arrive` swaps faces once instead of racing across windows.
@@ -48,6 +47,28 @@ pub(crate) struct SharedCollectionState {
     /// Serializes non-CJK script fallback appends so concurrent windows never append duplicate
     /// `FamilyId`s to a `FallbackKey`.
     pub(crate) script_fallbacks: Mutex<()>,
+    /// Shared `rune.text.fonts` lease for this shared `Collection`'s metadata (counted once across
+    /// all windows sharing the collection).
+    collection_gauge: Mutex<procwatch::Lease>,
+}
+
+impl Default for SharedCollectionState {
+    fn default() -> Self {
+        Self {
+            faces_applied: Mutex::new(0),
+            cjk_fallbacks: Mutex::new(Vec::new()),
+            script_fallbacks: Mutex::new(()),
+            collection_gauge: Mutex::new(procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE)),
+        }
+    }
+}
+
+impl SharedCollectionState {
+    pub(crate) fn set_collection_gauge(&self, bytes: usize) {
+        if procwatch::gauges_enabled() {
+            self.collection_gauge.lock().unwrap_or_else(|e| e.into_inner()).set(bytes);
+        }
+    }
 }
 
 /// Cloned per-`TextSystem` handles backed by one [`SharedDefaultFonts`] store.

@@ -96,10 +96,30 @@ impl UninitBits {
         }
     }
 
+    fn empty(count: usize) -> Self {
+        if count <= 64 {
+            Self::Inline(0)
+        } else {
+            Self::Heap(vec![0; count.div_ceil(64)])
+        }
+    }
+
     fn get(&self, index: usize) -> bool {
         match self {
             Self::Inline(mask) => index < 64 && ((*mask >> index) & 1) != 0,
             Self::Heap(words) => words.get(index / 64).is_some_and(|w| ((*w >> (index % 64)) & 1) != 0),
+        }
+    }
+
+    fn set(&mut self, index: usize) {
+        match self {
+            Self::Inline(mask) if index < 64 => *mask |= 1u64 << index,
+            Self::Inline(_) => {}
+            Self::Heap(words) => {
+                if let Some(w) = words.get_mut(index / 64) {
+                    *w |= 1u64 << (index % 64);
+                }
+            }
         }
     }
 
@@ -223,15 +243,47 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
 /// Thread-safe lazy-initialization tracker with a lock-free fast path once fully initialized.
 #[derive(Debug)]
 pub(crate) struct LazyInit {
+    shape: Shape,
     any_uninit: AtomicBool,
     state: Mutex<State>,
 }
 
 impl LazyInit {
     pub(crate) fn new(mips: u32, layers: u32) -> Self {
-        let state = State::new(Shape::new(mips, layers));
+        let shape = Shape::new(mips, layers);
+        let state = State::new(shape);
         let any_uninit = AtomicBool::new(!matches!(state, State::Initialized));
-        Self { any_uninit, state: Mutex::new(state) }
+        Self { shape, any_uninit, state: Mutex::new(state) }
+    }
+
+    /// Starts fully initialized (e.g. a CPU-zeroed `Shared` render target) while preserving
+    /// `shape` so a subsequent `StoreOp::Discard` can mark the discarded subresource uninitialized.
+    pub(crate) fn initialized(mips: u32, layers: u32) -> Self {
+        Self {
+            shape: Shape::new(mips, layers),
+            any_uninit: AtomicBool::new(false),
+            state: Mutex::new(State::Initialized),
+        }
+    }
+
+    /// Marks `sub` uninitialized after `StoreOp::Discard` so a subsequent `LoadOp::Load`, sample,
+    /// copy, or partial write observes zeroed texels.
+    pub(crate) fn mark_discarded(&self, sub: Subresource) {
+        let Some(idx) = self.shape.index(sub) else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *state {
+            State::Initialized => {
+                let mut uninit = UninitBits::empty(self.shape.count());
+                uninit.set(idx);
+                *state = State::Uninitialized { shape: self.shape, uninit };
+            }
+            State::Uninitialized { uninit, .. } => {
+                uninit.set(idx);
+            }
+        }
+        self.any_uninit.store(true, Ordering::Release);
     }
 
     pub(crate) fn has_uninit(&self) -> bool {

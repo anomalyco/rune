@@ -89,3 +89,18 @@ fn unpremultiply_rgba_converts_partial_alpha_and_leaves_opaque_and_clear_alone()
     assert_eq!(&pixels[8..12], &[128, 64, 32, 128]);
     assert_eq!(&pixels[12..16], &[255, 255, 128, 100]);
 }
+
+#[test]
+fn clear_releases_pinned_faces_and_zeroes_heap_bytes() {
+    use std::sync::Arc;
+    let blob = Arc::new(vec![0u8; 64]);
+    let mut faces: Faces<Arc<Vec<u8>>> = Faces::default();
+    assert_eq!(faces.heap_bytes(), 0);
+    let _ = faces.get((1, 0), || Some(Arc::clone(&blob)));
+    assert_eq!(Arc::strong_count(&blob), 2);
+    assert!(faces.heap_bytes() > 0);
+    faces.clear();
+    assert_eq!(faces.len(), 0);
+    assert_eq!(faces.heap_bytes(), 0);
+    assert_eq!(Arc::strong_count(&blob), 1, "clear must drop cached faces so font blobs can unmap");
+}

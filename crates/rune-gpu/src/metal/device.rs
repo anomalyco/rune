@@ -714,7 +714,7 @@ impl DeviceInterface for MetalDevice {
                 drop(raw);
                 return DispatchTexture::custom(MetalTexture::invalid(&self.shared, desc));
             };
-            self.shared.upload(|blit| zero_texture(blit, zeros, &raw), [raw.clone() as _], None);
+            self.shared.upload("zero_texture", |blit| zero_texture(blit, zeros, &raw), [raw.clone() as _], None);
         }
         DispatchTexture::custom(texture)
     }

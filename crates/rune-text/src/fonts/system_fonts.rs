@@ -92,6 +92,12 @@ pub fn prewarm_system_fonts() {
     platform::prewarm();
 }
 
+/// Releases process-wide idle platform font discovery state (e.g. Linux fontconfig `SYSTEM`).
+pub(crate) fn rest_platform() {
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    fontconfig::rest();
+}
+
 // Common-script symbols can inherit the script of adjacent letters. Put these families at
 // the end of the requested family list, rather than registering only a Zyyy fallback.
 // On Apple platforms the system font comes first (`.SF NS` on macOS, `.SF UI` on iOS): its
