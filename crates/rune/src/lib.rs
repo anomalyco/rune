@@ -368,6 +368,7 @@ pub use input::keymap::KeyPredicate;
 pub use input::keymap::KeySequence;
 pub use input::keymap::Keymap;
 pub use input::keymap::KeymapError;
+pub use input::keymap::MAX_PENDING_STROKES;
 pub use input::keymap::PendingScope;
 pub use input::keymap::StrokeMatch;
 pub use input::keymap::StrokeRef;

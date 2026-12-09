@@ -6,20 +6,22 @@ use std::str::FromStr;
 use crate::{Chord, KeyPlatform};
 
 use super::KeymapError;
-use super::bindings::{split_separator_commas, tokenize_space_strokes, types_character};
+use super::bindings::{tokenize_space_strokes, types_character};
 
-/// A non-empty ordered sequence of one or more [`Chord`] strokes (e.g. `"mod+k mod+s"` or
-/// `"g c c"`).
+/// A non-empty ordered sequence of one or more [`Chord`] strokes separated by whitespace (e.g.
+/// `"mod+k mod+s"`, `"ctrl + k ctrl + s"`, or `"g c c"`).
 ///
-/// [`KeySequence::parse`] / [`FromStr`] accepts whitespace-separated strokes (`"cmd+k cmd+s"`) as
-/// well as legacy comma-separated strokes (`"ctrl+k, ctrl+s"`) for backwards compatibility, while
-/// keeping literal comma keys after a modifier `+` intact (`"ctrl+,"`, `"shift+,"`,
-/// `"mod+, mod+s"`). To parse **comma-separated alternative bindings** (where `"mod+k, mod+c"`
-/// means *either* shortcut and `"mod+k mod+c"` is a chord), use
-/// [`KeyBindings::parse_alternatives`](super::KeyBindings::parse_alternatives); for strict
-/// whitespace-only sequence parsing, use [`KeySequence::parse_space_separated`]. Use the named key
-/// `comma` when binding a bare comma key (`"comma"`). `Display` writes the canonical
-/// space-separated form using each chord's canonical spelling.
+/// One canonical grammar applies across the keymap API:
+/// - **Whitespace** separates successive strokes inside a [`KeySequence`].
+/// - **Commas** separate alternative bindings in
+///   [`KeyBindings::parse_alternatives`](super::KeyBindings::parse_alternatives); passing a
+///   separator comma to [`KeySequence::parse`] (such as `"mod+k, mod+c"`) returns an error.
+/// - **Literal comma keys** stay attached when immediately following a modifier `+` (`"ctrl+,"`,
+///   `"shift+,"`, `"mod+, mod+s"`, `"ctrl + ,"`). Use the named key `comma` when binding a bare
+///   comma key (`"comma"`).
+///
+/// `Display` writes the canonical space-separated form using each chord's canonical spelling
+/// (where literal comma chords format with `comma`, e.g. `"mod+comma"`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KeySequence {
     chords: Vec<Chord>,
@@ -33,38 +35,15 @@ impl KeySequence {
         Self::parse(spec).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// Parses a sequence string into one or more [`Chord`] strokes.
+    /// Parses strictly whitespace-separated [`Chord`] strokes into a [`KeySequence`], keeping
+    /// spaces around modifier `+` (`"ctrl + k ctrl + s"`, `"mod + + s"`) and literal comma keys
+    /// attached to a modifier `+` (`"ctrl+,"`, `"shift+,"`, `"mod+, mod+s"`).
     ///
-    /// Retains legacy comma-separated multi-stroke syntax (`"ctrl+k, ctrl+s"`). Use
-    /// [`Self::parse_space_separated`] to reject separator commas, or
+    /// Any other `,` returns an error; use
     /// [`KeyBindings::parse_alternatives`](super::KeyBindings::parse_alternatives) when commas
     /// separate alternative bindings.
     pub fn parse(spec: &str) -> Result<Self, KeymapError> {
         spec.parse()
-    }
-
-    /// Parses strictly whitespace-separated [`Chord`] strokes, keeping spaces around modifier `+`
-    /// (`"ctrl + k ctrl + s"`, `"mod + + s"`) and literal comma keys attached to a modifier `+`
-    /// (`"ctrl+,"`, `"shift+,"`, `"mod+, mod+s"`). Any other `,` returns an error.
-    pub fn parse_space_separated(spec: &str) -> Result<Self, KeymapError> {
-        let trimmed = spec.trim();
-        if trimmed.is_empty() {
-            return Err(KeymapError::sequence(spec, "empty sequence"));
-        }
-        let tokens = tokenize_space_strokes(trimmed)?;
-        if tokens.is_empty() {
-            return Err(KeymapError::sequence(spec, "empty sequence"));
-        }
-        let mut chords = Vec::with_capacity(tokens.len());
-        for tok in &tokens {
-            if tok.is_empty() {
-                return Err(KeymapError::sequence(spec, "empty stroke"));
-            }
-            let chord =
-                Chord::parse(tok).map_err(|e| KeymapError::sequence(spec, &e.to_string()))?;
-            chords.push(chord);
-        }
-        Ok(Self { chords })
     }
 
     /// Constructs a single-stroke sequence.
@@ -194,19 +173,19 @@ impl FromStr for KeySequence {
         if trimmed.is_empty() {
             return Err(KeymapError::sequence(input, "empty sequence"));
         }
-        let comma_parts = split_separator_commas(trimmed);
-        if comma_parts.len() > 1 {
-            let mut chords = Vec::with_capacity(comma_parts.len());
-            for part in comma_parts {
-                if part.is_empty() {
-                    return Err(KeymapError::sequence(input, "empty stroke"));
-                }
-                let chord =
-                    Chord::parse(part).map_err(|e| KeymapError::sequence(input, &e.to_string()))?;
-                chords.push(chord);
-            }
-            return Ok(Self { chords });
+        let tokens = tokenize_space_strokes(trimmed)?;
+        if tokens.is_empty() {
+            return Err(KeymapError::sequence(input, "empty sequence"));
         }
-        Self::parse_space_separated(trimmed)
+        let mut chords = Vec::with_capacity(tokens.len());
+        for tok in &tokens {
+            if tok.is_empty() {
+                return Err(KeymapError::sequence(input, "empty stroke"));
+            }
+            let chord =
+                Chord::parse(tok).map_err(|e| KeymapError::sequence(input, &e.to_string()))?;
+            chords.push(chord);
+        }
+        Ok(Self { chords })
     }
 }

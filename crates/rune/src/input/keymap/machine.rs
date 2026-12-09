@@ -4,12 +4,46 @@
 //! clock (`f64` seconds) so stale timer ticks are ignored and no wall-clock `Instant::now` calls
 //! exist. Pass `timeout_secs = f64::INFINITY` for no-timeout chord HUD workflows (where a sequence
 //! stays pending until completed, popped with [`ChordEvent::Pop`], cancelled, or mismatched).
+//! Pending buffers are strictly capped at [`MAX_PENDING_STROKES`].
 
 use rune_core::machine::{Attempt, Effects, Seq};
 
 use crate::{Chord, KeyEvent, KeyFallback, KeyModifierState, PhysicalKeyCode};
 
-use super::{KeyContext, KeySequence, StrokeRef};
+use super::{DEFAULT_CHORD_TIMEOUT_SECS, KeyContext, KeySequence, StrokeRef};
+
+/// Maximum number of strokes [`ChordMachine`] buffers in [`ChordState::Pending`].
+///
+/// Attempting to buffer a stroke when [`ChordMachine::pending_len`] has already reached this cap
+/// resets the machine cleanly to [`ChordState::Idle`] (dropping buffered strokes without replay)
+/// and emits [`ChordEffect::PendingChanged`], preventing unbounded buffer growth in no-timeout
+/// mode (`timeout_secs = f64::INFINITY`).
+pub const MAX_PENDING_STROKES: usize = 64;
+
+/// Computes the logical-clock deadline stored in [`ChordState::Pending::due`].
+///
+/// - Only explicit `+f64::INFINITY` enables no-timeout mode (`due = f64::INFINITY`, no `WakeAt`
+///   effect emitted, [`ChordMachine::pending_deadline`] returns `None`).
+/// - `NaN`, `-f64::INFINITY`, `0.0`, and negative `timeout_secs` fall back to
+///   [`DEFAULT_CHORD_TIMEOUT_SECS`], matching
+///   [`Keymap::set_chord_timeout`](super::Keymap::set_chord_timeout).
+/// - Non-finite `now` is normalized to `0.0`, and finite-sum overflow clamps to `f64::MAX`.
+/// - The returned value is never `NaN`, preserving `PartialEq` reflexivity on [`ChordState`] and
+///   [`ChordMachine`].
+#[inline]
+fn compute_due(now: f64, timeout_secs: f64) -> f64 {
+    if timeout_secs.is_infinite() && timeout_secs.is_sign_positive() {
+        return f64::INFINITY;
+    }
+    let effective = if timeout_secs.is_finite() && timeout_secs > 0.0 {
+        timeout_secs
+    } else {
+        DEFAULT_CHORD_TIMEOUT_SECS
+    };
+    let base = if now.is_finite() { now } else { 0.0 };
+    let due = base + effective;
+    if due.is_finite() { due } else { f64::MAX }
+}
 
 /// One keystroke buffered while waiting for the next stroke of a multi-keystroke [`KeySequence`].
 #[derive(Clone, Debug, PartialEq)]
@@ -71,8 +105,13 @@ pub enum ChordState {
 /// Inputs driving [`ChordMachine::step`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChordEvent {
-    /// Enter or extend a pending prefix sequence. Pass `f64::INFINITY` for `timeout_secs` to keep
-    /// the chord open without scheduling a timer wake.
+    /// Enter or extend a pending prefix sequence (up to [`MAX_PENDING_STROKES`]).
+    ///
+    /// Pass explicit `f64::INFINITY` for `timeout_secs` to keep the chord open without scheduling
+    /// a timer wake. `NaN`, `-f64::INFINITY`, and non-positive `timeout_secs` fall back to
+    /// [`DEFAULT_CHORD_TIMEOUT_SECS`]; non-finite `now` normalizes to `0.0`. Buffering when
+    /// already at [`MAX_PENDING_STROKES`] cancels cleanly to [`ChordState::Idle`] and emits
+    /// [`ChordEffect::PendingChanged`].
     Buffer {
         key: BufferedKey,
         has_exact_match: bool,
@@ -85,8 +124,9 @@ pub enum ChordEvent {
     /// Popping the only buffered stroke returns cleanly to [`ChordState::Idle`] with
     /// [`ChordEffect::PendingChanged`]. Popping from two or more strokes removes the last key,
     /// trims any recorded exact-match length past the new length, mints a fresh [`Attempt`],
-    /// refreshes the deadline (`now + timeout_secs`), and emits [`ChordEffect::WakeAt`] (when
-    /// finite) plus [`ChordEffect::PendingChanged`]. When idle, does nothing and emits no effects.
+    /// refreshes the deadline (using the same `timeout_secs` / `now` rules as
+    /// [`ChordEvent::Buffer`]), and emits [`ChordEffect::WakeAt`] (when finite) plus
+    /// [`ChordEffect::PendingChanged`]. When idle, does nothing and emits no effects.
     Pop { now: f64, timeout_secs: f64 },
     /// The buffered sequence just completed a binding.
     Completed,
@@ -146,7 +186,7 @@ impl ChordMachine {
         matches!(self.state, ChordState::Pending { .. })
     }
 
-    /// Number of buffered strokes (`0` when idle).
+    /// Number of buffered strokes (`0` when idle, always `<= MAX_PENDING_STROKES`).
     #[inline]
     pub fn pending_len(&self) -> usize {
         self.pending_keys().len()
@@ -229,7 +269,7 @@ impl ChordMachine {
                 },
             ) => {
                 let attempt = self.seq.next();
-                let due = now + timeout_secs;
+                let due = compute_due(now, timeout_secs);
                 let exact_lens = if has_exact_match { vec![1] } else { Vec::new() };
                 self.state = ChordState::Pending {
                     attempt,
@@ -257,8 +297,13 @@ impl ChordMachine {
                     timeout_secs,
                 },
             ) => {
+                if keys.len() >= MAX_PENDING_STROKES {
+                    self.state = ChordState::Idle;
+                    effects.push(ChordEffect::PendingChanged);
+                    return effects;
+                }
                 let attempt = self.seq.next();
-                let due = now + timeout_secs;
+                let due = compute_due(now, timeout_secs);
                 keys.push(key);
                 if has_exact_match {
                     exact_lens.push(keys.len());
@@ -293,7 +338,7 @@ impl ChordMachine {
                         exact_lens.pop();
                     }
                     let attempt = self.seq.next();
-                    let due = now + timeout_secs;
+                    let due = compute_due(now, timeout_secs);
                     self.state = ChordState::Pending {
                         attempt,
                         due,

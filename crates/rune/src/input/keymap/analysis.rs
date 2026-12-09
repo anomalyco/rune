@@ -125,9 +125,14 @@ impl Keymap {
         )
     }
 
-    /// Returns deduplicated reachable next keystrokes for `machine`'s currently pending sequence
+    /// Returns deduplicated reachable next keystrokes for `machine`'s currently pending strokes
     /// under `context`, without allocating when `machine` is idle or constructing an intermediate
     /// prefix `Vec`.
+    ///
+    /// Matches each buffered stroke's recorded [`KeyEvent`](crate::KeyEvent) and layout metadata
+    /// via [`BufferedKey::as_stroke`](super::BufferedKey::as_stroke), so ambiguous keys (such as
+    /// `Ctrl+Shift+=` matching both `ctrl+plus a` and `ctrl+shift+= b` on a US layout) surface
+    /// every reachable continuation.
     pub fn pending_continuations(
         &self,
         machine: &ChordMachine,
@@ -150,7 +155,7 @@ impl Keymap {
             |chords| {
                 keys.iter()
                     .zip(chords)
-                    .all(|(k, b)| k.chord.same_keys(b, platform))
+                    .all(|(k, b)| k.as_stroke().matches(b, platform))
             },
             platform,
             resolved,
@@ -234,8 +239,12 @@ impl Keymap {
     /// Detects exact duplicates and prefix clashes (such as `ctrl+k` shadowing `ctrl+k ctrl+c`)
     /// across all entries active on [`Self::effective_platform`].
     ///
-    /// Entries suppressed by a higher-precedence unconditional `unbind` (or an `unbind` carrying
-    /// the exact same predicate) are excluded. Because context predicates are not evaluated without
+    /// Exact duplicates targeting the **same** action (for example cross-platform aliases such as
+    /// `"mod+enter, ctrl+enter"` folding to the same chord on Windows and Linux) are excluded;
+    /// strict prefix clashes on the same action are still reported because the shorter sequence
+    /// shadows or delays the longer one. Entries suppressed by a higher-precedence unconditional
+    /// `unbind` (or an `unbind` carrying the exact same predicate) are excluded. Because context
+    /// predicates are not evaluated without
     /// a concrete [`KeyContext`], pairs with different predicates are still reported conservatively;
     /// use [`Self::detect_conflicts_in`] to check conflicts inside a specific context.
     pub fn detect_conflicts(&self) -> Vec<KeyConflict> {
@@ -260,7 +269,9 @@ impl Keymap {
         let mut conflicts = Vec::new();
         for (pos, &(first, a)) in active.iter().enumerate() {
             for &(second, b) in &active[pos + 1..] {
-                if let Some(kind) = classify_conflict(&a.sequence, &b.sequence, platform) {
+                if let Some(kind) = classify_conflict(&a.sequence, &b.sequence, platform)
+                    && !(kind == KeyConflictKind::Exact && a.action == b.action)
+                {
                     conflicts.push(KeyConflict {
                         first,
                         second,
@@ -314,7 +325,9 @@ impl Keymap {
         let mut conflicts = Vec::new();
         for (pos, &(first, a)) in active.iter().enumerate() {
             for &(second, b) in &active[pos + 1..] {
-                if let Some(kind) = classify_conflict(&a.sequence, &b.sequence, platform) {
+                if let Some(kind) = classify_conflict(&a.sequence, &b.sequence, platform)
+                    && !(kind == KeyConflictKind::Exact && a.action == b.action)
+                {
                     conflicts.push(KeyConflict {
                         first,
                         second,

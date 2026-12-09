@@ -3,6 +3,7 @@
 //! state, continuation hints, exact/prefix conflict detection, [`KeyBinding`] priority rules, and
 //! typed/string [`Action`] IDs.
 
+use std::cmp::Reverse;
 use std::fmt;
 use std::time::Duration;
 
@@ -10,13 +11,16 @@ use crate::{Chord, Key, KeyEvent, KeyModifierState, KeyPlatform, PhysicalKeyCode
 
 mod analysis;
 mod bindings;
-pub mod machine;
+pub(crate) mod machine;
 mod predicate;
 mod sequence;
 
 pub use analysis::{ChordContinuation, KeyConflict, KeyConflictKind};
 pub use bindings::{KeyBindings, fold_ctrl_char, fold_ctrl_char_on, types_character};
-pub use machine::{BufferedKey, ChordEffect, ChordEvent, ChordMachine, ChordState, PendingScope};
+pub use machine::{
+    BufferedKey, ChordEffect, ChordEvent, ChordMachine, ChordState, MAX_PENDING_STROKES,
+    PendingScope,
+};
 pub use predicate::{KeyContext, KeyPredicate};
 pub use sequence::KeySequence;
 
@@ -71,6 +75,10 @@ pub struct KeyBinding {
     when: Option<KeyPredicate>,
     platform: Option<KeyPlatform>,
     priority: i32,
+    /// Zero-based position inside a contiguous alternative group pushed via
+    /// [`KeyBindings`], used by [`Keymap::shortcut_label`] so the first unshadowed alternative is
+    /// preferred over later alternatives in the same group.
+    alt_rank: u32,
 }
 
 impl KeyBinding {
@@ -82,6 +90,7 @@ impl KeyBinding {
             when: None,
             platform: None,
             priority: 0,
+            alt_rank: 0,
         }
     }
 
@@ -94,7 +103,14 @@ impl KeyBinding {
             when: None,
             platform: None,
             priority: 0,
+            alt_rank: 0,
         }
+    }
+
+    #[inline]
+    fn with_alt_rank(mut self, rank: usize) -> Self {
+        self.alt_rank = u32::try_from(rank).unwrap_or(u32::MAX);
+        self
     }
 
     /// Guards this binding with `predicate`.
@@ -385,9 +401,12 @@ impl Keymap {
             return Ok(self);
         }
         let action = action.into();
-        for seq in parsed {
-            self.bindings
-                .push(KeyBinding::new(seq, action.clone()).when(predicate.clone()));
+        for (rank, seq) in parsed.into_iter().enumerate() {
+            self.bindings.push(
+                KeyBinding::new(seq, action.clone())
+                    .when(predicate.clone())
+                    .with_alt_rank(rank),
+            );
         }
         Ok(self)
     }
@@ -424,20 +443,61 @@ impl Keymap {
             return self;
         }
         let action = action.into();
-        for seq in bindings {
-            self.bindings.push(KeyBinding::new(seq, action.clone()));
+        for (rank, seq) in bindings.into_iter().enumerate() {
+            self.bindings
+                .push(KeyBinding::new(seq, action.clone()).with_alt_rank(rank));
         }
         self
     }
 
     /// Replaces all existing bindings targeting `action` with `bindings` in place (reclaiming
-    /// replaced entries without leaking memory). Passing an empty [`KeyBindings`] removes every
-    /// entry targeting `action`.
+    /// replaced entries without leaking memory).
+    ///
+    /// Preserves `when`, `platform`, and `priority` from the first existing entry targeting
+    /// `action` that is active on [`Self::effective_platform`] (falling back to the first entry
+    /// for `action`, or unconditional global priority `0` when `action` was not previously bound)
+    /// so rebinding a context-scoped command never leaks it globally. Passing an empty
+    /// [`KeyBindings`] removes every entry targeting `action`. Use
+    /// [`Self::replace_action_bindings_with`] to supply explicit metadata.
     pub fn replace_action_bindings(&mut self, action: &str, bindings: KeyBindings) -> &mut Self {
+        let platform = self.effective_platform();
+        let template = self
+            .bindings
+            .iter()
+            .find(|b| b.action.as_deref() == Some(action) && b.active_on(platform))
+            .or_else(|| {
+                self.bindings
+                    .iter()
+                    .find(|b| b.action.as_deref() == Some(action))
+            })
+            .map(|b| (b.when.clone(), b.platform, b.priority));
+        let (when, target_platform, priority) = template.unwrap_or((None, None, 0));
+        self.replace_action_bindings_with(action, bindings, |mut entry| {
+            entry = entry.priority(priority);
+            if let Some(pred) = &when {
+                entry = entry.when(pred.clone());
+            }
+            if let Some(p) = target_platform {
+                entry = entry.platform(p);
+            }
+            entry
+        })
+    }
+
+    /// Replaces all existing bindings targeting `action` with `bindings`, applying `configure` to
+    /// each newly inserted [`KeyBinding`] (for example to attach an explicit `when` predicate,
+    /// platform filter, or priority).
+    pub fn replace_action_bindings_with(
+        &mut self,
+        action: &str,
+        bindings: KeyBindings,
+        configure: impl Fn(KeyBinding) -> KeyBinding,
+    ) -> &mut Self {
         self.bindings
             .retain(|b| b.action.as_deref() != Some(action));
-        for seq in bindings {
-            self.bindings.push(KeyBinding::new(seq, action.to_owned()));
+        for (rank, seq) in bindings.into_iter().enumerate() {
+            let entry = configure(KeyBinding::new(seq, action.to_owned())).with_alt_rank(rank);
+            self.bindings.push(entry);
         }
         self
     }
@@ -529,6 +589,10 @@ impl Keymap {
     /// Returns the human-readable shortcut label of the highest-precedence active binding for
     /// `action` under `context`, excluding sequences shadowed by a higher-precedence binding or
     /// unbind.
+    ///
+    /// Within a single alternative group added via [`Self::bind_alternatives`] (or
+    /// [`Self::push_alternatives`] / [`Self::replace_action_bindings`]), prefers the first
+    /// unshadowed alternative in listed order (matching [`KeyBindings::label`]).
     pub fn shortcut_label(&self, action: &str, context: &KeyContext) -> Option<String> {
         self.shortcut_label_in(action, context, &[context])
     }
@@ -539,6 +603,7 @@ impl Keymap {
         resolved: &KeyContext,
         root_to_leaf: &[&KeyContext],
     ) -> Option<String> {
+        type LabelPrecedence = (i32, Option<usize>, bool, usize, usize, Reverse<u32>);
         let platform = self.effective_platform();
         let mut active: Vec<(Precedence, &KeyBinding)> = self
             .bindings
@@ -550,7 +615,7 @@ impl Keymap {
             .map(|(idx, b)| (precedence_of(b, idx, root_to_leaf), b))
             .collect();
         active.sort_by(|a, b| b.0.cmp(&a.0));
-        let mut best: Option<(Precedence, &KeySequence)> = None;
+        let mut best: Option<(LabelPrecedence, &KeySequence)> = None;
         for (prec, binding) in &active {
             if binding.action.as_deref() != Some(action) {
                 continue;
@@ -560,8 +625,18 @@ impl Keymap {
                     && other.sequence.same_keys(&binding.sequence, platform)
                     && other.action.as_deref() != Some(action)
             });
-            if !shadowed && best.is_none_or(|(bp, _)| *prec > bp) {
-                best = Some((*prec, &binding.sequence));
+            let rank = usize::try_from(binding.alt_rank).unwrap_or(usize::MAX);
+            let group_start = prec.4.saturating_sub(rank);
+            let label_prec = (
+                prec.0,
+                prec.1,
+                prec.2,
+                prec.3,
+                group_start,
+                Reverse(binding.alt_rank),
+            );
+            if !shadowed && best.is_none_or(|(bp, _)| label_prec > bp) {
+                best = Some((label_prec, &binding.sequence));
             }
         }
         best.map(|(_, seq)| seq.label_on(platform))
@@ -657,6 +732,9 @@ impl Keymap {
 #[cfg(test)]
 #[path = "keymap_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod machine_tests;
 
 #[cfg(test)]
 mod parity_tests;

@@ -216,7 +216,7 @@ impl KeyBindings {
             if part.is_empty() {
                 return Err(KeymapError::alternatives(spec, "empty alternative"));
             }
-            let seq = KeySequence::parse_space_separated(part)
+            let seq = KeySequence::parse(part)
                 .map_err(|e| KeymapError::alternatives(spec, &e.to_string()))?;
             sequences.push(seq);
         }
@@ -359,10 +359,16 @@ impl<'a> IntoIterator for &'a KeyBindings {
 /// shortcut modifier (`Primary`, `Ctrl`, `Alt`, `Super`, or `Hyper`; `Shift` alone still counts)
 /// and a non-control character key (`ChordKey::Char(_)`).
 ///
-/// Named non-character keys (`Tab`, `Escape`, `Enter`, `Backspace`, arrows, `F1`–`F24`, media keys)
-/// return `false`. Intended for [`Keymap::match_strokes_filtered`](super::Keymap::match_strokes_filtered)
-/// so bare typing keys never start a chord while a text field holds focus (while subsequent strokes
-/// inside an already-pending chord, such as `c` in `ctrl+k c`, still match). Zero-allocation.
+/// Named non-character keys (`Tab`, `Escape`, `Enter`, `Backspace`, `Delete`, navigation keys
+/// such as `Left`/`Right`/`Up`/`Down`, `F1`–`F24`, media keys) return `false`.
+///
+/// Note on stricter desktop text-field guards: callers that also want bare or `Shift`-only
+/// editing/navigation keys (`Enter`, `Backspace`, `Delete`, arrows, etc.) suppressed while a text
+/// field has focus—excluding everything without a shortcut modifier except `Tab`—can pass a
+/// custom closure such as `|c| types_character(c) || (!has_mod(c) && c.key() != ChordKey::Tab)` to
+/// [`Keymap::match_strokes_filtered`](super::Keymap::match_strokes_filtered). Subsequent strokes
+/// inside an already-pending chord (such as `c` in `ctrl+k c`) are never filtered by
+/// `suppress_first`. Zero-allocation.
 #[inline]
 pub fn types_character(chord: Chord) -> bool {
     let has_shortcut_mod = chord.has(ChordMod::Primary)
@@ -377,7 +383,8 @@ pub fn types_character(chord: Chord) -> bool {
 /// example `⌃R` arriving as `Key::Text("\u{12}")` or `Key::Command('\u{12}')`) back to its
 /// lowercase Latin letter (`'a'..='z'`) on the host [`KeyPlatform`].
 ///
-/// Returns `None` when Control is not held, when `ev.key` is not a single character in
+/// Named keys (`Key::Backspace`, `Key::Tab`, `Key::Enter`) are never folded even when Control is
+/// held. Returns `None` when Control is not held, when `ev.key` is not a single character in
 /// `U+0001..=U+001A`, or for `NUL` (`U+0000`) / `ESC` (`U+001B`). Zero-allocation.
 #[inline]
 pub fn fold_ctrl_char(ev: &KeyEvent) -> Option<char> {
@@ -388,16 +395,9 @@ pub fn fold_ctrl_char(ev: &KeyEvent) -> Option<char> {
 ///
 /// On [`KeyPlatform::Mac`], only Control (`mods.ctrl`) qualifies because Command (`⌘`) alone does
 /// not emit C0 control characters. On Windows and Linux, Control (`mods.ctrl` or primary
-/// `mods.cmd` resolved to Control) qualifies. Zero-allocation.
+/// `mods.cmd` resolved to Control) qualifies. Checks the `U+0001..=U+001A` character range before
+/// computing held modifiers so normal keys return `None` immediately. Zero-allocation.
 pub fn fold_ctrl_char_on(ev: &KeyEvent, platform: KeyPlatform) -> Option<char> {
-    let ctrl_bit = if platform == KeyPlatform::Mac {
-        CTRL
-    } else {
-        PRIMARY
-    };
-    if held(ev.mods, platform) & ctrl_bit == 0 {
-        return None;
-    }
     let ch = match &ev.key {
         Key::Command(c) => *c,
         Key::Text(t) => {
@@ -410,7 +410,13 @@ pub fn fold_ctrl_char_on(ev: &KeyEvent, platform: KeyPlatform) -> Option<char> {
         }
         _ => return None,
     };
-    ('\u{1}'..='\u{1a}')
-        .contains(&ch)
-        .then(|| char::from(b'a' + (ch as u8) - 1))
+    if !('\u{1}'..='\u{1a}').contains(&ch) {
+        return None;
+    }
+    let ctrl_bit = if platform == KeyPlatform::Mac {
+        CTRL
+    } else {
+        PRIMARY
+    };
+    (held(ev.mods, platform) & ctrl_bit != 0).then(|| char::from(b'a' + (ch as u8) - 1))
 }

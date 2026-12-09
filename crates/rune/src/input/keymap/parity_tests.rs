@@ -1,11 +1,9 @@
-//! Desktop-parity test matrix for `KeyBindings`, literal & shifted comma handling, `ChordEvent::Pop`
-//! (`Backspace`), `continuations()`, prefix-clash `detect_conflicts()`, `types_character`, and
-//! ASCII C0 Control-character folding.
+//! Desktop-parity tests for `KeyBindings` alternative parsing, literal & shifted comma handling,
+//! `types_character` suppression, and ASCII C0 vs named-key Control-character folding.
 
 use super::{
-    BufferedKey, ChordContinuation, ChordEffect, ChordEvent, ChordMachine, ChordState, KeyBinding,
-    KeyBindings, KeyConflict, KeyConflictKind, KeyContext, KeySequence, Keymap, PendingScope,
-    StrokeRef, fold_ctrl_char, fold_ctrl_char_on, types_character,
+    KeyBindings, KeyContext, KeySequence, Keymap, StrokeRef, fold_ctrl_char, fold_ctrl_char_on,
+    types_character,
 };
 use crate::{Chord, Key, KeyEvent, KeyModifierState, KeyPlatform, Mods};
 
@@ -23,17 +21,6 @@ fn plain(c: char) -> KeyEvent {
     KeyEvent {
         key: Key::Text(c.to_string()),
         mods: Mods::default(),
-    }
-}
-
-fn buffered(ev: KeyEvent, chord: &str) -> BufferedKey {
-    BufferedKey {
-        ev,
-        physical_key: None,
-        key_base: None,
-        key_modifier_state: KeyModifierState::default(),
-        key_fallback: None,
-        chord: Chord::parse(chord).unwrap(),
     }
 }
 
@@ -98,7 +85,8 @@ fn key_bindings_parse_alternatives_literal_commas_plus_and_none() {
         2
     );
 
-    // Literal commas in `KeySequence::parse` and strict `parse_space_separated`.
+    // One canonical grammar in `KeySequence::parse`: whitespace separates strokes,
+    // literal comma after modifier `+` stays intact, separator commas return `Err`.
     assert_eq!(
         KeySequence::parse("mod+,").unwrap().to_string(),
         "mod+comma"
@@ -112,23 +100,21 @@ fn key_bindings_parse_alternatives_literal_commas_plus_and_none() {
         "mod+comma mod+s"
     );
     assert_eq!(
-        KeySequence::parse("ctrl+k, ctrl+,").unwrap().to_string(),
+        KeySequence::parse("ctrl+k ctrl+,").unwrap().to_string(),
         "ctrl+k ctrl+comma"
     );
     assert_eq!(
-        KeySequence::parse_space_separated("ctrl + , ctrl + s")
-            .unwrap()
-            .to_string(),
+        KeySequence::parse("ctrl + , ctrl + s").unwrap().to_string(),
         "ctrl+comma ctrl+s"
     );
     assert_eq!(
-        KeySequence::parse_space_separated("ctrl+k + s")
-            .unwrap()
-            .to_string(),
+        KeySequence::parse("ctrl+k + s").unwrap().to_string(),
         "ctrl+k plus s"
     );
-    assert_eq!(KeySequence::parse_space_separated("+ +").unwrap().len(), 2);
-    assert!(KeySequence::parse_space_separated("ctrl+k, ctrl+s").is_err());
+    assert_eq!(KeySequence::parse("+ +").unwrap().len(), 2);
+    assert!(KeySequence::parse("ctrl+k, ctrl+s").is_err());
+    assert!(KeySequence::parse("ctrl+k, ctrl+,").is_err());
+    assert!(KeySequence::parse("mod+k,mod+c").is_err());
 
     for bad in [
         ",",
@@ -153,21 +139,7 @@ fn key_bindings_parse_alternatives_literal_commas_plus_and_none() {
         );
     }
 
-    // Owned in-place replacement (no leaking) + `"none"` clear + invalid predicate check.
-    let mut km = Keymap::new()
-        .platform(KeyPlatform::Linux)
-        .bind_alternatives("mod+k, mod+shift+p", "palette")
-        .bind("mod+s", "save");
-    assert_eq!(km.bindings_for_action("palette").count(), 2);
-    km.replace_action_bindings("palette", KeyBindings::new("mod+p"));
-    let seqs: Vec<_> = km
-        .bindings_for_action("palette")
-        .map(|b| b.sequence().to_string())
-        .collect();
-    assert_eq!(seqs, vec!["mod+p"]);
-    km.replace_action_bindings("palette", KeyBindings::new("none"));
-    assert_eq!(km.bindings_for_action("palette").count(), 0);
-    assert_eq!(km.bindings_for_action("save").count(), 1);
+    // Invalid `when` still errors even when alternative spec is `"none"`.
     assert!(
         Keymap::new()
             .try_bind_alternatives_when("none", "Editor &&", "cmd")
@@ -257,351 +229,6 @@ fn shifted_comma_matches_shift_comma_without_matching_plain_comma() {
             .exact,
         vec![Some("settings.openWindow".into())]
     );
-}
-
-#[test]
-fn chord_machine_backspace_pop_restores_exact_len_and_supports_no_timeout() {
-    let mut machine = ChordMachine::new();
-    let scope = PendingScope::default();
-
-    assert_eq!(*machine.state(), ChordState::Idle);
-    assert_eq!(machine.pending_len(), 0);
-    assert!(
-        machine
-            .step(ChordEvent::Pop {
-                now: 0.0,
-                timeout_secs: 1.0,
-            })
-            .is_empty()
-    );
-
-    // Buffer 3 strokes: len 1 exact, len 2 exact, len 3 not exact.
-    for (ch, spec, exact, now) in [
-        ('g', "g", true, 1.0),
-        ('c', "c", true, 1.1),
-        ('w', "w", false, 1.2),
-    ] {
-        machine.step(ChordEvent::Buffer {
-            key: buffered(plain(ch), spec),
-            has_exact_match: exact,
-            scope: scope.clone(),
-            now,
-            timeout_secs: 1.0,
-        });
-    }
-    let before_pop = machine.pending_attempt().unwrap();
-    assert_eq!(machine.pending_last_exact_len(), Some(2));
-    assert_eq!(machine.pending_chords().count(), 3);
-
-    // Pop 'w' -> [g, c], exact_len stays 2, fresh attempt minted, deadline refreshed.
-    let p1: Vec<_> = machine
-        .step(ChordEvent::Pop {
-            now: 1.5,
-            timeout_secs: 0.5,
-        })
-        .into_iter()
-        .collect();
-    assert_eq!(
-        p1,
-        vec![ChordEffect::WakeAt(2.0), ChordEffect::PendingChanged]
-    );
-    assert_eq!(machine.pending_sequence().unwrap().to_string(), "g c");
-    assert_eq!(machine.pending_last_exact_len(), Some(2));
-    assert_ne!(before_pop, machine.pending_attempt().unwrap());
-    assert!(
-        machine
-            .step(ChordEvent::Due {
-                attempt: before_pop,
-                now: 5.0,
-                scope_matches: true,
-            })
-            .is_empty()
-    );
-
-    // Pop 'c' -> [g], exact_len drops cleanly from Some(2) back to Some(1).
-    let p2: Vec<_> = machine
-        .step(ChordEvent::Pop {
-            now: 1.6,
-            timeout_secs: 0.5,
-        })
-        .into_iter()
-        .collect();
-    assert_eq!(
-        p2,
-        vec![ChordEffect::WakeAt(2.1), ChordEffect::PendingChanged]
-    );
-    assert_eq!(machine.pending_sequence().unwrap().to_string(), "g");
-    assert_eq!(machine.pending_last_exact_len(), Some(1));
-
-    // Pop final stroke -> Idle with PendingChanged only (no WakeAt).
-    let p3: Vec<_> = machine
-        .step(ChordEvent::Pop {
-            now: 1.7,
-            timeout_secs: 0.5,
-        })
-        .into_iter()
-        .collect();
-    assert_eq!(p3, vec![ChordEffect::PendingChanged]);
-    assert!(!machine.is_pending());
-    assert_eq!(machine.pending_deadline(), None);
-    assert_eq!(machine.pending_last_exact_len(), None);
-
-    // No-timeout mode (`f64::INFINITY`) emits no WakeAt, never expires, and trims exact_len to None.
-    machine.step(ChordEvent::Buffer {
-        key: buffered(ctrl('k'), "ctrl+k"),
-        has_exact_match: false,
-        scope: scope.clone(),
-        now: 2.0,
-        timeout_secs: f64::INFINITY,
-    });
-    assert_eq!(machine.pending_deadline(), None);
-    let b2: Vec<_> = machine
-        .step(ChordEvent::Buffer {
-            key: buffered(ctrl('w'), "ctrl+w"),
-            has_exact_match: true,
-            scope,
-            now: 2.1,
-            timeout_secs: f64::INFINITY,
-        })
-        .into_iter()
-        .collect();
-    assert_eq!(b2, vec![ChordEffect::PendingChanged]);
-    let inf_attempt = machine.pending_attempt().unwrap();
-    assert!(
-        machine
-            .step(ChordEvent::Due {
-                attempt: inf_attempt,
-                now: 99_999.0,
-                scope_matches: true,
-            })
-            .is_empty()
-    );
-    let pop_inf: Vec<_> = machine
-        .step(ChordEvent::Pop {
-            now: 2.2,
-            timeout_secs: f64::INFINITY,
-        })
-        .into_iter()
-        .collect();
-    assert_eq!(pop_inf, vec![ChordEffect::PendingChanged]);
-    assert_eq!(machine.pending_last_exact_len(), None);
-    assert!(
-        machine.pending_keys()[0]
-            .as_stroke()
-            .matches(&Chord::parse("ctrl+k").unwrap(), KeyPlatform::Linux)
-    );
-}
-
-#[test]
-fn continuations_deduplicates_respects_unbind_depth_precedence_and_has_more() {
-    let root = KeyContext::new().with_tag("Workspace");
-    let editor = KeyContext::new().with_tag("Editor");
-    let resolved = KeyContext::resolve([&editor, &root]);
-    let chain = [&root, &editor];
-
-    let km = Keymap::new()
-        .platform(KeyPlatform::Linux)
-        .bind_when("ctrl+k ctrl+c", "Editor", "editor.comment")
-        .bind_when("ctrl+k ctrl+c", "Workspace", "workspace.comment") // registered later, shallower depth
-        .bind("ctrl+k ctrl+u", "uncomment")
-        .bind("ctrl+k ctrl+w", "window.close")
-        .bind("ctrl+k ctrl+w ctrl+s", "window.save_all")
-        .bind("ctrl+k ctrl+x", "removed.cmd")
-        .unbind("ctrl+k ctrl+x")
-        .bind_when("ctrl+k ctrl+t", "Terminal", "terminal.only")
-        .bind("ctrl+k ctrl+p ctrl+a", "nested.only");
-
-    assert!(km.continuations(&[], &resolved).is_empty());
-
-    let k = Chord::parse("ctrl+k").unwrap();
-    let hints = km.continuations_in(&[k], &resolved, &chain);
-    assert_eq!(
-        hints,
-        vec![
-            ChordContinuation {
-                chord: Chord::parse("ctrl+c").unwrap(),
-                action: Some("editor.comment"),
-                has_more: false,
-            },
-            ChordContinuation {
-                chord: Chord::parse("ctrl+u").unwrap(),
-                action: Some("uncomment"),
-                has_more: false,
-            },
-            ChordContinuation {
-                chord: Chord::parse("ctrl+w").unwrap(),
-                action: Some("window.close"),
-                has_more: true,
-            },
-            ChordContinuation {
-                chord: Chord::parse("ctrl+p").unwrap(),
-                action: None,
-                has_more: true,
-            },
-        ]
-    );
-
-    // `pending_continuations_in` reads directly from `ChordMachine` without prefix allocation.
-    let mut machine = ChordMachine::new();
-    assert!(km.pending_continuations(&machine, &resolved).is_empty());
-    machine.step(ChordEvent::Buffer {
-        key: buffered(ctrl('k'), "ctrl+k"),
-        has_exact_match: false,
-        scope: PendingScope::default(),
-        now: 0.0,
-        timeout_secs: f64::INFINITY,
-    });
-    assert_eq!(
-        km.pending_continuations_in(&machine, &resolved, &chain),
-        hints
-    );
-
-    // Deeper prefix `[ctrl+k, ctrl+w]`.
-    let w = Chord::parse("ctrl+w").unwrap();
-    assert_eq!(
-        km.continuations(&[k, w], &resolved),
-        vec![ChordContinuation {
-            chord: Chord::parse("ctrl+s").unwrap(),
-            action: Some("window.save_all"),
-            has_more: false,
-        }]
-    );
-
-    // Unbinding the longer branch clears `has_more` while keeping the shorter action.
-    let trimmed = km.clone().unbind("ctrl+k ctrl+w ctrl+s");
-    let w_hint = trimmed
-        .continuations(&[k], &resolved)
-        .into_iter()
-        .find(|h| h.chord.same_keys(&w, KeyPlatform::Linux))
-        .unwrap();
-    assert_eq!(w_hint.action, Some("window.close"));
-    assert!(!w_hint.has_more);
-
-    // Same-key deduplication: `mod+k mod+u` folds onto `ctrl+k ctrl+u` on Linux, not on macOS.
-    let dedup = Keymap::new()
-        .platform(KeyPlatform::Linux)
-        .bind("ctrl+k ctrl+u", "first")
-        .bind("mod+k mod+u", "override");
-    assert_eq!(
-        dedup.continuations(&[k], &resolved),
-        vec![ChordContinuation {
-            chord: Chord::parse("mod+u").unwrap(),
-            action: Some("override"),
-            has_more: false,
-        }]
-    );
-    let mac = dedup.platform(KeyPlatform::Mac);
-    assert_eq!(
-        mac.continuations(&[Chord::parse("mod+k").unwrap()], &resolved),
-        vec![ChordContinuation {
-            chord: Chord::parse("mod+u").unwrap(),
-            action: Some("override"),
-            has_more: false,
-        }]
-    );
-}
-
-#[test]
-fn detect_conflicts_catches_exact_and_prefix_clashes() {
-    let short = KeySequence::new("mod+k");
-    let long = KeySequence::new("ctrl+k ctrl+c");
-    assert!(short.clashes_with(&long, KeyPlatform::Linux));
-    assert!(long.clashes_with(&short, KeyPlatform::Linux));
-    assert!(long.starts_with(short.chords(), KeyPlatform::Linux));
-    assert!(!short.starts_with(long.chords(), KeyPlatform::Linux));
-    assert!(!short.clashes_with(&long, KeyPlatform::Mac));
-
-    assert!(
-        KeyBindings::new("mod+p, mod+k")
-            .clashes_with(&KeyBindings::new("ctrl+k ctrl+c"), KeyPlatform::Windows)
-    );
-    assert!(
-        !KeyBindings::new("mod+p, mod+k")
-            .clashes_with(&KeyBindings::new("ctrl+k ctrl+c"), KeyPlatform::Mac)
-    );
-
-    let km = Keymap::new()
-        .platform(KeyPlatform::Linux)
-        .bind("ctrl+k", "kill")
-        .bind("ctrl+k ctrl+c", "comment")
-        .bind("g c c", "gcc")
-        .bind("g", "goto")
-        .bind("mod+s", "save_mod")
-        .bind("ctrl+s", "save_ctrl");
-    let conflicts = km.detect_conflicts();
-    assert_eq!(
-        conflicts,
-        vec![
-            KeyConflict {
-                first: 0,
-                second: 1,
-                kind: KeyConflictKind::PrefixOfSecond
-            },
-            KeyConflict {
-                first: 2,
-                second: 3,
-                kind: KeyConflictKind::PrefixOfFirst
-            },
-            KeyConflict {
-                first: 4,
-                second: 5,
-                kind: KeyConflictKind::Exact
-            },
-        ]
-    );
-    assert!(conflicts[0].is_prefix());
-    assert!(conflicts[1].is_prefix());
-    assert!(!conflicts[2].is_prefix());
-    assert_eq!(km.detect_conflicts_on(KeyPlatform::Mac).len(), 2);
-
-    // Unconditional unbind suppresses earlier unconditional binding.
-    let unbound = Keymap::new()
-        .platform(KeyPlatform::Linux)
-        .bind("ctrl+k", "kill")
-        .unbind("ctrl+k")
-        .bind("ctrl+k ctrl+c", "comment");
-    assert!(unbound.detect_conflicts().is_empty());
-
-    // Same-priority unconditional unbind does NOT beat a conditional `when` binding.
-    let editor = KeyContext::new().with_tag("Editor");
-    let cond = Keymap::new()
-        .platform(KeyPlatform::Linux)
-        .bind_when("ctrl+k", "Editor", "kill")
-        .unbind("ctrl+k")
-        .bind_when("ctrl+k ctrl+c", "Editor", "comment");
-    assert_eq!(cond.detect_conflicts().len(), 1);
-    assert_eq!(cond.detect_conflicts_in(&editor).len(), 1);
-
-    // Matching-predicate unbind clears the conflict in both checks.
-    let cond_unbound = Keymap::new()
-        .platform(KeyPlatform::Linux)
-        .bind_when("ctrl+k", "Editor", "kill")
-        .unbind_when("ctrl+k", "Editor")
-        .bind_when("ctrl+k ctrl+c", "Editor", "comment");
-    assert!(cond_unbound.detect_conflicts().is_empty());
-    assert!(cond_unbound.detect_conflicts_in(&editor).is_empty());
-
-    // Context-scoped detection ignores inactive predicates and respects disjoint platforms.
-    let scoped = Keymap::new()
-        .platform(KeyPlatform::Linux)
-        .bind_when("ctrl+k", "Editor", "ed.kill")
-        .bind_when("ctrl+k ctrl+c", "Terminal", "term.comment");
-    assert!(scoped.detect_conflicts_in(&editor).is_empty());
-    assert_eq!(
-        scoped
-            .detect_conflicts_in(&editor.clone().with_tag("Terminal"))
-            .len(),
-        1
-    );
-
-    let disjoint = Keymap::new()
-        .platform(KeyPlatform::Mac)
-        .with_binding(KeyBinding::new(KeySequence::new("ctrl+k"), "mac").platform(KeyPlatform::Mac))
-        .with_binding(
-            KeyBinding::new(KeySequence::new("ctrl+k ctrl+c"), "win")
-                .platform(KeyPlatform::Windows),
-        );
-    assert!(disjoint.detect_conflicts().is_empty());
 }
 
 #[test]
@@ -739,7 +366,7 @@ fn types_character_suppresses_initial_typing_keys_only() {
             &[StrokeRef::from_event(&ev_ck), StrokeRef::from_event(&ev_c)],
             &ctx,
             &[&ctx],
-            suppress(true)
+            suppress(true),
         )
         .exact,
         vec![Some("chord_comment".into())]
@@ -767,7 +394,7 @@ fn types_character_suppresses_initial_typing_keys_only() {
 }
 
 #[test]
-fn ctrl_char_folding_matches_c0_control_letters_cross_platform() {
+fn ctrl_char_folding_matches_c0_control_letters_and_keeps_named_keys_distinct() {
     let ctrl_mods = Mods {
         ctrl: true,
         ..Mods::default()
@@ -810,6 +437,10 @@ fn ctrl_char_folding_matches_c0_control_letters_cross_platform() {
             mods: ctrl_mods,
         },
         KeyEvent {
+            key: Key::Text("r".into()),
+            mods: ctrl_mods,
+        },
+        KeyEvent {
             key: Key::Text("\u{12}".into()),
             mods: Mods::default(),
         },
@@ -822,6 +453,61 @@ fn ctrl_char_folding_matches_c0_control_letters_cross_platform() {
         },
     ] {
         assert_eq!(fold_ctrl_char_on(&ev, KeyPlatform::Linux), None);
+    }
+
+    // Named Backspace/Tab/Enter + Ctrl never fold to 'h'/'i'/'m'/'j' and never match letter chords.
+    for (named_key, letter_chord, named_chord) in [
+        (Key::Backspace, "ctrl+h", "ctrl+backspace"),
+        (Key::Tab, "ctrl+i", "ctrl+tab"),
+        (Key::Enter, "ctrl+m", "ctrl+enter"),
+        (Key::Enter, "ctrl+j", "ctrl+enter"),
+    ] {
+        let ev = KeyEvent {
+            key: named_key,
+            mods: ctrl_mods,
+        };
+        assert_eq!(fold_ctrl_char_on(&ev, KeyPlatform::Linux), None);
+        assert_eq!(fold_ctrl_char_on(&ev, KeyPlatform::Mac), None);
+        assert!(
+            !StrokeRef::from_event(&ev)
+                .matches(&Chord::parse(letter_chord).unwrap(), KeyPlatform::Linux)
+        );
+        assert!(
+            StrokeRef::from_event(&ev)
+                .matches(&Chord::parse(named_chord).unwrap(), KeyPlatform::Linux)
+        );
+    }
+
+    // C0 control characters \u{08}/\t/\n/\r + Ctrl fold to h/i/j/m and never match named chords.
+    for (c0, expected_letter, letter_chord, named_chord) in [
+        ('\u{08}', 'h', "ctrl+h", "ctrl+backspace"),
+        ('\t', 'i', "ctrl+i", "ctrl+tab"),
+        ('\n', 'j', "ctrl+j", "ctrl+enter"),
+        ('\r', 'm', "ctrl+m", "ctrl+enter"),
+    ] {
+        for ev in [
+            KeyEvent {
+                key: Key::Text(c0.to_string()),
+                mods: ctrl_mods,
+            },
+            KeyEvent {
+                key: Key::Command(c0),
+                mods: ctrl_mods,
+            },
+        ] {
+            assert_eq!(
+                fold_ctrl_char_on(&ev, KeyPlatform::Linux),
+                Some(expected_letter)
+            );
+            assert!(
+                StrokeRef::from_event(&ev)
+                    .matches(&Chord::parse(letter_chord).unwrap(), KeyPlatform::Linux)
+            );
+            assert!(
+                !StrokeRef::from_event(&ev)
+                    .matches(&Chord::parse(named_chord).unwrap(), KeyPlatform::Linux)
+            );
+        }
     }
 
     let cmd_only = KeyEvent {
