@@ -216,9 +216,9 @@ fn admission_enforces_byte_budget_target_cap_and_elided_safety() {
 
     // Two resident tiles (plus one with stale 1-px content_size mismatch): 2 hits, 2 misses.
     let retained = [
-        RetainedTileInfo { key: TileKey { node: 1, sig: 42, col: 0, row: 0 }, content_size: [512, 512], bytes: tile_bytes },
-        RetainedTileInfo { key: TileKey { node: 1, sig: 42, col: 1, row: 0 }, content_size: [512, 512], bytes: tile_bytes },
-        RetainedTileInfo { key: TileKey { node: 1, sig: 42, col: 0, row: 1 }, content_size: [512, 511], bytes: tile_bytes },
+        RetainedTileInfo { key: TileKey { node: 1, sig: 42, col: 0, row: 0 }, tile_size: 512, layer_size: [1024, 10_000], content_size: [512, 512], bytes: tile_bytes },
+        RetainedTileInfo { key: TileKey { node: 1, sig: 42, col: 1, row: 0 }, tile_size: 512, layer_size: [1024, 10_000], content_size: [512, 512], bytes: tile_bytes },
+        RetainedTileInfo { key: TileKey { node: 1, sig: 42, col: 0, row: 1 }, tile_size: 512, layer_size: [1024, 10_000], content_size: [512, 511], bytes: tile_bytes },
     ];
     assert_eq!(
         evaluate_tile_admission(1, 42, &grid, true, bpp, &retained, 4 * tile_bytes, 16),
@@ -243,6 +243,85 @@ fn admission_enforces_byte_budget_target_cap_and_elided_safety() {
     assert!(huge_vis.visible_count() > MAX_VISIBLE_TILES_PER_LAYER);
     assert_eq!(
         evaluate_tile_admission(1, 42, &huge_vis, true, bpp, &[], u64::MAX, usize::MAX),
+        TileAdmission::Fallback,
+    );
+}
+
+#[test]
+fn admission_rejects_stale_tile_size_and_layer_size_matches() {
+    let bpp = 4u64;
+    let tile_bytes = 512 * 512 * bpp;
+    let grid = TileGrid::compute([0.0, 0.0, 1024.0, 10_000.0], [0.0, 0.0, 1024.0, 1024.0], 512).unwrap();
+    let mixed = [
+        RetainedTileInfo { key: TileKey { node: 1, sig: 42, col: 0, row: 0 }, tile_size: 512, layer_size: [1024, 10_000], content_size: [512, 512], bytes: tile_bytes },
+        RetainedTileInfo { key: TileKey { node: 1, sig: 42, col: 1, row: 0 }, tile_size: 256, layer_size: [1024, 10_000], content_size: [512, 512], bytes: tile_bytes },
+        RetainedTileInfo { key: TileKey { node: 1, sig: 42, col: 0, row: 1 }, tile_size: 512, layer_size: [1024, 10_001], content_size: [512, 512], bytes: tile_bytes },
+        RetainedTileInfo { key: TileKey { node: 1, sig: 42, col: 1, row: 1 }, tile_size: 512, layer_size: [1025, 10_000], content_size: [512, 512], bytes: tile_bytes },
+    ];
+    assert_eq!(
+        evaluate_tile_admission(1, 42, &grid, true, bpp, &mixed, 4 * tile_bytes, 16),
+        TileAdmission::Admit { bytes: 4 * tile_bytes, target_count: 4, hits: 1, misses: 3, complete: true },
+    );
+    assert_eq!(
+        evaluate_tile_admission(1, 42, &grid, false, bpp, &mixed, 4 * tile_bytes, 16),
+        TileAdmission::Admit { bytes: tile_bytes, target_count: 1, hits: 1, misses: 0, complete: false },
+    );
+    assert_eq!(
+        evaluate_tile_admission(1, 42, &grid, false, bpp, &mixed[1..], 4 * tile_bytes, 16),
+        TileAdmission::Fallback,
+    );
+}
+
+#[test]
+fn admission_keeps_elided_all_resident_tiles_under_tight_budget() {
+    let bpp = 4u64;
+    let tile_bytes = 512 * 512 * bpp;
+    let grid = TileGrid::compute([0.0, 0.0, 1024.0, 10_000.0], [0.0, 0.0, 1024.0, 1024.0], 512).unwrap();
+    let all_resident: Vec<RetainedTileInfo> = grid
+        .visible_tiles()
+        .map(|tp| RetainedTileInfo {
+            key: TileKey { node: 1, sig: 42, col: tp.col, row: tp.row },
+            tile_size: 512,
+            layer_size: [1024, 10_000],
+            content_size: [512, 512],
+            bytes: tile_bytes,
+        })
+        .collect();
+
+    // Within budget: complete = true so residency stays published.
+    assert_eq!(
+        evaluate_tile_admission(1, 42, &grid, false, bpp, &all_resident, 4 * tile_bytes, 4),
+        TileAdmission::Admit { bytes: 4 * tile_bytes, target_count: 4, hits: 4, misses: 0, complete: true },
+    );
+
+    // Over byte budget (and even zero remaining bytes): elided scope still composites all 4 hits
+    // with complete = false to avoid a 1-frame blank flash, while non-elided falls back cleanly.
+    for rem_bytes in [2 * tile_bytes, 0] {
+        assert_eq!(
+            evaluate_tile_admission(1, 42, &grid, false, bpp, &all_resident, rem_bytes, 16),
+            TileAdmission::Admit { bytes: 4 * tile_bytes, target_count: 4, hits: 4, misses: 0, complete: false },
+        );
+        assert_eq!(
+            evaluate_tile_admission(1, 42, &grid, true, bpp, &all_resident, rem_bytes, 16),
+            TileAdmission::Fallback,
+        );
+    }
+
+    // Over target-count ceiling: same resident-hit protection for elided scopes.
+    for rem_targets in [2, 0] {
+        assert_eq!(
+            evaluate_tile_admission(1, 42, &grid, false, bpp, &all_resident, 16 * tile_bytes, rem_targets),
+            TileAdmission::Admit { bytes: 4 * tile_bytes, target_count: 4, hits: 4, misses: 0, complete: false },
+        );
+        assert_eq!(
+            evaluate_tile_admission(1, 42, &grid, true, bpp, &all_resident, 16 * tile_bytes, rem_targets),
+            TileAdmission::Fallback,
+        );
+    }
+
+    // Zero resident hits still falls back even when elided under zero budget.
+    assert_eq!(
+        evaluate_tile_admission(1, 42, &grid, false, bpp, &[], 0, 0),
         TileAdmission::Fallback,
     );
 }
@@ -358,6 +437,56 @@ fn runtime_elides_oversized_el_cache_only_when_all_visible_tiles_are_resident() 
     rt.frame(1.0 / 60.0);
     let (_, _, _, elided5) = find_cache_marker(&rt.instances).expect("still cached after scroll");
     assert!(!elided5, "scrolling into uncached row 2 must re-emit children");
+}
+
+#[test]
+fn tiled_cache_signature_preserves_integer_scroll_and_changes_on_subpixel_phase() {
+    fn view(&(ox, oy): &(f32, f32), _: &mut crate::Cx<(f32, f32)>) -> crate::El {
+        crate::el().size(600.0, 600.0).child(
+            crate::el()
+                .absolute(ox, oy)
+                .size(600.0, 8000.0)
+                .pixel_snap(false)
+                .cache()
+                .fill(crate::Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 })
+                .child(
+                    crate::el()
+                        .absolute(16.0, 520.0)
+                        .size(120.0, 80.0)
+                        .fill(crate::Color { r: 0.9, g: 0.2, b: 0.1, a: 1.0 }),
+                ),
+        )
+    }
+
+    let mut rt = crate::Runtime::new((0.0f32, 0.0f32), view, (600.0, 600.0), crate::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (_, _, sig_zero, _) = find_cache_marker(&rt.instances).expect("tiled cache marker at origin");
+
+    // Integer scroll keeps the exact same snapped-origin phase -> warm hit signature.
+    rt.update(|p, _| *p = (-12.0, -250.0));
+    rt.frame(1.0 / 60.0);
+    let (_, _, sig_int, _) = find_cache_marker(&rt.instances).expect("tiled cache marker after int scroll");
+    assert_eq!(sig_int, sig_zero, "integer-snapped scroll must preserve tiled cache signature");
+
+    // Fractional Y shift changes snapped-origin subpixel phase -> distinct signature.
+    rt.update(|p, _| *p = (-12.0, -250.5));
+    rt.frame(1.0 / 60.0);
+    let (idx_fy, _, sig_frac_y, _) = find_cache_marker(&rt.instances).expect("tiled cache marker after frac y");
+    assert_eq!(rt.instances[idx_fy].rect[1], -251.0, "fractional origin must floor to -251 without snapping away");
+    assert_ne!(sig_frac_y, sig_zero, "fractional Y phase shift must change tiled cache signature");
+
+    // Integer step keeping the same fractional Y phase preserves that phase's signature.
+    rt.update(|p, _| *p = (-12.0, -512.5));
+    rt.frame(1.0 / 60.0);
+    let (_, _, sig_frac_y_int, _) = find_cache_marker(&rt.instances).expect("tiled cache marker after same-phase scroll");
+    assert_eq!(sig_frac_y_int, sig_frac_y, "integer step at identical subpixel Y phase must preserve signature");
+
+    // Fractional X shift changes snapped-origin subpixel phase -> distinct signature.
+    rt.update(|p, _| *p = (-12.25, -250.0));
+    rt.frame(1.0 / 60.0);
+    let (idx_fx, _, sig_frac_x, _) = find_cache_marker(&rt.instances).expect("tiled cache marker after frac x");
+    assert_eq!(rt.instances[idx_fx].rect[0], -13.0, "fractional X origin must floor to -13 without snapping away");
+    assert_ne!(sig_frac_x, sig_zero, "fractional X phase shift must change tiled cache signature");
 }
 
 #[test]

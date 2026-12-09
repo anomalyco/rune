@@ -236,6 +236,8 @@ pub(crate) fn tiled_cache_resident(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RetainedTileInfo {
     pub(crate) key: TileKey,
+    pub(crate) tile_size: u32,
+    pub(crate) layer_size: [u32; 2],
     pub(crate) content_size: [u32; 2],
     pub(crate) bytes: u64,
 }
@@ -257,10 +259,14 @@ pub(crate) enum TileAdmission {
 
 /// Evaluates whether a tiled candidate fits within `(remaining_bytes, remaining_targets)`.
 ///
-/// Empty elided scopes (`has_contents == false`) never fabricate blank textures for missing tiles:
-/// if all visible tiles are resident, `complete = true`; if only a subset is resident, those tiles
-/// still composite while `complete = false` withholds residency so the next frame repaints; if zero
-/// tiles are resident, returns [`TileAdmission::Fallback`].
+/// Empty elided scopes (`has_contents == false`) never fabricate blank textures for missing tiles
+/// and never reject already-resident hits under tight budgets (matching monolithic resident-hit
+/// protection so the frame never flashes blank while `trim_retained_inner` evicts unclaimed
+/// targets): if all visible tiles are resident and fit within the remaining budget,
+/// `complete = true`; if only a subset is resident or the hits exceed
+/// `(remaining_bytes, remaining_targets)`, those resident tiles still composite while
+/// `complete = false` withholds residency so the next frame repaints; if zero tiles are resident,
+/// returns [`TileAdmission::Fallback`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_tile_admission(
     node: u64,
@@ -283,7 +289,12 @@ pub(crate) fn evaluate_tile_admission(
     for tp in grid.visible_tiles() {
         let key = TileKey { node, sig, col: tp.col, row: tp.row };
         let want_size = [tp.rect[2] as u32, tp.rect[3] as u32];
-        if let Some(info) = retained.iter().find(|r| r.key == key && r.content_size == want_size) {
+        if let Some(info) = retained.iter().find(|r| {
+            r.key == key
+                && r.tile_size == grid.tile_size
+                && r.layer_size == grid.layer_size
+                && r.content_size == want_size
+        }) {
             let Some(next) = bytes.checked_add(info.bytes) else {
                 return TileAdmission::Fallback;
             };
@@ -306,8 +317,12 @@ pub(crate) fn evaluate_tile_admission(
         }
     }
     let target_count = hits + misses;
-    if target_count == 0 || bytes > remaining_bytes || target_count > remaining_targets {
+    let over_budget = bytes > remaining_bytes || target_count > remaining_targets;
+    if target_count == 0 || (has_contents && over_budget) {
         return TileAdmission::Fallback;
+    }
+    if over_budget {
+        complete = false;
     }
     TileAdmission::Admit { bytes, target_count, hits, misses, complete }
 }

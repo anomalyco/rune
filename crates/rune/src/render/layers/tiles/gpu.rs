@@ -182,12 +182,12 @@ impl Layers {
     #[cfg(any(target_os = "linux", target_os = "windows", test))]
     pub(in crate::render::layers) fn clear_tiled_cache_tags(&mut self, spare_cap: u64) {
         self.tiled.by_layer.clear();
-        for layer in self.tiled.active.drain(..) {
+        for layer in std::mem::take(&mut self.tiled.active) {
             for tile in layer.tiles {
                 self.park(tile.target, spare_cap);
             }
         }
-        for rt in self.tiled.retained.drain(..) {
+        for rt in std::mem::take(&mut self.tiled.retained) {
             self.park(rt.target, spare_cap);
         }
     }
@@ -239,6 +239,8 @@ impl Renderer {
             .iter()
             .map(|rt| RetainedTileInfo {
                 key: rt.key,
+                tile_size: rt.tile_size,
+                layer_size: rt.layer_size,
                 content_size: [rt.target.content_size[0] as u32, rt.target.content_size[1] as u32],
                 bytes: Self::target_bytes(&rt.target),
             })
@@ -279,8 +281,8 @@ impl Renderer {
             match evaluate_tile_admission(node, sig, &grid, has_contents, bpp, &retained_info, rem_bytes, rem_targets) {
                 TileAdmission::Admit { bytes, target_count, complete, .. } => {
                     used_bytes = used_bytes.saturating_add(bytes);
-                    used_count += target_count;
-                    out.reserved_bytes = out.reserved_bytes.saturating_add(bytes);
+                    used_count = used_count.saturating_add(target_count);
+                    out.reserved_bytes = out.reserved_bytes.saturating_add(bytes.min(rem_bytes));
                     out.accepted.push(TiledCandidate { layer_index: index, node, sig, grid, has_contents, complete });
                 }
                 TileAdmission::Fallback => out.rejected_nodes.push(node),
@@ -303,7 +305,7 @@ impl Renderer {
         }
         let mut recycled: Vec<Target> = Vec::new();
         for node in tiled_plan.rejected_nodes {
-            drain_retained_matching(&mut self.layers.tiled.retained, |k| k.node == node, &mut recycled);
+            drain_retained_matching(&mut self.layers.tiled.retained, |rt| rt.key.node == node, &mut recycled);
         }
         if !tiled_plan.accepted.is_empty() {
             self.layers.tiled.by_layer.clear();
@@ -314,7 +316,12 @@ impl Renderer {
         for cand in &tiled_plan.accepted {
             drain_retained_matching(
                 &mut self.layers.tiled.retained,
-                |k| k.node == cand.node && k.sig != cand.sig,
+                |rt| {
+                    rt.key.node == cand.node
+                        && (rt.key.sig != cand.sig
+                            || rt.tile_size != cand.grid.tile_size
+                            || rt.layer_size != cand.grid.layer_size)
+                },
                 &mut recycled,
             );
         }
@@ -351,7 +358,12 @@ impl Renderer {
                     .tiled
                     .retained
                     .iter()
-                    .position(|rt| rt.key == key && rt.target.content_size == want);
+                    .position(|rt| {
+                        rt.key == key
+                            && rt.tile_size == cand.grid.tile_size
+                            && rt.layer_size == cand.grid.layer_size
+                            && rt.target.content_size == want
+                    });
                 if let Some(pos) = hit {
                     let mut t = self.layers.tiled.retained.swap_remove(pos).target;
                     self.rebind_if_stale(device, &mut t);
@@ -596,10 +608,14 @@ impl Renderer {
     }
 }
 
-fn drain_retained_matching(retained: &mut Vec<RetainedTile>, pred: impl Fn(TileKey) -> bool, out: &mut Vec<Target>) {
+fn drain_retained_matching(
+    retained: &mut Vec<RetainedTile>,
+    pred: impl Fn(&RetainedTile) -> bool,
+    out: &mut Vec<Target>,
+) {
     let mut i = 0;
     while i < retained.len() {
-        if pred(retained[i].key) {
+        if pred(&retained[i]) {
             let mut t = retained.swap_remove(i).target;
             t.cache = None;
             t.clear_page_bindings();

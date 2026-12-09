@@ -649,6 +649,10 @@ impl state::PaintState {
             }
             return;
         }
+        if fits_tiled {
+            h.write_i64(((ac.origin[0] - b0) * 64.0).round() as i64);
+            h.write_i64(((ac.origin[1] - b1) * 64.0).round() as i64);
+        }
         let mut sig = h.finish();
         if sig == 0 { sig = 1; }
         let rel_bounds = [b0 - ac.origin[0], b1 - ac.origin[1], b2 - ac.origin[0], b3 - ac.origin[1]];
