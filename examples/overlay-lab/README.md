@@ -70,11 +70,11 @@ does not guarantee ordering among peers. Native status/status+1 levels are macOS
   `Regions` uses `.hit()` geometry; `Legacy` restores the spec's `interactive` behavior.
 - `set_follow_pointer(bool)` enables/disables following independently of placement/input.
   An app can keep it disabled and supply its own `Rect` and `set_display` requests.
-- `ConfiguredOverlay::poll(fn(&mut T, f64, &mut Tx) -> bool)` overrides the app's poll.
+- `OverlaySpec::poll(fn(&mut T, f64, &mut Tx) -> bool)` overrides the app's poll.
   Overlays with the same state type inherit `AppSpec::poll`; different state types use the
   builder. Return true when state changed, and use `Tx::wake_after` for the next deadline.
   Hidden deadlines poll without drawing, matching the window host.
-- `ConfiguredOverlay::compositor(...)` takes the same `Compositor<T>` as `App::compositor`.
+- `OverlaySpec::compositor(...)` takes the same `Compositor<T>` as `App::compositor`.
   Call `frame.draw_ui()` and then `frame.rt.elements()` to trace each rendered overlay frame,
   including alpha-zero/offscreen prewarm. Runtime-only hidden updates do not call it.
   `animating()` keeps visible frames running; false allows them to go idle.
@@ -155,16 +155,19 @@ preserves the entry's elapsed motion instead of settling it.
 
 ## Native measurement harness (macOS)
 
-Ordinary windows can opt into the same native switches without changing exhaustive
-`WindowOptions` literals:
+Ordinary windows can opt into the same native switches directly on `WindowOptions`:
 
 ```rust
-WindowSpec::from_app("capsule", app).configured_options(
-    WindowOptions { transparent: true, borderless: true, ..Default::default() }
-        .macos(MacWindowOptions::default()
-            .shadow(false).level(27)
-            .collection_behavior(1 | 16 | 64 | 256)
-            .exclude_from_capture(true))
+WindowSpec::from_app("capsule", app).options(
+    WindowOptions::default()
+        .transparent(true)
+        .borderless(true)
+        .macos(|m| {
+            m.shadow(false)
+                .level(27)
+                .collection_behavior(1 | 16 | 64 | 256)
+                .exclude_from_capture(true)
+        }),
 )
 ```
 
@@ -175,8 +178,8 @@ the configured native level, including after recreation. `OVERLAY_LAB_UNDERLAY=1
 `OVERLAY_LAB_NATIVE_WINDOW=1` exercises native options; `OVERLAY_PROBE_NATIVE_OPTIONS=1`
 logs native readbacks when the diagnostic library is loaded.
 
-Use `configured_options` for native builders; `options(WindowOptions)` remains concrete so
-existing `.options(Default::default())` calls keep compiling.
+`options(WindowOptions)` accepts both portable and native builders while remaining concrete so
+`.options(Default::default())` keeps compiling.
 
 `native/` contains diagnostic tools, loaded only into the lab process. Build them, then
 copy the products into a fresh temporary directory on the GUI test host:

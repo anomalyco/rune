@@ -449,12 +449,13 @@ fn windows_window_options_composition_topmost_defaults_false_and_forwards() {
     assert!(enabled.composition_topmost);
     assert!(!enabled.clone().composition_topmost(false).composition_topmost);
 
-    let configured = crate::WindowOptions { transparent: true, ..Default::default() }
-        .windows(enabled.clone());
-    assert!(configured.windows.composition_topmost);
+    let configured = crate::WindowOptions::default()
+        .transparent(true)
+        .windows(|_| enabled.clone());
+    assert!(configured.windows_options().composition_topmost);
 
     let spec = || crate::AppSpec::new("Shell", (320.0, 200.0), || (), |_, _| crate::el());
-    let app = crate::App::new(spec()).configured_options(configured);
+    let app = crate::App::new(spec()).window_options(configured);
     assert!(app.windows_window.composition_topmost);
 
     let via_spec = crate::WindowSpec::new("dock", spec()).windows_window(enabled);

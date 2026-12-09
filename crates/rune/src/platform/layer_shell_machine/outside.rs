@@ -35,7 +35,7 @@ pub(crate) const fn catcher_exclusive_zone(overlay_exclusive_zone: i32) -> i32 {
 }
 
 /// Resolves the `zwlr_layer_shell_v1` layer for outside-press catchers: returns `layer_override`
-/// when configured via `ConfiguredOverlay::outside_layer`, otherwise follows `overlay_layer`.
+/// when configured via `OverlaySpec::outside_layer`, otherwise follows `overlay_layer`.
 #[cfg_attr(
     not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)

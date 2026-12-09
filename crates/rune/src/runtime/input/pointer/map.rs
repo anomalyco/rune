@@ -4,7 +4,7 @@
 //! hit testing.
 //!
 //! When no mapping callback is installed ([`App::map_pointer`](crate::App::map_pointer),
-//! [`ConfiguredOverlay::map_pointer`](crate::ConfiguredOverlay::map_pointer), or
+//! [`OverlaySpec::map_pointer`](crate::OverlaySpec::map_pointer), or
 //! [`Runtime::set_pointer_map`]), coordinates divide directly by [`RuntimeCore::zoom`] /
 //! [`RuntimeCore::input_scale`] with no extra callback overhead.
 //!

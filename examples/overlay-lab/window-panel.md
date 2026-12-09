@@ -6,7 +6,7 @@ Launcher-style apps can use a retained quick panel:
 
 ```rust,ignore
 WindowSpec::from_app("quick", App::new(spec).keep_running())
-    .configured_options(WindowOptions::launcher_panel())
+    .options(WindowOptions::launcher_panel())
     .on_focus(|_, focused, tx| { if !focused { tx.close_window(); } })
     .on_ready(|window| {
         // Hidden, with a completed cached frame. Register your shortcut here.
@@ -14,7 +14,7 @@ WindowSpec::from_app("quick", App::new(spec).keep_running())
     })
 ```
 
-For a single-window app, use `App::configured_options(WindowOptions::launcher_panel())`.
+For a single-window app, use `App::window_options(WindowOptions::launcher_panel())`.
 Keep using accessory launch policy as described below. The preset is initially hidden,
 borderless, transparent and non-resizable, with no inherited minimum size. AppSpec sets its
 size. On macOS it prepares even with `App::windowless()`. `on_created` still means native
@@ -50,9 +50,10 @@ its `visible`/`invisible` commands exercise WindowHandle directly.
 
 ## Ordinary panels and focus
 
-`AppSpec`, `WindowSpec`, `WindowOptions` and `OverlaySpec` literals retain their fields.
-Configure focus callbacks on `App::on_focus`, `WindowSpec::on_focus`, or
-`ConfiguredOverlay::on_focus`. Each callback takes `fn(&mut S, bool, &mut Tx)`.
+`AppSpec` and `WindowSpec` literals retain their fields; `WindowOptions` and `OverlaySpec` are
+`#[non_exhaustive]` and constructed via `WindowOptions::default()` / `OverlaySpec::new(...)` plus
+builders. Configure focus callbacks on `App::on_focus`, `WindowSpec::on_focus`, or
+`OverlaySpec::on_focus`. Each callback takes `fn(&mut S, bool, &mut Tx)`.
 Repeated focus notifications are deduplicated per runtime. Callbacks run on the event
 thread even when the window is hidden/occluded, before requiring a drawable.
 `Tx::close_window()` dismisses a keep-running ordinary window or hides an overlay.
@@ -62,9 +63,10 @@ let quick = App::new(spec).windowless().on_focus(|_, focused, tx| {
     if !focused { tx.close_window(); }
 });
 let handle = quick.handle();
-let window = WindowSpec::from_app("quick", quick).configured_options(
-    WindowOptions { borderless: true, ..Default::default() }
-        .macos(MacWindowOptions::default().nonactivating_panel(true))
+let window = WindowSpec::from_app("quick", quick).options(
+    WindowOptions::default()
+        .borderless(true)
+        .macos(|m| m.nonactivating_panel(true)),
 );
 // From a shortcut callback on any thread:
 handle.place(DisplayTarget::UnderPointer, OverlayPlacement::Edge {

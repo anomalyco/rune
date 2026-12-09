@@ -437,7 +437,7 @@ mod mac {
         std::thread::spawn(|| { std::thread::sleep(Duration::from_secs(60)); eprintln!("timeout"); std::process::exit(2) });
         let spec = rune::AppSpec::new("overlay source", (240.0, 80.0), || (), view);
         let mut app = rune::App::new(spec).args(Vec::new()).keep_running()
-            .configured_options(rune::WindowOptions::launcher_panel());
+            .window_options(rune::WindowOptions::launcher_panel());
         let handle = app.handle();
         let options = rune::OverlayOptions { input: rune::OverlayInput::Regions, ..Default::default() };
         let overlay = app.overlay(rune::OverlaySpec::new("overlay source overlay", (200.0, 80.0), view).options(options)

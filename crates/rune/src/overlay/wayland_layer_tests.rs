@@ -177,10 +177,7 @@ fn full_width_bar_measures_wrapped_text_at_output_width_and_never_fights_composi
     // Under ContentSizing::Fit + span_edge(true), effective sizing must be FitHeight and
     // pre-show measurement must measure at 1920pt (one line tall, not multi-line wrapped).
     let (mut bar, _handle) = Overlay::new(
-        OverlaySpec {
-            edge: ScreenEdge::Top,
-            ..OverlaySpec::new("bar", (120.0, 32.0), bar_view)
-        }
+        OverlaySpec::new("bar", (120.0, 32.0), bar_view).edge(ScreenEdge::Top)
         .options(OverlayOptions::default())
         .wayland_layer(WaylandLayer::Top)
         .exclusive_zone(ExclusiveZone::Reserve(32))
@@ -228,10 +225,7 @@ fn full_width_bar_measures_wrapped_text_at_output_width_and_never_fights_composi
 fn full_height_dock_fits_width_and_keeps_compositor_height() {
     let app = AppSpec::new("host", (800.0, 600.0), || (), |_, _| el());
     let (mut dock, _) = Overlay::new(
-        OverlaySpec {
-            edge: ScreenEdge::Left,
-            ..OverlaySpec::new("dock", (48.0, 200.0), dock_view)
-        }
+        OverlaySpec::new("dock", (48.0, 200.0), dock_view).edge(ScreenEdge::Left)
         .options(OverlayOptions::default())
         .wayland_layer(WaylandLayer::Top)
         .exclusive_zone(ExclusiveZone::Reserve(64))
@@ -336,10 +330,7 @@ fn span_edge_resize_keeps_configured_width_and_uses_output_span_before_configure
 
     let app = AppSpec::new("host", (800.0, 600.0), || (), |_, _| el());
     let (mut bar, _) = Overlay::new(
-        OverlaySpec {
-            edge: ScreenEdge::Top,
-            ..OverlaySpec::new("bar", (0.0, 46.0), |_: &(), _| el())
-        }
+        OverlaySpec::new("bar", (0.0, 46.0), |_: &(), _| el()).edge(ScreenEdge::Top)
         .options(OverlayOptions::default())
         .wayland_layer(WaylandLayer::Top)
         .exclusive_zone(ExclusiveZone::Reserve(46))
@@ -399,10 +390,7 @@ fn span_edge_resize_covers_vertical_dock_content_sizing_fullscreen_edge_flip_and
 
     // Vertical dock (Left, span_edge): keeps compositor-configured height, updates width.
     let (mut dock, _) = Overlay::new(
-        OverlaySpec {
-            edge: ScreenEdge::Left,
-            ..OverlaySpec::new("dock", (56.0, 0.0), |_: &(), _| el())
-        }
+        OverlaySpec::new("dock", (56.0, 0.0), |_: &(), _| el()).edge(ScreenEdge::Left)
         .options(OverlayOptions::default())
         .span_edge(true),
         (),
@@ -417,10 +405,7 @@ fn span_edge_resize_covers_vertical_dock_content_sizing_fullscreen_edge_flip_and
 
     // Span-edge bar with ContentSizing::Fit (effective FitHeight): resize ignores both stretched width and fitted height.
     let (mut fit_bar, _) = Overlay::new(
-        OverlaySpec {
-            edge: ScreenEdge::Top,
-            ..OverlaySpec::new("fit-bar", (120.0, 46.0), |_: &(), _| el())
-        }
+        OverlaySpec::new("fit-bar", (120.0, 46.0), |_: &(), _| el()).edge(ScreenEdge::Top)
         .options(OverlayOptions::default())
         .span_edge(true)
         .sizing(ContentSizing::Fit),
@@ -444,10 +429,7 @@ fn span_edge_resize_covers_vertical_dock_content_sizing_fullscreen_edge_flip_and
 
     // Same-turn edge flip (Top -> Left with span_edge) uses the target edge's stretched axis.
     let (mut flip, _) = Overlay::new(
-        OverlaySpec {
-            edge: ScreenEdge::Top,
-            ..OverlaySpec::new("flip", (0.0, 46.0), |_: &(), _| el())
-        }
+        OverlaySpec::new("flip", (0.0, 46.0), |_: &(), _| el()).edge(ScreenEdge::Top)
         .options(OverlayOptions::default())
         .span_edge(true),
         (),
@@ -477,11 +459,9 @@ fn configured_and_handle_span_insets_preserve_negative_ignore_non_finite_and_upd
 
     // Builder stores signed negative insets, normalizes -0.0, and ignores non-finite calls.
     let (mut bar, handle) = Overlay::new(
-        OverlaySpec {
-            edge: ScreenEdge::Top,
-            inset: 12.0,
-            ..OverlaySpec::new("bar", (120.0, 42.0), |_: &(), _| el().w_full().h(42.0))
-        }
+        OverlaySpec::new("bar", (120.0, 42.0), |_: &(), _| el().w_full().h(42.0))
+            .edge(ScreenEdge::Top)
+            .inset(12.0)
         .options(OverlayOptions::default())
         .span_edge(true)
         .span_insets(-42.0, -0.0)

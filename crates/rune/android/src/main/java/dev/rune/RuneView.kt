@@ -934,7 +934,7 @@ open class RuneView(
 
     /**
      * Called by Rust (UI thread) when the active window requests a translucent surface
-     * (`WindowOptions { transparent: true, .. }`) or returns to an opaque one.
+     * (`WindowOptions::default().transparent(true)`) or returns to an opaque one.
      *
      * Sets the [SurfaceHolder] buffer format to [PixelFormat.TRANSLUCENT] (or back to
      * [PixelFormat.OPAQUE]) so SurfaceFlinger composites per-pixel alpha from the GPU swapchain.

@@ -391,7 +391,7 @@ fn platform_gating_opt_in_and_overlay_wiring() {
     assert!(plain.popup_menu().is_some());
     assert!(plain.state.picks.is_empty());
 
-    // ConfiguredOverlay wires on_popup_menu.
+    // OverlaySpec wires on_popup_menu.
     let overlay = OverlaySpec::new("ov", (200.0, 100.0), |_: &(), _| el())
         .options(OverlayOptions::default())
         .on_popup_menu(|_: &mut (), _: PopupMenuRequest, _: &mut Tx| {});

@@ -54,7 +54,7 @@ fn app_window_is_selectable_with_its_own_state_and_hidden_until_opened() {
         let (out, size) = rendered(&format!("app-{key}"), |mut args| {
             args.extend(["--window".into(), key.into()]);
             let mut app = review();
-            let hidden = WindowOptions { visible: false, ..Default::default() };
+            let hidden = WindowOptions::default().visible(false);
             let (settings, window) = app.window(settings().options(hidden));
             assert_eq!(window.key(), "settings");
             assert!(!settings.is_visible() && !window.is_ready());

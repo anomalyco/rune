@@ -736,12 +736,12 @@ impl<S: 'static> AppHandle<S> {
     /// [`App::run`]) and returns the overlay's configuration and initial state. Requests queued on
     /// the returned handle before `build` runs (such as `show`, `update`, or `close`) apply as
     /// soon as the overlay connects. Inherits this app's fonts, font families, font smoothing
-    /// (unless overridden on [`ConfiguredOverlay`](crate::ConfiguredOverlay)), emoji family,
+    /// (unless overridden on [`OverlaySpec`](crate::OverlaySpec)), emoji family,
     /// prewarmed effects, and GPU-loss policy. Headless runs and web (`wasm32`) return a
     /// disconnected handle.
-    pub fn overlay<T: 'static, C: Into<crate::ConfiguredOverlay<T>>>(
+    pub fn overlay<T: 'static>(
         &self,
-        build: impl FnOnce() -> (C, T) + Send + 'static,
+        build: impl FnOnce() -> (crate::OverlaySpec<T>, T) + Send + 'static,
     ) -> crate::overlay::OverlayHandle<T> {
         #[cfg(not(target_arch = "wasm32"))]
         {

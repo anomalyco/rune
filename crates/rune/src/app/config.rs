@@ -1,4 +1,4 @@
-//! Runtime-level settings and hooks shared across every `App` and `ConfiguredOverlay`
+//! Runtime-level settings and hooks shared across every `App` and `OverlaySpec`
 //! bootstrap site (native window, overlay, web, headless, virtual desktop, playground tests,
 //! hot reload and HTML export).
 
@@ -34,7 +34,7 @@ pub(crate) fn normalize_wheel_line(points: f32) -> Option<f32> {
     (points.is_finite() && points > 0.0).then_some(points)
 }
 
-/// Settings and callbacks copied from an `App` or `ConfiguredOverlay` into its `Runtime`.
+/// Settings and callbacks copied from an `App` or `OverlaySpec` into its `Runtime`.
 ///
 /// Exhaustively destructured in [`Runtime::configure`] so adding a field updates every host
 /// together instead of drifting across bootstrap sites.
@@ -254,7 +254,7 @@ impl crate::runtime::RuntimeCore {
 }
 
 impl<S: 'static> Runtime<S> {
-    /// Applies every runtime-level setting and callback collected by `App` or `ConfiguredOverlay`.
+    /// Applies every runtime-level setting and callback collected by `App` or `OverlaySpec`.
     pub(crate) fn configure(&mut self, config: RuntimeConfig<S>) {
         let RuntimeConfig {
             map_pointer,
@@ -370,7 +370,7 @@ impl<S: 'static> crate::App<S> {
     /// when also registered). If neither hook is registered, native menus still open as before.
     /// Overlays added with [`Self::overlay`] (before or after this call) inherit this setting
     /// unless overridden with
-    /// [`ConfiguredOverlay::in_window_popup_menus`](crate::ConfiguredOverlay::in_window_popup_menus).
+    /// [`OverlaySpec::in_window_popup_menus`](crate::OverlaySpec::in_window_popup_menus).
     ///
     /// Web (`wasm32`) keeps rendering `bridge.js` DOM menus, Android keeps yielding text menus
     /// to its native `ActionMode` toolbar, and [`crate::popup_menu_supported`] is unchanged.
@@ -460,7 +460,7 @@ impl<S: 'static> crate::App<S> {
     /// for this app's window and overlays (default `true`; reduced motion still jumps).
     ///
     /// Overlays added with [`Self::overlay`] (before or after this call) inherit this setting
-    /// unless overridden with [`ConfiguredOverlay::wheel_glide`](crate::ConfiguredOverlay::wheel_glide).
+    /// unless overridden with [`OverlaySpec::wheel_glide`](crate::OverlaySpec::wheel_glide).
     /// Touchpad scrolling is unaffected.
     ///
     /// ```no_run
@@ -491,7 +491,7 @@ impl<S: 'static> crate::App<S> {
     ///
     /// Overlays added with [`Self::overlay`] (before or after this call) inherit this setting
     /// unless overridden with
-    /// [`ConfiguredOverlay::trackpad_momentum`](crate::ConfiguredOverlay::trackpad_momentum).
+    /// [`OverlaySpec::trackpad_momentum`](crate::OverlaySpec::trackpad_momentum).
     /// [`Tx::set_trackpad_momentum`](crate::Tx::set_trackpad_momentum) switches it while running.
     ///
     /// ```no_run
@@ -514,7 +514,7 @@ impl<S: 'static> crate::App<S> {
     /// for this app's window and overlays (default [`crate::WheelCurve::Chromium`]).
     ///
     /// Overlays added with [`Self::overlay`] (before or after this call) inherit this setting
-    /// unless overridden with [`ConfiguredOverlay::wheel_curve`](crate::ConfiguredOverlay::wheel_curve).
+    /// unless overridden with [`OverlaySpec::wheel_curve`](crate::OverlaySpec::wheel_curve).
     /// [`Tx::set_wheel_curve`](crate::Tx::set_wheel_curve) switches it while running.
     ///
     /// ```no_run
@@ -540,7 +540,7 @@ impl<S: 'static> crate::App<S> {
     /// Positive finite values override the platform default; zero, negative, or non-finite values
     /// restore the platform default. Overlays added with [`Self::overlay`] (before or after this
     /// call) inherit this setting unless overridden with
-    /// [`ConfiguredOverlay::wheel_line`](crate::ConfiguredOverlay::wheel_line). Touchpad point
+    /// [`OverlaySpec::wheel_line`](crate::OverlaySpec::wheel_line). Touchpad point
     /// deltas and Ctrl+wheel pinch-zoom (`on_magnify`) are unaffected.
     ///
     /// ```no_run

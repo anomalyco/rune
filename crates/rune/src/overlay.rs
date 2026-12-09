@@ -43,14 +43,18 @@ use winit::event_loop::ActiveEventLoop;
 #[cfg(not(target_arch = "wasm32"))]
 use winit::window::{Window, WindowId, WindowLevel};
 
-use crate::el::{Align, El, Tx};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use crate::el::El;
+use crate::el::{Align, Tx};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::frame::clock::FrameClock;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::render::{Gpu, Renderer};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime::RuntimeCore;
-use crate::runtime::{Cx, Waker};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use crate::runtime::Cx;
+use crate::runtime::Waker;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::window::{AnyHost, WakeEvent};
 #[cfg(target_os = "windows")]
@@ -135,6 +139,7 @@ pub(crate) use app::{AppOverlayDefaults, OverlayBuilder, OverlayDefaults, Overla
 #[cfg(not(target_arch = "wasm32"))]
 use app::OverlayApp;
 pub use handle::OverlayHandle;
+pub use options::OverlaySpec;
 #[allow(unused_imports)]
 pub(in crate::overlay) use handle::{Shared, SharedCore};
 #[cfg(test)]
@@ -154,27 +159,9 @@ pub enum ScreenEdge {
     Right,
 }
 
-pub struct OverlaySpec<T: 'static> {
-    /// The window title, or the layer-shell namespace on Wayland.
-    pub name: &'static str,
-    /// In points.
-    pub size: (f32, f32),
-    pub edge: ScreenEdge,
-    /// Distance from the edge, in points.
-    pub margin: f32,
-    /// Along the edge: centred, or at the start (left) or end (right) `inset` points in.
-    pub align: Align,
-    pub inset: f32,
-    /// Clicks reach the view (meeting capsule buttons); otherwise they pass through.
-    pub interactive: bool,
-    /// The overlay's view. Its root should have no fill: whatever it leaves clear stays
-    /// transparent.
-    pub view: fn(&T, &mut Cx<T>) -> El,
-}
-
 /// Whether the platform could show the overlay, known after its first `show`.
 ///
-/// Use [`ConfiguredOverlay::on_availability`](crate::ConfiguredOverlay::on_availability) to react
+/// Use [`OverlaySpec::on_availability`](crate::OverlaySpec::on_availability) to react
 /// to transitions without polling [`OverlayHandle::availability`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Availability {
@@ -315,7 +302,7 @@ pub(in crate::overlay) struct OverlayCore {
     on_created: Option<Box<dyn FnMut(crate::OverlayCreated)>>,
     pending_input: Option<OverlayInput>,
     presence: Presence,
-    animate_reveal: bool, // `ConfiguredOverlay::animate_reveal`
+    animate_reveal: bool, // `OverlaySpec::animate_reveal`
     options: OverlayOptions,
     canvas_size: (f32, f32),
     name: &'static str,
@@ -323,13 +310,13 @@ pub(in crate::overlay) struct OverlayCore {
     /// Where `place_window` last put the window, to carry the pointer across a move.
     origin: Option<winit::dpi::PhysicalPosition<i32>>,
     interactive: bool,
-    /// `ConfiguredOverlay::macos_level` or the last `set_macos_level`.
+    /// `OverlaySpec::macos_level` or the last `set_macos_level`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     macos_level: Option<isize>,
-    /// `ConfiguredOverlay::macos_color_space`.
+    /// `OverlaySpec::macos_color_space`.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(in crate::overlay) macos_color_space: crate::MacColorSpace,
-    /// `ConfiguredOverlay::window_backdrop` or the last `set_window_backdrop`.
+    /// `OverlaySpec::window_backdrop` or the last `set_window_backdrop`.
     pub(in crate::overlay) window_backdrop: crate::WindowBackdrop,
     /// Cached Windows DWM backdrop state for the overlay's live `HWND`.
     #[cfg(target_os = "windows")]
@@ -360,7 +347,7 @@ pub(in crate::overlay) struct OverlayCore {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     wayland_globals: Option<crate::platform::layer_shell::SharedGlobalsHandle>,
     surface: surface::Surface,
-    /// `ConfiguredOverlay::release_gpu_when_hidden` or `release_gpu_after`.
+    /// `OverlaySpec::release_gpu_when_hidden` or `release_gpu_after`.
     release: Release,
     cursor: Option<crate::cursor::os::OsCursor>,
     mods: winit::keyboard::ModifiersState,
@@ -410,22 +397,22 @@ pub(in crate::overlay) struct OverlayCore {
     /// The terminal GPU-loss latch shared with the owning `App` under `GpuLossPolicy::Terminal`,
     /// this overlay's wake hook on it, and whether a frame's `SurfaceTexture` is alive.
     terminal_loss: crate::render::loss_latch::TerminalLoss,
-    /// `ConfiguredOverlay::frame_latency`, read when the surface is made.
+    /// `OverlaySpec::frame_latency`, read when the surface is made.
     pub(in crate::overlay) frame_latency: Option<u32>,
-    /// `ConfiguredOverlay::wide_color`, read when the surface is made.
+    /// `OverlaySpec::wide_color`, read when the surface is made.
     pub(in crate::overlay) wide_color: bool,
-    /// `ConfiguredOverlay::wide_color_blend`, read when the surface is made.
+    /// `OverlaySpec::wide_color_blend`, read when the surface is made.
     pub(in crate::overlay) wide_color_blend: crate::WideColorBlend,
-    /// `ConfiguredOverlay::vsync`, read when the surface is made.
+    /// `OverlaySpec::vsync`, read when the surface is made.
     pub(in crate::overlay) vsync: bool,
-    /// `ConfiguredOverlay::keyboard_dispatch`.
+    /// `OverlaySpec::keyboard_dispatch`.
     pub(in crate::overlay) keyboard_dispatch: crate::KeyboardDispatch,
-    /// `ConfiguredOverlay::pointer_dispatch`.
+    /// `OverlaySpec::pointer_dispatch`.
     pub(in crate::overlay) pointer_dispatch: crate::PointerDispatch,
     pub(in crate::overlay) frame_hold: crate::window::FrameHoldState,
-    /// `ConfiguredOverlay::on_materials`, called before each present.
+    /// `OverlaySpec::on_materials`, called before each present.
     on_materials: Option<crate::system_material::OnMaterials>,
-    /// `ConfiguredOverlay::renderer` (defaults to `RendererKind::Gpu`).
+    /// `OverlaySpec::renderer` (defaults to `RendererKind::Gpu`).
     pub(in crate::overlay) requested_renderer: crate::RendererKind,
     /// Windows: latched once if layered CPU setup fails so the overlay falls back to GPU once.
     #[cfg(target_os = "windows")]
@@ -456,18 +443,18 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) after_presented: crate::frame::after_presented::AfterPresentedTracker,
     /// In-flight non-blocking `OverlayHandle::activation_token` requests.
     pub(in crate::overlay) activation_tokens: requests::ActivationTokens,
-    /// Wayland layer-shell outside-press catcher namespace from `ConfiguredOverlay::outside`.
+    /// Wayland layer-shell outside-press catcher namespace from `OverlaySpec::outside`.
     pub(in crate::overlay) outside_namespace: Option<String>,
-    /// Cover every connected `wl_output` with a catcher (`ConfiguredOverlay::outside_all_outputs`).
+    /// Cover every connected `wl_output` with a catcher (`OverlaySpec::outside_all_outputs`).
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(in crate::overlay) outside_all_outputs: bool,
-    /// Optional fixed `WaylandLayer` for catchers (`ConfiguredOverlay::outside_layer`).
+    /// Optional fixed `WaylandLayer` for catchers (`OverlaySpec::outside_layer`).
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(in crate::overlay) outside_layer: Option<crate::WaylandLayer>,
-    /// Coordinate frame for `OutsideArea::holes` (`ConfiguredOverlay::outside_hole_frame`).
+    /// Coordinate frame for `OutsideArea::holes` (`OverlaySpec::outside_hole_frame`).
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(in crate::overlay) outside_hole_frame: crate::OutsideHoleFrame,
-    /// Wayland surface role from `ConfiguredOverlay::wayland`.
+    /// Wayland surface role from `OverlaySpec::wayland`.
     pub(in crate::overlay) wayland_surface: crate::WaylandSurface,
     /// Latest requested outside-press catcher area from `OverlayHandle::set_outside`.
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
@@ -663,7 +650,7 @@ impl OverlayCore {
         }
     }
 
-    /// Delivers a caught outside press to `ConfiguredOverlay::outside`'s callback.
+    /// Delivers a caught outside press to `OverlaySpec::outside`'s callback.
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(super) fn deliver_outside_press(&mut self, app: &mut dyn OverlayApp, button: crate::PointerButton) {
         if !app.notify_outside_press(button) {

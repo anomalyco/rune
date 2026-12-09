@@ -11,7 +11,7 @@
 ///
 /// Configure per window with [`App::keyboard_dispatch`](crate::App::keyboard_dispatch) or
 /// [`WindowSpec::keyboard_dispatch`](crate::WindowSpec::keyboard_dispatch), and per key-taking
-/// overlay with [`ConfiguredOverlay::keyboard_dispatch`](crate::ConfiguredOverlay::keyboard_dispatch).
+/// overlay with [`OverlaySpec::keyboard_dispatch`](crate::OverlaySpec::keyboard_dispatch).
 ///
 /// # What immediate dispatch covers
 ///
@@ -88,7 +88,7 @@ pub(crate) fn parse_immediate_or_batched(raw: &str) -> Option<bool> {
 impl KeyboardDispatch {
     /// Environment variable overriding [`App::keyboard_dispatch`](crate::App::keyboard_dispatch),
     /// [`WindowSpec::keyboard_dispatch`](crate::WindowSpec::keyboard_dispatch), and
-    /// [`ConfiguredOverlay::keyboard_dispatch`](crate::ConfiguredOverlay::keyboard_dispatch)
+    /// [`OverlaySpec::keyboard_dispatch`](crate::OverlaySpec::keyboard_dispatch)
     /// without a rebuild.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) const ENV_VAR: &str = "RUNE_KEYBOARD_DISPATCH";

@@ -18,10 +18,7 @@ fn main() {
         let spec = AppSpec::new("Pacing overlay", (680.0, 160.0), || false, view);
         let mut app = App::new(spec).windowless();
         let animate = std::env::var_os("PACING_NATIVE").is_some();
-        let pill = app.overlay(OverlaySpec {
-            name: "Pacing pill", size: (680.0, 160.0), edge: rune::ScreenEdge::Top,
-            margin: 40.0, align: rune::Align::Center, inset: 0.0, interactive: false, view,
-        }, animate);
+        let pill = app.overlay(OverlaySpec::new("Pacing pill", (680.0, 160.0), view).margin(40.0), animate);
         pill.show();
         let handle = app.handle();
         std::thread::spawn(move || {

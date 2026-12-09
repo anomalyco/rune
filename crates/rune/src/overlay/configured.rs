@@ -1,10 +1,44 @@
-//! Builder methods for [`ConfiguredOverlay`] and [`OverlaySpec`].
+//! Constructor and builder methods for [`OverlaySpec`].
 
-use crate::{Align, Cx, El, OverlaySpec, ScreenEdge};
+use crate::{Align, Cx, El, ScreenEdge};
 
-use super::{ConfiguredOverlay, OverlayCreated, OverlayOptions, WaylandSurface};
+use super::{OverlayCreated, OverlayOptions, OverlaySpec, WaylandSurface};
 
-impl<T: 'static> ConfiguredOverlay<T> {
+impl<T: 'static> OverlaySpec<T> {
+    /// Creates an overlay with default placement (`ScreenEdge::Top`, centered, `0.0` margin/inset,
+    /// non-interactive) and default runtime/platform options.
+    pub fn new(name: &'static str, size: (f32, f32), view: fn(&T, &mut Cx<T>) -> El) -> Self {
+        Self {
+            name, size, edge: ScreenEdge::Top, margin: 0.0, align: Align::Center, inset: 0.0, interactive: false, view,
+            options: OverlayOptions::default(), on_key: None, on_created: None, on_availability: None, poll: None, compositor: None,
+            setup: None, runtime: crate::app::RuntimeConfig::default(), font_smoothing: None, wheel_glide: None,
+            wheel_curve: None, wheel_line: None, trackpad_momentum: None, in_window_popup_menus: None, macos_level: None,
+            macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
+            frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, vsync: true,
+            keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched,
+            on_materials: None, animate_reveal: false, release_after: None,
+            renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
+            outside_namespace: None, outside_all_outputs: false, outside_layer: None,
+            outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None,
+            wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
+            wayland_surface: WaylandSurface::Layer,
+        }
+    }
+
+    /// Screen edge this overlay sits on when `options.placement` is `None` (default `ScreenEdge::Top`).
+    pub fn edge(mut self, edge: ScreenEdge) -> Self { self.edge = edge; self }
+    /// Distance from the screen edge, in points (default `0.0`).
+    pub fn margin(mut self, margin: f32) -> Self { self.margin = margin; self }
+    /// Alignment along the anchored edge (default `Align::Center`).
+    pub fn align(mut self, align: Align) -> Self { self.align = align; self }
+    /// Inset from the start or end of the anchored edge, in points (default `0.0`).
+    pub fn inset(mut self, inset: f32) -> Self { self.inset = inset; self }
+    /// Whether pointer clicks reach the view instead of passing through (default `false`).
+    pub fn interactive(mut self, interactive: bool) -> Self { self.interactive = interactive; self }
+    /// Sets display targeting, placement, stacking, capture exclusion, and native input policy,
+    /// preserving any other builder settings already configured on this overlay.
+    pub fn options(mut self, options: OverlayOptions) -> Self { self.options = options; self }
+
     pub fn on_focus(mut self, f: fn(&mut T, bool, &mut crate::Tx)) -> Self { self.runtime.on_focus = Some(f); self }
     /// Maps pointer, wheel, and touch coordinates from logical window points to logical view
     /// points before hit testing, returning `None` when off-plane or occluded, like
@@ -596,28 +630,4 @@ impl<T: 'static> ConfiguredOverlay<T> {
         self.outside_hole_frame = frame;
         self
     }
-}
-
-impl<T: 'static> OverlaySpec<T> {
-    pub fn new(name: &'static str, size: (f32, f32), view: fn(&T, &mut Cx<T>) -> El) -> Self {
-        Self { name, size, edge: ScreenEdge::Top, margin: 0.0, align: Align::Center, inset: 0.0, interactive: false, view }
-    }
-
-    pub fn options(self, options: OverlayOptions) -> ConfiguredOverlay<T> {
-        ConfiguredOverlay {
-            spec: self, options, on_key: None, on_created: None, on_availability: None, poll: None, compositor: None,
-            setup: None, runtime: crate::app::RuntimeConfig::default(), font_smoothing: None, wheel_glide: None,
-            wheel_curve: None, wheel_line: None, trackpad_momentum: None, in_window_popup_menus: None, macos_level: None,
-            macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
-            frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, vsync: true, keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched, on_materials: None, animate_reveal: false, release_after: None,
-            renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
-            outside_namespace: None, outside_all_outputs: false, outside_layer: None, outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None,
-            wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
-            wayland_surface: WaylandSurface::Layer,
-        }
-    }
-}
-
-impl<T: 'static> From<OverlaySpec<T>> for ConfiguredOverlay<T> {
-    fn from(spec: OverlaySpec<T>) -> Self { spec.options(OverlayOptions::default()) }
 }

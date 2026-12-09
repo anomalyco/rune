@@ -103,9 +103,14 @@ fn main() {
         }
         vec![
             WindowSpec::from_app("main", main).on_created(move |h| main_handle.update(move |s, _| s.native = Some(h))),
-            WindowSpec::from_app("quick", quick).configured_options(if launcher { WindowOptions::launcher_panel() } else { WindowOptions {
-                borderless: true, min_size: Some((0.0, 0.0)), ..Default::default()
-            }.macos(MacWindowOptions::default().nonactivating_panel(true)) })
+            WindowSpec::from_app("quick", quick).options(if launcher {
+                WindowOptions::launcher_panel()
+            } else {
+                WindowOptions::default()
+                    .borderless(true)
+                    .min_size((0.0, 0.0))
+                    .macos(|m| m.nonactivating_panel(true))
+            })
                 .on_created(move |h| {
                     native_tx.send(h.clone()).ok();
                     quick_handle.update(move |s, _| s.native = Some(h));

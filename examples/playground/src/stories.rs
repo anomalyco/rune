@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use rune::tok::{self, motion, radius, type_};
-use rune::{Align, Color, Cx, El, Family, OverlaySpec, Play, ScreenEdge, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::{Color, Cx, El, Family, OverlaySpec, Play, ScrollSpec, TextStyle, Tx, col, el, row, text};
 
 use crate::{Prefs, init, switch};
 
@@ -87,16 +87,9 @@ pub(crate) fn toast_view(s: &Toast, cx: &mut Cx<Toast>) -> El {
             .child(text(s.message).font(type_::BODY).color(t.text)))
 }
 
-pub(crate) static TOAST: OverlaySpec<Toast> = OverlaySpec {
-    name: "Sync toast",
-    size: (320.0, 64.0),
-    edge: ScreenEdge::Top,
-    margin: 12.0,
-    align: Align::Center,
-    inset: 0.0,
-    interactive: false,
-    view: toast_view,
-};
+pub(crate) fn toast() -> OverlaySpec<Toast> {
+    OverlaySpec::new("Sync toast", (320.0, 64.0), toast_view).margin(12.0)
+}
 
 /// The "Many devices" scene's own control in the side column: how many devices it lists.
 pub(crate) fn device_count(s: &Prefs, cx: &mut Cx<Prefs>) -> El {

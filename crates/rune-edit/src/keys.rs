@@ -312,7 +312,7 @@ pub enum Key {
     Modifier { modifier: Modifier, pressed: bool },
     /// A hardware media transport key (`PlayPause`, `Next`, `Previous`, ...), sent only where
     /// the app opts in with `App::media_keys` (or `WindowSpec::media_keys`,
-    /// `ConfiguredOverlay::media_keys`, `Runtime::set_media_keys`). Off by default so apps
+    /// `OverlaySpec::media_keys`, `Runtime::set_media_keys`). Off by default so apps
     /// written without it receive no new keys and never intercept system media keys on macOS.
     /// Text fields ignore it; apps can bind it in `on_key`, `El::on_key`, `El::on_key_preview`,
     /// `El::on_key_up`, and `Chord`.

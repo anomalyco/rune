@@ -174,7 +174,7 @@ mod mac {
                 sleep(500);
                 on_main(&handle, |_, _| std::process::exit(i32::from(*FAILED.lock().unwrap())));
             });
-            let at = WindowOptions { borderless: true, transparent: true, position: Some((200, 200)), ..Default::default() };
+            let at = WindowOptions::default().borderless(true).transparent(true).position((200, 200));
             vec![WindowSpec::from_app("check", app).options(at)]
         });
     }

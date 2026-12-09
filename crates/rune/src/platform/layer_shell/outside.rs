@@ -1,8 +1,8 @@
 //! Wayland transparent outside-press catcher surface(s) for a layer-shell overlay.
 //!
 //! Creates a `wl_surface` / `zwlr_layer_surface_v1` on the overlay's own output (or one per
-//! connected `wl_output` when `ConfiguredOverlay::outside_all_outputs(true)` is set), on the
-//! overlay's own layer or the fixed `ConfiguredOverlay::outside_layer` override (all four edges
+//! connected `wl_output` when `OverlaySpec::outside_all_outputs(true)` is set), on the
+//! overlay's own layer or the fixed `OverlaySpec::outside_layer` override (all four edges
 //! anchored, size 0x0, exclusive zone `0` when the overlay resolves to `>= 0` or `-1` when `< 0`,
 //! `KeyboardInteractivity::None`, stretched 1x1 transparent pixel via `wp_viewporter` +
 //! `wp_single_pixel_buffer_manager_v1` or `wl_shm`, zero GPU texture) whose input region is the
@@ -286,7 +286,7 @@ impl LayerSurface {
     }
 
     /// Installs the catcher namespace, optional active area, all-outputs coverage, optional fixed
-    /// `WaylandLayer` override, and hole coordinate frame from `ConfiguredOverlay`.
+    /// `WaylandLayer` override, and hole coordinate frame from `OverlaySpec`.
     pub fn configure_outside_with(
         &mut self,
         namespace: String,

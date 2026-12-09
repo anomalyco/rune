@@ -11,7 +11,7 @@ mod transient;
 
 pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement};
 pub use erased::{AnyWindowSpec, open_window};
-pub use options::{ConfiguredWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions, WindowOptions, WindowsWindowOptions};
+pub use options::{MacColorSpace, MacTabbingMode, MacWindowOptions, WindowOptions, WindowsWindowOptions};
 pub use resize_edges::ResizeEdges;
 pub use shared::SharedWindowSpec;
 pub use transient::{TransientOutcome, TransientParent};
@@ -237,7 +237,7 @@ impl<S: 'static> WindowSpec<S> {
         /// use rune::{AppSpec, WindowBackdrop, WindowOptions, WindowSpec, el};
         ///
         /// let spec = WindowSpec::new("notes", AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
-        ///     .options(WindowOptions { transparent: true, ..Default::default() })
+        ///     .options(WindowOptions::default().transparent(true))
         ///     .window_backdrop(WindowBackdrop::Mica);
         /// let _ = spec;
         /// ```
@@ -618,21 +618,18 @@ impl<S: 'static> WindowSpec<S> {
         self.app = f(self.app);
         self
     }
+    /// Replaces this window's portable and platform options (including presets such as
+    /// `WindowOptions::launcher_panel()`), preserving prior `resize_edges` and `transient_for` /
+    /// `modal` settings unless `options` sets them explicitly.
     pub fn options(mut self, options: WindowOptions) -> Self {
-        self.options = options;
+        options.apply_to(
+            &mut self.options,
+            &mut self.app.macos_window,
+            &mut self.app.windows_window,
+            &mut self.app.resize_edges,
+            &mut self.app.transient,
+        );
         self.app.placement.override_from_options(&self.options);
-        self.app.macos_window = MacWindowOptions::default();
-        self.app.windows_window = WindowsWindowOptions::default();
-        self
-    }
-    pub fn configured_options(mut self, options: ConfiguredWindowOptions) -> Self {
-        let ConfiguredWindowOptions { options, native, windows, resize_edges, transient } = options;
-        self.options = options;
-        self.app.placement.override_from_options(&self.options);
-        self.app.macos_window = native;
-        self.app.windows_window = windows;
-        if let Some(edges) = resize_edges { self.app.resize_edges = edges; }
-        self.app.transient.merge_from(transient);
         self
     }
     pub fn state(mut self, state: S) -> Self { self.app = self.app.init(move || state); self }

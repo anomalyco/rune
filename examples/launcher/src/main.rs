@@ -427,27 +427,28 @@ fn main() {
         let launcher_options = if cfg!(target_os = "macos") {
             WindowOptions::launcher_panel()
         } else {
-            WindowOptions {
-                visible: false,
-                borderless: true,
-                transparent: true,
-                resizable: true,
-                min_size: Some((360.0, 140.0)),
-                ..Default::default()
-            }.into()
+            WindowOptions::default()
+                .visible(false)
+                .borderless(true)
+                .transparent(true)
+                .resizable(true)
+                .min_size((360.0, 140.0))
         };
         let mut windows: Vec<rune::AnyWindowSpec> = vec![
             WindowSpec::from_app("notes", notes).into(),
-            WindowSpec::from_app("launcher", launcher).configured_options(launcher_options).into(),
+            WindowSpec::from_app("launcher", launcher).options(launcher_options).into(),
         ];
         if DESKTOP.load(Ordering::Relaxed) && let Some(d) = displays.iter().find(|d| d.primary).or(displays.first()) {
-            let bar = WindowOptions {
-                transparent: true, borderless: true, click_through: true, always_on_top: true,
-                position: Some(d.position), physical_size: Some((d.size.0, (24.0 * d.scale).round() as u32)),
-                min_size: Some((0.0, 0.0)), ..Default::default()
-            };
+            let bar = WindowOptions::default()
+                .transparent(true)
+                .borderless(true)
+                .click_through(true)
+                .always_on_top(true)
+                .position(d.position)
+                .physical_size((d.size.0, (24.0 * d.scale).round() as u32))
+                .min_size((0.0, 0.0));
             windows.push(WindowSpec::new("menu-bar", AppSpec::new("Menu bar", (0.0, 24.0), || (), menu_bar_view))
-                .configured_options(bar.macos(MacWindowOptions::default().shadow(false))).into());
+                .options(bar.macos(|m| m.shadow(false))).into());
         }
         windows
     });

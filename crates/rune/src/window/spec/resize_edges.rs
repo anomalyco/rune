@@ -1,6 +1,6 @@
 //! Interior resize-edge policy for Wayland `DecorationMode::Server` windows ([`ResizeEdges`]).
 
-use super::{ConfiguredWindowOptions, MacWindowOptions, WindowOptions, WindowsWindowOptions};
+use super::WindowOptions;
 
 /// Controls whether Rune adds interior pointer resize bands inside a window's edges when the
 /// Wayland compositor draws server-side decorations (`DecorationMode::Server`).
@@ -43,43 +43,22 @@ pub enum ResizeEdges {
 }
 
 impl WindowOptions {
-    /// Configures interior resize bands for Wayland `DecorationMode::Server` windows without
-    /// adding fields to existing `WindowOptions` struct literals. Ignored on other platforms.
-    ///
-    /// ```no_run
-    /// use rune::{App, AppSpec, ResizeEdges, WindowOptions, el};
-    ///
-    /// let configured = WindowOptions::default().resize_edges(ResizeEdges::Never);
-    /// App::new(AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
-    ///     .configured_options(configured)
-    ///     .run();
-    /// ```
-    pub fn resize_edges(self, edges: ResizeEdges) -> ConfiguredWindowOptions {
-        ConfiguredWindowOptions {
-            options: self,
-            native: MacWindowOptions::default(),
-            windows: WindowsWindowOptions::default(),
-            resize_edges: Some(edges),
-            transient: super::TransientSpec::default(),
-        }
-    }
-}
-
-impl ConfiguredWindowOptions {
     /// Sets the interior resize-edge policy for Wayland `DecorationMode::Server` windows,
     /// preserving any preset, `.macos(...)`, or `.windows(...)` settings already configured.
     /// Ignored on other platforms.
     ///
     /// ```no_run
-    /// use rune::{MacWindowOptions, ResizeEdges, WindowOptions};
+    /// use rune::{App, AppSpec, ResizeEdges, WindowOptions, el};
     ///
-    /// let opts = WindowOptions::default()
-    ///     .macos(MacWindowOptions::default().shadow(true))
-    ///     .resize_edges(ResizeEdges::Always);
-    /// let _ = opts;
+    /// let options = WindowOptions::default()
+    ///     .macos(|m| m.shadow(true))
+    ///     .resize_edges(ResizeEdges::Never);
+    /// App::new(AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
+    ///     .window_options(options)
+    ///     .run();
     /// ```
     pub fn resize_edges(mut self, edges: ResizeEdges) -> Self {
-        self.resize_edges = Some(edges);
+        self.extra_mut().resize_edges = Some(edges);
         self
     }
 }

@@ -221,10 +221,13 @@ fn main() {
         let spec = AppSpec::new("Overlay HUD cost", (360.0, 80.0), || (), view);
         let mut app = App::new(spec).windowless();
         let hud = Hud { start: rune::time::now(), seconds, frames: 0, from: None, in_callback: 0.0, writes, staged, immediates, uniforms: None, pipeline: None };
-        let overlay = app.overlay(OverlaySpec {
-            name: "HUD", size: (360.0, 80.0), edge: rune::ScreenEdge::Bottom,
-            margin: 60.0, align: rune::Align::Center, inset: 0.0, interactive: false, view,
-        }.options(Default::default()).compositor(hud), ());
+        let overlay = app.overlay(
+            OverlaySpec::new("HUD", (360.0, 80.0), view)
+                .edge(rune::ScreenEdge::Bottom)
+                .margin(60.0)
+                .compositor(hud),
+            (),
+        );
         overlay.show();
         if show_hz > 0.0 {
             let overlay = overlay.clone();

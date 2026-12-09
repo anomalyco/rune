@@ -210,7 +210,7 @@ fn a_metal_layer_disables_implicit_scale_and_geometry_animations() {
     assert_eq!(unsafe { let s: f64 = msg_send![&*layer, contentsScale]; s }, 1.0, "non-positive and non-finite scales are ignored");
     drop(surface);
 }
-/// Overlay panel options carry `ConfiguredOverlay::macos_color_space` through
+/// Overlay panel options carry `OverlaySpec::macos_color_space` through
 /// `overlay_panel_native_options` into `apply_window_color_space_to` and `pin_contents_top_left`,
 /// keeping default overlays sRGB and letting `MacColorSpace::Unmanaged` clear both the panel
 /// and its off-screen `CAMetalLayer` to `nil`.

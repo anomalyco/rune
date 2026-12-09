@@ -318,7 +318,7 @@ impl<S> Cx<S> {
     /// non-activating overlay (`KeyPolicy::None`) that never takes focus never displays the live
     /// material even while `cx.window_backdrop().is_active()` is `true`. Pair with
     /// [`App::on_focus`](crate::App::on_focus),
-    /// [`ConfiguredOverlay::on_focus`](crate::ConfiguredOverlay::on_focus), or
+    /// [`OverlaySpec::on_focus`](crate::OverlaySpec::on_focus), or
     /// [`El::on_window_focus`](crate::El::on_window_focus) if the view needs to tell "active and
     /// focused" from "active". On Linux Wayland, [`WindowBackdrop::Blur`](crate::WindowBackdrop::Blur)
     /// reports that a blur region is attached to the surface (`ext_background_effect_v1` with
@@ -411,7 +411,7 @@ impl<S> Cx<S> {
     ///
     /// Reports [`RendererKind::Cpu`](crate::RendererKind::Cpu) for a Windows overlay running on
     /// the opt-in CPU layered path
-    /// ([`ConfiguredOverlay::renderer`](crate::ConfiguredOverlay::renderer)) and for ordinary
+    /// ([`OverlaySpec::renderer`](crate::OverlaySpec::renderer)) and for ordinary
     /// desktop windows while drawing on the CPU during [`CpuFirst`](crate::CpuFirst) startup.
     /// Defaults to [`RendererKind::Gpu`](crate::RendererKind::Gpu) elsewhere and in headless runs
     /// unless set via [`Runtime::set_renderer_kind`](crate::Runtime::set_renderer_kind). Changes

@@ -55,7 +55,7 @@ impl El {
     ///   [`El::cache`](Self::cache), a fallback-only material keeps reusing its cached raster and
     ///   replays its recorded rect (translated and scaled with the layer) into
     ///   [`Runtime::system_materials`](crate::Runtime::system_materials) and
-    ///   [`ConfiguredOverlay::on_materials`](crate::ConfiguredOverlay::on_materials), while an
+    ///   [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials), while an
     ///   active native or Wayland blur mode draws the subtree live.
     ///
     /// `Glass` also turns on `continuous_corners`, the only curve `NSGlassEffectView` draws, so

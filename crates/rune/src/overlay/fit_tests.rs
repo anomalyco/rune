@@ -1,4 +1,4 @@
-//! `ConfiguredOverlay::fit_content_height`: the overlay takes its content's height before it
+//! `OverlaySpec::fit_content_height`: the overlay takes its content's height before it
 //! shows, and asks for a new one when a shown overlay's content changes.
 use std::time::Duration;
 

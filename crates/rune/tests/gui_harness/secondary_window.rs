@@ -45,7 +45,7 @@ pub fn main() {
     let settings = App::new(AppSpec::new("secondary settings", (240.0, 120.0), || Settings { label: "initial".into() }, settings_view))
         .on_close(|_, _| { CLOSES.fetch_add(1, Ordering::SeqCst); });
     let (settings, window) = app.window(WindowSpec::from_app("settings", settings)
-        .options(WindowOptions { visible: false, ..Default::default() }));
+        .options(WindowOptions::default().visible(false)));
     let result = std::sync::Arc::new(Mutex::new(None));
     let out = result.clone();
     std::thread::spawn(move || {

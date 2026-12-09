@@ -4,18 +4,19 @@
 /// platforms. Omitted properties keep winit's defaults.
 ///
 /// ```no_run
-/// use rune::{App, AppSpec, WindowOptions, WindowsWindowOptions, el};
+/// use rune::{App, AppSpec, WindowOptions, el};
 ///
-/// let options = WindowOptions { borderless: true, always_on_top: true, ..Default::default() }
-///     .windows(
-///         WindowsWindowOptions::default()
-///             .exclude_from_capture(true)
+/// let options = WindowOptions::default()
+///     .borderless(true)
+///     .always_on_top(true)
+///     .windows(|w| {
+///         w.exclude_from_capture(true)
 ///             .no_activate(true)
 ///             .tool_window(true)
-///             .undecorated_shadow(true),
-///     );
+///             .undecorated_shadow(true)
+///     });
 /// App::new(AppSpec::new("Panel", (320.0, 200.0), || (), |_, _| el()))
-///     .configured_options(options)
+///     .window_options(options)
 ///     .run();
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -96,7 +97,7 @@ impl WindowsWindowOptions {
         self
     }
 
-    /// Requests the system drop shadow on a borderless (`WindowOptions { borderless: true, .. }`)
+    /// Requests the system drop shadow on a borderless (`WindowOptions::default().borderless(true)`)
     /// window via winit's `with_undecorated_shadow`. Omitted keeps winit's default (`false`).
     /// Retained across native recreation and ignored on non-Windows platforms.
     ///
@@ -105,10 +106,11 @@ impl WindowsWindowOptions {
     /// show a thin 1px top border line when enabled.
     ///
     /// ```no_run
-    /// use rune::{WindowOptions, WindowsWindowOptions};
+    /// use rune::WindowOptions;
     ///
-    /// let opts = WindowOptions { borderless: true, ..Default::default() }
-    ///     .windows(WindowsWindowOptions::default().undecorated_shadow(true));
+    /// let opts = WindowOptions::default()
+    ///     .borderless(true)
+    ///     .windows(|w| w.undecorated_shadow(true));
     /// let _ = opts;
     /// ```
     pub fn undecorated_shadow(mut self, enabled: bool) -> Self {
@@ -128,10 +130,11 @@ impl WindowsWindowOptions {
     /// platforms.
     ///
     /// ```no_run
-    /// use rune::{WindowOptions, WindowsWindowOptions};
+    /// use rune::WindowOptions;
     ///
-    /// let opts = WindowOptions { transparent: true, ..Default::default() }
-    ///     .windows(WindowsWindowOptions::default().composition_topmost(true));
+    /// let opts = WindowOptions::default()
+    ///     .transparent(true)
+    ///     .windows(|w| w.composition_topmost(true));
     /// let _ = opts;
     /// ```
     pub fn composition_topmost(mut self, enabled: bool) -> Self {

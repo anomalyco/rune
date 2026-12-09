@@ -359,17 +359,17 @@ impl<S: 'static> App<S> {
     /// Adds a transparent overlay with its own state, hidden until `OverlayHandle::show`.
     /// Bare specs preserve primary-display edge placement and never request key focus;
     /// `OverlaySpec::options` selects displays, placement and native input policy.
-    /// Uses this app's fonts and font smoothing (`ConfiguredOverlay::font_smoothing` overrides it).
+    /// Uses this app's fonts and font smoothing (`OverlaySpec::font_smoothing` overrides it).
     /// Headless runs don't draw overlays.
-    pub fn overlay<T: 'static>(&mut self, spec: impl Into<crate::ConfiguredOverlay<T>>, state: T) -> crate::overlay::OverlayHandle<T> {
+    pub fn overlay<T: 'static>(&mut self, spec: crate::OverlaySpec<T>, state: T) -> crate::overlay::OverlayHandle<T> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut configured = spec.into();
-            if configured.runtime.emoji_family.is_none() {
-                configured.runtime.emoji_family = self.runtime.emoji_family.clone();
+            let mut spec = spec;
+            if spec.runtime.emoji_family.is_none() {
+                spec.runtime.emoji_family = self.runtime.emoji_family.clone();
             }
-            if configured.runtime.script_fallbacks.is_empty() {
-                configured.runtime.script_fallbacks = self.runtime.script_fallbacks.clone();
+            if spec.runtime.script_fallbacks.is_empty() {
+                spec.runtime.script_fallbacks = self.runtime.script_fallbacks.clone();
             }
             let defaults = crate::overlay::AppOverlayDefaults {
                 font_smoothing: self.runtime.font_smoothing,
@@ -379,7 +379,7 @@ impl<S: 'static> App<S> {
                 trackpad_momentum: self.runtime.trackpad_momentum,
                 in_window_popup_menus: self.runtime.in_window_popup_menus,
             };
-            let (mut overlay, handle) = crate::overlay::OverlayHost::new(configured, state, &self.spec, defaults);
+            let (mut overlay, handle) = crate::overlay::OverlayHost::new(spec, state, &self.spec, defaults);
             overlay.set_prewarm_effects(self.prewarm_effects);
             if let Some(latch) = &self.gpu_loss_latch {
                 overlay.set_gpu_loss_latch(Some(Arc::clone(latch)));
