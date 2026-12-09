@@ -1,0 +1,1 @@
+- `Track::try_from_keys` skips keys built with `TrackKey::new(f32::NAN, ..)` again, and `Color::map_gamut_srgb` / `map_gamut_p3` clip an edge colour within 1 JND (such as Display P3 blue) to exact `0.0`/`1.0` channels.

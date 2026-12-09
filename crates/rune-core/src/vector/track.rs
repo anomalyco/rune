@@ -25,6 +25,13 @@ fn norm_time(time: f32) -> f32 {
     if time.is_finite() && time > 0.0 { time } else { 0.0 }
 }
 
+/// Clamps a finite keyframe time to `>= 0.0` but keeps a non-finite one, so
+/// [`Track::try_from_keys`] can still skip it.
+#[inline]
+fn key_time(time: f32) -> f32 {
+    if time.is_finite() { time.max(0.0) } else { time }
+}
+
 #[inline]
 fn in_srgb_unit(c: Color) -> bool {
     (0.0..=1.0).contains(&c.r) && (0.0..=1.0).contains(&c.g) && (0.0..=1.0).contains(&c.b)
@@ -259,7 +266,7 @@ impl From<Spring> for TrackEasing {
 /// One timed keyframe in a [`Track`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrackKey<T> {
-    /// Timestamp in seconds (`>= 0.0`, finite).
+    /// Timestamp in seconds (`>= 0.0`; a non-finite time is skipped by [`Track::try_from_keys`]).
     pub time: f32,
     /// Value at `time`.
     pub value: T,
@@ -271,13 +278,13 @@ impl<T> TrackKey<T> {
     /// Creates a keyframe at `time` seconds with [`TrackEasing::Linear`] outgoing curve.
     #[inline]
     pub fn new(time: f32, value: T) -> Self {
-        Self { time: norm_time(time), value, easing: TrackEasing::Linear }
+        Self { time: key_time(time), value, easing: TrackEasing::Linear }
     }
 
     /// Creates a keyframe at `time` seconds with an explicit outgoing curve.
     #[inline]
     pub fn with_easing(time: f32, value: T, easing: impl Into<TrackEasing>) -> Self {
-        Self { time: norm_time(time), value, easing: easing.into() }
+        Self { time: key_time(time), value, easing: easing.into() }
     }
 }
 
@@ -344,7 +351,7 @@ impl<T> Track<T> {
     pub fn at(time: f32, value: T) -> Self {
         Self {
             inner: TrackInner::Keyframes {
-                head: TrackKey::new(time, value),
+                head: TrackKey::new(norm_time(time), value),
                 tail: Vec::new(),
             },
         }
