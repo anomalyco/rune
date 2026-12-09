@@ -188,36 +188,37 @@ fn key_index_matches_linear_scans_across_duplicate_nested_exiting_and_special_ke
 
     let check_parity = |rt: &Runtime<S>, phase: &str| {
         let core = rt.core();
+        let view = core.semantic_view();
         let mask = core.a11y_modal_mask();
         let rels_known = Relations::with_modal_mask(mask.as_ref());
         let rels_lazy = Relations::lazy();
         for i in 0..core.tree.nodes.len() {
             assert_eq!(
-                rels_known.active_descendant(core, i),
+                rels_known.active_descendant(view, i),
                 core.a11y_active_descendant(i),
                 "{phase}: active_descendant mismatch at node {i} ({:?})",
                 core.tree.nodes[i].path,
             );
             assert_eq!(
-                rels_lazy.active_descendant(core, i),
+                rels_lazy.active_descendant(view, i),
                 core.a11y_active_descendant(i),
                 "{phase}: lazy active_descendant mismatch at node {i}",
             );
             for &k in probes {
                 assert_eq!(
-                    rels_known.keyed(core, i, k),
+                    rels_known.keyed(view, i, k),
                     core.a11y_keyed(i, k),
                     "{phase}: keyed({k:?}) mismatch at node {i} ({:?})",
                     core.tree.nodes[i].path,
                 );
                 assert_eq!(
-                    rels_known.related_target(core, i, k),
+                    rels_known.related_target(view, i, k),
                     core.a11y_related_target(i, k),
                     "{phase}: related_target({k:?}) mismatch at node {i} ({:?})",
                     core.tree.nodes[i].path,
                 );
                 assert_eq!(
-                    rels_lazy.related_target(core, i, k),
+                    rels_lazy.related_target(view, i, k),
                     core.a11y_related_target(i, k),
                     "{phase}: lazy related_target({k:?}) mismatch at node {i}",
                 );

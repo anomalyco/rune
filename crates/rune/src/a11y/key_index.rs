@@ -12,9 +12,10 @@ use std::cell::{OnceCell, RefCell};
 
 use rustc_hash::FxHashMap;
 
-use super::node::A11yModalMask;
+use super::node::{self, A11yModalMask};
+use super::text;
 use super::tree::hash_str;
-use crate::runtime::RuntimeCore;
+use crate::runtime::semantic::SemanticView;
 
 /// `selector` and each suffix of it after a `/`: the literal `Node::key` values that
 /// [`crate::flight::selects`] can match for `selector`.
@@ -36,8 +37,8 @@ enum ModalMaskSource<'a> {
 }
 
 impl<'a> Relations<'a> {
-    /// Context reusing an already-computed modal visibility mask for both `a11y_walk` and
-    /// `a11y_build`.
+    /// Context reusing an already-computed modal visibility mask for both `walk::walk` and
+    /// `walk::build`.
     #[inline]
     pub(super) fn with_modal_mask(modal_mask: Option<&'a A11yModalMask>) -> Self {
         Self {
@@ -57,27 +58,27 @@ impl<'a> Relations<'a> {
     }
 
     #[inline]
-    fn get_index(&self, rt: &RuntimeCore) -> &KeyIndex {
-        self.index.get_or_init(|| KeyIndex::build(rt))
+    fn get_index(&self, view: SemanticView<'_>) -> &KeyIndex {
+        self.index.get_or_init(|| KeyIndex::build(view))
     }
 
-    fn in_tree(&self, rt: &RuntimeCore, j: usize) -> bool {
-        if !rt.a11y_in_tree_visible(j) {
+    fn in_tree(&self, view: SemanticView<'_>, j: usize) -> bool {
+        if !node::in_tree_visible(view, j) {
             return false;
         }
         let occluded = match &self.modal_mask {
             ModalMaskSource::Known(None) => false,
-            ModalMaskSource::Known(Some(mask)) => !rt.modal_member(j) && !mask.visible(j),
+            ModalMaskSource::Known(Some(mask)) => !view.modal_member(j) && !mask.visible(j),
             ModalMaskSource::Lazy(cell) => {
-                rt.active_modal().is_some()
-                    && !rt.modal_member(j)
+                view.active_modal().is_some()
+                    && !view.modal_member(j)
                     && !cell
-                        .get_or_init(|| rt.a11y_modal_mask())
+                        .get_or_init(|| node::modal_mask(view))
                         .as_ref()
                         .is_some_and(|mask| mask.visible(j))
             }
         };
-        !occluded && rt.a11y_role(j).is_some()
+        !occluded && node::role(view, j).is_some()
     }
 
     /// Live, accessible node indices representing [`El::portal`](crate::El::portal) surfaces owned
@@ -85,8 +86,8 @@ impl<'a> Relations<'a> {
     /// (so a portal is never double-registered as both a physical child and an `aria-owns` entry).
     /// When a portal root is a visible role-omitted container, links its top-level accessible
     /// descendants instead of emitting a dangling id.
-    pub(super) fn portal_owned(&self, rt: &RuntimeCore, i: usize) -> Vec<usize> {
-        let nodes = &rt.tree.nodes;
+    pub(super) fn portal_owned(&self, view: SemanticView<'_>, i: usize) -> Vec<usize> {
+        let nodes = view.nodes();
         let Some(owner_node) = nodes.get(i) else { return Vec::new() };
         if !owner_node.owns_portal() {
             return Vec::new();
@@ -94,9 +95,9 @@ impl<'a> Relations<'a> {
         let owner_path = owner_node.path.as_str();
         let mut out = Vec::new();
         let mut push_if_valid = |cand: usize| {
-            if self.in_tree(rt, cand)
-                && !rt.tree.is_descendant(cand, i)
-                && !rt.tree.is_descendant(i, cand)
+            if self.in_tree(view, cand)
+                && !view.is_descendant(cand, i)
+                && !view.is_descendant(i, cand)
                 && !out.contains(&cand)
             {
                 out.push(cand);
@@ -104,32 +105,32 @@ impl<'a> Relations<'a> {
         };
         let mut collect_root = |root: usize| {
             if root == i
-                || rt.subtree_exiting(root)
+                || view.subtree_exiting(root)
                 || nodes[root].portal_owner_path() != Some(owner_path)
-                || !rt.a11y_in_tree_visible(root)
+                || !node::in_tree_visible(view, root)
             {
                 return;
             }
-            if rt.a11y_role(root).is_some() {
+            if node::role(view, root).is_some() {
                 push_if_valid(root);
                 return;
             }
-            let end = rt.tree.subtree_end(root);
+            let end = view.tree_subtree_end(root);
             let mut j = root + 1;
             while j <= end {
-                if !rt.a11y_in_tree_visible(j) {
-                    j = rt.tree.subtree_end(j) + 1;
+                if !node::in_tree_visible(view, j) {
+                    j = view.tree_subtree_end(j) + 1;
                     continue;
                 }
-                if rt.a11y_role(j).is_some() {
+                if node::role(view, j).is_some() {
                     push_if_valid(j);
-                    j = rt.tree.subtree_end(j) + 1;
+                    j = view.tree_subtree_end(j) + 1;
                     continue;
                 }
                 j += 1;
             }
         };
-        if let Some(roots) = rt.tree.portal_roots() {
+        if let Some(roots) = view.portal_roots() {
             for &r in roots {
                 collect_root(r);
             }
@@ -143,16 +144,16 @@ impl<'a> Relations<'a> {
         out
     }
 
-    /// Indexed equivalent of [`RuntimeCore::a11y_keyed`]: nearest enclosing ancestor scope
-    /// starting at `i`'s parent, excluding `i` itself and exiting subtrees.
-    pub(super) fn keyed(&self, rt: &RuntimeCore, i: usize, key: &str) -> Option<usize> {
-        let index = self.get_index(rt);
-        let nodes = &rt.tree.nodes;
+    /// Indexed equivalent of [`node::keyed`]: nearest enclosing ancestor scope starting at `i`'s
+    /// parent, excluding `i` itself and exiting subtrees.
+    pub(super) fn keyed(&self, view: SemanticView<'_>, i: usize, key: &str) -> Option<usize> {
+        let index = self.get_index(view);
+        let nodes = view.nodes();
         let mut scope = nodes[i].parent;
         let mut skip: Option<(usize, usize)> = None;
         while let Some(s) = scope {
             let end = index.ends[s];
-            if let Some(j) = index.first_named_in(rt, key, s + 1, end, skip, |j| j != i) {
+            if let Some(j) = index.first_named_in(view, key, s + 1, end, skip, |j| j != i) {
                 return Some(j);
             }
             skip = Some((s + 1, end));
@@ -161,39 +162,39 @@ impl<'a> Relations<'a> {
         None
     }
 
-    /// Indexed equivalent of [`RuntimeCore::a11y_active_descendant`]: `i`'s own subtree first,
-    /// falling back to `live_named(None, key)`.
-    pub(super) fn active_descendant(&self, rt: &RuntimeCore, i: usize) -> Option<usize> {
-        let Some(key) = rt.tree.nodes[i].a11y.more.as_deref().and_then(|m| m.active.as_deref()) else {
-            return rt.a11y_caret_active_descendant(i);
+    /// Indexed equivalent of [`node::active_descendant`]: `i`'s own subtree first, falling back to
+    /// `live_named(key)`.
+    pub(super) fn active_descendant(&self, view: SemanticView<'_>, i: usize) -> Option<usize> {
+        let Some(key) = view.nodes()[i].a11y.more.as_deref().and_then(|m| m.active.as_deref()) else {
+            return text::caret_active_descendant(view, i);
         };
-        let index = self.get_index(rt);
+        let index = self.get_index(view);
         let end = index.ends[i];
         index
-            .first_named_in(rt, key, i + 1, end, None, |_| true)
-            .or_else(|| index.live_named(rt, key))
+            .first_named_in(view, key, i + 1, end, None, |_| true)
+            .or_else(|| index.live_named(view, key))
     }
 
-    /// Indexed equivalent of [`RuntimeCore::a11y_related_target`]: nearest scope starting at
-    /// `i`'s own subtree then enclosing ancestors, falling back to `live_named(None, key)`,
-    /// requiring the resolved node to be live, distinct from `i`, and in the accessibility tree.
-    pub(super) fn related_target(&self, rt: &RuntimeCore, i: usize, key: &str) -> Option<usize> {
+    /// Indexed equivalent of [`node::related_target`]: nearest scope starting at `i`'s own subtree
+    /// then enclosing ancestors, falling back to `live_named(key)`, requiring the resolved node to
+    /// be live, distinct from `i`, and in the accessibility tree.
+    pub(super) fn related_target(&self, view: SemanticView<'_>, i: usize, key: &str) -> Option<usize> {
         if key.is_empty() {
             return None;
         }
-        let index = self.get_index(rt);
-        let nodes = &rt.tree.nodes;
+        let index = self.get_index(view);
+        let nodes = view.nodes();
         let mut scope = Some(i);
         let mut skip: Option<(usize, usize)> = None;
         while let Some(s) = scope {
             let end = index.ends[s];
-            if let Some(j) = index.first_named_in(rt, key, s + 1, end, skip, |j| j != i && self.in_tree(rt, j)) {
+            if let Some(j) = index.first_named_in(view, key, s + 1, end, skip, |j| j != i && self.in_tree(view, j)) {
                 return Some(j);
             }
             skip = Some((s + 1, end));
             scope = nodes[s].parent;
         }
-        index.live_named(rt, key).filter(|&j| j != i && self.in_tree(rt, j))
+        index.live_named(view, key).filter(|&j| j != i && self.in_tree(view, j))
     }
 
     #[cfg(test)]
@@ -210,35 +211,35 @@ struct KeyIndex {
     /// branch), relying on trailing non-contiguous nodes being exiting and therefore excluded
     /// from `by_key` and `by_path`.
     ends: Vec<usize>,
-    /// True when node `i` or any of its ancestors is absent from `rt.scene`.
+    /// True when node `i` or any of its ancestors is absent from the live scene.
     unmounted: Vec<bool>,
     /// `hash_str(key)` -> ascending non-exiting node indices holding a key with that hash.
     by_key: FxHashMap<u64, Vec<usize>>,
     /// Lazily populated `hash_str(path)` -> ascending non-exiting node indices, built only when
     /// a selector can match an unkeyed/escaped/multi-segment full `Node::path`.
     by_path: OnceCell<FxHashMap<u64, Vec<usize>>>,
-    /// Memoized fallback answers from `RuntimeCore::live_named(None, key)` for slash selectors
+    /// Memoized fallback answers from `SemanticView::live_named(key)` for slash selectors
     /// containing an unkeyed (`#n`), escaped (`#!...`), or empty segment.
     slash_live: RefCell<FxHashMap<String, Option<usize>>>,
 }
 
 impl KeyIndex {
-    fn build(rt: &RuntimeCore) -> Self {
-        let nodes = &rt.tree.nodes;
+    fn build(view: SemanticView<'_>) -> Self {
+        let nodes = view.nodes();
         let n_nodes = nodes.len();
         let mut ends: Vec<usize> = (1..=n_nodes).collect();
         let mut open: Vec<usize> = Vec::new();
-        let has_exiting = !rt.scene.exiting().is_empty();
+        let has_exiting = view.has_exiting();
         let mut exiting = if has_exiting { vec![false; n_nodes] } else { Vec::new() };
         let mut unmounted = vec![false; n_nodes];
         let mut by_key: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
         for (i, n) in nodes.iter().enumerate() {
             let is_exit = has_exiting
-                && (rt.is_exiting(n.id) || n.parent.is_some_and(|p| exiting[p]));
+                && (view.is_exiting(n.id) || n.parent.is_some_and(|p| exiting[p]));
             if is_exit {
                 exiting[i] = true;
             }
-            if !rt.scene.contains(n.id) || n.parent.is_some_and(|p| unmounted[p]) {
+            if !view.scene_contains(n.id) || n.parent.is_some_and(|p| unmounted[p]) {
                 unmounted[i] = true;
             }
             while open.last().is_some_and(|&a| Some(a) != n.parent) {
@@ -268,13 +269,13 @@ impl KeyIndex {
         }
     }
 
-    fn build_paths(rt: &RuntimeCore) -> FxHashMap<u64, Vec<usize>> {
-        let nodes = &rt.tree.nodes;
-        let has_exiting = !rt.scene.exiting().is_empty();
+    fn build_paths(view: SemanticView<'_>) -> FxHashMap<u64, Vec<usize>> {
+        let nodes = view.nodes();
+        let has_exiting = view.has_exiting();
         let mut exiting = if has_exiting { vec![false; nodes.len()] } else { Vec::new() };
         let mut by_path: FxHashMap<u64, Vec<usize>> = FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
         for (i, n) in nodes.iter().enumerate() {
-            if has_exiting && (rt.is_exiting(n.id) || n.parent.is_some_and(|p| exiting[p])) {
+            if has_exiting && (view.is_exiting(n.id) || n.parent.is_some_and(|p| exiting[p])) {
                 exiting[i] = true;
                 continue;
             }
@@ -287,7 +288,7 @@ impl KeyIndex {
     /// `nodes[j].named(selector)` and `pred(j)`.
     fn first_named_in(
         &self,
-        rt: &RuntimeCore,
+        view: SemanticView<'_>,
         selector: &str,
         start: usize,
         end: usize,
@@ -297,7 +298,7 @@ impl KeyIndex {
         if start >= end {
             return None;
         }
-        let nodes = &rt.tree.nodes;
+        let nodes = view.nodes();
         // Every path produced by `element_path::node_path` either contains `/`, starts with `#`
         // (unkeyed `#n` or escaped `#!...`), or equals the node's own unescaped `key` (already
         // indexed in `by_key`).
@@ -313,7 +314,7 @@ impl KeyIndex {
                 best = Some(j);
             }
         }
-        let by_path = self.by_path.get_or_init(|| Self::build_paths(rt));
+        let by_path = self.by_path.get_or_init(|| Self::build_paths(view));
         if let Some(slice) = by_path.get(&hash_str(selector)) {
             let limit = best.unwrap_or(end);
             if let Some(j) = first_in_slice(slice, start, limit, skip, |j| nodes[j].named(selector) && pred(j)) {
@@ -323,8 +324,8 @@ impl KeyIndex {
         best
     }
 
-    /// Indexed equivalent of `rt.live_named(None, key)`.
-    fn live_named(&self, rt: &RuntimeCore, key: &str) -> Option<usize> {
+    /// Indexed equivalent of `view.live_named(key)`.
+    fn live_named(&self, view: SemanticView<'_>, key: &str) -> Option<usize> {
         if key.is_empty() {
             return None;
         }
@@ -335,11 +336,11 @@ impl KeyIndex {
             if let Some(&cached) = self.slash_live.borrow().get(key) {
                 return cached;
             }
-            let found = rt.live_named(None, key);
+            let found = view.live_named(key);
             self.slash_live.borrow_mut().insert(key.to_owned(), found);
             return found;
         }
-        self.first_named_in(rt, key, 0, rt.tree.nodes.len(), None, |j| !self.unmounted[j])
+        self.first_named_in(view, key, 0, view.nodes().len(), None, |j| !self.unmounted[j])
     }
 }
 

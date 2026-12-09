@@ -209,6 +209,8 @@ pub(crate) struct HostState {
     pub(crate) haptics: crate::haptics::Haptics,
     /// The accessibility tree, while an assistive client listens (`a11y/tree.rs`).
     pub(in crate::runtime) a11y: Option<Box<crate::a11y::tree::A11yTree>>,
+    /// Monotonic counter feeding `SemanticRevision` across deactivate/reactivate cycles.
+    pub(in crate::runtime) a11y_revision: u64,
     /// The band of a taller document the window draws (`App::web_document`).
     pub(in crate::runtime) page: Option<web_page::Page>,
     pub(in crate::runtime) wm_state: crate::WindowManagerState,
@@ -356,6 +358,7 @@ impl HostState {
             announcement: Default::default(),
             haptics: Default::default(),
             a11y: None,
+            a11y_revision: 0,
             page: None,
             wm_state: crate::WindowManagerState::default(),
             wm_state_read: false,
@@ -477,6 +480,17 @@ impl HostState {
     #[inline]
     pub(crate) fn a11y_deactivate(&mut self) {
         self.a11y = None;
+    }
+
+    #[inline]
+    pub(crate) fn a11y_revision(&self) -> crate::a11y::SemanticRevision {
+        crate::a11y::SemanticRevision::new(self.a11y_revision)
+    }
+
+    #[inline]
+    pub(crate) fn next_a11y_revision(&mut self) -> crate::a11y::SemanticRevision {
+        self.a11y_revision = self.a11y_revision.saturating_add(1);
+        crate::a11y::SemanticRevision::new(self.a11y_revision)
     }
 
     #[cfg(test)]
