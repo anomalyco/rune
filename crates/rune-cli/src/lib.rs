@@ -14,6 +14,7 @@ pub mod dx;
 pub mod git_rev;
 pub mod glob;
 pub mod guard;
+pub mod inspect;
 pub mod inspect_mcp;
 pub mod new;
 pub mod pins;
@@ -115,6 +116,6 @@ pub fn run(argv: &[String]) -> Result<(), CliError> {
         args::Command::Preview(opts) => preview::run(&opts),
         args::Command::Capture(cmd) => capture::run(&cmd),
         args::Command::Replay(opts) => replay::run(&opts),
-        args::Command::Inspect(args::InspectCommand::Mcp(opts)) => inspect_mcp::run(&opts),
+        args::Command::Inspect(cmd) => inspect::run(&cmd),
     }
 }

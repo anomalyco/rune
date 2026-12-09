@@ -1,0 +1,1 @@
+- Expose synthetic `rune_input` (with per-step frame pacing for multi-timestamp event sequences) in `rune inspect mcp` and add direct cross-platform `rune inspect` CLI subcommands (`hello`, `windows`, `tree`, `tree-diff`, `action`, `input`, `snap`, `capture-save`, `wait`, `clock`, `call`) over Unix domain sockets and Windows named pipes.
