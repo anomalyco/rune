@@ -58,14 +58,15 @@ fn fs(i: Out) -> DualOut {
 pub(crate) const PINNED: [u32; 3] = [Kind::Rect.as_u32(), Kind::Shadow.as_u32(), Kind::Glyph.as_u32()];
 
 /// Runtime pinned pipeline slots: 0=Rect, 1=Shadow, 2=Glyph (Windfoil), 3=Image,
-/// 4=ImageFast, 5=GlyphAtlas (outline-free Classic glyph fast path on Vulkan).
-pub(super) const PINNED_SLOTS: usize = 6;
+/// 4=ImageFast, 5=GlyphAtlas (outline-free Classic), 6=Layer (outline-free Classic composite).
+pub(super) const PINNED_SLOTS: usize = 7;
 pub(super) const PINNED_SLOT_RECT: usize = 0;
 pub(super) const PINNED_SLOT_SHADOW: usize = 1;
 pub(super) const PINNED_SLOT_GLYPH: usize = 2;
 pub(super) const PINNED_SLOT_IMAGE: usize = 3;
 pub(super) const PINNED_SLOT_IMAGE_FAST: usize = 4;
 pub(super) const PINNED_SLOT_GLYPH_ATLAS: usize = 5;
+pub(super) const PINNED_SLOT_LAYER: usize = 6;
 
 /// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).
 #[cfg(any(target_os = "android", target_os = "linux", test))]
@@ -781,7 +782,7 @@ fn make_pinned(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgp
 }
 
 /// Builds Vulkan pinned pipelines (`Rect`, `Shadow`, Windfoil `Glyph`, `Image`, `image_fast`,
-/// outline-free `GlyphAtlas`) on a background thread using `wgpu::PipelineCache`.
+/// outline-free `GlyphAtlas`, outline-free `Layer`) on a background thread using `wgpu::PipelineCache`.
 #[cfg(any(target_os = "android", target_os = "linux"))]
 fn make_pinned_vulkan(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat) -> Vec<Option<wgpu::RenderPipeline>> {
     let slot = |wgsl: &str, label: &str| compile(device, wgsl, |s| Renderer::pipeline_with(device, layout, s, format, "vs", label, super::blend_state(Blend::SourceOver))).ok().map(|(_, p)| p);
@@ -792,6 +793,7 @@ fn make_pinned_vulkan(device: &wgpu::Device, layout: &wgpu::PipelineLayout, form
         pinned_classic_wgsl(Kind::Image.as_u32()).and_then(|w| slot(&w, "uber pinned image")),
         slot(image_fast_wgsl(), "uber pinned image fast"),
         pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
+        pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
     ];
     if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() }
 }

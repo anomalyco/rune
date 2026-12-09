@@ -2,6 +2,60 @@
 
 use super::*;
 
+/// Content fingerprint of an uncached isolated layer's encoded offscreen target.
+///
+/// When a live slot target already encoded this exact fingerprint and no backing glyph,
+/// outline, or image atlas dependency mutated, `encode_layers_timed` skips re-rendering its
+/// offscreen pass while `paint_layers` still updates the composite quad (opacity, clip, turn).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LayerRenderSig {
+    rect_bits: [u32; 4],
+    blend: u8,
+    format: wgpu::TextureFormat,
+    srgb_blend: bool,
+    fade_stops: [u32; 2],
+    bindings: u64,
+    atlas_gen: u64,
+    image_gen: u64,
+    len: u32,
+    hash: (u64, u64),
+}
+
+impl Target {
+    #[inline]
+    pub(super) fn invalidate_render_reuse(&mut self) {
+        self.rendered_sig = None;
+        self.skip_render = false;
+        self.encoded.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Layers {
+    #[inline]
+    pub(in crate::render) fn bump_atlas_content_gen(&mut self) {
+        self.atlas_content_gen = self.atlas_content_gen.wrapping_add(1);
+        if self.atlas_content_gen == 0 { self.atlas_content_gen = 1; }
+    }
+
+    #[inline]
+    pub(in crate::render) fn bump_image_content_gen(&mut self) {
+        self.image_content_gen = self.image_content_gen.wrapping_add(1);
+        if self.image_content_gen == 0 { self.image_content_gen = 1; }
+        for t in self.targets.iter_mut().flatten() {
+            if t.rendered_sig.is_some_and(|s| s.image_gen != 0) {
+                t.invalidate_render_reuse();
+            }
+        }
+    }
+
+    #[inline]
+    pub(in crate::render) fn invalidate_all_render_reuse(&mut self) {
+        for t in self.targets.iter_mut().flatten() {
+            t.invalidate_render_reuse();
+        }
+    }
+}
+
 /// Snapshot of renderer and stream inputs a layer `plan` was built against.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct PlanGuard {
@@ -273,6 +327,154 @@ impl Renderer {
             }
             let (x0, y0, x1, y1) = i.layer_bounds_non_scope();
             union(&mut self.layers.plan[at].edges, [x0, y0, x1, y1]);
+        }
+    }
+
+    /// Computes the exact content fingerprint for an uncached isolated `Disposition::Render`
+    /// layer, returning `None` when effects, native surfaces, post-process passes, or nested
+    /// caches/filters require a fresh offscreen render every frame.
+    fn compute_layer_render_sig(&self, index: usize, rect: [f32; 4], instances: &[Instance]) -> Option<LayerRenderSig> {
+        let l = self.layers.plan[index];
+        if l.cache.is_some()
+            || l.blur != 0.0
+            || l.shader.is_some()
+            || l.mask.is_some()
+            || l.motion_blur.is_some()
+            || !rect.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let start = (l.begin as usize).checked_add(1)?;
+        let end = l.end as usize;
+        if start > end || end > instances.len() {
+            return None;
+        }
+        let ef = self.effects.partition_point(|(at, _)| *at <= l.begin);
+        if self.effects.get(ef).is_some_and(|(at, _)| *at < l.end) {
+            return None;
+        }
+        if let Some(s) = &self.surfaces
+            && (0..s.len()).any(|k| {
+                let before = s.before_instance(k);
+                before > l.begin && before <= l.end
+            })
+        {
+            return None;
+        }
+        for child in &self.layers.plan[index + 1..] {
+            if child.begin >= l.end {
+                break;
+            }
+            if child.cache.is_some()
+                || child.blur != 0.0
+                || child.shader.is_some()
+                || child.mask.is_some()
+                || child.motion_blur.is_some()
+            {
+                return None;
+            }
+        }
+        let slice = &instances[start..end];
+        let has_images = slice.iter().any(|i| i.kind() == Some(Kind::Image));
+        Some(LayerRenderSig {
+            rect_bits: super::super::damaged::f32x4_bits(rect),
+            blend: u8::from(l.blend == Blend::PlusLighter),
+            format: self.layer_format(),
+            srgb_blend: self.srgb_blend,
+            fade_stops: [
+                super::super::damaged::f32_bits(self.fade_stops[0]),
+                super::super::damaged::f32_bits(self.fade_stops[1]),
+            ],
+            bindings: self.layers.bindings,
+            atlas_gen: self.layers.atlas_content_gen,
+            image_gen: if has_images { self.layers.image_content_gen } else { 0 },
+            len: slice.len() as u32,
+            hash: super::super::damaged::hash_instances(slice),
+        })
+    }
+
+    fn ancestor_skip_render(&self, index: usize) -> bool {
+        let mut cur = self.layers.plan[index].parent;
+        while let Some(p) = cur {
+            if self.layers.targets.get(p).and_then(Option::as_ref).is_some_and(|t| t.skip_render) {
+                return true;
+            }
+            cur = self.layers.plan[p].parent;
+        }
+        false
+    }
+
+    /// Marks uncached isolated targets whose exact encoded content fingerprint matches this
+    /// frame (and their nested uncached descendants) with `skip_render = true` so fading or
+    /// transforming unchanged control trees reuse their existing offscreen texture.
+    pub(super) fn update_layer_render_reuse(&mut self, instances: &[Instance]) {
+        for index in 0..self.layers.plan.len() {
+            let Some(Disposition::Render { rect, cache: None }) = self.layers.planner.dispositions.get(index).copied() else {
+                if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
+                    t.invalidate_render_reuse();
+                }
+                continue;
+            };
+            if self.ancestor_skip_render(index) {
+                if let Some(t) = self.layers.targets[index].as_mut() {
+                    t.skip_render = true;
+                }
+                continue;
+            }
+            let sig = self.compute_layer_render_sig(index, rect, instances);
+            if let Some(t) = self.layers.targets[index].as_mut() {
+                if let Some(sig) = sig
+                    && t.rendered_sig == Some(sig)
+                    && t.encoded.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    t.skip_render = true;
+                } else {
+                    t.skip_render = false;
+                    t.rendered_sig = sig;
+                    t.encoded.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Refreshes `skip_render` on the unchanged-layer fast path (`layers_kept == true`) so
+    /// already-encoded uncached targets stay skipped while atlas/image/globals mutations
+    /// invalidate them immediately.
+    pub(in crate::render) fn sync_kept_layer_reuse(&mut self) {
+        let format = self.layer_format();
+        let srgb_blend = self.srgb_blend;
+        let fade_stops = [
+            super::super::damaged::f32_bits(self.fade_stops[0]),
+            super::super::damaged::f32_bits(self.fade_stops[1]),
+        ];
+        let bindings = self.layers.bindings;
+        let atlas_gen = self.layers.atlas_content_gen;
+        let image_gen = self.layers.image_content_gen;
+        for index in 0..self.layers.plan.len() {
+            if !matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { cache: None, .. })) {
+                continue;
+            }
+            if self.ancestor_skip_render(index) {
+                if let Some(t) = self.layers.targets[index].as_mut() {
+                    t.skip_render = true;
+                }
+                continue;
+            }
+            if let Some(t) = self.layers.targets[index].as_mut() {
+                let valid = t.rendered_sig.is_some_and(|sig| {
+                    sig.format == format
+                        && sig.srgb_blend == srgb_blend
+                        && sig.fade_stops == fade_stops
+                        && sig.bindings == bindings
+                        && sig.atlas_gen == atlas_gen
+                        && (sig.image_gen == 0 || sig.image_gen == image_gen)
+                });
+                if valid {
+                    t.skip_render = t.encoded.load(std::sync::atomic::Ordering::Acquire);
+                } else {
+                    t.invalidate_render_reuse();
+                }
+            }
         }
     }
 }

@@ -493,3 +493,146 @@ fn isolated_layers_preserve_image_video_and_list_order() {
         near(&out[(y*32+x)*4..(y*32+x+1)*4], want);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fading_isolated_layer_reuses_target_and_invalidates_on_content_or_atlas_change() {
+    use crate::pixels::{ImageAtlas, Pixels};
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    let target = Offscreen::with_format(&gpu.device, 32, 16, OFFSCREEN_FORMAT_LINEAR);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let bounds = [4.0, 4.0, 24.0, 8.0];
+    let inner = [8.0, 5.0, 12.0, 6.0];
+    let make_nested = |outer_a: f32, fill: [f32; 4]| {
+        vec![
+            Instance::begin_layer(bounds, NO_CLIP, LayerSpec { opacity: outer_a, ..Default::default() }),
+            rect(bounds, fill),
+            Instance::begin_layer(inner, NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+            rect(inner, [0.0, 1.0, 0.0, 1.0]),
+            Instance::end_layer(),
+            Instance::end_layer(),
+        ]
+    };
+
+    // Frame 1: cold isolated parent + nested dimmed child render once each (2 passes).
+    let f1 = make_nested(0.25, [1.0, 0.0, 0.0, 1.0]);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f1, (32, 16));
+    assert_eq!(renderer.layer_stats().extra_passes, 2, "cold nested fade renders both layers");
+    // Preparing again BEFORE encoding must NOT skip the unencoded targets.
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f1, (32, 16));
+    assert_eq!(renderer.layer_stats().extra_passes, 2, "unencoded target must not be skipped");
+    let out1 = pixels(&gpu, &renderer, &target);
+    near(&out1[(8 * 32 + 6) * 4..(8 * 32 + 7) * 4], rgba([0.25, 0.0, 0.0, 0.25]));
+
+    // Frames 2..3: opacity animates while inner tree is unchanged -> zero offscreen passes.
+    for alpha in [0.5f32, 0.75] {
+        let frame = make_nested(alpha, [1.0, 0.0, 0.0, 1.0]);
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &frame, (32, 16));
+        assert_eq!(renderer.layer_stats().extra_passes, 0, "opacity={alpha} reuses encoded target");
+        let out = pixels(&gpu, &renderer, &target);
+        near(&out[(8 * 32 + 6) * 4..(8 * 32 + 7) * 4], rgba([alpha, 0.0, 0.0, alpha]));
+        near(&out[(8 * 32 + 12) * 4..(8 * 32 + 13) * 4], rgba([0.5 * alpha, 0.5 * alpha, 0.0, alpha]));
+    }
+
+    // Unrelated image upload must NOT invalidate a non-image fading layer.
+    let mut images = ImageAtlas::default();
+    let px = Pixels::new();
+    px.set(2, 2, [0, 0, 255, 255].repeat(4));
+    let placed = images.place(&px, [2.0, 2.0]).unwrap();
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    let f_still = make_nested(0.8, [1.0, 0.0, 0.0, 1.0]);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f_still, (32, 16));
+    assert_eq!(renderer.layer_stats().extra_passes, 0, "non-image layer ignores image uploads");
+    drop(pixels(&gpu, &renderer, &target));
+
+    // Changing an inner primitive re-renders the parent cleanly.
+    let f_blue = make_nested(0.8, [0.0, 0.0, 1.0, 1.0]);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f_blue, (32, 16));
+    assert_eq!(renderer.layer_stats().extra_passes, 1, "parent re-renders while unchanged child stays cached");
+    let out_blue = pixels(&gpu, &renderer, &target);
+    near(&out_blue[(8 * 32 + 6) * 4..(8 * 32 + 7) * 4], rgba([0.0, 0.0, 0.8, 0.8]));
+
+    // Glyph atlas mutation invalidates target reuse even when instance bytes are unchanged.
+    atlas.data.resize(crate::text::ATLAS_SIZE.pow(2) as usize, 0);
+    atlas.data[0] = 255;
+    atlas.dirty = Some((0, 1));
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f_blue, (32, 16));
+    assert_eq!(renderer.layer_stats().extra_passes, 2, "glyph atlas upload invalidates both nested targets");
+    drop(pixels(&gpu, &renderer, &target));
+
+    // Image-bearing layer reuses across opacity changes, then invalidates on image update.
+    let make_img_layer = |a: f32| {
+        vec![
+            Instance::begin_layer(bounds, NO_CLIP, LayerSpec { opacity: a, ..Default::default() }),
+            Instance {
+                rect: [6.0, 5.0, 4.0, 4.0],
+                fill: [0.0, 0.0, 0.0, 1.0],
+                params: [placed.page as f32, KIND_IMAGE, 0.0, 1.0],
+                uv: placed.rect.map(|v| v as f32),
+                clip: NO_CLIP,
+                ..Instance::zeroed()
+            },
+            Instance::end_layer(),
+        ]
+    };
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &make_img_layer(0.5), (32, 16));
+    assert_eq!(renderer.layer_stats().extra_passes, 1);
+    drop(pixels(&gpu, &renderer, &target));
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &make_img_layer(0.75), (32, 16));
+    assert_eq!(renderer.layer_stats().extra_passes, 0, "image layer reuses when images unchanged");
+    drop(pixels(&gpu, &renderer, &target));
+    px.set(2, 2, [0, 255, 0, 255].repeat(4));
+    let replaced = images.place(&px, [2.0, 2.0]).unwrap();
+    assert_eq!(replaced.rect, placed.rect);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &make_img_layer(0.75), (32, 16));
+    assert_eq!(renderer.layer_stats().extra_passes, 1, "image upload invalidates image-bearing layer");
+    let out_img = pixels(&gpu, &renderer, &target);
+    near(&out_img[(6 * 32 + 7) * 4..(6 * 32 + 8) * 4], rgba([0.0, 0.75, 0.0, 0.75]));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pinned_layer_composite_matches_uber_shader_pixels() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let bounds = [4.0, 4.0, 40.0, 24.0];
+    let clip = [6.0, 6.0, 42.0, 26.0];
+    let mut fade = [0u32; 4];
+    fade[3] = pack_clip_radii(clip, [6.0; 4]);
+    let mut begin = Instance::begin_layer(bounds, clip, LayerSpec { opacity: 0.65, ..Default::default() });
+    begin.fade = fade;
+    let instances = vec![
+        rect([0.0, 0.0, 48.0, 32.0], [0.15, 0.2, 0.3, 1.0]),
+        begin,
+        rect(bounds, [0.9, 0.3, 0.2, 1.0]),
+        rect([12.0, 8.0, 20.0, 12.0], [0.2, 0.8, 0.4, 0.7]),
+        Instance::end_layer(),
+    ];
+    let wgsl = variant::pinned_classic_wgsl(Kind::Layer.as_u32()).expect("pinned classic layer wgsl");
+    for format in [OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR] {
+        let mut renderer = Renderer::new(device, format);
+        let target = Offscreen::with_format(device, 48, 32, format);
+        renderer.pinned_building = None;
+        renderer.pinned = Some(Vec::new());
+        renderer.prepare(device, queue, &mut atlas, &instances, (48, 32));
+        let reference = pixels(&gpu, &renderer, &target);
+
+        let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test pinned layer"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+        }));
+        let pinned_layer = Renderer::pipeline_with(
+            device, &renderer.layout, &shader, format, renderer.vertex_entry, "test pinned layer", blend_state(Blend::SourceOver),
+        );
+        let mut slots: Vec<Option<wgpu::RenderPipeline>> = (0..variant::PINNED_SLOTS).map(|_| None).collect();
+        slots[variant::PINNED_SLOT_LAYER] = Some(pinned_layer);
+        renderer.pinned = Some(slots);
+        let specialized = pixels(&gpu, &renderer, &target);
+
+        let max_diff = reference.iter().zip(&specialized).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+        assert!(max_diff <= 1, "{format:?}: pinned layer composite drifted by {max_diff} LSB");
+    }
+}

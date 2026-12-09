@@ -300,6 +300,7 @@ impl Renderer {
 
     /// Uploads pending writes for glyph atlas `page` into `texture`, draining flat `page.data`
     /// when present (CPU-backed / external callers) or compact sparse entries in GPU-backed mode.
+    /// Returns `true` when any texels were uploaded.
     fn upload_atlas_page(
         staging: &Staging,
         texture: &wgpu::Texture,
@@ -307,22 +308,26 @@ impl Renderer {
         page: usize,
         force_full: bool,
         scratch: &mut Vec<u8>,
-    ) {
+    ) -> bool {
+        let mut wrote = false;
         if atlas.page_data(page).is_some_and(|d| !d.is_empty()) {
             atlas.merge_sparse_into_cpu_page(page);
             if let Some(rect) = atlas.take_dirty_rect(page) {
                 atlas.rows_uploaded(page, (rect.1, rect.3));
                 let data = atlas.page_data(page).unwrap_or(&[]);
                 Self::write_rect(staging, texture, data, rect, scratch);
+                wrote = true;
             }
         } else {
             atlas.drain_sparse_uploads(page, force_full, scratch, |x, y, w, h, bytes| {
+                wrote = true;
                 staging.write_texture_rect(texture, x, y, w, h, bytes);
             });
         }
         if scratch.capacity() > RECT_GATHER_MAX {
             *scratch = Vec::new();
         }
+        wrote
     }
 
     /// Uploads changed rectangles of the runtime's image atlas (`El::pixels`), creating its
@@ -352,6 +357,7 @@ impl Renderer {
             images.invalidate();
         }
         let mut dropped_or_replaced = false;
+        let mut image_mutated = false;
         for index in images.pages.len()..self.images.len() {
             if self.images[index].is_some() {
                 self.layers.invalidate_caches_for_image_page(index);
@@ -392,10 +398,12 @@ impl Renderer {
             });
             if recreated || uploaded {
                 self.layers.invalidate_caches_for_image_page(index);
+                image_mutated = true;
             }
         }
         if !retain_cpu { images.release_cpu_pages(); }
         if dropped_or_replaced { self.layers.prune_stale_image_bindings(); }
+        if dropped_or_replaced || image_mutated { self.layers.bump_image_content_gen(); }
         self.refresh_layer_bindings(device);
     }
 
@@ -408,6 +416,7 @@ impl Renderer {
         if self.images.is_empty() && !had { return false; }
         self.images.clear();
         self.layers.clear_images();
+        if had { self.layers.bump_image_content_gen(); }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
         had
@@ -438,6 +447,7 @@ impl Renderer {
         }
         if changed {
             self.layers.prune_stale_image_bindings();
+            self.layers.bump_image_content_gen();
             #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
             self.report_pools();
         }
@@ -563,6 +573,7 @@ impl Renderer {
             crate::frame::stage::StageGuard::default()
         };
         let bindings_before = self.layers.binding_generation();
+        let mut atlas_mutated = false;
         // The Windfoil shader, built the first time text draws from outlines (render/variant.rs),
         // fills atlas pages on the GPU, so the pages are made again as ones it can draw into.
         if atlas.outlines.has_records() && self.select(device, variant::Event::OutlinesWanted) {
@@ -575,6 +586,7 @@ impl Renderer {
             self.layers.bump_all_glyph_versions(self.atlas_pages.len());
             self.rebind_all(device);
             atlas.invalidate();
+            atlas_mutated = true;
         }
         // The first page's texture grows with what its shelves hold and its pending explicit rows;
         // a new one starts empty, so every placed row goes up again with those rows and every
@@ -586,10 +598,11 @@ impl Renderer {
             self.atlas = Self::atlas_texture(device, self.uber.outlines().is_some(), height);
             self.rebind_all(device);
             atlas.resend_page(0);
+            atlas_mutated = true;
         }
         atlas.outlines.set_support(self.uber.support());
         self.lcd_frame = self.lcd_ready(device, atlas.lcd_wanted) && atlas.lcd;
-        Self::upload_atlas_page(&staging, &self.atlas, atlas, 0, false, &mut self.uploads.atlas_rect);
+        atlas_mutated |= Self::upload_atlas_page(&staging, &self.atlas, atlas, 0, false, &mut self.uploads.atlas_rect);
         let mut glyph_dropped_or_replaced = self.atlas_pages.len() > atlas.pages.len();
         let mut atlas_changed = glyph_dropped_or_replaced;
         self.atlas_pages.truncate(atlas.pages.len());
@@ -614,12 +627,15 @@ impl Renderer {
                 glyph_dropped_or_replaced = true;
                 atlas.resend_page(index + 1);
             }
-            Self::upload_atlas_page(&staging, &self.atlas_pages[index].0, atlas, index + 1, created, &mut self.uploads.atlas_rect);
+            atlas_mutated |= Self::upload_atlas_page(&staging, &self.atlas_pages[index].0, atlas, index + 1, created, &mut self.uploads.atlas_rect);
         }
         if !retain_cpu { atlas.release_cpu_pages(); }
         if glyph_dropped_or_replaced { self.layers.prune_stale_glyph_bindings(); }
-        self.upload_outlines(device, &staging, atlas);
-        self.fill_atlas(device, queue, &staging, atlas);
+        let outlines_mutated = self.upload_outlines(device, &staging, atlas);
+        let fills_mutated = self.fill_atlas(device, queue, &staging, atlas);
+        if atlas_mutated || atlas_changed || outlines_mutated || fills_mutated {
+            self.layers.bump_atlas_content_gen();
+        }
         Self::release_cpu_outlines(atlas, retain_cpu);
         glyph_atlas_stage.end();
         if self.instances.ensure(device, instances.len()) {
@@ -659,6 +675,7 @@ impl Renderer {
                 self.refresh_layer_bindings(device);
             }
             if self.surfaces.is_some() { self.position_layer_surfaces(queue); }
+            self.sync_kept_layer_reuse();
         }
         self.sync_resident_caches(&mut atlas.resident_caches);
         self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
@@ -734,6 +751,7 @@ impl Renderer {
         } else if let Some(importer) = &mut self.surface_importer {
             importer.prune_stale();
         }
+        if !draws.is_empty() { self.layers.invalidate_all_render_reuse(); }
         self.uploads.occlusion.sync_surfaces(self.surfaces.as_ref());
         if self.layers.targets.iter().any(Option::is_some) { self.position_layer_surfaces(queue); }
     }
@@ -903,6 +921,9 @@ impl Renderer {
         self.uploads.srgb = None;
         atlas.resend_rows();
         atlas.invalidate_outlines();
+        self.layers.bump_atlas_content_gen();
+        self.layers.bump_image_content_gen();
+        self.layers.invalidate_all_render_reuse();
         self.layers.forget_blur_uniforms();
     }
 }

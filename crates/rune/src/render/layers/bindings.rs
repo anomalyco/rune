@@ -374,6 +374,7 @@ pub(super) fn rebind_target(
     // Page bind groups carry `outlines` (and `atlas` for images), so drop them and rebuild only
     // the pages `t` actually draws.
     t.clear_bound_pages();
+    t.invalidate_render_reuse();
     t.binding = generation;
     #[cfg(test)]
     { t.outline_rows = outlines.map_or(0, wgpu::Texture::height); }

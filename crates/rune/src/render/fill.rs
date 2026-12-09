@@ -201,9 +201,10 @@ impl Renderer {
     }
 
     /// Stages the atlas's queued fills (after this frame's row uploads, which they draw over), to
-    /// be recorded into the frame's encoder after those uploads (`encode_fills`).
-    pub(super) fn fill_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, staging: &rune_staging::Staging, atlas: &mut Atlas) {
-        if !matches!(self.uber, variant::Uber::Windfoil { .. }) { return; }
+    /// be recorded into the frame's encoder after those uploads (`encode_fills`). Returns `true`
+    /// when any fill pass was staged.
+    pub(super) fn fill_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, staging: &rune_staging::Staging, atlas: &mut Atlas) -> bool {
+        if !matches!(self.uber, variant::Uber::Windfoil { .. }) { return false; }
         let fills = atlas.take_fills();
         if cfg!(debug_assertions) && std::env::var_os("RUNE_FILL_STATS").is_some() && fills.iter().any(|(_, f)| !f.is_empty()) {
             let masks: usize = fills.iter().map(|(_, f)| f.len()).sum();
@@ -212,14 +213,15 @@ impl Renderer {
         }
         let fills: Vec<(usize, Vec<QueuedFill>)> = fills.into_iter().filter(|(page, f)| !f.is_empty() && *page <= self.atlas_pages.len()).collect();
         if fills.is_empty() {
-            return;
+            return false;
         }
         // A prepare whose fills no draw recorded: they go now, before their instances are
         // written over.
         self.submit_fills();
-        let variant::Uber::Windfoil { fill, .. } = &mut self.uber else { return };
+        let variant::Uber::Windfoil { fill, .. } = &mut self.uber else { return false };
         let pages = fill.stage(device, staging, &fills);
         *self.fills.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingFills { device: device.clone(), queue: queue.clone(), pages });
+        true
     }
 
     /// Records the fills `prepare` staged into `encoder`, after the uploads already recorded there.

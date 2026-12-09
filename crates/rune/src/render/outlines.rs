@@ -39,13 +39,15 @@ impl Renderer {
     }
 
     /// Hands text's new outline records to the GPU, growing the texture first if they don't fit.
-    pub(super) fn upload_outlines(&mut self, device: &wgpu::Device, staging: &Staging, atlas: &mut Atlas) {
+    /// Returns `true` when the outline texture grew or received dirty texels.
+    pub(super) fn upload_outlines(&mut self, device: &wgpu::Device, staging: &Staging, atlas: &mut Atlas) -> bool {
         let store = &mut atlas.outlines;
         let max_rows = self.max_texture_dim;
-        let variant::Uber::Windfoil { outlines, .. } = &mut self.uber else { return };
+        let variant::Uber::Windfoil { outlines, .. } = &mut self.uber else { return false };
         store.limit_rows(max_rows);
         // Rows past the device's limit start again next frame (`limit_rows`); none go up.
-        if store.rows() > max_rows { store.clear_dirty(); return; }
+        if store.rows() > max_rows { store.clear_dirty(); return false; }
+        let mut mutated = false;
         if store.rows() > outlines.height() {
             let new_rows = store.rows().next_power_of_two().min(max_rows);
             let grown = Self::outline_texture(device, new_rows);
@@ -59,11 +61,14 @@ impl Renderer {
                 }
             }
             self.rebind_all(device);
+            mutated = true;
         }
-        let variant::Uber::Windfoil { outlines, .. } = &self.uber else { return };
+        let variant::Uber::Windfoil { outlines, .. } = &self.uber else { return mutated };
         store.drain_dirty_rects(|x, y, w, h, bytes| {
+            mutated = true;
             staging.write_texture_rect(outlines, x, y, w, h, bytes);
         });
+        mutated
     }
 
     /// Transitions `OutlineStore` to [`crate::text::OutlineBacking::Gpu`] after `fill_atlas` has
