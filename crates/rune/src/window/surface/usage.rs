@@ -96,11 +96,12 @@ pub(crate) enum MetalCopySrc {
     /// Configured with `RENDER_ATTACHMENT` alone (`CAMetalLayer.framebufferOnly = YES`).
     #[default]
     FramebufferOnly,
-    /// Configured with `RENDER_ATTACHMENT | COPY_SRC` (`framebufferOnly = NO`) and used by the
-    /// active or most recently presented frame.
+    /// Configured with `RENDER_ATTACHMENT | COPY_SRC` (plus `TEXTURE_BINDING` when advertised,
+    /// `framebufferOnly = NO`) and used by the active or most recently presented frame.
     Active,
-    /// Configured with `RENDER_ATTACHMENT | COPY_SRC`; waiting for [`COPY_SRC_IDLE_FRAMES`]
-    /// consecutive unused presented frames before scheduling a downgrade.
+    /// Configured with `RENDER_ATTACHMENT | COPY_SRC` (plus `TEXTURE_BINDING` when advertised);
+    /// waiting for [`COPY_SRC_IDLE_FRAMES`] consecutive unused presented frames before scheduling
+    /// a downgrade.
     Cooldown { idle_frames: u32 },
     /// Cooldown elapsed; downgrade to `RENDER_ATTACHMENT` before the next drawable acquisition
     /// unless the incoming frame needs `COPY_SRC` again.
@@ -135,7 +136,8 @@ pub(crate) enum MetalCopySrcEvent {
 #[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MetalCopySrcEffect {
-    /// Reconfigure the Metal surface to `RENDER_ATTACHMENT | COPY_SRC` (`framebufferOnly = NO`).
+    /// Reconfigure the Metal surface to `RENDER_ATTACHMENT | COPY_SRC` (plus `TEXTURE_BINDING`
+    /// when advertised by the surface capabilities, `framebufferOnly = NO`).
     EnableCopySrc,
     /// Reconfigure the Metal surface to `RENDER_ATTACHMENT` (`framebufferOnly = YES`).
     DisableCopySrc,
@@ -259,25 +261,32 @@ impl MetalCopySrc {
 }
 
 /// Applies `effect` to `config.usage` and invokes `apply(config)`, rolling both `config.usage`
-/// and `state` back on failure and marking [`MetalCopySrc::Unsupported`] if `supports_copy_src`
-/// reports that the surface cannot expose `COPY_SRC`. Returns `Ok(true)` when `apply` succeeded.
+/// and `state` back on failure and marking [`MetalCopySrc::Unsupported`] if `supported_usages`
+/// omits `COPY_SRC`. When `TEXTURE_BINDING` is also advertised (native Metal, unlike `wgpu-hal`
+/// Metal), `EnableCopySrc` includes it alongside `COPY_SRC` so backdrop splits can sample the
+/// drawable through the cached `textureLoad` render pass instead of opening an
+/// `MTLBlitCommandEncoder` while keeping `COPY_SRC` for readbacks, hazard checks, and
+/// `copy_texture_to_texture` fallbacks. Returns `Ok(true)` when `apply` succeeded.
 #[cfg(any(test, target_vendor = "apple"))]
 pub(super) fn apply_metal_copy_src_with(
     config: &mut wgpu::SurfaceConfiguration,
     state: &mut MetalCopySrc,
     effect: MetalCopySrcEffect,
-    supports_copy_src: impl FnOnce() -> bool,
+    supported_usages: impl FnOnce() -> wgpu::TextureUsages,
     apply: impl FnOnce(&wgpu::SurfaceConfiguration) -> Result<(), String>,
 ) -> Result<bool, String> {
     let prev = config.usage;
     let next = match effect {
         MetalCopySrcEffect::EnableCopySrc => {
-            if !supports_copy_src() {
+            let usages = supported_usages();
+            if !usages.contains(wgpu::TextureUsages::COPY_SRC) {
                 let none = state.step(MetalCopySrcEvent::CopySrcUnsupported);
                 debug_assert!(none.is_empty());
                 return Ok(false);
             }
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | (usages & wgpu::TextureUsages::TEXTURE_BINDING)
         }
         MetalCopySrcEffect::DisableCopySrc => wgpu::TextureUsages::RENDER_ATTACHMENT,
     };
@@ -324,7 +333,7 @@ pub(crate) fn sync_metal_copy_src_before_acquire(
             config,
             state,
             effect,
-            || surface.get_capabilities(&gpu.adapter).usages.contains(wgpu::TextureUsages::COPY_SRC),
+            || surface.get_capabilities(&gpu.adapter).usages,
             |cfg| super::configure(surface, gpu, cfg),
         )?;
     }
@@ -334,8 +343,9 @@ pub(crate) fn sync_metal_copy_src_before_acquire(
     Ok(reconfigured)
 }
 
-/// Lazily upgrades a Metal surface to `RENDER_ATTACHMENT | COPY_SRC` during post-step reacquire
-/// (after the old `framebufferOnly = YES` drawable has already been dropped).
+/// Lazily upgrades a Metal surface to `RENDER_ATTACHMENT | COPY_SRC` (plus `TEXTURE_BINDING` when
+/// advertised) during post-step reacquire (after the old `framebufferOnly = YES` drawable has
+/// already been dropped).
 ///
 /// Returns `Ok(true)` if reconfigured, `Ok(false)` if already upgraded or if surface capabilities
 /// lack `COPY_SRC` (marking `state` as [`MetalCopySrc::Unsupported`] so callers never loop), or
@@ -358,7 +368,7 @@ pub(crate) fn upgrade_metal_copy_src(
             config,
             state,
             effect,
-            || surface.get_capabilities(&gpu.adapter).usages.contains(wgpu::TextureUsages::COPY_SRC),
+            || surface.get_capabilities(&gpu.adapter).usages,
             |cfg| super::configure(surface, gpu, cfg),
         )?;
     }
