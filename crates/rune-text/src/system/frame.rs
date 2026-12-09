@@ -57,13 +57,41 @@ impl TextSystem {
         }
     }
 
+    /// Whether any glyph/icon mask, cached glyph run, colour glyph/icon raster, animated icon
+    /// slot, or outline record is currently held by this text system.
+    #[doc(hidden)]
+    pub fn has_masks(&self) -> bool {
+        self.atlas.has_masks()
+            || !self.glyph_cache.is_empty()
+            || !self.color_glyphs.is_empty()
+            || !self.color_pixels.is_empty()
+            || self.color_icons.has_images()
+            || self.animated_icons.has_slots()
+            || !self.outline_coords.is_empty()
+    }
+
     /// Frees the glyph and icon mask pages, placement and icon maps, fill queues, outline records
     /// (keeping the renderer's support and row limit), glyph run cache, colour glyphs, colour icon
     /// images and animated icon slots, advancing the atlas page generation so no earlier placement
     /// or slot matches again. Compiled icon animations and classifications stay.
     #[doc(hidden)]
     pub fn release_masks(&mut self) {
-        self.atlas.release_masks();
+        self.release_masks_inner(true);
+    }
+
+    /// Like [`Self::release_masks`], preserving GPU atlas and outline backing modes so live GPU
+    /// windows purge stale-scale masks without reverting to flat CPU page shadows.
+    #[doc(hidden)]
+    pub fn release_masks_keeping_backing(&mut self) {
+        self.release_masks_inner(false);
+    }
+
+    fn release_masks_inner(&mut self, reset_backing: bool) {
+        if reset_backing {
+            self.atlas.release_masks();
+        } else {
+            self.atlas.release_masks_keeping_backing();
+        }
         self.glyph_cache.release();
         self.color_glyphs = GlyphMap::default();
         self.color_faces = Default::default();

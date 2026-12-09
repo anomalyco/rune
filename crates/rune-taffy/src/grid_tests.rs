@@ -484,3 +484,247 @@ fn contain_round_trips_collapses_inline_and_suppresses_baseline() {
     assert_eq!(measure_baseline(Contain::LAYOUT), None);
     assert_eq!(measure_baseline(Contain::CONTENT), None);
 }
+
+fn layout_compact_custom(
+    store: &mut LayoutStore,
+    root_style: CompactStyle,
+    children: &[CompactStyle],
+    room: Size<AvailableSpace>,
+) -> (SlotId, Vec<SlotId>) {
+    store.begin_commit();
+    let mark = store.begin_children();
+    let mut kids = Vec::with_capacity(children.len());
+    for (i, cs) in children.iter().enumerate() {
+        let cm = store.begin_children();
+        let (slot, _) = store.sync_node(10 + i as u64, (i + 1) as u32, cs.clone(), None, false, cm, false);
+        kids.push(slot);
+    }
+    for &k in &kids {
+        store.push_child(k);
+    }
+    let (root, _) = store.sync_node(1, 0, root_style, None, false, mark, false);
+    store.finish_flatten();
+    store.compute_layout(root, room, |inputs, _, style| crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO));
+    (root, kids)
+}
+
+fn layout_baseline_custom(
+    store: &mut BaselineLayoutStore,
+    root_style: CompactStyle,
+    children: &[CompactStyle],
+    room: Size<AvailableSpace>,
+) -> (SlotId, Vec<SlotId>) {
+    store.begin_commit();
+    let mark = store.begin_children();
+    let mut kids = Vec::with_capacity(children.len());
+    for (i, cs) in children.iter().enumerate() {
+        let cm = store.begin_children();
+        let (slot, _) = store.sync_node(10 + i as u64, (i + 1) as u32, cs.clone(), None, false, cm, false);
+        kids.push(slot);
+    }
+    for &k in &kids {
+        store.push_child(k);
+    }
+    let (root, _) = store.sync_node(1, 0, root_style, None, false, mark, false);
+    store.finish_flatten();
+    store.compute_layout(root, room, |inputs, _, style| {
+        LayoutOutput::from_outer_size(crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO).size)
+    });
+    (root, kids)
+}
+
+#[test]
+fn align_content_justify_items_justify_self_and_grid_auto_flow_round_trip_and_match_baseline() {
+    // 1. align_content stays inline (0 heap bytes) and syncs with cold extra when present.
+    let mut ac = CompactStyle::rune_base(FlexDirection::Row);
+    assert_eq!(ac.align_content(), AlignContent::NORMAL);
+    assert_eq!(ac.heap_bytes(), 0);
+    for val in [
+        AlignContent::START,
+        AlignContent::END,
+        AlignContent::FLEX_START,
+        AlignContent::FLEX_END,
+        AlignContent::CENTER,
+        AlignContent::STRETCH,
+        AlignContent::SPACE_BETWEEN,
+        AlignContent::SPACE_EVENLY,
+        AlignContent::SPACE_AROUND,
+        AlignContent::NORMAL,
+    ] {
+        ac.set_align_content(val);
+        assert_eq!(ac.align_content(), val);
+        assert_eq!(ac.heap_bytes(), 0);
+        let expected = Style { align_content: val, ..CompactStyle::rune_base(FlexDirection::Row).to_style() };
+        assert_eq!(ac.to_style(), expected);
+        assert_eq!(CompactStyle::from_style(expected.clone()), ac);
+        assert!(ac == expected);
+    }
+
+    // Mutating align_content after spilling to cold extra keeps both inline byte and Box<Style> in sync.
+    let mut cold_ac = CompactStyle::rune_base(FlexDirection::Row);
+    cold_ac.set_equal_columns(2);
+    cold_ac.set_align_content(AlignContent::CENTER);
+    assert_eq!(cold_ac.align_content(), AlignContent::CENTER);
+    assert_eq!(cold_ac.to_style().align_content, AlignContent::CENTER);
+    let mut cold_ac_other = cold_ac.clone();
+    cold_ac_other.set_align_content(AlignContent::END);
+    assert_ne!(cold_ac, cold_ac_other);
+
+    // 2. justify_items, justify_self, and grid_auto_flow round-trip, collapse back to 0 heap bytes,
+    // and split cleanly across take_box_placement.
+    let mut ji = CompactStyle::rune_base(FlexDirection::Row);
+    ji.set_justify_items(JustifyItems::NORMAL);
+    assert_eq!(ji.heap_bytes(), 0);
+    ji.set_justify_items(JustifyItems::CENTER);
+    assert_eq!(ji.justify_items(), JustifyItems::CENTER);
+    assert!(ji.heap_bytes() > 0);
+    assert_ne!(ji, CompactStyle::rune_base(FlexDirection::Row));
+    let mut ji_wrap = ji.clone();
+    let ji_outer = ji_wrap.take_box_placement();
+    assert_eq!(ji_outer.justify_items(), JustifyItems::NORMAL);
+    assert_eq!(ji_wrap.justify_items(), JustifyItems::CENTER);
+    ji.set_justify_items(JustifyItems::NORMAL);
+    assert_eq!(ji.heap_bytes(), 0);
+    assert_eq!(ji, CompactStyle::rune_base(FlexDirection::Row));
+
+    let mut js = CompactStyle::rune_base(FlexDirection::Row);
+    js.set_justify_self(None);
+    assert_eq!(js.heap_bytes(), 0);
+    js.set_justify_self(Some(JustifySelf::END));
+    assert_eq!(js.justify_self(), Some(JustifySelf::END));
+    assert!(js.heap_bytes() > 0);
+    assert_ne!(js, CompactStyle::rune_base(FlexDirection::Row));
+    let mut js_wrap = js.clone();
+    let js_outer = js_wrap.take_box_placement();
+    assert_eq!(js_outer.justify_self(), Some(JustifySelf::END));
+    assert_eq!(js_wrap.justify_self(), None);
+    js.set_justify_self(None);
+    assert_eq!(js.heap_bytes(), 0);
+    assert_eq!(js, CompactStyle::rune_base(FlexDirection::Row));
+
+    let mut flow = CompactStyle::rune_base(FlexDirection::Row);
+    flow.set_grid_auto_flow(GridAutoFlow::Row);
+    assert_eq!(flow.heap_bytes(), 0);
+    for f in [GridAutoFlow::Column, GridAutoFlow::RowDense, GridAutoFlow::ColumnDense] {
+        flow.set_grid_auto_flow(f);
+        assert_eq!(flow.grid_auto_flow(), f);
+        assert!(flow.heap_bytes() > 0);
+        let expected = Style { grid_auto_flow: f, ..CompactStyle::rune_base(FlexDirection::Row).to_style() };
+        assert_eq!(flow.to_style(), expected);
+        assert_eq!(CompactStyle::from_style(expected.clone()), flow);
+        assert!(flow == expected);
+        let mut fw = flow.clone();
+        let f_outer = fw.take_box_placement();
+        assert_eq!(f_outer.grid_auto_flow(), GridAutoFlow::Row);
+        assert_eq!(fw.grid_auto_flow(), f);
+    }
+    flow.set_grid_auto_flow(GridAutoFlow::Row);
+    assert_eq!(flow.heap_bytes(), 0);
+    assert_eq!(flow, CompactStyle::rune_base(FlexDirection::Row));
+
+    // 3. Wrapped flex align_content matches BaselineLayoutStore with exact coordinates.
+    let mut comp = LayoutStore::new();
+    let mut base = BaselineLayoutStore::new();
+    let room = Size { width: AvailableSpace::Definite(200.0), height: AvailableSpace::Definite(200.0) };
+    let mut item = CompactStyle::rune_base(FlexDirection::Row);
+    item.set_width(length(40.0));
+    item.set_height(length(20.0));
+    let flex_kids = vec![item.clone(), item.clone(), item.clone(), item];
+    for (mode, y0, y1) in [
+        (AlignContent::STRETCH, 0.0, 50.0),
+        (AlignContent::START, 0.0, 20.0),
+        (AlignContent::END, 60.0, 80.0),
+        (AlignContent::CENTER, 30.0, 50.0),
+        (AlignContent::SPACE_BETWEEN, 0.0, 80.0),
+        (AlignContent::SPACE_AROUND, 15.0, 65.0),
+        (AlignContent::SPACE_EVENLY, 20.0, 60.0),
+    ] {
+        let mut parent = CompactStyle::rune_base(FlexDirection::Row);
+        parent.set_width(length(100.0));
+        parent.set_height(length(100.0));
+        parent.set_flex_wrap(FlexWrap::Wrap);
+        parent.set_align_content(mode);
+        let (cr, ck) = layout_compact_custom(&mut comp, parent.clone(), &flex_kids, room);
+        let (br, bk) = layout_baseline_custom(&mut base, parent, &flex_kids, room);
+        assert_eq!(comp.box_layout(cr), base.box_layout(br), "{mode:?} root");
+        for i in 0..4 {
+            assert_eq!(comp.box_layout(ck[i]), base.box_layout(bk[i]), "{mode:?} child {i}");
+        }
+        assert_eq!(comp.box_layout(ck[0]).y, y0, "{mode:?} line 1");
+        assert_eq!(comp.box_layout(ck[2]).y, y1, "{mode:?} line 2");
+    }
+
+    // 4. Grid justify_items & justify_self match BaselineLayoutStore.
+    let mut grid = CompactStyle::rune_base(FlexDirection::Row);
+    grid.set_width(length(200.0));
+    grid.set_equal_columns(2);
+    grid.set_justify_items(JustifyItems::END);
+    let mut c0 = CompactStyle::rune_base(FlexDirection::Row);
+    c0.set_width(length(40.0));
+    c0.set_height(length(20.0));
+    let mut c1 = c0.clone();
+    c1.set_justify_self(Some(JustifySelf::START));
+    let mut c2 = c0.clone();
+    c2.set_justify_self(Some(JustifySelf::CENTER));
+    let mut c3 = CompactStyle::rune_base(FlexDirection::Row);
+    c3.set_height(length(20.0));
+    c3.set_justify_self(Some(JustifySelf::STRETCH));
+    let grid_kids = [c0, c1, c2, c3];
+    let (cr, ck) = layout_compact_custom(&mut comp, grid.clone(), &grid_kids, room);
+    let (br, bk) = layout_baseline_custom(&mut base, grid, &grid_kids, room);
+    assert_eq!(comp.box_layout(cr), base.box_layout(br));
+    for i in 0..4 {
+        assert_eq!(comp.box_layout(ck[i]), base.box_layout(bk[i]), "justify child {i}");
+    }
+    assert_eq!((comp.box_layout(ck[0]).x, comp.box_layout(ck[0]).w), (60.0, 40.0));
+    assert_eq!((comp.box_layout(ck[1]).x, comp.box_layout(ck[1]).w), (100.0, 40.0));
+    assert_eq!((comp.box_layout(ck[2]).x, comp.box_layout(ck[2]).w), (30.0, 40.0));
+    assert_eq!((comp.box_layout(ck[3]).x, comp.box_layout(ck[3]).w), (100.0, 100.0));
+
+    // 5. Grid auto flow: Row vs RowDense and Column vs ColumnDense backfill holes identically to baseline.
+    let mut wide_span = CompactStyle::rune_base(FlexDirection::Row);
+    wide_span.modify_cold(|s| s.grid_column = Line { start: GridPlacement::Auto, end: span(2) });
+    let row_kids = [
+        CompactStyle::rune_base(FlexDirection::Row),
+        wide_span,
+        CompactStyle::rune_base(FlexDirection::Row),
+    ];
+    for (flow_mode, fill_xy) in [(GridAutoFlow::Row, (0.0, 80.0)), (GridAutoFlow::RowDense, (100.0, 0.0))] {
+        let mut g = CompactStyle::rune_base(FlexDirection::Row);
+        g.set_width(length(200.0));
+        g.set_grid_columns(&[(100.0, 0.0), (100.0, 0.0)]);
+        g.set_grid_rows(&[(40.0, 0.0), (40.0, 0.0), (40.0, 0.0)]);
+        g.set_grid_auto_flow(flow_mode);
+        let (cr, ck) = layout_compact_custom(&mut comp, g.clone(), &row_kids, room);
+        let (br, bk) = layout_baseline_custom(&mut base, g, &row_kids, room);
+        assert_eq!(comp.box_layout(cr), base.box_layout(br), "{flow_mode:?} root");
+        for i in 0..3 {
+            assert_eq!(comp.box_layout(ck[i]), base.box_layout(bk[i]), "{flow_mode:?} child {i}");
+        }
+        assert_eq!((comp.box_layout(ck[2]).x, comp.box_layout(ck[2]).y), fill_xy, "{flow_mode:?} fill");
+    }
+
+    let mut tall_span = CompactStyle::rune_base(FlexDirection::Row);
+    tall_span.modify_cold(|s| s.grid_row = Line { start: GridPlacement::Auto, end: span(2) });
+    let col_kids = [
+        CompactStyle::rune_base(FlexDirection::Row),
+        tall_span,
+        CompactStyle::rune_base(FlexDirection::Row),
+    ];
+    let col_room = Size { width: AvailableSpace::Definite(300.0), height: AvailableSpace::Definite(100.0) };
+    for (flow_mode, fill_xy) in [(GridAutoFlow::Column, (200.0, 0.0)), (GridAutoFlow::ColumnDense, (0.0, 50.0))] {
+        let mut g = CompactStyle::rune_base(FlexDirection::Row);
+        g.set_width(length(300.0));
+        g.set_height(length(100.0));
+        g.set_grid_columns(&[(100.0, 0.0), (100.0, 0.0), (100.0, 0.0)]);
+        g.set_grid_rows(&[(50.0, 0.0), (50.0, 0.0)]);
+        g.set_grid_auto_flow(flow_mode);
+        let (cr, ck) = layout_compact_custom(&mut comp, g.clone(), &col_kids, col_room);
+        let (br, bk) = layout_baseline_custom(&mut base, g, &col_kids, col_room);
+        assert_eq!(comp.box_layout(cr), base.box_layout(br), "{flow_mode:?} root");
+        for i in 0..3 {
+            assert_eq!(comp.box_layout(ck[i]), base.box_layout(bk[i]), "{flow_mode:?} child {i}");
+        }
+        assert_eq!((comp.box_layout(ck[2]).x, comp.box_layout(ck[2]).y), fill_xy, "{flow_mode:?} fill");
+    }
+}

@@ -108,7 +108,7 @@ pub use input::{Autofill, InputMode, InputSpec, TextGeometryLine, auto_grow, edi
 pub use text::{InputPress, edit_access_opt, secret_edit_access, secret_edit_access_opt, secret_input};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
-pub use layout::GridTrack;
+pub use layout::{AlignContent, GridAutoFlow, GridTrack, JustifyItems, JustifySelf};
 #[doc(hidden)]
 pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};

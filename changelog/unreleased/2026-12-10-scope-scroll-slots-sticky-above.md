@@ -1,0 +1,1 @@
+- Paint/Scroll: scope rigid-scroll `loop_step` sticky and `El::above` / `El::anchored` disqualifications per viewport instead of bailing out for the whole window, so unrelated scroll containers keep rigid-scroll acceleration while viewports containing sticky elements or external overlay anchors/boundaries still take ordinary paint frames (Fixes #5088).

@@ -385,10 +385,13 @@ mod tests {
     #[test]
     fn layer_composites_translucent_word_tint_and_lifts_unhighlighted_word_ink() {
         let line_fill = hex("#18241c").unwrap();
-        let translucent_word = hex("#4ade80").unwrap().alpha(0.35);
-        let composited = opaque_over(translucent_word, line_fill);
         let muted_ink = hex("#9aa69e").unwrap();
         let word_range = 2..7;
+
+        // A translucent word tint whose composited luminance leaves 7.0:1 headroom composites
+        // opaquely over `line_fill` and lifts unhighlighted word text independently of `line_ink`.
+        let translucent_word = hex("#4ade80").unwrap().alpha(0.14);
+        let composited = opaque_over(translucent_word, line_fill);
         let (line_ink, spans) = layer(
             10,
             &[],
@@ -401,11 +404,39 @@ mod tests {
             },
         );
         assert!(contrast(line_ink, line_fill) >= 7.0);
+        assert!(contrast(line_ink, composited) < 7.0, "line_ink alone must fall short on word tint");
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].bg, Some(composited));
         assert_eq!(spans[0].bg.unwrap().a, 1.0);
+        assert!(spans[0].color.is_some(), "word span must lift unhighlighted ink over line_ink");
         let fg = spans[0].color.unwrap_or(line_ink);
         assert!(contrast(fg, composited) >= 7.0, "word span ink contrast {} < 7.0", contrast(fg, composited));
+
+        // When a caller passes a mid-luminance translucent word tint where neither white nor black
+        // can reach 7.0:1 (linear luminance inside (0.10, 0.30)), `layer` still composites the
+        // highlight opaquely and picks the higher-contrast pole.
+        let mid_word = hex("#4ade80").unwrap().alpha(0.35);
+        let mid_composited = opaque_over(mid_word, line_fill);
+        let (_, mid_spans) = layer(
+            10,
+            &[],
+            std::slice::from_ref(&word_range),
+            LineSurface {
+                line_fill,
+                base_ink: muted_ink,
+                word_fill: Some(mid_word),
+                contrast_floor: 7.0,
+            },
+        );
+        assert_eq!(mid_spans.len(), 1);
+        assert_eq!(mid_spans[0].bg, Some(mid_composited));
+        assert_eq!(mid_spans[0].bg.unwrap().a, 1.0);
+        let best_pole = if contrast(Color::BLACK, mid_composited) >= contrast(Color::WHITE, mid_composited) {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        };
+        assert_eq!(mid_spans[0].color, Some(best_pole));
     }
 
     #[test]

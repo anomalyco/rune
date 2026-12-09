@@ -268,3 +268,126 @@ fn cached_linux_text_scale_fallback_reads_once_off_calling_thread_and_notifies_o
     assert_eq!(notified.load(Ordering::SeqCst), 1);
     assert_ne!(*worker_thread.lock().unwrap(), Some(caller_thread));
 }
+
+#[test]
+fn linux_x11_with_xft_dpi_suppresses_gnome_text_scaling_factor_to_avoid_double_scaling() {
+    // GNOME X11 / XWayland multiplies text-scaling-factor into Xft/DPI (96 * scale * factor),
+    // which winit already folds into window.scale_factor(). Reporting 1.25 / 1.5 again would
+    // square text scaling to 1.5625x / 2.25x.
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, Some(120.0), false, 1.25), 1.0);
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, Some(144.0), false, 1.5), 1.0);
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, Some(240.0), false, 1.25), 1.0);
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, Some(288.0), false, 1.5), 1.0);
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, Some(96.0), false, 1.0), 1.0);
+}
+
+#[test]
+fn linux_x11_without_xft_dpi_preserves_non_gnome_and_explicit_text_scale() {
+    // Minimal non-GNOME X11 WMs without Xft/DPI or Xft.dpi keep 1.0 by default, and preserve an
+    // explicit text-scaling-factor because winit fell back to RandR physical DPI (not Xft.dpi).
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, None, false, 1.0), 1.0);
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, None, false, 1.25), 1.25);
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, None, false, 1.5), 1.5);
+
+    // Non-positive or non-finite Xft.dpi values are ignored just like absent Xft.dpi.
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, Some(0.0), false, 1.25), 1.25);
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, Some(-96.0), false, 1.25), 1.25);
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, Some(f64::NAN), false, 1.25), 1.25);
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, Some(f64::INFINITY), false, 1.25), 1.25);
+
+    // When WINIT_X11_SCALE_FACTOR overrides Xft.dpi, winit ignores Xft/DPI, so OS text scale stays.
+    assert!(!winit_x11_scale_override(None));
+    assert!(!winit_x11_scale_override(Some("")));
+    assert!(winit_x11_scale_override(Some("randr")));
+    assert!(winit_x11_scale_override(Some("1.0")));
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, Some(120.0), true, 1.25), 1.25);
+    assert_eq!(resolve_linux_scale(LinuxDisplay::X11, Some(144.0), true, 1.5), 1.5);
+}
+
+#[test]
+fn linux_wayland_preserves_text_scaling_factor_even_when_xwayland_has_xft_dpi() {
+    assert_eq!(resolve_linux_scale(LinuxDisplay::Wayland, None, false, 1.0), 1.0);
+    assert_eq!(resolve_linux_scale(LinuxDisplay::Wayland, None, false, 1.25), 1.25);
+    assert_eq!(resolve_linux_scale(LinuxDisplay::Wayland, None, false, 1.5), 1.5);
+    // On GNOME Wayland, XWayland still exports Xft.dpi, but native Wayland windows ignore it.
+    assert_eq!(resolve_linux_scale(LinuxDisplay::Wayland, Some(120.0), false, 1.25), 1.25);
+    assert_eq!(resolve_linux_scale(LinuxDisplay::Wayland, Some(144.0), false, 1.5), 1.5);
+    // Headless / pre-event-loop preserves sanitized OS scale.
+    assert_eq!(resolve_linux_scale(LinuxDisplay::Unknown, None, false, 1.25), 1.25);
+}
+
+#[test]
+fn linux_display_state_tracks_wayland_x11_xft_dpi_and_live_refresh() {
+    // Native Wayland: never probes X11, preserves 1.25 and 1.5 on both current() and cached().
+    let wayland = LinuxDisplayState::new();
+    wayland.set_display(true, false, false, || panic!("Wayland must not probe X11 Xft.dpi"));
+    assert_eq!(wayland.display(), LinuxDisplay::Wayland);
+    assert_eq!(wayland.resolve_current(false, false, || panic!("no X11 probe"), || 1.25), 1.25);
+    assert_eq!(wayland.resolve_cached(false, || 1.5), 1.5);
+
+    // X11 with Xft.dpi (GNOME X11 / XWayland): suppresses 1.25 and 1.5 to 1.0 with zero I/O on cached().
+    let x11_xft = LinuxDisplayState::new();
+    let probes = Cell::new(0usize);
+    x11_xft.set_display(false, false, false, || {
+        probes.set(probes.get() + 1);
+        Some(120.0)
+    });
+    assert_eq!(x11_xft.display(), LinuxDisplay::X11);
+    assert_eq!(probes.get(), 1);
+    assert_eq!(x11_xft.resolve_current(false, false, || panic!("already cached"), || 1.25), 1.0);
+    assert_eq!(x11_xft.resolve_cached(false, || panic!("suppressed on X11 with Xft.dpi")), 1.0);
+
+    // X11 without Xft.dpi: preserves non-GNOME 1.0 and explicit 1.25 until Xft.dpi appears on refresh.
+    let x11_plain = LinuxDisplayState::new();
+    x11_plain.set_display(false, false, false, || None);
+    assert_eq!(x11_plain.resolve_current(false, false, || panic!("cached absent"), || 1.0), 1.0);
+    assert_eq!(x11_plain.resolve_cached(false, || 1.25), 1.25);
+    x11_plain.refresh_x11_dpi(false, || Some(144.0));
+    assert_eq!(x11_plain.resolve_cached(false, || 1.5), 1.0);
+
+    // X11 with WINIT_X11_SCALE_FACTOR override: skips Xft.dpi probe and preserves OS text scale.
+    let x11_override = LinuxDisplayState::new();
+    x11_override.set_display(false, false, true, || panic!("override bypasses Xft.dpi"));
+    assert_eq!(x11_override.resolve_current(false, true, || panic!("override"), || 1.25), 1.25);
+    assert_eq!(x11_override.resolve_cached(false, || 1.5), 1.5);
+
+    // left_to_app returns 1.0 without probing X11 or OS text scale.
+    let left_to_app = LinuxDisplayState::new();
+    left_to_app.set_display(false, true, false, || panic!("left_to_app must not probe X11"));
+    assert_eq!(left_to_app.resolve_current(true, false, || panic!("no probe"), || panic!("no OS read")), 1.0);
+    assert_eq!(left_to_app.resolve_cached(true, || panic!("no OS read")), 1.0);
+}
+
+#[test]
+fn text_scale_presets_and_test_overrides_take_precedence_on_x11_and_wayland() {
+    // RUNE_TEXT_SCALE still takes effect on X11 even when Xft.dpi suppresses OS text-scaling-factor.
+    let x11_preset = resolve_with_overrides(
+        None,
+        parse_env("1.5"),
+        || resolve_linux_scale(LinuxDisplay::X11, Some(120.0), false, 1.25),
+    );
+    assert_eq!(x11_preset, 1.5);
+
+    // Test override beats both RUNE_TEXT_SCALE and OS / X11 resolution.
+    let x11_test_override = resolve_with_overrides(
+        Some(1.75),
+        parse_env("1.5"),
+        || resolve_linux_scale(LinuxDisplay::X11, Some(120.0), false, 1.25),
+    );
+    assert_eq!(x11_test_override, 1.75);
+
+    // Without overrides, Wayland keeps OS scale and X11 with Xft.dpi returns 1.0.
+    let wayland_os = resolve_with_overrides(
+        None,
+        None,
+        || resolve_linux_scale(LinuxDisplay::Wayland, Some(120.0), false, 1.25),
+    );
+    assert_eq!(wayland_os, 1.25);
+
+    let x11_os = resolve_with_overrides(
+        None,
+        None,
+        || resolve_linux_scale(LinuxDisplay::X11, Some(120.0), false, 1.25),
+    );
+    assert_eq!(x11_os, 1.0);
+}

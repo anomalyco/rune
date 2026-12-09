@@ -602,6 +602,19 @@ pub(super) fn plan_batches(
     out
 }
 
+/// Exact geometry and batch-tile signature of one record encoded into `Pyramid::up[0]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CachedRecord {
+    pub at: u32,
+    pub levels: u8,
+    pub batched: bool,
+    pub share_bits: u32,
+    pub region_bits: [u32; 4],
+    pub origin_bits: [u32; 2],
+    pub tile_origin: [u32; 2],
+    pub tile_size: [u32; 2],
+}
+
 /// Number of pyramid render passes (`down` + `up`) required for a batch whose deepest member
 /// uses `max_levels` (`levels + 1` down passes and `levels` up passes).
 #[cfg(test)]

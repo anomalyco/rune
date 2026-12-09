@@ -1,0 +1,1 @@
+- Spatially cull instances per dirty tile when rendering tiled `El::cache` layers, using conservative `Instance::damage_quad_bounds()` plus safety padding to skip disjoint instances across tile passes while keeping output bit-identical across tile seams. Fixes #5086

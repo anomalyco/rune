@@ -170,8 +170,11 @@ impl RuntimeCore {
         if !self.within_tracked() { return; }
         let touch = self.pointer.is_touch_input();
         let top = (!touch).then(|| self.pos_top()).flatten();
+        let had_none = self.pointer.hover_within.is_empty() && self.pointer.hover_delays.is_empty();
+        if had_none && top.is_none() { return; }
         let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
         self.within_next(top, &mut within);
+        if had_none && within.inside.is_empty() { self.pointer.hover_hold.within = within; return; }
         let captured = self.hover_captured_path();
         let hovered = (!touch && !self.pointer.left()).then_some(self.pointer.pos).flatten().filter(|_| self.pointer.hover_may_hold()).and_then(|(x, y)| self.hover_target(top, x, y)).filter(|&i| self.capture_allows_hovered(i, captured));
         let held = self.decide_hold(hovered, Some(&within), None, top);
@@ -206,13 +209,11 @@ impl RuntimeCore {
     }
 
     /// Whether `hover_within` can change: an element tracks `on_hover_change` or waits on a delay.
+    #[inline]
     fn within_tracked(&self) -> bool {
         !self.pointer.hover_within.is_empty()
             || !self.pointer.hover_delays.is_empty()
-            || (self.tree.has_hover_change
-                && self.any_live_hit_id(|id| {
-                    self.tree.node_index.get(&id).is_some_and(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_hover_change.is_some()))
-                }))
+            || self.tree.has_hover_change
     }
 
     /// Fills `w` with what `hover_within` would become, once `within_tracked`. `top`: the
@@ -222,20 +223,34 @@ impl RuntimeCore {
         w.entering.clear();
         let captured = self.hover_captured_path();
         let has = |inside: &[usize], path: &str| inside.iter().any(|&j| self.tree.nodes[j].path == path);
-        if let Some(top) = top {
-            self.for_each_live_hit_id(|id| {
-                if let Some((i, n)) = self.tree.node_index.get(&id).map(|&i| (i, &self.tree.nodes[i]))
+        if self.tree.has_hover_change && let Some(top) = top {
+            let mut cur = Some(top);
+            while let Some(i) = cur {
+                let n = &self.tree.nodes[i];
+                if n.handlers.get().is_some_and(|h| h.on_hover_change.is_some())
                     && self.allowed(i)
-                    && n.handlers.get().is_some_and(|h| h.on_hover_change.is_some())
-                    && self.node_holds(i, top)
-                    && !has(&w.inside, &n.path)
+                    && self.tree.node_index.get(&n.id) == Some(&i)
                 {
-                    let already = self.pointer.hover_within.iter().any(|p| p == &n.path);
-                    if !self.capture_allows_within(i, captured, already) { return; }
-                    if !already { w.entering.push(i); }
                     w.inside.push(i);
                 }
-            });
+                cur = n.parent();
+            }
+            if !w.inside.is_empty() {
+                w.inside.reverse();
+                self.retain_live_hit_nodes(&mut w.inside);
+                let mut write = 0;
+                for read in 0..w.inside.len() {
+                    let i = w.inside[read];
+                    let path = self.tree.nodes[i].path.as_str();
+                    if has(&w.inside[..write], path) { continue; }
+                    let already = self.pointer.hover_within.iter().any(|p| p == path);
+                    if !self.capture_allows_within(i, captured, already) { continue; }
+                    if !already { w.entering.push(i); }
+                    w.inside[write] = i;
+                    write += 1;
+                }
+                w.inside.truncate(write);
+            }
         }
         // A held press stays inside what holds it until it releases, unless that element opted
         // into tracking bounds (`El::hover_tracks_bounds`) or is a pure `press_on_down` trigger.

@@ -491,19 +491,20 @@ pub(super) fn update_with_revision(
         // fields' drawn-line containers update, with zero work proportional to tree size.
         let scrolled_only = !tree.full && !tree.held
             && tree.stamp.as_ref().is_some_and(|s| Stamp { scrolls: stamp.scrolls, text_fills: stamp.text_fills, ..s.clone() } == stamp);
-        // Pure focus move without inputs, descendant-targeted truncation tooltips, live geometry
-        // bindings, or queued announcements: return the new focus id and skip the full walk.
+        // Pure focus move when no watched input, descendant-targeted truncation tooltip, live
+        // geometry binding, or queued announcement changed: return the new focus id and skip
+        // the full walk.
         let focus_only = !scrolled_only
             && !tree.full
             && !tree.held
             && !stamp.animating
-            && tree.cache.allows_focus_only()
             && tree.cache.matches_nodes_gen(view.nodes_gen())
             && !view.announcement().has_queued()
             && tree.stamp.as_ref().is_some_and(|s| !s.animating && Stamp { focus: stamp.focus, ..s.clone() } == stamp)
             && view.link_focus().is_none_or(|k| {
                 view.focused_index().is_some_and(|i| tree.sent.contains_key(&link_id(view.nodes()[i].id, k).0))
-            });
+            })
+            && tree.cache.allows_focus_only(view);
         (scrolled_only, focus_only)
     };
     let result = if scrolled_only {
@@ -511,9 +512,13 @@ pub(super) fn update_with_revision(
         if let Some(tree) = host.a11y_mut() { tree.last_stats = cache::A11yWalkStats::default(); }
         scroll::scrolled(host, stamp)?
     } else if focus_only {
-        let focus = focus_now(host.view());
+        let (focus, focused_idx) = {
+            let view = host.view();
+            (focus_now(view), view.focused_index())
+        };
         let revision = host.next_semantic_revision();
         let tree = host.a11y_mut()?;
+        tree.cache.note_focus_only(focused_idx);
         tree.stamp = Some(stamp);
         tree.changes = Changes::default();
         tree.revision = revision;
