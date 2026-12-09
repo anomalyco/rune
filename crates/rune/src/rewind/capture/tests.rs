@@ -560,3 +560,120 @@ fn derived_interval_drain_records_truncation_and_preserves_observed_frame_index(
         BadFrameReason::FrameIntervalSpike { .. }
     ));
 }
+
+#[test]
+fn runecap_scrubs_timeline_name_on_secure_transition_and_stale_clip() {
+    struct ToggleState {
+        secure: bool,
+        rewind: Rewind,
+    }
+    fn toggle_view(s: &ToggleState, _: &mut Cx<ToggleState>) -> El {
+        let mut traced = crate::text("TOP_SECRET_VALUE")
+            .key("toggle-pw-key")
+            .trace_name("toggle_pw_trace")
+            .size(120.0, 24.0);
+        let mut allowlisted = crate::text("TOP_SECRET_ALLOWLISTED")
+            .key("allowlisted-pw-key")
+            .size(120.0, 24.0);
+        if s.secure {
+            traced = traced.secure();
+            allowlisted = allowlisted.secure();
+        }
+        crate::col()
+            .trace_name("public_root")
+            .size(320.0, 200.0)
+            .child(traced)
+            .child(allowlisted)
+    }
+
+    let state = ToggleState {
+        secure: false,
+        rewind: Rewind::new(),
+    };
+    let mut rt = Runtime::new(state, toggle_view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    rt.frame(1.0 / 60.0);
+
+    // Snapshot while both elements are still non-secure (simulates a paused/stale Clip).
+    let stale_clip = rt.state.rewind.snapshot_clip();
+    assert!(stale_clip.names.iter().any(|n| n == "toggle_pw_trace"));
+    assert!(stale_clip.names.iter().any(|n| n == "allowlisted-pw-key"));
+
+    // Transition both elements to secure on the same keyed NodeIds and record a frame.
+    rt.update(|s, tx| {
+        s.secure = true;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let allow_opts = CaptureOptions {
+        privacy: PrivacyPolicy::Allowlist {
+            keys: vec!["allowlisted-pw-key".into()],
+        },
+        ..Default::default()
+    };
+
+    let sem_only = prepare_runecap_core(
+        rt.core(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        2,
+        &allow_opts,
+    );
+    let base_omitted = sem_only.privacy.omitted.unmarked_keys;
+    assert!(base_omitted >= 2);
+
+    // 1. Live capture: scrubbed Tape leaves no trace of either name under Strict or Allowlist,
+    // without double-counting already-scrubbed empty names during timeline assembly.
+    for opts in [&CaptureOptions::default(), &allow_opts] {
+        let (cap, bytes) = freeze_from_runtime(&rt, None, 2, opts).expect("live freeze");
+        let raw = String::from_utf8_lossy(&bytes);
+        for forbidden in [
+            "toggle_pw_trace",
+            "toggle-pw-key",
+            "allowlisted-pw-key",
+            "TOP_SECRET_VALUE",
+            "TOP_SECRET_ALLOWLISTED",
+        ] {
+            assert!(
+                !raw.contains(forbidden),
+                "live .runecap leaked {forbidden:?}"
+            );
+        }
+        assert!(raw.contains("public_root"));
+        assert_eq!(cap.privacy.omitted.unmarked_keys, base_omitted + 2);
+    }
+
+    // 2. Stale/paused Clip defense-in-depth: prepare_runecap_core still suppresses names of
+    // currently secure nodes even when the Clip retained them from an earlier non-secure frame.
+    let mut stale_cap = prepare_runecap_core(
+        rt.core(),
+        Some(&stale_clip),
+        None,
+        None,
+        None,
+        None,
+        2,
+        &allow_opts,
+    );
+    let stale_bytes = encode_runecap(&mut stale_cap, allow_opts.max_bytes).expect("encode stale");
+    let stale_raw = String::from_utf8_lossy(&stale_bytes);
+    for forbidden in ["toggle_pw_trace", "toggle-pw-key", "allowlisted-pw-key"] {
+        assert!(
+            !stale_raw.contains(forbidden),
+            "stale-clip .runecap leaked {forbidden:?}"
+        );
+    }
+    assert!(stale_raw.contains("public_root"));
+    let named: Vec<&str> = stale_cap
+        .timeline_elements
+        .iter()
+        .filter_map(|e| e.static_name.as_deref())
+        .collect();
+    assert_eq!(named, vec!["public_root"]);
+    assert_eq!(stale_cap.privacy.omitted.unmarked_keys, base_omitted + 2);
+}

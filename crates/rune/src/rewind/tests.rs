@@ -270,3 +270,159 @@ fn opening_over_an_open_scrubber_resumes_the_recorder_it_froze() {
     scrub.close();
     assert!(!first.is_paused());
 }
+
+#[test]
+fn tape_scrubs_interned_name_when_node_transitions_to_secure() {
+    let q = tape::quantize([10.0, 20.0, 100.0, 24.0], 1.0);
+    let mut t = tape::Tape::new(60.0, 1 << 20);
+
+    // Frame 1: intern static, dynamic, and empty-static non-secure nodes.
+    t.begin(0.0, (400.0, 300.0));
+    t.sample_tagged(1, q, false, Some("password_input"), || unreachable!());
+    t.sample_tagged(2, q, false, None, || "secret-dynamic-key".to_owned());
+    t.sample_tagged(3, q, false, Some(""), || unreachable!());
+    t.sample_tagged(4, q, false, Some("stays_public"), || unreachable!());
+    t.end();
+
+    assert_eq!(t.names[0], "password_input");
+    assert!(t.static_names[0]);
+    assert_eq!(t.names[1], "secret-dynamic-key");
+    assert!(!t.static_names[1]);
+    assert_eq!(t.names[2], "");
+    assert!(t.static_names[2]);
+    assert_eq!(t.omitted_dynamic_names, 0);
+
+    // Frame 2: nodes 1, 2, and 3 transition to secure (unchanged q emits no delta words).
+    let bytes_before = t.bytes();
+    t.begin(1.0 / 60.0, (400.0, 300.0));
+    t.sample_tagged(1, q, true, Some("password_input"), || panic!("must not evaluate dynamic_name"));
+    t.sample_tagged(2, q, true, None, || panic!("must not evaluate dynamic_name"));
+    t.sample_tagged(3, q, true, Some(""), || panic!("must not evaluate dynamic_name"));
+    t.sample_tagged(4, q, false, Some("stays_public"), || unreachable!());
+
+    let expected_dropped = "password_input".len() + "secret-dynamic-key".len();
+    assert_eq!(t.bytes(), bytes_before - expected_dropped);
+    assert_eq!(t.names[0], "");
+    assert_eq!(t.names[0].capacity(), 0);
+    assert!(!t.static_names[0]);
+    assert_eq!(t.names[1], "");
+    assert_eq!(t.names[1].capacity(), 0);
+    assert!(!t.static_names[1]);
+    assert_eq!(t.names[2], "");
+    assert!(!t.static_names[2]);
+    assert_eq!(t.names[3], "stays_public");
+    assert!(t.static_names[3]);
+    // Only the two non-empty cleared names increment omitted_dynamic_names.
+    assert_eq!(t.omitted_dynamic_names, 2);
+    t.end();
+
+    // Frame 3: staying secure does not double-count omitted_dynamic_names or underflow name_bytes.
+    let bytes_f3 = t.bytes();
+    t.begin(2.0 / 60.0, (400.0, 300.0));
+    t.sample_tagged(1, q, true, Some("password_input"), || panic!("must not evaluate dynamic_name"));
+    t.sample_tagged(2, q, true, None, || panic!("must not evaluate dynamic_name"));
+    assert_eq!(t.bytes(), bytes_f3);
+    assert_eq!(t.omitted_dynamic_names, 2);
+    t.end();
+
+    // Frame 4: transitioning back to non-secure keeps the interned slot anonymous.
+    t.begin(3.0 / 60.0, (400.0, 300.0));
+    t.sample_tagged(1, q, false, Some("password_input"), || panic!("must not evaluate dynamic_name"));
+    assert_eq!(t.names[0], "");
+    assert!(!t.static_names[0]);
+    assert_eq!(t.omitted_dynamic_names, 2);
+    // Same-frame transition from non-secure to secure still scrubs despite duplicate serial.
+    t.sample_tagged(5, q, false, Some("same_frame_secret"), || unreachable!());
+    assert_eq!(t.names[4], "same_frame_secret");
+    t.sample_tagged(5, q, true, Some("same_frame_secret"), || panic!("must not evaluate dynamic_name"));
+    assert_eq!(t.names[4], "");
+    assert!(!t.static_names[4]);
+    assert_eq!(t.omitted_dynamic_names, 3);
+    t.end();
+
+    // Direct scrub_node_name clears unseen nodes and ignores unknown IDs.
+    let bytes_before_direct = t.bytes();
+    t.scrub_node_name(4);
+    t.scrub_node_name(999);
+    assert_eq!(t.names[3], "");
+    assert!(!t.static_names[3]);
+    assert_eq!(t.bytes(), bytes_before_direct - "stays_public".len());
+    assert_eq!(t.omitted_dynamic_names, 4);
+}
+
+#[test]
+fn tape_secure_transition_does_not_double_count_privacy_safe_anonymous_node() {
+    let q = tape::quantize([0.0, 0.0, 50.0, 20.0], 1.0);
+    let mut t = tape::Tape::new(60.0, 1 << 20);
+    t.privacy_safe = true;
+
+    t.begin(0.0, (200.0, 200.0));
+    t.sample_tagged(10, q, false, None, || panic!("privacy_safe must not call dynamic_name"));
+    t.end();
+    assert_eq!(t.names[0], "");
+    assert_eq!(t.omitted_dynamic_names, 1);
+
+    t.begin(1.0 / 60.0, (200.0, 200.0));
+    t.sample_tagged(10, q, true, None, || panic!("secure must not call dynamic_name"));
+    t.end();
+    assert_eq!(t.names[0], "");
+    assert!(!t.static_names[0]);
+    assert_eq!(t.omitted_dynamic_names, 1);
+}
+
+#[test]
+fn runtime_rewind_scrubs_name_when_element_toggles_secure() {
+    struct ToggleState {
+        secure: bool,
+        rewind: Rewind,
+    }
+    fn toggle_view(s: &ToggleState, _: &mut Cx<ToggleState>) -> El {
+        let mut traced = crate::text("token")
+            .key("toggle-traced-key")
+            .trace_name("toggle_secret_trace")
+            .size(100.0, 20.0);
+        let mut keyed = crate::text("token")
+            .key("toggle-dynamic-secret-key")
+            .size(100.0, 20.0);
+        if s.secure {
+            traced = traced.secure();
+            keyed = keyed.secure();
+        }
+        crate::col()
+            .size(300.0, 200.0)
+            .child(traced)
+            .child(keyed)
+    }
+
+    let state = ToggleState { secure: false, rewind: Rewind::new() };
+    let mut rt = Runtime::new(state, toggle_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    rt.frame(1.0 / 60.0);
+
+    let before = rt.state.rewind.snapshot_clip();
+    let traced_id = (0..before.names.len() as u32)
+        .find(|&id| before.name(id) == "toggle_secret_trace")
+        .expect("static trace_name interned while non-secure");
+    let keyed_id = (0..before.names.len() as u32)
+        .find(|&id| before.name(id) == "toggle-dynamic-secret-key")
+        .expect("dynamic key interned while non-secure");
+    let traced_node = before.node_id(traced_id);
+    let keyed_node = before.node_id(keyed_id);
+    assert!(before.is_static_name(traced_id));
+
+    rt.update(|s, tx| {
+        s.secure = true;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let after = rt.state.rewind.freeze();
+    assert_eq!(after.node_id(traced_id), traced_node);
+    assert_eq!(after.node_id(keyed_id), keyed_node);
+    assert_eq!(after.name(traced_id), "");
+    assert!(!after.is_static_name(traced_id));
+    assert_eq!(after.name(keyed_id), "");
+    assert!(!after.is_static_name(keyed_id));
+    assert!(after.names.iter().all(|n| !n.contains("toggle_secret_trace") && !n.contains("toggle-dynamic-secret-key")));
+}
