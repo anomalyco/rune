@@ -34,15 +34,56 @@ pub(super) const fn format_for(surface_format: wgpu::TextureFormat, srgb_blend: 
         _ => F::Rgba16Float,
     }
 }
-/// Default offscreen texture budget for [`El::cache`](crate::El::cache) subtrees (32 MiB).
+/// Reference pixel stride (`Rgba16Float`, 8 B/px) for [`DEFAULT_CACHE_BUDGET`] and [`SPARE_BYTES`].
+const BUDGET_REF_BPP: u64 = 8;
+/// Default offscreen texture budget for [`El::cache`](crate::El::cache) subtrees at 8 B/px (32 MiB);
+/// SDR 4 B/px formats scale to 16 MiB via [`default_cache_budget_for_bpp`] for identical pixel capacity.
 pub const DEFAULT_CACHE_BUDGET: u64 = 32 * 1024 * 1024;
-/// What spare layer targets may hold (`Layers::spare`): capped at `SPARE_BYTES` and `MAX_SPARE_TARGETS`.
+/// Spare layer target pool ceiling at 8 B/px (`Layers::spare`, 16 MiB); SDR 4 B/px formats scale to
+/// 8 MiB via [`spare_bytes_for_bpp`], alongside `MAX_SPARE_TARGETS`.
 const SPARE_BYTES: u64 = 16 * 1024 * 1024;
 /// Target count caps preserving pre-4B/px descriptor ceilings (D3D12 `MAX_VIEWS = 16,384`).
 const MAX_RETAINED_TARGETS: usize = 1024;
 const MAX_SPARE_TARGETS: usize = 512;
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.
 pub(crate) const MAX_CACHE_DIM: u32 = 4096;
+
+/// Scales [`DEFAULT_CACHE_BUDGET`] proportionally to `bpp` (16 MiB at 4 B/px SDR, 32 MiB at 8 B/px HDR).
+#[inline]
+pub(super) const fn default_cache_budget_for_bpp(bpp: u64) -> u64 {
+    (DEFAULT_CACHE_BUDGET / BUDGET_REF_BPP).saturating_mul(bpp)
+}
+
+/// Scales [`SPARE_BYTES`] proportionally to `bpp` (8 MiB at 4 B/px SDR, 16 MiB at 8 B/px HDR).
+#[inline]
+pub(super) const fn spare_bytes_for_bpp(bpp: u64) -> u64 {
+    (SPARE_BYTES / BUDGET_REF_BPP).saturating_mul(bpp)
+}
+
+/// Whether `Layers::cache_budget` tracks the format-scaled default or a caller override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BudgetSync {
+    /// Tracks `default_cache_budget_for_bpp(bpp)`; stores the last default written to `cache_budget`.
+    Default(u64),
+    /// Caller set an explicit byte budget; preserve it across SDR <-> HDR format switches.
+    Explicit,
+}
+
+/// Pure transition syncing `cache_budget` with the active layer format's `bpp`.
+pub(super) fn step_budget_sync(state: &mut BudgetSync, observed_budget: u64, bpp: u64) -> Option<u64> {
+    match *state {
+        BudgetSync::Default(applied) if observed_budget != applied => {
+            *state = BudgetSync::Explicit;
+            None
+        }
+        BudgetSync::Default(_) => {
+            let next = default_cache_budget_for_bpp(bpp);
+            *state = BudgetSync::Default(next);
+            Some(next)
+        }
+        BudgetSync::Explicit => None,
+    }
+}
 
 #[cfg(test)]
 #[path = "layers/plan_frame_tests.rs"]
@@ -96,6 +137,7 @@ pub(super) struct Layers {
     /// it in a later one.
     bindings: u64,
     cache_budget: u64,
+    budget_sync: BudgetSync,
     frame_stamp: u64,
     /// Set by `prepare_layers` when any isolated layer has `Disposition::Render { cache: Some(_), .. }`
     /// and cleared once `encode_layers_timed` populates it.
@@ -202,6 +244,7 @@ impl Default for Layers {
             allocations: 0,
             bindings: 0,
             cache_budget: DEFAULT_CACHE_BUDGET,
+            budget_sync: BudgetSync::Default(DEFAULT_CACHE_BUDGET),
             frame_stamp: 0,
             cache_render_pending: std::sync::atomic::AtomicBool::new(false),
             explicit_formats: Vec::new(),
@@ -415,8 +458,15 @@ impl Renderer {
         }
         hide_unclosed(&mut self.layers.plan, &mut self.layers.stack, instances.len());
         let isolate = self.check_layer_features(device);
+        let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
+        if let Some(next) = step_budget_sync(&mut self.layers.budget_sync, self.layers.cache_budget, bpp) {
+            self.layers.cache_budget = next;
+        }
+        let spare_cap = spare_bytes_for_bpp(bpp);
         while self.layers.targets.len() > self.layers.plan.len() {
-            if let Some(t) = self.layers.targets.pop().flatten() { self.layers.park(t); }
+            if let Some(t) = self.layers.targets.pop().flatten() {
+                self.layers.park(t, spare_cap);
+            }
         }
         self.layers.targets.resize_with(self.layers.plan.len(), || None);
         if !self.layers.plan.is_empty() || !self.layers.retained.is_empty() {
@@ -430,7 +480,6 @@ impl Renderer {
         } else {
             // One disposition per layer, and every change to the target pools it needs, decided on
             // the pools as they are: `commit` then carries the moves out and `paint_layers` draws them.
-            let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
             let layers = &mut self.layers;
             let pools = Pools { slots: &layers.targets, retained: &layers.retained, spare: &layers.spare, bpp };
             layers.planner.decide(&layers.plan, &pools, layers.cache_budget, isolate, max_dim, self.max_texture_dim);
