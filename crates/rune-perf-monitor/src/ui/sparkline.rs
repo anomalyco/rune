@@ -90,6 +90,14 @@ pub(crate) fn build_memory_spark(
     mini: bool,
     is_windows: bool,
 ) -> Shape {
+    if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0) {
+        return Shape::new();
+    }
+    let sc = if scale.is_finite() && scale > 0.0 {
+        scale.max(0.25)
+    } else {
+        1.0
+    };
     let samples = &snap.process.samples;
     let Some(latest) = samples.last() else {
         return Shape::new();
@@ -104,7 +112,11 @@ pub(crate) fn build_memory_spark(
     let (mut t_min, mut t_max) = (f64::INFINITY, f64::NEG_INFINITY);
 
     for (i, s) in samples.iter().enumerate() {
-        let at = if s.at_ms.is_finite() { s.at_ms } else { (i as f64) * 1_000.0 };
+        let at = if s.at_ms.is_finite() {
+            s.at_ms
+        } else {
+            (i as f64) * 1_000.0
+        };
         t_min = t_min.min(at);
         t_max = t_max.max(at);
         let (raw_v, raw_pk) = match (use_fp, use_pws) {
@@ -131,20 +143,28 @@ pub(crate) fn build_memory_spark(
         return Shape::new();
     }
 
-    let px = 1.0 / scale;
-    let pad_x = (if mini { 2.0f32 } else { 4.0f32 }).min(((w - 1.0) * 0.5).max(0.0));
-    let pad_top = (if mini { 2.5f32 } else { 5.0f32 }).min(((h - 1.0) * 0.5).max(0.0));
-    let pad_bot = (if mini { 2.0f32 } else { 3.0f32 }).min((h - 1.0 - pad_top).max(0.0));
+    let px = 1.0 / sc;
+    let pad_x = ((w - 1.0) * 0.5).clamp(0.0, if mini { 2.0 } else { 4.0 });
+    let pad_top = ((h - 1.0) * 0.5).clamp(0.0, if mini { 2.5 } else { 5.0 });
+    let pad_bot = (h - 1.0 - pad_top).clamp(0.0, if mini { 2.0 } else { 3.0 });
     let (plot_w, plot_h) = ((w - pad_x * 2.0).max(1.0), (h - pad_top - pad_bot).max(1.0));
     let (x_max, y_bot) = ((pad_x + plot_w).min(w), (pad_top + plot_h).min(h));
 
     let span = (hi - lo).max(hi * 0.08).max(1.0);
     let (min_v, max_v) = ((lo - span * 0.08).max(0.0), hi + span * 0.08);
-    let inv_v = f64::from(plot_h) / (max_v - min_v).max(1.0);
+    let range = max_v - min_v;
+    if !range.is_finite() || range <= 0.0 {
+        return Shape::new();
+    }
+    let inv_v = f64::from(plot_h) / range.max(1.0);
     let t_span = if t_max > t_min { t_max - t_min } else { 0.0 };
     let inv_count = 1.0 / (samples.len().saturating_sub(1).max(1) as f64);
     let x_of = |i: usize, at: f64| {
-        let f = if t_span > 0.0 { (at - t_min) / t_span } else { (i as f64) * inv_count };
+        let f = if t_span > 0.0 {
+            (at - t_min) / t_span
+        } else {
+            (i as f64) * inv_count
+        };
         (pad_x + (f as f32) * plot_w).clamp(pad_x, x_max)
     };
     let y_of = |v: f64| (pad_top + plot_h - ((v - min_v) * inv_v) as f32).clamp(0.0, y_bot);
@@ -190,13 +210,19 @@ pub(crate) fn build_memory_spark(
         let grad = ShapeGradient::linear(
             [0.0, pad_top],
             [0.0, y_bot],
-            [(0.0, theme.mem_line.alpha(theme.ram_grad_top)), (1.0, theme.mem_line.alpha(0.0))],
+            [
+                (0.0, theme.mem_line.alpha(theme.ram_grad_top)),
+                (1.0, theme.mem_line.alpha(0.0)),
+            ],
         );
         shape = shape.fill_gradient(poly, grad);
     }
 
     if !mini
-        && let Some(rest_at) = snap.process.last_rest_reclaim_at_ms.filter(|v| v.is_finite())
+        && let Some(rest_at) = snap
+            .process
+            .last_rest_reclaim_at_ms
+            .filter(|v| v.is_finite())
         && t_span > 0.0
         && rest_at >= t_min
         && rest_at <= t_max
@@ -212,7 +238,10 @@ pub(crate) fn build_memory_spark(
     }
 
     if !mini && heap.len() >= 2 {
-        let heap_pts: Vec<[f32; 2]> = heap.iter().map(|&(i, at, v)| [x_of(i, at), y_of(v)]).collect();
+        let heap_pts: Vec<[f32; 2]> = heap
+            .iter()
+            .map(|&(i, at, v)| [x_of(i, at), y_of(v)])
+            .collect();
         shape = push_dashed_polyline(shape, &heap_pts, 0.9, [2.5, 2.5], theme.mem_heap);
     }
 
@@ -220,5 +249,9 @@ pub(crate) fn build_memory_spark(
         shape = shape.stroke(line_pts, if mini { 1.2 } else { 1.5 }, theme.mem_line);
     }
     let r = if mini { 1.6 } else { 2.6 };
-    shape.rounded_rect([last[0] - r, last[1] - r, r * 2.0, r * 2.0], r, theme.mem_line)
+    shape.rounded_rect(
+        [last[0] - r, last[1] - r, r * 2.0, r * 2.0],
+        r,
+        theme.mem_line,
+    )
 }

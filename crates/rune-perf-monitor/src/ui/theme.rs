@@ -95,6 +95,47 @@ pub struct PerfTheme {
     pub stages: [Color; 9],
 }
 
+impl std::hash::Hash for PerfTheme {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.dark.hash(state);
+        self.bg_base.hash(state);
+        self.surface_1.hash(state);
+        self.surface_hover.hash(state);
+        self.surface_press.hash(state);
+        self.border_base.hash(state);
+        self.border_weak.hash(state);
+        self.text_chrome.hash(state);
+        self.text_muted.hash(state);
+        self.text_faint.hash(state);
+        self.icon_weak.hash(state);
+        self.focus_ring.hash(state);
+        self.led_neutral.hash(state);
+        self.amber.hash(state);
+        self.chart_over.hash(state);
+        self.chart_budget.hash(state);
+        self.chart_alloc.hash(state);
+        self.bar_calm.hash(state);
+        self.bar_calm_top.hash(state);
+        self.vermilion.hash(state);
+        self.vermilion_top.hash(state);
+        self.p995.hash(state);
+        self.mem_line.hash(state);
+        self.mem_heap.hash(state);
+        self.mem_peak.hash(state);
+        self.mem_rest.hash(state);
+        self.ring_track.hash(state);
+        self.split_heap.hash(state);
+        self.split_other.hash(state);
+        let grad = if self.ram_grad_top == 0.0 {
+            0.0
+        } else {
+            self.ram_grad_top
+        };
+        grad.to_bits().hash(state);
+        self.stages.hash(state);
+    }
+}
+
 impl Default for PerfTheme {
     fn default() -> Self {
         Self::dark()
@@ -190,39 +231,69 @@ pub(crate) mod typo {
     use super::TextStyle;
 
     pub const SECTION_TITLE: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0).tracking(-0.02);
-    pub const KPI_HERO: TextStyle =
-        TextStyle::new(15.0, 500.0).lh(18.0).tracking(-0.04).features("'tnum' 1");
-    pub const KPI_TAPE: TextStyle =
-        TextStyle::new(13.0, 500.0).lh(16.0).tracking(-0.03).features("'tnum' 1");
-    pub const KPI_TAPE_V: TextStyle =
-        TextStyle::new(13.0, 500.0).lh(14.0).tracking(-0.04).features("'tnum' 1");
-    pub const RING_CENTER_LG: TextStyle =
-        TextStyle::new(14.0, 500.0).lh(16.0).tracking(-0.04).features("'tnum' 1");
-    pub const RING_CENTER_SM: TextStyle =
-        TextStyle::new(12.5, 500.0).lh(14.0).tracking(-0.04).features("'tnum' 1");
+    pub const KPI_HERO: TextStyle = TextStyle::new(15.0, 500.0)
+        .lh(18.0)
+        .tracking(-0.04)
+        .features("'tnum' 1");
+    pub const KPI_TAPE: TextStyle = TextStyle::new(13.0, 500.0)
+        .lh(16.0)
+        .tracking(-0.03)
+        .features("'tnum' 1");
+    pub const KPI_TAPE_V: TextStyle = TextStyle::new(13.0, 500.0)
+        .lh(14.0)
+        .tracking(-0.04)
+        .features("'tnum' 1");
+    pub const RING_CENTER_LG: TextStyle = TextStyle::new(14.0, 500.0)
+        .lh(16.0)
+        .tracking(-0.04)
+        .features("'tnum' 1");
+    pub const RING_CENTER_SM: TextStyle = TextStyle::new(12.5, 500.0)
+        .lh(14.0)
+        .tracking(-0.04)
+        .features("'tnum' 1");
     pub const ROW_LABEL: TextStyle = TextStyle::new(11.0, 400.0).lh(14.0).tracking(-0.02);
     pub const ROW_LABEL_MED: TextStyle = TextStyle::new(11.0, 500.0).lh(14.0).tracking(-0.02);
     pub const ROW_LABEL_NARROW: TextStyle = TextStyle::new(10.5, 400.0).lh(13.0).tracking(-0.02);
     pub const ROW_LABEL_NARROW_MED: TextStyle =
         TextStyle::new(10.5, 500.0).lh(13.0).tracking(-0.02);
-    pub const ROW_VALUE: TextStyle =
-        TextStyle::new(11.0, 500.0).lh(14.0).tracking(-0.03).features("'tnum' 1");
-    pub const ROW_VALUE_NARROW: TextStyle =
-        TextStyle::new(10.0, 500.0).lh(13.0).tracking(-0.03).features("'tnum' 1");
-    pub const META: TextStyle =
-        TextStyle::new(11.0, 400.0).lh(14.0).tracking(-0.02).features("'tnum' 1");
-    pub const META_MED: TextStyle =
-        TextStyle::new(11.0, 500.0).lh(14.0).tracking(-0.02).features("'tnum' 1");
-    pub const MICRO: TextStyle =
-        TextStyle::new(10.5, 400.0).lh(13.0).tracking(-0.01).features("'tnum' 1");
-    pub const MICRO_MED: TextStyle =
-        TextStyle::new(10.5, 500.0).lh(13.0).tracking(-0.01).features("'tnum' 1");
-    pub const AXIS: TextStyle =
-        TextStyle::new(9.5, 400.0).lh(11.0).tracking(-0.01).features("'tnum' 1");
-    pub const TINY: TextStyle =
-        TextStyle::new(9.0, 400.0).lh(10.5).tracking(-0.01).features("'tnum' 1");
-    pub const TINY_MED: TextStyle =
-        TextStyle::new(9.0, 500.0).lh(11.0).tracking(-0.01).features("'tnum' 1");
-    pub const MEM_TAPE_V: TextStyle =
-        TextStyle::new(10.0, 500.0).lh(12.0).tracking(-0.02).features("'tnum' 1");
+    pub const ROW_VALUE: TextStyle = TextStyle::new(11.0, 500.0)
+        .lh(14.0)
+        .tracking(-0.03)
+        .features("'tnum' 1");
+    pub const ROW_VALUE_NARROW: TextStyle = TextStyle::new(10.0, 500.0)
+        .lh(13.0)
+        .tracking(-0.03)
+        .features("'tnum' 1");
+    pub const META: TextStyle = TextStyle::new(11.0, 400.0)
+        .lh(14.0)
+        .tracking(-0.02)
+        .features("'tnum' 1");
+    pub const META_MED: TextStyle = TextStyle::new(11.0, 500.0)
+        .lh(14.0)
+        .tracking(-0.02)
+        .features("'tnum' 1");
+    pub const MICRO: TextStyle = TextStyle::new(10.5, 400.0)
+        .lh(13.0)
+        .tracking(-0.01)
+        .features("'tnum' 1");
+    pub const MICRO_MED: TextStyle = TextStyle::new(10.5, 500.0)
+        .lh(13.0)
+        .tracking(-0.01)
+        .features("'tnum' 1");
+    pub const AXIS: TextStyle = TextStyle::new(9.5, 400.0)
+        .lh(11.0)
+        .tracking(-0.01)
+        .features("'tnum' 1");
+    pub const TINY: TextStyle = TextStyle::new(9.0, 400.0)
+        .lh(10.5)
+        .tracking(-0.01)
+        .features("'tnum' 1");
+    pub const TINY_MED: TextStyle = TextStyle::new(9.0, 500.0)
+        .lh(11.0)
+        .tracking(-0.01)
+        .features("'tnum' 1");
+    pub const MEM_TAPE_V: TextStyle = TextStyle::new(10.0, 500.0)
+        .lh(12.0)
+        .tracking(-0.02)
+        .features("'tnum' 1");
 }

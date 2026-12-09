@@ -16,10 +16,10 @@ use std::time::Duration;
 use rune::tok::{self, type_};
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Tx, Waker, col, el, row, spacer, text};
 use rune_perf_monitor::ui::{
-    BinMetrics, CacheMetrics, FrameDetail, FramePoint, LatencyMetrics, MemoryPoint, PanelSnapshot,
-    PerfAction, PerfAttribution, PerfByteGauge, PerfLayout, PerfPanel, PerfPanelState,
-    PerfProcessFeed, PerfSpanEntry, PerfTheme, ProcessMetrics, ProcessStatus, StageBreakdown,
-    VerdictKind, WindowMetrics, format_summary_json, format_summary_text,
+    BinMetrics, CacheMetrics, FrameDetail, FramePoint, LatencyMetrics, MemoryPoint, PERF_WAKE_KEY,
+    PanelSnapshot, PerfAction, PerfAttribution, PerfByteGauge, PerfLayout, PerfPanel,
+    PerfPanelState, PerfProcessFeed, PerfSpanEntry, PerfTheme, ProcessMetrics, ProcessStatus,
+    StageBreakdown, VerdictKind, WindowMetrics, format_summary_json, format_summary_text,
 };
 use rune_perf_monitor::{Activity, CacheCounts, Capture, Control, Readiness};
 
@@ -28,9 +28,15 @@ thread_local! {
 }
 
 const DEMO_SPANS: &[PerfSpanEntry<'static>] = &[
-    PerfSpanEntry::new("scene.cull", 420).with_stage("view").with_share_pct(29.0),
-    PerfSpanEntry::new("physics.step", 610).with_stage("runtime").with_share_pct(42.0),
-    PerfSpanEntry::new("audio.mix", 185).with_stage("runtime").with_share_pct(13.0),
+    PerfSpanEntry::new("scene.cull", 420)
+        .with_stage("view")
+        .with_share_pct(29.0),
+    PerfSpanEntry::new("physics.step", 610)
+        .with_stage("runtime")
+        .with_share_pct(42.0),
+    PerfSpanEntry::new("audio.mix", 185)
+        .with_stage("runtime")
+        .with_share_pct(13.0),
 ];
 
 const DEMO_GAUGES: &[PerfByteGauge<'static>] = &[
@@ -42,6 +48,7 @@ const DEMO_GAUGES: &[PerfByteGauge<'static>] = &[
 struct DemoState {
     feed: PerfProcessFeed,
     perf: PerfPanelState,
+    pending_wake: Option<f64>,
     burst: bool,
     tick: u64,
     status_note: String,
@@ -54,19 +61,23 @@ impl DemoState {
         let mut perf = INIT_PANEL
             .with(|slot| slot.borrow_mut().take())
             .unwrap_or_else(|| PerfPanelState::default().with_layout(PerfLayout::BottomFull));
-        let _ = perf.show(&mut feed, rune::time::now(), 0.0);
+        let initial = perf.show(&mut feed, rune::time::now(), 0.0);
         Self {
             feed,
             perf,
+            pending_wake: initial.wake_at,
             burst: false,
             tick: 0,
-            status_note: "Panel open — zero JS/Psychoscript VM loaded.".to_owned(),
+            status_note: "Panel open — zero scripting VM loaded.".to_owned(),
             dark_override: None,
         }
     }
 
     fn attribution() -> PerfAttribution<'static> {
-        PerfAttribution { spans: DEMO_SPANS, gauges: DEMO_GAUGES }
+        PerfAttribution {
+            spans: DEMO_SPANS,
+            gauges: DEMO_GAUGES,
+        }
     }
 
     fn handle_perf_action(&mut self, action: PerfAction, _tx: &mut Tx) {
@@ -80,26 +91,33 @@ impl DemoState {
                     let summary =
                         format_summary_text(Some("Demo Monitor"), &snap, Self::attribution());
                     let first_line = summary.lines().nth(1).unwrap_or("summary ready");
-                    self.status_note = format!("Copied summary ({} B): {first_line}", summary.len());
+                    self.status_note =
+                        format!("Copied summary ({} B): {first_line}", summary.len());
                 }
                 PerfAction::ExportTrace => {
-                    let json = format_summary_json(Some("Demo Monitor"), &snap, Self::attribution());
+                    let json =
+                        format_summary_json(Some("Demo Monitor"), &snap, Self::attribution());
                     self.status_note = format!("Prepared JSON summary ({} bytes).", json.len());
                 }
                 _ => {}
             }
         } else if action == PerfAction::Close {
-            self.status_note =
-                format!("Panel hidden (active leases: {}).", self.feed.active_leases());
+            self.status_note = format!(
+                "Panel hidden (active leases: {}).",
+                self.feed.active_leases()
+            );
         } else if let PerfAction::SetLayout(layout) = action {
             self.status_note = format!("Layout: {}", layout.label());
         }
     }
 
     fn toggle_panel(&mut self, tx: &mut Tx) {
+        self.pending_wake = None;
         let next = !self.perf.is_visible();
-        let outcome = self.perf.set_visible(next, &mut self.feed, rune::time::now(), tx.clock());
-        let _ = outcome.apply_tx(tx);
+        let outcome = self
+            .perf
+            .set_visible(next, &mut self.feed, rune::time::now(), tx.clock());
+        outcome.apply_tx(tx);
         self.status_note = format!(
             "Panel {} (active leases: {}).",
             if next { "shown" } else { "hidden" },
@@ -120,7 +138,10 @@ fn demo_seeded_snapshot() -> Rc<PanelSnapshot> {
                 work_ms: Some(work),
                 input_to_frame_ms: (i % 9 == 0).then_some(2.1),
                 ui_alloc_bytes: Some(8_192 + ((i * 1_931) % 32_768)),
-                rolling_p995: Some(BinMetrics { lower_ms: 4.1, upper_exclusive_ms: Some(4.15) }),
+                rolling_p995: Some(BinMetrics {
+                    lower_ms: 4.1,
+                    upper_exclusive_ms: Some(4.15),
+                }),
             }
         })
         .collect();
@@ -143,7 +164,10 @@ fn demo_seeded_snapshot() -> Rc<PanelSnapshot> {
             work_ms: Some(7.4),
             input_to_frame_ms: Some(3.8),
             ui_alloc_bytes: Some(42_000),
-            rolling_p995: Some(BinMetrics { lower_ms: 4.1, upper_exclusive_ms: Some(4.15) }),
+            rolling_p995: Some(BinMetrics {
+                lower_ms: 4.1,
+                upper_exclusive_ms: Some(4.15),
+            }),
         },
         stages: Some(StageBreakdown {
             group_ms: [
@@ -185,10 +209,22 @@ fn demo_seeded_snapshot() -> Rc<PanelSnapshot> {
                 budget_ms: 5.0,
                 breaches: 2,
                 verdict: VerdictKind::Calm,
-                p50: Some(BinMetrics { lower_ms: 2.35, upper_exclusive_ms: Some(2.40) }),
-                p95: Some(BinMetrics { lower_ms: 3.45, upper_exclusive_ms: Some(3.50) }),
-                p99: Some(BinMetrics { lower_ms: 3.95, upper_exclusive_ms: Some(4.00) }),
-                p995: Some(BinMetrics { lower_ms: 4.10, upper_exclusive_ms: Some(4.15) }),
+                p50: Some(BinMetrics {
+                    lower_ms: 2.35,
+                    upper_exclusive_ms: Some(2.40),
+                }),
+                p95: Some(BinMetrics {
+                    lower_ms: 3.45,
+                    upper_exclusive_ms: Some(3.50),
+                }),
+                p99: Some(BinMetrics {
+                    lower_ms: 3.95,
+                    upper_exclusive_ms: Some(4.00),
+                }),
+                p995: Some(BinMetrics {
+                    lower_ms: 4.10,
+                    upper_exclusive_ms: Some(4.15),
+                }),
                 mean_ms: Some(2.85),
                 max_ms: Some(7.40),
             },
@@ -220,6 +256,7 @@ fn demo_seeded_snapshot() -> Rc<PanelSnapshot> {
 }
 
 fn setup_scene(s: &mut DemoState, layout: Option<PerfLayout>) {
+    s.pending_wake = None;
     match layout {
         Some(l) => {
             s.perf.set_layout(l);
@@ -269,40 +306,90 @@ fn view(s: &DemoState, cx: &mut Cx<DemoState>) -> El {
         .gap(6.0)
         .flex_wrap()
         .items_center()
-        .child(chip("btn-vis", if visible { "Hide panel" } else { "Show panel" }, visible, dark, |st, tx| {
-            st.toggle_panel(tx);
-        }))
-        .child(chip("btn-bt", "Bottom tape", visible && layout == PerfLayout::BottomTape, dark, |st, _| {
-            st.perf.set_layout(PerfLayout::BottomTape);
-        }))
-        .child(chip("btn-bf", "Bottom full", visible && layout == PerfLayout::BottomFull, dark, |st, _| {
-            st.perf.set_layout(PerfLayout::BottomFull);
-        }))
-        .child(chip("btn-rt", "Right tape", visible && layout == PerfLayout::RightTape, dark, |st, _| {
-            st.perf.set_layout(PerfLayout::RightTape);
-        }))
-        .child(chip("btn-rf", "Right full", visible && layout == PerfLayout::RightFull, dark, |st, _| {
-            st.perf.set_layout(PerfLayout::RightFull);
-        }))
+        .child(chip(
+            "btn-vis",
+            if visible { "Hide panel" } else { "Show panel" },
+            visible,
+            dark,
+            |st, tx| {
+                st.toggle_panel(tx);
+            },
+        ))
+        .child(chip(
+            "btn-bt",
+            "Bottom tape",
+            visible && layout == PerfLayout::BottomTape,
+            dark,
+            |st, _| {
+                st.perf.set_layout(PerfLayout::BottomTape);
+            },
+        ))
+        .child(chip(
+            "btn-bf",
+            "Bottom full",
+            visible && layout == PerfLayout::BottomFull,
+            dark,
+            |st, _| {
+                st.perf.set_layout(PerfLayout::BottomFull);
+            },
+        ))
+        .child(chip(
+            "btn-rt",
+            "Right tape",
+            visible && layout == PerfLayout::RightTape,
+            dark,
+            |st, _| {
+                st.perf.set_layout(PerfLayout::RightTape);
+            },
+        ))
+        .child(chip(
+            "btn-rf",
+            "Right full",
+            visible && layout == PerfLayout::RightFull,
+            dark,
+            |st, _| {
+                st.perf.set_layout(PerfLayout::RightFull);
+            },
+        ))
         .child(chip(
             "btn-freeze",
-            if s.perf.is_frozen() { "Resume" } else { "Freeze" },
+            if s.perf.is_frozen() {
+                "Resume"
+            } else {
+                "Freeze"
+            },
             s.perf.is_frozen(),
             dark,
             |st, _| {
-                let cmd = if st.perf.is_frozen() { Control::Resume } else { Control::Freeze };
+                let cmd = if st.perf.is_frozen() {
+                    Control::Resume
+                } else {
+                    Control::Freeze
+                };
                 st.perf.control(cmd, rune::time::now(), &st.feed);
             },
         ))
-        .child(chip("btn-burst", if s.burst { "Burst: on" } else { "Burst: off" }, s.burst, dark, |st, tx| {
-            st.burst = !st.burst;
-            if st.burst {
-                tx.wake_after(Duration::from_millis(16));
-            }
-        }))
-        .child(chip("btn-theme", if dark { "Light theme" } else { "Dark theme" }, false, dark, |st, _| {
-            st.dark_override = Some(!dark);
-        }));
+        .child(chip(
+            "btn-burst",
+            if s.burst { "Burst: on" } else { "Burst: off" },
+            s.burst,
+            dark,
+            |st, tx| {
+                st.burst = !st.burst;
+                if st.burst {
+                    tx.wake_after(Duration::from_millis(16));
+                }
+            },
+        ))
+        .child(chip(
+            "btn-theme",
+            if dark { "Light theme" } else { "Dark theme" },
+            false,
+            dark,
+            move |st, _| {
+                st.dark_override = Some(!dark);
+            },
+        ));
 
     let main_pane = col()
         .key("demo-main")
@@ -312,7 +399,11 @@ fn view(s: &DemoState, cx: &mut Cx<DemoState>) -> El {
         .h_full()
         .padding(20.0)
         .gap(12.0)
-        .child(text("Native PerfPanel Example").font(type_::TITLE).color(t.text))
+        .child(
+            text("Native PerfPanel Example")
+                .font(type_::TITLE)
+                .color(t.text),
+        )
         .child(
             text(format!(
                 "Active process leases: {} · FrameGate enabled: {} · Tick: {}",
@@ -334,19 +425,43 @@ fn view(s: &DemoState, cx: &mut Cx<DemoState>) -> El {
         .title("Demo Monitor")
         .theme(PerfTheme::for_dark(dark))
         .attribution(DemoState::attribution())
-        .view(cx, |st: &mut DemoState, action, tx| st.handle_perf_action(action, tx));
+        .view(cx, |st: &mut DemoState, action, tx| {
+            st.handle_perf_action(action, tx)
+        });
 
-    let root = el().key("demo-root").w_full().h_full().fill(t.bg).padding(8.0);
+    let root = el()
+        .key("demo-root")
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .padding(8.0);
     if !visible {
         root.child(main_pane).child(panel)
     } else if layout.is_bottom() {
-        root.child(col().w_full().h_full().gap(8.0).child(main_pane).child(panel))
+        root.child(
+            col()
+                .w_full()
+                .h_full()
+                .gap(8.0)
+                .child(main_pane)
+                .child(panel),
+        )
     } else {
-        root.child(row().w_full().h_full().gap(8.0).child(main_pane).child(panel))
+        root.child(
+            row()
+                .w_full()
+                .h_full()
+                .gap(8.0)
+                .child(main_pane)
+                .child(panel),
+        )
     }
 }
 
 fn poll(s: &mut DemoState, _clock: f64, tx: &mut Tx) -> bool {
+    if let Some(due) = s.pending_wake.take() {
+        tx.wake_at_key(PERF_WAKE_KEY, due);
+    }
     let mut app_changed = false;
     if s.burst {
         s.tick = s.tick.wrapping_add(1);
@@ -384,8 +499,10 @@ fn on_rest(s: &mut DemoState, tx: &mut Tx) -> bool {
     false
 }
 
-fn on_close(s: &mut DemoState, _tx: &mut Tx) {
+fn on_close(s: &mut DemoState, tx: &mut Tx) {
+    s.pending_wake = None;
     s.perf.close();
+    tx.cancel_wake(PERF_WAKE_KEY);
 }
 
 fn main() {
@@ -396,16 +513,29 @@ fn main() {
 
     let spec = AppSpec::<DemoState> {
         scenes: &[
-            ("bottom-tape", |s| setup_scene(s, Some(PerfLayout::BottomTape))),
-            ("bottom-full", |s| setup_scene(s, Some(PerfLayout::BottomFull))),
-            ("right-tape", |s| setup_scene(s, Some(PerfLayout::RightTape))),
-            ("right-full", |s| setup_scene(s, Some(PerfLayout::RightFull))),
+            ("bottom-tape", |s| {
+                setup_scene(s, Some(PerfLayout::BottomTape))
+            }),
+            ("bottom-full", |s| {
+                setup_scene(s, Some(PerfLayout::BottomFull))
+            }),
+            ("right-tape", |s| {
+                setup_scene(s, Some(PerfLayout::RightTape))
+            }),
+            ("right-full", |s| {
+                setup_scene(s, Some(PerfLayout::RightFull))
+            }),
             ("hidden", |s| setup_scene(s, None)),
         ],
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("Rune PerfPanel Demo", (1_040.0, 680.0), DemoState::init, view)
+        ..AppSpec::new(
+            "Rune PerfPanel Demo",
+            (1_040.0, 680.0),
+            DemoState::init,
+            view,
+        )
     };
 
     App::new(spec)

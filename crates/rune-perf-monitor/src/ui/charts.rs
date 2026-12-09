@@ -9,25 +9,16 @@
 //!   the single verified breach culprit arc (`culprit_key`) on [`PerfChartKind::StageRing`].
 //! - Analytic `ShapeGradient::vertical` on full histogram bars for single-quad GPU rendering.
 
-use std::f32::consts::{FRAC_PI_2, TAU};
-
 use rune::{Shape, ShapeGradient};
 
-use crate::ui::format::{group_label, stage_pretty_label, stage_to_group_key};
+use crate::ui::donut::build_stage_ring;
 use crate::ui::ring::{
     LiveBar, LiveRing, PLOT_CAPACITY, PixelGrid, base_ceil_for_budget, ceil_rung_for_max,
     push_collinear_pt, sanitize_budget_ms,
 };
-use crate::ui::snapshot::{
-    FrameDetail, FramePoint, PanelSnapshot, StageBreakdown, VerdictKind, WindowMetrics,
-};
+use crate::ui::snapshot::{FramePoint, PanelSnapshot};
 use crate::ui::sparkline::build_memory_spark;
 use crate::ui::theme::PerfTheme;
-
-const RESIDUAL_EPS_MS: f64 = 0.05;
-const RING_FULL_STEPS: usize = 144;
-const RING_STEP_DEG: f32 = 2.5;
-const RING_KERF_DEG: f32 = 1.5;
 
 /// Six primary stage groups (`key`, `label`, `theme.stages` ramp index).
 pub const STAGE_DEFS: [(&str, &str, usize); 6] = [
@@ -62,7 +53,10 @@ impl PerfChartKind {
     /// Returns `true` for charts fed directly by passive [`LiveRing`] revisions.
     #[inline]
     pub const fn is_live_bar(self) -> bool {
-        matches!(self, Self::Histogram | Self::Alloc | Self::TapeH | Self::TapeV)
+        matches!(
+            self,
+            Self::Histogram | Self::Alloc | Self::TapeH | Self::TapeV
+        )
     }
 
     /// Descriptive accessible label for `.role("img").label(...)`.
@@ -133,7 +127,11 @@ pub fn compute_frame_ceil(frames: &[FramePoint], budget_ms: f32, latest_p995: Op
         if let Some(ms) = pt.work_ms.filter(|v| v.is_finite()) {
             max_seen = max_seen.max(ms);
         }
-        if let Some(q) = pt.rolling_p995.map(|b| b.lower_ms).filter(|v| v.is_finite()) {
+        if let Some(q) = pt
+            .rolling_p995
+            .map(|b| b.lower_ms)
+            .filter(|v| v.is_finite())
+        {
             max_seen = max_seen.max(q);
         }
     }
@@ -161,7 +159,11 @@ pub fn build_live_shape(
     if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0) {
         return shape;
     }
-    let sc = if scale.is_finite() && scale > 0.0 { scale.max(0.25) } else { 1.0 };
+    let sc = if scale.is_finite() && scale > 0.0 {
+        scale.max(0.25)
+    } else {
+        1.0
+    };
     let budget = sanitize_budget_ms(budget_ms);
     let ceil = match opts.ceil_ms {
         Some(c) if c.is_finite() && c >= budget => c,
@@ -199,7 +201,15 @@ pub fn build_live_shape(
         PerfChartKind::TapeV => {
             let grid = PixelGrid::for_span(h, sc);
             let count = ring.len().min(grid.visible);
-            render_tape_v_bars(shape, ring.iter_tail(count), count, grid, [budget, ceil], theme, [w, h])
+            render_tape_v_bars(
+                shape,
+                ring.iter_tail(count),
+                count,
+                grid,
+                [budget, ceil],
+                theme,
+                [w, h],
+            )
         }
         PerfChartKind::StageRing | PerfChartKind::MemorySpark | PerfChartKind::MemorySparkMini => {
             shape
@@ -221,7 +231,11 @@ pub fn build_shape(
     if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0) {
         return Shape::new();
     }
-    let sc = if scale.is_finite() && scale > 0.0 { scale.max(0.25) } else { 1.0 };
+    let sc = if scale.is_finite() && scale > 0.0 {
+        scale.max(0.25)
+    } else {
+        1.0
+    };
     match kind {
         PerfChartKind::Histogram | PerfChartKind::TapeH => {
             let range = resolve_budget_and_ceil(snap, opts.ceil_ms);
@@ -240,7 +254,11 @@ pub fn build_shape(
         }
         PerfChartKind::Alloc => {
             let retained = tail_slice(&snap.window.frames, PLOT_CAPACITY);
-            let max_bytes = retained.iter().filter_map(|pt| pt.ui_alloc_bytes).max().unwrap_or(0);
+            let max_bytes = retained
+                .iter()
+                .filter_map(|pt| pt.ui_alloc_bytes)
+                .max()
+                .unwrap_or(0);
             let grid = PixelGrid::for_span(w, sc);
             let tail = tail_slice(retained, grid.visible);
             render_alloc_bars(
@@ -315,7 +333,11 @@ fn render_vertical_bars(
     let px = grid.px;
     let pad_top = (if full { 3.0f32 } else { 2.0f32 }).min(h * 0.25);
     let pad_bot = 1.0f32.min(h * 0.25);
-    let plot_h = if full && h >= 14.0 { h - 4.0 } else { (h - pad_top - pad_bot).max(1.0) };
+    let plot_h = if full && h >= 14.0 {
+        h - 4.0
+    } else {
+        (h - pad_top - pad_bot).max(1.0)
+    };
     let y_zero = (pad_top + plot_h).min(h);
     let y_budget_f = pad_top + plot_h * (1.0 - budget / ceil);
     let y_budget = y_budget_f.clamp(0.0, (y_zero - px).max(0.0));
@@ -332,7 +354,11 @@ fn render_vertical_bars(
     let base_max = (y_zero - 1.0).max(y_budget);
     let tip_max = (y_budget - px).max(0.0);
     let mut p995_runs: Vec<Vec<[f32; 2]>> = Vec::new();
-    let mut p995_pts = if full { Vec::with_capacity(32) } else { Vec::new() };
+    let mut p995_pts = if full {
+        Vec::with_capacity(32)
+    } else {
+        Vec::new()
+    };
 
     for (i, bar) in bars.enumerate() {
         let x0 = grid.slot_pos(i, count);
@@ -394,7 +420,10 @@ fn render_vertical_bars(
     }
 
     let line_h = hairline(px, h);
-    shape = shape.rect([0.0, y_budget.min(h - line_h), w, line_h], theme.chart_budget);
+    shape = shape.rect(
+        [0.0, y_budget.min(h - line_h), w, line_h],
+        theme.chart_budget,
+    );
     for run in p995_runs {
         shape = shape.stroke(run, 1.25, theme.p995);
     }
@@ -426,7 +455,12 @@ fn render_alloc_bars(
         if let Some(b) = bar.alloc_bytes.filter(|&b| b > 0) {
             let bh = ((b as f32) * inv_max).clamp(min_bar, y_zero);
             shape = shape.rect(
-                [grid.slot_pos(i, count), (y_zero - bh).max(0.0), grid.bar_pt, bh],
+                [
+                    grid.slot_pos(i, count),
+                    (y_zero - bh).max(0.0),
+                    grid.bar_pt,
+                    bh,
+                ],
                 theme.chart_alloc,
             );
         }
@@ -461,7 +495,7 @@ fn render_tape_v_bars(
     let inv_ceil = plot_w / ceil;
     let base_min = (pad_left + 1.0).min(x_tip_start);
     let tip_min = (x_tip_start + px).min(w);
-    let cap_w = 1.75f32.min((w - x_tip_start).max(0.0));
+    let cap_w = (w - x_tip_start).clamp(0.0, 1.75);
 
     for (i, bar) in bars.enumerate() {
         let Some(ms) = bar.work_ms_pos() else {
@@ -470,7 +504,10 @@ fn render_tape_v_bars(
         let y0 = grid.slot_pos(i, count);
         let base_end = (pad_left + ms.min(budget) * inv_ceil).clamp(base_min, x_tip_start);
         if base_end > pad_left {
-            shape = shape.rect([pad_left, y0, base_end - pad_left, bar_h], theme.bar_calm_top);
+            shape = shape.rect(
+                [pad_left, y0, base_end - pad_left, bar_h],
+                theme.bar_calm_top,
+            );
         }
         if ms > budget {
             if x_tip_start < w {
@@ -494,236 +531,3 @@ fn render_tape_v_bars(
 
     shape.rect([x_budget, 0.0, line_w, h], theme.chart_budget)
 }
-
-/// Extracts sorted non-zero stage slices plus residual `Other` and `Unattributed` buckets when
-/// present. Includes `Pacing` only when contained inside `ref_work_ms` so post-encode waits do not
-/// push percentages past 100%.
-pub fn extract_stage_slices(
-    stages: &StageBreakdown,
-    ref_work_ms: Option<f64>,
-) -> (Vec<StageSlice>, f64) {
-    let ref_work = ref_work_ms.filter(|v| v.is_finite());
-    let mut slices = Vec::with_capacity(9);
-    let mut known_sum = 0.0f64;
-    for (key, label, ramp) in STAGE_DEFS {
-        let ms = stages.group_lookup(key);
-        known_sum += ms;
-        slices.push(StageSlice { key, label, ramp, ms });
-    }
-    let explicit_other = stages.group_lookup("other");
-    let raw_pacing = stages.group_lookup("pacing");
-    let mut pacing_ms = 0.0f64;
-    if raw_pacing >= 0.005
-        && let Some(rw) = ref_work
-        && known_sum + explicit_other + raw_pacing <= rw + RESIDUAL_EPS_MS
-    {
-        pacing_ms = raw_pacing;
-        slices.push(StageSlice { key: "pacing", label: "Pacing", ramp: 6, ms: pacing_ms });
-    }
-    slices.sort_by(|a, b| b.ms.total_cmp(&a.ms));
-
-    let measured_sum = known_sum + pacing_ms + explicit_other;
-    let mut total = known_sum + pacing_ms;
-    if explicit_other >= 0.005 {
-        slices.push(StageSlice { key: "other", label: "Other", ramp: 7, ms: explicit_other });
-        total += explicit_other;
-    }
-    if measured_sum > 0.0
-        && let Some(rw) = ref_work
-        && rw > 0.0
-    {
-        let unattributed = (rw - total).max(0.0);
-        if unattributed >= RESIDUAL_EPS_MS {
-            slices.push(StageSlice {
-                key: "unattributed",
-                label: "Unattributed",
-                ramp: 8,
-                ms: unattributed,
-            });
-            total += unattributed;
-        }
-    }
-    slices.retain(|s| s.ms > 0.0);
-    (slices, total)
-}
-
-/// Chooses the heavier frame detail between `held_peak` and `worst`.
-pub(crate) fn pick_worst_spike(win: &WindowMetrics) -> Option<&FrameDetail> {
-    match (win.held_peak.as_ref(), win.worst.as_ref()) {
-        (None, b) => b,
-        (a, None) => a,
-        (Some(a), Some(b)) => {
-            let aw = a.point.work_ms.filter(|v| v.is_finite()).unwrap_or(-1.0);
-            let bw = b.point.work_ms.filter(|v| v.is_finite()).unwrap_or(-1.0);
-            if bw > aw {
-                Some(b)
-            } else if aw > bw || a.stages.is_some() {
-                Some(a)
-            } else {
-                Some(b)
-            }
-        }
-    }
-}
-
-/// Resolves `(slices, total_ms, center_ms)` for `mode`.
-pub(crate) fn resolve_stage_slices(
-    win: &WindowMetrics,
-    mode: StageMode,
-) -> Option<(Vec<StageSlice>, f64, f64)> {
-    match mode {
-        StageMode::Spike => pick_worst_spike(win).and_then(|frame| {
-            let ref_work = frame.point.work_ms.filter(|v| v.is_finite());
-            let (slices, total) = extract_stage_slices(frame.stages.as_ref()?, ref_work);
-            Some((slices, total, ref_work.unwrap_or(total)))
-        }),
-        StageMode::Avg => win.mean_stages.as_ref().map(|stages| {
-            let ref_work = win.latency.mean_ms.filter(|v| v.is_finite());
-            let (slices, total) = extract_stage_slices(stages, ref_work);
-            let center = if total > 0.0 { total } else { ref_work.unwrap_or(0.0) };
-            (slices, total, center)
-        }),
-    }
-}
-
-/// Computes the compact single-line stage label shown in `BottomTape` and `RightTape`.
-pub(crate) fn tape_stage_summary(win: &WindowMetrics) -> TapeStageSummary {
-    let is_breach = win.latency.verdict == VerdictKind::Breach;
-    let mean_ms = win.latency.mean_ms.filter(|v| v.is_finite());
-    let (slices, total) = win
-        .mean_stages
-        .as_ref()
-        .map(|st| extract_stage_slices(st, mean_ms))
-        .unwrap_or_else(|| (Vec::new(), 0.0));
-
-    if is_breach && let Some(stage) = win.dominant_breach_stage {
-        let grp_key = stage_to_group_key(stage);
-        let grp_name = group_label(grp_key);
-        if total > 0.0
-            && let Some(found) = slices.iter().find(|s| s.key == grp_key && s.ms > 0.0)
-        {
-            let pct = ((found.ms / total) * 100.0).round() as u32;
-            return TapeStageSummary {
-                label: format!("{grp_name} {pct}%"),
-                short_label: grp_name,
-                short_pct: format!("{pct}%"),
-                highlight: true,
-            };
-        }
-        let pretty = stage_pretty_label(stage);
-        return TapeStageSummary {
-            label: pretty.to_owned(),
-            short_label: pretty,
-            short_pct: String::new(),
-            highlight: true,
-        };
-    }
-
-    if total > 0.0
-        && let Some(top) = slices.first().filter(|s| s.ms > 0.0)
-    {
-        let pct = ((top.ms / total) * 100.0).round() as u32;
-        return TapeStageSummary {
-            label: format!("{} {pct}%", top.label),
-            short_label: top.label,
-            short_pct: format!("{pct}%"),
-            highlight: false,
-        };
-    }
-
-    TapeStageSummary {
-        label: "—".to_owned(),
-        short_label: "—",
-        short_pct: String::new(),
-        highlight: false,
-    }
-}
-
-fn annulus_closed(cx: f32, cy: f32, r_in: f32, r_out: f32) -> Vec<[f32; 2]> {
-    let ring: Vec<_> = (0..RING_FULL_STEPS)
-        .map(|i| {
-            let (s, c) = ((i as f32 / RING_FULL_STEPS as f32) * TAU - FRAC_PI_2).sin_cos();
-            ([cx + r_in * c, cy + r_in * s], [cx + r_out * c, cy + r_out * s])
-        })
-        .collect();
-    let mut pts = Vec::with_capacity(RING_FULL_STEPS * 6);
-    for i in 0..RING_FULL_STEPS {
-        let (i0, o0) = ring[i];
-        let (i1, o1) = ring[(i + 1) % RING_FULL_STEPS];
-        pts.extend_from_slice(&[i0, o0, o1, i0, o1, i1]);
-    }
-    pts
-}
-
-fn annulus_arc(cx: f32, cy: f32, r_in: f32, r_out: f32, a0_deg: f32, a1_deg: f32) -> Vec<[f32; 2]> {
-    let sweep = (a1_deg - a0_deg).max(0.0);
-    let steps = (sweep / RING_STEP_DEG).ceil().max(1.0) as usize;
-    let mut pts = Vec::with_capacity(steps * 6);
-    let pt = |deg: f32| {
-        let (s, c) = (deg.to_radians() - FRAC_PI_2).sin_cos();
-        ([cx + r_in * c, cy + r_in * s], [cx + r_out * c, cy + r_out * s])
-    };
-    let (mut pi, mut po) = pt(a0_deg);
-    for step in 1..=steps {
-        let (ci, co) = pt(a0_deg + sweep * (step as f32 / steps as f32));
-        pts.extend_from_slice(&[pi, po, co, pi, co, ci]);
-        pi = ci;
-        po = co;
-    }
-    pts
-}
-
-fn build_stage_ring(
-    win: &WindowMetrics,
-    theme: &PerfTheme,
-    w: f32,
-    h: f32,
-    opts: &ChartOpts,
-) -> Shape {
-    let s = w.min(h);
-    let sw = opts.stroke_width.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(6.5).min(s * 0.5);
-    let half_free = ((s - sw) * 0.5).max(0.0);
-    let r = (half_free - 1.0).max(8.0f32.min(half_free));
-    let (r_in, r_out) = ((r - sw * 0.5).max(0.0), r + sw * 0.5);
-    if r_out <= r_in {
-        return Shape::new();
-    }
-    let (cx, cy) = (w * 0.5, h * 0.5);
-
-    let Some((slices, _, center_ms)) = resolve_stage_slices(win, opts.stage_mode) else {
-        return Shape::new().triangles(annulus_closed(cx, cy, r_in, r_out), [theme.ring_track]);
-    };
-    let slice_sum: f64 = slices.iter().map(|sl| sl.ms).sum();
-    let denom = if center_ms.is_finite() && center_ms > slice_sum { center_ms } else { slice_sum };
-    if slices.is_empty() || denom <= 0.0 {
-        return Shape::new().triangles(annulus_closed(cx, cy, r_in, r_out), [theme.ring_track]);
-    }
-
-    let kerf = if slices.len() > 1 { RING_KERF_DEG } else { 0.0 };
-    let mut angle = 0.0f32;
-    let mut arcs = Vec::with_capacity(slices.len());
-    for sl in &slices {
-        let sweep = ((sl.ms / denom) * 360.0) as f32;
-        let draw = (sweep - kerf).max(0.0);
-        if draw >= 0.4 {
-            let col = if opts.culprit_key == Some(sl.key) {
-                theme.vermilion
-            } else {
-                theme.stages.get(sl.ramp).copied().unwrap_or(theme.bar_calm)
-            };
-            let a0 = angle + kerf * 0.5;
-            arcs.push((a0, a0 + draw, col, draw >= 359.5));
-        }
-        angle += sweep;
-    }
-
-    if arcs.len() == 1 && arcs[0].3 {
-        return Shape::new().triangles(annulus_closed(cx, cy, r_in, r_out), [arcs[0].2]);
-    }
-    let mut shape = Shape::new().triangles(annulus_closed(cx, cy, r_in, r_out), [theme.ring_track]);
-    for (a0, a1, col, _) in arcs {
-        shape = shape.triangles(annulus_arc(cx, cy, r_in, r_out, a0, a1), [col]);
-    }
-    shape
-}
-

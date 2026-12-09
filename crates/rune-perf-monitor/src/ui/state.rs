@@ -13,9 +13,8 @@ use rune_perf::live::CacheCounts;
 
 use crate::ui::PerfAction;
 use crate::ui::charts::StageMode;
-use crate::ui::lifecycle::{
-    CaptureLease, PanelEffect, PanelEvent, PanelLifecycle, PerfLayout, step_lifecycle,
-};
+use crate::ui::dock::PerfLayout;
+use crate::ui::lifecycle::{CaptureLease, PanelEffect, PanelEvent, PanelLifecycle, step_lifecycle};
 use crate::ui::observer::{PerfObserverHandle, PerfProcessFeed, SelfDraw, WakeSlot};
 use crate::ui::ring::{CeilEvent, LiveBar, base_ceil_for_budget, step_ceil};
 use crate::ui::snapshot::{PanelSnapshot, ProcessStatus, dur_ms, project_snapshot};
@@ -29,6 +28,7 @@ use crate::{
 pub const PERF_WAKE_KEY: WakeKey = WakeKey::new(0x7065_7266_5f77_616b);
 
 /// Result returned by [`PerfPanelState::poll_with_clock`] for callers managing timers explicitly.
+#[must_use = "apply wake_at/cancel_wake to Tx via PanelPollOutcome::apply_tx"]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PanelPollOutcome {
     /// Whether visible panel snapshot state changed and requires a view rebuild.
@@ -121,7 +121,11 @@ impl PerfPanelState {
 
     /// Builder attaching an allowlisted [`HostSpanTable`] for sub-span attribution.
     pub fn with_host_span_table(self, table: HostSpanTable) -> Self {
-        self.observer.core.borrow_mut().monitor.set_host_span_table(table);
+        self.observer
+            .core
+            .borrow_mut()
+            .monitor
+            .set_host_span_table(table);
         self
     }
 
@@ -244,12 +248,20 @@ impl PerfPanelState {
 
     /// Enables or disables the lazily allocated export frame ring on the underlying monitor.
     pub fn set_export_recording(&mut self, active: bool) {
-        self.observer.core.borrow_mut().monitor.set_export_recording(active);
+        self.observer
+            .core
+            .borrow_mut()
+            .monitor
+            .set_export_recording(active);
     }
 
     /// Drops the export frame ring and idle host-span scratch to reclaim heap memory immediately.
     pub fn release_export_ring(&mut self) {
-        self.observer.core.borrow_mut().monitor.release_export_ring();
+        self.observer
+            .core
+            .borrow_mut()
+            .monitor
+            .release_export_ring();
     }
 
     /// Opens the panel, enables the [`FrameGate`], acquires a [`SamplingLease`] (unless frozen),
@@ -274,19 +286,36 @@ impl PerfPanelState {
         if visible {
             self.show(feed, now, clock)
         } else {
+            let was_visible = self.is_visible();
             self.hide(Some(feed.history()));
             let cancel = self.wake_slot == WakeSlot::CancelPending;
             self.wake_slot = WakeSlot::Synced;
-            PanelPollOutcome { changed: true, wake_at: None, cancel_wake: cancel }
+            PanelPollOutcome {
+                changed: was_visible,
+                wake_at: None,
+                cancel_wake: cancel,
+            }
         }
     }
 
     /// Hides the panel immediately, dropping any active [`SamplingLease`] and disabling the gate.
     pub fn hide(&mut self, history: Option<&ProcessHistory>) {
-        let fx = step_lifecycle(
-            &mut self.lifecycle,
-            PanelEvent::Hide { fallback_history: history.cloned().map(Box::new) },
+        let needs_history = matches!(
+            self.lifecycle,
+            PanelLifecycle::Visible {
+                capture_lease: CaptureLease::Frozen {
+                    retained_history: None,
+                    ..
+                },
+                ..
+            }
         );
+        let fallback_history = if needs_history {
+            history.cloned().map(Box::new)
+        } else {
+            None
+        };
+        let fx = step_lifecycle(&mut self.lifecycle, PanelEvent::Hide { fallback_history });
         self.run_non_publish_effects(fx, None);
     }
 
@@ -305,7 +334,8 @@ impl PerfPanelState {
         now: Instant,
         app_changed: bool,
     ) -> bool {
-        self.poll_with_clock(feed, now, tx.clock(), app_changed).apply_tx(tx)
+        self.poll_with_clock(feed, now, tx.clock(), app_changed)
+            .apply_tx(tx)
     }
 
     /// Advances warmup/steady publication, trailing-flush/idle-settle timers, and 1 Hz process
@@ -341,18 +371,42 @@ impl PerfPanelState {
             return outcome;
         }
 
-        if let Some(lease) = &self.lease {
-            let _ = feed.ingest_latest();
-            let _ = feed.request_if_due(lease, now);
-        }
-
         let (capture, raw_gen, ceil_ms) = {
             let core = self.observer.core.borrow();
-            (core.monitor.snapshot(now).capture(), core.raw_gen, core.ceil_state.rung_ms())
+            (
+                core.monitor.snapshot(now).capture(),
+                core.raw_gen,
+                core.ceil_state.rung_ms(),
+            )
         };
-        let fallback_process = (capture == Capture::Frozen).then(|| feed.metrics());
-        let fallback_history = (!displayed || capture == Capture::Frozen)
-            .then(|| Box::new(feed.history().clone()));
+        if capture != Capture::Frozen
+            && let Some(lease) = &self.lease
+        {
+            feed.ingest_latest();
+            feed.request_if_due(lease, now);
+        }
+        let needs_frozen_fallback = match &self.lifecycle {
+            PanelLifecycle::Visible {
+                capture_lease: CaptureLease::Live,
+                ..
+            } => capture == Capture::Frozen,
+            PanelLifecycle::Hidden {
+                retained,
+                retained_history,
+                ..
+            } => {
+                displayed
+                    && capture == Capture::Frozen
+                    && (retained.is_none() || retained_history.is_none())
+            }
+            PanelLifecycle::Visible {
+                capture_lease: CaptureLease::Frozen { .. },
+                ..
+            }
+            | PanelLifecycle::Seeded { .. } => false,
+        };
+        let fallback_process = needs_frozen_fallback.then(|| feed.metrics());
+        let fallback_history = needs_frozen_fallback.then(|| Box::new(feed.history().clone()));
 
         let fx = step_lifecycle(
             &mut self.lifecycle,
@@ -392,7 +446,11 @@ impl PerfPanelState {
 
     /// Accumulates host-defined cache hit/miss counts into slot `0..crate::APP_CACHE_SLOTS`.
     pub fn record_cache(&mut self, slot: usize, counts: CacheCounts) {
-        self.observer.core.borrow_mut().monitor.record_cache(slot, counts);
+        self.observer
+            .core
+            .borrow_mut()
+            .monitor
+            .record_cache(slot, counts);
     }
 
     /// Applies an explicit capture [`Control`] command (`Arm`, `Freeze`, `Resume`, `Clear`).
@@ -412,23 +470,41 @@ impl PerfPanelState {
             core.raw_gen = core.raw_gen.wrapping_add(1);
             core.monitor.snapshot(at).capture()
         };
-        let fallback_process = (capture_after == Capture::Frozen).then(|| feed.metrics());
-        let fallback_history =
-            (capture_after == Capture::Frozen).then(|| Box::new(feed.history().clone()));
+        let entering_frozen = capture_after == Capture::Frozen
+            && matches!(
+                self.lifecycle,
+                PanelLifecycle::Visible {
+                    capture_lease: CaptureLease::Live,
+                    ..
+                }
+            );
+        let fallback_process = entering_frozen.then(|| feed.metrics());
+        let fallback_history = entering_frozen.then(|| Box::new(feed.history().clone()));
         let fx = step_lifecycle(
             &mut self.lifecycle,
-            PanelEvent::ControlApplied { capture_after, fallback_process, fallback_history },
+            PanelEvent::ControlApplied {
+                capture_after,
+                fallback_process,
+                fallback_history,
+            },
         );
         for effect in fx {
             match effect {
-                PanelEffect::DropLease => self.lease = None,
+                PanelEffect::DropLease => {
+                    self.lease = None;
+                    self.observer.core.borrow_mut().self_draw = SelfDraw::Normal;
+                }
                 PanelEffect::AcquireLease => {
                     if self.lease.is_none() {
                         self.lease = Some(feed.sampler().subscribe());
                     }
                 }
                 PanelEffect::SetGateVisible(vis) => {
-                    self.observer.core.borrow_mut().monitor.set_visible(vis);
+                    let mut core = self.observer.core.borrow_mut();
+                    core.monitor.set_visible(vis);
+                    if !vis {
+                        core.self_draw = SelfDraw::Normal;
+                    }
                 }
                 PanelEffect::CancelWake => self.wake_slot = WakeSlot::CancelPending,
                 _ => {}
@@ -460,7 +536,7 @@ impl PerfPanelState {
                 None
             }
             PerfAction::Close => {
-                self.hide(Some(feed.history()));
+                self.close();
                 None
             }
             PerfAction::CopySummary | PerfAction::ExportTrace => Some(action),
@@ -489,10 +565,15 @@ impl PerfPanelState {
     ) -> CaptureExport {
         let retained_hist = match &self.lifecycle {
             PanelLifecycle::Visible {
-                capture_lease: CaptureLease::Frozen { retained_history, .. },
+                capture_lease:
+                    CaptureLease::Frozen {
+                        retained_history, ..
+                    },
                 ..
             }
-            | PanelLifecycle::Hidden { retained_history, .. } => retained_history.as_deref(),
+            | PanelLifecycle::Hidden {
+                retained_history, ..
+            } => retained_history.as_deref(),
             _ => None,
         };
         let history = retained_hist.unwrap_or_else(|| feed.history());
@@ -514,10 +595,15 @@ impl PerfPanelState {
         for effect in fx {
             match effect {
                 PanelEffect::SetGateVisible(vis) => {
-                    self.observer.core.borrow_mut().monitor.set_visible(vis);
+                    let mut core = self.observer.core.borrow_mut();
+                    core.monitor.set_visible(vis);
+                    if !vis {
+                        core.self_draw = SelfDraw::Normal;
+                    }
                 }
                 PanelEffect::DropLease => {
                     self.lease = None;
+                    self.observer.core.borrow_mut().self_draw = SelfDraw::Normal;
                 }
                 PanelEffect::NoteRest => {
                     if let Some(at) = rest_at {
@@ -546,17 +632,22 @@ impl PerfPanelState {
         for effect in fx {
             match effect {
                 PanelEffect::SetGateVisible(vis) => {
-                    self.observer.core.borrow_mut().monitor.set_visible(vis);
+                    let mut core = self.observer.core.borrow_mut();
+                    core.monitor.set_visible(vis);
+                    if !vis {
+                        core.self_draw = SelfDraw::Normal;
+                    }
                 }
                 PanelEffect::AcquireLease => {
                     if self.lease.is_none() {
                         let lease = feed.sampler().subscribe();
-                        let _ = feed.request_if_due(&lease, now);
+                        feed.request_if_due(&lease, now);
                         self.lease = Some(lease);
                     }
                 }
                 PanelEffect::DropLease => {
                     self.lease = None;
+                    self.observer.core.borrow_mut().self_draw = SelfDraw::Normal;
                 }
                 PanelEffect::WakeAt(due) => {
                     outcome.wake_at = Some(due);
@@ -582,7 +673,10 @@ impl PerfPanelState {
                 } => {
                     let process = match &self.lifecycle {
                         PanelLifecycle::Visible {
-                            capture_lease: CaptureLease::Frozen { retained_process, .. },
+                            capture_lease:
+                                CaptureLease::Frozen {
+                                    retained_process, ..
+                                },
                             ..
                         } => retained_process.clone(),
                         _ => feed.metrics(),
@@ -604,7 +698,8 @@ impl PerfPanelState {
                             .snapshot()
                             .is_some_and(|prev| prev.window.activity == snap.window.activity)
                     {
-                        let settle_fx = step_lifecycle(&mut self.lifecycle, PanelEvent::SettleNoChange);
+                        let settle_fx =
+                            step_lifecycle(&mut self.lifecycle, PanelEvent::SettleNoChange);
                         self.apply_post_publish_effects(settle_fx, outcome);
                         continue;
                     }
@@ -652,4 +747,3 @@ impl PerfPanelState {
         }
     }
 }
-

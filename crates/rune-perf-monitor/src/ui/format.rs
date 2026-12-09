@@ -33,33 +33,71 @@ pub fn format_signed_rate(mb_per_sec: Option<f64>, two_decimals: bool) -> String
     let Some(v) = mb_per_sec.filter(|x| x.is_finite()) else {
         return "—".to_owned();
     };
-    let raw = if two_decimals { format!("{v:.2}") } else { format!("{v:.1}") };
+    let raw = if two_decimals {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.1}")
+    };
     let zero = if two_decimals { "0.00" } else { "0.0" };
     if raw == zero || raw == format!("-{zero}") {
         return format!("{zero} MB/s");
     }
-    if v > 0.0 { format!("+{raw} MB/s") } else { format!("{raw} MB/s") }
+    if v > 0.0 {
+        format!("+{raw} MB/s")
+    } else {
+        format!("{raw} MB/s")
+    }
 }
 
-/// Formats a quantile bin concisely without rounding `[budget - 0.05, budget)` up to `budget`.
+/// Formats a quantile bin concisely without rounding sub-budget values up to `budget` or
+/// emitting negative zero (`"-0.0"`).
 pub fn format_bin_short(bin: Option<BinMetrics>, budget_ms: f64) -> String {
     let Some(bin) = bin.filter(|b| b.lower_ms.is_finite()) else {
         return "—".to_owned();
     };
+    let v = if bin.lower_ms <= 0.0 && bin.lower_ms > -0.005 {
+        0.0
+    } else {
+        bin.lower_ms
+    };
     if bin.upper_exclusive_ms.is_none() {
-        return format!("≥{}", bin.lower_ms.round() as i64);
+        return format!("≥{}", v.round() as i64);
     }
     let budget = if budget_ms.is_finite() && budget_ms > 0.0 {
         budget_ms
     } else {
         f64::from(DEFAULT_BUDGET_MS)
     };
-    let v = bin.lower_ms;
     let rounded_1 = (v * 10.0).round() / 10.0;
-    if v < budget && rounded_1 >= budget {
-        format!("{v:.2}")
+    let s = if v < budget && rounded_1 >= budget {
+        let rounded_2 = (v * 100.0).round() / 100.0;
+        if rounded_2 >= budget {
+            let floored = (v * 100.0).floor() / 100.0;
+            format!("{floored:.2}")
+        } else {
+            format!("{v:.2}")
+        }
     } else {
         format!("{v:.1}")
+    };
+    if s == "-0.0" {
+        "0.0".to_owned()
+    } else if s == "-0.00" {
+        "0.00".to_owned()
+    } else {
+        s
+    }
+}
+
+/// Formats a signed rest-reclaim delta in MiB (`drop_mb > 0` means RSS dropped -> `"-N MB"`,
+/// `drop_mb < 0` means RSS grew -> `"+N MB"`, `0` -> `"0 MB"`).
+pub fn format_rest_drop_mb(drop_mb: i64) -> String {
+    if drop_mb > 0 {
+        format!("-{} MB", drop_mb.unsigned_abs())
+    } else if drop_mb < 0 {
+        format!("+{} MB", drop_mb.unsigned_abs())
+    } else {
+        "0 MB".to_owned()
     }
 }
 
@@ -82,7 +120,11 @@ pub fn format_bytes_mb(bytes: Option<u64>, compact: bool) -> String {
     let mb = (bytes as f64) / (1024.0 * 1024.0);
     if mb >= 1024.0 {
         let gb = mb / 1024.0;
-        if compact { format!("{gb:.1}G") } else { format!("{gb:.2} GB") }
+        if compact {
+            format!("{gb:.1}G")
+        } else {
+            format!("{gb:.2} GB")
+        }
     } else if compact {
         format!("{}M", mb.round() as u64)
     } else {
@@ -141,7 +183,11 @@ pub fn format_activity(activity: Activity, compact: bool) -> String {
             } else {
                 0
             };
-            if compact { format!("{hz}Hz") } else { format!("{hz} Hz") }
+            if compact {
+                format!("{hz}Hz")
+            } else {
+                format!("{hz} Hz")
+            }
         }
         Activity::PhantomWake { unchanged_hz } => {
             let hz = if unchanged_hz.is_finite() && unchanged_hz >= 0.0 {
@@ -149,10 +195,18 @@ pub fn format_activity(activity: Activity, compact: bool) -> String {
             } else {
                 0
             };
-            if compact { format!("!{hz}Hz") } else { format!("Wake {hz} Hz") }
+            if compact {
+                format!("!{hz}Hz")
+            } else {
+                format!("Wake {hz} Hz")
+            }
         }
         Activity::Unknown => {
-            if compact { "…".to_owned() } else { "Warming".to_owned() }
+            if compact {
+                "…".to_owned()
+            } else {
+                "Warming".to_owned()
+            }
         }
     }
 }

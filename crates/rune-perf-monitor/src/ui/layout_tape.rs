@@ -5,17 +5,16 @@
 
 use rune::{Direction, El, Side, col, el, row, text};
 
-use crate::ui::charts::{ChartOpts, PerfChartKind, tape_stage_summary};
-use crate::ui::format::{
-    format_activity, format_bin_short, format_bytes_mb, format_signed_rate,
-};
-use crate::ui::lifecycle::PerfLayout;
+use crate::ui::charts::{ChartOpts, PerfChartKind};
+use crate::ui::dock::PerfLayout;
+use crate::ui::donut::tape_stage_summary;
+use crate::ui::format::{format_activity, format_bin_short, format_bytes_mb, format_signed_rate};
 use crate::ui::ring::DEFAULT_BUDGET_MS;
 use crate::ui::snapshot::{PrimaryMemoryKind, ProcessStatus, primary_memory};
 use crate::ui::theme::typo;
 use crate::ui::{
-    PanelViewCtx, chart_el, chart_tray, export_icon_button, freeze_icon_button, h_rule, led_dot,
-    pinned_card_controls, sep_dot,
+    PanelViewCtx, chart_el, chart_tray, export_icon_button, f32_canon_bits, freeze_icon_button,
+    h_rule, led_dot, pinned_card_controls, sep_dot,
 };
 
 /// Default card height (logical points) for [`PerfLayout::BottomTape`].
@@ -53,7 +52,9 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let slope_mb = p.slope_mb_per_sec();
     let climbing = slope_mb.is_some_and(|s| s >= 0.25);
     let mem_supported = p.status != ProcessStatus::Unsupported;
-    let pm = p.latest().map(|s| primary_memory(s, cfg!(target_os = "windows")));
+    let pm = p
+        .latest()
+        .map(|s| primary_memory(s, cfg!(target_os = "windows")));
 
     let show_stage = card_w >= 520.0;
     let show_mem = card_w >= 440.0 && mem_supported;
@@ -63,8 +64,16 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let show_export =
         ctx.export_enabled && (inner_w - BOTTOM_CTL_PAIR_W - BOTTOM_CTL_SIZE - 12.0) >= 100.0;
     let action_reserve = BOTTOM_CTL_PAIR_W
-        + if show_export { BOTTOM_CTL_SIZE + 2.0 } else { 0.0 }
-        + if show_freeze { BOTTOM_CTL_SIZE + 2.0 } else { 0.0 };
+        + if show_export {
+            BOTTOM_CTL_SIZE + 2.0
+        } else {
+            0.0
+        }
+        + if show_freeze {
+            BOTTOM_CTL_SIZE + 2.0
+        } else {
+            0.0
+        };
     let left_est = if show_act { 156.0 } else { 108.0 };
     let show_tray = show_mem || (inner_w - left_est - action_reserve - 20.0) >= 48.0;
     let tape_h = 26.0f32;
@@ -83,7 +92,13 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
                 .nowrap()
                 .dir(Direction::Ltr),
         )
-        .child(text("p99.5").font(typo::MICRO).color(theme.text_faint).nowrap().dir(Direction::Ltr));
+        .child(
+            text("p99.5")
+                .font(typo::MICRO)
+                .color(theme.text_faint)
+                .nowrap()
+                .dir(Direction::Ltr),
+        );
     if !show_tray {
         left = left.shrink().clip_soft(0.0);
     } else {
@@ -105,13 +120,25 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         let stage = tape_stage_summary(w);
         let mut stg_row = row().key("bt-stg").gap(4.0).items_center().shrink_by(0.0);
         if stage.highlight {
-            stg_row = stg_row
-                .child(el().size(4.5, 4.5).radius(1.5).fill(theme.vermilion).shrink_by(0.0));
+            stg_row = stg_row.child(
+                el().size(4.5, 4.5)
+                    .radius(1.5)
+                    .fill(theme.vermilion)
+                    .shrink_by(0.0),
+            );
         }
         stg_row = stg_row.child(
             text(stage.label)
-                .font(if stage.highlight { typo::META_MED } else { typo::META })
-                .color(if stage.highlight { theme.text_chrome } else { theme.text_muted })
+                .font(if stage.highlight {
+                    typo::META_MED
+                } else {
+                    typo::META
+                })
+                .color(if stage.highlight {
+                    theme.text_chrome
+                } else {
+                    theme.text_muted
+                })
                 .nowrap()
                 .dir(Direction::Ltr),
         );
@@ -126,13 +153,18 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         let mem_str = pm
             .map(|m| format_bytes_mb(m.bytes, false))
             .unwrap_or_else(|| "—".to_owned());
-        let mut mem_row = row().key("bt-mem").gap(4.0).items_center().shrink_by(0.0).child(
-            text(mem_str)
-                .font(typo::META_MED)
-                .color(theme.text_chrome)
-                .nowrap()
-                .dir(Direction::Ltr),
-        );
+        let mut mem_row = row()
+            .key("bt-mem")
+            .gap(4.0)
+            .items_center()
+            .shrink_by(0.0)
+            .child(
+                text(mem_str)
+                    .font(typo::META_MED)
+                    .color(theme.text_chrome)
+                    .nowrap()
+                    .dir(Direction::Ltr),
+            );
         if let Some(m) = pm {
             mem_row = mem_row
                 .help(format!("{}: {}", m.label, format_bytes_mb(m.bytes, false)))
@@ -189,18 +221,30 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         .child(left);
 
     if show_tray {
-        let opts = ChartOpts { ceil_ms: Some(ceil), ..ChartOpts::default() };
-        let tray = chart_tray(
-            "bt-tray",
-            theme,
-            5.0,
-            2.0,
-            chart_el("bt-tape-chart", ctx, PerfChartKind::TapeH, opts).h(tape_h),
-        )
-        .grow(1.0)
-        .shrink()
-        .min_w(48.0)
-        .h(tape_h + 4.0);
+        let tray_ver = (
+            ctx.observer.identity(),
+            ctx.live_bars,
+            if ctx.live_bars { 0 } else { w.revision },
+            f32_canon_bits(ceil),
+            *theme,
+        );
+        let tray = rune::memo("bt-tray-memo", tray_ver, || {
+            let opts = ChartOpts {
+                ceil_ms: Some(ceil),
+                ..ChartOpts::default()
+            };
+            chart_tray(
+                "bt-tray",
+                theme,
+                5.0,
+                2.0,
+                chart_el("bt-tape-chart", ctx, PerfChartKind::TapeH, opts).h(tape_h),
+            )
+            .grow(1.0)
+            .shrink()
+            .min_w(48.0)
+            .h(tape_h + 4.0)
+        });
         body = body.justify_start().child(tray);
     } else {
         body = body.justify_between();
@@ -211,7 +255,12 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         "perf-bottom",
         ctx,
         PerfLayout::BottomTape,
-        (None, Some((BOTTOM_TAPE_HEIGHT - BOTTOM_CTL_SIZE) * 0.5), Some(BOTTOM_CTL_RIGHT), None),
+        (
+            None,
+            Some((BOTTOM_TAPE_HEIGHT - BOTTOM_CTL_SIZE) * 0.5),
+            Some(BOTTOM_CTL_RIGHT),
+            None,
+        ),
         BOTTOM_CTL_SIZE,
         BOTTOM_CTL_ICON,
     );
@@ -250,7 +299,9 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let show_mini_spark = mem_ready && card_h >= 360.0;
     let show_freeze = card_h >= 320.0;
     let show_export = ctx.export_enabled && card_h >= 280.0;
-    let pm = p.latest().map(|s| primary_memory(s, cfg!(target_os = "windows")));
+    let pm = p
+        .latest()
+        .map(|s| primary_memory(s, cfg!(target_os = "windows")));
     let climbing = mem_supported && p.slope_mb_per_sec().is_some_and(|s| s >= 0.25);
 
     let head = col()
@@ -258,7 +309,11 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         .items_center()
         .gap(1.5)
         .shrink_by(0.0)
-        .child(el().pb(2.0).center().child(led_dot("rt-led", theme, l.verdict, w.activity)))
+        .child(
+            el().pb(2.0)
+                .center()
+                .child(led_dot("rt-led", theme, l.verdict, w.activity)),
+        )
         .child(
             text(format_bin_short(l.p995, budget))
                 .font(typo::KPI_TAPE_V)
@@ -266,7 +321,13 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
                 .nowrap()
                 .dir(Direction::Ltr),
         )
-        .child(text("ms").font(typo::TINY).color(theme.text_faint).nowrap().dir(Direction::Ltr))
+        .child(
+            text("ms")
+                .font(typo::TINY)
+                .color(theme.text_faint)
+                .nowrap()
+                .dir(Direction::Ltr),
+        )
         .child(
             el().pt(1.0).center().child(
                 text(format_activity(w.activity, true))
@@ -277,32 +338,62 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             ),
         );
 
-    let tape_opts = ChartOpts { ceil_ms: Some(ceil), ..ChartOpts::default() };
-    let tray = chart_tray(
-        "rt-tray",
-        theme,
-        5.0,
-        2.0,
-        chart_el("rt-tape-chart", ctx, PerfChartKind::TapeV, tape_opts),
-    )
-    .w(track_w + 4.0)
-    .grow(1.0)
-    .min_h(48.0);
+    let tray_ver = (
+        ctx.observer.identity(),
+        ctx.live_bars,
+        if ctx.live_bars { 0 } else { w.revision },
+        f32_canon_bits(ceil),
+        track_w as i32,
+        *theme,
+    );
+    let tray = rune::memo("rt-tray-memo", tray_ver, || {
+        let tape_opts = ChartOpts {
+            ceil_ms: Some(ceil),
+            ..ChartOpts::default()
+        };
+        chart_tray(
+            "rt-tray",
+            theme,
+            5.0,
+            2.0,
+            chart_el("rt-tape-chart", ctx, PerfChartKind::TapeV, tape_opts),
+        )
+        .w(track_w + 4.0)
+        .grow(1.0)
+        .min_h(48.0)
+    });
 
     let stage = tape_stage_summary(w);
     let mut stg_top = row().gap(3.0).items_center().shrink_by(0.0);
     if stage.highlight {
-        stg_top = stg_top
-            .child(el().size(4.0, 4.0).radius(1.0).fill(theme.vermilion).shrink_by(0.0));
+        stg_top = stg_top.child(
+            el().size(4.0, 4.0)
+                .radius(1.0)
+                .fill(theme.vermilion)
+                .shrink_by(0.0),
+        );
     }
     stg_top = stg_top.child(
         text(stage.short_label)
-            .font(if stage.highlight { typo::TINY_MED } else { typo::TINY })
-            .color(if stage.highlight { theme.text_chrome } else { theme.text_muted })
+            .font(if stage.highlight {
+                typo::TINY_MED
+            } else {
+                typo::TINY
+            })
+            .color(if stage.highlight {
+                theme.text_chrome
+            } else {
+                theme.text_muted
+            })
             .nowrap()
             .dir(Direction::Ltr),
     );
-    let mut stage_col = col().key("rt-stg").items_center().gap(1.0).shrink_by(0.0).child(stg_top);
+    let mut stage_col = col()
+        .key("rt-stg")
+        .items_center()
+        .gap(1.0)
+        .shrink_by(0.0)
+        .child(stg_top);
     if !stage.short_pct.is_empty() {
         stage_col = stage_col.child(
             text(stage.short_pct)
@@ -334,7 +425,11 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             .child(
                 text(mem_short)
                     .font(typo::MEM_TAPE_V)
-                    .color(if climbing { theme.amber } else { theme.text_chrome })
+                    .color(if climbing {
+                        theme.amber
+                    } else {
+                        theme.text_chrome
+                    })
                     .nowrap()
                     .dir(Direction::Ltr),
             );
@@ -344,7 +439,8 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
                 .help_side(Side::Left);
         }
         if show_mini_spark {
-            mem_col = mem_col.child(
+            let spark_ver = (ctx.pub_rev, p.revision, p.status, track_w as i32, *theme);
+            let mini_tray = rune::memo("rt-mem-tray-memo", spark_ver, || {
                 chart_tray(
                     "rt-mem-tray",
                     theme,
@@ -359,8 +455,9 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
                     .size(track_w, 20.0),
                 )
                 .size(track_w + 4.0, 24.0)
-                .shrink_by(0.0),
-            );
+                .shrink_by(0.0)
+            });
+            mem_col = mem_col.child(mini_tray);
         }
         foot = foot.child(mem_col);
     }
@@ -369,7 +466,13 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         foot = foot.child(freeze_icon_button("rt-freeze", ctx, w.capture, 22.0, 12.0));
     }
     if show_export {
-        foot = foot.child(export_icon_button("rt-export", ctx, w.has_frames(), true, 22.0));
+        foot = foot.child(export_icon_button(
+            "rt-export",
+            ctx,
+            w.has_frames(),
+            true,
+            22.0,
+        ));
     }
 
     let body = col()

@@ -3,15 +3,15 @@
 //! Host applications own clipboard writes and save dialogs; these helpers turn any published
 //! [`PanelSnapshot`] plus optional [`PerfAttribution`] into portable, app-agnostic reports.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::io::{self, Write as _};
 
 use crate::json_fmt::write_json_str;
 use crate::ui::PerfAttribution;
 use crate::ui::format::{
     capture_label, format_1, format_2, format_activity, format_alloc_mean, format_bin_range,
-    format_bytes_gauge, format_bytes_mb, format_cache_pct, format_signed_rate, format_span_us,
-    stage_pretty_label,
+    format_bytes_gauge, format_bytes_mb, format_cache_pct, format_rest_drop_mb, format_signed_rate,
+    format_span_us, stage_pretty_label,
 };
 use crate::ui::snapshot::{
     BinMetrics, PanelSnapshot, PrimaryMemoryKind, ProcessStatus, is_heap_exceeding_primary,
@@ -40,7 +40,23 @@ pub(crate) fn format_summary_text_for_os(
     attribution: PerfAttribution<'_>,
     is_windows: bool,
 ) -> String {
-    let heading = title.filter(|t| !t.is_empty()).unwrap_or(DEFAULT_PANEL_TITLE);
+    let mut out = String::with_capacity(512);
+    if write_summary_text(&mut out, title, snap, attribution, is_windows).is_err() {
+        return String::new();
+    }
+    out
+}
+
+fn write_summary_text(
+    out: &mut String,
+    title: Option<&str>,
+    snap: &PanelSnapshot,
+    attribution: PerfAttribution<'_>,
+    is_windows: bool,
+) -> fmt::Result {
+    let heading = title
+        .filter(|t| !t.is_empty())
+        .unwrap_or(DEFAULT_PANEL_TITLE);
     let w = &snap.window;
     let l = &w.latency;
     let (memo_pct, _) = format_cache_pct(w.caches.memo);
@@ -48,9 +64,8 @@ pub(crate) fn format_summary_text_for_os(
     let (app_pct, _) = format_cache_pct(w.caches.app);
     let dom = w.dominant_breach_stage.map_or("none", stage_pretty_label);
 
-    let mut out = String::with_capacity(512);
-    let _ = writeln!(out, "{heading} Snapshot");
-    let _ = writeln!(
+    writeln!(out, "{heading} Snapshot")?;
+    writeln!(
         out,
         "verdict: {} ({}/{} >= {} ms, min {})",
         l.verdict.as_str(),
@@ -58,37 +73,44 @@ pub(crate) fn format_summary_text_for_os(
         l.count,
         format_1(Some(l.budget_ms)),
         l.minimum_samples
-    );
-    let _ = writeln!(
+    )?;
+    writeln!(
         out,
         "capture: {} | activity: {}",
         capture_label(w.capture),
         format_activity(w.activity, false)
-    );
-    let _ = writeln!(
+    )?;
+    writeln!(
         out,
         "p50: {} | p95: {} | p99: {} | p99.5: {}",
         format_bin_range(l.p50),
         format_bin_range(l.p95),
         format_bin_range(l.p99),
         format_bin_range(l.p995)
-    );
-    let _ = writeln!(
+    )?;
+    writeln!(
         out,
         "mean: {} ms | max: {} ms | alloc: {}",
         format_2(l.mean_ms),
         format_2(l.max_ms),
         format_alloc_mean(w.mean_alloc_bytes)
-    );
-    let _ = writeln!(out, "caches: memo {memo_pct} | paint {paint_pct} | app {app_pct}");
-    let _ = writeln!(out, "dominantBreachStage: {dom} (eligible {})", w.eligible_stage_frames);
+    )?;
+    writeln!(
+        out,
+        "caches: memo {memo_pct} | paint {paint_pct} | app {app_pct}"
+    )?;
+    writeln!(
+        out,
+        "dominantBreachStage: {dom} (eligible {})",
+        w.eligible_stage_frames
+    )?;
 
     match snap.process.status {
         ProcessStatus::Unsupported => {
-            let _ = out.write_str("process: unsupported (web)");
+            out.write_str("process: unsupported (web)")?;
         }
         ProcessStatus::Waiting => {
-            let _ = out.write_str("process: waiting");
+            out.write_str("process: waiting")?;
         }
         ProcessStatus::Available => {
             if let Some(latest) = snap.process.latest() {
@@ -115,10 +137,16 @@ pub(crate) fn format_summary_text_for_os(
                         parts.push(format!("rssPeak {}", format_bytes_mb(pm.peak_bytes, false)));
                     }
                     if pm.shared_bytes.is_some() {
-                        parts.push(format!("sharedWs ~{}", format_bytes_mb(pm.shared_bytes, false)));
+                        parts.push(format!(
+                            "sharedWs ~{}",
+                            format_bytes_mb(pm.shared_bytes, false)
+                        ));
                     }
                     if pm.commit_bytes.is_some() {
-                        parts.push(format!("commit {}", format_bytes_mb(pm.commit_bytes, false)));
+                        parts.push(format!(
+                            "commit {}",
+                            format_bytes_mb(pm.commit_bytes, false)
+                        ));
                     }
                 } else {
                     if pm.peak_bytes.is_some() {
@@ -145,44 +173,51 @@ pub(crate) fn format_summary_text_for_os(
                 } else if is_heap_exceeding_primary(&pm) {
                     parts.push("heapExceedsResident true".to_owned());
                 }
-                parts.push(format!("{} {slope}", if non_rss { "rssSlope" } else { "slope" }));
+                parts.push(format!(
+                    "{} {slope}",
+                    if non_rss { "rssSlope" } else { "slope" }
+                ));
                 if let Some(drop_mb) = snap.process.rest_drop_mb() {
-                    let sign = if drop_mb > 0 { "-" } else { "+" };
                     parts.push(format!(
-                        "{} {sign}{} MB",
+                        "{} {}",
                         if non_rss { "rssRest" } else { "rest" },
-                        drop_mb.unsigned_abs()
+                        format_rest_drop_mb(drop_mb)
                     ));
                 }
-                let _ = write!(out, "process: {}", parts.join(" | "));
+                write!(out, "process: {}", parts.join(" | "))?;
             } else {
-                let _ = out.write_str("process: waiting");
+                out.write_str("process: waiting")?;
             }
         }
     }
 
     if !attribution.spans.is_empty() {
-        let _ = out.write_str("\nspans:");
+        out.write_str("\nspans:")?;
         for sp in attribution.spans {
             match sp.stage {
                 Some(stage) => {
-                    let _ = write!(out, " {stage}/{}={}", sp.name, format_span_us(sp.duration_us));
+                    write!(
+                        out,
+                        " {stage}/{}={}",
+                        sp.name,
+                        format_span_us(sp.duration_us)
+                    )?;
                 }
                 None => {
-                    let _ = write!(out, " {}={}", sp.name, format_span_us(sp.duration_us));
+                    write!(out, " {}={}", sp.name, format_span_us(sp.duration_us))?;
                 }
             }
         }
     }
 
     if !attribution.gauges.is_empty() {
-        let _ = out.write_str("\ngauges:");
+        out.write_str("\ngauges:")?;
         for g in attribution.gauges {
-            let _ = write!(out, " {}={}", g.name, format_bytes_gauge(g.bytes));
+            write!(out, " {}={}", g.name, format_bytes_gauge(g.bytes))?;
         }
     }
 
-    out
+    Ok(())
 }
 
 /// Formats a structured RFC 8259 JSON performance summary with zero external JSON dependencies.
@@ -191,8 +226,18 @@ pub fn format_summary_json(
     snap: &PanelSnapshot,
     attribution: PerfAttribution<'_>,
 ) -> String {
-    let mut buf = Vec::with_capacity(1024);
-    let _ = write_summary_json(&mut buf, title, snap, attribution, cfg!(target_os = "windows"));
+    let mut buf = Vec::with_capacity(1_024);
+    if write_summary_json(
+        &mut buf,
+        title,
+        snap,
+        attribution,
+        cfg!(target_os = "windows"),
+    )
+    .is_err()
+    {
+        return String::new();
+    }
     String::from_utf8(buf).unwrap_or_default()
 }
 
@@ -229,7 +274,11 @@ fn write_bin(out: &mut impl io::Write, bin: Option<BinMetrics>) -> io::Result<()
 }
 
 fn write_cache(out: &mut impl io::Write, c: CacheCounts) -> io::Result<()> {
-    write!(out, "{{\"hits\":{},\"misses\":{},\"hitRate\":", c.hits, c.misses)?;
+    write!(
+        out,
+        "{{\"hits\":{},\"misses\":{},\"hitRate\":",
+        c.hits, c.misses
+    )?;
     write_opt_f64(out, c.hit_rate())?;
     out.write_all(b"}")
 }
@@ -259,7 +308,9 @@ fn write_summary_json(
     attribution: PerfAttribution<'_>,
     is_windows: bool,
 ) -> io::Result<()> {
-    let heading = title.filter(|t| !t.is_empty()).unwrap_or(DEFAULT_PANEL_TITLE);
+    let heading = title
+        .filter(|t| !t.is_empty())
+        .unwrap_or(DEFAULT_PANEL_TITLE);
     let w = &snap.window;
     let l = &w.latency;
 
@@ -282,7 +333,11 @@ fn write_summary_json(
         Some(stage) => write_json_str(out, stage_pretty_label(stage))?,
         None => out.write_all(b"null")?,
     }
-    write!(out, ",\"eligibleStageFrames\":{},\"latency\":{{\"verdict\":", w.eligible_stage_frames)?;
+    write!(
+        out,
+        ",\"eligibleStageFrames\":{},\"latency\":{{\"verdict\":",
+        w.eligible_stage_frames
+    )?;
     write_json_str(out, l.verdict.as_str())?;
     write!(
         out,

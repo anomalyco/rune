@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use rune::time::Instant;
 use rune::{FrameGate, FrameObservation, FrameOutcome, Shape, Waker};
-use rune_perf::live::Quantile;
 
 use crate::ui::charts::{ChartOpts, PerfChartKind, build_live_shape};
 use crate::ui::ring::{CeilEvent, CeilState, LiveBar, LiveRing, step_ceil};
@@ -101,6 +100,12 @@ impl PerfObserverHandle {
         }
     }
 
+    /// Opaque pointer identity distinguishing independent window monitor instances in `memo`.
+    #[inline]
+    pub(crate) fn identity(&self) -> usize {
+        Rc::as_ptr(&self.core) as usize
+    }
+
     /// Passive live bar revision cell passed to `El::shape_with_rev`.
     pub(crate) fn drawn_gen(&self) -> Rc<Cell<u64>> {
         Rc::clone(&self.drawn_gen)
@@ -109,7 +114,9 @@ impl PerfObserverHandle {
     pub(crate) fn budget_ms(&self) -> f32 {
         self.core
             .try_borrow()
-            .map_or(crate::ui::ring::DEFAULT_BUDGET_MS, |c| dur_ms(c.config.work_budget) as f32)
+            .map_or(crate::ui::ring::DEFAULT_BUDGET_MS, |c| {
+                dur_ms(c.config.work_budget) as f32
+            })
     }
 
     #[inline]
@@ -156,16 +163,15 @@ impl PerfObserverHandle {
             return None;
         }
         if is_drawn && let Some(sample) = core.monitor.latest_frame().copied() {
-            core.live_ring.push(LiveBar::from_sample(&sample));
+            let bar = LiveBar::from_sample(&sample);
+            core.live_ring.push(bar);
             let budget_ms = dur_ms(core.config.work_budget) as f32;
-            let latest_p995 = core
-                .monitor
-                .snapshot(at)
-                .latency()
-                .quantile(Quantile::P995)
-                .map(|b| dur_ms(b.lower) as f32);
+            let latest_p995 = bar.p995_ms_opt();
             let raw_rung = core.live_ring.raw_ceil_rung(budget_ms, latest_p995);
-            step_ceil(&mut core.ceil_state, CeilEvent::Sample { raw_rung, now: at });
+            step_ceil(
+                &mut core.ceil_state,
+                CeilEvent::Sample { raw_rung, now: at },
+            );
             self.bump_drawn_gen();
         }
 
@@ -174,7 +180,7 @@ impl PerfObserverHandle {
         if core.self_draw == SelfDraw::IgnoreNextUnprompted {
             if is_drawn {
                 core.self_draw = SelfDraw::Normal;
-                if !has_input && !just_froze {
+                if !has_input && !just_froze && !ceil_stepped_up {
                     return None;
                 }
             } else if !has_input {
@@ -183,7 +189,9 @@ impl PerfObserverHandle {
         }
 
         core.raw_gen = core.raw_gen.wrapping_add(1);
-        (just_froze || ceil_stepped_up).then(|| core.waker.clone()).flatten()
+        (just_froze || ceil_stepped_up)
+            .then(|| core.waker.clone())
+            .flatten()
     }
 
     /// Paints a live frame bar chart into Rune's recycled [`Shape`] buffer.
@@ -255,7 +263,10 @@ impl PerfObserverHandle {
         boundary: rune::StageBoundary,
         seq: Option<u64>,
     ) {
-        self.core.borrow_mut().monitor.observe_stage_parts(at, stage, boundary, seq);
+        self.core
+            .borrow_mut()
+            .monitor
+            .observe_stage_parts(at, stage, boundary, seq);
     }
 }
 
@@ -264,6 +275,14 @@ impl PerfObserverHandle {
 /// Construct one `PerfProcessFeed` per application process and pass `&mut feed` to each open
 /// window's [`PerfPanelState::poll`]. The underlying OS memory worker stays active only while at
 /// least one visible, un-frozen panel holds a [`SamplingLease`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SamplingMode {
+    #[default]
+    Auto,
+    #[cfg(test)]
+    Manual,
+}
+
 #[derive(Debug, Default)]
 pub struct PerfProcessFeed {
     sampler: ProcessSampler,
@@ -271,6 +290,7 @@ pub struct PerfProcessFeed {
     revision: u64,
     last_sample_at: Option<Instant>,
     last_request_at: Option<Instant>,
+    mode: SamplingMode,
 }
 
 impl PerfProcessFeed {
@@ -279,9 +299,22 @@ impl PerfProcessFeed {
         Self::default()
     }
 
+    /// Deterministic test feed that keeps real `ProcessSampler` lease refcounting without
+    /// spawning the background OS memory worker thread inside `request_if_due`.
+    #[cfg(test)]
+    pub(crate) fn manual() -> Self {
+        Self {
+            mode: SamplingMode::Manual,
+            ..Self::default()
+        }
+    }
+
     /// Wraps an existing [`ProcessSampler`] with a fresh [`ProcessHistory`].
     pub fn from_sampler(sampler: ProcessSampler) -> Self {
-        Self { sampler, ..Self::default() }
+        Self {
+            sampler,
+            ..Self::default()
+        }
     }
 
     /// Shared [`ProcessSampler`] handle.
@@ -335,7 +368,7 @@ impl PerfProcessFeed {
 
     /// Requests one off-thread memory sample at most once per [`MEMORY_SAMPLE_INTERVAL`].
     pub fn request_if_due(&mut self, lease: &SamplingLease, now: Instant) -> bool {
-        if cfg!(target_arch = "wasm32") {
+        if cfg!(target_arch = "wasm32") || self.mode != SamplingMode::Auto {
             return false;
         }
         let due = self
@@ -369,4 +402,3 @@ impl PerfProcessFeed {
         ProcessMetrics::from_history(&self.history, self.revision)
     }
 }
-

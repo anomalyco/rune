@@ -1,17 +1,19 @@
 //! Shared whisper-ghost controls, recessed chart trays, status LEDs, and pure-vector [`Shape`]
 //! icons for [`super::PerfPanel`] (requires no SVG/resvg feature).
 
+use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{Color, Direction, El, LineCap, Shape, Tx, col, el, row, text};
+use rune::{Color, Direction, El, LineCap, LiveRegion, Shape, Tx, col, el, row, text};
 
 use crate::ui::charts::{ChartOpts, PerfChartKind, StageMode, build_shape};
-use crate::ui::lifecycle::PerfLayout;
+use crate::ui::dock::PerfLayout;
 use crate::ui::observer::PerfObserverHandle;
 use crate::ui::snapshot::{PanelSnapshot, VerdictKind};
 use crate::ui::theme::{self, PerfTheme};
-use crate::ui::{PerfAction, PerfAttribution};
+use crate::ui::{PerfAction, PerfAttribution, PerfByteGauge, PerfSpanEntry};
 use crate::{Activity, Capture, Control};
 
 type ActionCallback<S> = Rc<dyn Fn(&mut S, PerfAction, &mut Tx)>;
@@ -19,6 +21,7 @@ type ActionCallback<S> = Rc<dyn Fn(&mut S, PerfAction, &mut Tx)>;
 pub(crate) struct PanelViewCtx<'a, S: 'static> {
     pub title: &'a str,
     pub theme: PerfTheme,
+    pub pub_rev: u64,
     pub snapshot: Rc<PanelSnapshot>,
     pub observer: PerfObserverHandle,
     pub budget_ms: f32,
@@ -38,14 +41,20 @@ pub(crate) fn chart_el<S: 'static>(
     opts: ChartOpts,
 ) -> El {
     let theme = ctx.theme;
-    let base = el().key(key).role("img").label_static(kind.accessible_label()).w_full().h_full();
+    let base = el()
+        .key(key)
+        .role("img")
+        .label_static(kind.accessible_label())
+        .w_full()
+        .h_full();
     if ctx.live_bars && kind.is_live_bar() {
         let observer = ctx.observer.clone();
         let budget_ms = ctx.budget_ms;
         let rev = observer.drawn_gen();
-        base.paint_contained_self().shape_with_rev(rev, move |size, scale, shape| {
-            observer.build_live_chart(kind, budget_ms, &theme, size, scale, &opts, shape)
-        })
+        base.paint_contained_self()
+            .shape_with_rev(rev, move |size, scale, shape| {
+                observer.build_live_chart(kind, budget_ms, &theme, size, scale, &opts, shape)
+            })
     } else {
         let snap = Rc::clone(&ctx.snapshot);
         base.shape_with(move |size, scale| build_shape(kind, &snap, &theme, size, scale, &opts))
@@ -75,7 +84,12 @@ pub(crate) fn chart_tray(key: &str, theme: &PerfTheme, radius: f32, pad: f32, ch
         )
 }
 
-pub(crate) fn led_dot(key: &str, theme: &PerfTheme, verdict: VerdictKind, activity: Activity) -> El {
+pub(crate) fn led_dot(
+    key: &str,
+    theme: &PerfTheme,
+    verdict: VerdictKind,
+    activity: Activity,
+) -> El {
     let (fill, status_lbl) = if verdict == VerdictKind::Breach {
         (theme.vermilion, "Budget breach")
     } else if matches!(activity, Activity::PhantomWake { .. }) {
@@ -87,11 +101,40 @@ pub(crate) fn led_dot(key: &str, theme: &PerfTheme, verdict: VerdictKind, activi
     };
     el().key(key)
         .role("status")
+        .live_region(LiveRegion::Off)
         .label_static(status_lbl)
         .size(5.0, 5.0)
         .radius(2.5)
         .fill(fill)
         .shrink_by(0.0)
+}
+
+#[inline]
+pub(crate) fn f32_canon_bits(v: f32) -> u32 {
+    (if v == 0.0 { 0.0 } else { v }).to_bits()
+}
+
+pub(crate) fn hash_spans(spans: &[PerfSpanEntry<'_>]) -> u64 {
+    let mut h = DefaultHasher::new();
+    spans.len().hash(&mut h);
+    for sp in spans {
+        sp.name.hash(&mut h);
+        sp.stage.hash(&mut h);
+        sp.duration_us.hash(&mut h);
+        sp.share_pct.map(f32_canon_bits).hash(&mut h);
+    }
+    h.finish()
+}
+
+pub(crate) fn hash_gauges(gauges: &[PerfByteGauge<'_>]) -> u64 {
+    let mut h = DefaultHasher::new();
+    gauges.len().hash(&mut h);
+    for g in gauges {
+        g.name.hash(&mut h);
+        g.bytes.hash(&mut h);
+        g.detail.hash(&mut h);
+    }
+    h.finish()
 }
 
 pub(crate) fn sep_dot(key: &str, theme: &PerfTheme) -> El {
@@ -104,11 +147,19 @@ pub(crate) fn sep_dot(key: &str, theme: &PerfTheme) -> El {
 }
 
 pub(crate) fn h_rule(key: &str, theme: &PerfTheme) -> El {
-    el().key(key).w_full().h(0.5).fill(theme.border_weak).shrink_by(0.0)
+    el().key(key)
+        .w_full()
+        .h(0.5)
+        .fill(theme.border_weak)
+        .shrink_by(0.0)
 }
 
 pub(crate) fn v_rule(key: &str, theme: &PerfTheme) -> El {
-    el().key(key).w(0.5).h_full().fill(theme.border_weak).shrink_by(0.0)
+    el().key(key)
+        .w(0.5)
+        .h_full()
+        .fill(theme.border_weak)
+        .shrink_by(0.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -125,7 +176,11 @@ pub(crate) fn ghost_button<S: 'static>(
     let theme = &ctx.theme;
     let cb = Rc::clone(&ctx.on_action);
     let active = toggle == Some(true);
-    let fg = if active { active_color.unwrap_or(theme.text_chrome) } else { theme.text_muted };
+    let fg = if active {
+        active_color.unwrap_or(theme.text_chrome)
+    } else {
+        theme.text_muted
+    };
     let mut btn = row()
         .key(key)
         .role("button")
@@ -148,7 +203,11 @@ pub(crate) fn ghost_button<S: 'static>(
         .on_press_tx(move |s: &mut S, tx: &mut Tx| cb(s, action, tx))
         .child(
             text(label)
-                .font(if active { theme::typo::META_MED } else { theme::typo::META })
+                .font(if active {
+                    theme::typo::META_MED
+                } else {
+                    theme::typo::META
+                })
                 .color(fg)
                 .opacity(if active { 0.98 } else { 0.82 })
                 .nowrap()
@@ -231,7 +290,13 @@ fn download_shape(size: f32, color: Color) -> Shape {
             LineCap::Round,
             color,
         )
-        .line([edge, base], [size - edge, base], 1.2, LineCap::Round, color)
+        .line(
+            [edge, base],
+            [size - edge, base],
+            1.2,
+            LineCap::Round,
+            color,
+        )
 }
 
 fn pause_shape(size: f32, color: Color) -> Shape {
@@ -261,7 +326,11 @@ pub(crate) fn freeze_icon_button<S: 'static>(
     icon_size: f32,
 ) -> El {
     let frozen = capture == Capture::Frozen;
-    let color = if frozen { ctx.theme.text_chrome } else { ctx.theme.icon_weak };
+    let color = if frozen {
+        ctx.theme.text_chrome
+    } else {
+        ctx.theme.icon_weak
+    };
     let glyph = el().size(icon_size, icon_size).shape(if frozen {
         play_shape(icon_size, color)
     } else {
@@ -270,13 +339,25 @@ pub(crate) fn freeze_icon_button<S: 'static>(
     icon_button(
         key,
         ctx,
-        if frozen { "Resume live capture" } else { "Freeze capture" },
-        if frozen { "Resume live capture" } else { "Freeze window capture and memory view" },
+        if frozen {
+            "Resume live capture"
+        } else {
+            "Freeze capture"
+        },
+        if frozen {
+            "Resume live capture"
+        } else {
+            "Freeze window capture and memory view"
+        },
         size,
         4.0,
         false,
         glyph,
-        PerfAction::Control(if frozen { Control::Resume } else { Control::Freeze }),
+        PerfAction::Control(if frozen {
+            Control::Resume
+        } else {
+            Control::Freeze
+        }),
     )
     .checked(frozen)
 }
@@ -297,8 +378,9 @@ pub(crate) fn export_icon_button<S: 'static>(
     } else {
         "Export JSON performance trace"
     };
-    let glyph =
-        el().size(icon_size, icon_size).shape(download_shape(icon_size, ctx.theme.icon_weak));
+    let glyph = el()
+        .size(icon_size, icon_size)
+        .shape(download_shape(icon_size, ctx.theme.icon_weak));
     icon_button(
         key,
         ctx,
@@ -333,8 +415,16 @@ pub(crate) fn pinned_card_controls<S: 'static>(
     let toggle_btn = icon_button(
         &format!("{edge_key}-toggle"),
         ctx,
-        if compact { "Expand performance panel" } else { "Collapse performance panel to tape" },
-        if compact { "Expand full performance monitor" } else { "Collapse to compact tape" },
+        if compact {
+            "Expand performance panel"
+        } else {
+            "Collapse performance panel to tape"
+        },
+        if compact {
+            "Expand full performance monitor"
+        } else {
+            "Collapse to compact tape"
+        },
         size,
         4.0,
         false,
@@ -343,7 +433,9 @@ pub(crate) fn pinned_card_controls<S: 'static>(
     )
     .expanded(!compact);
 
-    let close_glyph = el().size(12.0, 12.0).shape(close_shape(12.0, ctx.theme.icon_weak));
+    let close_glyph = el()
+        .size(12.0, 12.0)
+        .shape(close_shape(12.0, ctx.theme.icon_weak));
     let close_btn = icon_button(
         &format!("{edge_key}-close"),
         ctx,
@@ -384,7 +476,11 @@ pub(crate) fn capture_controls<S: 'static>(
             "ctl-trig",
             ctx,
             if armed { "Armed" } else { "Trig" },
-            if armed { "Disarm breach freeze trigger" } else { "Arm breach freeze trigger" },
+            if armed {
+                "Disarm breach freeze trigger"
+            } else {
+                "Arm breach freeze trigger"
+            },
             if armed {
                 "Disarm breach freeze trigger"
             } else {
@@ -401,11 +497,23 @@ pub(crate) fn capture_controls<S: 'static>(
         "ctl-pause",
         ctx,
         if frozen { "Resume" } else { "Pause" },
-        if frozen { "Resume live capture" } else { "Freeze capture" },
-        if frozen { "Resume live capture" } else { "Freeze window capture and memory view" },
+        if frozen {
+            "Resume live capture"
+        } else {
+            "Freeze capture"
+        },
+        if frozen {
+            "Resume live capture"
+        } else {
+            "Freeze window capture and memory view"
+        },
         Some(frozen),
         None,
-        PerfAction::Control(if frozen { Control::Resume } else { Control::Freeze }),
+        PerfAction::Control(if frozen {
+            Control::Resume
+        } else {
+            Control::Freeze
+        }),
     ));
     if !tight {
         bar = bar.child(sep_dot("ctl-sep-2", theme));
@@ -434,7 +542,13 @@ pub(crate) fn capture_controls<S: 'static>(
         PerfAction::CopySummary,
     ));
     if ctx.export_enabled {
-        bar = bar.child(export_icon_button("ctl-export", ctx, has_frames, false, 18.0));
+        bar = bar.child(export_icon_button(
+            "ctl-export",
+            ctx,
+            has_frames,
+            false,
+            18.0,
+        ));
     }
     bar
 }

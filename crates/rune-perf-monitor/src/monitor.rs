@@ -36,7 +36,7 @@ pub enum Capture {
 }
 
 /// Explicit capture control commands for [`WindowMonitor::control`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Control {
     Arm,
     Freeze,

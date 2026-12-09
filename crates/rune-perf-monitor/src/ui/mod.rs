@@ -9,6 +9,8 @@
 //! returns an empty zero-size element without allocating chart closures.
 
 mod charts;
+mod dock;
+mod donut;
 mod export;
 mod format;
 mod layout_full;
@@ -20,10 +22,13 @@ mod ring;
 mod sections;
 mod snapshot;
 mod sparkline;
+mod stage_section;
 mod state;
 mod theme;
 mod widgets;
 
+#[cfg(test)]
+mod render_tests;
 #[cfg(test)]
 mod ui_tests;
 
@@ -35,7 +40,8 @@ pub use charts::StageSlice;
 pub use charts::build_live_shape;
 pub use charts::build_shape;
 pub use charts::compute_frame_ceil;
-pub use charts::extract_stage_slices;
+pub use dock::PerfLayout;
+pub use donut::extract_stage_slices;
 pub use export::DEFAULT_PANEL_TITLE;
 pub use export::SUMMARY_SCHEMA_VERSION;
 pub use export::format_summary_json;
@@ -50,6 +56,7 @@ pub use format::format_bin_short;
 pub use format::format_bytes_gauge;
 pub use format::format_bytes_mb;
 pub use format::format_cache_pct;
+pub use format::format_rest_drop_mb;
 pub use format::format_signed_rate;
 pub use format::format_span_us;
 pub use format::group_label;
@@ -69,7 +76,6 @@ pub use lifecycle::PUBLISH_INTERVAL;
 pub use lifecycle::PanelEffect;
 pub use lifecycle::PanelEvent;
 pub use lifecycle::PanelLifecycle;
-pub use lifecycle::PerfLayout;
 pub use lifecycle::PublishedPhase;
 pub use lifecycle::WARMUP_INTERVAL;
 pub use lifecycle::step_lifecycle;
@@ -157,7 +163,12 @@ impl<'a> PerfSpanEntry<'a> {
     /// Creates a span attribution entry with `name` and exclusive `duration_us`.
     #[inline]
     pub const fn new(name: &'a str, duration_us: u64) -> Self {
-        Self { name, stage: None, duration_us, share_pct: None }
+        Self {
+            name,
+            stage: None,
+            duration_us,
+            share_pct: None,
+        }
     }
 
     /// Attaches the enclosing stage label (e.g. `"runtime"` or `"view"`).
@@ -217,7 +228,11 @@ impl<'a> PerfByteGauge<'a> {
     /// Creates a byte gauge entry with `name` and live `bytes`.
     #[inline]
     pub const fn new(name: &'a str, bytes: u64) -> Self {
-        Self { name, bytes, detail: None }
+        Self {
+            name,
+            bytes,
+            detail: None,
+        }
     }
 
     /// Attaches an optional tooltip detail string.
@@ -265,7 +280,10 @@ impl<'a> PerfPanel<'a> {
             state,
             title: DEFAULT_PANEL_TITLE,
             theme: None,
-            attribution: PerfAttribution { spans: &[], gauges: &[] },
+            attribution: PerfAttribution {
+                spans: &[],
+                gauges: &[],
+            },
             export_enabled: true,
             export_busy: false,
             viewport: None,
@@ -275,7 +293,11 @@ impl<'a> PerfPanel<'a> {
     /// Sets a custom accessible panel region label (defaults to [`DEFAULT_PANEL_TITLE`]).
     #[inline]
     pub fn title(mut self, title: &'a str) -> Self {
-        self.title = if title.is_empty() { DEFAULT_PANEL_TITLE } else { title };
+        self.title = if title.is_empty() {
+            DEFAULT_PANEL_TITLE
+        } else {
+            title
+        };
         self
     }
 
@@ -325,16 +347,24 @@ impl<'a> PerfPanel<'a> {
         if !self.state.is_visible() {
             return el().key("perf-panel-hidden").size(0.0, 0.0);
         }
-        let snapshot = self.state.snapshot().unwrap_or_else(|| Rc::new(PanelSnapshot::default()));
+        let snapshot = self
+            .state
+            .snapshot()
+            .unwrap_or_else(|| Rc::new(PanelSnapshot::default()));
         let (win_w, win_h) = cx.window_size();
-        let viewport = self.viewport.unwrap_or([win_w.max(240.0), win_h.max(200.0)]);
-        let theme = self.theme.unwrap_or_else(|| PerfTheme::for_dark(cx.system_dark()));
+        let viewport = self
+            .viewport
+            .unwrap_or([win_w.max(240.0), win_h.max(200.0)]);
+        let theme = self
+            .theme
+            .unwrap_or_else(|| PerfTheme::for_dark(cx.system_dark()));
         let live_bars = self.state.allows_live_bars();
         let observer = self.state.observer();
         let budget_ms = observer.budget_ms();
         let view_ctx = PanelViewCtx {
             title: self.title,
             theme,
+            pub_rev: self.state.pub_rev(),
             snapshot,
             observer,
             budget_ms,
@@ -355,8 +385,8 @@ impl<'a> PerfPanel<'a> {
     }
 }
 
-
 pub(crate) use widgets::{
-    PanelViewCtx, capture_controls, chart_el, chart_tray, export_icon_button, freeze_icon_button,
-    ghost_button, h_rule, led_dot, pinned_card_controls, sep_dot, slot_action_link, v_rule,
+    PanelViewCtx, capture_controls, chart_el, chart_tray, export_icon_button, f32_canon_bits,
+    freeze_icon_button, ghost_button, h_rule, hash_gauges, hash_spans, led_dot,
+    pinned_card_controls, sep_dot, slot_action_link, v_rule,
 };

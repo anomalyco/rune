@@ -241,9 +241,18 @@ mod web {
             self.subscribers.fetch_add(1, Ordering::Relaxed);
         }
         pub(super) fn unsubscribe(&self) {
-            let _ = self.subscribers.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_sub(1))
-            });
+            let mut cur = self.subscribers.load(Ordering::Relaxed);
+            while cur > 0 {
+                match self.subscribers.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                }
+            }
         }
         pub(super) fn subscribers(&self) -> usize {
             self.subscribers.load(Ordering::Relaxed)

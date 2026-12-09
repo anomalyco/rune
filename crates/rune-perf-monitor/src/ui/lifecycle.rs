@@ -23,84 +23,6 @@ const WARMUP_TRAILING_SECS: f64 = 0.25;
 const TRAILING_FLUSH_SECS: f64 = 1.0;
 const IDLE_SETTLE_SECS: f64 = 2.15;
 
-/// Docked presentation layout of [`super::PerfPanel`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum PerfLayout {
-    /// Chromeless `46 pt` horizontal seismograph strip (default on open).
-    #[default]
-    BottomTape,
-    /// Expanded `224 pt` 3-column bottom instrument deck.
-    BottomFull,
-    /// Chromeless `52 pt` vertical seismograph wall strip.
-    RightTape,
-    /// Expanded `300..340 pt` stacked vertical right panel.
-    RightFull,
-}
-
-impl PerfLayout {
-    /// Cycles through all four layouts: `BottomTape -> BottomFull -> RightTape -> RightFull`.
-    #[inline]
-    pub const fn next(self) -> Self {
-        match self {
-            Self::BottomTape => Self::BottomFull,
-            Self::BottomFull => Self::RightTape,
-            Self::RightTape => Self::RightFull,
-            Self::RightFull => Self::BottomTape,
-        }
-    }
-
-    /// Toggles between compact tape and expanded full mode on the same window edge.
-    #[inline]
-    pub const fn toggle_compact(self) -> Self {
-        match self {
-            Self::BottomTape => Self::BottomFull,
-            Self::BottomFull => Self::BottomTape,
-            Self::RightTape => Self::RightFull,
-            Self::RightFull => Self::RightTape,
-        }
-    }
-
-    /// Moves the panel between bottom and right edges while preserving compact vs full density.
-    #[inline]
-    pub const fn toggle_edge(self) -> Self {
-        match self {
-            Self::BottomTape => Self::RightTape,
-            Self::RightTape => Self::BottomTape,
-            Self::BottomFull => Self::RightFull,
-            Self::RightFull => Self::BottomFull,
-        }
-    }
-
-    /// Returns `true` for [`Self::BottomTape`] and [`Self::RightTape`].
-    #[inline]
-    pub const fn is_compact(self) -> bool {
-        matches!(self, Self::BottomTape | Self::RightTape)
-    }
-
-    /// Returns `true` for [`Self::BottomTape`] and [`Self::BottomFull`].
-    #[inline]
-    pub const fn is_bottom(self) -> bool {
-        matches!(self, Self::BottomTape | Self::BottomFull)
-    }
-
-    /// Returns `true` for [`Self::RightTape`] and [`Self::RightFull`].
-    #[inline]
-    pub const fn is_right(self) -> bool {
-        matches!(self, Self::RightTape | Self::RightFull)
-    }
-
-    /// Human-readable layout label.
-    #[inline]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::BottomTape => "Bottom tape",
-            Self::BottomFull => "Bottom full",
-            Self::RightTape => "Right tape",
-            Self::RightFull => "Right full",
-        }
-    }
-}
-
 /// Shared monotonic revision counters carried across `Hidden <-> Visible` transitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LifecycleCounters {
@@ -137,8 +59,12 @@ pub enum ControlSync {
 pub enum IdleTimer {
     #[default]
     Quiet,
-    TrailingFlush { due_clock: f64 },
-    IdleSettle { due_clock: f64 },
+    TrailingFlush {
+        due_clock: f64,
+    },
+    IdleSettle {
+        due_clock: f64,
+    },
 }
 
 /// Whether a visible panel holds a live process memory lease or retains a frozen process snapshot.
@@ -157,9 +83,17 @@ pub enum PublishedPhase {
     /// Opened cleanly, awaiting first snapshot publish (`250 ms` warmup ceiling).
     Initial,
     /// Published at least once, still missing first frame or OS memory sample (`250 ms` ceiling).
-    Warming { snapshot: Rc<PanelSnapshot>, at: Instant, at_clock: f64 },
+    Warming {
+        snapshot: Rc<PanelSnapshot>,
+        at: Instant,
+        at_clock: f64,
+    },
     /// Both frame data and non-waiting process status are available (`1000 ms` steady ceiling).
-    Steady { snapshot: Rc<PanelSnapshot>, at: Instant, at_clock: f64 },
+    Steady {
+        snapshot: Rc<PanelSnapshot>,
+        at: Instant,
+        at_clock: f64,
+    },
 }
 
 impl PublishedPhase {
@@ -167,9 +101,17 @@ impl PublishedPhase {
         let warming =
             !snapshot.window.has_frames() || snapshot.process.status == ProcessStatus::Waiting;
         if warming {
-            Self::Warming { snapshot, at, at_clock }
+            Self::Warming {
+                snapshot,
+                at,
+                at_clock,
+            }
         } else {
-            Self::Steady { snapshot, at, at_clock }
+            Self::Steady {
+                snapshot,
+                at,
+                at_clock,
+            }
         }
     }
 
@@ -252,7 +194,10 @@ pub enum PanelLifecycle {
         counters: LifecycleCounters,
     },
     /// Deterministic frozen snapshot installed for headless previews/scenes (zero leases/wakes).
-    Seeded { snapshot: Rc<PanelSnapshot>, pub_rev: u64 },
+    Seeded {
+        snapshot: Rc<PanelSnapshot>,
+        pub_rev: u64,
+    },
 }
 
 impl Default for PanelLifecycle {
@@ -328,8 +273,10 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
     let mut fx = Effects::none();
     match (std::mem::take(state), event) {
         (PanelLifecycle::Seeded { pub_rev, .. }, PanelEvent::InstallSeeded(next)) => {
-            *state =
-                PanelLifecycle::Seeded { snapshot: next, pub_rev: pub_rev.wrapping_add(1).max(1) };
+            *state = PanelLifecycle::Seeded {
+                snapshot: next,
+                pub_rev: pub_rev.wrapping_add(1).max(1),
+            };
         }
         (prev, PanelEvent::InstallSeeded(next)) => {
             let next_rev = match &prev {
@@ -346,7 +293,10 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
                     fx.push(PanelEffect::CancelWake);
                 }
             }
-            *state = PanelLifecycle::Seeded { snapshot: next, pub_rev: next_rev };
+            *state = PanelLifecycle::Seeded {
+                snapshot: next,
+                pub_rev: next_rev,
+            };
         }
         (PanelLifecycle::Seeded { .. }, PanelEvent::Close | PanelEvent::Hide { .. }) => {
             *state = PanelLifecycle::default();
@@ -355,13 +305,27 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
             *state = seeded;
         }
         (
-            PanelLifecycle::Hidden { retained, retained_history, counters },
+            PanelLifecycle::Hidden {
+                retained,
+                retained_history,
+                counters,
+            },
             PanelEvent::Hide { .. },
         ) => {
-            *state = PanelLifecycle::Hidden { retained, retained_history, counters };
+            *state = PanelLifecycle::Hidden {
+                retained,
+                retained_history,
+                counters,
+            };
         }
         (
-            PanelLifecycle::Visible { capture_lease, timer, published, counters, .. },
+            PanelLifecycle::Visible {
+                capture_lease,
+                timer,
+                published,
+                counters,
+                ..
+            },
             PanelEvent::Hide { fallback_history },
         ) => {
             fx.push(PanelEffect::SetGateVisible(false));
@@ -370,8 +334,10 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
                 fx.push(PanelEffect::CancelWake);
             }
             let retained_history = match capture_lease {
-                CaptureLease::Frozen { retained_history, .. } => retained_history,
-                CaptureLease::Live => fallback_history,
+                CaptureLease::Frozen {
+                    retained_history, ..
+                } => retained_history.or(fallback_history),
+                CaptureLease::Live => None,
             };
             *state = PanelLifecycle::Hidden {
                 retained: published.snapshot().cloned(),
@@ -379,10 +345,27 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
                 counters,
             };
         }
-        (PanelLifecycle::Hidden { retained, counters, .. }, PanelEvent::Close) => {
-            *state = PanelLifecycle::Hidden { retained, retained_history: None, counters };
+        (
+            PanelLifecycle::Hidden {
+                retained, counters, ..
+            },
+            PanelEvent::Close,
+        ) => {
+            *state = PanelLifecycle::Hidden {
+                retained,
+                retained_history: None,
+                counters,
+            };
         }
-        (PanelLifecycle::Visible { timer, published, counters, .. }, PanelEvent::Close) => {
+        (
+            PanelLifecycle::Visible {
+                timer,
+                published,
+                counters,
+                ..
+            },
+            PanelEvent::Close,
+        ) => {
             fx.push(PanelEffect::SetGateVisible(false));
             fx.push(PanelEffect::DropLease);
             if timer != IdleTimer::Quiet {
@@ -398,7 +381,13 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
             *state = hidden;
         }
         (
-            PanelLifecycle::Visible { capture_lease, timer, published, control_sync, counters },
+            PanelLifecycle::Visible {
+                capture_lease,
+                timer,
+                published,
+                control_sync,
+                counters,
+            },
             PanelEvent::Rest,
         ) => {
             if matches!(capture_lease, CaptureLease::Frozen { .. }) {
@@ -429,17 +418,38 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
             }
         }
         (
-            PanelLifecycle::Hidden { retained, retained_history, mut counters },
+            PanelLifecycle::Hidden {
+                retained,
+                retained_history,
+                mut counters,
+            },
             PanelEvent::ControlApplied { capture_after, .. },
         ) => {
             counters.last_capture = capture_after;
-            let retained_history =
-                if capture_after == Capture::Frozen { retained_history } else { None };
-            *state = PanelLifecycle::Hidden { retained, retained_history, counters };
+            let retained_history = if capture_after == Capture::Frozen {
+                retained_history
+            } else {
+                None
+            };
+            *state = PanelLifecycle::Hidden {
+                retained,
+                retained_history,
+                counters,
+            };
         }
         (
-            PanelLifecycle::Visible { mut capture_lease, timer, published, mut counters, .. },
-            PanelEvent::ControlApplied { capture_after, fallback_process, fallback_history },
+            PanelLifecycle::Visible {
+                mut capture_lease,
+                mut timer,
+                published,
+                mut counters,
+                ..
+            },
+            PanelEvent::ControlApplied {
+                capture_after,
+                fallback_process,
+                fallback_history,
+            },
         ) => {
             counters.last_capture = capture_after;
             if capture_after == Capture::Frozen {
@@ -450,6 +460,10 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
                         retained_history: fallback_history,
                     };
                     fx.push(PanelEffect::DropLease);
+                }
+                if timer != IdleTimer::Quiet {
+                    fx.push(PanelEffect::CancelWake);
+                    timer = IdleTimer::Quiet;
                 }
             } else if matches!(capture_lease, CaptureLease::Frozen { .. }) {
                 capture_lease = CaptureLease::Live;
@@ -464,14 +478,34 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
             };
         }
         (
-            PanelLifecycle::Hidden { retained, retained_history, counters },
-            PanelEvent::Poll { displayed: false, .. },
+            PanelLifecycle::Hidden {
+                retained,
+                retained_history,
+                counters,
+            },
+            PanelEvent::Poll {
+                displayed: false, ..
+            },
         ) => {
-            *state = PanelLifecycle::Hidden { retained, retained_history, counters };
+            *state = PanelLifecycle::Hidden {
+                retained,
+                retained_history,
+                counters,
+            };
         }
         (
-            PanelLifecycle::Visible { capture_lease, timer, published, counters, .. },
-            PanelEvent::Poll { displayed: false, fallback_history, .. },
+            PanelLifecycle::Visible {
+                capture_lease,
+                timer,
+                published,
+                counters,
+                ..
+            },
+            PanelEvent::Poll {
+                displayed: false,
+                fallback_history,
+                ..
+            },
         ) => {
             fx.push(PanelEffect::SetGateVisible(false));
             fx.push(PanelEffect::DropLease);
@@ -479,8 +513,10 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
                 fx.push(PanelEffect::CancelWake);
             }
             let retained_history = match capture_lease {
-                CaptureLease::Frozen { retained_history, .. } => retained_history,
-                CaptureLease::Live => fallback_history,
+                CaptureLease::Frozen {
+                    retained_history, ..
+                } => retained_history.or(fallback_history),
+                CaptureLease::Live => None,
             };
             *state = PanelLifecycle::Hidden {
                 retained: published.snapshot().cloned(),
@@ -489,7 +525,11 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
             };
         }
         (
-            PanelLifecycle::Hidden { retained, retained_history, mut counters },
+            PanelLifecycle::Hidden {
+                retained,
+                retained_history,
+                mut counters,
+            },
             PanelEvent::Poll {
                 displayed: true,
                 capture,
@@ -571,7 +611,9 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
 
             let effective_proc_rev = match &capture_lease {
                 CaptureLease::Live => proc_rev,
-                CaptureLease::Frozen { retained_process, .. } => retained_process.revision,
+                CaptureLease::Frozen {
+                    retained_process, ..
+                } => retained_process.revision,
             };
             let has_new_win = raw_gen != counters.last_raw_gen;
             let has_new_proc = effective_proc_rev != counters.last_proc_rev;
@@ -599,8 +641,11 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
 
             if should_publish {
                 let bump_win_rev = immediate || has_new_win;
-                let next_win_rev =
-                    if bump_win_rev { counters.win_rev.wrapping_add(1) } else { counters.win_rev };
+                let next_win_rev = if bump_win_rev {
+                    counters.win_rev.wrapping_add(1)
+                } else {
+                    counters.win_rev
+                };
                 let only_settle = (settle_due || trailing_due)
                     && !immediate
                     && !activity_dirty
@@ -632,7 +677,12 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
             };
         }
         (
-            PanelLifecycle::Visible { capture_lease, timer: prev_timer, mut counters, .. },
+            PanelLifecycle::Visible {
+                capture_lease,
+                timer: prev_timer,
+                mut counters,
+                ..
+            },
             PanelEvent::Published {
                 snapshot,
                 now,
@@ -688,7 +738,13 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
             };
         }
         (
-            PanelLifecycle::Visible { capture_lease, timer, published, control_sync, counters },
+            PanelLifecycle::Visible {
+                capture_lease,
+                timer,
+                published,
+                control_sync,
+                counters,
+            },
             PanelEvent::SettleNoChange,
         ) => {
             if timer != IdleTimer::Quiet {
@@ -708,4 +764,3 @@ pub fn step_lifecycle(state: &mut PanelLifecycle, event: PanelEvent) -> Effects<
     }
     fx
 }
-

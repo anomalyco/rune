@@ -119,7 +119,10 @@ impl StageBreakdown {
                 ("layout", dur_ms(times.group(StageGroup::Layout))),
                 ("text", dur_ms(times.group(StageGroup::Text))),
                 ("paint", dur_ms(times.group(StageGroup::Paint))),
-                ("encodeSubmit", dur_ms(times.group(StageGroup::EncodeSubmit))),
+                (
+                    "encodeSubmit",
+                    dur_ms(times.group(StageGroup::EncodeSubmit)),
+                ),
                 ("pacing", dur_ms(times.group(StageGroup::Pacing))),
                 ("other", dur_ms(times.group(StageGroup::Other))),
             ],
@@ -188,7 +191,10 @@ impl Default for WindowMetrics {
         Self {
             revision: 0,
             capture: Capture::Live,
-            readiness: Readiness::Warming { seen: 0, needed: 200 },
+            readiness: Readiness::Warming {
+                seen: 0,
+                needed: 200,
+            },
             activity: Activity::Unknown,
             latency: LatencyMetrics::default(),
             ceil_ms: Some(BASE_CEIL_MS),
@@ -287,8 +293,11 @@ impl Default for ProcessMetrics {
 impl ProcessMetrics {
     /// Returns an empty process snapshot (`Unsupported` on `wasm32`, `Waiting` natively).
     pub fn empty() -> Self {
-        let status =
-            if cfg!(target_arch = "wasm32") { ProcessStatus::Unsupported } else { ProcessStatus::Waiting };
+        let status = if cfg!(target_arch = "wasm32") {
+            ProcessStatus::Unsupported
+        } else {
+            ProcessStatus::Waiting
+        };
         Self {
             revision: 0,
             status,
@@ -302,11 +311,18 @@ impl ProcessMetrics {
     /// Projects [`ProcessHistory`] into an immutable [`ProcessMetrics`] value at `revision`.
     pub fn from_history(history: &ProcessHistory, revision: u64) -> Self {
         if cfg!(target_arch = "wasm32") {
-            return Self { revision, ..Self::empty() };
+            return Self {
+                revision,
+                ..Self::empty()
+            };
         }
         let raw: Vec<MemorySample> = history.samples().copied().collect();
         let Some(first) = raw.first() else {
-            return Self { revision, status: ProcessStatus::Waiting, ..Self::empty() };
+            return Self {
+                revision,
+                status: ProcessStatus::Waiting,
+                ..Self::empty()
+            };
         };
         let origin = first.at;
         let samples = raw
@@ -354,7 +370,9 @@ impl ProcessMetrics {
     /// Returns resident memory OLS slope in MiB/s when finite.
     #[inline]
     pub fn slope_mb_per_sec(&self) -> Option<f64> {
-        self.rss_slope_bytes_per_sec.filter(|v| v.is_finite()).map(|b| b / (1024.0 * 1024.0))
+        self.rss_slope_bytes_per_sec
+            .filter(|v| v.is_finite())
+            .map(|b| b / (1024.0 * 1024.0))
     }
 
     /// Returns the last rest-reclaim delta rounded to signed MiB (`> 0` means RSS dropped).
@@ -374,8 +392,7 @@ pub struct PanelSnapshot {
 }
 
 fn project_frame_point(sample: &FrameSample, origin: Option<Instant>) -> FramePoint {
-    let at_ms = origin
-        .map_or(0.0, |o| dur_ms(sample.at.saturating_duration_since(o)));
+    let at_ms = origin.map_or(0.0, |o| dur_ms(sample.at.saturating_duration_since(o)));
     FramePoint {
         seq: sample.seq,
         at_ms,
@@ -404,8 +421,10 @@ pub fn project_window_metrics(
     let cfg = monitor.config_ref();
     let origin = monitor.epoch();
     let lat = snap.latency();
-    let frames: Vec<FramePoint> =
-        snap.frames().map(|s| project_frame_point(s, origin)).collect();
+    let frames: Vec<FramePoint> = snap
+        .frames()
+        .map(|s| project_frame_point(s, origin))
+        .collect();
     let latest_input_ms = frames.iter().rev().find_map(|f| f.input_to_frame_ms);
     let cache_sum = snap.cache_summary();
     let budget_ms = dur_ms(lat.budget());
@@ -438,7 +457,10 @@ pub fn project_window_metrics(
         latest_input_ms,
         dominant_breach_stage: snap.dominant_breach_stage(),
         eligible_stage_frames: snap.eligible_stage_frames(),
-        mean_stages: snap.mean_stages().as_ref().map(StageBreakdown::from_stage_times),
+        mean_stages: snap
+            .mean_stages()
+            .as_ref()
+            .map(StageBreakdown::from_stage_times),
         held_peak: snap.held_peak().map(|s| project_frame_detail(s, origin)),
         worst: snap.worst().map(|s| project_frame_detail(s, origin)),
         caches: CacheMetrics {
@@ -511,7 +533,10 @@ pub fn primary_memory(sample: &MemoryPoint, is_windows: bool) -> PrimaryMemory {
         };
     }
     if is_windows && let Some(anon) = sample.anonymous_resident_bytes {
-        let shared = sample.resident_bytes.filter(|&r| r >= anon).map(|r| r - anon);
+        let shared = sample
+            .resident_bytes
+            .filter(|&r| r >= anon)
+            .map(|r| r - anon);
         return PrimaryMemory {
             kind: PrimaryMemoryKind::PrivateWs,
             label: "Private WS",
@@ -590,4 +615,3 @@ pub fn is_heap_exceeding_primary(pm: &PrimaryMemory) -> bool {
         _ => false,
     }
 }
-

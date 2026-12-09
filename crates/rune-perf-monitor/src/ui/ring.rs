@@ -29,23 +29,34 @@ pub const CEIL_HOLD_DOWN: Duration = Duration::from_millis(1_800);
 /// Clamps invalid budgets back to [`DEFAULT_BUDGET_MS`].
 #[inline]
 pub fn sanitize_budget_ms(budget_ms: f32) -> f32 {
-    if budget_ms.is_finite() && budget_ms > 0.0 { budget_ms } else { DEFAULT_BUDGET_MS }
+    if budget_ms.is_finite() && budget_ms > 0.0 {
+        budget_ms
+    } else {
+        DEFAULT_BUDGET_MS
+    }
 }
 
 /// Base Y-axis ceiling for a given frame work budget: `max(8.0, budget * 1.6)`.
+///
+/// Falls back to `f32::MAX` (never infinity) if `budget_ms * 1.6` overflows `f32`.
 #[inline]
 pub fn base_ceil_for_budget(budget_ms: f32) -> f32 {
     let budget = f64::from(sanitize_budget_ms(budget_ms));
-    f64::from(BASE_CEIL_MS).max(budget * 1.6) as f32
+    let raw = f64::from(BASE_CEIL_MS).max(budget * 1.6);
+    if raw.is_finite() && raw <= f64::from(f32::MAX) {
+        raw as f32
+    } else {
+        f32::MAX
+    }
 }
 
 /// Selects the smallest rung in [`CEIL_RUNGS`] covering `max_seen * 1.08`, staying at
 /// `max(8.0, budget * 1.6)` when `max_seen <= base_ceil`.
 pub fn ceil_rung_for_max(max_seen: f64, budget_ms: f32) -> f32 {
-    let budget = f64::from(sanitize_budget_ms(budget_ms));
-    let base_ceil = f64::from(BASE_CEIL_MS).max(budget * 1.6);
+    let base_ceil_f32 = base_ceil_for_budget(budget_ms);
+    let base_ceil = f64::from(base_ceil_f32);
     if !max_seen.is_finite() || max_seen <= base_ceil {
-        return base_ceil as f32;
+        return base_ceil_f32;
     }
     let target = max_seen * 1.08;
     for rung in CEIL_RUNGS {
@@ -54,7 +65,7 @@ pub fn ceil_rung_for_max(max_seen: f64, budget_ms: f32) -> f32 {
             return rung;
         }
     }
-    CEIL_RUNGS[CEIL_RUNGS.len() - 1].max(base_ceil as f32)
+    CEIL_RUNGS[CEIL_RUNGS.len() - 1].max(base_ceil_f32)
 }
 
 /// Compact per-frame GPU bar sample stored in [`LiveRing`].
@@ -69,7 +80,11 @@ pub struct LiveBar {
 
 impl Default for LiveBar {
     fn default() -> Self {
-        Self { work_ms: -1.0, p995_ms: -1.0, alloc_bytes: None }
+        Self {
+            work_ms: -1.0,
+            p995_ms: -1.0,
+            alloc_bytes: None,
+        }
     }
 }
 
@@ -87,7 +102,11 @@ impl LiveBar {
             .map(|b| dur_ms(b.lower) as f32)
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(-1.0);
-        Self { work_ms, p995_ms, alloc_bytes: sample.ui_alloc.map(|a| a.bytes) }
+        Self {
+            work_ms,
+            p995_ms,
+            alloc_bytes: sample.ui_alloc.map(|a| a.bytes),
+        }
     }
 
     /// Builds a bar entry from a projected snapshot [`FramePoint`].
@@ -103,7 +122,11 @@ impl LiveBar {
             .map(|b| b.lower_ms as f32)
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(-1.0);
-        Self { work_ms, p995_ms, alloc_bytes: point.ui_alloc_bytes }
+        Self {
+            work_ms,
+            p995_ms,
+            alloc_bytes: point.ui_alloc_bytes,
+        }
     }
 
     /// Returns `Some(work_ms)` when strictly positive and finite.
@@ -136,7 +159,11 @@ impl Default for LiveRing {
 impl LiveRing {
     /// Creates an empty rolling bar ring.
     pub fn new() -> Self {
-        Self { buf: [LiveBar::default(); PLOT_CAPACITY], head: 0, len: 0 }
+        Self {
+            buf: [LiveBar::default(); PLOT_CAPACITY],
+            head: 0,
+            len: 0,
+        }
     }
 
     /// Pushes one newest bar, overwriting the oldest entry once full.
@@ -241,7 +268,9 @@ impl CeilState {
     /// Initializes a settled ceiling at the base rung for `budget_ms`.
     #[inline]
     pub fn new(budget_ms: f32) -> Self {
-        Self::Settled { rung_ms: base_ceil_for_budget(budget_ms) }
+        Self::Settled {
+            rung_ms: base_ceil_for_budget(budget_ms),
+        }
     }
 
     /// Currently active Y-axis ceiling rung in milliseconds.
@@ -261,9 +290,17 @@ pub fn step_ceil(state: &mut CeilState, event: CeilEvent) {
     match event {
         CeilEvent::Frozen => {}
         CeilEvent::Clear { base_ceil } => {
-            *state = CeilState::Settled { rung_ms: base_ceil };
+            let rung_ms = if base_ceil.is_finite() && base_ceil > 0.0 {
+                base_ceil
+            } else {
+                BASE_CEIL_MS
+            };
+            *state = CeilState::Settled { rung_ms };
         }
         CeilEvent::Sample { raw_rung, now } => {
+            if !raw_rung.is_finite() || raw_rung <= 0.0 {
+                return;
+            }
             let cur = state.rung_ms();
             if raw_rung >= cur {
                 *state = CeilState::Settled { rung_ms: raw_rung };
@@ -300,8 +337,22 @@ impl PixelGrid {
     /// Computes an integer device-pixel grid for `span_pt` logical points at display `scale`.
     #[inline]
     pub fn for_span(span_pt: f32, scale: f32) -> Self {
-        let sc = if scale.is_finite() && scale > 0.0 { scale.max(0.25) } else { 1.0 };
-        let span_px = (span_pt * sc).floor().max(1.0);
+        let sc = if scale.is_finite() && scale > 0.0 {
+            scale.max(0.25)
+        } else {
+            1.0
+        };
+        let span = if span_pt.is_finite() && span_pt > 0.0 {
+            span_pt
+        } else {
+            1.0
+        };
+        let scaled = span * sc;
+        let span_px = if scaled.is_finite() {
+            scaled.floor().max(1.0)
+        } else {
+            f32::from(u16::MAX)
+        };
         let step_px = (span_px / PLOT_CAPACITY as f32).ceil().max(1.0);
         let visible = (span_px / step_px).floor().clamp(1.0, PLOT_CAPACITY as f32) as usize;
         let bar_px = match step_px as u32 {
@@ -310,7 +361,13 @@ impl PixelGrid {
             s => (s - (s / 4).max(1)) as f32,
         };
         let px = 1.0 / sc;
-        Self { span_px, step_px, visible, bar_pt: bar_px * px, px }
+        Self {
+            span_px,
+            step_px,
+            visible,
+            bar_pt: bar_px * px,
+            px,
+        }
     }
 
     /// Trailing-edge anchored leading coordinate in logical points.
