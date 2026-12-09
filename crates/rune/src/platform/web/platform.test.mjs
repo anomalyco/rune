@@ -1724,3 +1724,144 @@ test('objectUrl and writeClipboard copy SharedArrayBuffer-backed views before co
         else delete globalThis.ClipboardItem;
     }
 });
+
+test('fetchBytes enforces Content-Length preflight, streaming byte cap, timeout, external abort, and normal streaming', async () => {
+    assert.equal(platform.DEFAULT_MAX_FETCH_BYTES, 64 * 1024 * 1024);
+    assert.equal(platform.DEFAULT_FETCH_TIMEOUT_MS, 30_000);
+
+    const origFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const makeStreamResp = ({ ok = true, status = 200, headers = {}, chunks = [], stallAfter = -1 } = {}) => {
+        const headerMap = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
+        let getReaderCalls = 0;
+        let bodyCancelCalls = 0;
+        let readerCancelCalls = 0;
+        let pulledChunks = 0;
+        let lockReleased = false;
+        const body = {
+            async cancel() { bodyCancelCalls += 1; },
+            getReader() {
+                getReaderCalls += 1;
+                let i = 0;
+                let cancelled = false;
+                return {
+                    async read() {
+                        if (cancelled) return { done: true, value: undefined };
+                        if (stallAfter >= 0 && i === stallAfter) return new Promise(() => {});
+                        if (i >= chunks.length) return { done: true, value: undefined };
+                        const value = chunks[i++];
+                        pulledChunks += 1;
+                        return { done: false, value };
+                    },
+                    async cancel() { cancelled = true; readerCancelCalls += 1; },
+                    releaseLock() { lockReleased = true; },
+                };
+            },
+        };
+        return {
+            response: {
+                ok,
+                status,
+                headers: { get: (n) => headerMap.get(n.toLowerCase()) ?? null },
+                body,
+                async arrayBuffer() { throw new Error('arrayBuffer must not be called when body stream exists'); },
+            },
+            stats: () => ({ getReaderCalls, bodyCancelCalls, readerCancelCalls, pulledChunks, lockReleased }),
+        };
+    };
+
+    try {
+        Object.defineProperty(globalThis, 'document', {
+            value: { baseURI: 'https://example.test/app/' },
+            configurable: true,
+            writable: true,
+        });
+
+        // 1. Clean multi-chunk normal fetch.
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => makeStreamResp({
+                headers: { 'content-length': '6' },
+                chunks: [new Uint8Array([10, 20]), new Uint8Array([30, 40, 50, 60])],
+            }).response,
+            configurable: true,
+            writable: true,
+        });
+        const okBytes = await platform.fetchBytes('fonts/ui.woff2', 6, 5000);
+        assert.deepEqual([...okBytes], [10, 20, 30, 40, 50, 60]);
+
+        // 2. Content-Length preflight rejection before reading body.
+        let clSignal = null;
+        const clMock = makeStreamResp({
+            headers: { 'content-length': '100' },
+            chunks: [new Uint8Array(100)],
+        });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async (_url, init) => { clSignal = init?.signal; return clMock.response; },
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/huge.woff2', 32, 5000),
+            (err) => err.runeLimit === true && /32 bytes/.test(err.message),
+        );
+        assert.equal(clMock.stats().getReaderCalls, 0);
+        assert.equal(clMock.stats().bodyCancelCalls, 1);
+        assert.equal(clSignal.aborted, true);
+
+        // 3. Chunked stream without Content-Length exceeding byte cap mid-stream.
+        let streamSignal = null;
+        const chunkMock = makeStreamResp({
+            chunks: [new Uint8Array(5), new Uint8Array(5), new Uint8Array(5), new Uint8Array(5)],
+        });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async (_url, init) => { streamSignal = init?.signal; return chunkMock.response; },
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/chunked.woff2', 12, 5000),
+            (err) => err.runeLimit === true && /12 bytes/.test(err.message),
+        );
+        assert.equal(chunkMock.stats().pulledChunks, 3);
+        assert.equal(chunkMock.stats().readerCancelCalls, 1);
+        assert.equal(chunkMock.stats().lockReleased, true);
+        assert.equal(streamSignal.aborted, true);
+
+        // 4. Timeout aborts stalled stream mid-body.
+        let timeoutSignal = null;
+        const stallMock = makeStreamResp({
+            chunks: [new Uint8Array(2), new Uint8Array(2)],
+            stallAfter: 1,
+        });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async (_url, init) => { timeoutSignal = init?.signal; return stallMock.response; },
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/stalled.woff2', 1024, 25),
+            (err) => err.name === 'TimeoutError' && /timed out/.test(err.message),
+        );
+        assert.equal(timeoutSignal.aborted, true);
+        assert.ok(stallMock.stats().readerCancelCalls >= 1);
+        assert.equal(stallMock.stats().lockReleased, true);
+
+        // 5. External AbortSignal cancels in-flight fetch.
+        let extSignalSeen = null;
+        const ext = new AbortController();
+        Object.defineProperty(globalThis, 'fetch', {
+            value: (_url, init) => { extSignalSeen = init?.signal; return new Promise(() => {}); },
+            configurable: true,
+            writable: true,
+        });
+        const pending = platform.fetchBytes('fonts/cancelled.woff2', 1024, 5000, ext.signal);
+        ext.abort();
+        await assert.rejects(() => pending, (err) => err.name === 'AbortError');
+        assert.equal(extSignalSeen.aborted, true);
+    } finally {
+        if (origFetchDesc) Object.defineProperty(globalThis, 'fetch', origFetchDesc);
+        else delete globalThis.fetch;
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+    }
+});

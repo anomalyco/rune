@@ -171,4 +171,28 @@ struct State {
     id: ImageId,
     pixels: Pixels,
     decoded: OnceLock<Result<Arc<Decoded>, DecodeFailure>>,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
+}
+
+impl State {
+    pub(crate) fn new(id: ImageId, pixels: Pixels) -> Self {
+        Self {
+            id,
+            pixels,
+            decoded: OnceLock::new(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            fetch_cancel: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl Drop for State {
+    fn drop(&mut self) {
+        let cancel_id = self.fetch_cancel.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if cancel_id != 0 {
+            from_url::cancel_fetch(cancel_id);
+        }
+    }
 }
