@@ -17,6 +17,10 @@ pub(crate) const MAX_DASH_ARRAY: usize = 32;
 pub(crate) const MAX_DASH_VAL: f32 = 65_536.0;
 /// Cap on estimated dash segments per stroked path so microscopic intervals never stall frames.
 pub(crate) const MAX_DASH_SEGMENTS: usize = 2048;
+/// Cap on total path-measurement steps (segments plus curve subdivisions) per stroked path so
+/// huge control-point coordinates or tiny flatness tolerances cannot stall the UI thread or
+/// force `tiny_skia_path::Path::dash` to allocate unbounded `ContourMeasure` segments.
+pub(crate) const MAX_DASH_SUBDIVISIONS: usize = 8192;
 
 /// Normalized SVG `stroke-dasharray`: `len == 0` means `none`, otherwise even `2..=MAX_DASH_ARRAY`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -237,8 +241,14 @@ pub(crate) enum DashOutcome {
 
 /// Applies `spec` (including `pathLength` normalization and segment-count bounds) to `user`.
 pub(crate) fn apply_dash(user: &Path, spec: &StrokeDashSpec, cap: Cap, res: f32) -> DashOutcome {
+    if !res.is_finite() || res <= 0.0 || !spec.offset.is_finite() {
+        return DashOutcome::Solid;
+    }
     let raw = spec.array.as_slice();
-    if raw.is_empty() {
+    if raw.len() < 2 || (raw.len() & 1) != 0 {
+        return DashOutcome::Solid;
+    }
+    if raw.iter().any(|&v| !v.is_finite() || v < 0.0) {
         return DashOutcome::Solid;
     }
     let raw_sum: f64 = raw.iter().map(|&v| v as f64).sum();
@@ -246,13 +256,16 @@ pub(crate) fn apply_dash(user: &Path, spec: &StrokeDashSpec, cap: Cap, res: f32)
         return DashOutcome::Solid;
     }
 
-    let total_len = measure_path_length(user, res);
+    let Some(total_len) = measure_path_length(user, res) else {
+        return DashOutcome::Solid;
+    };
     if !total_len.is_finite() || total_len <= 0.0 {
         return DashOutcome::Solid;
     }
 
     let scale: f64 = match spec.path_length {
         None => 1.0,
+        Some(pl) if !pl.is_finite() || pl < 0.0 => return DashOutcome::Solid,
         Some(pl) if pl > 0.0 => total_len / pl as f64,
         // SVG 2: pathLength="0" scales 0 -> 0 and >0 -> +infinity.
         Some(_) => {
@@ -314,9 +327,31 @@ pub(crate) fn apply_dash(user: &Path, spec: &StrokeDashSpec, cap: Cap, res: f32)
 /// per-contour `f32` accumulation as `tiny_skia_path::Path::dash`, so `pathLength="1"` +
 /// `stroke-dasharray="1"` + `stroke-dashoffset="1"` lands cleanly on the contour boundary with
 /// zero stray end-cap dots.
-pub(crate) fn measure_path_length(path: &Path, res_scale: f32) -> f64 {
+///
+/// Returns `None` when `res_scale` is invalid, any coordinate or accumulated length is non-finite,
+/// or measuring the path exceeds `MAX_DASH_SUBDIVISIONS` segments and curve subdivisions.
+pub(crate) fn measure_path_length(path: &Path, res_scale: f32) -> Option<f64> {
+    let mut budget = MAX_DASH_SUBDIVISIONS;
+    measure_path_length_with_budget(path, res_scale, &mut budget)
+}
+
+/// Like [`measure_path_length`], decrementing `budget` once per path verb and once per curve
+/// subdivision so callers can observe or tighten the exact step bound.
+pub(super) fn measure_path_length_with_budget(
+    path: &Path,
+    res_scale: f32,
+    budget: &mut usize,
+) -> Option<f64> {
     const MAX_T_VALUE: u32 = 0x3FFF_FFFF;
-    let tolerance = 0.5 / res_scale;
+    if !res_scale.is_finite() || res_scale <= 0.0 {
+        return None;
+    }
+    // Match `tiny_skia_path::dash::ContourMeasureIter::new` (`0.5 * res_scale.invert()`) so
+    // `measure_path_length` and `Path::dash` follow the exact same curve subdivision tree.
+    let tolerance = 0.5 * (1.0 / res_scale);
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return None;
+    }
     let mut total = 0.0f64;
     let mut contour_len = 0.0f32;
     let mut first_pt = Point::zero();
@@ -324,10 +359,17 @@ pub(crate) fn measure_path_length(path: &Path, res_scale: f32) -> f64 {
     let mut has_contour = false;
 
     for seg in path.segments() {
+        consume_budget(budget)?;
         match seg {
             PathSegment::MoveTo(p0) => {
+                if !point_is_finite(p0) {
+                    return None;
+                }
                 if has_contour {
                     total += contour_len as f64;
+                    if !total.is_finite() {
+                        return None;
+                    }
                 }
                 contour_len = 0.0;
                 first_pt = p0;
@@ -335,29 +377,41 @@ pub(crate) fn measure_path_length(path: &Path, res_scale: f32) -> f64 {
                 has_contour = true;
             }
             PathSegment::LineTo(p0) => {
-                let d = prev_p.distance(p0);
-                let next = contour_len + d;
-                if next > contour_len {
-                    contour_len = next;
+                if !point_is_finite(p0) {
+                    return None;
                 }
+                contour_len = add_chord(contour_len, prev_p, p0)?;
                 prev_p = p0;
             }
             PathSegment::QuadTo(p0, p1) | PathSegment::ConicTo(p0, p1, _) => {
-                contour_len = measure_quad([prev_p, p0, p1], contour_len, 0, MAX_T_VALUE, tolerance);
+                if !point_is_finite(p0) || !point_is_finite(p1) {
+                    return None;
+                }
+                contour_len =
+                    measure_quad([prev_p, p0, p1], contour_len, 0, MAX_T_VALUE, tolerance, budget)?;
                 prev_p = p1;
             }
             PathSegment::CubicTo(p0, p1, p2) => {
-                contour_len = measure_cubic([prev_p, p0, p1, p2], contour_len, 0, MAX_T_VALUE, tolerance);
+                if !point_is_finite(p0) || !point_is_finite(p1) || !point_is_finite(p2) {
+                    return None;
+                }
+                contour_len = measure_cubic(
+                    [prev_p, p0, p1, p2],
+                    contour_len,
+                    0,
+                    MAX_T_VALUE,
+                    tolerance,
+                    budget,
+                )?;
                 prev_p = p2;
             }
             PathSegment::Close => {
                 if has_contour {
-                    let d = prev_p.distance(first_pt);
-                    let next = contour_len + d;
-                    if next > contour_len {
-                        contour_len = next;
-                    }
+                    contour_len = add_chord(contour_len, prev_p, first_pt)?;
                     total += contour_len as f64;
+                    if !total.is_finite() {
+                        return None;
+                    }
                     contour_len = 0.0;
                     prev_p = first_pt;
                     has_contour = false;
@@ -368,55 +422,93 @@ pub(crate) fn measure_path_length(path: &Path, res_scale: f32) -> f64 {
     if has_contour {
         total += contour_len as f64;
     }
-    total
+    total.is_finite().then_some(total)
 }
 
-fn measure_quad(pts: [Point; 3], mut dist: f32, min_t: u32, max_t: u32, tol: f32) -> f32 {
-    if ((max_t - min_t) >> 10) != 0 && quad_too_curvy(pts[0], pts[1], pts[2], tol) {
+#[inline]
+fn consume_budget(budget: &mut usize) -> Option<()> {
+    *budget = budget.checked_sub(1)?;
+    Some(())
+}
+
+#[inline]
+fn point_is_finite(p: Point) -> bool {
+    p.x.is_finite() && p.y.is_finite()
+}
+
+#[inline]
+fn add_chord(dist: f32, a: Point, b: Point) -> Option<f32> {
+    let d = a.distance(b);
+    if !d.is_finite() {
+        return None;
+    }
+    let next = dist + d;
+    next.is_finite().then_some(next.max(dist))
+}
+
+fn measure_quad(
+    pts: [Point; 3],
+    dist: f32,
+    min_t: u32,
+    max_t: u32,
+    tol: f32,
+    budget: &mut usize,
+) -> Option<f32> {
+    if ((max_t - min_t) >> 10) != 0 && quad_too_curvy(pts[0], pts[1], pts[2], tol)? {
+        consume_budget(budget)?;
         let mut tmp = [Point::zero(); 5];
         let half_t = (min_t + max_t) >> 1;
         path_geometry::chop_quad_at(&pts, NormalizedF32Exclusive::HALF, &mut tmp);
-        dist = measure_quad([tmp[0], tmp[1], tmp[2]], dist, min_t, half_t, tol);
-        dist = measure_quad([tmp[2], tmp[3], tmp[4]], dist, half_t, max_t, tol);
-    } else {
-        let next = dist + pts[0].distance(pts[2]);
-        if next > dist {
-            dist = next;
+        if !tmp.iter().copied().all(point_is_finite) {
+            return None;
         }
+        let dist = measure_quad([tmp[0], tmp[1], tmp[2]], dist, min_t, half_t, tol, budget)?;
+        measure_quad([tmp[2], tmp[3], tmp[4]], dist, half_t, max_t, tol, budget)
+    } else {
+        add_chord(dist, pts[0], pts[2])
     }
-    dist
 }
 
-fn measure_cubic(pts: [Point; 4], mut dist: f32, min_t: u32, max_t: u32, tol: f32) -> f32 {
-    if ((max_t - min_t) >> 10) != 0 && cubic_too_curvy(pts[0], pts[1], pts[2], pts[3], tol) {
+fn measure_cubic(
+    pts: [Point; 4],
+    dist: f32,
+    min_t: u32,
+    max_t: u32,
+    tol: f32,
+    budget: &mut usize,
+) -> Option<f32> {
+    if ((max_t - min_t) >> 10) != 0 && cubic_too_curvy(pts[0], pts[1], pts[2], pts[3], tol)? {
+        consume_budget(budget)?;
         let mut tmp = [Point::zero(); 7];
         let half_t = (min_t + max_t) >> 1;
         path_geometry::chop_cubic_at2(&pts, NormalizedF32Exclusive::HALF, &mut tmp);
-        dist = measure_cubic([tmp[0], tmp[1], tmp[2], tmp[3]], dist, min_t, half_t, tol);
-        dist = measure_cubic([tmp[3], tmp[4], tmp[5], tmp[6]], dist, half_t, max_t, tol);
-    } else {
-        let next = dist + pts[0].distance(pts[3]);
-        if next > dist {
-            dist = next;
+        if !tmp.iter().copied().all(point_is_finite) {
+            return None;
         }
+        let dist =
+            measure_cubic([tmp[0], tmp[1], tmp[2], tmp[3]], dist, min_t, half_t, tol, budget)?;
+        measure_cubic([tmp[3], tmp[4], tmp[5], tmp[6]], dist, half_t, max_t, tol, budget)
+    } else {
+        add_chord(dist, pts[0], pts[3])
     }
-    dist
 }
 
-fn quad_too_curvy(p0: Point, p1: Point, p2: Point, tol: f32) -> bool {
+fn quad_too_curvy(p0: Point, p1: Point, p2: Point, tol: f32) -> Option<bool> {
     let dx = (p1.x * 0.5) - ((p0.x + p2.x) * 0.5) * 0.5;
     let dy = (p1.y * 0.5) - ((p0.y + p2.y) * 0.5) * 0.5;
-    dx.abs().max(dy.abs()) > tol
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    Some(dx.abs().max(dy.abs()) > tol)
 }
 
-fn cubic_too_curvy(p0: Point, p1: Point, p2: Point, p3: Point, tol: f32) -> bool {
-    let n0 = ((p0.x + (p3.x - p0.x) * (1.0 / 3.0)) - p1.x)
-        .abs()
-        .max(((p0.y + (p3.y - p0.y) * (1.0 / 3.0)) - p1.y).abs())
-        > tol;
-    let n1 = ((p0.x + (p3.x - p0.x) * (2.0 / 3.0)) - p2.x)
-        .abs()
-        .max(((p0.y + (p3.y - p0.y) * (2.0 / 3.0)) - p2.y).abs())
-        > tol;
-    n0 || n1
+fn cubic_too_curvy(p0: Point, p1: Point, p2: Point, p3: Point, tol: f32) -> Option<bool> {
+    let dx0 = (p0.x + (p3.x - p0.x) * (1.0 / 3.0)) - p1.x;
+    let dy0 = (p0.y + (p3.y - p0.y) * (1.0 / 3.0)) - p1.y;
+    let dx1 = (p0.x + (p3.x - p0.x) * (2.0 / 3.0)) - p2.x;
+    let dy1 = (p0.y + (p3.y - p0.y) * (2.0 / 3.0)) - p2.y;
+    if !(dx0.is_finite() && dy0.is_finite() && dx1.is_finite() && dy1.is_finite()) {
+        return None;
+    }
+    Some(dx0.abs().max(dy0.abs()) > tol || dx1.abs().max(dy1.abs()) > tol)
 }

@@ -335,3 +335,230 @@ fn hostile_and_edge_case_dash_inputs_are_bounded_and_safe() {
     let (b, _) = plan.render_test(px, 1.0);
     assert_ne!(a, b, "percentage stroke-dashoffset must shift the dash pattern");
 }
+
+#[test]
+fn huge_curve_dash_measurement_respects_subdivision_budget() {
+    let build_cubic = |mag: f32, count: usize| {
+        let mut pb = tiny_skia_path::PathBuilder::new();
+        pb.move_to(0.0, 0.0);
+        for _ in 0..count {
+            pb.cubic_to(0.0, mag, mag, mag, mag, 0.0);
+        }
+        pb.finish().unwrap()
+    };
+
+    let dash_spec = StrokeDashSpec {
+        array: dash::parse_dash_array("2 2", 24.0, false).unwrap(),
+        offset: 0.0,
+        path_length: None,
+    };
+    let unit_half_spec = StrokeDashSpec {
+        array: dash::parse_dash_array("0.5 0.5", 24.0, false).unwrap(),
+        offset: 0.0,
+        path_length: Some(1.0),
+    };
+
+    // Single huge cubic (issue #4817) exhausts MAX_DASH_SUBDIVISIONS and falls back to Solid.
+    let huge_cubic = build_cubic(9e9, 1);
+    let mut budget = dash::MAX_DASH_SUBDIVISIONS;
+    assert_eq!(dash::measure_path_length_with_budget(&huge_cubic, 1.0, &mut budget), None);
+    assert_eq!(budget, 0);
+    assert!(matches!(dash::apply_dash(&huge_cubic, &dash_spec, Cap::Butt, 1.0), DashOutcome::Solid));
+    assert!(matches!(dash::apply_dash(&huge_cubic, &unit_half_spec, Cap::Butt, 1.0), DashOutcome::Solid));
+
+    // A 1,000-cubic path shares one per-path budget and stops immediately on the first curve.
+    let many_huge_cubics = build_cubic(9e9, 1000);
+    let mut budget = dash::MAX_DASH_SUBDIVISIONS;
+    assert_eq!(dash::measure_path_length_with_budget(&many_huge_cubics, 1.0, &mut budget), None);
+    assert_eq!(budget, 0);
+    assert!(matches!(dash::apply_dash(&many_huge_cubics, &dash_spec, Cap::Butt, 1.0), DashOutcome::Solid));
+
+    // Huge quadratic curve is also bounded by the same subdivision budget.
+    let mut qpb = tiny_skia_path::PathBuilder::new();
+    qpb.move_to(0.0, 0.0);
+    qpb.quad_to(4.5e9, 9e9, 9e9, 0.0);
+    let huge_quad = qpb.finish().unwrap();
+    let mut budget = dash::MAX_DASH_SUBDIVISIONS;
+    assert_eq!(dash::measure_path_length_with_budget(&huge_quad, 1.0, &mut budget), None);
+    assert_eq!(budget, 0);
+    assert!(matches!(dash::apply_dash(&huge_quad, &dash_spec, Cap::Butt, 1.0), DashOutcome::Solid));
+
+    // Straight-line verb floods beyond MAX_DASH_SUBDIVISIONS abort cleanly too.
+    let mut lpb = tiny_skia_path::PathBuilder::new();
+    lpb.move_to(0.0, 0.0);
+    for i in 0..=dash::MAX_DASH_SUBDIVISIONS {
+        lpb.line_to((i & 1) as f32, 0.0);
+    }
+    let many_lines = lpb.finish().unwrap();
+    let mut budget = dash::MAX_DASH_SUBDIVISIONS;
+    assert_eq!(dash::measure_path_length_with_budget(&many_lines, 1.0, &mut budget), None);
+    assert_eq!(budget, 0);
+    assert!(matches!(dash::apply_dash(&many_lines, &dash_spec, Cap::Butt, 1.0), DashOutcome::Solid));
+
+    // Normal and moderate curves stay well inside budget and continue to dash normally.
+    let small_cubic = build_cubic(16.0, 1);
+    let mut budget = dash::MAX_DASH_SUBDIVISIONS;
+    let small_len = dash::measure_path_length_with_budget(&small_cubic, 1.0, &mut budget).unwrap();
+    assert!(small_len.is_finite() && small_len > 16.0);
+    assert!(dash::MAX_DASH_SUBDIVISIONS - budget <= 16);
+
+    // Tightening the budget below a curve's required steps deterministically returns None.
+    let mut tight = 4usize;
+    assert_eq!(dash::measure_path_length_with_budget(&small_cubic, 1.0, &mut tight), None);
+    assert_eq!(tight, 0);
+
+    let medium_cubic = build_cubic(4096.0, 1);
+    let mut budget = dash::MAX_DASH_SUBDIVISIONS;
+    let med_len = dash::measure_path_length_with_budget(&medium_cubic, 1.0, &mut budget).unwrap();
+    assert!(med_len.is_finite() && med_len > 4096.0);
+    assert!(dash::MAX_DASH_SUBDIVISIONS - budget <= 256);
+    assert!(matches!(dash::apply_dash(&medium_cubic, &unit_half_spec, Cap::Butt, 1.0), DashOutcome::Dashed(_)));
+}
+
+#[test]
+fn non_finite_overflowing_and_tiny_interval_dash_inputs_are_bounded() {
+    let spec = StrokeDashSpec {
+        array: dash::parse_dash_array("2 2", 24.0, false).unwrap(),
+        offset: 0.0,
+        path_length: None,
+    };
+
+    // tiny-skia-path's PathBuilder can let NaN coordinates slip past Rect::from_points on
+    // 2-, 3-, and 4-point paths; dash measurement must reject them explicitly.
+    let mut nan_line_pb = tiny_skia_path::PathBuilder::new();
+    nan_line_pb.move_to(0.0, 0.0);
+    nan_line_pb.line_to(f32::NAN, 0.0);
+    let nan_line = nan_line_pb.finish().unwrap();
+
+    let mut nan_quad_pb = tiny_skia_path::PathBuilder::new();
+    nan_quad_pb.move_to(f32::NAN, 0.0);
+    nan_quad_pb.quad_to(1.0, 1.0, 2.0, 0.0);
+    let nan_quad = nan_quad_pb.finish().unwrap();
+
+    let mut nan_cubic_pb = tiny_skia_path::PathBuilder::new();
+    nan_cubic_pb.move_to(0.0, 0.0);
+    nan_cubic_pb.cubic_to(f32::NAN, 0.0, 1.0, 1.0, 2.0, 2.0);
+    let nan_cubic = nan_cubic_pb.finish().unwrap();
+
+    for p in [&nan_line, &nan_quad, &nan_cubic] {
+        assert_eq!(dash::measure_path_length(p, 1.0), None);
+        assert!(matches!(dash::apply_dash(p, &spec, Cap::Butt, 1.0), DashOutcome::Solid));
+    }
+
+    // ±Inf path coordinates are rejected at PathBuilder::finish().
+    for inf in [f32::INFINITY, f32::NEG_INFINITY] {
+        let mut pb = tiny_skia_path::PathBuilder::new();
+        pb.move_to(0.0, 0.0);
+        pb.line_to(inf, 0.0);
+        assert!(pb.finish().is_none());
+    }
+
+    // Finite extreme coordinates whose chord length or midpoint sum overflows f32 to +Inf.
+    let mut ov_line_pb = tiny_skia_path::PathBuilder::new();
+    ov_line_pb.move_to(0.0, 0.0);
+    ov_line_pb.line_to(3e38, 3e38);
+    let ov_line = ov_line_pb.finish().unwrap();
+    assert_eq!(dash::measure_path_length(&ov_line, 1.0), None);
+    assert!(matches!(dash::apply_dash(&ov_line, &spec, Cap::Butt, 1.0), DashOutcome::Solid));
+
+    let mut ov_quad_pb = tiny_skia_path::PathBuilder::new();
+    ov_quad_pb.move_to(2e38, 0.0);
+    ov_quad_pb.quad_to(3e38, 3e38, 2e38, 0.0);
+    let ov_quad = ov_quad_pb.finish().unwrap();
+    assert_eq!(dash::measure_path_length(&ov_quad, 1.0), None);
+    assert!(matches!(dash::apply_dash(&ov_quad, &spec, Cap::Butt, 1.0), DashOutcome::Solid));
+
+    // Invalid, non-finite, subnormal-overflow, or extreme resolution scales on a normal cubic.
+    let mut cpb = tiny_skia_path::PathBuilder::new();
+    cpb.move_to(0.0, 0.0);
+    cpb.cubic_to(0.0, 16.0, 16.0, 16.0, 16.0, 0.0);
+    let normal_cubic = cpb.finish().unwrap();
+    for bad_res in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e-40, 1e9] {
+        assert_eq!(dash::measure_path_length(&normal_cubic, bad_res), None, "res={bad_res}");
+        assert!(matches!(dash::apply_dash(&normal_cubic, &spec, Cap::Butt, bad_res), DashOutcome::Solid));
+    }
+
+    // Non-finite offset, non-finite/negative pathLength, and malformed DashArray fall back cleanly.
+    let mut line_pb = tiny_skia_path::PathBuilder::new();
+    line_pb.move_to(0.0, 0.0);
+    line_pb.line_to(16.0, 0.0);
+    let line = line_pb.finish().unwrap();
+
+    for bad_offset in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let s = StrokeDashSpec { offset: bad_offset, ..spec };
+        assert!(matches!(dash::apply_dash(&line, &s, Cap::Butt, 1.0), DashOutcome::Solid));
+    }
+    for bad_pl in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+        let s = StrokeDashSpec { path_length: Some(bad_pl), ..spec };
+        assert!(matches!(dash::apply_dash(&line, &s, Cap::Butt, 1.0), DashOutcome::Solid));
+    }
+    for bad_val in [f32::NAN, f32::INFINITY, -1.0] {
+        let mut vals = [0.0f32; dash::MAX_DASH_ARRAY];
+        vals[0] = bad_val;
+        vals[1] = 1.0;
+        let s = StrokeDashSpec { array: DashArray { vals, len: 2 }, offset: 0.0, path_length: None };
+        assert!(matches!(dash::apply_dash(&line, &s, Cap::Butt, 1.0), DashOutcome::Solid));
+    }
+    let mut odd_vals = [0.0f32; dash::MAX_DASH_ARRAY];
+    odd_vals[0] = 1.0;
+    let odd_spec = StrokeDashSpec { array: DashArray { vals: odd_vals, len: 1 }, offset: 0.0, path_length: None };
+    assert!(matches!(dash::apply_dash(&line, &odd_spec, Cap::Butt, 1.0), DashOutcome::Solid));
+
+    // Tiny dash intervals (and huge pathLength shrinking intervals) stay capped by MAX_DASH_SEGMENTS.
+    let micro = StrokeDashSpec {
+        array: dash::parse_dash_array("1e-7 1e-7", 24.0, false).unwrap(),
+        offset: 0.0,
+        path_length: None,
+    };
+    assert!(matches!(dash::apply_dash(&line, &micro, Cap::Butt, 1.0), DashOutcome::Solid));
+
+    let zero_on_micro = StrokeDashSpec {
+        array: dash::parse_dash_array("0 0.0001", 24.0, false).unwrap(),
+        offset: 0.0,
+        path_length: None,
+    };
+    assert!(matches!(dash::apply_dash(&line, &zero_on_micro, Cap::Butt, 1.0), DashOutcome::Empty));
+    assert!(matches!(dash::apply_dash(&line, &zero_on_micro, Cap::Round, 1.0), DashOutcome::Solid));
+
+    let huge_pl = StrokeDashSpec {
+        array: dash::parse_dash_array("1 1", 24.0, false).unwrap(),
+        offset: 0.0,
+        path_length: Some(1e38),
+    };
+    assert!(matches!(dash::apply_dash(&line, &huge_pl, Cap::Butt, 1.0), DashOutcome::Solid));
+}
+
+#[test]
+fn huge_and_off_canvas_dashed_svg_icons_render_safely() {
+    static HUGE_DASHED: Icon = Icon {
+        name: "huge-dashed-cubic",
+        view: 24.0,
+        body: r#"<path d="M0 0 C9e9 9e9 -9e9 9e9 0 0" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="2 2"/>"#,
+    };
+    static OFF_CANVAS_DASHED: Icon = Icon {
+        name: "off-canvas-dashed-cubic",
+        view: 24.0,
+        body: r#"<path d="M10000 10000 C10000 10020 10020 10020 10020 10000" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="2 2"/>"#,
+    };
+    static INF_DASHED: Icon = Icon {
+        name: "inf-dashed-cubic",
+        view: 24.0,
+        body: r#"<path d="M0 0 C1e999 0 1 1 2 2" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="2 2"/>"#,
+    };
+    static ARCH_NEAR_EDGE: Icon = Icon {
+        name: "arch-near-edge-dashed",
+        view: 24.0,
+        body: r#"<path d="M4 12 C4 -4 20 -4 20 12" fill="none" stroke="currentColor" stroke-width="2" pathLength="1" stroke-dasharray="0.5 0.5"/>"#,
+    };
+
+    let px = 32u32;
+    for icon in [&HUGE_DASHED, &OFF_CANVAS_DASHED, &INF_DASHED] {
+        let cov = icon_coverage(icon, px);
+        assert_eq!(cov.len(), (px * px) as usize, "{}", icon.name);
+        assert_eq!(ink_sum(&cov), 0, "{} should produce no ink", icon.name);
+    }
+
+    // Legitimate curve whose control points extend slightly above the viewBox still renders.
+    let arch = icon_coverage(&ARCH_NEAR_EDGE, 48);
+    assert!(ink_sum(&arch) > 0, "arch with slightly off-canvas control points must still paint");
+}
