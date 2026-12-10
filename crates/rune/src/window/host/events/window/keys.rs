@@ -228,15 +228,31 @@ impl Host {
         };
         #[cfg(not(target_os = "windows"))]
         let win_menu_accel: Option<crate::runtime::Unhandled> = None;
+        #[cfg(target_os = "macos")]
+        let macos_lookup = (pressed
+            && !suppress
+            && !event.repeat
+            && logical.as_ref().is_some_and(crate::platform::macos::lookup::is_lookup_chord))
+            .then(|| {
+                let id = l.window.id();
+                crate::runtime::Unhandled::Menu(std::sync::Arc::new(move || {
+                    crate::platform::macos::lookup::request_keyboard_lookup(id);
+                }))
+            });
+        #[cfg(not(target_os = "macos"))]
+        let macos_lookup: Option<crate::runtime::Unhandled> = None;
         let unhandled = win_menu_accel
             .or_else(|| crate::native_menu::take_unhandled(logical.as_ref()))
-            .or_else(|| window_key_fallback(logical.as_ref(), &l.window));
+            .or_else(|| window_key_fallback(logical.as_ref(), &l.window))
+            .or(macos_lookup);
         if app.keyboard_with_commands(&event, self.mods, unhandled, suppress, commands)
             && !self.dispatch_immediate_keyboard(event_loop)
         {
             self.reset_frame_hold();
             if let Some(l) = &self.win { l.request_redraw(); }
         }
+        #[cfg(target_os = "macos")]
+        self.drain_macos_keyboard_lookup();
     }
 
     pub(super) fn on_ime(&mut self, event_loop: &ActiveEventLoop, ime: winit::event::Ime) {
