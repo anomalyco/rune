@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use objc2::msg_send;
-use objc2::rc::{Retained, autoreleasepool};
+use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
@@ -363,16 +363,23 @@ fn host_keeps_top_down_coordinates_for_flipped_and_unflipped_roots() {
 /// strict debug message-encoding checks without `relax-void-encoding`.
 #[test]
 fn set_layer_srgb_color_uses_typed_cgcolor_encoding() {
-    autoreleasepool(|_| {
-        let layer_cls = AnyClass::get(c"CALayer").expect("QuartzCore CALayer");
-        // SAFETY: standalone off-screen `CALayer` owned and mutated solely by this test.
-        let layer: Retained<AnyObject> = unsafe { msg_send![layer_cls, new] };
-        // SAFETY: `layer` is a live `CALayer` owned by this test; `backgroundColor` returns a
-        // borrowed `CGColorRef` (`^{CGColor=}`).
-        unsafe {
-            set_layer_srgb_color(&layer, Color { r: 0.2, g: 0.5, b: 0.8, a: 0.9 });
-            let bg: *const CGColor = msg_send![&*layer, backgroundColor];
-            assert!(!bg.is_null(), "CALayer.backgroundColor must be set via typed CGColor");
-        }
-    });
+    crate::testing::on_main();
+}
+
+fn set_layer_srgb_color_uses_typed_cgcolor_encoding_on_main(_mtm: objc2::MainThreadMarker) {
+    let layer_cls = AnyClass::get(c"CALayer").expect("QuartzCore CALayer");
+    // SAFETY: standalone off-screen `CALayer` owned and mutated solely by this test on the main
+    // thread.
+    let layer: Retained<AnyObject> = unsafe { msg_send![layer_cls, new] };
+    // SAFETY: `layer` is a live main-thread `CALayer` owned by this test; `backgroundColor`
+    // returns a borrowed `CGColorRef` (`^{CGColor=}`).
+    unsafe {
+        set_layer_srgb_color(&layer, Color { r: 0.2, g: 0.5, b: 0.8, a: 0.9 });
+        let bg: *const CGColor = msg_send![&*layer, backgroundColor];
+        assert!(!bg.is_null(), "CALayer.backgroundColor must be set via typed CGColor");
+    }
+}
+
+crate::testing::register_main_thread_tests! {
+    set_layer_srgb_color_uses_typed_cgcolor_encoding => set_layer_srgb_color_uses_typed_cgcolor_encoding_on_main,
 }
