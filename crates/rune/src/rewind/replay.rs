@@ -101,26 +101,38 @@ impl ExternalEffects {
 
     /// Validates that every required external effect category is explicitly supplied.
     pub fn validate_presence(&self) -> Result<(), Vec<MissingEffect>> {
-        let mut missing = Vec::new();
-        if self.clock_dt_s.is_none() {
-            missing.push(MissingEffect::Clock);
-        }
-        if self.seed.is_none() {
-            missing.push(MissingEffect::Seed);
-        }
-        if self.network_responses.is_none() {
-            missing.push(MissingEffect::NetworkResponses);
-        }
-        if self.ipc_responses.is_none() {
-            missing.push(MissingEffect::IpcResponses);
-        }
-        if self.assets.is_none() {
-            missing.push(MissingEffect::Assets);
-        }
-        if missing.is_empty() {
-            Ok(())
-        } else {
-            Err(missing)
+        let missing: Vec<_> = [
+            (self.clock_dt_s.is_none(), MissingEffect::Clock),
+            (self.seed.is_none(), MissingEffect::Seed),
+            (
+                self.network_responses.is_none(),
+                MissingEffect::NetworkResponses,
+            ),
+            (self.ipc_responses.is_none(), MissingEffect::IpcResponses),
+            (self.assets.is_none(), MissingEffect::Assets),
+        ]
+        .into_iter()
+        .filter_map(|(absent, effect)| absent.then_some(effect))
+        .collect();
+        missing.is_empty().then_some(()).ok_or(missing)
+    }
+
+    /// The declared clock deltas and an [`EffectProvider`] over the other declared effects, or the
+    /// [`ReplayOutcome::MissingExternalEffects`] refusal.
+    fn provider(&self) -> Result<(&[f64], EffectProvider<'_>), ReplayOutcome> {
+        match (
+            self.clock_dt_s.as_deref(),
+            self.seed,
+            self.network_responses.as_deref(),
+            self.ipc_responses.as_deref(),
+            self.assets.as_deref(),
+        ) {
+            (Some(dts), Some(seed), Some(net), Some(ipc), Some(assets)) => {
+                Ok((dts, EffectProvider::new(seed, net, ipc, assets)))
+            }
+            _ => Err(missing_effects_outcome(
+                self.validate_presence().err().unwrap_or_default(),
+            )),
         }
     }
 }
@@ -134,11 +146,8 @@ pub struct UndeclaredEffect {
 
 impl fmt::Display for UndeclaredEffect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "undeclared {} effect requested for key {:?}",
-            self.category, self.key
-        )
+        let Self { category, key } = self;
+        write!(f, "undeclared {category} effect requested for key {key:?}")
     }
 }
 
@@ -200,30 +209,12 @@ impl<'a> EffectProvider<'a> {
 
     /// Consumes the next unused synthetic network response matching `key`.
     pub fn network(&mut self, key: &str) -> Result<&'a SyntheticResponse, UndeclaredEffect> {
-        for (idx, resp) in self.network.iter().enumerate() {
-            if !self.network_used[idx] && resp.key == key {
-                self.network_used[idx] = true;
-                return Ok(resp);
-            }
-        }
-        Err(UndeclaredEffect {
-            category: "network",
-            key: key.to_owned(),
-        })
+        take_response(self.network, &mut self.network_used, "network", key)
     }
 
     /// Consumes the next unused synthetic IPC response matching `key`.
     pub fn ipc(&mut self, key: &str) -> Result<&'a SyntheticResponse, UndeclaredEffect> {
-        for (idx, resp) in self.ipc.iter().enumerate() {
-            if !self.ipc_used[idx] && resp.key == key {
-                self.ipc_used[idx] = true;
-                return Ok(resp);
-            }
-        }
-        Err(UndeclaredEffect {
-            category: "ipc",
-            key: key.to_owned(),
-        })
+        take_response(self.ipc, &mut self.ipc_used, "ipc", key)
     }
 
     /// Looks up the expected BLAKE3 hex digest for a declared asset `id`.
@@ -239,6 +230,25 @@ impl<'a> EffectProvider<'a> {
     }
 }
 
+/// Consumes the first unused response in `responses` matching `key`, marking it in `used`.
+fn take_response<'a>(
+    responses: &'a [SyntheticResponse],
+    used: &mut [bool],
+    category: &'static str,
+    key: &str,
+) -> Result<&'a SyntheticResponse, UndeclaredEffect> {
+    for (idx, resp) in responses.iter().enumerate() {
+        if !used[idx] && resp.key == key {
+            used[idx] = true;
+            return Ok(resp);
+        }
+    }
+    Err(UndeclaredEffect {
+        category,
+        key: key.to_owned(),
+    })
+}
+
 /// One step inside a [`ReplayPlan`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReplayStep {
@@ -250,10 +260,7 @@ pub struct ReplayStep {
 
 impl ReplayStep {
     pub fn tick() -> Self {
-        Self {
-            tag: "tick".into(),
-            params: Value::Null,
-        }
+        Self::tagged("tick", Value::Null)
     }
 
     pub fn tagged(tag: impl Into<String>, params: Value) -> Self {
@@ -348,17 +355,12 @@ pub enum ReplayOutcome {
 }
 
 fn missing_effects_outcome(missing: Vec<MissingEffect>) -> ReplayOutcome {
-    let mut message = String::with_capacity(256);
-    message.push_str("deterministic replay unavailable: missing declared external effects [");
-    for (i, effect) in missing.iter().enumerate() {
-        if i > 0 {
-            message.push_str(", ");
-        }
-        message.push_str(effect.as_str());
-    }
-    message.push_str(
-        "]. Arbitrary live apps cannot be replayed without supplying explicit clock, seed, \
-         network_responses, ipc_responses, and assets in the fixture plan.",
+    let names: Vec<_> = missing.iter().map(|effect| effect.as_str()).collect();
+    let message = format!(
+        "deterministic replay unavailable: missing declared external effects [{}]. Arbitrary live \
+         apps cannot be replayed without supplying explicit clock, seed, network_responses, \
+         ipc_responses, and assets in the fixture plan.",
+        names.join(", ")
     );
     ReplayOutcome::MissingExternalEffects { missing, message }
 }
@@ -395,29 +397,9 @@ pub fn record_fixture_baseline<F: ReplayFixture>(
     steps: Vec<ReplayStep>,
     policy: &PrivacyPolicy,
 ) -> Result<ReplayPlan, ReplayOutcome> {
-    if let Err(missing) = effects.validate_presence() {
-        return Err(missing_effects_outcome(missing));
-    }
-    let Some(dts) = effects.clock_dt_s.as_deref() else {
-        return Err(missing_effects_outcome(vec![MissingEffect::Clock]));
-    };
-    let Some(seed) = effects.seed else {
-        return Err(missing_effects_outcome(vec![MissingEffect::Seed]));
-    };
-    let Some(net) = effects.network_responses.as_deref() else {
-        return Err(missing_effects_outcome(vec![
-            MissingEffect::NetworkResponses,
-        ]));
-    };
-    let Some(ipc) = effects.ipc_responses.as_deref() else {
-        return Err(missing_effects_outcome(vec![MissingEffect::IpcResponses]));
-    };
-    let Some(assets) = effects.assets.as_deref() else {
-        return Err(missing_effects_outcome(vec![MissingEffect::Assets]));
-    };
+    let (dts, mut provider) = effects.provider()?;
     validate_clock(dts, steps.len())?;
 
-    let mut provider = EffectProvider::new(seed, net, ipc, assets);
     let state =
         fixture
             .init(&mut provider)
@@ -484,23 +466,9 @@ pub fn run_fixture_replay<F: ReplayFixture>(
             ),
         };
     }
-    if let Err(missing) = plan.effects.validate_presence() {
-        return missing_effects_outcome(missing);
-    }
-    let Some(dts) = plan.effects.clock_dt_s.as_deref() else {
-        return missing_effects_outcome(vec![MissingEffect::Clock]);
-    };
-    let Some(seed) = plan.effects.seed else {
-        return missing_effects_outcome(vec![MissingEffect::Seed]);
-    };
-    let Some(net) = plan.effects.network_responses.as_deref() else {
-        return missing_effects_outcome(vec![MissingEffect::NetworkResponses]);
-    };
-    let Some(ipc) = plan.effects.ipc_responses.as_deref() else {
-        return missing_effects_outcome(vec![MissingEffect::IpcResponses]);
-    };
-    let Some(assets) = plan.effects.assets.as_deref() else {
-        return missing_effects_outcome(vec![MissingEffect::Assets]);
+    let (dts, mut provider) = match plan.effects.provider() {
+        Ok(declared) => declared,
+        Err(outcome) => return outcome,
     };
     if let Err(outcome) = validate_clock(dts, plan.steps.len()) {
         return outcome;
@@ -522,7 +490,6 @@ pub fn run_fixture_replay<F: ReplayFixture>(
         _ => None,
     };
 
-    let mut provider = EffectProvider::new(seed, net, ipc, assets);
     let state = match fixture.init(&mut provider) {
         Ok(s) => s,
         Err(effect) => {
@@ -590,47 +557,22 @@ impl ReplayPlan {
         if let Some(seed) = self.effects.seed {
             eff.insert("seed".into(), json!(seed));
         }
+        let responses = |rs: &[SyntheticResponse]| -> Value {
+            rs.iter()
+                .map(|r| json!({ "key": r.key, "status": r.status, "body": r.body }))
+                .collect()
+        };
         if let Some(net) = &self.effects.network_responses {
-            eff.insert(
-                "network_responses".into(),
-                json!(
-                    net.iter()
-                        .map(|r| json!({
-                            "key": r.key,
-                            "status": r.status,
-                            "body": r.body,
-                        }))
-                        .collect::<Vec<_>>()
-                ),
-            );
+            eff.insert("network_responses".into(), responses(net));
         }
         if let Some(ipc) = &self.effects.ipc_responses {
-            eff.insert(
-                "ipc_responses".into(),
-                json!(
-                    ipc.iter()
-                        .map(|r| json!({
-                            "key": r.key,
-                            "status": r.status,
-                            "body": r.body,
-                        }))
-                        .collect::<Vec<_>>()
-                ),
-            );
+            eff.insert("ipc_responses".into(), responses(ipc));
         }
         if let Some(assets) = &self.effects.assets {
-            eff.insert(
-                "assets".into(),
-                json!(
-                    assets
-                        .iter()
-                        .map(|a| json!({
-                            "id": a.id,
-                            "blake3": a.blake3_hex,
-                        }))
-                        .collect::<Vec<_>>()
-                ),
-            );
+            let assets = assets
+                .iter()
+                .map(|a| json!({ "id": a.id, "blake3": a.blake3_hex }));
+            eff.insert("assets".into(), assets.collect());
         }
         json!({
             "schemaVersion": self.schema_version,
