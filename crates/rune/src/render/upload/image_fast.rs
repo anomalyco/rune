@@ -125,25 +125,31 @@ pub(super) fn prepare_promoted_subslice<'a>(
     Some((first, scratch.as_slice(), end))
 }
 
-/// Returns `slice` borrowed when no instance qualifies for 1:1 single-tap promotion (zero copy),
-/// or populates `scratch` with promoted copies and returns it without mutating `slice`.
-#[cfg(test)]
-pub(super) fn prepare_gpu_slice<'a>(
-    slice: &'a [Instance],
-    scratch: &'a mut Vec<Instance>,
-) -> &'a [Instance] {
-    let Some(first) = slice.iter().position(is_promotable_unit_image) else {
-        return slice;
-    };
-    scratch.clear();
-    scratch.extend_from_slice(slice);
-    for inst in &mut scratch[first..] {
-        if is_promotable_unit_image(inst) {
-            let flags = (inst.params[2] + 0.5) as u32 | shader_consts::IMAGE_FLAG_NEAREST;
-            inst.params[2] = flags as f32;
-        }
+/// Emits `(byte_offset, bytes)` spans for `slice` starting at instance index `start`, promoting
+/// only the tight `[first..=last]` sub-slice containing 1:1 pixel-aligned `Kind::Image` instances
+/// through `scratch` and emitting any unpromoted prefix and suffix directly.
+pub(super) fn write_promoted_with(
+    scratch: &mut Vec<Instance>,
+    start: usize,
+    slice: &[Instance],
+    mut write_span: impl FnMut(u64, &[u8]),
+) {
+    if slice.is_empty() {
+        return;
     }
-    scratch.as_slice()
+    let stride = std::mem::size_of::<Instance>();
+    let Some((first, promoted, end)) = prepare_promoted_subslice(slice, scratch) else {
+        write_span((start * stride) as u64, bytemuck::cast_slice(slice));
+        return;
+    };
+    if first > 0 {
+        write_span((start * stride) as u64, bytemuck::cast_slice(&slice[..first]));
+    }
+    write_span(((start + first) * stride) as u64, bytemuck::cast_slice(promoted));
+    if end < slice.len() {
+        write_span(((start + end) * stride) as u64, bytemuck::cast_slice(&slice[end..]));
+    }
+    scratch.clear();
 }
 
 /// Writes `slice` at instance index `start`, promoting only the tight `[first..=last]` sub-slice
@@ -156,24 +162,7 @@ pub(super) fn write_promoted(
     start: usize,
     slice: &[Instance],
 ) {
-    if slice.is_empty() {
-        return;
-    }
-    let stride = std::mem::size_of::<Instance>();
-    let Some((first, promoted, end)) = prepare_promoted_subslice(slice, scratch) else {
-        let offset = (start * stride) as u64;
-        staging.write_buffer(buffer, offset, bytemuck::cast_slice(slice));
-        return;
-    };
-    if first > 0 {
-        let offset = (start * stride) as u64;
-        staging.write_buffer(buffer, offset, bytemuck::cast_slice(&slice[..first]));
-    }
-    let mid_offset = ((start + first) * stride) as u64;
-    staging.write_buffer(buffer, mid_offset, bytemuck::cast_slice(promoted));
-    if end < slice.len() {
-        let tail_offset = ((start + end) * stride) as u64;
-        staging.write_buffer(buffer, tail_offset, bytemuck::cast_slice(&slice[end..]));
-    }
-    scratch.clear();
+    write_promoted_with(scratch, start, slice, |offset, bytes| {
+        staging.write_buffer(buffer, offset, bytes);
+    });
 }

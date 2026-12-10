@@ -220,4 +220,12 @@ fn active_trim_unused_shrinks_oversized_shadow_drops_promoted_and_shrinks_instan
     // Calling trim_unused again at the same size must not thrash below 1024 (4x hysteresis).
     renderer.trim_unused(&mut atlas.resident_caches, &images);
     assert_eq!(renderer.instances.capacity(), 1_024);
+
+    // Out-of-sight give_back(true) clears count/batches and shrinks the instance buffer to its
+    // 256-slot floor so `count <= instances.capacity()` always holds.
+    renderer.give_back(true, &mut atlas.resident_caches, &images);
+    assert_eq!(renderer.count, 0);
+    assert!(renderer.image_batches.is_empty());
+    assert!(renderer.effects.is_empty());
+    assert_eq!(renderer.instances.capacity(), 256);
 }

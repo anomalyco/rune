@@ -574,7 +574,8 @@ impl RuntimeCore {
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): releases
     /// stale text layouts (keeping the last commit and every layout or elision still held by a
     /// live node), unshown image atlas slots and empty pages (preserving `shown` slots, deferred
-    /// rects, live shelf row heights, and shared animated decoders), orphaned path IDs, oversized
+    /// rects, and shared animated decoders, while shrinking 4x oversized shelf pages and flagging
+    /// movable sparse high-`y` slots for downward relocation), orphaned path IDs, oversized
     /// node/commit/paint/motion/a11y scratch capacity (with 2x live headroom), and dormant scene
     /// slots (when no spring, exit, or travel is running). Keeps in-grace cold memos and parked
     /// virtual lists warm, skips companion thread-local rest hooks (which clear caches globally

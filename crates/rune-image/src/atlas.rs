@@ -336,7 +336,11 @@ impl ImageAtlas {
             };
             if let Some((page, x, y)) = moved {
                 if let Some(old) = self.slots.remove(&mut self.pages, &key) {
-                    self.pages[old.page].free_rect(old.x, old.y, old.w);
+                    if old.shown {
+                        self.deferred_prev_frame.push((old.page, old.x, old.y, old.w));
+                    } else {
+                        self.pages[old.page].free_rect(old.x, old.y, old.w);
+                    }
                 }
                 self.slots.insert(&mut self.pages, key, Slot {
                     page, x, y, w, h, generation: 0, frame: 0,
@@ -558,10 +562,20 @@ impl ImageAtlas {
     /// owner dropped before the next ordinary paint), preserves `deferred_prev_frame` and
     /// `deferred_this_frame` rects, and applies 4x hysteresis before shrinking live shelf pages.
     pub fn trim_unused(&mut self) {
+        let mut unrecoverable: Vec<bool> = Vec::new();
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |_, s, pages| {
             let keep = s.shown || s.touched;
-            if !keep { pages[s.page].free_rect(s.x, s.y, s.w); }
+            if !keep {
+                pages[s.page].free_rect(s.x, s.y, s.w);
+            } else if s.live.strong_count() == 0 {
+                if unrecoverable.is_empty() {
+                    unrecoverable.resize(pages.len(), false);
+                }
+                if let Some(flag) = unrecoverable.get_mut(s.page) {
+                    *flag = true;
+                }
+            }
             keep
         });
         if !self.starts.is_empty() {
@@ -574,10 +588,11 @@ impl ImageAtlas {
         }
         let deferred = self.all_deferred_pages();
         let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
+        let has_dropped_owner = |i: usize| unrecoverable.get(i).copied().unwrap_or(false);
         for (i, page) in self.pages.iter_mut().enumerate() {
             if page.live_slots == 0 && !held(i) {
                 page.empty();
-            } else if !held(i) {
+            } else if !held(i) && !(page.data.is_empty() && has_dropped_owner(i)) {
                 page.shrink_if_oversized();
             }
         }
@@ -589,26 +604,6 @@ impl ImageAtlas {
         self.shrink_sparse_tables();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
-    }
-
-    fn shrink_sparse_tables(&mut self) {
-        let pages_cap = (self.pages.len().saturating_mul(2)).max(4);
-        if self.pages.capacity() > pages_cap {
-            self.pages.shrink_to(pages_cap);
-        }
-        self.slots.shrink_sparse();
-        let starts_cap = (self.starts.len().saturating_mul(2)).max(16);
-        if self.starts.capacity() > starts_cap {
-            self.starts.shrink_to(starts_cap);
-        }
-        let prev_cap = (self.deferred_prev_frame.len().saturating_mul(2)).max(32);
-        if self.deferred_prev_frame.capacity() > prev_cap {
-            self.deferred_prev_frame.shrink_to(prev_cap);
-        }
-        let this_cap = (self.deferred_this_frame.len().saturating_mul(2)).max(32);
-        if self.deferred_this_frame.capacity() > this_cap {
-            self.deferred_this_frame.shrink_to(this_cap);
-        }
     }
 
     /// Per page, whether either deferred-free list still references a rect on it.
@@ -734,7 +729,7 @@ impl ImageAtlas {
     }
 
     fn page_pinned(&self, page: usize) -> bool {
-        self.deferred_this_frame.iter().any(|&(p, ..)| p == page)
+        self.deferred_this_frame.iter().chain(&self.deferred_prev_frame).any(|&(p, ..)| p == page)
     }
 
     fn total_bytes(&self) -> usize {
@@ -791,3 +786,6 @@ mod atlas_tests;
 #[cfg(test)]
 #[path = "slots_tests.rs"]
 mod slots_tests;
+#[cfg(test)]
+#[path = "atlas/trim_tests.rs"]
+mod trim_tests;
