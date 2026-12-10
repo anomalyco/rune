@@ -147,12 +147,33 @@ impl Baseline {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn shrink_digests(&mut self) {
+    pub(super) fn shrink_digests(&mut self) -> bool {
         if let Self::Hashes { digests, .. } = self {
             let blocks_target = digests.len().max(16);
             if digests.capacity() > blocks_target.saturating_mul(2) {
                 digests.shrink_to(blocks_target);
+                return true;
             }
+        }
+        false
+    }
+
+    /// Shrinks an active `Baseline::Shadow` (or `Baseline::Hashes`) during sustained drawing when
+    /// retained capacity exceeds 2x its live floor (`len.max(1024)` instances or `len.max(16)`
+    /// digests), preventing one-off peak frames from pinning oversized heap buffers indefinitely.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn shrink_if_oversized(&mut self) -> bool {
+        match self {
+            Self::Shadow { instances, .. } => {
+                let target = instances.len().max(1024);
+                if instances.capacity() > target.saturating_mul(2) {
+                    instances.shrink_to(target);
+                    return true;
+                }
+                false
+            }
+            Self::Hashes { .. } => self.shrink_digests(),
+            Self::Empty => false,
         }
     }
 

@@ -45,6 +45,28 @@ impl GrowBuffer {
         self.buffer = Self::alloc(device, self.label, self.usage, self.stride, self.capacity, self.min_bytes);
     }
 
+    /// Recreates the buffer at a smaller power-of-two byte size when its current allocation is
+    /// strictly above `min_bytes` (and the buffer's own floor) and at least 4x
+    /// `used_bytes.max(min_bytes)`.
+    ///
+    /// Returns `true` when the underlying [`wgpu::Buffer`] was replaced; callers must invalidate
+    /// any diff baseline or bind group referencing the old buffer. Call only between frames
+    /// (in-flight GPU submissions retain their own reference to the replaced buffer).
+    pub fn shrink_if_oversized(&mut self, device: &wgpu::Device, used_bytes: u64, min_bytes: u64) -> bool {
+        let Some(new_cap) = shrink_target_capacity(
+            self.buffer.size(),
+            used_bytes,
+            min_bytes,
+            self.min_bytes,
+            self.stride,
+        ) else {
+            return false;
+        };
+        self.capacity = new_cap;
+        self.buffer = Self::alloc(device, self.label, self.usage, self.stride, self.capacity, self.min_bytes);
+        true
+    }
+
     fn alloc(
         device: &wgpu::Device,
         label: &'static str,
@@ -80,6 +102,28 @@ impl GrowBuffer {
     pub fn slice<S: std::ops::RangeBounds<wgpu::BufferAddress>>(&self, bounds: S) -> wgpu::BufferSlice<'_> {
         self.buffer.slice(bounds)
     }
+}
+
+fn shrink_target_capacity(
+    cur_bytes: u64,
+    used_bytes: u64,
+    min_bytes: u64,
+    self_min_bytes: u64,
+    stride: usize,
+) -> Option<usize> {
+    let stride_u64 = u64::try_from(stride).ok()?;
+    if stride_u64 == 0 {
+        return None;
+    }
+    let floor = min_bytes.max(self_min_bytes).max(stride_u64);
+    let needed = used_bytes.max(floor);
+    if cur_bytes <= floor || cur_bytes < needed.saturating_mul(4) {
+        return None;
+    }
+    let target_bytes = needed.checked_next_power_of_two().unwrap_or(needed);
+    let new_cap = usize::try_from(target_bytes.div_ceil(stride_u64)).ok()?;
+    let new_bytes = (new_cap as u64).saturating_mul(stride_u64).max(self_min_bytes);
+    (new_bytes < cur_bytes).then_some(new_cap)
 }
 
 /// Row stride in bytes for a texture copy of `width` pixels at `bytes_per_pixel` bytes each,
@@ -238,5 +282,29 @@ mod tests {
         assert_eq!(unpad_rows(&data, 4, 2, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(unpad_rows(&data[..8], 4, 1, 8), [1, 2, 3, 4]);
         assert!(unpad_rows(&[], 4, 0, 256).is_empty());
+    }
+
+    #[test]
+    fn shrink_target_capacity_enforces_4x_hysteresis_and_floor() {
+        let stride = 128usize;
+        let min_bytes = 256 * stride as u64; // 32 KiB
+        // 2 MiB buffer holding 250 KiB (2000 items): >= 4x -> shrinks to 256 KiB (2048 items).
+        assert_eq!(shrink_target_capacity(2 << 20, 2000 * 128, min_bytes, 0, stride), Some(2048));
+        // 2 MiB buffer holding 600 KiB (< 4x): stays put.
+        assert_eq!(shrink_target_capacity(2 << 20, 600 << 10, min_bytes, 0, stride), None);
+        // Exact 4x boundary (256 KiB vs 64 KiB used) shrinks; 1 byte past stays put.
+        assert_eq!(shrink_target_capacity(256 << 10, 64 << 10, min_bytes, 0, stride), Some(512));
+        assert_eq!(shrink_target_capacity(256 << 10, (64 << 10) + 1, min_bytes, 0, stride), None);
+        // Zero used bytes clamps to min_bytes floor (32 KiB -> 256 items) and stops once at floor.
+        assert_eq!(shrink_target_capacity(2 << 20, 0, min_bytes, 0, stride), Some(256));
+        assert_eq!(shrink_target_capacity(min_bytes, 0, min_bytes, 0, stride), None);
+        // Self min_bytes overrides a smaller caller floor; zero stride and overflow return None.
+        assert_eq!(shrink_target_capacity(128 << 10, 0, 1024, 64 << 10, stride), None);
+        assert_eq!(shrink_target_capacity(256 << 10, 0, 1024, 64 << 10, stride), Some(512));
+        assert_eq!(shrink_target_capacity(2 << 20, 0, min_bytes, 0, 0), None);
+        assert_eq!(shrink_target_capacity(2 << 20, u64::MAX, min_bytes, 0, stride), None);
+        // Non-power-of-two stride rounds item capacity up so all used bytes still fit.
+        let cap = shrink_target_capacity(98_304, 4_800, 4_096, 0, 48).expect("should shrink");
+        assert!(cap * 48 >= 4_800 && (cap * 48) < 98_304);
     }
 }

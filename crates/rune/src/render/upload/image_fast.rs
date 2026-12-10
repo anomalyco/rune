@@ -103,29 +103,58 @@ pub(in crate::render) fn is_promotable_unit_image(inst: &Instance) -> bool {
     (flags & shader_consts::IMAGE_FLAG_NEAREST) == 0
 }
 
-/// Returns `slice` borrowed when no instance qualifies for 1:1 single-tap promotion (zero copy),
-/// or populates `scratch` with promoted copies and returns it without mutating `slice`.
-pub(super) fn prepare_gpu_slice<'a>(
+/// Finds the tight `[first..=last]` sub-slice of `slice` spanning every promotable 1:1
+/// `Kind::Image`, copies only that sub-slice into `scratch` with `IMAGE_FLAG_NEAREST` set, and
+/// returns `Some((first, promoted, last + 1))`. Returns `None` without touching `scratch` when no
+/// instance qualifies for promotion.
+pub(super) fn prepare_promoted_subslice<'a>(
     slice: &'a [Instance],
     scratch: &'a mut Vec<Instance>,
-) -> &'a [Instance] {
-    let Some(first) = slice.iter().position(is_promotable_unit_image) else {
-        return slice;
-    };
+) -> Option<(usize, &'a [Instance], usize)> {
+    let first = slice.iter().position(is_promotable_unit_image)?;
+    let last = slice[first..].iter().rposition(is_promotable_unit_image).map_or(first, |i| first + i);
+    let end = last + 1;
     scratch.clear();
-    scratch.extend_from_slice(slice);
-    for inst in &mut scratch[first..] {
+    scratch.extend_from_slice(&slice[first..end]);
+    for inst in scratch.iter_mut() {
         if is_promotable_unit_image(inst) {
             let flags = (inst.params[2] + 0.5) as u32 | shader_consts::IMAGE_FLAG_NEAREST;
             inst.params[2] = flags as f32;
         }
     }
-    scratch.as_slice()
+    Some((first, scratch.as_slice(), end))
 }
 
-/// Writes `slice` at instance index `start`, promoting any 1:1 pixel-aligned `Kind::Image`
-/// instances to single-tap `IMAGE_FLAG_NEAREST` in the GPU buffer while leaving the caller's
-/// retained `held` slice unchanged.
+/// Emits `(byte_offset, bytes)` spans for `slice` starting at instance index `start`, promoting
+/// only the tight `[first..=last]` sub-slice containing 1:1 pixel-aligned `Kind::Image` instances
+/// through `scratch` and emitting any unpromoted prefix and suffix directly.
+pub(super) fn write_promoted_with(
+    scratch: &mut Vec<Instance>,
+    start: usize,
+    slice: &[Instance],
+    mut write_span: impl FnMut(u64, &[u8]),
+) {
+    if slice.is_empty() {
+        return;
+    }
+    let stride = std::mem::size_of::<Instance>();
+    let Some((first, promoted, end)) = prepare_promoted_subslice(slice, scratch) else {
+        write_span((start * stride) as u64, bytemuck::cast_slice(slice));
+        return;
+    };
+    if first > 0 {
+        write_span((start * stride) as u64, bytemuck::cast_slice(&slice[..first]));
+    }
+    write_span(((start + first) * stride) as u64, bytemuck::cast_slice(promoted));
+    if end < slice.len() {
+        write_span(((start + end) * stride) as u64, bytemuck::cast_slice(&slice[end..]));
+    }
+    scratch.clear();
+}
+
+/// Writes `slice` at instance index `start`, promoting only the tight `[first..=last]` sub-slice
+/// containing 1:1 pixel-aligned `Kind::Image` instances through `scratch` and writing any
+/// unpromoted prefix and suffix directly without copying them into `scratch`.
 pub(super) fn write_promoted(
     buffer: &wgpu::Buffer,
     staging: &Staging,
@@ -133,8 +162,7 @@ pub(super) fn write_promoted(
     start: usize,
     slice: &[Instance],
 ) {
-    let offset = (start * std::mem::size_of::<Instance>()) as u64;
-    let bytes = bytemuck::cast_slice(prepare_gpu_slice(slice, scratch));
-    staging.write_buffer(buffer, offset, bytes);
-    scratch.clear();
+    write_promoted_with(scratch, start, slice, |offset, bytes| {
+        staging.write_buffer(buffer, offset, bytes);
+    });
 }

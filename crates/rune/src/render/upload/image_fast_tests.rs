@@ -1,6 +1,6 @@
 use super::image_fast::{
     MAX_CLAMPED_ORIGIN, MAX_UNIT_SPAN, MAX_WRAPPED_COORD, UNIT_SPAN_EPS,
-    is_promotable_unit_image, is_unit_aligned_image, prepare_gpu_slice,
+    is_promotable_unit_image, is_unit_aligned_image, prepare_promoted_subslice, write_promoted_with,
 };
 use super::*;
 
@@ -56,7 +56,8 @@ fn promotes_exact_unit_clamped_images_and_preserves_other_flags() {
         assert!(is_unit_aligned_image(&inst));
         assert!(is_promotable_unit_image(&inst));
         let input = [inst];
-        let out = prepare_gpu_slice(&input, &mut scratch);
+        let (first, out, end) = prepare_promoted_subslice(&input, &mut scratch).expect("single unit image");
+        assert_eq!((first, end), (0, 1));
         assert_eq!(
             out[0].params[2] as u32,
             flags | shader_consts::IMAGE_FLAG_NEAREST,
@@ -95,8 +96,10 @@ fn skips_copy_when_no_instance_is_promotable() {
     scaled.uv[2] = 128.0;
     let slice = [rect_inst(0.0, 0.0, 100.0, 50.0), already_nearest, scaled];
     let mut scratch = Vec::new();
-    let out = prepare_gpu_slice(&slice, &mut scratch);
-    assert!(std::ptr::eq(out.as_ptr(), slice.as_ptr()), "must borrow input slice with zero copy");
+    assert!(prepare_promoted_subslice(&slice, &mut scratch).is_none());
+    let mut emitted = Vec::new();
+    write_promoted_with(&mut scratch, 3, &slice, |offset, bytes| emitted.push((offset, bytes.len())));
+    assert_eq!(emitted, vec![(3 * size_of::<Instance>() as u64, std::mem::size_of_val(&slice))]);
     assert_eq!(scratch.capacity(), 0, "scratch must not allocate when nothing promotes");
 }
 
@@ -186,15 +189,35 @@ fn mixed_span_promotes_only_eligible_entries_and_matches_bilinear_cpu_paint() {
     let input = [r, scaled, exact, near];
 
     let mut scratch = Vec::new();
-    let out = prepare_gpu_slice(&input, &mut scratch);
-    assert_eq!(out[0].params, r.params);
-    assert_eq!(out[1].params[2] as u32, 0);
+    let start = 17usize;
+    let stride = size_of::<Instance>();
+    let mut gpu_buf = vec![Instance::zeroed(); start + input.len()];
+    let mut spans = Vec::new();
+    write_promoted_with(&mut scratch, start, &input, |offset, bytes| {
+        spans.push((offset, bytes.len()));
+        let off = offset as usize;
+        let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut gpu_buf);
+        dst[off..off + bytes.len()].copy_from_slice(bytes);
+    });
     assert_eq!(
-        out[2].params[2] as u32,
+        spans,
+        vec![
+            ((start * stride) as u64, 2 * stride),
+            (((start + 2) * stride) as u64, stride),
+            (((start + 3) * stride) as u64, stride),
+        ],
+        "must emit prefix, promoted middle, and suffix at exact non-zero start offsets",
+    );
+    let uploaded = &gpu_buf[start..];
+    assert_eq!(uploaded[0].params, r.params);
+    assert_eq!(uploaded[1].params[2] as u32, 0);
+    assert_eq!(
+        uploaded[2].params[2] as u32,
         shader_consts::IMAGE_FLAG_PREMULTIPLIED | shader_consts::IMAGE_FLAG_NEAREST,
     );
-    assert_eq!(out[3].params[2] as u32, shader_consts::IMAGE_FLAG_NEAREST);
+    assert_eq!(uploaded[3].params[2] as u32, shader_consts::IMAGE_FLAG_NEAREST);
     assert_eq!(input[2].params[2] as u32, shader_consts::IMAGE_FLAG_PREMULTIPLIED);
+    assert!(scratch.is_empty() && scratch.capacity() < 8);
 
     // Deterministic CPU paint parity: asymmetric 4x4 RGBA tile drawn 1:1 with Linear vs Nearest
     // produces byte-identical BGRA output for clamped, cropped, and wrapped draws.
@@ -301,4 +324,33 @@ fn single_tap_matches_explicit_four_tap_bilinear_weights_across_unit_and_cropped
             assert!(err * 255.0 < 0.25, "cropped 1:1 iw={iw} dw={dw} uv_w={uv_w}: err={err}");
         }
     }
+}
+
+#[test]
+fn prepare_promoted_subslice_bounds_scratch_to_first_through_last_promotable_image() {
+    let mut input = vec![rect_inst(0.0, 0.0, 16.0, 16.0); 1000];
+    let mut scratch = Vec::new();
+    assert!(prepare_promoted_subslice(&input, &mut scratch).is_none());
+    assert_eq!(scratch.capacity(), 0, "no promotable images must allocate zero scratch");
+
+    input[500] = unit_image(4.0, 6.0, 16.0, 16.0, shader_consts::IMAGE_FLAG_PREMULTIPLIED);
+    let (first, promoted, end) = prepare_promoted_subslice(&input, &mut scratch).expect("single image");
+    assert_eq!((first, end, promoted.len()), (500, 501, 1));
+    assert_eq!(
+        promoted[0].params[2] as u32,
+        shader_consts::IMAGE_FLAG_PREMULTIPLIED | shader_consts::IMAGE_FLAG_NEAREST,
+    );
+    assert_eq!(input[500].params[2] as u32, shader_consts::IMAGE_FLAG_PREMULTIPLIED);
+    assert!(scratch.capacity() < 32, "scratch must not copy the 999 surrounding rects: cap={}", scratch.capacity());
+
+    input[505] = unit_image(24.0, 6.0, 16.0, 16.0, 0);
+    let (first, promoted, end) = prepare_promoted_subslice(&input, &mut scratch).expect("two images");
+    assert_eq!((first, end, promoted.len()), (500, 506, 6));
+    assert_eq!(
+        promoted[0].params[2] as u32,
+        shader_consts::IMAGE_FLAG_PREMULTIPLIED | shader_consts::IMAGE_FLAG_NEAREST,
+    );
+    assert_eq!(promoted[2].params, input[502].params);
+    assert_eq!(promoted[5].params[2] as u32, shader_consts::IMAGE_FLAG_NEAREST);
+    assert!(scratch.capacity() < 32);
 }

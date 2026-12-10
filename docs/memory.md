@@ -34,7 +34,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 ## Trim Cadence, Memo Retention & Staging
 
 - **Three-tier trim cadence (`crates/rune/src/window/state/rest.rs`):**
-  - `TrimUnused` (`SUSTAINED_TRIM_AFTER = 30 s` continuous active drawing, zero extra idle timers): runs soft trims, drops `wgpu::ShaderModule`s and DX12 `shader_cache`, demotes quiet `>= 2 s` (`SHADOW_QUIET_AFTER`) `Uploads` `Shadow -> Hashes` and clears `loop_units`, while preserving warm-switch caches and `VkPipelineCache`.
+  - `TrimUnused` (`SUSTAINED_TRIM_AFTER = 30 s` continuous active drawing, zero extra idle timers): runs soft trims (including 4x-hysteresis `ImageAtlas` shelf shrink, movable high-`y` slot compaction, 2x-hysteresis active `Uploads` shadow shrink, unconditional `promoted` scratch release, and 4x-hysteresis `Renderer::instances` shrink), drops `wgpu::ShaderModule`s and DX12 `shader_cache`, demotes quiet `>= 2 s` (`SHADOW_QUIET_AFTER`) `Uploads` `Shadow -> Hashes` and clears `loop_units`, while preserving warm-switch caches and `VkPipelineCache`.
   - `GiveBackUnused` (`REST_AFTER = 10 s` idle / `PRESSED_AFTER = 1 s` low-mem): evicts cold caches, flushes and releases `wgpu::PipelineCache`, runs `App::on_rest`, and shrinks swap and scratch buffers.
   - `GiveBackAll` / `release_hidden`: drops GPU targets and CPU backing while preserving IDs, focus, scroll and timers.
 - **Launch prewarm (`crates/rune/src/window/event_loop.rs`, `crates/rune/src/app/run.rs`):**
@@ -83,7 +83,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 - **Zero-blit steady frames:** Avoid opening `MTLBlitCommandEncoder` on steady frames — it reserves an unmapped ~42–135 MiB AGX blit pool in `phys_footprint`. Tag every blit call with `reason: &'static str` under `RUNE_GPU_LOG=1` and route texture restores/copies through `textureLoad` render passes.
 - **Shared textures (`MTLStorageMode::Shared`):**
   - Use `MTLStorageMode::Shared` (`replaceRegion`) on physical Apple Silicon (excluding `Apple Paravirtual`) for sampled textures and `R8Unorm` Windfoil `COPY_DST | RENDER_ATTACHMENT` atlases.
-  - Omit `COPY_SRC` on Windfoil atlases except tests/`RUNE_FILL_DRIFT`, attach `LazyInit::initialized` for `StoreOp::Discard`, keep colour render targets `Private`, and keep `Renderer::outline_texture` (`crates/rune/src/render/outlines.rs`, backing `rune-text`'s `OutlineStore`) off `COPY_SRC`.
+  - Omit `COPY_SRC` on Windfoil atlases except tests/`RUNE_FILL_DRIFT`, attach `LazyInit::initialized` for `StoreOp::Discard`, keep colour render targets `Private`, and keep `Renderer::outline_texture` (`crates/rune/src/render/outlines.rs`) and `Renderer::image_texture` (`crates/rune/src/render/pipelines.rs`) off `COPY_SRC` (non-Apple targets add `COPY_SRC` for GPU-to-GPU row copy on growth).
 - **Events & idle buffer spares:** Never call `wait_texture_idle` on external `MTLEvent`s; trim idle buffer spares after `SPARE_IDLE_COOLDOWN` (2 s) / `PollType::Wait`.
 - **Surfaces & HDR budgets:** Default `<= 65 Hz` (`MACOS_DOUBLE_BUFFER_MAX_HZ`) macOS surfaces to 2 drawables (`desired_maximum_frame_latency = 1`) with `CAMetalLayer.framebufferOnly = true` (AFBC lossless compression), and scale SDR (4 B/px) vs HDR (8 B/px) layer cache and spare budgets by bytes-per-pixel.
 

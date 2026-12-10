@@ -14,6 +14,7 @@ use super::*;
 
 mod block_hash;
 pub(super) mod image_fast;
+mod images;
 mod occlude;
 use block_hash::{Baseline, DiffOutcome, diff_with_hashes, diff_with_shadow, write_patched_slots};
 #[cfg(test)]
@@ -29,6 +30,10 @@ pub(crate) use occlude::occluder_opaque_box_max_area;
 pub(super) struct Uploads {
     /// Made on the first upload, which brings the queue.
     staging: Option<Staging>,
+    /// Device cached on first upload so standalone renderers without an attached host `GpuHandle`
+    /// can still recreate an oversized instance buffer on `trim_unused` / `give_back`.
+    #[cfg(not(target_arch = "wasm32"))]
+    device: Option<wgpu::Device>,
     /// A compositor's `Frame::write_buffer`s, recorded into the frame's encoder as they come and
     /// sealed when it's submitted. Apart from `staging`, whose `submit` would seal them early.
     frame_writes: Option<Staging>,
@@ -73,7 +78,7 @@ pub(super) struct Uploads {
 impl Default for Uploads {
     fn default() -> Uploads {
         static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
-        Uploads { staging: None, frame_writes: None, baseline: Baseline::Empty, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), atlas_resets: 0, next: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), glyph_pack: draw::GlyphPackRecorder::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
+        Uploads { staging: None, #[cfg(not(target_arch = "wasm32"))] device: None, frame_writes: None, baseline: Baseline::Empty, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), atlas_resets: 0, next: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), glyph_pack: draw::GlyphPackRecorder::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
             #[cfg(test)] globals_writes: 0, #[cfg(test)] batch_runs: 0 }
     }
 }
@@ -98,6 +103,10 @@ impl Uploads {
     pub(super) fn shadow_instances(&self) -> Option<&[Instance]> { self.baseline.shadow_instances() }
 
     pub(super) fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.device.is_none() {
+            self.device = Some(device.clone());
+        }
         self.staging.get_or_insert_with(|| Staging::new(device, queue)).clone()
     }
 
@@ -125,7 +134,7 @@ impl Uploads {
         self.baseline.shrink_digests();
         self.atlas_rect = Vec::new();
         if self.lists.is_empty() { self.lists = Vec::new(); }
-        if self.promoted.is_empty() { self.promoted = Vec::new(); }
+        self.promoted = Vec::new();
         self.sync_gauge();
     }
     /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest (`give_back(false)`).
@@ -134,13 +143,18 @@ impl Uploads {
         self.baseline.demote_to_hashes();
         self.shrink_hashes_and_scratch();
     }
-    /// Active soft-trim shadow demotion (`Renderer::trim_unused`): demotes `Shadow` -> `Hashes`
-    /// after `SHADOW_QUIET_AFTER` without a UI upload; returns true when demoted.
+    /// Active soft-trim shadow maintenance (`Renderer::trim_unused`): demotes `Shadow` -> `Hashes`
+    /// after `SHADOW_QUIET_AFTER` without a UI upload, shrinks oversized active shadow capacity
+    /// (2x hysteresis), releases transient promotion/rect scratch unconditionally, and syncs
+    /// `rune.render.uploads`. Returns `true` when the shadow was demoted.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn trim_unused_shadow(&mut self, now: crate::time::Instant) -> bool {
-        if !self.baseline.demote_if_quiet(now) { return false; }
+        let demoted = self.baseline.demote_if_quiet(now);
+        if !demoted {
+            self.baseline.shrink_if_oversized();
+        }
         self.shrink_hashes_and_scratch();
-        true
+        demoted
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn give_back_instances(&mut self) {
@@ -163,6 +177,10 @@ impl Uploads {
     #[cfg(test)]
     pub(super) fn hash_block_capacity(&self) -> usize {
         match &self.baseline { Baseline::Hashes { digests, .. } => digests.capacity(), _ => 0 }
+    }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn promoted_capacity(&self) -> usize {
+        self.promoted.capacity()
     }
 
     /// Frees the staging chunks kept for reuse (`Renderer::give_back`).
@@ -320,148 +338,6 @@ impl Renderer {
             *scratch = Vec::new();
         }
         wrote
-    }
-
-    /// Uploads changed rectangles of the runtime's image atlas (`El::pixels`), creating its
-    /// texture on first use, then releases any retained CPU `ImagePage::data` shadow buffers so
-    /// steady GPU frames hold zero full-page CPU copies. Note: `ImageCache` decodes on CPU only;
-    /// `upload_images`, `FillPass`, and `build_surfaces` run strictly inside frame preparation,
-    /// which is unreachable once `GpuLossPolicy::Terminal` latches.
-    pub fn upload_images(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas) {
-        self.upload_images_inner(device, queue, images, false);
-    }
-
-    /// Like [`Self::upload_images`], but keeps CPU `ImagePage::data` buffers while a CPU painter
-    /// still shares the atlas (e.g. during Windows CPU-to-GPU handover before commit).
-    #[cfg(target_os = "windows")]
-    pub(crate) fn upload_images_retaining_cpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas) {
-        self.upload_images_inner(device, queue, images, true);
-    }
-
-    fn upload_images_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &mut ImageAtlas, retain_cpu: bool) {
-        if images.pages.is_empty() && self.images.is_empty() {
-            if !retain_cpu { images.release_cpu_pages(); }
-            return self.refresh_layer_bindings(device);
-        }
-        let staging = self.uploads.staging(device, queue);
-        if staging.lost() != self.uploads.lost.1 {
-            self.uploads.lost.1 = staging.lost();
-            images.invalidate();
-        }
-        let mut dropped_or_replaced = false;
-        let mut image_mutated = false;
-        for index in images.pages.len()..self.images.len() {
-            if self.images[index].is_some() {
-                self.layers.invalidate_caches_for_image_page(index);
-                dropped_or_replaced = true;
-            }
-        }
-        self.images.resize_with(images.pages.len(), || None);
-        self.layers.resize_image_versions(images.pages.len());
-        for index in 0..images.pages.len() {
-            let (active, width, height) = {
-                let page = &images.pages[index];
-                (page.is_active(), page.width, page.height)
-            };
-            // A page past the device's largest texture (placed before this renderer said its limit)
-            // draws nothing rather than failing validation.
-            if !active || width.max(height) > self.max_texture_dim {
-                if self.images[index].take().is_some() {
-                    self.layers.clear_image_version(index);
-                    self.layers.invalidate_caches_for_image_page(index);
-                    dropped_or_replaced = true;
-                }
-                images.clear_page_uploads(index);
-                continue;
-            }
-            let recreated = self.images[index].as_ref().is_none_or(|(t, _)| t.width() != width || t.height() != height);
-            if recreated {
-                dropped_or_replaced |= self.images[index].is_some();
-                let texture = Self::image_texture(device, width, height);
-                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
-                self.images[index] = Some((texture, bind));
-                self.layers.bump_image_version(index);
-            }
-            let texture = &self.images[index].as_ref().unwrap().0;
-            let mut uploaded = false;
-            images.drain_page_uploads(index, recreated, |x, y, w, h, bytes| {
-                uploaded = true;
-                staging.write_texture_rect(texture, x, y, w, h, bytes);
-            });
-            if recreated || uploaded {
-                self.layers.invalidate_caches_for_image_page(index);
-                image_mutated = true;
-            }
-        }
-        if !retain_cpu { images.release_cpu_pages(); }
-        if dropped_or_replaced { self.layers.prune_stale_image_bindings(); }
-        if dropped_or_replaced || image_mutated { self.layers.bump_image_content_gen(); }
-        self.refresh_layer_bindings(device);
-    }
-
-    /// Drops every uploaded image page's GPU texture and any layer bind groups referencing them.
-    /// Returns whether any texture was held. The next `upload_images` recreates textures for pages
-    /// still present in `ImageAtlas`.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn clear_images(&mut self) -> bool {
-        let had = self.images.iter().any(Option::is_some);
-        if self.images.is_empty() && !had { return false; }
-        self.images.clear();
-        self.layers.clear_images();
-        if had { self.layers.bump_image_content_gen(); }
-        #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
-        self.report_pools();
-        had
-    }
-
-    /// Drops GPU textures for image pages `ImageAtlas::rest` truncated or emptied (or whose
-    /// dimensions no longer match), keeping live pages resident. Releases layer image bind groups
-    /// only for the dropped slots so unaffected targets stay bound and no freed texture is held.
-    /// Returns whether any GPU image texture was dropped.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn prune_images(&mut self, images: &ImageAtlas) -> bool {
-        let mut dropped = false;
-        let mut changed = self.images.len() > images.pages.len();
-        if changed {
-            dropped = self.images[images.pages.len()..].iter().any(Option::is_some);
-            self.images.truncate(images.pages.len());
-            self.layers.resize_image_versions(images.pages.len());
-        }
-        for (index, (slot, page)) in self.images.iter_mut().zip(&images.pages).enumerate() {
-            if (!page.is_active()
-                || slot.as_ref().is_some_and(|(t, _)| t.width() != page.width || t.height() != page.height))
-                && slot.take().is_some()
-            {
-                self.layers.clear_image_version(index);
-                dropped = true;
-                changed = true;
-            }
-        }
-        if changed {
-            self.layers.prune_stale_image_bindings();
-            self.layers.bump_image_content_gen();
-            #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
-            self.report_pools();
-        }
-        dropped
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_images(&self) -> bool {
-        self.images.iter().any(Option::is_some)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn image_texture_count(&self) -> usize {
-        self.images.iter().flatten().count()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn image_texture_bytes(&self) -> u64 {
-        self.images.iter().flatten().map(|(t, _)| {
-            u64::from(t.width()) * u64::from(t.height())
-                * u64::from(t.format().block_copy_size(None).unwrap_or(4))
-        }).sum()
     }
 
     /// Uploads several instance lists back to back (one buffer, one glyph upload) and returns
