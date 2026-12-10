@@ -1,0 +1,92 @@
+use taffy::geometry::Size;
+use taffy::style::AvailableSpace;
+use taffy::tree::{LayoutInput, RequestedAxis, SizingMode};
+
+const INFINITY_BITS: u32 = f32::INFINITY.to_bits();
+const NEG_INFINITY_BITS: u32 = f32::NEG_INFINITY.to_bits();
+
+const SIGN_BIT_1: u64 = 1u64 << 63;
+const SIGN_BIT_2: u64 = 1u64 << 31;
+const BOTH_SIGN_BITS_MASK: u64 = SIGN_BIT_1 | SIGN_BIT_2;
+const NON_SIGN_BITS_MASK: u64 = !BOTH_SIGN_BITS_MASK;
+const X_AXIS_VALUE_MASK: u64 = (u32::MAX as u64) << 32;
+
+#[inline(always)]
+fn option_cache_key(input: Option<f32>) -> u32 {
+    match input {
+        Some(value) => value.to_bits(),
+        None => INFINITY_BITS,
+    }
+}
+
+#[inline(always)]
+fn size_option_cache_key(input: Size<Option<f32>>) -> u64 {
+    (option_cache_key(input.width) as u64) << 32 | option_cache_key(input.height) as u64
+}
+
+#[inline(always)]
+fn available_space_cache_key(input: AvailableSpace) -> u32 {
+    match input {
+        AvailableSpace::Definite(value) => (-value).to_bits(),
+        AvailableSpace::MinContent => NEG_INFINITY_BITS,
+        AvailableSpace::MaxContent => INFINITY_BITS,
+    }
+}
+
+#[inline(always)]
+fn mixed_cache_key(kd: Option<f32>, avs: AvailableSpace) -> u32 {
+    kd.map(f32::to_bits).unwrap_or_else(|| available_space_cache_key(avs))
+}
+
+#[inline(always)]
+fn size_mixed_cache_key(kd: Size<Option<f32>>, avs: Size<AvailableSpace>) -> u64 {
+    (mixed_cache_key(kd.width, avs.width) as u64) << 32 | mixed_cache_key(kd.height, avs.height) as u64
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CacheKey {
+    pub(super) kd_available_space: u64,
+    pub(super) parent_size: u64,
+    pub(super) kd_def: u8,
+}
+
+impl CacheKey {
+    #[inline(always)]
+    pub(super) fn from_input(input: &LayoutInput) -> Self {
+        let extra_bits = match input.axis {
+            RequestedAxis::Horizontal => SIGN_BIT_1,
+            RequestedAxis::Vertical => SIGN_BIT_2,
+            RequestedAxis::Both => SIGN_BIT_1 | SIGN_BIT_2,
+        };
+        let def_w = input.known_dimensions_are_definite.width || input.known_dimensions.width.is_none();
+        let def_h = input.known_dimensions_are_definite.height || input.known_dimensions.height.is_none();
+        Self {
+            kd_available_space: size_mixed_cache_key(input.known_dimensions, input.available_space),
+            parent_size: (size_option_cache_key(input.parent_size) & NON_SIGN_BITS_MASK) | extra_bits,
+            kd_def: (def_w as u8) | ((def_h as u8) << 1),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn x_axis_parent_size(parent_size: u64) -> u64 {
+        parent_size & (X_AXIS_VALUE_MASK & NON_SIGN_BITS_MASK)
+    }
+
+    #[inline(always)]
+    fn requested_axis_bits(parent_size: u64) -> u64 {
+        parent_size & BOTH_SIGN_BITS_MASK
+    }
+
+    #[inline(always)]
+    pub(super) fn size_is_valid_for(entry_parent_size: u64, query_parent_size: u64) -> bool {
+        let entry_axis = Self::requested_axis_bits(entry_parent_size);
+        entry_axis == BOTH_SIGN_BITS_MASK || entry_axis == Self::requested_axis_bits(query_parent_size)
+    }
+}
+
+#[inline(always)]
+pub(super) fn cache_mode(input: &LayoutInput) -> u8 {
+    let inherent = matches!(input.sizing_mode, SizingMode::InherentSize) as u8;
+    let c = input.vertical_margins_are_collapsible;
+    inherent | ((c.start as u8) << 1) | ((c.end as u8) << 2)
+}
