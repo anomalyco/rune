@@ -408,6 +408,13 @@ pub fn create_shared_render_target(
     }
 }
 
+#[cfg(target_os = "windows")]
+#[cold]
+#[inline(never)]
+fn win_err(what: &str, e: &windows::core::Error) -> String {
+    format!("{what}: {}", e.message())
+}
+
 #[cfg(test)]
 #[path = "d3d11_interop_tests.rs"]
 mod tests;
