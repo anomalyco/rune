@@ -172,12 +172,13 @@ fn instance(q: &QueuedFill) -> Instance {
     }
 }
 
-/// On non-Apple targets (`DX12`, `Vulkan`, `WebGPU`, `GL`), glyph atlas pages live in
+/// On native non-Apple targets (`DX12`, `Vulkan`, `GL`), glyph atlas pages live in
 /// GPU-private memory, so enabling `COPY_SRC` lets 4× hysteresis shrink copy live rows
-/// GPU-to-GPU without CPU re-upload. On Apple Silicon native Metal, omitting `COPY_SRC`
-/// (except tests/`RUNE_FILL_DRIFT`) keeps `R8Unorm` glyph atlas pages in
-/// `MTLStorageMode::Shared` for zero-blit `replaceRegion`.
-pub(crate) const GPU_ATLAS_COPY_ON_SHRINK: bool = !cfg!(target_vendor = "apple");
+/// GPU-to-GPU without CPU re-upload. On Apple Silicon native Metal (keeping `R8Unorm` in
+/// `MTLStorageMode::Shared` for zero-blit `replaceRegion`) and `wasm32` (avoiding unnecessary
+/// WebGL2 `COPY_SRC`), omit `COPY_SRC` unless tests/`RUNE_FILL_DRIFT` request readback.
+pub(crate) const GPU_ATLAS_COPY_ON_SHRINK: bool =
+    !cfg!(target_vendor = "apple") && !cfg!(target_arch = "wasm32");
 
 /// Whether Windfoil atlas pages should carry `COPY_SRC` for GPU-to-CPU readback diagnostics
 /// (`Renderer::fill_drift` / `atlas_tests`). Kept off in normal runs so Apple Silicon Metal can
@@ -217,6 +218,19 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | extra,
             view_formats: &[],
         })
+    }
+
+    /// Records per-page live row counts after glyph uploads so `trim_unused` / `give_back`
+    /// can shrink oversized non-Apple pages without disturbing externally populated pages.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sync_atlas_used_rows(&mut self, atlas: &Atlas) {
+        self.uploads.atlas_used_rows.clear();
+        let used0 = if self.uploads.external_atlas_rows(0) > 0 { self.atlas.height() } else { atlas.page_rows(0) };
+        self.uploads.atlas_used_rows.push(used0);
+        for index in 0..self.atlas_pages.len() {
+            let used = if self.uploads.external_atlas_rows(index + 1) > 0 { self.atlas_pages[index].0.height() } else { atlas.page_rows(index + 1) };
+            self.uploads.atlas_used_rows.push(used);
+        }
     }
 
     /// Non-Apple 4× hysteresis shrink of oversized glyph atlas GPU pages during `trim_unused` /
@@ -280,11 +294,14 @@ impl Renderer {
         }
         if rebind_page0 {
             self.rebind_all(&device);
+            self.rebind_spare_targets_for_shrink(&device);
+            self.rebind_active_composites(&device);
         }
         if page_replaced {
             self.layers.prune_stale_glyph_bindings();
         }
         if rebind_page0 || page_replaced {
+            self.refresh_layer_bindings(&device);
             self.layers.bump_atlas_content_gen();
             if copied {
                 staging.submit();

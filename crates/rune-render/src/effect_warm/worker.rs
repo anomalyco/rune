@@ -286,9 +286,6 @@ impl Renderer {
         }
         self.warm_element_shaders(device);
         let wanted = self.effect_warm.wanted;
-        if wanted.is_empty() {
-            return;
-        }
         let plan = wanted.without(self.built_effects());
         let effects = step(&mut self.effect_warm.state, Event::FirstFrameFinished { has_work: !plan.is_empty() });
         if !self.effect_warm.apply_effects(effects) {

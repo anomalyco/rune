@@ -103,6 +103,9 @@ impl Renderer {
     /// (returning `None` when attached host hooks report device loss or terminal failure).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn live_device_for_trim(&self) -> Option<wgpu::Device> {
+        if self.is_host_lost_or_terminal_failed() {
+            return None;
+        }
         if let Some(hooks) = &self.host_hooks {
             let mut out = None;
             hooks.with_live_device_for_trim(&mut |device| out = Some(device.clone()));

@@ -105,15 +105,20 @@ impl Clear {
     }
 }
 
+/// Whether this build targets an Apple Silicon TBDR GPU (`aarch64` macOS/iOS, excluding
+/// `x86_64` Intel/AMD Macs).
+pub const IS_APPLE_SILICON_TBDR: bool = cfg!(all(target_vendor = "apple", target_arch = "aarch64"));
+
 /// Maximum logical byte size (`width * height * bpp`) of the full-window `"last frame"`
-/// partial-damage texture allowed on Apple Silicon TBDR GPUs (`16 MiB`).
+/// partial-damage texture allowed on Apple Silicon TBDR GPUs (`32 MiB`).
 ///
-/// Above this threshold (e.g., 4K/5K displays where `5120 × 2696 × 4 B = 52.7 MiB`), allocating
-/// a second full-viewport render target costs tens of megabytes of `phys_footprint` and adds a
-/// full-screen blit pass; staying `RetainedState::Cold` draws whole directly into the
-/// AFBC-compressed `CAMetalLayer` drawable instead. Smaller windows (`<= 16 MiB`, e.g.,
-/// `1440 × 900 × 4 B = 4.9 MiB`, `2560 × 1600 × 4 B = 15.6 MiB`) keep partial damage intact.
-pub const APPLE_TBDR_RETAINED_MAX_BYTES: u64 = 16 << 20;
+/// Above this threshold (e.g., 5K Studio Displays where `5120 × 2696 × 4 B = 52.7 MiB`, or
+/// 4K/5K HDR targets), allocating a second full-viewport render target costs tens of megabytes
+/// of `phys_footprint` and adds a full-screen blit pass; staying `RetainedState::Cold` draws
+/// whole directly into the Apple-lossless-compressed `CAMetalLayer` drawable instead. Laptop
+/// displays (`<= 32 MiB`, e.g., `2560 × 1664 × 4 B = 16.3 MiB`, `2880 × 1864 × 4 B = 20.5 MiB`,
+/// `3024 × 1964 × 4 B = 22.7 MiB`) keep battery-saving partial damage intact.
+pub const APPLE_TBDR_RETAINED_MAX_BYTES: u64 = 32 << 20;
 
 /// Target signature required for a retained full-window `"last frame"` damage texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,7 +139,7 @@ impl RetainedSpec {
             .saturating_mul(bpp)
     }
 
-    /// Whether a `size` / `format` target exceeds Apple TBDR's retained-damage byte cap (`> 16 MiB`).
+    /// Whether a `size` / `format` target exceeds Apple Silicon TBDR's retained-damage byte cap (`> 32 MiB`).
     #[inline]
     pub fn exceeds_apple_tbdr_cap_for(size: (u32, u32), format: wgpu::TextureFormat) -> bool {
         Self::logical_bytes_for(size, format) > APPLE_TBDR_RETAINED_MAX_BYTES
@@ -146,7 +151,7 @@ impl RetainedSpec {
         Self::logical_bytes_for(self.size, self.format)
     }
 
-    /// Whether this target exceeds Apple TBDR's retained-damage byte cap (`> 16 MiB`).
+    /// Whether this target exceeds Apple Silicon TBDR's retained-damage byte cap (`> 32 MiB`).
     #[inline]
     pub fn exceeds_apple_tbdr_cap(self) -> bool {
         self.logical_bytes() > APPLE_TBDR_RETAINED_MAX_BYTES
@@ -238,11 +243,11 @@ impl RetainedState {
     /// Transitions `self` on `event`, returning the next caller effect together with any retired
     /// `Retained` GPU handle so the caller can drop GPU resources outside the damage mutex.
     pub fn step(&mut self, event: RetainedEvent) -> (RetainedEffect, Option<Retained>) {
-        self.step_with_apple_tbdr(event, cfg!(target_vendor = "apple"))
+        self.step_with_apple_tbdr(event, IS_APPLE_SILICON_TBDR)
     }
 
     /// Like [`Self::step`], with an explicit `apple_tbdr` switch so unit tests can verify the
-    /// Apple TBDR `> 16 MiB` retained-damage bypass on every platform.
+    /// Apple Silicon TBDR `> 32 MiB` retained-damage bypass on every platform.
     pub fn step_with_apple_tbdr(
         &mut self,
         event: RetainedEvent,

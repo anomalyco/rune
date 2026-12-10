@@ -258,11 +258,15 @@ fn effect_warm_is_disabled_by_default_and_one_shot_offscreen_never_warms() {
     let target = Offscreen::new(&gpu.device, 32, 16);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let plain = [rect([0.0, 0.0, 32.0, 16.0], [0.2, 0.4, 0.8, 1.0])];
-    // Even across multiple frames and an explicit warm_effects call, default-off stays Idle.
+    // Even across multiple frames and an explicit warm_effects call, default-off settles to
+    // Consumed with no background worker, allowing startup shader modules to drop promptly.
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
+    renderer.wait_pinned();
     renderer.warm_effects(&gpu.device);
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
-    assert!(renderer.effect_warm.is_idle(), "default-off renderer must never start background warming");
+    assert!(renderer.effect_warm.is_consumed(), "default-off renderer must settle to Consumed without starting background warming");
+    assert!(!renderer.has_active_effect_warm_worker());
+    assert!(renderer.shader.is_none(), "default-off renderer must drop startup shader modules once settled");
 
     // One-shot render_runtime_to_offscreen must not trigger background warming even when opted in.
     renderer.set_prewarm_effects(true);

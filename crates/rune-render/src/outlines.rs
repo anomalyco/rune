@@ -139,6 +139,9 @@ impl Renderer {
         };
         if old.is_some() {
             self.rebind_all(&device);
+            self.rebind_spare_targets_for_shrink(&device);
+            self.rebind_active_composites(&device);
+            self.refresh_layer_bindings(&device);
             self.layers.bump_atlas_content_gen();
             if let Some(s) = staging {
                 s.submit();
@@ -147,6 +150,14 @@ impl Renderer {
             return true;
         }
         false
+    }
+
+    /// Shrinks oversized glyph atlas pages and idle Windfoil outline textures during `trim_unused`
+    /// and `give_back`, refreshing live layer bindings and releasing stale spare views.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn shrink_idle_text_textures(&mut self) {
+        self.shrink_oversized_glyph_atlas();
+        self.shrink_idle_outlines();
     }
 
     /// Transitions `OutlineStore` to `OutlineBacking::Gpu` after `fill_atlas` has
