@@ -393,7 +393,7 @@ impl LayerHostCore {
             { self.has_presented = true; }
             self.renderer.warm_effects(&self.gpu.device);
             #[cfg(target_os = "android")]
-            crate::render::flush_pipeline_cache_async(&self.gpu.device);
+            crate::render::flush_and_release_pipeline_cache_async(&self.gpu.device);
         }
         crate::time::now()
     }

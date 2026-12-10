@@ -671,6 +671,8 @@ impl Renderer {
         if let Some(blur) = &mut self.backdrop_blur { blur.drop_shader_module(); }
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
             cache.drop_shader_modules();
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            cache.flush_or_release_pipeline_cache(true);
         }
         #[cfg(target_os = "windows")]
         if let Some(handle) = self.gpu_handle() {

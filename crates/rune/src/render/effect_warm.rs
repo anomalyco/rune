@@ -703,6 +703,7 @@ fn run_worker(job: WarmJob) {
     if !pace::rest(&link, &cancel, rest.0, rest.1) { return; }
     let wall_start = crate::time::now();
     let cpu_start = crate::frame::host_clock::thread_cpu();
+    let mut cache_lease = None;
 
     for effect in [PrewarmEffects::ISOLATION, PrewarmEffects::PLUS_LIGHTER, PrewarmEffects::LAYER_BLUR, PrewarmEffects::BACKDROP_BLUR] {
         if !plan.contains(effect) { continue; }
@@ -714,6 +715,9 @@ fn run_worker(job: WarmJob) {
         if cancelled() { break; }
         // A frame that needed the effect first builds it itself.
         if !link.start(effect) { continue; }
+        if cache_lease.is_none() {
+            cache_lease = super::pipelines::cache::acquire_pipeline_cache(&device);
+        }
         #[cfg(test)]
         if let Some(hook) = &on_build { hook(); }
         let mut part = WarmedEffects {
@@ -742,6 +746,9 @@ fn run_worker(job: WarmJob) {
         }
         // Handed over at once: a frame that waits for this effect waits no longer than its build.
         if cancelled() || sender.send(part).is_err() { break; }
+    }
+    if cache_lease.take().is_some() {
+        super::pipelines::cache::flush_and_release_pipeline_cache_async(&device);
     }
     let wall_ms = wall_start.elapsed().as_secs_f64() * 1e3;
     let cpu_ms = cpu_start

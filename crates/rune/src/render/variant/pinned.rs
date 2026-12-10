@@ -219,7 +219,7 @@ impl Renderer {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                super::super::pipelines::cache::flush_pipeline_cache_async(&device);
+                super::super::pipelines::cache::flush_and_release_pipeline_cache_async(&device);
                 sent.send(pinned).ok();
             }) {
                 return;
@@ -336,6 +336,10 @@ fn make_pinned_vulkan(
     format: wgpu::TextureFormat,
     cancel: &AtomicBool,
 ) -> Option<Vec<Option<wgpu::RenderPipeline>>> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let _cache_lease = super::super::pipelines::cache::acquire_pipeline_cache(device);
     let slot = |wgsl: &str, label: &str| {
         compile(device, wgsl, |s| {
             Renderer::pipeline_with(device, layout, s, format, "vs", label, super::super::blend_state(Blend::SourceOver))

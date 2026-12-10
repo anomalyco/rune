@@ -716,7 +716,7 @@ impl AndroidSurface {
         if !self.gpu.is_lost() {
             self.has_presented = true;
             renderer.warm_effects(&self.gpu.device);
-            crate::render::flush_pipeline_cache_async(&self.gpu.device);
+            crate::render::flush_and_release_pipeline_cache_async(&self.gpu.device);
         }
         crate::time::now()
     }

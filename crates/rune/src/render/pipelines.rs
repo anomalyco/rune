@@ -347,7 +347,7 @@ impl Renderer {
         label: &str,
         blend: wgpu::BlendState,
     ) -> wgpu::RenderPipeline {
-        let pipeline_cache = cache::wgpu_pipeline_cache(device);
+        let pipeline_cache = cache::acquire_pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(layout),
@@ -371,7 +371,7 @@ impl Renderer {
                 })],
             }),
             multiview_mask: None,
-            cache: pipeline_cache.as_ref(),
+            cache: pipeline_cache.as_deref(),
         });
         cache::note_pipeline_compiled(device);
         pipeline

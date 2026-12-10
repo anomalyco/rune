@@ -4,12 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::{
-    ANDROID_CACHE_SUBDIR, CacheKeyInput, CacheRejectReason, HEADER_LEN, LINUX_CACHE_APP_DIR,
-    LINUX_CACHE_SUBDIR, LINUX_MAX_CACHE_FILES, MAGIC, MAX_CACHE_BYTES, PrunePolicy,
-    SaveCoordinator, TMP_ORPHAN_AGE, app_identity_from_exe_path, cache_file_path_in_dir,
-    cache_filename, compute_cache_key, decode_cache, encode_cache, env_allows_cache,
-    is_expired_orphan_tmp, read_cache_file, resolve_linux_cache_dir, sync_cache_payload,
-    validate_cache_dir, write_cache_file_atomic_in_dir,
+    ANDROID_CACHE_SUBDIR, CacheKeyInput, CacheRejectReason, DiskCacheSlot, FlushPlan, HEADER_LEN,
+    LINUX_CACHE_APP_DIR, LINUX_CACHE_SUBDIR, LINUX_MAX_CACHE_FILES, LeaseDropAction, MAGIC,
+    MAX_CACHE_BYTES, PrunePolicy, SaveCoordinator, TMP_ORPHAN_AGE, app_identity_from_exe_path,
+    cache_file_path_in_dir, cache_filename, compute_cache_key, decode_cache, encode_cache,
+    env_allows_cache, is_expired_orphan_tmp, read_cache_file, resolve_linux_cache_dir,
+    spawn_flush_worker, sync_cache_payload, validate_cache_dir, write_cache_file_atomic_in_dir,
 };
 
 struct TempDir(PathBuf);
@@ -516,4 +516,253 @@ fn save_coordinator_shutdown_joins_worker_and_blocks_followup_flushes() {
     assert!(coord.is_shutdown());
     assert!(!coord.has_pending(), "shutdown coordinator must not report pending flushes");
     assert!(coord.try_begin_spawn().is_none(), "shutdown coordinator must reject new flushes");
+}
+
+#[test]
+fn disk_cache_slot_releases_handle_after_flush_and_reopens_lazily_without_losing_entries() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct MockCache {
+        entries: Arc<Mutex<Vec<String>>>,
+        _drop_guard: Arc<DropCounter>,
+    }
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    impl MockCache {
+        fn open_from_disk(dir: &std::path::Path, key: &[u8; 32], live: &Arc<AtomicUsize>, opens: &Arc<AtomicUsize>) -> (Self, Option<[u8; 32]>) {
+            opens.fetch_add(1, Ordering::AcqRel);
+            live.fetch_add(1, Ordering::AcqRel);
+            let loaded = read_cache_file(&cache_file_path_in_dir(dir, key), key);
+            let (entries, hash) = match loaded {
+                Some((bytes, h)) => {
+                    let s = String::from_utf8(bytes).expect("utf8 mock blob");
+                    (s.split(',').filter(|p| !p.is_empty()).map(str::to_owned).collect(), Some(h))
+                }
+                None => (Vec::new(), None),
+            };
+            (
+                Self {
+                    entries: Arc::new(Mutex::new(entries)),
+                    _drop_guard: Arc::new(DropCounter(Arc::clone(live))),
+                },
+                hash,
+            )
+        }
+
+        fn compile(&self, name: &str) {
+            let mut g = self.entries.lock().unwrap();
+            if !g.iter().any(|e| e == name) {
+                g.push(name.to_owned());
+            }
+        }
+
+        fn get_data(&self) -> Option<Vec<u8>> {
+            let g = self.entries.lock().unwrap();
+            (!g.is_empty()).then(|| g.join(",").into_bytes())
+        }
+    }
+
+    let tmp = TempDir::new("release-reopen");
+    let dir = tmp.path().join(LINUX_CACHE_APP_DIR).join(LINUX_CACHE_SUBDIR);
+    let key = compute_cache_key(&sample_key_input());
+    let policy = PrunePolicy::Shared { max_bins: LINUX_MAX_CACHE_FILES };
+    let live = Arc::new(AtomicUsize::new(0));
+    let opens = Arc::new(AtomicUsize::new(0));
+
+    let (initial_pc, initial_hash) = MockCache::open_from_disk(&dir, &key, &live, &opens);
+    let slot = Arc::new(Mutex::new(DiskCacheSlot::new(initial_pc, key, initial_hash)));
+    let coord = slot.lock().unwrap().coordinator();
+    assert_eq!(live.load(Ordering::Acquire), 1);
+    assert_eq!(opens.load(Ordering::Acquire), 1);
+
+    let run_flush = |release: bool| {
+        let plan = slot.lock().unwrap().request_flush_or_release(release);
+        match plan {
+            FlushPlan::None => {}
+            FlushPlan::DropNow(dropped) => drop(dropped),
+            FlushPlan::FlushAsync { key, coordinator } => {
+                let s_snap = Arc::clone(&slot);
+                let s_idle = Arc::clone(&slot);
+                spawn_flush_worker(
+                    Some(dir.clone()),
+                    key,
+                    policy,
+                    coordinator,
+                    move || {
+                        let pc = s_snap.lock().unwrap().try_borrow_detached()?;
+                        pc.get_data()
+                    },
+                    move || {
+                        let dropped = s_idle.lock().unwrap().take_if_idle();
+                        drop(dropped);
+                    },
+                );
+            }
+        }
+    };
+
+    // Startup: compile uber, save-only flush (like Renderer::try_new) keeps handle open for frame 1.
+    {
+        let (pc, c) = slot.lock().unwrap().try_borrow_for_lease().expect("open at startup");
+        pc.compile("uber");
+        slot.lock().unwrap().mark_dirty();
+        drop(pc);
+        assert_eq!(c.release_lease(), LeaseDropAction::None);
+    }
+    run_flush(false);
+    let uber_hash = *blake3::hash(b"uber").as_bytes();
+    let deadline = crate::time::now() + Duration::from_secs(5);
+    while coord.should_write(&uber_hash) {
+        assert!(crate::time::now() < deadline, "save-only flush must persist uber pipeline");
+        std::thread::yield_now();
+    }
+    assert!(slot.lock().unwrap().is_live(), "save-only flush must keep handle live for frame 1");
+    assert_eq!(live.load(Ordering::Acquire), 1);
+
+    // Frame 1 compiles csd + pinned into the SAME open handle (still opens == 1).
+    {
+        let (pc, c) = slot.lock().unwrap().try_borrow_for_lease().expect("still open for frame 1");
+        pc.compile("csd");
+        pc.compile("pinned");
+        slot.lock().unwrap().mark_dirty();
+        drop(pc);
+        assert_eq!(c.release_lease(), LeaseDropAction::None);
+    }
+    assert_eq!(opens.load(Ordering::Acquire), 1, "startup warmup must not reopen cache");
+
+    // Post-present flush-and-release persists {uber, csd, pinned} and drops the live handle.
+    run_flush(true);
+    let deadline = crate::time::now() + Duration::from_secs(5);
+    while live.load(Ordering::Acquire) != 0 {
+        assert!(crate::time::now() < deadline, "live handle must be dropped after flush-and-release");
+        std::thread::yield_now();
+    }
+    assert!(!slot.lock().unwrap().is_live());
+    // Steady-state post-present call is a no-op once released.
+    run_flush(true);
+    assert_eq!(live.load(Ordering::Acquire), 0);
+
+    // Later pipeline compiles after idle: lazily reopens from disk, adds backdrop_blur, saves superset, drops again.
+    assert!(slot.lock().unwrap().try_borrow_for_lease().is_none());
+    let (fresh, loaded_hash) = MockCache::open_from_disk(&dir, &key, &live, &opens);
+    let (pc, displaced, c) = slot.lock().unwrap().install_reopened(fresh, loaded_hash, true);
+    assert!(displaced.is_none());
+    assert_eq!(opens.load(Ordering::Acquire), 2);
+    assert_eq!(live.load(Ordering::Acquire), 1);
+    pc.compile("backdrop_blur");
+    slot.lock().unwrap().mark_dirty();
+    drop(pc);
+    assert_eq!(c.release_lease(), LeaseDropAction::None);
+
+    run_flush(true);
+    let deadline = crate::time::now() + Duration::from_secs(5);
+    while live.load(Ordering::Acquire) != 0 {
+        assert!(crate::time::now() < deadline, "reopened handle must drop after post-compile flush");
+        std::thread::yield_now();
+    }
+    coord.shutdown_and_join();
+
+    // Persisted file contains every startup and post-reopen pipeline without loss.
+    let (saved, _) = read_cache_file(&cache_file_path_in_dir(&dir, &key), &key)
+        .expect("valid persisted cache file");
+    assert_eq!(String::from_utf8(saved).unwrap(), "uber,csd,pinned,backdrop_blur");
+}
+
+#[test]
+fn disk_cache_slot_defers_release_while_lease_active_and_handles_clean_nodir_and_reopen_races() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct TokenDrop(Arc<AtomicUsize>);
+    impl Drop for TokenDrop {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    #[derive(Clone)]
+    struct Token(Arc<TokenDrop>, u32);
+    impl Token {
+        fn new(live: &Arc<AtomicUsize>, id: u32) -> Self {
+            live.fetch_add(1, Ordering::AcqRel);
+            Self(Arc::new(TokenDrop(Arc::clone(live))), id)
+        }
+    }
+
+    let key = compute_cache_key(&sample_key_input());
+    let live = Arc::new(AtomicUsize::new(0));
+
+    // 1. Active compile lease defers release; dropping without dirty marks triggers DropNow.
+    let mut slot = DiskCacheSlot::new(Token::new(&live, 1), key, None);
+    let (borrowed, coord) = slot.try_borrow_for_lease().expect("borrow lease");
+    assert!(matches!(slot.request_flush_or_release(true), FlushPlan::None));
+    assert!(slot.is_live(), "live handle must stay open while compile lease is held");
+    drop(borrowed);
+    assert_eq!(coord.release_lease(), LeaseDropAction::DropNow);
+    let dropped = slot.take_if_idle().expect("claim deferred release");
+    assert!(!slot.is_live());
+    drop(dropped);
+    assert_eq!(live.load(Ordering::Acquire), 0);
+
+    // 2. Concurrent reopen race keeps the first installed handle and returns the loser to drop.
+    let h1 = *blake3::hash(b"disk-v1").as_bytes();
+    let (chosen1, extra1, _) = slot.install_reopened(Token::new(&live, 2), Some(h1), false);
+    assert!(extra1.is_none());
+    assert_eq!(chosen1.1, 2);
+    assert!(!coord.should_write(&h1));
+    let (chosen2, extra2, _) = slot.install_reopened(Token::new(&live, 3), None, false);
+    assert_eq!(chosen2.1, 2, "winning handle must be preserved");
+    assert_eq!(extra2.expect("loser returned to drop outside lock").1, 3);
+    drop((chosen1, chosen2));
+
+    // 3. Clean idle handle drops synchronously with DropNow (no worker thread needed).
+    let dropped = match slot.request_flush_or_release(true) {
+        FlushPlan::DropNow(t) => t,
+        _ => panic!("clean unleased handle must drop synchronously"),
+    };
+    drop(dropped);
+    assert!(!slot.is_live());
+    assert_eq!(live.load(Ordering::Acquire), 0);
+
+    // 4. Reopening after on-disk file deletion resets last_hash to None so next write succeeds.
+    let (chosen3, extra3, _) = slot.install_reopened(Token::new(&live, 4), None, true);
+    assert!(extra3.is_none());
+    assert!(coord.should_write(&h1), "missing disk file on reopen must clear last_hash");
+    // Dirty mark while lease is active -> deferred release -> lease drop returns FlushAsync.
+    slot.mark_dirty();
+    assert!(matches!(slot.request_flush_or_release(true), FlushPlan::None));
+    drop(chosen3);
+    assert_eq!(coord.release_lease(), LeaseDropAction::FlushAsync);
+
+    // 5. No disk cache directory (dir: None) discards unsavable dirty marks and releases handle.
+    let slot_arc = Arc::new(Mutex::new(slot));
+    let plan = slot_arc.lock().unwrap().request_flush_or_release(true);
+    let FlushPlan::FlushAsync { key: k, coordinator: c } = plan else {
+        panic!("dirty unleased handle must plan FlushAsync");
+    };
+    let s_idle = Arc::clone(&slot_arc);
+    spawn_flush_worker(
+        None,
+        k,
+        PrunePolicy::Shared { max_bins: LINUX_MAX_CACHE_FILES },
+        c,
+        || Some(b"never-written".to_vec()),
+        move || {
+            let dropped = s_idle.lock().unwrap().take_if_idle();
+            drop(dropped);
+        },
+    );
+    assert!(!slot_arc.lock().unwrap().is_live(), "no-dir release must still free live handle");
+    assert_eq!(live.load(Ordering::Acquire), 0);
 }

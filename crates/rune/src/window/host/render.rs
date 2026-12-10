@@ -663,7 +663,7 @@ pub(super) fn submit_and_present_window(
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow { shadow.presented(transactional); }
         renderer.warm_effects(&gpu.device);
-        #[cfg(target_os = "linux")] crate::render::flush_pipeline_cache_async(&gpu.device);
+        #[cfg(target_os = "linux")] crate::render::flush_and_release_pipeline_cache_async(&gpu.device);
         submit_gpu_subtree_captures(host);
         host.app.rt_mut().record_gpu_present_damage(present_rect.as_deref(), whole_why);
     } else {

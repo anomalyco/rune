@@ -68,7 +68,7 @@ impl<'a> FullscreenPipeline<'a> {
 
 /// Builds the render pipeline described by `pass`.
 pub(crate) fn fullscreen_pipeline(device: &wgpu::Device, pass: FullscreenPipeline<'_>) -> wgpu::RenderPipeline {
-    let pipeline_cache = super::cache::wgpu_pipeline_cache(device);
+    let pipeline_cache = super::cache::acquire_pipeline_cache(device);
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(pass.label),
         layout: Some(pass.layout),
@@ -88,7 +88,7 @@ pub(crate) fn fullscreen_pipeline(device: &wgpu::Device, pass: FullscreenPipelin
             targets: &[Some(wgpu::ColorTargetState { format: pass.format, blend: pass.blend, write_mask: wgpu::ColorWrites::ALL })],
         }),
         multiview_mask: None,
-        cache: pipeline_cache.as_ref(),
+        cache: pipeline_cache.as_deref(),
     });
     super::cache::note_pipeline_compiled(device);
     pipeline

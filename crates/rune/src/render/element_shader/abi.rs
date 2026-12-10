@@ -319,7 +319,7 @@ pub(super) fn build_pipeline(
         label: Some("element shader"),
         source: wgpu::ShaderSource::Wgsl(full.into()),
     });
-    let pipeline_cache = super::super::pipelines::cache::wgpu_pipeline_cache(device);
+    let pipeline_cache = super::super::pipelines::cache::acquire_pipeline_cache(device);
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("element shader"),
         layout: Some(pipeline_layout),
@@ -343,7 +343,7 @@ pub(super) fn build_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: pipeline_cache.as_ref(),
+        cache: pipeline_cache.as_deref(),
     });
     super::super::pipelines::cache::note_pipeline_compiled(device);
     pipeline

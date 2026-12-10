@@ -30,15 +30,25 @@
 //! error. Writes use a unique temp file in the same directory with `create_new(true)` (mode
 //! `0o600` on Unix) followed by atomic `rename`, then prune stale cache files.
 //!
-//! The pure format, key, XDG path resolution, file I/O, and single-flight [`SaveCoordinator`]
-//! compile on every non-`wasm32` test target so corruption, truncation, bounds, atomic
-//! replacement, pruning, and save coalescing are verified cross-platform.
+//! # Live handle lifecycle and driver memory
+//!
+//! Some Vulkan drivers (notably NVIDIA on Linux) retain a ~12 MiB anonymous backing mapping for
+//! as long as a `VkPipelineCache` handle stays alive. Rune keeps the live `wgpu::PipelineCache`
+//! open across startup warmup, then flushes newly compiled pipelines to disk and releases the
+//! live handle once idle (after presentation / pinned / effect-warm flushes and at rest),
+//! lazily reopening it from the persisted `RUNEVPC1` file only if a later pipeline compiles.
+//! Setting `RUNE_PIPELINE_CACHE=0` (or `off`/`false`/`no`) disables disk pipeline caching
+//! altogether when a driver's own shader cache makes even startup `VkPipelineCache` overhead
+//! undesirable.
+//!
+//! The pure format, key, XDG path resolution, file I/O, releasable [`DiskCacheSlot`], and
+//! single-flight [`SaveCoordinator`] compile on every non-`wasm32` test target so corruption,
+//! truncation, bounds, atomic replacement, pruning, save coalescing, and lease-safe idle release
+//! are verified cross-platform.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -189,6 +199,9 @@ pub(crate) fn resolve_linux_cache_dir(
 
 /// Parses `RUNE_PIPELINE_CACHE`: `"0"`, `"false"`, `"off"`, or `"no"` (case-insensitive)
 /// disables disk pipeline caching; unset, empty, or other values leave it enabled.
+///
+/// Disabling avoids creating a `VkPipelineCache` (and any driver compiler/cache mapping it
+/// retains during compilation) on systems whose Vulkan driver maintains its own shader cache.
 pub(crate) fn env_allows_cache(value: Option<&str>) -> bool {
     let Some(raw) = value else { return true };
     let trimmed = raw.trim();
@@ -448,349 +461,15 @@ pub(crate) fn write_cache_file_atomic_in_dir(
     Ok(final_path)
 }
 
-struct SaveState {
-    dirty_gen: u64,
-    flushed_gen: u64,
-    in_flight: bool,
-    spawning: bool,
-    shutdown: bool,
-    last_hash: Option<[u8; 32]>,
-    worker: Option<JoinHandle<()>>,
-}
-
-/// Single-flight dirty-generation coordinator for asynchronous pipeline cache saves.
-///
-/// Guarantees at most one background write thread runs per device at a time, coalesces rapid
-/// compiles, skips unchanged writes, recovers on panic/spawn failure, and joins any active
-/// worker on [`Self::shutdown_and_join`] so no thread touches Vulkan after `Gpu` drops.
-pub(crate) struct SaveCoordinator {
-    state: Mutex<SaveState>,
-    spawn_done: Condvar,
-}
-
-impl SaveCoordinator {
-    pub(crate) fn new(initial_hash: Option<[u8; 32]>) -> Self {
-        Self {
-            state: Mutex::new(SaveState {
-                dirty_gen: 0, flushed_gen: 0, in_flight: false, spawning: false,
-                shutdown: false, last_hash: initial_hash, worker: None,
-            }),
-            spawn_done: Condvar::new(),
-        }
-    }
-
-    /// Marks that a new render pipeline was created against the device's `PipelineCache`.
-    pub(crate) fn mark_dirty(&self) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.dirty_gen = s.dirty_gen.wrapping_add(1);
-    }
-
-    /// Returns `true` when unsaved pipeline compilations are waiting and no save is in flight.
-    pub(crate) fn has_pending(&self) -> bool {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        !s.shutdown && !s.in_flight && s.dirty_gen != s.flushed_gen
-    }
-
-    #[cfg(test)]
-    pub(crate) fn try_begin_flush(&self) -> Option<u64> { self.begin_inner(false) }
-
-    /// Claims the single in-flight save slot and marks a thread spawn in progress.
-    pub(crate) fn try_begin_spawn(&self) -> Option<u64> { self.begin_inner(true) }
-
-    fn begin_inner(&self, spawning: bool) -> Option<u64> {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.shutdown || s.in_flight || s.dirty_gen == s.flushed_gen { return None; }
-        s.in_flight = true;
-        s.spawning = spawning;
-        Some(s.dirty_gen)
-    }
-
-    /// Publishes the spawned save worker handle (or clears `in_flight` on spawn failure) and
-    /// reaps any previously finished handle outside the mutex.
-    pub(crate) fn finish_spawn(&self, worker: Option<JoinHandle<()>>) {
-        let prev = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            s.spawning = false;
-            let prev = match worker {
-                Some(h) => s.worker.replace(h),
-                None => { s.in_flight = false; None }
-            };
-            self.spawn_done.notify_all();
-            prev
-        };
-        if let Some(h) = prev { h.join().ok(); }
-    }
-
-    /// Returns `true` once shutdown has been requested (device evicted or dropping).
-    pub(crate) fn is_shutdown(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).shutdown
-    }
-
-    /// Non-blocking shutdown latch (safe inside `set_device_lost_callback`).
-    pub(crate) fn mark_shutdown(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).shutdown = true;
-    }
-
-    /// Latches shutdown, waits for any in-progress spawn to publish its handle, and joins the
-    /// active save worker outside the mutex so no thread touches Vulkan past teardown.
-    pub(crate) fn shutdown_and_join(&self) {
-        let worker = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            s.shutdown = true;
-            while s.spawning { s = self.spawn_done.wait(s).unwrap_or_else(|e| e.into_inner()); }
-            s.worker.take()
-        };
-        if let Some(h) = worker { h.join().ok(); }
-    }
-
-    /// Returns `true` when `payload_hash` differs from the last loaded or saved payload hash.
-    pub(crate) fn should_write(&self, payload_hash: &[u8; 32]) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).last_hash != Some(*payload_hash)
-    }
-
-    /// Clears the recorded on-disk hash (e.g. after deleting an oversized cache file).
-    pub(crate) fn clear_last_hash(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).last_hash = None;
-    }
-
-    /// Records completion of `attempted_gen` and returns a newer generation if another compile
-    /// arrived while saving (unless shutting down); otherwise releases `in_flight`.
-    pub(crate) fn finish_step(&self, attempted_gen: u64, persisted_hash: Option<[u8; 32]>) -> Option<u64> {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.flushed_gen = attempted_gen;
-        if let Some(hash) = persisted_hash { s.last_hash = Some(hash); }
-        if !s.shutdown && s.dirty_gen != s.flushed_gen { Some(s.dirty_gen) } else { s.in_flight = false; None }
-    }
-
-    /// Releases `in_flight` without advancing `flushed_gen` (thread spawn failure, panic, or shutdown).
-    pub(crate) fn abort_flush(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).in_flight = false;
-    }
-}
-
-/// Persists `bytes` into `dir` when within [`MAX_CACHE_BYTES`] and changed; deletes any stale
-/// on-disk cache file when `bytes.len() > MAX_CACHE_BYTES` so the next launch starts fresh.
-pub(crate) fn sync_cache_payload(
-    dir: &Path,
-    key: &[u8; 32],
-    bytes: &[u8],
-    policy: PrunePolicy,
-    coordinator: &SaveCoordinator,
-) -> Option<[u8; 32]> {
-    if bytes.is_empty() {
-        return None;
-    }
-    if bytes.len() > MAX_CACHE_BYTES {
-        remove_file_quiet(&cache_file_path_in_dir(dir, key));
-        coordinator.clear_last_hash();
-        return None;
-    }
-    let hash = *blake3::hash(bytes).as_bytes();
-    (!coordinator.should_write(&hash)
-        || write_cache_file_atomic_in_dir(dir, key, bytes, policy).is_ok())
-    .then_some(hash)
-}
-
+mod coordinator;
 #[cfg(any(target_os = "android", target_os = "linux"))]
-mod runtime {
-    use std::path::PathBuf;
-    use std::sync::{Arc, OnceLock};
+mod runtime;
 
-    use super::{
-        CacheKeyInput, PrunePolicy, SaveCoordinator, cache_file_path_in_dir, compute_cache_key,
-        env_allows_cache, read_cache_file, sync_cache_payload,
-    };
-
-    fn disk_cache_enabled() -> bool {
-        env_allows_cache(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref())
-    }
-
-    #[cfg(target_os = "android")]
-    fn current_app_identity() -> Option<&'static str> { None }
-
-    #[cfg(target_os = "linux")]
-    fn current_app_identity() -> Option<&'static str> {
-        static APP_ID: OnceLock<Option<String>> = OnceLock::new();
-        APP_ID
-            .get_or_init(|| {
-                let exe = std::env::current_exe().ok()?;
-                let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
-                super::app_identity_from_exe_path(&resolved)
-            })
-            .as_deref()
-    }
-
-    #[cfg(target_os = "android")]
-    fn platform_cache_dir() -> Option<PathBuf> {
-        crate::platform::android::pipeline_cache::cache_dir()
-            .map(|dir| dir.join(super::ANDROID_CACHE_SUBDIR))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn platform_cache_dir() -> Option<PathBuf> {
-        let xdg = rune_core::env::var("XDG_CACHE_HOME");
-        let home = rune_core::env::var("HOME");
-        super::resolve_linux_cache_dir(xdg.as_deref(), home.as_deref())
-    }
-
-    #[cfg(target_os = "android")]
-    const fn platform_prune_policy() -> PrunePolicy {
-        PrunePolicy::Private
-    }
-
-    #[cfg(target_os = "linux")]
-    const fn platform_prune_policy() -> PrunePolicy {
-        PrunePolicy::Shared { max_bins: super::LINUX_MAX_CACHE_FILES }
-    }
-
-    fn current_shader_fingerprint() -> &'static str {
-        static FINGERPRINT: OnceLock<String> = OnceLock::new();
-        FINGERPRINT
-            .get_or_init(|| {
-                let mut h = blake3::Hasher::new();
-                h.update(env!("CARGO_PKG_VERSION").as_bytes());
-                h.update(&[0]);
-                h.update(crate::render::vulkan_shader_fingerprint().as_bytes());
-                h.finalize().to_hex().to_string()
-            })
-            .as_str()
-    }
-
-    #[allow(unsafe_code)]
-    fn vulkan_device_props(adapter: &wgpu::Adapter) -> (u32, u32, [u8; 16]) {
-        // SAFETY: borrows the Vulkan HAL adapter only to copy its immutable
-        // `VkPhysicalDeviceProperties` value (API version, driver version, pipeline cache UUID).
-        if let Some(hal) = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() } {
-            let props = hal.physical_device_capabilities().properties();
-            return (props.api_version, props.driver_version, props.pipeline_cache_uuid);
-        }
-        (0, 0, [0u8; 16])
-    }
-
-    /// Per-device Vulkan `wgpu::PipelineCache` paired with its persistence key and async save
-    /// coordinator. Held inside `DevicePipelineCache`'s store so device drop or loss releases the
-    /// `wgpu::PipelineCache` handle before `wgpu::Device` drops.
-    pub(crate) struct DeviceDiskCache {
-        cache: wgpu::PipelineCache,
-        key: [u8; 32],
-        coordinator: Arc<SaveCoordinator>,
-    }
-
-    struct FlushGuard {
-        coordinator: Arc<SaveCoordinator>,
-        armed: bool,
-    }
-
-    impl Drop for FlushGuard {
-        fn drop(&mut self) {
-            if self.armed { self.coordinator.abort_flush(); }
-        }
-    }
-
-    impl DeviceDiskCache {
-        /// Opens or initializes the Vulkan `wgpu::PipelineCache` for `(adapter, device)`.
-        /// Returns `None` on non-Vulkan backends or when `Features::PIPELINE_CACHE` is absent.
-        pub(crate) fn open(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Option<Self> {
-            if !disk_cache_enabled() { return None; }
-            let info = adapter.get_info();
-            if info.backend != wgpu::Backend::Vulkan || !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
-                return None;
-            }
-            let (api_version, driver_version, pipeline_cache_uuid) = vulkan_device_props(adapter);
-            let key = compute_cache_key(&CacheKeyInput {
-                vendor: info.vendor,
-                device: info.device,
-                name: &info.name,
-                driver: &info.driver,
-                driver_info: &info.driver_info,
-                api_version,
-                driver_version,
-                pipeline_cache_uuid,
-                ptr_width: std::mem::size_of::<usize>() as u8,
-                shader_fingerprint: current_shader_fingerprint(),
-                app_id: current_app_identity(),
-            });
-            let loaded = platform_cache_dir()
-                .and_then(|dir| read_cache_file(&cache_file_path_in_dir(&dir, &key), &key));
-            let (initial_data, initial_hash) = match loaded {
-                Some((bytes, hash)) => (Some(bytes), Some(hash)),
-                None => (None, None),
-            };
-            #[allow(unsafe_code)]
-            // SAFETY: `Features::PIPELINE_CACHE` is checked above. When `initial_data` is `Some`,
-            // the bytes were loaded from the user's/app's cache directory without following
-            // symlinks, passed bounded regular-file size checks, matched `MAGIC`, matched the
-            // BLAKE3 adapter/driver/UUID/shader key, and matched their BLAKE3 payload checksum.
-            // `fallback: true` instructs wgpu to initialize an empty cache cleanly if the driver
-            // or wgpu header rejects it.
-            let cache = unsafe {
-                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-                    label: Some("rune-vk-pipeline-cache"),
-                    data: initial_data.as_deref(),
-                    fallback: true,
-                })
-            };
-            Some(Self {
-                cache,
-                key,
-                coordinator: Arc::new(SaveCoordinator::new(initial_hash)),
-            })
-        }
-
-        pub(crate) fn pipeline_cache(&self) -> wgpu::PipelineCache {
-            self.cache.clone()
-        }
-
-        pub(crate) fn mark_dirty(&self) {
-            self.coordinator.mark_dirty();
-        }
-
-        pub(crate) fn has_pending(&self) -> bool {
-            self.coordinator.has_pending()
-        }
-
-        pub(crate) fn coordinator(&self) -> Arc<SaveCoordinator> { Arc::clone(&self.coordinator) }
-
-        /// Returns the lightweight `(key, coordinator)` handle so callers can spawn the async
-        /// save worker after releasing the device-cache mutex.
-        pub(crate) fn save_handle(&self) -> ([u8; 32], Arc<SaveCoordinator>) {
-            (self.key, Arc::clone(&self.coordinator))
-        }
-
-        /// Spawns a single background save worker when new pipelines were compiled and a valid
-        /// cache directory is resolved. `snapshot` retrieves a fresh `PipelineCache::get_data()`
-        /// blob via a weak device-cache reference so no strong GPU handles are held across I/O.
-        pub(crate) fn flush_async(
-            key: [u8; 32],
-            coordinator: Arc<SaveCoordinator>,
-            snapshot: impl Fn() -> Option<Vec<u8>> + Send + 'static,
-        ) {
-            if !coordinator.has_pending() || !disk_cache_enabled() { return; }
-            let Some(dir) = platform_cache_dir() else { return; };
-            let Some(first_gen) = coordinator.try_begin_spawn() else { return; };
-            let policy = platform_prune_policy();
-            let thread_coord = Arc::clone(&coordinator);
-            let spawn = std::thread::Builder::new().name("rune-vk-cache-save".into()).spawn(move || {
-                let coordinator = thread_coord;
-                let mut guard = FlushGuard { coordinator: Arc::clone(&coordinator), armed: true };
-                let mut current = Some(first_gen);
-                while let Some(gen_id) = current {
-                    if coordinator.is_shutdown() { return; }
-                    let Some(bytes) = snapshot() else {
-                        current = coordinator.finish_step(gen_id, None);
-                        continue;
-                    };
-                    if coordinator.is_shutdown() { return; }
-                    let persisted = sync_cache_payload(&dir, &key, &bytes, policy, &coordinator);
-                    current = coordinator.finish_step(gen_id, persisted);
-                }
-                guard.armed = false;
-            });
-            coordinator.finish_spawn(spawn.ok());
-        }
-    }
-}
-
+pub(crate) use coordinator::{
+    DiskCacheSlot, FlushPlan, LeaseDropAction, SaveCoordinator, spawn_flush_worker,
+};
+#[cfg(test)]
+pub(crate) use coordinator::sync_cache_payload;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use runtime::DeviceDiskCache;
 
