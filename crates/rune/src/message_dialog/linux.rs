@@ -248,8 +248,9 @@ pub(super) fn parse_kdialog_output(exit_code: Option<i32>, plan: &KdialogPlan) -
 #[cfg(target_os = "linux")]
 pub(super) mod live {
     use std::io::ErrorKind;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::OnceLock;
 
     use super::{
         build_kdialog_plan, build_zenity_plan, has_display_env, parse_kdialog_output,
@@ -258,16 +259,29 @@ pub(super) mod live {
     use crate::message_dialog::{MessageDialog, MessageResult};
 
     fn has_display() -> bool {
-        let display = rune_core::env::var("DISPLAY");
-        let wayland = rune_core::env::var("WAYLAND_DISPLAY");
-        has_display_env(display.as_deref(), wayland.as_deref())
+        static HAS_DISPLAY: OnceLock<bool> = OnceLock::new();
+        *HAS_DISPLAY.get_or_init(|| {
+            let display = rune_core::env::var("DISPLAY");
+            let wayland = rune_core::env::var("WAYLAND_DISPLAY");
+            has_display_env(display.as_deref(), wayland.as_deref())
+        })
+    }
+
+    fn path_dirs() -> &'static [PathBuf] {
+        static DIRS: OnceLock<Box<[PathBuf]>> = OnceLock::new();
+        DIRS.get_or_init(|| {
+            rune_core::env::var("PATH")
+                .map(|path| {
+                    std::env::split_paths(&path)
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
+                })
+                .unwrap_or_default()
+        })
     }
 
     fn program_in_path(name: &str) -> bool {
-        let Some(path) = rune_core::env::var("PATH") else {
-            return false;
-        };
-        std::env::split_paths(&path).any(|dir| {
+        path_dirs().iter().any(|dir| {
             let candidate = dir.join(name);
             is_executable(&candidate)
         })
