@@ -884,9 +884,6 @@ mod snap_phase_matrix_tests;
 #[path = "virtual_window_origin_tests.rs"]
 mod virtual_window_origin_tests;
 
-#[cfg(test)]
-#[path = "pixel_stability_tests.rs"]
-mod pixel_stability_tests;
 
 #[cfg(test)]
 mod tests {

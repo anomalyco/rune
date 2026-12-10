@@ -374,6 +374,9 @@ required-features = ["frame-profile"]
 name = "integration"
 
 [[test]]
+name = "pixel_stability"
+
+[[test]]
 name = "alloc"
 
 [[test]]
