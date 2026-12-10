@@ -104,100 +104,71 @@ enum ReportOutcome {
     Skipped(FrameSkip),
 }
 
+// Generates by-value field getters, each with its own docs.
+macro_rules! getters {
+    ($($(#[$m:meta])* $f:ident: $T:ty;)*) => {
+        $($(#[$m])* pub fn $f(&self) -> $T { self.$f })*
+    };
+}
+
 impl FrameEncoded {
-    /// For `Drawn`, when encoding finished: right after the frame's commands were submitted,
-    /// before it was presented. Otherwise, when the window decided to draw nothing.
-    pub fn at(&self) -> Instant {
-        self.at
-    }
-
-    pub fn outcome(&self) -> FrameOutcome {
-        self.outcome
-    }
-
-    /// Per-attempt reason this frame was skipped: `Some(reason)` whenever
-    /// [`outcome`](Self::outcome) is [`FrameOutcome::Skipped`], and `None` for
-    /// [`FrameOutcome::Drawn`] and [`FrameOutcome::Unchanged`].
-    pub fn skipped(&self) -> Option<FrameSkip> {
-        self.skipped
-    }
-
     /// The window's key (`WindowSpec::new`; `"main"` for `App::run`).
     pub fn window(&self) -> Option<&str> {
         self.window.as_deref()
     }
 
-    /// This window's reports so far, from 0: one per call, whatever the outcome.
-    pub fn seq(&self) -> u64 {
-        self.seq
-    }
-
-    /// The display refresh the window's display link aimed this frame at, when one paced it:
-    /// macOS windows that are visible and not being resized. `None` elsewhere, for `Skipped`
-    /// frames, and for a frame drawn at once after the window rested (the first after a key
-    /// press, say), which aims at the next refresh without waiting for a tick.
-    pub fn presents_at(&self) -> Option<Instant> {
-        self.presents_at
-    }
-
-    /// For `Drawn`, when the frame started, after its drawable came: `at` minus the update and
-    /// the encode. A display-paced window starts each frame on a refresh, so the gaps between
-    /// starts are the gaps between frames on screen. `None` otherwise.
-    pub fn started(&self) -> Option<Instant> {
-        self.started
-    }
-
-    /// The refresh rate of the display the window was on, in Hz: the display link's on macOS
-    /// (120 on a ProMotion panel), else what the monitor reports. `None` when neither knows.
-    pub fn refresh_hz(&self) -> Option<f64> {
-        self.refresh_hz
-    }
-
-    /// For `Drawn`, the milliseconds from the frame's start (after its drawable came) until the
-    /// runtime had built it: events, `poll`, the view, layout and paint. The same value a
-    /// compositor gets as `Frame::update_ms`. `None` otherwise.
-    pub fn update_ms(&self) -> Option<f64> {
-        self.update_ms
-    }
-
-    /// For `Drawn`, the milliseconds from the end of the update until the frame's commands were
-    /// submitted (`at`): uploads, the renderer's prepare and draw, or a compositor's `render`.
-    /// CPU wall time; not GPU time, and not the wait to present. `None` otherwise.
-    pub fn encode_ms(&self) -> Option<f64> {
-        self.encode_ms
-    }
-
-    /// For `Drawn` on hosts that track per-window input dispatch, elapsed time from the latest
-    /// eligible input dispatched to this window before the frame's runtime step until encoding
-    /// finished (`at()`). Measures dispatch-to-encoding, not scanout or causality. Each input
-    /// pairs once; `None` when no input preceded this frame or the host does not track it.
-    pub fn input_to_frame(&self) -> Option<Duration> {
-        self.input_to_frame
-    }
-
-    /// Per-frame memo and paint-keep cache hit/miss counts for `Drawn` frames when supplied by
-    /// the host; `None` for `Unchanged`, `Skipped`, or synthetic reports without runtime stats.
-    pub fn cache_counts(&self) -> Option<FrameCacheCounts> {
-        self.cache_counts
-    }
-
-    /// For `Drawn` on a live window, when the CPU present call returned (right after
-    /// `wgpu::Queue::present` or CPU surface present completed, before post-present bookkeeping).
-    /// `>= at()`, and distinct from actual display scanout time (see
-    /// [`FramePresented::presented_at`](crate::timing::presented::FramePresented::presented_at)). `None` for
-    /// `Unchanged`, `Skipped`, and offscreen/headless frames without a window present.
-    pub fn present_returned(&self) -> Option<Instant> {
-        self.present_returned
-    }
-
-    /// Whether this `Drawn` frame passed macOS display-link pacing via a one-shot urgent
-    /// admission (`AppHandle::wake_urgent`,
-    /// `AppHandle::update_urgent`, or
-    /// `Tx::request_urgent_frame`), bypassing `Wait` once
-    /// by advancing the link's target to now. `false` for normal paced or rested frames,
-    /// `Unchanged`/`Skipped` frames, and platforms without display-link pacing.
-    pub fn urgent_admitted(&self) -> bool {
-        self.urgent_admitted
+    getters! {
+        /// For `Drawn`, when encoding finished: right after the frame's commands were submitted,
+        /// before it was presented. Otherwise, when the window decided to draw nothing.
+        at: Instant;
+        outcome: FrameOutcome;
+        /// Per-attempt reason this frame was skipped: `Some(reason)` whenever
+        /// [`outcome`](Self::outcome) is [`FrameOutcome::Skipped`], and `None` for
+        /// [`FrameOutcome::Drawn`] and [`FrameOutcome::Unchanged`].
+        skipped: Option<FrameSkip>;
+        /// This window's reports so far, from 0: one per call, whatever the outcome.
+        seq: u64;
+        /// The display refresh the window's display link aimed this frame at, when one paced it:
+        /// macOS windows that are visible and not being resized. `None` elsewhere, for `Skipped`
+        /// frames, and for a frame drawn at once after the window rested (the first after a key
+        /// press, say), which aims at the next refresh without waiting for a tick.
+        presents_at: Option<Instant>;
+        /// For `Drawn`, when the frame started, after its drawable came: `at` minus the update and
+        /// the encode. A display-paced window starts each frame on a refresh, so the gaps between
+        /// starts are the gaps between frames on screen. `None` otherwise.
+        started: Option<Instant>;
+        /// The refresh rate of the display the window was on, in Hz: the display link's on macOS
+        /// (120 on a ProMotion panel), else what the monitor reports. `None` when neither knows.
+        refresh_hz: Option<f64>;
+        /// For `Drawn`, the milliseconds from the frame's start (after its drawable came) until the
+        /// runtime had built it: events, `poll`, the view, layout and paint. The same value a
+        /// compositor gets as `Frame::update_ms`. `None` otherwise.
+        update_ms: Option<f64>;
+        /// For `Drawn`, the milliseconds from the end of the update until the frame's commands were
+        /// submitted (`at`): uploads, the renderer's prepare and draw, or a compositor's `render`.
+        /// CPU wall time; not GPU time, and not the wait to present. `None` otherwise.
+        encode_ms: Option<f64>;
+        /// For `Drawn` on hosts that track per-window input dispatch, elapsed time from the latest
+        /// eligible input dispatched to this window before the frame's runtime step until encoding
+        /// finished (`at()`). Measures dispatch-to-encoding, not scanout or causality. Each input
+        /// pairs once; `None` when no input preceded this frame or the host does not track it.
+        input_to_frame: Option<Duration>;
+        /// Per-frame memo and paint-keep cache hit/miss counts for `Drawn` frames when supplied by
+        /// the host; `None` for `Unchanged`, `Skipped`, or synthetic reports without runtime stats.
+        cache_counts: Option<FrameCacheCounts>;
+        /// For `Drawn` on a live window, when the CPU present call returned (right after
+        /// `wgpu::Queue::present` or CPU surface present completed, before post-present bookkeeping).
+        /// `>= at()`, and distinct from actual display scanout time (see
+        /// [`FramePresented::presented_at`](crate::timing::presented::FramePresented::presented_at)). `None` for
+        /// `Unchanged`, `Skipped`, and offscreen/headless frames without a window present.
+        present_returned: Option<Instant>;
+        /// Whether this `Drawn` frame passed macOS display-link pacing via a one-shot urgent
+        /// admission (`AppHandle::wake_urgent`,
+        /// `AppHandle::update_urgent`, or
+        /// `Tx::request_urgent_frame`), bypassing `Wait` once
+        /// by advancing the link's target to now. `false` for normal paced or rested frames,
+        /// `Unchanged`/`Skipped` frames, and platforms without display-link pacing.
+        urgent_admitted: bool;
     }
 }
 
@@ -255,37 +226,26 @@ impl InputLatency {
     }
 
     fn on_runtime_latch(&mut self) {
+        let latched = |latched| InputState::Latched {
+            latched,
+            next: None,
+        };
         self.state = match self.state {
             InputState::Idle => InputState::LatchedNone { next: None },
-            InputState::Pending(at) => InputState::Latched {
-                latched: at,
-                next: None,
-            },
-            InputState::LatchedNone { next: Some(later) } => InputState::Latched {
-                latched: later,
-                next: None,
-            },
+            InputState::Pending(at) | InputState::LatchedNone { next: Some(at) } => latched(at),
             InputState::LatchedNone { next: None } => InputState::LatchedNone { next: None },
-            InputState::Latched { latched, next } => InputState::Latched {
-                latched: next.unwrap_or(latched),
-                next: None,
-            },
+            InputState::Latched { latched: at, next } => latched(next.unwrap_or(at)),
         };
     }
 
     fn on_drawn(&mut self, encode_at: Instant) -> Option<Duration> {
-        let (latched, next_state) = match self.state {
+        let (latched, next) = match self.state {
             InputState::Idle => return None,
-            InputState::Pending(at) => (Some(at), InputState::Idle),
-            InputState::LatchedNone { next } => {
-                (None, next.map_or(InputState::Idle, InputState::Pending))
-            }
-            InputState::Latched { latched, next } => (
-                Some(latched),
-                next.map_or(InputState::Idle, InputState::Pending),
-            ),
+            InputState::Pending(at) => (Some(at), None),
+            InputState::LatchedNone { next } => (None, next),
+            InputState::Latched { latched, next } => (Some(latched), next),
         };
-        self.state = next_state;
+        self.state = next.map_or(InputState::Idle, InputState::Pending);
         latched.map(|at| encode_at.saturating_duration_since(at))
     }
 
@@ -423,9 +383,8 @@ impl FrameReports {
     pub fn record_unchanged_no_report(&mut self, saved: SavedAttempt) {
         if let Some(r) = self.0.as_mut() {
             r.input.on_unchanged();
-            r.obs_attempt = saved.obs_attempt;
-            r.pending_cache = saved.pending_cache;
         }
+        self.end_attempt(saved);
     }
 
     /// Attaches per-frame cache hit/miss counts for the immediately following `Drawn` report.
@@ -452,10 +411,8 @@ impl FrameReports {
     /// immediately before the corresponding `FrameObservation::Encoded` report.
     #[inline]
     pub fn deliver_fast_paths(&self, snapshot: &FrameFastPaths) {
-        let Some(r) = self.0.as_ref() else {
-            return;
-        };
-        if r.obs_wanted()
+        if let Some(r) = self.0.as_ref()
+            && r.obs_wanted()
             && let Some(obs) = &r.obs
         {
             obs.deliver_fast_paths(snapshot);
@@ -464,13 +421,9 @@ impl FrameReports {
 
     #[inline]
     pub fn wants_input_clock(&self) -> bool {
-        let Some(r) = self.0.as_ref() else {
-            return false;
-        };
-        if r.hook.is_some() {
-            return true;
-        }
-        r.obs.as_ref().is_some_and(|o| o.gate().enabled())
+        self.0
+            .as_ref()
+            .is_some_and(|r| r.hook.is_some() || r.obs.as_ref().is_some_and(|o| o.gate().enabled()))
     }
 
     #[inline]
@@ -570,12 +523,9 @@ impl FrameReports {
         let deliver_obs = r.obs_wanted();
         let cache_counts = r.pending_cache.take();
         r.obs_attempt = AttemptDemand::Unlatched;
-        if deliver_legacy || deliver_obs {
-            let Some(at) = at else {
-                r.input.clear();
-                r.seq += 1;
-                return Some(seq);
-            };
+        if (deliver_legacy || deliver_obs)
+            && let Some(at) = at
+        {
             let encode_ms =
                 (at.saturating_duration_since(started).as_secs_f64() * 1000.0 - update_ms).max(0.0);
             let input_to_frame = r.input.on_drawn(at);
@@ -600,46 +550,34 @@ impl FrameReports {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn unchanged(&mut self, presents_at: Option<Instant>) {
-        let Some(r) = self.0.as_mut() else { return };
-        let deliver_legacy = r.hook.is_some();
-        let deliver_obs = r.obs_wanted();
-        r.obs_attempt = AttemptDemand::Unlatched;
-        r.pending_cache = None;
-        r.input.on_unchanged();
-        if deliver_legacy || deliver_obs {
-            self.report(
-                deliver_legacy,
-                deliver_obs,
-                ReportOutcome::Unchanged,
-                rune_core::time::now(),
-                None,
-                presents_at,
-                None,
-                None,
-                None,
-                false,
-            );
-        } else {
-            r.seq += 1;
-        }
+        self.undrawn(ReportOutcome::Unchanged, presents_at);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn skipped(&mut self, reason: FrameSkip) {
+        self.undrawn(ReportOutcome::Skipped(reason), None);
+    }
+
+    /// Reports an `Unchanged` or `Skipped` frame, which carries no work, input or cache counts.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn undrawn(&mut self, outcome: ReportOutcome, presents_at: Option<Instant>) {
         let Some(r) = self.0.as_mut() else { return };
         let deliver_legacy = r.hook.is_some();
         let deliver_obs = r.obs_wanted();
         r.obs_attempt = AttemptDemand::Unlatched;
         r.pending_cache = None;
-        r.input.on_skipped();
+        match outcome {
+            ReportOutcome::Skipped(_) => r.input.on_skipped(),
+            _ => r.input.on_unchanged(),
+        }
         if deliver_legacy || deliver_obs {
             self.report(
                 deliver_legacy,
                 deliver_obs,
-                ReportOutcome::Skipped(reason),
+                outcome,
                 rune_core::time::now(),
                 None,
-                None,
+                presents_at,
                 None,
                 None,
                 None,
