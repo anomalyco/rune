@@ -23,13 +23,15 @@ pub(super) const HAS_LAYER: u16 = 1 << 7;
 pub(super) const INNER_ROUND: u16 = 1 << 8;
 pub(super) const HAS_TEXT_FADE: u16 = 1 << 9;
 pub(super) const SELF_LAYER: u16 = 1 << 10;
+pub(super) const INNER_GROUP_HIDDEN: u16 = 1 << 11;
 
 const EMPTY_BOUNDS: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
 
 /// Per-node metadata recorded alongside `PaintRec` to decide and execute scroll-translated reuse.
 #[derive(Clone, Copy)]
 pub(super) struct ShiftRec {
-    /// Hash of `Inh` without `dx`, `dy` and `snap.rigid`.
+    /// Hash of `Inh` without `dx`, `dy`, `snap.rigid`, `group_rect`, `clip`, `paint_clip`,
+    /// `fade_origin` and `paint_fade_origin`.
     pub(super) inh_base: u64,
     /// Inherited `[dx, dy, snap.rigid[0], snap.rigid[1]]` entering this node.
     pub(super) origin: [f32; 4],
@@ -69,6 +71,7 @@ pub(in crate::runtime) struct ShiftNode {
     pub(in crate::runtime) isolate: bool,
     pub(in crate::runtime) unmasked: bool,
     pub(in crate::runtime) hover_owner: bool,
+    pub(in crate::runtime) group_hidden: bool,
     pub(in crate::runtime) effective_opacity: f32,
 }
 
@@ -94,6 +97,9 @@ pub(super) struct ShiftPlan {
     pub(super) clip_changed: bool,
     pub(super) outer_group_rect: [f32; 4],
     pub(super) group_rect_moved: bool,
+    pub(super) outer_fade_origin: [f32; 4],
+    pub(super) outer_paint_fade_origin: [f32; 4],
+    pub(super) fade_origin_changed: bool,
     pub(super) inh_base: u64,
     pub(super) inh_full: u64,
     pub(super) flags: u16,
@@ -110,13 +116,15 @@ pub(super) fn is_pow2_scale(s: f32) -> bool {
 }
 
 #[inline(always)]
-pub(in crate::runtime) fn inh_key_from_base(base: u64, origin: [f32; 4], group_rect: [f32; 4], clip: [f32; 4], paint_clip: [f32; 4]) -> u64 {
+pub(in crate::runtime) fn inh_key_from_base(base: u64, origin: [f32; 4], group_rect: [f32; 4], clip: [f32; 4], paint_clip: [f32; 4], fade_origin: [f32; 4], paint_fade_origin: [f32; 4]) -> u64 {
     let mut h = rune_motion::Fx::default();
     h.write_u64(base);
     bits(&mut h, &origin);
     bits(&mut h, &group_rect);
     bits(&mut h, &clip);
     bits(&mut h, &paint_clip);
+    bits(&mut h, &fade_origin);
+    bits(&mut h, &paint_fade_origin);
     h.finish()
 }
 
@@ -161,7 +169,15 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && n.vis.grid.is_none() && !(rt.paint.native_dot_cycles && n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()))
         && !n.cold.get().is_some_and(|c| c.help_open)
         && !matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
-    let shift_off = common_ok && !info.isolate && !has_round;
+    let shift_off = common_ok
+        && !info.isolate
+        && (!has_round
+            || (n.text().is_none()
+                && info.r == info.screen_r
+                && {
+                    let h = &rt.paint.inh_scratch[i];
+                    !(h.paint_clip[2] > h.paint_clip[0] && h.paint_clip[3] > h.paint_clip[1]) && rt.paint.inh_cold_of(h).rounded.is_none()
+                }));
 
     if info.visible
         && let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout())
@@ -201,6 +217,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
     if shift_off { flags |= SHIFT_OFF; }
     if inner_clip { flags |= INNER_CLIP; }
     if info.hover_owner { flags |= INNER_HOVER; }
+    if info.group_hidden { flags |= INNER_GROUP_HIDDEN; }
     if self_layer { flags |= HAS_LAYER | SELF_LAYER; }
     if has_round { flags |= INNER_ROUND; }
     if has_text_fade { flags |= HAS_TEXT_FADE; }
@@ -233,7 +250,7 @@ pub(super) fn fold_into_parent(nodes: &[Node], shift: &mut [ShiftRec], rec: Pain
     let parent = &mut shift[p];
     parent.bounds = union_bounds(parent.bounds, child.bounds);
     parent.cull = union_bounds(parent.cull, child.cull);
-    parent.flags |= child.flags & (ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_HIT | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE);
+    parent.flags |= child.flags & (ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_HIT | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE | INNER_GROUP_HIDDEN);
     let p_clips = nodes[p].vis.clip.is_some()
         || nodes[p].scroll.is_some()
         || nodes[p].vis.clip_radius.is_some()
@@ -281,31 +298,32 @@ pub(super) fn plan(
         return None;
     }
     let old_parent = rt.tree.nodes[i].parent().map(|p| k.old[p] as usize);
-    let (old_outer_clip, old_outer_paint_clip) = match old_parent {
-        Some(po) => { let ph = k.inh[po]; (ph.clip, ph.paint_clip) }
-        None => (pinh.clip, pinh.paint_clip),
+    let (old_outer_clip, old_outer_paint_clip, old_group_rect, old_fade_origin, old_paint_fade_origin) = match old_parent {
+        Some(po) => {
+            let ph = k.inh[po];
+            let oc = ph.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
+            (ph.clip, ph.paint_clip, oc.group_rect, oc.fade_origin, oc.paint_fade_origin)
+        }
+        None => (pinh.clip, pinh.paint_clip, inh::DEFAULT_GROUP_RECT, crate::render::NO_CLIP, crate::render::NO_CLIP),
     };
     let clip_axes = super::reclip::changed_axes(old_outer_clip, pinh.clip, old_outer_paint_clip, pinh.paint_clip);
     let clip_changed = clip_axes != 0;
-    if clip_changed && super::reclip::blocked_by_sticky(rt, i) { return None; }
+    let fade_axes = super::reclip::fade_origin_changed_axes(old_fade_origin, pcold.fade_origin, old_paint_fade_origin, pcold.paint_fade_origin);
+    let fade_origin_changed = fade_axes != 0;
+    if (clip_changed || fade_origin_changed) && super::reclip::blocked_by_sticky(rt, i) { return None; }
     let ddx = pinh.dx - sr.origin[0];
     let ddy = pinh.dy - sr.origin[1];
-    if (ddx == 0.0 && ddy == 0.0 && !clip_changed) || !ddx.is_finite() || !ddy.is_finite() {
+    if !ddx.is_finite() || !ddy.is_finite() || (pinh.rigid[0] - sr.origin[2]) != ddx || (pinh.rigid[1] - sr.origin[3]) != ddy {
         return None;
     }
-    if (pinh.rigid[0] - sr.origin[2]) != ddx || (pinh.rigid[1] - sr.origin[3]) != ddy {
+    let group_rect_moved = pcold.group_rect.map(f32::to_bits) != old_group_rect.map(f32::to_bits);
+    let group_rect_rigid = pcold.group_rect == [old_group_rect[0] + ddx, old_group_rect[1] + ddy, old_group_rect[2] + ddx, old_group_rect[3] + ddy];
+    if !group_rect_rigid && (pcold.group_hidden || (sr.flags & INNER_GROUP_HIDDEN) != 0) {
         return None;
     }
-    let old_group_rect = old_parent.map_or(inh::DEFAULT_GROUP_RECT, |po| {
-        k.inh[po].cold.checked_sub(1).map_or(inh::DEFAULT_GROUP_RECT, |c| k.inh_cold[c as usize].group_rect)
-    });
-    let group_rect_moved = if pcold.group_rect == old_group_rect {
-        false
-    } else if pcold.group_rect == [old_group_rect[0] + ddx, old_group_rect[1] + ddy, old_group_rect[2] + ddx, old_group_rect[3] + ddy] {
-        true
-    } else {
+    if ddx == 0.0 && ddy == 0.0 && !clip_changed && !group_rect_moved && !fade_origin_changed {
         return None;
-    };
+    }
     let s = rt.env.scale;
     // Scroll offsets (`st.drawn`, `st.drawn_x`) and virtual-window origins (`row_dy[ci]`) sit on
     // the 1/64 px grid; continuous spring `row_dy` shifts do not and must paint fresh so
@@ -341,6 +359,7 @@ pub(super) fn plan(
     let vis_clip = pinh.paint_clip;
     let mode = if (sr.flags & ANY_SEEN) == 0 {
         if (sr.flags & SHIFT_OFF) == 0
+            || (fade_origin_changed && (sr.flags & INNER_CLIP) != 0)
             || r.inst[0] != r.inst[1]
             || r.images[0] != r.images[1]
             || r.hits[0] != r.hits[1]
@@ -353,12 +372,14 @@ pub(super) fn plan(
         }
         let clip_has_area = vis_clip[2] > vis_clip[0] && vis_clip[3] > vis_clip[1];
         if clip_has_area {
-            let v = [vis_clip[0].max(vp[0]), vis_clip[1].max(vp[1]), vis_clip[2].min(vp[2]), vis_clip[3].min(vp[3])];
+            let has_round = (sr.flags & INNER_ROUND) != 0;
+            let v = if has_round { vis_clip } else { [vis_clip[0].max(vp[0]), vis_clip[1].max(vp[1]), vis_clip[2].min(vp[2]), vis_clip[3].min(vp[3])] };
+            let box_r = if has_round { sr.bounds } else { sr.cull };
             let pad = 3.0;
-            let nx0 = sr.cull[0] + ddx_px;
-            let ny0 = sr.cull[1] + ddy_px;
-            let nx1 = sr.cull[2] + ddx_px;
-            let ny1 = sr.cull[3] + ddy_px;
+            let nx0 = box_r[0] + ddx_px;
+            let ny0 = box_r[1] + ddy_px;
+            let nx1 = box_r[2] + ddx_px;
+            let ny1 = box_r[3] + ddy_px;
             let still_off = nx1 < v[0] - pad || nx0 > v[2] + pad || ny1 < v[1] - pad || ny0 > v[3] + pad;
             if !still_off {
                 return None;
@@ -366,10 +387,12 @@ pub(super) fn plan(
         }
         ShiftMode::Offscreen
     } else {
+        let no_inner_clip_or_layer = (sr.flags & (INNER_CLIP | HAS_LAYER)) == 0;
         if (sr.flags & SHIFT_VIS) == 0
             || ((sr.flags & INNER_ROUND) != 0 && (sr.flags & HAS_TEXT_FADE) != 0)
-            || (clip_changed && (super::reclip::blocked_by_mask_or_fade(pcold, old_outer_clip, pinh.clip, old_outer_paint_clip, vis_clip)
-                || ((sr.flags & (HAS_LAYER | INNER_ROUND)) != 0 && layers::has_open_edge(old_outer_paint_clip))))
+            || ((clip_changed || fade_origin_changed)
+                && (super::reclip::blocked_by_mask_or_fade(pcold, (old_outer_clip, pinh.clip), (old_outer_paint_clip, vis_clip), (old_fade_origin, old_paint_fade_origin), no_inner_clip_or_layer)
+                    || (clip_changed && (sr.flags & (HAS_LAYER | INNER_ROUND)) != 0 && layers::has_open_edge(old_outer_paint_clip))))
         {
             return None;
         }
@@ -388,13 +411,12 @@ pub(super) fn plan(
         if clip_changed {
             safe = super::reclip::safe_with_old(safe, old_outer_clip, old_outer_paint_clip);
         }
-        // Keep clear of inherited soft-edge fades on both paint and hit channels.
-        for (fade, origin) in [(pcold.paint_fade, pcold.paint_fade_origin), (pcold.fade, pcold.fade_origin)] {
-            let w = fade.map(soft_edges::fade_extent);
-            if w[0] > 0.0 { safe[0] = safe[0].max(origin[0] + w[0]); }
-            if w[1] > 0.0 { safe[1] = safe[1].max(origin[1] + w[1]); }
-            if w[2] > 0.0 { safe[2] = safe[2].min(origin[2] - w[2]); }
-            if w[3] > 0.0 { safe[3] = safe[3].min(origin[3] - w[3]); }
+        // Keep clear of inherited soft-edge fades on both paint and hit channels (old and new).
+        safe = super::reclip::inset_fade_safe(safe, pcold.paint_fade, pcold.paint_fade_origin);
+        safe = super::reclip::inset_fade_safe(safe, pcold.fade, pcold.fade_origin);
+        if fade_origin_changed {
+            safe = super::reclip::inset_fade_safe(safe, pcold.paint_fade, old_paint_fade_origin);
+            safe = super::reclip::inset_fade_safe(safe, pcold.fade, old_fade_origin);
         }
         if let Some((mask, radii)) = pcold.rounded {
             let e = radii.map(crate::render::corner_extent);
@@ -408,7 +430,8 @@ pub(super) fn plan(
             }
         }
         let pad = 3.0;
-        for (axis, moved, dpx, sh) in [(1usize, ddy != 0.0 || (clip_axes & 2) != 0, ddy_px, shift_y), (0, ddx != 0.0 || (clip_axes & 1) != 0, ddx_px, shift_x)] {
+        let check_axes = clip_axes | fade_axes;
+        for (axis, moved, dpx, sh) in [(1usize, ddy != 0.0 || (check_axes & 2) != 0, ddy_px, shift_y), (0, ddx != 0.0 || (check_axes & 1) != 0, ddx_px, shift_x)] {
             if moved {
                 let (lo, hi) = (safe[axis] + pad, safe[axis + 2] - pad);
                 if sr.bounds[axis] < lo || sr.bounds[axis + 2] > hi
@@ -436,6 +459,9 @@ pub(super) fn plan(
         clip_changed,
         outer_group_rect: pcold.group_rect,
         group_rect_moved,
+        outer_fade_origin: pcold.fade_origin,
+        outer_paint_fade_origin: pcold.paint_fade_origin,
+        fade_origin_changed,
         inh_base,
         inh_full,
         flags: sr.flags,
@@ -582,6 +608,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
     let has_clip = (plan.flags & INNER_CLIP) != 0;
     let has_layer = (plan.flags & HAS_LAYER) != 0;
     let has_round = (plan.flags & INNER_ROUND) != 0;
+    let shift_round = has_round && plan.mode == ShiftMode::Visible;
     let has_hover = (plan.flags & INNER_HOVER) != 0;
     let has_sticky = rt.tree.has_sticky;
     let (mut last_cold, mut layer_end) = ((0u32, 0u32), 0usize);
@@ -604,7 +631,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         let new_drawn = shift_drawn(k.drawn[old_idx], &h, &plan, s, pow2, unsnapped);
         rt.paint.drawn[idx] = new_drawn;
         let old_cold = h.cold;
-        if has_hover || has_round || plan.group_rect_moved {
+        if has_hover || shift_round || plan.group_rect_moved || plan.fade_origin_changed {
             let mut cold = if old_cold == 0 { InhCold::DEFAULT } else { k.inh_cold[old_cold as usize - 1] };
             let n = &rt.tree.nodes[idx];
             if has_hover || plan.group_rect_moved {
@@ -617,7 +644,11 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
                     cold.group_rect = if p_cold == 0 { inh::DEFAULT_GROUP_RECT } else { rt.paint.inh_cold[p_cold as usize - 1].group_rect };
                 }
             }
-            if has_round {
+            if plan.fade_origin_changed {
+                cold.fade_origin = plan.outer_fade_origin;
+                cold.paint_fade_origin = plan.outer_paint_fade_origin;
+            }
+            if shift_round {
                 layers::shift_rounded_mask(&mut cold.rounded, plan.shift_x, plan.shift_y);
             }
             h.cold = if cold == InhCold::DEFAULT {
@@ -637,7 +668,8 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
                 let n = &rt.tree.nodes[idx];
                 let mut pc = if d == 0 { plan.outer_paint_clip } else { rt.paint.inh_scratch[n.parent().unwrap()].paint_clip };
                 let lc = if d == 0 { plan.outer_clip } else { rt.paint.inh_scratch[n.parent().unwrap()].clip };
-                if let Some(axes) = n.clip_axes() {
+                let axes = if n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some() { Some(crate::el::ClipAxes::Both) } else { n.clip_axes() };
+                if let Some(axes) = axes {
                     let nr = [new_drawn[0] * s, new_drawn[1] * s, (new_drawn[0] + new_drawn[2]) * s, (new_drawn[1] + new_drawn[3]) * s];
                     pc = axes.intersect(pc, nr);
                 }
@@ -670,8 +702,8 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         let new_inh = if d == 0 {
             ps.inh_base = plan.inh_base;
             plan.inh_full
-        } else if !has_clip && !has_layer && !has_hover && !has_round && !plan.group_rect_moved {
-            inh_key_from_base(ps.inh_base, ps.origin, plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip)
+        } else if !has_clip && !has_layer && !has_hover && !has_round && !plan.group_rect_moved && !plan.fade_origin_changed {
+            inh_key_from_base(ps.inh_base, ps.origin, plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip, plan.outer_fade_origin, plan.outer_paint_fade_origin)
         } else {
             let parent_idx = rt.tree.nodes[idx].parent().unwrap();
             let mut cpinh = rt.paint.inh_scratch[parent_idx];
@@ -758,6 +790,7 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
     }
     if plan.mode == ShiftMode::Visible && (plan.clip_changed || (plan.flags & (INNER_CLIP | HAS_LAYER)) != 0) && layers::visible_inh_clips_differ(&rt.paint.inh_scratch[r..r + len], &k.inh[o..o + len], &k.prev[o..o + len], &k.prev_shift[o..o + len], o, &plan) { differ.push("inh clips"); }
     if plan.mode == ShiftMode::Visible && (plan.flags & INNER_ROUND) != 0 && layers::visible_rounded_differ(&rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold, &k.inh[o..o + len], &k.inh_cold, plan.shift_x, plan.shift_y) { differ.push("rounded clips"); }
+    if layers::shifted_inh_cold_differ(&rt.tree.nodes, r, (&rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold), (&k.inh[o..o + len], &k.inh_cold), &plan, pow2) { differ.push("inh cold"); }
     if plan.mode == ShiftMode::Visible && layers::overlay_hits_differ(&rt.hit.overlay_hits[range(now.overlay)], &k.overlay[range(was.overlay)], &plan, pow2) { differ.push("overlay hits"); }
     rt.check_kept_common_tails(r, now, was, &mut differ, true, plan.mode == ShiftMode::Visible);
 }
