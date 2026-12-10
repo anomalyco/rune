@@ -425,6 +425,7 @@ impl Windows {
         if !should_exit {
             self.reconcile_parked_gpus();
         }
+        self.retired_gpus.prune_inactive();
         // Another window's quit: a menu still tracking would hold the loop open.
         if exiting || should_exit {
             for host in self.hosts.iter_mut().flatten() { host.cancel_menus(); }
