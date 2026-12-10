@@ -27,6 +27,13 @@ const ENTRY_BYTES: usize = 1 << 20;
 /// Frames since last paint before soft trim (`GlyphCache::trim(false)`) evicts entries whose
 /// `Rc<Layout>` is only held by the stale layout cache (`strong_count() == 1`).
 const SOFT_TRIM_STALE_FRAMES: u64 = 120;
+/// Frames since last paint before active soft trim evicts an offscreen entry even while its
+/// `Rc<Layout>` is still held by a mounted/memoized node (`~3.6 s` at 165 Hz).
+const MOUNTED_COLD_FRAMES: u64 = 600;
+/// Soft active byte ceiling during `GlyphCache::trim_with(false, ...)`: if surviving entries
+/// still exceed this after age-based eviction, LRU entries older than `SOFT_TRIM_STALE_FRAMES`
+/// are evicted down to this budget.
+const ACTIVE_SOFT_BYTES: usize = 1536 << 10;
 /// A line not flattened yet.
 const UNFLAT: u32 = u32::MAX;
 
@@ -391,17 +398,21 @@ impl GlyphCache {
         self.sync_gauge();
     }
 
-    /// Drops orphaned entries and the spare buffer while shrinking per-entry buffers during soft
-    /// trims (`idle_rest == false`); at idle rest (`idle_rest == true`) additionally evicts cold
-    /// entries not painted on the latest frame and enforces `IDLE_BYTES` / `IDLE_ENTRIES`.
+    /// During soft trims (`idle_rest == false`), drops orphaned entries, the spare buffer, and
+    /// offscreen entries unpainted for `>= MOUNTED_COLD_FRAMES` frames, shrinks per-entry buffers,
+    /// and evicts `> SOFT_TRIM_STALE_FRAMES` LRU entries down to `ACTIVE_SOFT_BYTES`; at idle
+    /// rest (`idle_rest == true`), keeps only latest-frame entries within `IDLE_BYTES` /
+    /// `IDLE_ENTRIES`.
     pub(crate) fn trim(&mut self, idle_rest: bool) {
         self.trim_with(idle_rest, |_| false);
     }
 
     /// Like [`Self::trim`], additionally evicting during soft trims (`idle_rest == false`) any
     /// entry older than `SOFT_TRIM_STALE_FRAMES` frames whose `Rc<Layout>` is held solely by
-    /// `TextSystem`'s layout cache (`strong_count() == 1 && is_cache_only(layout_ptr)`), never
-    /// evicting mounted `Keep::Owned` / `ParagraphLayout` / `layout_live` entries.
+    /// `TextSystem`'s layout cache (`strong_count() == 1 && is_cache_only(layout_ptr)`), any
+    /// offscreen entry unpainted for at least `MOUNTED_COLD_FRAMES` frames even when `refs > 1`,
+    /// and (if bytes still exceed `ACTIVE_SOFT_BYTES`) LRU entries older than
+    /// `SOFT_TRIM_STALE_FRAMES` down to `ACTIVE_SOFT_BYTES`.
     pub(crate) fn trim_with(&mut self, idle_rest: bool, mut is_cache_only: impl FnMut(usize) -> bool) {
         self.spare = None;
         let frame = self.frame;
@@ -413,9 +424,9 @@ impl GlyphCache {
             if idle_rest {
                 e.used == frame
             } else {
-                refs > 1
-                    || frame.saturating_sub(e.used) <= SOFT_TRIM_STALE_FRAMES
-                    || !is_cache_only(k.layout)
+                let age = frame.saturating_sub(e.used);
+                age < MOUNTED_COLD_FRAMES
+                    && (refs > 1 || age <= SOFT_TRIM_STALE_FRAMES || !is_cache_only(k.layout))
             }
         });
         let mut bytes = 0usize;
@@ -425,6 +436,11 @@ impl GlyphCache {
         }
         self.bytes = bytes;
         if !idle_rest {
+            if self.bytes > ACTIVE_SOFT_BYTES {
+                self.evict_lru_to(ACTIVE_SOFT_BYTES, usize::MAX, |e| {
+                    frame.saturating_sub(e.used) > SOFT_TRIM_STALE_FRAMES
+                });
+            }
             let cap = (self.entries.len().saturating_mul(2)).max(64);
             if self.entries.capacity() > cap {
                 self.entries.shrink_to(cap);
@@ -433,23 +449,7 @@ impl GlyphCache {
             return;
         }
         if self.bytes > IDLE_BYTES || self.entries.len() > IDLE_ENTRIES {
-            let mut order: Vec<(u64, usize, Key)> =
-                self.entries.iter().map(|(&k, e)| (e.used, e.size(), k)).collect();
-            order.sort_unstable_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| b.1.cmp(&a.1))
-                    .then_with(|| a.2.layout.cmp(&b.2.layout))
-                    .then_with(|| a.2.inks.cmp(&b.2.inks))
-                    .then_with(|| a.2.apple.cmp(&b.2.apple))
-            });
-            for (_, _, key) in order {
-                if self.bytes <= IDLE_BYTES && self.entries.len() <= IDLE_ENTRIES {
-                    break;
-                }
-                if let Some(e) = self.entries.remove(&key) {
-                    self.bytes = self.bytes.saturating_sub(e.size());
-                }
-            }
+            self.evict_lru_to(IDLE_BYTES, IDLE_ENTRIES, |_| true);
         }
         if self.entries.is_empty() {
             self.entries = Default::default();
@@ -460,6 +460,30 @@ impl GlyphCache {
             }
         }
         self.sync_gauge();
+    }
+
+    fn evict_lru_to(&mut self, max_bytes: usize, max_entries: usize, eligible: impl Fn(&Entry) -> bool) {
+        let mut order: Vec<(u64, usize, Key)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| eligible(e))
+            .map(|(&k, e)| (e.used, e.size(), k))
+            .collect();
+        order.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.layout.cmp(&b.2.layout))
+                .then_with(|| a.2.inks.cmp(&b.2.inks))
+                .then_with(|| a.2.apple.cmp(&b.2.apple))
+        });
+        for (_, _, key) in order {
+            if self.bytes <= max_bytes && self.entries.len() <= max_entries {
+                break;
+            }
+            if let Some(e) = self.entries.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(e.size());
+            }
+        }
     }
 
     /// Drops entries whose layout is gone, then the least recently painted while over budget.
@@ -773,3 +797,7 @@ impl TextSystem {
 #[cfg(test)]
 #[path = "glyph_cache_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "glyph_cache_trim_tests.rs"]
+mod trim_tests;

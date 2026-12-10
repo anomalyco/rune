@@ -285,6 +285,23 @@ impl RuntimeCore {
         }
     }
 
+    /// Refreshes `GlyphCache` recency for text nodes visible on the latest painted frame so
+    /// `PaintKeep` / `TextQuads`-reused visible layouts are not evicted as cold offscreen entries
+    /// during `trim_unused` or [`Self::rest`].
+    fn touch_visible_glyph_cache(&mut self) {
+        if !self.text.glyph_cache.is_empty() {
+            let seen = self.paint.seen();
+            self.text.touch_glyph_cache_layouts(
+                self.tree
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| seen.get(i).copied().unwrap_or(false))
+                    .filter_map(|(_, n)| n.text_layout()),
+            );
+        }
+    }
+
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): releases
     /// stale text layouts (keeping the last commit and every layout or elision still held by a
     /// live node), unshown image atlas slots and empty pages (preserving `shown` slots, deferred
@@ -308,6 +325,7 @@ impl RuntimeCore {
         self.tree.rest(drop_spare, !self.commit.memo.is_empty());
         let now_s = self.now_clock();
         self.commit.trim_unused(now_s);
+        self.touch_visible_glyph_cache();
         self.text.trim_unused();
         self.images.trim_unused();
         self.motion.rest(&self.tree.node_index);
@@ -326,17 +344,7 @@ impl RuntimeCore {
         self.prune_path_ids();
         self.tree.rest(true, !self.commit.memo.is_empty());
         self.commit.rest();
-        if !self.text.glyph_cache.is_empty() {
-            let seen = self.paint.seen();
-            self.text.touch_glyph_cache_layouts(
-                self.tree
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, _)| seen.get(i).copied().unwrap_or(false))
-                    .filter_map(|(_, n)| n.text_layout()),
-            );
-        }
+        self.touch_visible_glyph_cache();
         self.text.rest();
         self.images.rest();
         #[cfg(not(target_arch = "wasm32"))]
@@ -502,3 +510,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "rest_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "rest_glyph_trim_tests.rs"]
+mod glyph_trim_tests;

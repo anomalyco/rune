@@ -65,6 +65,9 @@ fn next_fonts_generation() -> u64 {
 
 /// Layouts kept between evictions (each eviction keeps those used since the one before).
 const EVICT_EVERY: u32 = 64;
+/// Calls between periodic `trim_unused_local` passes on the thread-local fallback `MEASURER`
+/// (bounds cache growth on both worker threads and main-thread fallback calls).
+const TRIM_EVERY: u32 = 256;
 
 struct Measurer {
     generation: u64,
@@ -783,10 +786,9 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
             }
         }
         let m = m.as_mut().expect("set above");
-        m.calls += 1;
-        if m.calls % EVICT_EVERY == 0 {
-            m.text.end_commit();
-        }
+        m.calls = m.calls.wrapping_add(1);
+        if m.calls.is_multiple_of(EVICT_EVERY) { m.text.end_commit(); }
+        if m.calls.is_multiple_of(TRIM_EVERY) { m.text.trim_unused_local(); }
         f(&mut m.text)
     })
 }
