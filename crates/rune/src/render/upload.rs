@@ -13,7 +13,7 @@ use rune_staging::Staging;
 use super::*;
 
 mod block_hash;
-mod image_fast;
+pub(super) mod image_fast;
 mod occlude;
 use block_hash::{Baseline, DiffOutcome, diff_with_hashes, diff_with_shadow, write_patched_slots};
 #[cfg(test)]
@@ -49,14 +49,14 @@ pub(super) struct Uploads {
     /// even when zero new glyphs upload on the same frame.
     atlas_resets: u64,
     /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
-    next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
+    pub(super) next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
     /// The last `prepare` wrote only a loop-only frame's slots.
     patched: bool,
     /// Rows of a narrow glyph atlas rectangle, gathered from the page's full-width CPU copy and
     /// reused across frames (bounded by [`RECT_GATHER_MAX`]).
     atlas_rect: Vec<u8>,
     /// Concatenated instance scratch for [`Renderer::prepare_lists`].
-    lists: Vec<Instance>,
+    pub(super) lists: Vec<Instance>,
     /// Reused span scratch when promoting 1:1 `Kind::Image` instances on GPU upload.
     promoted: Vec<Instance>,
     /// Conservative front-to-back opaque-occluder map for skipping hidden draw subranges.
@@ -103,7 +103,7 @@ impl Uploads {
 
     /// Syncs `rune.render.uploads` for `baseline`, `lists`, and `promoted` retained capacities.
     #[inline]
-    fn sync_gauge(&mut self) {
+    pub(super) fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
             let scratch = (self.lists.capacity() + self.promoted.capacity()) * std::mem::size_of::<Instance>();
             self.gauge.set(self.baseline.heap_bytes() + scratch);
@@ -204,6 +204,11 @@ impl Uploads {
     #[cfg(test)]
     pub(super) fn stats(&self) -> rune_staging::Stats {
         self.staging.as_ref().map(Staging::stats).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn frame_writes_stats_any(&self) -> rune_staging::Stats {
+        self.frame_writes.as_ref().map(Staging::stats).unwrap_or_default()
     }
 
     #[cfg(all(test, feature = "test-gpu-counters"))]
@@ -534,8 +539,23 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_inner_for_pose_arm(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
+        instances: &[Instance], viewport: (u32, u32), byte_source: bool) -> bool {
+        self.prepare_inner_impl(device, queue, atlas, instances, viewport, byte_source, false, false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn prepare_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
         instances: &[Instance], viewport: (u32, u32), byte_source: bool, is_ui: bool, retain_cpu: bool) -> bool {
+        self.prepare_inner_impl(device, queue, atlas, instances, viewport, byte_source, is_ui, retain_cpu, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_inner_impl(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
+        instances: &[Instance], viewport: (u32, u32), byte_source: bool, is_ui: bool, retain_cpu: bool, arming_pose: bool) -> bool {
+        if !arming_pose {
+            self.disarm_pose();
+        }
         // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.
         if self.pinned.is_none() && !self.pinned_building.is_building() { self.start_pinned(device); }
         self.take_pinned();

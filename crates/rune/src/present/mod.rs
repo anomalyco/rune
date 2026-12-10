@@ -12,6 +12,8 @@ mod blocker_regression_tests;
 mod host_wiring_tests;
 #[cfg(test)]
 mod idle_fast_paths_tests;
+#[cfg(test)]
+mod pose_gpu_tests;
 
 pub use rune_present::CapturedGesture;
 pub use rune_present::ClampedEdges;
@@ -79,7 +81,26 @@ pub use rune_present::ScrollConfig;
 pub use rune_present::ScrollReport;
 pub use rune_present::SnapPolicy;
 pub use rune_present::SnapshotReason;
+pub use rune_present::ArmedPoseLayer;
+pub use rune_present::ClipProvenance;
+pub use rune_present::POSE_MAX_ARMED_LAYERS;
+pub use rune_present::POSE_MAX_RETAINED_INSTANCES;
+pub use rune_present::POSE_PROJECTION_UNIFORM_BYTES;
+pub use rune_present::PaintedCoverage;
+pub use rune_present::PoseFastPathEffect;
+pub use rune_present::PoseFastPathEvent;
+pub use rune_present::PoseFastPathState;
+pub use rune_present::PoseFrameInput;
+pub use rune_present::PosePlan;
+pub use rune_present::PoseRejectReason;
+pub use rune_present::PoseTelemetry;
 pub use rune_present::StructuralOp;
+pub use rune_present::compute_pose_projection;
+pub use rune_present::compute_pose_projection_from_base;
+pub use rune_present::normalize_outer_clip_checked;
+pub use rune_present::outer_clip_to_integer_scissor;
+pub use rune_present::slice_has_layers_or_effects;
+pub use rune_present::step_pose_fast_path;
 #[cfg(not(target_arch = "wasm32"))]
 pub use rune_present::SubmitError;
 pub use rune_present::SurfaceGeneration;

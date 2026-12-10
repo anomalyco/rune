@@ -98,6 +98,7 @@ impl Renderer {
             let bind = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler, None);
             if let Some(slot) = &mut self.images[page] { slot.1 = bind; }
         }
+        self.disarm_pose();
         self.rebind_layers(device);
         if let variant::Uber::Windfoil { outlines, fill, .. } = &mut self.uber {
             fill.rebind(device, fill::FillBindings { layout: &self.bind_layout, globals: &self.globals, outlines, stand_in: &self.stand_in, image_sampler: &self.image_sampler });

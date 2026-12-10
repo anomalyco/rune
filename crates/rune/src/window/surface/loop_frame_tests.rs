@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::{LoopFrame, LoopGate};
+use super::{FrameDecision, LoopFrame, LoopGate, PoseGate, TouchKind, decide_frame_path};
 use crate::{Color, Cx, Cycle, El, Env, LoopSpec, Runtime, Tx, col, el};
 
 const SPINNER_STOPS: &[(f32, f32)] = &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)];
@@ -388,4 +388,77 @@ fn paced_loop_due_boundary_rejects_early_hardware_ticks_and_preserves_rest() {
     assert_eq!(checked.core_mut().loop_step_checked(early_dt), Err("checked against an ordinary frame"));
     assert!(!checked.frame(early_dt));
     assert_eq!(checked.core_mut().loop_checked(), Some((0, 0.0)));
+}
+
+#[test]
+fn wheel_touch_still_dirties_loop_frame_and_decide_frame_path_routes_pose_only_strictly() {
+    let mut lf = LoopFrame::default();
+    lf.touched_wheel();
+    // Never blanket-exempt wheel from dirtying LoopFrame or alter loop-only eligibility!
+    assert!(!lf.only_loops(), "wheel must still disqualify LoopOnly");
+
+    let mut lf2 = LoopFrame::default();
+    lf2.touched_wheel();
+    lf2.touched();
+    assert_eq!(lf2.take_touch(), TouchKind::Other, "unrelated input must win over WheelOnly");
+
+    let clean_loop = LoopGate { untouched: true, ..LoopGate::default() };
+    // Non-retained windows keep exact LoopOnly / Full behavior.
+    assert_eq!(
+        decide_frame_path(clean_loop, PoseGate { touch: TouchKind::Untouched, has_active_retained: false, ..PoseGate::default() }),
+        FrameDecision::LoopOnly,
+    );
+    assert_eq!(
+        decide_frame_path(LoopGate { untouched: false, ..clean_loop }, PoseGate { touch: TouchKind::WheelOnly, has_active_retained: false, ..PoseGate::default() }),
+        FrameDecision::Full,
+    );
+
+    // Retained window with WheelOnly + clean host + runtime_allows_pose -> PoseOnly (never LoopOnly).
+    let ready_pose = PoseGate {
+        touch: TouchKind::WheelOnly,
+        has_active_retained: true,
+        has_busy_retained: true,
+        runtime_allows_pose: true,
+        compositor_draws_own: false,
+        srgb_matches: true,
+    };
+    assert_eq!(
+        decide_frame_path(LoopGate { untouched: false, ..clean_loop }, ready_pose),
+        FrameDecision::PoseOnly,
+    );
+    // Idle settled retained layer (has_busy_retained == false) still permits LoopOnly when untouched.
+    assert_eq!(
+        decide_frame_path(
+            clean_loop,
+            PoseGate { touch: TouchKind::Untouched, has_active_retained: true, has_busy_retained: false, runtime_allows_pose: false, compositor_draws_own: false, srgb_matches: true },
+        ),
+        FrameDecision::LoopOnly,
+    );
+    // Any unrelated event, wake, resize, compositor draw, or busy-retained non-pose forces Full!
+    assert_eq!(
+        decide_frame_path(LoopGate { untouched: false, ..clean_loop }, PoseGate { touch: TouchKind::Other, ..ready_pose }),
+        FrameDecision::Full,
+    );
+    assert_eq!(
+        decide_frame_path(LoopGate { app_wake_pending: true, ..clean_loop }, ready_pose),
+        FrameDecision::Full,
+    );
+    assert_eq!(
+        decide_frame_path(LoopGate { live_resize: true, ..clean_loop }, ready_pose),
+        FrameDecision::Full,
+    );
+    assert_eq!(
+        decide_frame_path(clean_loop, PoseGate { compositor_draws_own: true, ..ready_pose }),
+        FrameDecision::Full,
+    );
+    assert_eq!(
+        decide_frame_path(clean_loop, PoseGate { runtime_allows_pose: false, ..ready_pose }),
+        FrameDecision::Full,
+    );
+    // Healthy non-compositor render returns comp_animating=false, gpu_failed=false (never treated as failure).
+    let healthy_non_comp = crate::window::host::render::RenderFrameOutcome {
+        comp_animating: false,
+        gpu_failed: false,
+    };
+    assert!(!healthy_non_comp.comp_animating && !healthy_non_comp.gpu_failed);
 }

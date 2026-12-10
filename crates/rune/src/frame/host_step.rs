@@ -756,6 +756,9 @@ pub(crate) fn draw_ui(
     size: (u32, u32),
     clear: [f32; 4],
 ) {
+    if renderer.try_consume_staged_pose(&gpu.device, &gpu.queue, encoder, target, rt, size, clear) {
+        return;
+    }
     renderer.set_fade_stops(rt.fade_stops());
     renderer.set_element_shaders(rt.element_shaders());
     renderer.set_layer_masks(rt.layer_masks());

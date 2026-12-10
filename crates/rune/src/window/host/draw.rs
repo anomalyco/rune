@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 
 use super::Host;
 use super::render::{
-    FrameProfile, PreparedWindowFrame, prepare_window_render,
-    render_window_frame, submit_and_present_window,
+    FrameProfile, PreparedWindowFrame, prepare_window_render, render_window_frame,
+    submit_and_present_window,
 };
 use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
@@ -279,7 +279,9 @@ struct FrameState {
     used_copy_src: bool,
     #[cfg(target_os = "macos")]
     timeout_cause: Option<TimeoutCause>,
-    only_loops: bool,
+    frame_decision: crate::window::surface::FrameDecision,
+    pose_plan: Option<crate::present::PosePlan>,
+    encoded_present_frame_id: Option<crate::present::FrameId>,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
     profile: FrameProfile,
@@ -659,3 +661,35 @@ mod quiet_compositor_tests;
 #[cfg(test)]
 #[path = "draw/skip_tests.rs"]
 mod skip_tests;
+
+/// Polls any in-flight non-blocking GPU subtree captures and requests a redraw once any complete.
+pub(in crate::window) fn poll_subtree_captures(host: &mut Host) -> bool {
+    if host.subtree_readbacks.is_empty() {
+        return false;
+    }
+    let device = host.gpu.as_ref().map(|(g, _)| &g.device);
+    let lost = host.gpu.as_ref().is_none_or(|(g, _)| g.is_lost());
+    let completed = host.subtree_readbacks.poll(device, lost);
+    let done = host.app.rt_mut().resolve_subtree_captures(completed);
+    if done && let Some(w) = host.win.as_ref() {
+        w.request_redraw();
+    }
+    done
+}
+
+/// Submits any pending `Tx::capture_subtree` requests against the live GPU device/renderer without
+/// blocking the UI thread, waking the host via `WakeEvent::App` when readback completes.
+pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
+    let _ = poll_subtree_captures(host);
+    if !host.app.rt().has_pending_subtree_captures() {
+        return;
+    }
+    let Some((gpu, renderer)) = host.gpu.as_mut() else { return };
+    let handle = host.native_handle.clone();
+    let resolved_now = host.app.rt_mut().submit_gpu_subtree_captures(
+        &mut host.subtree_readbacks, gpu, renderer, move || { handle.send(crate::window::WakeEvent::App); },
+    );
+    if resolved_now && let Some(w) = host.win.as_ref() {
+        w.request_redraw();
+    }
+}

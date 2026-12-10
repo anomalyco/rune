@@ -128,7 +128,11 @@ impl Host {
             self.sighted();
             if let Some(l) = self.win.as_mut() {
                 l.timer_frame.no_longer_quiet();
-                l.loop_frame.touched();
+                if steps.iter().all(|s| matches!(s, crate::platform::win32::direct_manipulation::GestureStep::Wheel { .. })) {
+                    l.loop_frame.touched_wheel();
+                } else {
+                    l.loop_frame.touched();
+                }
             }
             if self.dispatch_dm_steps(steps, scale) {
                 self.reset_frame_hold();

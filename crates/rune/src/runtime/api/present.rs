@@ -241,6 +241,28 @@ impl<S: 'static> Runtime<S> {
             .map_or_else(Vec::new, |p| p.drain_released_fences_batch(max_count))
     }
 
+    /// Admission and exact rejection-reason counters for the GPU pose-only retained scroll path.
+    #[inline]
+    pub fn present_pose_telemetry(&self) -> crate::present::PoseTelemetry {
+        self.core().present_pose_telemetry()
+    }
+
+    /// Current explicit GPU pose-only fast-path state (`Full` when no presenter exists).
+    #[inline]
+    pub fn present_pose_state(&self) -> crate::present::PoseFastPathState {
+        self.core()
+            .paint
+            .present
+            .as_deref()
+            .map_or(crate::present::PoseFastPathState::Full, |p| *p.pose_state())
+    }
+
+    /// Cumulative number of root `view()` rebuilds executed by this runtime.
+    #[inline]
+    pub fn present_view_commits(&self) -> u64 {
+        self.core().commit.view_commits()
+    }
+
     /// Shuts down and drops the lazy presenter (joining any native background thread cleanly).
     pub fn present_shutdown(&mut self) {
         if let Some(mut bridge) = self.core_mut().paint.present.take() {

@@ -762,6 +762,7 @@ impl Renderer {
             let (bytes, allocs) = fill.buffer_residency();
             ib.add_pinned(bytes, bytes, allocs);
         }
+        self.add_pose_residency(ib);
     }
 
     /// Formats a per-owner residency report line block for `procwatch::alloc::sites` dumps.

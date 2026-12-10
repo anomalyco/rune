@@ -230,6 +230,7 @@ fn retained_layer_composites_translation_snapping_clip_and_isolated_group_opacit
         help_targets: Vec::new(),
         overlay_local_rects: Vec::new(),
         glyph_pages_mask: 0,
+        painted_coverage: super::PaintedCoverage::default(),
         content_hash: 1,
     };
     let mut shifts = CompositeShifts::default();

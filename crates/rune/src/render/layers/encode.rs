@@ -147,6 +147,7 @@ impl Renderer {
                 let Some(al) = self.layers.tiled.get(index) else { continue };
                 for tile in &al.tiles {
                     if !tile.needs_render { continue; }
+                    self.layer_encode_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("tiled cache"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -174,6 +175,7 @@ impl Renderer {
             if target.skip_render { continue; }
             let rect = disposition.rect();
             let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
+            self.layer_encode_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("isolated group"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

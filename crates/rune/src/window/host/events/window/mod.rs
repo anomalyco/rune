@@ -68,7 +68,11 @@ impl Host {
         }
         if !matches!(event, WindowEvent::RedrawRequested) && !defers_input_wake(&event) && let Some(w) = &mut self.win {
             w.timer_frame.no_longer_quiet();
-            w.loop_frame.touched();
+            if matches!(event, WindowEvent::MouseWheel { .. }) {
+                w.loop_frame.touched_wheel();
+            } else {
+                w.loop_frame.touched();
+            }
         }
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. })

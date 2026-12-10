@@ -7,7 +7,9 @@ use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
 use rustc_hash::FxHashSet;
 
-use super::{Executor, MAX_PENDING_HOST_FRAMES, PendingHostFrame, PresentBridge, SelectedTargets};
+use super::{Executor, FallbackPose, MAX_PENDING_HOST_FRAMES, PendingHostFrame, PresentBridge, SelectedTargets};
+use crate::content::RetainedLayerSpec;
+use crate::types::CompositingMode;
 use crate::composite::{composite_presented_instances_with_captures, splice_presented_overlay_hits};
 use crate::content::RetainedLayerContent;
 use crate::feedback::PresenterFeedback;
@@ -25,6 +27,45 @@ const MAX_RETIRED_TARGET_GENS: usize = 4_096;
 use rune_core::time::{Instant, now};
 
 impl PresentBridge {
+    /// Computes the live pose to preserve when `spec.id` falls back to standard paint.
+    pub fn fallback_pose_for(&self, spec: &RetainedLayerSpec) -> FallbackPose {
+        let base_scroll = self
+            .contents
+            .iter()
+            .find(|c| c.layer_id == spec.id)
+            .or_else(|| self.prev_contents.get(&spec.id))
+            .map(|c| c.base_scroll_offset)
+            .unwrap_or_else(|| spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset));
+        if let Some(frame) = self.latest_frame()
+            && let Some(sample) = frame.layer(spec.id)
+        {
+            return FallbackPose {
+                translation: sample.snapped_translation,
+                opacity: sample.opacity,
+                scroll_delta: Vec2::new(
+                    sample.snapped_scroll_offset.x - base_scroll.x,
+                    sample.snapped_scroll_offset.y - base_scroll.y,
+                ),
+                force_isolated: spec.force_isolated
+                    || matches!(sample.compositing, CompositingMode::IsolatedGroup { .. }),
+            };
+        }
+        if let Some(prev) = self.last_fallback_poses.get(&spec.id).copied() {
+            return FallbackPose {
+                translation: spec.translation,
+                opacity: spec.opacity,
+                scroll_delta: prev.scroll_delta,
+                force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
+            };
+        }
+        FallbackPose {
+            translation: spec.translation,
+            opacity: spec.opacity,
+            scroll_delta: Vec2::ZERO,
+            force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
+        }
+    }
+
     /// Saves the non-retained base streams and composites `frame` into `instances` (+ `marks` +
     /// live `.hit()` `overlay_hits`).
     #[allow(clippy::too_many_arguments)]
@@ -66,6 +107,7 @@ impl PresentBridge {
             Some(&mut self.spliced_captures),
         );
         splice_presented_overlay_hits(&self.base_overlay_hits, frame, &self.contents, overlay_hits);
+        self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
         self.last_composited_frame_id = Some(frame.frame_id);
         self.update_gauge();
     }
@@ -115,6 +157,19 @@ impl PresentBridge {
         let Some(present_frame_id) = self.last_composited_frame_id else {
             return;
         };
+        self.note_host_frame_encoded_for_id(present_frame_id, frame_seq, drawable_seq, presents_at);
+    }
+
+    /// Records predicted scanout target and `(frame_seq, drawable_seq)` correlation for the
+    /// exact `present_frame_id` latched when this frame was prepared (never re-querying latest).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn note_host_frame_encoded_for_id(
+        &mut self,
+        present_frame_id: FrameId,
+        frame_seq: Option<u64>,
+        drawable_seq: Option<u64>,
+        presents_at: Option<Instant>,
+    ) {
         // Stamp predicted scanout deadline at most once per FrameId so re-presenting an unchanged
         // settled frame does not push its display deadline forward to a future vsync.
         if let Some(target) = presents_at
@@ -481,6 +536,8 @@ impl PresentBridge {
     /// holds zero retained layers, pending confirmations, or undrained feedback/fences so
     /// `PaintState::present` can drop back to `None` (joining any background thread cleanly).
     pub fn rest(&mut self, idle_rest: bool) -> bool {
+        self.wants_lazy_pose_arm = false;
+        self.reset_pose_to_full_quiet();
         self.prev_contents.clear();
         if self.prev_contents.capacity() > 16 {
             self.prev_contents.shrink_to(0);
@@ -548,6 +605,8 @@ impl PresentBridge {
         self.committed.clear();
         self.committed_order.clear();
         self.prune_retired_generations(true);
+        self.wants_lazy_pose_arm = false;
+        self.reset_pose_to_full_quiet();
         self.has_base_stream = false;
         self.last_composited_frame_id = None;
         self.last_target_stamped_frame_id = None;

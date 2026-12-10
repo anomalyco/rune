@@ -1,21 +1,23 @@
 //! Strictly lazy native window host integration for [`crate::present::PresentBridge`].
 //!
 //! Connects real swap-chain configure generations, display refresh rate, `FrameEncoded::presents_at()`
-//! predicted deadlines, and platform scanout confirmations / explicit compositor discards (macOS
-//! Metal, Windows DXGI, Linux Wayland) into the window's lazy presenter. When a window has zero
-//! retained layers (`rt.paint.present.is_none()`), every entry point returns on one null check
-//! with zero allocations, zero background threads, zero platform feedback probes, and zero wakes.
+//! predicted deadlines, platform scanout confirmations / explicit compositor discards (macOS
+//! Metal, Windows DXGI, Linux Wayland), and the 16-byte GPU pose-only fast path into the window's
+//! lazy presenter. When a window has zero retained layers (`rt.paint.present.is_none()`), every
+//! entry point returns on one null check with zero allocations, zero background threads, zero
+//! platform feedback probes, and zero wakes.
 
 use super::Host;
 use crate::PresentedOutcome;
+use crate::present::{FrameId, PosePlan, PoseRejectReason};
+use crate::render::pose::StagedPoseOp;
 use crate::time::Instant;
 
 impl Host {
-    /// Synchronizes display refresh rate, swap-chain surface generation, coalesced background
-    /// waker, and any fresher `PresentedFrame` emitted by a background `ThreadedPresenter` right
-    /// before GPU resource upload and damage planning.
+    /// Synchronizes display refresh rate, swap-chain surface generation, and coalesced background
+    /// waker without CPU-splicing instances.
     #[inline]
-    pub(in crate::window) fn sync_retained_present_before_render(&mut self) {
+    pub(in crate::window) fn sync_retained_present_meta(&mut self) {
         if !self.app.rt().paint.has_presenter() {
             return;
         }
@@ -29,34 +31,211 @@ impl Host {
             None => (None, None),
         };
         let wake = self.wake.clone();
-        {
-            let rt = self.app.rt_mut();
-            if let Some(bridge) = rt.paint.present.as_deref_mut() {
-                bridge.attach_host_waker(&wake);
-                if let Some(hz) = hz {
-                    bridge.set_refresh_hz(hz);
-                }
-                if let Some(sg) = swap_gen {
-                    bridge.sync_surface_swap_gen(sg);
-                }
+        let rt = self.app.rt_mut();
+        if let Some(bridge) = rt.paint.present.as_deref_mut() {
+            bridge.attach_host_waker(&wake);
+            if let Some(hz) = hz {
+                bridge.set_refresh_hz(hz);
+            }
+            if let Some(sg) = swap_gen {
+                bridge.sync_surface_swap_gen(sg);
             }
         }
+    }
+
+    /// Synchronizes display refresh rate, swap-chain surface generation, coalesced background
+    /// waker, and any fresher `PresentedFrame` emitted by a background `ThreadedPresenter` right
+    /// before GPU resource upload and damage planning.
+    #[inline]
+    pub(in crate::window) fn sync_retained_present_before_render(&mut self) {
+        if !self.app.rt().paint.has_presenter() {
+            return;
+        }
+        self.sync_retained_present_meta();
         let _ = self.app.rt_mut().sync_retained_present_for_upload();
     }
 
-    /// Stamps predicted scanout deadline (`FrameEncoded::presents_at()`) and records
-    /// `(frame_seq, drawable_seq)` correlation for the just-submitted window frame.
-    #[inline]
-    pub(in crate::window) fn note_retained_frame_encoded(
+    /// Executes one zero-rebuild pose-only runtime step on `Host`, latching exactly one
+    /// `PresentedFrame` and returning its validated [`PosePlan`].
+    pub(in crate::window) fn try_step_retained_pose_only(
         &mut self,
+    ) -> Result<PosePlan, PoseRejectReason> {
+        self.sync_retained_present_meta();
+        let Some((target_size, (atlas_epoch, binding_epoch))) = self
+            .win
+            .as_ref()
+            .zip(self.gpu.as_ref())
+            .map(|(l, (_, renderer))| ([l.config.width, l.config.height], renderer.pose_epochs()))
+        else {
+            return Err(PoseRejectReason::SurfaceOrDeviceLost);
+        };
+        self.app
+            .rt_mut()
+            .step_retained_pose_only(target_size, atlas_epoch, binding_epoch)
+    }
+
+    /// Validates and stages a [`PosePlan`] for `prepare_window_render`. Returns
+    /// `(encoded_present_frame_id, pose_only_staged)`.
+    ///
+    /// When `pose_plan` is `Some` and the GPU renderer confirms its armed layout matches, skips
+    /// CPU splicing and returns `pose_only_staged = true`. Otherwise retires the failed pose ID,
+    /// disarms the renderer, and falls back to normal host sync so the full upload path draws the
+    /// authoritative frame cleanly.
+    pub(in crate::window) fn prepare_retained_pose_for_render(
+        &mut self,
+        pose_plan: Option<PosePlan>,
+        size: (u32, u32),
+        has_alpha: bool,
+    ) -> (Option<FrameId>, bool) {
+        let Some(plan) = pose_plan else {
+            if let Some((_, renderer)) = self.gpu.as_mut() {
+                renderer.clear_staged_pose();
+            }
+            self.sync_retained_present_before_render();
+            return (self.app.rt().last_composited_present_frame_id(), false);
+        };
+        let compositor_draws_own = self.app.compositor_draws_own();
+        let gpu_ready = !has_alpha
+            && !compositor_draws_own
+            && size.0 > 0
+            && size.1 > 0
+            && self
+                .gpu
+                .as_ref()
+                .is_some_and(|(_, renderer)| renderer.can_execute_pose_plan(&plan));
+        if gpu_ready && let Some((gpu, renderer)) = self.gpu.as_mut() {
+            renderer.stage_pose_op(&gpu.device, StagedPoseOp::PoseOnly(plan));
+            return (Some(plan.encoded_frame_id), true);
+        }
+        let reason = if has_alpha || compositor_draws_own {
+            PoseRejectReason::CompositorOrEffectPass
+        } else {
+            PoseRejectReason::AtlasOrBindingChanged
+        };
+        self.retire_failed_retained_frame(plan.encoded_frame_id, true, reason);
+        self.sync_retained_present_before_render();
+        (self.app.rt().last_composited_present_frame_id(), false)
+    }
+
+    /// Lazily stages [`StagedPoseOp::ArmAndDraw`] only when an actual wheel/trackpad scroll
+    /// gesture requested arming (`bridge.wants_lazy_pose_arm()`) on one eligible direct
+    /// source-over retained layer. Non-wheel UI rebuilds (typing, streaming, status ticks) leave
+    /// `wants_lazy_pose_arm == false` so partial damage and `LoopOnly` fast paths stay untouched.
+    pub(in crate::window) fn maybe_stage_arm_retained_pose(
+        &mut self,
+        size: (u32, u32),
+        has_alpha: bool,
+        has_dirty_images: bool,
+        is_loop_frame: bool,
+    ) -> bool {
+        if is_loop_frame
+            || !self.app.rt().has_active_retained_layers()
+            || has_alpha
+            || has_dirty_images
+            || self.app.compositor_draws_own()
+            || size.0 == 0
+            || size.1 == 0
+        {
+            return false;
+        }
+        let rt = self.app.rt();
+        if !rt.surfaces.is_empty()
+            || !rt.paint.element_shaders().is_empty()
+            || !rt.paint.layer_masks().is_empty()
+            || !rt.paint.materials().is_empty()
+            || rt.has_pending_frame_captures()
+        {
+            return false;
+        }
+        let Some((gpu, renderer)) = self.gpu.as_mut() else {
+            return false;
+        };
+        let (atlas_epoch, binding_epoch) = renderer.pose_epochs();
+        let arm_plan = rt.paint.present.as_deref().and_then(|bridge| {
+            // Arm strictly lazily on an actual wheel/scroll gesture (never on typing, streaming,
+            // or status-label rebuilds) and at most once per `base_stream_rev`.
+            if !bridge.wants_lazy_pose_arm() || bridge.already_attempted_arm_for_current_rev() {
+                return None;
+            }
+            let frame = bridge.latest_frame()?;
+            let (_, plan) = bridge
+                .plan_arm_single_layer(&frame, [size.0, size.1], atlas_epoch, binding_epoch)
+                .ok()?;
+            let rev = bridge.base_stream_rev();
+            if renderer.is_armed_for(plan.layer_id, plan.content_key, rev, size)
+                && bridge.armed_pose_layer().is_some()
+            {
+                return None;
+            }
+            Some((plan, rev))
+        });
+        let Some((plan, base_stream_rev)) = arm_plan else {
+            return false;
+        };
+        renderer.stage_pose_op(
+            &gpu.device,
+            StagedPoseOp::ArmAndDraw {
+                plan,
+                base_stream_rev,
+            },
+        );
+        if let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut() {
+            bridge.mark_arm_attempted_for_current_rev();
+        }
+        true
+    }
+
+    /// Transitions a successfully submitted pose-only frame (`PosePending -> Armed`) using its
+    /// exact prepared `encoded_frame_id`.
+    #[inline]
+    pub(in crate::window) fn note_retained_pose_submit_succeeded(
+        &mut self,
+        encoded_frame_id: FrameId,
+    ) {
+        if let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut() {
+            bridge.note_pose_submit_succeeded(encoded_frame_id);
+        }
+    }
+
+    /// Retires an abandoned or failed prepared frame (`encoded_frame_id`) without ever settling it.
+    #[inline]
+    pub(in crate::window) fn retire_failed_retained_frame(
+        &mut self,
+        encoded_frame_id: FrameId,
+        pose_only: bool,
+        reason: PoseRejectReason,
+    ) {
+        if let Some((_, renderer)) = self.gpu.as_mut() {
+            renderer.disarm_pose();
+        }
+        if let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut() {
+            if pose_only {
+                bridge.note_pose_submit_failed(encoded_frame_id, reason);
+            } else {
+                let _ = bridge.mark_discarded(encoded_frame_id);
+                bridge.retire_gpu_frame(encoded_frame_id);
+            }
+        }
+    }
+
+    /// Stamps predicted scanout deadline (`FrameEncoded::presents_at()`) and records
+    /// `(frame_seq, drawable_seq)` correlation for the exact prepared `present_frame_id`
+    /// (never re-querying `latest_frame()` at settle).
+    #[inline]
+    pub(in crate::window) fn note_retained_frame_encoded_id(
+        &mut self,
+        present_frame_id: Option<FrameId>,
         frame_seq: Option<u64>,
         drawable_seq: Option<u64>,
         presents_at: Option<Instant>,
     ) {
+        let Some(frame_id) = present_frame_id else {
+            return;
+        };
         let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut() else {
             return;
         };
-        bridge.note_host_frame_encoded(frame_seq, drawable_seq, presents_at);
+        bridge.note_host_frame_encoded_for_id(frame_id, frame_seq, drawable_seq, presents_at);
     }
 
     /// Applies completed platform scanout / discard outcomes (macOS Metal, Windows DXGI, or
@@ -108,6 +287,9 @@ impl Host {
     /// invalidated and an authoritative snapshot is requested upon recovery.
     #[inline]
     pub(in crate::window) fn note_retained_present_device_lost(&mut self) {
+        if let Some((_, renderer)) = self.gpu.as_mut() {
+            renderer.disarm_pose();
+        }
         if let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut() {
             bridge.notify_device_lost();
         }
@@ -122,6 +304,9 @@ impl Host {
     /// Shuts down and drops any active lazy presenter (joining any native worker thread cleanly).
     #[inline]
     pub(in crate::window) fn shutdown_retained_present(&mut self) {
+        if let Some((_, renderer)) = self.gpu.as_mut() {
+            renderer.disarm_pose();
+        }
         if let Some(mut bridge) = self.app.rt_mut().paint.present.take() {
             bridge.shutdown();
         }

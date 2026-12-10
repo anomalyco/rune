@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use rune_motion::Vec2;
 use rune_paint::{Kind, NO_CLIP};
 
 use super::state::PaintState;
@@ -15,6 +14,7 @@ use crate::present::{
 use crate::runtime::RuntimeCore;
 
 mod fallback;
+mod pose;
 
 /// Arguments passed from `RuntimeCore::build` when evaluating a node carrying `El::retained_layer`.
 #[derive(Clone, Copy)]
@@ -176,27 +176,6 @@ impl RuntimeCore {
         false
     }
 
-    /// Computes expanded device-pixel cull bounds covering either the scrollable `PopulatedRange`
-    /// around `base_bounds` or open `NO_CLIP` (so off-screen drawers capture cleanly).
-    fn compute_capture_cull_px(
-        spec: &crate::present::RetainedLayerSpec,
-        base_bounds: PresentRect,
-        scale: f32,
-    ) -> [f32; 4] {
-        let Some(sc) = spec.scroll else {
-            return NO_CLIP;
-        };
-        let ox = base_bounds.x - sc.initial_offset.x;
-        let oy = base_bounds.y - sc.initial_offset.y;
-        let margin = 64.0 * scale;
-        [
-            (ox + sc.populated.min_x) * scale - margin,
-            (oy + sc.populated.min_y) * scale - margin,
-            (ox + sc.populated.max_x.max(sc.populated.min_x + base_bounds.w)) * scale + margin,
-            (oy + sc.populated.max_y.max(sc.populated.min_y + base_bounds.h)) * scale + margin,
-        ]
-    }
-
     /// Opens capture for node `args.node_index` when it carries `El::retained_layer`.
     ///
     /// Sets `clip` and `pinh_clip` to `NO_CLIP` so outer viewport/ancestor clipping never pollutes
@@ -271,9 +250,11 @@ impl RuntimeCore {
             outer_clip_px[2] / s,
             outer_clip_px[3] / s,
         );
-        let cull_rect_px = Self::compute_capture_cull_px(&spec, base_bounds, s);
+        let baked_offset = self.baked_scroll_offset_for_capture(root_node, &spec);
+        let cull_rect_px = Self::compute_capture_cull_px(&spec, base_bounds, baked_offset, s);
 
-        let mut detected = spec.traits.union(self.detect_subtree_traits(i, args));
+        let (subtree_traits, has_pose_blocking_descendants) = self.detect_subtree_traits(i, args);
+        let mut detected = spec.traits.union(subtree_traits);
         let duplicate_id = self
             .paint
             .present
@@ -332,6 +313,7 @@ impl RuntimeCore {
             cull_rect_px,
             dpi_scale: s,
             early_traits: detected,
+            has_pose_blocking_descendants,
             early_fallback,
             duplicate_id,
         });
@@ -471,7 +453,8 @@ impl RuntimeCore {
             None
         };
 
-        let base_scroll_offset = cap.spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset);
+        let base_scroll_offset = self.baked_scroll_offset_for_capture(cap.root_node, &cap.spec);
+        let painted_coverage = self.compute_painted_coverage(&cap, base_scroll_offset, &drained);
         let content_hash = hash_retained_content(
             cap.dpi_scale,
             cap.base_bounds,
@@ -574,6 +557,7 @@ impl RuntimeCore {
                 help_targets,
                 overlay_local_rects,
                 glyph_pages_mask: pages_mask,
+                painted_coverage,
                 content_hash,
             }),
         });
@@ -598,7 +582,8 @@ impl RuntimeCore {
         let frame = bridge.commit_captures(vp, scale, now_s);
         if bridge.contents.is_empty() {
             bridge.clear_base_stream();
-        } else if let Some(frame) = frame {
+        } else if let Some(mut frame) = frame {
+            self.sync_viewport_scroll_offsets_after_commit(&mut bridge, &mut frame, now_s);
             bridge.save_base_and_composite(
                 &frame,
                 &mut self.instances,
@@ -621,7 +606,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn has_post_composite_overlays(&self) -> bool {
+    pub(super) fn has_post_composite_overlays(&self) -> bool {
         !self.motion.flights().is_empty()
             || !self.motion.flying.is_empty()
             || crate::app_drag::peek_global().is_some()

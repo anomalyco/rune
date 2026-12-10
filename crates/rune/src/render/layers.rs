@@ -193,6 +193,8 @@ impl Layers {
     }
 
     #[inline]
+    pub(super) fn plan_is_empty(&self) -> bool { self.plan.is_empty() }
+
     pub(super) fn binding_generation(&self) -> u64 {
         self.bindings
     }
