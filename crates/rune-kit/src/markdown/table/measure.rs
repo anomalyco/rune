@@ -216,7 +216,7 @@ impl Renderer<'_> {
                     continue;
                 }
                 if let Some(d) = &mut decor {
-                    spans.extend(d.spans.drain(..));
+                    spans.append(&mut d.spans);
                 }
                 // Unrounded, as a browser's table layout sums them; a hair over, so a cell at
                 // its column's natural width never wraps its last word.
@@ -245,7 +245,8 @@ impl Renderer<'_> {
             }
             rw
         };
-        let fold_rows = |lines: &[((u64, u64), &[Inline], &[SpanMap])], font: TextStyle, kind: InlineBlockKind, color: Color| {
+        type RowLine<'a, 'b> = ((u64, u64), &'a [Inline], &'b [SpanMap]);
+        let fold_rows = |lines: &[RowLine<'_, '_>], font: TextStyle, kind: InlineBlockKind, color: Color| {
             let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
             for &(rkey, cells, maps) in lines {
                 let rw = measure_row(cells, maps, rkey, font, kind, color);
@@ -260,7 +261,7 @@ impl Renderer<'_> {
             (natural, min, fit)
         };
         let (head_natural, head_min, head_fit) = fold_rows(&[(head_rkey, t.head.as_slice(), head_maps)], head, InlineBlockKind::TableHeader, self.s.table_head_text);
-        let body_pairs: Vec<((u64, u64), &[Inline], &[SpanMap])> = body_rkeys
+        let body_pairs: Vec<RowLine<'_, '_>> = body_rkeys
             .into_iter()
             .enumerate()
             .map(|(i, rkey)| (rkey, rows[i].as_slice(), row_maps.get(i).map_or(&[][..], Vec::as_slice)))

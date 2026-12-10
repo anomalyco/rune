@@ -566,7 +566,7 @@ impl Renderer<'_> {
             let images = maps.get(j).map_or(&[][..], |m| &*m.1);
             let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
             if let Some(d) = &mut decor {
-                spans.extend(d.spans.drain(..));
+                spans.append(&mut d.spans);
                 highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
             }
             let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();

@@ -130,7 +130,7 @@ impl<'a> InlineTextCtx<'a> {
             .chain(self.images.iter().map(|&(a, b)| (a as usize, b as usize)))
             .collect();
         if excluded.is_empty() {
-            return vec![0..len];
+            return Vec::from([0..len]);
         }
         excluded.sort_unstable_by_key(|&(a, _)| a);
         let mut out = Vec::new();

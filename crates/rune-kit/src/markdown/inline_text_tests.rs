@@ -28,19 +28,24 @@ fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
 
 #[test]
 fn plain_runs_and_is_plain_skip_code_links_and_keep_emphasis() {
-    let seen_runs: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    type RunLog = Rc<RefCell<Vec<Vec<String>>>>;
+    struct State {
+        src: &'static str,
+        runs: RunLog,
+        checks: Rc<RefCell<Vec<bool>>>,
+    }
+
+    let seen_runs: RunLog = Rc::new(RefCell::new(Vec::new()));
     let seen_plain_checks: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
-    let runs_c = seen_runs.clone();
-    let checks_c = seen_plain_checks.clone();
 
     let src = "See [1], `arr[1]`, [ref [1]](https://example.com), and **bold [1]**!";
     let mut rt = Runtime::new(
-        src,
-        move |s: &&str, _| {
-            let runs_c = runs_c.clone();
-            let checks_c = checks_c.clone();
+        State { src, runs: seen_runs.clone(), checks: seen_plain_checks.clone() },
+        |s: &State, _| {
+            let runs_c = s.runs.clone();
+            let checks_c = s.checks.clone();
             col().w(560.0).child(
-                Markdown::new(*s)
+                Markdown::new(s.src)
                     .on_inline_text(move |ctx, content| {
                         let runs: Vec<String> = ctx
                             .plain_runs()
@@ -89,8 +94,12 @@ fn block_context_reports_paragraphs_headings_lists_quotes_and_table_cells() {
         heading_level: Option<u8>,
         text: String,
     }
+    struct State {
+        src: &'static str,
+        seen: Rc<RefCell<Vec<Seen>>>,
+    }
+
     let seen: Rc<RefCell<Vec<Seen>>> = Rc::new(RefCell::new(Vec::new()));
-    let seen_c = seen.clone();
 
     let src = concat!(
         "# Title\n\n",
@@ -101,11 +110,11 @@ fn block_context_reports_paragraphs_headings_lists_quotes_and_table_cells() {
     );
 
     let mut rt = Runtime::new(
-        src,
-        move |s: &&str, _| {
-            let seen_c = seen_c.clone();
+        State { src, seen: seen.clone() },
+        |s: &State, _| {
+            let seen_c = s.seen.clone();
             col().w(560.0).child(
-                Markdown::new(*s)
+                Markdown::new(s.src)
                     .on_inline_text(move |ctx, content| {
                         seen_c.borrow_mut().push(Seen {
                             kind: ctx.kind(),
@@ -364,13 +373,13 @@ fn table_columns_account_for_inline_box_widths_and_dynamic_unkeyed_updates() {
         pill_w: f32,
     }
 
-    let table_src = "| Label | Badge |\n|---|---|\n| Row | [1] |";
+    const TABLE_SRC: &str = "| Label | Badge |\n|---|---|\n| Row | [1] |";
     let mut rt = Runtime::new(
         State { pill_w: 96.0 },
-        move |s: &State, _| {
+        |s: &State, _| {
             let w = s.pill_w;
             col().w(520.0).child(
-                Markdown::new(table_src)
+                Markdown::new(TABLE_SRC)
                     .on_inline_text(move |ctx, content| {
                         let mut out = InlineDecorations::new();
                         if ctx.kind() == InlineBlockKind::TableCell

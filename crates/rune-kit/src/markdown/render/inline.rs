@@ -456,7 +456,7 @@ impl Renderer<'_> {
         let images = map.map_or(&[][..], |m| &*m.1);
         let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, style, color);
         if let Some(d) = &mut decor {
-            spans.extend(d.spans.drain(..));
+            spans.append(&mut d.spans);
             highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
         }
         let mut e = rich(inl.text.clone(), spans).font(style).color(color).exact_lines();
