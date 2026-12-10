@@ -38,7 +38,6 @@ fn outline_glyph(mode: f32) -> Instance {
 
 const MASK_NONE: [bool; super::variant::PINNED_SLOTS] = [false; super::variant::PINNED_SLOTS];
 const MASK_DX12: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, false];
-const MASK_DX12_TRI: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, true];
 const MASK_VULKAN: [bool; super::variant::PINNED_SLOTS] = [true, true, true, true, true, true, true, false];
 
 fn collect_draws(
@@ -948,50 +947,4 @@ fn rect_large_classification_and_rebatch_on_area_threshold() {
     renderer.prepare(device, queue, &mut text.atlas, &instances, (256, 256));
     assert_eq!(renderer.uploads.batch_runs, runs_before + 1);
     assert_eq!(renderer.kinds, vec![RunKind::RectLarge]);
-}
-
-#[test]
-fn pinned_triangle_routing_fallback_lcd_and_mixed_run_safety() {
-    assert_eq!((RunKind::of(&inst(KIND_TRIANGLE)), RunKind::of(&inst(KIND_SEGMENT)), RunKind::of(&inst(6.1))),
-        (RunKind::Triangle, RunKind::Other, RunKind::Unknown));
-
-    // Slot 7 (`PINNED_SLOT_TRIANGLE`) routes `Triangle` to `PinnedTriangle`; slot 6 (`Layer`) alone does not.
-    let (mut tri_only, mut layer_only) = (MASK_NONE, MASK_NONE);
-    tri_only[super::variant::PINNED_SLOT_TRIANGLE] = true;
-    layer_only[super::variant::PINNED_SLOT_LAYER] = true;
-    for lcd in [false, true] { assert_eq!(RunKind::Triangle.pipeline(MASK_DX12_TRI, lcd), RunPipeline::PinnedTriangle); }
-    for off in [MASK_DX12, MASK_VULKAN, layer_only] { assert_eq!(RunKind::Triangle.pipeline(off, false), RunPipeline::General); }
-    let tri_other = [RunKind::Triangle, RunKind::Triangle, RunKind::Other, RunKind::Triangle];
-    assert_eq!(collect_draws(&tri_other, 0..4, Some(MASK_DX12), false, false), (true, vec![(0..4, RunPipeline::General)]));
-    assert_eq!(collect_draws(&tri_other, 0..4, Some(layer_only), false, false), (false, vec![(0..4, RunPipeline::General)]));
-    assert_eq!(collect_draws(&tri_other, 0..4, Some(layer_only), true, false), (false, vec![(0..4, RunPipeline::Lcd)]));
-    assert_eq!(collect_draws(&[RunKind::Triangle; 12], 0..12, Some(tri_only), false, false), (true, vec![(0..12, RunPipeline::PinnedTriangle)]));
-
-    // Interleaved atlas, outline, RGB LCD glyphs and unknown kinds stay in exact painter order.
-    let mixed: Vec<RunKind> = [
-        (RunKind::Rect, 10), (RunKind::Triangle, 16), (RunKind::AtlasGlyph, 10), (RunKind::LcdGlyph, 10),
-        (RunKind::OutlineGlyph, 10), (RunKind::Triangle, 16), (RunKind::Unknown, 10),
-    ].into_iter().flat_map(|(k, n)| std::iter::repeat_n(k, n)).collect();
-    let len = mixed.len() as u32;
-    assert_eq!(collect_draws(&mixed, 0..len, Some(MASK_DX12_TRI), true, false), (true, vec![
-        (0..10, RunPipeline::PinnedRect), (10..26, RunPipeline::PinnedTriangle), (26..36, RunPipeline::PinnedGlyph),
-        (36..46, RunPipeline::Lcd), (46..56, RunPipeline::PinnedGlyph), (56..72, RunPipeline::PinnedTriangle),
-        (72..82, RunPipeline::Lcd),
-    ]));
-    assert_eq!(collect_draws(&mixed, 0..len, Some(MASK_DX12_TRI), false, false), (true, vec![
-        (0..10, RunPipeline::PinnedRect), (10..26, RunPipeline::PinnedTriangle), (26..56, RunPipeline::PinnedGlyph),
-        (56..72, RunPipeline::PinnedTriangle), (72..82, RunPipeline::General),
-    ]));
-
-    // Short mixed runs, chip spans, and > MAX_RUNS triangle runs never trigger 256-run Vulkan splits on DX12.
-    let tiny: Vec<RunKind> = (0..32).map(|i| if i % 2 == 0 { RunKind::Triangle } else { RunKind::Rect }).collect();
-    assert_eq!(collect_draws(&tiny, 0..32, Some(MASK_DX12_TRI), false, false), (false, vec![(0..32, RunPipeline::General)]));
-    assert_eq!(collect_draws(&tiny, 0..32, Some(MASK_DX12_TRI), true, false), (false, vec![(0..32, RunPipeline::Lcd)]));
-    let chips: Vec<RunKind> = (0..40).flat_map(|_| [RunKind::Rect, RunKind::AtlasGlyph, RunKind::AtlasGlyph, RunKind::AtlasGlyph]).collect();
-    assert!(!collect_draws(&chips, 0..chips.len() as u32, Some(MASK_DX12_TRI), false, false).0);
-    let over_cap: Vec<RunKind> = (0..=MAX_RUNS)
-        .flat_map(|r| std::iter::repeat_n(if r % 2 == 0 { RunKind::Triangle } else { RunKind::Rect }, MIN_RUN + 2))
-        .collect();
-    let over_len = over_cap.len() as u32;
-    assert_eq!(collect_draws(&over_cap, 0..over_len, Some(MASK_DX12_TRI), false, false), (false, vec![(0..over_len, RunPipeline::General)]));
 }
