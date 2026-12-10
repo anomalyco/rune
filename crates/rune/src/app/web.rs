@@ -38,13 +38,16 @@ impl GpuFallbackStage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuFallback {
     stage: GpuFallbackStage,
-    reason: String,
+    reason: Box<str>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<GpuFallback>() == 24);
 
 impl GpuFallback {
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn new(stage: GpuFallbackStage, reason: impl Into<String>) -> Self {
-        Self { stage, reason: reason.into() }
+        Self { stage, reason: reason.into().into_boxed_str() }
     }
 
     /// Which GPU lifecycle stage failed.
@@ -137,7 +140,8 @@ pub(crate) type OnGpuFallback = Box<dyn FnMut(&GpuFallback)>;
 
 /// `fonts` and one more, kept for the life of the process as `AppSpec::fonts` requires.
 pub(crate) fn with_font(fonts: &'static [&'static [u8]], bytes: Vec<u8>) -> &'static [&'static [u8]] {
-    let mut all = fonts.to_vec();
+    let mut all = Vec::with_capacity(fonts.len() + 1);
+    all.extend_from_slice(fonts);
     all.push(Box::leak(bytes.into_boxed_slice()));
     Box::leak(all.into_boxed_slice())
 }

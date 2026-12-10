@@ -13,10 +13,13 @@ const MENU_ROLES: [&str; 2] = ["menu", "listbox"];
 /// One open modal: its element, where focus was before it opened, and how it opened.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ModalLayer {
-    path: String,
-    restore: Option<String>,
+    path: Box<str>,
+    restore: Option<Box<str>>,
     opened: Opened,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ModalLayer>() == 40);
 
 /// What opened a modal, for how focus shows as it hands focus back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,12 +70,12 @@ impl ModalFocus {
     pub(crate) fn top(&self) -> Option<&str> {
         match self {
             Self::Closed => None,
-            Self::Open(layers) => layers.last().map(|l| l.path.as_str()),
+            Self::Open(layers) => layers.last().map(|l| &*l.path),
         }
     }
 
     pub(crate) fn holds(&self, path: &str) -> bool {
-        matches!(self, Self::Open(layers) if layers.iter().any(|l| l.path == path))
+        matches!(self, Self::Open(layers) if layers.iter().any(|l| &*l.path == path))
     }
 
     /// How many top layers satisfy `gone`, together with the outermost of those layers.
@@ -86,24 +89,37 @@ impl ModalFocus {
     /// Paths of any tracked layers satisfying `gone`, innermost first.
     pub(crate) fn gone_paths(&self, mut gone: impl FnMut(&str) -> bool) -> Vec<String> {
         let Self::Open(layers) = self else { return Vec::new() };
-        layers.iter().rev().filter(|l| gone(&l.path)).map(|l| l.path.clone()).collect()
+        layers.iter().rev().filter(|l| gone(&l.path)).map(|l| String::from(&*l.path)).collect()
     }
 
     pub(crate) fn step(self, event: ModalEvent) -> (Self, Vec<ModalEffect>) {
         match (self, event) {
             (state, ModalEvent::Opened { path, .. }) if state.holds(&path) => (state, vec![]),
             (Self::Closed, ModalEvent::Opened { path, restore, opened }) => {
-                (Self::Open(vec![ModalLayer { path, restore, opened }]), vec![ModalEffect::CancelGestures])
+                let layer = ModalLayer {
+                    path: path.into_boxed_str(),
+                    restore: restore.map(String::into_boxed_str),
+                    opened,
+                };
+                (Self::Open(vec![layer]), vec![ModalEffect::CancelGestures])
             }
             (Self::Open(mut layers), ModalEvent::Opened { path, restore, opened }) => {
-                layers.push(ModalLayer { path, restore, opened });
+                layers.push(ModalLayer {
+                    path: path.into_boxed_str(),
+                    restore: restore.map(String::into_boxed_str),
+                    opened,
+                });
                 (Self::Open(layers), vec![ModalEffect::CancelGestures])
             }
             (Self::Open(mut layers), ModalEvent::Replaced { removed, path, restore, opened }) => {
                 let keep = layers.len().saturating_sub(removed);
                 layers.truncate(keep);
-                if !layers.iter().any(|l| l.path == path) {
-                    layers.push(ModalLayer { path, restore, opened });
+                if !layers.iter().any(|l| &*l.path == path.as_str()) {
+                    layers.push(ModalLayer {
+                        path: path.into_boxed_str(),
+                        restore: restore.map(String::into_boxed_str),
+                        opened,
+                    });
                 }
                 (Self::Open(layers), vec![ModalEffect::CancelGestures])
             }
@@ -111,15 +127,21 @@ impl ModalFocus {
                 let closed = layers.pop();
                 let state = if layers.is_empty() { Self::Closed } else { Self::Open(layers) };
                 let effects = closed.filter(|_| !kept)
-                    .map(|l| ModalEffect::Return { restore: l.restore, ring: l.opened == Opened::Dialog })
+                    .map(|l| ModalEffect::Return {
+                        restore: l.restore.map(String::from),
+                        ring: l.opened == Opened::Dialog,
+                    })
                     .into_iter().collect();
                 (state, effects)
             }
             (Self::Open(mut layers), ModalEvent::Removed { path, kept }) => {
-                let closed = layers.iter().rposition(|l| l.path == path).map(|idx| layers.remove(idx));
+                let closed = layers.iter().rposition(|l| &*l.path == path.as_str()).map(|idx| layers.remove(idx));
                 let state = if layers.is_empty() { Self::Closed } else { Self::Open(layers) };
                 let effects = closed.filter(|_| !kept)
-                    .map(|l| ModalEffect::Return { restore: l.restore, ring: l.opened == Opened::Dialog })
+                    .map(|l| ModalEffect::Return {
+                        restore: l.restore.map(String::from),
+                        ring: l.opened == Opened::Dialog,
+                    })
                     .into_iter().collect();
                 (state, effects)
             }
@@ -184,16 +206,15 @@ impl RuntimeCore {
         if let Some(&first_new) = new_layers.first() {
             let (removed, outermost) = self.kbd.modal_removed_top(|p| self.node(p).is_none());
             if removed > 0 {
-                let outermost = outermost.cloned();
+                let outermost_restore = outermost.and_then(|l| l.restore.as_deref()).map(str::to_owned);
+                let carried_pointer_menu = outermost.is_some_and(|l| l.opened == Opened::PointerMenu);
                 let top_new = *new_layers.last().unwrap();
                 let inside_top = self.focused_index().is_some_and(|j| self.modal_own_member(top_new, j));
-                let carried = outermost.as_ref().and_then(|l| l.restore.as_ref())
-                    .filter(|p| self.node_index(p).is_some_and(|idx| self.can_focus_unblocked(idx)))
-                    .cloned();
+                let carried = outermost_restore
+                    .filter(|p| self.node_index(p).is_some_and(|idx| self.can_focus_unblocked(idx)));
                 let fallback = (!inside_top && !returned).then(|| self.kbd.focus.owned()).flatten()
                     .filter(|p| self.node_index(p).is_some_and(|idx| self.can_focus_unblocked(idx)));
                 let restore = carried.or(fallback);
-                let carried_pointer_menu = outermost.is_some_and(|l| l.opened == Opened::PointerMenu);
                 let first_path = self.tree.nodes[first_new].path.clone();
                 let first_opened = if self.is_menu_or_listbox_modal(first_new)
                     && (!self.kbd.focus.keyboard() || carried_pointer_menu)

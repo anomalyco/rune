@@ -71,8 +71,7 @@ pub(super) fn collect_subtree_order(
     if let Some(pos) = order.iter().position(|&i| i == root_idx)
         && pos != 0
     {
-        order.remove(pos);
-        order.insert(0, root_idx);
+        order[..=pos].rotate_right(1);
     }
     order
 }

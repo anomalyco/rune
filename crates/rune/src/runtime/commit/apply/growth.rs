@@ -253,8 +253,8 @@ impl RuntimeCore {
         }
         // A handoff row's `from` was read before this commit retargeted or lifted it. Follow
         // the track's own height, or the row would jump to where it stood two commits ago.
-        if stack.handoff.row() != running_handoff && let row_reorder::handoff::Handoff::Growing { rows, .. } = &mut stack.handoff {
-            for (id, from, _) in rows { if let Some(g) = self.motion.grows.get(id) { *from = g.h; } }
+        if stack.handoff.row() != running_handoff {
+            stack.handoff.sync_row_heights(&self.motion.grows);
         }
         if !tx.commit.lands() && !first && !self.reduced_motion { self.motion.link_growth_runs(&mut stack, &order, &opened, &shut); } else { stack.runs.clear(); }
         if hidden_cut > 0.0 { self.scroll_by_cut(nodes, c, hidden_cut); }
