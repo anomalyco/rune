@@ -365,14 +365,16 @@ pub(crate) fn outline(shape: NodeShape, c: [f32; 2], s: [f32; 2]) -> Vec<[f32; 2
             .map(|i| {
                 let a = (i as f32 * 360.0 / 28.0).to_radians();
                 let r = if i % 2 == 0 { 1.0 } else { 0.8 };
-                [c[0] + s[0] / 2.0 * r * a.cos(), cy + s[1] / 2.0 * r * a.sin()]
+                let (sin, cos) = a.sin_cos();
+                [c[0] + s[0] / 2.0 * r * cos, cy + s[1] / 2.0 * r * sin]
             })
             .collect(),
         S::Cloud => (0..120)
             .map(|i| {
                 let a = (i as f32 * 3.0).to_radians();
                 let r = 0.84 + 0.16 * (5.0 * a).sin().abs().sqrt();
-                [c[0] + s[0] / 2.0 * r * a.cos(), cy + s[1] / 2.0 * r * a.sin()]
+                let (sin, cos) = a.sin_cos();
+                [c[0] + s[0] / 2.0 * r * cos, cy + s[1] / 2.0 * r * sin]
             })
             .collect(),
         S::Card => vec![[x0 + 12.0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0 + 12.0]],

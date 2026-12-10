@@ -538,7 +538,8 @@ pub(crate) fn rounded_rect(x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> Vec<[f
     for (c, start) in corners {
         for i in 0..=steps {
             let a = (start + 90.0 * i as f32 / steps as f32).to_radians();
-            pts.push([c[0] + r * a.cos(), c[1] + r * a.sin()]);
+            let (sin, cos) = a.sin_cos();
+            pts.push([c[0] + r * cos, c[1] + r * sin]);
         }
     }
     pts
@@ -549,7 +550,8 @@ pub(crate) fn arc(c: [f32; 2], rx: f32, ry: f32, a0: f32, a1: f32, steps: usize)
     (0..=steps)
         .map(|i| {
             let a = (a0 + (a1 - a0) * i as f32 / steps as f32).to_radians();
-            [c[0] + rx * a.cos(), c[1] + ry * a.sin()]
+            let (sin, cos) = a.sin_cos();
+            [c[0] + rx * cos, c[1] + ry * sin]
         })
         .collect()
 }

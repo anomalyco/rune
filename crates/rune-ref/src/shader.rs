@@ -647,7 +647,8 @@ mod tests {
             let mut trip = 0.0;
             for n in 1..=steps {
                 let (a, b) = (points[n - 1], points[n % steps]);
-                let chord = sqrtf((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2));
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let chord = sqrtf(dx * dx + dy * dy);
                 let ds = (ring_arc(b, size, radii, bw).0 - ring_arc(a, size, radii, bw).0).rem_euclid(total);
                 assert!(ds > chord - 1e-3 && ds < chord * 1.5 + 1e-3, "{size:?} {radii:?} step {n}: {ds} vs {chord}");
                 trip += ds;

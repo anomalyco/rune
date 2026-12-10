@@ -36,8 +36,8 @@ static DISC_ICON: Icon = Icon {
 fn circle_pts(cx: f32, cy: f32, r: f32) -> Vec<[f32; 2]> {
     (0..64)
         .map(|k| {
-            let a = std::f32::consts::TAU * k as f32 / 64.0;
-            [cx + r * a.cos(), cy + r * a.sin()]
+            let (sin, cos) = (std::f32::consts::TAU * k as f32 / 64.0).sin_cos();
+            [cx + r * cos, cy + r * sin]
         })
         .collect()
 }
