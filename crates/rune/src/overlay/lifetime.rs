@@ -289,7 +289,15 @@ impl OverlayCore {
     /// `OverlaySpec::on_availability` when availability changed.
     pub(super) fn fail(&mut self, app: &mut dyn OverlayApp, reason: String) {
         self.reset_frame_hold();
-        eprintln!("rune: overlay {} can't show: {reason}", self.name);
+        let msg = format!("overlay {} can't show: {reason}", self.name);
+        eprintln!("rune: {msg}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+            rune_core::diagnostic::DiagnosticSeverity::Error,
+            rune_core::diagnostic::DiagnosticCode::OverlayUnavailable,
+            Some(self.name),
+            &msg,
+        );
         *crate::sync::lock_unpoisoned(&self.shared.failure) = Some(reason);
         self.set_availability_notify(app, Availability::Unavailable);
     }

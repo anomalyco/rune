@@ -352,7 +352,45 @@ impl Input {
     pub(crate) fn decode_caught(self, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, DecodeFailure>> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.decode(alive))).unwrap_or_else(|panic| {
             let why = panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
-            Some(Err(DecodeFailure::from(ImageError(format!("image decoder panicked: {}", why.unwrap_or("no message"))))))
+            let msg = format!("image decoder panicked: {}", why.unwrap_or("no message"));
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Image,
+                rune_core::diagnostic::DiagnosticSeverity::Error,
+                rune_core::diagnostic::DiagnosticCode::ImageDecodePanic,
+                None,
+                &msg,
+            );
+            Some(Err(DecodeFailure::from(ImageError(msg))))
         })
+    }
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod diagnostic_tests {
+    use std::sync::{Arc, Mutex};
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+    use super::Input;
+
+    #[test]
+    fn decode_caught_panic_emits_image_decode_panic_diagnostic() {
+        let tid = std::thread::current().id();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let _guard = tap_diagnostics(move |diag| {
+            if std::thread::current().id() == tid {
+                rune_core::sync::lock_unpoisoned(&sink).push(diag.clone());
+            }
+        });
+
+        let result = Input::Panic.decode_caught(&|| true);
+        assert!(matches!(result, Some(Err(_))));
+
+        let list = rune_core::sync::lock_unpoisoned(&seen);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Image);
+        assert_eq!(list[0].severity(), DiagnosticSeverity::Error);
+        assert_eq!(list[0].code(), DiagnosticCode::ImageDecodePanic);
+        assert_eq!(list[0].window(), None);
+        assert!(list[0].message().contains("decoder bug"));
     }
 }

@@ -206,15 +206,35 @@ pub const PINNED_FRESH: [bool; super::variant::DXBC_PINNED.len()] = {
     fresh
 };
 
+#[cfg(target_os = "windows")]
+fn emit_precompiled_fallback(message: &str) {
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+        None,
+        message,
+    );
+}
+
 /// [`PINNED_FRESH`] for the fragment at `at`; says once for each stale kind (build.rs warns too).
 #[cfg(target_os = "windows")]
 fn pinned_fresh(at: usize, kind: u32) -> bool {
     if !PINNED_FRESH[at] {
         static STALE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-        let mut said = STALE.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.contains(&kind) {
-            said.push(kind);
-            eprintln!("rune: the precompiled DX12 fragment pinned to kind {kind} (uber.fs-k{kind}.dxbc) wasn't compiled from this shader beside this vertex stage, so the general shader draws that kind (scrolling on the slow path); rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+        let first = {
+            let mut said = STALE.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.contains(&kind) {
+                said.push(kind);
+                true
+            } else {
+                false
+            }
+        };
+        if first {
+            let msg = format!("the precompiled DX12 fragment pinned to kind {kind} (uber.fs-k{kind}.dxbc) wasn't compiled from this shader beside this vertex stage, so the general shader draws that kind (scrolling on the slow path); rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+            eprintln!("rune: {msg}");
+            emit_precompiled_fallback(&msg);
         }
     }
     PINNED_FRESH[at]
@@ -234,7 +254,9 @@ fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
     let lf: std::borrow::Cow<'_, str> = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
     let now = blake3::hash(lf.as_bytes()).to_hex();
     if now.as_str() == recorded { return true; }
-    eprintln!("rune: the precompiled DX12 {what} shader was built from other WGSL (blake3 {recorded}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+    let msg = format!("the precompiled DX12 {what} shader was built from other WGSL (blake3 {recorded}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+    eprintln!("rune: {msg}");
+    emit_precompiled_fallback(&msg);
     false
 }
 
@@ -286,7 +308,9 @@ pub fn checked<T>(device: &wgpu::Device, what: &str, otherwise: &str, make: impl
     match refused {
         None => Some(made),
         Some(error) => {
-            eprintln!("rune: the precompiled {what} shader was refused ({error}); {otherwise}");
+            let msg = format!("the precompiled {what} shader was refused ({error}); {otherwise}");
+            eprintln!("rune: {msg}");
+            emit_precompiled_fallback(&msg);
             None
         }
     }
@@ -329,15 +353,21 @@ fn uber_fresh() -> bool {
 #[cfg(target_os = "windows")]
 pub fn stale() {
     static ONCE: std::sync::Once = std::sync::Once::new();
+    let mut diag = None;
     ONCE.call_once(|| {
         let why = if WGSL_MATCHES {
             format!("the uber pipeline layout changed (it hashes {:#018x}; the bytecode's was {UBER_DXBC_ABI_FNV64:#018x})", super::variant::windfoil_abi_hash())
         } else {
             format!("the WGSL changed (blake3 {}; the bytecode's was {UBER_DXBC_WGSL_BLAKE3})", super::uber_wgsl::WINDFOIL_BLAKE3)
         };
-        eprintln!("rune: the precompiled DX12 uber shader doesn't match this build: {why}. FXC compiles the WGSL instead, \
+        let msg = format!("the precompiled DX12 uber shader doesn't match this build: {why}. FXC compiles the WGSL instead, \
             which takes seconds on every launch; rebuild the bytecode with `cargo run -p rune --example regen_dxbc` on Windows");
+        eprintln!("rune: {msg}");
+        diag = Some(msg);
     });
+    if let Some(msg) = diag {
+        emit_precompiled_fallback(&msg);
+    }
 }
 
 #[cfg(target_os = "windows")]

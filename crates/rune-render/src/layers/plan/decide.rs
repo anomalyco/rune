@@ -213,10 +213,21 @@ impl Planner {
                 // No texture that size can be made: drawn unisolated beats failing the frame.
                 static LOGGED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
-                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    eprintln!(
-                        "rune: layer target {}x{} exceeds device max_texture_dimension_2d ({max_target}); drawing inline without layer isolation",
+                let first_log = !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed);
+                if first_log || rune_core::diagnostic::has_listeners() {
+                    let msg = format!(
+                        "layer target {}x{} exceeds device max_texture_dimension_2d ({max_target}); drawing inline without layer isolation",
                         bucket[0], bucket[1],
+                    );
+                    if first_log {
+                        eprintln!("rune: {msg}");
+                    }
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                        rune_core::diagnostic::DiagnosticCode::ShaderLayerInlineFallback,
+                        None,
+                        &msg,
                     );
                 }
                 Disposition::Inline

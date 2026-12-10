@@ -426,7 +426,15 @@ impl PageStack {
         let mut frame = match result {
             Ok(frame) => frame,
             Err(err) => {
-                eprintln!("rune: android page draw failed: {err}");
+                let msg = format!("android page draw failed: {err}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                    None,
+                    &msg,
+                );
                 return None;
             }
         };

@@ -68,8 +68,14 @@ impl FrameHost for WindowFrame<'_> {
             if let Some(w) = self.host.win.as_mut() {
                 w.native.video_layers.alpha_failed(premultiplied);
             }
-            eprintln!(
-                "rune: the window's swap chain couldn't change its alpha for a clip's layer: {error}"
+            let msg = format!("the window's swap chain couldn't change its alpha for a clip's layer: {error}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                Some(self.host.native_handle.key()),
+                &msg,
             );
         }
         // The swap chain still holds a frame the compositor hasn't shown: this one draws when it

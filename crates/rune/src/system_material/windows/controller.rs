@@ -78,9 +78,17 @@ impl Controller {
                     if let Some(avail @ probe::HostAvailability::Unavailable { .. }) =
                         self.host_availability.as_ref()
                     {
-                        eprintln!(
-                            "rune: Windows system material unavailable ({}); using fallback fill",
+                        let msg = format!(
+                            "Windows system material unavailable ({}); using fallback fill",
                             avail.summary()
+                        );
+                        eprintln!("rune: {msg}");
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                            rune_core::diagnostic::DiagnosticCode::SurfaceMaterialFallback,
+                            None,
+                            &msg,
                         );
                         let fail_effects = step(
                             &mut self.state,
@@ -89,7 +97,15 @@ impl Controller {
                         return fail_effects.into_iter().any(|e| e == Effect::RebuildFrame);
                     }
                     if let Err(err) = self.activate(hwnd, seam) {
-                        eprintln!("rune: Windows system material activation failed: {err}");
+                        let msg = format!("Windows system material activation failed: {err}");
+                        eprintln!("rune: {msg}");
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                            rune_core::diagnostic::DiagnosticCode::SurfaceMaterialFallback,
+                            None,
+                            &msg,
+                        );
                         // Only request a fallback rebuild when we were previously active (switching
                         // HWNDs); a first-time failure from Idle already painted its fallback fill.
                         let fail_effects = step(
@@ -291,7 +307,15 @@ impl Controller {
     }
 
     fn rollback_and_latch(&mut self, hwnd: isize, err: &str, seam: &mut impl WindowsMaterialSeam) {
-        eprintln!("rune: Windows system material failed; falling back to fill: {err}");
+        let msg = format!("Windows system material failed; falling back to fill: {err}");
+        eprintln!("rune: {msg}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::SurfaceMaterialFallback,
+            None,
+            &msg,
+        );
         self.teardown_active(hwnd, seam);
         self.state = State::Failed { hwnd };
     }

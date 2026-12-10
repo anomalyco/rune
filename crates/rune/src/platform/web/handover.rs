@@ -56,6 +56,15 @@ impl Browser {
         let Some(loss) = loss else { return false };
         let Some(window) = self.window.clone() else { return false };
         let why = loss.reason();
+        let window_key = self.running.borrow().as_ref().map(|r| r.window_key.clone());
+        let kind = if loss.is_webgl() { "WebGL2 context" } else { "WebGPU device" };
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+            rune_core::diagnostic::DiagnosticSeverity::Error,
+            rune_core::diagnostic::DiagnosticCode::GpuDeviceLost,
+            window_key.as_deref(),
+            format!("the {kind} was lost ({why})"),
+        );
         if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
             self.enter_terminal_gpu_loss(why.to_owned());
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::DeviceLost, why);
@@ -278,12 +287,13 @@ impl Browser {
             });
             // The renderer is made: the pipelines compiled ahead for it can go.
             self.warmed.borrow_mut().take();
-            match side {
+            let mut reset_loss = false;
+            let is_gl = match side {
                 Err(why) => {
                     web_sys::console::warn_1(&format!("rune: the page draws on the CPU ({why})").into());
                     crate::marks::mark("web.gpu.failed");
                     let stage = r.draw.on_pending_gpu_failed(restoring);
-                    fallback = Some((stage, why));
+                    fallback = Some((stage, why, r.window_key.clone()));
                     false
                 }
                 Ok(side) => {
@@ -298,6 +308,7 @@ impl Browser {
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
                             rt.invalidate();
                             crate::marks::mark("web.gpu.restored");
+                            reset_loss = true;
                             if let Some(window) = &self.window { window.request_redraw(); }
                         }
                         Some(WebDrawEffect::StartHandover { restored }) => {
@@ -312,7 +323,10 @@ impl Browser {
                             }
                             let Draw::Cpu { cpu, .. } = std::mem::replace(&mut r.draw, Draw::Moving) else { unreachable!("checked above") };
                             r.draw = Draw::handing_over(cpu, side, Some(barrier));
-                            if restored { crate::marks::mark("web.gpu.restored"); }
+                            if restored {
+                                crate::marks::mark("web.gpu.restored");
+                                reset_loss = true;
+                            }
                             crate::marks::mark("web.gpu.ready");
                         }
                         _ => {
@@ -322,11 +336,22 @@ impl Browser {
                     }
                     is_gl
                 }
-            }
+            };
+            (is_gl, reset_loss)
         };
-        if let Some((stage, why)) = fallback {
+        if watch_webgl.1 {
+            rune_core::diagnostic::reset_code(rune_core::diagnostic::DiagnosticCode::GpuDeviceLost);
+        }
+        if let Some((stage, why, window_key)) = fallback {
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                Some(window_key.as_str()),
+                format!("the page draws on the CPU ({why})"),
+            );
             let _ = self.notify_gpu_fallback(stage, &why);
-        } else if watch_webgl {
+        } else if watch_webgl.0 {
             self.ensure_webgl_watch();
         }
     }

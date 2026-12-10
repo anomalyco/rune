@@ -375,8 +375,14 @@ impl FrameHost for WebFrameHost<'_> {
                             Some(gpu::prepare_gpu_frame(side, rt, frame, readback, false, compositor_draws_own, None, |_, _, _, _, _| false))
                         }
                         Err(missed) => {
-                            web_sys::console::warn_1(
-                                &format!("rune: the GPU's hand-over frame wasn't drawn ({missed:?})").into(),
+                            let msg = format!("the GPU's hand-over frame wasn't drawn ({missed:?})");
+                            web_sys::console::warn_1(&format!("rune: {msg}").into());
+                            rune_core::diagnostic::emit(
+                                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                                rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                                Some(self.r.window_key.as_str()),
+                                &msg,
                             );
                             if web_math::web_miss_action(missed) == web_math::WebMissAction::RetryNextFrame {
                                 self.retry_handover = true;

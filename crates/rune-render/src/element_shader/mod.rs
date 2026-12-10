@@ -569,10 +569,45 @@ fn compile_pipeline_web(
 #[cold]
 #[inline(never)]
 fn report_compile_error(why: &str) {
+    let msg = ["element shader failed to compile (", why, "); drawing element unshaded"].concat();
     #[cfg(target_arch = "wasm32")]
-    web_sys::console::error_1(
-        &["rune: element shader failed to compile (", why, "); drawing element unshaded"].concat().into(),
-    );
+    web_sys::console::error_1(&["rune: ", &msg].concat().into());
     #[cfg(not(target_arch = "wasm32"))]
-    eprintln!("rune: element shader failed to compile ({why}); drawing element unshaded");
+    eprintln!("rune: {msg}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+        rune_core::diagnostic::DiagnosticSeverity::Error,
+        rune_core::diagnostic::DiagnosticCode::ShaderElementFailed,
+        None,
+        &msg,
+    );
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use std::sync::{Arc, Mutex};
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+    use super::report_compile_error;
+
+    #[test]
+    fn report_compile_error_emits_shader_element_failed_diagnostic() {
+        let tid = std::thread::current().id();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let _guard = tap_diagnostics(move |diag| {
+            if std::thread::current().id() == tid {
+                rune_core::sync::lock_unpoisoned(&sink).push(diag.clone());
+            }
+        });
+
+        report_compile_error("invalid wgsl syntax");
+
+        let list = rune_core::sync::lock_unpoisoned(&seen);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Shader);
+        assert_eq!(list[0].severity(), DiagnosticSeverity::Error);
+        assert_eq!(list[0].code(), DiagnosticCode::ShaderElementFailed);
+        assert_eq!(list[0].window(), None);
+        assert!(list[0].message().contains("invalid wgsl syntax"));
+    }
 }

@@ -107,14 +107,23 @@ pub(crate) fn push_owned_scopes(device: &wgpu::Device) -> Option<rune_render::We
     }))
 }
 
-fn log_error_line(log: &mut ErrorLog, adapter: &str, kind: &str, message: &str) {
-    let line = match log.note(message) {
-        Note::First => format!("rune: GPU error on {adapter}: {kind}: {message}"),
-        Note::New => format!("rune: GPU error: {kind}: {message}"),
-        Note::Mute => format!("rune: GPU error: {kind}: {message}\n(further GPU errors on this device aren't logged)"),
-        Note::Quiet => return,
-    };
-    web_sys::console::error_1(&line.into());
+fn log_error_line(log: &mut ErrorLog, adapter: &str, kind: &str, message: &str) -> Option<String> {
+    match log.note(message) {
+        Note::First => Some(format!("rune: GPU error on {adapter}: {kind}: {message}")),
+        Note::New => Some(format!("rune: GPU error: {kind}: {message}")),
+        Note::Mute => Some(format!("rune: GPU error: {kind}: {message}\n(further GPU errors on this device aren't logged)")),
+        Note::Quiet => None,
+    }
+}
+
+fn emit_uncaptured_error(adapter: &str, kind: &str, message: &str) {
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Error,
+        rune_core::diagnostic::DiagnosticCode::GpuUncapturedError,
+        None,
+        format!("GPU error on {adapter}: {kind}: {message}"),
+    );
 }
 
 type WebGlLostSlot = Arc<PageOnly<RefCell<Option<Box<dyn FnOnce(String)>>>>>;
@@ -170,7 +179,11 @@ fn install_webgl2_callbacks(
             wgpu::Error::Internal { .. } => "GPUInternalError",
         };
         let message = error.to_string();
-        log_error_line(&mut log.lock().unwrap_or_else(|e| e.into_inner()), "WebGL2", kind, &message);
+        let line = log_error_line(&mut log.lock().unwrap_or_else(|e| e.into_inner()), "WebGL2", kind, &message);
+        if let Some(line) = line {
+            web_sys::console::error_1(&line.into());
+        }
+        emit_uncaptured_error("WebGL2", kind, &message);
         if terminal {
             gpu_lost_err.store(true, Ordering::Release);
             let PageOnly(slot) = &*on_lost_err;
@@ -209,7 +222,11 @@ pub(super) fn watch(
             let lost_slot = std::rc::Rc::clone(&lost_slot);
             let gpu_lost = Arc::clone(&gpu_lost);
             Closure::<dyn FnMut(String, String)>::new(move |kind: String, message: String| {
-                log_error_line(&mut log.borrow_mut(), &adapter, &kind, &message);
+                let line = log_error_line(&mut log.borrow_mut(), &adapter, &kind, &message);
+                if let Some(line) = line {
+                    web_sys::console::error_1(&line.into());
+                }
+                emit_uncaptured_error(&adapter, &kind, &message);
                 if terminal {
                     gpu_lost.store(true, Ordering::Release);
                     let taken = lost_slot.borrow_mut().take();

@@ -32,25 +32,57 @@ fn code_severity_and_subsystem_as_str_are_stable_and_unique() {
     assert_eq!(DiagnosticSubsystem::Overlay.as_str(), "overlay");
     assert_eq!(DiagnosticSubsystem::Image.as_str(), "image");
 
+    assert_eq!(DiagnosticSeverity::Degraded.to_string(), "degraded");
+    assert_eq!(DiagnosticSeverity::Error.to_string(), "error");
+    assert_eq!(DiagnosticSeverity::Fatal.to_string(), "fatal");
+    assert_eq!(DiagnosticSubsystem::Gpu.to_string(), "gpu");
+    assert_eq!(DiagnosticSubsystem::Surface.to_string(), "surface");
+    assert_eq!(DiagnosticSubsystem::Shader.to_string(), "shader");
+    assert_eq!(DiagnosticSubsystem::Overlay.to_string(), "overlay");
+    assert_eq!(DiagnosticSubsystem::Image.to_string(), "image");
+
     let codes = [
-        DiagnosticCode::GpuBackendFeatureMissing,
-        DiagnosticCode::GpuBackendUnavailable,
-        DiagnosticCode::GpuBackendOsUnsupported,
-        DiagnosticCode::GpuBackendFeatureFallback,
-        DiagnosticCode::GpuNoAdapter,
-        DiagnosticCode::GpuAdapterFallback,
-        DiagnosticCode::GpuDirectVulkanFallback,
-        DiagnosticCode::GpuDeviceLost,
-        DiagnosticCode::GpuUncapturedError,
-        DiagnosticCode::GpuSoftwareFallback,
-        DiagnosticCode::GpuSurfaceReplaceRetry,
-        DiagnosticCode::GpuSurfaceGiveUp,
-        DiagnosticCode::DiagnosticsMuted,
+        (DiagnosticCode::GpuBackendFeatureMissing, Some(DiagnosticSubsystem::Gpu)),
+        (DiagnosticCode::GpuBackendUnavailable, Some(DiagnosticSubsystem::Gpu)),
+        (DiagnosticCode::GpuBackendOsUnsupported, Some(DiagnosticSubsystem::Gpu)),
+        (DiagnosticCode::GpuBackendFeatureFallback, Some(DiagnosticSubsystem::Gpu)),
+        (DiagnosticCode::GpuNoAdapter, Some(DiagnosticSubsystem::Gpu)),
+        (DiagnosticCode::GpuAdapterFallback, Some(DiagnosticSubsystem::Gpu)),
+        (DiagnosticCode::GpuDirectVulkanFallback, Some(DiagnosticSubsystem::Gpu)),
+        (DiagnosticCode::GpuDeviceLost, Some(DiagnosticSubsystem::Gpu)),
+        (DiagnosticCode::GpuUncapturedError, Some(DiagnosticSubsystem::Gpu)),
+        (DiagnosticCode::GpuSoftwareFallback, Some(DiagnosticSubsystem::Gpu)),
+        (DiagnosticCode::GpuSurfaceReplaceRetry, Some(DiagnosticSubsystem::Gpu)),
+        (DiagnosticCode::GpuSurfaceGiveUp, Some(DiagnosticSubsystem::Gpu)),
+        (DiagnosticCode::SurfaceConfigureFailed, Some(DiagnosticSubsystem::Surface)),
+        (DiagnosticCode::SurfaceTransparencyUnavailable, Some(DiagnosticSubsystem::Surface)),
+        (DiagnosticCode::SurfaceFeatureFallback, Some(DiagnosticSubsystem::Surface)),
+        (DiagnosticCode::SurfaceCpuFallback, Some(DiagnosticSubsystem::Surface)),
+        (DiagnosticCode::SurfaceUnavailable, Some(DiagnosticSubsystem::Surface)),
+        (DiagnosticCode::SurfaceSpinDetected, Some(DiagnosticSubsystem::Surface)),
+        (DiagnosticCode::SurfaceMaterialFallback, Some(DiagnosticSubsystem::Surface)),
+        (DiagnosticCode::ShaderPipelineFallback, Some(DiagnosticSubsystem::Shader)),
+        (DiagnosticCode::ShaderElementFailed, Some(DiagnosticSubsystem::Shader)),
+        (DiagnosticCode::ShaderTextFallback, Some(DiagnosticSubsystem::Shader)),
+        (DiagnosticCode::ShaderLayerInlineFallback, Some(DiagnosticSubsystem::Shader)),
+        (DiagnosticCode::ShaderPrecompiledFallback, Some(DiagnosticSubsystem::Shader)),
+        (DiagnosticCode::OverlayUnavailable, Some(DiagnosticSubsystem::Overlay)),
+        (DiagnosticCode::OverlayFeatureFallback, Some(DiagnosticSubsystem::Overlay)),
+        (DiagnosticCode::OverlayPresentFailed, Some(DiagnosticSubsystem::Overlay)),
+        (DiagnosticCode::OverlayKeyboardWatchdogReleased, Some(DiagnosticSubsystem::Overlay)),
+        (DiagnosticCode::ImageDecodePanic, Some(DiagnosticSubsystem::Image)),
+        (DiagnosticCode::ImageWorkerUnavailable, Some(DiagnosticSubsystem::Image)),
+        (DiagnosticCode::ImagePixelUpdateDropped, Some(DiagnosticSubsystem::Image)),
+        (DiagnosticCode::ImageCursorRejected, Some(DiagnosticSubsystem::Image)),
+        (DiagnosticCode::ImageFontLoadFailed, Some(DiagnosticSubsystem::Image)),
+        (DiagnosticCode::DiagnosticsMuted, None),
     ];
     let mut names = crate::HashSet::default();
-    for code in codes {
+    for (code, expected_subsystem) in codes {
         let s = code.as_str();
         assert!(!s.is_empty());
+        assert_eq!(code.to_string(), s, "Display must match as_str for {code:?}");
+        assert_eq!(code.subsystem(), expected_subsystem, "subsystem mismatch for {code:?}");
         assert!(
             s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
             "expected snake_case code string, got {s:?}",
@@ -472,4 +504,65 @@ fn discrete_device_lost_delivers_identical_repeats_and_resets_without_disturbing
     assert_eq!(list.len(), 1 + MAX_DISTINCT_PER_CODE + 2);
     assert_eq!(list.last().expect("post-recovery device loss").code(), DiagnosticCode::GpuDeviceLost);
     assert_eq!(list.last().expect("post-recovery device loss").message(), msg);
+}
+
+#[test]
+fn reset_code_for_window_unmutes_recovered_window_without_clearing_sibling_dedup() {
+    let (seen, _guard) = collect_current_thread();
+
+    emit(
+        DiagnosticSubsystem::Surface,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::SurfaceConfigureFailed,
+        Some("sibling"),
+        "sibling-err",
+    );
+    for i in 1..MAX_DISTINCT_PER_CODE {
+        emit(
+            DiagnosticSubsystem::Surface,
+            DiagnosticSeverity::Error,
+            DiagnosticCode::SurfaceConfigureFailed,
+            Some("main"),
+            format!("resize-{i}"),
+        );
+    }
+    // Overflow triggers DiagnosticsMuted.
+    emit(
+        DiagnosticSubsystem::Surface,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::SurfaceConfigureFailed,
+        Some("main"),
+        "resize-overflow",
+    );
+    assert_eq!(
+        lock_unpoisoned(&seen).last().expect("muted").code(),
+        DiagnosticCode::DiagnosticsMuted,
+    );
+
+    // Recovering "main" clears its entries and un-mutes the code, while "sibling" stays deduped.
+    reset_code_for_window(DiagnosticCode::SurfaceConfigureFailed, Some("main"));
+    let count_before = lock_unpoisoned(&seen).len();
+    emit(
+        DiagnosticSubsystem::Surface,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::SurfaceConfigureFailed,
+        Some("sibling"),
+        "sibling-err",
+    );
+    assert_eq!(lock_unpoisoned(&seen).len(), count_before, "sibling duplicate must remain suppressed");
+
+    emit(
+        DiagnosticSubsystem::Surface,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::SurfaceConfigureFailed,
+        Some("main"),
+        "resize-1",
+    );
+    let list = lock_unpoisoned(&seen);
+    assert_eq!(list.len(), count_before + 1);
+    let last = list.last().expect("post-recovery surface configure failure");
+    assert_eq!(last.subsystem(), DiagnosticSubsystem::Surface);
+    assert_eq!(last.code(), DiagnosticCode::SurfaceConfigureFailed);
+    assert_eq!(last.window(), Some("main"));
+    assert_eq!(last.message(), "resize-1");
 }

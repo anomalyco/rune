@@ -593,7 +593,15 @@ pub(super) fn sync_embed_copy_src(
             true
         }
         Err(error) => {
-            eprintln!("rune: embedded layer surface refused COPY_SRC reconfiguration: {error}");
+            let msg = format!("embedded layer surface refused COPY_SRC reconfiguration: {error}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                None,
+                &msg,
+            );
             false
         }
     }
@@ -633,7 +641,15 @@ pub(super) fn upgrade_embed_copy_src(
             true
         }
         Err(error) => {
-            eprintln!("rune: embedded layer surface refused COPY_SRC upgrade: {error}");
+            let msg = format!("embedded layer surface refused COPY_SRC upgrade: {error}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                None,
+                &msg,
+            );
             false
         }
     }

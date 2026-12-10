@@ -160,7 +160,15 @@ pub(super) fn acquire_guarded<T>(
                     return Acquire::Missed(Missed::Unconfigured);
                 }
                 if let Err(error) = reconfigure() {
-                    eprintln!("rune: android surface refused reconfiguration: {error}");
+                    let msg = format!("android surface refused reconfiguration: {error}");
+                    eprintln!("rune: {msg}");
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                        rune_core::diagnostic::DiagnosticSeverity::Error,
+                        rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                        None,
+                        &msg,
+                    );
                     return Acquire::Missed(Missed::Unconfigured);
                 }
                 if retries == 0 {
@@ -345,7 +353,15 @@ impl AndroidSurface {
         }?;
         let (config, alpha, effective_transparent, size, scale) = acquired.configured;
         if transparent && !effective_transparent {
-            eprintln!("rune: android surface transparency is unavailable on this GPU adapter; using an opaque surface");
+            let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
+                None,
+                msg,
+            );
         }
         let is_vulkan = acquired.gpu.adapter.get_info().backend == wgpu::Backend::Vulkan;
         let surface = Self {
@@ -467,7 +483,15 @@ impl AndroidSurface {
         }?;
         let (config, alpha, effective_transparent, size, scale) = acquired.configured;
         if transparent && !effective_transparent {
-            eprintln!("rune: android surface transparency is unavailable on this GPU adapter; using an opaque surface");
+            let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
+                None,
+                msg,
+            );
         }
         if acquired.replaced_gpu {
             self.present = None;
@@ -515,12 +539,28 @@ impl AndroidSurface {
             want_transparent,
         );
         if want_transparent && !alpha.transparent {
-            eprintln!("rune: android surface transparency is unavailable on this GPU adapter; using an opaque surface");
+            let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
+                None,
+                msg,
+            );
         }
         if let Err(error) = apply_alpha_config(&mut attached.config, alpha, |candidate| {
             crate::window::configure(&attached.surface, &self.gpu, candidate)
         }) {
-            eprintln!("rune: android surface refused alpha-mode reconfiguration: {error}");
+            let msg = format!("android surface refused alpha-mode reconfiguration: {error}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Error,
+                rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                None,
+                &msg,
+            );
             return self.effective_transparent;
         }
         self.requested_transparent = want_transparent;
@@ -567,7 +607,15 @@ impl AndroidSurface {
                 (px_w, px_h),
                 |candidate| crate::window::configure(&attached.surface, &self.gpu, candidate),
             ) {
-                eprintln!("rune: android surface refused its new size: {error}");
+                let msg = format!("android surface refused its new size: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                    None,
+                    &msg,
+                );
             }
             if let Some(alpha) = &mut self.alpha {
                 alpha.resize(&self.gpu.device, (attached.config.width, attached.config.height));

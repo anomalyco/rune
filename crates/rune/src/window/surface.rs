@@ -585,7 +585,15 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
             config.color_space = next_space;
             if let Err(error) = configure(surface, gpu, config) {
                 config.color_space = prev_space;
-                eprintln!("rune: could not reconfigure a wide-color surface for a blend switch: {error}");
+                let msg = format!("could not reconfigure a wide-color surface for a blend switch: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                    rt.window_key(),
+                    &msg,
+                );
                 return false;
             }
             #[cfg(target_os = "macos")]
@@ -614,7 +622,15 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
     if (config.format, &config.view_formats) != (next.format, &next.view_formats) {
         (config.format, config.view_formats) = (next.format, next.view_formats);
         if let Err(error) = configure(surface, gpu, config) {
-            eprintln!("rune: could not reconfigure a surface for a blend switch: {error}");
+            let msg = format!("could not reconfigure a surface for a blend switch: {error}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                rt.window_key(),
+                &msg,
+            );
             return false;
         }
         if let Some(meter) = meter {
@@ -624,7 +640,15 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
     let old_layer_fmt = renderer.layer_format();
     let target = blend_target(config.format, srgb);
     if let Err(error) = renderer.try_set_format(&gpu.device, target) {
-        eprintln!("rune: could not rebuild the renderer pipeline for a blend switch: {error}");
+        let msg = format!("could not rebuild the renderer pipeline for a blend switch: {error}");
+        eprintln!("rune: {msg}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+            rt.window_key(),
+            &msg,
+        );
         return false;
     }
     let mid_layer_fmt = renderer.layer_format();

@@ -318,7 +318,15 @@ impl OverlayCore {
         let gpu = self.gpu.clone()?;
         let rt = app.rt_mut();
         if opaque_fallback {
-            eprintln!("transparency unavailable for overlay {}; drawing it opaque", self.name);
+            let msg = format!("transparency unavailable for overlay {}; drawing it opaque", self.name);
+            eprintln!("{msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::OverlayFeatureFallback,
+                Some(self.name),
+                &msg,
+            );
         }
         let info = gpu.adapter.get_info();
         *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format!("{:?} on {} ({:?}), {:?}, {:?}", info.backend, info.name, info.device_type, config.alpha_mode, config.format));
@@ -375,7 +383,15 @@ impl OverlayCore {
         };
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         if let Some(h) = &handover && let Err(error) = h.commit() {
-            eprintln!("rune: overlay {} DirectComposition commit failed: {error}", self.name);
+            let msg = format!("overlay {} DirectComposition commit failed: {error}", self.name);
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                rune_core::diagnostic::DiagnosticSeverity::Error,
+                rune_core::diagnostic::DiagnosticCode::OverlayPresentFailed,
+                Some(self.name),
+                &msg,
+            );
         }
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
         let present_damage = crate::window::damage::overlay_present_damage(

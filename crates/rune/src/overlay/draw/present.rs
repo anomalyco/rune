@@ -64,7 +64,15 @@ impl OverlayFrame<'_> {
             }
             Ok(false) => true,
             Err(error) => {
-                eprintln!("rune: could not reconfigure an overlay Metal surface for COPY_SRC: {error}");
+                let msg = format!("could not reconfigure an overlay Metal surface for COPY_SRC: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::OverlayFeatureFallback,
+                    Some(self.core.name),
+                    &msg,
+                );
                 false
             }
         }
@@ -91,7 +99,15 @@ impl OverlayFrame<'_> {
             }
             Ok(false) => true,
             Err(error) => {
-                eprintln!("rune: could not upgrade an overlay Metal surface for COPY_SRC: {error}");
+                let msg = format!("could not upgrade an overlay Metal surface for COPY_SRC: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::OverlayFeatureFallback,
+                    Some(self.core.name),
+                    &msg,
+                );
                 false
             }
         }

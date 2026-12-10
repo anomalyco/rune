@@ -479,7 +479,17 @@ impl Renderer {
                     };
                     queue.extend(state.step(next));
                 }
-                Effect::Fallback(why) => eprintln!("rune: glyphs can't draw from outlines here ({why}); text draws from the atlas alone"),
+                Effect::Fallback(why) => {
+                    let msg = format!("glyphs can't draw from outlines here ({why}); text draws from the atlas alone");
+                    eprintln!("rune: {msg}");
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                        rune_core::diagnostic::DiagnosticCode::ShaderTextFallback,
+                        None,
+                        &msg,
+                    );
+                }
             }
         }
         built

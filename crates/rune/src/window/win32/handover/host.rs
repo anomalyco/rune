@@ -367,7 +367,17 @@ impl Host {
             rune_gpu::health::poll(&waiting.device, wgpu::PollType::wait_indefinitely()).ok();
             handle.send(WakeEvent::GpuReady);
         });
-        if let Err(error) = spawned { eprintln!("rune: could not wait for the GPU's frame: {error}"); }
+        if let Err(error) = spawned {
+            let msg = format!("could not wait for the GPU's frame: {error}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                Some(self.native_handle.key()),
+                &msg,
+            );
+        }
         crate::marks::mark_once(&FIRST_GPU, "frame.first.gpu");
         // A first frame only the GPU could draw.
         if !l.first_frame.ready() { l.first_frame.gpu_done(); }
@@ -443,7 +453,15 @@ impl Host {
             self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::InitFailed, why);
             return;
         }
-        eprintln!("rune: the window stays on the CPU renderer for now (try {tries} of {TRIES}): {why}");
+        let msg = format!("the window stays on the CPU renderer for now (try {tries} of {TRIES}): {why}");
+        eprintln!("rune: {msg}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+            Some(self.native_handle.key()),
+            &msg,
+        );
         crate::marks::mark("gpu.window.failed");
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
         let Some(w) = self.win.as_mut() else { return };

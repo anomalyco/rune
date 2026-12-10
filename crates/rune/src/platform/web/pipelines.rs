@@ -203,8 +203,14 @@ pub(super) async fn warm_webgl2(
                     });
                 }
                 GlLinkEffect::BuildClassic => {
-                    web_sys::console::warn_1(
-                        &"rune: WebGL2 rejected Windfoil shader; falling back to Classic".into(),
+                    let msg = "WebGL2 rejected Windfoil shader; falling back to Classic";
+                    web_sys::console::warn_1(&format!("rune: {msg}").into());
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                        rune_core::diagnostic::DiagnosticCode::ShaderTextFallback,
+                        None,
+                        msg,
                     );
                     renderer = None;
                     if quitting.load(Ordering::Acquire) {

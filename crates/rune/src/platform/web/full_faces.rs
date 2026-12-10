@@ -99,9 +99,25 @@ fn load(urls: Vec<String>, all_or_none: bool, share: bool, wake: impl FnOnce() +
                 Err(e) if all_or_none => {
                     let note = format!("rune: {url} did not load, so text outside Latin, Greek and Cyrillic draws in fallback fonts:");
                     web_sys::console::warn_2(&note.into(), &e);
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Image,
+                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                        rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
+                        None,
+                        format!("{url} did not load, so text outside Latin, Greek and Cyrillic draws in fallback fonts: {e:?}"),
+                    );
                     return;
                 }
-                Err(e) => web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e),
+                Err(e) => {
+                    web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e);
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Image,
+                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                        rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
+                        None,
+                        format!("font {url} did not load: {e:?}"),
+                    );
+                }
             }
         }
         if faces.is_empty() {

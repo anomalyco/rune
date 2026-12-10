@@ -40,10 +40,18 @@ impl OverlayCore {
         );
         if choice == OverlayBackendChoice::GpuCompositorOverride && !self.compositor_override_logged {
             self.compositor_override_logged = true;
-            eprintln!(
-                "rune: overlay {} requested RendererKind::Cpu together with a Compositor; \
+            let msg = format!(
+                "overlay {} requested RendererKind::Cpu together with a Compositor; \
                  ignoring RendererKind::Cpu and running on GPU",
                 self.name
+            );
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::OverlayFeatureFallback,
+                Some(self.name),
+                &msg,
             );
         }
         choice.is_cpu_layered()
@@ -195,9 +203,17 @@ impl OverlayCore {
         showing: bool,
         error: String,
     ) {
-        eprintln!(
-            "rune: overlay {} CPU layered setup failed ({error}); falling back to GPU",
+        let msg = format!(
+            "overlay {} CPU layered setup failed ({error}); falling back to GPU",
             self.name
+        );
+        eprintln!("rune: {msg}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::OverlayFeatureFallback,
+            Some(self.name),
+            &msg,
         );
         self.cpu_layered_failed = true;
         self.release_cpu();
@@ -288,7 +304,15 @@ impl OverlayCore {
         if let Some(cpu) = self.cpu.as_mut()
             && let Err(error) = cpu.engine.present_fade(hwnd as isize, origin, alpha)
         {
-            eprintln!("rune: overlay {} CPU layered fade failed: {error}", self.name);
+            let msg = format!("overlay {} CPU layered fade failed: {error}", self.name);
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                rune_core::diagnostic::DiagnosticSeverity::Error,
+                rune_core::diagnostic::DiagnosticCode::OverlayPresentFailed,
+                Some(self.name),
+                &msg,
+            );
         }
     }
 
@@ -443,7 +467,15 @@ impl OverlayCore {
                 self.fail(app, message);
             }
             CpuPaintOutcome::SeamFailed { error, .. } => {
-                eprintln!("rune: overlay {} CPU layered present failed: {error}", self.name);
+                let msg = format!("overlay {} CPU layered present failed: {error}", self.name);
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                    rune_core::diagnostic::DiagnosticCode::OverlayPresentFailed,
+                    Some(self.name),
+                    &msg,
+                );
             }
         }
         let submitted = crate::time::now();

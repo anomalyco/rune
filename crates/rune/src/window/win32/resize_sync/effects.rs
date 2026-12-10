@@ -162,9 +162,21 @@ impl Host {
             let configured = configure(surface, gpu, &l.config);
             l.native.slot.reconfigured(configured.is_ok());
             if let Err(error) = configured {
-                eprintln!("rune: a window's surface refused its fallback drag size: {error}");
+                let msg = format!("a window's surface refused its fallback drag size: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                    Some(self.native_handle.key()),
+                    &msg,
+                );
                 l.surface_ok = false;
             } else {
+                rune_core::diagnostic::reset_code_for_window(
+                    rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                    Some(self.native_handle.key()),
+                );
                 l.bump_swap_generation();
                 self.meter.configured();
             }
@@ -284,9 +296,21 @@ impl Host {
             let configured = configure(surface, gpu, &l.config);
             l.native.slot.reconfigured(configured.is_ok());
             if let Err(error) = configured {
-                eprintln!("rune: a window's surface refused its post-drag size: {error}");
+                let msg = format!("a window's surface refused its post-drag size: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                    Some(self.native_handle.key()),
+                    &msg,
+                );
                 l.surface_ok = false;
             } else {
+                rune_core::diagnostic::reset_code_for_window(
+                    rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                    Some(self.native_handle.key()),
+                );
                 l.bump_swap_generation();
                 self.meter.configured();
             }
