@@ -320,7 +320,7 @@ fn window_options_inspect_deny_input_survives_apply_pending_extra_and_size_invar
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 192);
-        assert_eq!(std::mem::size_of::<Node>(), 192);
+        assert_eq!(std::mem::size_of::<Node>(), 144);
         assert!(std::mem::size_of::<Tx>() <= 400);
         assert!(std::mem::size_of::<WindowOptions>() <= 64);
     }

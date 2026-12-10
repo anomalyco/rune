@@ -80,7 +80,8 @@ impl RuntimeCore {
             Some((k, c)) => (r[1] + c[1] * s, r[1] + (c[1] + self.tree.nodes[i].local.h * k) * s),
             None => (r[1] + exact_dy, r[3] + exact_dy),
         };
-        let (y0, y1) = (zr1 + self.tree.nodes[i].inset[1] * zk * s, zr3 - self.tree.nodes[i].inset[3] * zk * s);
+        let ins = self.tree.tables.node_inset(&self.tree.nodes[i]);
+        let (y0, y1) = (zr1 + ins[1] * zk * s, zr3 - ins[3] * zk * s);
         let y_top = text_y(spec, y0, y1, text_height(spec, TextFlow::Paragraphs(p), s) * tk);
         let rest_y = y_top - if gliding && cover.is_none() && still { r[1] - r[1].round() } else { 0.0 };
         let rows = visible_text_rows(spec, rest_y, shown, tk, raster, s);

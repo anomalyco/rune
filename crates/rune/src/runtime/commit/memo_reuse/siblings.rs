@@ -34,7 +34,7 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
     parent: usize,
     parent_path: &str,
     inherited: InheritedFlatten,
-    hover_within: &Option<Rc<(Anim, Anim)>>,
+    hover_within: Option<(Anim, Anim)>,
     taffy: &mut LayoutEngine,
     nodes: &mut Vec<Node>,
     ctx: &mut MemoFlattenCtx<'_>,
@@ -52,7 +52,7 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
     if flat.len == 0 || end > ctx.old_present_len || end > ctx.old_nodes.len() {
         return false;
     }
-    if flat.inherited != inherited || flat.hover_within.as_deref() != hover_within.as_deref() {
+    if flat.inherited != inherited || flat.hover_within != hover_within {
         return false;
     }
     let old_slice = &ctx.old_nodes[flat.start..end];
@@ -75,6 +75,7 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
             || old.path.is_empty()
             || old.is_secure()
             || old.input.is_some()
+            || old.has_table_overflow()
             || !taffy.can_reuse(old.id.0, old.taffy)
         {
             return false;
@@ -157,7 +158,7 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
             });
             n.target = [0.0; 4];
             n.local = MRect::ZERO;
-            n.inset = [0.0; 4];
+            n.clear_inset();
             n
         } else {
             let old = &ctx.old_nodes[old_idx];

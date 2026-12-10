@@ -34,7 +34,13 @@ pub(in crate::runtime::commit::remount) fn dirty_boundary_ancestors_to_root(
     }
 }
 
-fn place_interior_subtree(taffy: &LayoutEngine, nodes: &mut [Node], start: usize, end: usize) {
+fn place_interior_subtree(
+    taffy: &LayoutEngine,
+    nodes: &mut [Node],
+    tables: &mut types::NodeTables,
+    start: usize,
+    end: usize,
+) {
     for i in (start + 1)..end {
         let mut l = taffy.box_layout(nodes[i].taffy);
         if let Some(p) = nodes[i]
@@ -53,7 +59,7 @@ fn place_interior_subtree(taffy: &LayoutEngine, nodes: &mut [Node], start: usize
         let x = px + l.x;
         let y = py + l.y;
         nodes[i].target = [x, y, x + l.w, y + l.h];
-        nodes[i].inset = l.inset;
+        tables.set_node_inset(&mut nodes[i], l.inset);
     }
 }
 
@@ -140,6 +146,7 @@ impl Measurement<'_> {
                 scroll_taffy,
                 sub_room,
                 nodes,
+                self.tables,
                 text,
                 scale,
                 &[],
@@ -174,11 +181,11 @@ impl Measurement<'_> {
                     let n = &mut nodes[span.new_start + k];
                     n.local = old.local;
                     n.target = old.target;
-                    n.inset = old.inset;
+                    n.copy_inset_from(old);
                 }
             }
         }
-        place_interior_subtree(taffy, nodes, new_scroll_idx, new_scroll_end);
+        place_interior_subtree(taffy, nodes, self.tables, new_scroll_idx, new_scroll_end);
         let placed_count = new_scroll_end.saturating_sub(new_scroll_idx + 1);
 
         let mut any_kept = emit_boundary.any_kept_exterior_text;
@@ -218,6 +225,7 @@ impl Measurement<'_> {
             || super::overlay::validate_exterior_overlay_targets_geometry(
                 taffy,
                 nodes,
+                self.tables,
                 &emit_boundary.exterior_overlay_targets,
             )
             .is_err()
@@ -284,8 +292,8 @@ impl Measurement<'_> {
         let Some(spec) = nodes[i].text_spec() else {
             return false;
         };
-        let w =
-            (taffy.box_layout(nodes[i].taffy).w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
+        let ins = self.tables.node_inset(&nodes[i]);
+        let w = (taffy.box_layout(nodes[i].taffy).w - ins[0] - ins[2]).max(0.0);
         let prev_text_epoch = nodes[i].text_epoch();
         let epoch_stale = prev_text_epoch != text.text_epoch();
         let mut epoch_bumped = false;
@@ -300,12 +308,13 @@ impl Measurement<'_> {
         let is_live = spec.cold.live.is_some();
         let kept_valid = reused_old.is_some_and(|old| {
             if is_live {
-                text_layout::can_keep_live_text_layout(&nodes[i], spec, old, w, epoch_stale)
+                text_layout::can_keep_live_text_layout(&nodes[i], spec, old, self.tables, w, epoch_stale)
             } else {
                 text_layout::can_keep_reused_text_layout(
                     &nodes[i],
                     spec,
                     old,
+                    self.tables,
                     w,
                     scale,
                     epoch_stale,
@@ -315,7 +324,7 @@ impl Measurement<'_> {
         if kept_valid {
             *any_kept = true;
             if has_inline {
-                inline::place_inline_children(taffy, text, nodes, i, scale);
+                inline::place_inline_children(taffy, text, nodes, self.tables, i, scale);
             }
             return true;
         }
@@ -325,10 +334,10 @@ impl Measurement<'_> {
                 .get()
                 .is_some_and(|c| c.live_text_seen.is_some())
             {
-                relayout::lay_out_live_text(text, &mut nodes[i], w, scale);
+                relayout::lay_out_live_text(text, &mut nodes[i], self.tables, w, scale);
                 nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
                 if has_inline {
-                    inline::place_inline_children(taffy, text, nodes, i, scale);
+                    inline::place_inline_children(taffy, text, nodes, self.tables, i, scale);
                 }
                 return true;
             }
@@ -339,12 +348,12 @@ impl Measurement<'_> {
         } else {
             text_layout::release_non_paragraph_layout(&mut nodes[i]);
         }
-        relayout::lay_out_text(text, &mut nodes[i], w, scale);
+        relayout::lay_out_text(text, &mut nodes[i], self.tables, w, scale);
         if !epoch_bumped && nodes[i].text_epoch() != prev_text_epoch {
             nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
         }
         if has_inline {
-            inline::place_inline_children(taffy, text, nodes, i, scale);
+            inline::place_inline_children(taffy, text, nodes, self.tables, i, scale);
         }
         true
     }

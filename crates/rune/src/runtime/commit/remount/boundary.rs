@@ -750,6 +750,7 @@ impl Measurement<'_> {
         let exterior_overlay_targets = overlay::validate_exterior_overlay_targets(
             self.layout,
             self.nodes,
+            self.tables,
             on_spine,
             old_scroll_idx,
             old_scroll_end,

@@ -250,7 +250,7 @@ fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
     let Some(n) = view.nodes().get(i) else { return };
     (
         [n.local.w.to_bits(), n.local.h.to_bits()],
-        n.inset.map(f32::to_bits),
+        view.node_inset(n).map(f32::to_bits),
     )
         .hash(h);
     if let Some(d) = view.drawn().get(i) {
@@ -334,7 +334,7 @@ pub(super) fn node_geom_hash(
         modal_mask.is_none_or(|m| m.visible(i)),
         view.allowed(i),
         modal_mask.is_some() && view.is_scoped_modal(i),
-        n.text_cut(view.scale()),
+        n.text_cut(view.node_tables(), view.scale()),
         n.target == [0.0; 4],
         n.hidden,
     ])

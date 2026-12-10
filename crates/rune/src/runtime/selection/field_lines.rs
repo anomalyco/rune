@@ -325,7 +325,7 @@ impl RuntimeCore {
         let laid = n.text_layout()?;
         let flow = laid.view();
         let s = self.env.scale;
-        let [mut ox, oy] = links::origin(n, spec, flow, rect, s, z);
+        let [mut ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path) * z;
         }

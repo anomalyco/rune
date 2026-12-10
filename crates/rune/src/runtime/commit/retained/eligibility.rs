@@ -297,6 +297,7 @@ impl Measurement<'_> {
                     container_taffy,
                     sub_room,
                     nodes,
+                    self.tables,
                     text,
                     scale,
                     &[],
@@ -327,19 +328,19 @@ impl Measurement<'_> {
                 let n = &mut nodes[span.new_start + k];
                 n.local = old.local;
                 n.target = old.target;
-                n.inset = old.inset;
+                n.copy_inset_from(old);
             }
         }
         for plan in plans {
-            place_spliced_subtree(taffy, nodes, plan.new_idx, plan.new_subtree_end);
+            place_spliced_subtree(taffy, nodes, self.tables, plan.new_idx, plan.new_subtree_end);
         }
         for plan in plans {
             for i in (plan.new_idx + 1)..plan.new_subtree_end {
-                layout_spliced_node_text(taffy, text, nodes, i, false, scale);
+                layout_spliced_node_text(taffy, text, nodes, self.tables, i, false, scale);
             }
         }
         for &new_idx in &scan.relayout_text {
-            layout_spliced_node_text(taffy, text, nodes, new_idx, true, scale);
+            layout_spliced_node_text(taffy, text, nodes, self.tables, new_idx, true, scale);
         }
         if text.text_epoch() != text_epoch {
             return false;
@@ -356,6 +357,7 @@ impl Measurement<'_> {
 fn place_spliced_subtree(
     taffy: &LayoutEngine,
     nodes: &mut [Node],
+    tables: &mut types::NodeTables,
     start: usize,
     end: usize,
 ) {
@@ -379,7 +381,7 @@ fn place_spliced_subtree(
         let x = px + l.x;
         let y = py + l.y;
         nodes[i].target = [x, y, x + l.w, y + l.h];
-        nodes[i].inset = l.inset;
+        tables.set_node_inset(&mut nodes[i], l.inset);
     }
 }
 
@@ -389,6 +391,7 @@ fn layout_spliced_node_text(
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
     nodes: &mut [Node],
+    tables: &mut types::NodeTables,
     i: usize,
     is_reused: bool,
     scale: f32,
@@ -396,17 +399,18 @@ fn layout_spliced_node_text(
     let Some(spec) = nodes[i].text_spec() else {
         return;
     };
-    let w = (taffy.box_layout(nodes[i].taffy).w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
+    let ins = tables.node_inset(&nodes[i]);
+    let w = (taffy.box_layout(nodes[i].taffy).w - ins[0] - ins[2]).max(0.0);
     let prev_text_epoch = nodes[i].text_epoch();
     let mut epoch_bumped = false;
     let has_inline = text_layout::needs_inline_placement(spec);
     let is_live = spec.cold.live.is_some();
     if is_live {
         if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
-            relayout::lay_out_live_text_in_place(text, &mut nodes[i], scale);
+            relayout::lay_out_live_text_in_place(text, &mut nodes[i], tables, scale);
             nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
             if has_inline {
-                inline::place_inline_children(taffy, text, nodes, i, scale);
+                inline::place_inline_children(taffy, text, nodes, tables, i, scale);
             }
             return;
         }
@@ -417,12 +421,12 @@ fn layout_spliced_node_text(
     } else {
         text_layout::release_non_paragraph_layout(&mut nodes[i]);
     }
-    relayout::lay_out_text(text, &mut nodes[i], w, scale);
+    relayout::lay_out_text(text, &mut nodes[i], tables, w, scale);
     if !epoch_bumped && nodes[i].text_epoch() != prev_text_epoch {
         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
     }
     if has_inline {
-        inline::place_inline_children(taffy, text, nodes, i, scale);
+        inline::place_inline_children(taffy, text, nodes, tables, i, scale);
     }
 }
 
@@ -513,7 +517,7 @@ pub(super) fn move_slice_preserving_inputs(
         let slot = &mut old_nodes[old_idx];
         taffy.reuse_slot(slot.taffy, new_idx as u32);
         let old_parent = slot.parent();
-        let n = if slot.input.is_some() {
+        let n = if slot.input.is_some() || slot.has_table_overflow() {
             has_input = true;
             let keep_paragraphs =
                 matches!(slot.text_layout(), Some(crate::text::TextLayout::Paragraphs(_)));
@@ -531,7 +535,7 @@ pub(super) fn move_slice_preserving_inputs(
             copy.set_parent(old_parent.map(|p| old_to_new[p] as usize));
             copy.target = [0.0; 4];
             copy.local = MRect::ZERO;
-            copy.inset = [0.0; 4];
+            copy.clear_inset();
             copy.clear_run_layout();
             copy
         } else {
@@ -542,7 +546,7 @@ pub(super) fn move_slice_preserving_inputs(
             moved.set_parent(old_parent.map(|p| old_to_new[p] as usize));
             moved.target = [0.0; 4];
             moved.local = MRect::ZERO;
-            moved.inset = [0.0; 4];
+            moved.clear_inset();
             moved
         };
         scan.record(&n, new_idx);

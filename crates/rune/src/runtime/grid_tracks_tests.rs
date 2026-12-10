@@ -388,7 +388,7 @@ fn intrinsic_min_content_max_content_and_fit_content_columns() {
 #[test]
 fn intrinsic_grid_rows_minmax_and_sanitization() {
     assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 192, "Node must remain 192 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
     assert_eq!(GridTrack::default(), GridTrack::fixed(0.0));
     assert_eq!(GridTrack::fixed(40.0), GridTrack::new(40.0, 0.0));
     assert_ne!(GridTrack::auto(), GridTrack::fixed(0.0));

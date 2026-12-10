@@ -1,11 +1,11 @@
 //! Bit-packed boolean and small-enum flags on [`super::Node`].
 //!
-//! Packs 26 single-byte fields into one `u32` (all 32 bits used) so `Node` stays packed in
-//! 192 bytes (three 64-byte cache lines) without extra heap indirection.
+//! Packs single-byte booleans and tiny enums into one `u32` so `Node` stays packed at
+//! 144 bytes without extra heap indirection.
 
 use super::RowLayout;
 use crate::el::{Pin, WindowDrag};
-use crate::{ImePurpose, OptionAsAlt, ResizeEdge};
+use crate::{OptionAsAlt, ResizeEdge};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct NodeFlags(u32);
@@ -37,8 +37,8 @@ impl NodeFlags {
     const OPT_ALT_SHIFT: u32 = 21;
     const OPT_ALT_MASK: u32 = 0b11 << Self::OPT_ALT_SHIFT;
 
-    const IME_PURPOSE_SHIFT: u32 = 23;
-    const IME_PURPOSE_MASK: u32 = 0b11 << Self::IME_PURPOSE_SHIFT;
+    /// Inside an `El::selection_enabled(false)` subtree no `true` reopens: its texts don't select.
+    pub(in crate::runtime) const SELECTION_OFF: u32 = 1 << 23;
 
     pub(in crate::runtime) const IN_FLOW: u32 = 1 << 25;
     pub(in crate::runtime) const COLLAPSING: u32 = 1 << 26;
@@ -61,6 +61,7 @@ impl NodeFlags {
         | Self::PIN_PHYSICAL
         | Self::SCALE_TRACK
         | Self::GROUP_FADE
+        | Self::SELECTION_OFF
         | Self::IN_FLOW
         | Self::FREEZE_WHILE_SELECTED
         | Self::IN_SECURE;
@@ -177,24 +178,5 @@ impl NodeFlags {
             OptionAsAlt::Both => 3,
         };
         self.0 = (self.0 & !Self::OPT_ALT_MASK) | (bits << Self::OPT_ALT_SHIFT);
-    }
-
-    #[inline(always)]
-    pub(in crate::runtime) const fn ime_purpose(self) -> ImePurpose {
-        match (self.0 & Self::IME_PURPOSE_MASK) >> Self::IME_PURPOSE_SHIFT {
-            1 => ImePurpose::Password,
-            2 => ImePurpose::Terminal,
-            _ => ImePurpose::Normal,
-        }
-    }
-
-    #[inline(always)]
-    pub(in crate::runtime) fn set_ime_purpose(&mut self, purpose: ImePurpose) {
-        let bits = match purpose {
-            ImePurpose::Normal => 0,
-            ImePurpose::Password => 1,
-            ImePurpose::Terminal => 2,
-        };
-        self.0 = (self.0 & !Self::IME_PURPOSE_MASK) | (bits << Self::IME_PURPOSE_SHIFT);
     }
 }

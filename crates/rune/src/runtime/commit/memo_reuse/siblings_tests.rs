@@ -39,7 +39,7 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
             "{step}: node[{idx}] target ({})",
             a.path
         );
-        assert_eq!(a.inset, b.inset, "{step}: node[{idx}] inset ({})", a.path);
+        assert_eq!(ma.tree.tables.node_inset(a), fb.tree.tables.node_inset(b), "{step}: node[{idx}] inset ({})", a.path);
         assert_eq!(a.inert, b.inert, "{step}: node[{idx}] inert ({})", a.path);
         assert_eq!(
             a.vis.opacity.to_bits(),
@@ -147,16 +147,12 @@ fn stub_node(id: u64) -> Node {
     Node {
         id: NodeId(id),
         path: types::NodePath::empty(),
-        key: None,
         text_node: None,
         handlers: Default::default(),
         cold: Default::default(),
         vis: Visual::default(),
-        hover_within: None,
         target: [0.0; 4],
         local: MRect::ZERO,
-        inset: [0.0; 4],
-        motion: crate::tok::motion::DEFAULT,
         taffy: SlotId(0),
         epoch: 0,
         flags,
@@ -165,8 +161,10 @@ fn stub_node(id: u64) -> Node {
         vis_flags: crate::el::VisualFlags::default(),
         hidden: false,
         inert: false,
-        selection_off: false,
         flow: crate::el::Flow::Ltr,
+        hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
+        motion_idx: types::NodeTables::DEFAULT_MOTION,
+        inset_idx: types::NodeTables::ZERO_INSET,
     }
 }
 
@@ -175,7 +173,7 @@ fn hot_struct_sizes_stay_locked() {
     assert_eq!(std::mem::size_of::<El>(), 192);
     assert!(std::mem::size_of::<Tx>() <= 400);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 192);
+    assert_eq!(std::mem::size_of::<Node>(), 144);
 }
 
 #[test]

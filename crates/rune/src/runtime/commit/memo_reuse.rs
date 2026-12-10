@@ -39,7 +39,7 @@ pub(crate) struct FlattenedMemo {
     pub(in crate::runtime) root_id: NodeId,
     pub(in crate::runtime) last_id: NodeId,
     pub(in crate::runtime) inherited: InheritedFlatten,
-    pub(in crate::runtime) hover_within: Option<Rc<(Anim, Anim)>>,
+    pub(in crate::runtime) hover_within: Option<(Anim, Anim)>,
 }
 
 pub(crate) struct PendingFlat {
@@ -47,7 +47,7 @@ pub(crate) struct PendingFlat {
     pub(in crate::runtime) start: usize,
     pub(in crate::runtime) len: usize,
     pub(in crate::runtime) inherited: InheritedFlatten,
-    pub(in crate::runtime) hover_within: Option<Rc<(Anim, Anim)>>,
+    pub(in crate::runtime) hover_within: Option<(Anim, Anim)>,
 }
 
 #[derive(Clone, Copy)]
@@ -360,6 +360,7 @@ pub(in crate::runtime) struct MemoFlattenCtx<'a> {
     pub(in crate::runtime) reused: Vec<ReusedSpan>,
     pub(in crate::runtime) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     pub(in crate::runtime) next_id: &'a mut u64,
+    pub(in crate::runtime) tables: &'a mut types::NodeTables,
     /// What text, icons and text fields without their own colour draw in (`Cx::foreground`).
     pub(in crate::runtime) foreground: Option<Color>,
     /// Runtime live clock and frame time for sampling `&Tween<f32>` live size bindings during flatten.
@@ -376,18 +377,19 @@ pub(in crate::runtime) struct MemoFlattenCtx<'a> {
 pub(in crate::runtime) fn inherited_for(
     parent: Option<usize>,
     nodes: &[Node],
+    tables: &types::NodeTables,
     motion: Spring,
     in_row: RowLayout,
     scale: f32,
     foreground: Option<Color>,
-) -> (InheritedFlatten, Option<Rc<(Anim, Anim)>>) {
+) -> (InheritedFlatten, Option<(Anim, Anim)>) {
     let parent_is_stack = parent.is_some_and(|p| nodes[p].growth.is_some());
     let instant_changes = parent.is_some_and(|p| nodes[p].instant_changes());
     let instant_entrances = parent.is_some_and(|p| nodes[p].instant_entrances());
     let hidden = parent.is_some_and(|p| nodes[p].hidden);
     let inert = parent.is_some_and(|p| nodes[p].inert);
     let trace_namespace = parent.and_then(|p| nodes[p].trace_namespace);
-    let hover_within = parent.and_then(|p| nodes[p].hover_within.clone());
+    let hover_within = parent.and_then(|p| tables.node_hover_within(&nodes[p]));
     (
         InheritedFlatten {
             motion,
@@ -397,7 +399,7 @@ pub(in crate::runtime) fn inherited_for(
             instant_entrances,
             hidden,
             inert,
-            selection_off: parent.is_some_and(|p| nodes[p].selection_off),
+            selection_off: parent.is_some_and(|p| nodes[p].selection_off()),
             freeze_while_selected: !parent.is_some_and(|p| nodes[p].in_secure())
                 && parent.is_some_and(|p| nodes[p].freeze_while_selected()),
             in_secure: parent.is_some_and(|p| nodes[p].in_secure()),
@@ -451,7 +453,7 @@ fn reuse_flattened_slice(
     parent_path: &str,
     index: usize,
     inherited: InheritedFlatten,
-    hover_within: Option<Rc<(Anim, Anim)>>,
+    hover_within: Option<(Anim, Anim)>,
     taffy: &mut LayoutEngine,
     nodes: &mut Vec<Node>,
     ctx: &mut MemoFlattenCtx<'_>,
@@ -465,7 +467,7 @@ fn reuse_flattened_slice(
         return None;
     }
     // By value: a view that sets `hover_motion_within` above the memo builds a new pair each time.
-    if flat.inherited != inherited || flat.hover_within.as_deref() != hover_within.as_deref() {
+    if flat.inherited != inherited || flat.hover_within != hover_within {
         return None;
     }
     if el.key.as_deref() != old_slice[0].key.as_deref() {
@@ -483,6 +485,7 @@ fn reuse_flattened_slice(
     let old_root_path = old_slice[0].path.as_str();
     let same_path = path_matches(old_root_path, parent_path, el.key.as_deref(), index);
     let has_input = old_slice.iter().any(|old| old.input.is_some());
+    let has_overflow = old_slice.iter().any(Node::has_table_overflow);
     if !same_path && (!allow_rebase || has_input) {
         return None;
     }
@@ -491,11 +494,10 @@ fn reuse_flattened_slice(
     }
     let new_start = nodes.len();
     let can_move = same_path && ctx.committing;
-    // Clone only `old.input.is_some()` slots in a `same_path` committing slice so
-    // `sync_requested_focus` and `apply` still see the prior commit's `old.input`, while moving
-    // all non-input siblings via `Node::take_moved`. Keep `moved: false` when `has_input` so
-    // `clear_old_nodes` still drops the cloned input slot(s) in `old_nodes`.
-    let moved = can_move && !has_input;
+    // Clone only `old.input.is_some()` (or rare table-overflow) slots in a `same_path`
+    // committing slice so `sync_requested_focus`, `apply`, and `restore_moved_nodes` keep
+    // complete prior state while moving all other siblings via zero-alloc `Node::take_moved`.
+    let moved = can_move && !has_input && !has_overflow;
     let root_taffy = old_slice[0].taffy;
 
     if can_move {
@@ -503,7 +505,7 @@ fn reuse_flattened_slice(
             let new_idx = new_start + k;
             let slot = &mut ctx.old_nodes[flat.start + k];
             taffy.reuse_slot(slot.taffy, new_idx as u32);
-            let n = if has_input && slot.input.is_some() {
+            let n = if (has_input && slot.input.is_some()) || (has_overflow && slot.has_table_overflow()) {
                 clone_reused_node(slot, k, new_start, flat.start, parent, el, slot.id, None)
             } else {
                 let mut n = Node::take_moved(slot);
@@ -513,7 +515,7 @@ fn reuse_flattened_slice(
                 n.set_parent(if k == 0 { parent } else { n.parent().map(|p| new_start + (p - flat.start)) });
                 n.target = [0.0; 4];
                 n.local = MRect::ZERO;
-                n.inset = [0.0; 4];
+                n.clear_inset();
                 n
             };
             nodes.push(n);
@@ -620,7 +622,7 @@ pub(super) fn clone_reused_node(
     n.set_parent(if k == 0 { parent } else { old.parent().map(|p| new_start + (p - flat_start)) });
     n.target = [0.0; 4];
     n.local = MRect::ZERO;
-    n.inset = [0.0; 4];
+    n.clear_inset();
     n.clear_run_layout();
     n
 }
@@ -643,7 +645,7 @@ pub(in crate::runtime) fn try_reuse_memo(
         return None;
     }
     let flat = ctx.committed.get(&built.id)?;
-    let (inherited, hover_within) = inherited_for(parent, nodes, motion, in_row, scale, ctx.foreground);
+    let (inherited, hover_within) = inherited_for(parent, nodes, ctx.tables, motion, in_row, scale, ctx.foreground);
     reuse_flattened_slice(flat, !built.has_path_bind, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx)
 }
 
@@ -662,7 +664,7 @@ pub(in crate::runtime) fn try_reuse_virtual_list(
     ctx: &mut MemoFlattenCtx<'_>,
 ) -> Option<SlotId> {
     let flat = ctx.committed_lists.get(&list_id)?;
-    let (inherited, hover_within) = inherited_for(parent, nodes, motion, in_row, scale, ctx.foreground);
+    let (inherited, hover_within) = inherited_for(parent, nodes, ctx.tables, motion, in_row, scale, ctx.foreground);
     reuse_flattened_slice(flat, false, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx)
 }
 
@@ -680,9 +682,10 @@ pub(in crate::runtime) fn restore_moved_nodes(
                 continue;
             }
             let n = &mut nodes[span.new_start + k];
-            let same_box = (n.local == MRect::ZERO && n.inset == [0.0; 4])
-                || (n.local.w == stub.local.w && n.local.h == stub.local.h && n.inset == stub.inset);
-            (n.parent_idx, n.target, n.local, n.inset) = (stub.parent_idx, stub.target, stub.local, stub.inset);
+            let same_box = (n.local == MRect::ZERO && n.has_zero_inset())
+                || (n.local.w == stub.local.w && n.local.h == stub.local.h && n.same_inset_bits(stub));
+            (n.parent_idx, n.target, n.local) = (stub.parent_idx, stub.target, stub.local);
+            n.copy_inset_from(stub);
             n.set_scale_track(stub.scale_track());
             n.set_group_fade(stub.group_fade());
             if n.is_secure() || !same_box { n.set_text_layout(None); n.set_elided(None); }

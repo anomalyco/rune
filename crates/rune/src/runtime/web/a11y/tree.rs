@@ -74,7 +74,7 @@ impl RuntimeCore {
         let mut out = vec![false; self.tree.nodes.len()];
         for (i, n) in self.tree.nodes.iter().enumerate() {
             let inherited = n.parent().is_none_or(|p| out[p]);
-            out[i] = inherited && !n.a11y.unselectable && !n.selection_off && !takes_pointer(n);
+            out[i] = inherited && !n.a11y.unselectable && !n.selection_off() && !takes_pointer(n);
         }
         out
     }
@@ -450,16 +450,17 @@ impl RuntimeCore {
             let is_live_text = live_role.is_some() || live.is_some();
             if !in_control && let Some(spec) = n.text_spec().filter(|t| !t.redacted && (is_live_text || (rect[2] > 0.0 && rect[3] > 0.0))) {
                 let positioned = spec.positioned();
+                let nins = self.tree.tables.node_inset(n);
                 let (mut text_rect, runs) = if let Some(pt) = positioned {
                     let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-                    let tr = inset_rect(rect, n.inset.map(|v| v * z * zoom));
+                    let tr = inset_rect(rect, nins.map(|v| v * z * zoom));
                     let scale = match pt.view_box_size() {
                         Some(_) => pt.scale_for(tr[2], tr[3]),
                         None => [z * zoom, z * zoom],
                     };
                     (tr, positioned_runs(&n.path, spec, pt, scale))
                 } else {
-                    (inset_rect(rect, n.inset.map(|v| v * zoom)), text_runs(&n.path, spec))
+                    (inset_rect(rect, nins.map(|v| v * zoom)), text_runs(&n.path, spec))
                 };
                 let selectable = spec.selectable || selects.get(i).copied().unwrap_or(false);
                 if !runs.is_empty() || is_live_text || test_id.is_some() {

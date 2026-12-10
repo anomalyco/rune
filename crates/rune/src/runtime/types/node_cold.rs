@@ -1,26 +1,27 @@
 //! Compact cold node metadata ([`NodeCold`]) and rare boxed tail ([`NodeRare`]).
 //!
-//! Common per-node metadata (`label`, `help`, `a11y`, `focus`, `elided`, `transition`,
-//! `scroll`, `memo`, scales) stays inline inside the compact `NodeCold` box (`<= 160 B` on
-//! 64-bit) while rare layout/motion/overlay/native-view/binding fields wait behind
+//! Common per-node metadata (`key`, `label`, `help`, `a11y`, `focus`, `elided`, `transition`,
+//! `scroll`, scales) stays inline inside the compact `NodeCold` box (`<= 160 B` on 64-bit)
+//! while rare layout/motion/overlay/native-view/binding/memo fields wait behind
 //! `NodeCold::rare: Cold<NodeRare>` so nodes that only set common metadata never pay for the
 //! rare tail.
 
 use super::*;
 
-/// Compact per-node cold metadata kept behind `Cold<NodeCold>` so `Node` stays packed at 192
-/// bytes and common cold nodes (`label`, `help`, `a11y`, `focus`, `elided`, `transition`,
-/// `scroll`, `memo`) fit within `<= 160` bytes on 64-bit without allocating [`NodeRare`].
+/// Compact per-node cold metadata kept behind `Cold<NodeCold>` so `Node` stays packed at 144
+/// bytes and common cold nodes (`key`, `label`, `help`, `a11y`, `focus`, `elided`,
+/// `transition`, `scroll`) fit within `<= 160` bytes on 64-bit without allocating [`NodeRare`].
 #[derive(Clone)]
 pub(crate) struct NodeCold {
-    /// Rarely set bindings, overlays, portals, native views, and motion/scroll/help extras.
+    /// Rarely set bindings, overlays, portals, native views, memo stamps, and motion/scroll/help extras.
     pub(crate) rare: crate::cold::Cold<NodeRare>,
+    /// Explicit `El::key` string, kept here (and exposed on `Node` via `Deref`) because most
+    /// layout/text nodes are unkeyed.
+    pub key: Option<Rc<str>>,
     /// Where `text_layout` cut the text for `El::truncate` and its kin.
     pub(crate) elided: Option<Elision>,
     pub label: Option<std::borrow::Cow<'static, str>>,
     pub(crate) a11y: crate::el::A11y,
-    /// Public `memo` / `region` `(path, version)` identity stamped on a memo root node.
-    pub(in crate::runtime) memo: Option<(Rc<str>, u64)>,
     /// `El::help`.
     pub(crate) help: Option<Box<str>>,
     pub(crate) focus: crate::cold::Cold<crate::el::FocusSpec>,
@@ -129,6 +130,16 @@ pub(crate) struct NodeRare {
     pub(in crate::runtime) data: Vec<crate::el::data::ElData>,
     /// Opt-in Phase 1 independently presented retained 2D layer spec (`El::retained_layer`).
     pub(crate) retained_layer: Option<Box<crate::present::RetainedLayerSpec>>,
+    /// Public `memo` / `region` `(path, version)` identity stamped on a memo root node.
+    pub(in crate::runtime) memo: Option<(Rc<str>, u64)>,
+    /// `El::ime_purpose` content purpose hint (default `ImePurpose::Normal`).
+    pub(in crate::runtime) ime_purpose: crate::ImePurpose,
+    /// Overflow layout spring when `Node::motion_idx == NodeTables::OVERFLOW`.
+    pub(in crate::runtime) motion_overflow: Option<Spring>,
+    /// Overflow `hover_motion_within` pair when `Node::hover_within_idx == NodeTables::OVERFLOW`.
+    pub(in crate::runtime) hover_within_overflow: Option<Box<(Anim, Anim)>>,
+    /// Overflow inset when `Node::inset_idx == NodeTables::OVERFLOW`.
+    pub(in crate::runtime) inset_overflow: Option<[f32; 4]>,
     /// Declarative native scroll-chrome driver registered via `PathBind::native_scroll_chrome`.
     pub(crate) scroll_chrome: Option<Rc<dyn crate::present::ScrollChromeDriver>>,
     #[cfg(debug_assertions)]
@@ -138,10 +149,10 @@ pub(crate) struct NodeRare {
 impl crate::cold::Empty for NodeCold {
     const EMPTY: &'static Self = &NodeCold {
         rare: crate::cold::Cold::NONE,
+        key: None,
         elided: None,
         label: None,
         a11y: crate::el::A11y::EMPTY,
-        memo: None,
         help: None,
         focus: crate::cold::Cold::NONE,
         transition: None,
@@ -210,6 +221,11 @@ impl crate::cold::Empty for NodeRare {
         help_anchor: None,
         data: Vec::new(),
         retained_layer: None,
+        memo: None,
+        ime_purpose: crate::ImePurpose::Normal,
+        motion_overflow: None,
+        hover_within_overflow: None,
+        inset_overflow: None,
         scroll_chrome: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
@@ -301,7 +317,8 @@ impl NodeRare {
             .saturating_add(self.help_cut_target.as_ref().map_or(0, String::capacity))
             .saturating_add(self.help_anchor.as_ref().map_or(0, String::capacity))
             .saturating_add(vec_cap_bytes(&self.data))
-            .saturating_add(opt_box_bytes(&self.retained_layer));
+            .saturating_add(opt_box_bytes(&self.retained_layer))
+            .saturating_add(opt_box_bytes(&self.hover_within_overflow));
         if let Some(lp) = self.live_placeholder.as_deref() {
             bytes = bytes
                 .saturating_add(size_of_val(lp))

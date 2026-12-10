@@ -114,8 +114,9 @@ impl RuntimeCore {
                         || n.elided.is_some()
                         || n.text().is_some_and(|t| t.truncate || t.truncate_fade);
                     if self_clips {
-                        let cw = pw - n.inset[0] - n.inset[2];
-                        let ch = ph - n.inset[1] - n.inset[3];
+                        let ins = self.tree.tables.node_inset(n);
+                        let cw = pw - ins[0] - ins[2];
+                        let ch = ph - ins[1] - ins[3];
                         if cw <= 0.0 || ch <= 0.0 {
                             return true;
                         }

@@ -267,6 +267,7 @@ fn collapse_container(
 #[allow(clippy::too_many_arguments)]
 fn plan_hold_layout_collapses(
     node_index: &NodeIndex,
+    tables: &types::NodeTables,
     scene: &Scene,
     taffy: &LayoutEngine,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
@@ -411,7 +412,7 @@ fn plan_hold_layout_collapses(
                 LayoutAnim::new(anim)
             } else {
                 let anim_l = tx.motion.map_or_else(
-                    || sib.map_or(old.motion, |s| s.motion).into(),
+                    || tables.node_motion(sib.unwrap_or(old)).into(),
                     MotionSource::anim,
                 );
                 let mut la = LayoutAnim::new(anim_l);
@@ -593,6 +594,7 @@ fn finish_exit_slots(node_index: &NodeIndex, exit_slots: &mut HashMap<NodeId, No
 pub(super) fn retire_removed_nodes(
     node_index: &mut NodeIndex,
     exit_slots: &mut HashMap<NodeId, NodeId>,
+    tables: &types::NodeTables,
     scene: &mut Scene,
     taffy: &LayoutEngine,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
@@ -620,7 +622,7 @@ pub(super) fn retire_removed_nodes(
         node_index, scene, nodes, old_nodes, old_ids, old_present_len, present_len, has_sticky, !exit_slots.is_empty(),
     );
     let collapses = plan_hold_layout_collapses(
-        node_index, scene, taffy, virtuals, flying, reduced_motion,
+        node_index, tables, scene, taffy, virtuals, flying, reduced_motion,
         nodes, old_nodes, old_ids, old_present_len, present_len, tx, instant, drew_nothing, exit_parents,
     );
     let declared_cut_old = if landed.is_some() {
@@ -744,7 +746,8 @@ pub(super) fn retire_removed_nodes(
                     let spec = &mut tn.spec;
                     spec.replace_content(input.edit.display().0);
                     if input.edit.is_hidden_multiline() { spec.wrap = false; }
-                    let w = (old.local.w - old.inset[0] - old.inset[2]).max(0.0);
+                    let old_ins = tables.node_inset(&old);
+                    let w = (old.local.w - old_ins[0] - old_ins[2]).max(0.0);
                     let wrap = spec.wrap.then_some(w * scale);
                     tn.layout = Some(TextLayout::Single(text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))));
                     cold.elided = None;
@@ -757,7 +760,8 @@ pub(super) fn retire_removed_nodes(
         {
             let spec = &mut tn.spec;
             spec.conceal();
-            let w = (old.local.w - old.inset[0] - old.inset[2]).max(0.0);
+            let old_ins = tables.node_inset(&old);
+            let w = (old.local.w - old_ins[0] - old_ins[2]).max(0.0);
             let wrap = spec.wrap.then_some(w * scale);
             let mut layout = text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec));
             let mut elided = None;
@@ -771,7 +775,7 @@ pub(super) fn retire_removed_nodes(
             old.set_elided(elided);
         }
         // A resize that laid the tree out again took the text layouts before the view ran.
-        if old.text_layout().is_none() { relayout::lay_out_text_in_place(text, &mut old, scale); }
+        if old.text_layout().is_none() { relayout::lay_out_text_in_place(text, &mut old, tables, scale); }
         if let Some(collapsed_local) = collapse {
             old.local = collapsed_local;
             old.set_collapsing(true);

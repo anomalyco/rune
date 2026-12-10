@@ -391,7 +391,7 @@ pub(super) fn node_text_origin(view: SemanticView<'_>, i: usize, spec: &TextSpec
     let s = view.scale();
     let z = view.drawn_scale().get(i).copied().unwrap_or(1.0).max(1e-4);
     let r = view.drawn()[i];
-    let [mut x, y] = text_origin(n, spec, layout, [r[0], r[1], r[0] + r[2], r[1] + r[3]], s, z);
+    let [mut x, y] = text_origin(view.node_inset(n), spec, layout, [r[0], r[1], r[0] + r[2], r[1] + r[3]], s, z);
     if n.input.as_deref().is_some_and(|inp| inp.single_line) {
         x -= view.input_scroll(&n.path).unwrap_or(0.0) * z;
     }
@@ -409,7 +409,7 @@ pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a
         let r = view.drawn()[i];
         let z = view.drawn_scale().get(i).copied().unwrap_or(1.0).max(1e-4);
         let tf = crate::runtime::selection::positioned::PositionedTransform::from_window_box(
-            n,
+            view.node_inset(n),
             pt,
             [r[0], r[1], r[0] + r[2], r[1] + r[3]],
             z,

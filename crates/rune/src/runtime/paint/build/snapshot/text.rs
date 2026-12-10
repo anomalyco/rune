@@ -391,7 +391,7 @@ impl RuntimeCore {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
             let flow = laid.view();
-            let ins = n.inset.map(|v| v * zk * s);
+            let ins = self.tree.tables.node_inset(n).map(|v| v * zk * s);
             let zr = if cover.is_none()
                 && n.input.is_none()
                 && ((sc - 1.0).abs() <= 1e-5 || moving_to_one)

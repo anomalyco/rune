@@ -213,7 +213,7 @@ pub(in crate::runtime) fn has_frozen_live_node(frozen: &FrozenMap, node: &Node) 
         || !node.freeze_while_selected()
         || node.in_secure()
         || node.is_secure()
-        || node.selection_off
+        || node.selection_off()
         || node.inert
         || node.input.is_some()
     {
@@ -232,7 +232,7 @@ pub(in crate::runtime) fn suppress_frozen_live_node(frozen: &FrozenMap, node: &N
         || !node.freeze_while_selected()
         || node.in_secure()
         || node.is_secure()
-        || node.selection_off
+        || node.selection_off()
         || node.inert
         || node.input.is_some()
     {
@@ -354,7 +354,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         n.freeze_while_selected()
             && !self.in_secure_subtree(i)
-            && !n.selection_off
+            && !n.selection_off()
             && !n.inert
             && n.input.is_none()
             && !self.subtree_exiting(i)

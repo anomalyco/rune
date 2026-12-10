@@ -9,6 +9,10 @@ use crate::runtime::types::NodeRare;
 fn needs_node_rare_meta(meta: &ColdMeta) -> bool {
     meta.custom_role.is_some()
         || meta.trace_namespace.is_some()
+        || meta.memo.is_some()
+        || meta.ime_purpose != crate::ImePurpose::Normal
+        || meta.motion_overflow.is_some()
+        || meta.hover_within_overflow.is_some()
         || meta.pixel_aspect.is_some()
         || meta.aspect_fit.is_some()
         || meta.input.is_some()
@@ -17,7 +21,7 @@ fn needs_node_rare_meta(meta: &ColdMeta) -> bool {
 
 #[inline]
 fn needs_node_cold_core(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
-    meta.memo.is_some()
+    meta.key.is_some()
         || !meta.focus.is_empty()
         || meta.static_scale.to_bits() != 1.0f32.to_bits()
         || meta.time_scale.to_bits() != 1.0f32.to_bits()
@@ -122,6 +126,11 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             help_anchor: None,
             data: Vec::new(),
             retained_layer: None,
+            memo: meta.memo,
+            ime_purpose: meta.ime_purpose,
+            motion_overflow: meta.motion_overflow,
+            hover_within_overflow: meta.hover_within_overflow,
+            inset_overflow: None,
             scroll_chrome: meta.scroll_chrome,
             #[cfg(debug_assertions)]
             scroll_source: None,
@@ -131,10 +140,10 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
     };
     NodeCold {
         rare,
+        key: meta.key,
         elided: None,
         label: None,
         a11y: crate::el::A11y::EMPTY,
-        memo: meta.memo,
         help: None,
         focus: meta.focus,
         transition: None,
@@ -219,6 +228,11 @@ macro_rules! node_cold_from {
                 help_anchor: take_field!($mode, $c.help_anchor),
                 data: take_field!($mode, $c.data),
                 retained_layer: take_field!($mode, $c.retained_layer),
+                memo: $m.memo,
+                ime_purpose: $m.ime_purpose,
+                motion_overflow: $m.motion_overflow,
+                hover_within_overflow: $m.hover_within_overflow,
+                inset_overflow: None,
                 scroll_chrome: $m.scroll_chrome,
                 #[cfg(debug_assertions)]
                 scroll_source: $c.scroll_source,
@@ -228,10 +242,10 @@ macro_rules! node_cold_from {
         };
         NodeCold {
             rare,
+            key: $m.key,
             elided: None,
             label: take_field!($mode, $c.label),
             a11y: take_field!($mode, $c.a11y),
-            memo: $m.memo,
             help: take_help!($mode, $c.help),
             focus: $m.focus,
             transition: take_field!($mode, $c.transition),

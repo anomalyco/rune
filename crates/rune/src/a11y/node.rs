@@ -150,7 +150,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
         }
     }
     rels.active_descendant(view, i).map(|j| nodes[j].id.0).hash(&mut h);
-    n.text_cut(view.scale()).hash(&mut h);
+    n.text_cut(view.node_tables(), view.scale()).hash(&mut h);
     let secure = n.is_secure();
     let long_field = text::uses_long_field(view, i);
     (secure, long_field).hash(&mut h);
@@ -164,7 +164,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
                 (
                     pt.id(),
                     pt.view_box_size().map(|[w, h]| [w.to_bits(), h.to_bits()]),
-                    n.inset.map(f32::to_bits),
+                    view.node_inset(n).map(f32::to_bits),
                 ).hash(&mut h);
             } else {
                 match long_key {
@@ -242,7 +242,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
     // Selection scope and group host: `Node::selection_group` is private to `runtime`, so hash
     // the host flag it decides (`is_caret_browsing_node`, the one thing in this print the flag
     // changes) alongside the scope that turns it off.
-    (n.selection_off, view.is_caret_browsing_node(n)).hash(&mut h);
+    (n.selection_off(), view.is_caret_browsing_node(n)).hash(&mut h);
     if n.input.is_none() && view.is_caret_browsing_node(n) {
         text::caret_selection(view, i)
             .map(|s| (s.anchor.node.0, s.anchor.character_index, s.focus.node.0, s.focus.character_index))

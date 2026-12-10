@@ -312,10 +312,11 @@ pub(super) fn margin_and_flex(
     style: &rune_taffy::CompactStyle,
     node: &Node,
     parent: Option<&Node>,
+    tables: &types::NodeTables,
     viewport_w: f32,
 ) -> ([f32; 4], Option<FlexInfo>) {
     let margin_basis = parent
-        .map_or(viewport_w, |p| p.local.w - p.inset[0] - p.inset[2])
+        .map_or(viewport_w, |p| { let pins = tables.node_inset(p); p.local.w - pins[0] - pins[2] })
         .max(0.0);
     let m = CoreStyle::margin(style);
     let mut margin = [
@@ -329,8 +330,9 @@ pub(super) fn margin_and_flex(
     }
     let layout = (style.display() == Display::Flex).then(|| {
         let g = style.gap();
-        let inner_w = (node.local.w - node.inset[0] - node.inset[2]).max(0.0);
-        let inner_h = (node.local.h - node.inset[1] - node.inset[3]).max(0.0);
+        let nins = tables.node_inset(node);
+        let inner_w = (node.local.w - nins[0] - nins[2]).max(0.0);
+        let inner_h = (node.local.h - nins[1] - nins[3]).max(0.0);
         FlexInfo {
             direction: style.flex_direction().into(),
             wrap: style.flex_wrap().into(),
@@ -353,7 +355,7 @@ pub(super) fn innermost_memo(nodes: &[Node], i: usize) -> Option<(String, u64)> 
     let mut cur = i;
     let mut steps = 0usize;
     loop {
-        if let Some((id, version)) = nodes[cur].cold.get().and_then(|c| c.memo.as_ref()) {
+        if let Some((id, version)) = nodes[cur].cold.get().and_then(|c| c.rare.get()).and_then(|r| r.memo.as_ref()) {
             return Some((id.to_string(), *version));
         }
         steps += 1;

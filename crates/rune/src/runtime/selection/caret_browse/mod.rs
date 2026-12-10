@@ -67,7 +67,7 @@ impl RuntimeCore {
     pub(crate) fn is_caret_browsing_node(&self, n: &Node) -> bool {
         !n.focus.opt_out
             && n.focus.caret_browsing
-            && !n.selection_off
+            && !n.selection_off()
             && n.input.is_none()
             && (n.selection_group() || n.text().is_some_and(|t| t.selectable && !t.redacted))
     }
@@ -305,14 +305,15 @@ impl RuntimeCore {
     ) -> Option<[f32; 4]> {
         let n = &nodes[i];
         let spec = n.text()?;
-        let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
+        let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
         let y = t[1] + self.stack_row_dy(nodes, i);
         let style = spec.cold.caret_style;
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
         let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
+        let ins = self.tree.tables.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let rect = [t[0], y, t[2], y + (t[3] - t[1])];
-            let tf = super::super::positioned::PositionedTransform::from_window_box(n, pt, rect, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(ins, pt, rect, 1.0);
             let c = pt.caret(byte)?;
             let lx = if half > 0.0 { (c[0] * tf.sx - half).max(0.0) } else { c[0] * tf.sx };
             return Some([tf.ox + lx, tf.oy + c[1] * tf.sy, width_pt, (c[3] * tf.sy).max(1.0)]);
@@ -320,8 +321,8 @@ impl RuntimeCore {
         let laid = n.text_layout()?;
         let flow = laid.view();
         let s = self.env.scale;
-        let (x0, x1) = (t[0] + n.inset[0], t[2] - n.inset[2]);
-        let (y0, y1) = (y + n.inset[1], y + (t[3] - t[1]) - n.inset[3]);
+        let (x0, x1) = (t[0] + ins[0], t[2] - ins[2]);
+        let (y0, y1) = (y + ins[1], y + (t[3] - t[1]) - ins[3]);
         let ox = text_x(spec, x0, x1, text_width(flow.full_width()) / s, flow.flow());
         let oy = text_y(spec, y0, y1, text_height(spec, flow, s) / s);
         let drawn_byte = n.elided.map_or(byte, |e| e.range(byte, byte).0);
@@ -337,8 +338,9 @@ impl RuntimeCore {
         let (spec, laid) = (n.text()?, n.text_layout()?);
         let flow = laid.view();
         let s = self.env.scale;
-        let (x0, x1) = (n.target[0] + n.inset[0], n.target[2] - n.inset[2]);
-        let (y0, y1) = (n.target[1] + n.inset[1], n.target[3] - n.inset[3]);
+        let ins = self.tree.tables.node_inset(n);
+        let (x0, x1) = (n.target[0] + ins[0], n.target[2] - ins[2]);
+        let (y0, y1) = (n.target[1] + ins[1], n.target[3] - ins[3]);
         let ox = text_x(spec, x0, x1, text_width(flow.full_width()) / s, flow.flow());
         let oy = text_y(spec, y0, y1, text_height(spec, flow, s) / s);
         Some([ox, oy])
@@ -349,7 +351,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let spec = n.text()?;
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(n, pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, n.target, 1.0);
             let c = pt.caret(byte)?;
             let h = (c[3] * tf.sy).max(1.0);
             return Some([tf.ox + c[0] * tf.sx, tf.oy + (c[1] + c[3] * 0.5) * tf.sy, h]);
@@ -369,7 +371,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let Some(spec) = n.text() else { return (0, parley::Affinity::Downstream) };
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(n, pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, n.target, 1.0);
             let Some([sx, sy]) = tf.to_source(x, y) else { return (0, parley::Affinity::Downstream) };
             return (pt.hit(sx, sy).0, parley::Affinity::Downstream);
         }
@@ -386,7 +388,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let Some(spec) = n.text() else { return (0, parley::Affinity::Downstream) };
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(n, pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, n.target, 1.0);
             let sx = if tf.sx > 1e-6 { (x - tf.ox) / tf.sx } else { 0.0 };
             return (pt.edge_line_hit(sx, first), parley::Affinity::Downstream);
         }

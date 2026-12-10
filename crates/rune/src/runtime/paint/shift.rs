@@ -187,7 +187,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         let flow = laid.view();
         let full_w = flow.full_width();
         let full_h = text_height(spec, flow, s);
-        let er = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, info.r, 1.0, s);
+        let er = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, rt.tree.tables.node_inset(n), info.r, 1.0, s);
         let tb = [
             er[0].min(info.r[2] - full_w) - pad,
             info.r[1].min(info.r[3] - full_h) - pad,

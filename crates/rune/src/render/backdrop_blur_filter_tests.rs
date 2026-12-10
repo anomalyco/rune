@@ -58,7 +58,7 @@ fn render_gpu_rt<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, w: u32, h: u32, cle
 #[test]
 fn core_type_sizes_remain_within_budget() {
     assert_eq!(size_of::<El>(), 192, "El must remain strictly 192 bytes");
-    assert_eq!(size_of::<Node>(), 192, "Node must remain strictly 192 bytes");
+    assert_eq!(size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
     assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", size_of::<Tx>());
 }
 

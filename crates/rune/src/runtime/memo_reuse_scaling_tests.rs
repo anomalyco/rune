@@ -29,16 +29,12 @@ fn stub_node(id: u64) -> Node {
     Node {
         id: NodeId(id),
         path: types::NodePath::empty(),
-        key: None,
         text_node: None,
         handlers: Default::default(),
         cold: Default::default(),
         vis: Visual::default(),
-        hover_within: None,
         target: [0.0; 4],
         local: MRect::ZERO,
-        inset: [0.0; 4],
-        motion: crate::tok::motion::DEFAULT,
         taffy: SlotId(0),
         epoch: 0,
         flags,
@@ -47,8 +43,10 @@ fn stub_node(id: u64) -> Node {
         vis_flags: crate::el::VisualFlags::default(),
         hidden: false,
         inert: false,
-        selection_off: false,
         flow: crate::el::Flow::Ltr,
+        hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
+        motion_idx: types::NodeTables::DEFAULT_MOTION,
+        inset_idx: types::NodeTables::ZERO_INSET,
     }
 }
 

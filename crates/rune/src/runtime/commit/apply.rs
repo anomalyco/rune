@@ -250,11 +250,12 @@ impl RuntimeCore {
             }
             let is_virtual = has_virtuals && self.commit.virtuals.contains_key(nodes[i].path.as_str());
             let parent_id = nodes[i].parent().map(|p| nodes[p].id);
+            let node_motion = self.tree.tables.node_motion(&nodes[i]);
             let (spring_l, anim_l) = tx.motion.map_or_else(
-                || { let spring = nodes[i].motion; (spring, spring.into()) },
+                || (node_motion, node_motion.into()),
                 |m| (m.spring(), m.anim()),
             );
-            let spring_c = tx.color_motion.unwrap_or(nodes[i].motion);
+            let spring_c = tx.color_motion.unwrap_or(node_motion);
             // Text leads its background so theme crossfades never dip through zero contrast; a
             // colour change asked to land at once lands at once on text too.
             let spring_tc = if spring_c == Spring::NONE { spring_c } else { Spring::new((spring_c.duration * 0.5).max(0.1), spring_c.bounce) };
@@ -701,7 +702,7 @@ impl RuntimeCore {
         } else {
             let mut pruned = apply_scratch::take_cleared(&mut scratch.pruned);
             exits::retire_removed_nodes(
-                &mut self.tree.node_index, &mut self.tree.exit_slots, &mut self.scene, &taffy, &self.commit.virtuals, &self.motion.flying,
+                &mut self.tree.node_index, &mut self.tree.exit_slots, &self.tree.tables, &mut self.scene, &taffy, &self.commit.virtuals, &self.motion.flying,
                 &mut self.text, self.env.scale, self.reduced_motion, self.tree.has_sticky || next_summary.flags.has_sticky() || self.scroll.holding(),
                 &mut nodes, &mut old_nodes, old_present_len, present_len, tx, instant, &drew_nothing, &exit_parents, &mut scratch, &mut pruned,
                 tracing.then_some(&mut self.motion.landed),

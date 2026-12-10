@@ -520,7 +520,8 @@ fn same_node_rare(
         matched, matched_motion, above, above_boundary, portal, span_y_of, resolved_anchor,
         scroll_edges, wheel_scrolls, stick_bottom_stop, scroll_snap, sticky, growth, glide,
         pixel_aspect, aspect_fit, material, native_view, help_icons, help_cut_target,
-        help_cut_rest, help_delay, help_anchor, data, retained_layer, scroll_chrome,
+        help_cut_rest, help_delay, help_anchor, data, retained_layer, memo: _, ime_purpose,
+        motion_overflow: _, hover_within_overflow: _, inset_overflow: _, scroll_chrome,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
@@ -576,6 +577,7 @@ fn same_node_rare(
             (None, None) => true,
             _ => false,
         }
+        && a.ime_purpose == *ime_purpose
         && opt_rc_addr_eq(&a.scroll_chrome, scroll_chrome)
 }
 
@@ -586,10 +588,11 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         });
     }
     let NodeCold {
-        rare, elided, label, a11y, memo: _, help, focus, transition, static_scale, time_scale,
+        rare, key, elided, label, a11y, help, focus, transition, static_scale, time_scale,
         scroll, scroll_axes, help_cut, help_open, help_side, trailing_space_on_double_click,
     } = &**b;
-    a.elided == *elided
+    a.key == *key
+        && a.elided == *elided
         && a.static_scale.to_bits() == static_scale.to_bits()
         && a.time_scale.to_bits() == time_scale.to_bits()
         && same_focus(&a.focus, focus)
@@ -613,9 +616,10 @@ fn same_node(
     text: &TextSystem,
 ) -> bool {
     let Node {
-        id, path: _, key, text_node,
-        handlers, cold, vis, hover_within, target: _, local, inset, motion,
-        taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags, hidden, inert, selection_off, flow,
+        id, path: _, text_node,
+        handlers, cold, vis, target: _, local,
+        taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags, hidden, inert, flow,
+        hover_within_idx: _, motion_idx: _, inset_idx: _,
     } = new;
 
     // Moved stubs and text inputs never count as unchanged.
@@ -630,24 +634,14 @@ fn same_node(
         || old.vis_flags != *vis_flags
         || old.hidden != *hidden
         || old.inert != *inert
-        || old.selection_off != *selection_off
         || old.flow != *flow
         || old.local.w.to_bits() != local.w.to_bits()
         || old.local.h.to_bits() != local.h.to_bits()
-        || old.inset.map(f32::to_bits) != inset.map(f32::to_bits)
+        || !old.same_inset_bits(new)
         || old.text_epoch() != text_node.as_deref().map_or(0, |t| t.epoch)
-        || old.motion != *motion
-        || old.key != *key
+        || !old.same_motion(new)
+        || !old.same_hover_within(new)
     {
-        return false;
-    }
-
-    let same_hover_within = match (&old.hover_within, hover_within) {
-        (None, None) => true,
-        (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
-        _ => false,
-    };
-    if !same_hover_within {
         return false;
     }
 

@@ -394,7 +394,7 @@ impl RuntimeCore {
                 inherit_fade(&mut fade, &mut fade_origin, clip, [r[0] + ins[0], r[1] + ins[1], r[2] - ins[2], r[3] - ins[3]], fea);
             }
             let m = filter_margin + 2.0;
-            let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, screen_r, sc, s) };
+            let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s) };
             let visible = match node_turn {
                 None => {
                     clip[2] > clip[0]
@@ -456,7 +456,7 @@ impl RuntimeCore {
                 n.input
                     .as_ref()
                     .filter(|inp| inp.edit.focused && self.can_focus(i) && !self.node_disabled(i))
-                    .and_then(|_| input_caret(n, r, sc, s, false, &mut self.edit.input_scroll).map(|(c, _)| c))
+                    .and_then(|_| input_caret(n, self.tree.tables.node_inset(n), r, sc, s, false, &mut self.edit.input_scroll).map(|(c, _)| c))
             } else {
                 None
             };
