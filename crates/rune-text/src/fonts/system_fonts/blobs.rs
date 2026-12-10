@@ -4,7 +4,7 @@
 //! file I/O.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(not(target_arch = "wasm32"))]
 use parley::fontique::{Blob, SourceCache, SourceId, SourceInfo, SourceKind};
+#[cfg(not(target_arch = "wasm32"))]
+use rustc_hash::FxHashMap;
 
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BLOB_ENTRIES: usize = 256;
@@ -24,7 +26,7 @@ const IDLE_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct BlobCache {
-    map: HashMap<PathBuf, Option<Blob<u8>>>,
+    map: FxHashMap<PathBuf, Option<Blob<u8>>>,
     order: VecDeque<PathBuf>,
     bytes: usize,
     max_entries: usize,
@@ -36,7 +38,7 @@ struct BlobCache {
 impl BlobCache {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: FxHashMap::default(),
             order: VecDeque::new(),
             bytes: 0,
             max_entries,

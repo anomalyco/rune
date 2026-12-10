@@ -2,19 +2,19 @@
 //! and registered at most once — either per-`TextSystem` (`new`) or across all multi-window
 //! `TextSystem`s sharing the default font collection (`new_shared`).
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use parley::fontique::{Blob, Collection, FamilyId};
+use rustc_hash::FxHashMap;
 
 use super::{blobs, register_blob, system_fonts_enabled};
 use crate::fonts::aliases::FamilyAliases;
 
 struct SharedLoadedTable {
-    files: HashMap<PathBuf, Vec<FamilyId>>,
+    files: FxHashMap<PathBuf, Vec<FamilyId>>,
     gauge: procwatch::Lease,
 }
 
@@ -27,7 +27,7 @@ impl SharedLoadedTable {
     }
 }
 
-fn loaded_map_heap_bytes(map: &HashMap<PathBuf, Vec<FamilyId>>) -> usize {
+fn loaded_map_heap_bytes(map: &FxHashMap<PathBuf, Vec<FamilyId>>) -> usize {
     let buckets = map.capacity() * (std::mem::size_of::<(PathBuf, Vec<FamilyId>)>() + 1);
     let inner: usize = map
         .iter()
@@ -50,7 +50,7 @@ pub(crate) struct LoadedFiles {
 
 #[derive(Clone)]
 enum LoadedFilesInner {
-    Private(HashMap<PathBuf, Vec<FamilyId>>),
+    Private(FxHashMap<PathBuf, Vec<FamilyId>>),
     Shared(Arc<SharedLoadedFiles>),
 }
 
@@ -63,7 +63,7 @@ impl Default for LoadedFiles {
 impl LoadedFiles {
     /// An isolated per-`TextSystem` file map (for custom fonts, `TextSystem::empty()`, and tests).
     pub(crate) fn new() -> Self {
-        Self { inner: LoadedFilesInner::Private(HashMap::new()) }
+        Self { inner: LoadedFilesInner::Private(FxHashMap::default()) }
     }
 
     /// A process-wide shared file map backed by an `Arc<Mutex<...>>` so multi-window `TextSystem`s
@@ -73,7 +73,7 @@ impl LoadedFiles {
             inner: LoadedFilesInner::Shared(Arc::new(SharedLoadedFiles {
                 count: AtomicUsize::new(0),
                 table: Mutex::new(SharedLoadedTable {
-                    files: HashMap::new(),
+                    files: FxHashMap::default(),
                     gauge: procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE),
                 }),
             })),

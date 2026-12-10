@@ -6,10 +6,11 @@
 //! When the first subscriber registers, the platform backend starts lazily; when the last
 //! [`ClipboardSubscription`] drops, it stops cleanly.
 
-use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+use rustc_hash::FxHashMap;
 
 use super::lock;
 
@@ -233,7 +234,7 @@ impl Drop for LinuxRevisionGuard {
 )]
 #[derive(Debug, Default)]
 pub(crate) struct SelectionTracker {
-    seats: HashMap<u32, bool>,
+    seats: FxHashMap<u32, bool>,
 }
 
 #[cfg_attr(

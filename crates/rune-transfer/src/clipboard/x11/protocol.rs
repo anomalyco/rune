@@ -2,10 +2,10 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
+use rustc_hash::FxHashMap;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::xproto::{
@@ -67,7 +67,7 @@ pub(super) struct X11State {
     chunk_size: usize,
     atom_cache: AtomCache,
     owned: Option<OwnedOffer>,
-    incrs: HashMap<(u32, u32), ActiveIncr>,
+    incrs: FxHashMap<(u32, u32), ActiveIncr>,
 }
 
 impl X11State {
@@ -131,7 +131,7 @@ impl X11State {
             chunk_size,
             atom_cache,
             owned: None,
-            incrs: HashMap::new(),
+            incrs: FxHashMap::default(),
         })
     }
 

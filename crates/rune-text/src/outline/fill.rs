@@ -2,6 +2,8 @@
 
 use std::cell::RefCell;
 
+use rustc_hash::FxHashMap;
+
 use super::cover::{hint_y, integrate_x, moved, y_lanes_on};
 use super::lanes::{F4, Lanes};
 use super::store::OutlineStore;
@@ -38,7 +40,7 @@ pub(crate) fn fill_mask(store: &OutlineStore, fill: &Fill, at: [u32; 2], w: u32,
 #[doc(hidden)]
 pub fn share_rows(fills: &[QueuedFill]) -> Vec<Vec<u32>> {
     let mut groups: Vec<Vec<u32>> = Vec::new();
-    let mut index: std::collections::HashMap<[u32; 7], usize> = std::collections::HashMap::with_capacity(fills.len());
+    let mut index: FxHashMap<[u32; 7], usize> = FxHashMap::with_capacity_and_hasher(fills.len(), Default::default());
     for (i, q) in fills.iter().enumerate() {
         let f = &q.fill;
         let key = [f.record, f.hint, f.scale.to_bits(), f.radius.to_bits(), f.coverage, q.rect[3], f.pen[1].to_bits()];
