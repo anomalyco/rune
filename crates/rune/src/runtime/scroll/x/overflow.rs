@@ -1,0 +1,255 @@
+//! Horizontal viewport overflow measurement, per-frame x-axis stepping, and `Tx::scroll_into_view`
+//! horizontal reveal.
+use super::*;
+
+impl requests::ScrollTables {
+    /// Steps viewport `id`'s horizontal limit and momentum once `overflow` is known.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::scroll) fn step_x_state(
+        &mut self,
+        id: NodeId,
+        overflow: f64,
+        dt: f32,
+        catch_up: bool,
+        scale: f64,
+        land_wheel: bool,
+        now: f64,
+        track_hand: bool,
+    ) -> bool {
+        let Some(st) = self.scrolls.get_mut(&id) else {
+            return false;
+        };
+        st.x.max = overflow.max(0.0);
+        let (was_wheel, before) = (matches!(st.x.motion, XMotion::Wheel(_)), st.x.offset);
+        let hand = track_hand
+            && (was_wheel
+                || matches!(st.x.motion, XMotion::Momentum(_))
+                || (matches!(st.x.motion, XMotion::Glide { snap: true, .. }) && st.hand_at(now)));
+        let frame = mode::XFrame {
+            spring: st.spring,
+            dt,
+            catch_up,
+            scale,
+            land_wheel,
+        };
+        let max = st.x.max;
+        let stepped = st.x.motion.step(&mut st.x.offset, max, frame);
+        if stepped.by_hand {
+            st.moved();
+        }
+        if let Some(source) = stepped.source {
+            st.note_source(source);
+        }
+        let moving = stepped.moving;
+        let clamped = st.x.offset.clamp(0.0, st.x.max);
+        if (clamped - st.x.offset).abs() > 1e-6 {
+            st.x.offset = clamped;
+            st.note_source(crate::ScrollSource::Programmatic);
+        }
+        if hand && dt > 0.0 && ((st.x.offset - before).abs() > 1e-6 || (was_wheel && moving)) {
+            st.hand_moved(now);
+        }
+        moving
+    }
+}
+
+impl RuntimeCore {
+    /// How far horizontal viewport `i`'s content reaches past its end edge (its right, or its
+    /// left right to left), negative while it fits.
+    fn scroll_overflow_x(&self, i: usize) -> f64 {
+        let view = self.tree.nodes[i].target;
+        let flow = self.tree.nodes[i].flow;
+        let s = self.env.scale;
+        let mut content_w = self
+            .scroll_children(i)
+            .map(|c| {
+                let r = self.tree.nodes[c].target;
+                f64::from(match flow {
+                    crate::el::Flow::Ltr => r[2] - view[0],
+                    crate::el::Flow::Rtl => view[2] - r[0],
+                })
+            })
+            .reduce(f64::max)
+            .unwrap_or(0.0);
+        // Per-line `LineLayout { nowrap: true }` can overflow a fixed-width wrapped text leaf.
+        let mut skip_under: Option<usize> = None;
+        for j in i + 1..self.tree.nodes.len() {
+            let n = &self.tree.nodes[j];
+            if n.parent() < Some(i) {
+                break;
+            }
+            if let Some(su) = skip_under {
+                if std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
+                    .any(|p| p == su)
+                {
+                    continue;
+                }
+                skip_under = None;
+            }
+            if self.is_exiting(n.id) || !self.scene.contains(n.id) {
+                skip_under = Some(j);
+                continue;
+            }
+            if let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout())
+                && spec.cold.has_nowrap_line_layout()
+            {
+                let inner_w = (n.target[2] - n.target[0] - n.inset[0] - n.inset[2]).max(0.0);
+                let full_w = laid.view().full_width() / s;
+                let caret_pad = if n.input.is_some() { 2.0 } else { 0.0 };
+                match flow {
+                    crate::el::Flow::Ltr if full_w > inner_w + 0.5 => {
+                        let right =
+                            n.target[0] + n.inset[0] + full_w.ceil() + n.inset[2].max(caret_pad);
+                        content_w = content_w.max(f64::from(right - view[0]));
+                    }
+                    crate::el::Flow::Rtl => {
+                        if let Some((lo, _)) = laid.view().extent() {
+                            let lo_pt = lo / s;
+                            if lo_pt < -0.5 {
+                                let left = n.target[0] + n.inset[0] + lo_pt.floor()
+                                    - n.inset[0].max(caret_pad);
+                                content_w = content_w.max(f64::from(view[2] - left));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if (n.vis.clip.is_some() && n.vis.clip_axes.x())
+                || (n.scroll.is_some() && n.scroll_axes.x())
+            {
+                skip_under = Some(j);
+            }
+        }
+        content_w - f64::from(view[2] - view[0])
+    }
+
+    /// Steps viewport `i`'s horizontal limit and momentum, as `step_scroll` does the vertical.
+    pub(in crate::runtime) fn step_scroll_x(&mut self, i: usize, dt: f32, catch_up: bool) -> bool {
+        let id = self.tree.nodes[i].id;
+        let overflow = self.scroll_overflow_x(i);
+        if let Some(active) = self.step_touch_scroll(id, overflow, dt, true) {
+            return active;
+        }
+        let scale = f64::from(self.env.scale * self.zoom());
+        let land_wheel = !self.wheel_glides();
+        let track_hand = self.tracks_hand_scroll_hover();
+        self.scroll.step_x_state(
+            id, overflow, dt, catch_up, scale, land_wheel, self.clock, track_hand,
+        )
+    }
+
+    /// `Tx::scroll_into_view` on x: scrolls the nearest horizontal viewport around row `key`
+    /// (within `scope`, when given) just far enough to show it, leaving its `El::scroll_margin`.
+    pub(in crate::runtime) fn reveal_row_x(
+        &mut self,
+        app: &mut dyn AppDriver,
+        scope: Option<&str>,
+        key: &str,
+        highlight: Option<&str>,
+        instant: bool,
+    ) {
+        for pass in 0..4 {
+            let mut estimated = false;
+            let geometry = self
+                .resolve_reveal_target(scope, key, highlight)
+                .map(|(i, [x0, _, x1, _], _)| (i, x0, (x1 - x0).max(0.0)))
+                .and_then(|(i, target_x, target_w)| {
+                    let v = std::iter::successors(self.tree.nodes[i].parent(), |&p| {
+                        self.tree.nodes[p].parent()
+                    })
+                    .take_while(|&p| in_scope(&self.tree.nodes[p].path, scope))
+                    .find(|&p| {
+                        self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.x()
+                    })?;
+                    let view = &self.tree.nodes[v];
+                    let start = match view.flow {
+                        crate::el::Flow::Ltr => target_x - view.target[0],
+                        crate::el::Flow::Rtl => view.target[2] - (target_x + target_w),
+                    };
+                    Some((
+                        v,
+                        f64::from(start),
+                        f64::from(target_w),
+                        f64::from(view.local.w),
+                    ))
+                })
+                .or_else(|| {
+                    let (list, index) = self.resolve_virtual_row(scope, key)?;
+                    if !list.horizontal {
+                        return None;
+                    }
+                    let id = *self.tree.path_ids.get(list.scroll_path.as_str())?;
+                    let v = *self.tree.node_index.get(&id)?;
+                    estimated = true;
+                    let left =
+                        f64::from(list.top) + f64::from(list.pad_left) + list.item_offset(index);
+                    let width = f64::from(list.item_extent(index));
+                    Some((v, left, width, f64::from(list.viewport)))
+                });
+            let Some((v, left, width, viewport)) = geometry else {
+                return;
+            };
+            if self.tree.nodes[v].hidden {
+                return;
+            }
+            let (margin, id) = (
+                f64::from(self.tree.nodes[v].scroll_edges.margin),
+                self.tree.nodes[v].id,
+            );
+            let max = self.scroll_overflow_x(v).max(0.0);
+            let cur = {
+                let Some(st) = self.scroll.scrolls.get_mut(&id) else {
+                    return;
+                };
+                st.x.max = max;
+                st.x.offset
+            };
+            let raw_offset =
+                scroll_edge::reveal(cur, left, width, viewport, margin).clamp(0.0, max);
+            let offset = if estimated {
+                if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                    st.snap.clear_axis(true);
+                }
+                raw_offset
+            } else if pass > 0 || (raw_offset - cur).abs() > 1e-6 {
+                let eff_margin = margin.min(((viewport - width) / 2.0).max(0.0));
+                let vis_lo = left + width + eff_margin - viewport;
+                let vis_hi = left - eff_margin;
+                self.snap_reveal_target(v, true, raw_offset, (vis_lo, vis_hi), max)
+            } else {
+                cur
+            };
+            if (offset - cur).abs() < 1e-6 && pass > 0 {
+                return;
+            }
+            if let Some(st) = self.scroll.scrolls.get_mut(&id)
+                && offset != st.x.offset
+            {
+                st.x.offset = offset;
+                st.x.motion = XMotion::Rest;
+                st.moved();
+                st.note_source(crate::ScrollSource::Programmatic);
+            }
+            let window = if pass == 0 {
+                self.virtual_window_changed()
+            } else {
+                self.virtual_viewport_uncovered()
+            };
+            if !window {
+                return;
+            }
+            self.commit_virtual_scroll(
+                app,
+                &Tx {
+                    commit: if instant {
+                        Commit::Instant
+                    } else {
+                        Commit::Animate
+                    },
+                    ..Tx::default()
+                },
+            );
+        }
+    }
+}
