@@ -533,16 +533,20 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         if !(n.vis.tracks_hover_paint() || n.vis_flags.hover_group()) || self.subtree_exiting(i) { return None; }
         let (vc, pointer_inside) = (n.vis.cold.get(), self.pointer_hovers(i, top));
+        let shared_on = !shared.is_empty() && vc.and_then(|c| c.hover_share.as_ref()).is_some_and(|k| shared.contains(k));
         let inside = pointer_inside
-            || (!shared.is_empty() && vc.and_then(|c| c.hover_share.as_ref()).is_some_and(|k| shared.contains(k)))
+            || shared_on
             || (n.vis_flags.hover_group() && !vc.is_some_and(|c| c.hover_pointer_only) && self.keyboard_within(i));
         let held = captured == Some(n.path.as_str()) && if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
         let allowed = self.allowed(i);
         let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.nodes[a].path));
         let prev = self.scene.store().target(n.id, P_HOVER).unwrap_or(0.0);
-        // Keep an already-lit element on while pointer_hovers stays true; capture still gates new entries and shared/keyboard hover.
+        // `shared` is already capture-authorized by `fill_shared_hovered`; keep already-lit
+        // descendants of an ancestor capture on while `pointer_hovers` stays true.
         let on = allowed && (inside || held) && !shadowed
-            && (captured.is_none_or(|p| holds(&n.path, p)) || (prev > 0.0 && pointer_inside));
+            && captured.is_none_or(|p| {
+                holds(&n.path, p) || shared_on || (prev > 0.0 && pointer_inside && holds(p, &n.path))
+            });
         let anim = match n.hover_motion(&self.tree.tables) {
             Some((enter, exit)) => if on { enter } else { exit },
             None if on => Anim::INSTANT,
@@ -765,3 +769,6 @@ mod within_tests;
 #[cfg(test)]
 #[path = "../hover_capture_tests.rs"]
 mod capture_tests;
+#[cfg(test)]
+#[path = "../hover_shared_capture_tests.rs"]
+mod shared_capture_tests;
