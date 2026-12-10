@@ -13,61 +13,44 @@
 //!   click, and parent move/minimize/deactivate/close teardown parity with Wayland.
 
 pub(crate) mod geometry;
-#[cfg(target_os = "windows")]
 mod input;
 pub(crate) mod machine;
-#[cfg(target_os = "windows")]
 mod surface;
-#[cfg(target_os = "windows")]
 mod window;
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 #[path = "popup/win32_tests.rs"]
 mod win32_tests;
 
-#[cfg(target_os = "windows")]
 use std::collections::HashMap;
-#[cfg(target_os = "windows")]
 use std::rc::Rc;
 
-#[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::HWND;
 
-#[cfg(target_os = "windows")]
 use crate::WindowHandle;
-#[cfg(target_os = "windows")]
+use crate::machine::Effects;
 use crate::platform::win32::{dark_mode, hwnd as window_hwnd};
-#[cfg(target_os = "windows")]
-use crate::popup::{BackendEvent, BackendOpenRequest, PopupBackend, PresentOutcome};
-#[cfg(target_os = "windows")]
 use crate::popup::{
-    PopupAnchorRect, PopupFallbackReason, PopupId, PopupInputKind, PopupPlacement,
-    sanitize_scale_factor,
+    BackendEvent, BackendOpenRequest, PopupAnchorRect, PopupBackend, PopupFallbackReason, PopupId,
+    PopupInputKind, PopupPlacement, PresentOutcome, sanitize_scale_factor,
 };
-#[cfg(target_os = "windows")]
 use crate::runtime::RuntimeCore;
 
-#[cfg(target_os = "windows")]
 use self::geometry::{
-    MonitorWorkArea, anchor_probe_screen_point, dpi_to_scale, rescale_popup_rect,
-    resolve_popup_geometry,
+    MonitorWorkArea, ResolvedWin32Popup, anchor_probe_screen_point, dpi_to_scale,
+    rescale_popup_rect, resolve_popup_geometry,
 };
-#[cfg(target_os = "windows")]
 use self::input::{PopupWindowData, Win32Event, Win32EventInbox};
-#[cfg(target_os = "windows")]
 use self::machine::{
     Win32PopupEffect, Win32PopupEvent, Win32PopupState, resolve_popup_window_chrome, step_lifecycle,
 };
-#[cfg(target_os = "windows")]
 use self::surface::Win32PopupSurface;
-#[cfg(target_os = "windows")]
 use self::window::{
     ParentSubclassGuard, create_popup_hwnd, destroy_popup_hwnd, hide_popup_hwnd,
     is_hwnd_available_parent, is_hwnd_on_current_thread, is_hwnd_topmost, move_resize_popup_hwnd,
     query_client_origin, query_monitor_work_area, query_window_dpi, reveal_popup_hwnd,
 };
 
-#[cfg(target_os = "windows")]
 struct Win32PopupEntry {
     // Declared FIRST so even on unwind, `Win32PopupSurface` (DXGI swap chain + DirectComposition
     // `Handover`) drops strictly before `hwnd` teardown.
@@ -79,7 +62,6 @@ struct Win32PopupEntry {
 }
 
 /// Native Win32 [`PopupBackend`] owned by [`crate::popup::PopupHost`] on Windows.
-#[cfg(target_os = "windows")]
 pub(crate) struct Win32PopupBackend {
     popups: HashMap<PopupId, Win32PopupEntry>,
     creation_order: Vec<PopupId>,
@@ -91,7 +73,6 @@ pub(crate) struct Win32PopupBackend {
     custom_waker: Option<Rc<dyn Fn()>>,
 }
 
-#[cfg(target_os = "windows")]
 impl Win32PopupBackend {
     pub(crate) fn new() -> Self {
         Self {
@@ -159,6 +140,111 @@ impl Win32PopupBackend {
                 Ok((root_hwnd, origin))
             }
         }
+    }
+
+    fn resolve_placement_for_owner(
+        owner_hwnd: HWND,
+        parent_origin: (i32, i32),
+        placement: &PopupPlacement,
+        fallback_scale: f32,
+        max_dim: u32,
+    ) -> ResolvedWin32Popup {
+        let scale = dpi_to_scale(query_window_dpi(owner_hwnd), fallback_scale);
+        let probe = anchor_probe_screen_point(parent_origin, placement.anchor_rect(), scale);
+        let work_area =
+            query_monitor_work_area(owner_hwnd, probe).unwrap_or(MonitorWorkArea::new(0, 0, 0, 0));
+        resolve_popup_geometry(placement, parent_origin, work_area, scale, max_dim)
+    }
+
+    fn apply_geometry_effects(
+        id: PopupId,
+        entry: &Win32PopupEntry,
+        inbox: &Win32EventInbox,
+        effects: Effects<Win32PopupEffect>,
+    ) {
+        for effect in effects {
+            match effect {
+                Win32PopupEffect::MoveResizeNoActivate { rect } => {
+                    if !entry.window_data.is_destroyed() {
+                        move_resize_popup_hwnd(entry.hwnd, rect);
+                    }
+                }
+                Win32PopupEffect::EmitRepositioned { token } => {
+                    inbox.push(Win32Event::Repositioned { id, token });
+                }
+                Win32PopupEffect::EmitConfigured { rect, serial } => {
+                    inbox.push(Win32Event::Configured { id, serial, rect });
+                }
+                _ => {}
+            }
+        }
+        inbox.wake();
+    }
+
+    fn present_inner(
+        &mut self,
+        id: PopupId,
+        configure_serial: Option<u32>,
+        rect: PopupAnchorRect,
+        scale_factor: f32,
+        rt: Option<&mut RuntimeCore>,
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
+        let rt = rt.ok_or(PopupFallbackReason::NoSurfaceRenderer)?;
+        let scale = sanitize_scale_factor(scale_factor);
+        let phys_w = (rect.width().max(1.0) * scale).round().max(1.0) as u32;
+        let phys_h = (rect.height().max(1.0) * scale).round().max(1.0) as u32;
+
+        let (outcome, revealed_grab) = {
+            let entry = self
+                .popups
+                .get_mut(&id)
+                .filter(|e| e.state.is_live())
+                .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+            if entry.window_data.is_destroyed() {
+                return Err(PopupFallbackReason::SurfaceCreationFailed);
+            }
+            entry.window_data.set_scale(scale);
+            for effect in step_lifecycle(
+                &mut entry.state,
+                Win32PopupEvent::SyncPhysicalSize {
+                    width: phys_w,
+                    height: phys_h,
+                },
+            ) {
+                if let Win32PopupEffect::MoveResizeNoActivate { rect } = effect {
+                    move_resize_popup_hwnd(entry.hwnd, rect);
+                }
+            }
+            let surf = entry
+                .surface
+                .as_mut()
+                .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
+            let outcome = surf.configure_and_present((phys_w, phys_h), rt)?;
+            let mut revealed_grab = false;
+            if let Some(serial) = configure_serial
+                && outcome == PresentOutcome::Presented
+            {
+                for effect in step_lifecycle(
+                    &mut entry.state,
+                    Win32PopupEvent::FramePresented {
+                        configure_serial: serial,
+                    },
+                ) {
+                    if matches!(effect, Win32PopupEffect::RevealNoActivate)
+                        && !entry.window_data.is_destroyed()
+                    {
+                        reveal_popup_hwnd(entry.hwnd);
+                        revealed_grab = entry.state.grab_attached();
+                    }
+                }
+            }
+            (outcome, revealed_grab)
+        };
+
+        if revealed_grab {
+            self.sync_grab_keyboard_focus(Some(id));
+        }
+        Ok(outcome)
     }
 
     fn sync_grab_keyboard_focus(&mut self, target: Option<PopupId>) {
@@ -243,7 +329,6 @@ impl Win32PopupBackend {
     }
 }
 
-#[cfg(target_os = "windows")]
 impl PopupBackend for Win32PopupBackend {
     fn is_supported(&self, parent: Option<&WindowHandle>, _scale_factor: f32) -> bool {
         let Some(window) = parent.and_then(WindowHandle::native_window) else {
@@ -332,15 +417,11 @@ impl PopupBackend for Win32PopupBackend {
 
         let (owner_hwnd, parent_origin) =
             self.resolve_owner_and_origin(root_hwnd, req.parent_popup)?;
-        let scale = dpi_to_scale(query_window_dpi(owner_hwnd), req.scale_factor);
-        let probe = anchor_probe_screen_point(parent_origin, req.placement.anchor_rect(), scale);
-        let work_area =
-            query_monitor_work_area(owner_hwnd, probe).unwrap_or(MonitorWorkArea::new(0, 0, 0, 0));
-        let resolved = resolve_popup_geometry(
-            req.placement,
+        let resolved = Self::resolve_placement_for_owner(
+            owner_hwnd,
             parent_origin,
-            work_area,
-            scale,
+            req.placement,
+            req.scale_factor,
             surface::live_max_texture_dim(),
         );
 
@@ -429,60 +510,7 @@ impl PopupBackend for Win32PopupBackend {
         scale_factor: f32,
         rt: Option<&mut RuntimeCore>,
     ) -> Result<PresentOutcome, PopupFallbackReason> {
-        let rt = rt.ok_or(PopupFallbackReason::NoSurfaceRenderer)?;
-        let scale = sanitize_scale_factor(scale_factor);
-        let phys_w = (rect.width().max(1.0) * scale).round().max(1.0) as u32;
-        let phys_h = (rect.height().max(1.0) * scale).round().max(1.0) as u32;
-
-        let (outcome, revealed_grab) = {
-            let entry = self
-                .popups
-                .get_mut(&id)
-                .filter(|e| e.state.is_live())
-                .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
-            if entry.window_data.is_destroyed() {
-                return Err(PopupFallbackReason::SurfaceCreationFailed);
-            }
-            entry.window_data.set_scale(scale);
-            for effect in step_lifecycle(
-                &mut entry.state,
-                Win32PopupEvent::SyncPhysicalSize {
-                    width: phys_w,
-                    height: phys_h,
-                },
-            ) {
-                if let Win32PopupEffect::MoveResizeNoActivate { rect } = effect {
-                    move_resize_popup_hwnd(entry.hwnd, rect);
-                }
-            }
-            let surf = entry
-                .surface
-                .as_mut()
-                .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
-            let outcome = surf.configure_and_present((phys_w, phys_h), rt)?;
-            let mut revealed_grab = false;
-            if outcome == PresentOutcome::Presented {
-                for effect in step_lifecycle(
-                    &mut entry.state,
-                    Win32PopupEvent::FramePresented {
-                        configure_serial: serial,
-                    },
-                ) {
-                    if matches!(effect, Win32PopupEffect::RevealNoActivate)
-                        && !entry.window_data.is_destroyed()
-                    {
-                        reveal_popup_hwnd(entry.hwnd);
-                        revealed_grab = entry.state.grab_attached();
-                    }
-                }
-            }
-            (outcome, revealed_grab)
-        };
-
-        if revealed_grab {
-            self.sync_grab_keyboard_focus(Some(id));
-        }
-        Ok(outcome)
+        self.present_inner(id, Some(serial), rect, scale_factor, rt)
     }
 
     fn present_frame(
@@ -492,35 +520,7 @@ impl PopupBackend for Win32PopupBackend {
         scale_factor: f32,
         rt: Option<&mut RuntimeCore>,
     ) -> Result<PresentOutcome, PopupFallbackReason> {
-        let rt = rt.ok_or(PopupFallbackReason::NoSurfaceRenderer)?;
-        let scale = sanitize_scale_factor(scale_factor);
-        let phys_w = (rect.width().max(1.0) * scale).round().max(1.0) as u32;
-        let phys_h = (rect.height().max(1.0) * scale).round().max(1.0) as u32;
-        let entry = self
-            .popups
-            .get_mut(&id)
-            .filter(|e| e.state.is_live())
-            .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
-        if entry.window_data.is_destroyed() {
-            return Err(PopupFallbackReason::SurfaceCreationFailed);
-        }
-        entry.window_data.set_scale(scale);
-        for effect in step_lifecycle(
-            &mut entry.state,
-            Win32PopupEvent::SyncPhysicalSize {
-                width: phys_w,
-                height: phys_h,
-            },
-        ) {
-            if let Win32PopupEffect::MoveResizeNoActivate { rect } = effect {
-                move_resize_popup_hwnd(entry.hwnd, rect);
-            }
-        }
-        let surf = entry
-            .surface
-            .as_mut()
-            .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
-        surf.configure_and_present((phys_w, phys_h), rt)
+        self.present_inner(id, None, rect, scale_factor, rt)
     }
 
     fn reposition(
@@ -546,10 +546,6 @@ impl PopupBackend for Win32PopupBackend {
             .ok_or(PopupFallbackReason::ParentPopupNotMapped)?
             .parent_popup;
         let (owner_hwnd, parent_origin) = self.resolve_owner_and_origin(root_hwnd, parent_popup)?;
-        let scale = dpi_to_scale(query_window_dpi(owner_hwnd), scale_factor);
-        let probe = anchor_probe_screen_point(parent_origin, placement.anchor_rect(), scale);
-        let work_area =
-            query_monitor_work_area(owner_hwnd, probe).unwrap_or(MonitorWorkArea::new(0, 0, 0, 0));
         let max_dim = self
             .popups
             .get(&id)
@@ -558,7 +554,13 @@ impl PopupBackend for Win32PopupBackend {
                 surface::live_max_texture_dim,
                 Win32PopupSurface::max_texture_dim,
             );
-        let resolved = resolve_popup_geometry(placement, parent_origin, work_area, scale, max_dim);
+        let resolved = Self::resolve_placement_for_owner(
+            owner_hwnd,
+            parent_origin,
+            placement,
+            scale_factor,
+            max_dim,
+        );
         let configure_serial = self.alloc_configure_serial();
 
         let entry = self
@@ -576,23 +578,7 @@ impl PopupBackend for Win32PopupBackend {
                 configure_serial,
             },
         );
-        for effect in effects {
-            match effect {
-                Win32PopupEffect::MoveResizeNoActivate { rect } => {
-                    if !entry.window_data.is_destroyed() {
-                        move_resize_popup_hwnd(entry.hwnd, rect);
-                    }
-                }
-                Win32PopupEffect::EmitRepositioned { token } => {
-                    self.inbox.push(Win32Event::Repositioned { id, token });
-                }
-                Win32PopupEffect::EmitConfigured { rect, serial } => {
-                    self.inbox.push(Win32Event::Configured { id, serial, rect });
-                }
-                _ => {}
-            }
-        }
-        self.inbox.wake();
+        Self::apply_geometry_effects(id, entry, &self.inbox, effects);
         Ok(())
     }
 
@@ -650,18 +636,7 @@ impl PopupBackend for Win32PopupBackend {
                     configure_serial,
                 },
             );
-            for effect in effects {
-                match effect {
-                    Win32PopupEffect::MoveResizeNoActivate { rect } => {
-                        move_resize_popup_hwnd(entry.hwnd, rect);
-                    }
-                    Win32PopupEffect::EmitConfigured { rect, serial } => {
-                        self.inbox.push(Win32Event::Configured { id, serial, rect });
-                    }
-                    _ => {}
-                }
-            }
-            self.inbox.wake();
+            Self::apply_geometry_effects(id, entry, &self.inbox, effects);
         }
         Ok(())
     }
@@ -672,30 +647,19 @@ impl PopupBackend for Win32PopupBackend {
 
     fn drain_events(&mut self) -> Vec<BackendEvent> {
         let raw = self.inbox.drain();
-        if raw.is_empty() {
-            return Vec::new();
-        }
         let mut out = Vec::with_capacity(raw.len());
         for ev in raw {
-            match ev {
+            let mapped = match ev {
                 Win32Event::Configured { id, serial, rect } => {
-                    out.push(BackendEvent::Configured { id, serial, rect });
+                    BackendEvent::Configured { id, serial, rect }
                 }
-                Win32Event::Repositioned { id, token } => {
-                    out.push(BackendEvent::Repositioned { id, token });
-                }
+                Win32Event::Repositioned { id, token } => BackendEvent::Repositioned { id, token },
                 Win32Event::PreferredScale { id, scale_factor } => {
-                    out.push(BackendEvent::PreferredFractionalScale { id, scale_factor });
+                    BackendEvent::PreferredFractionalScale { id, scale_factor }
                 }
-                Win32Event::PointerEnter { id, x, y } => {
-                    out.push(BackendEvent::PointerEnter { id, x, y });
-                }
-                Win32Event::PointerMotion { id, x, y } => {
-                    out.push(BackendEvent::PointerMotion { id, x, y });
-                }
-                Win32Event::PointerLeave { id } => {
-                    out.push(BackendEvent::PointerLeave { id });
-                }
+                Win32Event::PointerEnter { id, x, y } => BackendEvent::PointerEnter { id, x, y },
+                Win32Event::PointerMotion { id, x, y } => BackendEvent::PointerMotion { id, x, y },
+                Win32Event::PointerLeave { id } => BackendEvent::PointerLeave { id },
                 Win32Event::PointerButton {
                     id,
                     seat,
@@ -704,22 +668,20 @@ impl PopupBackend for Win32PopupBackend {
                     pressed,
                     x,
                     y,
-                } => {
-                    out.push(BackendEvent::PointerButton {
-                        id,
-                        seat,
-                        serial,
-                        button,
-                        pressed,
-                        x,
-                        y,
-                    });
-                }
+                } => BackendEvent::PointerButton {
+                    id,
+                    seat,
+                    serial,
+                    button,
+                    pressed,
+                    x,
+                    y,
+                },
                 Win32Event::PointerWheel { id, x, y, wheel } => {
-                    out.push(BackendEvent::PointerWheel { id, x, y, wheel });
+                    BackendEvent::PointerWheel { id, x, y, wheel }
                 }
                 Win32Event::KeyboardFocus { id, focused } => {
-                    out.push(BackendEvent::KeyboardFocus { id, focused });
+                    BackendEvent::KeyboardFocus { id, focused }
                 }
                 Win32Event::KeyboardKey {
                     id,
@@ -732,45 +694,40 @@ impl PopupBackend for Win32PopupBackend {
                     modifier_state,
                     pressed,
                     repeat,
-                } => {
-                    out.push(BackendEvent::KeyboardKey {
-                        id,
-                        seat,
-                        serial,
-                        physical,
-                        logical,
-                        text,
-                        consumed_mods: crate::Mods::default(),
-                        logical_modifier: None,
-                        mods,
-                        modifier_state,
-                        pressed,
-                        repeat,
-                    });
-                }
-                Win32Event::OutsidePointerPress => {
-                    out.push(BackendEvent::OutsidePointerPress);
-                }
-                Win32Event::ParentMoved => {
-                    out.push(BackendEvent::ParentMoved);
-                }
+                } => BackendEvent::KeyboardKey {
+                    id,
+                    seat,
+                    serial,
+                    physical,
+                    logical,
+                    text,
+                    consumed_mods: crate::Mods::default(),
+                    logical_modifier: None,
+                    mods,
+                    modifier_state,
+                    pressed,
+                    repeat,
+                },
+                Win32Event::OutsidePointerPress => BackendEvent::OutsidePointerPress,
+                Win32Event::ParentMoved => BackendEvent::ParentMoved,
                 Win32Event::ParentMinimized => {
                     self.focused_grab_popup = None;
-                    out.push(BackendEvent::ParentMinimized);
+                    BackendEvent::ParentMinimized
                 }
                 Win32Event::ParentDeactivated => {
                     self.focused_grab_popup = None;
-                    out.push(BackendEvent::ParentDeactivated);
+                    BackendEvent::ParentDeactivated
                 }
                 Win32Event::ParentClosed => {
                     self.focused_grab_popup = None;
-                    out.push(BackendEvent::ParentClosed);
+                    BackendEvent::ParentClosed
                 }
                 Win32Event::ExternalHwndDestroyed { id } => {
                     self.teardown_popup(id, true);
-                    out.push(BackendEvent::PopupDone { id });
+                    BackendEvent::PopupDone { id }
                 }
-            }
+            };
+            out.push(mapped);
         }
         out
     }
@@ -791,7 +748,6 @@ impl PopupBackend for Win32PopupBackend {
     }
 }
 
-#[cfg(target_os = "windows")]
 impl Drop for Win32PopupBackend {
     fn drop(&mut self) {
         self.shutdown();
