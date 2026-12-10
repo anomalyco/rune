@@ -58,10 +58,6 @@ impl Scene {
         radius_scale: f32,
         anim: impl Into<LayoutAnim>,
     ) {
-        self.match_geometry_from_flight_layout(from, to, delta, radius_scale, anim.into());
-    }
-
-    fn match_geometry_from_flight_layout(&mut self, from: NodeId, to: NodeId, delta: [f32; 4], radius_scale: f32, anim: LayoutAnim) {
         let Some(a) = self.slot(from) else { return };
         let (mut start, mut vel) = self.exact_shown(a);
         let mut travel = [D::c(1.0); 2];
@@ -70,7 +66,7 @@ impl Scene {
             start[k] += delta[k] * travel[k % 2].x;
             vel[k] += delta[k] * travel[k % 2].v;
         }
-        self.finish_match(from, to, start, vel, radius_scale, anim);
+        self.finish_match(from, to, start, vel, radius_scale, anim.into());
     }
 
     fn finish_match(&mut self, from: NodeId, to: NodeId, start: [f32; 4], vel: [f32; 4], radius_scale: f32, anim: LayoutAnim) {
