@@ -110,6 +110,8 @@ pub(super) fn alsa_format(format: SampleFormat) -> c_int {
     }
 }
 
+#[cold]
+#[inline(never)]
 pub(in crate::audio) fn alsa_error(api: AlsaFns, code: c_int) -> String {
     if let Some(strerror) = api.strerror {
         // SAFETY: `snd_strerror` returns a static NUL-terminated string (or NULL) for any code.

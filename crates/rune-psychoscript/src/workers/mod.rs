@@ -595,17 +595,22 @@ impl Completer {
     ///   [`Data::Bytes`] payloads (including nested bytes inside objects or arrays) that exceed
     ///   the entry or byte limit (`value` is dropped immediately and the unsettled `completer` is
     ///   returned so the caller can complete with a lightweight non-binary fallback or reject).
-    pub fn try_complete(mut self, value: impl Into<Data>) -> Result<(), CompleteError> {
+    #[inline]
+    pub fn try_complete(self, value: impl Into<Data>) -> Result<(), CompleteError> {
+        self.try_complete_data(value.into())
+    }
+
+    fn try_complete_data(mut self, value: Data) -> Result<(), CompleteError> {
         let CompleterState::Pending {
             id,
             generation,
             shared,
         } = std::mem::replace(&mut self.state, CompleterState::Settled)
         else {
-            drop(value.into());
+            drop(value);
             return Err(CompleteError::Closed);
         };
-        match shared.enqueue(id, generation, Ok(value.into())) {
+        match shared.enqueue(id, generation, Ok(value)) {
             Ok(()) => Ok(()),
             Err(EnqueueError::Closed) => Err(CompleteError::Closed),
             Err(EnqueueError::BudgetExceeded(reason)) => {

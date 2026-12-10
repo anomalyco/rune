@@ -364,3 +364,40 @@ fn release_masks_keeping_backing_preserves_gpu_backing_and_advances_generations(
     atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
     assert_eq!(atlas.outlines.cpu_texel_bytes(), 0);
 }
+
+#[test]
+fn atlas_missed_tracks_capacity_overflow_and_resets_per_frame_flag() {
+    let mut atlas = Atlas::new();
+    assert_eq!(atlas.missed(), 0);
+    assert!(!atlas.missed_this_frame());
+
+    // Degenerate / oversized masks never count as transient capacity overflow.
+    assert!(atlas.put(0, 8, &[], 0, 0).is_none());
+    assert!(atlas.put(ATLAS_SIZE, 8, &[], 0, 0).is_none());
+    assert_eq!(atlas.missed(), 0);
+    assert!(!atlas.missed_this_frame());
+
+    let side = ATLAS_SIZE - 2;
+    let fill = vec![128u8; (side * side) as usize];
+    for page in 0..crate::atlas::MAX_OVERFLOW_PAGES {
+        let g = atlas.put(side, side, &fill, 0, 0).expect("page fits");
+        assert_eq!(usize::from(g.page), page);
+    }
+    assert_eq!(atlas.missed(), 0);
+    assert!(!atlas.missed_this_frame());
+
+    // Every page is touched this frame: overflow returns None and records a miss.
+    assert!(atlas.put(16, 16, &[99u8; 256], 0, 0).is_none());
+    assert_eq!(atlas.missed(), 1);
+    assert!(atlas.missed_this_frame());
+
+    // Next frame clears the per-frame latch while preserving the monotonic counter.
+    atlas.begin_frame(0);
+    assert_eq!(atlas.missed(), 1);
+    assert!(!atlas.missed_this_frame());
+
+    // Release clears the per-frame latch while keeping the monotonic counter intact.
+    atlas.release_masks_keeping_backing();
+    assert_eq!(atlas.missed(), 1);
+    assert!(!atlas.missed_this_frame());
+}
