@@ -55,7 +55,7 @@ pub(crate) const MAX_VIEWS: u32 = 16_384;
 
 /// Vulkan loaders crash when two threads create instances or devices at once (seen with
 /// parallel GPU tests on lavapipe), so Rune creates them one at a time.
-static GPU_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(super) static GPU_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Gpu {
     /// Adopts an app-owned wgpu `instance`, `adapter`, `device`, and `queue` after validating
@@ -153,7 +153,14 @@ impl Gpu {
         // D3D12 keeps one device per adapter in a process: while a removed one is still held, a
         // new device on that adapter is the removed one again.
         crate::native_surface::release_removed_device();
-        let pick = crate::gpu::pick::pick(&instance, surface, presented)?;
+        let pick = match crate::gpu::pick::pick_quiet(&instance, surface, presented) {
+            Ok(pick) => pick,
+            Err(error) => {
+                drop(_serial);
+                crate::gpu::pick::report_failure(&error);
+                return Err(error);
+            }
+        };
         let policy = pick.policy();
         let compositor = pick.compositor().map(str::to_owned);
         crate::marks::mark("gpu.adapter");
@@ -390,7 +397,7 @@ impl Gpu {
         .map_err(|error| format!("no GPU device: {error}"));
         #[cfg(feature = "alloc-sites")]
         if let Ok((device, _)) = &made {
-            report_gpu_allocations(device.clone());
+            policy::report_gpu_allocations(device.clone());
         }
         made
     }
@@ -457,11 +464,17 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn test_adapter_available() -> bool {
         static PROBE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        let mut failure = None;
         let res = PROBE.get_or_init(|| {
             let instance = Self::instance();
             let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-            crate::gpu::pick::pick(&instance, None, false).map(|_| ())
+            crate::gpu::pick::pick_quiet(&instance, None, false)
+                .map(|_| ())
+                .inspect_err(|error| failure = Some(error.clone()))
         });
+        if let Some(error) = failure {
+            crate::gpu::pick::report_failure(&error);
+        }
         match res {
             Ok(()) => true,
             Err(error) => {
@@ -703,8 +716,14 @@ impl Gpu {
     ) -> Result<(wgpu::Adapter, crate::gpu::fallback::Policy, Option<String>), super::SurfaceSetupError> {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         crate::native_surface::release_removed_device();
-        let pick = crate::gpu::pick::pick(instance, surface, false)
-            .map_err(|message| super::SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message })?;
+        let pick = match crate::gpu::pick::pick_quiet(instance, surface, false) {
+            Ok(pick) => pick,
+            Err(message) => {
+                drop(_serial);
+                crate::gpu::pick::report_failure(&message);
+                return Err(super::SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message });
+            }
+        };
         let policy = policy_override.unwrap_or_else(|| pick.policy());
         let compositor = pick.compositor().map(str::to_owned);
         crate::marks::mark("gpu.adapter");
@@ -723,9 +742,13 @@ impl Gpu {
         instance: &wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
     ) -> Result<wgpu::Adapter, super::SurfaceSetupError> {
-        let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native_surface::release_removed_device();
-        let pick = crate::gpu::pick::pick_software(instance, surface)
+        let pick = {
+            let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+            crate::native_surface::release_removed_device();
+            crate::gpu::pick::pick_software_quiet(instance, surface)
+        };
+        let pick = pick
+            .inspect_err(|error| crate::gpu::pick::report_failure(error))
             .map_err(super::SurfaceSetupError::unsupported)?;
         Ok(pick.adapter)
     }
@@ -754,37 +777,6 @@ pub(super) fn emit_device_fallbacks(pending: Vec<(rune_core::diagnostic::Diagnos
             &message,
         );
     }
-}
-
-/// With `alloc-sites` (a measuring build), every heap dump also lists what the device holds by kind
-/// (`textures <count> <bytes>`, `buffers <count> <bytes>`, views, bind groups, pipelines, command
-/// encoders, shader modules, memory allocations) and its suballocator's allocations by label.
-#[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
-fn report_gpu_allocations(device: wgpu::Device) {
-    procwatch::alloc::sites::contribute("gpu", move || {
-        // What the device holds, by kind (wgpu's counters: committed resources count here too).
-        let c = device.get_internal_counters().hal;
-        let mut out = format!(
-            "textures {} {}\nbuffers {} {}\nviews {}\nbind_groups {}\npipelines {}\nencoders {}\nshader_modules {}\nallocations {}\n",
-            c.textures.read(),
-            c.texture_memory.read(),
-            c.buffers.read(),
-            c.buffer_memory.read(),
-            c.texture_views.read(),
-            c.bind_groups.read(),
-            c.render_pipelines.read(),
-            c.command_encoders.read(),
-            c.shader_modules.read(),
-            c.memory_allocations.read()
-        );
-        if let Some(r) = device.generate_allocator_report() {
-            out.push_str(&format!("gpu {} {} {}\n", r.total_allocated_bytes, r.total_reserved_bytes, r.blocks.len()));
-            for a in &r.allocations {
-                out.push_str(&format!("alloc {} {}\n", a.size, a.name));
-            }
-        }
-        out
-    });
 }
 
 #[cfg(test)]

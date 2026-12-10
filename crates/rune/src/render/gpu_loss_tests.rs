@@ -674,7 +674,8 @@ fn print_once_emits_uncaptured_error_diagnostics_mutes_at_cap_and_catches_hook_p
     let mute = list.last().expect("mute diagnostic");
     assert_eq!(mute.code(), crate::DiagnosticCode::DiagnosticsMuted);
     assert_eq!(mute.severity(), crate::DiagnosticSeverity::Degraded);
-    assert!(mute.message().contains("distinct GPU errors went uncaptured"));
+    assert_eq!(mute.window(), None);
+    assert!(mute.message().contains("gpu_uncaptured_error"));
     drop(list);
     drop(panic_tap);
 }

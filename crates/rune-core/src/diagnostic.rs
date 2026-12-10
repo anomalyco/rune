@@ -15,8 +15,10 @@
 //!
 //! Each installed hook or scoped tap maintains its own bounded per-code deduplication table
 //! ([`MAX_DISTINCT_PER_CODE`] distinct `(window, message)` pairs per [`DiagnosticCode`], each
-//! truncated to [`MAX_DIAGNOSTIC_MESSAGE_BYTES`] UTF-8 bytes) so broken render loops cannot flood
-//! callbacks or grow memory without bound.
+//! truncated to [`MAX_DIAGNOSTIC_MESSAGE_BYTES`] UTF-8 bytes; discrete lifecycle events such as
+//! [`DiagnosticCode::GpuDeviceLost`] are counted up to [`MAX_DISTINCT_PER_CODE`] rather than
+//! deduplicated by message and reset on recovery) so broken render loops cannot flood callbacks
+//! or grow memory without bound.
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -147,6 +149,13 @@ impl DiagnosticCode {
             Self::DiagnosticsMuted => "diagnostics_muted",
         }
     }
+
+    /// Whether each emission represents a discrete lifecycle event (such as a GPU device loss)
+    /// rather than a repeatable per-frame error: repeated occurrences with identical text are
+    /// still delivered up to [`MAX_DISTINCT_PER_CODE`] and reset on recovery.
+    const fn is_discrete(self) -> bool {
+        matches!(self, Self::GpuDeviceLost)
+    }
 }
 
 /// An opaque structured runtime diagnostic delivered to [`on_diagnostic`] and [`tap_diagnostics`].
@@ -207,6 +216,7 @@ enum DedupDecision {
 #[derive(Default)]
 struct CodeBucket {
     seen: Vec<(Option<String>, String)>,
+    delivered: usize,
     silenced: bool,
 }
 
@@ -233,6 +243,14 @@ impl DiagnosticDedup {
         if bucket.silenced {
             return DedupDecision::Suppress;
         }
+        if code.is_discrete() {
+            if bucket.delivered < MAX_DISTINCT_PER_CODE {
+                bucket.delivered += 1;
+                return DedupDecision::Emit;
+            }
+            bucket.silenced = true;
+            return DedupDecision::Mute;
+        }
         if bucket.seen.iter().any(|(w, m)| w.as_deref() == window && m == message) {
             return DedupDecision::Suppress;
         }
@@ -243,6 +261,10 @@ impl DiagnosticDedup {
             bucket.silenced = true;
             DedupDecision::Mute
         }
+    }
+
+    fn clear_code(&mut self, code: DiagnosticCode) {
+        self.buckets.retain(|(c, _)| *c != code);
     }
 }
 
@@ -263,16 +285,24 @@ impl Sink {
         match self.dedup.check(base.code, base.window.as_deref(), &base.message) {
             DedupDecision::Emit => Some((Arc::clone(&self.hook), base.clone())),
             DedupDecision::Mute => {
-                let message = format!(
-                    "{MAX_DISTINCT_PER_CODE} distinct `{}` diagnostics emitted; further diagnostics for this code are muted",
-                    base.code.as_str(),
-                );
+                let message = if base.code.is_discrete() {
+                    format!(
+                        "{MAX_DISTINCT_PER_CODE} `{}` diagnostics emitted; further diagnostics for this code are muted",
+                        base.code.as_str(),
+                    )
+                } else {
+                    format!(
+                        "{MAX_DISTINCT_PER_CODE} distinct `{}` diagnostics emitted; further diagnostics for this code are muted",
+                        base.code.as_str(),
+                    )
+                };
                 let muted = Diagnostic {
                     subsystem: base.subsystem,
                     severity: DiagnosticSeverity::Degraded,
                     code: DiagnosticCode::DiagnosticsMuted,
                     message: truncate_to_bytes(&message, MAX_DIAGNOSTIC_MESSAGE_BYTES),
-                    window: base.window.clone(),
+                    // Muting applies to the code across every window, not just the overflowing one.
+                    window: None,
                     at: base.at,
                 };
                 Some((Arc::clone(&self.hook), muted))
@@ -436,6 +466,29 @@ fn truncate_to_bytes(text: &str, max_bytes: usize) -> String {
     out.push_str(&text[..end]);
     out.push_str(suffix);
     out
+}
+
+/// Returns `true` when the process-wide diagnostic hook or at least one scoped tap is active.
+#[doc(hidden)]
+pub fn has_listeners() -> bool {
+    ACTIVE_LISTENERS.load(Ordering::Acquire) != 0
+}
+
+/// Clears per-sink deduplication and mute state for `code` across the installed process hook and
+/// all active scoped taps (for example, resetting [`DiagnosticCode::GpuDeviceLost`] after
+/// successful GPU recovery so future device losses continue to be delivered).
+#[doc(hidden)]
+pub fn reset_code(code: DiagnosticCode) {
+    if !has_listeners() {
+        return;
+    }
+    let mut reg = lock_unpoisoned(&REGISTRY);
+    if let Some(sink) = reg.hook.as_mut() {
+        sink.dedup.clear_code(code);
+    }
+    for (_, sink) in &mut reg.taps {
+        sink.dedup.clear_code(code);
+    }
 }
 
 /// Emits a structured runtime diagnostic to the installed [`on_diagnostic`] hook and any active

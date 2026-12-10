@@ -324,6 +324,7 @@ fn bounded_dedup_mutes_after_max_distinct_per_code_without_muting_other_codes() 
         let mute = list.last().expect("mute diagnostic");
         assert_eq!(mute.code(), DiagnosticCode::DiagnosticsMuted);
         assert_eq!(mute.severity(), DiagnosticSeverity::Degraded);
+        assert_eq!(mute.window(), None, "mute covers the code across every window");
         assert!(mute.message().contains("gpu_surface_replace_retry"));
     }
 
@@ -413,4 +414,62 @@ fn dropping_hook_that_reenters_registry_does_not_deadlock() {
     });
     // Replacing and clearing drop `ReentrantDrop` outside `REGISTRY`.
     clear_diagnostic_hook();
+}
+
+#[test]
+fn discrete_device_lost_delivers_identical_repeats_and_resets_without_disturbing_other_codes() {
+    let (seen, _guard) = collect_current_thread();
+
+    // Prime an ordinary deduplicated code so we verify `reset_code` is scoped to the target code.
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::GpuUncapturedError,
+        None,
+        "uncaptured-keep-dedup",
+    );
+
+    let msg = "the GPU device was lost (Unknown): DXGI_ERROR_DEVICE_REMOVED";
+    emit(DiagnosticSubsystem::Gpu, DiagnosticSeverity::Error, DiagnosticCode::GpuDeviceLost, None, msg);
+    emit(DiagnosticSubsystem::Gpu, DiagnosticSeverity::Error, DiagnosticCode::GpuDeviceLost, None, msg);
+    {
+        let list = lock_unpoisoned(&seen);
+        assert_eq!(list.len(), 3, "two identical discrete device losses must both reach the hook");
+        assert_eq!(list[1].code(), DiagnosticCode::GpuDeviceLost);
+        assert_eq!(list[2].code(), DiagnosticCode::GpuDeviceLost);
+        assert_eq!(list[1].message(), msg);
+        assert_eq!(list[2].message(), msg);
+    }
+
+    // Exhaust the discrete cap without recovery: emits one DiagnosticsMuted, then suppresses.
+    for _ in 2..MAX_DISTINCT_PER_CODE {
+        emit(DiagnosticSubsystem::Gpu, DiagnosticSeverity::Error, DiagnosticCode::GpuDeviceLost, None, msg);
+    }
+    emit(DiagnosticSubsystem::Gpu, DiagnosticSeverity::Error, DiagnosticCode::GpuDeviceLost, Some("w1"), msg);
+    emit(DiagnosticSubsystem::Gpu, DiagnosticSeverity::Error, DiagnosticCode::GpuDeviceLost, Some("w1"), msg);
+    {
+        let list = lock_unpoisoned(&seen);
+        assert_eq!(list.len(), 1 + MAX_DISTINCT_PER_CODE + 1);
+        let mute = list.last().expect("discrete mute diagnostic");
+        assert_eq!(mute.code(), DiagnosticCode::DiagnosticsMuted);
+        assert_eq!(mute.severity(), DiagnosticSeverity::Degraded);
+        assert_eq!(mute.window(), None);
+        assert!(mute.message().contains("gpu_device_lost"));
+    }
+
+    // Recovery resets GpuDeviceLost so a subsequent identical loss is delivered, while
+    // GpuUncapturedError stays deduplicated.
+    reset_code(DiagnosticCode::GpuDeviceLost);
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::GpuUncapturedError,
+        None,
+        "uncaptured-keep-dedup",
+    );
+    emit(DiagnosticSubsystem::Gpu, DiagnosticSeverity::Error, DiagnosticCode::GpuDeviceLost, None, msg);
+    let list = lock_unpoisoned(&seen);
+    assert_eq!(list.len(), 1 + MAX_DISTINCT_PER_CODE + 2);
+    assert_eq!(list.last().expect("post-recovery device loss").code(), DiagnosticCode::GpuDeviceLost);
+    assert_eq!(list.last().expect("post-recovery device loss").message(), msg);
 }
