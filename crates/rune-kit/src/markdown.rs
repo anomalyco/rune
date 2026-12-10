@@ -78,6 +78,7 @@ mod cache;
 mod dialect;
 mod emoji;
 mod find;
+mod frames;
 mod highlight;
 mod image;
 mod inline_text;
@@ -99,6 +100,9 @@ mod transform;
 
 pub use dialect::Dialect;
 pub use find::{Case, Rendered, find, find_with, find_with_transform};
+#[cfg(feature = "mermaid")]
+pub use frames::DiagramFrame;
+pub use frames::{CodeFrame, DiffFrame, QuoteFrame};
 pub use image::{ImageFrame, MissingImage};
 pub use inline_text::{InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineTextCtx};
 pub use style::MarkdownStyle;
@@ -128,6 +132,10 @@ use cache::{
     CopySourceOwner, copy_src_string, doc_cached_verified, doc_cached_with_transform,
     stream_cached_verified, stream_cached_with_transform,
 };
+pub(super) use frames::CodeWire;
+#[cfg(feature = "mermaid")]
+use frames::FrameWire;
+use frames::{CodeFrameFn, CodeWrapFn, DiffFrameFn, QuoteWire, TaskWire};
 use task::{TaskPaint, TaskState, active_box, active_mark};
 use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc_with, unpadded};
 #[cfg(test)]
@@ -208,105 +216,6 @@ pub struct Table {
     pub open: bool,
 }
 
-type TaskWire = Rc<dyn Fn(El, Rc<str>, usize, bool) -> El>;
-#[cfg(feature = "mermaid")]
-type FrameWire = Rc<dyn Fn(El, &DiagramFrame<'_>) -> El>;
-type CodeFrameFn = Rc<dyn Fn(El, &CodeFrame<'_>) -> El>;
-type DiffFrameFn = Rc<dyn Fn(El, &DiffFrame<'_>) -> El>;
-type CodeWrapFn = Rc<dyn Fn(usize, &str) -> bool>;
-pub(super) struct CodeWire {
-    pub(super) frame: Option<CodeFrameFn>,
-    pub(super) frame_key: Option<u64>,
-    pub(super) wrap: Option<CodeWrapFn>,
-    pub(super) wrap_key: Option<u64>,
-    pub(super) wrap_default: bool,
-}
-type QuoteWire = Rc<dyn Fn(El, &QuoteFrame<'_>) -> El>;
-
-/// A block quote [`Markdown::quote_frame`] is wrapping.
-#[non_exhaustive]
-pub struct QuoteFrame<'a> {
-    /// What it says, as copying a selection of all of it gives it: a blank line between
-    /// paragraphs, list items after their markers, no quote marks.
-    pub text: &'a str,
-}
-
-/// A code block [`Markdown::code_frame`] is wrapping.
-#[non_exhaustive]
-pub struct CodeFrame<'a> {
-    /// Its place among the document's fenced blocks (code and diagrams), counted from 0, as
-    /// a diagram's frame counts them. A stream only adds blocks after it.
-    pub index: usize,
-    /// The code it shows.
-    pub source: &'a str,
-    /// The fence's language as written (its info string's first word), if it has one.
-    pub language: Option<&'a str>,
-    /// The fence is still arriving.
-    pub open: bool,
-    /// Whether this block currently wraps long lines instead of scrolling sideways.
-    pub wrapped: bool,
-    pub(super) digest: Option<(u64, u64)>,
-    pub(super) font: TextStyle,
-    pub(super) text_width: Option<f32>,
-    pub(super) inset: f32,
-    pub(super) pad_x: f32,
-}
-
-impl CodeFrame<'_> {
-    /// Whether at least one unwrapped line exceeds this block's inner width at `scale = 1.0`
-    /// (`MarkdownStyle::text_width`, capped by `MarkdownStyle::prose_width` where that caps the
-    /// block, less surrounding list/quote indents, padding, and snapped border). Computed lazily
-    /// on demand and cached per `(content, font, width, font_epoch)`. Always `false` when no width
-    /// is known or `source` is empty.
-    pub fn overflows(&self) -> bool {
-        self.overflows_at(1.0)
-    }
-
-    /// Like [`Self::overflows`], using the exact `border_layout()` border thickness for device
-    /// `scale` (for example `2.0 pt` total at `1.0`, `1.333 pt` at `1.5`, `1.0 pt` at `2.0`).
-    pub fn overflows_at(&self, scale: f32) -> bool {
-        render::code_overflows_at(self.source, self.digest, self.font, self.text_width, self.inset, self.pad_x, scale)
-    }
-}
-
-/// A diff block [`Markdown::diff_frame`] is wrapping.
-///
-/// ```
-/// # use rune::{El, col};
-/// # use rune_kit::Markdown;
-/// # fn copy_button(_: &str) -> El { col() }
-/// # let src = "";
-/// # let _ =
-/// Markdown::new(src).diff_frame(|card, d| {
-///     col().key(format!("diff-{}", d.index)).child(copy_button(d.source)).child(card)
-/// })
-/// # ;
-/// ```
-#[non_exhaustive]
-pub struct DiffFrame<'a> {
-    /// Its place among the document's `diff` / `patch` fences, counted from 0. A stream only
-    /// adds blocks after it, so this stays put while the reply arrives.
-    pub index: usize,
-    /// The raw patch text inside the fence.
-    pub source: &'a str,
-    /// The fence is still arriving (its closing fence has not arrived yet).
-    pub open: bool,
-}
-
-/// A diagram [`Markdown::diagram_frame`] is wrapping.
-#[cfg(feature = "mermaid")]
-#[non_exhaustive]
-pub struct DiagramFrame<'a> {
-    /// Its place among the document's fenced blocks (code and diagrams), counted from 0. A
-    /// stream only adds blocks after it, so this stays put while the reply arrives.
-    pub index: usize,
-    /// The lines it draws: the whole fence, or while the fence is still arriving, its
-    /// complete lines.
-    pub source: &'a str,
-    /// The fence is still arriving.
-    pub open: bool,
-}
-
 /// Markdown source as an element. See the module docs for cost and keys.
 pub struct Markdown {
     src: MarkdownSource,
@@ -368,6 +277,30 @@ thread_local! {
     static RENDERS: Cell<usize> = const { Cell::new(0) };
 }
 
+macro_rules! markdown_setters {
+    () => {};
+    ($(#[$m:meta])* [set] $f:ident($p:ident: $T:ty) => $field:ident; $($rest:tt)*) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$field = $p; self }
+        markdown_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [some] $f:ident($p:ident: $T:ty) => $field:ident; $($rest:tt)*) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$field = Some($p); self }
+        markdown_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [flag] $f:ident() => $field:ident; $($rest:tt)*) => {
+        $(#[$m])* pub fn $f(mut self) -> Self { self.$field = true; self }
+        markdown_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [rc] $f:ident($p:ident: $T:ty) => $field:ident; $($rest:tt)*) => {
+        $(#[$m])* pub fn $f(mut self, $p: $T) -> Self { self.$field = Some(Rc::new($p)); self }
+        markdown_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [hash_key] $f:ident($p:ident: impl Hash) => $field:ident; $($rest:tt)*) => {
+        $(#[$m])* pub fn $f(mut self, $p: impl Hash) -> Self { self.$field = Some(crate::syntax::hash_of($p)); self }
+        markdown_setters!($($rest)*);
+    };
+}
+
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
         Markdown { src: MarkdownSource::Owned(src.into()), stream_key: None, style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, streaming_motion: true, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None, inline_text: None, inline_text_key: None,
@@ -402,9 +335,7 @@ impl Markdown {
     }
     /// Default key (`"md-mark-{index}"`) for the `index`-th highlight in [`Self::highlights`]
     /// when [`Highlight::key`] was not set on it.
-    pub fn highlight_key(index: usize) -> String {
-        format!("md-mark-{index}")
-    }
+    pub fn highlight_key(index: usize) -> String { format!("md-mark-{index}") }
     /// Stable keys as `(source_byte_offset, key)` pairs. The offset is the start of the first
     /// source line of a rendered top-level block (including any indentation), not its ordinal.
     /// Recompute offsets against the current source after edits; keep the IDs themselves stable.
@@ -421,35 +352,10 @@ impl Markdown {
         self.block_keys = keys.into_iter().map(|(at, key)| (at, key.into())).collect();
         self
     }
-    /// Replaces the kit-derived style in [`Self::build`].
-    pub fn style(mut self, style: MarkdownStyle) -> Self {
-        self.style = Some(style);
-        self
-    }
-    /// Justify paragraphs and list items total-fit ([`El::justify_total_fit`]), keeping inline
-    /// code and links whole. Headings, code, tables and quotes with code stay ragged.
-    /// While [`Self::streaming`] is on without [`Self::reveal_lines`], the still-open trailing
-    /// paragraph uses greedy justified breaks ([`El::justify`] with [`El::wrap_greedy`]) so
-    /// earlier closed lines never reflow on append, upgrading to total-fit once closed.
-    pub fn justify(mut self, on: bool) -> Self {
-        self.justify = on;
-        self
-    }
     /// Shows the first `lines` lines of the document's last paragraph (a fraction fades in part
     /// of the next), so a paragraph that arrives whole reveals line by line in place.
     pub fn reveal_lines(mut self, lines: Option<f32>) -> Self {
         self.reveal_lines = lines.filter(|l| l.is_finite()).map(|l| l.max(0.0));
-        self
-    }
-    /// The source is still arriving: a table's last row, with no newline after it yet, is left
-    /// out of the column widths until it ends, and a diagram brings in each node and edge as
-    /// its line arrives. The tail draws as what it's about to become: an emphasis, strike or
-    /// code span still open draws styled (never its markers), markers at the very end wait for
-    /// the next character, and a trailing `| …` line waits until it's a table or isn't. Off,
-    /// the text is whole. Pair with [`Self::streaming_motion`]`(false)` to keep this structural
-    /// streaming behaviour without visual motion or transitions.
-    pub fn streaming(mut self, on: bool) -> Self {
-        self.streaming = on;
         self
     }
     /// Called when a GFM task list item (`- [ ]`, `- [~]` or `- [x]`) is clicked, or pressed with
@@ -473,183 +379,145 @@ impl Markdown {
         }));
         self
     }
-    /// Keeps GFM task list checkboxes read-only (unfocusable and unpressable), even when an
-    /// [`Self::on_task`] or [`Self::on_task_tx`] handler was set.
-    pub fn tasks_read_only(mut self) -> Self {
-        self.tasks_read_only = true;
-        self
+    markdown_setters! {
+        /// Replaces the kit-derived style in [`Self::build`].
+        [some] style(style: MarkdownStyle) => style;
+        /// Justify paragraphs and list items total-fit ([`El::justify_total_fit`]), keeping inline
+        /// code and links whole. Headings, code, tables and quotes with code stay ragged.
+        /// While [`Self::streaming`] is on without [`Self::reveal_lines`], the still-open trailing
+        /// paragraph uses greedy justified breaks ([`El::justify`] with [`El::wrap_greedy`]) so
+        /// earlier closed lines never reflow on append, upgrading to total-fit once closed.
+        [set] justify(on: bool) => justify;
+        /// The source is still arriving: a table's last row, with no newline after it yet, is left
+        /// out of the column widths until it ends, and a diagram brings in each node and edge as
+        /// its line arrives. The tail draws as what it's about to become: an emphasis, strike or
+        /// code span still open draws styled (never its markers), markers at the very end wait for
+        /// the next character, and a trailing `| …` line waits until it's a table or isn't. Off,
+        /// the text is whole. Pair with [`Self::streaming_motion`]`(false)` to keep this structural
+        /// streaming behaviour without visual motion or transitions.
+        [set] streaming(on: bool) => streaming;
+        /// Keeps GFM task list checkboxes read-only (unfocusable and unpressable), even when an
+        /// [`Self::on_task`] or [`Self::on_task_tx`] handler was set.
+        [flag] tasks_read_only() => tasks_read_only;
+        /// Lets people select and copy the text (see [`El::selectable`]) as one selection across
+        /// paragraphs, headings, list items, quotes, code blocks and table cells
+        /// ([`El::selection_group`]): Cmd+A selects the whole block, and Cmd+C copies the text as
+        /// drawn, laid out as plain text: a blank line around paragraphs, headings, quotes and code
+        /// blocks, list items on their own lines after `- `, `1. ` or `- [ ] ` (a nested list indented
+        /// past its parent's marker), and a tab between table cells, without code fences or quote marks (or the
+        /// source, with [`Self::copy_source`]). Links still open on a click.
+        /// The highlight is [`MarkdownStyle::selection`].
+        [set] selectable(on: bool) => selectable;
+        /// With [`Self::selectable`], copying a selection copies the Markdown source instead of the
+        /// text as drawn ([`El::selection_copy`]), by whole top-level blocks: each block the
+        /// selection touches, from its first line to the next block, without trailing blank
+        /// lines, and the whole source verbatim when it touches every block (Cmd+A, Cmd+C). A
+        /// selection inside one block that leaves part of it out (a word, a line, one list item)
+        /// still copies the text as drawn.
+        [set] copy_source(on: bool) => copy_source;
+        /// The direction the document reads in until its first strong character arrives (and a block
+        /// with none in it, before any block has one): a reply's, the direction of the prompt it
+        /// answers. Each block then reads the way its own words do, a block with none the way the
+        /// block before it does. Code and diffs read left to right always. Without it that's the
+        /// direction around the document.
+        [some] dir_tentative(dir: rune::Direction) => tentative;
+        /// Code blocks keep their lines whole and tables their columns' natural widths, each
+        /// scrolling sideways in its own [`El::scroll_x`] viewport when wider than the text column,
+        /// with soft left and right edges on code. Off (the default), code wraps and columns shrink.
+        [set] scroll_wide(on: bool) => scroll_wide;
+        /// Breaks overly long unbroken tokens (URLs, hashes, file paths) inside a word when the
+        /// token alone would overflow its line (CSS `overflow-wrap: anywhere`), while normal words
+        /// still break at spaces (`false` by default). Applies to paragraphs, headings, lists,
+        /// block quotes, table cells, diff fences, and code fences when [`Self::scroll_wide`] is off.
+        ///
+        /// ```
+        /// # use rune_kit::{Kit, Markdown};
+        /// # let src = "";
+        /// # let kit = Kit::neutral(true);
+        /// let view = Markdown::new(src).wrap_anywhere(true).build(&kit);
+        /// ```
+        [set] wrap_anywhere(on: bool) => wrap_anywhere;
+        /// Draws `f(card, frame)` in place of each diagram's card, so an app can put its own
+        /// controls on it (a button that opens it larger) or key it. Fences that draw as their
+        /// source, or nothing yet while streaming, don't come here.
+        ///
+        /// ```
+        /// # use rune::{El, col};
+        /// # use rune_kit::Markdown;
+        /// # fn open_button(_: &str) -> El { col() }
+        /// # let src = "";
+        /// # let _ =
+        /// Markdown::new(src).diagram_frame(|card, d| col().key(format!("diagram-{}", d.index)).child(card).child(open_button(d.source)))
+        /// # ;
+        /// ```
+        #[cfg(feature = "mermaid")]
+        [rc] diagram_frame(f: impl Fn(El, &DiagramFrame<'_>) -> El + 'static) => diagram_frame;
+        /// Cache key for [`Self::diagram_frame`]: pass everything the frame closure captures beyond
+        /// `DiagramFrame` itself (palette, lightbox hidden id, etc.) so settled diagrams stay memoised
+        /// across streaming tokens and rebuild only when the key changes.
+        #[cfg(feature = "mermaid")]
+        [hash_key] diagram_frame_key(key: impl Hash) => diagram_frame_key;
+        /// Draws `f(card, frame)` in place of each code block's card, so an app can put its own
+        /// controls on it (a Copy button). Diagrams that draw as their source and diff fences don't
+        /// come here (see [`Self::diff_frame`]).
+        ///
+        /// ```
+        /// # use rune::{El, col};
+        /// # use rune_kit::Markdown;
+        /// # fn copy_button(_: &str) -> El { col() }
+        /// # let src = "";
+        /// # let _ =
+        /// Markdown::new(src).code_frame(|card, c| col().key(format!("code-{}", c.index)).child(card).child(copy_button(c.source)))
+        /// # ;
+        /// ```
+        [rc] code_frame(f: impl Fn(El, &CodeFrame<'_>) -> El + 'static) => code_frame;
+        /// Cache key for [`Self::code_frame`]: pass everything the frame closure captures beyond
+        /// `CodeFrame` itself (palette, active copy ticks, wrap default, device scale) so settled code
+        /// blocks stay memoised across streaming tokens and rebuild only when the key changes.
+        [hash_key] code_frame_key(key: impl Hash) => code_frame_key;
+        /// Cache key for [`Self::code_wrap`]: pass a digest of any per-block wrap overrides so settled
+        /// code blocks stay memoised while no override changes.
+        [hash_key] code_wrap_key(key: impl Hash) => code_wrap_key;
+        /// Draws `f(card, frame)` in place of each ```` ```diff ```` (or `patch`) fence's card, so an
+        /// app can put its own controls on it (a Copy patch button) or add a header. Ordinary code
+        /// fences still go to [`Self::code_frame`].
+        ///
+        /// ```
+        /// # use rune::{El, col};
+        /// # use rune_kit::Markdown;
+        /// # fn copy_button(_: &str) -> El { col() }
+        /// # let src = "";
+        /// # let _ =
+        /// Markdown::new(src).diff_frame(|card, d| col().key(format!("diff-{}", d.index)).child(copy_button(d.source)).child(card))
+        /// # ;
+        /// ```
+        [rc] diff_frame(f: impl Fn(El, &DiffFrame<'_>) -> El + 'static) => diff_frame;
+        /// Wraps long lines in code blocks (`white-space: pre-wrap; overflow-wrap: anywhere`,
+        /// overriding [`Self::scroll_wide`] for code blocks) instead of scrolling them sideways
+        /// (`false` by default). Wrapped blocks keep per-line shaping (`El::by_line`), syntax
+        /// highlighting, Find highlights, screen-reader line runs, and a stable text `NodeId` path
+        /// across toggles so reveal does not replay and active selection stays intact.
+        [set] wrap_code(wrap: bool) => wrap_code;
+        /// Per-block override for code-block wrapping: called with `(block_index, source)` (where
+        /// `block_index` counts both code and Mermaid blocks, matching [`CodeFrame::index`]) and
+        /// returns whether that block wraps long lines (overriding [`Self::wrap_code`]).
+        [rc] code_wrap(f: impl Fn(usize, &str) -> bool + 'static) => code_wrap;
+        /// Draws `f(quote, frame)` in place of each block quote, so an app can put its own controls
+        /// on it (a button that copies the whole quote). Quotes inside a quote come here too.
+        ///
+        /// ```
+        /// # use rune::{El, col};
+        /// # use rune_kit::Markdown;
+        /// # fn copy_button(_: &str) -> El { col() }
+        /// # let src = "";
+        /// # let _ =
+        /// Markdown::new(src).quote_frame(|quote, q| col().child(quote).child(copy_button(q.text)))
+        /// # ;
+        /// ```
+        [rc] quote_frame(f: impl Fn(El, &QuoteFrame<'_>) -> El + 'static) => quote_frame;
+        /// Colours code blocks with `h` (by default [`Highlighter::builtin`]).
+        [set] highlighter(h: Highlighter) => highlighter;
     }
-    /// Lets people select and copy the text (see [`El::selectable`]) as one selection across
-    /// paragraphs, headings, list items, quotes, code blocks and table cells
-    /// ([`El::selection_group`]): Cmd+A selects the whole block, and Cmd+C copies the text as
-    /// drawn, laid out as plain text: a blank line around paragraphs, headings, quotes and code
-    /// blocks, list items on their own lines after `- `, `1. ` or `- [ ] ` (a nested list indented
-    /// past its parent's marker), and a tab between table cells, without code fences or quote marks (or the
-    /// source, with [`Self::copy_source`]). Links still open on a click.
-    /// The highlight is [`MarkdownStyle::selection`].
-    pub fn selectable(mut self, on: bool) -> Self {
-        self.selectable = on;
-        self
-    }
-
-    /// With [`Self::selectable`], copying a selection copies the Markdown source instead of the
-    /// text as drawn ([`El::selection_copy`]), by whole top-level blocks: each block the
-    /// selection touches, from its first line to the next block, without trailing blank
-    /// lines, and the whole source verbatim when it touches every block (Cmd+A, Cmd+C). A
-    /// selection inside one block that leaves part of it out (a word, a line, one list item)
-    /// still copies the text as drawn.
-    pub fn copy_source(mut self, on: bool) -> Self {
-        self.copy_source = on;
-        self
-    }
-
-    /// The direction the document reads in until its first strong character arrives (and a block
-    /// with none in it, before any block has one): a reply's, the direction of the prompt it
-    /// answers. Each block then reads the way its own words do, a block with none the way the
-    /// block before it does. Code and diffs read left to right always. Without it that's the
-    /// direction around the document.
-    pub fn dir_tentative(mut self, dir: rune::Direction) -> Self {
-        self.tentative = Some(dir);
-        self
-    }
-    /// Code blocks keep their lines whole and tables their columns' natural widths, each
-    /// scrolling sideways in its own [`El::scroll_x`] viewport when wider than the text column,
-    /// with soft left and right edges on code. Off (the default), code wraps and columns shrink.
-    pub fn scroll_wide(mut self, on: bool) -> Self {
-        self.scroll_wide = on;
-        self
-    }
-
-    /// Breaks overly long unbroken tokens (URLs, hashes, file paths) inside a word when the
-    /// token alone would overflow its line (CSS `overflow-wrap: anywhere`), while normal words
-    /// still break at spaces (`false` by default). Applies to paragraphs, headings, lists,
-    /// block quotes, table cells, diff fences, and code fences when [`Self::scroll_wide`] is off.
-    ///
-    /// ```
-    /// # use rune_kit::{Kit, Markdown};
-    /// # let src = "";
-    /// # let kit = Kit::neutral(true);
-    /// let view = Markdown::new(src).wrap_anywhere(true).build(&kit);
-    /// ```
-    pub fn wrap_anywhere(mut self, on: bool) -> Self {
-        self.wrap_anywhere = on;
-        self
-    }
-
-    /// Draws `f(card, frame)` in place of each diagram's card, so an app can put its own
-    /// controls on it (a button that opens it larger) or key it. Fences that draw as their
-    /// source, or nothing yet while streaming, don't come here.
-    ///
-    /// ```
-    /// # use rune::{El, col};
-    /// # use rune_kit::Markdown;
-    /// # fn open_button(_: &str) -> El { col() }
-    /// # let src = "";
-    /// # let _ =
-    /// Markdown::new(src).diagram_frame(|card, d| col().key(format!("diagram-{}", d.index)).child(card).child(open_button(d.source)))
-    /// # ;
-    /// ```
-    #[cfg(feature = "mermaid")]
-    pub fn diagram_frame(mut self, f: impl Fn(El, &DiagramFrame<'_>) -> El + 'static) -> Self {
-        self.diagram_frame = Some(Rc::new(f));
-        self
-    }
-
-    /// Cache key for [`Self::diagram_frame`]: pass everything the frame closure captures beyond
-    /// `DiagramFrame` itself (palette, lightbox hidden id, etc.) so settled diagrams stay memoised
-    /// across streaming tokens and rebuild only when the key changes.
-    #[cfg(feature = "mermaid")]
-    pub fn diagram_frame_key(mut self, key: impl Hash) -> Self {
-        self.diagram_frame_key = Some(crate::syntax::hash_of(key));
-        self
-    }
-
-    /// Draws `f(card, frame)` in place of each code block's card, so an app can put its own
-    /// controls on it (a Copy button). Diagrams that draw as their source and diff fences don't
-    /// come here (see [`Self::diff_frame`]).
-    ///
-    /// ```
-    /// # use rune::{El, col};
-    /// # use rune_kit::Markdown;
-    /// # fn copy_button(_: &str) -> El { col() }
-    /// # let src = "";
-    /// # let _ =
-    /// Markdown::new(src).code_frame(|card, c| col().key(format!("code-{}", c.index)).child(card).child(copy_button(c.source)))
-    /// # ;
-    /// ```
-    pub fn code_frame(mut self, f: impl Fn(El, &CodeFrame<'_>) -> El + 'static) -> Self {
-        self.code_frame = Some(Rc::new(f));
-        self
-    }
-
-    /// Cache key for [`Self::code_frame`]: pass everything the frame closure captures beyond
-    /// `CodeFrame` itself (palette, active copy ticks, wrap default, device scale) so settled code
-    /// blocks stay memoised across streaming tokens and rebuild only when the key changes.
-    pub fn code_frame_key(mut self, key: impl Hash) -> Self {
-        self.code_frame_key = Some(crate::syntax::hash_of(key));
-        self
-    }
-
-    /// Cache key for [`Self::code_wrap`]: pass a digest of any per-block wrap overrides so settled
-    /// code blocks stay memoised while no override changes.
-    pub fn code_wrap_key(mut self, key: impl Hash) -> Self {
-        self.code_wrap_key = Some(crate::syntax::hash_of(key));
-        self
-    }
-
-    /// Draws `f(card, frame)` in place of each ```` ```diff ```` (or `patch`) fence's card, so an
-    /// app can put its own controls on it (a Copy patch button) or add a header. Ordinary code
-    /// fences still go to [`Self::code_frame`].
-    ///
-    /// ```
-    /// # use rune::{El, col};
-    /// # use rune_kit::Markdown;
-    /// # fn copy_button(_: &str) -> El { col() }
-    /// # let src = "";
-    /// # let _ =
-    /// Markdown::new(src).diff_frame(|card, d| col().key(format!("diff-{}", d.index)).child(copy_button(d.source)).child(card))
-    /// # ;
-    /// ```
-    pub fn diff_frame(mut self, f: impl Fn(El, &DiffFrame<'_>) -> El + 'static) -> Self {
-        self.diff_frame = Some(Rc::new(f));
-        self
-    }
-
-    /// Wraps long lines in code blocks (`white-space: pre-wrap; overflow-wrap: anywhere`,
-    /// overriding [`Self::scroll_wide`] for code blocks) instead of scrolling them sideways
-    /// (`false` by default). Wrapped blocks keep per-line shaping (`El::by_line`), syntax
-    /// highlighting, Find highlights, screen-reader line runs, and a stable text `NodeId` path
-    /// across toggles so reveal does not replay and active selection stays intact.
-    pub fn wrap_code(mut self, wrap: bool) -> Self {
-        self.wrap_code = wrap;
-        self
-    }
-
-    /// Per-block override for code-block wrapping: called with `(block_index, source)` (where
-    /// `block_index` counts both code and Mermaid blocks, matching [`CodeFrame::index`]) and
-    /// returns whether that block wraps long lines (overriding [`Self::wrap_code`]).
-    pub fn code_wrap(mut self, f: impl Fn(usize, &str) -> bool + 'static) -> Self {
-        self.code_wrap = Some(Rc::new(f));
-        self
-    }
-
-    /// Draws `f(quote, frame)` in place of each block quote, so an app can put its own controls
-    /// on it (a button that copies the whole quote). Quotes inside a quote come here too.
-    ///
-    /// ```
-    /// # use rune::{El, col};
-    /// # use rune_kit::Markdown;
-    /// # fn copy_button(_: &str) -> El { col() }
-    /// # let src = "";
-    /// # let _ =
-    /// Markdown::new(src).quote_frame(|quote, q| col().child(quote).child(copy_button(q.text)))
-    /// # ;
-    /// ```
-    pub fn quote_frame(mut self, f: impl Fn(El, &QuoteFrame<'_>) -> El + 'static) -> Self {
-        self.quote_frame = Some(Rc::new(f));
-        self
-    }
-
     /// Colours code blocks with `f` instead of the built-in highlighter: it gets a fence's language
     /// as written (its info string's first word; `None` for an indented block or a bare fence)
     /// and the code, and returns byte ranges of the code with a token kind, which the style's
@@ -670,13 +538,6 @@ impl Markdown {
     pub fn highlight(self, f: impl Fn(Option<&str>, &str) -> Vec<crate::syntax::Highlight> + 'static) -> Self {
         self.highlighter(Highlighter::new(f))
     }
-
-    /// Colours code blocks with `h` (by default [`Highlighter::builtin`]).
-    pub fn highlighter(mut self, h: Highlighter) -> Self {
-        self.highlighter = h;
-        self
-    }
-
     /// Places `child` (such as a chat timestamp or read receipt) at the trailing edge of the
     /// document's last paragraph line when it fits with at least `gap` points between them, or on
     /// a trailing-aligned row below when it does not fit, when the last line is right-to-left, or
@@ -707,9 +568,7 @@ impl Markdown {
     }
 
     /// Builds with `style`, for apps without a [`Kit`] (see [`MarkdownStyle::neutral`]).
-    pub fn render(self, style: &MarkdownStyle) -> El {
-        self.render_inner(style, None)
-    }
+    pub fn render(self, style: &MarkdownStyle) -> El { self.render_inner(style, None) }
 
     pub(super) fn render_inner(mut self, style: &MarkdownStyle, borrowed_src: Option<&str>) -> El {
         let reveal_caret = self.reveal_caret.take();
