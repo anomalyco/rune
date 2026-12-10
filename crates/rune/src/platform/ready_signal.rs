@@ -107,7 +107,7 @@ impl Signal {
             };
             let name = format!("{safe_id}.{}", self.pid);
             let path = dir.join(&name);
-            let temp = dir.join(format!(".{name}.tmp"));
+            let temp = dir.join([".", name.as_str(), ".tmp"].concat());
             let mut file = std::io::BufWriter::with_capacity(256, std::fs::File::create(&temp)?);
             self.write_json(&mut file)?;
             file.write_all(b"\n")?;

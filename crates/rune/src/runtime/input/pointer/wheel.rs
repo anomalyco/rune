@@ -141,7 +141,7 @@ impl RuntimeCore {
             let hand = (!handed).then(|| n.wheel_scrolls.as_deref()).flatten()
                 .and_then(|key| self.wheel_scroll_viewport(i, key)).filter(|&j| j != i);
             handed |= hand.is_some();
-            at = hand.or(n.parent());
+            at = hand.or_else(|| n.parent());
         }
         None
     }

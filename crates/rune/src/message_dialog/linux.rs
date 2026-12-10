@@ -59,7 +59,7 @@ pub(super) fn build_zenity_plan(dialog: &MessageDialog) -> ZenityPlan {
     let cancel_idx = resolve_cancel_button_index(&buttons);
     let body = combined_body(dialog.message_text(), dialog.detail_text());
 
-    let mut args = Vec::new();
+    let mut args = Vec::with_capacity(buttons.len() + 4);
     let (ok_idx, mapped_cancel, extra_buttons) = if buttons.len() == 1 {
         let mode = match dialog.message_kind() {
             MessageKind::Info => "--info",
@@ -106,7 +106,7 @@ pub(super) fn build_zenity_plan(dialog: &MessageDialog) -> ZenityPlan {
     if !dialog.title_text().is_empty() {
         args.push(["--title=", dialog.title_text()].concat());
     }
-    args.push(format!("--text={body}"));
+    args.push(["--text=", body.as_str()].concat());
     args.push("--no-markup".into());
 
     ZenityPlan {

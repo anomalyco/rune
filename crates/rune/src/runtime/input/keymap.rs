@@ -404,7 +404,7 @@ impl RuntimeCore {
 
     /// Collects `(resolved_context, root_to_leaf_layers)` for `chain` (innermost-to-root).
     fn resolve_chain_contexts(&self, chain: &[usize]) -> (KeyContext, Vec<KeyContext>) {
-        let mut inner_to_root: Vec<&KeyContext> = Vec::new();
+        let mut inner_to_root: Vec<&KeyContext> = Vec::with_capacity(chain.len());
         for &j in chain {
             if let Some(ctx) = self.tree.nodes
                 .get(j)
