@@ -123,10 +123,10 @@ fn compact_cache_one_inline_and_slab_overflow_parity() {
     assert_eq!(c2.get(ov2, &pool, &final_in), Some(plain_out));
 
     // Clearing c1 releases ov1 back to the slab free list; next alloc recycles without growing entries.
-    assert_eq!(c1.clear(&mut ov1, &mut pool), ClearState::Cleared);
+    assert!(matches!(c1.clear(&mut ov1, &mut pool), ClearState::Cleared));
     assert_eq!(ov1, NO_OVERFLOW);
     assert_eq!(pool.live_count(), 0);
-    assert_eq!(c1.clear(&mut ov1, &mut pool), ClearState::AlreadyEmpty);
+    assert!(matches!(c1.clear(&mut ov1, &mut pool), ClearState::AlreadyEmpty));
 
     let cap_before = pool.capacity();
     c1.store(&mut ov1, &mut pool, &make_measure_input(1.0), make_out(1.0));
