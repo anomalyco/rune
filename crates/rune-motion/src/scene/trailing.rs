@@ -25,12 +25,12 @@ impl Scene {
         while c != NONE {
             let k = c as usize;
             if self.nodes[k].ride_trailing {
-                let n = &mut self.nodes[k];
-                n.frame.x += dw;
-                if let Some(path) = &mut n.path {
+                let frame_track = self.nodes[k].tracks[prop::FRAME.id.0 as usize];
+                self.nodes[k].frame.x += dw;
+                if let Some(path) = self.node_path_mut(k) {
                     path.end_local.x += dw;
                 }
-                if let Some(t) = n.tracks[prop::FRAME.id.0 as usize] {
+                if let Some(t) = frame_track {
                     self.store.translate(t.index_usize(), &[dw, 0.0, dw, 0.0]);
                 }
                 self.mark_dirty(k);
@@ -68,22 +68,24 @@ impl Scene {
             return;
         }
         if let Some(i) = self.slot(id) {
-            let n = &mut self.nodes[i];
-            n.frame.y += dy;
-            if let Some(path) = &mut n.path {
+            let frame_track = self.nodes[i].tracks[prop::FRAME.id.0 as usize];
+            self.nodes[i].frame.y += dy;
+            if let Some(path) = self.node_path_mut(i) {
                 path.end_local.y += dy;
             }
-            if let Some(t) = n.tracks[prop::FRAME.id.0 as usize] {
+            if let Some(t) = frame_track {
                 self.store.translate(t.index_usize(), &[0.0, dy, 0.0, dy]);
             }
             self.mark_dirty(i);
         }
         for k in 0..self.travelling.len() {
             let slot = self.travelling[k] as usize;
-            if let Some(path) = &mut self.nodes[slot].path {
+            if let Some(path) = self.node_path_mut(slot) {
                 path.start.y += dy;
-                self.mark_dirty(slot);
+            } else {
+                continue;
             }
+            self.mark_dirty(slot);
         }
     }
 
@@ -98,12 +100,12 @@ impl Scene {
             let factor = self.nodes[k].ride_vertical;
             if factor != 0.0 {
                 let dy = dh * factor;
-                let n = &mut self.nodes[k];
-                n.frame.y += dy;
-                if let Some(path) = &mut n.path {
+                let frame_track = self.nodes[k].tracks[prop::FRAME.id.0 as usize];
+                self.nodes[k].frame.y += dy;
+                if let Some(path) = self.node_path_mut(k) {
                     path.end_local.y += dy;
                 }
-                if let Some(t) = n.tracks[prop::FRAME.id.0 as usize] {
+                if let Some(t) = frame_track {
                     self.store.translate(t.index_usize(), &[0.0, dy, 0.0, dy]);
                 }
                 self.mark_dirty(k);

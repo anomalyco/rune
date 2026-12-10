@@ -378,6 +378,7 @@ impl types::TreeState {
         self.node_index.rest(&self.nodes);
         shrink_vec(&mut self.built_ids, 64);
         shrink_map(&mut self.path_ids, 64);
+        shrink_map(&mut self.exit_slots, 16);
         shrink_vec(&mut self.aspect_snap, 16);
         self.exit_mask.rest(live);
         shrink_vec(&mut self.versioned_shape_nodes, 16);

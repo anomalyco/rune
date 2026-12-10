@@ -53,7 +53,7 @@ impl FrameData {
                     None => return None,
                 };
                 let mip = mips.get(level)?;
-                (mip.width == w && mip.height == h && mip.pixels.len() == need).then_some(mip.pixels.as_slice())
+                (mip.width == w && mip.height == h && mip.pixels.len() == need).then_some(mip.pixels.as_ref())
             }
         }
     }

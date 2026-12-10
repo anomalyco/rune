@@ -626,6 +626,17 @@ impl<K: Eq> SyntaxSessionPool<K> {
         count
     }
 
+    /// Soft-trims every pooled session's temporary token-decoding scratch buffer, compacts any
+    /// bloated session linear memory via [`SyntaxSession::compact_if_bloated`], and releases
+    /// excess backing-vector capacity with hysteresis while keeping all pooled sessions warm.
+    pub fn trim_unused(&mut self) {
+        for (_, session) in &mut self.entries {
+            session.shrink_scratch();
+            session.compact_if_bloated();
+        }
+        self.compact_capacity();
+    }
+
     /// Releases excess backing-vector capacity with hysteresis to avoid reallocation churn.
     ///
     /// When empty, releases the allocation completely (`capacity() == 0`). When non-empty, shrinks
@@ -633,7 +644,9 @@ impl<K: Eq> SyntaxSessionPool<K> {
     pub fn compact_capacity(&mut self) {
         let len = self.entries.len();
         if len == 0 {
-            self.entries.shrink_to_fit();
+            if self.entries.capacity() > 0 {
+                self.entries.shrink_to_fit();
+            }
         } else {
             let target = len.saturating_mul(2).min(self.max_sessions);
             if self.entries.capacity() > target.saturating_add(4) {
@@ -691,6 +704,9 @@ impl<K: Eq> SyntaxSessionPool<K> {
                 on_evict(key, session);
                 evicted += 1;
             }
+        }
+        if evicted > 0 && incoming_bytes.is_none() {
+            self.compact_capacity();
         }
         evicted
     }

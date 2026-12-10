@@ -134,15 +134,26 @@ impl SegmentedControl {
     ///     .build(&k)
     /// # ;
     /// ```
+    #[inline]
     pub fn icons_only<S: AsRef<str>>(
         items: &[(S, &'static Icon)],
         selected: Option<usize>,
     ) -> SegmentedControl {
-        let labels = items.iter().map(|(l, _)| l.as_ref().to_owned()).collect();
-        let segments = items
-            .iter()
-            .map(|&(_, ic)| Segment { icon: Some(ic), ..Segment::default() })
-            .collect();
+        let mut iter = items.iter().map(|(l, ic)| (l.as_ref(), *ic));
+        Self::icons_only_inner(&mut iter, selected)
+    }
+
+    fn icons_only_inner(
+        items: &mut dyn Iterator<Item = (&str, &'static Icon)>,
+        selected: Option<usize>,
+    ) -> SegmentedControl {
+        let (cap, _) = items.size_hint();
+        let mut labels = Vec::with_capacity(cap);
+        let mut segments = Vec::with_capacity(cap);
+        for (l, ic) in items {
+            labels.push(l.to_owned());
+            segments.push(Segment { icon: Some(ic), ..Segment::default() });
+        }
         SegmentedControl {
             labels,
             selected,

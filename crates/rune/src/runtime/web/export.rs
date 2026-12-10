@@ -4,6 +4,7 @@
 //! The layout stays the browser's (flex, percentages, wrapping), so it holds between the widths
 //! it was taken at; `page` folds several widths into `@media` rules.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use taffy::style::{CompactLength, Display, Position, Style};
@@ -24,29 +25,41 @@ pub(crate) struct ExportNode {
     pub depth: usize,
     pub tag: &'static str,
     /// Attributes besides `class`, already escaped: ` id="views" href="…"`.
-    pub attrs: String,
+    pub attrs: Cow<'static, str>,
     /// Inner HTML for text and shapes; children follow otherwise.
     pub inner: String,
     /// CSS declarations, property then value.
-    pub decls: Vec<(&'static str, String)>,
+    pub decls: Vec<(&'static str, Cow<'static, str>)>,
     /// Laid-out width in points, which an image's `sizes` follows across widths.
     pub width: f32,
     /// A text element: its children are inline runs, not elements.
     pub text: bool,
 }
 
-pub(crate) fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            c => out.push(c),
-        }
+pub(crate) fn write_escaped(out: &mut String, s: &str) {
+    let mut last = 0;
+    for (i, b) in s.bytes().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
     }
-    out
+    out.push_str(&s[last..]);
+}
+
+pub(crate) fn escape_cow(s: &str) -> Cow<'_, str> {
+    if !s.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | b'"')) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    write_escaped(&mut out, s);
+    Cow::Owned(out)
 }
 
 impl RuntimeCore {
@@ -162,12 +175,12 @@ impl RuntimeCore {
         let mut decls = css::layout(&style, root_box);
         let [x0, y0, x1, y1] = n.target;
         css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
-        decls.push(("pointer-events", "none".into()));
+        decls.push(("pointer-events", Cow::Borrowed("none")));
         ExportNode {
             path: n.path.to_string(),
             depth,
             tag,
-            attrs: " aria-hidden=\"true\"".to_owned(),
+            attrs: Cow::Borrowed(" aria-hidden=\"true\""),
             inner: String::new(),
             decls,
             width: 0.0,
@@ -231,8 +244,8 @@ impl RuntimeCore {
                     _ => None,
                 };
                 if let Some(v) = value {
-                    node.decls.push(("-webkit-user-select", v.into()));
-                    node.decls.push(("user-select", v.into()));
+                    node.decls.push(("-webkit-user-select", Cow::Borrowed(v)));
+                    node.decls.push(("user-select", Cow::Borrowed(v)));
                 }
             }
             stack.push((end, node.tag));
@@ -278,7 +291,7 @@ impl RuntimeCore {
             path: n.path.to_string(),
             depth,
             tag,
-            attrs: " aria-hidden=\"true\"".to_owned(),
+            attrs: Cow::Borrowed(" aria-hidden=\"true\""),
             inner: String::new(),
             decls,
             width: 0.0,
@@ -318,35 +331,60 @@ impl RuntimeCore {
         if (matches!(tag, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") || roles::container_tag(n.role()).is_some())
             && let Some(id) = anchor_id(n.key.as_deref())
         {
-            write!(attrs, " id=\"{id}\"").ok();
+            attrs.push_str(" id=\"");
+            attrs.push_str(&id);
+            attrs.push('"');
         }
-        if let Some(start) = list_start.filter(|&s| s != 1) { write!(attrs, " start=\"{start}\"").ok(); }
+        if let Some(start) = list_start.filter(|&s| s != 1) {
+            attrs.push_str(" start=\"");
+            css::write_u64(&mut attrs, start);
+            attrs.push('"');
+        }
         let mut has_aria_role = false;
         if let Some(role) = roles::container_aria(n.role()) {
-            write!(attrs, " role=\"{role}\"").ok();
+            attrs.push_str(" role=\"");
+            attrs.push_str(role);
+            attrs.push('"');
             has_aria_role = true;
         }
-        if let Some(h) = &href { write!(attrs, " href=\"{}\"", escape(h)).ok(); }
+        if let Some(h) = &href {
+            attrs.push_str(" href=\"");
+            write_escaped(&mut attrs, h);
+            attrs.push('"');
+        }
         let help_label = label.is_none()
             .then(|| self.a11y_help_name(i))
             .flatten();
         if let Some(url) = pixels_url {
             let [x0, y0, x1, y1] = n.target;
             let alt = label.or(help_label.as_deref()).unwrap_or("");
-            write!(attrs, " src=\"{}\" alt=\"{}\" width=\"{}\" height=\"{}\" decoding=\"async\"",
-                escape(url), escape(alt), (x1 - x0).round(), (y1 - y0).round()).ok();
+            attrs.push_str(" src=\"");
+            write_escaped(&mut attrs, url);
+            attrs.push_str("\" alt=\"");
+            write_escaped(&mut attrs, alt);
+            write!(
+                attrs,
+                "\" width=\"{}\" height=\"{}\" decoding=\"async\"",
+                (x1 - x0).round(),
+                (y1 - y0).round(),
+            )
+            .ok();
             // `page` adds `sizes`, which needs every width.
-            if let Some(set) = pixels.and_then(|p| p.source_set()) { write!(attrs, " srcset=\"{}\"", escape(set)).ok(); }
+            if let Some(set) = pixels.and_then(|p| p.source_set()) {
+                attrs.push_str(" srcset=\"");
+                write_escaped(&mut attrs, set);
+                attrs.push('"');
+            }
             // Images below the first screen wait until the reader scrolls near them.
             if y0 > 900.0 { attrs.push_str(" loading=\"lazy\""); }
         } else if let Some(l) = label.filter(|_| n.text().is_none() && tag != "a") {
-            let role = if matches!(n.role(), "image" | "img") {
+            if matches!(n.role(), "image" | "img") {
                 has_aria_role = true;
-                " role=\"img\""
-            } else {
-                ""
-            };
-            write!(attrs, "{role} aria-label=\"{}\"", escape(l)).ok();
+                attrs.push_str(" role=\"img\"");
+            }
+            attrs.push_str(" aria-label=\"");
+            write_escaped(&mut attrs, l);
+            attrs.push('"');
         } else if let Some(h) = help_label.as_deref().filter(|_| {
             n.text().is_none()
                 && (tag == "a"
@@ -356,13 +394,13 @@ impl RuntimeCore {
                     || roles::web_control_role(n.role()).is_some())
                 && self.descendant_label(i, self.subtree_end(i)).is_empty()
         }) {
-            let role = if matches!(n.role(), "image" | "img") {
+            if matches!(n.role(), "image" | "img") {
                 has_aria_role = true;
-                " role=\"img\""
-            } else {
-                ""
-            };
-            write!(attrs, "{role} aria-label=\"{}\"", escape(h)).ok();
+                attrs.push_str(" role=\"img\"");
+            }
+            attrs.push_str(" aria-label=\"");
+            write_escaped(&mut attrs, h);
+            attrs.push('"');
         }
         if !n.a11y.hidden && let Some(rd) = self.a11y_role_description(i) {
             let implicit_role = !matches!(tag, "div" | "span");
@@ -379,23 +417,44 @@ impl RuntimeCore {
                     roles::web_control_role(n.role())
                 };
                 if let Some(role) = extra_role {
-                    write!(attrs, " role=\"{role}\"").ok();
+                    attrs.push_str(" role=\"");
+                    attrs.push_str(role);
+                    attrs.push('"');
                     has_aria_role = true;
                 }
             }
             if implicit_role || has_aria_role {
-                write!(attrs, " aria-roledescription=\"{}\"", escape(rd)).ok();
+                attrs.push_str(" aria-roledescription=\"");
+                write_escaped(&mut attrs, rd);
+                attrs.push('"');
             }
         }
         if !n.a11y.hidden && let Some(cur) = n.a11y.more.as_deref().and_then(|m| m.current) {
-            write!(attrs, " aria-current=\"{}\"", cur.as_aria()).ok();
+            attrs.push_str(" aria-current=\"");
+            attrs.push_str(cur.as_aria());
+            attrs.push('"');
         }
         if !n.a11y.hidden
             && let Some(ti) = n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
         {
-            write!(attrs, " {}=\"{}\"", self.test_id_attribute(), escape(ti)).ok();
+            attrs.push(' ');
+            attrs.push_str(self.test_id_attribute());
+            attrs.push_str("=\"");
+            write_escaped(&mut attrs, ti);
+            attrs.push('"');
         }
-        if n.a11y.hidden || n.role() == "list-marker" { attrs.push_str(" aria-hidden=\"true\""); }
+        let attrs = if n.a11y.hidden || n.role() == "list-marker" {
+            if attrs.is_empty() {
+                Cow::Borrowed(" aria-hidden=\"true\"")
+            } else {
+                attrs.push_str(" aria-hidden=\"true\"");
+                Cow::Owned(attrs)
+            }
+        } else if attrs.is_empty() {
+            Cow::Borrowed("")
+        } else {
+            Cow::Owned(attrs)
+        };
         let mut decls = css::layout(&self.commit.layout.style(n.taffy).to_style(), root_box);
         let [x0, y0, x1, y1] = n.target;
         css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
@@ -411,13 +470,13 @@ impl RuntimeCore {
             } else {
                 crate::web_image::css_fit(n.vis.cold.pixels_fit, n.vis.cold.surface_place.unscaled)
             };
-            decls.push(("object-fit", fit.into()));
+            decls.push(("object-fit", Cow::Borrowed(fit)));
             let pos = crate::web_image::css_position(n.vis.cold.surface_place.anchor);
             if pos != "50% 50%" {
-                decls.push(("object-position", pos.into()));
+                decls.push(("object-position", Cow::Borrowed(pos)));
             }
             if n.vis.cold.image_filter == crate::ImageFilter::Nearest {
-                decls.push(("image-rendering", "pixelated".into()));
+                decls.push(("image-rendering", Cow::Borrowed("pixelated")));
             }
         }
         ExportNode { path: n.path.to_string(), depth, tag, attrs, inner, decls, width: x1 - x0, text: n.text().is_some() }
@@ -485,7 +544,7 @@ fn public_box_dim(size: CompactLength, min_size: CompactLength, max_size: Compac
 /// Single-line public fallback `min-height` for auto-sized non-secure text fields whose exported
 /// placeholder carries no inner text. Uses only `TextStyle::line_px()` and authored vertical
 /// padding/border lengths — never model text, preedit, or measured layout size.
-fn input_fallback_min_height(style: &Style, spec: Option<&crate::el::TextSpec>) -> Option<(f32, String)> {
+fn input_fallback_min_height(style: &Style, spec: Option<&crate::el::TextSpec>) -> Option<(f32, Cow<'static, str>)> {
     if matches!(style.display, Display::None) || style.aspect_ratio.is_some() {
         return None;
     }
@@ -523,7 +582,13 @@ fn input_fallback_min_height(style: &Style, spec: Option<&crate::el::TextSpec>) 
     let css_val = if max_h.tag() == CompactLength::PERCENT_TAG
         && let Some(pct) = css::len(max_h)
     {
-        format!("min({},{pct})", css::px(h))
+        let mut s = String::with_capacity(14 + pct.len());
+        s.push_str("min(");
+        css::write_px(&mut s, h);
+        s.push(',');
+        s.push_str(&pct);
+        s.push(')');
+        Cow::Owned(s)
     } else {
         css::px(h)
     };

@@ -132,6 +132,8 @@ struct AllocatedSlab {
 }
 
 impl AllocatedSlab {
+    #[cold]
+    #[inline(never)]
     fn create(device: &wgpu::Device, proj_stride: u64, capacity: u32) -> Self {
         let (projection, quad) = create_slab_buffers(device, proj_stride, capacity);
         let cap = capacity as usize;
@@ -150,6 +152,8 @@ impl AllocatedSlab {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn grow(&mut self, device: &wgpu::Device, new_cap: u32) {
         let (projection, quad) = create_slab_buffers(device, self.proj_stride, new_cap);
         self.projection = projection;
@@ -187,6 +191,36 @@ impl AllocatedSlab {
             self.proj_meta[idx].reset();
             self.quad_meta[idx].reset();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_projection_device_lost_cold(
+        &mut self,
+        idx: usize,
+        slot: u32,
+        rect: [f32; 4],
+        commit: &mut DescriptorCommit,
+    ) {
+        self.proj_values[idx] = rect;
+        self.proj_meta[idx].mark_unconfirmed_bytes();
+        expand_dirty(&mut self.proj_dirty, slot);
+        commit.note(true);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_quad_device_lost_cold(
+        &mut self,
+        idx: usize,
+        slot: u32,
+        quad: &Instance,
+        commit: &mut DescriptorCommit,
+    ) {
+        self.quad_values[idx] = *quad;
+        self.quad_meta[idx].mark_unconfirmed_bytes();
+        expand_dirty(&mut self.quad_dirty, slot);
+        commit.note(true);
     }
 }
 
@@ -287,10 +321,7 @@ impl LayerSlabs {
             return;
         }
         if ctx.device_lost {
-            alloc.proj_values[idx] = rect;
-            alloc.proj_meta[idx].mark_unconfirmed_bytes();
-            expand_dirty(&mut alloc.proj_dirty, slot);
-            commit.note(true);
+            alloc.write_projection_device_lost_cold(idx, slot, rect, commit);
             return;
         }
         let same = alloc.proj_meta[idx].is_valid_for(ctx)
@@ -327,10 +358,7 @@ impl LayerSlabs {
             return;
         }
         if ctx.device_lost {
-            alloc.quad_values[idx] = *quad;
-            alloc.quad_meta[idx].mark_unconfirmed_bytes();
-            expand_dirty(&mut alloc.quad_dirty, slot);
-            commit.note(true);
+            alloc.write_quad_device_lost_cold(idx, slot, quad, commit);
             return;
         }
         let same = alloc.quad_meta[idx].is_valid_for(ctx)

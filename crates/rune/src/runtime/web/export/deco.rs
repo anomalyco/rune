@@ -1,8 +1,6 @@
 //! CSS `text-decoration-*` export for [`TextDecoration`](crate::text::TextDecoration) ranges.
 
-use std::fmt::Write;
-
-use super::css::{color, px};
+use super::css::{write_color, write_px};
 use crate::color::Color;
 use crate::el::TextSpec;
 use crate::text::{DecorationLine, DecorationStyle};
@@ -56,7 +54,9 @@ pub(super) fn write_text_decorations(
     }
     if !any_styled {
         if let Some(c) = span_underline {
-            write!(style, "text-decoration:underline {};", color(c)).ok();
+            style.push_str("text-decoration:underline ");
+            write_color(style, c);
+            style.push(';');
         }
         return;
     }
@@ -64,7 +64,9 @@ pub(super) fn write_text_decorations(
     let mut sep = false;
     for (on, name) in [(has_under, "underline"), (has_over, "overline"), (has_strike, "line-through")] {
         if on {
-            if sep { style.push(' '); }
+            if sep {
+                style.push(' ');
+            }
             style.push_str(name);
             sep = true;
         }
@@ -78,15 +80,23 @@ pub(super) fn write_text_decorations(
             DecorationStyle::Dashed => "dashed",
             DecorationStyle::Wavy => "wavy",
         };
-        write!(style, "text-decoration-style:{name};").ok();
+        style.push_str("text-decoration-style:");
+        style.push_str(name);
+        style.push(';');
     }
     if let Some(c) = last_color {
-        write!(style, "text-decoration-color:{};", color(c)).ok();
+        style.push_str("text-decoration-color:");
+        write_color(style, c);
+        style.push(';');
     }
     if let Some(t) = last_thickness {
-        write!(style, "text-decoration-thickness:{};", px(t)).ok();
+        style.push_str("text-decoration-thickness:");
+        write_px(style, t);
+        style.push(';');
     }
     if let Some(off) = last_under_offset {
-        write!(style, "text-underline-offset:{};", px(off)).ok();
+        style.push_str("text-underline-offset:");
+        write_px(style, off);
+        style.push(';');
     }
 }

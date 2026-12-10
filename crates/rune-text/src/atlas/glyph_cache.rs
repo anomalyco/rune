@@ -24,6 +24,9 @@ const IDLE_BYTES: usize = 1 << 20;
 const IDLE_ENTRIES: usize = 512;
 /// One paragraph's share: past it, an entry drops its lines and starts again from what shows.
 const ENTRY_BYTES: usize = 1 << 20;
+/// Frames since last paint before soft trim (`GlyphCache::trim(false)`) evicts entries whose
+/// `Rc<Layout>` is only held by the stale layout cache (`strong_count() == 1`).
+const SOFT_TRIM_STALE_FRAMES: u64 = 120;
 /// A line not flattened yet.
 const UNFLAT: u32 = u32::MAX;
 
@@ -228,15 +231,40 @@ impl GlyphCache {
         self.sync_gauge();
     }
 
-    /// Drops orphaned entries and the spare buffer during soft trims (`idle_rest == false`), and
-    /// at idle rest (`idle_rest == true`) additionally evicts cold entries not painted on the
-    /// latest frame, shrinks per-entry buffers, and enforces `IDLE_BYTES` / `IDLE_ENTRIES`.
+    /// Drops orphaned entries and the spare buffer while shrinking per-entry buffers during soft
+    /// trims (`idle_rest == false`); at idle rest (`idle_rest == true`) additionally evicts cold
+    /// entries not painted on the latest frame and enforces `IDLE_BYTES` / `IDLE_ENTRIES`.
     pub(crate) fn trim(&mut self, idle_rest: bool) {
+        self.trim_with(idle_rest, |_| false);
+    }
+
+    /// Like [`Self::trim`], additionally evicting during soft trims (`idle_rest == false`) any
+    /// entry older than `SOFT_TRIM_STALE_FRAMES` frames whose `Rc<Layout>` is held solely by
+    /// `TextSystem`'s layout cache (`strong_count() == 1 && is_cache_only(layout_ptr)`), never
+    /// evicting mounted `Keep::Owned` / `ParagraphLayout` / `layout_live` entries.
+    pub(crate) fn trim_with(&mut self, idle_rest: bool, mut is_cache_only: impl FnMut(usize) -> bool) {
         self.spare = None;
         let frame = self.frame;
-        self.entries.retain(|_, e| e.layout.strong_count() > 0 && (!idle_rest || e.used == frame));
+        self.entries.retain(|k, e| {
+            let refs = e.layout.strong_count();
+            if refs == 0 {
+                return false;
+            }
+            if idle_rest {
+                e.used == frame
+            } else {
+                refs > 1
+                    || frame.saturating_sub(e.used) <= SOFT_TRIM_STALE_FRAMES
+                    || !is_cache_only(k.layout)
+            }
+        });
+        let mut bytes = 0usize;
+        for e in self.entries.values_mut() {
+            e.shrink_to_fit();
+            bytes += e.size();
+        }
+        self.bytes = bytes;
         if !idle_rest {
-            self.bytes = self.entries.values().map(Entry::size).sum();
             let cap = (self.entries.len().saturating_mul(2)).max(64);
             if self.entries.capacity() > cap {
                 self.entries.shrink_to(cap);
@@ -244,12 +272,6 @@ impl GlyphCache {
             self.sync_gauge();
             return;
         }
-        let mut bytes = 0usize;
-        for e in self.entries.values_mut() {
-            e.shrink_to_fit();
-            bytes += e.size();
-        }
-        self.bytes = bytes;
         if self.bytes > IDLE_BYTES || self.entries.len() > IDLE_ENTRIES {
             let mut order: Vec<(u64, usize, Key)> =
                 self.entries.iter().map(|(&k, e)| (e.used, e.size(), k)).collect();

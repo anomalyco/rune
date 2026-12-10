@@ -470,7 +470,7 @@ impl Knobs {
     /// The field changed: `query` follows.
     #[cfg(feature = "panel")]
     pub(crate) fn edited(&mut self) {
-        self.query = self.edit.text.clone();
+        self.query.clone_from(&self.edit.text);
     }
     pub fn close(&mut self) {
         self.open = false;
@@ -561,7 +561,7 @@ impl Knobs {
     }
     /// Keeps every value as it is now, as what Revert goes back to.
     pub fn keep(&mut self) {
-        self.kept = self.values.clone();
+        self.kept.clone_from(&self.values);
     }
     /// Keeps `knobs` as they are now, the rest as they were kept.
     pub fn keep_some(&mut self, knobs: &[Knob]) {

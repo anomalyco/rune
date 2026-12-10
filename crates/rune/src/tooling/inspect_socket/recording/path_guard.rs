@@ -588,12 +588,15 @@ impl PrivateStagingDir {
         let raw_temp = std::env::temp_dir();
         let base = std::fs::canonicalize(&raw_temp).unwrap_or(raw_temp);
         let pid = std::process::id();
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
             builder.mode(0o700);
-        }
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
         for _ in 0..64 {
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let nanos = rune_core::time::system_now()

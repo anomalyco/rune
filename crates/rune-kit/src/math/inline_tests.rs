@@ -28,6 +28,7 @@ fn raster(tex: &str) -> raster::Rasterized {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn inline_math_stands_on_a_baseline_inside_its_bitmap_and_text_style_is_shorter() {
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for tex in ["\\textstyle e^x", "\\textstyle z_i", "\\textstyle \\frac{e^{z_i}}{\\sum_j e^{z_j}}"] {
         let r = raster(tex);
         assert!(r.baseline_pt > r.margin_pt && r.baseline_pt < r.height_pt - r.margin_pt, "{tex}: {} in {}", r.baseline_pt, r.height_pt);

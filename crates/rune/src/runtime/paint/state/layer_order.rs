@@ -110,6 +110,9 @@ impl PaintState {
                 prepend(&mut self.order_first, &mut self.order_next, i);
             }
         }
+        if !tree.exit_slots.is_empty() {
+            place_exit_slots(&mut self.order_first, &mut self.order_next, tree, n, &rank);
+        }
         self.order_lifted.clear();
         self.order_lifted.extend(
             flying
@@ -266,3 +269,101 @@ impl PaintState {
         }
     }
 }
+
+fn move_before(first: &mut [usize], next: &mut [usize], parent: usize, e: usize, s: usize, n: usize) {
+    if e == s || next[e] == s {
+        return;
+    }
+    let (mut prev_e, mut prev_s) = (None, None);
+    let (mut found_e, mut found_s) = (false, false);
+    let (mut prev, mut cur) = (None, first[parent]);
+    while cur < n {
+        if cur == e {
+            prev_e = prev;
+            found_e = true;
+        } else if cur == s {
+            prev_s = prev;
+            found_s = true;
+        }
+        if found_e && found_s {
+            break;
+        }
+        prev = Some(cur);
+        cur = next[cur];
+    }
+    if !found_e || !found_s {
+        return;
+    }
+    let after_e = next[e];
+    match prev_e {
+        Some(pe) => next[pe] = after_e,
+        None => first[parent] = after_e,
+    }
+    next[e] = s;
+    match prev_s {
+        Some(ps) => next[ps] = e,
+        None => first[parent] = e,
+    }
+}
+
+fn place_exit_slots(
+    first: &mut [usize],
+    next: &mut [usize],
+    tree: &types::TreeState,
+    n: usize,
+    rank: &impl Fn(usize) -> (i32, u8),
+) {
+    let mut placed: Vec<(usize, usize)> = Vec::new();
+    for (&exit_id, &before_id) in &tree.exit_slots {
+        let Some(&e) = tree.node_index.get(&exit_id) else { continue };
+        let Some(&s) = tree.node_index.get(&before_id) else { continue };
+        if e >= n || s >= n || e == s || tree.nodes[e].parent() != tree.nodes[s].parent() {
+            continue;
+        }
+        if (tree.has_sticky || tree.has_paint_order) && rank(e) != rank(s) {
+            continue;
+        }
+        placed.push((e, s));
+    }
+    if placed.is_empty() {
+        return;
+    }
+    placed.sort_unstable_by_key(|&(e, _)| e);
+    if placed.len() <= 8 {
+        for (e, s) in placed {
+            let parent = tree.nodes[e].parent().map_or(0, |p| p + 1);
+            move_before(first, next, parent, e, s, n);
+        }
+        return;
+    }
+    let mut prev = vec![n; n];
+    for &head in first.iter().take(n + 1) {
+        let mut cur = head;
+        while cur < n {
+            let nxt = next[cur];
+            if nxt < n {
+                prev[nxt] = cur;
+            }
+            cur = nxt;
+        }
+    }
+    for (e, s) in placed {
+        if next[e] == s {
+            continue;
+        }
+        let parent = tree.nodes[e].parent().map_or(0, |p| p + 1);
+        let pe = prev[e];
+        let ae = next[e];
+        if pe < n { next[pe] = ae; } else { first[parent] = ae; }
+        if ae < n { prev[ae] = pe; }
+        let ps = prev[s];
+        next[e] = s;
+        prev[e] = ps;
+        prev[s] = e;
+        if ps < n { next[ps] = e; } else { first[parent] = e; }
+    }
+}
+
+#[cfg(test)]
+#[path = "layer_order_tests.rs"]
+mod tests;

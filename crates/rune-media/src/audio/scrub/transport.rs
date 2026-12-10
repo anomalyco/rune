@@ -258,17 +258,15 @@ impl ShuttleTransport {
             }
             let avail = (total - pos_u64).min(max_frames as u64) as usize;
             let read = self.read_clamped(source, pos_u64, avail)?;
+            let valid_samples = read * ch;
             let out_slice = &mut dst[..avail * ch];
-            for i in 0..avail {
-                let base = i * ch;
-                if i < read {
-                    for c in 0..ch {
-                        out_slice[base + c] = sanitize_sample(self.read_scratch[base + c]);
-                    }
-                } else {
-                    out_slice[base..base + ch].fill(0.0);
-                }
+            for (d, &s) in out_slice[..valid_samples]
+                .iter_mut()
+                .zip(&self.read_scratch[..valid_samples])
+            {
+                *d = sanitize_sample(s);
             }
+            out_slice[valid_samples..].fill(0.0);
             self.apply_declick_in_place(out_slice);
             let next_pos = pos_u64.saturating_add(avail as u64);
             if next_pos >= total {
@@ -288,17 +286,15 @@ impl ShuttleTransport {
             let avail = pos_u64.min(max_frames as u64) as usize;
             let start = pos_u64 - avail as u64;
             let read = self.read_clamped(source, start, avail)?;
+            let pad_samples = (avail - read) * ch;
             let out_slice = &mut dst[..avail * ch];
-            for i in 0..avail {
-                let src_idx = avail - 1 - i;
-                let dst_base = i * ch;
-                if src_idx < read {
-                    let src_base = src_idx * ch;
-                    for c in 0..ch {
-                        out_slice[dst_base + c] = sanitize_sample(self.read_scratch[src_base + c]);
-                    }
-                } else {
-                    out_slice[dst_base..dst_base + ch].fill(0.0);
+            out_slice[..pad_samples].fill(0.0);
+            for (dst_f, src_f) in out_slice[pad_samples..]
+                .chunks_exact_mut(ch)
+                .zip(self.read_scratch[..read * ch].chunks_exact(ch).rev())
+            {
+                for (d, &s) in dst_f.iter_mut().zip(src_f) {
+                    *d = sanitize_sample(s);
                 }
             }
             self.apply_declick_in_place(out_slice);
@@ -352,16 +348,21 @@ impl ShuttleTransport {
             }
 
             let step = (out_frames - rendered).min(self.ola_half - self.ola_grain_pos);
-            for k in 0..step {
-                let gp = self.ola_grain_pos + k;
-                let w_in = self.ola_window[gp];
-                let w_out = self.ola_window[gp + self.ola_half];
-                let dst_base = (rendered + k) * ch;
-                let grain_base = gp * ch;
-                for c in 0..ch {
-                    let s = self.ola_prev_tail[grain_base + c] * w_out
-                        + self.ola_cur_grain[grain_base + c] * w_in;
-                    dst[dst_base + c] = sanitize_sample(s);
+            let gp0 = self.ola_grain_pos;
+            let win_in = &self.ola_window[gp0..gp0 + step];
+            let win_out = &self.ola_window[gp0 + self.ola_half..gp0 + self.ola_half + step];
+            let prev_frames = self.ola_prev_tail[gp0 * ch..(gp0 + step) * ch].chunks_exact(ch);
+            let cur_frames = self.ola_cur_grain[gp0 * ch..(gp0 + step) * ch].chunks_exact(ch);
+            let dst_frames = dst[rendered * ch..(rendered + step) * ch].chunks_exact_mut(ch);
+            for ((((&w_in, &w_out), prev_f), cur_f), dst_f) in win_in
+                .iter()
+                .zip(win_out)
+                .zip(prev_frames)
+                .zip(cur_frames)
+                .zip(dst_frames)
+            {
+                for ((d, &p), &c) in dst_f.iter_mut().zip(prev_f).zip(cur_f) {
+                    *d = sanitize_sample(p * w_out + c * w_in);
                 }
             }
             self.apply_declick_in_place(&mut dst[rendered * ch..(rendered + step) * ch]);
@@ -429,17 +430,17 @@ impl ShuttleTransport {
         };
 
         let lag_offset = (search as isize + best_lag) as usize;
+        let src_start = lag_offset * ch;
+        let src_window = &self.ola_search_buf[src_start..src_start + w * ch];
         if !reverse {
-            let src_start = lag_offset * ch;
-            self.ola_cur_grain
-                .copy_from_slice(&self.ola_search_buf[src_start..src_start + w * ch]);
+            self.ola_cur_grain.copy_from_slice(src_window);
         } else {
-            let high_idx = lag_offset + (w - 1);
-            for i in 0..w {
-                let src_base = (high_idx - i) * ch;
-                let dst_base = i * ch;
-                self.ola_cur_grain[dst_base..dst_base + ch]
-                    .copy_from_slice(&self.ola_search_buf[src_base..src_base + ch]);
+            for (dst_f, src_f) in self
+                .ola_cur_grain
+                .chunks_exact_mut(ch)
+                .zip(src_window.chunks_exact(ch).rev())
+            {
+                dst_f.copy_from_slice(src_f);
             }
         }
         Ok(())
@@ -448,9 +449,12 @@ impl ShuttleTransport {
     fn find_best_wsola_lag(&self, w: usize, search: usize, reverse: bool) -> isize {
         let ch = self.channels;
         let half = self.ola_half;
+        if ch == 0 || half == 0 {
+            return 0;
+        }
+        let prev = &self.ola_prev_tail[..half * ch];
         let mut ref_energy = 0.0f32;
-        for i in 0..half {
-            let s = self.ola_prev_tail[i * ch];
+        for &s in prev.iter().step_by(ch) {
             ref_energy += s * s;
         }
         if ref_energy <= 1e-10 {
@@ -460,28 +464,32 @@ impl ShuttleTransport {
         let mut best_lag = 0isize;
         let mut best_score = f32::NEG_INFINITY;
         let stride = (half / 64).max(1);
+        let step_samples = stride * ch;
         for lag in -(search as isize)..=(search as isize) {
             let lag_offset = (search as isize + lag) as usize;
             let mut dot = 0.0f32;
             let mut cand_energy = 0.0f32;
             if !reverse {
-                let mut i = 0usize;
-                while i < half {
-                    let r = self.ola_prev_tail[i * ch];
-                    let c = self.ola_search_buf[(lag_offset + i) * ch];
+                let cand = &self.ola_search_buf[lag_offset * ch..(lag_offset + half) * ch];
+                for (&r, &c) in prev
+                    .iter()
+                    .step_by(step_samples)
+                    .zip(cand.iter().step_by(step_samples))
+                {
                     dot += r * c;
                     cand_energy += c * c;
-                    i += stride;
                 }
             } else {
-                let high_idx = lag_offset + (w - 1);
-                let mut i = 0usize;
-                while i < half {
-                    let r = self.ola_prev_tail[i * ch];
-                    let c = self.ola_search_buf[(high_idx - i) * ch];
-                    dot += r * c;
-                    cand_energy += c * c;
-                    i += stride;
+                let high_end = lag_offset + w;
+                let cand_frames = self.ola_search_buf[(high_end - half) * ch..high_end * ch]
+                    .chunks_exact(ch)
+                    .rev()
+                    .step_by(stride);
+                for (&r, cand_f) in prev.iter().step_by(step_samples).zip(cand_frames) {
+                    if let Some(&c) = cand_f.first() {
+                        dot += r * c;
+                        cand_energy += c * c;
+                    }
                 }
             }
             let score = if cand_energy > 1e-10 {
@@ -531,20 +539,37 @@ impl ShuttleTransport {
         };
         let read = self.read_clamped(source, read_start, count)?;
         let out_slice = &mut dst[..count * ch];
+        let scratch_frames = &self.read_scratch[..read * ch];
         let denom = blip_len_frames as f32;
 
-        for i in 0..count {
-            let blip_idx = emitted_frames + i;
-            let env = 0.5 * (1.0 - (2.0 * PI * (blip_idx as f32 + 0.5) / denom).cos());
-            let src_idx = if direction >= 0 { i } else { count - 1 - i };
-            let dst_base = i * ch;
-            if src_idx < read {
-                let src_base = src_idx * ch;
-                for c in 0..ch {
-                    out_slice[dst_base + c] = sanitize_sample(self.read_scratch[src_base + c]) * env;
+        if direction >= 0 {
+            let valid_samples = read * ch;
+            for (i, (dst_f, src_f)) in out_slice[..valid_samples]
+                .chunks_exact_mut(ch)
+                .zip(scratch_frames.chunks_exact(ch))
+                .enumerate()
+            {
+                let blip_idx = emitted_frames + i;
+                let env = 0.5 * (1.0 - (2.0 * PI * (blip_idx as f32 + 0.5) / denom).cos());
+                for (d, &s) in dst_f.iter_mut().zip(src_f) {
+                    *d = sanitize_sample(s) * env;
                 }
-            } else {
-                out_slice[dst_base..dst_base + ch].fill(0.0);
+            }
+            out_slice[valid_samples..].fill(0.0);
+        } else {
+            let pad_frames = count - read;
+            let pad_samples = pad_frames * ch;
+            out_slice[..pad_samples].fill(0.0);
+            for (k, (dst_f, src_f)) in out_slice[pad_samples..]
+                .chunks_exact_mut(ch)
+                .zip(scratch_frames.chunks_exact(ch).rev())
+                .enumerate()
+            {
+                let blip_idx = emitted_frames + pad_frames + k;
+                let env = 0.5 * (1.0 - (2.0 * PI * (blip_idx as f32 + 0.5) / denom).cos());
+                for (d, &s) in dst_f.iter_mut().zip(src_f) {
+                    *d = sanitize_sample(s) * env;
+                }
             }
         }
         self.apply_declick_in_place(out_slice);
@@ -598,21 +623,62 @@ impl ShuttleTransport {
         if frames == 0 {
             return;
         }
+        let ramp_from = &*self.ramp_from;
         if self.ramp_remaining > 0 && self.ramp_total > 0 {
             let n = frames.min(self.ramp_remaining);
             let done_before = self.ramp_total - self.ramp_remaining;
             let denom = self.ramp_total as f32;
-            for i in 0..n {
+            for (i, frame) in buf[..n * ch].chunks_exact_mut(ch).enumerate() {
                 let t = (done_before + i + 1) as f32 / denom;
                 let w = 0.5 * (1.0 - (PI * t).cos());
-                let base = i * ch;
-                for c in 0..ch {
-                    buf[base + c] = self.ramp_from[c] * (1.0 - w) + buf[base + c] * w;
+                let inv_w = 1.0 - w;
+                for (sample, &from) in frame.iter_mut().zip(ramp_from) {
+                    *sample = from * inv_w + *sample * w;
                 }
             }
             self.ramp_remaining -= n;
         }
         let last_base = (frames - 1) * ch;
-        self.last_sample.copy_from_slice(&buf[last_base..last_base + ch]);
+        self.last_sample
+            .copy_from_slice(&buf[last_base..last_base + ch]);
+    }
+}
+
+#[cfg(test)]
+mod transport_parity_tests {
+    use super::*;
+    use crate::audio::scrub::CallbackPcmSource;
+
+    #[test]
+    fn reverse_unit_and_ola_preserve_distinct_channel_order_and_short_read_padding() {
+        // Channel 0 is positive (`+f`), channel 1 is negative (`-2 * f`), plus short-read past frame 12.
+        let src = CallbackPcmSource::new(48_000, 2, 16, |start, dst| {
+            let avail_in_src = 12u64.saturating_sub(start) as usize;
+            let frames = (dst.len() / 2).min(avail_in_src);
+            for (k, slot) in dst[..frames * 2].chunks_exact_mut(2).enumerate() {
+                let v = (start as usize + k + 1) as f32 * 0.05;
+                slot[0] = v;
+                slot[1] = -2.0 * v;
+            }
+            Ok(frames)
+        })
+        .unwrap();
+
+        let cfg = ShuttleConfig::stereo_48k(16);
+        let mut t = ShuttleTransport::new(cfg);
+        t.handle_event(ShuttleEvent::SeekFrame(16));
+        t.handle_event(ShuttleEvent::SetRate(ShuttleRate::Rev1x));
+        // Disable initial ramp distortion from zero by checking channel sign invariant (`ch0 >= 0`, `ch1 == -2 * ch0`).
+        let mut out = vec![0.0f32; 8 * 2];
+        assert_eq!(t.render(&src, &mut out).unwrap(), 8);
+        // Frames 12..16 returned short-read -> first 4 reversed output frames must be zero-padded;
+        // frames 8..12 must carry positive L and negative `-2 * L` R.
+        for frame in out[..4 * 2].chunks_exact(2) {
+            assert_eq!(frame, &[0.0, 0.0]);
+        }
+        for frame in out[4 * 2..].chunks_exact(2) {
+            assert!(frame[0] > 0.0);
+            assert!((frame[1] + 2.0 * frame[0]).abs() < 1e-6);
+        }
     }
 }

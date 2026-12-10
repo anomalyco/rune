@@ -196,7 +196,7 @@ pub enum SortableEffect {
 }
 
 /// Explicit caller-owned state machine for a sortable list or group set.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct SortableState {
     phase: SortablePhase,
     axis: SortableAxis,
@@ -208,6 +208,45 @@ pub struct SortableState {
     last_scroll_clock: Option<f64>,
     last_announcement: Option<String>,
     swallow_click: bool,
+}
+
+impl Clone for SortableState {
+    fn clone(&self) -> Self {
+        Self {
+            phase: self.phase.clone(),
+            axis: self.axis,
+            keyboard_mode: self.keyboard_mode,
+            auto_scroll: self.auto_scroll,
+            drop_onto_fraction: self.drop_onto_fraction,
+            cancel_cross: self.cancel_cross,
+            scroll_offset: self.scroll_offset,
+            last_scroll_clock: self.last_scroll_clock,
+            last_announcement: self.last_announcement.clone(),
+            swallow_click: self.swallow_click,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.phase.clone_from(&source.phase);
+        self.axis = source.axis;
+        self.keyboard_mode = source.keyboard_mode;
+        self.auto_scroll = source.auto_scroll;
+        self.drop_onto_fraction = source.drop_onto_fraction;
+        self.cancel_cross = source.cancel_cross;
+        self.scroll_offset = source.scroll_offset;
+        self.last_scroll_clock = source.last_scroll_clock;
+        match (&mut self.last_announcement, &source.last_announcement) {
+            (Some(dst), Some(src)) => {
+                dst.clone_from(src);
+                if dst.capacity() > 1024 && dst.len() < 256 {
+                    dst.shrink_to(1024);
+                }
+            }
+            (_, Some(src)) => self.last_announcement = Some(src.clone()),
+            (dst, None) => *dst = None,
+        }
+        self.swallow_click = source.swallow_click;
+    }
 }
 
 impl Default for SortableState {
@@ -312,6 +351,15 @@ impl SortableState {
         self.last_announcement.as_deref()
     }
 
+    fn set_announcement(&mut self, msg: &str) {
+        let buf = self.last_announcement.get_or_insert_with(String::new);
+        buf.clear();
+        buf.push_str(msg);
+        if buf.capacity() > 1024 && buf.len() < 256 {
+            buf.shrink_to(1024);
+        }
+    }
+
     /// Consumes the post-drag click suppression flag (`true` once immediately after a drag ends).
     pub fn take_swallow_click(&mut self) -> bool {
         std::mem::take(&mut self.swallow_click)
@@ -354,7 +402,7 @@ impl SortableState {
                     "Reorder cancelled. {label} restored to position {} of {len}.",
                     origin_index + 1
                 );
-                self.last_announcement = Some(msg.clone());
+                self.set_announcement(&msg);
                 let mut fx = Effects::none();
                 fx.push(SortableEffect::RestoreOrder {
                     item_ids: vec![item_id.clone()],
@@ -612,7 +660,7 @@ impl SortableState {
                     "Dropped {label} at position {} of {len}.",
                     current_index + 1
                 );
-                self.last_announcement = Some(msg.clone());
+                self.set_announcement(&msg);
                 let mut fx = Effects::none();
                 if current_index != origin_index {
                     fx.push(SortableEffect::CommitMove(SortableMultiMove {
@@ -646,7 +694,7 @@ impl SortableState {
                             "Moved {label} to position {} of {len}.",
                             next_idx + 1
                         );
-                        self.last_announcement = Some(msg.clone());
+                        self.set_announcement(&msg);
                         return (true, Effects::one(SortableEffect::Announce(msg)));
                     }
                     return (true, Effects::none());
@@ -667,7 +715,7 @@ impl SortableState {
                 return (true, Effects::none());
             }
             let msg = format!("Moved {label} to position {} of {len}.", dst + 1);
-            self.last_announcement = Some(msg.clone());
+            self.set_announcement(&msg);
             let mut fx = Effects::none();
             fx.push(SortableEffect::CommitMove(SortableMultiMove {
                 item_ids: vec![item_id.to_owned()],
@@ -685,7 +733,7 @@ impl SortableState {
                 "Picked up {label}, position {} of {len}. Use arrow keys to move, Space or Enter to drop, Escape to cancel.",
                 index + 1
             );
-            self.last_announcement = Some(msg.clone());
+            self.set_announcement(&msg);
             self.phase = SortablePhase::KeyboardLifted {
                 item_id: item_id.to_owned(),
                 label: label.to_owned(),

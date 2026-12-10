@@ -546,7 +546,7 @@ impl MetalPass {
         match check_draw_state(call_name, kind == IndirectDrawKind::DrawIndexed, self.pipeline.is_some(), self.pipeline_invalid, self.index.is_some(), self.index_invalid) {
             DrawCheck::Ready => {}
             DrawCheck::Skip => return,
-            DrawCheck::Error(err) => return shared.report(wgpu::ErrorFilter::Validation, err),
+            DrawCheck::Error(err) => return shared.report(wgpu::ErrorFilter::Validation, *err),
         }
         if count == 0 || self.vertex_invalid != 0 || !self.flush() { return }
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else { return };

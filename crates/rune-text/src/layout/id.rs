@@ -69,14 +69,25 @@ impl LayoutIds {
 
     fn stamp(&mut self, address: usize) -> LayoutId {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        if self.by_address.len() >= MAX_STAMPED && !self.by_address.contains_key(&address) {
-            // The ids that have gone the longest without a build go first.
-            let mut ids: Vec<LayoutId> = self.by_address.values().copied().collect();
-            ids.sort_unstable();
-            let cutoff = ids[ids.len() / 2];
-            self.by_address.retain(|_, id| *id >= cutoff);
+        let at_cap = self.by_address.len() >= MAX_STAMPED;
+        match self.by_address.entry(address) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                *occ.get_mut() = id;
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                if !at_cap {
+                    vac.insert(id);
+                } else {
+                    drop(vac);
+                    // The ids that have gone the longest without a build go first.
+                    let mut ids: Vec<LayoutId> = self.by_address.values().copied().collect();
+                    ids.sort_unstable();
+                    let cutoff = ids[ids.len() / 2];
+                    self.by_address.retain(|_, id| *id >= cutoff);
+                    self.by_address.insert(address, id);
+                }
+            }
         }
-        self.by_address.insert(address, id);
         id
     }
 }

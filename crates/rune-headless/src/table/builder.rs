@@ -90,9 +90,14 @@ pub struct Table {
 
 impl Table {
     /// Creates a headless interactive `grid` builder keyed `key`.
+    #[inline]
     pub fn new(key: impl Into<String>) -> Self {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            key: key.into(),
+            key,
             label: None,
             role: TableRole::Grid,
             columns: Vec::new(),

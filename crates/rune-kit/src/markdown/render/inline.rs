@@ -19,7 +19,7 @@ struct PadStyle {
 }
 
 #[derive(Default)]
-struct PadStyles(std::collections::HashMap<u64, PadStyle>);
+struct PadStyles(std::collections::HashMap<u64, PadStyle, std::hash::BuildHasherDefault<rune_motion::Fx>>);
 
 fn rest_pad_styles(c: &mut PadStyles, _commit_gen: u64) {
     c.0.clear();

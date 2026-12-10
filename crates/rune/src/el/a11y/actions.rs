@@ -72,27 +72,13 @@ impl El {
     ///     .a11y_action("more", "More", |s: &mut State, _| s.more = true)
     ///     .child(text("Row one"));
     /// ```
+    #[inline]
     pub fn a11y_action<S: 'static>(
-        mut self,
+        self,
         id: impl Into<String>,
         label: impl Into<String>,
         f: impl Fn(&mut S, &mut crate::el::Tx) + 'static,
     ) -> Self {
-        let id = id.into();
-        let label = label.into();
-        if id.is_empty() || label.trim().is_empty() {
-            return self;
-        }
-        let handler: crate::el::PressFn = std::rc::Rc::new(move |s, tx| {
-            f(crate::states::downcast::<S>(s), tx)
-        });
-        let actions = self.handlers.custom_a11y_actions.get_or_insert_with(Default::default);
-        if let Some(existing) = actions.iter_mut().find(|a| a.id == id) {
-            existing.label = label;
-            existing.handler = handler;
-        } else {
-            actions.push(crate::el::CustomA11yAction { id, label, handler });
-        }
-        self
+        self.a11y_action_handler_inner(id.into(), label.into(), crate::el::TxHandler::new(f))
     }
 }

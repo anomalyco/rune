@@ -26,10 +26,7 @@ use super::{WebFile, sanitize_html};
 /// RTF. It's still untrusted input from another app: parse it into your model, don't render it
 /// in a web view as is. `rtf` is passed through untouched.
 #[derive(Clone, Default)]
-pub struct ClipboardContent {
-    // Wiped as they go, eight bytes a write: a 1.7 MB paste's text is gone in a tenth of a
-    // millisecond, where `Zeroizing`'s byte at a time took most of one in the paste's frame.
-    pub(super) text: Wiped,
+struct ClipboardExtras {
     html: Option<Wiped>,
     rtf: Option<Wiped>,
     image: Option<ClipboardImage>,
@@ -37,16 +34,31 @@ pub struct ClipboardContent {
     web_files: Vec<WebFile>,
     custom: Vec<(String, Arc<[u8]>)>,
     offered_types: Vec<String>,
-    pub(super) own_pills: bool,
+    own_pills: bool,
     /// True when the clipboard advertised types (`offered_types`) without any decoded form
     /// (not even empty plain text). Keeps `has_plain()` false and `text_forms()` returning
     /// `None` while `is_empty()` remains true.
     offered_only: bool,
 }
+
+#[derive(Clone, Default)]
+pub struct ClipboardContent {
+    // Wiped as they go, eight bytes a write: a 1.7 MB paste's text is gone in a tenth of a
+    // millisecond, where `Zeroizing`'s byte at a time took most of one in the paste's frame.
+    pub(super) text: Wiped,
+    // Cold rich/metadata tail boxed lazily so plain-text copy/paste allocates nothing and
+    // `ClipboardContent` stays 32 B inline inside `Action` / `ActionQueue`.
+    extras: Option<Box<ClipboardExtras>>,
+}
 impl PartialEq for ClipboardContent {
     fn eq(&self, other: &Self) -> bool {
-        self.text == other.text && self.html == other.html && self.rtf == other.rtf && self.image == other.image && self.files == other.files
-            && self.web_files == other.web_files && self.custom == other.custom
+        self.text == other.text
+            && self.html() == other.html()
+            && self.rtf() == other.rtf()
+            && self.image() == other.image()
+            && self.files() == other.files()
+            && self.web_files() == other.web_files()
+            && self.custom_slice() == other.custom_slice()
     }
 }
 impl Eq for ClipboardContent {}
@@ -92,17 +104,38 @@ impl ClipboardContent {
         if let Some(image) = image { content = content.with_image(image); }
         Some(content.with_offered_types(offered_types))
     }
+    #[cold]
+    #[inline(never)]
+    fn alloc_extras() -> Box<ClipboardExtras> { Box::default() }
+    #[inline]
+    fn extras_mut(&mut self) -> &mut ClipboardExtras {
+        self.extras.get_or_insert_with(Self::alloc_extras)
+    }
+    #[inline]
+    fn custom_slice(&self) -> &[(String, Arc<[u8]>)] {
+        self.extras.as_deref().map_or(&[], |e| e.custom.as_slice())
+    }
+    #[inline]
+    fn offered_only(&self) -> bool {
+        self.extras.as_deref().is_some_and(|e| e.offered_only)
+    }
     /// Adds an HTML form (a fragment or a document), for apps that paste formatted text.
-    pub fn with_html(mut self, html: impl Into<String>) -> Self { self.html = Some(Wiped(html.into())); self }
+    pub fn with_html(mut self, html: impl Into<String>) -> Self { self.extras_mut().html = Some(Wiped(html.into())); self }
     /// Adds an RTF form, for apps that read RTF but not HTML.
-    pub fn with_rtf(mut self, rtf: impl Into<String>) -> Self { self.rtf = Some(Wiped(rtf.into())); self }
+    pub fn with_rtf(mut self, rtf: impl Into<String>) -> Self { self.extras_mut().rtf = Some(Wiped(rtf.into())); self }
     /// Adds an image. macOS writes it as PNG and TIFF beside the other forms; Windows and Linux
     /// write it alone (see `Tx::copy_rich`); the web as PNG.
-    pub fn with_image(mut self, image: ClipboardImage) -> Self { self.image = Some(image); self }
+    pub fn with_image(mut self, image: ClipboardImage) -> Self { self.extras_mut().image = Some(image); self }
     /// Adds files, so a paste into a file manager copies them. macOS writes one file URL item
     /// per file; Linux and Windows write them alongside any other forms; the web skips them.
     /// Paths should be absolute.
-    pub fn with_files(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self { self.files.extend(files); self }
+    pub fn with_files(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut iter = files.into_iter().peekable();
+        if iter.peek().is_some() {
+            self.extras_mut().files.extend(iter);
+        }
+        self
+    }
     /// Adds or replaces an arbitrary MIME type (for example `x-special/gnome-copied-files` or
     /// `application/x-my-app`) written beside the other forms in one copy.
     ///
@@ -113,40 +146,57 @@ impl ClipboardContent {
         let bytes = bytes.into();
         if super::offer::is_valid_mime(&mime) && bytes.len() <= super::offer::MAX_FORMAT_BYTES {
             let arc: Arc<[u8]> = Arc::from(bytes);
-            if let Some(existing) = self.custom.iter_mut().find(|(m, _)| m == &mime) {
+            let custom = &mut self.extras_mut().custom;
+            if let Some(existing) = custom.iter_mut().find(|(m, _)| m == &mime) {
                 existing.1 = arc;
             } else {
-                self.custom.push((mime, arc));
+                custom.push((mime, arc));
             }
         }
         self
     }
     /// Raw bytes for a custom MIME type stored on this clipboard content, if present.
     pub fn custom_type(&self, mime: &str) -> Option<&[u8]> {
-        self.custom.iter().find(|(m, _)| m == mime).map(|(_, b)| b.as_ref())
+        self.custom_slice().iter().find(|(m, _)| m == mime).map(|(_, b)| b.as_ref())
     }
     /// All custom `(mime, bytes)` pairs attached to this clipboard content, in insertion order.
     pub fn custom_types(&self) -> impl Iterator<Item = (&str, &[u8])> {
-        self.custom.iter().map(|(m, b)| (m.as_str(), b.as_ref()))
+        self.custom_slice().iter().map(|(m, b)| (m.as_str(), b.as_ref()))
     }
     /// MIME types advertised by the OS clipboard when this content was read (empty when unknown).
-    pub fn offered_types(&self) -> &[String] { &self.offered_types }
+    pub fn offered_types(&self) -> &[String] {
+        self.extras.as_deref().map_or(&[], |e| e.offered_types.as_slice())
+    }
     pub fn with_offered_types(mut self, types: Vec<String>) -> Self {
-        self.offered_types = types;
+        if types.is_empty() {
+            if let Some(extras) = self.extras.as_deref_mut() {
+                extras.offered_types.clear();
+            }
+        } else {
+            self.extras_mut().offered_types = types;
+        }
         self
     }
     pub fn into_offered_only(mut self) -> Self {
-        self.offered_only = true;
+        self.extras_mut().offered_only = true;
         self
     }
     pub fn text(&self) -> &str { &self.text }
-    pub fn html(&self) -> Option<&str> { self.html.as_deref().map(String::as_str) }
-    pub fn rtf(&self) -> Option<&str> { self.rtf.as_deref().map(String::as_str) }
+    pub fn html(&self) -> Option<&str> {
+        self.extras.as_deref().and_then(|e| e.html.as_deref()).map(String::as_str)
+    }
+    pub fn rtf(&self) -> Option<&str> {
+        self.extras.as_deref().and_then(|e| e.rtf.as_deref()).map(String::as_str)
+    }
     /// The image on the clipboard, as PNG. Only pastes to a hook carry one: a field's
     /// `on_input_paste`, a root `on_paste_content` or `Tx::read_clipboard`.
-    pub fn image(&self) -> Option<&ClipboardImage> { self.image.as_ref() }
+    pub fn image(&self) -> Option<&ClipboardImage> {
+        self.extras.as_deref().and_then(|e| e.image.as_ref())
+    }
     /// The files on the clipboard. Like the image, only pastes to a hook carry them.
-    pub fn files(&self) -> &[PathBuf] { &self.files }
+    pub fn files(&self) -> &[PathBuf] {
+        self.extras.as_deref().map_or(&[], |e| e.files.as_slice())
+    }
     /// The browser files a paste or drop on the web offered the focused field, at most
     /// [`MAX_WEB_FILES`](super::MAX_WEB_FILES), with no paths and no bytes read: call
     /// `WebFile::read` (wasm32) for the ones the app takes. Like the image, only hooks hear them (a
@@ -154,18 +204,34 @@ impl ClipboardContent {
     /// files come twice: a pasted or dropped raster image is also the [`image`](Self::image), and the
     /// contents of a dropped text file of at most 1 MiB are also the [`text`](Self::text).
     /// Always empty on native platforms.
-    pub fn web_files(&self) -> &[WebFile] { &self.web_files }
+    pub fn web_files(&self) -> &[WebFile] {
+        self.extras.as_deref().map_or(&[], |e| e.web_files.as_slice())
+    }
     #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
-    pub fn with_web_files(mut self, files: Vec<WebFile>) -> Self { self.web_files.extend(files); self }
+    pub fn with_web_files(mut self, files: Vec<WebFile>) -> Self {
+        if !files.is_empty() {
+            self.extras_mut().web_files.extend(files);
+        }
+        self
+    }
     /// HTML, RTF, an image, files, or custom MIME forms beside the text.
     pub fn is_rich(&self) -> bool {
-        self.html.is_some() || self.rtf.is_some() || self.image.is_some() || !self.files.is_empty() || !self.web_files.is_empty() || !self.custom.is_empty()
+        self.extras.as_deref().is_some_and(|e| {
+            e.html.is_some()
+                || e.rtf.is_some()
+                || e.image.is_some()
+                || !e.files.is_empty()
+                || !e.web_files.is_empty()
+                || !e.custom.is_empty()
+        })
     }
     /// No text and no other form.
     pub fn is_empty(&self) -> bool { self.text.is_empty() && !self.is_rich() }
     /// Content from another app: its HTML sanitised.
     pub fn untrusted(mut self) -> Self {
-        if let Some(html) = &mut self.html { *html = Wiped(sanitize_html(html)); }
+        if let Some(html) = self.extras.as_deref_mut().and_then(|e| e.html.as_mut()) {
+            *html = Wiped(sanitize_html(html));
+        }
         self
     }
     /// Whether this clipboard read carries `<span data-pill="…">` HTML that this app itself
@@ -180,22 +246,26 @@ impl ClipboardContent {
     ///     .with_html(r#"<span data-pill="u:1">@ada</span>"#);
     /// assert!(!external.has_own_pills());
     /// ```
-    pub fn has_own_pills(&self) -> bool { self.own_pills }
+    pub fn has_own_pills(&self) -> bool {
+        self.extras.as_deref().is_some_and(|e| e.own_pills)
+    }
     /// Marks clipboard content as carrying this app's verified pill copy (used on wasm32).
-    pub fn mark_own_pills(&mut self) { self.own_pills = true; }
+    pub fn mark_own_pills(&mut self) { self.extras_mut().own_pills = true; }
     /// Text, HTML and RTF only, for a rich text target: no image or files to decode or list.
     /// None when the image or files were all it had, so a paste of them alone changes nothing;
     /// genuinely empty text stays.
     #[doc(hidden)]
     pub fn text_forms(mut self) -> Option<Self> {
-        if self.offered_only && !self.is_rich() {
+        if self.offered_only() && !self.is_rich() {
             return None;
         }
         let had = !self.is_empty();
-        self.image = None;
-        self.files.clear();
-        self.web_files.clear();
-        self.custom.clear();
+        if let Some(extras) = self.extras.as_deref_mut() {
+            extras.image = None;
+            extras.files.clear();
+            extras.web_files.clear();
+            extras.custom.clear();
+        }
         (!had || !self.is_empty()).then_some(self)
     }
     /// Plain consumers (a field without an `on_input_paste`, a text `on_paste`) take it: it
@@ -203,7 +273,7 @@ impl ClipboardContent {
     /// Rich-only content (an HTML clipboard with no plain text) reaches only rich hooks, as before
     /// it reached no one.
     pub fn has_plain(&self) -> bool {
-        !self.offered_only && (!self.text.is_empty() || !self.is_rich())
+        !self.offered_only() && (!self.text.is_empty() || !self.is_rich())
     }
 }
 impl From<String> for ClipboardContent {
@@ -217,14 +287,15 @@ impl From<Zeroizing<String>> for ClipboardContent {
 }
 impl std::fmt::Debug for ClipboardContent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ex = self.extras.as_deref();
         f.debug_struct("ClipboardContent")
             .field("text", &self.text.len())
-            .field("html", &self.html.as_ref().map(|h| h.len()))
-            .field("rtf", &self.rtf.as_ref().map(|r| r.len()))
-            .field("image", &self.image)
-            .field("files", &self.files.len())
-            .field("web_files", &self.web_files.len())
-            .field("custom", &self.custom.len())
+            .field("html", &ex.and_then(|e| e.html.as_ref()).map(|h| h.len()))
+            .field("rtf", &ex.and_then(|e| e.rtf.as_ref()).map(|r| r.len()))
+            .field("image", &ex.and_then(|e| e.image.as_ref()))
+            .field("files", &ex.map_or(0, |e| e.files.len()))
+            .field("web_files", &ex.map_or(0, |e| e.web_files.len()))
+            .field("custom", &ex.map_or(0, |e| e.custom.len()))
             .finish()
     }
 }
@@ -367,3 +438,10 @@ impl std::error::Error for CopyImageError {
         }
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<ClipboardContent>() == 32);
+    assert!(std::mem::size_of::<CopyError>() <= 32);
+    assert!(std::mem::size_of::<CopyImageError>() == 32);
+};

@@ -155,7 +155,7 @@ fn inert_layout_spacers_are_preserved_in_flex_and_grid_while_non_spacers_stay_om
 
     let slot = &nodes[slot_idx];
     assert_eq!(
-        (slot.tag, slot.attrs.as_str(), slot.inner.as_str(), slot.text),
+        (slot.tag, &*slot.attrs, slot.inner.as_str(), slot.text),
         ("div", " aria-hidden=\"true\"", "", false),
     );
     assert!(slot.decls.contains(&("width", "240px".into())), "{:?}", slot.decls);

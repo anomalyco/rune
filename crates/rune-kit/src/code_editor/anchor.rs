@@ -177,14 +177,17 @@ pub struct CodeLayoutSnapshot {
     line_height: f32,
     wrap_width: Option<f32>,
     wrap_anywhere: bool,
-    line_starts: Vec<usize>,
-    line_ends: Vec<usize>,
+    line_starts: Box<[usize]>,
+    line_ends: Box<[usize]>,
     folds: FoldMap,
-    concealed: Vec<Range<usize>>,
-    visible_lines: Vec<VisibleLineMetrics>,
-    visual_rows: Vec<VisualRow>,
+    concealed: Box<[Range<usize>]>,
+    visible_lines: Box<[VisibleLineMetrics]>,
+    visual_rows: Box<[VisualRow]>,
     total_height: f32,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<CodeLayoutSnapshot>() <= 184);
 
 impl CodeLayoutSnapshot {
     /// Builds a [`CodeLayoutSnapshot`] from `source`, optional `folds`, and `opts`.
@@ -347,12 +350,12 @@ impl CodeLayoutSnapshot {
             line_height,
             wrap_width,
             wrap_anywhere: opts.wrap_anywhere,
-            line_starts: starts,
-            line_ends,
+            line_starts: starts.into_boxed_slice(),
+            line_ends: line_ends.into_boxed_slice(),
             folds,
-            concealed,
-            visible_lines,
-            visual_rows,
+            concealed: concealed.into_boxed_slice(),
+            visible_lines: visible_lines.into_boxed_slice(),
+            visual_rows: visual_rows.into_boxed_slice(),
             total_height,
         }
     }

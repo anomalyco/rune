@@ -253,13 +253,11 @@ pub fn hash_block_bytes(block: &[Instance]) -> [u64; 2] {
 
     let words = bytemuck::cast_slice::<Instance, [u32; INSTANCE_WORDS]>(block);
     for inst in words {
-        let mut i = 0;
-        while i < INSTANCE_WORDS {
-            let w0 = u64::from(inst[i]) | (u64::from(inst[i + 1]) << 32);
-            let w1 = u64::from(inst[i + 2]) | (u64::from(inst[i + 3]) << 32);
+        for &[a, b, c, d] in inst.as_chunks::<4>().0 {
+            let w0 = u64::from(a) | (u64::from(b) << 32);
+            let w1 = u64::from(c) | (u64::from(d) << 32);
             h0 = mix64(h0 ^ w0.wrapping_mul(K2), K0).rotate_left(27).wrapping_add(h1);
             h1 = mix64(h1 ^ w1.wrapping_mul(K3), K1).rotate_left(31).wrapping_add(h0);
-            i += 4;
         }
     }
 
@@ -310,14 +308,7 @@ pub fn digest_block(block: &[Instance]) -> BlockDigest {
 
 /// Computes exact-capacity per-[`BLOCK`] digests once when transitioning out of `Baseline::Shadow`.
 pub fn digest_all(instances: &[Instance]) -> Vec<BlockDigest> {
-    let blocks = instances.len().div_ceil(BLOCK);
-    let mut digests = Vec::with_capacity(blocks);
-    for b in 0..blocks {
-        let start = b * BLOCK;
-        let end = (start + BLOCK).min(instances.len());
-        digests.push(digest_block(&instances[start..end]));
-    }
-    digests
+    instances.chunks(BLOCK).map(digest_block).collect()
 }
 
 /// Whether two equally long instance lists hold the same bytes. Folds over words into one
@@ -327,7 +318,7 @@ pub fn same(a: &[Instance], b: &[Instance]) -> bool {
     let words = |l| bytemuck::cast_slice::<Instance, [u32; INSTANCE_WORDS]>(l);
     let mut acc = [0u32; INSTANCE_WORDS];
     for (x, y) in words(a).iter().zip(words(b)) {
-        for j in 0..INSTANCE_WORDS { acc[j] |= x[j] ^ y[j]; }
+        for ((dst, &wx), &wy) in acc.iter_mut().zip(x).zip(y) { *dst |= wx ^ wy; }
     }
     acc.iter().fold(0, |s, w| s | w) == 0
 }
@@ -497,11 +488,11 @@ pub fn diff_with_hashes_with(
     let shared_blocks = new_blocks.min(hashes.len());
     hashes.resize(new_blocks, BlockDigest::ZERO);
     let mut open: Option<(std::ops::Range<usize>, SpanImageScan)> = None;
-    for b in 0..new_blocks {
+    for (b, (block, slot)) in instances.chunks(BLOCK).zip(hashes.iter_mut()).enumerate() {
         let start = b * BLOCK;
-        let end = (start + BLOCK).min(instances.len());
-        let bytes_hash = hash_block_bytes(&instances[start..end]);
-        if b < shared_blocks && hashes[b].bytes == bytes_hash {
+        let end = start + block.len();
+        let bytes_hash = hash_block_bytes(block);
+        if b < shared_blocks && slot.bytes == bytes_hash {
             if let Some((span, scan)) = open.take() {
                 spans += 1;
                 written += span.len() as u64;
@@ -509,9 +500,9 @@ pub fn diff_with_hashes_with(
             }
             continue;
         }
-        let (batch_hash, block_scan) = hash_block_batch_and_images(&instances[start..end]);
-        if b >= shared_blocks || hashes[b].batch != batch_hash { rebatch = true; }
-        hashes[b] = BlockDigest { bytes: bytes_hash, batch: batch_hash };
+        let (batch_hash, block_scan) = hash_block_batch_and_images(block);
+        if b >= shared_blocks || slot.batch != batch_hash { rebatch = true; }
+        *slot = BlockDigest { bytes: bytes_hash, batch: batch_hash };
         changed = true;
         match &mut open {
             Some((o, scan)) if o.end == start => {

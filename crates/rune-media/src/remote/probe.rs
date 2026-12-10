@@ -405,10 +405,12 @@ fn run_probe_request(
             }
             Ok(outcome) => return Ok(outcome),
             Err(StepError::Fatal(err)) => {
+                let err = *err;
                 let _changed = transport.on_fatal_error(err.to_string());
                 return Err(err);
             }
             Err(StepError::Transport(fetch_err)) => {
+                let fetch_err = *fetch_err;
                 if fetch_err.kind == FetchErrorKind::Cancelled {
                     return Err(RemoteError::Cancelled);
                 }

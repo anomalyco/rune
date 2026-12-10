@@ -75,7 +75,7 @@ fn a_texture_switch_binds_no_parked_target_until_one_returns() {
     let binds = renderer.layers.binds;
 
     // A layerless frame whose atlas grew outline records: the renderer switches to Windfoil and
-    // makes its atlas pages again, rebinding every live target twice.
+    // makes its atlas pages again, rebinding every live target once.
     atlas.outlines = store(1);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
     assert!(renderer.uber.outlines().is_some(), "the frame switched to Windfoil");

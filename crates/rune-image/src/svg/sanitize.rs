@@ -174,8 +174,10 @@ pub struct SvgDiagnostic {
     pub attribute: Option<String>,
 }
 
+pub(super) type SanitizeResult<T> = Result<T, Box<SvgDiagnostic>>;
+
 impl SvgDiagnostic {
-    pub(super) fn new(kind: SvgDiagnosticKind, message: impl Into<String>) -> Self {
+    fn new(kind: SvgDiagnosticKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -184,7 +186,7 @@ impl SvgDiagnostic {
         }
     }
 
-    pub(super) fn on_element(
+    fn on_element(
         kind: SvgDiagnosticKind,
         element: &str,
         message: impl Into<String>,
@@ -197,7 +199,7 @@ impl SvgDiagnostic {
         }
     }
 
-    pub(super) fn on_attr(
+    fn on_attr(
         kind: SvgDiagnosticKind,
         element: &str,
         attribute: &str,
@@ -210,7 +212,40 @@ impl SvgDiagnostic {
             attribute: Some(attribute.to_owned()),
         }
     }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn err_new(kind: SvgDiagnosticKind, message: impl Into<String>) -> Box<Self> {
+        Box::new(Self::new(kind, message))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn err_element(
+        kind: SvgDiagnosticKind,
+        element: &str,
+        message: impl Into<String>,
+    ) -> Box<Self> {
+        Box::new(Self::on_element(kind, element, message))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn err_attr(
+        kind: SvgDiagnosticKind,
+        element: &str,
+        attribute: &str,
+        message: impl Into<String>,
+    ) -> Box<Self> {
+        Box::new(Self::on_attr(kind, element, attribute, message))
+    }
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Box<SvgDiagnostic>>() == 8);
+    assert!(std::mem::size_of::<SanitizeResult<()>>() == 8);
+};
 
 impl fmt::Display for SvgDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -306,11 +341,15 @@ pub fn admit_icon_svg(raw: &str) -> Result<SanitizedSvg, SvgDiagnostic> {
 /// disallowed element (including namespace-prefixed tags such as `<svg:script>`), event handler,
 /// URL reference, disallowed CSS property, or exceeded limit.
 pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDiagnostic> {
+    sanitize_svg_inner(raw, limits).map_err(|diag| *diag)
+}
+
+fn sanitize_svg_inner(raw: &str, limits: &SvgLimits) -> SanitizeResult<SanitizedSvg> {
     if raw.is_empty() {
-        return Err(SvgDiagnostic::new(SvgDiagnosticKind::Empty, "empty SVG"));
+        return Err(SvgDiagnostic::err_new(SvgDiagnosticKind::Empty, "empty SVG"));
     }
     if raw.len() > limits.max_svg_bytes {
-        return Err(SvgDiagnostic::new(
+        return Err(SvgDiagnostic::err_new(
             SvgDiagnosticKind::LimitExceeded,
             format!(
                 "SVG size {} bytes exceeds {} byte limit",
@@ -338,7 +377,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                 if matches!(stack.last(), Some((_, TagKind::Skip, _))) {
                     validate_entities(txt)?;
                 } else if !txt.trim().is_empty() {
-                    return Err(SvgDiagnostic::new(
+                    return Err(SvgDiagnostic::err_new(
                         SvgDiagnosticKind::InvalidValue,
                         "unexpected text content in SVG",
                     ));
@@ -346,14 +385,14 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
             }
             Token::Close(name) => {
                 let Some((open_name, kind, _)) = stack.pop() else {
-                    return Err(SvgDiagnostic::on_element(
+                    return Err(SvgDiagnostic::err_element(
                         SvgDiagnosticKind::MalformedXml,
                         name,
                         format!("unmatched closing tag </{name}>"),
                     ));
                 };
                 if open_name != name {
-                    return Err(SvgDiagnostic::on_element(
+                    return Err(SvgDiagnostic::err_element(
                         SvgDiagnosticKind::MalformedXml,
                         name,
                         format!("mismatched closing tag </{name}> (expected </{open_name}>)"),
@@ -378,7 +417,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                 self_closing,
             } => {
                 if matches!(stack.last(), Some((_, TagKind::Skip, _))) {
-                    return Err(SvgDiagnostic::on_element(
+                    return Err(SvgDiagnostic::err_element(
                         SvgDiagnosticKind::DisallowedElement,
                         name,
                         format!("nested element <{name}> inside metadata tag"),
@@ -387,7 +426,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                 let kind = classify_tag(name)?;
                 if !saw_root {
                     if kind != TagKind::Svg {
-                        return Err(SvgDiagnostic::on_element(
+                        return Err(SvgDiagnostic::err_element(
                             SvgDiagnosticKind::DisallowedElement,
                             name,
                             format!("root element must be <svg>, got <{name}>"),
@@ -395,13 +434,13 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                     }
                     saw_root = true;
                 } else if stack.is_empty() {
-                    return Err(SvgDiagnostic::on_element(
+                    return Err(SvgDiagnostic::err_element(
                         SvgDiagnosticKind::MalformedXml,
                         name,
                         format!("trailing element <{name}> after </svg>"),
                     ));
                 } else if kind == TagKind::Svg {
-                    return Err(SvgDiagnostic::on_element(
+                    return Err(SvgDiagnostic::err_element(
                         SvgDiagnosticKind::DisallowedElement,
                         name,
                         "nested <svg> is not allowed",
@@ -410,14 +449,14 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
 
                 elements += 1;
                 if elements > limits.max_elements {
-                    return Err(SvgDiagnostic::on_element(
+                    return Err(SvgDiagnostic::err_element(
                         SvgDiagnosticKind::LimitExceeded,
                         name,
                         format!("SVG exceeds element limit ({})", limits.max_elements),
                     ));
                 }
                 if matches!(stack.last(), Some((_, TagKind::Anim(_), _))) {
-                    return Err(SvgDiagnostic::on_element(
+                    return Err(SvgDiagnostic::err_element(
                         SvgDiagnosticKind::DisallowedElement,
                         name,
                         format!("nested element <{name}> inside animation tag"),
@@ -426,7 +465,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                 if matches!(stack.last(), Some((_, TagKind::Shape(_), _)))
                     && !matches!(kind, TagKind::Anim(_) | TagKind::Skip)
                 {
-                    return Err(SvgDiagnostic::on_element(
+                    return Err(SvgDiagnostic::err_element(
                         SvgDiagnosticKind::DisallowedElement,
                         name,
                         format!("nested element <{name}> inside shape tag"),
@@ -435,7 +474,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                 if stack.len() + usize::from(wrap_open) + usize::from(!self_closing)
                     > limits.max_depth
                 {
-                    return Err(SvgDiagnostic::on_element(
+                    return Err(SvgDiagnostic::err_element(
                         SvgDiagnosticKind::LimitExceeded,
                         name,
                         format!("SVG exceeds nesting depth limit ({})", limits.max_depth),
@@ -450,7 +489,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                             let need_tx = tx.abs() > 1e-4 || ty.abs() > 1e-4;
                             if need_tx || !root_pres.is_empty() {
                                 if 2 > limits.max_depth {
-                                    return Err(SvgDiagnostic::on_element(
+                                    return Err(SvgDiagnostic::err_element(
                                         SvgDiagnosticKind::LimitExceeded,
                                         name,
                                         format!(
@@ -462,7 +501,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                                 if has_translucent_opacity(&root_pres) {
                                     layers += 1;
                                     if layers > limits.max_layers {
-                                        return Err(SvgDiagnostic::on_element(
+                                        return Err(SvgDiagnostic::err_element(
                                             SvgDiagnosticKind::LimitExceeded,
                                             name,
                                             format!(
@@ -507,7 +546,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                         if has_translucent_opacity(&kept) {
                             layers += 1;
                             if layers > limits.max_layers {
-                                return Err(SvgDiagnostic::on_element(
+                                return Err(SvgDiagnostic::err_element(
                                     SvgDiagnosticKind::LimitExceeded,
                                     name,
                                     format!(
@@ -529,7 +568,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                     TagKind::Shape(sk) => {
                         shapes += 1;
                         if shapes > limits.max_shapes {
-                            return Err(SvgDiagnostic::on_element(
+                            return Err(SvgDiagnostic::err_element(
                                 SvgDiagnosticKind::LimitExceeded,
                                 name,
                                 format!("SVG exceeds shape limit ({})", limits.max_shapes),
@@ -551,7 +590,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                             stack.last(),
                             Some((_, TagKind::Group | TagKind::Shape(_), _))
                         ) {
-                            return Err(SvgDiagnostic::on_element(
+                            return Err(SvgDiagnostic::err_element(
                                 SvgDiagnosticKind::InvalidValue,
                                 name,
                                 format!("animation <{name}> must sit inside a shape or group"),
@@ -559,7 +598,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                         }
                         animations += 1;
                         if animations > limits.max_animations {
-                            return Err(SvgDiagnostic::on_element(
+                            return Err(SvgDiagnostic::err_element(
                                 SvgDiagnosticKind::LimitExceeded,
                                 name,
                                 format!("SVG exceeds animation limit ({})", limits.max_animations),
@@ -580,7 +619,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
             }
         }
         if body.len() > limits.max_output_bytes {
-            return Err(SvgDiagnostic::new(
+            return Err(SvgDiagnostic::err_new(
                 SvgDiagnosticKind::LimitExceeded,
                 format!(
                     "sanitized SVG body {} bytes exceeds {} byte limit",
@@ -591,13 +630,13 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
         }
     }
     if !saw_root || !stack.is_empty() {
-        return Err(SvgDiagnostic::new(
+        return Err(SvgDiagnostic::err_new(
             SvgDiagnosticKind::MalformedXml,
             "incomplete SVG document",
         ));
     }
     if shapes == 0 {
-        return Err(SvgDiagnostic::new(
+        return Err(SvgDiagnostic::err_new(
             SvgDiagnosticKind::InvalidValue,
             "SVG draws no geometry",
         ));
@@ -619,16 +658,16 @@ fn has_translucent_opacity(attrs: &[(&str, String)]) -> bool {
         .any(|(k, v)| *k == "opacity" && v.parse::<f32>().is_ok_and(|o| o < 1.0))
 }
 
-fn check_control_bytes(src: &str) -> Result<(), SvgDiagnostic> {
+fn check_control_bytes(src: &str) -> SanitizeResult<()> {
     for &b in src.as_bytes() {
         if b == 0 {
-            return Err(SvgDiagnostic::new(
+            return Err(SvgDiagnostic::err_new(
                 SvgDiagnosticKind::MalformedXml,
                 "SVG contains NUL byte",
             ));
         }
         if b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r') {
-            return Err(SvgDiagnostic::new(
+            return Err(SvgDiagnostic::err_new(
                 SvgDiagnosticKind::MalformedXml,
                 format!("SVG contains disallowed control byte 0x{b:02x}"),
             ));
@@ -637,7 +676,7 @@ fn check_control_bytes(src: &str) -> Result<(), SvgDiagnostic> {
     Ok(())
 }
 
-fn classify_tag(name: &str) -> Result<TagKind, SvgDiagnostic> {
+fn classify_tag(name: &str) -> SanitizeResult<TagKind> {
     match name {
         "svg" => Ok(TagKind::Svg),
         "g" => Ok(TagKind::Group),
@@ -652,7 +691,7 @@ fn classify_tag(name: &str) -> Result<TagKind, SvgDiagnostic> {
         "animateTransform" => Ok(TagKind::Anim(AnimKind::AnimateTransform)),
         "set" => Ok(TagKind::Anim(AnimKind::Set)),
         "title" | "desc" => Ok(TagKind::Skip),
-        _ => Err(SvgDiagnostic::on_element(
+        _ => Err(SvgDiagnostic::err_element(
             SvgDiagnosticKind::DisallowedElement,
             name,
             format!("disallowed element <{name}>"),

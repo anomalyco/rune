@@ -176,14 +176,41 @@ mod dbus {
         }).as_ref()
     }
 
+    fn push_coalesced(batch: &mut Vec<Dispatch>, message: Dispatch) {
+        if let Dispatch::Value { namespace, key, .. } = &message {
+            batch.retain(|prev| {
+                !matches!(
+                    prev,
+                    Dispatch::Value { namespace: p_ns, key: p_key, .. }
+                        if p_ns == namespace && p_key == key
+                )
+            });
+        }
+        batch.push(message);
+    }
+
     fn run(receive: &mpsc::Receiver<Dispatch>) {
+        const MAX_BATCH: usize = 64;
         let mut watches: HashMap<u64, Watch> = HashMap::new();
-        while let Ok(message) = receive.recv() {
-            match message {
-                Dispatch::Add(id, watch) => { watches.insert(id, watch); }
-                Dispatch::Remove(id) => { watches.remove(&id); }
-                Dispatch::Value { namespace, key, value } => {
-                    watches.retain(|_, watch| watch.offer(&namespace, &key, &value));
+        let mut batch: Vec<Dispatch> = Vec::new();
+        while let Ok(first) = receive.recv() {
+            batch.clear();
+            batch.push(first);
+            for _ in 1..MAX_BATCH {
+                let Ok(next) = receive.try_recv() else { break };
+                push_coalesced(&mut batch, next);
+            }
+            for message in batch.drain(..) {
+                match message {
+                    Dispatch::Add(id, watch) => {
+                        watches.insert(id, watch);
+                    }
+                    Dispatch::Remove(id) => {
+                        watches.remove(&id);
+                    }
+                    Dispatch::Value { namespace, key, value } => {
+                        watches.retain(|_, watch| watch.offer(&namespace, &key, &value));
+                    }
                 }
             }
         }

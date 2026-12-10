@@ -110,6 +110,7 @@ pub enum Mode {
 
 impl Mode {
     /// Whether `prepare` can leave the uniforms this mode wrote alone.
+    #[inline]
     pub fn matches(&self, size: [f32; 2], sigma: f32) -> bool {
         match self {
             Mode::Unprepared => false,
@@ -290,9 +291,34 @@ impl Scratch {
     /// Makes the next `prepare` write the uniforms again.
     pub fn forget_uniforms(&mut self) { self.stale = true; }
 
-    pub fn prepare(&mut self, device: &wgpu::Device, pipeline: &Pipeline, staging: &rune_staging::Staging, size: [f32; 2], sigma: f32, additive: bool) -> u32 {
+    #[inline]
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        pipeline: &Pipeline,
+        staging: &rune_staging::Staging,
+        size: [f32; 2],
+        sigma: f32,
+        additive: bool,
+    ) -> u32 {
         let sigma = sigma.clamp(0.001, MAX_SIGMA);
-        if !self.stale && self.additive == additive && self.mode.matches(size, sigma) { return 0; }
+        if !self.stale && self.additive == additive && self.mode.matches(size, sigma) {
+            return 0;
+        }
+        self.prepare_miss_cold(device, pipeline, staging, size, sigma, additive)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_miss_cold(
+        &mut self,
+        device: &wgpu::Device,
+        pipeline: &Pipeline,
+        staging: &rune_staging::Staging,
+        size: [f32; 2],
+        sigma: f32,
+        additive: bool,
+    ) -> u32 {
         let reduced = reduced_extent(size, sigma);
         let next = if reduced != size {
             Mode::Reduced { size, reduced, sigma }

@@ -570,20 +570,20 @@ impl TextSystem {
             for q in &fills {
                 wanted.insert(q.fill.record);
                 if q.fill.hint != 0
-                    && !hints.contains_key(&q.fill.hint)
+                    && let std::collections::hash_map::Entry::Vacant(slot) = hints.entry(q.fill.hint)
                     && let Some(bits) = self.atlas.outlines.hint_bits_for_record(q.fill.hint)
                 {
-                    hints.insert(q.fill.hint, bits);
+                    slot.insert(bits);
                 }
             }
             let records = self.atlas.outlines.collect_keys_for_records(&wanted);
             let mut coords = FxHashMap::default();
             for key in records.values() {
                 let ck = (key.font, key.index, key.coords);
-                if !coords.contains_key(&ck)
+                if let std::collections::hash_map::Entry::Vacant(slot) = coords.entry(ck)
                     && let Some(c) = self.outline_coords.get(&ck)
                 {
-                    coords.insert(ck, c.clone());
+                    slot.insert(c.clone());
                 }
             }
             (None, Some(OutlineRebuild { records, hints, coords }))
@@ -687,7 +687,7 @@ impl Snapshot {
         let mut sums: FxHashMap<u64, u64> = FxHashMap::default();
         let mut table = Vec::new();
         let mut data = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut add = |key: StableKey, m: Option<Mask>, bytes: &[u8], table: &mut Vec<u8>, data: &mut Vec<u8>| {
             if table.len() + ENTRY_BYTES + data.len() + bytes.len() > BUDGET || !seen.insert(key) { return; }
             key.put(table);
@@ -696,8 +696,13 @@ impl Snapshot {
             data.extend_from_slice(bytes);
         };
         for (key, item) in &self.items {
-            let Some(hash) = sums.get(&key.font).copied().or_else(|| font(key.font)) else { continue };
-            sums.insert(key.font, hash);
+            let hash = match sums.entry(key.font) {
+                std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let Some(h) = font(key.font) else { continue };
+                    *vac.insert(h)
+                }
+            };
             let stable = match item {
                 Item::Bytes(m, _) if m.color => StableKey::color(key, hash),
                 _ => StableKey::of(key, hash),

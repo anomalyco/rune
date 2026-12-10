@@ -540,7 +540,12 @@ pub fn rule(width: f32, c: Color) -> El {
 }
 
 /// Text with styled byte ranges; wraps at its width.
+#[inline]
 pub fn rich(content: impl Into<String>, spans: Vec<Span>) -> El {
+    rich_inner(content.into(), spans)
+}
+
+fn rich_inner(content: String, spans: Vec<Span>) -> El {
     let mut e = text(content);
     if let Some(t) = &mut e.text {
         t.spans = if spans.len() <= 1 || spans.windows(2).all(|w| w[0].start < w[0].end && w[0].end <= w[1].start) {
@@ -556,8 +561,12 @@ pub fn rich(content: impl Into<String>, spans: Vec<Span>) -> El {
 /// An SVG icon from a static catalog (`&'static Icon`) or runtime-owned [`crate::OwnedIcon`] /
 /// [`IconSource`], `size` points square (or what [`crate::text::set_icon_swap_size`] gives a
 /// swapped static icon), tinted with `.color()`.
+#[inline]
 pub fn icon(i: impl Into<IconSource>, size: f32) -> El {
-    let source = i.into();
+    icon_inner(i.into(), size)
+}
+
+fn icon_inner(source: IconSource, size: f32) -> El {
     let size = match &source {
         IconSource::Static(ic) => crate::text::icon::swapped_size(ic, size),
         IconSource::Dynamic(_) => size,

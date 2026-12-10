@@ -320,6 +320,7 @@ impl WheelPickerState {
     ///
     /// Returns `(landing_index, crossed_row_for_haptic)`.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub fn finish_drag(
         &mut self,
         velocity_y_px: f32,
@@ -329,6 +330,28 @@ impl WheelPickerState {
         animate_poll: bool,
         now: f64,
         is_disabled: impl Fn(usize) -> bool,
+    ) -> (Option<usize>, bool) {
+        self.finish_drag_inner(
+            velocity_y_px,
+            item_height,
+            len,
+            looping,
+            animate_poll,
+            now,
+            &is_disabled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_drag_inner(
+        &mut self,
+        velocity_y_px: f32,
+        item_height: f32,
+        len: usize,
+        looping: bool,
+        animate_poll: bool,
+        now: f64,
+        is_disabled: &dyn Fn(usize) -> bool,
     ) -> (Option<usize>, bool) {
         self.len = len;
         self.looping = looping;
@@ -343,7 +366,7 @@ impl WheelPickerState {
             0.0
         };
         let projected = project_landing_offset(self.offset, vel_rows);
-        let landing = snap_nearest_index(projected, len, looping, is_disabled);
+        let landing = super::math::snap_nearest_index_inner(projected, len, looping, is_disabled);
         let Some(target) = landing else {
             self.cancel_drag();
             return (None, false);

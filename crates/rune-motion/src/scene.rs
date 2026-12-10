@@ -13,6 +13,7 @@ use crate::value::{Animatable, Color, Corners, MAX_LANES, Rect, Sides, Transform
 
 mod compact;
 mod frame;
+mod intern;
 mod layout;
 mod phase;
 mod presence;
@@ -20,6 +21,7 @@ mod props;
 mod trailing;
 mod travel;
 
+use intern::{TransitionId, TransitionTable};
 use layout::D;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
 
@@ -265,7 +267,7 @@ pub(super) struct Node {
     opacity: f32,
     radius: Corners,
     fill: Color,
-    transition: Transition,
+    transition: TransitionId,
     presence: Presence,
     /// How many exits this node has been through, reported with an exiting phase.
     generation: u32,
@@ -274,7 +276,8 @@ pub(super) struct Node {
     anchor: Vec2,
     /// Soft clip a reveal hides behind, or none. Kept across phases for the same reason.
     reveal: Option<Reveal>,
-    path: Option<Path>,
+    /// Whether `Scene::paths` holds an active screen-space travel `Path` for this slot.
+    has_path: bool,
     /// `set_ride_trailing`: x is kept against the parent's trailing edge while its width moves.
     ride_trailing: bool,
     /// `set_ride_vertical`: y is kept against the parent's anchored vertical edge (`0.0` top,
@@ -296,6 +299,9 @@ pub(super) struct Node {
     origin: Vec2,
     last: Option<Presented>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Node>() <= 488);
 
 /// A change to `p` shows on its node alone: the fill and corner radius a node draws are read
 /// by no descendant. (The renderer clips children to a rounded parent through its own
@@ -386,8 +392,12 @@ pub struct Scene {
     exited: Carry<NodeId>,
     to_remove: Vec<u32>,
     /// Who is on a screen path, in the order the paths started. It only says who travels and in
-    /// what order; the path itself is the node's.
+    /// what order; the path itself lives in `paths`.
     travelling: Vec<u32>,
+    /// Sparse active screen-space travel paths keyed by scene node slot index.
+    paths: FxMap<u32, Path>,
+    /// Interned transition definitions indexed by `Node::transition`.
+    transitions: TransitionTable,
     trace: Option<MotionTrace>,
     intents: Vec<(NodeId, u32, f32)>,
     /// Matched-geometry handovers completed since the last [`Scene::take_handovers`].
@@ -436,6 +446,8 @@ impl Scene {
             exited: Carry::new(),
             to_remove: Vec::new(),
             travelling: Vec::new(),
+            paths: FxMap::default(),
+            transitions: TransitionTable::new(),
             trace: None,
             intents: Vec::new(),
             handovers: Vec::new(),
@@ -695,9 +707,11 @@ impl Scene {
         {
             self.exiting.swap_remove(k);
         }
-        if self.nodes[i].path.is_some() {
+        if self.nodes[i].has_path {
             self.travelling.retain(|&x| x as usize != i);
+            self.paths.remove(&(i as u32));
         }
+        self.transitions.release(self.nodes[i].transition, id);
         self.store.remove_node(id);
         if !self.transition_motion.is_empty() {
             self.transition_motion.remove(&id.0);
@@ -711,7 +725,7 @@ impl Scene {
         self.index.remove(&id.0);
         let n = &mut self.nodes[i];
         n.presence = Presence::LANDED;
-        n.path = None;
+        n.has_path = false;
         n.alive = false;
         n.dirty = false;
         n.paint_dirty = false;
@@ -755,33 +769,5 @@ impl Scene {
         self.order_dirty = false;
     }
 
-    /// Estimates heap bytes retained by this scene's node, rest, order, output, transition, and
-    /// animation-store tables.
-    pub fn estimated_bytes(&self) -> usize {
-        [
-            self.store.estimated_bytes(),
-            self.nodes.capacity().saturating_mul(size_of::<Node>()),
-            self.rests.capacity().saturating_mul(size_of::<Rest>()),
-            self.free.capacity().saturating_mul(size_of::<u32>()),
-            self.index.capacity().saturating_mul(size_of::<(u64, u32)>() + 1),
-            self.order.capacity().saturating_mul(size_of::<u32>()),
-            self.order_pos.capacity().saturating_mul(size_of::<u32>()),
-            self.dirty_slots.capacity().saturating_mul(size_of::<u32>()),
-            self.out.capacity().saturating_mul(size_of::<Presented>()),
-            self.paint_changed.capacity().saturating_mul(size_of::<NodeId>()),
-            self.late.capacity().saturating_mul(size_of::<Presented>()),
-            self.exiting.capacity().saturating_mul(size_of::<NodeId>()),
-            self.exited.capacity().saturating_mul(size_of::<NodeId>()),
-            self.to_remove.capacity().saturating_mul(size_of::<u32>()),
-            self.travelling.capacity().saturating_mul(size_of::<u32>()),
-            self.intents.capacity().saturating_mul(size_of::<(NodeId, u32, f32)>()),
-            self.handovers.capacity().saturating_mul(size_of::<Handover>()),
-            self.transition_motion.capacity().saturating_mul(size_of::<(u64, (Anim, Anim))>() + 1),
-            self.transition_opacity_motion.capacity().saturating_mul(size_of::<(u64, (Anim, Anim))>() + 1),
-            self.presence_opacity_tracks.capacity().saturating_mul(size_of::<(u64, TrackId)>() + 1),
-        ]
-        .into_iter()
-        .fold(0usize, usize::saturating_add)
-    }
 }
 

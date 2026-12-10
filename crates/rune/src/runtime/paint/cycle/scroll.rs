@@ -328,7 +328,7 @@ impl RuntimeCore {
                 if node_pointer_interactive(m) { has_pointer_interactive = true; }
                 agg_flags |= sr.flags & (INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE);
                 if !self.paint.seen[j] {
-                    if (sr.flags & SHIFT_OFF) == 0 { ok = false; break; }
+                    if (sr.flags & SHIFT_OFF) == 0 || (sr.flags & INNER_ROUND) != 0 { ok = false; break; }
                     let cb = sr.cull;
                     let (ol, or_, oa, ob) = (cb[2] < vis_vp[0] - SAFE_PAD, cb[0] > vis_vp[2] + SAFE_PAD, cb[3] < vis_vp[1] - SAFE_PAD, cb[1] > vis_vp[3] + SAFE_PAD);
                     if (axes_y && !axes_x && (ol || or_)) || (axes_x && !axes_y && (oa || ob)) { continue; }

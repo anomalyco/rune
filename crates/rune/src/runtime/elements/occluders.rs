@@ -415,7 +415,7 @@ impl RuntimeCore {
                     .slot_clip(&self.scene, n.id, d[1], dest_top, s)
                     .unwrap_or(NO_CLIP)
             } else {
-                NO_CLIP
+                self.motion.flight_clips().drawn_px(n.id, s).unwrap_or(NO_CLIP)
             }
         } else {
             self.screen_clip_of_parent(n.parent())

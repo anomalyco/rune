@@ -71,6 +71,7 @@ impl tracks::MotionState {
     pub(in crate::runtime) fn land_flight(&mut self, scene: &mut Scene, id: NodeId, tracing: bool) {
         self.flying.retain(|f| f.0 != id);
         self.launches.keep(&self.flying, tracing);
+        self.flight_clips.keep(&self.flying);
         scene.land_path(id);
     }
 
@@ -91,6 +92,7 @@ impl tracks::MotionState {
         instant: bool,
         reduced_motion: bool,
         root_dy: f32,
+        scale: f32,
     ) {
         let mut by_id: HashMap<Rc<str>, (usize, bool)> = HashMap::with_capacity_and_hasher(arrivals.len(), Default::default());
         for (key, i, arriving) in arrivals {
@@ -116,10 +118,22 @@ impl tracks::MotionState {
             // on screen. They come from the last build, which a commit earlier in the same frame
             // (a glide's poll before the key that closes it) leaves in place, so look nodes up by id.
             let built = &*built_index.get_or_insert_with(|| tree.built_ids.iter().enumerate().map(|(k, &id)| (id, k)).collect());
+            let from_parent_built = std::iter::successors(tree.nodes[from_i].parent(), |&p| tree.nodes[p].parent())
+                .find_map(|p| built.get(&tree.nodes[p].id).copied());
             let from_parent_inh = tree.nodes[from_i].parent()
                 .and_then(|p| built.get(&tree.nodes[p].id).copied())
                 .and_then(|k| paint.inh_scratch.get(k))
                 .copied();
+            let from_clip = self.flight_clips.drawn(from).unwrap_or_else(|| {
+                if self.launches.flying(from) {
+                    crate::render::NO_CLIP
+                } else {
+                    flight_clip::clip_px_to_pt(
+                        screen_clip_of(from_parent_built, &paint.inh_scratch, &paint.turn_scratch),
+                        scale,
+                    )
+                }
+            });
             let row = built.get(&from).and_then(|&k| paint.row_dy.get(k)).copied().unwrap_or(0.0);
             let flight_anim: Anim = nodes[i]
                 .matched_motion
@@ -211,7 +225,14 @@ impl tracks::MotionState {
             }
             self.flying.retain(|f| f.0 != to);
             self.flying.push((to, nodes[i].local));
-            self.launches.unclip(to, tx.cold().is_some_and(|cold| cold.unclipped_flights) && !nodes[i].vis.flight_in_place);
+            let in_place = nodes[i].vis.flight_in_place;
+            let unclipped = tx.cold().is_some_and(|cold| cold.unclipped_flights) && !in_place;
+            self.launches.unclip(to, unclipped);
+            if !in_place && !unclipped {
+                self.flight_clips.set(to, from_clip);
+            } else {
+                self.flight_clips.remove(to);
+            }
         }
     }
 
@@ -423,6 +444,7 @@ impl tracks::MotionState {
             }
             self.flying.retain(|f| f.0 != to);
             self.flying.push((to, nodes[i].local));
+            self.flight_clips.remove(to);
             self.launches.launched_from(source, now);
             self.launches.push_trace(
                 tracing,

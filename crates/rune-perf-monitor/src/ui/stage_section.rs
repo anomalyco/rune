@@ -1,12 +1,16 @@
 //! Stages donut ring, breakdown rows, optional host spans, and inline cache strip section
 //! shared by [`super::layout_full`]'s `BottomFull` and `RightFull` decks.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use rune::{Direction, El, col, el, row, text};
 
-use crate::ui::charts::{ChartOpts, PerfChartKind, StageMode};
+use crate::ui::charts::{ChartOpts, PerfChartKind, StageMode, StageSlice};
 use crate::ui::donut::resolve_stage_slices;
 use crate::ui::format::{
-    format_1, format_2, format_cache_pct, format_span_us, stage_pretty_label, stage_to_group_key,
+    format_1, format_1_key, format_2, format_2_key, format_cache_pct, format_cache_pct_key,
+    format_span_us, stage_pretty_label, stage_to_group_key,
 };
 use crate::ui::sections::right_cell;
 use crate::ui::snapshot::VerdictKind;
@@ -14,6 +18,31 @@ use crate::ui::theme::{PerfTheme, typo};
 use crate::ui::{
     PanelViewCtx, PerfAction, PerfSpanEntry, chart_el, ghost_button, h_rule, hash_spans, sep_dot,
 };
+
+fn hash_stage_slices(
+    slices: &[StageSlice],
+    center_ms: Option<f64>,
+    denom: f64,
+    active_culprit: Option<&'static str>,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    slices.len().hash(&mut h);
+    format_1_key(center_ms).hash(&mut h);
+    format_2_key(Some(denom)).hash(&mut h);
+    active_culprit.hash(&mut h);
+    for sl in slices {
+        sl.key.hash(&mut h);
+        sl.ramp.hash(&mut h);
+        format_2_key(Some(sl.ms)).hash(&mut h);
+        let pct = if denom > 0.0 {
+            ((sl.ms / denom) * 100.0).round() as u32
+        } else {
+            0
+        };
+        pct.hash(&mut h);
+    }
+    h.finish()
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_stage_section<S: 'static>(
@@ -115,179 +144,185 @@ pub(crate) fn render_stage_section<S: 'static>(
         .child(hdr_left)
         .child(hdr_right);
 
-    let spans_digest = hash_spans(ctx.attribution.spans);
-    let stage_body_ver = (
-        ctx.pub_rev,
-        w.revision,
+    let (slices, total, center_ms) = match resolve_stage_slices(w, mode) {
+        Some((sl, t, c)) => (sl, t, Some(c)),
+        None => (Vec::new(), 0.0, None),
+    };
+    let active_culprit = if !slices.is_empty() {
+        culprit_group
+    } else {
+        None
+    };
+    let denom = center_ms.unwrap_or(0.0).max(total);
+    let has_host_spans = max_host_spans > 0 && !ctx.attribution.spans.is_empty();
+    let slices_digest = hash_stage_slices(&slices, center_ms, denom, active_culprit);
+    let main_ver = (
         mode,
         rs as i32,
         narrow_rows,
-        show_caches,
-        max_host_spans,
-        spans_digest,
+        has_host_spans,
+        slices_digest,
         *theme,
     );
+    let spans_ver = has_host_spans.then(|| (max_host_spans, hash_spans(ctx.attribution.spans), *theme));
+    let caches_ver = show_caches.then(|| {
+        (
+            format_cache_pct_key(w.caches.memo),
+            format_cache_pct_key(w.caches.paint),
+            format_cache_pct_key(w.caches.app),
+            *theme,
+        )
+    });
+    let stage_body_ver = (main_ver, spans_ver, caches_ver);
     let stage_body = rune::memo(format!("{key_prefix}-sbody"), stage_body_ver, || {
-        let (slices, total, center_ms) = match resolve_stage_slices(w, mode) {
-            Some((sl, t, c)) => (sl, t, Some(c)),
-            None => (Vec::new(), 0.0, None),
-        };
-        let active_culprit = if !slices.is_empty() {
-            culprit_group
-        } else {
-            None
-        };
-        let ring_opts = ChartOpts {
-            stage_mode: mode,
-            stroke_width: Some(sw),
-            culprit_key: active_culprit,
-            ..ChartOpts::default()
-        };
-        let ring_box = el()
-            .key(format!("{key_prefix}-ring-box"))
-            .size(rs, rs)
-            .shrink_by(0.0)
-            .child(chart_el(
-                &format!("{key_prefix}-ring"),
-                ctx,
-                PerfChartKind::StageRing,
-                ring_opts,
-            ))
-            .child(
-                col()
-                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .center()
-                    .child(
-                        text(center_ms.map_or_else(|| "—".to_owned(), |v| format_1(Some(v))))
-                            .font(if rs >= 78.0 {
-                                typo::RING_CENTER_LG
-                            } else {
-                                typo::RING_CENTER_SM
-                            })
-                            .color(theme.text_chrome)
-                            .nowrap()
-                            .dir(Direction::Ltr),
-                    )
-                    .child(
-                        text("ms")
-                            .font(typo::TINY)
-                            .color(theme.text_faint)
-                            .nowrap()
-                            .dir(Direction::Ltr),
-                    ),
-            );
-
-        let denom = center_ms.unwrap_or(0.0).max(total);
-        let rows_el = if slices.is_empty() {
-            col().grow(1.0).min_w(0.0).center().child(
-                text(if mode == StageMode::Spike {
-                    "No spike breakdown yet"
-                } else {
-                    "Waiting for stage samples"
-                })
-                .font(typo::MICRO)
-                .color(theme.text_faint)
-                .nowrap()
-                .dir(Direction::Ltr),
-            )
-        } else {
-            let row_h = if slices.len() >= 8 {
-                13.0
-            } else if slices.len() >= 7 {
-                14.0
-            } else {
-                15.0
+        let main_row = rune::memo(format!("{key_prefix}-smain"), main_ver, || {
+            let ring_opts = ChartOpts {
+                stage_mode: mode,
+                stroke_width: Some(sw),
+                culprit_key: active_culprit,
+                ..ChartOpts::default()
             };
-            let row_gap = if slices.len() >= 7 { 1.5 } else { 2.5 };
-            let gap_x = if narrow_rows { 4.0 } else { 6.0 };
-            let val_w = if narrow_rows { 42.0 } else { 48.0 };
-            let pct_w = if narrow_rows { 22.0 } else { 27.0 };
-            let max_rows = if !ctx.attribution.spans.is_empty() && max_host_spans > 0 {
-                5
-            } else {
-                8
-            };
-            let mut rcol = col()
-                .key(format!("{key_prefix}-srows"))
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(row_gap)
-                .justify_center();
-            for (idx, sl) in slices.iter().take(max_rows).enumerate() {
-                let is_culprit = active_culprit == Some(sl.key);
-                let swatch = if is_culprit {
-                    theme.vermilion
-                } else {
-                    theme.stages.get(sl.ramp).copied().unwrap_or(theme.bar_calm)
-                };
-                let pct = if denom > 0.0 {
-                    ((sl.ms / denom) * 100.0).round() as u32
-                } else {
-                    0
-                };
-                let lbl_font = match (narrow_rows, is_culprit) {
-                    (true, true) => typo::ROW_LABEL_NARROW_MED,
-                    (true, false) => typo::ROW_LABEL_NARROW,
-                    (false, true) => typo::ROW_LABEL_MED,
-                    (false, false) => typo::ROW_LABEL,
-                };
-                let val_font = if narrow_rows {
-                    typo::ROW_VALUE_NARROW
-                } else {
-                    typo::ROW_VALUE
-                };
-                rcol = rcol.child(
-                    row()
-                        .key(format!("{key_prefix}-sr-{idx}"))
-                        .w_full()
-                        .h(row_h)
-                        .items_center()
-                        .gap(gap_x)
-                        .child(el().size(5.0, 5.0).radius(1.5).fill(swatch).shrink_by(0.0))
+            let ring_box = el()
+                .key(format!("{key_prefix}-ring-box"))
+                .size(rs, rs)
+                .shrink_by(0.0)
+                .child(chart_el(
+                    &format!("{key_prefix}-ring"),
+                    ctx,
+                    PerfChartKind::StageRing,
+                    ring_opts,
+                ))
+                .child(
+                    col()
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .center()
                         .child(
-                            text(sl.label)
-                                .font(lbl_font)
-                                .color(if is_culprit {
-                                    theme.text_chrome
+                            text(center_ms.map_or_else(|| "—".to_owned(), |v| format_1(Some(v))))
+                                .font(if rs >= 78.0 {
+                                    typo::RING_CENTER_LG
                                 } else {
-                                    theme.text_muted
+                                    typo::RING_CENTER_SM
                                 })
-                                .truncate()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .dir(Direction::Ltr),
-                        )
-                        .child(right_cell(
-                            val_w,
-                            text(format!("{} ms", format_2(Some(sl.ms))))
-                                .font(val_font)
                                 .color(theme.text_chrome)
                                 .nowrap()
                                 .dir(Direction::Ltr),
-                        ))
-                        .child(right_cell(
-                            pct_w,
-                            text(format!("{pct}%"))
-                                .font(typo::AXIS)
+                        )
+                        .child(
+                            text("ms")
+                                .font(typo::TINY)
                                 .color(theme.text_faint)
                                 .nowrap()
                                 .dir(Direction::Ltr),
-                        )),
+                        ),
                 );
-            }
-            rcol
-        };
 
-        let main_row = row()
-            .key(format!("{key_prefix}-smain"))
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .gap(10.0)
-            .items_center()
-            .child(ring_box)
-            .child(rows_el);
+            let rows_el = if slices.is_empty() {
+                col().grow(1.0).min_w(0.0).center().child(
+                    text(if mode == StageMode::Spike {
+                        "No spike breakdown yet"
+                    } else {
+                        "Waiting for stage samples"
+                    })
+                    .font(typo::MICRO)
+                    .color(theme.text_faint)
+                    .nowrap()
+                    .dir(Direction::Ltr),
+                )
+            } else {
+                let row_h = if slices.len() >= 8 {
+                    13.0
+                } else if slices.len() >= 7 {
+                    14.0
+                } else {
+                    15.0
+                };
+                let row_gap = if slices.len() >= 7 { 1.5 } else { 2.5 };
+                let gap_x = if narrow_rows { 4.0 } else { 6.0 };
+                let val_w = if narrow_rows { 42.0 } else { 48.0 };
+                let pct_w = if narrow_rows { 22.0 } else { 27.0 };
+                let max_rows = if has_host_spans { 5 } else { 8 };
+                let mut rcol = col()
+                    .key(format!("{key_prefix}-srows"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(row_gap)
+                    .justify_center();
+                for (idx, sl) in slices.iter().take(max_rows).enumerate() {
+                    let is_culprit = active_culprit == Some(sl.key);
+                    let swatch = if is_culprit {
+                        theme.vermilion
+                    } else {
+                        theme.stages.get(sl.ramp).copied().unwrap_or(theme.bar_calm)
+                    };
+                    let pct = if denom > 0.0 {
+                        ((sl.ms / denom) * 100.0).round() as u32
+                    } else {
+                        0
+                    };
+                    let lbl_font = match (narrow_rows, is_culprit) {
+                        (true, true) => typo::ROW_LABEL_NARROW_MED,
+                        (true, false) => typo::ROW_LABEL_NARROW,
+                        (false, true) => typo::ROW_LABEL_MED,
+                        (false, false) => typo::ROW_LABEL,
+                    };
+                    let val_font = if narrow_rows {
+                        typo::ROW_VALUE_NARROW
+                    } else {
+                        typo::ROW_VALUE
+                    };
+                    rcol = rcol.child(
+                        row()
+                            .key(format!("{key_prefix}-sr-{idx}"))
+                            .w_full()
+                            .h(row_h)
+                            .items_center()
+                            .gap(gap_x)
+                            .child(el().size(5.0, 5.0).radius(1.5).fill(swatch).shrink_by(0.0))
+                            .child(
+                                text(sl.label)
+                                    .font(lbl_font)
+                                    .color(if is_culprit {
+                                        theme.text_chrome
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .truncate()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .dir(Direction::Ltr),
+                            )
+                            .child(right_cell(
+                                val_w,
+                                text(format!("{} ms", format_2(Some(sl.ms))))
+                                    .font(val_font)
+                                    .color(theme.text_chrome)
+                                    .nowrap()
+                                    .dir(Direction::Ltr),
+                            ))
+                            .child(right_cell(
+                                pct_w,
+                                text(format!("{pct}%"))
+                                    .font(typo::AXIS)
+                                    .color(theme.text_faint)
+                                    .nowrap()
+                                    .dir(Direction::Ltr),
+                            )),
+                    );
+                }
+                rcol
+            };
+
+            row()
+                .key(format!("{key_prefix}-smain"))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(10.0)
+                .items_center()
+                .child(ring_box)
+                .child(rows_el)
+        });
 
         let mut sec = col()
             .key(format!("{key_prefix}-sbody"))
@@ -297,68 +332,72 @@ pub(crate) fn render_stage_section<S: 'static>(
             .gap(6.0)
             .child(main_row);
 
-        if max_host_spans > 0 && !ctx.attribution.spans.is_empty() {
-            sec = sec.child(render_host_spans(
-                key_prefix,
-                ctx.attribution.spans,
-                max_host_spans,
-                theme,
-            ));
+        if let Some(sv) = spans_ver {
+            sec = sec.child(rune::memo(format!("{key_prefix}-hspans"), sv, || {
+                render_host_spans(key_prefix, ctx.attribution.spans, max_host_spans, theme)
+            }));
         }
 
-        if show_caches {
-            let (memo_s, memo_cold) = format_cache_pct(w.caches.memo);
-            let (paint_s, paint_cold) = format_cache_pct(w.caches.paint);
-            let (app_s, app_cold) = format_cache_pct(w.caches.app);
-            let pair = |key: String, lbl: &'static str, val: String, cold: bool| {
-                row()
-                    .key(key)
-                    .gap(4.0)
-                    .items_center()
-                    .shrink_by(0.0)
-                    .child(
-                        text(lbl)
-                            .font(typo::MICRO)
-                            .color(theme.text_faint)
-                            .nowrap()
-                            .dir(Direction::Ltr),
-                    )
-                    .child(
-                        text(val)
-                            .font(typo::META_MED)
-                            .color(if cold { theme.amber } else { theme.text_chrome })
-                            .nowrap()
-                            .dir(Direction::Ltr),
-                    )
-            };
-            let values = row()
-                .gap(6.0)
-                .items_center()
-                .shrink_by(0.0)
-                .child(pair(format!("{key_prefix}-cm"), "Memo", memo_s, memo_cold))
-                .child(sep_dot(&format!("{key_prefix}-c1"), theme))
-                .child(pair(format!("{key_prefix}-cp"), "Paint", paint_s, paint_cold))
-                .child(sep_dot(&format!("{key_prefix}-c2"), theme))
-                .child(pair(format!("{key_prefix}-ca"), "App", app_s, app_cold));
-            sec = sec.child(h_rule(&format!("{key_prefix}-cr"), theme)).child(
-                row()
-                    .key(format!("{key_prefix}-caches"))
-                    .w_full()
-                    .h(17.0)
-                    .items_center()
-                    .justify_between()
-                    .gap(6.0)
-                    .shrink_by(0.0)
-                    .clip_soft(0.0)
-                    .child(
-                        text("Cache")
-                            .font(typo::MICRO)
-                            .color(theme.text_muted)
-                            .nowrap()
-                            .dir(Direction::Ltr),
-                    )
-                    .child(values),
-            );
+        if let Some(cv) = caches_ver {
+            sec = sec
+                .child(h_rule(&format!("{key_prefix}-cr"), theme))
+                .child(rune::memo(format!("{key_prefix}-caches"), cv, || {
+                    let (memo_s, memo_cold) = format_cache_pct(w.caches.memo);
+                    let (paint_s, paint_cold) = format_cache_pct(w.caches.paint);
+                    let (app_s, app_cold) = format_cache_pct(w.caches.app);
+                    let pair = |key: String, lbl: &'static str, val: String, cold: bool| {
+                        row()
+                            .key(key)
+                            .gap(4.0)
+                            .items_center()
+                            .shrink_by(0.0)
+                            .child(
+                                text(lbl)
+                                    .font(typo::MICRO)
+                                    .color(theme.text_faint)
+                                    .nowrap()
+                                    .dir(Direction::Ltr),
+                            )
+                            .child(
+                                text(val)
+                                    .font(typo::META_MED)
+                                    .color(if cold { theme.amber } else { theme.text_chrome })
+                                    .nowrap()
+                                    .dir(Direction::Ltr),
+                            )
+                    };
+                    let values = row()
+                        .gap(6.0)
+                        .items_center()
+                        .shrink_by(0.0)
+                        .child(pair(format!("{key_prefix}-cm"), "Memo", memo_s, memo_cold))
+                        .child(sep_dot(&format!("{key_prefix}-c1"), theme))
+                        .child(pair(
+                            format!("{key_prefix}-cp"),
+                            "Paint",
+                            paint_s,
+                            paint_cold,
+                        ))
+                        .child(sep_dot(&format!("{key_prefix}-c2"), theme))
+                        .child(pair(format!("{key_prefix}-ca"), "App", app_s, app_cold));
+                    row()
+                        .key(format!("{key_prefix}-caches"))
+                        .w_full()
+                        .h(17.0)
+                        .items_center()
+                        .justify_between()
+                        .gap(6.0)
+                        .shrink_by(0.0)
+                        .clip_soft(0.0)
+                        .child(
+                            text("Cache")
+                                .font(typo::MICRO)
+                                .color(theme.text_muted)
+                                .nowrap()
+                                .dir(Direction::Ltr),
+                        )
+                        .child(values)
+                }));
         }
 
         sec

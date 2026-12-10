@@ -201,7 +201,7 @@ impl RuntimeCore {
         if self.tree.has_above { self.tree.prepare_key_index(self.commit.commit_gen(), 0); }
 
         let flying = !self.motion.flying.is_empty();
-        let tree_order = self.paint.needs_tree_order(&self.tree, &self.scene, flying);
+        let tree_order = self.paint.needs_tree_order();
         self.paint.fast.begin_build(tree_order);
         self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
         let active_cache: Option<ActiveCache> = None;
@@ -495,7 +495,7 @@ impl RuntimeCore {
             // Do not keep nodes inside an `El::rotate` layer: `Inh::turn` hashes a per-frame
             // `turn_scratch` index (not its affine matrix), and `keep_copy` does not restore
             // `unturned_drawn`. Mirrors `!opens_snap_layer && snap_layer == 0`.
-            self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, effective_opacity }));
+            self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity }));
             if (!self.paint.keep.recording || self.paint.keep.in_lifted)
                 && self.tree.has_retained_layer
                 && let Some(bridge) = self.paint.present.as_deref_mut()

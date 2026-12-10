@@ -103,7 +103,7 @@ mod flags {
                         && frag.pills().zip(&own.pills).all(|((r1, id1), (r2, id2))| r1 == *r2 && id1 == id2)
                 });
                 if rev_ok && self.keys.hash_one(content.text()) == own.text_print && html_ok {
-                    content.own_pills = true;
+                    content.mark_own_pills();
                 }
             }
             Some(reply)

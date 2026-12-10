@@ -117,14 +117,43 @@ pub(crate) fn is_version_rejection(error: &str) -> bool {
                 || contains_ascii_ignore_case(error, "not supported")))
 }
 
+/// Metal compiler rejection details kept behind a cold heap allocation inside [`AttemptError`].
+pub(crate) struct CompileAttemptError {
+    pub(crate) raw: String,
+    pub(crate) formatted: String,
+}
+
 /// Outcome of a single MSL version attempt inside [`compile_with_fallback`].
 pub(crate) enum AttemptError {
     /// Naga failed to translate WGSL for this MSL version (for example, a shader feature requires
     /// a newer language standard). Stops downgrading immediately.
-    Translate(String),
+    Translate(Box<String>),
     /// Metal rejected the translated MSL source.
-    Compile { raw: String, formatted: String },
+    Compile(Box<CompileAttemptError>),
 }
+
+impl AttemptError {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn translate(msg: impl Into<String>) -> Self {
+        Self::Translate(Box::new(msg.into()))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn compile(raw: impl Into<String>, formatted: impl Into<String>) -> Self {
+        Self::Compile(Box::new(CompileAttemptError {
+            raw: raw.into(),
+            formatted: formatted.into(),
+        }))
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<AttemptError>() == 16);
+    assert!(std::mem::size_of::<Result<(), AttemptError>>() == 16);
+};
 
 /// Annotates `first` with any lower MSL versions that were also rejected.
 pub(crate) fn format_fallback_error(first: String, tried_lower: &[(u8, u8)]) -> String {
@@ -156,10 +185,11 @@ pub(crate) fn compile_with_fallback<T>(
             Err(AttemptError::Translate(err)) => {
                 return Err(match first_error {
                     Some(first) => format_fallback_error(first, &tried_lower),
-                    None => err,
+                    None => *err,
                 });
             }
-            Err(AttemptError::Compile { raw, formatted }) => {
+            Err(AttemptError::Compile(err)) => {
+                let CompileAttemptError { raw, formatted } = *err;
                 let is_rejection = is_version_rejection(&raw);
                 match &first_error {
                     None => {

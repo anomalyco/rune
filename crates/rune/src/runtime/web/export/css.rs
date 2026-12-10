@@ -1,5 +1,6 @@
 //! CSS for an exported element: its Taffy style as flexbox, its paint and its text.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use taffy::geometry::{Line, Rect};
@@ -9,111 +10,213 @@ use taffy::style::{
     LengthPercentageAuto, Overflow, Position, RepetitionCount, Style, TrackSizingFunction,
 };
 
-use super::escape;
+use super::{escape_cow, write_escaped};
 use crate::color::Color;
 use crate::el::{GradientGeometry, RadialGradient, TextSpec, Visual};
 
 mod svg;
 pub(super) use svg::svg;
 
-pub(super) type Decls = Vec<(&'static str, String)>;
+pub(super) type Decls = Vec<(&'static str, Cow<'static, str>)>;
 
-fn num(v: f32) -> String {
+pub(super) fn write_u64(out: &mut String, mut v: u64) {
+    if v == 0 { out.push('0'); return; }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while v > 0 { i -= 1; buf[i] = b'0' + (v % 10) as u8; v /= 10; }
+    out.push_str(std::str::from_utf8(&buf[i..]).unwrap_or("0"));
+}
+
+fn write_i64(out: &mut String, n: i64) {
+    if n < 0 { out.push('-'); }
+    write_u64(out, n.unsigned_abs());
+}
+
+pub(super) fn write_num(out: &mut String, v: f32) {
     let r = (v * 100.0).round() / 100.0;
-    if r == r.trunc() { format!("{}", r as i64) } else { format!("{r}") }
+    if r == r.trunc() { write_i64(out, r as i64); } else { write!(out, "{r}").ok(); }
+}
+
+fn num(v: f32) -> Cow<'static, str> {
+    let r = (v * 100.0).round() / 100.0;
+    if r == 0.0 { return Cow::Borrowed("0"); }
+    if r == 1.0 { return Cow::Borrowed("1"); }
+    let mut s = String::with_capacity(8);
+    if r == r.trunc() { write_i64(&mut s, r as i64); } else { write!(s, "{r}").ok(); }
+    Cow::Owned(s)
 }
 
 /// Formats a flex factor so small positive weights (e.g. `0.001`) stay non-zero in CSS rather
 /// than rounding to `0` and disabling flexing.
-fn flex_num(v: f32) -> String {
-    if v > 0.0 && v < 0.01 { format!("{v}") } else { num(v) }
+fn flex_num(v: f32) -> Cow<'static, str> {
+    if v > 0.0 && v < 0.01 { let mut s = String::with_capacity(8); write!(s, "{v}").ok(); Cow::Owned(s) } else { num(v) }
 }
 
-pub(super) fn px(v: f32) -> String {
-    if v == 0.0 { "0".into() } else { format!("{}px", num(v)) }
+pub(super) fn write_px(out: &mut String, v: f32) {
+    if v == 0.0 { out.push('0'); } else { write_num(out, v); out.push_str("px"); }
+}
+
+pub(super) fn px(v: f32) -> Cow<'static, str> {
+    if v == 0.0 { Cow::Borrowed("0") } else { let mut s = String::with_capacity(10); write_num(&mut s, v); s.push_str("px"); Cow::Owned(s) }
 }
 
 /// A length, percentage, `auto` or `fit-content`; `None` for what CSS can't take as is (calc, fr).
-pub(super) fn len(raw: CompactLength) -> Option<String> {
+pub(super) fn len(raw: CompactLength) -> Option<Cow<'static, str>> {
     match raw.tag() {
         CompactLength::LENGTH_TAG => Some(px(raw.value())),
-        CompactLength::PERCENT_TAG => Some(format!("{}%", num(raw.value() * 100.0))),
-        CompactLength::AUTO_TAG => Some("auto".into()),
-        CompactLength::FIT_CONTENT_KEYWORD_TAG => Some("fit-content".into()),
+        CompactLength::PERCENT_TAG => {
+            let pct = raw.value() * 100.0;
+            if pct == 100.0 { Some(Cow::Borrowed("100%")) }
+            else if pct == 50.0 { Some(Cow::Borrowed("50%")) }
+            else { let mut s = String::with_capacity(8); write_num(&mut s, pct); s.push('%'); Some(Cow::Owned(s)) }
+        }
+        CompactLength::AUTO_TAG => Some(Cow::Borrowed("auto")),
+        CompactLength::FIT_CONTENT_KEYWORD_TAG => Some(Cow::Borrowed("fit-content")),
         _ => None,
     }
 }
 
-fn track_len(raw: CompactLength) -> Option<String> {
+fn write_track_len(out: &mut String, raw: CompactLength) -> bool {
     match raw.tag() {
-        CompactLength::FR_TAG => Some(format!("{}fr", num(raw.value()))),
-        CompactLength::MIN_CONTENT_TAG => Some("min-content".into()),
-        CompactLength::MAX_CONTENT_TAG => Some("max-content".into()),
-        CompactLength::FIT_CONTENT_PX_TAG => Some(format!("fit-content({})", px(raw.value()))),
-        CompactLength::FIT_CONTENT_PERCENT_TAG => Some(format!("fit-content({}%)", num(raw.value() * 100.0))),
-        _ => len(raw),
+        CompactLength::FR_TAG => { write_num(out, raw.value()); out.push_str("fr"); true }
+        CompactLength::MIN_CONTENT_TAG => { out.push_str("min-content"); true }
+        CompactLength::MAX_CONTENT_TAG => { out.push_str("max-content"); true }
+        CompactLength::FIT_CONTENT_PX_TAG => { out.push_str("fit-content("); write_px(out, raw.value()); out.push(')'); true }
+        CompactLength::FIT_CONTENT_PERCENT_TAG => { out.push_str("fit-content("); write_num(out, raw.value() * 100.0); out.push_str("%)"); true }
+        CompactLength::LENGTH_TAG => { write_px(out, raw.value()); true }
+        CompactLength::PERCENT_TAG => { write_num(out, raw.value() * 100.0); out.push('%'); true }
+        CompactLength::AUTO_TAG => { out.push_str("auto"); true }
+        CompactLength::FIT_CONTENT_KEYWORD_TAG => { out.push_str("fit-content"); true }
+        _ => false,
     }
 }
 
-fn track(t: TrackSizingFunction) -> Option<String> {
+fn write_track(out: &mut String, t: TrackSizingFunction) -> bool {
     let (min, max) = (t.min.into_raw(), t.max.into_raw());
     if min == max {
-        track_len(min)
+        write_track_len(out, min)
     } else if min.tag() == CompactLength::AUTO_TAG
         && matches!(
             max.tag(),
-            CompactLength::FR_TAG
-                | CompactLength::FIT_CONTENT_PX_TAG
-                | CompactLength::FIT_CONTENT_PERCENT_TAG
+            CompactLength::FR_TAG | CompactLength::FIT_CONTENT_PX_TAG | CompactLength::FIT_CONTENT_PERCENT_TAG
         )
     {
-        track_len(max)
+        write_track_len(out, max)
     } else {
-        Some(format!("minmax({},{})", track_len(min)?, track_len(max)?))
+        let mark = out.len();
+        out.push_str("minmax(");
+        if !write_track_len(out, min) { out.truncate(mark); return false; }
+        out.push(',');
+        if !write_track_len(out, max) { out.truncate(mark); return false; }
+        out.push(')');
+        true
     }
 }
 
-fn grid_tracks<S: taffy::CheapCloneStr>(list: &[GridTemplateComponent<S>]) -> Option<String> {
+fn grid_tracks<S: taffy::CheapCloneStr>(list: &[GridTemplateComponent<S>]) -> Option<Cow<'static, str>> {
     if list.is_empty() { return None; }
-    let mut parts = Vec::with_capacity(list.len());
-    for c in list {
+    let mut out = String::new();
+    for (idx, c) in list.iter().enumerate() {
+        if idx > 0 { out.push(' '); }
         match c {
-            GridTemplateComponent::Single(t) => parts.push(track(*t)?),
+            GridTemplateComponent::Single(t) => if !write_track(&mut out, *t) { return None; },
             GridTemplateComponent::Repeat(r) => {
-                let count = match r.count {
-                    RepetitionCount::Count(n) => n.to_string(),
-                    RepetitionCount::AutoFill => "auto-fill".into(),
-                    RepetitionCount::AutoFit => "auto-fit".into(),
-                };
-                let mut tracks = Vec::with_capacity(r.tracks.len());
-                for t in &r.tracks { tracks.push(track(*t)?); }
-                if tracks.is_empty() { return None; }
-                parts.push(format!("repeat({count},{})", tracks.join(" ")));
+                if r.tracks.is_empty() { return None; }
+                out.push_str("repeat(");
+                match r.count {
+                    RepetitionCount::Count(n) => write_u64(&mut out, u64::from(n)),
+                    RepetitionCount::AutoFill => out.push_str("auto-fill"),
+                    RepetitionCount::AutoFit => out.push_str("auto-fit"),
+                }
+                out.push(',');
+                for (ti, t) in r.tracks.iter().enumerate() {
+                    if ti > 0 { out.push(' '); }
+                    if !write_track(&mut out, *t) { return None; }
+                }
+                out.push(')');
             }
         }
     }
-    Some(parts.join(" "))
+    Some(Cow::Owned(out))
 }
 
-/// A Rust variant name in CSS's spelling: `SpaceBetween` to `space-between`.
-fn kebab(debug: String) -> String {
-    let mut out = String::new();
-    for (k, c) in debug.chars().enumerate() {
-        if c.is_ascii_uppercase() {
-            if k > 0 { out.push('-'); }
-            out.push(c.to_ascii_lowercase());
-        } else {
-            out.push(c);
+const fn flex_direction_css(dir: FlexDirection) -> &'static str {
+    match dir {
+        FlexDirection::Row => "row",
+        FlexDirection::Column => "column",
+        FlexDirection::RowReverse => "row-reverse",
+        FlexDirection::ColumnReverse => "column-reverse",
+    }
+}
+
+fn flex_wrap_css(wrap: FlexWrap) -> Cow<'static, str> {
+    match wrap {
+        FlexWrap::NoWrap => Cow::Borrowed("no-wrap"),
+        FlexWrap::Wrap => Cow::Borrowed("wrap"),
+        FlexWrap::WrapReverse => Cow::Borrowed("wrap-reverse"),
+        // Another crate in the graph may unify `taffy/flexbox_balance`.
+        #[allow(unreachable_patterns)]
+        other => {
+            let mut out = String::new();
+            for (k, c) in format!("{other:?}").chars().enumerate() {
+                if c.is_ascii_uppercase() { if k > 0 { out.push('-'); } out.push(c.to_ascii_lowercase()); } else { out.push(c); }
+            }
+            Cow::Owned(out)
         }
     }
-    out
 }
 
-pub(super) fn color(c: Color) -> String {
-    let hex = c.hex();
-    match hex.strip_suffix("ff") {
-        Some(opaque) => opaque.to_owned(),
-        None => hex,
+const fn align_items_css(kw: AlignItemsKeyword, safety: AlignmentSafety) -> &'static str {
+    let pair = match kw {
+        AlignItemsKeyword::Normal => ["normal", "safe normal"],
+        AlignItemsKeyword::Start => ["start", "safe start"],
+        AlignItemsKeyword::End => ["end", "safe end"],
+        AlignItemsKeyword::FlexStart => ["flex-start", "safe flex-start"],
+        AlignItemsKeyword::FlexEnd => ["flex-end", "safe flex-end"],
+        AlignItemsKeyword::SelfStart => ["self-start", "safe self-start"],
+        AlignItemsKeyword::SelfEnd => ["self-end", "safe self-end"],
+        AlignItemsKeyword::Center => ["center", "safe center"],
+        AlignItemsKeyword::Baseline => ["baseline", "safe baseline"],
+        AlignItemsKeyword::Stretch => ["stretch", "safe stretch"],
+    };
+    pair[matches!(safety, AlignmentSafety::Safe) as usize]
+}
+
+const fn align_content_css(kw: AlignContentKeyword, safety: AlignmentSafety) -> &'static str {
+    let pair = match kw {
+        AlignContentKeyword::Normal => ["normal", "safe normal"],
+        AlignContentKeyword::Start => ["start", "safe start"],
+        AlignContentKeyword::End => ["end", "safe end"],
+        AlignContentKeyword::FlexStart => ["flex-start", "safe flex-start"],
+        AlignContentKeyword::FlexEnd => ["flex-end", "safe flex-end"],
+        AlignContentKeyword::Center => ["center", "safe center"],
+        AlignContentKeyword::Stretch => ["stretch", "safe stretch"],
+        AlignContentKeyword::SpaceBetween => ["space-between", "safe space-between"],
+        AlignContentKeyword::SpaceEvenly => ["space-evenly", "safe space-evenly"],
+        AlignContentKeyword::SpaceAround => ["space-around", "safe space-around"],
+    };
+    pair[matches!(safety, AlignmentSafety::Safe) as usize]
+}
+
+#[inline]
+fn srgb_rgba8(c: Color) -> [u8; 4] {
+    let enc = |v: f32| (crate::color::srgb_encode(v) * 255.0).round() as u8;
+    [enc(c.r), enc(c.g), enc(c.b), (c.a * 255.0).round() as u8]
+}
+
+pub(super) fn write_color(out: &mut String, c: Color) {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    let [r, g, b, a] = srgb_rgba8(c);
+    let buf = [b'#', H[(r >> 4) as usize], H[(r & 0xf) as usize], H[(g >> 4) as usize], H[(g & 0xf) as usize], H[(b >> 4) as usize], H[(b & 0xf) as usize], H[(a >> 4) as usize], H[(a & 0xf) as usize]];
+    out.push_str(std::str::from_utf8(&buf[..if a == 0xff { 7 } else { 9 }]).unwrap_or("#000000"));
+}
+
+fn color(c: Color) -> Cow<'static, str> {
+    match srgb_rgba8(c) {
+        [0, 0, 0, 0xff] => Cow::Borrowed("#000000"),
+        [0xff, 0xff, 0xff, 0xff] => Cow::Borrowed("#ffffff"),
+        [0, 0, 0, 0] => Cow::Borrowed("#00000000"),
+        _ => { let mut s = String::with_capacity(9); write_color(&mut s, c); Cow::Owned(s) }
     }
 }
 
@@ -130,28 +233,27 @@ pub(super) enum RootBox {
     FixedHeight(f32),
 }
 
-fn root_height_bound(raw: CompactLength, viewport_h: f32) -> Option<String> {
+fn root_height_bound(raw: CompactLength, viewport_h: f32) -> Option<Cow<'static, str>> {
     match raw.tag() {
         CompactLength::LENGTH_TAG if raw.value().is_finite() => Some(px(raw.value().max(0.0))),
         CompactLength::PERCENT_TAG if raw.value().is_finite() => Some(px((raw.value() * viewport_h).max(0.0))),
-        CompactLength::FIT_CONTENT_KEYWORD_TAG => Some("fit-content".into()),
+        CompactLength::FIT_CONTENT_KEYWORD_TAG => Some(Cow::Borrowed("fit-content")),
         _ => None,
     }
 }
 
-fn push_align(d: &mut Decls, prop: &'static str, keyword: impl std::fmt::Debug, safety: AlignmentSafety) {
-    let css = kebab(format!("{keyword:?}"));
-    d.push((prop, if safety == AlignmentSafety::Safe { format!("safe {css}") } else { css }));
-}
-
-fn rect_shorthand(r: Rect<CompactLength>) -> Option<String> {
-    let v = [r.top, r.right, r.bottom, r.left].map(|c| len(c).unwrap_or_else(|| "0".into()));
+fn rect_shorthand(r: Rect<CompactLength>) -> Option<Cow<'static, str>> {
+    let v = [r.top, r.right, r.bottom, r.left].map(|c| len(c).unwrap_or(Cow::Borrowed("0")));
     if v.iter().all(|x| x == "0") { return None; }
-    Some(if v[0] == v[2] && v[1] == v[3] {
-        if v[0] == v[1] { v[0].clone() } else { format!("{} {}", v[0], v[1]) }
-    } else {
-        v.join(" ")
-    })
+    if v[0] == v[2] && v[1] == v[3] {
+        if v[0] == v[1] { let [top, ..] = v; return Some(top); }
+        let mut out = String::with_capacity(v[0].len() + 1 + v[1].len());
+        out.push_str(&v[0]); out.push(' '); out.push_str(&v[1]);
+        return Some(Cow::Owned(out));
+    }
+    let mut out = String::with_capacity(v[0].len() + v[1].len() + v[2].len() + v[3].len() + 3);
+    for (i, s) in v.iter().enumerate() { if i > 0 { out.push(' '); } out.push_str(s); }
+    Some(Cow::Owned(out))
 }
 
 /// The element's box: what differs from a Rune element's defaults, which the page's base rule
@@ -159,39 +261,39 @@ fn rect_shorthand(r: Rect<CompactLength>) -> Option<String> {
 pub(super) fn layout(s: &Style, root_box: RootBox) -> Decls {
     let mut d: Decls = Vec::new();
     let push_len = |d: &mut Decls, prop: &'static str, raw: CompactLength, default: &str| {
-        if let Some(v) = len(raw).filter(|v| v != default) { d.push((prop, v)); }
+        if let Some(v) = len(raw) && v != default { d.push((prop, v)); }
     };
     match s.display {
         Display::Flex => {}
-        Display::Grid => d.push(("display", "grid".into())),
-        Display::None => d.push(("display", "none".into())),
-        _ => d.push(("display", "block".into())),
+        Display::Grid => d.push(("display", Cow::Borrowed("grid"))),
+        Display::None => d.push(("display", Cow::Borrowed("none"))),
+        _ => d.push(("display", Cow::Borrowed("block"))),
     }
     if let Some(cols) = grid_tracks(&s.grid_template_columns) { d.push(("grid-template-columns", cols)); }
     if let Some(rows) = grid_tracks(&s.grid_template_rows) { d.push(("grid-template-rows", rows)); }
     match s.grid_auto_flow {
         GridAutoFlow::Row => {}
-        GridAutoFlow::Column => d.push(("grid-auto-flow", "column".into())),
-        GridAutoFlow::RowDense => d.push(("grid-auto-flow", "row dense".into())),
-        GridAutoFlow::ColumnDense => d.push(("grid-auto-flow", "column dense".into())),
+        GridAutoFlow::Column => d.push(("grid-auto-flow", Cow::Borrowed("column"))),
+        GridAutoFlow::RowDense => d.push(("grid-auto-flow", Cow::Borrowed("row dense"))),
+        GridAutoFlow::ColumnDense => d.push(("grid-auto-flow", Cow::Borrowed("column dense"))),
     }
     if let Some(v) = place(&s.grid_column) { d.push(("grid-column", v)); }
     if let Some(v) = place(&s.grid_row) { d.push(("grid-row", v)); }
-    if s.flex_direction != FlexDirection::Row { d.push(("flex-direction", kebab(format!("{:?}", s.flex_direction)))); }
-    if s.flex_wrap != FlexWrap::NoWrap { d.push(("flex-wrap", kebab(format!("{:?}", s.flex_wrap)))); }
-    if s.align_items.keyword != AlignItemsKeyword::Normal { push_align(&mut d, "align-items", s.align_items.keyword, s.align_items.safety); }
-    if let Some(a) = s.align_self { push_align(&mut d, "align-self", a.keyword, a.safety); }
-    if s.justify_content.keyword != AlignContentKeyword::Normal { push_align(&mut d, "justify-content", s.justify_content.keyword, s.justify_content.safety); }
-    if s.align_content.keyword != AlignContentKeyword::Normal { push_align(&mut d, "align-content", s.align_content.keyword, s.align_content.safety); }
-    if s.justify_items.keyword != AlignItemsKeyword::Normal { push_align(&mut d, "justify-items", s.justify_items.keyword, s.justify_items.safety); }
-    if let Some(j) = s.justify_self { push_align(&mut d, "justify-self", j.keyword, j.safety); }
+    if s.flex_direction != FlexDirection::Row { d.push(("flex-direction", Cow::Borrowed(flex_direction_css(s.flex_direction)))); }
+    if s.flex_wrap != FlexWrap::NoWrap { d.push(("flex-wrap", flex_wrap_css(s.flex_wrap))); }
+    if s.align_items.keyword != AlignItemsKeyword::Normal { d.push(("align-items", Cow::Borrowed(align_items_css(s.align_items.keyword, s.align_items.safety)))); }
+    if let Some(a) = s.align_self { d.push(("align-self", Cow::Borrowed(align_items_css(a.keyword, a.safety)))); }
+    if s.justify_content.keyword != AlignContentKeyword::Normal { d.push(("justify-content", Cow::Borrowed(align_content_css(s.justify_content.keyword, s.justify_content.safety)))); }
+    if s.align_content.keyword != AlignContentKeyword::Normal { d.push(("align-content", Cow::Borrowed(align_content_css(s.align_content.keyword, s.align_content.safety)))); }
+    if s.justify_items.keyword != AlignItemsKeyword::Normal { d.push(("justify-items", Cow::Borrowed(align_items_css(s.justify_items.keyword, s.justify_items.safety)))); }
+    if let Some(j) = s.justify_self { d.push(("justify-self", Cow::Borrowed(align_items_css(j.keyword, j.safety)))); }
     push_len(&mut d, "row-gap", s.gap.height.into_raw(), "0");
     push_len(&mut d, "column-gap", s.gap.width.into_raw(), "0");
     if s.flex_grow != 0.0 { d.push(("flex-grow", flex_num(s.flex_grow))); }
     if s.flex_shrink != 1.0 { d.push(("flex-shrink", flex_num(s.flex_shrink))); }
     push_len(&mut d, "flex-basis", s.flex_basis.into_raw(), "auto");
     if matches!(s.position, Position::Absolute | Position::Fixed) {
-        d.push(("position", "absolute".into()));
+        d.push(("position", Cow::Borrowed("absolute")));
         for (prop, raw) in [
             ("left", s.inset.left.into_raw()), ("right", s.inset.right.into_raw()),
             ("top", s.inset.top.into_raw()), ("bottom", s.inset.bottom.into_raw()),
@@ -202,12 +304,12 @@ pub(super) fn layout(s: &Style, root_box: RootBox) -> Decls {
     match root_box {
         RootBox::FitHeight => {
             // The root fills the page's width and grows with its content.
-            d.push(("width", "100%".into()));
+            d.push(("width", Cow::Borrowed("100%")));
         }
         RootBox::FixedHeight(viewport_h) => {
             // A window root fills the page's width and holds a definite height from `--size` so
             // `h_full` / percentage-height descendants do not collapse to zero.
-            d.push(("width", "100%".into()));
+            d.push(("width", Cow::Borrowed("100%")));
             d.push(("height", root_height_bound(s.size.height.into_raw(), viewport_h).unwrap_or_else(|| px(viewport_h))));
             if let Some(v) = root_height_bound(s.min_size.height.into_raw(), viewport_h) { d.push(("min-height", v)); }
             if let Some(v) = root_height_bound(s.max_size.height.into_raw(), viewport_h) { d.push(("max-height", v)); }
@@ -236,20 +338,26 @@ pub(super) fn layout(s: &Style, root_box: RootBox) -> Decls {
         Overflow::Hidden => Some("hidden"),
         Overflow::Scroll => Some("auto"),
     };
-    if let Some(v) = overflow(s.overflow.x) { d.push(("overflow-x", v.into())); }
-    if let Some(v) = overflow(s.overflow.y) { d.push(("overflow-y", v.into())); }
+    if let Some(v) = overflow(s.overflow.x) { d.push(("overflow-x", Cow::Borrowed(v))); }
+    if let Some(v) = overflow(s.overflow.y) { d.push(("overflow-y", Cow::Borrowed(v))); }
     d
 }
 
 /// A grid child's place in columns or rows (`El::grid_place`, `El::grid_cell`): `3 / span 2`.
-fn place(l: &Line<GridPlacement>) -> Option<String> {
+fn place(l: &Line<GridPlacement>) -> Option<Cow<'static, str>> {
+    let mut s = String::new();
     match (&l.start, &l.end) {
-        (GridPlacement::Line(a), GridPlacement::Span(n)) => Some(format!("{} / span {n}", a.as_i16())),
-        (GridPlacement::Line(a), GridPlacement::Line(b)) => Some(format!("{} / {}", a.as_i16(), b.as_i16())),
-        (GridPlacement::Line(a), GridPlacement::Auto) => Some(a.as_i16().to_string()),
-        (GridPlacement::Span(n), GridPlacement::Auto) => Some(format!("span {n}")),
-        _ => None,
+        (GridPlacement::Line(a), GridPlacement::Span(n)) => { s.reserve(16); write_i64(&mut s, i64::from(a.as_i16())); s.push_str(" / span "); write_u64(&mut s, u64::from(*n)); }
+        (GridPlacement::Line(a), GridPlacement::Line(b)) => { s.reserve(12); write_i64(&mut s, i64::from(a.as_i16())); s.push_str(" / "); write_i64(&mut s, i64::from(b.as_i16())); }
+        (GridPlacement::Line(a), GridPlacement::Auto) => write_i64(&mut s, i64::from(a.as_i16())),
+        (GridPlacement::Span(n), GridPlacement::Auto) => { s.reserve(10); s.push_str("span "); write_u64(&mut s, u64::from(*n)); }
+        _ => return None,
     }
+    Some(Cow::Owned(s))
+}
+
+fn blur_css(v: f32) -> Cow<'static, str> {
+    let mut s = String::with_capacity(14); s.push_str("blur("); write_px(&mut s, v); s.push(')'); Cow::Owned(s)
 }
 
 /// Fill, gradients, border, corners, shadows, opacity, blurs and soft clips, for an element
@@ -257,7 +365,7 @@ fn place(l: &Line<GridPlacement>) -> Option<String> {
 pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d: &mut Decls) {
     // Rune paints the fill, then gradients, then a wrapped/tiled image on top: CSS lists
     // background layers top first, with the colour last.
-    let mut layers: Vec<String> = Vec::new();
+    let mut bg = String::new();
     let mut wrapped_bg = false;
     if let Some(([rx, ry, rw, rh], wrap)) = v.cold.pixels_wrap
         && rw > 0.0 && rh > 0.0 && rx.is_finite() && ry.is_finite() && rw.is_finite() && rh.is_finite()
@@ -267,134 +375,177 @@ pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d:
             crate::PixelsWrap::Repeat => "repeat",
             crate::PixelsWrap::Mirror | crate::PixelsWrap::Extend => "no-repeat",
         };
-        let mut safe_url = String::with_capacity(url.len());
+        bg.push_str("url(\"");
         for c in url.chars() {
             match c {
-                '\\' => safe_url.push_str("\\\\"),
-                '"' => safe_url.push_str("\\\""),
+                '\\' => bg.push_str("\\\\"),
+                '"' => bg.push_str("\\\""),
                 '\n' | '\r' => {}
-                c => safe_url.push(c),
+                c => bg.push(c),
             }
         }
-        layers.push(format!("url(\"{safe_url}\") {} {} / {} {} {repeat}", px(rx), px(ry), px(rw), px(rh)));
+        bg.push_str("\") ");
+        write_px(&mut bg, rx); bg.push(' '); write_px(&mut bg, ry);
+        bg.push_str(" / ");
+        write_px(&mut bg, rw); bg.push(' '); write_px(&mut bg, rh);
+        bg.push(' '); bg.push_str(repeat);
         wrapped_bg = true;
     }
-    if let Some(r) = v.cold.radial.as_deref() { layers.push(gradient(r, size)); }
-    if let Some(g) = v.cold.gradient.as_deref() { layers.push(format!("linear-gradient({},{})", color(g[0]), color(g[1]))); }
-    if v.fill.a > 0.0 { layers.push(color(v.fill)); }
-    if !layers.is_empty() { d.push(("background", layers.join(","))); }
+    if let Some(r) = v.cold.radial.as_deref() { if !bg.is_empty() { bg.push(','); } write_gradient(&mut bg, r, size); }
+    if let Some(g) = v.cold.gradient.as_deref() {
+        if !bg.is_empty() { bg.push(','); }
+        bg.push_str("linear-gradient("); write_color(&mut bg, g[0]); bg.push(','); write_color(&mut bg, g[1]); bg.push(')');
+    }
+    if v.fill.a > 0.0 {
+        if bg.is_empty() { d.push(("background", color(v.fill))); }
+        else { bg.push(','); write_color(&mut bg, v.fill); d.push(("background", Cow::Owned(bg))); }
+    } else if !bg.is_empty() {
+        d.push(("background", Cow::Owned(bg)));
+    }
     if wrapped_bg && v.cold.image_filter == crate::ImageFilter::Nearest {
-        d.push(("image-rendering", "pixelated".into()));
+        d.push(("image-rendering", Cow::Borrowed("pixelated")));
     }
     if let Some(clip) = v.cold.clip && !v.cold.clip_fade_while_moving { mask(v.cold.clip_axes.mask_fade(clip), if v.cold.clip_radius.is_some() { crate::el::ClipAxes::Both } else { v.cold.clip_axes }, d); }
     let r = v.radii();
     if r.iter().any(|&c| c > 0.0) {
-        let value = if r.iter().all(|&c| c == r[0]) { px(r[0]) } else { r.map(px).join(" ") };
+        let value = if r.iter().all(|&c| c == r[0]) {
+            px(r[0])
+        } else {
+            let mut s = String::with_capacity(28);
+            for (i, &c) in r.iter().enumerate() { if i > 0 { s.push(' '); } write_px(&mut s, c); }
+            Cow::Owned(s)
+        };
         d.push(("border-radius", value));
     }
     let laid_out_border = d.iter().any(|(p, _)| *p == "border-width");
-    let mut shadows: Vec<String> = Vec::new();
+    let mut shadows = String::new();
     if v.border_width() > 0.0 && v.border().a > 0.0 {
         if laid_out_border {
-            d.push(("border-style", "solid".into()));
+            d.push(("border-style", Cow::Borrowed("solid")));
             d.push(("border-color", color(v.border())));
         } else if let Some([t, r, b, l]) = v.cold.border_sides {
             for (x, y, w) in [(0.0, t, t), (-r, 0.0, r), (0.0, -b, b), (l, 0.0, l)] {
-                if w > 0.0 { shadows.push(format!("inset {} {} 0 0 {}", px(x), px(y), color(v.border()))); }
+                if w > 0.0 {
+                    if !shadows.is_empty() { shadows.push(','); }
+                    shadows.push_str("inset "); write_px(&mut shadows, x); shadows.push(' ');
+                    write_px(&mut shadows, y); shadows.push_str(" 0 0 "); write_color(&mut shadows, v.border());
+                }
             }
         } else {
-            shadows.push(format!("inset 0 0 0 {} {}", px(v.border_width()), color(v.border())));
+            shadows.push_str("inset 0 0 0 "); write_px(&mut shadows, v.border_width());
+            shadows.push(' '); write_color(&mut shadows, v.border());
         }
     }
     for s in &v.cold.shadows {
-        let inset = if s.inset { "inset " } else { "" };
-        shadows.push(format!("{inset}{} {} {} {} {}", px(s.x), px(s.y), px(s.blur), px(s.spread), color(s.color)));
+        if !shadows.is_empty() { shadows.push(','); }
+        if s.inset { shadows.push_str("inset "); }
+        write_px(&mut shadows, s.x); shadows.push(' '); write_px(&mut shadows, s.y); shadows.push(' ');
+        write_px(&mut shadows, s.blur); shadows.push(' '); write_px(&mut shadows, s.spread);
+        shadows.push(' '); write_color(&mut shadows, s.color);
     }
-    if !shadows.is_empty() { d.push(("box-shadow", shadows.join(","))); }
+    if !shadows.is_empty() { d.push(("box-shadow", Cow::Owned(shadows))); }
     let opacity = v.opacity * v.layer_opacity;
     if opacity < 0.999 { d.push(("opacity", num(opacity))); }
     if (v.cold.clip.is_some() || v.cold.clip_radius.is_some())
         && !d.iter().any(|(p, _)| p.starts_with("overflow"))
     {
         match if v.cold.clip_radius.is_some() { crate::el::ClipAxes::Both } else { v.cold.clip_axes } {
-            crate::el::ClipAxes::Both => d.push(("overflow", "hidden".into())),
-            crate::el::ClipAxes::X => { d.push(("overflow-x", "clip".into())); d.push(("overflow-y", "visible".into())); }
-            crate::el::ClipAxes::Y => { d.push(("overflow-x", "visible".into())); d.push(("overflow-y", "clip".into())); }
+            crate::el::ClipAxes::Both => d.push(("overflow", Cow::Borrowed("hidden"))),
+            crate::el::ClipAxes::X => { d.push(("overflow-x", Cow::Borrowed("clip"))); d.push(("overflow-y", Cow::Borrowed("visible"))); }
+            crate::el::ClipAxes::Y => { d.push(("overflow-x", Cow::Borrowed("visible"))); d.push(("overflow-y", Cow::Borrowed("clip"))); }
         }
     }
-    if v.cold.backdrop_blur > 0.0 && !reduced_transparency { d.push(("backdrop-filter", format!("blur({})", px(v.cold.backdrop_blur)))); }
-    if v.blur > 0.0 { d.push(("filter", format!("blur({})", px(v.blur)))); }
+    if v.cold.backdrop_blur > 0.0 && !reduced_transparency { d.push(("backdrop-filter", blur_css(v.cold.backdrop_blur))); }
+    if v.blur > 0.0 { d.push(("filter", blur_css(v.blur))); }
     if v.cold.slant != 0.0 && size.0 > 0.0 && size.1 > 0.0 {
         let lean = (v.cold.slant.abs() * size.1).min(size.0);
         if lean > 0.0 {
             let l = px(lean);
-            let poly = if v.cold.slant > 0.0 {
-                format!("polygon({l} 0,100% 0,calc(100% - {l}) 100%,0 100%)")
+            let mut poly = String::with_capacity(56);
+            if v.cold.slant > 0.0 {
+                poly.push_str("polygon("); poly.push_str(&l); poly.push_str(" 0,100% 0,calc(100% - ");
+                poly.push_str(&l); poly.push_str(") 100%,0 100%)");
             } else {
-                format!("polygon(0 0,calc(100% - {l}) 0,100% 100%,{l} 100%)")
-            };
-            d.push(("clip-path", poly));
+                poly.push_str("polygon(0 0,calc(100% - "); poly.push_str(&l); poly.push_str(") 0,100% 100%,");
+                poly.push_str(&l); poly.push_str(" 100%)");
+            }
+            d.push(("clip-path", Cow::Owned(poly)));
         }
     }
 }
 
-fn css_stops(stops: &[(f32, Color)]) -> String {
-    stops.iter().map(|&(t, c)| format!("{} {}%", color(c), num(t * 100.0))).collect::<Vec<_>>().join(",")
+fn write_css_stops(out: &mut String, stops: &[(f32, Color)]) {
+    for (i, &(t, c)) in stops.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        write_color(out, c); out.push(' '); write_num(out, t * 100.0); out.push('%');
+    }
 }
 
 /// A radial gradient's radii as percentages of the box, so it scales with the box between the
 /// widths the page was taken at.
-fn gradient(r: &RadialGradient, (w, h): (f32, f32)) -> String {
-    let stops = css_stops(&r.stops);
+fn write_gradient(out: &mut String, r: &RadialGradient, (w, h): (f32, f32)) {
     match r.geometry {
         GradientGeometry::Radial { center, radius } => {
-            let pct = |r: f32, side: f32| if side > 0.0 { format!("{}%", num(r / side * 100.0)) } else { px(r) };
-            format!("radial-gradient({} {} at {}% {}%,{stops})", pct(radius[0], w), pct(radius[1], h),
-                num(center[0] * 100.0), num(center[1] * 100.0))
+            let write_pct = |out: &mut String, rad: f32, side: f32| {
+                if side > 0.0 { write_num(out, rad / side * 100.0); out.push('%'); } else { write_px(out, rad); }
+            };
+            out.push_str("radial-gradient(");
+            write_pct(out, radius[0], w); out.push(' '); write_pct(out, radius[1], h);
+            out.push_str(" at "); write_num(out, center[0] * 100.0); out.push_str("% ");
+            write_num(out, center[1] * 100.0); out.push_str("%,");
+            write_css_stops(out, &r.stops); out.push(')');
         }
-        GradientGeometry::Linear { angle } => format!("linear-gradient({}deg,{stops})", num(angle.to_degrees())),
-        GradientGeometry::Conic { center, from_angle } => format!(
-            "conic-gradient(from {}rad at {}% {}%,{stops})",
-            num(from_angle), num(center[0] * 100.0), num(center[1] * 100.0),
-        ),
+        GradientGeometry::Linear { angle } => {
+            out.push_str("linear-gradient("); write_num(out, angle.to_degrees()); out.push_str("deg,");
+            write_css_stops(out, &r.stops); out.push(')');
+        }
+        GradientGeometry::Conic { center, from_angle } => {
+            out.push_str("conic-gradient(from "); write_num(out, from_angle); out.push_str("rad at ");
+            write_num(out, center[0] * 100.0); out.push_str("% ");
+            write_num(out, center[1] * 100.0); out.push_str("%,");
+            write_css_stops(out, &r.stops); out.push(')');
+        }
     }
 }
 
 /// A soft clip as a mask: one ramp per axis, intersected. Rune eases a positive width and ramps a
 /// negative one linearly; CSS ramps both, which meet at the middle of the fade.
 fn mask([l, t, r, b]: [f32; 4], axes: crate::el::ClipAxes, d: &mut Decls) {
-    let ramp = |to: &str, a: f32, z: f32| -> Option<String> {
-        if a == 0.0 && z == 0.0 { return None; }
-        let side = |w: f32, from_end: bool| -> Vec<String> {
-            let at = |p: f32| if from_end { format!("calc(100% - {})", px(p)) } else { px(p) };
-            let edge = if from_end { "100%" } else { "0" };
-            let mut s = vec![format!("transparent {edge}"), format!("#000 {}", at(w.abs()))];
-            if from_end { s.reverse(); }
-            s
-        };
-        let mut stops = if a != 0.0 { side(a, false) } else { vec!["#000 0".to_owned()] };
-        stops.extend(if z != 0.0 { side(z, true) } else { vec!["#000 100%".to_owned()] });
-        Some(format!("linear-gradient(to {to},{})", stops.join(",")))
+    let write_ramp = |out: &mut String, to: &str, a: f32, z: f32| {
+        if !out.is_empty() { out.push(','); }
+        out.push_str("linear-gradient(to "); out.push_str(to); out.push(',');
+        if a != 0.0 { out.push_str("transparent 0,#000 "); write_px(out, a.abs()); } else { out.push_str("#000 0"); }
+        out.push(',');
+        if z != 0.0 { out.push_str("#000 calc(100% - "); write_px(out, z.abs()); out.push_str("),transparent 100%"); } else { out.push_str("#000 100%"); }
+        out.push(')');
     };
-    let layers: Vec<String> = [ramp("right", l, r), ramp("bottom", t, b)].into_iter().flatten().collect();
-    if layers.is_empty() { return; }
-    let image = layers.join(",");
-    d.push(("-webkit-mask-image", image.clone()));
-    d.push(("mask-image", image));
-    if axes != crate::el::ClipAxes::Both { d.push(("mask-clip", "no-clip".into())); }
-    if layers.len() == 2 {
-        d.push(("-webkit-mask-composite", "source-in".into()));
-        d.push(("mask-composite", "intersect".into()));
+    let mut image = String::new();
+    let mut count = 0u8;
+    if l != 0.0 || r != 0.0 { write_ramp(&mut image, "right", l, r); count += 1; }
+    if t != 0.0 || b != 0.0 { write_ramp(&mut image, "bottom", t, b); count += 1; }
+    if count == 0 { return; }
+    d.push(("-webkit-mask-image", Cow::Owned(image.clone())));
+    d.push(("mask-image", Cow::Owned(image)));
+    if axes != crate::el::ClipAxes::Both { d.push(("mask-clip", Cow::Borrowed("no-clip"))); }
+    if count == 2 {
+        d.push(("-webkit-mask-composite", Cow::Borrowed("source-in")));
+        d.push(("mask-composite", Cow::Borrowed("intersect")));
     }
 }
 
-fn family(f: crate::tok::Family) -> String {
+fn family(f: crate::tok::Family) -> Cow<'static, str> {
     match f {
-        crate::tok::Family::Sans => "var(--rune-sans)".into(),
-        crate::tok::Family::Mono | crate::tok::Family::SystemMono => "var(--rune-mono)".into(),
+        crate::tok::Family::Sans => Cow::Borrowed("var(--rune-sans)"),
+        crate::tok::Family::Mono | crate::tok::Family::SystemMono => Cow::Borrowed("var(--rune-mono)"),
         crate::tok::Family::Named(name) => {
             let clean = crate::runtime::web_a11y::sanitize_font_family(name);
-            if clean.is_empty() { "var(--rune-sans)".into() } else { format!("\"{clean}\"") }
+            if clean.is_empty() {
+                Cow::Borrowed("var(--rune-sans)")
+            } else {
+                let mut s = String::with_capacity(clean.len() + 2);
+                s.push('"'); s.push_str(&clean); s.push('"');
+                Cow::Owned(s)
+            }
         }
     }
 }
@@ -402,78 +553,80 @@ fn family(f: crate::tok::Family) -> String {
 /// The text's font, colour, alignment and wrapping.
 pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
     let s = spec.style;
-    if !d.iter().any(|(p, _)| *p == "display") { d.push(("display", "block".into())); }
+    if !d.iter().any(|(p, _)| *p == "display") { d.push(("display", Cow::Borrowed("block"))); }
     d.push(("font-family", family(s.family)));
     d.push(("font-size", px(s.size)));
     d.push(("font-weight", num(s.weight)));
     let line_height_css = match spec.cold.line_height_mode {
-        crate::text::LineHeightMode::FontMetrics => "normal".into(),
+        crate::text::LineHeightMode::FontMetrics => Cow::Borrowed("normal"),
         _ => px(if s.line_height > 0.0 { s.line_height } else { s.size * 1.25 }),
     };
     d.push(("line-height", line_height_css));
     if s.tracking != 0.0 { d.push(("letter-spacing", px(s.tracking))); }
-    if s.italic { d.push(("font-style", "italic".into())); }
+    if s.italic { d.push(("font-style", Cow::Borrowed("italic"))); }
     if let Some(tt) = crate::runtime::web_a11y::text_transform_name(spec.case()) {
-        d.push(("text-transform", tt.into()));
+        d.push(("text-transform", Cow::Borrowed(tt)));
     }
     d.push(("color", color(spec.color)));
     match spec.align {
         crate::el::Align::Start => {}
-        crate::el::Align::Center => d.push(("text-align", "center".into())),
-        crate::el::Align::End => d.push(("text-align", "right".into())),
+        crate::el::Align::Center => d.push(("text-align", Cow::Borrowed("center"))),
+        crate::el::Align::End => d.push(("text-align", Cow::Borrowed("right"))),
     }
-    if spec.justify { d.push(("text-align", "justify".into())); }
+    if spec.justify { d.push(("text-align", Cow::Borrowed("justify"))); }
     match spec.cold.align_y {
         crate::el::Align::Start => {}
-        crate::el::Align::Center => d.push(("align-content", "center".into())),
-        crate::el::Align::End => d.push(("align-content", "end".into())),
+        crate::el::Align::Center => d.push(("align-content", Cow::Borrowed("center"))),
+        crate::el::Align::End => d.push(("align-content", Cow::Borrowed("end"))),
     }
     if spec.cold.text_indent != 0.0 {
         d.push(("text-indent", px(spec.cold.text_indent)));
     } else {
         match spec.cold.hanging_indent {
             crate::text::HangingIndent::None => {}
-            crate::text::HangingIndent::Points(pt) => d.push(("text-indent", format!("{} hanging each-line", px(pt)))),
-            crate::text::HangingIndent::Chars(n) => d.push(("text-indent", format!("{n}ch hanging each-line"))),
+            crate::text::HangingIndent::Points(pt) => { let mut v = String::with_capacity(28); write_px(&mut v, pt); v.push_str(" hanging each-line"); d.push(("text-indent", Cow::Owned(v))); }
+            crate::text::HangingIndent::Chars(n) => { let mut v = String::with_capacity(26); write_u64(&mut v, u64::from(n)); v.push_str("ch hanging each-line"); d.push(("text-indent", Cow::Owned(v))); }
         }
     }
     if let Some(grad) = spec.cold.text_gradient.as_deref().filter(|g| !g.is_empty()) {
-        d.push(("background-image", format!("linear-gradient({}deg,{})", num(grad.angle().to_degrees()), css_stops(grad.stops()))));
-        d.push(("background-origin", "content-box".into()));
-        d.push(("-webkit-background-clip", "text".into()));
-        d.push(("background-clip", "text".into()));
-        d.push(("-webkit-text-fill-color", "transparent".into()));
+        let mut img = String::with_capacity(64);
+        img.push_str("linear-gradient("); write_num(&mut img, grad.angle().to_degrees()); img.push_str("deg,"); write_css_stops(&mut img, grad.stops()); img.push(')');
+        d.push(("background-image", Cow::Owned(img)));
+        d.push(("background-origin", Cow::Borrowed("content-box")));
+        d.push(("-webkit-background-clip", Cow::Borrowed("text")));
+        d.push(("background-clip", Cow::Borrowed("text")));
+        d.push(("-webkit-text-fill-color", Cow::Borrowed("transparent")));
     }
     if let Some(st) = spec.cold.text_stroke.filter(|st| st.width > 0.0 && st.color.a > 0.0) {
-        d.push(("-webkit-text-stroke", format!("{} {}", px(st.width * 2.0), color(st.color))));
-        d.push(("paint-order", "stroke fill".into()));
+        let mut val = String::with_capacity(20); write_px(&mut val, st.width * 2.0); val.push(' '); write_color(&mut val, st.color);
+        d.push(("-webkit-text-stroke", Cow::Owned(val)));
+        d.push(("paint-order", Cow::Borrowed("stroke fill")));
     }
     if !spec.cold.text_shadows.is_empty() {
-        let shadows: Vec<String> = spec
-            .cold
-            .text_shadows
-            .iter()
-            .filter(|sh| sh.color.a > 0.0)
-            .map(|sh| format!("{} {} {} {}", px(sh.x), px(sh.y), px(sh.blur), color(sh.color)))
-            .collect();
-        if !shadows.is_empty() {
-            d.push(("text-shadow", shadows.join(", ")));
+        let mut shadows = String::new();
+        for sh in spec.cold.text_shadows.iter().filter(|sh| sh.color.a > 0.0) {
+            if !shadows.is_empty() { shadows.push_str(", "); }
+            write_px(&mut shadows, sh.x); shadows.push(' '); write_px(&mut shadows, sh.y); shadows.push(' ');
+            write_px(&mut shadows, sh.blur); shadows.push(' '); write_color(&mut shadows, sh.color);
         }
+        if !shadows.is_empty() { d.push(("text-shadow", Cow::Owned(shadows))); }
     }
     if spec.truncate {
-        d.push(("white-space", "pre".into()));
-        d.push(("overflow", "hidden".into()));
-        d.push(("text-overflow", "ellipsis".into()));
+        d.push(("white-space", Cow::Borrowed("pre")));
+        d.push(("overflow", Cow::Borrowed("hidden")));
+        d.push(("text-overflow", Cow::Borrowed("ellipsis")));
     } else {
-        d.push(("white-space", if spec.wrap { "pre-wrap" } else { "pre" }.into()));
-        if spec.wrap_anywhere() { d.push(("overflow-wrap", "anywhere".into())); }
-        if spec.pretty() { d.push(("text-wrap-style", "pretty".into())); }
+        d.push(("white-space", Cow::Borrowed(if spec.wrap { "pre-wrap" } else { "pre" })));
+        if spec.wrap_anywhere() { d.push(("overflow-wrap", Cow::Borrowed("anywhere"))); }
+        if spec.pretty() { d.push(("text-wrap-style", Cow::Borrowed("pretty"))); }
     }
     if spec.cold.mono_tab_columns != crate::text::DEFAULT_MONO_TAB_COLUMNS
         && (matches!(spec.style.family, crate::tok::Family::Mono | crate::tok::Family::SystemMono)
             || spec.spans.iter().any(|s| s.mono))
     {
-        d.push(("tab-size", spec.cold.mono_tab_columns.get().to_string()));
+        let mut val = String::with_capacity(4);
+        write_u64(&mut val, u64::from(spec.cold.mono_tab_columns.get()));
+        d.push(("tab-size", Cow::Owned(val)));
     }
 }
 
@@ -483,7 +636,7 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
     if content.is_empty() && spec.cold.source.is_some() {
         return spec
             .extract_slice_for(content, 0, 0, crate::el::Extract::EXPORT)
-            .map(|t| escape(&t))
+            .map(|t| match escape_cow(&t) { Cow::Borrowed(_) => t.into_owned(), Cow::Owned(s) => s })
             .unwrap_or_default();
     }
     let hrefs: Vec<Option<String>> = spec.cold.links.iter()
@@ -503,7 +656,9 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
     cuts.retain(|&c| c <= content.len() && content.is_char_boundary(c) && !images.iter().any(|&(a, b)| a < c && c < b));
     cuts.sort_unstable();
     cuts.dedup();
-    let mut out = String::new();
+    let mut out = String::with_capacity(content.len());
+    let mut style = String::new();
+    let mut span_feats: Vec<([u8; 4], u16)> = Vec::new();
     let mut open_link: Option<usize> = None;
     let mut open_nowrap: Option<usize> = None;
     for w in cuts.windows(2) {
@@ -518,7 +673,7 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
             if open_nowrap.take().is_some() { out.push_str("</span>"); }
             if open_link.is_some() { out.push_str("</a>"); }
             if let Some(k) = link && let Some(href) = &hrefs[k] {
-                write!(out, "<a href=\"{}\">", escape(href)).ok();
+                out.push_str("<a href=\""); write_escaped(&mut out, href); out.push_str("\">");
             }
             open_link = link;
         }
@@ -530,8 +685,8 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
         // What a reader of the page sees: no uncopied bytes, an image by its label.
         let Some(text) = spec.extract_slice_for(content, a as u32, b as u32, crate::el::Extract::EXPORT) else { continue };
         if text.is_empty() { continue; }
-        let piece = escape(&text);
-        let mut style = String::new();
+        style.clear();
+        span_feats.clear();
         if let Some(&(_, _, range_case)) = spec.cold.case_ranges.iter().rev().find(|&&(s, e, _)| (s as usize) <= a && b <= e as usize)
             && Some(range_case) != spec.case()
             && let Some(tt) = crate::runtime::web_a11y::text_transform_name(Some(range_case))
@@ -541,16 +696,15 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
             style.push(';');
         }
         let mut span_ul = None; if let Some(s) = spec.spans.iter().rev().find(|s| (s.start as usize) <= a && b <= s.end as usize) {
-            if let Some(w) = s.weight { write!(style, "font-weight:{};", num(w)).ok(); }
+            if let Some(w) = s.weight { style.push_str("font-weight:"); write_num(&mut style, w); style.push(';'); }
             if s.mono { style.push_str("font-family:var(--rune-mono);"); }
-            if let Some(z) = s.size { write!(style, "font-size:{};", px(z)).ok(); }
-            if let Some(c) = s.color { write!(style, "color:{};", color(c)).ok(); }
-            if let Some(c) = s.bg { write!(style, "background:{};border-radius:3px;padding:0 {};", color(c), px(s.bg_pad)).ok(); }
+            if let Some(z) = s.size { style.push_str("font-size:"); write_px(&mut style, z); style.push(';'); }
+            if let Some(c) = s.color { style.push_str("color:"); write_color(&mut style, c); style.push(';'); }
+            if let Some(c) = s.bg { style.push_str("background:"); write_color(&mut style, c); style.push_str(";border-radius:3px;padding:0 "); write_px(&mut style, s.bg_pad); style.push(';'); }
             if s.italic { style.push_str("font-style:italic;"); }
             span_ul = s.underline;
         } super::deco::write_text_decorations(&mut style, spec, a, b, span_ul);
         let mut span_fam: Option<&crate::text::SpanFamily> = None;
-        let mut span_feats: Vec<([u8; 4], u16)> = Vec::new();
         let mut span_baseline: Option<f32> = None;
         let mut span_expand_lh = false;
         let mut span_lhm: Option<crate::text::LineHeightMode> = None;
@@ -569,16 +723,16 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
             match mode {
                 crate::text::LineHeightMode::Relative => {
                     let ratio = if spec.style.size > 0.0 { spec.style.line_px() / spec.style.size } else { 1.25 };
-                    write!(style, "line-height:{};", num(ratio)).ok();
+                    style.push_str("line-height:"); write_num(&mut style, ratio); style.push(';');
                 }
                 crate::text::LineHeightMode::Absolute => {
-                    write!(style, "line-height:{};", px(spec.style.line_px())).ok();
+                    style.push_str("line-height:"); write_px(&mut style, spec.style.line_px()); style.push(';');
                 }
                 crate::text::LineHeightMode::FontMetrics => {
                     style.push_str("line-height:normal;");
                 }
                 crate::text::LineHeightMode::TopAligned => {
-                    write!(style, "line-height:{};vertical-align:top;", px(spec.style.line_px())).ok();
+                    style.push_str("line-height:"); write_px(&mut style, spec.style.line_px()); style.push_str(";vertical-align:top;");
                 }
             }
         } else if spec.cold.line_height_mode == crate::text::LineHeightMode::TopAligned && !style.is_empty() {
@@ -590,7 +744,7 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
                 crate::text::SpanFamily::Mono => style.push_str("font-family:var(--rune-mono);"),
                 crate::text::SpanFamily::SystemMono => style.push_str("font-family:ui-monospace,monospace;"),
                 crate::text::SpanFamily::Named(list) => {
-                    write!(style, "font-family:{},var(--rune-sans);", escape(list)).ok();
+                    style.push_str("font-family:"); write_escaped(&mut style, list); style.push_str(",var(--rune-sans);");
                 }
             }
         }
@@ -599,24 +753,25 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
             for (idx, (tag, val)) in span_feats.iter().enumerate() {
                 if idx > 0 { style.push(','); }
                 if let Ok(t) = std::str::from_utf8(tag) {
-                    write!(style, "'{t}' {val}").ok();
+                    style.push('\''); style.push_str(t); style.push_str("' "); write_u64(&mut style, u64::from(*val));
                 }
             }
             style.push(';');
         }
         if let Some(ls) = span_letter_spacing {
-            write!(style, "letter-spacing:{};", px(ls)).ok();
+            style.push_str("letter-spacing:"); write_px(&mut style, ls); style.push(';');
         }
         if let Some(off) = span_baseline && off != 0.0 {
-            write!(style, "vertical-align:{};", px(off)).ok();
+            style.push_str("vertical-align:"); write_px(&mut style, off); style.push(';');
             if !span_expand_lh {
                 style.push_str("line-height:0;");
             }
         }
         if style.is_empty() {
-            out.push_str(&piece);
+            write_escaped(&mut out, &text);
         } else {
-            write!(out, "<span style=\"{}\">{piece}</span>", style.trim_end_matches(';')).ok();
+            out.push_str("<span style=\""); out.push_str(style.trim_end_matches(';')); out.push_str("\">");
+            write_escaped(&mut out, &text); out.push_str("</span>");
         }
     }
     if open_nowrap.is_some() { out.push_str("</span>"); }

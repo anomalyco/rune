@@ -172,6 +172,14 @@ fn instance(q: &QueuedFill) -> Instance {
     }
 }
 
+/// On native non-Apple targets (`DX12`, `Vulkan`, `GL`), glyph atlas pages live in
+/// GPU-private memory, so enabling `COPY_SRC` lets 4× hysteresis shrink copy live rows
+/// GPU-to-GPU without CPU re-upload. On Apple Silicon native Metal (keeping `R8Unorm` in
+/// `MTLStorageMode::Shared` for zero-blit `replaceRegion`) and `wasm32` (avoiding unnecessary
+/// WebGL2 `COPY_SRC`), omit `COPY_SRC` unless tests/`RUNE_FILL_DRIFT` request readback.
+pub(crate) const GPU_ATLAS_COPY_ON_SHRINK: bool =
+    !cfg!(target_vendor = "apple") && !cfg!(target_arch = "wasm32");
+
 /// Whether Windfoil atlas pages should carry `COPY_SRC` for GPU-to-CPU readback diagnostics
 /// (`Renderer::fill_drift` / `atlas_tests`). Kept off in normal runs so Apple Silicon Metal can
 /// allocate the `R8Unorm` glyph atlas in `MTLStorageMode::Shared` for zero-blit uploads.
@@ -196,9 +204,9 @@ impl Renderer {
     /// A glyph atlas page `rows` texels tall (`ATLAS_SIZE` wide): each starts at
     /// `ATLAS_START_ROWS` and grows with what its shelves hold (`prepare`).
     pub fn atlas_texture(device: &wgpu::Device, filled: bool, rows: u32) -> wgpu::Texture {
-        let mut render = if filled { wgpu::TextureUsages::RENDER_ATTACHMENT } else { wgpu::TextureUsages::empty() };
-        if filled && atlas_copy_src() {
-            render |= wgpu::TextureUsages::COPY_SRC;
+        let mut extra = if filled { wgpu::TextureUsages::RENDER_ATTACHMENT } else { wgpu::TextureUsages::empty() };
+        if GPU_ATLAS_COPY_ON_SHRINK || (filled && atlas_copy_src()) {
+            extra |= wgpu::TextureUsages::COPY_SRC;
         }
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("glyph atlas"),
@@ -207,9 +215,100 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | render,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | extra,
             view_formats: &[],
         })
+    }
+
+    /// Records per-page live row counts after glyph uploads so `trim_unused` / `give_back`
+    /// can shrink oversized non-Apple pages without disturbing externally populated pages.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sync_atlas_used_rows(&mut self, atlas: &Atlas) {
+        self.uploads.atlas_used_rows.clear();
+        let used0 = if self.uploads.external_atlas_rows(0) > 0 { self.atlas.height() } else { atlas.page_rows(0) };
+        self.uploads.atlas_used_rows.push(used0);
+        for index in 0..self.atlas_pages.len() {
+            let used = if self.uploads.external_atlas_rows(index + 1) > 0 { self.atlas_pages[index].0.height() } else { atlas.page_rows(index + 1) };
+            self.uploads.atlas_used_rows.push(used);
+        }
+    }
+
+    /// Non-Apple 4× hysteresis shrink of oversized glyph atlas GPU pages during `trim_unused` /
+    /// `give_back`: copies live rows `0..used_rows` GPU-to-GPU via `COPY_SRC` into a smaller
+    /// power-of-two page (`ATLAS_START_ROWS..=ATLAS_SIZE`), rebinds, and submits the copy so the
+    /// oversized texture drops immediately. Never runs on Apple Silicon (keeping `R8Unorm` pages
+    /// off `COPY_SRC` and in `MTLStorageMode::Shared` with zero blits).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn shrink_oversized_glyph_atlas(&mut self) -> bool {
+        if !GPU_ATLAS_COPY_ON_SHRINK {
+            return false;
+        }
+        let Some(staging) = self.uploads.staging.clone() else { return false };
+        let Some(device) = self.live_device_for_trim() else { return false };
+        let filled = self.uber.outlines().is_some();
+        let mut rebind_page0 = false;
+        let mut page_replaced = false;
+        let mut copied = false;
+
+        if let Some(&used0) = self.uploads.atlas_used_rows.first() {
+            let target0 = used0.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            if self.atlas.height() >= target0.saturating_mul(4)
+                && self.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            {
+                self.submit_fills();
+                let shrunk = Self::atlas_texture(&device, filled, target0);
+                let old = std::mem::replace(&mut self.atlas, shrunk);
+                if used0 > 0 {
+                    staging.copy_texture_rows(&old, &self.atlas, used0);
+                    copied = true;
+                }
+                rebind_page0 = true;
+            }
+        }
+        for index in 0..self.atlas_pages.len() {
+            let Some(&used) = self.uploads.atlas_used_rows.get(index + 1) else { continue };
+            let target = used.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            if self.atlas_pages[index].0.height() >= target.saturating_mul(4)
+                && self.atlas_pages[index].0.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            {
+                self.submit_fills();
+                let texture = Self::atlas_texture(&device, filled, target);
+                let bind = Self::bind_group(
+                    &device,
+                    &self.bind_layout,
+                    &self.globals,
+                    self.uber.outlines(),
+                    &texture,
+                    &texture,
+                    &self.image_sampler,
+                    None,
+                );
+                let (old, _) = std::mem::replace(&mut self.atlas_pages[index], (texture, bind));
+                if used > 0 {
+                    staging.copy_texture_rows(&old, &self.atlas_pages[index].0, used);
+                    copied = true;
+                }
+                self.layers.bump_glyph_version(index);
+                page_replaced = true;
+            }
+        }
+        if rebind_page0 {
+            self.rebind_all(&device);
+            self.rebind_spare_targets_for_shrink(&device);
+            self.rebind_active_composites(&device);
+        }
+        if page_replaced {
+            self.layers.prune_stale_glyph_bindings();
+        }
+        if rebind_page0 || page_replaced {
+            self.refresh_layer_bindings(&device);
+            self.layers.bump_atlas_content_gen();
+            if copied {
+                staging.submit();
+            }
+            return true;
+        }
+        false
     }
 
     /// Stages the atlas's queued fills (after this frame's row uploads, which they draw over), to

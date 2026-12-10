@@ -2457,7 +2457,7 @@ index f57ba46..475a9e3 100644
          })
      }
  
-@@ -95,10 +101,17 @@ impl GeneralHeap {
+@@ -95,10 +101,21 @@ impl GeneralHeap {
      }
  
      pub(super) fn allocate_slice(&self, count: u64) -> Result<DescriptorIndex, crate::DeviceError> {
@@ -2469,14 +2469,18 @@ index f57ba46..475a9e3 100644
          })?;
 +        self.live.add(count as isize);
 +        let live = self.live.read();
-+        if live > self.peak.read() {
++        let new_peak = (live > self.peak.read()).then(|| {
 +            self.peak.set(live);
-+            std::eprintln!("dx12: peak live view descriptors {live}/{} ({} B each)", self.total_handles, self.handle_size);
++            live
++        });
++        drop(ranges);
++        if let Some(peak) = new_peak {
++            log::debug!("dx12: peak live view descriptors {peak}/{} ({} B each)", self.total_handles, self.handle_size);
 +        }
          Ok(range.start)
      }
  
-@@ -106,7 +119,9 @@ impl GeneralHeap {
+@@ -106,7 +123,9 @@ impl GeneralHeap {
      /// Do not use this with handles not given out by this `DescriptorHeapSlice`.
      pub(crate) fn free_slice(&self, handle: DualHandle) {
          let start = (handle.gpu.ptr - self.start.gpu.ptr) / self.handle_size;

@@ -1,9 +1,9 @@
-//! Heap accounting (`A11Y_GAUGE`, `node_heap_bytes`), `Vec` hysteresis helpers, inherited walk
+//! Heap accounting (`A11Y_GAUGE`), `Vec` hysteresis helpers, inherited walk
 //! context hashing, and per-node focus/geometry fingerprint helpers for [`super`].
 
 use std::hash::{Hash, Hasher};
 
-use accesskit::{Node as AkNode, NodeId as AkId, Role};
+use accesskit::Role;
 use rustc_hash::FxHasher;
 
 use super::NONE;
@@ -29,19 +29,6 @@ impl A11yGauge {
     #[cfg(test)]
     #[inline]
     pub(in super::super) fn bytes(&self) -> usize { self.0.bytes() }
-}
-
-/// Approximate heap bytes owned by one retained `accesskit::Node`.
-#[inline]
-pub(in super::super) fn node_heap_bytes(node: &AkNode) -> usize {
-    node.children().len().saturating_mul(std::mem::size_of::<AkId>())
-        .saturating_add(node.label().map_or(0, str::len))
-        .saturating_add(node.value().map_or(0, str::len))
-        .saturating_add(node.description().map_or(0, str::len))
-        .saturating_add(node.placeholder().map_or(0, str::len))
-        .saturating_add(node.character_lengths().len())
-        .saturating_add(node.character_positions().map_or(0, std::mem::size_of_val))
-        .saturating_add(node.character_widths().map_or(0, std::mem::size_of_val))
 }
 
 #[inline] pub(super) fn vec_bytes<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(std::mem::size_of::<T>()) }

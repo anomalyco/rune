@@ -10,7 +10,7 @@
 //! conversion. Coordinates are device pixels, y up. The mixed f32/f64 arithmetic is
 //! CoreGraphics' own and changes branch decisions, so keep it as written.
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
@@ -126,7 +126,7 @@ impl Default for Smoothing {
         Smoothing {
             pipeline: PipelineState::from_mode(crate::FontSmoothing::default(), true),
             inks: Vec::new(),
-            metrics: HashMap::new(),
+            metrics: HashMap::default(),
         }
     }
 }
@@ -207,7 +207,7 @@ impl Smoothing {
     /// the resolved smoothing pipeline (`TextSystem::release_hidden`).
     pub(crate) fn release(&mut self) {
         self.inks = Vec::new();
-        self.metrics = HashMap::new();
+        self.metrics = HashMap::default();
     }
 
     /// The dilation radius of a glyph in `ink` at `ppem` device px (0 without the dilation
@@ -219,6 +219,24 @@ impl Smoothing {
         radius_for_bucket(ppem as f64, bucket)
     }
 
+    fn face_metrics(&mut self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16]) -> Option<HintMetrics> {
+        let at_cap = self.metrics.len() >= MAX_FACES;
+        match self.metrics.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                let m = truetype_metrics(font, coords);
+                if !at_cap {
+                    *vac.insert(m)
+                } else {
+                    drop(vac);
+                    self.metrics.clear();
+                    self.metrics.insert(key, m);
+                    m
+                }
+            }
+        }
+    }
+
     /// The y autohint `mask` applies to an upright glyph of face `key` at `ppem` dilated by
     /// `radius`, for a glyph drawn from its outline instead.
     pub(crate) fn hint(&mut self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16], ppem: f64, radius: f64) -> Option<hint::HintTransform> {
@@ -226,10 +244,7 @@ impl Smoothing {
         if !pipeline.hint || !hint::eligible(ppem) {
             return None;
         }
-        if self.metrics.len() >= MAX_FACES && !self.metrics.contains_key(&key) {
-            self.metrics.clear();
-        }
-        let metrics = (*self.metrics.entry(key).or_insert_with(|| truetype_metrics(font, coords)))?;
+        let metrics = self.face_metrics(font, key, coords)?;
         autohint(metrics, ppem, if pipeline.dilate { radius } else { 0.0 })
     }
 
@@ -254,10 +269,7 @@ impl Smoothing {
         };
         // The autohinter needs an axis-aligned em matrix, which an oblique isn't.
         let metrics = if pipeline.hint && job.skew == 0 && hint::eligible(job.ppem as f64) {
-            if self.metrics.len() >= MAX_FACES && !self.metrics.contains_key(&job.key) {
-                self.metrics.clear();
-            }
-            *self.metrics.entry(job.key).or_insert_with(|| truetype_metrics(job.font, job.coords))
+            self.face_metrics(job.font, job.key, job.coords)
         } else {
             None
         };

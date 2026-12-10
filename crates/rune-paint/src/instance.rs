@@ -395,7 +395,7 @@ impl Instance {
     fn layer_flags(&self) -> Option<u32> {
         let p = self.params[0];
         (matches!(self.kind(), Some(Kind::Layer)) && p.is_finite() && (0.0..=65535.0).contains(&p) && p.fract() == 0.0)
-            .then(|| p as u32)
+            .then_some(p as u32)
     }
 
     /// Decodes the inner dissolve [`Blend`] (`params[0]` bit 0) from a `Kind::Layer` record.

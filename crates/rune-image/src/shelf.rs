@@ -238,7 +238,7 @@ impl PendingData {
                 let need = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
                 let mip = mips.get(level)?;
                 (mip.width == w && mip.height == h && mip.pixels.len() == need)
-                    .then_some(mip.pixels.as_slice())
+                    .then_some(mip.pixels.as_ref())
             }
         }
     }

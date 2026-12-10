@@ -351,11 +351,13 @@ impl HttpRangeStream {
                 }
             }
             Err(StepError::Fatal(err)) => {
+                let err = *err;
                 let _changed = lock(&self.inner.state).transport.on_fatal_error(err.to_string());
                 self.wake();
                 Err(err)
             }
             Err(StepError::Transport(fetch_err)) => {
+                let fetch_err = *fetch_err;
                 if !fetch_err.retryable {
                     let err = if fetch_err.kind == FetchErrorKind::Cancelled {
                         RemoteError::Cancelled
@@ -551,12 +553,14 @@ impl HttpRangeStream {
                     }
                 }
                 Err(StepError::Fatal(err)) => {
+                    let err = *err;
                     let _changed =
                         lock(&self.inner.state).transport.on_fatal_error(err.to_string());
                     self.wake();
                     return Err(err);
                 }
                 Err(StepError::Transport(fetch_err)) => {
+                    let fetch_err = *fetch_err;
                     if fetch_err.kind == FetchErrorKind::Cancelled {
                         return Err(RemoteError::Cancelled);
                     }

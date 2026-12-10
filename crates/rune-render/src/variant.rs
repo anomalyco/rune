@@ -501,12 +501,73 @@ impl Renderer {
         (state, built)
     }
 
+    /// Steps this renderer's shader machine on `event`, adopting any Windfoil pipeline it builds
+    /// without rebinding existing resources yet. Callers must finish any atlas page replacements
+    /// and run [`Self::rebind_all`] before drawing or diffing against the adopted shader.
+    pub(crate) fn select_without_rebind(&mut self, device: &wgpu::Device, event: Event) -> bool {
+        let cx = BuildContext {
+            format: self.format,
+            vertex_entry: self.vertex_entry,
+            globals: &self.globals,
+            stand_in: &self.stand_in,
+            image_sampler: &self.image_sampler,
+        };
+        if let Some(built) = Self::run(device, &cx, &mut self.uber, event) {
+            self.adopt(device, built);
+            return true;
+        }
+        false
+    }
+
+    /// Adopts Windfoil when `atlas` carries outline records, replaces the final surviving atlas
+    /// page set first, bumps secondary glyph versions, runs one [`Self::rebind_all`] sweep, and
+    /// invalidates `atlas`. Returns `(adopted, glyph_dropped_or_replaced, atlas_changed)`.
+    pub(crate) fn adopt_windfoil_for_atlas(
+        &mut self,
+        device: &wgpu::Device,
+        atlas: &mut Atlas,
+    ) -> (bool, bool, bool) {
+        if !atlas.outlines.has_records()
+            || !self.select_without_rebind(device, Event::OutlinesWanted)
+        {
+            return (false, false, false);
+        }
+        let mut glyph_dropped_or_replaced = false;
+        let mut atlas_changed = false;
+        if self.atlas_pages.len() > atlas.pages.len() {
+            self.atlas_pages.truncate(atlas.pages.len());
+            self.uploads.atlas_external_rows.truncate(1 + atlas.pages.len());
+            self.layers.truncate_glyph_versions(atlas.pages.len());
+            glyph_dropped_or_replaced = true;
+            atlas_changed = true;
+        }
+        let page_height = |page: usize, cur: u32, ext: u32| {
+            let rows = atlas.page_rows(page);
+            if rows == 0 && ext == 0 {
+                ATLAS_START_ROWS
+            } else {
+                cur.max(rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE))
+            }
+        };
+        let h0 = page_height(0, self.atlas.height(), self.uploads.external_atlas_rows(0));
+        self.atlas = Self::atlas_texture(device, true, h0);
+        for (i, page) in self.atlas_pages.iter_mut().enumerate() {
+            let hi = page_height(i + 1, page.0.height(), self.uploads.external_atlas_rows(i + 1));
+            page.0 = Self::atlas_texture(device, true, hi);
+        }
+        if !self.atlas_pages.is_empty() {
+            glyph_dropped_or_replaced = true;
+        }
+        self.layers.bump_all_glyph_versions(self.atlas_pages.len());
+        self.rebind_all(device);
+        atlas.invalidate();
+        (true, glyph_dropped_or_replaced, atlas_changed)
+    }
+
     /// Steps this renderer's shader machine on `event`, taking any Windfoil pipeline it builds;
     /// whether it took one (the caller then makes its atlas pages ones the GPU can fill).
     pub fn select(&mut self, device: &wgpu::Device, event: Event) -> bool {
-        let cx = BuildContext { format: self.format, vertex_entry: self.vertex_entry, globals: &self.globals, stand_in: &self.stand_in, image_sampler: &self.image_sampler };
-        if let Some(built) = Self::run(device, &cx, &mut self.uber, event) {
-            self.adopt(device, built);
+        if self.select_without_rebind(device, event) {
             self.rebind_all(device);
             return true;
         }

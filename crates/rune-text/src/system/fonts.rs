@@ -218,7 +218,7 @@ impl TextSystem {
         let collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
         TextSystem {
             font_cx: FontContext { collection, source_cache: SourceCache::default() },
-            layout_cx: LayoutContext::new(),
+            layout_cx: layout::shaper_gauge::TrackedLayoutCx::new(),
             layout_cx_scratch: layout::cache::LayoutCxScratch::Normal,
             layouts: Default::default(),
             shapes: Default::default(),
@@ -228,7 +228,7 @@ impl TextSystem {
             last_paragraphs: None,
             last_diff: None,
             line_scan: None,
-            ascii: HashMap::default(),
+            ascii: FxHashMap::default(),
             tabular: Default::default(),
             runs: Default::default(),
             generation: 0,
@@ -318,10 +318,21 @@ impl TextSystem {
         }
         let font = self.primary_font(family, weight, italic);
         let trak = font.and_then(|f| font_trak(&mut self.traks, &f.blob, f.index));
-        if self.primary_traks.len() >= 256 && !self.primary_traks.contains_key(&key) {
-            self.primary_traks.clear();
+        let at_cap = self.primary_traks.len() >= 256;
+        match self.primary_traks.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occ) => {
+                *occ.into_mut() = trak.clone();
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                if !at_cap {
+                    vac.insert(trak.clone());
+                } else {
+                    drop(vac);
+                    self.primary_traks.clear();
+                    self.primary_traks.insert(key, trak.clone());
+                }
+            }
         }
-        self.primary_traks.insert(key, trak.clone());
         trak
     }
 
@@ -337,10 +348,21 @@ impl TextSystem {
             .and_then(|f| FontRef::from_index(f.blob.as_ref(), f.index).ok().map(|r| hidden_axes(&r, weight)))
             .unwrap_or_default()
             .into();
-        if self.primary_axes.len() >= 256 && !self.primary_axes.contains_key(&key) {
-            self.primary_axes.clear();
+        let at_cap = self.primary_axes.len() >= 256;
+        match self.primary_axes.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occ) => {
+                *occ.into_mut() = axes.clone();
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                if !at_cap {
+                    vac.insert(axes.clone());
+                } else {
+                    drop(vac);
+                    self.primary_axes.clear();
+                    self.primary_axes.insert(key, axes.clone());
+                }
+            }
         }
-        self.primary_axes.insert(key, axes.clone());
         axes
     }
 

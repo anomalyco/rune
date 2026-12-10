@@ -71,8 +71,8 @@ fn folds_widths_into_media_rules_and_hides_what_a_width_lacks() {
 
 #[test]
 fn a_node_missing_at_a_wider_width_is_hidden_there() {
-    let narrow = vec![ExportNode { path: "0".into(), depth: 0, tag: "div", attrs: String::new(), inner: String::new(), decls: vec![], width: 100.0, text: false },
-        ExportNode { path: "0.1".into(), depth: 1, tag: "p", attrs: String::new(), inner: "x".into(), decls: vec![("color", "#fff".into())], width: 100.0, text: true }];
+    let narrow = vec![ExportNode { path: "0".into(), depth: 0, tag: "div", attrs: "".into(), inner: String::new(), decls: vec![], width: 100.0, text: false },
+        ExportNode { path: "0.1".into(), depth: 1, tag: "p", attrs: "".into(), inner: "x".into(), decls: vec![("color", "#fff".into())], width: 100.0, text: true }];
     let wide = vec![narrow[0].clone()];
     let (body, css) = page(&[(360.0, narrow), (800.0, wide)]);
     assert_eq!(body, "<div data-rune-static><p class=\"t a0 b0\">x</p></div>");
@@ -115,7 +115,7 @@ fn conic_gradient_css_export() {
         .iter()
         .flat_map(|n| n.decls.iter())
         .filter(|(k, _)| *k == "background")
-        .map(|(_, v)| v.as_str())
+        .map(|(_, v)| v.as_ref())
         .collect();
     assert_eq!(bgs, vec![
         "conic-gradient(from 0rad at 50% 50%,#ff0000 0%,#0000ff 100%)",
@@ -160,7 +160,7 @@ fn mono_tab_columns_exports_css_tab_size_only_for_non_default_mono() {
 #[test]
 fn an_image_source_set_gets_sizes_from_every_width() {
     let img = |w: f32| ExportNode { path: "0.0".into(), depth: 1, tag: "img", attrs: " src=\"a-640.avif\" srcset=\"a-640.avif 640w, a-1280.avif 1280w\"".into(), inner: String::new(), decls: vec![], width: w, text: false };
-    let root = ExportNode { path: "0".into(), depth: 0, tag: "div", attrs: String::new(), inner: String::new(), decls: vec![], width: 0.0, text: false };
+    let root = ExportNode { path: "0".into(), depth: 0, tag: "div", attrs: "".into(), inner: String::new(), decls: vec![], width: 0.0, text: false };
     let (body, css) = page(&[(360.0, vec![root.clone(), img(328.0)]), (1000.0, vec![root, img(500.0)])]);
     assert!(body.contains(" sizes=\"(min-width:1000px) 50vw,92vw\">"), "{body}");
     // The `height` attribute is the size it was laid out at; at any other width its class's
@@ -787,7 +787,7 @@ fn html_export_preserves_inert_layout_box_for_non_secure_text_fields() {
     assert_eq!(pos("below"), pos("field") + 1);
 
     let field = &base_nodes[pos("field")];
-    assert_eq!((field.tag, field.attrs.as_str(), field.inner.as_str(), field.text, field.width), ("div", " aria-hidden=\"true\"", "", false, 0.0));
+    assert_eq!((field.tag, &*field.attrs, field.inner.as_str(), field.text, field.width), ("div", " aria-hidden=\"true\"", "", false, 0.0));
     assert!(field.decls.contains(&("width", "200px".into())), "{:?}", field.decls);
     assert!(field.decls.contains(&("height", "40px".into())), "{:?}", field.decls);
     assert!(field.decls.contains(&("padding", "6px".into())), "{:?}", field.decls);
@@ -800,12 +800,12 @@ fn html_export_preserves_inert_layout_box_for_non_secure_text_fields() {
     assert!(auto_in.decls.contains(&("min-height", "34px".into())), "{:?}", auto_in.decls);
     assert!(auto_in.decls.contains(&("background", "radial-gradient(25% 50% at 50% 50%,#1a2030 0%,#2a2f3a 100%)".into())), "{:?}", auto_in.decls);
     assert!(base_nodes[pos("capped-in")].decls.contains(&("min-height", "12px".into())));
-    let zero_min_h: Vec<&str> = base_nodes[pos("zero-min")].decls.iter().filter(|(k, _)| *k == "min-height").map(|(_, v)| v.as_str()).collect();
+    let zero_min_h: Vec<&str> = base_nodes[pos("zero-min")].decls.iter().filter(|(k, _)| *k == "min-height").map(|(_, v)| v.as_ref()).collect();
     assert_eq!(zero_min_h, vec!["0"]);
     assert!(!base_nodes[pos("ratio-in")].decls.iter().any(|(k, _)| *k == "min-height"));
     assert!(base_nodes[pos("fit-in")].decls.contains(&("height", "fit-content".into())));
     assert!(base_nodes[pos("fit-in")].decls.contains(&("min-height", "20px".into())));
-    assert_eq!((base_nodes[pos("inline-in")].tag, base_nodes[pos("inline-in")].attrs.as_str()), ("span", " aria-hidden=\"true\""));
+    assert_eq!((base_nodes[pos("inline-in")].tag, &*base_nodes[pos("inline-in")].attrs), ("span", " aria-hidden=\"true\""));
 
     for omitted in ["sec-model", "sec-el", "sec-box", "in-sec", "hidden-in"] {
         assert!(!base_nodes.iter().any(|n| n.path.ends_with(omitted)), "{omitted} must stay omitted");

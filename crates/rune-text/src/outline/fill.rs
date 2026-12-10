@@ -152,7 +152,6 @@ fn rows_in<L: Lanes>(s: &mut Scratch, store: &OutlineStore, fill: &Fill, at_y: u
     let head = t(rec);
     let (count, y0, inv_h) = (head[1], f(head[2]), f(head[3]));
     let hint = (fill.hint != 0).then(|| [t(fill.hint), t(fill.hint + 1), t(fill.hint + 2)].map(|v| v.map(f)));
-    let hy = |y: f32| hint.map_or(y, |[a, b, c]| hint_y(y, a, b, c));
     let reach = if hint.is_some() { super::HINT_REACH } else { 0.0 };
     // The bands the mask's rows reach, as the shader picks them per pixel.
     let row_bands = |ly: f32| if count > 1 {
@@ -163,41 +162,44 @@ fn rows_in<L: Lanes>(s: &mut Scratch, store: &OutlineStore, fill: &Fill, at_y: u
         (0, 0)
     };
     let ly_of = |row: u32| pen_y - ((at_y + row) as f32 + 0.5);
-    // The first row from which `test(y, ly)` (false, then true down the mask, as a row's y falls)
-    // holds: from an estimate `near`, moved to the exact row.
-    let first_row = |near: f32, test: fn(f32, f32) -> bool, y: f32| {
-        let mut row = near.clamp(0.0, h as f32) as u32;
-        while row > 0 && test(y, ly_of(row - 1)) { row -= 1; }
-        while row < h && !test(y, ly_of(row)) { row += 1; }
-        row
-    };
     let (first, _) = row_bands(ly_of(h.saturating_sub(1)));
     let (_, last) = row_bands(ly_of(0));
     s.pieces.clear();
-    // A row's y is `top - row`, near enough to start the search for a piece's rows.
-    let top = pen_y - at_y as f32 - 0.5;
-    for band in first..=last.max(first) {
-        let (e0, e1) = if count > 1 { ((y0 + band as f32 / inv_h) * scale, (y0 + (band + 1) as f32 / inv_h) * scale) } else { (-3.0e38, 3.0e38) };
-        let entry = t(head[0] + band);
-        for k in 0..entry[1] {
-            let (t0, t1) = (t(entry[0] + 2 * k), t(entry[0] + 2 * k + 1));
-            let code = t1[2];
-            let (oa, ob) = (moved(code & 15, r), moved((code >> 4) & 15, r));
-            let at = |x: u32, y: u32, o: [f32; 2]| [f(x) * scale + o[0], f(y) * scale + o[1]];
-            let (mut p0, mut p1, mut p2) = (at(t0[0], t0[1], oa), at(t0[2], t0[3], oa), at(t1[0], t1[1], ob));
-            let be = [hy(e0 + oa[1]), hy(e1 + oa[1])];
-            (p0[1], p1[1], p2[1]) = (hy(p0[1]), hy(p1[1]), hy(p2[1]));
-            let connector = code & super::build::CONNECTOR != 0;
-            if connector {
-                p1 = [(p0[0] + p2[0]) * 0.5, (p0[1] + p2[1]) * 0.5];
-            }
-            let (ylo, yhi) = (p0[1].min(p2[1]), p0[1].max(p2[1]));
-            let y = if connector { [ylo, yhi] } else { [ylo.max(be[0]), yhi.min(be[1])] };
-            let x = [p0[0].min(p2[0]), p0[0].max(p2[0])];
-            // The rows the shader weighs it at: not wholly below a row's box, nor wholly above.
-            let rows = [first_row(top - y[1] - hw, |y, ly| y - ly > -0.5, y[1]), first_row(top - y[0] + hw, |y, ly| y - ly >= 0.5, y[0])];
-            s.pieces.push(Piece { band, p: [p0, p1, p2], be, connector, x, monotone_x: p1[0] >= x[0] && p1[0] <= x[1], rows });
-        }
+    let bands = first..=last.max(first);
+    if let Some([a, b, c]) = hint {
+        push_all_bands(
+            store,
+            head[0],
+            count,
+            y0,
+            inv_h,
+            bands,
+            scale,
+            r,
+            hw,
+            at_y,
+            pen_y,
+            h,
+            |y| hint_y(y, a, b, c),
+            &mut s.pieces,
+        );
+    } else {
+        push_all_bands(
+            store,
+            head[0],
+            count,
+            y0,
+            inv_h,
+            bands,
+            scale,
+            r,
+            hw,
+            at_y,
+            pen_y,
+            h,
+            |y| y,
+            &mut s.pieces,
+        );
     }
     let pieces = &s.pieces;
     // Every piece's rows, piece by piece, so each row lists its pieces in record order: those the
@@ -287,15 +289,141 @@ fn rows_in<L: Lanes>(s: &mut Scratch, store: &OutlineStore, fill: &Fill, at_y: u
     s.ly.extend((0..h).map(ly_of));
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_all_bands(
+    store: &OutlineStore,
+    band_head: u32,
+    count: u32,
+    y0: f32,
+    inv_h: f32,
+    bands: std::ops::RangeInclusive<u32>,
+    scale: f32,
+    r: f32,
+    hw: f32,
+    at_y: u32,
+    pen_y: f32,
+    h: u32,
+    hy: impl Fn(f32) -> f32,
+    pieces: &mut Vec<Piece>,
+) {
+    // A row's y is `top - row`, near enough to start the search for a piece's rows.
+    let top = pen_y - at_y as f32 - 0.5;
+    if count > 1 {
+        for band in bands {
+            let e0 = (y0 + band as f32 / inv_h) * scale;
+            let e1 = (y0 + (band + 1) as f32 / inv_h) * scale;
+            push_band_pieces(store, band_head, band, e0, e1, scale, r, hw, at_y, pen_y, top, h, &hy, pieces);
+        }
+    } else {
+        for band in bands {
+            push_band_pieces(store, band_head, band, -3.0e38, 3.0e38, scale, r, hw, at_y, pen_y, top, h, &hy, pieces);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_band_pieces(
+    store: &OutlineStore,
+    band_head: u32,
+    band: u32,
+    e0: f32,
+    e1: f32,
+    scale: f32,
+    r: f32,
+    hw: f32,
+    at_y: u32,
+    pen_y: f32,
+    top: f32,
+    h: u32,
+    hy: impl Fn(f32) -> f32,
+    pieces: &mut Vec<Piece>,
+) {
+    let t = |i: u32| store.texel(i);
+    let f = f32::from_bits;
+    let ly_of = |row: u32| pen_y - ((at_y + row) as f32 + 0.5);
+    // The first row from which `test(y, ly)` (false, then true down the mask, as a row's y falls)
+    // holds: from an estimate `near`, moved to the exact row.
+    let first_row = |near: f32, test: fn(f32, f32) -> bool, y: f32| {
+        let mut row = near.clamp(0.0, h as f32) as u32;
+        while row > 0 && test(y, ly_of(row - 1)) {
+            row -= 1;
+        }
+        while row < h && !test(y, ly_of(row)) {
+            row += 1;
+        }
+        row
+    };
+    let entry = t(band_head + band);
+    for k in 0..entry[1] {
+        let (t0, t1) = (t(entry[0] + 2 * k), t(entry[0] + 2 * k + 1));
+        let code = t1[2];
+        let (oa, ob) = (moved(code & 15, r), moved((code >> 4) & 15, r));
+        let at = |x: u32, y: u32, o: [f32; 2]| [f(x) * scale + o[0], f(y) * scale + o[1]];
+        let (mut p0, mut p1, mut p2) =
+            (at(t0[0], t0[1], oa), at(t0[2], t0[3], oa), at(t1[0], t1[1], ob));
+        let be = [hy(e0 + oa[1]), hy(e1 + oa[1])];
+        (p0[1], p1[1], p2[1]) = (hy(p0[1]), hy(p1[1]), hy(p2[1]));
+        let connector = code & super::build::CONNECTOR != 0;
+        if connector {
+            p1 = [(p0[0] + p2[0]) * 0.5, (p0[1] + p2[1]) * 0.5];
+        }
+        let (ylo, yhi) = (p0[1].min(p2[1]), p0[1].max(p2[1]));
+        let y = if connector { [ylo, yhi] } else { [ylo.max(be[0]), yhi.min(be[1])] };
+        let x = [p0[0].min(p2[0]), p0[0].max(p2[0])];
+        // The rows the shader weighs it at: not wholly below a row's box, nor wholly above.
+        let rows = [
+            first_row(top - y[1] - hw, |y, ly| y - ly > -0.5, y[1]),
+            first_row(top - y[0] + hw, |y, ly| y - ly >= 0.5, y[0]),
+        ];
+        pieces.push(Piece {
+            band,
+            p: [p0, p1, p2],
+            be,
+            connector,
+            x,
+            monotone_x: p1[0] >= x[0] && p1[0] <= x[1],
+            rows,
+        });
+    }
+}
+
 /// A mask's texels from its rows ([`rows_in`]): `w` wide, its top-left texel at x `at_x` on its
 /// page, its pen `pen_x` texels right of that.
 #[allow(clippy::too_many_arguments)]
-fn texels_in<L: Lanes>(s: &mut Scratch, coverage: u32, pen_x: f32, at_x: u32, w: u32, h: u32, out: &mut Vec<u8>, mut census: Option<&mut Census>) {
+fn texels_in<L: Lanes>(
+    s: &mut Scratch,
+    coverage: u32,
+    pen_x: f32,
+    at_x: u32,
+    w: u32,
+    h: u32,
+    out: &mut Vec<u8>,
+    census: Option<&mut Census>,
+) {
+    if coverage == 3 {
+        texels_in_mode::<L, true>(s, pen_x, at_x, w, h, out, census);
+    } else {
+        texels_in_mode::<L, false>(s, pen_x, at_x, w, h, out, census);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
+    s: &mut Scratch,
+    pen_x: f32,
+    at_x: u32,
+    w: u32,
+    h: u32,
+    out: &mut Vec<u8>,
+    mut census: Option<&mut Census>,
+) {
     let hw = 0.5f32;
-    let across = if coverage == 3 { 3.0 } else { 1.0 };
     let pen = at_x as f32 + pen_x;
     // A texel's x from the pen (x / 1 is x exactly: only a subpixel mask divides).
-    let lx_of = |col: u32| if across == 1.0 { (at_x + col) as f32 + 0.5 - pen } else { ((at_x + col) as f32 + 0.5 - pen) / across };
+    let lx_of = |col: u32| {
+        let dx = (at_x + col) as f32 + 0.5 - pen;
+        if SUBPIXEL { dx / 3.0 } else { dx }
+    };
     let (zero, one, half) = (L::splat(0.0), L::splat(1.0), L::splat(hw));
     for row in 0..h {
         let (a, b) = (s.starts[row as usize] as usize, s.starts[row as usize + 1] as usize);

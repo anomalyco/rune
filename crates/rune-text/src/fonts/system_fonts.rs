@@ -333,7 +333,7 @@ pub(crate) struct Fallbacks {
     /// The families registered from the app's initial font slices, deduplicated in registration order.
     pub(crate) own_families: Vec<FamilyId>,
     /// Characters already looked up (Windows: each asked of DirectWrite once).
-    asked: std::collections::HashSet<char>,
+    asked: FxHashSet<char>,
     /// The locales the system's CJK fonts were looked up for (Windows), or whether they were
     /// loaded at all (elsewhere: `Some(None)`).
     cjk: Vec<Option<String>>,
@@ -354,9 +354,9 @@ pub(crate) struct Fallbacks {
     #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
     windows_fast: windows_fast_path::WindowsFastPathState,
     /// Cached colour-table check (`COLR`, `CBDT` or `sbix`) per registered `FamilyId`.
-    color_families: HashMap<FamilyId, bool>,
+    color_families: FxHashMap<FamilyId, bool>,
     /// Cached fixed-pitch check (`post.isFixedPitch` / `OS/2` PANOSE) per registered `FamilyId`.
-    monospace_families: HashMap<FamilyId, bool>,
+    monospace_families: FxHashMap<FamilyId, bool>,
     /// Off-thread fallback loading state (live windows only; disabled in headless/test runs).
     async_load: async_load::AsyncFallbacks,
 }

@@ -59,14 +59,24 @@ pub struct ErasedCombobox {
 impl ErasedCombobox {
     /// Creates a type-erased headless combobox keyed `key` reading from `state` and routing
     /// mutations through `lens`.
+    #[inline]
     pub fn new(
         key: impl Into<String>,
         state: &ComboboxState,
         options: &[ComboboxOption],
         lens: Lens<ComboboxState>,
     ) -> Self {
+        Self::new_inner(key.into(), state, options, lens)
+    }
+
+    fn new_inner(
+        key: String,
+        state: &ComboboxState,
+        options: &[ComboboxOption],
+        lens: Lens<ComboboxState>,
+    ) -> Self {
         Self {
-            key: key.into(),
+            key,
             state: state.clone(),
             options: Rc::new(options.to_vec()),
             filter: ComboboxFilter::BuiltIn,

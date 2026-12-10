@@ -3,8 +3,145 @@
 //! Guards against IEEE 754 negative zero (`-0.0`) and never rounds sub-budget percentile values
 //! in `[budget - 0.05, budget)` up to the budget threshold.
 
+use std::collections::hash_map::DefaultHasher;
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
+
 use rune::FrameStage;
 use rune_perf::live::CacheCounts;
+
+/// Fixed-capacity stack formatter that hashes formatted output without heap allocation, spilling
+/// into `DefaultHasher` if an unusually wide value exceeds `N` bytes.
+struct StackFmt<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+    overflow: Option<DefaultHasher>,
+}
+
+impl<const N: usize> StackFmt<N> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    fn finish_normalized(self, neg_zero: &str, pos_zero: &str) -> u64 {
+        if let Some(h) = self.overflow {
+            return h.finish();
+        }
+        let mut h = DefaultHasher::new();
+        let slice = &self.buf[..self.len];
+        if slice == neg_zero.as_bytes() {
+            pos_zero.as_bytes().hash(&mut h);
+        } else {
+            slice.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn finish(self) -> u64 {
+        if let Some(h) = self.overflow {
+            return h.finish();
+        }
+        let mut h = DefaultHasher::new();
+        self.buf[..self.len].hash(&mut h);
+        h.finish()
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackFmt<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        if let Some(h) = self.overflow.as_mut() {
+            h.write(bytes);
+            return Ok(());
+        }
+        if self.len + bytes.len() <= N {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        } else {
+            let mut h = DefaultHasher::new();
+            h.write(&self.buf[..self.len]);
+            h.write(bytes);
+            self.overflow = Some(h);
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// Zero-allocation memo key matching [`format_1`] for every `f64` (including binary64 tie edges).
+pub(crate) fn format_1_key(v: Option<f64>) -> u64 {
+    let Some(v) = v.filter(|x| x.is_finite()) else {
+        return hash_bytes("—".as_bytes());
+    };
+    let mut f = StackFmt::<48>::new();
+    write!(&mut f, "{v:.1}").ok();
+    f.finish_normalized("-0.0", "0.0")
+}
+
+/// Zero-allocation memo key matching [`format_2`] for every `f64` (including binary64 tie edges).
+pub(crate) fn format_2_key(v: Option<f64>) -> u64 {
+    let Some(v) = v.filter(|x| x.is_finite()) else {
+        return hash_bytes("—".as_bytes());
+    };
+    let mut f = StackFmt::<48>::new();
+    write!(&mut f, "{v:.2}").ok();
+    f.finish_normalized("-0.00", "0.00")
+}
+
+/// Zero-allocation memo key matching [`format_alloc_mean`].
+pub(crate) fn format_alloc_mean_key(mean_bytes: Option<f64>) -> u64 {
+    let Some(bytes) = mean_bytes.filter(|v| v.is_finite() && *v >= 0.0) else {
+        return hash_bytes("—".as_bytes());
+    };
+    let kb = bytes / 1024.0;
+    let mut f = StackFmt::<48>::new();
+    if kb >= 1024.0 {
+        write!(&mut f, "{:.1} MB/f", kb / 1024.0).ok();
+    } else {
+        write!(&mut f, "{} KB/f", kb.round() as u64).ok();
+    }
+    f.finish()
+}
+
+/// Zero-allocation memo key matching [`format_cache_pct`].
+pub(crate) fn format_cache_pct_key(counts: CacheCounts) -> (u64, bool) {
+    let total = counts.total();
+    let Some(rate) = counts.hit_rate().filter(|r| r.is_finite()) else {
+        return (hash_bytes("—".as_bytes()), false);
+    };
+    let pct = (rate * 100.0).clamp(0.0, 100.0);
+    let cold = total >= 50 && pct < 85.0;
+    let mut f = StackFmt::<32>::new();
+    write!(&mut f, "{pct:.1}%").ok();
+    (f.finish(), cold)
+}
+
+/// Zero-allocation memo key matching [`format_bytes_mb`] with `compact = false`.
+pub(crate) fn format_bytes_mb_key(bytes: Option<u64>) -> u64 {
+    let Some(bytes) = bytes else {
+        return hash_bytes("—".as_bytes());
+    };
+    let mb = (bytes as f64) / (1024.0 * 1024.0);
+    let mut f = StackFmt::<48>::new();
+    if mb >= 1024.0 {
+        let gb = mb / 1024.0;
+        write!(&mut f, "{gb:.2} GB").ok();
+    } else {
+        write!(&mut f, "{} MB", mb.round() as u64).ok();
+    }
+    f.finish()
+}
 
 use crate::ui::ring::DEFAULT_BUDGET_MS;
 use crate::ui::snapshot::BinMetrics;

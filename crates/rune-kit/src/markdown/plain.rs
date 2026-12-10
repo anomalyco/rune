@@ -3,6 +3,7 @@
 //! `copy_prefix` do (`render.rs`), reusing already-formatted inner quotes bottom-up.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 use super::render::{Flow, Lead};
 use super::*;
@@ -14,7 +15,8 @@ struct Piece {
 }
 
 /// Keyed by `(quote_block_ptr, first_task, cols, lists) -> (task_delta, outer_breaks, text)`.
-pub(super) type QuotePlainCache = HashMap<(usize, usize, usize, u32), (usize, [u8; 2], Rc<str>)>;
+pub(super) type QuotePlainCache =
+    HashMap<(usize, usize, usize, u32), (usize, [u8; 2], Rc<str>), BuildHasherDefault<rune_motion::Fx>>;
 
 enum PlainFrame<'a> {
     Blocks {

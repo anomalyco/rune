@@ -394,14 +394,22 @@ impl El {
     }
 
     /// [`El::a11y_action`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
+    #[inline]
     pub fn a11y_action_handler(
-        mut self,
+        self,
         id: impl Into<String>,
         label: impl Into<String>,
         handler: TxHandler,
     ) -> Self {
-        let id = id.into();
-        let label = label.into();
+        self.a11y_action_handler_inner(id.into(), label.into(), handler)
+    }
+
+    pub(in crate::el) fn a11y_action_handler_inner(
+        mut self,
+        id: String,
+        label: String,
+        handler: TxHandler,
+    ) -> Self {
         if id.is_empty() || label.trim().is_empty() {
             return self;
         }

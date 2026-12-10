@@ -397,7 +397,6 @@ impl Renderer {
         self.breakers.reset_all();
     }
 
-
     /// With `alloc-sites` (a measuring build), the heap dump's `rune-gpu` section lists what this
     /// renderer's pools hold after its latest frame or rest, as `<pool> <count> <bytes>` followed
     /// by the structured per-owner residency breakdown.
@@ -624,9 +623,9 @@ impl Renderer {
         // Release hidden or idle BackdropBlur persistent handles (white/dummy textures + uniforms
         // buffer) outside any lock; compiled pipelines stay warm in the device pipeline cache.
         if all || self.backdrop_blur.as_ref().is_some_and(backdrop_blur::BackdropBlur::is_idle) {
-            let dropped = self.backdrop_blur.take();
-            drop(dropped);
+            drop(self.backdrop_blur.take());
         }
+        self.shrink_idle_text_textures();
         if !all {
             self.uploads.trim_oversized();
         }
@@ -715,9 +714,9 @@ impl Renderer {
             self.drop_inactive_backdrops();
         }
         if self.backdrop_blur.as_ref().is_some_and(backdrop_blur::BackdropBlur::is_idle) {
-            let dropped = self.backdrop_blur.take();
-            drop(dropped);
+            drop(self.backdrop_blur.take());
         }
+        self.shrink_idle_text_textures();
         self.disarm_pose();
         self.uploads.trim_oversized();
         if self.uploads.trim_unused_shadow(rune_core::time::now()) { self.clear_damage_loop_units(); }

@@ -168,30 +168,108 @@ impl Sched {
         let parked = &self.parked;
         self.timers
             .retain(|Reverse(Due(_, id))| parked.contains_key(id));
-        let tcap = self.timers.len().saturating_mul(2).max(8);
-        if self.timers.capacity() > tcap {
-            self.timers.shrink_to(tcap);
+        if self.timers.is_empty() {
+            if self.timers.capacity() > 0 {
+                self.timers.shrink_to_fit();
+            }
+        } else {
+            let tcap = self.timers.len().saturating_mul(2).max(8);
+            if self.timers.capacity() > tcap {
+                self.timers.shrink_to(tcap);
+            }
         }
-        let pcap = self.parked.len().saturating_mul(2).max(8);
-        if self.parked.capacity() > pcap {
-            self.parked.shrink_to(pcap);
+        if self.parked.is_empty() {
+            if self.parked.capacity() > 0 {
+                self.parked.shrink_to_fit();
+            }
+        } else {
+            let pcap = self.parked.len().saturating_mul(2).max(8);
+            if self.parked.capacity() > pcap {
+                self.parked.shrink_to(pcap);
+            }
         }
-        let dcap = self.defers.len().saturating_mul(2).max(8);
-        if self.defers.capacity() > dcap {
-            self.defers.shrink_to(dcap);
+        if self.defers.is_empty() {
+            if self.defers.capacity() > 0 {
+                self.defers.shrink_to_fit();
+            }
+        } else {
+            let dcap = self.defers.len().saturating_mul(2).max(8);
+            if self.defers.capacity() > dcap {
+                self.defers.shrink_to(dcap);
+            }
         }
-        let pdcap = self.pending_defers.len().saturating_mul(2).max(8);
-        if self.pending_defers.capacity() > pdcap {
-            self.pending_defers.shrink_to(pdcap);
+        if self.pending_defers.is_empty() {
+            if self.pending_defers.capacity() > 0 {
+                self.pending_defers.shrink_to_fit();
+            }
+        } else {
+            let pdcap = self.pending_defers.len().saturating_mul(2).max(8);
+            if self.pending_defers.capacity() > pdcap {
+                self.pending_defers.shrink_to(pdcap);
+            }
         }
-        let jcap = self.jobs.len().saturating_mul(2).max(8);
-        if self.jobs.capacity() > jcap {
-            self.jobs.shrink_to(jcap);
+        if self.jobs.is_empty() {
+            if self.jobs.capacity() > 0 {
+                self.jobs.shrink_to_fit();
+            }
+        } else {
+            let jcap = self.jobs.len().saturating_mul(2).max(8);
+            if self.jobs.capacity() > jcap {
+                self.jobs.shrink_to(jcap);
+            }
         }
-        let ecap = self.errors.len().saturating_mul(2).max(4);
-        if self.errors.capacity() > ecap {
-            self.errors.shrink_to(ecap);
+        if self.errors.is_empty() {
+            if self.errors.capacity() > 0 {
+                self.errors.shrink_to_fit();
+            }
+        } else {
+            let ecap = self.errors.len().saturating_mul(2).max(4);
+            if self.errors.capacity() > ecap {
+                self.errors.shrink_to(ecap);
+            }
         }
+    }
+
+    /// Lower-bound Rust-heap bytes owned by this scheduler's internal tables (`timers`, `parked`,
+    /// `defers`, `pending_defers`, `jobs`, `errors`) plus the boxed `Sched` struct itself.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.timers
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Reverse<Due>>()),
+            )
+            .saturating_add(
+                self.parked
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u64, Parked)>() + 1),
+            )
+            .saturating_add(
+                self.defers
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u64, FnHandle)>()),
+            )
+            .saturating_add(
+                self.pending_defers
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u64>() + 1),
+            )
+            .saturating_add(
+                self.jobs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u64, FnHandle)>() + 1),
+            )
+            .saturating_add(
+                self.errors
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ScriptError>()),
+            )
+            .saturating_add(
+                self.errors
+                    .iter()
+                    .map(|e| e.message.capacity())
+                    .sum::<usize>(),
+            )
     }
 
     pub(crate) fn next_deadline(&mut self) -> Option<f64> {

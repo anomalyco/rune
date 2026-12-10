@@ -497,7 +497,7 @@ impl El {
         /// path. The old one disappears at once; neither plays its transition.
         ///
         /// Ids are per window. While it flies the element draws above the whole window at its own
-        /// opacity, inside its destination's clips (a scroll viewport included), and its children
+        /// opacity, blending from the clips it left to its destination's (a scroll viewport included), and its children
         /// keep their final layout, scaled uniformly to cover the moving frame and clipped to it,
         /// so a `pixels_fit(.., SurfaceFit::Fill)` picture zooms without distorting. Text moves
         /// with its box but keeps its size, as it does under any scale. The spring is

@@ -235,6 +235,15 @@ pub(in crate::runtime) struct Fade<'a> {
 }
 
 impl Fade<'_> {
+    /// Start byte of the earliest scheduled unit still fading, or `None` when none remain.
+    ///
+    /// Scheduled units append in ascending source order and completed leading entries are pruned,
+    /// so [`Self::alpha`] is `1.0` for every source byte strictly below this offset.
+    #[inline]
+    pub(in crate::runtime) fn first_fading_byte(self) -> Option<u32> {
+        self.words.first().map(|&(byte, _)| byte)
+    }
+
     /// The alpha of `byte`'s word, `now` on the text's clock: 1 anywhere no word fades.
     pub(in crate::runtime) fn alpha(self, byte: u32, now: f64) -> f32 {
         let i = self.words.partition_point(|w| w.0 <= byte);
@@ -483,5 +492,26 @@ mod unit_tests {
         assert_eq!(fade.visible_cutoff(0.02), Some(6));
         assert_eq!(fade.visible_cutoff(0.05), Some(6));
         assert_eq!(fade.visible_cutoff(0.06), None);
+    }
+
+    #[test]
+    fn first_fading_byte_advances_as_settled_prefix_prunes() {
+        let mut phase = RevealPhase::Fading {
+            shown: 18,
+            words: vec![(0, 0.0), (6, 0.05), (12, 0.25)],
+            fade: 0.1,
+        };
+        assert_eq!(phase.fade().unwrap().first_fading_byte(), Some(0));
+
+        phase.step(RevealEvent::Tick { now: 0.2 });
+        let fade = phase.fade().expect("trailing word still fading");
+        assert_eq!(fade.first_fading_byte(), Some(12));
+        for b in 0..12 {
+            assert_eq!(fade.alpha(b, 0.2), 1.0, "byte {b} < 12 must have alpha 1.0");
+        }
+        assert!(fade.alpha(12, 0.2) < 1.0);
+
+        phase.step(RevealEvent::Tick { now: 0.4 });
+        assert!(phase.fade().is_none());
     }
 }

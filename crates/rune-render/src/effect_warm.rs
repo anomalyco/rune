@@ -156,6 +156,53 @@ pub enum Effect<H = JoinHandle<()>> {
     JoinNow(H),
 }
 
+/// One-shot per-shader lifecycle for dropping retained `wgpu::ShaderModule`s (and DX12 HAL
+/// `shader_cache` COM blobs) immediately after startup `pinned` + `effect_warm` settle.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartupShaderDrop {
+    /// Startup warming has not yet settled for the current shader.
+    #[default]
+    Pending,
+    /// Startup shader modules were already dropped for the current shader.
+    Dropped,
+}
+
+/// Events driving [`StartupShaderDrop`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupShaderDropEvent {
+    /// Both `pinned` and `effect_warm` have settled (`Ready` or `Consumed`).
+    Settled,
+    /// The active uber shader or warming plan changed; re-arm for the next settled state.
+    ShaderChanged,
+}
+
+/// Effect returned by [`StartupShaderDrop::step`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupShaderDropEffect {
+    None,
+    DropShaderModules,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StartupShaderDrop {
+    pub fn step(&mut self, event: StartupShaderDropEvent) -> StartupShaderDropEffect {
+        match (*self, event) {
+            (Self::Pending, StartupShaderDropEvent::Settled) => {
+                *self = Self::Dropped;
+                StartupShaderDropEffect::DropShaderModules
+            }
+            (Self::Dropped, StartupShaderDropEvent::Settled) => StartupShaderDropEffect::None,
+            (_, StartupShaderDropEvent::ShaderChanged) => {
+                *self = Self::Pending;
+                StartupShaderDropEffect::None
+            }
+        }
+    }
+}
+
 /// Pure state transition for [`EffectWarm`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn step<W, H>(state: &mut State<W, H>, event: Event<W, H>) -> Effects<Effect<H>> {
@@ -253,6 +300,8 @@ pub struct EffectWarm {
     /// The effects the app named (`Renderer::set_prewarm_effects`).
     pub wanted: PrewarmEffects,
     pub state: State,
+    /// One-shot post-startup shader-module drop state, reset on `Event::ShaderChanged`.
+    pub startup_shader_drop: StartupShaderDrop,
     /// `State::Warming` only: what the worker has handed over so far.
     pub partial: WarmedEffects,
     /// `State::Warming` only: what the frames and that worker share.
@@ -286,6 +335,7 @@ impl Default for EffectWarm {
         Self {
             wanted: PrewarmEffects::NONE,
             state: State::default(),
+            startup_shader_drop: StartupShaderDrop::default(),
             partial: WarmedEffects::default(),
             link: None,
             rest: (if cfg!(test) { std::time::Duration::ZERO } else { pace::QUIET }, pace::LIMIT),
@@ -365,13 +415,19 @@ impl EffectWarm {
         self.wanted = wanted;
         // Cancel any in-flight worker and drop unharvested pipelines without blocking the UI
         // thread; the next finished frame plans again from the new set.
+        self.startup_shader_drop.step(StartupShaderDropEvent::ShaderChanged);
         let effects = step(&mut self.state, Event::ShaderChanged);
         self.apply_effects(effects);
     }
 
     pub fn shader_changed(&mut self) {
+        self.startup_shader_drop.step(StartupShaderDropEvent::ShaderChanged);
         let effects = step(&mut self.state, Event::ShaderChanged);
         self.apply_effects(effects);
+    }
+
+    pub fn step_startup_shader_drop(&mut self, event: StartupShaderDropEvent) -> StartupShaderDropEffect {
+        self.startup_shader_drop.step(event)
     }
 
     /// The worker ended: everything it handed over becomes `Ready`.

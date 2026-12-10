@@ -44,7 +44,7 @@ fn encode_channel(v: f32, transfer: Transfer, lut: &[u8; LUT_STEPS + 1]) -> u8 {
     let x = v.clamp(0.0, 1.0);
     match transfer {
         Transfer::Srgb => (x * 255.0).round() as u8,
-        Transfer::Bt709 => lut[(x * LUT_STEPS as f32).round() as usize],
+        Transfer::Bt709 => lut[((x * LUT_STEPS as f32).round() as usize).min(LUT_STEPS)],
         Transfer::Linear => (rune_core::color::srgb_encode(x).clamp(0.0, 1.0) * 255.0).round() as u8,
         Transfer::Pq | Transfer::Hlg => {
             let lin = crate::native_surface::linear(x, transfer);
@@ -101,7 +101,7 @@ fn source_coord(orient: Orient, bw: usize, bh: usize, x: usize, y: usize) -> (us
         (0, -1) => bh - 1 - y,
         _ => y.min(bh - 1),
     };
-    (sx, sy)
+    (sx.min(bw - 1), sy.min(bh - 1))
 }
 
 /// Converts `frame` (NV12/P010 limited/full, BGRA, or Rgba16Float) into upright opaque sRGB RGBA8,
@@ -120,139 +120,331 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
 
     match frame.format {
         Format::Nv12Video | Format::Nv12Full => {
-            let luma = &frame.planes[0];
-            let chroma = &frame.planes[1];
             let chroma_w = bw.div_ceil(2);
             let chroma_h = bh.div_ceil(2);
-            let chroma_stride = chroma_w * 2;
-            if luma.len() < bw.saturating_mul(bh) || chroma.len() < chroma_stride.saturating_mul(chroma_h) {
+            let chroma_stride = chroma_w.saturating_mul(2);
+            let (Some(luma), Some(chroma)) = (
+                frame.planes[0].get(..bw.saturating_mul(bh)),
+                frame.planes[1].get(..chroma_stride.saturating_mul(chroma_h)),
+            ) else {
                 return Err("decoded NV12 buffer is truncated".into());
-            }
+            };
             let limited = frame.format == Format::Nv12Video;
             let (kr, kb) = matrix_kr_kb(frame.color.matrix);
             let kg = 1.0 - kr - kb;
             let r_cr = 2.0 * (1.0 - kr);
             let b_cb = 2.0 * (1.0 - kb);
+            let decode_chroma = |cb_u8: u8, cr_u8: u8| -> (f32, f32) {
+                let mut cb = cb_u8 as f32 / 255.0 - 128.0 / 255.0;
+                let mut cr = cr_u8 as f32 / 255.0 - 128.0 / 255.0;
+                if limited {
+                    cb *= 255.0 / 224.0;
+                    cr *= 255.0 / 224.0;
+                }
+                (cb, cr)
+            };
+            let encode_ycbcr = |y_u8: u8, cb: f32, cr: f32| -> [u8; 4] {
+                let mut yv = y_u8 as f32 / 255.0;
+                if limited {
+                    yv = (yv - 16.0 / 255.0) * (255.0 / 219.0);
+                }
+                let r = yv + r_cr * cr;
+                let b = yv + b_cb * cb;
+                let g = (yv - kr * r - kb * b) / kg;
+                let [er, eg, eb] = encode_rgb([r, g, b], transfer, gamut, lut);
+                [er, eg, eb, 255]
+            };
 
+            let chroma_pairs = chroma.as_chunks::<2>().0;
             let mut out = vec![0u8; uw * uh * 4];
-            for y in 0..uh {
-                let row_off = y * uw * 4;
-                for x in 0..uw {
-                    let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                    let mut yv = luma[sy * bw + sx] as f32 / 255.0;
-                    let ci = (sy / 2) * chroma_stride + (sx / 2) * 2;
-                    let mut cb = chroma[ci] as f32 / 255.0 - 128.0 / 255.0;
-                    let mut cr = chroma[ci + 1] as f32 / 255.0 - 128.0 / 255.0;
-                    if limited {
-                        yv = (yv - 16.0 / 255.0) * (255.0 / 219.0);
-                        cb *= 255.0 / 224.0;
-                        cr *= 255.0 / 224.0;
+            if orient == Orient::UP {
+                for (y, (luma_row, out_row)) in luma
+                    .chunks_exact(bw)
+                    .zip(out.chunks_exact_mut(bw * 4))
+                    .enumerate()
+                {
+                    let chroma_row = &chroma_pairs[(y / 2) * chroma_w..(y / 2 + 1) * chroma_w];
+                    for ((dst_pair, y_pair), &[cb_u8, cr_u8]) in out_row
+                        .as_chunks_mut::<4>()
+                        .0
+                        .chunks_mut(2)
+                        .zip(luma_row.chunks(2))
+                        .zip(chroma_row)
+                    {
+                        let (cb, cr) = decode_chroma(cb_u8, cr_u8);
+                        for (dst_px, &y_u8) in dst_pair.iter_mut().zip(y_pair) {
+                            *dst_px = encode_ycbcr(y_u8, cb, cr);
+                        }
                     }
-                    let r = yv + r_cr * cr;
-                    let b = yv + b_cb * cb;
-                    let g = (yv - kr * r - kb * b) / kg;
-                    let rgb = encode_rgb([r, g, b], transfer, gamut, lut);
-                    let dst = row_off + x * 4;
-                    out[dst..dst + 3].copy_from_slice(&rgb);
-                    out[dst + 3] = 255;
+                }
+            } else {
+                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
+                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
+                        let [cb_u8, cr_u8] = chroma_pairs[(sy / 2) * chroma_w + (sx / 2)];
+                        let (cb, cr) = decode_chroma(cb_u8, cr_u8);
+                        *dst_px = encode_ycbcr(luma[sy * bw + sx], cb, cr);
+                    }
                 }
             }
             Ok((uw_u32, uh_u32, out))
         }
         Format::P010Video | Format::P010Full => {
-            let luma = &frame.planes[0];
-            let chroma = &frame.planes[1];
             let luma_stride = bw.saturating_mul(2);
             let chroma_w = bw.div_ceil(2);
             let chroma_h = bh.div_ceil(2);
             let chroma_stride = chroma_w.saturating_mul(4);
-            if luma.len() < luma_stride.saturating_mul(bh) || chroma.len() < chroma_stride.saturating_mul(chroma_h) {
+            let (Some(luma), Some(chroma)) = (
+                frame.planes[0].get(..luma_stride.saturating_mul(bh)),
+                frame.planes[1].get(..chroma_stride.saturating_mul(chroma_h)),
+            ) else {
                 return Err("decoded P010 buffer is truncated".into());
-            }
+            };
             let limited = frame.format == Format::P010Video;
             let (kr, kb) = matrix_kr_kb(frame.color.matrix);
             let kg = 1.0 - kr - kb;
             let r_cr = 2.0 * (1.0 - kr);
             let b_cb = 2.0 * (1.0 - kb);
+            let decode_chroma = |cb_bytes: [u8; 2], cr_bytes: [u8; 2]| -> (f32, f32) {
+                let cb_raw = u16::from_le_bytes(cb_bytes) as f32;
+                let cr_raw = u16::from_le_bytes(cr_bytes) as f32;
+                if limited {
+                    (
+                        (cb_raw - 32_768.0) / 57_344.0,
+                        (cr_raw - 32_768.0) / 57_344.0,
+                    )
+                } else {
+                    (
+                        (cb_raw - 32_768.0) / 65_472.0,
+                        (cr_raw - 32_768.0) / 65_472.0,
+                    )
+                }
+            };
+            let encode_ycbcr = |y_bytes: [u8; 2], cb: f32, cr: f32| -> [u8; 4] {
+                let y_raw = u16::from_le_bytes(y_bytes) as f32;
+                let yv = if limited {
+                    (y_raw - 4096.0) / 56_064.0
+                } else {
+                    y_raw / 65_472.0
+                };
+                let r = yv + r_cr * cr;
+                let b = yv + b_cb * cb;
+                let g = (yv - kr * r - kb * b) / kg;
+                let [er, eg, eb] = encode_rgb([r, g, b], transfer, gamut, lut);
+                [er, eg, eb, 255]
+            };
 
+            let luma_words = luma.as_chunks::<2>().0;
+            let chroma_quads = chroma.as_chunks::<4>().0;
             let mut out = vec![0u8; uw * uh * 4];
-            for y in 0..uh {
-                let row_off = y * uw * 4;
-                for x in 0..uw {
-                    let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                    let yi = sy * luma_stride + sx * 2;
-                    let y_raw = u16::from_le_bytes([luma[yi], luma[yi + 1]]) as f32;
-                    let ci = (sy / 2) * chroma_stride + (sx / 2) * 4;
-                    let cb_raw = u16::from_le_bytes([chroma[ci], chroma[ci + 1]]) as f32;
-                    let cr_raw = u16::from_le_bytes([chroma[ci + 2], chroma[ci + 3]]) as f32;
-                    let (yv, cb, cr) = if limited {
-                        ((y_raw - 4096.0) / 56_064.0, (cb_raw - 32_768.0) / 57_344.0, (cr_raw - 32_768.0) / 57_344.0)
-                    } else {
-                        (y_raw / 65_472.0, (cb_raw - 32_768.0) / 65_472.0, (cr_raw - 32_768.0) / 65_472.0)
-                    };
-                    let r = yv + r_cr * cr;
-                    let b = yv + b_cb * cb;
-                    let g = (yv - kr * r - kb * b) / kg;
-                    let rgb = encode_rgb([r, g, b], transfer, gamut, lut);
-                    let dst = row_off + x * 4;
-                    out[dst..dst + 3].copy_from_slice(&rgb);
-                    out[dst + 3] = 255;
+            if orient == Orient::UP {
+                for (y, (luma_row, out_row)) in luma_words
+                    .chunks_exact(bw)
+                    .zip(out.chunks_exact_mut(bw * 4))
+                    .enumerate()
+                {
+                    let chroma_row = &chroma_quads[(y / 2) * chroma_w..(y / 2 + 1) * chroma_w];
+                    for ((dst_pair, y_pair), &[cb0, cb1, cr0, cr1]) in out_row
+                        .as_chunks_mut::<4>()
+                        .0
+                        .chunks_mut(2)
+                        .zip(luma_row.chunks(2))
+                        .zip(chroma_row)
+                    {
+                        let (cb, cr) = decode_chroma([cb0, cb1], [cr0, cr1]);
+                        for (dst_px, &y_bytes) in dst_pair.iter_mut().zip(y_pair) {
+                            *dst_px = encode_ycbcr(y_bytes, cb, cr);
+                        }
+                    }
+                }
+            } else {
+                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
+                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
+                        let [cb0, cb1, cr0, cr1] = chroma_quads[(sy / 2) * chroma_w + (sx / 2)];
+                        let (cb, cr) = decode_chroma([cb0, cb1], [cr0, cr1]);
+                        *dst_px = encode_ycbcr(luma_words[sy * bw + sx], cb, cr);
+                    }
                 }
             }
             Ok((uw_u32, uh_u32, out))
         }
         Format::Bgra => {
-            let src = &frame.planes[0];
-            if src.len() < bw.saturating_mul(bh).saturating_mul(4) {
+            let Some(src) = frame.planes[0].get(..bw.saturating_mul(bh).saturating_mul(4)) else {
                 return Err("decoded BGRA buffer is truncated".into());
-            }
+            };
+            let src_px = src.as_chunks::<4>().0;
+            let is_srgb = transfer == Transfer::Srgb && gamut == ColorGamut::Srgb;
             let mut out = vec![0u8; uw * uh * 4];
-            for y in 0..uh {
-                let row_off = y * uw * 4;
-                for x in 0..uw {
-                    let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                    let si = (sy * bw + sx) * 4;
-                    let dst = row_off + x * 4;
-                    if transfer == Transfer::Srgb && gamut == ColorGamut::Srgb {
-                        out[dst] = src[si + 2];
-                        out[dst + 1] = src[si + 1];
-                        out[dst + 2] = src[si];
-                        out[dst + 3] = 255;
-                    } else {
-                        let rgb = encode_rgb(
-                            [src[si + 2] as f32 / 255.0, src[si + 1] as f32 / 255.0, src[si] as f32 / 255.0],
+            if orient == Orient::UP && is_srgb {
+                for (dst_px, &[b, g, r, _]) in out.as_chunks_mut::<4>().0.iter_mut().zip(src_px) {
+                    *dst_px = [r, g, b, 255];
+                }
+            } else if orient == Orient::UP {
+                for (dst_px, &[b, g, r, _]) in out.as_chunks_mut::<4>().0.iter_mut().zip(src_px) {
+                    let [er, eg, eb] = encode_rgb(
+                        [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0],
+                        transfer,
+                        gamut,
+                        lut,
+                    );
+                    *dst_px = [er, eg, eb, 255];
+                }
+            } else if is_srgb {
+                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
+                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
+                        let [b, g, r, _] = src_px[sy * bw + sx];
+                        *dst_px = [r, g, b, 255];
+                    }
+                }
+            } else {
+                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
+                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
+                        let [b, g, r, _] = src_px[sy * bw + sx];
+                        let [er, eg, eb] = encode_rgb(
+                            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0],
                             transfer,
                             gamut,
                             lut,
                         );
-                        out[dst..dst + 3].copy_from_slice(&rgb);
-                        out[dst + 3] = 255;
+                        *dst_px = [er, eg, eb, 255];
                     }
                 }
             }
             Ok((uw_u32, uh_u32, out))
         }
         Format::Rgba16Float => {
-            let src = &frame.planes[0];
-            if src.len() < bw.saturating_mul(bh).saturating_mul(8) {
+            let Some(src) = frame.planes[0].get(..bw.saturating_mul(bh).saturating_mul(8)) else {
                 return Err("decoded Rgba16Float buffer is truncated".into());
-            }
+            };
+            let src_px = src.as_chunks::<8>().0;
             let mut out = vec![0u8; uw * uh * 4];
-            for y in 0..uh {
-                let row_off = y * uw * 4;
-                for x in 0..uw {
-                    let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                    let si = (sy * bw + sx) * 8;
-                    let dst = row_off + x * 4;
-                    let r = f16_to_f32(u16::from_le_bytes([src[si], src[si + 1]]));
-                    let g = f16_to_f32(u16::from_le_bytes([src[si + 2], src[si + 3]]));
-                    let b = f16_to_f32(u16::from_le_bytes([src[si + 4], src[si + 5]]));
-                    let rgb = encode_rgb([r, g, b], transfer, gamut, lut);
-                    out[dst..dst + 3].copy_from_slice(&rgb);
-                    out[dst + 3] = 255;
+            if orient == Orient::UP {
+                for (dst_px, &[r0, r1, g0, g1, b0, b1, _, _]) in
+                    out.as_chunks_mut::<4>().0.iter_mut().zip(src_px)
+                {
+                    let r = f16_to_f32(u16::from_le_bytes([r0, r1]));
+                    let g = f16_to_f32(u16::from_le_bytes([g0, g1]));
+                    let b = f16_to_f32(u16::from_le_bytes([b0, b1]));
+                    let [er, eg, eb] = encode_rgb([r, g, b], transfer, gamut, lut);
+                    *dst_px = [er, eg, eb, 255];
+                }
+            } else {
+                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
+                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
+                        let [r0, r1, g0, g1, b0, b1, _, _] = src_px[sy * bw + sx];
+                        let r = f16_to_f32(u16::from_le_bytes([r0, r1]));
+                        let g = f16_to_f32(u16::from_le_bytes([g0, g1]));
+                        let b = f16_to_f32(u16::from_le_bytes([b0, b1]));
+                        let [er, eg, eb] = encode_rgb([r, g, b], transfer, gamut, lut);
+                        *dst_px = [er, eg, eb, 255];
+                    }
                 }
             }
             Ok((uw_u32, uh_u32, out))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_surface::{ColorInfo, Matrix};
+
+    #[test]
+    fn upright_fast_paths_match_oriented_paths_across_formats_and_odd_sizes() {
+        // Verify upright `Orient::UP` fast paths equal `FLIP_H` applied twice across all formats.
+        let flip_h_rgba = |w: u32, h: u32, rgba: &[u8]| -> Vec<u8> {
+            let (wu, hu) = (w as usize, h as usize);
+            let mut out = vec![0u8; wu * hu * 4];
+            for y in 0..hu {
+                for x in 0..wu {
+                    let s = (y * wu + (wu - 1 - x)) * 4;
+                    let d = (y * wu + x) * 4;
+                    out[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+                }
+            }
+            out
+        };
+
+        // 1. Odd-sized NV12 (3x3) in BT.709 transfer.
+        let nv12 = ByteFrame {
+            width: 3,
+            height: 3,
+            format: Format::Nv12Video,
+            color: ColorInfo {
+                matrix: Matrix::Bt709,
+                transfer: Transfer::Bt709,
+                gamut: ColorGamut::Srgb,
+            },
+            planes: [
+                vec![20, 80, 140, 50, 110, 190, 90, 160, 230],
+                vec![90, 150, 110, 170, 130, 120, 140, 100],
+            ],
+        };
+        let (_, _, up_nv12) = byte_frame_to_rgba(&nv12, Orient::UP).unwrap();
+        let (_, _, fh_nv12) = byte_frame_to_rgba(&nv12, Orient::FLIP_H).unwrap();
+        assert_eq!(up_nv12, flip_h_rgba(3, 3, &fh_nv12));
+
+        // 2. Odd-sized P010 (3x3).
+        let p010 = ByteFrame {
+            width: 3,
+            height: 3,
+            format: Format::P010Video,
+            color: ColorInfo::default(),
+            planes: [
+                (0..9u16)
+                    .flat_map(|i| ((64 + i * 96) << 6).to_le_bytes())
+                    .collect(),
+                (0..8u16)
+                    .flat_map(|i| ((400 + i * 40) << 6).to_le_bytes())
+                    .collect(),
+            ],
+        };
+        let (_, _, up_p010) = byte_frame_to_rgba(&p010, Orient::UP).unwrap();
+        let (_, _, fh_p010) = byte_frame_to_rgba(&p010, Orient::FLIP_H).unwrap();
+        assert_eq!(up_p010, flip_h_rgba(3, 3, &fh_p010));
+
+        // 3. BGRA (sRGB fast swizzle + BT.709 transfer).
+        for transfer in [Transfer::Srgb, Transfer::Bt709] {
+            let bgra = ByteFrame {
+                width: 3,
+                height: 2,
+                format: Format::Bgra,
+                color: ColorInfo {
+                    matrix: Matrix::Bt709,
+                    transfer,
+                    gamut: ColorGamut::Srgb,
+                },
+                planes: [(0..24u8).map(|i| i.wrapping_mul(37)).collect(), Vec::new()],
+            };
+            let (_, _, up) = byte_frame_to_rgba(&bgra, Orient::UP).unwrap();
+            let (_, _, fh) = byte_frame_to_rgba(&bgra, Orient::FLIP_H).unwrap();
+            assert_eq!(up, flip_h_rgba(3, 2, &fh));
+        }
+
+        // 4. Rgba16Float (3x2).
+        let f16_frame = ByteFrame {
+            width: 3,
+            height: 2,
+            format: Format::Rgba16Float,
+            color: ColorInfo {
+                matrix: Matrix::Bt709,
+                transfer: Transfer::Linear,
+                gamut: ColorGamut::Srgb,
+            },
+            planes: [
+                (0..24u16)
+                    .flat_map(|i| (0x3400u16 + i * 64).to_le_bytes())
+                    .collect(),
+                Vec::new(),
+            ],
+        };
+        let (_, _, up_f16) = byte_frame_to_rgba(&f16_frame, Orient::UP).unwrap();
+        let (_, _, fh_f16) = byte_frame_to_rgba(&f16_frame, Orient::FLIP_H).unwrap();
+        assert_eq!(up_f16, flip_h_rgba(3, 2, &fh_f16));
     }
 }

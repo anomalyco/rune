@@ -14,7 +14,7 @@ use std::hash::Hash;
 use std::rc::Rc;
 
 use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, Script, SourceCache};
-use parley::{Alignment, FontContext, FontFamilyName, FontStyle, FontWeight, Layout, LayoutContext, PositionedLayoutItem};
+use parley::{Alignment, FontContext, FontFamilyName, FontStyle, FontWeight, Layout, PositionedLayoutItem};
 use skrifa::FontRef;
 
 use rune_core::color::Color;
@@ -438,12 +438,12 @@ const SYNTHETIC_OBLIQUE: u8 = 12;
 
 pub struct TextSystem {
     font_cx: FontContext,
-    layout_cx: LayoutContext<Ink>,
+    layout_cx: layout::shaper_gauge::TrackedLayoutCx,
     layout_cx_scratch: layout::cache::LayoutCxScratch,
     layouts: Cache<Rc<Layout<Ink>>>,
     /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
     /// glyphs a new width re-breaks instead of shaping the text again.
-    shapes: HashMap<u64, u64>,
+    shapes: FxHashMap<u64, u64>,
     /// Shapings whose text was edited this commit (see [`Self::supersede`]).
     superseded: FxHashSet<u64>,
     elisions: Cache<CachedElision>,
@@ -457,7 +457,7 @@ pub struct TextSystem {
     /// A long paste's lines as one width's keying read them this layout pass, for the other's.
     line_scan: Option<paragraphs::LineScan>,
     /// Printable ASCII's advances and line height per style and scale (`paragraphs::AsciiLine`).
-    ascii: HashMap<u64, Option<Rc<paragraphs::AsciiLine>>>,
+    ascii: FxHashMap<u64, Option<Rc<paragraphs::AsciiLine>>>,
     /// Shaper-verified tabular-digit templates for single-line live text (`layout::tabular`).
     tabular: layout::tabular::TabularCache,
     runs: Cache<Rc<RunLayout>>,

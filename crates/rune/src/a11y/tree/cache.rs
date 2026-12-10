@@ -16,7 +16,7 @@ use crate::runtime::{HashMap, Node};
 
 mod hash;
 
-pub(super) use hash::{A11yGauge, node_heap_bytes};
+pub(super) use hash::A11yGauge;
 use hash::{
     InhState, clear_cap, input_focus_hash, live_geom_hash, node_geom_hash, node_has_relation,
     shrink_vec, step_child_inh, trim_vec, vec_bytes,
@@ -48,6 +48,7 @@ pub(crate) struct A11yWalkStats {
 }
 
 pub(super) struct A11yWalkOutcome {
+    pub(super) relations_dirty: bool,
     #[cfg(test)]
     pub(super) stats: A11yWalkStats,
 }
@@ -637,5 +638,5 @@ pub(super) fn walk_cached(
         *hash = live_geom_hash(view, i, *s0, *s1);
     }
 
-    A11yWalkOutcome { #[cfg(test)] stats }
+    A11yWalkOutcome { relations_dirty: full || relations_dirty, #[cfg(test)] stats }
 }

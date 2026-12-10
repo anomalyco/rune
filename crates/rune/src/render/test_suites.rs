@@ -331,4 +331,6 @@ mod upload_suite {
     mod prefix_tests;
     mod span_scan_tests;
     mod tests;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod windfoil_rebind_tests;
 }

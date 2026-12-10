@@ -582,6 +582,10 @@ impl TextQuads {
     pub(super) fn instance_ptr_and_cap(&self, node: NodeId, piece: usize) -> Option<(*const GlyphQuad, usize)> {
         self.entries.get(&(node, piece)).map(|e| (e.instances.as_ptr(), e.instances.capacity()))
     }
+
+    pub(super) fn cached_pages(&self, node: NodeId, piece: usize) -> Option<&[(u16, u32)]> {
+        self.entries.get(&(node, piece)).map(|e| e.pages.as_slice())
+    }
 }
 
 #[cfg(test)]

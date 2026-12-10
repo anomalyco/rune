@@ -337,7 +337,7 @@ impl<'a> MipSteps<'a> {
                 p[c] = srgb.encode_u16(lin, a);
             }
         }
-        Ok(MipSteps { source: bytes, mips: vec![Mip { width, height, pixels: top }], next: Vec::new(), row: 0 })
+        Ok(MipSteps { source: bytes, mips: vec![Mip { width, height, pixels: top.into_boxed_slice() }], next: Vec::new(), row: 0 })
     }
 
     /// Build at most about `budget` more pixels (whole rows, at least one); true once the
@@ -374,7 +374,7 @@ impl<'a> MipSteps<'a> {
             self.row += rows;
             budget = budget.saturating_sub(rows as usize * nw as usize);
             if self.row == nh {
-                self.mips.push(Mip { width: nw, height: nh, pixels: std::mem::take(&mut self.next) });
+                self.mips.push(Mip { width: nw, height: nh, pixels: std::mem::take(&mut self.next).into_boxed_slice() });
                 self.row = 0;
             }
         }

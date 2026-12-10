@@ -26,7 +26,7 @@ impl Scene {
     pub fn insert_delayed(&mut self, id: NodeId, spec: NodeSpec, mount: Mount, delay: f32) {
         self.bump_mutation_gen();
         if let Some(i) = self.slot(id) {
-            self.nodes[i].transition = spec.transition;
+            self.set_node_transition(i, spec.transition);
             let exiting = self.nodes[i].presence.exiting();
             if exiting && mount == Mount::Initial {
                 self.present_now(i);
@@ -37,7 +37,7 @@ impl Scene {
             if exiting {
                 self.revive(i);
             }
-            if self.nodes[i].frame != spec.frame && self.nodes[i].path.is_none() {
+            if self.nodes[i].frame != spec.frame && !self.nodes[i].has_path {
                 self.set_frame(id, spec.frame, LayoutAnim::new(crate::tokens::REFLOW));
             }
             return;
@@ -139,6 +139,7 @@ impl Scene {
         let mut generation = 0;
         let mut presence = Presence::LANDED;
         let acts = phase::step(&mut presence, &mut generation, PhaseEvent::Mount { ins, animate, entrance, fx_entrance });
+        let transition = self.transitions.intern(id, spec.transition);
         let node = Node {
             id,
             parent,
@@ -151,12 +152,12 @@ impl Scene {
             opacity: spec.opacity,
             radius: spec.radius,
             fill: spec.fill,
-            transition: spec.transition,
+            transition,
             presence,
             generation,
             anchor: ins.anchor,
             reveal: ins.reveal,
-            path: None,
+            has_path: false,
             ride_trailing: false,
             ride_vertical: 0.0,
             tracks: [None; B],
@@ -202,7 +203,7 @@ impl Scene {
         if let Some(i) = self.slot(id)
             && !self.nodes[i].presence.exiting()
         {
-            self.nodes[i].transition = transition;
+            self.set_node_transition(i, transition);
         }
     }
 
@@ -318,7 +319,7 @@ impl Scene {
         {
             enter
         } else {
-            Anim::from(self.nodes[i].transition.springs.enter)
+            Anim::from(self.node_transition(i).springs.enter)
         }
     }
 
@@ -328,7 +329,7 @@ impl Scene {
         {
             exit
         } else {
-            Anim::from(self.nodes[i].transition.springs.exit)
+            Anim::from(self.node_transition(i).springs.exit)
         }
     }
 
@@ -342,7 +343,7 @@ impl Scene {
         self.bump_mutation_gen();
         let p = self.presence_now(i);
         let p_fx = self.presence_opacity_now(i, p);
-        let rem = self.nodes[i].transition.removal.kit_rules(true);
+        let rem = self.node_transition(i).removal.kit_rules(true);
         let mut exit = self.exit_anim(i);
         exit.preserve_reduced_easing = false;
         let fx_exit = self
@@ -404,7 +405,7 @@ impl Scene {
     fn revive(&mut self, i: usize) {
         let p = self.presence_now(i);
         let p_fx = self.presence_opacity_now(i, p);
-        let ins = self.nodes[i].transition.insertion.kit_rules(false);
+        let ins = self.node_transition(i).insertion.kit_rules(false);
         let mut entrance = self.enter_anim(i);
         if !ins.is_opacity_only() {
             entrance.preserve_reduced_easing = false;
@@ -424,7 +425,7 @@ impl Scene {
 
     /// An exiting node is present again at once: no presence effect, nothing left to settle.
     fn present_now(&mut self, i: usize) {
-        let ins = self.nodes[i].transition.insertion.kit_rules(false);
+        let ins = self.node_transition(i).insertion.kit_rules(false);
         let acts = self.nodes[i].phase_step(&mut self.exiting, PhaseEvent::Land { ins });
         self.apply(i, acts);
     }

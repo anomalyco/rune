@@ -487,6 +487,19 @@ fn rest_syntax_cache() {
     }).ok();
 }
 
+/// Soft-trims syntax caches on this thread: sweeps stale entries from the settled highlight cache
+/// and streaming lexer LRU, shrinks oversized scratch buffers with hysteresis, and compacts idle
+/// one-shot lexer memory while keeping active streaming state warm.
+pub fn trim_unused() {
+    CACHE.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() { c.trim_unused(); }
+    }).ok();
+    #[cfg(feature = "syntax")]
+    LEXERS.try_with(|l| {
+        if let Ok(mut l) = l.try_borrow_mut() { l.trim_unused(); }
+    }).ok();
+}
+
 thread_local! {
     // Pure font-independent syntax highlight spans shared across windows; rested once all runtimes rest.
     static CACHE: RefCell<Budget<u64, Entry>> = {

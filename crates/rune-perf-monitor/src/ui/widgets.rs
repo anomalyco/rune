@@ -65,7 +65,6 @@ pub(crate) fn chart_el<S: 'static>(
 }
 
 pub(crate) fn chart_tray(key: &str, theme: &PerfTheme, radius: f32, pad: f32, child: El) -> El {
-    let inner_r = (radius - pad).max(1.0);
     col()
         .key(key)
         .fill(theme.surface_1)
@@ -81,8 +80,6 @@ pub(crate) fn chart_tray(key: &str, theme: &PerfTheme, radius: f32, pad: f32, ch
                 .grow(1.0)
                 .min_w(0.0)
                 .min_h(0.0)
-                .radius(inner_r)
-                .clip_rounded(inner_r)
                 .child(child),
         )
 }

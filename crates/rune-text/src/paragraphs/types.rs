@@ -258,6 +258,17 @@ impl<'a> Piece<'a> {
         !self.whole && self.start == self.end
     }
 
+    /// Whether this piece is a real, non-empty, independently shaped paragraph whose shaped
+    /// bytes map 1:1 onto content bytes `self.start..self.end` without synthetic isolate marks.
+    #[inline]
+    pub fn is_shaped_identity_paragraph(&self) -> bool {
+        !self.whole
+            && self.shaped
+            && self.shared.is_some()
+            && self.start < self.end
+            && self.isolates.is_empty()
+    }
+
     /// Its shaped text's byte at content byte `at` (clamped into it).
     pub fn shaped(&self, at: usize) -> usize {
         if self.whole { return at; }

@@ -504,9 +504,95 @@ pub(super) fn carry_live_bindings(
     });
 }
 
+#[inline]
+fn sibling_rank_key(n: &Node, has_sticky: bool) -> (i16, u8) {
+    let place = if !has_sticky { 0 }
+        else if n.above.is_some() || n.handlers.get().is_some_and(|h| h.modal.is_some()) || n.portal_meta().is_some() { 2 }
+        else if n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.sticky.as_deref()).is_some_and(crate::el::Sticky::has_edge) { 1 }
+        else { 0 };
+    (n.vis.paint_order, place)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_exit_slots(
+    node_index: &NodeIndex, scene: &Scene, nodes: &[Node], old_nodes: &[Node], old_ids: &[NodeId],
+    old_present_len: usize, present_len: usize, has_sticky: bool, had_slots: bool,
+) -> HashMap<NodeId, NodeId> {
+    let mut live_slots = HashMap::default();
+    let live_end = old_present_len.min(old_nodes.len());
+    let mut parents: Vec<(usize, usize)> = Vec::new();
+    for old in &old_nodes[..live_end] {
+        if old.is_moved_stub() || node_index.contains_key(&old.id) || (!had_slots && !scene.contains(old.id)) { continue; }
+        let Some(old_parent_idx) = old.parent() else { continue };
+        let Some(&parent_idx) = old_ids.get(old_parent_idx).and_then(|pid| node_index.get(pid)).filter(|&&p| p < present_len) else { continue };
+        if parents.last().is_none_or(|&(p, _)| p != old_parent_idx) { parents.push((old_parent_idx, parent_idx)); }
+    }
+    if parents.is_empty() { return live_slots; }
+    parents.sort_unstable_by_key(|&(p, _)| p);
+    parents.dedup_by_key(|p| p.0);
+    if parents.len() == 1 {
+        let (old_parent_idx, parent_idx) = parents[0];
+        let start = old_parent_idx + 1;
+        let mut end = start;
+        while end < live_end && old_nodes[end].parent().is_some_and(|p| p >= old_parent_idx) { end += 1; }
+        let (mut next_default, mut next_ranked): (Option<NodeId>, Vec<((i16, u8), NodeId)>) = (None, Vec::new());
+        for s in old_nodes[start..end].iter().rev() {
+            if s.parent() != Some(old_parent_idx) { continue; }
+            if let Some(&new_idx) = node_index.get(&s.id).filter(|&&idx| idx < present_len) {
+                if nodes[new_idx].parent() != Some(parent_idx) { continue; }
+                let rk = sibling_rank_key(&nodes[new_idx], has_sticky);
+                if rk == (0, 0) { next_default = Some(s.id); }
+                else if let Some(slot) = next_ranked.iter_mut().find(|(r, _)| *r == rk) { slot.1 = s.id; }
+                else { next_ranked.push((rk, s.id)); }
+            } else if !s.is_moved_stub() {
+                let rk = sibling_rank_key(s, has_sticky);
+                let before = if rk == (0, 0) { next_default } else { next_ranked.iter().find(|&&(r, _)| r == rk).map(|&(_, id)| id) };
+                if let Some(before_id) = before { live_slots.insert(s.id, before_id); }
+            }
+        }
+    } else {
+        let parent_map: HashMap<usize, usize> = parents.into_iter().collect();
+        let mut next_by_parent: HashMap<(usize, (i16, u8)), NodeId> = HashMap::default();
+        for s in old_nodes[..live_end].iter().rev() {
+            let Some(old_parent_idx) = s.parent() else { continue };
+            let Some(&parent_idx) = parent_map.get(&old_parent_idx) else { continue };
+            if let Some(&new_idx) = node_index.get(&s.id).filter(|&&idx| idx < present_len) {
+                if nodes[new_idx].parent() != Some(parent_idx) { continue; }
+                next_by_parent.insert((old_parent_idx, sibling_rank_key(&nodes[new_idx], has_sticky)), s.id);
+            } else if !s.is_moved_stub()
+                && let Some(&before_id) = next_by_parent.get(&(old_parent_idx, sibling_rank_key(s, has_sticky)))
+            {
+                live_slots.insert(s.id, before_id);
+            }
+        }
+    }
+    live_slots
+}
+
+fn finish_exit_slots(node_index: &NodeIndex, exit_slots: &mut HashMap<NodeId, NodeId>, live_slots: &HashMap<NodeId, NodeId>, nodes: &[Node], present_len: usize) {
+    if nodes.len() == present_len { exit_slots.clear(); return; }
+    if live_slots.is_empty() && exit_slots.is_empty() { return; }
+    let old_slots = std::mem::take(exit_slots);
+    let limit = live_slots.len() + old_slots.len();
+    for n in &nodes[present_len..] {
+        let Some(&first) = live_slots.get(&n.id).or_else(|| old_slots.get(&n.id)) else { continue };
+        let (mut target, mut steps) = (first, 0usize);
+        while !node_index.contains_key(&target) {
+            let Some(&next) = live_slots.get(&target).or_else(|| old_slots.get(&target)) else { break };
+            steps += 1;
+            if next == n.id || steps > limit { target = n.id; break; }
+            target = next;
+        }
+        if target != n.id && node_index.get(&target).is_some_and(|&ti| nodes[ti].parent() == n.parent()) {
+            exit_slots.insert(n.id, target);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn retire_removed_nodes(
     node_index: &mut NodeIndex,
+    exit_slots: &mut HashMap<NodeId, NodeId>,
     scene: &mut Scene,
     taffy: &LayoutEngine,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
@@ -514,6 +600,7 @@ pub(super) fn retire_removed_nodes(
     text: &mut TextSystem,
     scale: f32,
     reduced_motion: bool,
+    has_sticky: bool,
     nodes: &mut Vec<Node>,
     old_nodes: &mut Vec<Node>,
     old_present_len: usize,
@@ -528,6 +615,9 @@ pub(super) fn retire_removed_nodes(
     scratch.old_ids.clear();
     scratch.old_ids.extend(old_nodes.iter().map(|n| n.id));
     let old_ids = &scratch.old_ids;
+    let live_slots = plan_exit_slots(
+        node_index, scene, nodes, old_nodes, old_ids, old_present_len, present_len, has_sticky, !exit_slots.is_empty(),
+    );
     let collapses = plan_hold_layout_collapses(
         node_index, scene, taffy, virtuals, flying, reduced_motion,
         nodes, old_nodes, old_ids, old_present_len, present_len, tx, instant, drew_nothing, exit_parents,
@@ -674,6 +764,7 @@ pub(super) fn retire_removed_nodes(
         node_index.insert(old.id, nodes.len());
         nodes.push(old);
     }
+    finish_exit_slots(node_index, exit_slots, &live_slots, nodes, present_len);
 }
 
 #[cfg(test)]

@@ -654,12 +654,13 @@ pub(crate) fn encode_indirect_instance_descriptor(
 ) -> [u8; INDIRECT_INSTANCE_DESCRIPTOR_BYTES] {
     let mut out = [0u8; INDIRECT_INSTANCE_DESCRIPTOR_BYTES];
     let cols = pack_transform_row_major_to_mtl_columns(transform);
-    let mut offset = 0usize;
-    for col in cols {
-        for v in col {
-            out[offset..offset + 4].copy_from_slice(&v.to_ne_bytes());
-            offset += 4;
-        }
+    for (slot, &v) in out[..48]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(cols.as_flattened())
+    {
+        *slot = v.to_ne_bytes();
     }
     // options = MTLAccelerationStructureInstanceOptions::None (0u32) at offset 48..52.
     out[52..56].copy_from_slice(&u32::from(mask).to_ne_bytes());

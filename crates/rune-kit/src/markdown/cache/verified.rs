@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 use super::super::{Dialect, InputTransform, ParsedDoc};
@@ -103,7 +104,7 @@ pub(super) struct VerifiedSlot {
 /// Count- and byte-bounded cache of hot verified streaming documents with active TTL/LRU eviction,
 /// idle `rest()` eviction, and exact `procwatch` gauge accounting.
 pub(super) struct VerifiedCache {
-    map: HashMap<VerifiedSlotKey, VerifiedSlot>,
+    map: HashMap<VerifiedSlotKey, VerifiedSlot, BuildHasherDefault<rune_motion::Fx>>,
     bytes: usize,
     max_bytes: usize,
     max_entries: usize,
@@ -115,7 +116,7 @@ pub(super) struct VerifiedCache {
 impl VerifiedCache {
     pub(super) fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: HashMap::default(),
             bytes: 0,
             max_bytes,
             max_entries: max_entries.max(1),
@@ -218,7 +219,10 @@ impl VerifiedCache {
         let before = self.map.len();
         let bytes = &mut self.bytes;
         self.map.retain(|_, s| {
-            if s.commit == 0 || now.saturating_sub(s.commit) <= STALE_COMMITS {
+            if s.commit == 0
+                || now.saturating_sub(s.commit) <= STALE_COMMITS
+                || rune::is_live_commit(s.commit)
+            {
                 true
             } else {
                 *bytes = bytes.saturating_sub(s.bytes);
@@ -267,10 +271,26 @@ impl VerifiedCache {
     }
 
     fn shrink_sparse(&mut self) {
+        if self.map.is_empty() {
+            if self.map.capacity() > 8 {
+                self.map.shrink_to_fit();
+            }
+            return;
+        }
         let cap = (self.map.len().saturating_mul(2)).max(4);
         if self.map.capacity() > cap.saturating_mul(2) {
             self.map.shrink_to(cap);
         }
+    }
+
+    /// Sweeps stale entries older than `STALE_COMMITS` and shrinks sparse capacity with hysteresis.
+    pub(super) fn trim_unused(&mut self) {
+        let now = rune::commit_generation();
+        if now > 0 {
+            self.sweep_stale(now);
+        }
+        self.shrink_sparse();
+        self.sync_gauge();
     }
 
     /// Drops entries not used in any live runtime's last commit and shrinks sparse capacity.
@@ -279,9 +299,15 @@ impl VerifiedCache {
         self.last_sweep = now;
         self.map.retain(|_, s| rune::is_live_commit(s.commit));
         self.bytes = self.map.values().map(|s| s.bytes).sum();
-        let cap = (self.map.len().saturating_mul(2)).max(4);
-        if self.map.capacity() > cap {
-            self.map.shrink_to(cap);
+        if self.map.is_empty() {
+            if self.map.capacity() > 0 {
+                self.map.shrink_to_fit();
+            }
+        } else {
+            let cap = (self.map.len().saturating_mul(2)).max(4);
+            if self.map.capacity() > cap {
+                self.map.shrink_to(cap);
+            }
         }
         self.sync_gauge();
     }

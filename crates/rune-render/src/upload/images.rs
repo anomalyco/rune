@@ -99,23 +99,29 @@ impl Renderer {
         self.refresh_layer_bindings(device);
     }
 
+    /// Returns a live `wgpu::Device` handle safe to use during `trim_unused` / `give_back`
+    /// (returning `None` when attached host hooks report device loss or terminal failure).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn live_device_for_trim(&self) -> Option<wgpu::Device> {
+        if self.is_host_lost_or_terminal_failed() {
+            return None;
+        }
+        if let Some(hooks) = &self.host_hooks {
+            let mut out = None;
+            hooks.with_live_device_for_trim(&mut |device| out = Some(device.clone()));
+            out
+        } else {
+            self.uploads.device.clone()
+        }
+    }
+
     /// Recreates `self.instances` at a smaller power-of-two byte size when its capacity is at
     /// least 4x `used_bytes.max(INSTANCE_BUFFER_MIN_BYTES)`, forgetting the upload baseline,
     /// cached loop units, and any armed retained pose so the next `prepare` repopulates cleanly.
     #[cfg(not(target_arch = "wasm32"))]
     fn shrink_instance_buffer_if_oversized(&mut self, used_bytes: u64) -> bool {
-        let shrunk = if let Some(hooks) = &self.host_hooks {
-            let instances = &mut self.instances;
-            let mut res = false;
-            hooks.with_live_device_for_trim(&mut |device| {
-                res = instances.shrink_if_oversized(device, used_bytes, INSTANCE_BUFFER_MIN_BYTES);
-            });
-            res
-        } else if let Some(device) = &self.uploads.device {
-            self.instances.shrink_if_oversized(device, used_bytes, INSTANCE_BUFFER_MIN_BYTES)
-        } else {
-            false
-        };
+        let Some(device) = self.live_device_for_trim() else { return false };
+        let shrunk = self.instances.shrink_if_oversized(&device, used_bytes, INSTANCE_BUFFER_MIN_BYTES);
         if shrunk {
             self.uploads.forget_instances();
             self.clear_damage_loop_units();

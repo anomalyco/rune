@@ -358,11 +358,11 @@ pub(crate) fn single_line_advance(layout: &Layout<Ink>, text: &str, eligible: bo
     if adv.is_finite() && adv >= 0.0 { adv } else { f32::NAN }
 }
 
-/// Heap bytes a layout holds per byte of its text, and on top of that. A freshly shaped
-/// layout holds 35 to 90 bytes per byte (its buffers keep the room they grew into; a re-broken
-/// copy is tight): 605 bytes of prose take 21 to 55 KB, a ten-byte label 1 to 3 KB.
-const LAYOUT_PER_BYTE: usize = 64;
-const LAYOUT_BASE: usize = 2048;
+/// Heap bytes a layout holds per byte of its text, and on top of that. With exact
+/// character/cluster sizing, zero out-of-line glyph reservation on single-glyph runs, and
+/// single-run `runs`/`fonts` allocation, a freshly shaped layout holds ~40 B/byte plus ~1.25 KiB.
+const LAYOUT_PER_BYTE: usize = 40;
+const LAYOUT_BASE: usize = 1280;
 
 /// Text byte length above which shaping in the shared `parley::LayoutContext` can leave
 /// multi-MiB scratch vectors behind.
@@ -428,14 +428,14 @@ impl LayoutCxScratch {
 }
 
 /// Heap bytes of `layouts` kept after the commits that used them, so a dense inactive tab
-/// (~4.5 MiB of shaped layouts) stays warm on back-and-forth return without hoarding many
-/// inactive tabs while active. 5 MiB (`7 MiB` combined across all four active stale caches) caps
-/// multi-tab spikes while preserving dense-tab reuse; live entries used in the current and
+/// stays warm on back-and-forth return without hoarding many inactive tabs while active.
+/// 2 MiB (`3.5 MiB` combined across all four active stale caches) matches the tightened
+/// `ShapedText` footprint and caps multi-tab spikes; live entries used in the current and
 /// previous commits (or still held by mounted nodes via `touch_kept_layouts`) are never evicted
 /// regardless of budget, and `TextSystem::rest` still evicts every stale entry to 0 on idle.
-pub(crate) const STALE_BYTES: usize = 5 << 20;
+pub(crate) const STALE_BYTES: usize = 2 << 20;
 /// Stale byte budget for by-paragraph editor layouts (`TextSystem::paragraphs`).
-pub(crate) const STALE_PARAGRAPH_BYTES: usize = 1 << 20;
+pub(crate) const STALE_PARAGRAPH_BYTES: usize = 512 << 10;
 /// Stale byte budget for middle/tail-elided single-line labels (`TextSystem::elisions`).
 pub(crate) const STALE_ELISION_BYTES: usize = 512 << 10;
 /// Stale byte budget for inline `RunLayout` entries (`TextSystem::runs`).
@@ -518,7 +518,9 @@ impl TextSystem {
         if self.layout_cx_scratch.step(LayoutCxScratchEvent::EndCommit) == LayoutCxScratchEffect::ResetLayoutCx {
             #[cfg(test)]
             LAYOUT_CX_RESETS.with(|c| c.set(c.get() + 1));
-            self.layout_cx = parley::LayoutContext::new();
+            self.layout_cx.reset();
+        } else {
+            super::shaper_gauge::sync_shaper_gauge();
         }
         self.generation = g.wrapping_add(1);
     }
@@ -607,7 +609,8 @@ impl TextSystem {
         if self.superseded.capacity() > 64 {
             self.superseded.shrink_to(0);
         }
-        self.layout_cx = parley::LayoutContext::new();
+        self.layout_cx.reset();
+        parley_engine::trim_thread_caches();
         self.layout_cx_scratch.step(LayoutCxScratchEvent::Cleared);
         self.cluster_scratch.clear();
         self.ink_spans.clear();
@@ -631,7 +634,22 @@ impl TextSystem {
         self.color_icons.trim();
         self.animated_icons.trim(keep_held);
         self.dynamic_icons.trim();
-        self.glyph_cache.trim(idle_rest);
+        if idle_rest || self.glyph_cache.is_empty() {
+            self.glyph_cache.trim(idle_rest);
+        } else {
+            let mut cache_only = rune_core::HashSet::default();
+            for e in self.layouts.values() {
+                if Rc::strong_count(&e.value) == 1 && Rc::weak_count(&e.value) > 0 {
+                    cache_only.insert(Rc::as_ptr(&e.value) as usize);
+                }
+            }
+            for e in self.elisions.values() {
+                if Rc::strong_count(&e.value.layout) == 1 && Rc::weak_count(&e.value.layout) > 0 {
+                    cache_only.insert(Rc::as_ptr(&e.value.layout) as usize);
+                }
+            }
+            self.glyph_cache.trim_with(false, |ptr| cache_only.contains(&ptr));
+        }
         if idle_rest {
             self.color_faces.clear();
             if !self.isolated {
@@ -645,7 +663,7 @@ impl TextSystem {
 
     /// The keys of the layouts held now, for [`Self::keep_prepared`].
     #[doc(hidden)]
-    pub fn layout_keys(&self) -> std::collections::HashSet<u64> {
+    pub fn layout_keys(&self) -> rune_core::HashSet<u64> {
         self.layouts.keys().copied().collect()
     }
 
@@ -653,7 +671,7 @@ impl TextSystem {
     /// bytes of prepared layouts no view holds, by the cache's own count: past it the oldest pass's
     /// go first, and never one a mounted text holds. How many this pass added.
     #[doc(hidden)]
-    pub fn keep_prepared(&mut self, before: &std::collections::HashSet<u64>, budget: usize) -> usize {
+    pub fn keep_prepared<S: std::hash::BuildHasher>(&mut self, before: &std::collections::HashSet<u64, S>, budget: usize) -> usize {
         thread_local! { static PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
         let pass = PASS.with(|p| { let next = (p.get().wrapping_add(1) & PREPARED_MASK).max(1); p.set(next); next });
         let mut added = 0;

@@ -23,10 +23,32 @@ fn tails(selector: &str) -> impl Iterator<Item = &str> {
     std::iter::once(selector).chain(selector.match_indices('/').map(|(at, _)| &selector[at + 1..]))
 }
 
+/// Pre-resolved targets for one node's keyed relations (`labelled_by`, `described_by`,
+/// `controls`, `owns`, `active_descendant`, and owned portals), cached on `A11yTree` for
+/// scrollers and sticky nodes so `scrolled_only` rebuilds stay O(1) without constructing a
+/// full `KeyIndex`.
+#[derive(Clone, Default)]
+pub(super) struct ResolvedRels {
+    labelled_by: Option<usize>,
+    described_by: Option<usize>,
+    controls: Option<usize>,
+    owns: Option<usize>,
+    active_descendant: Option<usize>,
+    portal_owned: Box<[usize]>,
+}
+
+impl ResolvedRels {
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.portal_owned.len().saturating_mul(std::mem::size_of::<usize>())
+    }
+}
+
 /// Shared lazy relation lookup context for one accessibility walk/build pass.
 pub(super) struct Relations<'a> {
     index: OnceCell<KeyIndex>,
     modal_mask: ModalMaskSource<'a>,
+    precomputed: Option<&'a crate::runtime::HashMap<usize, ResolvedRels>>,
 }
 
 enum ModalMaskSource<'a> {
@@ -44,17 +66,77 @@ impl<'a> Relations<'a> {
         Self {
             index: OnceCell::new(),
             modal_mask: ModalMaskSource::Known(modal_mask),
+            precomputed: None,
         }
     }
 
     /// Context that computes neither [`KeyIndex`] nor [`A11yModalMask`] unless a relation is
     /// actually queried.
+    #[cfg_attr(not(any(debug_assertions, target_arch = "wasm32", test)), allow(dead_code))]
     #[inline]
     pub(super) fn lazy() -> Self {
         Self {
             index: OnceCell::new(),
             modal_mask: ModalMaskSource::Lazy(OnceCell::new()),
+            precomputed: None,
         }
+    }
+
+    /// Context backed by pre-resolved relation targets cached from the last walk, keeping
+    /// `scrolled_only` sticky/scroller rebuilds O(1) without constructing a `KeyIndex`.
+    #[inline]
+    pub(super) fn precomputed(map: &'a crate::runtime::HashMap<usize, ResolvedRels>) -> Self {
+        Self {
+            index: OnceCell::new(),
+            modal_mask: ModalMaskSource::Lazy(OnceCell::new()),
+            precomputed: Some(map),
+        }
+    }
+
+    /// Resolves and snapshots any keyed or portal relations declared on node `i`, returning
+    /// `None` when the node declares no relations (avoiding `KeyIndex` construction).
+    pub(super) fn resolve_node(view: SemanticView<'_>, i: usize, rels: &Self) -> Option<ResolvedRels> {
+        let n = view.nodes().get(i)?;
+        let more = n.a11y.more.as_deref();
+        let has_rel = n.owns_portal()
+            || more.is_some_and(|m| {
+                m.labelled_by.is_some()
+                    || m.described_by.is_some()
+                    || m.controls.is_some()
+                    || m.owns.is_some()
+                    || m.active.is_some()
+            });
+        if !has_rel {
+            return None;
+        }
+        let labelled_by = more
+            .and_then(|m| m.labelled_by.as_deref())
+            .and_then(|k| rels.keyed(view, i, k));
+        let described_by = more
+            .and_then(|m| m.described_by.as_deref())
+            .and_then(|k| rels.keyed(view, i, k));
+        let controls = more
+            .and_then(|m| m.controls.as_deref())
+            .and_then(|k| rels.related_target(view, i, k));
+        let owns = more
+            .and_then(|m| m.owns.as_deref())
+            .and_then(|k| rels.related_target(view, i, k));
+        let active_descendant = more
+            .and_then(|m| m.active.as_deref())
+            .and_then(|_| rels.active_descendant(view, i));
+        let portal_owned = if n.owns_portal() && !n.is_secure() {
+            rels.portal_owned(view, i).into_boxed_slice()
+        } else {
+            Box::new([])
+        };
+        Some(ResolvedRels {
+            labelled_by,
+            described_by,
+            controls,
+            owns,
+            active_descendant,
+            portal_owned,
+        })
     }
 
     #[inline]
@@ -87,6 +169,9 @@ impl<'a> Relations<'a> {
     /// When a portal root is a visible role-omitted container, links its top-level accessible
     /// descendants instead of emitting a dangling id.
     pub(super) fn portal_owned(&self, view: SemanticView<'_>, i: usize) -> Vec<usize> {
+        if let Some(map) = self.precomputed {
+            return map.get(&i).map(|r| r.portal_owned.to_vec()).unwrap_or_default();
+        }
         let nodes = view.nodes();
         let Some(owner_node) = nodes.get(i) else { return Vec::new() };
         if !owner_node.owns_portal() {
@@ -147,6 +232,13 @@ impl<'a> Relations<'a> {
     /// Indexed equivalent of [`node::keyed`]: nearest enclosing ancestor scope starting at `i`'s
     /// parent, excluding `i` itself and exiting subtrees.
     pub(super) fn keyed(&self, view: SemanticView<'_>, i: usize, key: &str) -> Option<usize> {
+        if let Some(map) = self.precomputed {
+            let r = map.get(&i)?;
+            let m = view.nodes().get(i)?.a11y.more.as_deref()?;
+            if m.labelled_by.as_deref() == Some(key) { return r.labelled_by; }
+            if m.described_by.as_deref() == Some(key) { return r.described_by; }
+            return None;
+        }
         let index = self.get_index(view);
         let nodes = view.nodes();
         let mut scope = nodes[i].parent();
@@ -168,6 +260,9 @@ impl<'a> Relations<'a> {
         let Some(key) = view.nodes()[i].a11y.more.as_deref().and_then(|m| m.active.as_deref()) else {
             return text::caret_active_descendant(view, i);
         };
+        if let Some(map) = self.precomputed {
+            return map.get(&i).and_then(|r| r.active_descendant);
+        }
         let index = self.get_index(view);
         let end = index.ends[i];
         index
@@ -180,6 +275,13 @@ impl<'a> Relations<'a> {
     /// be live, distinct from `i`, and in the accessibility tree.
     pub(super) fn related_target(&self, view: SemanticView<'_>, i: usize, key: &str) -> Option<usize> {
         if key.is_empty() {
+            return None;
+        }
+        if let Some(map) = self.precomputed {
+            let r = map.get(&i)?;
+            let m = view.nodes().get(i)?.a11y.more.as_deref()?;
+            if m.controls.as_deref() == Some(key) { return r.controls; }
+            if m.owns.as_deref() == Some(key) { return r.owns; }
             return None;
         }
         let index = self.get_index(view);

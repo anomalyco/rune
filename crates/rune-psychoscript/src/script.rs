@@ -36,7 +36,7 @@ impl Drop for Script {
 
 pub(crate) struct Inner {
     pub(crate) weak: Weak<Inner>,
-    name: Rc<str>,
+    pub(crate) name: Rc<str>,
     pub(crate) prefix: Rc<str>,
     pub(crate) options: ScriptOptions,
     pub(crate) palette: RefCell<Palette>,
@@ -270,6 +270,29 @@ impl Script {
         self.inner.metrics.get()
     }
 
+    /// Shrinks host-side scratch tables, drops any idle prewarmed spare VM (unless a watched
+    /// reload is currently compiling or ready to apply), releases remaining cached `.psbc`
+    /// `CompiledModule` slots, and clears thread-local render/object pools without running a full
+    /// stop-the-world JS garbage collection cycle.
+    pub fn trim_idle(&self) {
+        self.inner.trim_host_buffers();
+        if let Some(vm) = self.inner.vm.try_borrow().ok().and_then(|vm| vm.clone())
+            && let Ok(mut session) = vm.session.try_borrow_mut()
+        {
+            vm.trim_host_tables(self.inner.dark.get(), self.inner.effective_reduced_motion());
+            session.trim_host_buffers();
+            session.try_with_user_data_mut::<Sched, _>(Sched::trim);
+            if let Some(loader) = session
+                .try_with_user_data::<crate::require::LoaderRef, _>(|r| r.0.upgrade())
+                .flatten()
+            {
+                loader.trim();
+            }
+        }
+        crate::ui::clear_arena_pool();
+        crate::bridge::clear_obj_entries_pool();
+    }
+
     /// Runs a full garbage collection cycle (`GcShrinkMode::Full` inside `psychoscript`), trims
     /// host-side scratch tables, and releases any remaining cached `.psbc` `CompiledModule` slots
     /// on the installed bundle (call from `App::on_rest`). Also disposes and drops any idle
@@ -279,16 +302,12 @@ impl Script {
     /// Note: pinned `psychoscript` runs `GcShrinkMode::Idle` incrementally on `LiveSession::enter`
     /// exit and does not expose a separate public `gc_idle` method on `LiveSession`.
     pub fn collect_garbage(&self) {
-        self.inner.trim_host_buffers();
-        if let Some(vm) = self.inner.vm()
+        self.trim_idle();
+        if let Some(vm) = self.inner.vm.try_borrow().ok().and_then(|vm| vm.clone())
             && let Ok(mut session) = vm.session.try_borrow_mut()
         {
-            vm.trim_host_tables(self.inner.dark.get(), self.inner.effective_reduced_motion());
-            session.with_user_data_mut::<Sched, _>(Sched::trim);
             session.collect_garbage();
         }
-        crate::ui::clear_arena_pool();
-        crate::bridge::clear_obj_entries_pool();
     }
 
     /// Live reachable heap bytes held by the VM.
@@ -331,6 +350,29 @@ impl Script {
                     |s| s.allocated_bytes_dedup(seen_shared),
                 )
             })
+    }
+
+    /// Lower-bound Rust-heap bytes retained by this script's owned Rune host tables outside the
+    /// live JS VM (`Inner`, `Sources`, `Compiled`, `ModuleLoader`, `Templates`, `ColorCache`,
+    /// `AbsentCache`, `ScrollState`, `Session` host tables/`Sched`, `log`, `warned`, queued
+    /// binary completions, and any prewarmed spare VM). Excludes allocator metadata and opaque
+    /// closures or nested `rune::El` sub-allocations.
+    ///
+    /// Shared `Arc` / `Rc` allocations within this script are deduplicated automatically; for
+    /// combined VM + host or multi-script totals, pass the same `seen_shared` set to both
+    /// [`Script::allocated_bytes_dedup`] and [`Script::host_retained_bytes_dedup`].
+    #[must_use]
+    pub fn host_retained_bytes(&self) -> usize {
+        let mut seen_shared = HashSet::new();
+        self.host_retained_bytes_dedup(&mut seen_shared)
+    }
+
+    /// Like [`Script::host_retained_bytes`], deduplicating shared `Arc` / `Rc` allocations
+    /// (including shared VM `BootImage` / bytecode `Arc`s on any prewarmed spare VM) via
+    /// `seen_shared`. Revisiting the same [`Script`] with the same `seen_shared` returns `0`.
+    #[must_use]
+    pub fn host_retained_bytes_dedup(&self, seen_shared: &mut HashSet<usize>) -> usize {
+        self.inner.host_retained_bytes_dedup(seen_shared)
     }
 
     /// Prefix of every memo id this script's surfaces use.
