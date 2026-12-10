@@ -24,7 +24,7 @@ fn bin_key(bin: Option<BinMetrics>) -> Option<(u64, bool)> {
 }
 
 /// No-wrap left-to-right text in `font` and `color`.
-fn ltr(content: impl Into<String>, font: TextStyle, color: Color) -> El {
+fn ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
     text(content)
         .font(font)
         .color(color)
@@ -33,7 +33,7 @@ fn ltr(content: impl Into<String>, font: TextStyle, color: Color) -> El {
 }
 
 /// Right-aligned axis label pinned `top` px below the axis column's top edge.
-fn axis_tick(axis_w: f32, top: f32, label: impl Into<String>, color: Color) -> El {
+fn axis_tick(axis_w: f32, top: f32, label: impl rune::IntoTextStr, color: Color) -> El {
     el().pin(None, Some(top), Some(0.0), None)
         .child(right_cell(axis_w, ltr(label, typo::AXIS, color)))
 }
