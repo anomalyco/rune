@@ -1,0 +1,5 @@
+[
+  { "t": 0.05, "hold": 0.02, "type": "tap", "key": "toggle-dirty" },
+  { "t": 0.15, "open_url": "electronport://open/architecture" },
+  { "t": 0.25, "close_request": true }
+]
