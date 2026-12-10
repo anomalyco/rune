@@ -170,7 +170,7 @@ where
     for (name, version) in seats {
         let seat = globals
             .registry()
-            .bind::<WlSeat, _, _>(name, version.min(5), qh, name);
+            .bind::<WlSeat, u32, _>(name, version.min(5), qh, name);
         state.add_seat(name, seat, qh);
     }
 }
@@ -245,7 +245,7 @@ macro_rules! impl_data_control_dispatch {
                     wl_registry::Event::Global { name, interface, version }
                         if interface == WlSeat::interface().name =>
                     {
-                        let seat = registry.bind::<WlSeat, _, _>(name, version.min(5), qh, name);
+                        let seat = registry.bind::<WlSeat, u32, _>(name, version.min(5), qh, name);
                         DataControlHandler::add_seat(state, name, seat, qh);
                     }
                     wl_registry::Event::GlobalRemove { name }
@@ -301,7 +301,17 @@ macro_rules! impl_data_control_dispatch {
         offer = [$($offer_mod:ident)::+ => $offer:ident],
         source = [$($src_mod:ident)::+ => $src:ident],
     ) => {
-        ::wayland_client::delegate_noop!($state: ignore ::$($mgr)::+);
+        impl ::wayland_client::Dispatch<::$($mgr)::+, ()> for $state {
+            fn event(
+                _: &mut Self,
+                _: &::$($mgr)::+,
+                _: <::$($mgr)::+ as ::wayland_client::Proxy>::Event,
+                _: &(),
+                _: &::wayland_client::Connection,
+                _: &::wayland_client::QueueHandle<Self>,
+            ) {
+            }
+        }
 
         impl ::wayland_client::Dispatch<::$($dev_mod)::+::$dev, u32> for $state {
             fn event(
