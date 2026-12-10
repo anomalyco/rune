@@ -3,25 +3,25 @@
 #![forbid(unsafe_code)]
 
 use taffy::compute::{
-    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
-    compute_oof_layout,
+    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
+    compute_hidden_layout, compute_oof_layout,
 };
-use taffy::geometry::{Point, Rect, Size};
+use taffy::geometry::Size;
 use taffy::style::{
-    AlignSelf, AvailableSpace, BoxGenerationMode, BoxSizing, Contain, CoreStyle, Dimension, Direction, Display,
-    ExpandedDimension, ExpandedLengthPercentageAuto, FlexDirection, FlexboxItemStyle, LengthPercentage, LengthPercentageAuto,
-    Overflow, Position, Style,
+    AlignSelf, AvailableSpace, CoreStyle, Dimension, Display, ExpandedDimension, FlexDirection,
+    FlexboxItemStyle, Style,
 };
 use taffy::tree::{
-    DetailedLayoutInfo, Layout, LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer,
-    LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree, NodeId, RequestedAxis, RunMode, SizingMode,
-    TraversePartialTree, TraverseTree,
+    DetailedLayoutInfo, Layout, LayoutBlockContainer, LayoutContainingBlock,
+    LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
+    NodeId, RequestedAxis, RunMode, SizingMode, TraversePartialTree, TraverseTree,
 };
 use taffy::{BlockContext, CacheTree, DetailedGridInfo};
 
 use crate::aspect::{
     AspectStyle, ContainerCtx, FlexAspectOverride, GridChildStyle, container_aspect_override,
-    flex_child_aspect_override, grid_child_aspect_override,
+    flex_child_aspect_override, forward_style_methods, grid_child_aspect_override,
+    impl_core_style_passthrough, round_dim, round_lpa,
 };
 use crate::store::{BoxLayout, LayoutStore, RetainedSlot, SlotChildIter};
 use crate::style::CompactStyle;
@@ -36,7 +36,11 @@ const NONE_DETAIL: DetailedLayoutInfo = DetailedLayoutInfo::None;
 /// their unwrapped width instead of shrinking their flexible children.
 #[inline]
 fn fit_content_row_limit(style: &CompactStyle, inputs: &LayoutInput) -> Option<f32> {
-    if !matches!(style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse) || inputs.known_dimensions.width.is_some() {
+    if !matches!(
+        style.flex_direction(),
+        FlexDirection::Row | FlexDirection::RowReverse
+    ) || inputs.known_dimensions.width.is_some()
+    {
         return None;
     }
     let AvailableSpace::Definite(avail_w) = inputs.available_space.width else {
@@ -61,97 +65,26 @@ fn fit_content_row_limit(style: &CompactStyle, inputs: &LayoutInput) -> Option<f
     Some(avail_w)
 }
 
-#[inline(always)]
-fn round_dim(d: Dimension) -> Dimension {
-    match d.expand() {
-        ExpandedDimension::Length(h) => Dimension::length((h + 0.5).floor()),
-        _ => d,
-    }
-}
-
-#[inline(always)]
-fn round_lpa(d: LengthPercentageAuto) -> LengthPercentageAuto {
-    match d.expand() {
-        ExpandedLengthPercentageAuto::Length(h) => LengthPercentageAuto::length((h + 0.5).floor()),
-        _ => d,
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct FlexChildStyle<'a> {
-    style: &'a CompactStyle,
+    pub(crate) style: &'a CompactStyle,
     round_height: bool,
-    aspect: Option<FlexAspectOverride>,
+    pub(crate) aspect: Option<FlexAspectOverride>,
 }
 
-impl CoreStyle for FlexChildStyle<'_> {
-    type CustomIdent = <CompactStyle as CoreStyle>::CustomIdent;
-    #[inline(always)]
-    fn box_generation_mode(&self) -> BoxGenerationMode { self.style.box_generation_mode() }
-    #[inline(always)]
-    fn is_block(&self) -> bool { self.style.is_block() }
-    #[inline(always)]
-    fn is_compressible_replaced(&self) -> bool { self.style.is_compressible_replaced() }
-    #[inline(always)]
-    fn is_replaced(&self) -> bool { self.style.is_replaced() }
-    #[inline(always)]
-    fn box_sizing(&self) -> BoxSizing { self.style.box_sizing() }
-    #[inline(always)]
-    fn direction(&self) -> Direction { self.style.direction() }
-    #[inline(always)]
-    fn overflow(&self) -> Point<Overflow> { self.style.overflow() }
-    #[inline(always)]
-    fn scrollbar_width(&self) -> f32 { self.style.scrollbar_width() }
-    #[inline(always)]
-    fn position(&self) -> Position { self.style.position() }
-    #[inline(always)]
-    fn inset(&self) -> Rect<LengthPercentageAuto> { self.style.inset() }
-    #[inline(always)]
-    fn size(&self) -> Size<Dimension> {
-        if let Some(a) = self.aspect {
-            return a.size;
-        }
-        let mut s = self.style.size();
-        if self.round_height {
-            s.height = round_dim(s.height);
-        }
-        s
+#[inline(always)]
+fn maybe_round_height<T>(mut s: Size<T>, round: bool, f: impl FnOnce(T) -> T) -> Size<T> {
+    if round {
+        s.height = f(s.height);
     }
-    #[inline(always)]
-    fn min_size(&self) -> Size<LengthPercentageAuto> {
-        if let Some(a) = self.aspect {
-            return a.min_size;
-        }
-        let mut s = self.style.min_size();
-        if self.round_height {
-            s.height = round_lpa(s.height);
-        }
-        s
-    }
-    #[inline(always)]
-    fn max_size(&self) -> Size<LengthPercentageAuto> {
-        let mut s = self.style.max_size();
-        if self.round_height {
-            s.height = round_lpa(s.height);
-        }
-        s
-    }
-    #[inline(always)]
-    fn aspect_ratio(&self) -> Option<f32> {
-        match self.aspect {
-            Some(a) => a.aspect_ratio,
-            None => self.style.aspect_ratio(),
-        }
-    }
-    #[inline(always)]
-    fn margin(&self) -> Rect<LengthPercentageAuto> { self.style.margin() }
-    #[inline(always)]
-    fn padding(&self) -> Rect<LengthPercentage> { self.style.padding() }
-    #[inline(always)]
-    fn border(&self) -> Rect<LengthPercentage> { self.style.border() }
-    #[inline(always)]
-    fn contain(&self) -> Contain { self.style.contain() }
+    s
 }
+
+impl_core_style_passthrough!(FlexChildStyle<'_>, self => {
+    size: match self.aspect { Some(a) => a.size, None => maybe_round_height(self.style.size(), self.round_height, round_dim) },
+    min_size: match self.aspect { Some(a) => a.min_size, None => maybe_round_height(self.style.min_size(), self.round_height, round_lpa) },
+    max_size: maybe_round_height(self.style.max_size(), self.round_height, round_lpa),
+});
 
 impl FlexboxItemStyle for FlexChildStyle<'_> {
     #[inline(always)]
@@ -162,12 +95,11 @@ impl FlexboxItemStyle for FlexChildStyle<'_> {
         let b = self.style.flex_basis();
         if self.round_height { round_dim(b) } else { b }
     }
-    #[inline(always)]
-    fn flex_grow(&self) -> f32 { self.style.flex_grow() }
-    #[inline(always)]
-    fn flex_shrink(&self) -> f32 { self.style.flex_shrink() }
-    #[inline(always)]
-    fn align_self(&self) -> Option<AlignSelf> { self.style.align_self() }
+    forward_style_methods!(FlexboxItemStyle =>
+        flex_grow -> f32;
+        flex_shrink -> f32;
+        align_self -> Option<AlignSelf>;
+    );
 }
 
 pub(crate) struct LayoutStoreView<'s, F>
@@ -201,7 +133,14 @@ where
         let aspect = if style.aspect_ratio().is_some() {
             self.container_ctx
                 .filter(|ctx| ctx.node_id == node_id)
-                .and_then(|ctx| container_aspect_override(style, ctx.parent_size, ctx.known_dimensions, ctx.sizing_mode))
+                .and_then(|ctx| {
+                    container_aspect_override(
+                        style,
+                        ctx.parent_size,
+                        ctx.known_dimensions,
+                        ctx.sizing_mode,
+                    )
+                })
         } else {
             None
         };
@@ -229,8 +168,11 @@ where
             view.computed_nodes += 1;
             let idx = u64::from(node_id) as usize;
             let s = &view.store.slots[idx];
-            let (display_mode, has_children, whole_col) =
-                (s.style.display(), s.child_len() != 0, s.style.whole_rows_column());
+            let (display_mode, has_children, whole_col) = (
+                s.style.display(),
+                s.child_len() != 0,
+                s.style.whole_rows_column(),
+            );
             let fit_row_avail = (display_mode == Display::Flex && has_children)
                 .then(|| fit_content_row_limit(&s.style, &inputs))
                 .flatten();
@@ -241,12 +183,16 @@ where
                     crate::stack::maybe_grow(|| {
                         view.container_ctx = Some(ContainerCtx::new(node_id, &inputs));
                         let mut output = match display_mode {
-                            Display::Block => compute_block_layout(view, node_id, inputs, block_ctx),
+                            Display::Block => {
+                                compute_block_layout(view, node_id, inputs, block_ctx)
+                            }
                             Display::FlowRoot => compute_block_layout(view, node_id, inputs, None),
                             Display::Flex => {
                                 view.in_whole_rows_col = whole_col;
                                 let mut r = compute_flexbox_layout(view, node_id, inputs);
-                                if let Some(avail_w) = fit_row_avail && r.size.width > avail_w {
+                                if let Some(avail_w) = fit_row_avail
+                                    && r.size.width > avail_w
+                                {
                                     let min_inputs = LayoutInput {
                                         run_mode: RunMode::ComputeSize,
                                         axis: RequestedAxis::Horizontal,
@@ -256,14 +202,20 @@ where
                                         },
                                         ..inputs
                                     };
-                                    view.container_ctx = Some(ContainerCtx::new(node_id, &min_inputs));
-                                    let min_w = compute_flexbox_layout(view, node_id, min_inputs).size.width;
+                                    view.container_ctx =
+                                        Some(ContainerCtx::new(node_id, &min_inputs));
+                                    let min_w = compute_flexbox_layout(view, node_id, min_inputs)
+                                        .size
+                                        .width;
                                     let clamped_w = r.size.width.min(avail_w.max(min_w));
                                     if clamped_w < r.size.width {
                                         if inputs.run_mode == RunMode::ComputeSize
                                             && inputs.axis == RequestedAxis::Horizontal
                                         {
-                                            r = LayoutOutput::from_outer_size(Size { width: clamped_w, height: 0.0 });
+                                            r = LayoutOutput::from_outer_size(Size {
+                                                width: clamped_w,
+                                                height: 0.0,
+                                            });
                                         } else {
                                             let clamped_inputs = LayoutInput {
                                                 known_dimensions: Size {
@@ -272,12 +224,19 @@ where
                                                 },
                                                 known_dimensions_are_definite: Size {
                                                     width: true,
-                                                    height: inputs.known_dimensions_are_definite.height,
+                                                    height: inputs
+                                                        .known_dimensions_are_definite
+                                                        .height,
                                                 },
                                                 ..inputs
                                             };
-                                            view.container_ctx = Some(ContainerCtx::new(node_id, &clamped_inputs));
-                                            r = compute_flexbox_layout(view, node_id, clamped_inputs);
+                                            view.container_ctx =
+                                                Some(ContainerCtx::new(node_id, &clamped_inputs));
+                                            r = compute_flexbox_layout(
+                                                view,
+                                                node_id,
+                                                clamped_inputs,
+                                            );
                                         }
                                     }
                                 }
@@ -303,7 +262,13 @@ where
         });
         self.in_whole_rows_col = round_for_parent;
         self.container_ctx = prev_ctx;
-        if round_for_parent && (inputs.run_mode == RunMode::ComputeSize || inputs.known_dimensions.height.is_none_or(|h| h == h.floor())) {
+        if round_for_parent
+            && (inputs.run_mode == RunMode::ComputeSize
+                || inputs
+                    .known_dimensions
+                    .height
+                    .is_none_or(|h| h == h.floor()))
+        {
             out.size.height = (out.size.height + 0.5).floor();
         }
         out
@@ -400,7 +365,10 @@ where
 
     #[inline(always)]
     fn get_detailed_layout_info(&self, node_id: NodeId) -> &DetailedLayoutInfo {
-        self.slot(node_id).grid_info.as_deref().unwrap_or(&NONE_DETAIL)
+        self.slot(node_id)
+            .grid_info
+            .as_deref()
+            .unwrap_or(&NONE_DETAIL)
     }
 }
 
@@ -479,7 +447,9 @@ where
     #[inline(always)]
     fn get_flexbox_child_style(&self, child_node_id: NodeId) -> Self::FlexboxItemStyle<'_> {
         let style = &self.slot(child_node_id).style;
-        let round_height = self.in_whole_rows_col && !style.position().is_out_of_flow() && style.display() != Display::None;
+        let round_height = self.in_whole_rows_col
+            && !style.position().is_out_of_flow()
+            && style.display() != Display::None;
         let aspect = if style.aspect_ratio().is_some() {
             self.container_ctx.and_then(|ctx| {
                 let parent_style = &self.slot(ctx.node_id).style;
@@ -488,7 +458,11 @@ where
         } else {
             None
         };
-        FlexChildStyle { style, round_height, aspect }
+        FlexChildStyle {
+            style,
+            round_height,
+            aspect,
+        }
     }
 }
 
@@ -513,12 +487,18 @@ where
     #[inline(always)]
     fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_> {
         let style = &self.slot(child_node_id).style;
-        let aspect = if style.aspect_ratio().is_some() { grid_child_aspect_override(style) } else { None };
+        let aspect = if style.aspect_ratio().is_some() {
+            grid_child_aspect_override(style)
+        } else {
+            None
+        };
         GridChildStyle { style, aspect }
     }
 
     #[inline(always)]
     fn set_detailed_grid_info(&mut self, node_id: NodeId, detailed_grid_info: DetailedGridInfo) {
-        self.slot_mut(node_id).grid_info = Some(Box::new(DetailedLayoutInfo::Grid(Box::new(detailed_grid_info))));
+        self.slot_mut(node_id).grid_info = Some(Box::new(DetailedLayoutInfo::Grid(Box::new(
+            detailed_grid_info,
+        ))));
     }
 }
