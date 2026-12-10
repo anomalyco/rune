@@ -133,9 +133,11 @@ impl RuntimeCore {
         if exited {
             self.prune_exited();
         }
+        let mut live_size_ran = false;
         if self.frame.live_size_springs {
             let anim_size = self.apply_animated_live_sizes(app);
-            if self.finish_live_size_in_motion(app, anim_size, &mut animating, &mut sources) {
+            live_size_ran = self.finish_live_size_in_motion(app, anim_size, &mut animating, &mut sources);
+            if live_size_ran {
                 self.scene.present();
             }
         }
@@ -202,6 +204,7 @@ impl RuntimeCore {
             self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
         }
         let motion_clean = manual == 0.0 && !out_animating && !exited && !completions_queued && !gate_flipped && !pruned
+            && !live_size_ran && !self.frame.live_size_springs
             && waits.is_none() && !growth_anim && !scroll_anim && !snap_anim && !snap_moved && hold_wake.is_none()
             && !reveals && !told_scroll && !filled_text;
         if self.try_skip_idle_build(motion_clean) {

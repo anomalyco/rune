@@ -614,10 +614,17 @@ impl RuntimeCore {
             && !self.settled && self.commit.commits == commits0;
         self.paint.fast.frame_quiet = frame_no_commit && !live_woke && !live_pending;
         self.paint.fast.frame_pixels_candidate = frame_no_commit && !live_mutated;
+        self.paint.fast.frame_active_shape_candidate = frame_no_commit
+            && !frame_had_input
+            && !live_mutated
+            && !self.needs_commit()
+            && !self.commit.relayout
+            && !self.text.async_fallbacks_ready();
         let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating || live_size.layout_reads_moved;
         if self.paint.has_presenter() { animating |= self.step_retained_present_after_motion(); }
         self.paint.fast.frame_quiet = false;
         self.paint.fast.frame_pixels_candidate = false;
+        self.paint.fast.frame_active_shape_candidate = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);
         }
