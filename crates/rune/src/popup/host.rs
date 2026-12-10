@@ -579,19 +579,15 @@ impl PopupHost {
 
     /// Dismisses every open popup managed by this host in strict topmost-first order.
     pub fn dismiss_all(&mut self, reason: PopupDismissReason) {
-        let roots: Vec<PopupId> = self
+        let ids: Vec<PopupId> = self
             .order
             .iter()
             .copied()
             .rev()
-            .filter(|id| {
-                self.entries
-                    .get(id)
-                    .is_some_and(|e| e.parent == PopupParent::RootWindow && e.state.is_open())
-            })
+            .filter(|id| self.entries.get(id).is_some_and(|e| e.state.is_open()))
             .collect();
-        for root in roots {
-            self.dismiss(root, reason);
+        for id in ids {
+            self.dismiss(id, reason);
         }
     }
 

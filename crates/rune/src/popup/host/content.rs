@@ -41,6 +41,7 @@ pub(super) struct PopupContent {
     last_dark: bool,
     last_srgb: bool,
     dirty: ContentDirty,
+    autofocus_applied: bool,
 }
 
 impl PopupContent {
@@ -97,15 +98,24 @@ impl PopupContent {
             last_dark: system_dark,
             last_srgb: srgb_blend,
             dirty: ContentDirty::NeedsRebuild,
+            autofocus_applied: false,
         }
     }
 
     pub(super) fn set_context_source(&mut self, source: ContentSource) -> bool {
         if self.inner.set_context_source(source) {
             self.dirty = ContentDirty::NeedsRebuild;
+            self.autofocus_applied = false;
             true
         } else {
             false
+        }
+    }
+
+    fn apply_initial_autofocus(&mut self) {
+        if !self.autofocus_applied && self.inner.focus_autofocus() {
+            self.autofocus_applied = true;
+            let _ = self.inner.frame(0.0);
         }
     }
 
@@ -212,6 +222,7 @@ impl PopupContent {
         }
         let before = self.inner.paint_count();
         let _ = self.inner.frame(0.0);
+        self.apply_initial_autofocus();
         let paint_changed = self.inner.paint_count() != before
             || self.inner.core_mut().images.pages.iter().any(|p| p.dirty.is_some());
         self.last_rect = Some(rect);
@@ -258,6 +269,7 @@ impl PopupContent {
             self.inner.sync_context_rect_scale(rect, scale);
             let _ = self.inner.frame(0.0);
         }
+        self.apply_initial_autofocus();
         self.last_rect = Some(rect);
         self.last_scale = scale;
         self.dirty = ContentDirty::Clean;
