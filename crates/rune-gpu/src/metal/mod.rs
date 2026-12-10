@@ -147,7 +147,7 @@ pub fn raw_device(device: &wgpu::Device) -> Option<&ProtocolObject<dyn MTLDevice
 /// Stable per-device identity for this backend's `MetalDevice` (address of its shared state
 /// `Arc<Shared>`), distinct per live device even when two devices wrap the same system `MTLDevice`.
 pub fn device_identity(device: &wgpu::Device) -> Option<usize> {
-    device.as_custom::<MetalDevice>().map(|d| std::sync::Arc::as_ptr(&d.shared) as usize)
+    device.as_custom::<MetalDevice>().map(|d| std::sync::Arc::as_ptr(&d.shared).addr())
 }
 
 /// Before the passes `encoder` records next, the GPU waits until `event` reaches `value`

@@ -213,7 +213,7 @@ impl RuntimeCore {
             || self.paint.keep.cycles.open.is_some()
             || self.paint.node_animated_icon || self.paint.keep.cycles.icons.len() != info.icon_start
             || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0
-            || !n.vis.shadows.is_empty() || n.vis.outline.is_some()
+            || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id) || n.vis.outline.is_some()
             || n.vis.has_shape() || n.vis.grid.is_some()
             || node_takes_input(n) || node_blocks_cycle(n)
             || n.text_spec().is_some_and(|t| t.positioned().is_some())

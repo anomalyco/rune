@@ -83,9 +83,12 @@ impl Pool {
     pub fn run(&self, extra: usize, job: &(dyn Fn() + Sync + '_)) {
         let extra = extra.min(self.workers.len());
         if extra == 0 { return job(); }
-        // SAFETY: only the lifetime is erased; `run` doesn't return or unwind before `running` is
-        // back to zero (`Join`), so no worker holds the pointer past this call.
-        let erased: *const Job = unsafe { std::mem::transmute::<&(dyn Fn() + Sync + '_), &'static Job>(job) };
+        // SAFETY: only the trait-object lifetime is erased in raw-pointer land (without forging a
+        // `&'static` reference); `run` doesn't return or unwind before `running` is back to zero
+        // (`Join`), so no worker holds the pointer past this call.
+        let erased: *const Job = unsafe {
+            std::mem::transmute::<*const (dyn Fn() + Sync + '_), *const Job>(std::ptr::from_ref(job))
+        };
         {
             let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let State::Idle { round } = *s else {

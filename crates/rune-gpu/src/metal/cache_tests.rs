@@ -132,6 +132,13 @@ fn threads_share_one_cache() {
     let shared = cache(&device, None);
     std::thread::scope(|s| {
         for _ in 0..4 { s.spawn(|| assert_eq!(run(&device, &queue, Some(&shared)).0, WANT.0)); }
+        for _ in 0..2 {
+            s.spawn(|| {
+                if let Some(snapshot) = shared.get_data() {
+                    assert!(snapshot.starts_with(b"RUNEMPC1"));
+                }
+            });
+        }
     });
     let data = shared.get_data().unwrap();
     let again = cache(&device, Some(&data));

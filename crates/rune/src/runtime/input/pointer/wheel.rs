@@ -180,12 +180,13 @@ impl RuntimeCore {
     /// [`Self::wheel`], with where its chain starts when the caller already found it.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn wheel_from(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
-        self.scroll_input_begins();
+        self.wheel_input_begins();
         let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
             if dy < 0.0 { self.rearm_stick_bottom_on_wheel_down(x, y, start); }
             return;
         };
         self.interrupt_scroll_coast(Some((id, false)));
+        let track_hand = self.tracks_hand_scroll_hover();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
         st.fold_slack();
         let before = st.offset;
@@ -194,6 +195,7 @@ impl RuntimeCore {
         let moved = st.offset != before;
         if moved {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
+            if track_hand { st.hand_moved(now); }
         }
         st.land(stick);
         self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
@@ -231,9 +233,15 @@ impl RuntimeCore {
         }
     }
 
-    /// A wheel, a notch, a hand glide or a fling lets go of the hover hold and scroll holds, and closes help.
+    /// A hand wheel, notch, trackpad pan or fling drops scroll holds and closes help while keeping
+    /// the hover hold so passing elements wait to enter.
     #[inline]
-    pub(in crate::runtime) fn scroll_input_begins(&mut self) { self.release_hover_hold(); self.drop_scroll_holds(); self.dismiss_help_on_scroll(); }
+    pub(in crate::runtime) fn wheel_input_begins(&mut self) { self.drop_scroll_holds(); self.dismiss_help_on_scroll(); }
+
+    /// A hand-driven glide (`Tx::scroll_to_with_hand`) lets go of the hover hold and scroll holds,
+    /// and closes help.
+    #[inline]
+    pub(in crate::runtime) fn scroll_input_begins(&mut self) { self.release_hover_hold(); self.wheel_input_begins(); }
 
     /// The vertical viewport a delta `dy` at (x, y) scrolls now, and whether it continues the run
     /// (`WheelLock::vertical_run`) rather than starting one (`Self::wheel_target`). None ends the
@@ -293,7 +301,7 @@ impl RuntimeCore {
         }
         let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
             if dy < 0.0 { self.rearm_stick_bottom_on_wheel_down(x, y, start); }
-            self.scroll_input_begins();
+            self.wheel_input_begins();
             return;
         };
         self.interrupt_scroll_coast(Some((id, false)));
@@ -301,7 +309,7 @@ impl RuntimeCore {
         let scale = f64::from(self.env.scale * self.zoom());
         let curve_cfg = self.scroll.wheel_curve();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
-            self.scroll_input_begins();
+            self.wheel_input_begins();
             return;
         };
         st.fold_slack();
@@ -314,19 +322,20 @@ impl RuntimeCore {
         let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| {
             self.snap_step_target(vi, false, base, raw_to, max, (-f64::from(dy)).signum(), dy != 0.0)
         });
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.scroll_input_begins(); return; };
+        let track_hand = self.tracks_hand_scroll_hover();
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.wheel_input_begins(); return; };
         let moved = curve.retarget_with(to, scale, curve_cfg);
         curve.aimed_at_end(to >= st.max);
         if moved {
             st.mode = st.mode.to_wheel(curve);
             st.moved();
+            if track_hand { st.hand_moved(now); }
         } else if easing {
             // Sent back to where it is (a flick back before the next frame): it stays put, as
             // Chromium's does, rather than finishing the ease the notch before started.
             st.land(stick);
         }
-        // Run after entering ScrollMode::Wheel so release_hover_hold sees layout_moving() == true.
-        self.scroll_input_begins();
+        self.wheel_input_begins();
         if moved {
             log_event!(self, "wheel-notch {dy:.1}");
             self.pointer.scroll_cancels_press(&self.tree, id);
@@ -340,7 +349,7 @@ impl RuntimeCore {
     /// Releases a scroll with `velocity` (points per second, positive moves content down);
     /// the runtime decays it (for platforms without OS momentum and headless scripts).
     pub fn fling(&mut self, x: f32, y: f32, velocity: f32) {
-        self.scroll_input_begins();
+        self.wheel_input_begins();
         let Some(id) = self.scroll_at(x, y) else { return };
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.fold_slack();
@@ -351,6 +360,10 @@ impl RuntimeCore {
             && let Some(st) = self.scroll.scrolls.get_mut(&id)
         {
             st.mode = st.mode.to_momentum(-velocity);
+        }
+        if velocity != 0.0 && self.tracks_hand_scroll_hover() {
+            let now = self.now_clock();
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.hand_moved(now); }
         }
         log_event!(self, "fling {velocity:.0}");
         if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }

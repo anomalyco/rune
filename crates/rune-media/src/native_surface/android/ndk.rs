@@ -164,7 +164,7 @@ impl OwnedAhb {
     pub(super) fn cache_key(&self, desc: AHardwareBufferDesc) -> AhbCacheKey {
         AhbCacheKey {
             buffer_id: self.buffer_id,
-            raw_ptr: self.ptr.as_ptr() as usize,
+            raw_ptr: self.ptr.as_ptr().addr(),
             width: desc.width,
             height: desc.height,
             ahb_format: desc.format,

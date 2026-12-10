@@ -56,7 +56,7 @@ impl CachedTexture {
         match (&self.key, source) {
             (TextureKey::Named(a), SharedSource::Named(b)) => a == b,
             (TextureKey::NtHandle(addr), SharedSource::NtHandle(h)) => {
-                *addr == Arc::as_ptr(h) as usize
+                *addr == Arc::as_ptr(h).addr()
                     && self.handle_live.as_ref().is_some_and(|w| {
                         w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(h))
                     })
@@ -204,7 +204,7 @@ impl Importer {
             ),
             SharedSource::NtHandle(handle) => (
                 self.open_handle(handle)?,
-                TextureKey::NtHandle(Arc::as_ptr(handle) as usize),
+                TextureKey::NtHandle(Arc::as_ptr(handle).addr()),
                 Some(Arc::downgrade(handle)),
                 "NT handle".to_owned(),
             ),

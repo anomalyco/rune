@@ -232,3 +232,360 @@ fn fold_limit_uses_old_nodes_index_when_node_index_shifted() {
     let actual = rt.core().fold_limit(target_id, shifted_hint, &mut finder2);
     assert_eq!(actual, expected, "fold_limit must look up old_nodes, not shifted new node_index");
 }
+
+struct ShadowFadeState {
+    shadows: Vec<crate::Shadow>,
+    reduced_motion: bool,
+    card_x: f32,
+}
+
+fn shadow_fade_view(s: &ShadowFadeState, cx: &mut Cx<ShadowFadeState>) -> El {
+    cx.reduced_motion(s.reduced_motion);
+    let mut card = el()
+        .key("card")
+        .absolute(s.card_x, 20.0)
+        .size(80.0, 40.0)
+        .fill(Color::WHITE.alpha(0.5));
+    for &sh in &s.shadows {
+        card = card.box_shadow(sh);
+    }
+    el().size(200.0, 120.0).child(card)
+}
+
+fn shadow_instances(rt: &Runtime<ShadowFadeState>, kind: f32) -> Vec<&Instance> {
+    rt.instances.iter().filter(|i| i.params[1] == kind).collect()
+}
+
+fn settle_shadow_rt(rt: &mut Runtime<ShadowFadeState>) -> usize {
+    let mut frames = 0;
+    while frames < 360 && rt.frame(1.0 / 120.0) {
+        frames += 1;
+    }
+    frames
+}
+
+#[test]
+fn adding_a_box_shadow_on_a_staying_element_fades_in_at_its_own_geometry() {
+    let target = crate::Shadow {
+        x: 3.0,
+        y: 4.0,
+        blur: 10.0,
+        spread: 0.0,
+        color: Color { r: 0.8, g: 0.2, b: 0.1, a: 0.5 },
+        inset: false,
+    };
+    let mut rt = Runtime::new(
+        ShadowFadeState { shadows: Vec::new(), reduced_motion: false, card_x: 20.0 },
+        shadow_fade_view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle_shadow_rt(&mut rt);
+    assert_eq!(rt.scene.store().track_len(), 0);
+    assert!(shadow_instances(&rt, KIND_SHADOW).is_empty());
+
+    rt.update(|s, _| s.shadows.push(target));
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+
+    let pose = rt.presented_pose("card").expect("card pose");
+    assert_eq!(pose.shadows().len(), 1);
+    let mid = pose.shadows()[0];
+    assert!(mid.color.a > 0.0 && mid.color.a < 0.5, "added shadow fades in: {mid:?}");
+    assert!(mid.color.r > mid.color.g && mid.color.g > mid.color.b, "keeps its own hue: {mid:?}");
+    assert_eq!((mid.x, mid.y, mid.blur, mid.spread, mid.inset), (3.0, 4.0, 10.0, 0.0, false));
+
+    let insts_f2 = shadow_instances(&rt, KIND_SHADOW);
+    assert_eq!(insts_f2.len(), 1);
+    let alpha_f2 = insts_f2[0].fill[3];
+    assert!(alpha_f2 > 0.0 && alpha_f2 < 0.5, "emitted shadow alpha fades: {alpha_f2}");
+    assert!((insts_f2[0].params[2] - 5.0).abs() < 1e-4, "blur stays at target (half-blur = 5.0)");
+
+    // Paint keep must not serve a stale cached shadow instance on subsequent fade frames.
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    let alpha_f4 = shadow_instances(&rt, KIND_SHADOW)[0].fill[3];
+    assert!(alpha_f4 > alpha_f2, "emitted alpha advances across frames: {alpha_f2} -> {alpha_f4}");
+
+    let frames = settle_shadow_rt(&mut rt);
+    assert!(frames < 360, "fade-in must settle");
+    assert!(!rt.animating);
+    assert!(!rt.frame(1.0 / 120.0), "settled shadow produces zero idle wakes");
+    let end = rt.presented_pose("card").unwrap().shadows()[0];
+    assert!((end.color.a - 0.5).abs() < 1e-3, "rests at target alpha: {end:?}");
+}
+
+#[test]
+fn initial_mount_instant_tx_and_reduced_motion_land_shadow_add_and_remove_at_once() {
+    let sh = crate::Shadow {
+        x: 3.0,
+        y: 4.0,
+        blur: 10.0,
+        spread: 0.0,
+        color: Color::BLACK.alpha(0.5),
+        inset: false,
+    };
+
+    // 1. Initial mount: lands immediately with zero motion tracks.
+    let mut mounted = Runtime::new(
+        ShadowFadeState { shadows: vec![sh], reduced_motion: false, card_x: 20.0 },
+        shadow_fade_view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    mounted.frame(0.0);
+    assert_eq!(mounted.scene.store().track_len(), 0);
+    assert!((mounted.presented_pose("card").unwrap().shadows()[0].color.a - 0.5).abs() < 1e-5);
+    assert_eq!(shadow_instances(&mounted, KIND_SHADOW).len(), 1);
+
+    // 2. Instant transaction: both add and remove land on the commit frame with zero tracks.
+    let mut rt = Runtime::new(
+        ShadowFadeState { shadows: Vec::new(), reduced_motion: false, card_x: 20.0 },
+        shadow_fade_view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle_shadow_rt(&mut rt);
+    rt.update(|s, tx| {
+        s.shadows.push(sh);
+        tx.instant();
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.scene.store().track_len(), 0);
+    assert!((rt.presented_pose("card").unwrap().shadows()[0].color.a - 0.5).abs() < 1e-5);
+    rt.update(|s, tx| {
+        s.shadows.clear();
+        tx.instant();
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.scene.store().track_len(), 0);
+    assert!(rt.motion.retreating_shadows.is_empty());
+    assert!(rt.presented_pose("card").unwrap().shadows().is_empty());
+    assert!(shadow_instances(&rt, KIND_SHADOW).is_empty());
+
+    // 3. Reduced motion: both add and remove land immediately with zero tracks.
+    let mut rm = Runtime::new(
+        ShadowFadeState { shadows: Vec::new(), reduced_motion: true, card_x: 20.0 },
+        shadow_fade_view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rm.frame(0.0);
+    settle_shadow_rt(&mut rm);
+    rm.update(|s, _| s.shadows.push(sh));
+    rm.frame(1.0 / 120.0);
+    assert_eq!(rm.scene.store().track_len(), 0);
+    assert!((rm.presented_pose("card").unwrap().shadows()[0].color.a - 0.5).abs() < 1e-5);
+    rm.update(|s, _| s.shadows.clear());
+    rm.frame(1.0 / 120.0);
+    assert_eq!(rm.scene.store().track_len(), 0);
+    assert!(rm.motion.retreating_shadows.is_empty());
+    assert!(shadow_instances(&rm, KIND_SHADOW).is_empty());
+
+    // 4. Color spring disabled (`Spring::NONE`): lands immediately with zero tracks.
+    rt.update(|s, tx| {
+        s.shadows.push(sh);
+        tx.color_motion(Spring::NONE);
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.scene.store().track_len(), 0);
+    assert!((rt.presented_pose("card").unwrap().shadows()[0].color.a - 0.5).abs() < 1e-5);
+    rt.update(|s, tx| {
+        s.shadows.clear();
+        tx.color_motion(Spring::NONE);
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.scene.store().track_len(), 0);
+    assert!(rt.motion.retreating_shadows.is_empty());
+    assert!(shadow_instances(&rt, KIND_SHADOW).is_empty());
+}
+
+#[test]
+fn removing_a_box_shadow_fades_out_emits_instances_and_prunes_cleanly() {
+    let sh = crate::Shadow {
+        x: 3.0,
+        y: 4.0,
+        blur: 10.0,
+        spread: 0.0,
+        color: Color { r: 0.2, g: 0.4, b: 0.9, a: 0.5 },
+        inset: false,
+    };
+    let mut rt = Runtime::new(
+        ShadowFadeState { shadows: vec![sh], reduced_motion: false, card_x: 20.0 },
+        shadow_fade_view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle_shadow_rt(&mut rt);
+
+    rt.update(|s, _| s.shadows.clear());
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.animating, "removing a shadow animates fade-out");
+
+    let pose = rt.presented_pose("card").expect("card pose");
+    assert_eq!(pose.shadows().len(), 1);
+    let mid = pose.shadows()[0];
+    assert!(mid.color.a > 0.0 && mid.color.a < 0.5, "removed shadow fades out: {mid:?}");
+    assert_eq!((mid.x, mid.y, mid.blur, mid.spread, mid.inset), (3.0, 4.0, 10.0, 0.0, false));
+
+    let insts_f2 = shadow_instances(&rt, KIND_SHADOW);
+    assert_eq!(insts_f2.len(), 1, "retreating shadow still emits its GPU instance");
+    let alpha_f2 = insts_f2[0].fill[3];
+    assert!(alpha_f2 > 0.0 && alpha_f2 < 0.5);
+
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    let alpha_f4 = shadow_instances(&rt, KIND_SHADOW)[0].fill[3];
+    assert!(alpha_f4 < alpha_f2, "retreating shadow alpha decreases across frames: {alpha_f2} -> {alpha_f4}");
+
+    let frames = settle_shadow_rt(&mut rt);
+    assert!(frames < 360, "fade-out must settle");
+    assert!(!rt.animating);
+    assert!(!rt.frame(1.0 / 120.0), "settled fade-out produces zero idle wakes");
+    assert_eq!(rt.scene.store().active_len(), 0);
+    assert_eq!(rt.scene.store().track_len(), 0, "removed shadow tracks prune completely");
+    assert!(rt.motion.retreating_shadows.is_empty(), "retreating shadow table prunes completely");
+    assert!(rt.presented_pose("card").unwrap().shadows().is_empty());
+    assert!(shadow_instances(&rt, KIND_SHADOW).is_empty(), "settled removal emits zero shadow instances");
+}
+
+#[test]
+fn mid_fade_shadow_reversal_continues_without_stepping() {
+    let sh = crate::Shadow {
+        x: 3.0,
+        y: 4.0,
+        blur: 10.0,
+        spread: 0.0,
+        color: Color { r: 0.9, g: 0.1, b: 0.2, a: 0.5 },
+        inset: false,
+    };
+    let mut rt = Runtime::new(
+        ShadowFadeState { shadows: Vec::new(), reduced_motion: false, card_x: 20.0 },
+        shadow_fade_view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle_shadow_rt(&mut rt);
+
+    // Add -> advance mid-fade-in -> remove.
+    rt.update(|s, _| s.shadows.push(sh));
+    for _ in 0..6 {
+        rt.frame(1.0 / 120.0);
+    }
+    let alpha_before_remove = rt.presented_pose("card").unwrap().shadows()[0].color.a;
+    assert!(alpha_before_remove > 0.02 && alpha_before_remove < 0.48, "mid fade-in: {alpha_before_remove}");
+
+    rt.update(|s, _| s.shadows.clear());
+    rt.frame(1.0 / 120.0);
+    let alpha_after_remove = rt.presented_pose("card").unwrap().shadows()[0].color.a;
+    assert!(
+        alpha_after_remove > 0.0 && (alpha_after_remove - alpha_before_remove).abs() < 0.12,
+        "remove mid-fade-in continues without stepping: {alpha_before_remove} -> {alpha_after_remove}",
+    );
+
+    // Advance mid-fade-out -> re-add.
+    for _ in 0..10 {
+        rt.frame(1.0 / 120.0);
+    }
+    let alpha_before_readd = rt.presented_pose("card").unwrap().shadows()[0].color.a;
+    assert!(alpha_before_readd > 0.0 && alpha_before_readd < 0.48, "mid fade-out: {alpha_before_readd}");
+
+    rt.update(|s, _| s.shadows.push(sh));
+    rt.frame(1.0 / 120.0);
+    assert!(rt.motion.retreating_shadows.is_empty(), "re-added slot leaves retreating table");
+    let alpha_after_readd = rt.presented_pose("card").unwrap().shadows()[0].color.a;
+    assert!(
+        (alpha_after_readd - alpha_before_readd).abs() < 0.12,
+        "re-add mid-fade-out continues without blinking to 0: {alpha_before_readd} -> {alpha_after_readd}",
+    );
+
+    settle_shadow_rt(&mut rt);
+    assert!((rt.presented_pose("card").unwrap().shadows()[0].color.a - 0.5).abs() < 1e-3);
+}
+
+#[test]
+fn inset_shadow_fade_swap_and_retreating_cull_bounds() {
+    let inset_sh = crate::Shadow {
+        x: 0.0,
+        y: 2.0,
+        blur: 8.0,
+        spread: 0.0,
+        color: Color::BLACK.alpha(0.5),
+        inset: true,
+    };
+    let outer_sh = crate::Shadow {
+        x: 0.0,
+        y: 0.0,
+        blur: 20.0,
+        spread: 10.0,
+        color: Color::BLACK.alpha(0.5),
+        inset: false,
+    };
+
+    // Inset shadow fades in, fades out, and prunes cleanly; outer <-> inset swap lands at once.
+    let mut rt = Runtime::new(
+        ShadowFadeState { shadows: Vec::new(), reduced_motion: false, card_x: 20.0 },
+        shadow_fade_view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle_shadow_rt(&mut rt);
+
+    rt.update(|s, _| s.shadows.push(inset_sh));
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    let inset_f2 = shadow_instances(&rt, KIND_INSET);
+    assert_eq!(inset_f2.len(), 1);
+    assert!(inset_f2[0].fill[3] > 0.0 && inset_f2[0].fill[3] < 0.5);
+    settle_shadow_rt(&mut rt);
+
+    rt.update(|s, _| s.shadows.clear());
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    let inset_out = shadow_instances(&rt, KIND_INSET);
+    assert_eq!(inset_out.len(), 1, "retreating inset shadow keeps painting");
+    assert!(inset_out[0].fill[3] > 0.0 && inset_out[0].fill[3] < 0.5);
+    settle_shadow_rt(&mut rt);
+    assert!(shadow_instances(&rt, KIND_INSET).is_empty());
+    assert!(rt.motion.retreating_shadows.is_empty());
+    assert_eq!(rt.scene.store().track_len(), 0);
+
+    // Swapping outer -> inset lands at full alpha immediately.
+    rt.update(|s, tx| {
+        s.shadows = vec![outer_sh];
+        tx.instant();
+    });
+    rt.frame(1.0 / 120.0);
+    rt.update(|s, _| s.shadows = vec![inset_sh]);
+    rt.frame(1.0 / 120.0);
+    let swapped = rt.presented_pose("card").unwrap().shadows()[0];
+    assert!(swapped.inset && (swapped.color.a - 0.5).abs() < 1e-4, "outer->inset swap lands: {swapped:?}");
+
+    // Off-screen box whose retreating outer shadow reaches into the viewport must NOT cull.
+    let mut cull_rt = Runtime::new(
+        ShadowFadeState { shadows: vec![outer_sh], reduced_motion: false, card_x: -90.0 },
+        shadow_fade_view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    cull_rt.frame(0.0);
+    settle_shadow_rt(&mut cull_rt);
+    assert_eq!(shadow_instances(&cull_rt, KIND_SHADOW).len(), 1, "authored outer shadow bleeds into viewport");
+    cull_rt.update(|s, _| s.shadows.clear());
+    cull_rt.frame(1.0 / 120.0);
+    cull_rt.frame(1.0 / 120.0);
+    assert_eq!(
+        shadow_instances(&cull_rt, KIND_SHADOW).len(),
+        1,
+        "retreating outer shadow must keep cull margin so it paints until settled",
+    );
+    settle_shadow_rt(&mut cull_rt);
+    assert!(shadow_instances(&cull_rt, KIND_SHADOW).is_empty());
+    assert!(cull_rt.motion.retreating_shadows.is_empty());
+}

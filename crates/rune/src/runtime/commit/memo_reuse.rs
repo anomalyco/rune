@@ -207,6 +207,7 @@ impl CommitState {
             && (!span_has_matched_or_loop || new_n.cold.get().is_none_or(|c| c.matched.is_none() && c.looping.is_none()))
             && (!has_live_rows || !live_rows.contains_key(&new_n.id))
             && (!has_flights || !motion.flying.iter().any(|f| f.0 == new_n.id))
+            && !motion.has_retreating_shadows(new_n.id)
             && (!has_aspect_snap || !tree.aspect_snap.contains(&new_n.id))
             && (!span_has_reveal_text || new_n.text().is_none_or(|t| t.reveal < 0.0 || motion.reveal_caught_up(new_n.id, t.display_str(new_n.input.as_deref()).len())))
     }

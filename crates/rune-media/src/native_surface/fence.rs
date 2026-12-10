@@ -314,7 +314,7 @@ impl WinFence {
     pub(crate) fn handle(handle: std::os::windows::io::OwnedHandle, value: u64) -> Result<Self, String> {
         use std::os::windows::io::AsRawHandle;
         let raw = handle.as_raw_handle();
-        if raw.is_null() || raw == (-1_isize) as *mut std::ffi::c_void {
+        if raw.is_null() || raw.addr() == (-1_isize) as usize {
             return Err("invalid D3D12 shared fence handle".into());
         }
         Ok(Self::from_arc_handle(Arc::new(handle), value))
@@ -452,7 +452,7 @@ impl ProducerFence {
         value: u64,
     ) -> Result<Self, String> {
         use std::os::windows::io::FromRawHandle;
-        if handle.is_null() || handle == (-1_isize) as *mut std::ffi::c_void {
+        if handle.is_null() || handle.addr() == (-1_isize) as usize {
             return Err("invalid D3D12 shared fence handle".into());
         }
         // SAFETY: caller transfers unique ownership of a valid non-null, non-invalid Win32 handle.

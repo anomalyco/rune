@@ -297,7 +297,7 @@ impl paint_state::PaintState {
             if m.vis_flags.cache() || m.vis_flags.no_pixel_snap() || m.vis.effect.is_some()
                 || m.vis.backdrop_blur > 0.0 || m.material.is_some() || m.native_view.is_some() || m.vis.surface.is_some()
                 || m.vis.web_image.is_some() || m.vis.pixels.is_some() || m.vis.pixels_wrap.is_some()
-                || m.vis.icon.is_some() || !m.vis.shadows.is_empty()
+                || m.vis.icon.is_some() || !m.vis.shadows.is_empty() || motion.has_retreating_shadows(m.id)
                 || m.vis.outline.is_some() || m.vis.has_shape() || m.vis.grid.is_some()
                 || !m.vis.cutouts.is_empty() || m.vis.clip_radius.is_some() || m.vis.clip_corners.is_some()
                 || m.vis.layer_opacity != 1.0 || m.vis.group_opacity.is_some() || m.group_fade() || m.collapsing()

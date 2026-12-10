@@ -44,6 +44,7 @@ struct Fake<'a> {
     released: RefCell<Vec<(usize, usize)>>,
     fail_live: Cell<bool>,
     panic_in_capture: Cell<bool>,
+    panic_in_zeroed: Cell<bool>,
 }
 
 impl<'a> Fake<'a> {
@@ -55,6 +56,7 @@ impl<'a> Fake<'a> {
             released: RefCell::default(),
             fail_live: Cell::new(false),
             panic_in_capture: Cell::new(false),
+            panic_in_zeroed: Cell::new(false),
         }
     }
 
@@ -85,6 +87,7 @@ impl Host for Fake<'_> {
 
     fn zeroed(&self, size: usize) -> *mut u8 {
         self.call("zeroed");
+        assert!(!self.panic_in_zeroed.get(), "zeroed failed while locked");
         if self.fail_live.get() && size == LIVE * size_of::<Live>() {
             return std::ptr::null_mut();
         }
@@ -118,10 +121,10 @@ impl Drop for Fake<'_> {
 
 /// The live samples, as (block, weight, its site's live bytes).
 fn live(s: &Sampler) -> Vec<(usize, usize, i64)> {
-    s.lock();
-    // SAFETY: under the lock.
+    let mut out = Vec::with_capacity(16);
+    let _guard = s.lock();
+    // SAFETY: `_guard` holds the lock.
     let t = unsafe { &*s.tables.get() };
-    let mut out = Vec::new();
     for j in 0..if t.live.is_null() { 0 } else { LIVE } {
         // SAFETY: `j < LIVE` in a made table.
         let l = unsafe { *t.live.add(j) };
@@ -130,7 +133,6 @@ fn live(s: &Sampler) -> Vec<(usize, usize, i64)> {
             out.push((l.ptr, l.weight, unsafe { (*t.sites.add(l.site as usize)).live_bytes }));
         }
     }
-    s.unlock();
     out
 }
 
@@ -189,6 +191,40 @@ fn the_mark_clears_when_sampling_unwinds() {
     host.panic_in_capture.set(false);
     S.allocated(&host, OUTER, INTERVAL);
     assert_eq!(live(&S), [(OUTER, INTERVAL, INTERVAL as i64)]);
+}
+
+#[test]
+fn sampler_guard_releases_spinlock_on_unwind_and_recovers() {
+    static S: Sampler = Sampler::new();
+    assert!(catch_unwind(|| {
+        let _guard = S.lock();
+        assert!(S.lock.load(Relaxed));
+        panic!("unwind under SamplerGuard");
+    })
+    .is_err());
+    assert!(!S.lock.load(Relaxed), "SamplerGuard must unlock on unwind");
+
+    let host = Fake::new(&S);
+    host.panic_in_zeroed.set(true);
+    assert!(catch_unwind(AssertUnwindSafe(|| S.allocated(&host, OUTER, INTERVAL))).is_err());
+    assert!(!S.lock.load(Relaxed), "unwind inside locked record() must release spinlock");
+    assert!(!inside(), "unwind inside allocated() must clear thread-local Inside mark");
+
+    host.panic_in_zeroed.set(false);
+    S.allocated(&host, OUTER, INTERVAL);
+    assert_eq!(live(&S), [(OUTER, INTERVAL, INTERVAL as i64)]);
+    let sites = collect_live_sites(&S);
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].live_bytes, INTERVAL as i64);
+
+    S.freed(OUTER);
+    assert!(collect_live_sites(&S).is_empty(), "freed site with 0 live_bytes is omitted");
+    assert_eq!(align_of::<AlignedFilter>(), 64);
+    let filter_off = std::mem::offset_of!(Sampler, filter);
+    let lock_off = std::mem::offset_of!(Sampler, lock);
+    assert_eq!(filter_off % 64, 0);
+    assert_ne!(lock_off / 64, filter_off / 64);
+    assert!(lock_off >= filter_off + size_of::<AlignedFilter>() || lock_off + 64 <= filter_off);
 }
 
 #[test]

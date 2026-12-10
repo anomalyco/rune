@@ -133,3 +133,21 @@ fn a_due_from_an_earlier_arm_changes_nothing() {
     assert!(nudge.hold_at(now), "the newer arm still holds");
     assert_eq!(nudge.state, Hold::Held { attempt: second, due });
 }
+
+#[test]
+fn arm_for_holds_for_custom_duration_and_clear_drops_it() {
+    let mut nudge = Nudge::default();
+    let start = 2.0;
+    assert_eq!(nudge.arm_for(start, HAND_HOLD), Effects::one(Effect::WakeAt(start + HAND_HOLD)));
+    assert!(nudge.hold_at(start));
+    assert_eq!(nudge.due(), Some(start + HAND_HOLD));
+    nudge.tick(start + HAND_HOLD * 0.5);
+    assert!(nudge.hold_at(start + HAND_HOLD * 0.5));
+    nudge.tick(start + HAND_HOLD);
+    assert!(!nudge.hold_at(start + HAND_HOLD));
+    assert_eq!(nudge.due(), None);
+    assert_eq!(nudge.arm_for(start + 1.0, HAND_HOLD), Effects::one(Effect::WakeAt(start + 1.0 + HAND_HOLD)));
+    nudge.clear();
+    assert!(!nudge.hold_at(start + 1.0));
+    assert_eq!(nudge.due(), None);
+}

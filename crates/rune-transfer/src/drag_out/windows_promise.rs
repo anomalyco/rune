@@ -140,13 +140,19 @@ struct PromiseDataObject {
 
 impl PromiseDataObject {
     fn ensure_staging_dir(&self) -> std::io::Result<PathBuf> {
-        let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dir) = guard.as_ref() {
+        if let Some(dir) = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(dir.clone());
         }
-        let dir = create_staging_dir()?;
-        *guard = Some(dir.clone());
-        Ok(dir)
+        let fresh = create_staging_dir()?;
+        let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            let winner = existing.clone();
+            drop(guard);
+            std::fs::remove_dir_all(&fresh).ok();
+            return Ok(winner);
+        }
+        *guard = Some(fresh.clone());
+        Ok(fresh)
     }
 
     fn materialize_index(&self, idx: usize) -> std::io::Result<PathBuf> {
@@ -160,18 +166,22 @@ impl PromiseDataObject {
     }
 
     fn cleanup_staging(&self) {
-        let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dir) = guard.as_ref()
-            && std::fs::remove_dir_all(dir).is_ok()
-        {
-            *guard = None;
+        let dir = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(dir) = dir else { return };
+        if std::fs::remove_dir_all(&dir).is_err() && dir.exists() {
+            let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(dir);
+            }
         }
     }
 }
 
 impl Drop for PromiseDataObject {
     fn drop(&mut self) {
-        self.cleanup_staging();
+        if let Some(dir) = self.staging_dir.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 }
 
@@ -560,9 +570,12 @@ mod tests {
     fn promised_data_object_streams_contents_once_and_reports_errors_and_async_state() {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_c = Arc::clone(&calls);
-        let ok = PromisedFile::bytes("hello.txt", move || {
+        let staged_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let path_sink = Arc::clone(&staged_path);
+        let ok = PromisedFile::new("hello.txt", move |dest| {
             calls_c.fetch_add(1, Ordering::SeqCst);
-            Ok(b"hello windows".to_vec())
+            *path_sink.lock().unwrap() = Some(dest.to_path_buf());
+            std::fs::write(dest, b"hello windows")
         });
         let err_count = Arc::new(AtomicUsize::new(0));
         let err_count_c = Arc::clone(&err_count);
@@ -597,11 +610,11 @@ mod tests {
             assert_eq!(read_stream(stream), b"hello windows");
             ReleaseStgMedium(&mut stg);
 
-            // Second GetData reuses the staged file without re-running the writer.
+            // Second GetData reuses the staged file without re-running the writer; keep stg2 open
+            // across EndOperation below to verify sharing-violation retry on Drop.
             let mut stg2 = data.GetData(&q0).expect("GetData lindex 0 repeat");
             let stream2 = stg2.u.pstm.as_ref().expect("IStream repeat");
             assert_eq!(read_stream(stream2), b"hello windows");
-            ReleaseStgMedium(&mut stg2);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
 
             // Failing item returns E_FAIL and invokes on_error once.
@@ -627,8 +640,15 @@ mod tests {
             };
             assert_eq!(err_oob.code(), DV_E_LINDEX);
 
+            // EndOperation runs while stg2 still holds SHCreateStreamOnFileEx open without
+            // FILE_SHARE_DELETE; Drop must retry after ReleaseStgMedium and remove the directory.
             async_cap.EndOperation(S_OK, None, 0).expect("EndOperation");
             assert!(!async_cap.InOperation().expect("InOperation after end").as_bool());
+            ReleaseStgMedium(&mut stg2);
+            drop(async_cap);
+            drop(data);
         }
+        let file = staged_path.lock().unwrap().clone().expect("writer recorded staged file");
+        assert!(!file.parent().expect("staging dir").exists(), "Drop must remove staging directory");
     }
 }

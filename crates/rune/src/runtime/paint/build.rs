@@ -190,7 +190,7 @@ impl RuntimeCore {
                 || additive_parent || (paint_own > 0.001 && (paint_own < 1.0 || cycle_iso)
                     && (next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
                         || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
-                        || (n.vis.layer_opacity < 1.0 && own_paints(n) >= 2))));
+                        || (n.vis.layer_opacity < 1.0 && own_paints(n) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id)) >= 2))));
             let (mut clip, mut fade) = (pinh.paint_clip, pcold.paint_fade);
             let mut fade_origin = pcold.paint_fade_origin;
             let mut rounded = pcold.rounded;
@@ -280,18 +280,7 @@ impl RuntimeCore {
             let blur = pcold.blur + p.blur * sc;
             // An effect slot's, text stroke/shadow/line-fill's or outer box-shadow's bleed can reach into view.
             let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
-            let shadow_margin = if n.vis.shadows.is_empty() {
-                0.0
-            } else {
-                n.vis.shadows.iter().enumerate().fold(0.0f32, |acc, (k, sh)| {
-                    if sh.inset {
-                        acc
-                    } else {
-                        let at = self.shadow_at(n.id, k, sh);
-                        acc.max((at.x.abs() + at.y.abs() + at.spread.max(0.0) + at.blur * 1.5) * sc * s)
-                    }
-                })
-            };
+            let shadow_margin = self.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, sc * s);
             let mb_margin = if self.reduced_motion { 0.0 } else {
                 let base = n.vis.cold.get().and_then(|c| c.motion_blur.as_deref()).map_or(0.0, |m| m.max_radius());
                 let live_cap = if base == 0.0 && n.cold.get().is_some_and(|c| c.live.iter().any(|b| matches!(b.property, crate::live::Property::MotionBlur | crate::live::Property::MotionBlurAffine))) { crate::el::motion::MotionBlur::NONE.max_radius() } else { base };
@@ -539,7 +528,7 @@ impl RuntimeCore {
                 compose_turn(&mut self.paint.turn_scratch, pinh.turn, own_turn, ([r[0], r[1], w, h], outer_clip))
             };
             let direct_turn = match own_turn {
-                Some(crate::render::LayerTransform::Rotate { angle, pivot }) => {
+                Some(crate::render::LayerTransform::Rotate { angle, pivot }) if !self.motion.has_retreating_shadows(n.id) => {
                     can_direct_rotate_leaf(&self.tree.nodes, i, next, &p, rounded, self.paint.row_mask[i], hairline_alpha,
                         &self.scene, &self.tree.node_index, default_ring == Some(i) || self.forced_default_ring(i))
                         .map(|kind| (angle, pivot, kind))

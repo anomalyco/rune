@@ -1,5 +1,6 @@
 //! Painter-stream instances for an element's outer shadows (`El::box_shadow`).
 use super::*;
+use crate::runtime::tracks as motion_tracks;
 
 /// The box casting the shadows and how they paint, in device pixels.
 pub(in crate::runtime) struct Caster {
@@ -75,6 +76,98 @@ pub(in crate::runtime) fn push_shadow(out: &mut Vec<Instance>, sh: &crate::el::S
         bands::push_shadow_rel(out, inst, caster_rel, cast.shape);
     } else {
         out.push(inst);
+    }
+}
+
+/// Emits outer box-shadows (authored, retreating, and active sticky) for node `n`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::paint) fn push_node_outer_shadows(
+    out: &mut Vec<Instance>,
+    scene: &Scene,
+    motion: &motion_tracks::MotionState,
+    reduced_motion: bool,
+    n: &Node,
+    stuck_shadows: (f32, &[crate::el::Shadow]),
+    focus_flat: bool,
+    cast: &Caster,
+) {
+    let n_own = n.vis.shadows.len();
+    for (k, sh) in n.vis.shadows.iter().chain(stuck_shadows.1).enumerate() {
+        let mut c = if k >= n_own {
+            sh.color.alpha(sh.color.a * stuck_shadows.0)
+        } else if k < P_SHADOWS.len() {
+            motion_tracks::scene_color(scene, n.id, P_SHADOWS[k], sh.color)
+        } else {
+            sh.color
+        };
+        if k < n_own {
+            let la = motion_tracks::shadow_loop_alpha_in(scene, motion, reduced_motion, n.id, k);
+            if la != 1.0 { c = c.alpha(c.a * la); }
+        }
+        if c.a <= 0.0 || sh.inset || (focus_flat && k < n_own) {
+            continue;
+        }
+        let sh = if k < n_own { motion_tracks::shadow_at_in(scene, motion, reduced_motion, n.id, k, sh) } else { *sh };
+        push_shadow(out, &sh, c, cast);
+    }
+    if !focus_flat {
+        for &(slot, sh) in motion.retreating_shadows_of(n.id) {
+            if sh.inset { continue; }
+            let c = motion_tracks::scene_color(scene, n.id, P_SHADOWS[slot as usize], sh.color);
+            if c.a > 0.0 {
+                push_shadow(out, &sh, c, cast);
+            }
+        }
+    }
+}
+
+/// Emits inset box-shadows (authored, retreating, and active sticky) for node `n`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::paint) fn push_node_inset_shadows(
+    out: &mut Vec<Instance>,
+    scene: &Scene,
+    motion: &motion_tracks::MotionState,
+    reduced_motion: bool,
+    n: &Node,
+    stuck_shadows: (f32, &[crate::el::Shadow]),
+    focus_flat: bool,
+    inner: ([f32; 4], [f32; 4]),
+    o: f32,
+    srgb: bool,
+    k_px: f32,
+    clip: [f32; 4],
+    fade: [f32; 4],
+) {
+    let n_own = n.vis.shadows.len();
+    for (k, sh) in n.vis.shadows.iter().chain(stuck_shadows.1).enumerate() {
+        if !sh.inset || (focus_flat && k < n_own) {
+            continue;
+        }
+        let mut c = if k >= n_own {
+            sh.color.alpha(sh.color.a * stuck_shadows.0)
+        } else if k < P_SHADOWS.len() {
+            motion_tracks::scene_color(scene, n.id, P_SHADOWS[k], sh.color)
+        } else {
+            sh.color
+        };
+        if k < n_own {
+            let la = motion_tracks::shadow_loop_alpha_in(scene, motion, reduced_motion, n.id, k);
+            if la != 1.0 { c = c.alpha(c.a * la); }
+        }
+        if c.a <= 0.0 {
+            continue;
+        }
+        let sh = if k < n_own { motion_tracks::shadow_at_in(scene, motion, reduced_motion, n.id, k, sh) } else { *sh };
+        out.push(border_paint::inset_shadow(&sh, premul(c, o, srgb), inner, k_px, clip, fade));
+    }
+    if !focus_flat {
+        for &(slot, sh) in motion.retreating_shadows_of(n.id) {
+            if !sh.inset { continue; }
+            let c = motion_tracks::scene_color(scene, n.id, P_SHADOWS[slot as usize], sh.color);
+            if c.a > 0.0 {
+                out.push(border_paint::inset_shadow(&sh, premul(c, o, srgb), inner, k_px, clip, fade));
+            }
+        }
     }
 }
 

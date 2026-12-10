@@ -124,7 +124,7 @@ impl RuntimeCore {
             } else {
                 (paint_tracks::replace_color(self.color(n.id, P_FILL, n.vis.fill), fill_tracks.0, fill_tracks.1, fill_tracks.2), None, None)
             };
-        let has_shadows = !n.vis.shadows.is_empty() || (n.vis.shadow_outside && !stuck_shadows.1.is_empty());
+        let has_shadows = !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id) || (n.vis.shadow_outside && !stuck_shadows.1.is_empty());
         let casts = has_shadows && native_material.is_none() && wayland_blur_hole.is_none() && windows_blur_hole.is_none() && blur_hole.is_none() && (n.material.is_none() || n.vis.shadow_outside);
         let fill_a = if casts { resolved_fill.a } else { 0.0 };
         let solid = casts && fill_a >= 1.0;
@@ -140,19 +140,7 @@ impl RuntimeCore {
             rect: [r[0], r[1], w, h], radii, shape: if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii },
             k_px, opacity: o, srgb, clip, fade, hole: native_material.or(wayland_blur_hole).or(windows_blur_hole).or(blur_hole).or(dim_hole), opaque,
         };
-        for (k, sh) in n.vis.shadows.iter().chain(stuck_shadows.1).enumerate() {
-            let mut c = if k >= n.vis.shadows.len() { sh.color.alpha(sh.color.a * stuck_shadows.0) }
-                else if k < P_SHADOWS.len() { self.color(n.id, P_SHADOWS[k], sh.color) } else { sh.color };
-            if k < n.vis.shadows.len() {
-                let la = self.shadow_loop_alpha(n.id, k);
-                if la != 1.0 { c = c.alpha(c.a * la); }
-            }
-            if c.a <= 0.0 || sh.inset || (focus_flat && k < n.vis.shadows.len()) {
-                continue;
-            }
-            let sh = &if k < n.vis.shadows.len() { self.shadow_at(n.id, k, sh) } else { *sh };
-            shadow_paint::push_shadow(&mut self.instances, sh, c, &cast);
-        }
+        shadow_paint::push_node_outer_shadows(&mut self.instances, &self.scene, &self.motion, self.reduced_motion, n, stuck_shadows, focus_flat, &cast);
         // Shadows keep circular corners; the element's own shapes take the sign, and
         // negative radii draw continuous corners (shader.wgsl `sd_rounded`).
         let radii = if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii };
@@ -232,7 +220,7 @@ impl RuntimeCore {
             clip,
             fade: crate::render::pack_fade(fade, clip, clip),
         };
-        let apart = has_area && bw > 0.0 && border_a > 0.0005 && n.vis.shadows.iter().chain(stuck_shadows.1).any(|sh| sh.inset);
+        let apart = has_area && bw > 0.0 && border_a > 0.0005 && (n.vis.shadows.iter().chain(stuck_shadows.1).any(|sh| sh.inset) || self.motion.retreating_shadows_of(n.id).iter().any(|(_, sh)| sh.inset));
         // Dimmed, an opaque fill and its gradient draw as one opaque gradient, so they fade
         // together as a layer at that opacity would (CSS `opacity`), not one through the other.
         let flat = layered && o < 1.0 && base[3] >= 1.0 && n.vis.gradient.is_some();
@@ -403,7 +391,7 @@ impl RuntimeCore {
                     && !n.vis.has_shape() && n.vis.pixels.is_none() && n.vis.web_image.is_none() && n.vis.effect.is_none()
                     && n.vis.backdrop_blur == 0.0 && n.material.is_none() && n.native_view.is_none()
                     && n.vis.cold.get().is_none_or(|c| c.shader.is_none() && c.mask.is_none() && c.motion_blur.is_none()) && !n.vis_flags.cache()
-                    && n.vis.shadows.is_empty() && n.handlers.get().is_none() && n.focus.get().is_none()
+                    && n.vis.shadows.is_empty() && !self.motion.has_retreating_shadows(n.id) && n.handlers.get().is_none() && n.focus.get().is_none()
                     && !n.vis_flags.hit() && !turned && cover.is_none() && n.help.is_none()
                     && n.sticky.is_none() && n.scroll.is_none()
                     && let Some((min_stop, _)) = paint_keep::cycle::valid_stops(curve)
@@ -421,22 +409,7 @@ impl RuntimeCore {
         // Inset shadows draw inside the border (CSS's padding box), under it.
         let (inner, inner_radii) = border_paint::inset_box([r[0], r[1], w, h], radii, padding);
         if inner[2] > 0.0 && inner[3] > 0.0 {
-            for (k, sh) in n.vis.shadows.iter().chain(stuck_shadows.1).enumerate() {
-                if !sh.inset || (focus_flat && k < n.vis.shadows.len()) {
-                    continue;
-                }
-                let mut c = if k >= n.vis.shadows.len() { sh.color.alpha(sh.color.a * stuck_shadows.0) }
-                    else if k < P_SHADOWS.len() { self.color(n.id, P_SHADOWS[k], sh.color) } else { sh.color };
-                if k < n.vis.shadows.len() {
-                    let la = self.shadow_loop_alpha(n.id, k);
-                    if la != 1.0 { c = c.alpha(c.a * la); }
-                }
-                if c.a <= 0.0 {
-                    continue;
-                }
-                let sh = &if k < n.vis.shadows.len() { self.shadow_at(n.id, k, sh) } else { *sh };
-                self.instances.push(border_paint::inset_shadow(sh, premul(c, o, srgb), (inner, inner_radii), k_px, clip, fade));
-            }
+            shadow_paint::push_node_inset_shadows(&mut self.instances, &self.scene, &self.motion, self.reduced_motion, n, stuck_shadows, focus_flat, (inner, inner_radii), o, srgb, k_px, clip, fade);
         }
         if apart {
             if sides.is_none() && border_kind == KIND_RECT { bands::push_ring(&mut self.instances, ring); } else { self.instances.push(ring); }

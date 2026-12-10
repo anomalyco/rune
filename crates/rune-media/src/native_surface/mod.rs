@@ -544,7 +544,7 @@ impl NativeSurface {
 
     #[doc(hidden)]
     pub fn key(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
+        Arc::as_ptr(&self.0).addr()
     }
 
     /// Monotonic revision of the picture this surface shows (its latest frame and mirror flag),

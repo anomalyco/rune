@@ -129,7 +129,12 @@ impl Lenient for Parser {
 
 impl Parser {
     fn budget(&mut self) -> Option<()> {
-        if self.limit.is_none() && self.d.states.len() + self.d.edges.len() + self.d.composites.len() >= self.max_items {
+        self.reserve_budget(1)
+    }
+
+    fn reserve_budget(&mut self, count: usize) -> Option<()> {
+        let used = self.d.states.len() + self.d.edges.len() + self.d.composites.len();
+        if self.limit.is_none() && used.saturating_add(count) > self.max_items {
             self.limit = Some(ParseFail::ItemLimit { limit: self.max_items, kind: "items" });
         }
         self.limit.is_none().then_some(())
@@ -480,14 +485,16 @@ impl Parser {
 
     /// A note beside `target`, joined to it by a dotted line.
     fn add_note(&mut self, target: &str, side: Side, text: &str) -> Option<()> {
+        let needed = if self.ids.contains_key(target) { 2 } else { 3 };
+        self.reserve_budget(needed)?;
+        self.d.states.reserve(needed - 1);
+        self.d.edges.reserve(1);
         let at = self.ensure_state(target)?;
-        self.budget()?;
         let cluster = self.d.states[at].cluster;
         let id = format!("__note_{}", self.d.states.len());
         self.d.states.push(StateNode { id, label: text.to_owned(), desc: Vec::new(), kind: StateKind::Note, cluster, style: NodeStyle::default() });
         let note = self.d.states.len() - 1;
         let (from, to) = if side == Side::Left { (note, at) } else { (at, note) };
-        self.budget()?;
         self.d.edges.push(Edge { from, to, label: None, line: Line::Dotted, start: Head::None, end: Head::None, minlen: 1, style: EdgeStyle::default(), on_cluster: [None; 2] });
         Some(())
     }
