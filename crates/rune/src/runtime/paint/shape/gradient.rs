@@ -156,16 +156,10 @@ fn max_channel_diff(a: [f32; 4], b: [f32; 4]) -> f32 {
 }
 
 fn sample_premul(stops: &[(f32, [f32; 4])], t: f32) -> [f32; 4] {
-    if stops.is_empty() {
-        return [0.0; 4];
-    }
-    if t <= stops[0].0 {
-        return stops[0].1;
-    }
+    if stops.is_empty() { return [0.0; 4]; }
+    if t <= stops[0].0 { return stops[0].1; }
     let last = stops[stops.len() - 1];
-    if t >= last.0 {
-        return last.1;
-    }
+    if t >= last.0 { return last.1; }
     for w in stops.windows(2) {
         let (t0, c0) = w[0];
         let (t1, c1) = w[1];
@@ -185,13 +179,9 @@ fn sample_premul(stops: &[(f32, [f32; 4])], t: f32) -> [f32; 4] {
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn emit_tri(out: &mut Vec<Instance>, a: [f32; 2], b: [f32; 2], c: [f32; 2], aa: u32, fill: [f32; 4], clip: [f32; 4], packed_fade: [u32; 4]) {
-    if fill[3] <= 0.0005 {
-        return;
-    }
+    if fill[3] <= 0.0005 { return; }
     let area2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-    if !area2.is_finite() || area2.abs() < AREA_EPS {
-        return;
-    }
+    if !area2.is_finite() || area2.abs() < AREA_EPS { return; }
     let (x0, y0) = (a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]));
     let (x1, y1) = (a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]));
     out.push(Instance {
@@ -207,9 +197,7 @@ fn emit_tri(out: &mut Vec<Instance>, a: [f32; 2], b: [f32; 2], c: [f32; 2], aa: 
 }
 
 fn emit_solid_mesh(out: &mut Vec<Instance>, pts_px: &[[f32; 2]], tris: &[([usize; 3], u32)], fill: [f32; 4], clip: [f32; 4], packed_fade: [u32; 4]) {
-    if fill[3] <= 0.0005 {
-        return;
-    }
+    if fill[3] <= 0.0005 { return; }
     for &([ia, ib, ic], aa) in tris {
         emit_tri(out, pts_px[ia], pts_px[ib], pts_px[ic], aa, fill, clip, packed_fade);
     }
@@ -410,6 +398,11 @@ fn build_cuts_into(stops: &[(f32, [f32; 4])], span_px: f32, max_cuts: usize, min
     }
 }
 
+#[inline]
+fn coincident(a: [f32; 2], b: [f32; 2]) -> bool {
+    (a[0] - b[0]).abs() <= 1e-5 && (a[1] - b[1]).abs() <= 1e-5
+}
+
 /// Canonical linear interpolation along edge `a..b` at `t = cut`, always orienting `lo.t < hi.t`
 /// so both sides of a shared cut line compute bit-for-bit identical intersection vertices.
 #[inline]
@@ -420,17 +413,18 @@ fn lerp_t_edge(a: ClipVert, b: ClipVert, cut: f32) -> [f32; 2] {
     [lo.p[0] + (hi.p[0] - lo.p[0]) * u, lo.p[1] + (hi.p[1] - lo.p[1]) * u]
 }
 
-fn clip_poly_t(input: &[ClipVert], out: &mut ClipPoly, cut: f32, keep_ge: bool) {
+/// Clips `input` against `t >= cut` (`keep_ge`) or `t <= cut` and compacts consecutive coincident
+/// vertices. Returns `true` when compaction dropped zero vertices, proving `out` has no
+/// consecutive coincident edges (including wrap) for a subsequent half-plane skip check.
+fn clip_poly_t(input: &[ClipVert], out: &mut ClipPoly, cut: f32, keep_ge: bool) -> bool {
     out.clear();
     let n = input.len();
-    if n < 3 {
-        return;
-    }
+    if n < 3 { return true; }
     let inside = |t: f32| if keep_ge { t >= cut } else { t <= cut };
+    let mut cur = input[0];
+    let mut in_cur = inside(cur.t);
     for i in 0..n {
-        let cur = input[i];
-        let nxt = input[(i + 1) % n];
-        let in_cur = inside(cur.t);
+        let nxt = input[if i + 1 == n { 0 } else { i + 1 }];
         let in_nxt = inside(nxt.t);
         match (in_cur, in_nxt) {
             (true, true) => out.push(cur),
@@ -438,11 +432,11 @@ fn clip_poly_t(input: &[ClipVert], out: &mut ClipPoly, cut: f32, keep_ge: bool) 
                 out.push(cur);
                 out.push(ClipVert { p: lerp_t_edge(cur, nxt, cut), t: cut, edge_aa: false });
             }
-            (false, true) => {
-                out.push(ClipVert { p: lerp_t_edge(cur, nxt, cut), t: cut, edge_aa: cur.edge_aa });
-            }
+            (false, true) => out.push(ClipVert { p: lerp_t_edge(cur, nxt, cut), t: cut, edge_aa: cur.edge_aa }),
             (false, false) => {}
         }
+        cur = nxt;
+        in_cur = in_nxt;
     }
     // Remove consecutive coincident vertices, dropping the predecessor so the survivor keeps the
     // outgoing edge's AA flag.
@@ -450,21 +444,18 @@ fn clip_poly_t(input: &[ClipVert], out: &mut ClipPoly, cut: f32, keep_ge: bool) 
     let slice = out.as_mut_slice();
     let len = slice.len();
     for read in 0..len {
-        let next = slice[(read + 1) % len];
+        let next = slice[if read + 1 == len { 0 } else { read + 1 }];
         let cur = slice[read];
-        if (cur.p[0] - next.p[0]).abs() <= 1e-5 && (cur.p[1] - next.p[1]).abs() <= 1e-5 {
-            continue;
-        }
+        if coincident(cur.p, next.p) { continue; }
         slice[write] = cur;
         write += 1;
     }
     out.truncate(write);
+    write == len
 }
 
 fn emit_clip_fan(out: &mut Vec<Instance>, poly: &[ClipVert], fill: [f32; 4], clip: [f32; 4], packed_fade: [u32; 4]) {
-    if poly.len() < 3 || fill[3] <= 0.0005 {
-        return;
-    }
+    if poly.len() < 3 || fill[3] <= 0.0005 { return; }
     let last = poly.len() - 1;
     for j in 1..last {
         let aa = ((j == 1 && poly[0].edge_aa) as u32)
@@ -526,9 +517,7 @@ fn push_linear(out: &mut Vec<Instance>, scratch: &mut GradientScratch, tris: &[(
     for &([ia, ib, ic], aa) in tris {
         let (a, b, c) = (pts_px[ia], pts_px[ib], pts_px[ic]);
         let (ta, tb, tc) = (t_vals[ia], t_vals[ib], t_vals[ic]);
-        if !ta.is_finite() || !tb.is_finite() || !tc.is_finite() {
-            continue;
-        }
+        if !ta.is_finite() || !tb.is_finite() || !tc.is_finite() { continue; }
         let t_min = ta.min(tb).min(tc);
         let t_max = ta.max(tb).max(tc);
         if t_max <= t_first {
@@ -544,6 +533,7 @@ fn push_linear(out: &mut Vec<Instance>, scratch: &mut GradientScratch, tris: &[(
             ClipVert { p: b, t: tb, edge_aa: (aa & 2) != 0 },
             ClipVert { p: c, t: tc, edge_aa: (aa & 4) != 0 },
         ];
+        let base_clean = !coincident(a, b) && !coincident(b, c) && !coincident(c, a);
         if t_min < t_first && !first_transparent {
             clip_poly_t(&base, &mut buf_a, t_first, false);
             emit_clip_fan(out, buf_a.as_slice(), first_fill, clip, packed_fade);
@@ -555,21 +545,30 @@ fn push_linear(out: &mut Vec<Instance>, scratch: &mut GradientScratch, tris: &[(
         for k in start_seg..band_count {
             let lo = cuts[k];
             let hi = cuts[k + 1];
-            if lo >= t_max {
-                break;
+            if lo >= t_max { break; }
+            if hi <= t_min { continue; }
+            let Some(fill) = sample_linear_band(stops, lo, hi, k, band_fills) else { continue; };
+            let within_hi = t_max <= hi && lo <= hi;
+            if t_min >= lo && base_clean {
+                if within_hi {
+                    emit_tri(out, a, b, c, aa & 7, fill, clip, packed_fade);
+                    break;
+                }
+                clip_poly_t(&base, &mut buf_b, hi, false);
+                emit_clip_fan(out, buf_b.as_slice(), fill, clip, packed_fade);
+            } else {
+                let lo_clean = clip_poly_t(&base, &mut buf_a, lo, true);
+                if buf_a.as_slice().len() < 3 {
+                    if within_hi { break; }
+                    continue;
+                }
+                if within_hi && lo_clean {
+                    emit_clip_fan(out, buf_a.as_slice(), fill, clip, packed_fade);
+                    break;
+                }
+                clip_poly_t(buf_a.as_slice(), &mut buf_b, hi, false);
+                emit_clip_fan(out, buf_b.as_slice(), fill, clip, packed_fade);
             }
-            if hi <= t_min {
-                continue;
-            }
-            let Some(fill) = sample_linear_band(stops, lo, hi, k, band_fills) else {
-                continue;
-            };
-            clip_poly_t(&base, &mut buf_a, lo, true);
-            if buf_a.as_slice().len() < 3 {
-                continue;
-            }
-            clip_poly_t(buf_a.as_slice(), &mut buf_b, hi, false);
-            emit_clip_fan(out, buf_b.as_slice(), fill, clip, packed_fade);
         }
         if t_max > t_last && !last_transparent {
             clip_poly_t(&base, &mut buf_a, t_last, true);
@@ -590,9 +589,7 @@ fn clip_poly_halfplane(
 ) {
     out.clear();
     let n = input.len();
-    if n < 3 {
-        return;
-    }
+    if n < 3 { return; }
     let swap = u[0] > v[0] || (u[0] == v[0] && u[1] > v[1]);
     let (lo, hi) = if swap { (v, u) } else { (u, v) };
     let e = [hi[0] - lo[0], hi[1] - lo[1]];
@@ -604,32 +601,32 @@ fn clip_poly_halfplane(
         let t = if denom.abs() <= 1e-12 { 0.0 } else { (-da / denom).clamp(0.0, 1.0) };
         [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
     };
-
+    let mut cur = input[0];
+    let mut d_cur = signed(cur.p);
+    let mut in_cur = inside(d_cur);
     for i in 0..n {
-        let cur = input[i];
-        let nxt = input[(i + 1) % n];
-        let d_cur = signed(cur.p);
+        let nxt = input[if i + 1 == n { 0 } else { i + 1 }];
         let d_nxt = signed(nxt.p);
-        match (inside(d_cur), inside(d_nxt)) {
+        let in_nxt = inside(d_nxt);
+        match (in_cur, in_nxt) {
             (true, true) => out.push(cur),
             (true, false) => {
                 out.push(cur);
                 out.push(PolyVert { p: intersect(cur.p, d_cur, nxt.p, d_nxt), edge_aa });
             }
-            (false, true) => {
-                out.push(PolyVert { p: intersect(cur.p, d_cur, nxt.p, d_nxt), edge_aa: cur.edge_aa });
-            }
+            (false, true) => out.push(PolyVert { p: intersect(cur.p, d_cur, nxt.p, d_nxt), edge_aa: cur.edge_aa }),
             (false, false) => {}
         }
+        cur = nxt;
+        d_cur = d_nxt;
+        in_cur = in_nxt;
     }
     let mut write = 0usize;
     let len = out.len();
     for read in 0..len {
-        let next = out[(read + 1) % len];
+        let next = out[if read + 1 == len { 0 } else { read + 1 }];
         let cur = out[read];
-        if (cur.p[0] - next.p[0]).abs() <= 1e-5 && (cur.p[1] - next.p[1]).abs() <= 1e-5 {
-            continue;
-        }
+        if coincident(cur.p, next.p) { continue; }
         out[write] = cur;
         write += 1;
     }
