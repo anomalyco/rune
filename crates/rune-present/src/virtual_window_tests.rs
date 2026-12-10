@@ -141,6 +141,7 @@ fn begin_pose_and_bridge_rearm_gate_virtual_window_certificate_cleanly() {
             false,
         ),
         virtual_window: Some(cert),
+        scroll_chrome: None,
         atlas_epoch: 1,
         binding_epoch: 1,
         last_frame_id: FrameId(1),
@@ -255,6 +256,7 @@ fn begin_pose_and_bridge_rearm_gate_virtual_window_certificate_cleanly() {
         glyph_pages_mask: 0,
         painted_coverage: armed.painted_coverage,
         virtual_window: Some(cert),
+        scroll_chrome: None,
         content_hash: 1,
     };
     bridge

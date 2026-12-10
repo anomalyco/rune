@@ -1,0 +1,501 @@
+//! Arm-time paint-slot certification, self-certifying 128-byte template verification, same-frame
+//! hit/drawn/scene synchronization, event-time input lookup, and late-rejection reconciliation for
+//! declarative vertical native scrollbars attached to retained `PoseOnly` viewports.
+
+#![forbid(unsafe_code)]
+
+use rune_motion::{NodeId, Rect as MRect};
+use rune_paint::{Kind, NO_CLIP};
+use rune_present::{
+    ArmedScrollChrome, EvaluatedScrollChrome, FrameId, PoseRejectReason, RetainedLayerContent,
+};
+
+use crate::present::{CapturedLayer, ScrollChromeDriver};
+use crate::runtime::RuntimeCore;
+use crate::runtime::scroll_mode::{self, Event as ModeEvent};
+
+impl RuntimeCore {
+    /// Certifies or rejects fail-closed every eligible captured retained layer that owns a
+    /// declarative [`ScrollChromeDriver`] right before `PresentBridge::commit_captures` runs
+    /// (while `self.instances` holds the exact non-retained base stream).
+    pub(super) fn certify_captured_scroll_chrome(&mut self) {
+        let n_captures = self
+            .paint
+            .present
+            .as_deref()
+            .map_or(0, |p| p.frame_captures.len());
+        for idx in 0..n_captures {
+            let root_node = {
+                let Some(bridge) = self.paint.present.as_deref() else {
+                    return;
+                };
+                match &bridge.frame_captures[idx] {
+                    CapturedLayer::Eligible { content, .. } => content.root_node,
+                    CapturedLayer::Fallback { .. } => continue,
+                }
+            };
+            let Some(&vp_idx) = self.tree.node_index.get(&root_node) else {
+                continue;
+            };
+            let driver = self.tree.nodes[vp_idx]
+                .cold
+                .get()
+                .and_then(|c| c.rare.get())
+                .and_then(|r| r.scroll_chrome.clone());
+            let Some(driver) = driver else {
+                continue;
+            };
+
+            let certified = {
+                let Some(bridge) = self.paint.present.as_deref() else {
+                    return;
+                };
+                match &bridge.frame_captures[idx] {
+                    CapturedLayer::Eligible { content, .. } => self.try_build_armed_scroll_chrome(
+                        vp_idx,
+                        driver.as_ref(),
+                        content,
+                        &bridge.chrome_paint_spans,
+                    ),
+                    CapturedLayer::Fallback { .. } => None,
+                }
+            };
+
+            if let Some(CapturedLayer::Eligible { content, .. }) = self
+                .paint
+                .present
+                .as_deref_mut()
+                .and_then(|p| p.frame_captures.get_mut(idx))
+            {
+                match certified {
+                    Some(armed) => {
+                        content.scroll_chrome = Some(armed);
+                    }
+                    None => {
+                        // Fail-closed: never scroll a viewport in `PoseOnly` while leaving an
+                        // attached scrollbar frozen, uncertified, or hidden with no GPU slot.
+                        content.scroll_chrome = None;
+                        content.painted_coverage.has_pose_blocking_descendants = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_build_armed_scroll_chrome(
+        &self,
+        vp_idx: usize,
+        driver: &dyn ScrollChromeDriver,
+        content: &RetainedLayerContent,
+        fallback_spans: &[(NodeId, u32, u32, bool)],
+    ) -> Option<ArmedScrollChrome> {
+        let vp_node = &self.tree.nodes[vp_idx];
+        if vp_node.hidden
+            || vp_node.inert
+            || self.subtree_exiting(vp_idx)
+            || vp_node
+                .handlers
+                .get()
+                .is_some_and(|h| h.on_scroll_offset.is_some())
+        {
+            return None;
+        }
+        let st = self.scroll.scrolls.get(&vp_node.id)?;
+        if st.slack.height().abs() > 1e-5 {
+            return None;
+        }
+        let snap = driver.snapshot_vertical_native(self.clock)?;
+        let s = if self.env.scale.is_finite() && self.env.scale > 0.0 {
+            self.env.scale
+        } else {
+            return None;
+        };
+
+        let outer_idx = vp_node.parent()?;
+        let outer_node = &self.tree.nodes[outer_idx];
+        if outer_node.hidden || outer_node.inert || self.subtree_exiting(outer_idx) {
+            return None;
+        }
+        let outer_inh = *self.paint.inh_scratch.get(outer_idx)?;
+        let outer_cold = self.paint.inh_cold_of(&outer_inh);
+        if outer_inh.turn != 0
+            || (outer_inh.scale - 1.0).abs() > 1e-5
+            || outer_inh.in_cache()
+            || outer_inh.skip_paint()
+            || outer_inh.held_moving()
+            || outer_inh.snap_off()
+            || outer_inh.snap_shifted()
+            || outer_cold.in_scroll
+            || outer_cold.snap_layer != 0
+            || outer_cold.snap_parent.is_some()
+            || outer_cold.snap_offset != [0.0; 2]
+            || outer_cold.paint_fade != [0.0; 4]
+            || outer_cold.rounded.is_some()
+            || outer_cold.color_matrix.is_some()
+            || (outer_cold.brightness - 1.0).abs() > 1e-5
+            || outer_cold.blur != 0.0
+        {
+            return None;
+        }
+
+        let outer_exact = self.scene.exact_rect(outer_node.id)?;
+        let outer_origin_x = f64::from(outer_exact.x);
+        let outer_origin_y = self
+            .scene
+            .exact_y_f64(outer_node.id)
+            .unwrap_or_else(|| f64::from(outer_exact.y));
+
+        // Locate the single vertical `"scroll-bar"` direct child of `outer_idx` strictly in suffix
+        // (`track_idx > vp_idx`), rejecting any horizontal `"scroll-bar-x"` twin.
+        let n_nodes = self.tree.nodes.len();
+        let mut track_idx: Option<usize> = None;
+        for j in (outer_idx + 1)..n_nodes {
+            if !self.is_descendant_of(j, outer_idx) {
+                break;
+            }
+            if self.tree.nodes[j].parent() == Some(outer_idx) {
+                match self.tree.nodes[j].key.as_deref() {
+                    Some("scroll-bar") => {
+                        if track_idx.is_some() || j <= vp_idx {
+                            return None;
+                        }
+                        track_idx = Some(j);
+                    }
+                    Some("scroll-bar-x") => return None,
+                    _ => {}
+                }
+            }
+        }
+        let track_idx = track_idx?;
+        let mut track_end = track_idx + 1;
+        while track_end < n_nodes && self.is_descendant_of(track_end, track_idx) {
+            track_end += 1;
+        }
+
+        let mut slot_idx: Option<usize> = None;
+        let mut thumb_idx: Option<usize> = None;
+        let mut strip_idx: Option<usize> = None;
+        for j in track_idx..track_end {
+            let node = &self.tree.nodes[j];
+            if self.subtree_exiting(j) || self.scene.store().is_node_animating(node.id) {
+                return None;
+            }
+            match node.key.as_deref() {
+                Some("thumb-slot") if node.parent() == Some(track_idx) => {
+                    if slot_idx.replace(j).is_some() {
+                        return None;
+                    }
+                }
+                Some("thumb") if Some(j) != slot_idx && node.parent() == slot_idx => {
+                    if thumb_idx.replace(j).is_some() {
+                        return None;
+                    }
+                }
+                Some("press-strip")
+                    if node.parent() == Some(track_idx) || node.parent() == slot_idx =>
+                {
+                    if strip_idx.replace(j).is_some() {
+                        return None;
+                    }
+                }
+                Some("press-hover" | "arrow-start" | "arrow-end") => return None,
+                _ => {}
+            }
+        }
+        let slot_idx = slot_idx?;
+        let thumb_idx = thumb_idx?;
+        let press_idx = match strip_idx {
+            Some(si) => si,
+            None if snap.spec.thumb_only => slot_idx,
+            None => track_idx,
+        };
+
+        // Prove actual emitted suffix slot(s) in `self.instances` (never infer from sibling order).
+        let (track_inst_count, thumb_slot_opt) =
+            if self.paint.keep.recording && !self.paint.keep.in_lifted {
+                let tr = self.paint.keep.recs.get(track_idx)?.inst;
+                let th = self.paint.keep.recs.get(thumb_idx)?.inst;
+                if tr[1] < tr[0] || th[1] < th[0] || th[0] < tr[0] || th[1] > tr[1] {
+                    return None;
+                }
+                let total = tr[1] - tr[0];
+                let thumb_only_one = (th[1] - th[0] == 1).then_some(th[0]);
+                (total, thumb_only_one)
+            } else {
+                let mut total = 0u32;
+                let mut thumb_span: Option<(u32, u32)> = None;
+                for j in track_idx..track_end {
+                    let nid = self.tree.nodes[j].id;
+                    for &(sid, start, end, opened_layer) in fallback_spans {
+                        if sid == nid {
+                            if opened_layer || end < start {
+                                return None;
+                            }
+                            total = total.saturating_add(end - start);
+                            if j == thumb_idx {
+                                thumb_span = Some((start, end));
+                            }
+                        }
+                    }
+                }
+                let one = thumb_span.and_then(|(a, b)| (b - a == 1).then_some(a));
+                (total, one)
+            };
+
+        let (base_thumb_slot, thumb_template) = if !snap.visible {
+            if track_inst_count != 0 {
+                return None;
+            }
+            (None, None)
+        } else {
+            if track_inst_count != 1 {
+                return None;
+            }
+            let base_slot = thumb_slot_opt?;
+            let slot_usize = base_slot as usize;
+            if slot_usize < content.z_slot || slot_usize >= self.instances.len() {
+                return None;
+            }
+            let inst = self.instances[slot_usize];
+            if inst.kind() != Some(Kind::Rect) || inst.fade != [0; 4] {
+                return None;
+            }
+            (Some(base_slot), Some(inst))
+        };
+
+        let slot_inh = *self.paint.inh_scratch.get(slot_idx)?;
+        let press_parent = self.tree.nodes[press_idx].parent();
+        let press_clip_px = press_parent
+            .and_then(|p| self.paint.inh_scratch.get(p))
+            .map_or(NO_CLIP, |h| h.clip);
+        let hit_clip_pt = press_clip_px.map(|v| v / s);
+        let arm_logical_scroll_y = st.offset as f32;
+
+        let armed = ArmedScrollChrome {
+            spec: snap.spec,
+            outer_origin: [outer_origin_x, outer_origin_y],
+            pinh_dxy: [slot_inh.dx, slot_inh.dy],
+            pinh_rigid: slot_inh.rigid,
+            hit_clip_pt,
+            dpi_scale: s,
+            arm_logical_scroll_y,
+            arm_base_scroll_y: content.base_scroll_offset.y,
+            overlay: snap.overlay,
+            track_node: self.tree.nodes[track_idx].id,
+            slot_node: self.tree.nodes[slot_idx].id,
+            thumb_node: self.tree.nodes[thumb_idx].id,
+            press_node: self.tree.nodes[press_idx].id,
+            base_thumb_slot,
+            thumb_template,
+        };
+
+        // Self-certifying arm proof: our pure fast evaluator must reproduce the arm frame's
+        // actual 128-byte thumb `Instance` and suffix `HitState::hits` rectangle bit-for-bit!
+        let eval = armed.evaluate(arm_logical_scroll_y)?;
+        if snap.visible {
+            let eval_inst = eval.thumb_instance?;
+            let actual_inst = thumb_template?;
+            if bytemuck::bytes_of(&eval_inst) != bytemuck::bytes_of(&actual_inst) {
+                return None;
+            }
+            let press_id = armed.press_node;
+            let hit_start = content.hit_slot.min(self.hit.hits.len());
+            let actual_hit = self.hit.hits[hit_start..]
+                .iter()
+                .rev()
+                .find(|&&(id, _)| id == press_id)
+                .map(|&(_, r)| r)?;
+            if !(0..4).all(|k| (actual_hit[k] - eval.press_hit_rect_pt[k]).abs() <= 1e-2) {
+                return None;
+            }
+        }
+
+        Some(armed)
+    }
+
+    /// Commits a same-frame [`EvaluatedScrollChrome`] into `Bar`, `Scene`, `PaintKeep`,
+    /// `PaintState::drawn`, and `HitState` with zero heap allocation and zero `live_pending` wake.
+    pub(super) fn apply_evaluated_scroll_chrome(
+        &mut self,
+        root_node: NodeId,
+        chrome: &ArmedScrollChrome,
+        eval: &EvaluatedScrollChrome,
+        consume_scroll_mode: bool,
+    ) {
+        let Some(&vp_idx) = self.tree.node_index.get(&root_node) else {
+            return;
+        };
+        let driver = self.tree.nodes[vp_idx]
+            .cold
+            .get()
+            .and_then(|c| c.rare.get())
+            .and_then(|r| r.scroll_chrome.clone());
+        let Some((x_off, max, source)) = self.scroll.scrolls.get_mut(&root_node).map(|st| {
+            let src = if consume_scroll_mode {
+                match scroll_mode::step(&mut st.mode, ModeEvent::Take)
+                    .into_iter()
+                    .next()
+                {
+                    Some(scroll_mode::Effect::Tell { source, .. }) => source,
+                    None => crate::ScrollSource::Direct,
+                }
+            } else {
+                crate::ScrollSource::None
+            };
+            (st.x.offset as f32, [st.x.max as f32, st.max as f32], src)
+        }) else {
+            return;
+        };
+        let at =
+            self.build_viewport_scroll_pos(vp_idx, [x_off, eval.logical_scroll_y], max, source);
+        if consume_scroll_mode && let Some(st) = self.scroll.scrolls.get_mut(&root_node) {
+            st.chrome_watch.note_pose_told(at);
+        }
+        if let Some(driver) = driver {
+            driver.commit_pose_scroll(
+                at,
+                eval.slot_local_rect,
+                eval.thumb_local_rect,
+                chrome.overlay,
+                self.clock,
+            );
+        }
+
+        self.scene.land_frame(
+            chrome.slot_node,
+            MRect::new(
+                eval.slot_local_rect[0],
+                eval.slot_local_rect[1],
+                eval.slot_local_rect[2].max(0.0),
+                eval.slot_local_rect[3].max(0.0),
+            ),
+        );
+        self.scene.land_frame(
+            chrome.thumb_node,
+            MRect::new(
+                eval.thumb_local_rect[0],
+                eval.thumb_local_rect[1],
+                eval.thumb_local_rect[2].max(0.0),
+                eval.thumb_local_rect[3].max(0.0),
+            ),
+        );
+        if chrome.spec.thumb_only && chrome.press_node != chrome.slot_node {
+            self.scene.land_frame(
+                chrome.press_node,
+                MRect::new(
+                    0.0,
+                    0.0,
+                    eval.slot_local_rect[2].max(0.0),
+                    eval.slot_local_rect[3].max(0.0),
+                ),
+            );
+        }
+        self.scene.present();
+        self.paint
+            .record_moved([chrome.slot_node, chrome.thumb_node, chrome.press_node]);
+
+        if let Some(&si) = self.tree.node_index.get(&chrome.slot_node)
+            && let Some(d) = self.paint.drawn.get_mut(si)
+        {
+            *d = eval.slot_drawn_xywh_pt;
+        }
+        if let Some(&ti) = self.tree.node_index.get(&chrome.thumb_node)
+            && let Some(d) = self.paint.drawn.get_mut(ti)
+        {
+            *d = eval.thumb_drawn_xywh_pt;
+        }
+        if chrome.spec.thumb_only {
+            if let Some(&pi) = self.tree.node_index.get(&chrome.press_node)
+                && let Some(d) = self.paint.drawn.get_mut(pi)
+            {
+                *d = eval.press_drawn_xywh_pt;
+            }
+            let press_id = chrome.press_node;
+            let hit_rect = eval.press_hit_rect_pt;
+            let mut changed = false;
+            for (id, rect) in &mut self.hit.hits {
+                if *id == press_id {
+                    *rect = hit_rect;
+                    changed = true;
+                }
+            }
+            for (id, rect) in &mut self.hit.wheel_hits {
+                if *id == press_id {
+                    *rect = hit_rect;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.hit.invalidate_grids();
+            }
+        }
+    }
+
+    /// Synchronizes certified scroll-chrome hit/drawn geometry and saved `ScrollPos` to the exact
+    /// [`crate::present::PresentedFrame`] visible at `present_event_time_s()` right before pointer
+    /// hit-testing or drag dispatch (single branch when no retained pose chrome is active).
+    #[inline]
+    pub(in crate::runtime) fn sync_presented_scroll_chrome_for_input(&mut self) {
+        if self.pointer.captured() || !self.paint.has_active_retained_layers() {
+            return;
+        }
+        let needs = self
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| b.needs_input_chrome_sync());
+        if !needs {
+            return;
+        }
+        let event_time_s = self.present_event_time_s();
+        let sampled = self
+            .paint
+            .present
+            .as_deref()
+            .and_then(|b| b.evaluate_presented_chrome_at(event_time_s));
+        if let Some((root_node, chrome, eval)) = sampled {
+            self.apply_evaluated_scroll_chrome(root_node, &chrome, &eval, false);
+        }
+    }
+
+    /// Reconciles full content and scroll chrome synchronously after a prepared `PosePlan` is
+    /// rejected late by the GPU bridge, ensuring zero stale suffix chrome and zero double scroll.
+    pub(crate) fn reconcile_retired_pose_frame(&mut self) {
+        if !self.tree.built || !self.tree.built_matches() {
+            return;
+        }
+        let root_id = self
+            .paint
+            .present
+            .as_deref()
+            .and_then(|b| b.contents.first().map(|c| c.root_node));
+        if let Some(id) = root_id
+            && let Some(st) = self.scroll.scrolls.get_mut(&id)
+        {
+            st.chrome_watch.clear_told();
+        }
+        let had_unrelated_wake = self.live_pending();
+        if self.tell_scroll_offsets(false) {
+            if !had_unrelated_wake {
+                let _ = self.take_live_wake();
+            }
+            let _ = self.latch_live(true);
+            self.scene.present();
+        }
+        self.paint.keep.off_once = true;
+        self.build();
+    }
+
+    /// Retires a failed staged `PoseOnly` frame and reconciles full paint + scroll chrome so
+    /// falling through to `prepare_ui` + `draw` renders authoritative content and chrome together.
+    pub(crate) fn retire_and_reconcile_failed_pose(
+        &mut self,
+        encoded_frame_id: FrameId,
+        reason: PoseRejectReason,
+    ) {
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.note_pose_submit_failed(encoded_frame_id, reason);
+        }
+        self.reconcile_retired_pose_frame();
+    }
+}

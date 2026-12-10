@@ -52,6 +52,7 @@ impl NodeLists {
     #[inline]
     fn sort_node(i: usize, n: &Node, mut put: impl FnMut(usize, usize)) {
         let mut has_live = false;
+        let mut has_scroll_chrome = false;
         if let Some(c) = n.cold.get() {
             if c.scroll.is_some() {
                 put(0, i);
@@ -61,10 +62,12 @@ impl NodeLists {
                     put(9, i);
                 }
             }
-            if c.rare.get().is_some_and(|r| !r.live.is_empty()) {
-                has_live = true;
+            if let Some(r) = c.rare.get() {
+                has_live = !r.live.is_empty();
+                has_scroll_chrome = r.scroll_chrome.is_some();
             }
         }
+        let mut put_scroll_offset = false;
         if let Some(h) = n.handlers.get() {
             if h.on_layout.is_some() { put(1, i); }
             if h.on_screen_layout.is_some() { put(2, i); }
@@ -73,8 +76,11 @@ impl NodeLists {
             if h.reveal_caret.is_some() { put(11, i); }
             if h.on_visible.is_some() || h.on_intersection.is_some() { put(4, i); }
             if h.on_visible_rows.is_some() { put(5, i); }
-            if h.on_scroll_offset.is_some() { put(6, i); }
+            if h.on_scroll_offset.is_some() { put(6, i); put_scroll_offset = true; }
             if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() { put(7, i); }
+        }
+        if has_scroll_chrome && !put_scroll_offset {
+            put(6, i);
         }
         if has_live
             || n.text().is_some_and(|t| t.cold.live.is_some())

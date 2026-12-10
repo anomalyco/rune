@@ -59,14 +59,34 @@ impl Host {
         &mut self,
     ) -> Result<PosePlan, PoseRejectReason> {
         self.sync_retained_present_meta();
-        let Some((target_size, (atlas_epoch, binding_epoch))) = self
+        let compositor_draws_own = self.app.compositor_draws_own();
+        let armed_meta = self
+            .app
+            .rt()
+            .paint
+            .present
+            .as_deref()
+            .and_then(|b| b.armed_pose_layer().map(|a| (a.layer_id, a.content_key)));
+        let Some((target_size, has_alpha, gpu_ok, (atlas_epoch, binding_epoch))) = self
             .win
             .as_ref()
             .zip(self.gpu.as_ref())
-            .map(|(l, (_, renderer))| ([l.config.width, l.config.height], renderer.pose_epochs()))
+            .map(|(l, (_, renderer))| {
+                let sz = (l.config.width, l.config.height);
+                let ok = sz.0 > 0
+                    && sz.1 > 0
+                    && armed_meta.is_some_and(|(lid, ck)| renderer.can_preflight_pose(lid, ck, sz));
+                ([sz.0, sz.1], l.alpha.is_some(), ok, renderer.pose_epochs())
+            })
         else {
             return Err(PoseRejectReason::SurfaceOrDeviceLost);
         };
+        if has_alpha || compositor_draws_own {
+            return Err(PoseRejectReason::CompositorOrEffectPass);
+        }
+        if !gpu_ok {
+            return Err(PoseRejectReason::AtlasOrBindingChanged);
+        }
         self.app
             .rt_mut()
             .step_retained_pose_only(target_size, atlas_epoch, binding_epoch)
@@ -111,6 +131,7 @@ impl Host {
             PoseRejectReason::AtlasOrBindingChanged
         };
         self.retire_failed_retained_frame(plan.encoded_frame_id, true, reason);
+        self.app.rt_mut().reconcile_retired_pose_frame();
         self.sync_retained_present_before_render();
         (self.app.rt().last_composited_present_frame_id(), false)
     }
@@ -198,8 +219,17 @@ impl Host {
         &mut self,
         encoded_frame_id: FrameId,
     ) {
+        let submit = self
+            .gpu
+            .as_ref()
+            .and_then(|(_, renderer)| renderer.last_pose_submit());
         if let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut() {
-            bridge.note_pose_submit_succeeded(encoded_frame_id);
+            match submit {
+                Some(stats) => {
+                    bridge.note_pose_submit_succeeded_with_stats(encoded_frame_id, stats);
+                }
+                None => bridge.note_pose_submit_succeeded(encoded_frame_id),
+            }
         }
     }
 

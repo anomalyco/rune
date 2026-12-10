@@ -129,6 +129,8 @@ pub(crate) struct NodeRare {
     pub(in crate::runtime) data: Vec<crate::el::data::ElData>,
     /// Opt-in Phase 1 independently presented retained 2D layer spec (`El::retained_layer`).
     pub(crate) retained_layer: Option<Box<crate::present::RetainedLayerSpec>>,
+    /// Declarative native scroll-chrome driver registered via `PathBind::native_scroll_chrome`.
+    pub(crate) scroll_chrome: Option<Rc<dyn crate::present::ScrollChromeDriver>>,
     #[cfg(debug_assertions)]
     pub(in crate::runtime) scroll_source: Option<&'static std::panic::Location<'static>>,
 }
@@ -208,6 +210,7 @@ impl crate::cold::Empty for NodeRare {
         help_anchor: None,
         data: Vec::new(),
         retained_layer: None,
+        scroll_chrome: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
     };

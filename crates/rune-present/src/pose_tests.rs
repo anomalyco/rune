@@ -92,6 +92,7 @@ fn armed_layer(painted: PopulatedRange) -> ArmedPoseLayer {
             false,
         ),
         virtual_window: None,
+        scroll_chrome: None,
         atlas_epoch: 10,
         binding_epoch: 20,
         last_frame_id: FrameId(1),
@@ -477,6 +478,7 @@ fn bridge_encoded_pose_id_never_settles_latest_when_newer_frame_was_published() 
             false,
         ),
         virtual_window: None,
+        scroll_chrome: None,
         content_hash: 1,
     };
     bridge
@@ -645,6 +647,7 @@ fn too_short_painted_interval_never_collapses_into_false_viewport_coverage() {
         glyph_pages_mask: 0,
         painted_coverage: short_y,
         virtual_window: None,
+        scroll_chrome: None,
         content_hash: 2,
     };
     bridge
@@ -741,4 +744,204 @@ fn open_capture_note_unpainted_narrows_above_below_overlap_and_straddle_spans() 
     off_x.note_unpainted_local([250.0, 400.0, 320.0, 500.0]);
     assert!(!off_x.culled_any);
     assert_eq!(off_x.proven_interval, PopulatedRange::vertical(0.0, 1000.0));
+}
+
+#[test]
+fn armed_scroll_chrome_evaluates_thumb_quads_hit_rects_and_separate_telemetry() {
+    use crate::pose::{
+        ArmedScrollChrome, POSE_CHROME_QUAD_BYTES, PoseSubmit, VerticalNativeChromeSpec,
+    };
+
+    for scale in [1.0f32, 1.5, 2.0] {
+        let template = rect_inst(
+            (214.0 * scale).round(),
+            (6.0 * scale).round(),
+            (4.0 * scale).round(),
+            (44.0 * scale).round(),
+            NO_CLIP,
+        );
+        let chrome = ArmedScrollChrome {
+            spec: VerticalNativeChromeSpec {
+                viewport_size: [220.0, 160.0],
+                max_scroll: [0.0, 320.0],
+                strip_width: 8.0,
+                thumb_width: 4.0,
+                widest_width: 4.0,
+                edge_gap: 2.0,
+                top_offset: 0.0,
+                end_offset: 0.0,
+                inset: 4.0,
+                min_thumb: 32.0,
+                clear_border: 2.0,
+                device_pixels: scale,
+                gutter: false,
+                centered: false,
+                thumb_only: false,
+                rtl: false,
+            },
+            outer_origin: [0.0, 0.0],
+            pinh_dxy: [0.0, 0.0],
+            pinh_rigid: [0.0, 0.0],
+            hit_clip_pt: NO_CLIP,
+            dpi_scale: scale,
+            arm_logical_scroll_y: 0.0,
+            arm_base_scroll_y: 0.0,
+            overlay: true,
+            track_node: NodeId(100),
+            slot_node: NodeId(101),
+            thumb_node: NodeId(102),
+            press_node: NodeId(103),
+            base_thumb_slot: Some(2), // z_slot == prefix_end == 2 -> gpu_slot = 2 + 12 = 14 (in suffix 14..16)
+            thumb_template: Some(template),
+        };
+
+        let mut armed = armed_layer(PopulatedRange::vertical(0.0, 480.0));
+        armed.dpi_scale = scale;
+        armed.scroll_chrome = Some(chrome);
+
+        let mut state = PoseFastPathState::Full;
+        let mut tel = PoseTelemetry::default();
+        assert_eq!(
+            step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed), &mut tel),
+            PoseFastPathEffect::None
+        );
+
+        let bounds = PresentRect::new(0.0, 0.0, 240.0, 160.0);
+        let target_px = [
+            (320.0 * scale).round() as u32,
+            (240.0 * scale).round() as u32,
+        ];
+        let s1 = sample_for(
+            RetainedLayerId(1),
+            bounds,
+            bounds,
+            Vec2::new(0.0, 160.0),
+            PopulatedRange::vertical(0.0, 480.0),
+            false,
+        );
+        let effect = step_pose_fast_path(
+            &mut state,
+            PoseFastPathEvent::BeginPose(PoseFrameInput {
+                frame_id: FrameId(2),
+                scene_gen: SceneGeneration(1),
+                surface_gen: SurfaceGeneration(1),
+                device_gen: DeviceGeneration(1),
+                viewport: PresentRect::new(0.0, 0.0, 320.0, 240.0),
+                dpi_scale: scale,
+                target_size_px: target_px,
+                atlas_epoch: 10,
+                binding_epoch: 20,
+                sample: s1,
+            }),
+            &mut tel,
+        );
+        let PoseFastPathEffect::DrawPose(plan) = effect else {
+            panic!("expected DrawPose, got {effect:?}");
+        };
+        assert_eq!(plan.chrome_count, 1);
+        assert_eq!(plan.chrome_quads()[0].slot, 14, "suffix slot 2 + 12 = 14");
+        assert!(
+            plan.chrome_quads()[0].instance.rect[1] > template.rect[1],
+            "thumb Y moved down at 50% scroll"
+        );
+
+        let _ = step_pose_fast_path(
+            &mut state,
+            PoseFastPathEvent::SubmitSucceededWithStats {
+                encoded_frame_id: FrameId(2),
+                submit: PoseSubmit::with_chrome_quads(true, 1),
+            },
+            &mut tel,
+        );
+        assert_eq!(tel.pose_only_frames, 1);
+        assert_eq!(tel.pose_only_16b_writes, 1);
+        assert_eq!(tel.pose_only_bytes_written, POSE_PROJECTION_UNIFORM_BYTES);
+        assert_eq!(tel.pose_chrome_frames, 1);
+        assert_eq!(tel.pose_chrome_quad_writes, 1);
+        assert_eq!(tel.pose_chrome_bytes_written, POSE_CHROME_QUAD_BYTES);
+        assert_eq!(
+            tel.total_pose_payload_bytes(),
+            POSE_PROJECTION_UNIFORM_BYTES + POSE_CHROME_QUAD_BYTES
+        );
+
+        // Unchanged chrome frame accounts 16 B projection + 0 B chrome!
+        let _ = step_pose_fast_path(
+            &mut state,
+            PoseFastPathEvent::BeginPose(PoseFrameInput {
+                frame_id: FrameId(3),
+                scene_gen: SceneGeneration(1),
+                surface_gen: SurfaceGeneration(1),
+                device_gen: DeviceGeneration(1),
+                viewport: PresentRect::new(0.0, 0.0, 320.0, 240.0),
+                dpi_scale: scale,
+                target_size_px: target_px,
+                atlas_epoch: 10,
+                binding_epoch: 20,
+                sample: s1,
+            }),
+            &mut tel,
+        );
+        let _ = step_pose_fast_path(
+            &mut state,
+            PoseFastPathEvent::SubmitSucceededWithStats {
+                encoded_frame_id: FrameId(3),
+                submit: PoseSubmit::PROJECTION_ONLY,
+            },
+            &mut tel,
+        );
+        assert_eq!(
+            tel.pose_only_bytes_written,
+            2 * POSE_PROJECTION_UNIFORM_BYTES
+        );
+        assert_eq!(tel.pose_chrome_frames, 2);
+        assert_eq!(tel.pose_chrome_quad_writes, 1);
+        assert_eq!(tel.pose_chrome_bytes_written, POSE_CHROME_QUAD_BYTES);
+    }
+
+    // Slot out-of-bounds (`base_thumb_slot = 99` -> `gpu_slot = 111 >= 16`) rejects fail-closed!
+    let mut bad_armed = armed_layer(PopulatedRange::vertical(0.0, 480.0));
+    bad_armed.scroll_chrome = Some(ArmedScrollChrome {
+        spec: VerticalNativeChromeSpec {
+            viewport_size: [220.0, 160.0],
+            max_scroll: [0.0, 320.0],
+            strip_width: 8.0,
+            thumb_width: 4.0,
+            widest_width: 4.0,
+            edge_gap: 2.0,
+            top_offset: 0.0,
+            end_offset: 0.0,
+            inset: 4.0,
+            min_thumb: 32.0,
+            clear_border: 2.0,
+            device_pixels: 1.0,
+            gutter: false,
+            centered: false,
+            thumb_only: false,
+            rtl: false,
+        },
+        outer_origin: [0.0, 0.0],
+        pinh_dxy: [0.0, 0.0],
+        pinh_rigid: [0.0, 0.0],
+        hit_clip_pt: NO_CLIP,
+        dpi_scale: 1.0,
+        arm_logical_scroll_y: 0.0,
+        arm_base_scroll_y: 0.0,
+        overlay: false,
+        track_node: NodeId(100),
+        slot_node: NodeId(101),
+        thumb_node: NodeId(102),
+        press_node: NodeId(103),
+        base_thumb_slot: Some(99),
+        thumb_template: Some(rect_inst(214.0, 6.0, 4.0, 44.0, NO_CLIP)),
+    });
+    let mut s_bad = PoseFastPathState::Full;
+    let mut t_bad = PoseTelemetry::default();
+    assert_eq!(
+        step_pose_fast_path(&mut s_bad, PoseFastPathEvent::Arm(bad_armed), &mut t_bad),
+        PoseFastPathEffect::ReleaseGpuBindings
+    );
+    assert_eq!(
+        t_bad.rejection_count(PoseRejectReason::UnsupportedSubtree),
+        1
+    );
 }

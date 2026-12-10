@@ -208,6 +208,10 @@ pub struct PresentBridge {
     pub frame_captures: Vec<CapturedLayer>,
     /// `inst_start` positions drained during the current `build()`.
     pub drained_z_slots: Vec<usize>,
+    /// Non-retained `(node_id, inst_start, inst_end, opened_layer)` spans recorded during
+    /// `build()` when `PaintKeep::recording` is off so chrome certification always proves exact
+    /// emitted suffix slots.
+    pub chrome_paint_spans: Vec<(NodeId, u32, u32, bool)>,
     /// Retained content entries backing the currently live eligible layers.
     pub contents: Vec<RetainedLayerContent>,
     /// Cached prior `Arc<[Instance]>` by layer id for zero-copy reuse on unchanged content.
@@ -268,6 +272,7 @@ pub struct PresentBridge {
     /// Set when at least one pose-only frame ran in the current gesture burst so gesture end
     /// triggers a trailing hover refresh.
     pose_burst_needs_hover_refresh: bool,
+    chrome_pose_dirty: bool,
     /// Whether this bridge has been manually driven outside `El::retained_layer`.
     manual_active: bool,
     /// Shared host waker slot read by `ThreadedPresenter`'s observer so attaching the host waker
@@ -341,6 +346,7 @@ impl PresentBridge {
             open_capture: None,
             frame_captures: Vec::new(),
             drained_z_slots: Vec::new(),
+            chrome_paint_spans: Vec::new(),
             contents: Vec::new(),
             prev_contents: FxHashMap::default(),
             last_fallback_poses: FxHashMap::default(),
@@ -368,6 +374,7 @@ impl PresentBridge {
             base_stream_rev: 0,
             last_arm_attempted_rev: 0,
             pose_burst_needs_hover_refresh: false,
+            chrome_pose_dirty: false,
             manual_active: false,
             #[cfg(not(target_arch = "wasm32"))]
             host_waker,
@@ -672,6 +679,8 @@ impl PresentBridge {
         self.open_capture = None;
         self.frame_captures.clear();
         self.drained_z_slots.clear();
+        self.chrome_paint_spans.clear();
+        self.chrome_pose_dirty = false;
         self.built_this_frame = false;
         self.reset_pose_to_full_quiet();
         if self.has_base_stream {
@@ -704,52 +713,8 @@ impl PresentBridge {
         self.spliced_captures.clear();
         self.last_composited_frame_id = None;
         self.lazy_pose_arm = pose::LazyPoseArmRequest::Idle;
+        self.chrome_pose_dirty = false;
         self.reset_pose_to_full_quiet();
-    }
-
-    /// Looks up a previously captured `RetainedLayerContent` for zero-copy `Arc<[Instance]>` reuse.
-    #[inline]
-    pub fn prev_content(&self, id: RetainedLayerId) -> Option<&RetainedLayerContent> {
-        self.prev_contents.get(&id)
-    }
-
-    /// Allocates a fresh monotonic non-zero [`LayerContentKey`].
-    #[inline]
-    pub fn alloc_content_key(&mut self) -> LayerContentKey {
-        let key = self.next_content_key;
-        self.next_content_key = key.next();
-        key
-    }
-
-    /// Ensures `id` has a live generation counter; returns it without bumping while live.
-    pub fn target_generation_for(&mut self, id: TargetId) -> TargetGeneration {
-        let floor = self.target_gen_floor;
-        *self.target_gens.entry(id).or_insert(floor)
-    }
-
-    pub(super) fn bump_target_generation(&mut self, id: TargetId) {
-        let floor = self.target_gen_floor;
-        let entry = self.target_gens.entry(id).or_insert(floor);
-        *entry = entry.next();
-        if entry.0 == 0 {
-            *entry = TargetGeneration(1);
-        }
-    }
-
-    pub(super) fn layer_generation_for(
-        &mut self,
-        id: RetainedLayerId,
-        bump: bool,
-    ) -> TargetGeneration {
-        let floor = self.layer_gen_floor;
-        let entry = self.layer_gens.entry(id).or_insert(floor);
-        if bump {
-            *entry = entry.next();
-            if entry.0 == 0 {
-                *entry = TargetGeneration(1);
-            }
-        }
-        *entry
     }
 
     /// Switches executor cleanly between `Inline` and native `Threaded` when `prefer_threaded`

@@ -1,18 +1,28 @@
 //! Phase 1 GPU pose-only retained scroll fast path: explicit state machine, painted coverage
-//! provenance, immutable [`PosePlan`] descriptor, and admission/rejection telemetry.
+//! provenance, immutable [`PosePlan`] descriptor, bounded declarative scroll-chrome patches, and
+//! admission/rejection telemetry.
+
+pub mod chrome;
+mod telemetry;
 
 use rune_motion::{NodeId, Vec2};
 use rune_paint::{Instance, Kind};
 
-use super::composite::{sample_outer_clip_px, sample_translation_px};
-use super::content::{LayerContentKey, RetainedLayerContent};
-use super::frame::LayerSample;
-use super::geom::{PopulatedRange, PresentRect};
-use super::types::{
+pub use chrome::{
+    ArmedScrollChrome, EvaluatedScrollChrome, POSE_CHROME_QUAD_BYTES, POSE_MAX_CHROME_QUADS,
+    PoseChromeQuad, PoseSubmit, VerticalNativeChromeSpec,
+};
+pub use telemetry::{PoseRejectReason, PoseTelemetry};
+
+use crate::composite::{sample_outer_clip_px, sample_translation_px};
+use crate::content::{LayerContentKey, RetainedLayerContent};
+use crate::frame::LayerSample;
+use crate::geom::{PopulatedRange, PresentRect};
+use crate::types::{
     CompositingMode, DeviceGeneration, FrameId, RetainedLayerId, SceneGeneration,
     SurfaceGeneration, TargetGeneration, sanitize_scale,
 };
-use super::virtual_window::VirtualWindowCertificate;
+use crate::virtual_window::VirtualWindowCertificate;
 
 /// Phase 1 resource bound: at most one armed retained pose layer per window.
 pub const POSE_MAX_ARMED_LAYERS: usize = 1;
@@ -73,8 +83,8 @@ pub struct PaintedCoverage {
     /// or `Kind::BackdropBlur` instance.
     pub has_inner_layers_or_effects: bool,
     /// `true` when a descendant carries scroll/layout/visibility/intersection observers, a
-    /// descendant virtual list, a cached raster scope, a focused text input/caret, or an external
-    /// anchored overlay/popover targeting the scrolled subtree.
+    /// descendant virtual list, a cached raster scope, a focused text input/caret, an uncertified
+    /// scrollbar, or an external anchored overlay/popover targeting the scrolled subtree.
     pub has_pose_blocking_descendants: bool,
     /// Provenance of the outer clip removed at capture.
     pub clip_provenance: ClipProvenance,
@@ -216,125 +226,6 @@ pub fn slice_has_layers_or_effects(instances: &[Instance]) -> bool {
     })
 }
 
-/// Exact reason a wheel or pose-only frame was declined and routed to the full commit/splice path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum PoseRejectReason {
-    NoArmedLayer = 0,
-    MultipleRetainedLayers = 1,
-    NonDirectCompositing = 2,
-    OutsidePaintedCoverage = 3,
-    AmbiguousOuterClip = 4,
-    FractionalOuterClip = 5,
-    EnclosingLayer = 6,
-    InnerLayersOrEffects = 7,
-    ResourceBudgetExceeded = 8,
-    UnrelatedDirtyOrCommit = 9,
-    ScrollChainHandoff = 10,
-    UnsupportedSubtree = 11,
-    GenerationMismatch = 12,
-    ViewportOrDpiChanged = 13,
-    AtlasOrBindingChanged = 14,
-    CompositorOrEffectPass = 15,
-    PostCompositeOverlay = 16,
-    SurfaceOrDeviceLost = 17,
-    SubmitFailed = 18,
-    EmptyOrClippedOut = 19,
-    DragOrResizeActive = 20,
-    WheelHandlerOrModifier = 21,
-}
-
-impl PoseRejectReason {
-    /// Total number of distinct [`PoseRejectReason`] variants.
-    pub const COUNT: usize = 22;
-
-    /// Stable snake_case identifier for diagnostics and telemetry exports.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::NoArmedLayer => "no_armed_layer",
-            Self::MultipleRetainedLayers => "multiple_retained_layers",
-            Self::NonDirectCompositing => "non_direct_compositing",
-            Self::OutsidePaintedCoverage => "outside_painted_coverage",
-            Self::AmbiguousOuterClip => "ambiguous_outer_clip",
-            Self::FractionalOuterClip => "fractional_outer_clip",
-            Self::EnclosingLayer => "enclosing_layer",
-            Self::InnerLayersOrEffects => "inner_layers_or_effects",
-            Self::ResourceBudgetExceeded => "resource_budget_exceeded",
-            Self::UnrelatedDirtyOrCommit => "unrelated_dirty_or_commit",
-            Self::ScrollChainHandoff => "scroll_chain_handoff",
-            Self::UnsupportedSubtree => "unsupported_subtree",
-            Self::GenerationMismatch => "generation_mismatch",
-            Self::ViewportOrDpiChanged => "viewport_or_dpi_changed",
-            Self::AtlasOrBindingChanged => "atlas_or_binding_changed",
-            Self::CompositorOrEffectPass => "compositor_or_effect_pass",
-            Self::PostCompositeOverlay => "post_composite_overlay",
-            Self::SurfaceOrDeviceLost => "surface_or_device_lost",
-            Self::SubmitFailed => "submit_failed",
-            Self::EmptyOrClippedOut => "empty_or_clipped_out",
-            Self::DragOrResizeActive => "drag_or_resize_active",
-            Self::WheelHandlerOrModifier => "wheel_handler_or_modifier",
-        }
-    }
-}
-
-/// Admission and exact rejection-reason counters for the GPU pose-only retained scroll fast path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PoseTelemetry {
-    /// Total wheel frames evaluated against the pose-only fast path.
-    pub wheel_frames_total: u64,
-    /// Total frames admitted and submitted through the 16 B GPU pose-only path.
-    pub pose_only_frames: u64,
-    /// Total 16-byte GPU pose projection uniform writes recorded for admitted frames.
-    pub pose_only_16b_writes: u64,
-    /// Total payload bytes written for pose projection uniforms (`pose_only_16b_writes * 16`).
-    pub pose_only_bytes_written: u64,
-    /// Total pose-only attempts or wheel frames rejected back to full commit/splice.
-    pub rejected_total: u64,
-    /// Per-reason rejection counters indexed by `PoseRejectReason as usize`.
-    pub rejections: [u64; PoseRejectReason::COUNT],
-}
-
-impl PoseTelemetry {
-    #[inline]
-    pub fn record_wheel_frame(&mut self) {
-        self.wheel_frames_total = self.wheel_frames_total.saturating_add(1);
-    }
-
-    #[inline]
-    pub fn record_admitted(&mut self, wrote_uniform: bool) {
-        self.pose_only_frames = self.pose_only_frames.saturating_add(1);
-        if wrote_uniform {
-            self.pose_only_16b_writes = self.pose_only_16b_writes.saturating_add(1);
-            self.pose_only_bytes_written = self
-                .pose_only_bytes_written
-                .saturating_add(POSE_PROJECTION_UNIFORM_BYTES);
-        }
-    }
-
-    #[inline]
-    pub fn record_rejected(&mut self, reason: PoseRejectReason) {
-        self.rejected_total = self.rejected_total.saturating_add(1);
-        let idx = reason as usize;
-        self.rejections[idx] = self.rejections[idx].saturating_add(1);
-    }
-
-    #[inline]
-    pub const fn rejection_count(&self, reason: PoseRejectReason) -> u64 {
-        self.rejections[reason as usize]
-    }
-
-    /// Fraction of evaluated frames (`admitted + rejected`) admitted onto the pose-only path.
-    #[inline]
-    pub fn admission_rate(&self) -> f64 {
-        let total = self.pose_only_frames.saturating_add(self.rejected_total);
-        if total == 0 {
-            0.0
-        } else {
-            self.pose_only_frames as f64 / total as f64
-        }
-    }
-}
-
 /// Immutable metadata describing one armed direct source-over retained layer uploaded into the
 /// window's GPU instance buffer at `[prefix_end .. prefix_end + retained_len)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -355,6 +246,7 @@ pub struct ArmedPoseLayer {
     pub base_scroll_offset: Vec2,
     pub painted_coverage: PaintedCoverage,
     pub virtual_window: Option<VirtualWindowCertificate>,
+    pub scroll_chrome: Option<ArmedScrollChrome>,
     pub atlas_epoch: u64,
     pub binding_epoch: u64,
     pub last_frame_id: FrameId,
@@ -377,6 +269,18 @@ pub struct PosePlan {
     pub projection: [f32; 4],
     /// Fixed device-space scissor `[x, y, width, height]` matching the hard rectangular outer clip.
     pub scissor_px: [u32; 4],
+    /// Number of active chrome patches in [`Self::chrome`] (`0..=POSE_MAX_CHROME_QUADS`).
+    pub chrome_count: u8,
+    /// Inline bounded scroll-chrome patches outside `retained_start..retained_end` (zero alloc).
+    pub chrome: [PoseChromeQuad; POSE_MAX_CHROME_QUADS],
+}
+
+impl PosePlan {
+    /// Active scroll-chrome quad patches for this frame (`&[]` when no chrome is attached).
+    #[inline]
+    pub fn chrome_quads(&self) -> &[PoseChromeQuad] {
+        &self.chrome[..(self.chrome_count as usize).min(POSE_MAX_CHROME_QUADS)]
+    }
 }
 
 /// Explicit lifecycle state machine for the Phase 1 GPU pose-only fast path.
@@ -456,6 +360,11 @@ pub enum PoseFastPathEvent {
     BeginPose(PoseFrameInput),
     /// GPU command buffer encoding and queue submission succeeded for `encoded_frame_id`.
     SubmitSucceeded { encoded_frame_id: FrameId },
+    /// GPU submission succeeded with explicit renderer payload stats (`PoseSubmit`).
+    SubmitSucceededWithStats {
+        encoded_frame_id: FrameId,
+        submit: PoseSubmit,
+    },
     /// Frame encoding, acquire, or GPU submission failed; retire `encoded_frame_id` without settling.
     SubmitFailed {
         encoded_frame_id: FrameId,
@@ -475,7 +384,7 @@ pub enum PoseFastPathEvent {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PoseFastPathEffect {
     None,
-    /// Write the 16 B projection uniform and draw `[prefix, posed_retained, suffix]`.
+    /// Write the 16 B projection uniform (+ bounded chrome patches) and draw `[prefix, posed_retained, suffix]`.
     DrawPose(PosePlan),
     /// Retire the failed/abandoned `encoded_frame_id` and optionally release GPU pose bindings.
     RetireEncodedPose {
@@ -579,6 +488,18 @@ pub fn step_pose_fast_path(
                 *state = PoseFastPathState::Full;
                 return PoseFastPathEffect::ReleaseGpuBindings;
             }
+            if let Some(chrome) = &armed.scroll_chrome
+                && let Err(reason) = chrome.build_pose_quads(
+                    armed.prefix_end,
+                    armed.retained_len,
+                    armed.total_instances,
+                    armed.last_scroll_offset.y,
+                )
+            {
+                telemetry.record_rejected(reason);
+                *state = PoseFastPathState::Full;
+                return PoseFastPathEffect::ReleaseGpuBindings;
+            }
             *state = PoseFastPathState::Armed(armed);
             PoseFastPathEffect::None
         }
@@ -645,6 +566,26 @@ pub fn step_pose_fast_path(
                         };
                     }
                 };
+            let (chrome, chrome_count) = match &armed.scroll_chrome {
+                Some(sc) => match sc.build_pose_quads(
+                    armed.prefix_end,
+                    armed.retained_len,
+                    armed.total_instances,
+                    input.sample.scroll_offset.y,
+                ) {
+                    Ok((quads, count, _)) => (quads, count),
+                    Err(reason) => {
+                        telemetry.record_rejected(reason);
+                        *state = PoseFastPathState::Full;
+                        return PoseFastPathEffect::RequestFullCommit {
+                            authoritative_offset: None,
+                            residual_delta: Vec2::ZERO,
+                            reason,
+                        };
+                    }
+                },
+                None => ([PoseChromeQuad::default(); POSE_MAX_CHROME_QUADS], 0),
+            };
             let projection = compute_pose_projection_from_base(
                 &input.sample,
                 armed.base_scroll_offset,
@@ -660,40 +601,24 @@ pub fn step_pose_fast_path(
                 total_instances: armed.total_instances,
                 projection,
                 scissor_px,
+                chrome_count,
+                chrome,
             };
             *state = PoseFastPathState::PosePending {
                 armed,
                 plan,
-                target_scroll_offset: input.sample.snapped_scroll_offset,
+                target_scroll_offset: input.sample.scroll_offset,
                 target_translation: input.sample.snapped_translation,
             };
             PoseFastPathEffect::DrawPose(plan)
         }
-        PoseFastPathEvent::SubmitSucceeded { encoded_frame_id } => match *state {
-            PoseFastPathState::PosePending {
-                mut armed,
-                plan,
-                target_scroll_offset,
-                target_translation,
-            } if plan.encoded_frame_id == encoded_frame_id => {
-                armed.last_frame_id = encoded_frame_id;
-                armed.last_scroll_offset = target_scroll_offset;
-                armed.last_translation = target_translation;
-                *state = PoseFastPathState::Armed(armed);
-                telemetry.record_admitted(true);
-                PoseFastPathEffect::None
-            }
-            PoseFastPathState::PosePending { plan, .. } => {
-                // Mismatched encoded ID: never settle the wrong pose frame; retire and fall back.
-                telemetry.record_rejected(PoseRejectReason::SubmitFailed);
-                *state = PoseFastPathState::Full;
-                PoseFastPathEffect::RetireEncodedPose {
-                    encoded_frame_id: plan.encoded_frame_id,
-                    release_gpu: true,
-                }
-            }
-            _ => PoseFastPathEffect::None,
-        },
+        PoseFastPathEvent::SubmitSucceeded { encoded_frame_id } => {
+            settle_pose_submit(state, encoded_frame_id, None, telemetry)
+        }
+        PoseFastPathEvent::SubmitSucceededWithStats {
+            encoded_frame_id,
+            submit,
+        } => settle_pose_submit(state, encoded_frame_id, Some(submit), telemetry),
         PoseFastPathEvent::SubmitFailed {
             encoded_frame_id,
             reason,
@@ -740,6 +665,55 @@ pub fn step_pose_fast_path(
             *state = PoseFastPathState::Full;
             PoseFastPathEffect::None
         }
+    }
+}
+
+fn settle_pose_submit(
+    state: &mut PoseFastPathState,
+    encoded_frame_id: FrameId,
+    explicit_submit: Option<PoseSubmit>,
+    telemetry: &mut PoseTelemetry,
+) -> PoseFastPathEffect {
+    match *state {
+        PoseFastPathState::PosePending {
+            mut armed,
+            plan,
+            target_scroll_offset,
+            target_translation,
+        } if plan.encoded_frame_id == encoded_frame_id => {
+            let has_chrome = armed.scroll_chrome.is_some();
+            let submit = explicit_submit.unwrap_or_else(|| {
+                let changed_quads = if let Some(sc) = &armed.scroll_chrome {
+                    let prev_inst = sc
+                        .evaluate(sc.logical_scroll_y_for_sample(armed.last_scroll_offset.y))
+                        .and_then(|e| e.thumb_instance);
+                    let cur_inst = plan.chrome_quads().first().map(|q| q.instance);
+                    match (prev_inst, cur_inst) {
+                        (Some(a), Some(b)) if bytemuck::bytes_of(&a) != bytemuck::bytes_of(&b) => 1,
+                        (None, Some(_)) => 1,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                PoseSubmit::with_chrome_quads(true, changed_quads)
+            });
+            armed.last_frame_id = encoded_frame_id;
+            armed.last_scroll_offset = target_scroll_offset;
+            armed.last_translation = target_translation;
+            *state = PoseFastPathState::Armed(armed);
+            telemetry.record_admitted_submit(submit, has_chrome);
+            PoseFastPathEffect::None
+        }
+        PoseFastPathState::PosePending { plan, .. } => {
+            telemetry.record_rejected(PoseRejectReason::SubmitFailed);
+            *state = PoseFastPathState::Full;
+            PoseFastPathEffect::RetireEncodedPose {
+                encoded_frame_id: plan.encoded_frame_id,
+                release_gpu: true,
+            }
+        }
+        _ => PoseFastPathEffect::None,
     }
 }
 

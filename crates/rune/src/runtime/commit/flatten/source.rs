@@ -279,6 +279,7 @@ pub(super) struct ColdMeta {
     pub(super) focus: crate::cold::Cold<crate::el::FocusSpec>,
     pub(super) static_scale: f32,
     pub(super) time_scale: f32,
+    pub(super) scroll_chrome: Option<Rc<dyn crate::present::ScrollChromeDriver>>,
 }
 
 pub(super) type FinishedWork<S, C, K> = (

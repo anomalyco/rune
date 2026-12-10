@@ -569,6 +569,7 @@ pub struct PathBind {
     #[allow(clippy::type_complexity)]
     pub(crate) on_hover_change: Option<Rc<dyn Fn(bool, &mut Tx)>>,
     pub(crate) on_scroll_offset: Option<ScrollOffsetFn>,
+    pub(crate) scroll_chrome: Option<Rc<dyn crate::present::ScrollChromeDriver>>,
     #[cfg(debug_assertions)]
     pub(crate) pointer_move_site: Option<&'static std::panic::Location<'static>>,
     #[cfg(debug_assertions)]
@@ -624,6 +625,27 @@ impl PathBind {
             }),
             None => Rc::new(f),
         });
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn native_scroll_chrome(
+        &mut self,
+        chrome: Rc<dyn crate::present::ScrollChromeDriver>,
+    ) -> &mut Self {
+        if let Some(prev) = self.scroll_chrome.take() {
+            // Multiple scroll-chrome bindings on one element fall back cleanly to normal observers.
+            self.on_scroll_offset(move |at| {
+                let (scrolled, instant, now) = crate::scroll_watch_state();
+                prev.on_normal_scroll(at, scrolled, instant, now);
+            });
+            self.on_scroll_offset(move |at| {
+                let (scrolled, instant, now) = crate::scroll_watch_state();
+                chrome.on_normal_scroll(at, scrolled, instant, now);
+            });
+        } else {
+            self.scroll_chrome = Some(chrome);
+        }
         self
     }
 
