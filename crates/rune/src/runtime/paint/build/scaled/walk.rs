@@ -1,15 +1,14 @@
-//! Per-node isolated scaled paint walk shared by `RuntimeCore::paint_at_scale` and
-//! `RuntimeCore::paint_subtree_at_scale`.
+//! Per-node isolated paint walk shared by `RuntimeCore::prepare_subtree_capture`,
+//! `RuntimeCore::paint_at_scale`, and `RuntimeCore::paint_subtree_at_scale`.
 
-use super::{WalkScope, validate_dims};
+use super::{IsolatedScaleMode, WalkScope};
 use super::super::*;
 
 impl RuntimeCore {
-    pub(super) fn paint_scaled_nodes(
+    pub(in crate::runtime::paint::build) fn paint_isolated_nodes(
         &mut self,
         order: &[usize],
-        target_scale: f32,
-        ratio: f32,
+        mode: IsolatedScaleMode,
         scope: WalkScope<'_>,
     ) -> Result<([f32; 2], (u32, u32)), String> {
         let _blend = crate::theme::scope(self.paint.srgb_blend);
@@ -26,11 +25,8 @@ impl RuntimeCore {
         let flying = !self.motion.flying.is_empty();
         let tree_order = !self.paint.layer_paint_order.is_empty();
         let track_marks = self.track_marks;
-        let window_focused = self.caret_window_focused();
-
-        let mut base_root_inh = self.root_inh();
-        base_root_inh.scale = ratio;
-        base_root_inh.scale_motion = ScaleMotion::Still;
+        let emit_caret = !mode.is_live() && self.caret_window_focused();
+        let base_root_inh = mode.base_root_inh(self.root_inh());
 
         let (subtree_root, subtree_key, subtree_inh) = match scope {
             WalkScope::Window { .. } => (None, "", None),
@@ -139,23 +135,21 @@ impl RuntimeCore {
                     |idx| self.subtree_exiting(idx),
                 ) {
                     let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                    self.anchored_inh_scaled(i, j, a, &p, ratio, &mut pinh, &mut pc);
+                    if let Some(ratio) = mode.ratio() {
+                        self.anchored_inh_scaled(i, j, a, &p, ratio, &mut pinh, &mut pc);
+                    } else {
+                        let saved = self.anchored_inh(i, j, a, &p, &mut pinh, &mut pc);
+                        self.paint.last_anchor_targets.insert(node_id, saved);
+                    }
                     pcold_buf = Some(pc);
                 } else if self.subtree_exiting(i)
-                    && let Some((target, k, bounds)) = self.paint.last_anchor_targets.get(&node_id).copied()
+                    && let Some((mut target, mut k, mut bounds)) = self.paint.last_anchor_targets.get(&node_id).copied()
                 {
+                    if let Some(r) = mode.ratio() {
+                        (target, k, bounds) = (target.map(|v| v * r), k * r, bounds.map(|v| v * r));
+                    }
                     let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                    self.anchored_inh_at(
-                        i,
-                        a,
-                        target.map(|v| v * ratio),
-                        k * ratio,
-                        bounds.map(|v| v * ratio),
-                        ScaleMotion::Still,
-                        &p,
-                        &mut pinh,
-                        &mut pc,
-                    );
+                    self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, &p, &mut pinh, &mut pc);
                     pcold_buf = Some(pc);
                 } else {
                     pinh.set_anchor_hidden(true);
@@ -169,7 +163,7 @@ impl RuntimeCore {
 
             let kids_fade = if !is_sub_root && self.tree.has_sticky {
                 let kf = self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pcold_buf, &layers);
-                if ratio != 1.0
+                if let Some(ratio) = mode.ratio().filter(|&r| r != 1.0)
                     && let Some(&(_, top)) = self.scroll.sticky_bands.iter().find(|b| Some(b.0) == node_parent)
                 {
                     pinh.paint_clip[1] = top * ratio;
@@ -267,9 +261,8 @@ impl RuntimeCore {
             let own_sc_rest = p.transform.scale.x
                 * press_k
                 * sequence.and_then(|l| l.pose(lnow, self.reduced_motion)).map_or(1.0, |pose| pose.scale);
-            let own_sc = own_sc_rest * static_k;
-            let sc = pinh.scale * own_sc;
-            let scale_motion = ScaleMotion::Still;
+            let (screen_units, own_sc, sc, scale_motion) =
+                mode.resolve_node_scale(n, pcold.screen_units, is_flight, &pinh, own_sc_rest * static_k);
             if press_off != [0.0; 2] {
                 pinh.dx += press_off[0];
                 pinh.dy += press_off[1];
@@ -315,7 +308,7 @@ impl RuntimeCore {
             };
             if !snap_disabled {
                 for (axis, target) in [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)].into_iter().enumerate() {
-                    let target = grid(target * sc, s);
+                    let target = grid(if mode.is_live() { target } else { target * sc }, s);
                     if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
                         rect_pt[axis + 2] = rect_pt[axis] + target;
                     }
@@ -330,7 +323,7 @@ impl RuntimeCore {
             let own_rotate_y = presented_rotate_y(&self.scene, n);
             let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine();
             let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
-            let ratio_aligned = (own_sc - 1.0).abs() <= 1e-5 && (sc - ratio).abs() <= 1e-5 && anchor == anchor_to;
+            let ratio_aligned = mode.ratio().is_some_and(|rt| (own_sc - 1.0).abs() <= 1e-5 && (sc - rt).abs() <= 1e-5 && anchor == anchor_to);
             let mut r = if can_snap && (unscaled || ratio_aligned) {
                 r_exact.map(f32::round)
             } else {
@@ -362,11 +355,8 @@ impl RuntimeCore {
                 screen_r = t.bbox(screen_r);
             }
             if is_sub_root {
-                let x0 = screen_r[0].floor();
-                let y0 = screen_r[1].floor();
-                let x1 = screen_r[2].ceil();
-                let y1 = screen_r[3].ceil();
-                let (w_px, h_px) = validate_dims((x1 - x0).max(0.0), (y1 - y0).max(0.0), &format!("element {subtree_key:?}"))?;
+                let (x0, y0, x1, y1) = (screen_r[0].floor(), screen_r[1].floor(), screen_r[2].ceil(), screen_r[3].ceil());
+                let (w_px, h_px) = mode.validate_subtree_dims((x1 - x0).max(0.0), (y1 - y0).max(0.0), subtree_key)?;
                 origin_px = [x0, y0];
                 target_size = (w_px, h_px);
                 vp = [x0, y0, x0 + w_px as f32, y0 + h_px as f32];
@@ -404,7 +394,7 @@ impl RuntimeCore {
                 inherit_fade(&mut fade, &mut fade_origin, clip, [r[0] + ins[0], r[1] + ins[1], r[2] - ins[2], r[3] - ins[3]], fea);
             }
             let m = filter_margin + 2.0;
-            let vis_r = paint_content::clip::expand_text_line_layout_x(n, screen_r, sc, s);
+            let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, screen_r, sc, s) };
             let visible = match node_turn {
                 None => {
                     clip[2] > clip[0]
@@ -461,7 +451,7 @@ impl RuntimeCore {
 
             let first_instance = self.instances.len();
             let painted = !skip_paint && effective_opacity > 0.001 && o > 0.001 && visible;
-            let caret = if painted && window_focused {
+            let caret = if painted && emit_caret {
                 let n = &self.tree.nodes[i];
                 n.input
                     .as_ref()
@@ -500,14 +490,19 @@ impl RuntimeCore {
                 (None, None)
             };
 
-            let eff_brightness = self.node_eff_brightness(i, pcold.brightness);
-            if (eff_brightness - 1.0).abs() > 1e-6 {
-                blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend);
-            }
-            let eff_color_matrix = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
-            if let Some(matrix) = eff_color_matrix {
-                blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend);
-            }
+            let (eff_brightness, eff_color_matrix) = if mode.is_live() {
+                (pcold.brightness, pcold.color_matrix)
+            } else {
+                let b = self.node_eff_brightness(i, pcold.brightness);
+                if (b - 1.0).abs() > 1e-6 {
+                    blend::apply_instances_brightness(&mut self.instances[first_instance..], b, self.paint.srgb_blend);
+                }
+                let cm = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
+                if let Some(matrix) = cm {
+                    blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend);
+                }
+                (b, cm)
+            };
             let packed_fade = crate::render::pack_fade(fade, fade_origin, clip);
             for instance in &mut self.instances[first_instance..] {
                 instance.fade = if instance.clip == clip {
@@ -543,9 +538,14 @@ impl RuntimeCore {
             let n = &self.tree.nodes[i];
             if let Some(f) = n.vis.clip.or(n.scroll.map(|_| [0.0; 4])) {
                 let (axes, fade_axes) = (n.child_clip_axes(), n.clip_axes().unwrap_or(crate::el::ClipAxes::Both));
-                clip = axes.intersect(clip, r);
+                let rs = if mode.is_live() {
+                    self.paint.slide_anchor(&self.tree.nodes, &self.motion, &self.scene, s, self.reduced_motion, i, rect_pt, r_exact, r, if unscaled { 1.0 } else { sc })
+                } else {
+                    r
+                };
+                clip = axes.intersect(clip, rs);
                 let allow_sfb = !skip_paint && !in_cache && effective_opacity > 0.001 && o > 0.001;
-                let (own, origin) = self.resolve_scroll_fade_with_blur(i, fade_axes.mask_fade(f), r, sc * s, p.rect.edges()[3], clip, rounded, allow_sfb, &mut layers);
+                let (own, origin) = self.resolve_scroll_fade_with_blur(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3], clip, rounded, allow_sfb, &mut layers);
                 inherit_fade(&mut fade, &mut fade_origin, clip, origin, own);
             } else if n.collapsing() {
                 clip = intersect(r, clip);
@@ -572,7 +572,7 @@ impl RuntimeCore {
                 && let Some(st) = self.scroll.scrolls.get(&n.id)
             {
                 let offset = self.stuck_offset(i, p.rect.edges()[3]).unwrap_or(st.offset);
-                let drawn = grid(offset as f32 + st.slack.height(), target_scale);
+                let drawn = grid(offset as f32 + st.slack.height(), mode.target_scale(s));
                 dy -= drawn;
                 next_rigid[1] -= drawn;
             }
@@ -584,6 +584,16 @@ impl RuntimeCore {
                 next_rigid[0] -= st.drawn_x;
             }
             let (mut cover_offset, mut outer) = (pcold.cover, pcold.outer);
+            let has_cover = cover.is_some();
+            let (next_motion, held_moving, scale_tracked) = if mode.is_live() {
+                (
+                    if has_cover { ScaleMotion::Moving } else { scale_motion },
+                    pinh.held_moving() || has_cover,
+                    pinh.scale_tracked() && !has_cover,
+                )
+            } else {
+                (ScaleMotion::Still, false, false)
+            };
             if let Some((k, c)) = cover {
                 clip = intersect(clip, r);
                 hit_clip = intersect(hit_clip, r);
@@ -604,7 +614,7 @@ impl RuntimeCore {
             }
             (next_cold.first_fade, next_cold.fade, next_cold.fade_origin, next_cold.paint_fade, next_cold.paint_fade_origin) = (kids_fade, hit_fade, hit_origin, fade, fade_origin);
             (next_cold.rounded, next_cold.outer, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.brightness, next_cold.color_matrix) = (rounded, outer, anchor, anchor_to, blur, eff_brightness, eff_color_matrix);
-            (next_cold.cover, next_cold.pressed, next_cold.press_to, next_cold.snap_parent) = (cover_offset, pressed, press_to, None);
+            (next_cold.cover, next_cold.pressed, next_cold.press_to, next_cold.snap_parent, next_cold.screen_units) = (cover_offset, pressed, press_to, None, screen_units);
             let cold_idx = self.paint.store_inh_cold(if is_sub_root { 0 } else { parent_cold }, next_cold);
             self.paint.inh_scratch[i] = Inh {
                 opacity: effective_opacity,
@@ -620,10 +630,10 @@ impl RuntimeCore {
                 turn: turn_index,
                 cold: cold_idx,
                 rigid: next_rigid,
-                scale_motion: ScaleMotion::Still,
+                scale_motion: next_motion,
                 flags: Inh::pack_flags(
-                    false,
-                    false,
+                    held_moving,
+                    scale_tracked,
                     false,
                     skip_paint,
                     false,
