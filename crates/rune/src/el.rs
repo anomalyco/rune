@@ -129,7 +129,7 @@ pub use selection_style::{CaretStyle, SelectionStyle};
 pub use shader::{ElementShader, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderSpec, ShaderUniforms};
 pub(crate) use sticky::{Sticky, StickyEdge};
 pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
-pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SharedSpans, TextShadow, TextSpec, TextStr, TextStroke};
+pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpanProof, SharedSpans, TextShadow, TextSpec, TextStr, TextStroke};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use tx::PreparedRequest;
 pub(crate) use tx::{Commit, FocusAsk, GpuResourcesRead, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};

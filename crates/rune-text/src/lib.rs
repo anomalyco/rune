@@ -256,6 +256,7 @@ pub use layout::run::RunLayout;
 #[doc(hidden)]
 pub use layout::span::BareIcon;
 pub use layout::span::CertifiedSpans;
+pub use layout::span::ColorSpan;
 #[doc(hidden)]
 pub use layout::span::INLINE_BOX;
 pub use layout::span::Ink;
@@ -286,6 +287,8 @@ pub use layout::span::DecorationLine;
 pub use layout::span::DecorationStyle;
 pub use layout::span::TextDecoration;
 pub use layout::span::TextHighlight;
+#[doc(hidden)]
+pub use layout::span::flatten_color_spans;
 #[doc(hidden)]
 pub use layout::span::flatten_spans;
 #[doc(hidden)]

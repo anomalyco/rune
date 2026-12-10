@@ -457,9 +457,7 @@ impl TextSpec {
         mut map_range: impl FnMut(u32, u32) -> (u32, u32),
         mut map_point: impl FnMut(u32) -> u32,
     ) {
-        for span in &mut self.spans {
-            (span.start, span.end) = map_range(span.start, span.end);
-        }
+        self.spans.remap_byte_ranges(&mut map_range);
         if let Some(cold) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
             for link in &mut cold.links {
                 (link.start, link.end) = map_range(link.start, link.end);
@@ -588,6 +586,9 @@ impl TextSpec {
         // Ring boundaries need distinct brushes even when the surrounding styles match.
         // Do this once before shaping, not once per glyph run at paint time.
         if !self.cold.rings.is_empty() {
+            if self.spans.is_color_shared() {
+                let _ = self.spans.as_mut_slice();
+            }
             let mut spans = Vec::new();
             for span in &self.spans {
                 let mut bounds = vec![span.start, span.end];

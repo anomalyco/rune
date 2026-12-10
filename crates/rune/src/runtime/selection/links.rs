@@ -499,7 +499,7 @@ impl RuntimeCore {
             } else if focused == Some(k) {
                 let p = l.focused.unwrap_or(l.hover);
                 if p.is_empty() {
-                    let ink = spec.spans.iter().filter(|sp| sp.start <= l.start && sp.end > l.start).find_map(|sp| sp.color);
+                    let ink = spec.spans.color_at(l.start as usize);
                     LinkPaint::new().underline(ink.unwrap_or(spec.color))
                 } else { p }
             } else { continue };

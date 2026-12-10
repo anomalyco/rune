@@ -309,7 +309,7 @@ fn tabbed(
 ) -> El {
     let (shown, spans, highlights, uncopied) = prepare_code_spans(code, spans, highlights, style);
     uncopied.into_iter().fold(
-        rich(shown, spans.into_vec()).text_highlights(highlights),
+        El::rich_certified(shown, spans).text_highlights(highlights),
         |el, (start, end)| el.uncopied(start..end),
     )
 }
@@ -337,7 +337,15 @@ impl Renderer<'_> {
             None => (s.code_block_fill, s.code_block_border, s.code_text.unwrap_or(s.text)),
         };
         let needs_tab_pad = code.contains('\t') && !matches!(s.code_block.family, Family::Mono | Family::SystemMono);
-        let body = if shell.is_none() && !needs_tab_pad && let Some(shared) = self.shared_syntax_spans(code, source) {
+        let body = if shell.is_some() {
+            tabbed(code, rune::text::CertifiedSpans::new(), highlights, s.code_block)
+        } else if !needs_tab_pad && !s.syntax.has_weights() {
+            match self.color_syntax_spans(code, source) {
+                Some(cspans) if !cspans.is_empty() => rich(code, Vec::new()).color_spans_shared(cspans),
+                _ => rich(code, Vec::new()),
+            }
+            .text_highlights(highlights)
+        } else if !needs_tab_pad && let Some(shared) = self.shared_syntax_spans(code, source) {
             match shared {
                 rune::SharedSpans::Empty => rich(code, Vec::new()),
                 rune::SharedSpans::Shared(rc) => El::rich_shared(code, rc),
@@ -345,11 +353,7 @@ impl Renderer<'_> {
             }
             .text_highlights(highlights)
         } else {
-            let spans = if shell.is_some() {
-                rune::text::CertifiedSpans::new()
-            } else {
-                self.certified_syntax_spans(code, source)
-            };
+            let spans = self.certified_syntax_spans(code, source);
             tabbed(code, spans, highlights, s.code_block)
         }
         .font(s.code_block)
@@ -390,6 +394,38 @@ impl Renderer<'_> {
             return frame.child(viewport.child(inner));
         }
         frame.px(s.code_block_pad[0]).py(s.code_block_pad[1]).child(self.select(body.w_full()))
+    }
+
+    /// Compact 24-byte paint-only [`ColorSpan`](rune::ColorSpan)s for `code` whenever
+    /// `!self.s.syntax.has_weights()`, avoiding 92-byte [`Span`] allocation while reusing the
+    /// streaming lexer's settled frontier on open fences.
+    pub(in crate::markdown) fn color_syntax_spans(
+        &self,
+        code: &str,
+        source: Option<&Source>,
+    ) -> Option<std::rc::Rc<[rune::ColorSpan]>> {
+        if self.s.syntax.has_weights() {
+            return None;
+        }
+        let src = source.filter(|_| self.s.highlight)?;
+        let lang = src.lang.as_deref();
+        #[cfg(feature = "syntax")]
+        if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
+            return Some(std::rc::Rc::from([]));
+        }
+        #[cfg(not(feature = "syntax"))]
+        if self.highlighter.is_builtin() {
+            return Some(std::rc::Rc::from([]));
+        }
+        let prefix = code.get(..src.coloured)?;
+        if prefix.is_empty() {
+            return Some(std::rc::Rc::from([]));
+        }
+        if self.streaming && src.open {
+            self.highlighter.color_spans_streaming(lang, prefix, &self.s.syntax, 0)
+        } else {
+            self.highlighter.shared_color_spans(lang, prefix, &self.s.syntax, 0)
+        }
     }
 
     /// Cached shared spans for settled code fences (returns `None` while an open streaming fence

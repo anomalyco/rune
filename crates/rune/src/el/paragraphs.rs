@@ -128,7 +128,7 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
     };
     let mut p = t.clone();
     p.content = TextStr::from(&t.content[a..b]);
-    p.spans = t.spans.iter().filter_map(|s| clip(s.start, s.end).map(|(start, end)| crate::text::Span { start, end, ..s.clone() })).collect();
+    p.spans = t.spans.clip_range(a32, b32);
     // A plain text's paragraphs share its empty cold fields.
     if !t.cold.is_empty() {
         let cold = &mut *p.cold;

@@ -14,7 +14,7 @@ mod text_str;
 pub use decorations::{LineFill, TextShadow, TextStroke};
 pub(crate) use decorations::{Elide, MAX_TEXT_SHADOW_BLUR, MAX_TEXT_STROKE_WIDTH};
 pub(crate) use ranges::{Extract, LinkIds, sort_dedup_a11y_replacements, wipe_links, wipe_string};
-pub use shared_spans::SharedSpans;
+pub use shared_spans::{SealedSpanProof, SharedSpans};
 pub(crate) use shared_spans::spans_already_flat;
 pub use style_ref::StyleBox;
 pub(crate) use style_ref::StyleRef;
@@ -595,7 +595,7 @@ impl TextSpec {
     pub(crate) fn as_text_input_for<'a>(&'a self, content: &'a str, scale: f32, input: bool) -> crate::text::TextInput<'a> {
         crate::text::TextInput {
             content,
-            spans: &self.spans,
+            spans: if self.spans.proof().is_paint_only_and_disjoint() { &[] } else { &self.spans },
             blocks: &self.cold.blocks,
             code_block: self.cold.code_block_style.layout(),
             pills: &self.cold.pills,
@@ -664,7 +664,7 @@ impl TextSpec {
 
     /// [`crate::text::shape_key`] of `content` with this text's style and attributes.
     pub(crate) fn fresh_shape_key_for(&self, content: &str, scale: f32) -> u64 {
-        let key = crate::text::shape_key(content, &self.spans, self.style, scale, self.wrap_anywhere(), &self.cold.pills);
+        let key = crate::text::shape_key(content, if self.spans.proof().is_paint_only() { &[] } else { &self.spans }, self.style, scale, self.wrap_anywhere(), &self.cold.pills);
         let key = crate::text::mix_span_boxes(key, &self.cold.span_boxes);
         let key = crate::text::mix_inline_boxes(key, &self.cold.inline_boxes);
         let key = crate::text::mix_line_widgets(key, &self.cold.line_widgets);

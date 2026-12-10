@@ -18,7 +18,7 @@ use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use zeno::{Command, Format, Mask, Origin, Placement};
 
-use crate::{Atlas, Rasterized, Span};
+use crate::{Atlas, ColorSpan, Rasterized, Span};
 use rune_core::color::Color;
 
 #[path = "flatten.rs"]
@@ -191,6 +191,14 @@ impl Smoothing {
         self.inks.clear();
         self.inks.push(base);
         self.inks.extend(spans.iter().map(|s| s.color.map_or(base, color_bucket)));
+    }
+
+    /// Like [`Self::set_inks`], reading compact 24-byte [`ColorSpan`]s directly.
+    pub(crate) fn set_color_inks(&mut self, element: Color, spans: &[ColorSpan]) {
+        let base = color_bucket(element);
+        self.inks.clear();
+        self.inks.push(base);
+        self.inks.extend(spans.iter().map(|s| color_bucket(s.color)));
     }
 
     /// Each `Ink`'s luminance bucket, as [`Self::set_inks`] last chose them.

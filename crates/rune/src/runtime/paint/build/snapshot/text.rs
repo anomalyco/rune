@@ -602,14 +602,23 @@ impl RuntimeCore {
                 };
                 let node_time = if reveal.is_some() { self.scene.store().node_time(node_id) } else { 0.0 };
                 let has_hl_fg = spec.cold.highlights.iter().any(|h| h.fg.is_some());
-                let em = spec
-                    .spans
-                    .iter()
-                    .filter_map(|sp| sp.size)
-                    .fold(spec.style.size.max(spec.style.line_px()), f32::max);
+                let em = if spec.spans.proof().is_paint_only() {
+                    spec.style.size.max(spec.style.line_px())
+                } else {
+                    spec.spans
+                        .iter()
+                        .filter_map(|sp| sp.size)
+                        .fold(spec.style.size.max(spec.style.line_px()), f32::max)
+                };
                 let elided = n.elided;
                 let color_at = |cbyte: usize, default_c: Option<Color>| -> Option<Color> {
                     let mut c = default_c?;
+                    if spec.spans.is_color_shared() {
+                        let authored = elided.map_or(cbyte, |e| e.content(cbyte));
+                        if let Some(sc) = spec.spans.color_at(authored) {
+                            c = sc;
+                        }
+                    }
                     if let Some((a, b, sel_c)) = selected_ink && (a..b).contains(&cbyte) {
                         c = sel_c;
                     }

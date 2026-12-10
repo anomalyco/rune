@@ -9,7 +9,7 @@ mod owner;
 pub(crate) mod skia_gamma;
 
 use rune_core::color::Color;
-use crate::Span;
+use crate::{ColorSpan, Span};
 #[cfg(target_os = "windows")]
 use crate::{Atlas, Rasterized};
 
@@ -49,6 +49,13 @@ impl Rasterizer {
         self.inks.clear();
         self.inks.push(base);
         self.inks.extend(spans.iter().map(|s| s.color.map_or(base, skia_gamma::bucket)));
+    }
+
+    pub(crate) fn set_color_inks(&mut self, element: Color, spans: &[ColorSpan]) {
+        let base = skia_gamma::bucket(element);
+        self.inks.clear();
+        self.inks.push(base);
+        self.inks.extend(spans.iter().map(|s| skia_gamma::bucket(s.color)));
     }
 
     pub(crate) fn inks(&self) -> &[u8] { &self.inks }

@@ -392,7 +392,7 @@ pub use system_material::{
 };
 pub use taskbar::{Taskbar, TaskbarProgress};
 pub use text::{
-    ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
+    ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
     DynamicIconId, DynamicIconLimits, FontSmoothing, Icon, IconSource, InlineAlign, InlineBox,
     LineHeightMode, LineLayout, Link, LinkPaint, MiddleFit, MiddleTruncate, OwnedIcon,
     PositionedText, ScriptTag, SmoothingSupport, Span, SpanBox, SpanFamily, SpanStyle,
