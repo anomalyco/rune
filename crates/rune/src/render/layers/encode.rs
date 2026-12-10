@@ -242,19 +242,23 @@ impl Renderer {
                     self.draw_masked_layer(pass, format, blend_mode, t, mask_idx);
                 } else if matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
                     if let Some(pipeline) = self.layers.affine.as_ref().and_then(|a| a.get(format, blend_mode)) {
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, &t.composite, &[]);
-                        pass.set_vertex_buffer(0, t.quad.slice(..));
-                        pass.draw(0..4, 0..1);
+                        if let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index()) {
+                            pass.set_pipeline(pipeline);
+                            pass.set_bind_group(0, &t.composite, &[]);
+                            pass.set_vertex_buffer(0, quad);
+                            pass.draw(0..4, 0..1);
+                        }
                     } else {
                         debug_assert!(false, "prepared affine layer composite pipeline");
                     }
                 } else if !l.blend_mode.is_normal() {
                     if let Some((_, _, pipeline)) = self.layers.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode) {
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, &t.composite, &[]);
-                        pass.set_vertex_buffer(0, t.quad.slice(..));
-                        pass.draw(0..4, 0..1);
+                        if let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index()) {
+                            pass.set_pipeline(pipeline);
+                            pass.set_bind_group(0, &t.composite, &[]);
+                            pass.set_vertex_buffer(0, quad);
+                            pass.draw(0..4, 0..1);
+                        }
                     } else {
                         debug_assert!(false, "prepared blend mode layer composite pipeline");
                     }
@@ -262,10 +266,12 @@ impl Renderer {
                     let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
                         &self.layers.additive.as_ref().expect("prepared dissolve").1
                     } else { self.layer_composite_pipeline(format) };
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &t.composite, &[]);
-                    pass.set_vertex_buffer(0, t.quad.slice(..));
-                    pass.draw(0..4, 0..1);
+                    if let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index()) {
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &t.composite, &[]);
+                        pass.set_vertex_buffer(0, quad);
+                        pass.draw(0..4, 0..1);
+                    }
                 }
             } else if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
                 self.draw_scroll_fade_blur_layer(pass, format, index, target, hook);
@@ -277,9 +283,11 @@ impl Renderer {
                 } else { self.layer_composite_pipeline(format) };
                 pass.set_pipeline(pipeline);
                 for tile in &al.tiles {
-                    pass.set_bind_group(0, &tile.target.composite, &[]);
-                    pass.set_vertex_buffer(0, tile.target.quad.slice(..));
-                    pass.draw(0..4, 0..1);
+                    if let Some(quad) = self.layers.slabs.quad_slice(tile.target.slab_slot.index()) {
+                        pass.set_bind_group(0, &tile.target.composite, &[]);
+                        pass.set_vertex_buffer(0, quad);
+                        pass.draw(0..4, 0..1);
+                    }
                 }
             } else if disposition == Disposition::Inline {
                 // An opaque group that needs no target, or any group while layers can't isolate

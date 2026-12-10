@@ -407,10 +407,15 @@ pub(super) fn rebind_target(
     outlines: Option<&wgpu::Texture>,
     atlas: &wgpu::Texture,
     image_sampler: &wgpu::Sampler,
+    slabs: &slab::LayerSlabs,
     t: &mut Target,
     generation: u64,
+    slab_gen: u64,
 ) {
-    t.base = Renderer::bind_group(device, layout, globals, outlines, atlas, atlas, image_sampler, Some(&t.projection));
+    t.base = slab::bind_group(
+        device, layout, globals, outlines, atlas, atlas, image_sampler,
+        slabs.projection_binding(t.slab_slot.index()),
+    );
     // No target's identity is 0, so the composite is made again.
     t.composite_parent = Some(0);
     // Page bind groups carry `outlines` (and `atlas` for images), so drop them and rebuild only
@@ -418,6 +423,7 @@ pub(super) fn rebind_target(
     t.clear_bound_pages();
     t.invalidate_render_reuse();
     t.binding = generation;
+    t.slab_gen = slab_gen;
     #[cfg(test)]
     { t.outline_rows = outlines.map_or(0, wgpu::Texture::height); }
 }
@@ -429,13 +435,58 @@ impl Renderer {
     pub(in crate::render) fn rebind_layers(&mut self, device: &wgpu::Device) {
         self.layers.bindings += 1;
         let generation = self.layers.bindings;
-        let (layout, globals, outlines, atlas, sampler) = (&self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler);
-        for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(self.layers.tiled.all_targets_mut()).chain(self.layers.scroll_fade_blur.all_targets_mut()) {
-            rebind_target(device, layout, globals, outlines, atlas, sampler, t, generation);
+        let slab_gen = self.layers.slabs.generation();
+        let layers = &mut self.layers;
+        let (layout, globals, outlines, atlas, sampler, slabs) = (
+            &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler, &layers.slabs,
+        );
+        for t in layers
+            .targets
+            .iter_mut()
+            .flatten()
+            .chain(&mut layers.retained)
+            .chain(layers.tiled.all_targets_mut())
+            .chain(layers.scroll_fade_blur.all_targets_mut())
+        {
+            rebind_target(device, layout, globals, outlines, atlas, sampler, slabs, t, generation, slab_gen);
             #[cfg(test)]
-            { self.layers.binds += 1; }
+            { layers.binds += 1; }
         }
         self.layers.scroll_fade_blur.invalidate_render_reuse();
+    }
+
+    /// Rebinds every live and parked target whose `base`, page, or parented-`composite` bind
+    /// groups still reference a pre-growth projection slab buffer so the old slab frees at once.
+    pub(super) fn rebind_stale_slab_targets(&mut self, device: &wgpu::Device) {
+        let slab_gen = self.layers.slabs.generation();
+        let layers = &mut self.layers;
+        let (layout, globals, outlines, atlas, sampler, slabs) = (
+            &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler, &layers.slabs,
+        );
+        for t in layers
+            .targets
+            .iter_mut()
+            .flatten()
+            .chain(&mut layers.retained)
+            .chain(&mut layers.spare)
+            .chain(layers.tiled.all_targets_mut())
+            .chain(layers.scroll_fade_blur.all_targets_mut())
+        {
+            if t.slab_gen == slab_gen { continue; }
+            t.base = slab::bind_group(
+                device, layout, globals, outlines, atlas, atlas, sampler,
+                slabs.projection_binding(t.slab_slot.index()),
+            );
+            if t.composite_parent.is_some() {
+                t.composite = Self::bind_group(
+                    device, layout, globals, outlines, atlas, &t.texture, sampler, None,
+                );
+                t.composite_parent = Some(0);
+                t.composite_slab_gen = slab_gen;
+            }
+            t.clear_bound_pages();
+            t.slab_gen = slab_gen;
+        }
     }
 
     /// Binds `t` to the atlas and outline texture this frame draws with, if it was made or parked
@@ -443,7 +494,11 @@ impl Renderer {
     pub(super) fn rebind_if_stale(&mut self, device: &wgpu::Device, t: &mut Target) {
         let generation = self.layers.bindings;
         if t.binding == generation { return; }
-        rebind_target(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler, t, generation);
+        let slab_gen = self.layers.slabs.generation();
+        rebind_target(
+            device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler,
+            &self.layers.slabs, t, generation, slab_gen,
+        );
         #[cfg(test)]
         { self.layers.binds += 1; }
     }
@@ -459,6 +514,7 @@ impl Renderer {
     pub(in crate::render) fn refresh_layer_bindings(&mut self, device: &wgpu::Device) {
         let layers = &mut self.layers;
         let pb = &mut layers.page_bindings;
+        let slabs = &layers.slabs;
         debug_assert_eq!(pb.image_versions.len(), self.images.len());
         debug_assert_eq!(pb.glyph_versions.len(), self.atlas_pages.len());
         let outlines = self.uber.outlines();
@@ -474,8 +530,9 @@ impl Renderer {
                 if t.images.len() <= page {
                     t.images.resize_with(page + 1, || None);
                 }
-                t.images[page] = Some(Self::bind_group(
-                    device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler, Some(&t.projection),
+                t.images[page] = Some(slab::bind_group(
+                    device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler,
+                    slabs.projection_binding(t.slab_slot.index()),
                 ));
                 t.bound_images.push((page, ver));
                 #[cfg(test)]
@@ -490,8 +547,9 @@ impl Renderer {
                 if t.glyphs.len() <= page {
                     t.glyphs.resize_with(page + 1, || None);
                 }
-                t.glyphs[page] = Some(Self::bind_group(
-                    device, &self.bind_layout, &self.globals, outlines, texture, texture, &self.image_sampler, Some(&t.projection),
+                t.glyphs[page] = Some(slab::bind_group(
+                    device, &self.bind_layout, &self.globals, outlines, texture, texture, &self.image_sampler,
+                    slabs.projection_binding(t.slab_slot.index()),
                 ));
                 t.bound_glyphs.push((page, ver));
                 #[cfg(test)]

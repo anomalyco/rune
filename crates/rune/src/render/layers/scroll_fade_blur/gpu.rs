@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::super::plan::{Disposition, Planned, bucket_of};
-use super::super::Target;
+use super::super::{Target, slab};
 use super::{
     ScrollFadeBlurPipelines, ScrollFadeBlurUniforms,
     ScrollFadeExemptRange, StripGeometry, StripLayout,
@@ -41,10 +41,12 @@ pub(in crate::render::layers) struct StripTarget {
     pub(super) pass2_bind: wgpu::BindGroup,
     pub(super) composite: wgpu::BindGroup,
     composite_parent: Option<u64>,
+    composite_slab_gen: u64,
     pub(super) quad: wgpu::Buffer,
     pub(super) geom: StripGeometry,
-    /// Cached composite bind groups for isolated child layers overlapping this strip (`src.projection`).
+    /// Cached composite bind groups for isolated child layers overlapping this strip (`src` slab slot).
     pub(super) child_composites: Vec<(usize, u64, wgpu::BindGroup)>,
+    child_composites_slab_gen: u64,
     rendered_sig: Option<StripRenderSig>,
     pub(super) encoded: AtomicBool,
     pub(in crate::render::layers) skip_render: bool,
@@ -59,8 +61,6 @@ impl StripTarget {
 
     fn src_bytes(&self) -> u64 {
         crate::render::residency::texture_logical_bytes(&self.src.texture)
-            .saturating_add(self.src.projection.size())
-            .saturating_add(self.src.quad.size())
     }
 
     fn tmp_bytes(&self) -> u64 {
@@ -137,15 +137,18 @@ impl ScrollFadeBlurState {
         &self,
         layers_out: &mut crate::render::residency::OwnerResidency,
         blur_out: &mut crate::render::residency::OwnerResidency,
-    ) {
+    ) -> u64 {
+        let mut count = 0u64;
         for a in &self.active {
             for st in a.strips.iter().flatten() {
+                count += 1;
                 let sb = st.src_bytes();
                 let tb = st.tmp_bytes();
-                layers_out.add_pinned(sb, sb, 3);
+                layers_out.add_pinned(sb, sb, 1);
                 blur_out.add_pinned(tb, tb, 4);
             }
         }
+        count
     }
 
     pub(in crate::render::layers) fn add_layer_stats(&self, stats: &mut crate::render::LayerStats) {
@@ -357,6 +360,7 @@ impl Renderer {
             None,
         );
         let quad = Self::instance_buffer(device, 1);
+        let src_slab_gen = src.slab_gen;
         Some(StripTarget {
             src,
             tmp,
@@ -367,9 +371,11 @@ impl Renderer {
             pass2_bind,
             composite,
             composite_parent: None,
+            composite_slab_gen: src_slab_gen,
             quad,
             geom,
             child_composites: Vec::new(),
+            child_composites_slab_gen: src_slab_gen,
             rendered_sig: None,
             encoded: AtomicBool::new(false),
             skip_render: false,
@@ -542,7 +548,7 @@ impl Renderer {
                     st.rendered_sig = sig;
                     st.encoded.store(false, Ordering::Release);
                     let proj = [geom.cap_rect[0], geom.cap_rect[1], cap_wh[0], cap_wh[1]];
-                    staging.write_buffer(&st.src.projection, 0, bytemuck::cast_slice(&proj));
+                    self.layers.slabs.write_projection(st.src.slab_slot.index(), proj);
                     let p1 = geom.pass1_uniforms(draw.clip_rect);
                     staging.write_buffer(&st.pass1_uniform, 0, bytemuck::bytes_of(&p1));
                 }
@@ -598,7 +604,8 @@ impl Renderer {
                         continue;
                     }
                     if let Some(tc) = self.layers.targets[child_idx].as_ref() {
-                        let bg = Self::bind_group(
+                        let src_proj = self.layers.slabs.projection_binding(st.src.slab_slot.index());
+                        let bg = slab::bind_group(
                             device,
                             &self.bind_layout,
                             &self.globals,
@@ -606,11 +613,12 @@ impl Renderer {
                             &self.atlas,
                             &tc.texture,
                             &self.image_sampler,
-                            Some(&st.src.projection),
+                            src_proj,
                         );
                         st.child_composites.push((child_idx, tc.identity, bg));
                     }
                 }
+                st.child_composites_slab_gen = self.layers.slabs.generation();
                 strips[edge] = Some(st);
             }
             if !all_fit {
@@ -634,28 +642,56 @@ impl Renderer {
         if self.layers.scroll_fade_blur.active.is_empty() {
             return;
         }
+        let slab_gen = self.layers.slabs.generation();
         for i in 0..self.layers.scroll_fade_blur.active.len() {
             let layer_index = self.layers.scroll_fade_blur.active[i].layer_index;
             let parent = self.layer_target(self.layers.plan[layer_index].parent);
-            let parent_target = parent.and_then(|p| self.layers.targets[p].as_ref());
-            let parent_identity = parent_target.map(|t| t.identity);
-            let parent_proj = parent_target.map(|t| &t.projection);
+            let parent_info = parent.and_then(|p| {
+                self.layers.targets[p]
+                    .as_ref()
+                    .map(|t| (t.identity, t.slab_slot.index()))
+            });
+            let parent_identity = parent_info.map(|(id, _)| id);
             let outlines = self.uber.outlines();
-            for st in self.layers.scroll_fade_blur.active[i].strips.iter_mut().flatten() {
-                if st.composite_parent == parent_identity {
-                    continue;
+            let layers = &mut self.layers;
+            let slabs = &layers.slabs;
+            let targets = &layers.targets;
+            let parent_proj = parent_info.and_then(|(_, slot)| slabs.projection_binding(slot));
+            for st in layers.scroll_fade_blur.active[i].strips.iter_mut().flatten() {
+                if st.composite_parent != parent_identity
+                    || (parent_identity.is_some() && st.composite_slab_gen != slab_gen)
+                {
+                    st.composite = slab::bind_group(
+                        device,
+                        &self.bind_layout,
+                        &self.globals,
+                        outlines,
+                        &self.atlas,
+                        &st.tmp,
+                        &self.image_sampler,
+                        parent_proj,
+                    );
+                    st.composite_parent = parent_identity;
+                    st.composite_slab_gen = slab_gen;
                 }
-                st.composite = Self::bind_group(
-                    device,
-                    &self.bind_layout,
-                    &self.globals,
-                    outlines,
-                    &self.atlas,
-                    &st.tmp,
-                    &self.image_sampler,
-                    parent_proj,
-                );
-                st.composite_parent = parent_identity;
+                if st.child_composites_slab_gen != slab_gen {
+                    let src_proj = slabs.projection_binding(st.src.slab_slot.index());
+                    for (child_idx, _, bg) in &mut st.child_composites {
+                        if let Some(tc) = targets[*child_idx].as_ref() {
+                            *bg = slab::bind_group(
+                                device,
+                                &self.bind_layout,
+                                &self.globals,
+                                outlines,
+                                &self.atlas,
+                                &tc.texture,
+                                &self.image_sampler,
+                                src_proj,
+                            );
+                        }
+                    }
+                    st.child_composites_slab_gen = slab_gen;
+                }
             }
         }
     }

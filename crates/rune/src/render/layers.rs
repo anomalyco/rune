@@ -13,6 +13,7 @@ pub(crate) mod scroll_fade_blur;
 mod plan;
 mod rest;
 mod scan;
+mod slab;
 mod tiles;
 use scan::PlanGuard;
 use bindings::PageBindings;
@@ -124,6 +125,9 @@ mod show_tests;
 #[cfg(test)]
 #[path = "layer_rebind_tests.rs"]
 mod rebind_tests;
+#[cfg(test)]
+#[path = "layers/slab_tests.rs"]
+mod slab_tests;
 
 pub(super) struct Layers {
     plan: Vec<Layer>,
@@ -148,6 +152,7 @@ pub(super) struct Layers {
     pub(super) pending_motion_blurs: Vec<motion_blur::LayerMotionBlurDraw>,
     pub(super) pending_scroll_fade_blurs: Vec<scroll_fade_blur::LayerScrollFadeBlurDraw>,
     pub(super) viewport: (u32, u32),
+    pub(in crate::render::layers) slabs: slab::LayerSlabs,
     page_bindings: PageBindings,
     allocations: u64,
     /// The atlas and outline texture generation: every target's base bind group names the
@@ -196,6 +201,22 @@ impl Layers {
     #[inline]
     pub(super) fn has_targets(&self) -> bool {
         !self.retained.is_empty() || self.targets.iter().any(Option::is_some) || self.tiled.has_targets() || self.scroll_fade_blur.has_targets()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(super) fn has_any_targets(&self) -> bool {
+        self.has_targets() || !self.spare.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::render) fn mark_slabs_dirty(&mut self) {
+        self.slabs.mark_all_dirty();
+    }
+
+    #[inline]
+    pub(in crate::render) fn flush_slabs(&mut self, staging: &rune_staging::Staging) {
+        self.slabs.flush(staging);
     }
 
     #[inline]
@@ -293,6 +314,7 @@ impl Default for Layers {
             pending_motion_blurs: Vec::new(),
             pending_scroll_fade_blurs: Vec::new(),
             viewport: (0, 0),
+            slabs: slab::LayerSlabs::default(),
             page_bindings: PageBindings::default(),
             allocations: 0,
             bindings: 0,
@@ -324,10 +346,11 @@ impl Default for Layers {
 pub(super) struct Target {
     identity: u64,
     composite_parent: Option<u64>,
+    composite_slab_gen: u64,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    projection: wgpu::Buffer,
-    quad: wgpu::Buffer,
+    slab_slot: slab::SlabSlot,
+    slab_gen: u64,
     composite: wgpu::BindGroup,
     pub base: wgpu::BindGroup,
     /// On-demand bind groups for the image pages this target's own instances draw, indexed by page;
@@ -497,9 +520,11 @@ impl Renderer {
             self.upload_layer_masks(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
             self.prepare_scroll_fade_blurs(device, &staging, instances);
-            self.commit_tiled_layers(device, &staging, instances, tiled_plan, spare_cap);
+            self.commit_tiled_layers(device, instances, tiled_plan, spare_cap);
             self.layers.drop_tiled_for_monolithic(spare_cap);
             self.layers.trim_combined_retained();
+            self.rebind_stale_slab_targets(device);
+            self.layers.slabs.flush(&staging);
         }
         for t in &mut self.layers.retained {
             t.clear_page_bindings();
@@ -518,17 +543,21 @@ impl Renderer {
             if layers.top_scopes.capacity() > keep * 4 { layers.top_scopes.shrink_to(keep); }
         }
         // Rebind child composites to their nearest materialized parent (opaque scopes flatten).
+        let slab_gen = self.layers.slabs.generation();
         for index in 0..self.layers.plan.len() {
             if self.layers.targets[index].is_none() { continue; }
             let parent = self.layer_target(self.layers.plan[index].parent);
             let t = self.layers.targets[index].as_ref().unwrap();
             let parent_identity = parent.map(|p| self.layers.targets[p].as_ref().unwrap().identity);
-            if t.composite_parent == parent_identity { continue; }
-            let composite = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &t.texture, &self.image_sampler,
-                parent.map(|p| &self.layers.targets[p].as_ref().unwrap().projection));
+            if t.composite_parent == parent_identity && (parent_identity.is_none() || t.composite_slab_gen == slab_gen) { continue; }
+            let parent_proj = parent.and_then(|p| {
+                self.layers.slabs.projection_binding(self.layers.targets[p].as_ref().unwrap().slab_slot.index())
+            });
+            let composite = slab::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &t.texture, &self.image_sampler, parent_proj);
             let t = self.layers.targets[index].as_mut().unwrap();
             t.composite = composite;
             t.composite_parent = parent_identity;
+            t.composite_slab_gen = slab_gen;
         }
         if !self.layers.tiled.active.is_empty() {
             self.rebind_tiled_composites(device);
@@ -607,7 +636,7 @@ impl Renderer {
         }
     }
 
-    /// A target of `size`, with the buffers and bind groups a layer draws into it through.
+    /// A target of `size`, backed by a slot in the shared projection and quad buffer slabs.
     fn make_target(&mut self, device: &wgpu::Device, size: [u32; 2]) -> Target {
         let (width, height) = (size[0], size[1]);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -617,16 +646,15 @@ impl Renderer {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        let projection = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("layer projection"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let base = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.atlas, &self.image_sampler, Some(&projection));
+        let slab_slot = self.layers.slabs.alloc_slot(device);
+        let slab_gen = self.layers.slabs.generation();
+        let proj_binding = self.layers.slabs.projection_binding(slab_slot.index());
+        let base = slab::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.atlas, &self.image_sampler, proj_binding);
         let composite = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
         self.layers.allocations += 1;
-        Target { texture, view, projection,
-            identity: self.layers.allocations, composite_parent: None,
-            quad: Self::instance_buffer(device, 1), base, composite, images: Vec::new(), glyphs: Vec::new(),
+        Target { texture, view, slab_slot, slab_gen,
+            identity: self.layers.allocations, composite_parent: None, composite_slab_gen: slab_gen,
+            base, composite, images: Vec::new(), glyphs: Vec::new(),
             bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(),
             blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
@@ -654,13 +682,16 @@ impl Renderer {
                         quad.uv = [0.0, 0.0, t.content_size[0], t.content_size[1]];
                     }
                     if let Some(lt) = l.turn { quad = quad.with_layer_transform(lt); }
-                    staging.write_buffer(&t.quad, 0, bytemuck::bytes_of(&quad));
+                    let slot = t.slab_slot.index();
+                    self.layers.slabs.write_quad(slot, &quad);
                 }
                 Disposition::Render { rect, cache } => {
                     let t = self.layers.targets[index].as_mut().expect("a rendering layer has its target");
                     t.cache = cache;
                     t.last_used = stamp;
                     t.content_size = [rect[2], rect[3]];
+                    let slot = t.slab_slot.index();
+                    let skip_render = t.skip_render;
                     // A scratch the layer no longer wants was dropped by `Move::Unshader` /
                     // `Move::Unblur`, before any later layer's texture existed.
                     if let Some(shader_idx) = l.shader {
@@ -672,7 +703,7 @@ impl Renderer {
                         let draw = &self.layers.pending_shaders[shader_idx];
                         t.shader.as_mut().unwrap().prepare(staging, draw, draw.spec.content_hash(), rect, self.srgb_blend);
                     }
-                    if !t.skip_render {
+                    if !skip_render {
                         if l.blur > 0.0 {
                             let pipeline = self.layers.blur.as_ref().expect("prepared layer blur");
                             if t.blur.is_none() {
@@ -683,14 +714,14 @@ impl Renderer {
                                 device, pipeline, staging, [rect[2], rect[3]], l.blur, l.blend == Blend::PlusLighter,
                             ));
                         }
-                        staging.write_buffer(&t.projection, 0, bytemuck::cast_slice(&rect));
+                        self.layers.slabs.write_projection(slot, rect);
                     }
                     let mut quad = Instance::begin_layer(rect, l.clip, LayerSpec {
                         opacity: l.opacity, blend: l.blend, ..Default::default() });
                     if let Some(lt) = l.turn { quad = quad.with_layer_transform(lt); }
                     quad.fade = l.fade;
                     quad.radii = l.hole;
-                    staging.write_buffer(&t.quad, 0, bytemuck::bytes_of(&quad));
+                    self.layers.slabs.write_quad(slot, &quad);
                 }
             }
             #[cfg(test)]

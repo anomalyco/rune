@@ -286,6 +286,7 @@ impl Layers {
         self.tiled.clear();
         self.scroll_fade_blur.release_targets();
         self.spare.clear();
+        self.slabs.clear();
         self.hazards.clear();
         self.top_scopes = Vec::new();
         self.plan_guard = None;
@@ -337,6 +338,7 @@ impl Renderer {
             self.layers.tiled.clear();
             self.layers.scroll_fade_blur.release_targets();
             self.layers.spare.clear();
+            self.layers.slabs.clear();
         }
     }
 
@@ -368,7 +370,9 @@ impl Renderer {
         self.layers.targets.clear();
         self.layers.retained.clear();
         self.layers.tiled.clear();
+        self.layers.scroll_fade_blur.clear_all();
         self.layers.spare.clear();
+        self.layers.slabs.clear();
         self.layers.hazards.clear();
         self.layers.top_scopes = Vec::new();
         self.layers.plan_guard = None;
@@ -379,7 +383,7 @@ impl Renderer {
         self.layers.element_shaders = None;
         self.element_shader_worker.cancel_pending();
         self.layers.mask = None;
-        self.layers.motion_blur = None; self.layers.scroll_fade_blur.clear_all();
+        self.layers.motion_blur = None;
         self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         if !self.layers.is_explicit_format(old_layer_fmt) {
             self.extra.retain(|(f, _)| *f != old_layer_fmt);
@@ -562,18 +566,20 @@ impl Renderer {
     /// What a window at rest gives back (`window::rest`): every spare target (the first menu,
     /// hover or session after it makes its own again, within a frame's run-to-run spread on an
     /// Iris Xe), cache textures no layer drew last frame, GPU textures of image atlas pages that
-    /// `ImageAtlas::rest` already freed, and the backdrop copies and blur pyramid when the last
-    /// frame read none. On macOS (where `Retire::give_back` polls non-blockingly first), visible
+    /// `ImageAtlas::rest` already freed, the shared layer buffer slabs when zero targets remain,
+    /// and the backdrop copies, blur pyramid, and idle `BackdropBlur` persistent handles when no
+    /// blur is active. On macOS (where `Retire::give_back` polls non-blockingly first), visible
     /// idle rest also releases the retained partial-damage frame texture so Metal frees it
     /// immediately (blit/clear pipelines stay cached and periodic active `trim_unused` keeps it
     /// warm); Windows and Linux skip polling on visible idle rest to avoid post-poll stalls, so
-    /// they drop it only with `all`. With `all`, also the scratch targets of this screen's layers,
-    /// every image atlas texture (recreated from `ImageAtlas` on the next `upload_images`), the
-    /// retained partial-damage frame texture, the glyph atlas rectangle scratch, and its backdrop
-    /// copies, which its next frame makes again (a few ms on an integrated GPU). It keeps the
-    /// textures of caches on screen, which the last frame's instances name instead of their
-    /// contents, and takes the ones it drops out of `resident`, so their next frame paints them.
-    /// What no submission still uses is freed here; the rest when the device next polls.
+    /// they drop it only with `all` (or after sustained whole-frame expiry in `RetainedState`).
+    /// With `all`, also the scratch targets of this screen's layers, every image atlas texture
+    /// (recreated from `ImageAtlas` on the next `upload_images`), the retained partial-damage
+    /// frame texture, the glyph atlas rectangle scratch, and its backdrop copies and `BackdropBlur`
+    /// persistent handles, which its next frame makes again (a few ms on an integrated GPU). It
+    /// keeps the textures of caches on screen, which the last frame's instances name instead of
+    /// their contents, and takes the ones it drops out of `resident`, so their next frame paints
+    /// them. What no submission still uses is freed here; the rest when the device next polls.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn give_back(&mut self, all: bool, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
         for t in self.layers.retained.drain(..) {
@@ -598,6 +604,11 @@ impl Renderer {
             self.uploads.shrink_idle();
             self.clear_damage_loop_units();
         }
+        if !self.layers.has_any_targets() {
+            self.layers.slabs.clear();
+        } else {
+            self.layers.slabs.shrink_scratch();
+        }
         self.drop_cached_hit_scratches();
         // The backdrop copies and the blur pyramid: out of sight, or when the last frame read
         // none (a session's jump button had blurred what was under it, and Home doesn't). When
@@ -608,6 +619,12 @@ impl Renderer {
             if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
         } else {
             self.drop_inactive_backdrops();
+        }
+        // Release hidden or idle BackdropBlur persistent handles (white/dummy textures + uniforms
+        // buffer) outside any lock; compiled pipelines stay warm in the device pipeline cache.
+        if all || self.backdrop_blur.as_ref().is_some_and(backdrop_blur::BackdropBlur::is_idle) {
+            let dropped = self.backdrop_blur.take();
+            drop(dropped);
         }
         if !all {
             self.uploads.trim_oversized();
@@ -681,12 +698,21 @@ impl Renderer {
         }
         self.drop_cached_hit_scratches();
         self.layers.trim_spare(WARM_SPARE_BYTES);
+        if !self.layers.has_any_targets() {
+            self.layers.slabs.clear();
+        } else {
+            self.layers.slabs.shrink_scratch();
+        }
         self.prune_images(images);
         if !self.backdrop_used {
             self.backdrops.clear();
             if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
         } else {
             self.drop_inactive_backdrops();
+        }
+        if self.backdrop_blur.as_ref().is_some_and(backdrop_blur::BackdropBlur::is_idle) {
+            let dropped = self.backdrop_blur.take();
+            drop(dropped);
         }
         self.disarm_pose();
         self.uploads.trim_oversized();

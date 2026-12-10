@@ -314,6 +314,15 @@ impl BackdropBlur {
         total
     }
 
+    /// Whether this `BackdropBlur` holds no active records and no live blur pyramid, so idle
+    /// rest (`Renderer::give_back`) or active trim (`Renderer::trim_unused`) may drop its
+    /// persistent GPU handles (`white`, `dummy`, `uniforms`) while compiled pipelines stay warm
+    /// in the device pipeline cache.
+    #[inline]
+    pub(super) fn is_idle(&self) -> bool {
+        self.records.is_empty() && self.pyramid.is_none()
+    }
+
     /// Drops the pyramid and the bindings of the pooled backdrops, which `Renderer::give_back`
     /// drops; the next blurred frame makes them again.
     #[cfg(not(target_arch = "wasm32"))]

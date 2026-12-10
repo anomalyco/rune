@@ -192,7 +192,8 @@ impl Renderer {
         self.clear_images();
         self.layers.clear_all();
         self.backdrops.clear();
-        if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
+        let dropped_blur = self.backdrop_blur.take();
+        drop(dropped_blur);
         self.drop_shader_modules();
         self.release_pipeline_cache();
         self.uploads.give_back_instances();
