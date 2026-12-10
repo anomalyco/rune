@@ -14,6 +14,7 @@ use crate::CliError;
 use crate::args::{
     CaptureCommand, CaptureViewArgs, Command as CliCommand, split_flag, value_or_next,
 };
+use crate::config::strip_windows_verbatim;
 
 use super::{find_first_bad_frame, read_file};
 
@@ -23,6 +24,10 @@ pub struct ViewerLaunchPlan {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub capture_path: PathBuf,
+    /// Working directory to spawn `program` in. Set to the trusted manifest directory for the
+    /// `cargo run` fallback so Cargo and rustup never consult `.cargo/config.toml` or
+    /// `rust-toolchain.toml` from an untrusted caller directory.
+    pub current_dir: Option<PathBuf>,
 }
 
 /// Parses `rune capture view <file.runecap> [options]`.
@@ -116,15 +121,24 @@ pub fn parse_view(args: &[String]) -> Result<CliCommand, CliError> {
     })))
 }
 
+fn absolutize_path(path: &Path) -> Result<PathBuf, CliError> {
+    if let Ok(canon) = path.canonicalize() {
+        return Ok(strip_windows_verbatim(canon));
+    }
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = env::current_dir()
+        .map_err(|e| CliError::new(format!("failed to resolve current directory: {e}")))?;
+    Ok(cwd.join(path))
+}
+
 /// Executes `rune capture view`: validates the untrusted `.runecap` file first, resolves the
 /// standalone viewer binary or `cargo run -p rune --example runecap_viewer`, and launches it
 /// (or prints the validated launch plan when `--dry-run` is set).
 pub fn run_view(opts: &CaptureViewArgs) -> Result<(), CliError> {
     let decoded = read_file(&opts.path)?;
-    let abs_capture = opts
-        .path
-        .canonicalize()
-        .unwrap_or_else(|_| opts.path.clone());
+    let abs_capture = absolutize_path(&opts.path)?;
     let plan = resolve_launch_plan(
         &abs_capture,
         opts.viewer_bin.as_deref(),
@@ -145,6 +159,7 @@ pub fn run_view(opts: &CaptureViewArgs) -> Result<(), CliError> {
                 "launch": {
                     "program": plan.program.to_string_lossy(),
                     "args": plan.args,
+                    "currentDir": plan.current_dir.as_ref().map(|p| p.to_string_lossy()),
                 },
             });
             let text = serde_json::to_string_pretty(&out)
@@ -156,15 +171,17 @@ pub fn run_view(opts: &CaptureViewArgs) -> Result<(), CliError> {
         return Ok(());
     }
 
-    let status = Command::new(&plan.program)
-        .args(&plan.args)
-        .status()
-        .map_err(|e| {
-            CliError::new(format!(
-                "failed to launch capture viewer ({}): {e}",
-                plan.program.display()
-            ))
-        })?;
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&plan.args);
+    if let Some(dir) = &plan.current_dir {
+        cmd.current_dir(dir);
+    }
+    let status = cmd.status().map_err(|e| {
+        CliError::new(format!(
+            "failed to launch capture viewer ({}): {e}",
+            plan.program.display()
+        ))
+    })?;
     if !status.success() {
         let code = status.code().unwrap_or(1);
         return Err(CliError::with_code(
@@ -178,8 +195,10 @@ pub fn run_view(opts: &CaptureViewArgs) -> Result<(), CliError> {
 /// Resolves the standalone viewer executable or `cargo run` invocation for `capture_path`.
 ///
 /// Security: when falling back to `cargo run`, only an explicit `--manifest-path` or ancestors
-/// of `std::env::current_exe()` are consulted — never `std::env::current_dir()`, so opening a
-/// `.runecap` inside an untrusted checkout cannot execute arbitrary build scripts.
+/// of `std::env::current_exe()` are consulted — never `std::env::current_dir()` — and the
+/// returned [`ViewerLaunchPlan::current_dir`] is pinned to the trusted manifest's directory (with
+/// `capture_path` resolved to an absolute path first) so Cargo and rustup cannot pick up an
+/// untrusted `.cargo/config.toml` or `rust-toolchain.toml` from the caller's checkout.
 pub fn resolve_launch_plan(
     capture_path: &Path,
     explicit_bin: Option<&Path>,
@@ -192,6 +211,7 @@ pub fn resolve_launch_plan(
             program: bin.to_path_buf(),
             args: vec!["--".into(), cap_str],
             capture_path: capture_path.to_path_buf(),
+            current_dir: None,
         });
     }
 
@@ -200,6 +220,7 @@ pub fn resolve_launch_plan(
             program: PathBuf::from(env_bin),
             args: vec!["--".into(), cap_str],
             capture_path: capture_path.to_path_buf(),
+            current_dir: None,
         });
     }
 
@@ -213,13 +234,14 @@ pub fn resolve_launch_plan(
                     program: candidate,
                     args: vec!["--".into(), cap_str],
                     capture_path: capture_path.to_path_buf(),
+                    current_dir: None,
                 });
             }
         }
     }
 
     let manifest = if let Some(m) = explicit_manifest {
-        m.to_path_buf()
+        absolutize_path(m)?
     } else if let Some(found) = find_rune_workspace_manifest_from_exe() {
         found
     } else {
@@ -227,6 +249,27 @@ pub fn resolve_launch_plan(
             "could not locate `rune-capture-viewer` or a trusted Rune workspace Cargo.toml; pass --viewer-bin <path>, set RUNE_CAPTURE_VIEWER, or pass --manifest-path <Cargo.toml>",
         ));
     };
+
+    if manifest.is_dir() {
+        return Err(CliError::usage(format!(
+            "`--manifest-path` must point to a Cargo.toml file, not a directory: {}",
+            manifest.display()
+        )));
+    }
+
+    let manifest_dir = manifest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            CliError::new(format!(
+                "could not determine workspace directory for manifest {}",
+                manifest.display()
+            ))
+        })?
+        .to_path_buf();
+
+    let abs_capture = absolutize_path(capture_path)?;
+    let abs_cap_str = abs_capture.to_string_lossy().into_owned();
 
     Ok(ViewerLaunchPlan {
         program: PathBuf::from("cargo"),
@@ -240,9 +283,10 @@ pub fn resolve_launch_plan(
             "runecap_viewer".into(),
             "--".into(),
             "--".into(),
-            cap_str,
+            abs_cap_str,
         ],
-        capture_path: capture_path.to_path_buf(),
+        capture_path: abs_capture,
+        current_dir: Some(manifest_dir),
     })
 }
 
@@ -261,6 +305,10 @@ fn sibling_viewer_names() -> &'static [&'static str] {
 /// workspace containing `crates/rune/examples/runecap_viewer.rs`.
 fn find_rune_workspace_manifest_from_exe() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
+    let exe = exe
+        .canonicalize()
+        .map(strip_windows_verbatim)
+        .unwrap_or(exe);
     let dir = exe.parent()?;
     for ancestor in dir.ancestors() {
         let manifest = ancestor.join("Cargo.toml");

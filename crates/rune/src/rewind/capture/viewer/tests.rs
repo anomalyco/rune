@@ -11,7 +11,7 @@ use crate::rewind::capture::{
 };
 use crate::runtime::{Cx, Env, Runtime};
 
-fn make_sample_runecap(
+pub(super) fn make_sample_runecap(
     dropped_oldest: u64,
     frame_count: usize,
     jump_local_frame: Option<usize>,

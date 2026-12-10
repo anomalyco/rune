@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::decode::runecap_from_json;
+use super::decode::decode_runecap_payload;
 use super::{
     CaptureError, CaptureHeader, HEADER_FLAGS_KNOWN, MAX_CAPTURE_ELEMENTS, MAX_CAPTURE_FRAMES,
     MAX_DECODE_BYTES, MAX_SEMANTIC_DELTAS, MAX_SEMANTIC_NODES, MIN_BYTES_PER_ELEMENT,
@@ -155,9 +155,7 @@ pub fn decode_runecap_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Runec
         return Err(CaptureError::ChecksumMismatch);
     }
 
-    let value: Value = serde_json::from_slice(payload)
-        .map_err(|e| CaptureError::InvalidPayload(format!("json decode: {e}")))?;
-    let cap = runecap_from_json(&value)?;
+    let cap = decode_runecap_payload(payload)?;
 
     if cap.timeline_frames.len() != header.frame_count as usize {
         return Err(CaptureError::HeaderCountMismatch {
