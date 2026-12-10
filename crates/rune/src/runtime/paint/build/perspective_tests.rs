@@ -39,7 +39,7 @@ fn approx(a: f32, b: f32, eps: f32) -> bool {
 }
 
 fn project_y(u: f32, v: f32, ry: f32, d: f32, pivot: [f32; 2]) -> [f32; 2] {
-    let (sy, cy) = (f64::from(ry).sin(), f64::from(ry).cos());
+    let (sy, cy) = f64::from(ry).sin_cos();
     let w = 1.0 + (sy / f64::from(d)) * f64::from(u);
     [
         (f64::from(pivot[0]) + (f64::from(u) * cy) / w) as f32,
@@ -48,7 +48,7 @@ fn project_y(u: f32, v: f32, ry: f32, d: f32, pivot: [f32; 2]) -> [f32; 2] {
 }
 
 fn make_rotate_y_homography(ry: f32, d: f32, [px, py]: [f32; 2]) -> [f32; 9] {
-    let (sy, cy) = (f64::from(ry).sin(), f64::from(ry).cos());
+    let (sy, cy) = f64::from(ry).sin_cos();
     let k = sy / f64::from(d);
     let (px, py) = (f64::from(px), f64::from(py));
     let h22 = 1.0 - k * px;
