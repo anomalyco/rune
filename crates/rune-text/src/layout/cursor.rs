@@ -7,7 +7,7 @@ mod selection;
 
 #[cfg(test)]
 pub(crate) use selection::take_range_box_line_visits;
-pub(crate) use selection::{PillBoxLookup, for_each_pill_box, for_each_pill_box_with_lookup};
+pub(crate) use selection::{for_each_pill_box, for_each_pill_box_with_lookup};
 #[doc(hidden)]
 pub use selection::{range_boxes, space_ahead, visual_step};
 

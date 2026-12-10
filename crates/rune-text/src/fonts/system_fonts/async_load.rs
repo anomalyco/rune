@@ -32,6 +32,7 @@ impl TextSystem {
         self.register_symbol_family_ids(added);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn register_script_entries(&mut self, index: usize, entries: Vec<PreloadedFont>) -> bool {
         self.finish_script(index, FontSource::Preloaded(entries), None)
     }

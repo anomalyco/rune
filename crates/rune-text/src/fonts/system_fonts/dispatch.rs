@@ -261,6 +261,7 @@ impl TextSystem {
         (registered, registered || self.font_files.len() > files_before)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn apply_cached_cjk_entries(&mut self, entries: Vec<PreloadedFont>) -> bool {
         self.with_shape_invalidation(|ts| ts.register_cjk_entries(entries))
     }

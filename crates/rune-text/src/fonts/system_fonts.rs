@@ -443,7 +443,7 @@ impl TextSystem {
         self.finish_fallback_emoji(family, added);
     }
 
-    #[cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn add_fallback_emoji(&mut self, family: &str, files: Vec<std::path::PathBuf>) {
         self.add_fallback_emoji_source(family, FontSource::Paths(files));
     }
@@ -555,6 +555,7 @@ impl TextSystem {
 
     /// The families in `files` at the end of every family stack, colour emoji last, so a symbol
     /// with a text form keeps it.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(crate) fn add_symbol_files(&mut self, files: Vec<std::path::PathBuf>) {
         let added = self.load_font_files(files);
         self.register_symbol_family_ids(added);
