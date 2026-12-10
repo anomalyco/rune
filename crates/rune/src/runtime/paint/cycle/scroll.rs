@@ -279,19 +279,31 @@ impl RuntimeCore {
             {
                 continue;
             }
+            let extend_span = |span: &mut Option<(u32, u32)>, r: [u32; 2]| -> bool {
+                if r[0] == r[1] { return true; }
+                match span {
+                    None => { *span = Some((r[0], r[1])); true }
+                    Some((_, e)) if r[0] == *e => { *e = r[1]; true }
+                    Some(_) => false,
+                }
+            };
             let first = k.recs[v + 1];
-            let (mut ie, mut he, mut we, mut oe, mut hle, mut de) =
-                (first.inst[0], first.hits[0], first.wheel[0], first.overlay[0], first.help[0], first.drop[0]);
+            let mut ie = first.inst[0];
+            let (mut hs, mut ws, mut os, mut hls, mut ds) = (None, None, None, None, None);
             let (mut c, mut contiguous) = (v + 1, true);
             while c < end {
                 let cr = k.recs[c];
-                if !cr.keep || cr.capture_slot != 0 || cr.inst[0] != ie || cr.hits[0] != he || cr.wheel[0] != we
-                    || cr.overlay[0] != oe || cr.help[0] != hle || cr.drop[0] != de || cr.end as usize <= c
+                if !cr.keep || cr.capture_slot != 0 || cr.inst[0] != ie || cr.end as usize <= c
+                    || !extend_span(&mut hs, cr.hits(&k.rec_extras))
+                    || !extend_span(&mut ws, cr.wheel(&k.rec_extras))
+                    || !extend_span(&mut os, cr.overlay(&k.rec_extras))
+                    || !extend_span(&mut hls, cr.help(&k.rec_extras))
+                    || !extend_span(&mut ds, cr.drop_hits(&k.rec_extras))
                 {
                     contiguous = false;
                     break;
                 }
-                (ie, he, we, oe, hle, de) = (cr.inst[1], cr.hits[1], cr.wheel[1], cr.overlay[1], cr.help[1], cr.drop[1]);
+                ie = cr.inst[1];
                 c = cr.end as usize;
             }
             if !contiguous || c != end { continue; }
@@ -341,12 +353,7 @@ impl RuntimeCore {
                     if (sr.flags & SHIFT_VIS) == 0 { ok = false; break; }
                     let has_kids = j + 1 < rec.end as usize;
                     let own_inst = if has_kids { rec.inst[0] != k.recs[j + 1].inst[0] } else { rec.inst[1] > rec.inst[0] };
-                    let own_hit = if has_kids {
-                        let c0 = k.recs[j + 1];
-                        rec.hits[0] != c0.hits[0] || rec.wheel[0] != c0.wheel[0] || rec.overlay[0] != c0.overlay[0] || rec.help[0] != c0.help[0] || rec.drop[0] != c0.drop[0]
-                    } else {
-                        rec.hits[1] > rec.hits[0] || rec.wheel[1] > rec.wheel[0] || rec.overlay[1] > rec.overlay[0] || rec.help[1] > rec.help[0] || rec.drop[1] > rec.drop[0]
-                    };
+                    let own_hit = rec.own_hit();
                     let transparent = !own_inst && !own_hit && m.text().is_none()
                         && m.vis.clip.is_none() && m.vis.clip_radius.is_none() && m.vis.clip_corners.is_none()
                         && m.vis.opacity >= 1.0 && m.vis.layer_opacity >= 1.0
@@ -375,11 +382,12 @@ impl RuntimeCore {
                 }
             }
             if !ok { continue; }
-            let hits_r = first.hits[0] as usize..he as usize;
-            let wheel_r = first.wheel[0] as usize..we as usize;
-            let overlay_r = first.overlay[0] as usize..oe as usize;
-            let help_r = first.help[0] as usize..hle as usize;
-            let drop_r = first.drop[0] as usize..de as usize;
+            let to_range = |sp: Option<(u32, u32)>| sp.map_or(0..0, |(a, b)| a as usize..b as usize);
+            let hits_r = to_range(hs);
+            let wheel_r = to_range(ws);
+            let overlay_r = to_range(os);
+            let help_r = to_range(hls);
+            let drop_r = to_range(ds);
             let painted_base = (!pow2).then(|| {
                 let mut group_rects = Vec::new();
                 if (agg_flags & INNER_HOVER) != 0 {
