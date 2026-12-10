@@ -128,7 +128,9 @@ pub(super) fn write(pb: &NSPasteboard, content: &ClipboardContent) -> Result<(),
         }
         for (mime, bytes) in content.custom_types() {
             let pb_type = NSString::from_str(mime);
-            set_pb_data(first, bytes, &pb_type, &format!("the {mime}"))?;
+            if !first.setData_forType(&NSData::with_bytes(bytes), &pb_type) {
+                return Err(format!("the pasteboard refused the {mime}"));
+            }
         }
         commit_items(pb, items, "the content")
     })
@@ -209,10 +211,9 @@ pub(super) fn available_formats(pb: &NSPasteboard) -> Vec<String> {
         let Some(types) = pb.types() else {
             return Vec::new();
         };
-        let mut raw = Vec::new();
-        for ty in types.iter() {
+        normalize_offered_types(types.iter().map(|ty| {
             let s = ty.to_string();
-            let mapped = match s.as_str() {
+            match s.as_str() {
                 "public.utf8-plain-text" => MIME_TEXT_UTF8.to_owned(),
                 "public.html" => MIME_HTML.to_owned(),
                 "public.rtf" => MIME_RTF.to_owned(),
@@ -220,10 +221,8 @@ pub(super) fn available_formats(pb: &NSPasteboard) -> Vec<String> {
                 | "public.tiff" => MIME_PNG.to_owned(),
                 "public.file-url" => MIME_URI_LIST.to_owned(),
                 _ => s,
-            };
-            raw.push(mapped);
-        }
-        normalize_offered_types(raw)
+            }
+        }))
     })
 }
 

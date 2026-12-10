@@ -27,7 +27,7 @@ pub fn embed_view(state: &EmbedState, _cx: &mut Cx<EmbedState>) -> El {
 }
 
 /// Applies queued imperative commands (`Focus`, `Blur`, `ScrollTo`, `ScrollIntoView`) onto `tx`.
-pub(crate) fn flush_tx_cmds(cmds: Vec<TxCmd>, tx: &mut Tx) {
+pub(crate) fn flush_tx_cmds(cmds: impl IntoIterator<Item = TxCmd>, tx: &mut Tx) {
     for cmd in cmds {
         match cmd {
             TxCmd::Focus { id, ring } => tx.focus(id.element_key(), ring),
