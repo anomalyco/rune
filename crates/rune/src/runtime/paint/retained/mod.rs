@@ -20,6 +20,9 @@ mod coverage;
 #[cfg(test)]
 mod coverage_tests;
 mod fallback;
+pub(in crate::runtime::paint) mod keep;
+#[cfg(test)]
+mod keep_tests;
 mod pose;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
@@ -130,7 +133,7 @@ impl PaintState {
             .is_some_and(|p| p.drained_after(layer_start))
     }
 
-    /// Bitmask of glyph atlas pages sampled by live retained layer `Arc<[Instance]>` slices.
+    /// Bitmask of glyph atlas pages sampled by live retained layer `Arc<Vec<Instance>>` buffers.
     #[inline]
     pub(in crate::runtime::paint) fn pinned_retained_glyph_pages(&self) -> u32 {
         self.present
@@ -469,6 +472,7 @@ impl RuntimeCore {
             if cap.cycles_active {
                 self.paint.keep.cycles.end_retained_capture();
             }
+            self.invalidate_retained_keep_capture(&cap);
             self.apply_retained_fallback(cap, traits, reason);
             return;
         }
@@ -514,6 +518,7 @@ impl RuntimeCore {
             if cap.cycles_active {
                 self.paint.keep.cycles.end_retained_capture();
             }
+            self.invalidate_retained_keep_capture(&cap);
             self.apply_retained_fallback(cap, traits, reason);
             return;
         }
@@ -523,16 +528,9 @@ impl RuntimeCore {
 
         // Outer ancestor clip entered as NO_CLIP, so every closed clip edge here is a real inner
         // rectangular clip authored inside the subtree — keep all inner clips intact!
-        let drained: Vec<crate::render::Instance> = self.instances.drain(inst_start..).collect();
-        let drained_marks = if self.track_marks && self.marks.len() >= inst_start {
-            Some(self.marks.drain(inst_start..).collect::<Vec<u32>>())
-        } else {
-            None
-        };
-
         let base_scroll_offset = self.baked_scroll_offset_for_capture(cap.root_node, &cap.spec);
         let mut painted_coverage =
-            self.compute_painted_coverage(&cap, base_scroll_offset, &drained);
+            self.compute_painted_coverage(&cap, base_scroll_offset, &self.instances[inst_start..]);
         let virtual_window =
             self.build_virtual_window_certificate(&cap, base_scroll_offset, &mut painted_coverage);
         let content_hash = hash_retained_content(
@@ -540,9 +538,9 @@ impl RuntimeCore {
             cap.base_bounds,
             cap.base_clip,
             base_scroll_offset,
-            &drained,
+            &self.instances[inst_start..],
         );
-        let pages_mask = glyph_pages_mask(&drained);
+        let pages_mask = glyph_pages_mask(&self.instances[inst_start..]);
 
         let to_local_rect = |rect: [f32; 4]| {
             PresentRect::from_edges(
@@ -556,48 +554,55 @@ impl RuntimeCore {
         let wheel_start = cap.wheel_start.min(self.hit.wheel_hits.len());
         let help_start = cap.help_start.min(self.hit.help_hits.len());
         let overlay_start = cap.overlay_start.min(self.hit.overlay_hits.len());
-        let raw_hits: Vec<(rune_motion::NodeId, [f32; 4])> =
-            self.hit.hits.drain(hit_start..).collect();
-        let wheel_targets: Vec<(rune_motion::NodeId, PresentRect)> = self
-            .hit
-            .wheel_hits
-            .drain(wheel_start..)
-            .map(|(id, r)| (id, to_local_rect(r)))
-            .collect();
-        let help_targets: Vec<(rune_motion::NodeId, PresentRect, usize, Option<usize>)> = self
-            .hit
-            .help_hits
-            .drain(help_start..)
-            .map(|(id, r, seq, link)| (id, to_local_rect(r), seq.saturating_sub(hit_start), link))
-            .collect();
-        let overlay_local_rects: Vec<PresentRect> = self
-            .hit
-            .overlay_hits
-            .drain(overlay_start..)
-            .map(to_local_rect)
-            .collect();
-        self.hit.invalidate_grids();
+        let content_idx = self.paint.eligible_retained_capture_count();
+        let (key, instances, marks) = {
+            let Some(bridge) = self.paint.present.as_deref_mut() else {
+                return;
+            };
+            let inst_len = self.instances.len() - inst_start;
+            let marks_slice = (self.track_marks && self.marks.len() >= inst_start)
+                .then(|| &self.marks[inst_start..]);
+            let reused = bridge
+                .prev_content(cap.spec.id)
+                .filter(|prev| {
+                    prev.content_hash == content_hash
+                        && instances_bytes_eq(&prev.instances, &self.instances[inst_start..])
+                        && prev.marks.as_deref().map(Vec::as_slice) == marks_slice
+                })
+                .map(|prev| (prev.key, Arc::clone(&prev.instances), prev.marks.clone()));
+            if let Some(hit) = reused {
+                self.instances.truncate(inst_start);
+                if self.track_marks && self.marks.len() > inst_start {
+                    self.marks.truncate(inst_start);
+                }
+                hit
+            } else {
+                let key = bridge.alloc_content_key();
+                let mut inst_arc = bridge.take_pooled_instance_arc(inst_len);
+                Arc::make_mut(&mut inst_arc).extend(self.instances.drain(inst_start..));
+                let marks = if self.track_marks && self.marks.len() >= inst_start {
+                    let mark_len = self.marks.len() - inst_start;
+                    let mut mark_arc = bridge.take_pooled_mark_arc(mark_len);
+                    Arc::make_mut(&mut mark_arc).extend(self.marks.drain(inst_start..));
+                    Some(mark_arc)
+                } else {
+                    None
+                };
+                (key, inst_arc, marks)
+            }
+        };
+        self.record_and_rebase_retained_keep(
+            &cap,
+            content_idx,
+            key,
+            [inst_start, hit_start, wheel_start, help_start, overlay_start],
+        );
 
         let Some(bridge) = self.paint.present.as_deref_mut() else {
             return;
         };
-        let (key, instances, marks) = if let Some(prev) = bridge.prev_content(cap.spec.id)
-            && prev.content_hash == content_hash
-            && instances_bytes_eq(&prev.instances, &drained)
-            && prev.marks.as_deref() == drained_marks.as_deref()
-        {
-            (prev.key, Arc::clone(&prev.instances), prev.marks.clone())
-        } else {
-            let key = bridge.alloc_content_key();
-            (
-                key,
-                Arc::<[crate::render::Instance]>::from(drained),
-                drained_marks.map(Arc::<[u32]>::from),
-            )
-        };
-
-        let mut targets = Vec::with_capacity(raw_hits.len());
-        for (node_id, rect) in raw_hits {
+        let mut targets = bridge.take_pooled_targets(self.hit.hits.len() - hit_start);
+        for (node_id, rect) in self.hit.hits.drain(hit_start..) {
             let target = TargetId(node_id.0);
             let generation = bridge.target_generation_for(target);
             targets.push(RetainedTargetBinding {
@@ -607,6 +612,29 @@ impl RuntimeCore {
                 local_rect: to_local_rect(rect),
             });
         }
+        let mut wheel_targets =
+            bridge.take_pooled_wheel_targets(self.hit.wheel_hits.len() - wheel_start);
+        wheel_targets.extend(
+            self.hit
+                .wheel_hits
+                .drain(wheel_start..)
+                .map(|(id, r)| (id, to_local_rect(r))),
+        );
+        let mut help_targets =
+            bridge.take_pooled_help_targets(self.hit.help_hits.len() - help_start);
+        help_targets.extend(
+            self.hit
+                .help_hits
+                .drain(help_start..)
+                .map(|(id, r, seq, link)| {
+                    (id, to_local_rect(r), seq.saturating_sub(hit_start), link)
+                }),
+        );
+        let mut overlay_local_rects =
+            bridge.take_pooled_overlay_local_rects(self.hit.overlay_hits.len() - overlay_start);
+        overlay_local_rects.extend(self.hit.overlay_hits.drain(overlay_start..).map(to_local_rect));
+        let overlay_occluders = bridge.take_pooled_overlay_occluders();
+        self.hit.invalidate_grids();
 
         if !instances.is_empty() {
             bridge.drained_z_slots.push(inst_start);
@@ -631,7 +659,7 @@ impl RuntimeCore {
                 help_slot: cap.help_start,
                 drop_slot: cap.drop_start,
                 overlay_slot: self.hit.overlay_hits.len(),
-                overlay_occluders: Vec::new(),
+                overlay_occluders,
                 occluders_overflowed: false,
                 targets,
                 wheel_targets,

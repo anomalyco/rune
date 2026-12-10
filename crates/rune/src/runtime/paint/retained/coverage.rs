@@ -70,6 +70,7 @@ impl PaintState {
             && cap.early_fallback.is_none()
         {
             cap.note_unpainted_px(clipped);
+            self.keep.retained.mark_node_unpainted();
         }
     }
 }
@@ -243,12 +244,8 @@ impl RuntimeCore {
     /// active scrollable retained capture, shrinking `proven_interval` strictly away from any
     /// omitted line bands, skipped off-window paragraphs, or unshaped waiting `Lazy` paragraphs.
     pub(in crate::runtime::paint) fn record_captured_text_coverage(&mut self, leaf: &TextLeaf) {
-        let Some(cap) = self
-            .paint
-            .present
-            .as_deref_mut()
-            .and_then(|p| p.open_capture.as_mut())
-        else {
+        let (present, keep) = (&mut self.paint.present, &mut self.paint.keep);
+        let Some(cap) = present.as_deref_mut().and_then(|p| p.open_capture.as_mut()) else {
             return;
         };
         if !cap.children_active || cap.spec.scroll.is_none() || cap.early_fallback.is_some() {
@@ -275,6 +272,7 @@ impl RuntimeCore {
             let c = intersect(rect_px, clip);
             if c[2] > c[0] && c[3] > c[1] {
                 cap.note_unpainted_px(c);
+                keep.retained.mark_node_unpainted();
             }
         };
 

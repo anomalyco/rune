@@ -446,7 +446,7 @@ fn bridge_encoded_pose_id_never_settles_latest_when_newer_frame_was_published() 
         PopulatedRange::vertical(0.0, 600.0),
         0.0,
     ));
-    let insts: std::sync::Arc<[Instance]> = vec![rect_inst(0.0, 0.0, 200.0, 600.0, NO_CLIP)].into();
+    let insts: std::sync::Arc<Vec<Instance>> = vec![rect_inst(0.0, 0.0, 200.0, 600.0, NO_CLIP)].into();
     let content = RetainedLayerContent {
         key: LayerContentKey(1),
         layer_id: RetainedLayerId(9),

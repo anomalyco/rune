@@ -35,6 +35,9 @@ use rune_core::time::Instant;
 mod base_sync;
 mod commit;
 mod host_hit;
+mod pool;
+#[cfg(test)]
+mod pool_tests;
 mod pose;
 
 /// Maximum in-flight host drawable-to-[`FrameId`] correlations retained per window.
@@ -91,8 +94,8 @@ struct CommittedLayerMeta {
     pinned_for_composition: bool,
     scroll: Option<ScrollConfig>,
     last_scroll_impulse_seq: Option<u64>,
-    resource_fences: Box<[ResourceFence]>,
-    hit_regions: Box<[HitRegion]>,
+    resource_fences: Vec<ResourceFence>,
+    hit_regions: Vec<HitRegion>,
 }
 
 /// Active per-frame paint capture opened when entering an `El::retained_layer` node (either
@@ -214,8 +217,10 @@ pub struct PresentBridge {
     pub chrome_paint_spans: Vec<(NodeId, u32, u32, bool)>,
     /// Retained content entries backing the currently live eligible layers.
     pub contents: Vec<RetainedLayerContent>,
-    /// Cached prior `Arc<[Instance]>` by layer id for zero-copy reuse on unchanged content.
+    /// Cached prior `Arc<Vec<Instance>>` by layer id for fallback pose & remount reuse.
     prev_contents: FxHashMap<RetainedLayerId, RetainedLayerContent>,
+    /// Bounded pool of retired capture buffers reused across steady-state retained commits.
+    capture_pool: pool::CaptureBufferPool,
     /// Preserved live poses for layers currently rendered on the multi-frame fallback path.
     last_fallback_poses: FxHashMap<RetainedLayerId, FallbackPose>,
     /// Monotonic generation counters per retained layer id (survives remove + re-insert).
@@ -351,6 +356,7 @@ impl PresentBridge {
             chrome_paint_spans: Vec::new(),
             contents: Vec::new(),
             prev_contents: FxHashMap::default(),
+            capture_pool: pool::CaptureBufferPool::default(),
             last_fallback_poses: FxHashMap::default(),
             layer_gens: FxHashMap::default(),
             target_gens: FxHashMap::default(),

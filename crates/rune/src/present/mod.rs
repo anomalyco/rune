@@ -146,7 +146,7 @@ pub use scroll_chrome::VerticalNativeBarSnapshot;
 impl crate::El {
     /// Marks this element's subtree as an opt-in Phase 1 independently presented retained 2D layer.
     ///
-    /// Eligible subtrees capture their base GPU `Instance` slice (`Arc<[Instance]>`) at zero
+    /// Eligible subtrees capture their base GPU `Instance` buffer (`Arc<Vec<Instance>>`) at zero
     /// presenter translation and full authored child opacity (`1.0`), commit versioned
     /// [SceneSnapshot] / [ScenePatch] updates to the window's lazy presenter ([InlinePresenter] or
     /// native `ThreadedPresenter`), composite sampled translations, rectangular clips, and isolated
