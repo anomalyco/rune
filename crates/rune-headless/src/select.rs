@@ -583,7 +583,10 @@ impl Select {
             rows = rows.child(item);
         }
 
-        let rows = wrap_rows(self.wrap_rows.map_or(rows, |w| w(rows)));
+        let rows = wrap_rows(match self.wrap_rows {
+            Some(w) => w(rows),
+            None => rows,
+        });
         let mut surface = self.surface.unwrap_or_else(col).label(name).focus_group();
         apply_opt!(surface; active_key => active_descendant);
         surface = surface.child(rows);
