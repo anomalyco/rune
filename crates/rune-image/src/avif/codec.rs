@@ -37,11 +37,16 @@ use crate::{ImageError, ImageLimits};
 #[inline(never)]
 fn invalid(msg: &str) -> ImageError { ImageError(format!("AVIF: {msg}")) }
 
+/// Wraps a parser, decoder or YUV conversion failure; outlined so the decode paths keep no formatting code.
+#[cold]
+#[inline(never)]
+fn avif_err(e: &dyn std::fmt::Display) -> ImageError { ImageError(format!("AVIF: {e}")) }
+
 /// Decodes an AVIF still to straight-alpha RGBA8 under `limits`.
 pub(super) fn decode_avif(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
     let frame_size_limit = limits.rav1d_frame_size_limit().ok_or_else(too_large)?;
     let mut reader = bytes;
-    let mut avif = avif_parse::read_avif(&mut reader).map_err(|e| ImageError(format!("AVIF: {e}")))?;
+    let mut avif = avif_parse::read_avif(&mut reader).map_err(|e| avif_err(&e))?;
 
     let mut decoder = Rav1dDecoder::open(frame_size_limit)?;
     let primary_av1 = std::mem::take(&mut avif.primary_item);
@@ -204,7 +209,7 @@ fn check_rav1d(res: Dav1dResult) -> Result<(), ImageError> {
     } else if res.0 == -(libc::ERANGE as c_int) {
         Err(too_large())
     } else {
-        Err(ImageError(format!("AVIF: rav1d error ({})", res.0.unsigned_abs())))
+        Err(avif_err(&format_args!("rav1d error ({})", res.0.unsigned_abs())))
     }
 }
 
@@ -391,7 +396,7 @@ fn convert_yuv8(
         (Matrix::Standard(m), Chroma::Cs420) => yuv::yuv420_to_rgba(&planar, pixels, dst_stride, range, m),
         (_, Chroma::Mono) => return Err(invalid("monochrome in color conversion")),
     };
-    res.map_err(|e| ImageError(format!("AVIF: {e}")))
+    res.map_err(|e| avif_err(&e))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -442,7 +447,7 @@ fn convert_yuv16(
         (12, Chroma::Cs420) => yuv::i012_to_rgba(&planar, pixels, dst_stride, range, m),
         _ => return Err(invalid("unsupported bit depth for YUV conversion")),
     };
-    res.map_err(|e| ImageError(format!("AVIF: {e}")))
+    res.map_err(|e| avif_err(&e))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -501,7 +506,7 @@ fn convert_ycgco16(
             (12, Chroma::Cs420) => yuv::icgc012_to_rgba12(&planar, out_u16, dst_stride, range),
             _ => unreachable!(),
         };
-        res.map_err(|e| ImageError(format!("AVIF: {e}")))?;
+        res.map_err(|e| avif_err(&e))?;
 
         let dst_row = &mut pixels[row * w_usize * 4..(row + rows_here) * w_usize * 4];
         for (src, dst) in out_u16.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0) {

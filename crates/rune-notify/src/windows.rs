@@ -220,15 +220,22 @@ fn register_scheme(scheme: &str, name: &str) -> Result<(), String> {
     let scheme = valid_scheme(scheme)?;
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let exe = exe.to_string_lossy();
-    let classes = windows_registry::CURRENT_USER.create(["Software\\Classes\\", scheme.as_str()].concat()).map_err(|e| format!("{scheme} key: {e}"))?;
-    classes.set_string("", ["URL:", name].concat()).map_err(|e| format!("{scheme}: {e}"))?;
-    classes.set_string("URL Protocol", "").map_err(|e| format!("{scheme} URL Protocol: {e}"))?;
+    let classes = windows_registry::CURRENT_USER.create(["Software\\Classes\\", scheme.as_str()].concat()).map_err(|e| scheme_err(&scheme, " key", &e))?;
+    classes.set_string("", ["URL:", name].concat()).map_err(|e| scheme_err(&scheme, "", &e))?;
+    classes.set_string("URL Protocol", "").map_err(|e| scheme_err(&scheme, " URL Protocol", &e))?;
     let set = |path: &str, value: String| {
-        classes.create(path).and_then(|k| k.set_string("", value)).map_err(|e| format!("{scheme}\\{path}: {e}"))
+        classes.create(path).and_then(|k| k.set_string("", value)).map_err(|e| scheme_err(&scheme, &["\\", path].concat(), &e))
     };
     set("DefaultIcon", ["\"", &*exe, "\",0"].concat())?;
     set("shell\\open\\command", ["\"", &*exe, "\" \"%1\""].concat())?;
     Ok(())
+}
+
+/// Formats a registry failure under `scheme`'s keys (`<scheme><what>: <e>`); outlined off the registration path.
+#[cold]
+#[inline(never)]
+fn scheme_err(scheme: &str, what: &str, e: &dyn std::fmt::Display) -> String {
+    format!("{scheme}{what}: {e}")
 }
 
 /// Appends the scheme's link for `n` (`<scheme>://<HOST>/<id>?<user info>`) to `out`.

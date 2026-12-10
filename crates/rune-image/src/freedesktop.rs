@@ -558,7 +558,7 @@ mod spec {
     fn lookup_in_theme(index: &ThemeIndex, stem: &str, size: u32, scale: u32) -> Option<PathBuf> {
         if index.theme_roots.is_empty() || index.directories.is_empty() { return None; }
         // Both file names are built once per lookup, not once per directory and root probed.
-        let files = [format!("{stem}.png"), format!("{stem}.svg")];
+        let files = [[stem, ".png"].concat(), [stem, ".svg"].concat()];
         let check_dir = |dir: &ThemeDir| -> Option<PathBuf> {
             for root in &index.theme_roots {
                 let base = root.join(&dir.rel_path);

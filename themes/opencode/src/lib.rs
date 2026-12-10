@@ -151,12 +151,13 @@ pub const GLYPHS: Glyphs = Glyphs {
 fn build(dark: bool) -> Kit {
     let t = theme(dark);
     let c = |n: &str| t.color(n);
-    let v = |n: &str| t.color(&format!("v2-{n}"));
-    let raw = |n: &str| authored(dark, &format!("v2-{n}"));
+    let v = |n: &str| t.color(&["v2-", n].concat());
+    let raw = |n: &str| authored(dark, &["v2-", n].concat());
+    // Each state token is built in one exact-size allocation, not a `state-*` name and then a `v2-` one.
     let state = |n: &str, icon: Color| StateColors {
-        bg: v(&format!("state-bg-{n}")),
-        fg: v(&format!("state-fg-{n}")),
-        border: v(&format!("state-border-{n}")),
+        bg: t.color(&["v2-state-bg-", n].concat()),
+        fg: t.color(&["v2-state-fg-", n].concat()),
+        border: t.color(&["v2-state-border-", n].concat()),
         icon,
     };
     let blend = v("background-bg-base");

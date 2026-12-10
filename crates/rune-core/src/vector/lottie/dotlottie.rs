@@ -540,7 +540,8 @@ fn parse_id_list(val: Option<&Value>) -> Vec<String> {
     let Some(arr) = val.and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    // At most one id per entry, and entries are almost always valid ids.
+    let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
             out.push(s.to_owned());
