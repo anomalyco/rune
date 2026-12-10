@@ -63,6 +63,16 @@ struct PendingCursor {
     scanned_bytes: usize,
 }
 
+/// Freeze eligibility for a settled live session at a given revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreezeState {
+    /// Freezing has not been rejected at the current revision.
+    Eligible,
+    /// Freezing was rejected at this revision (oversized line or no memory savings); skip
+    /// repeated scans in `O(1)` until an edit, reset, or compaction changes state.
+    BlockedAt(u64),
+}
+
 /// Compaction baseline state for a live session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompactFloor {
@@ -71,7 +81,7 @@ enum CompactFloor {
     Initial { bytes: usize },
     /// Recorded when tokenization reaches `Ready`, capturing real token storage alongside source
     /// text so token-dense files neither livelock nor rebuild on small settled edits.
-    Settled { cap: usize, bytes: usize },
+    Settled { cap: usize, bytes: usize, freeze: FreezeState },
 }
 
 /// Internal explicit state machine: each variant holds only the state valid in that phase.
@@ -232,15 +242,25 @@ impl HighlightSession {
     /// and all line queries bit-exact. Subsequent edits transparently re-hydrate the live lexer.
     /// Returns `true` when the session transitioned from live to compact.
     pub fn freeze_if_ready(&mut self) -> bool {
-        let Engine::Live { wasm, line_count, byte_len, pending: None, .. } = &mut self.engine
+        let Engine::Live { wasm, line_count, byte_len, pending: None, compact_floor } =
+            &mut self.engine
         else {
             return false;
         };
+        if matches!(
+            *compact_floor,
+            CompactFloor::Settled { freeze: FreezeState::BlockedAt(rev), .. }
+                if rev == self.revision
+        ) {
+            return false;
+        }
         let live_bytes = size_of::<Wasm>() + wasm.mem.capacity();
         let Some(doc) = CompactDoc::from_live(wasm, *line_count, *byte_len) else {
+            mark_freeze_blocked(compact_floor, wasm.mem.capacity(), *byte_len, self.revision);
             return false;
         };
         if doc.memory_bytes() >= live_bytes {
+            mark_freeze_blocked(compact_floor, wasm.mem.capacity(), *byte_len, self.revision);
             return false;
         }
         self.engine = Engine::Compact(doc);
@@ -622,11 +642,23 @@ fn mem_slice_mut(mem: &mut [u8], start: usize, len: usize) -> Option<&mut [u8]> 
 /// documents retain their settled token-buffer floor without triggering compaction loops. When
 /// already settled at a larger-or-equal byte length, keeps the earlier baseline so paste/delete
 /// churn at constant document size cannot mask arena bloat.
+fn mark_freeze_blocked(floor: &mut CompactFloor, cap: usize, byte_len: usize, revision: u64) {
+    match floor {
+        CompactFloor::Settled { freeze, .. } => *freeze = FreezeState::BlockedAt(revision),
+        CompactFloor::Initial { .. } => {
+            *floor =
+                CompactFloor::Settled { cap, bytes: byte_len, freeze: FreezeState::BlockedAt(revision) };
+        }
+    }
+}
+
 fn record_settled_floor(floor: &mut CompactFloor, cap: usize, byte_len: usize) {
     *floor = match *floor {
-        CompactFloor::Initial { .. } => CompactFloor::Settled { cap, bytes: byte_len },
+        CompactFloor::Initial { .. } => {
+            CompactFloor::Settled { cap, bytes: byte_len, freeze: FreezeState::Eligible }
+        }
         CompactFloor::Settled { bytes, .. } if byte_len > bytes => {
-            CompactFloor::Settled { cap, bytes: byte_len }
+            CompactFloor::Settled { cap, bytes: byte_len, freeze: FreezeState::Eligible }
         }
         existing => existing,
     };
@@ -694,7 +726,11 @@ fn init_engine(lang: Lang, src: &str) -> Engine {
     match initialized {
         Ok((line_count, pending)) => {
             let compact_floor = if pending.is_none() {
-                CompactFloor::Settled { cap: wasm.mem.capacity(), bytes: src.len() }
+                CompactFloor::Settled {
+                    cap: wasm.mem.capacity(),
+                    bytes: src.len(),
+                    freeze: FreezeState::Eligible,
+                }
             } else {
                 CompactFloor::Initial { bytes: src.len() }
             };

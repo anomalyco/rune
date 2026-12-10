@@ -423,6 +423,7 @@ fn lexers_interleave_concurrent_streams_and_bound_cache_and_rest() {
 
     // 3. rest() drops settled streams unconditionally even on the active commit, clears `last`,
     //    and releases `whole`.
+    reset_lexers_and_count();
     let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
     rt.invalidate();
     rt.frame(0.01);
@@ -796,32 +797,39 @@ fn lexers_trim_unused_evicts_idle_streams_after_two_ticks_and_rest_drops_uncondi
     rt.invalidate();
     rt.frame(0.01);
 
-    // Promote a streaming fence while `rt` stays settled on the current live commit.
+    // Promote a streaming fence on `rt`'s live commit. Soft trim_unused ticks (such as sibling
+    // overlay rests) preserve active sibling streams while their commit remains live.
     let s1 = "fn stream() {\n    let a = 1;\n";
     let _ = Highlighter::builtin().highlight_streaming(Some("rust"), s1);
-    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1));
+    for _ in 0..3 {
+        crate::syntax::trim_unused();
+    }
+    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1, "live sibling stream survives trim_unused"));
 
-    // First idle trim tick keeps the stream warm (idle_trims: 0 -> 1).
+    // Once `rt` advances to a newer commit without touching the stream, one idle trim keeps it
+    // warm (idle_trims: 0 -> 1) and extending resets idle_trims back to 0.
+    rt.invalidate();
+    rt.frame(0.01);
     crate::syntax::trim_unused();
-    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1, "stream survives one idle trim tick"));
+    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1, "non-live stream survives one idle trim tick"));
 
-    // Extending the stream resets idle_trims back to 0 so active streams stay warm indefinitely.
     let s2 = "fn stream() {\n    let a = 1;\n    let b = 2;\n";
     let _ = Highlighter::builtin().highlight_streaming(Some("rust"), s2);
+    rt.invalidate();
+    rt.frame(0.01);
     crate::syntax::trim_unused();
-    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1, "access/extend resets idle_trims"));
+    LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1, "extend resets idle_trims"));
 
-    // A second consecutive idle trim tick without extension evicts the stream even while its
-    // commit remains live on `rt`.
+    // A second consecutive idle trim tick without extension evicts the non-live stream.
     crate::syntax::trim_unused();
     LEXERS.with_borrow(|l| {
-        assert!(l.streams.is_empty(), "stream un-extended for >= 2 trim ticks must be evicted");
+        assert!(l.streams.is_empty(), "non-live stream un-extended for >= 2 trim ticks must evict");
         if procwatch::gauges_enabled() {
             assert_eq!(l.gauge.bytes(), 0);
         }
     });
 
-    // rest() drops settled streams immediately even on the same live commit.
+    // rest() drops settled streams immediately even on the active live commit.
     let _ = Highlighter::builtin().highlight_streaming(Some("rust"), s2);
     LEXERS.with_borrow(|l| assert_eq!(l.streams.len(), 1));
     LEXERS.with_borrow_mut(Lexers::rest);

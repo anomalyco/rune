@@ -6,13 +6,21 @@
 //! tightly-sized boxed slices so read-only / non-MRU sessions drop to a few kilobytes while
 //! serving `line_tokens_into` directly in `O(tokens_on_line)`.
 
+use std::borrow::Cow;
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::{Token, Wasm};
+use crate::{Lang, Token, Wasm};
 
+use super::edit::{
+    ResolvedEdit, checked_byte_to_utf16, checked_utf16_to_byte, sort_and_check_overlaps,
+};
 use super::query::decode_line_tokens;
-use super::types::{FLAG_WIDE32, line_ending_from_flags};
-use super::{LineEnding, mem_slice};
+use super::types::{EditRange, FLAG_WIDE32, line_ending_from_flags};
+use super::{
+    EditError, Engine, LineEnding, SessionEdit, init_engine, mem_slice, read_pending,
+    record_settled_floor,
+};
 
 /// Maximum line-relative UTF-8 byte offset representable in a packed 24-bit token record
 /// (`16 MiB - 1`), preventing any offset truncation on lines over `u16::MAX` bytes.
@@ -61,12 +69,21 @@ pub(super) struct CompactDoc {
 impl CompactDoc {
     /// Extracts a settled live `Wasm` document into a [`CompactDoc`].
     ///
-    /// Returns `None` without modifying the live session if any document or line offset exceeds
-    /// the packed representation bounds (zero truncation) or if live memory reads fail validation.
+    /// Pre-scans line byte lengths before allocating so documents containing a line exceeding
+    /// `MAX_PACKED_OFFSET` reject with zero heap allocation. Returns `None` without modifying the
+    /// live session if any offset exceeds packed bounds (zero truncation) or if live memory reads
+    /// fail validation.
     pub(super) fn from_live(wasm: &mut Wasm, line_count: usize, byte_len: usize) -> Option<Self> {
         if line_count == 0 || line_count > i32::MAX as usize || u32::try_from(byte_len).is_err() {
             return None;
         }
+        for line in 0..line_count {
+            let line_byte_len = wasm.live_line_byte_len(line as i32) as u32 as usize;
+            if line_byte_len > MAX_PACKED_OFFSET {
+                return None;
+            }
+        }
+
         let mut text = String::with_capacity(byte_len);
         let mut line_starts = Vec::with_capacity(line_count);
         let mut line_tok_starts = Vec::with_capacity(line_count + 1);
@@ -77,9 +94,6 @@ impl CompactDoc {
         for line in 0..line_count {
             let li = line as i32;
             let line_byte_len = wasm.live_line_byte_len(li) as u32 as usize;
-            if line_byte_len > MAX_PACKED_OFFSET {
-                return None;
-            }
             let raw_flags = wasm.live_line_flags(li);
             let ending = line_ending_from_flags(raw_flags);
             let utf16_len = wasm.live_line_len(li) as u32 as usize;
@@ -206,8 +220,11 @@ impl CompactDoc {
     }
 
     pub(super) fn known_ascii_len(&self, line: usize) -> Option<usize> {
-        let flags = *self.line_flags.get(line)?;
-        ((flags & FLAG_ASCII) != 0).then(|| self.line_range(line).map_or(0, |r| r.end - r.start))
+        if (*self.line_flags.get(line)? & FLAG_ASCII) != 0 {
+            self.line_byte_len(line)
+        } else {
+            None
+        }
     }
 
     pub(super) fn line_of_byte(&self, byte: usize) -> usize {
@@ -235,4 +252,144 @@ impl CompactDoc {
             start = end;
         }
     }
+}
+
+/// Validates `edits` directly against `doc` (bounds, char/surrogate boundaries, inverted ranges,
+/// overlaps, and live staging size limits) and returns `Ok(false)` when every edit is a no-op so
+/// callers keep [`Engine::Compact`] intact without allocating `Wasm` or losing settled tokens.
+pub(super) fn has_effective_edits(
+    doc: &CompactDoc,
+    edits: &[SessionEdit<'_>],
+) -> Result<bool, EditError> {
+    if edits.is_empty() {
+        return Ok(false);
+    }
+    let line_count = doc.line_count();
+    let mut items = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let (sl, sc_u16, sc_byte, el, ec_u16, ec_byte) = match edit.range {
+            EditRange::LineBytes { start, end } => {
+                let s_text = doc
+                    .line_str(start.line)
+                    .ok_or(EditError::LineOutOfBounds { line: start.line, line_count })?;
+                let sc_u16 = checked_byte_to_utf16(
+                    start.line,
+                    s_text,
+                    doc.known_ascii_len(start.line),
+                    start.byte,
+                )?;
+                let e_text = doc
+                    .line_str(end.line)
+                    .ok_or(EditError::LineOutOfBounds { line: end.line, line_count })?;
+                let ec_u16 = checked_byte_to_utf16(
+                    end.line,
+                    e_text,
+                    doc.known_ascii_len(end.line),
+                    end.byte,
+                )?;
+                if (start.line, start.byte) > (end.line, end.byte) {
+                    return Err(EditError::InvertedRange);
+                }
+                (start.line, sc_u16, start.byte, end.line, ec_u16, end.byte)
+            }
+            EditRange::Utf16 { start, end } => {
+                let s_text = doc
+                    .line_str(start.line)
+                    .ok_or(EditError::LineOutOfBounds { line: start.line, line_count })?;
+                let sc_byte = checked_utf16_to_byte(
+                    start.line,
+                    s_text,
+                    doc.known_ascii_len(start.line),
+                    start.unit,
+                )?;
+                let e_text = doc
+                    .line_str(end.line)
+                    .ok_or(EditError::LineOutOfBounds { line: end.line, line_count })?;
+                let ec_byte = checked_utf16_to_byte(
+                    end.line,
+                    e_text,
+                    doc.known_ascii_len(end.line),
+                    end.unit,
+                )?;
+                if (start.line, start.unit) > (end.line, end.unit) {
+                    return Err(EditError::InvertedRange);
+                }
+                (start.line, start.unit, sc_byte, end.line, end.unit, ec_byte)
+            }
+        };
+        items.push(ResolvedEdit {
+            sl,
+            sc_u16,
+            sc_byte,
+            el,
+            ec_u16,
+            ec_byte,
+            new_text: Cow::Borrowed(edit.new_text),
+        });
+    }
+    sort_and_check_overlaps(&mut items)?;
+
+    let mut merged_count = 0usize;
+    let mut inserted_total = 0usize;
+    let mut prev_el: Option<usize> = None;
+    let mut prev_ec_byte = 0usize;
+    for e in items {
+        let a = doc.line_byte_offset(e.sl).unwrap_or(0) + e.sc_byte;
+        let b = doc.line_byte_offset(e.el).unwrap_or(0) + e.ec_byte;
+        if &doc.text()[a..b] == e.new_text.as_ref() {
+            continue;
+        }
+        if prev_el == Some(e.sl) {
+            let gap_len = e.sc_byte.saturating_sub(prev_ec_byte);
+            inserted_total = inserted_total
+                .checked_add(gap_len)
+                .and_then(|n| n.checked_add(e.new_text.len()))
+                .ok_or(EditError::TooLarge)?;
+            prev_el = Some(e.el);
+            prev_ec_byte = e.ec_byte;
+        } else {
+            merged_count += 1;
+            inserted_total =
+                inserted_total.checked_add(e.new_text.len()).ok_or(EditError::TooLarge)?;
+            prev_el = Some(e.el);
+            prev_ec_byte = e.ec_byte;
+        }
+    }
+    if merged_count == 0 {
+        return Ok(false);
+    }
+    let header = merged_count
+        .checked_mul(24)
+        .and_then(|n| n.checked_add(4))
+        .ok_or(EditError::TooLarge)?;
+    let total = header.checked_add(inserted_total).ok_or(EditError::TooLarge)?;
+    if total > i32::MAX as usize {
+        return Err(EditError::TooLarge);
+    }
+    Ok(true)
+}
+
+/// Re-hydrates a compact document into a settled [`Engine::Live`] instance on the pre-edit text
+/// so untouched lines above and below an upcoming edit retain their settled tokens (matching the
+/// [`super::LineTokens`] contract).
+pub(super) fn rehydrate_compact_settled(lang: Lang, doc: &CompactDoc) -> Engine {
+    let mut engine = init_engine(lang, doc.text());
+    if let Engine::Live { wasm, byte_len, pending, compact_floor, .. } = &mut engine
+        && pending.is_some()
+    {
+        let flushed = catch_unwind(AssertUnwindSafe(|| {
+            let _ = wasm.live_run(i32::MAX, 0, 0);
+            read_pending(wasm)
+        }));
+        match flushed {
+            Ok(next_pending) => {
+                *pending = next_pending;
+                if next_pending.is_none() {
+                    record_settled_floor(compact_floor, wasm.mem.capacity(), *byte_len);
+                }
+            }
+            Err(_) => return Engine::Faulted,
+        }
+    }
+    engine
 }

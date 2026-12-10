@@ -24,8 +24,9 @@ pub(super) const STREAM_CACHE_BYTES: usize = 2 << 20;
 /// once retained stream state exceeds half of [`STREAM_CACHE_BYTES`].
 const STREAM_STALE_COMMITS: u64 = 1024;
 
-/// Consecutive [`Lexers::trim_unused`] ticks a streaming session may sit untouched before
-/// eviction, even if a runtime stays settled on its last commit.
+/// Consecutive [`Lexers::trim_unused`] ticks an untouched, non-live streaming session may stay
+/// cached before eviction (live sibling commits remain preserved until `Lexers::rest` or commit
+/// advance).
 const STREAM_MAX_IDLE_TRIMS: u8 = 2;
 
 /// Per-line highlight scratch threshold above which `shrink_to` hysteresis reclaims slack.
@@ -661,14 +662,17 @@ impl Lexers {
         self.whole.shrink_idle();
         let now = rune::commit_generation();
         self.streams.retain_mut(|s| {
+            // Preserve live streams belonging to active sibling runtimes during soft trim;
+            // full idle release happens in `Lexers::rest()` once every runtime on this thread
+            // is at rest.
+            if rune::is_live_commit(s.commit) {
+                return true;
+            }
             s.idle_trims = s.idle_trims.saturating_add(1);
             if s.idle_trims >= STREAM_MAX_IDLE_TRIMS {
                 return false;
             }
-            now == 0
-                || s.commit == 0
-                || now.saturating_sub(s.commit) <= STREAM_STALE_COMMITS
-                || rune::is_live_commit(s.commit)
+            now == 0 || s.commit == 0 || now.saturating_sub(s.commit) <= STREAM_STALE_COMMITS
         });
         if self.streams.is_empty() && self.streams.capacity() > 0 {
             self.streams.shrink_to_fit();

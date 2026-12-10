@@ -455,7 +455,7 @@ fn syntax_session_pool_trim_unused_shrinks_scratch_and_capacity_while_keeping_se
 }
 
 #[test]
-fn syntax_session_pool_trim_unused_and_enforce_budget_freeze_non_mru_and_sync_gauge() {
+fn syntax_session_pool_trim_unused_freezes_non_mru_while_active_switches_stay_warm() {
     static GAUGE: procwatch::Gauge = procwatch::Gauge::heap("test.kit.syntax.pool_freeze");
     assert_gauge(&GAUGE, 0);
 
@@ -468,68 +468,65 @@ fn syntax_session_pool_trim_unused_and_enforce_budget_freeze_non_mru_and_sync_ga
         src_c.push_str(&format!("fn gamma_{i}(x: usize) -> usize {{ x ^ {i} }}\n"));
     }
 
+    let mut pool = SyntaxSessionPool::new(4, 16 << 20);
+    let mut evicted = Vec::new();
+
     let mut sa = SyntaxSession::with_test_gauge(Some("rust"), &src_a, &GAUGE);
     sa.flush();
     let want_a0 = sa.line_highlights(0).unwrap();
     let live_a_bytes = sa.memory_bytes();
-
-    let mut sb = SyntaxSession::with_test_gauge(Some("rust"), &src_b, &GAUGE);
-    sb.flush();
-    let live_b_bytes = sb.memory_bytes();
-
-    let mut pool = SyntaxSessionPool::new(4, 16 << 20);
-    let mut evicted = Vec::new();
     pool.put_session("a.rs", sa, &mut evicted);
     assert!(!pool.peek(&"a.rs").unwrap().is_compact(), "MRU session stays warm in Engine::Live");
     assert_gauge(&GAUGE, pool.total_bytes());
 
-    // Inserting b.rs demotes a.rs via enforce_budget, freezing a.rs and dropping SYNTAX_GAUGE.
+    // Active dual-pane switches (`put_session` / `get_mut` / `enforce_budget`) keep both sessions
+    // warm so split diffs and dual editors never freeze/re-hydrate on every keystroke.
+    let mut sb = SyntaxSession::with_test_gauge(Some("rust"), &src_b, &GAUGE);
+    sb.flush();
+    let live_b_bytes = sb.memory_bytes();
     pool.put_session("b.rs", sb, &mut evicted);
     assert!(evicted.is_empty());
-    let frozen_a = pool.peek(&"a.rs").unwrap();
-    assert!(frozen_a.is_compact(), "demoted settled session must freeze to Engine::Compact");
-    assert!(
-        frozen_a.memory_bytes() * 5 < live_a_bytes,
-        "expected >80% reduction for frozen a.rs (live={live_a_bytes}, frozen={})",
-        frozen_a.memory_bytes()
-    );
-    assert!(!pool.peek(&"b.rs").unwrap().is_compact(), "new MRU b.rs stays warm in Engine::Live");
+    assert!(!pool.peek(&"a.rs").unwrap().is_compact());
+    assert!(!pool.peek(&"b.rs").unwrap().is_compact());
+    assert!(pool.get_mut(&"a.rs").is_some());
+    assert!(pool.get_mut(&"b.rs").is_some());
+    assert!(!pool.peek(&"a.rs").unwrap().is_compact());
+    assert!(!pool.peek(&"b.rs").unwrap().is_compact());
     assert_gauge(&GAUGE, pool.total_bytes());
 
-    // Adding an unsettled c.rs freezes demoted b.rs; adding d.rs while c.rs is still Pending
-    // keeps c.rs live until c.rs finishes flushing and trim_unused() freezes it while keeping
-    // the single MRU session (d.rs) warm.
+    // Adding an unsettled c.rs keeps c.rs pending; trim_unused freezes settled non-MRU sessions
+    // (a.rs, b.rs) while keeping MRU c.rs warm and syncing GAUGE.
     let sc = SyntaxSession::with_test_gauge(Some("rust"), &src_c, &GAUGE);
     pool.put_session("c.rs", sc, &mut evicted);
-    assert!(pool.peek(&"b.rs").unwrap().is_compact(), "b.rs freezes once demoted behind c.rs");
-    assert!(pool.peek(&"b.rs").unwrap().memory_bytes() * 5 < live_b_bytes);
-
-    let mut sd = SyntaxSession::with_test_gauge(Some("rust"), &src_a, &GAUGE);
-    sd.flush();
-    pool.put_session("d.rs", sd, &mut evicted);
-    assert!(!pool.peek(&"c.rs").unwrap().is_compact(), "pending non-MRU c.rs cannot freeze yet");
-    pool.peek_mut(&"c.rs").unwrap().flush();
-    let live_c_bytes = pool.peek(&"c.rs").unwrap().memory_bytes();
-    assert!(!pool.peek(&"c.rs").unwrap().is_compact());
-
     pool.trim_unused();
-    assert!(pool.peek(&"a.rs").unwrap().is_compact());
-    assert!(pool.peek(&"b.rs").unwrap().is_compact());
-    assert!(pool.peek(&"c.rs").unwrap().is_compact(), "trim_unused freezes newly-settled non-MRU c.rs");
-    assert!(pool.peek(&"c.rs").unwrap().memory_bytes() * 5 < live_c_bytes);
-    assert!(!pool.peek(&"d.rs").unwrap().is_compact(), "trim_unused keeps MRU session warm");
+    let frozen_a = pool.peek(&"a.rs").unwrap();
+    let frozen_b = pool.peek(&"b.rs").unwrap();
+    assert!(frozen_a.is_compact(), "trim_unused must freeze settled non-MRU a.rs");
+    assert!(frozen_b.is_compact(), "trim_unused must freeze settled non-MRU b.rs");
+    assert!(frozen_a.memory_bytes() * 5 < live_a_bytes);
+    assert!(frozen_b.memory_bytes() * 5 < live_b_bytes);
+    assert!(!pool.peek(&"c.rs").unwrap().is_compact(), "trim_unused keeps MRU session warm");
     assert_gauge(&GAUGE, pool.total_bytes());
 
-    // Reading a frozen session returns identical highlights; editing transparently re-hydrates.
+    // Reading a frozen session returns identical highlights; editing transparently re-hydrates
+    // without freezing other live sessions until the next trim_unused tick.
     assert_eq!(pool.peek_mut(&"a.rs").unwrap().line_highlights(0).unwrap(), want_a0);
     assert!(pool.peek(&"a.rs").unwrap().is_compact());
+    pool.peek_mut(&"c.rs").unwrap().flush();
+    let live_c_bytes = pool.peek(&"c.rs").unwrap().memory_bytes();
     pool.with_session(&"a.rs", |s| {
         s.apply_byte_edit(0..2, "pub fn").unwrap();
         s.flush();
     })
     .unwrap();
     assert!(!pool.peek(&"a.rs").unwrap().is_compact(), "edited session re-hydrates to Engine::Live");
-    assert!(pool.peek(&"d.rs").unwrap().is_compact(), "demoted d.rs freezes after a.rs promotion");
+    assert!(!pool.peek(&"c.rs").unwrap().is_compact(), "with_session does not freeze demoted c.rs");
+    assert_gauge(&GAUGE, pool.total_bytes());
+
+    pool.trim_unused();
+    assert!(pool.peek(&"c.rs").unwrap().is_compact(), "trim_unused freezes demoted settled c.rs");
+    assert!(pool.peek(&"c.rs").unwrap().memory_bytes() * 5 < live_c_bytes);
+    assert!(!pool.peek(&"a.rs").unwrap().is_compact(), "trim_unused keeps MRU a.rs warm");
     assert_gauge(&GAUGE, pool.total_bytes());
 
     pool.clear();

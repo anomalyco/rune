@@ -652,12 +652,13 @@ impl<K: Eq> SyntaxSessionPool<K> {
     pub fn trim_unused(&mut self) {
         let last = self.entries.len().saturating_sub(1);
         for (idx, (_, session)) in self.entries.iter_mut().enumerate() {
-            session.shrink_scratch();
             if idx < last {
                 if !session.freeze_if_ready() {
+                    session.shrink_scratch();
                     session.compact_if_bloated();
                 }
             } else {
+                session.shrink_scratch();
                 session.compact_if_bloated();
             }
         }
@@ -702,24 +703,11 @@ impl<K: Eq> SyntaxSessionPool<K> {
         drop_lone_oversized: bool,
         mut on_evict: impl FnMut(K, SyntaxSession),
     ) -> usize {
+        let mut bytes = self.total_bytes();
         let (max_len, min_keep, extra) = match incoming_bytes {
             Some(inc) => (self.max_sessions.saturating_sub(1), 0usize, inc),
             None => (self.max_sessions, 1usize, 0usize),
         };
-        // Freeze settled non-MRU sessions that survive the entry-count cap so demoted read-only
-        // files release their Wasm linear-memory arenas before byte-budget eviction runs.
-        let freeze_start = self.entries.len().saturating_sub(max_len);
-        let freeze_end = if incoming_bytes.is_some() {
-            self.entries.len()
-        } else {
-            self.entries.len().saturating_sub(1)
-        };
-        if freeze_start < freeze_end {
-            for (_, session) in &mut self.entries[freeze_start..freeze_end] {
-                session.freeze_if_ready();
-            }
-        }
-        let mut bytes = self.total_bytes();
         let mut evict_n = 0usize;
         while let Some((_, session)) = self.entries.get(evict_n) {
             let remaining = self.entries.len() - evict_n;

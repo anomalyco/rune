@@ -7,6 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::Wasm;
 
+use super::compact::{has_effective_edits, rehydrate_compact_settled};
 use super::query::live_line_str;
 use super::types::{EditRange, line_ending_from_flags};
 use super::{
@@ -93,10 +94,15 @@ impl HighlightSession {
     /// No-op batches leave [`revision`](Self::revision) unchanged and report `changed: false`.
     pub fn apply_edits(&mut self, edits: &[SessionEdit<'_>]) -> Result<EditReport, EditError> {
         if let Engine::Compact(doc) = &self.engine {
-            if edits.is_empty() {
+            if !has_effective_edits(doc, edits)? {
                 return Ok(unchanged_report(self.revision, doc.line_count(), None));
             }
-            let live = init_engine(self.lang, doc.text());
+            let live = rehydrate_compact_settled(self.lang, doc);
+            if matches!(live, Engine::Faulted) {
+                self.engine = Engine::Faulted;
+                self.revision = self.revision.saturating_add(1);
+                return Err(EditError::Faulted);
+            }
             self.engine = live;
         }
         match &mut self.engine {
@@ -395,7 +401,11 @@ impl HighlightSession {
     }
 }
 
-fn unchanged_report(revision: u64, line_count: usize, pending: Option<PendingCursor>) -> EditReport {
+fn unchanged_report(
+    revision: u64,
+    line_count: usize,
+    pending: Option<PendingCursor>,
+) -> EditReport {
     EditReport {
         revision,
         changed: false,
@@ -515,17 +525,17 @@ pub(super) fn checked_utf16_to_byte(
     }
 }
 
-struct ResolvedEdit<'a> {
-    sl: usize,
-    sc_u16: usize,
-    sc_byte: usize,
-    el: usize,
-    ec_u16: usize,
-    ec_byte: usize,
-    new_text: Cow<'a, str>,
+pub(super) struct ResolvedEdit<'a> {
+    pub(super) sl: usize,
+    pub(super) sc_u16: usize,
+    pub(super) sc_byte: usize,
+    pub(super) el: usize,
+    pub(super) ec_u16: usize,
+    pub(super) ec_byte: usize,
+    pub(super) new_text: Cow<'a, str>,
 }
 
-fn sort_and_check_overlaps(items: &mut [ResolvedEdit<'_>]) -> Result<(), EditError> {
+pub(super) fn sort_and_check_overlaps(items: &mut [ResolvedEdit<'_>]) -> Result<(), EditError> {
     // Valid batches have strictly disjoint ranges; any equal keys fail the overlap check below.
     items.sort_unstable_by_key(|e| (e.sl, e.sc_u16, e.el, e.ec_u16));
     for pair in items.windows(2) {
