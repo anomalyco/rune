@@ -9,6 +9,8 @@
 mod canvas;
 mod gpu;
 mod lit;
+#[cfg(test)]
+use lit::interleaved_lit_bounds;
 mod scenes;
 #[cfg(test)]
 mod tests;
