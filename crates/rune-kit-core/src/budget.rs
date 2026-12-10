@@ -9,36 +9,56 @@ use std::hash::Hash;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+/// Monotonic wall-clock stamp of a cache entry's last insert or hit (zero-sized on `wasm32`).
 #[cfg(not(target_arch = "wasm32"))]
-type TouchedAt = rune::time::Instant;
+#[derive(Clone, Copy)]
+pub(crate) struct TouchedAt(rune::time::Instant);
+
+/// Monotonic wall-clock stamp of a cache entry's last insert or hit (zero-sized on `wasm32`).
 #[cfg(target_arch = "wasm32")]
-type TouchedAt = ();
+#[derive(Clone, Copy)]
+pub(crate) struct TouchedAt;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl TouchedAt {
+    #[inline]
+    pub(crate) fn from_instant(instant: rune::time::Instant) -> Self {
+        Self(instant)
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-fn now_wall() -> TouchedAt {
-    rune::time::now()
+pub(crate) fn now_wall() -> TouchedAt {
+    TouchedAt(rune::time::now())
 }
 
 #[cfg(target_arch = "wasm32")]
 #[inline]
-fn now_wall() -> TouchedAt {}
+pub(crate) fn now_wall() -> TouchedAt {
+    TouchedAt
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-fn wall_stale(touched_at: TouchedAt, now_wall: TouchedAt) -> bool {
-    now_wall.saturating_duration_since(touched_at) >= STALE_WALL_AGE
+pub(crate) fn wall_stale(touched_at: TouchedAt, now_wall: TouchedAt) -> bool {
+    now_wall.0.saturating_duration_since(touched_at.0) >= STALE_WALL_AGE
 }
 
 #[cfg(target_arch = "wasm32")]
 #[inline]
-fn wall_stale(_touched_at: TouchedAt, _now_wall: TouchedAt) -> bool {
+pub(crate) fn wall_stale(_touched_at: TouchedAt, _now_wall: TouchedAt) -> bool {
     false
 }
 
 struct Slot<V> {
     value: V,
+    /// Weight charged against `Budget::limit` for eviction bounds (may include shared `Rc` data so
+    /// each cache bounds what it can keep alive independently).
     bytes: usize,
+    /// Disjoint payload weight reported on this `Budget`'s own `procwatch::Lease` (excludes bytes
+    /// already leased directly by a shared `Rc`'s own `Lease`).
+    gauge_bytes: usize,
     /// When it was last used, in lookups.
     used: u64,
     /// The commit generation it was last used in (`rune::commit_generation` for shared caches, or
@@ -48,7 +68,7 @@ struct Slot<V> {
     /// faster sibling advancing past `STALE_COMMITS` cannot evict an entry another live window
     /// still displays on its last commit.
     prev_live: u64,
-    /// Monotonic wall-clock instant when this slot was last inserted or hit (`()` on `wasm32`).
+    /// Monotonic wall-clock instant when this slot was last inserted or hit (ZST on `wasm32`).
     touched_at: TouchedAt,
 }
 
@@ -57,19 +77,21 @@ struct Slot<V> {
 /// memoized rows, paused streams, and recent tabs warm while reclaiming abandoned tabs twice as
 /// fast; sweeps also only run past half budget.
 const STALE_COMMITS: u64 = 1024;
-/// Wall-clock age after which a non-live entry is considered stale during `TrimUnused` sweeps.
+/// Wall-clock age after which a non-live entry is considered stale during `TrimUnused` and active
+/// `insert` sweeps.
 ///
 /// Loop-only frames (spinners, blinking carets, sheen animations) draw without rebuilding views
-/// and never advance `commit_generation()`; a wall-clock TTL lets the periodic native
-/// `TrimUnused` sweep reclaim abandoned-tab caches even at zero commit delta.
+/// and never advance `commit_generation()`; a wall-clock TTL lets periodic native `TrimUnused` and
+/// active `insert` sweeps reclaim abandoned-tab caches even when commits stall.
 #[cfg(not(target_arch = "wasm32"))]
-const STALE_WALL_AGE: Duration = Duration::from_secs(15);
+pub(crate) const STALE_WALL_AGE: Duration = Duration::from_secs(15);
 /// Minimum commit advance between active stale-entry sweeps on `insert`.
 const SWEEP_INTERVAL: u64 = 64;
 
 pub(crate) struct Budget<K, V> {
     map: HashMap<K, Slot<V>>,
     bytes: usize,
+    gauge_payload_bytes: usize,
     limit: usize,
     clock: u64,
     last_sweep: u64,
@@ -83,79 +105,47 @@ pub(crate) struct Budget<K, V> {
 }
 
 impl<K: Hash + Eq, V> Budget<K, V> {
-    #[cfg(test)]
-    pub(crate) fn new(limit: usize) -> Self {
+    fn build(limit: usize, per_runtime: bool, gauge: Option<procwatch::Lease>) -> Self {
         Budget {
             map: HashMap::new(),
             bytes: 0,
+            gauge_payload_bytes: 0,
             limit,
             clock: 0,
             last_sweep: 0,
             evict_exhausted_commit: 0,
-            per_runtime: false,
-            gauge: None,
+            per_runtime,
+            gauge,
             #[cfg(test)]
             evict_scans: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(limit: usize) -> Self {
+        Self::build(limit, false, None)
     }
 
     /// Creates an ungauged budget stamped with the active runtime's own commit generation
     /// (`rune::runtime_commit_generation`) for caches stored inside `rune::runtime_slot`.
     #[cfg(feature = "studio")]
     pub(crate) fn per_runtime(limit: usize) -> Self {
-        Budget {
-            map: HashMap::new(),
-            bytes: 0,
-            limit,
-            clock: 0,
-            last_sweep: 0,
-            evict_exhausted_commit: 0,
-            per_runtime: true,
-            gauge: None,
-            #[cfg(test)]
-            evict_scans: 0,
-        }
+        Self::build(limit, true, None)
     }
 
     pub(crate) fn with_gauge(limit: usize, gauge: &'static procwatch::Gauge) -> Self {
-        Budget {
-            map: HashMap::new(),
-            bytes: 0,
-            limit,
-            clock: 0,
-            last_sweep: 0,
-            evict_exhausted_commit: 0,
-            per_runtime: false,
-            gauge: Some(procwatch::Lease::empty(gauge)),
-            #[cfg(test)]
-            evict_scans: 0,
-        }
+        Self::build(limit, false, Some(procwatch::Lease::empty(gauge)))
     }
 
     /// Creates a gauge-tracked budget stamped with the active runtime's own commit generation
     /// (`rune::runtime_commit_generation`) for caches stored inside `rune::runtime_slot`.
     pub(crate) fn per_runtime_with_gauge(limit: usize, gauge: &'static procwatch::Gauge) -> Self {
-        Budget {
-            map: HashMap::new(),
-            bytes: 0,
-            limit,
-            clock: 0,
-            last_sweep: 0,
-            evict_exhausted_commit: 0,
-            per_runtime: true,
-            gauge: Some(procwatch::Lease::empty(gauge)),
-            #[cfg(test)]
-            evict_scans: 0,
-        }
+        Self::build(limit, true, Some(procwatch::Lease::empty(gauge)))
     }
 
     #[inline]
     fn current_commit(&self) -> u64 {
-        if self.per_runtime {
-            rune::runtime_commit_generation()
-        } else {
-            rune::commit_generation()
-        }
+        if self.per_runtime { rune::runtime_commit_generation() } else { rune::commit_generation() }
     }
 
     /// Estimated heap bytes occupied by the `HashMap` bucket table (`capacity * (entry + ctrl byte)`).
@@ -166,13 +156,30 @@ impl<K: Hash + Eq, V> Budget<K, V> {
 
     #[inline]
     fn sync_gauge(&mut self) {
-        let total = self.bytes.saturating_add(self.table_bytes());
-        if let Some(g) = &mut self.gauge {
-            g.set(total);
+        if self.gauge.is_some() {
+            let total = self.gauge_payload_bytes.saturating_add(self.table_bytes());
+            if let Some(g) = &mut self.gauge {
+                g.set(total);
+            }
         }
     }
 
     pub(crate) fn get<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        self.get_inner(key, now_wall())
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn get_at_wall<Q: Hash + Eq + ?Sized>(&mut self, key: &Q, wall: rune::time::Instant) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        self.get_inner(key, TouchedAt::from_instant(wall))
+    }
+
+    fn get_inner<Q: Hash + Eq + ?Sized>(&mut self, key: &Q, wall: TouchedAt) -> Option<&V>
     where
         K: Borrow<Q>,
     {
@@ -184,7 +191,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             slot.prev_live = slot.commit;
         }
         slot.commit = now;
-        slot.touched_at = now_wall();
+        slot.touched_at = wall;
         Some(&slot.value)
     }
 
@@ -203,6 +210,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     {
         let Some(slot) = self.map.remove(key) else { return false };
         self.bytes -= slot.bytes;
+        self.gauge_payload_bytes -= slot.gauge_bytes;
         self.shrink_sparse();
         self.sync_gauge();
         true
@@ -217,10 +225,16 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         now > 0 && self.map.get(key).is_some_and(|s| s.commit == now)
     }
 
-    /// Estimated bytes held.
+    /// Estimated bytes held against `limit`.
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Disjoint payload bytes reported to the gauge (excluding `table_bytes`).
+    #[cfg(test)]
+    pub(crate) fn gauge_payload_bytes(&self) -> usize {
+        self.gauge_payload_bytes
     }
 
     #[cfg(test)]
@@ -272,9 +286,9 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn trim_unused_at_wall(&mut self, now_wall: TouchedAt) {
+    pub(crate) fn trim_unused_at_wall(&mut self, now_wall: rune::time::Instant) {
         let now = self.current_commit();
-        self.trim_unused_inner(now, now_wall);
+        self.trim_unused_inner(now, TouchedAt::from_instant(now_wall));
     }
 
     fn trim_unused_inner(&mut self, now: u64, now_wall: TouchedAt) {
@@ -287,7 +301,13 @@ impl<K: Hash + Eq, V> Budget<K, V> {
 
     fn finish_rest(&mut self) {
         self.evict_exhausted_commit = 0;
-        self.bytes = self.map.values().map(|s| s.bytes).sum();
+        let (mut bytes, mut gauge_payload) = (0usize, 0usize);
+        for s in self.map.values() {
+            bytes += s.bytes;
+            gauge_payload += s.gauge_bytes;
+        }
+        self.bytes = bytes;
+        self.gauge_payload_bytes = gauge_payload;
         if self.map.is_empty() {
             if self.map.capacity() > 0 {
                 self.map.shrink_to_fit();
@@ -304,8 +324,22 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     /// Inserts `key`, returning `true` if active TTL sweeping or budget eviction removed at least
     /// one entry.
     pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) -> bool {
+        self.insert_with_weights(key, value, bytes, bytes)
+    }
+
+    /// Inserts `key` charging `bytes` against `limit` and reporting `gauge_bytes` on this
+    /// budget's `procwatch::Lease` (for entries holding shared `Rc` values with their own lease).
+    pub(crate) fn insert_with_weights(&mut self, key: K, value: V, bytes: usize, gauge_bytes: usize) -> bool {
+        self.insert_inner(key, value, bytes, gauge_bytes, now_wall())
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn insert_at_wall(&mut self, key: K, value: V, bytes: usize, wall: rune::time::Instant) -> bool {
+        self.insert_inner(key, value, bytes, bytes, TouchedAt::from_instant(wall))
+    }
+
+    fn insert_inner(&mut self, key: K, value: V, bytes: usize, gauge_bytes: usize, wall: TouchedAt) -> bool {
         let now = self.current_commit();
-        let wall = now_wall();
         let mut evicted = false;
         if now > 0 && self.bytes > self.limit / 2 && now.saturating_sub(self.last_sweep) >= SWEEP_INTERVAL {
             evicted |= self.sweep_stale(now, wall);
@@ -327,11 +361,13 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         } else {
             0
         };
-        let slot = Slot { value, bytes, used: self.clock, commit: now, prev_live, touched_at: wall };
+        let slot = Slot { value, bytes, gauge_bytes, used: self.clock, commit: now, prev_live, touched_at: wall };
         if let Some(old) = self.map.insert(key, slot) {
             self.bytes -= old.bytes;
+            self.gauge_payload_bytes -= old.gauge_bytes;
         }
         self.bytes += bytes;
+        self.gauge_payload_bytes += gauge_bytes;
         if self.bytes > self.limit && (now == 0 || self.evict_exhausted_commit != now) {
             evicted |= self.evict(now);
         }
@@ -347,6 +383,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         let before = self.map.len();
         let per_runtime = self.per_runtime;
         let bytes = &mut self.bytes;
+        let gauge_payload = &mut self.gauge_payload_bytes;
         self.map.retain(|_, s| {
             let keep = s.commit == 0
                 || s.commit == now
@@ -354,6 +391,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
                 || (now.saturating_sub(s.commit) <= STALE_COMMITS && !wall_stale(s.touched_at, now_wall));
             if !keep {
                 *bytes -= s.bytes;
+                *gauge_payload -= s.gauge_bytes;
             }
             keep
         });
@@ -387,17 +425,20 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         }
         // Outside any commit (a test, a tool) nothing counts as on screen.
         let kept = |s: &Slot<V>| now > 0 && s.commit + 1 >= now;
-        let mut old: Vec<(u64, usize)> = self.map.values().filter(|s| !kept(s)).map(|s| (s.used, s.bytes)).collect();
+        let mut old: Vec<(u64, usize, usize)> =
+            self.map.values().filter(|s| !kept(s)).map(|s| (s.used, s.bytes, s.gauge_bytes)).collect();
         old.sort_unstable();
         let target = self.limit / 4 * 3;
         let mut bytes = self.bytes;
+        let mut gauge_payload = self.gauge_payload_bytes;
         // Every lookup gets its own stamp, so evicting up to a stamp evicts exactly these.
         let mut last = None;
-        for (used, b) in old {
+        for (used, b, gb) in old {
             if bytes <= target {
                 break;
             }
             bytes -= b;
+            gauge_payload -= gb;
             last = Some(used);
         }
         if now > 0 && bytes > target {
@@ -409,6 +450,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         let before = self.map.len();
         self.map.retain(|_, s| kept(s) || s.used > last);
         self.bytes = bytes;
+        self.gauge_payload_bytes = gauge_payload;
         let removed = self.map.len() < before;
         if removed {
             self.shrink_sparse();
@@ -754,6 +796,30 @@ mod tests {
             assert!(per_rt.peek("old_tab").is_none(), "per-runtime abandoned entry must evict at 15 s");
             assert!(per_rt.peek("live_tab").is_some(), "per-runtime current entry must stay warm");
             assert_eq!(per_rt.gauge_bytes(), 256 + per_rt.table_bytes());
+
+            // Hit-refresh test: touching at t = 10 s keeps an entry alive at t = 20 s (> 15 s
+            // after insert) and evicts it at t = 26 s (>= 15 s after refresh) with zero commits.
+            let mut hit_b = Budget::new(64 * 1024);
+            let t0 = rune::time::now();
+            rt_a.invalidate();
+            rt_a.frame(0.01);
+            hit_b.insert_at_wall("refreshed", (), 128, t0);
+            hit_b.insert_at_wall("untouched", (), 128, t0);
+            rt_a.invalidate();
+            rt_a.frame(0.01);
+            assert!(hit_b.get_at_wall("refreshed", t0 + Duration::from_secs(10)).is_some());
+            rt_a.invalidate();
+            rt_a.frame(0.01);
+            hit_b.insert_at_wall("active", (), 128, t0 + Duration::from_secs(11));
+
+            hit_b.trim_unused_at_wall(t0 + Duration::from_secs(20));
+            assert!(hit_b.peek("untouched").is_none(), "untouched entry evicts at t = 20 s");
+            assert!(hit_b.peek("refreshed").is_some(), "entry refreshed at t = 10 s stays warm at t = 20 s");
+            assert!(hit_b.peek("active").is_some());
+
+            hit_b.trim_unused_at_wall(t0 + Duration::from_secs(26));
+            assert!(hit_b.peek("refreshed").is_none(), "refreshed entry evicts at t = 26 s (>= 15 s from hit)");
+            assert!(hit_b.peek("active").is_some());
         })
         .join()
         .unwrap();

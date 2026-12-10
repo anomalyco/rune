@@ -886,7 +886,7 @@ fn verified_cache_wall_clock_trim_evicts_abandoned_trims_quiet_slack_and_protect
 
         // At >= 15 s with zero commit delta: abandoned evicts, sibling survives via prev_live,
         // and active survives while trimming its spare Vec/EpochBacking slack cleanly.
-        cache.trim_unused_at(after_insert + super::STALE_WALL_AGE);
+        cache.trim_unused_at(after_insert + crate::budget::STALE_WALL_AGE);
         assert!(cache.peek(&abandoned_sk).is_none(), "abandoned stream must evict at 15 s wall age");
         assert!(cache.peek(&sibling_sk).is_some(), "sibling live commit must survive wall-clock trim");
         let active = cache.peek(&active_sk).expect("current commit stream must survive wall-clock trim");
@@ -901,7 +901,7 @@ fn verified_cache_wall_clock_trim_evicts_abandoned_trims_quiet_slack_and_protect
         // Once B advances to a new commit without touching sibling_sk, wall-clock trim reclaims it.
         rt_b.invalidate();
         rt_b.frame(0.01);
-        cache.trim_unused_at(after_insert + super::STALE_WALL_AGE + Duration::from_secs(5));
+        cache.trim_unused_at(after_insert + crate::budget::STALE_WALL_AGE + Duration::from_secs(5));
         assert!(cache.peek(&sibling_sk).is_none(), "sibling stream must evict once window B moves on");
         assert!(cache.peek(&active_sk).is_some(), "window A's live stream stays cached");
         assert_eq!(cache.bytes(), cache.gauge_bytes());

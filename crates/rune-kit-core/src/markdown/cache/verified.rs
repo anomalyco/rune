@@ -11,8 +11,6 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
 
 use super::super::{Dialect, InputTransform, ParsedDoc};
 #[cfg(test)]
@@ -23,46 +21,15 @@ use super::{
     CACHE, Cache, Chunks, Doc, ExtendPlan, MARKDOWN_GAUGE, Meta, Parsed, STREAMS, bytes, cached_in,
     extend_eof_deep_tail_owned, extend_owned, parse_full, plan_extend, table_tail,
 };
+use crate::budget::{TouchedAt, now_wall, wall_stale};
 
 /// Maximum hot verified streaming entries retained per cache (hard count ceiling).
 pub(super) const MAX_VERIFIED_ENTRIES: usize = 16;
 
 /// Commits an entry may stay unused before active sweeping drops it during sustained drawing.
 const STALE_COMMITS: u64 = 1024;
-/// Wall-clock age after which a non-live entry is evicted (and a surviving quiet entry's buffer
-/// slack is trimmed) during `TrimUnused` sweeps even when loop-only frames keep
-/// `commit_generation()` stationary.
-#[cfg(not(target_arch = "wasm32"))]
-const STALE_WALL_AGE: Duration = Duration::from_secs(15);
 /// Minimum commit advance between active stale-entry sweeps on `insert`.
 const SWEEP_INTERVAL: u64 = 64;
-
-#[cfg(not(target_arch = "wasm32"))]
-type TouchedAt = rune::time::Instant;
-#[cfg(target_arch = "wasm32")]
-type TouchedAt = ();
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-fn now_wall() -> TouchedAt {
-    rune::time::now()
-}
-
-#[cfg(target_arch = "wasm32")]
-#[inline]
-fn now_wall() -> TouchedAt {}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-fn wall_stale(touched_at: TouchedAt, now_wall: TouchedAt) -> bool {
-    now_wall.saturating_duration_since(touched_at) >= STALE_WALL_AGE
-}
-
-#[cfg(target_arch = "wasm32")]
-#[inline]
-fn wall_stale(_touched_at: TouchedAt, _now_wall: TouchedAt) -> bool {
-    false
-}
 
 /// Map key inside [`VerifiedCache`]: `(source_id, dialect, transform_id)`.
 ///
@@ -134,10 +101,10 @@ pub(super) struct VerifiedSlot {
     used: u64,
     commit: u64,
     /// Secondary live sibling commit preserved across cross-window hits so a faster sibling
-    /// advancing past `STALE_COMMITS` or `STALE_WALL_AGE` cannot evict an entry another live
-    /// window still displays on its last commit.
+    /// advancing past `STALE_COMMITS` or `budget::STALE_WALL_AGE` cannot evict an entry another
+    /// live window still displays on its last commit.
     prev_live: u64,
-    /// Monotonic wall-clock instant when this slot was last inserted or hit (`()` on `wasm32`).
+    /// Monotonic wall-clock instant when this slot was last inserted or hit (ZST on `wasm32`).
     touched_at: TouchedAt,
 }
 
@@ -354,15 +321,16 @@ impl VerifiedCache {
         }
     }
 
-    /// Sweeps stale entries older than `STALE_COMMITS` (or `STALE_WALL_AGE` on native), trims
-    /// excess buffer slack on quiet entries, and shrinks sparse hash-table capacity with hysteresis.
+    /// Sweeps stale entries older than `STALE_COMMITS` (or `budget::STALE_WALL_AGE` on native),
+    /// trims excess buffer slack on quiet entries, and shrinks sparse hash-table capacity with
+    /// hysteresis.
     pub(super) fn trim_unused(&mut self) {
         self.trim_unused_inner(rune::commit_generation(), now_wall());
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) fn trim_unused_at(&mut self, now_wall: TouchedAt) {
-        self.trim_unused_inner(rune::commit_generation(), now_wall);
+    pub(super) fn trim_unused_at(&mut self, now_wall: rune::time::Instant) {
+        self.trim_unused_inner(rune::commit_generation(), TouchedAt::from_instant(now_wall));
     }
 
     fn trim_unused_inner(&mut self, now: u64, now_wall: TouchedAt) {
