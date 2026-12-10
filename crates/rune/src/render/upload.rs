@@ -29,6 +29,10 @@ pub(crate) use occlude::occluder_opaque_box_max_area;
 pub(super) struct Uploads {
     /// Made on the first upload, which brings the queue.
     staging: Option<Staging>,
+    /// Device cached on first upload so standalone renderers without an attached host `GpuHandle`
+    /// can still recreate an oversized instance buffer on `trim_unused` / `give_back`.
+    #[cfg(not(target_arch = "wasm32"))]
+    device: Option<wgpu::Device>,
     /// A compositor's `Frame::write_buffer`s, recorded into the frame's encoder as they come and
     /// sealed when it's submitted. Apart from `staging`, whose `submit` would seal them early.
     frame_writes: Option<Staging>,
@@ -73,7 +77,7 @@ pub(super) struct Uploads {
 impl Default for Uploads {
     fn default() -> Uploads {
         static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
-        Uploads { staging: None, frame_writes: None, baseline: Baseline::Empty, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), atlas_resets: 0, next: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), glyph_pack: draw::GlyphPackRecorder::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
+        Uploads { staging: None, #[cfg(not(target_arch = "wasm32"))] device: None, frame_writes: None, baseline: Baseline::Empty, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), atlas_resets: 0, next: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), glyph_pack: draw::GlyphPackRecorder::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
             #[cfg(test)] globals_writes: 0, #[cfg(test)] batch_runs: 0 }
     }
 }
@@ -98,6 +102,10 @@ impl Uploads {
     pub(super) fn shadow_instances(&self) -> Option<&[Instance]> { self.baseline.shadow_instances() }
 
     pub(super) fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.device.is_none() {
+            self.device = Some(device.clone());
+        }
         self.staging.get_or_insert_with(|| Staging::new(device, queue)).clone()
     }
 
@@ -125,7 +133,8 @@ impl Uploads {
         self.baseline.shrink_digests();
         self.atlas_rect = Vec::new();
         if self.lists.is_empty() { self.lists = Vec::new(); }
-        if self.promoted.is_empty() { self.promoted = Vec::new(); }
+        self.promoted.clear();
+        self.promoted = Vec::new();
         self.sync_gauge();
     }
     /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest (`give_back(false)`).
@@ -134,13 +143,18 @@ impl Uploads {
         self.baseline.demote_to_hashes();
         self.shrink_hashes_and_scratch();
     }
-    /// Active soft-trim shadow demotion (`Renderer::trim_unused`): demotes `Shadow` -> `Hashes`
-    /// after `SHADOW_QUIET_AFTER` without a UI upload; returns true when demoted.
+    /// Active soft-trim shadow maintenance (`Renderer::trim_unused`): demotes `Shadow` -> `Hashes`
+    /// after `SHADOW_QUIET_AFTER` without a UI upload, shrinks oversized active shadow capacity
+    /// (2x hysteresis), releases transient promotion/rect scratch unconditionally, and syncs
+    /// `rune.render.uploads`. Returns `true` when the shadow was demoted.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn trim_unused_shadow(&mut self, now: crate::time::Instant) -> bool {
-        if !self.baseline.demote_if_quiet(now) { return false; }
+        let demoted = self.baseline.demote_if_quiet(now);
+        if !demoted {
+            self.baseline.shrink_if_oversized();
+        }
         self.shrink_hashes_and_scratch();
-        true
+        demoted
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn give_back_instances(&mut self) {
@@ -163,6 +177,10 @@ impl Uploads {
     #[cfg(test)]
     pub(super) fn hash_block_capacity(&self) -> usize {
         match &self.baseline { Baseline::Hashes { digests, .. } => digests.capacity(), _ => 0 }
+    }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn promoted_capacity(&self) -> usize {
+        self.promoted.capacity()
     }
 
     /// Frees the staging chunks kept for reuse (`Renderer::give_back`).
@@ -220,6 +238,10 @@ impl Uploads {
 /// Largest rectangle gathered into rows for a glyph atlas upload before the whole dirty row band
 /// goes up instead: the scratch stays under a megabyte, and a page-sized update copies no more.
 const RECT_GATHER_MAX: usize = 1 << 20;
+/// Minimum byte floor when shrinking `Renderer::instances` (256 instances = 32 KiB, matching initial
+/// capacity).
+#[cfg(not(target_arch = "wasm32"))]
+const INSTANCE_BUFFER_MIN_BYTES: u64 = 256 * std::mem::size_of::<Instance>() as u64;
 
 fn pack((w, h): (u32, u32)) -> u64 { u64::from(w) << 32 | u64::from(h) }
 
@@ -375,16 +397,27 @@ impl Renderer {
                 continue;
             }
             let recreated = self.images[index].as_ref().is_none_or(|(t, _)| t.width() != width || t.height() != height);
+            let mut force_full = recreated;
             if recreated {
-                dropped_or_replaced |= self.images[index].is_some();
+                let prev = self.images[index].take();
+                dropped_or_replaced |= prev.is_some();
                 let texture = Self::image_texture(device, width, height);
+                if super::pipelines::GPU_IMAGE_COPY_ON_GROW
+                    && let Some((old, _)) = &prev
+                    && old.width() == width
+                    && height > old.height()
+                    && images.can_copy_rows_on_grow(index)
+                {
+                    staging.copy_texture_rows(old, &texture, old.height());
+                    force_full = false;
+                }
                 let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
                 self.images[index] = Some((texture, bind));
                 self.layers.bump_image_version(index);
             }
             let texture = &self.images[index].as_ref().unwrap().0;
             let mut uploaded = false;
-            images.drain_page_uploads(index, recreated, |x, y, w, h, bytes| {
+            images.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {
                 uploaded = true;
                 staging.write_texture_rect(texture, x, y, w, h, bytes);
             });
@@ -399,12 +432,37 @@ impl Renderer {
         self.refresh_layer_bindings(device);
     }
 
-    /// Drops every uploaded image page's GPU texture and any layer bind groups referencing them.
-    /// Returns whether any texture was held. The next `upload_images` recreates textures for pages
-    /// still present in `ImageAtlas`.
+    /// Recreates `self.instances` at a smaller power-of-two byte size when its capacity is at
+    /// least 4x `used_bytes.max(INSTANCE_BUFFER_MIN_BYTES)`, forgetting the upload baseline and
+    /// cached loop units so the next `prepare` repopulates the fresh buffer cleanly.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn shrink_instance_buffer_if_oversized(&mut self, used_bytes: u64) -> bool {
+        let shrunk = if let Some(handle) = self.gpu_handle() {
+            handle
+                .with(|device, _| self.instances.shrink_if_oversized(device, used_bytes, INSTANCE_BUFFER_MIN_BYTES))
+                .unwrap_or(false)
+        } else if let Some(device) = self.uploads.device.clone() {
+            self.instances.shrink_if_oversized(&device, used_bytes, INSTANCE_BUFFER_MIN_BYTES)
+        } else {
+            false
+        };
+        if shrunk {
+            self.uploads.forget_instances();
+            self.clear_damage_loop_units();
+            #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
+            self.report_pools();
+        }
+        shrunk
+    }
+
+    /// Drops every uploaded image page's GPU texture and any layer bind groups referencing them,
+    /// and shrinks an oversized GPU instance buffer back to its floor. Returns whether any texture
+    /// was held. The next `upload_images` recreates textures for pages still present in
+    /// `ImageAtlas`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn clear_images(&mut self) -> bool {
         let had = self.images.iter().any(Option::is_some);
+        self.shrink_instance_buffer_if_oversized(0);
         if self.images.is_empty() && !had { return false; }
         self.images.clear();
         self.layers.clear_images();
@@ -414,12 +472,15 @@ impl Renderer {
         had
     }
 
-    /// Drops GPU textures for image pages `ImageAtlas::rest` truncated or emptied (or whose
-    /// dimensions no longer match), keeping live pages resident. Releases layer image bind groups
-    /// only for the dropped slots so unaffected targets stay bound and no freed texture is held.
-    /// Returns whether any GPU image texture was dropped.
+    /// Drops GPU textures for image pages `ImageAtlas::rest` or `ImageAtlas::trim_unused`
+    /// truncated, emptied, or resized, keeping live pages resident, and shrinks an oversized GPU
+    /// instance buffer (4x hysteresis). Releases layer image bind groups only for dropped slots so
+    /// unaffected targets stay bound and no freed texture is held. Returns whether any GPU image
+    /// texture was dropped.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prune_images(&mut self, images: &ImageAtlas) -> bool {
+        let used_bytes = u64::from(self.count).saturating_mul(std::mem::size_of::<Instance>() as u64);
+        self.shrink_instance_buffer_if_oversized(used_bytes);
         let mut dropped = false;
         let mut changed = self.images.len() > images.pages.len();
         if changed {

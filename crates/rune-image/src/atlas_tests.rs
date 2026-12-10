@@ -860,3 +860,96 @@ fn static_rgba_fast_path_invalidates_on_eviction_mutation_resize_gamut_and_reloc
         assert_eq!(atlas.frame_locks, 11);
     }
 }
+
+#[test]
+fn trim_unused_shrinks_4x_oversized_shelf_page_and_respects_hysteresis() {
+    let make = |w: u32, h: u32, rgba: [u8; 4]| {
+        let p = Pixels::new();
+        p.set(w, h, rgba.repeat((w * h) as usize));
+        p
+    };
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let pinned = make(18, 18, [10, 200, 30, 255]);
+    let transients: Vec<Pixels> = (0..12)
+        .map(|i| make(256, 256, [(i * 19) as u8, 80, 140, 255]))
+        .collect();
+    atlas.place(&pinned, [18.0; 2]).unwrap();
+    for px in &transients {
+        atlas.place(px, [256.0; 2]).unwrap();
+    }
+    atlas.end_frame();
+    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE, "page grew to 1024 rows (4 MiB)");
+
+    // Active frame shows only the 18x18 pinned slot; trim_unused shrinks 1024 -> 64 (256 KiB).
+    atlas.place(&pinned, [18.0; 2]).unwrap();
+    atlas.end_frame();
+    atlas.clear_page_uploads(0);
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, IMAGE_PAGE_START_ROWS);
+    assert_eq!(atlas.pages[0].dirty, Some((0, IMAGE_PAGE_START_ROWS)));
+    assert!(atlas.pages[0].full_upload);
+    assert!(atlas.has_slot(&pinned, 0));
+
+    // < 4x oversized (512 rows holding 160 used rows -> target_h 256) stays put with no dirty flag.
+    let mut hyst = ImageAtlas::default();
+    hyst.set_backing(Backing::Gpu);
+    let kept = make(IMAGE_ATLAS_SIZE, 160, [20, 40, 60, 255]);
+    let drop_me = make(IMAGE_ATLAS_SIZE, 200, [80, 90, 100, 255]);
+    hyst.place(&kept, [IMAGE_ATLAS_SIZE as f32, 160.0]).unwrap();
+    hyst.place(&drop_me, [IMAGE_ATLAS_SIZE as f32, 200.0]).unwrap();
+    hyst.end_frame();
+    assert_eq!(hyst.pages[0].height, 512);
+    hyst.place(&kept, [IMAGE_ATLAS_SIZE as f32, 160.0]).unwrap();
+    hyst.end_frame();
+    hyst.clear_page_uploads(0);
+    hyst.trim_unused();
+    assert_eq!(hyst.pages[0].height, 512, "2x oversized page must not shrink under 4x hysteresis");
+    assert_eq!(hyst.pages[0].dirty, None);
+}
+
+#[test]
+fn trim_unused_flags_sparse_high_y_slots_to_relocate_and_shrink_on_next_trim() {
+    let make = |w: u32, h: u32, rgba: [u8; 4]| {
+        let p = Pixels::new();
+        p.set(w, h, rgba.repeat((w * h) as usize));
+        p
+    };
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let fillers: Vec<Pixels> = (0..3)
+        .map(|i| make(IMAGE_ATLAS_SIZE, 256, [i as u8 * 50, 100, 150, 255]))
+        .collect();
+    let keeper = make(32, 32, [220, 40, 80, 255]);
+    for f in &fillers {
+        atlas.place(f, [IMAGE_ATLAS_SIZE as f32, 256.0]).unwrap();
+    }
+    let high = atlas.place(&keeper, [32.0; 2]).unwrap();
+    assert_eq!(high.page, 0);
+    assert_eq!(high.rect[1], 768, "keeper starts in high band above 768");
+    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+    atlas.end_frame();
+
+    // Next frame keeps only `keeper`: fillers evict during trim_unused, leaving a sparse tall page.
+    atlas.place(&keeper, [32.0; 2]).unwrap();
+    atlas.end_frame();
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE, "cannot shrink before high-y slot packs down");
+    assert!(
+        atlas.slots.get(&(keeper.id, 0)).unwrap().relocate,
+        "sparse high-y live slot must be flagged for downward relocation",
+    );
+
+    // Next frame packs `keeper` down into row 0, freeing trailing empty bands.
+    let packed = atlas.place(&keeper, [32.0; 2]).unwrap();
+    assert_eq!(packed.page, 0);
+    assert_eq!(packed.rect[1], 0, "relocated slot must pack into lowest empty band");
+    assert!(!atlas.slots.get(&(keeper.id, 0)).unwrap().relocate);
+    assert_eq!(atlas.pages[0].shelves.used_rows(), 32);
+    atlas.end_frame();
+
+    // Following active trim shrinks the now-compact page from 1024 -> 64 rows.
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, IMAGE_PAGE_START_ROWS);
+    assert!(atlas.has_slot(&keeper, 0));
+}

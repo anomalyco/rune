@@ -155,3 +155,69 @@ fn trim_unused_shadow_keeps_recent_shadow_and_demotes_after_quiet_threshold() {
     assert_eq!(renderer.uploads.batch_runs, runs_after_init, "position-only update must not rebatch");
     assert_eq!(renderer.uploads.shadow_len(), 4 * BLOCK);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn active_trim_unused_shrinks_oversized_shadow_drops_promoted_and_shrinks_instance_buffer() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let images = ImageAtlas::default();
+
+    let mut peak: Vec<Instance> = (0..8_192)
+        .map(|i| square((i % 64) as f32, (i / 64) as f32))
+        .collect();
+    let unit_img = |x: f32| Instance {
+        rect: [x, 4.0, 16.0, 16.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [0.0, KIND_IMAGE, 0.0, 1.0],
+        uv: [0.0, 0.0, 16.0, 16.0],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    };
+    peak[100] = unit_img(4.0);
+    peak[500] = unit_img(24.0);
+
+    renderer.prepare_ui(device, queue, &mut atlas, &peak, SIZE);
+    assert!(renderer.uploads.shadow_capacity() >= 8_192);
+    assert_eq!(renderer.instances.capacity(), 8_192);
+    assert!(
+        renderer.uploads.promoted_capacity() >= 401 && renderer.uploads.promoted_capacity() < 2_048,
+        "promoted scratch should span only [100..=500], got cap {}",
+        renderer.uploads.promoted_capacity(),
+    );
+
+    // Active workload settles to 1024 instances (< SHADOW_QUIET_AFTER): shadow shrinks via 2x
+    // hysteresis and promoted scratch drops to 0 even without demoting Shadow -> Hashes.
+    let steady: Vec<Instance> = (0..1_024).map(|i| square((i % 32) as f32, (i / 32) as f32)).collect();
+    renderer.prepare_ui(device, queue, &mut atlas, &steady, SIZE);
+    assert_eq!(renderer.uploads.shadow_len(), 1_024);
+    assert!(renderer.uploads.shadow_capacity() >= 8_192);
+
+    assert!(
+        !renderer.uploads.trim_unused_shadow(crate::time::now()),
+        "active shadow must not demote before SHADOW_QUIET_AFTER",
+    );
+    assert_eq!(renderer.uploads.shadow_len(), 1_024);
+    assert!(
+        renderer.uploads.shadow_capacity() <= 2_048,
+        "oversized active shadow must shrink via 2x hysteresis, got cap {}",
+        renderer.uploads.shadow_capacity(),
+    );
+    assert_eq!(renderer.uploads.promoted_capacity(), 0, "active trim must drop promoted scratch");
+
+    // Full Renderer::trim_unused shrinks the 8x oversized GPU instance buffer (8192 -> 1024)
+    // and forgets the baseline so the next active frame repopulates cleanly.
+    renderer.trim_unused(&mut atlas.resident_caches, &images);
+    assert_eq!(renderer.instances.capacity(), 1_024);
+    assert_eq!(renderer.uploads.shadow_capacity(), 0);
+
+    renderer.prepare_ui(device, queue, &mut atlas, &steady, SIZE);
+    assert_eq!(renderer.uploads.shadow_len(), 1_024);
+    assert_eq!(renderer.instances.capacity(), 1_024);
+
+    // Calling trim_unused again at the same size must not thrash below 1024 (4x hysteresis).
+    renderer.trim_unused(&mut atlas.resident_caches, &images);
+    assert_eq!(renderer.instances.capacity(), 1_024);
+}

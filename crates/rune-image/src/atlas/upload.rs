@@ -107,7 +107,7 @@ impl ImageAtlas {
             if page.dirty.is_none() {
                 continue;
             }
-            if !page.is_active() || page.full_upload || page.dirty_overflow || page.dirty_rects.is_empty() {
+            if !page.is_active() || page.full_upload || page.resized || page.dirty_overflow || page.dirty_rects.is_empty() {
                 return DirtyImages::Whole;
             }
             let out = rects.get_or_insert_with(Vec::new);
@@ -224,11 +224,74 @@ impl ImageAtlas {
         Some(updated)
     }
 
+    /// Whether active page `index` has valid previously-uploaded GPU rows (no pending full
+    /// invalidation and no retained CPU shadow bypass) so a taller replacement texture can copy
+    /// `0..old_height` GPU-to-GPU and upload only incremental pending writes.
+    #[doc(hidden)]
+    pub fn can_copy_rows_on_grow(&self, index: usize) -> bool {
+        self.pages.get(index).is_some_and(|p| p.is_active() && p.data.is_empty() && !p.full_upload)
+    }
+
+    /// Flags high-`y` live slots on tall sparse shelf pages (`height >= 512`, live slot area
+    /// `< 25%` of `used_rows * width`, and lower bands have free space) with `relocate = true`
+    /// so the next frame packs them into lower bands and the following trim can shrink the page.
+    pub(super) fn flag_sparse_high_slots(&mut self, deferred: &[bool]) {
+        let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
+        let any_candidate = self.pages.iter().enumerate().any(|(i, page)| {
+            i < super::IMAGE_ATLAS_MAX_PAGES
+                && page.is_shelf()
+                && page.height >= 512
+                && page.live_slots > 0
+                && !held(i)
+                && page.shelves.has_free_space_below(page.height / 4)
+        });
+        if !any_candidate {
+            return;
+        }
+        let mut live_area = vec![0u64; self.pages.len()];
+        for slot in self.slots.values() {
+            if let Some(area) = live_area.get_mut(slot.page) {
+                *area = area.saturating_add(slot.area());
+            }
+        }
+        let mut cutoffs = vec![0u32; self.pages.len()];
+        let mut any_flagged = false;
+        for (i, page) in self.pages.iter().enumerate() {
+            if i >= super::IMAGE_ATLAS_MAX_PAGES
+                || !page.is_shelf()
+                || page.height < 512
+                || page.live_slots == 0
+                || held(i)
+            {
+                continue;
+            }
+            let cutoff = page.height / 4;
+            let used_area = u64::from(page.shelves.used_rows()).saturating_mul(u64::from(page.width));
+            if used_area > 0
+                && live_area[i].saturating_mul(4) < used_area
+                && page.shelves.has_free_space_below(cutoff)
+            {
+                cutoffs[i] = cutoff;
+                any_flagged = true;
+            }
+        }
+        if !any_flagged {
+            return;
+        }
+        for slot in self.slots.values_mut() {
+            let cut = cutoffs.get(slot.page).copied().unwrap_or(0);
+            if cut > 0 && slot.y > 0 && slot.y.saturating_add(slot.h) > cut {
+                slot.relocate = true;
+            }
+        }
+    }
+
     /// Clears pending upload state on an inactive or oversized page.
     pub fn clear_page_uploads(&mut self, index: usize) {
         if let Some(page) = self.pages.get_mut(index) {
             page.dirty = None;
             page.full_upload = false;
+            page.resized = false;
             page.pending.clear();
             page.dirty_rects.clear();
             page.dirty_overflow = false;
@@ -250,6 +313,7 @@ impl ImageAtlas {
         if !page.is_active() {
             page.dirty = None;
             page.full_upload = false;
+            page.resized = false;
             page.pending.clear();
             page.dirty_rects.clear();
             page.dirty_overflow = false;
@@ -257,13 +321,14 @@ impl ImageAtlas {
         }
         let (page_w, page_h) = (page.width, page.height);
         if !page.data.is_empty() {
-            let rows = if force_full || page.full_upload {
+            let rows = if force_full || page.full_upload || page.resized {
                 page.dirty = None;
                 Some((0, page_h))
             } else {
                 page.dirty.take()
             };
             page.full_upload = false;
+            page.resized = false;
             page.pending.clear();
             page.dirty_rects.clear();
             page.dirty_overflow = false;
@@ -280,6 +345,7 @@ impl ImageAtlas {
         let need_full = force_full || page.full_upload || (page.dirty.is_some() && page.pending.is_empty());
         let pending = std::mem::take(&mut page.pending);
         page.full_upload = false;
+        page.resized = false;
         page.dirty = None;
         page.dirty_rects.clear();
         page.dirty_overflow = false;
@@ -435,6 +501,7 @@ impl ImageAtlas {
         for page in &mut self.pages {
             if page.is_active() {
                 page.full_upload = true;
+                page.resized = false;
                 page.dirty = Some((0, page.height));
                 page.dirty_rects.clear();
                 page.dirty_overflow = false;

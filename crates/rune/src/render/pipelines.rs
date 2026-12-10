@@ -13,6 +13,13 @@ use super::{
     warmup::WarmRenderer,
 };
 
+/// On non-Apple targets (`DX12`, `Vulkan`, `WebGPU`, `GL`), image atlas textures live in
+/// GPU-private memory, so enabling `COPY_SRC` lets shelf growth copy existing rows GPU-to-GPU
+/// without locking every `Pixels` handle for a full CPU re-upload. On Apple Silicon native Metal,
+/// omitting `COPY_SRC` keeps `image_texture` in `MTLStorageMode::Shared` for zero-blit
+/// `replaceRegion`.
+pub(super) const GPU_IMAGE_COPY_ON_GROW: bool = !cfg!(target_vendor = "apple");
+
 /// Default blend mode for a target format: sRGB-encoded blending for 8-bit non-sRGB targets
 /// (`Rgba8Unorm` / `OFFSCREEN_FORMAT` and `Bgra8Unorm`), and linear light for `*Srgb` targets
 /// (`OFFSCREEN_FORMAT_LINEAR`, `Bgra8UnormSrgb`) and floating-point HDR targets (`Rgba16Float`).
@@ -61,7 +68,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let stand_in = Self::image_texture(device, 1, 1);
+        let stand_in = Self::texture(device, "image atlas", wgpu::TextureFormat::Rgba8UnormSrgb, 1, 1);
         let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("image linear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -378,11 +385,34 @@ impl Renderer {
     }
 
     pub(super) fn image_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
-        Self::texture(device, "image atlas", wgpu::TextureFormat::Rgba8UnormSrgb, width, height)
+        let usage = if GPU_IMAGE_COPY_ON_GROW {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC
+        } else {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+        };
+        Self::texture_with_usage(device, "image atlas", wgpu::TextureFormat::Rgba8UnormSrgb, width, height, usage)
     }
 
     /// A sampled texture the CPU fills with `write_rows`.
     pub(super) fn texture(device: &wgpu::Device, label: &str, format: wgpu::TextureFormat, width: u32, height: u32) -> wgpu::Texture {
+        Self::texture_with_usage(
+            device,
+            label,
+            format,
+            width,
+            height,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        )
+    }
+
+    fn texture_with_usage(
+        device: &wgpu::Device,
+        label: &str,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        usage: wgpu::TextureUsages,
+    ) -> wgpu::Texture {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -390,7 +420,7 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage,
             view_formats: &[],
         })
     }

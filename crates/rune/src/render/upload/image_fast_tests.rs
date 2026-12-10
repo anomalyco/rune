@@ -1,6 +1,6 @@
 use super::image_fast::{
     MAX_CLAMPED_ORIGIN, MAX_UNIT_SPAN, MAX_WRAPPED_COORD, UNIT_SPAN_EPS,
-    is_promotable_unit_image, is_unit_aligned_image, prepare_gpu_slice,
+    is_promotable_unit_image, is_unit_aligned_image, prepare_gpu_slice, prepare_promoted_subslice,
 };
 use super::*;
 
@@ -301,4 +301,33 @@ fn single_tap_matches_explicit_four_tap_bilinear_weights_across_unit_and_cropped
             assert!(err * 255.0 < 0.25, "cropped 1:1 iw={iw} dw={dw} uv_w={uv_w}: err={err}");
         }
     }
+}
+
+#[test]
+fn prepare_promoted_subslice_bounds_scratch_to_first_through_last_promotable_image() {
+    let mut input = vec![rect_inst(0.0, 0.0, 16.0, 16.0); 1000];
+    let mut scratch = Vec::new();
+    assert!(prepare_promoted_subslice(&input, &mut scratch).is_none());
+    assert_eq!(scratch.capacity(), 0, "no promotable images must allocate zero scratch");
+
+    input[500] = unit_image(4.0, 6.0, 16.0, 16.0, shader_consts::IMAGE_FLAG_PREMULTIPLIED);
+    let (first, promoted, end) = prepare_promoted_subslice(&input, &mut scratch).expect("single image");
+    assert_eq!((first, end, promoted.len()), (500, 501, 1));
+    assert_eq!(
+        promoted[0].params[2] as u32,
+        shader_consts::IMAGE_FLAG_PREMULTIPLIED | shader_consts::IMAGE_FLAG_NEAREST,
+    );
+    assert_eq!(input[500].params[2] as u32, shader_consts::IMAGE_FLAG_PREMULTIPLIED);
+    assert!(scratch.capacity() < 32, "scratch must not copy the 999 surrounding rects: cap={}", scratch.capacity());
+
+    input[505] = unit_image(24.0, 6.0, 16.0, 16.0, 0);
+    let (first, promoted, end) = prepare_promoted_subslice(&input, &mut scratch).expect("two images");
+    assert_eq!((first, end, promoted.len()), (500, 506, 6));
+    assert_eq!(
+        promoted[0].params[2] as u32,
+        shader_consts::IMAGE_FLAG_PREMULTIPLIED | shader_consts::IMAGE_FLAG_NEAREST,
+    );
+    assert_eq!(promoted[2].params, input[502].params);
+    assert_eq!(promoted[5].params[2] as u32, shader_consts::IMAGE_FLAG_NEAREST);
+    assert!(scratch.capacity() < 32);
 }

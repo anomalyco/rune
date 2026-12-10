@@ -916,3 +916,40 @@ fn copy_only_record_clears_busy_and_tracks_dropped_encoder_loss() {
     st.flush(&mut enc);
     assert!(!st.busy());
 }
+
+#[test]
+fn grow_buffer_shrink_if_oversized_recreates_at_4x_hysteresis() {
+    let Some((device, _queue)) = gpu() else { return };
+    let stride = 128usize;
+    let min_bytes = 256 * stride as u64;
+    let mut buf = GrowBuffer::new(
+        &device,
+        "shrink test",
+        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        stride,
+        256,
+        0,
+    );
+    assert_eq!(buf.capacity(), 256);
+    assert!(!buf.shrink_if_oversized(&device, 0, min_bytes), "already at floor");
+
+    assert!(buf.ensure(&device, 16_000));
+    assert_eq!(buf.capacity(), 16_384);
+    assert_eq!(buf.buffer().size(), 16_384 * 128);
+
+    // Within 4x hysteresis (5000 items = 640 KiB, 4x = 2.5 MiB > 2 MiB): no shrink.
+    assert!(!buf.shrink_if_oversized(&device, 5_000 * 128, min_bytes));
+    assert_eq!(buf.capacity(), 16_384);
+
+    // Active usage drops to 2000 items (256_000 B, 4x <= 2 MiB): shrinks to 2048 items (256 KiB).
+    assert!(buf.shrink_if_oversized(&device, 2_000 * 128, min_bytes));
+    assert_eq!(buf.capacity(), 2_048);
+    assert_eq!(buf.buffer().size(), 2_048 * 128);
+    // Repeated call at the same usage does not thrash.
+    assert!(!buf.shrink_if_oversized(&device, 2_000 * 128, min_bytes));
+
+    // Empty usage shrinks down to the 256-item (32 KiB) floor.
+    assert!(buf.shrink_if_oversized(&device, 0, min_bytes));
+    assert_eq!(buf.capacity(), 256);
+    assert_eq!(buf.buffer().size(), min_bytes);
+}

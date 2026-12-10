@@ -328,8 +328,13 @@ impl ImageAtlas {
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
             }
-        } else if self.slots.get(&key).is_some_and(|s| s.relocate && !s.touched) {
-            if let Some((page, x, y)) = self.try_allocate_within(w, h, IMAGE_ATLAS_MAX_PAGES, true) {
+        } else if let Some((cur_page, cur_y)) = self.slots.get(&key).and_then(|s| (s.relocate && !s.touched).then_some((s.page, s.y))) {
+            let moved = if cur_page >= IMAGE_ATLAS_MAX_PAGES {
+                self.try_allocate_within(w, h, IMAGE_ATLAS_MAX_PAGES, true)
+            } else {
+                self.pages[cur_page].allocate_below(w, h, cur_y).map(|(x, y)| (cur_page, x, y))
+            };
+            if let Some((page, x, y)) = moved {
                 if let Some(old) = self.slots.remove(&mut self.pages, &key) {
                     self.pages[old.page].free_rect(old.x, old.y, old.w);
                 }
@@ -543,14 +548,15 @@ impl ImageAtlas {
     }
 
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): evicts
-    /// unshown slots, empties pages left with zero live slots and no deferred rects, forgets
-    /// orphaned animation starts without calling `StreamMotion::trim` on decoders another window's
-    /// atlas may share, and shrinks sparse table capacities.
+    /// unshown slots, empties pages left with zero live slots and no deferred rects, shrinks
+    /// shelf pages that are at least 4x oversized relative to their live rows, flags sparse
+    /// high-`y` slots on tall shelf pages for next-frame downward relocation, forgets orphaned
+    /// animation starts without calling `StreamMotion::trim` on shared decoders, and shrinks
+    /// sparse table capacities.
     ///
     /// Unlike [`Self::rest`], keeps currently `shown` slots intact (even if a transient `Pixels`
     /// owner dropped before the next ordinary paint), preserves `deferred_prev_frame` and
-    /// `deferred_this_frame` rects, and skips `shrink_to_fit_rows` so live GPU textures are not
-    /// dropped and re-uploaded mid-animation.
+    /// `deferred_this_frame` rects, and applies 4x hysteresis before shrinking live shelf pages.
     pub fn trim_unused(&mut self) {
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |_, s, pages| {
@@ -571,12 +577,15 @@ impl ImageAtlas {
         for (i, page) in self.pages.iter_mut().enumerate() {
             if page.live_slots == 0 && !held(i) {
                 page.empty();
+            } else if !held(i) {
+                page.shrink_if_oversized();
             }
         }
         let keep = self.pages.iter().enumerate()
             .rposition(|(i, page)| page.live_slots > 0 || held(i))
             .map_or(0, |i| i + 1);
         self.pages.truncate(keep);
+        self.flag_sparse_high_slots(&deferred);
         self.shrink_sparse_tables();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
