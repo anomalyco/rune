@@ -131,25 +131,42 @@ pub(crate) enum BackendEvent {
         mods: Mods,
         modifier_state: KeyModifierState,
     },
-    KeyboardKey {
-        id: PopupId,
-        seat: u32,
-        serial: u32,
-        physical: Option<PhysicalKeyCode>,
-        logical: Option<KeyEvent>,
-        text: Option<String>,
-        consumed_mods: Mods,
-        logical_modifier: Option<Modifier>,
-        mods: Mods,
-        modifier_state: KeyModifierState,
-        pressed: bool,
-        repeat: bool,
-    },
+    KeyboardKey(Box<BackendKeyEvent>),
     SeatRemoved {
         seat: u32,
     },
     DisplayLost,
 }
+
+/// Boxed payload for [`BackendEvent::KeyboardKey`] so high-rate pointer and frame events in popup
+/// backend queues stay `<= 56 B`.
+#[cfg_attr(
+    not(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BackendKeyEvent {
+    pub id: PopupId,
+    pub seat: u32,
+    pub serial: u32,
+    pub physical: Option<PhysicalKeyCode>,
+    pub logical: Option<KeyEvent>,
+    pub text: Option<String>,
+    pub consumed_mods: Mods,
+    pub logical_modifier: Option<Modifier>,
+    pub mods: Mods,
+    pub modifier_state: KeyModifierState,
+    pub pressed: bool,
+    pub repeat: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
 
 /// Request handed to a [`PopupBackend`] when opening a popup.
 #[cfg_attr(
@@ -499,7 +516,7 @@ impl PopupBackend for WaylandBackend {
         let Some(ptr) = self.display_ptr else {
             return Vec::new();
         };
-        use crate::platform::wayland::popup::wire::WirePopupEvent;
+        use crate::platform::wayland::popup::wire::{WireKeyEvent, WirePopupEvent};
         crate::platform::wayland::popup::wire::drain_events(ptr, self.host_id)
             .into_iter()
             .map(|ev| match ev {
@@ -566,33 +583,36 @@ impl PopupBackend for WaylandBackend {
                     mods,
                     modifier_state,
                 },
-                WirePopupEvent::KeyboardKey {
-                    id,
-                    seat,
-                    serial,
-                    physical,
-                    logical,
-                    text,
-                    consumed_mods,
-                    logical_modifier,
-                    mods,
-                    modifier_state,
-                    pressed,
-                    repeat,
-                } => BackendEvent::KeyboardKey {
-                    id,
-                    seat,
-                    serial,
-                    physical,
-                    logical,
-                    text,
-                    consumed_mods,
-                    logical_modifier,
-                    mods,
-                    modifier_state,
-                    pressed,
-                    repeat,
-                },
+                WirePopupEvent::KeyboardKey(key) => {
+                    let WireKeyEvent {
+                        id,
+                        seat,
+                        serial,
+                        physical,
+                        logical,
+                        text,
+                        consumed_mods,
+                        logical_modifier,
+                        mods,
+                        modifier_state,
+                        pressed,
+                        repeat,
+                    } = *key;
+                    BackendEvent::KeyboardKey(Box::new(BackendKeyEvent {
+                        id,
+                        seat,
+                        serial,
+                        physical,
+                        logical,
+                        text,
+                        consumed_mods,
+                        logical_modifier,
+                        mods,
+                        modifier_state,
+                        pressed,
+                        repeat,
+                    }))
+                }
                 WirePopupEvent::SeatRemoved { seat } => BackendEvent::SeatRemoved { seat },
                 WirePopupEvent::DisplayLost => BackendEvent::DisplayLost,
             })

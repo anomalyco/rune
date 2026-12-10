@@ -73,7 +73,7 @@ pub use host::PopupHost;
 ))]
 pub(crate) use host::PresentOutcome;
 #[cfg(any(target_os = "macos", target_os = "windows", x11))]
-pub(crate) use host::{BackendEvent, BackendOpenRequest, PopupBackend};
+pub(crate) use host::{BackendEvent, BackendKeyEvent, BackendOpenRequest, PopupBackend};
 pub use machine::{
     CommitOrigin, DismissPhase, PopupEffect, PopupEffects, PopupEvent, PopupState,
     PriorCommitOrigin, PriorReposition, RepositionPhase, SerialTracker, SerialValidation, step,

@@ -275,14 +275,15 @@ pub(super) fn remap_block_map(root_map: &BlockMap, root_edits: &BlockEdits) -> B
                         }
                     }
                 }
-                (BlockMap::Table { head, rows }, BlockEdits::Table { head: he, rows: re }) => {
-                    let new_head = remap_row_maps(head, he);
-                    let new_rows = rows
+                (BlockMap::Table(tm), BlockEdits::Table { head: he, rows: re }) => {
+                    let new_head = remap_row_maps(&tm.head, he);
+                    let new_rows = tm
+                        .rows
                         .iter()
                         .enumerate()
                         .map(|(i, row)| remap_row_maps(row, re.get(i).map_or(&[][..], |b| &**b)))
                         .collect();
-                    vals.push(BlockMap::Table { head: new_head, rows: new_rows });
+                    vals.push(BlockMap::table(new_head, new_rows));
                 }
                 _ => vals.push(m.clone()),
             },

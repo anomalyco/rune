@@ -11,7 +11,8 @@ mod table;
 mod text;
 
 use builder::{
-    Builder, Container, Fence, InlineKind, ListSlot, MAX_ELEMENT_DEPTH, MAX_FLATTENED_TAIL_ITEMS, QuoteSlot, close, open,
+    Builder, Container, Fence, InlineKind, ListSlot, MAX_ELEMENT_DEPTH, MAX_FLATTENED_TAIL_ITEMS, QuoteSlot,
+    TableContainer, close, open,
 };
 use map::{code_span_content_range, map_code_span};
 use table::pending_table;
@@ -339,10 +340,19 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                 Tag::List(start) => {
                     b.flush_inline();
                     if (b.depth() + 2 <= MAX_ELEMENT_DEPTH && b.layout_fits(3))
-                        || !matches!(b.stack.last(), Some((Container::List(..) | Container::Item(_), _, _)))
+                        || !matches!(b.stack.last(), Some((Container::List { .. } | Container::Item(_), _, _)))
                     {
                         b.list_slots.push(ListSlot::Nested);
-                        b.stack.push((Container::List(start, Vec::new(), Vec::new()), Vec::new(), Vec::new()));
+                        b.stack.push((
+                            Container::List {
+                                ordered: start.is_some(),
+                                start: start.unwrap_or(0),
+                                items: Vec::new(),
+                                item_maps: Vec::new(),
+                            },
+                            Vec::new(),
+                            Vec::new(),
+                        ));
                     } else {
                         b.list_slots.push(ListSlot::SiblingItems);
                     }
@@ -387,7 +397,13 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                         })
                         .collect();
                     b.stack.push((
-                        Container::Table(Table { align, ..Table::default() }, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+                        Container::Table(Box::new(TableContainer {
+                            table: Table { align, ..Table::default() },
+                            cells: Vec::new(),
+                            head: Vec::new(),
+                            rows: Vec::new(),
+                            cell_maps: Vec::new(),
+                        })),
                         Vec::new(),
                         Vec::new(),
                     ));

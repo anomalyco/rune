@@ -38,7 +38,7 @@ pub(super) fn pending_table(src: &str, base_offset: usize, dialect: Dialect) -> 
     }
     Some((
         Table { align, head: head_inlines, rows: Vec::new(), open: true },
-        BlockMap::Table { head: head_maps, rows: Vec::new() },
+        BlockMap::table(head_maps, Vec::new()),
     ))
 }
 

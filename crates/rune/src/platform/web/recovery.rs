@@ -348,13 +348,7 @@ impl Browser {
                             let Draw::Cpu { cpu, .. } = std::mem::replace(&mut r.draw, Draw::Moving) else {
                                 unreachable!("checked above")
                             };
-                            r.draw = Draw::HandingOver {
-                                cpu,
-                                side,
-                                seq: crate::machine::Seq::default(),
-                                state: web_math::handover_machine::HandoverState::default(),
-                                barrier: Some(barrier),
-                            };
+                            r.draw = Draw::handing_over(cpu, side, Some(barrier));
                             if restored { crate::marks::mark("web.gpu.restored"); }
                             crate::marks::mark("web.gpu.ready");
                         }

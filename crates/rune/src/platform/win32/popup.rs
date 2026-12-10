@@ -31,7 +31,8 @@ use crate::WindowHandle;
 use crate::machine::Effects;
 use crate::platform::win32::{dark_mode, hwnd as window_hwnd};
 use crate::popup::{
-    BackendEvent, BackendOpenRequest, PopupAnchorRect, PopupBackend, PopupFallbackReason, PopupId,
+    BackendEvent, BackendKeyEvent, BackendOpenRequest, PopupAnchorRect, PopupBackend,
+    PopupFallbackReason, PopupId,
     PopupInputKind, PopupPlacement, PresentOutcome, sanitize_scale_factor,
 };
 use crate::runtime::RuntimeCore;
@@ -694,7 +695,7 @@ impl PopupBackend for Win32PopupBackend {
                     modifier_state,
                     pressed,
                     repeat,
-                } => BackendEvent::KeyboardKey {
+                } => BackendEvent::KeyboardKey(Box::new(BackendKeyEvent {
                     id,
                     seat,
                     serial,
@@ -707,7 +708,7 @@ impl PopupBackend for Win32PopupBackend {
                     modifier_state,
                     pressed,
                     repeat,
-                },
+                })),
                 Win32Event::OutsidePointerPress => BackendEvent::OutsidePointerPress,
                 Win32Event::ParentMoved => BackendEvent::ParentMoved,
                 Win32Event::ParentMinimized => {

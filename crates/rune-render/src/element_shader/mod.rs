@@ -14,15 +14,18 @@ pub use worker::CompileWorker;
 use abi::{UniformBlock, build_base, build_pipeline};
 
 
+#[cfg(target_arch = "wasm32")]
+pub struct CheckingState {
+    pub pipeline: wgpu::RenderPipeline,
+    pub answer: super::shader_check::Answer,
+    pub device_cache: Option<super::pipelines::cache::WeakCache>,
+}
+
 pub enum CompileState {
     Working(wgpu::RenderPipeline),
     Broken,
     #[cfg(target_arch = "wasm32")]
-    Checking {
-        pipeline: wgpu::RenderPipeline,
-        answer: super::shader_check::Answer,
-        device_cache: Option<super::pipelines::cache::WeakCache>,
-    },
+    Checking(Box<CheckingState>),
     #[cfg(not(target_arch = "wasm32"))]
     Checking,
 }
@@ -32,6 +35,12 @@ pub struct CacheEntry {
     pub last_used: u64,
     pub state: CompileState,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<CompileState>() <= size_of::<wgpu::RenderPipeline>() + 8);
+    assert!(size_of::<CacheEntry>() <= 40);
+};
 
 /// Bounded LRU pipeline cache for custom per-element WGSL fragment shaders.
 pub struct Cache {
@@ -360,8 +369,8 @@ impl Cache {
         let mut settled = false;
         for entry in &mut self.entries {
             let answer = match &entry.state {
-                CompileState::Checking { answer, .. } => {
-                    answer.lock().unwrap_or_else(|e| e.into_inner()).take()
+                CompileState::Checking(checking) => {
+                    checking.answer.lock().unwrap_or_else(|e| e.into_inner()).take()
                 }
                 _ => None,
             };
@@ -369,7 +378,8 @@ impl Cache {
                 settled = true;
                 let prev = std::mem::replace(&mut entry.state, CompileState::Broken);
                 match (prev, error) {
-                    (CompileState::Checking { pipeline, device_cache, .. }, None) => {
+                    (CompileState::Checking(checking), None) => {
+                        let CheckingState { pipeline, device_cache, .. } = *checking;
                         if let Some(cache) = device_cache.and_then(|w| w.upgrade()) {
                             cache.put_element_shader_pipeline(
                                 super::pipelines::cache::ElementShaderPipelineKey {
@@ -520,7 +530,7 @@ impl Cache {
 fn is_checking_state(state: &CompileState) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
-        matches!(state, CompileState::Checking { .. })
+        matches!(state, CompileState::Checking(_))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -691,7 +701,7 @@ fn compile_pipeline_web(
     if let Some(scopes) = crate::host::push_web_scopes(device) {
         let pipeline = build_pipeline(device, pipeline_layout, format, spec);
         let answer = super::shader_check::pop_scope_answer(scopes, wake);
-        return CompileState::Checking { pipeline, answer, device_cache };
+        return CompileState::Checking(Box::new(CheckingState { pipeline, answer, device_cache }));
     }
     drop(device_cache);
     compile_pipeline_sync(device, pipeline_layout, format, spec)

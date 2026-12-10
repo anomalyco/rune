@@ -32,7 +32,7 @@ use backend::WaylandBackend;
 #[cfg(target_os = "windows")]
 use backend::Win32Backend;
 #[cfg(any(test, target_os = "macos", target_os = "windows", x11))]
-pub(crate) use backend::{BackendEvent, BackendOpenRequest, PopupBackend};
+pub(crate) use backend::{BackendEvent, BackendKeyEvent, BackendOpenRequest, PopupBackend};
 #[cfg(x11)]
 use unix::UnixDesktopBackend;
 use content::PopupContent;

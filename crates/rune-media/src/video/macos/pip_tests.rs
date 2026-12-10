@@ -27,7 +27,8 @@ fn ready_playing_control(now: Instant, rate: f32, time: f64, duration: f64) -> C
         output: c.output_generation,
         rate,
         settle: Settle::Still,
-        shown: Some(time),
+        shown_at: time,
+        has_shown: true,
         cursor: FrameCursor::OffBoundary,
     };
     c

@@ -170,7 +170,7 @@ impl ImageCache {
         hash.update(b"rune-encoded-limited\0");
         hash_limits(&mut hash, limits);
         hash.update(&bytes);
-        self.request(*hash.finalize().as_bytes(), Input::EncodedLimited(bytes, limits))
+        self.request(*hash.finalize().as_bytes(), Input::EncodedLimited(bytes, Box::new(limits)))
     }
 
     /// Like [`ImageCache::load`], but deduplicates by a caller-supplied 32-byte `key` instead of
@@ -233,7 +233,7 @@ impl ImageCache {
         hash_limits(&mut hash, limits);
         hash.update(&key);
         let id = *hash.finalize().as_bytes();
-        self.request_lazy(id, || Input::EncodedLimited(bytes.into(), limits))
+        self.request_lazy(id, || Input::EncodedLimited(bytes.into(), Box::new(limits)))
     }
 
     /// Like [`ImageCache::load`], but downsamples raster images to fit `size_pt` points square at
@@ -293,7 +293,7 @@ impl ImageCache {
         hash.update(&max_px.to_le_bytes());
         hash_limits(&mut hash, limits);
         hash.update(&bytes);
-        self.request(*hash.finalize().as_bytes(), Input::EncodedScaledLimited(bytes, max_px, limits))
+        self.request(*hash.finalize().as_bytes(), Input::EncodedScaledLimited(bytes, max_px, Box::new(limits)))
     }
 
     /// SVG or SVGZ bytes rasterized to fit `size_pt` points square at `scale` device pixels per
@@ -359,9 +359,9 @@ impl ImageCache {
         hash.update(&[0]);
         hash.update(&max_px.to_le_bytes());
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        let input = Input::UrlScaled(path.to_string_lossy().into_owned(), max_px, ImageLimits::new());
+        let input = Input::UrlScaled(Box::new((path.to_string_lossy().into_owned(), max_px, ImageLimits::new())));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let input = Input::FileScaled(path, max_px, ImageLimits::new());
+        let input = Input::FileScaled(Box::new((path, max_px, ImageLimits::new())));
         self.request(*hash.finalize().as_bytes(), input)
     }
 
@@ -392,9 +392,9 @@ impl ImageCache {
         hash.update(&max_px.to_le_bytes());
         hash_limits(&mut hash, limits);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        let input = Input::UrlScaled(path.to_string_lossy().into_owned(), max_px, limits);
+        let input = Input::UrlScaled(Box::new((path.to_string_lossy().into_owned(), max_px, limits)));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let input = Input::FileScaled(path, max_px, limits);
+        let input = Input::FileScaled(Box::new((path, max_px, limits)));
         self.request(*hash.finalize().as_bytes(), input)
     }
 
@@ -588,9 +588,11 @@ impl ImageCache {
         let url: Option<Arc<str>> = match &input {
             Input::Url(url, _) => Some(url.as_str().into()),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            Input::UrlScaled(url, _, _) => Some(url.as_str().into()),
+            Input::UrlScaled(scaled) => Some(scaled.0.as_str().into()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            Input::File(path, _) | Input::FileScaled(path, _, _) => Some(path.to_string_lossy().into()),
+            Input::File(path, _) => Some(path.to_string_lossy().into()),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Input::FileScaled(scaled) => Some(scaled.0.to_string_lossy().into()),
             _ => None,
         };
         let image = Image::new(Arc::new(State::new(id, Pixels::from_url(url, srcset))));
@@ -616,7 +618,8 @@ impl ImageCache {
                         Some(res) => res.map_err(DecodeFailure::from),
                         None => return,
                     },
-                    Input::UrlScaled(url, max_px, limits) => {
+                    Input::UrlScaled(scaled) => {
+                        let (url, max_px, limits) = *scaled;
                         match from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, &weak, &alive).await {
                             Some(res) => res.map_err(DecodeFailure::from),
                             None => return,
@@ -629,6 +632,7 @@ impl ImageCache {
                         }
                     }
                     Input::EncodedLimited(bytes, limits) if browser_decodes(&bytes) => {
+                        let limits = *limits;
                         let allow_anim = crate::animated::web::allow_browser_animation(None, limits);
                         match decode_encoded_in_browser(&bytes, limits, None, allow_anim, &alive).await {
                             Some(res) => res.map_err(DecodeFailure::from),
@@ -642,6 +646,7 @@ impl ImageCache {
                         }
                     }
                     Input::EncodedScaledLimited(bytes, max_px, limits) if browser_decodes(&bytes) => {
+                        let limits = *limits;
                         let allow_anim = crate::animated::web::allow_browser_animation(Some(max_px), limits);
                         match decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, &alive).await {
                             Some(res) => res.map_err(DecodeFailure::from),

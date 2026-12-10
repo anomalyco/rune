@@ -612,7 +612,7 @@ impl Renderer<'_> {
             (w, pw) => w.or(pw),
         };
         if let (Block::Para(inl), BlockMap::DeepTail { lines, map: tail_map }) = (b, map) {
-            return self.deep_tail(inl, *lines, tail_map);
+            return self.deep_tail(inl, *lines as usize, tail_map);
         }
         let inl_map = match map {
             BlockMap::Inline(m) => Some(m),
@@ -713,7 +713,7 @@ impl Renderer<'_> {
             }
             Block::Table(t) => {
                 let (head_maps, row_maps) = match map {
-                    BlockMap::Table { head, rows } => (head.as_slice(), rows.as_slice()),
+                    BlockMap::Table(tm) => (tm.head.as_slice(), tm.rows.as_slice()),
                     _ => (&[][..], &[][..]),
                 };
                 bidi::directed(self.table(t, pre.and_then(|p| p.table.as_deref()), head_maps, row_maps, top_level), bidi::table_dir(t))
