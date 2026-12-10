@@ -60,7 +60,9 @@ impl RunLayout {
         let grapheme_of = |byte: u32| starts.partition_point(|&s| s <= byte).saturating_sub(1);
         let mut xs = vec![f32::INFINITY; starts.len()];
         let mut faces = Vec::new();
-        let mut glyphs: Vec<(usize, RunGlyph)> = Vec::with_capacity(starts.len());
+        // (grapheme, shaping sequence, glyph): the sequence keeps a grapheme's glyphs in shaping
+        // order under an unstable sort, at the same 24 bytes as `(usize, RunGlyph)`.
+        let mut glyphs: Vec<(u32, u32, RunGlyph)> = Vec::with_capacity(starts.len());
         for line in layout.lines() {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
@@ -84,22 +86,22 @@ impl RunLayout {
                 let mut rel = glyph_run.offset();
                 for g in glyph_run.glyphs() {
                     let byte = owners.next().unwrap_or(0);
-                    glyphs.push((grapheme_of(byte), RunGlyph { face, id: g.id, x: rel + g.x, y: g.y }));
+                    glyphs.push((grapheme_of(byte) as u32, glyphs.len() as u32, RunGlyph { face, id: g.id, x: rel + g.x, y: g.y }));
                     rel += g.advance;
                 }
             }
         }
-        glyphs.sort_by_key(|g| g.0);
+        glyphs.sort_unstable_by_key(|g| (g.0, g.1));
         let mut graphemes = Vec::with_capacity(starts.len() + 1);
         let mut prev = 0.0;
         for (i, &start) in starts.iter().enumerate() {
             let x = if xs[i].is_finite() { xs[i] } else { prev };
             prev = x;
-            graphemes.push((start, (x * 64.0).round() / 64.0, glyphs.partition_point(|g| g.0 < i) as u32));
+            graphemes.push((start, (x * 64.0).round() / 64.0, glyphs.partition_point(|g| (g.0 as usize) < i) as u32));
         }
         // The run ends at its width in 64ths of a pixel, as a text box does (`runtime::text_width`).
         graphemes.push((text.len() as u32, crate::text_width(layout.full_width()), glyphs.len() as u32));
-        RunLayout { layout, graphemes, faces, glyphs: glyphs.into_iter().map(|g| g.1).collect() }
+        RunLayout { layout, graphemes, faces, glyphs: glyphs.into_iter().map(|g| g.2).collect() }
     }
 
     /// The index of the grapheme starting at byte `at` (never the end sentinel).

@@ -447,7 +447,8 @@ pub(crate) fn flatten_span_styles(styles: &[SpanStyle]) -> Vec<SpanStyle> {
     }
     bounds.sort_unstable();
     bounds.dedup();
-    order.sort_by_key(|&i| styles[i].start);
+    // `order` holds unique indices, so `(start, i)` is the stable order with no merge scratch.
+    order.sort_unstable_by_key(|&i| (styles[i].start, i));
     let mut active: Vec<usize> = Vec::new();
     let mut next = 0usize;
     let mut out: Vec<SpanStyle> = Vec::with_capacity(bounds.len());

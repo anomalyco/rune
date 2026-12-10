@@ -150,7 +150,8 @@ pub(super) fn triangulate_clustered(pieces: Vec<PieceContours>) -> ExpandedTrian
 
     let mut parent: Vec<usize> = (0..count).collect();
     let mut order: Vec<usize> = (0..count).collect();
-    order.sort_by(|&a, &b| pieces[a].1[0].total_cmp(&pieces[b].1[0]));
+    // Unique indices break equal-`min_x` ties exactly as the stable sort did.
+    order.sort_unstable_by(|&a, &b| pieces[a].1[0].total_cmp(&pieces[b].1[0]).then(a.cmp(&b)));
     let pad_of = |b: [f64; 4]| (b[2] - b[0]).max(b[3] - b[1]).max(1.0) * 1e-5;
 
     for idx_a in 0..count {

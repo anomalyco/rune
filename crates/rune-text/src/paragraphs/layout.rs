@@ -204,12 +204,14 @@ impl TextSystem {
         let item_count = items.len();
         let active_blocks = &spec.blocks[..item_count.min(spec.blocks.len())];
         let code_vgap = f64::from(spec.code_block.margin_y_px(scale) + spec.code_block.layout_pad_y_px(scale));
-        let sorted_widgets: Vec<LineWidgetRun> = if spec.line_widgets.is_empty() {
-            Vec::new()
+        // Widgets sharing a line keep their declared order (stable sort); already-sorted input
+        // (the common case) borrows `spec.line_widgets` with no copy and no merge scratch.
+        let sorted_widgets: Cow<'_, [LineWidgetRun]> = if spec.line_widgets.is_sorted_by_key(|w| w.at) {
+            Cow::Borrowed(spec.line_widgets)
         } else {
             let mut v = spec.line_widgets.to_vec();
             v.sort_by_key(|w| w.at);
-            v
+            Cow::Owned(v)
         };
         let mut placed_widgets: Vec<PlacedLineWidget> = Vec::with_capacity(sorted_widgets.len());
         let mut w_cursor = 0usize;

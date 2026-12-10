@@ -214,16 +214,19 @@ fn merge_active_transforms<'a>(
         canon_c = merged;
     }
 
-    let mut canon_r: Vec<(usize, usize, &'a str)> = replacements
+    // (start, end, index into `replacements`): the unique index breaks equal-range ties in input
+    // order, so the first-wins dedup below stays exact under an unstable sort with no scratch.
+    let mut canon_r: Vec<(usize, usize, usize)> = replacements
         .iter()
-        .filter_map(|(s, e, rep)| {
+        .enumerate()
+        .filter_map(|(i, (s, e, _))| {
             let s = text.floor_char_boundary((*s as usize).min(len));
             let e = text.floor_char_boundary((*e as usize).min(len));
-            (s < e).then_some((s, e, rep.as_str()))
+            (s < e).then_some((s, e, i))
         })
         .collect();
     if canon_r.len() > 1 {
-        canon_r.sort_by_key(|&(s, e, _)| (s, e));
+        canon_r.sort_unstable();
         let mut prev_end = 0usize;
         let mut first = true;
         canon_r.retain(|&(s, e, _)| {
@@ -246,7 +249,7 @@ fn merge_active_transforms<'a>(
             push_merged_active(&mut out, cs, ce, "");
             ci += 1;
         } else if re <= cs {
-            push_merged_active(&mut out, rs, re, rep);
+            push_merged_active(&mut out, rs, re, &replacements[rep].2);
             ri += 1;
         } else {
             // `r` overlaps `c`; concealed takes precedence.
@@ -257,7 +260,7 @@ fn merge_active_transforms<'a>(
         push_merged_active(&mut out, cs, ce, "");
     }
     for &(rs, re, rep) in &canon_r[ri..] {
-        push_merged_active(&mut out, rs, re, rep);
+        push_merged_active(&mut out, rs, re, &replacements[rep].2);
     }
     out
 }
@@ -401,7 +404,11 @@ impl Source {
         if reps.len() <= 1 {
             return;
         }
-        reps.sort_by_key(|(s, e, _)| (*s, *e));
+        // Stable on purpose: equal ranges keep input order so the first one wins. Already-sorted
+        // input skips the sort and its merge scratch.
+        if !reps.is_sorted_by_key(|(s, e, _)| (*s, *e)) {
+            reps.sort_by_key(|(s, e, _)| (*s, *e));
+        }
         let mut prev_end = 0u32;
         let mut first = true;
         reps.retain(|(s, e, _)| {
