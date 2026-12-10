@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "metal-backend", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "metal-backend", "pdf-preview", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -101,6 +101,10 @@ web-video = ["rune-media/web-video"]
 # writer, and omits `image`, `png`, `fdeflate`/`flate2`/`miniz_oxide` and `moxcms`. No effect
 # on native targets, which always link the Rust raster codecs.
 png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:image", "dep:png"]
+# macOS: bounded off-UI-thread PDF page rasterization (`PdfPreview`) backed by system CoreGraphics
+# (`CGPDFDocument` / `CGBitmapContext`). Off or on non-macOS targets, `PdfPreview` returns
+# `PdfPreviewError::Unsupported`.
+pdf-preview = ["rune-image/pdf-preview"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes), and
 # scalable Linux app icons, rasterized by resvg. Off, those images resolve to `Image::error`.
 svg = ["rune-image/svg", "rune-text/svg"]
