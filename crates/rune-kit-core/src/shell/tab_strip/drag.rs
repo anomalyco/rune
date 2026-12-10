@@ -5,7 +5,6 @@
 //! rect, a click to swallow after a drag), as Desktop's `pane-drag-machine.ts` does for its
 //! panes' tabs.
 
-use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 

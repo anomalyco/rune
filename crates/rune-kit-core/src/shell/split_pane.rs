@@ -20,6 +20,17 @@ mod drag;
 use self::drag::SplitDrag;
 
 #[cfg(test)]
+use self::drag::{SplitMap, active_drag, cached_span, kept, path_contains, pointer_all};
+#[cfg(test)]
+use crate::Kit;
+#[cfg(test)]
+use rune::el;
+#[cfg(test)]
+use rune_headless::split_drag::ratio_bounds;
+#[cfg(test)]
+use std::cell::RefCell;
+
+#[cfg(test)]
 #[path = "split_pane_tests.rs"]
 mod tests;
 
