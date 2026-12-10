@@ -4841,6 +4841,7 @@ dependencies = [
 name = "rune-text"
 version = "0.0.1"
 dependencies = [
+ "brotli-decompressor",
  "bytemuck",
  "fontique",
  "icu_properties",

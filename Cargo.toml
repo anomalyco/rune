@@ -260,6 +260,7 @@ rune-theme-opencode = { path = "themes/opencode" }
 # Shared external crates.
 blake3 = "1"
 block2 = "0.6"
+brotli-decompressor = { version = "5", default-features = false, features = ["std"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 half = "2"
 image = { version = "0.25", default-features = false }

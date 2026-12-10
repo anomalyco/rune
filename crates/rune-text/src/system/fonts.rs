@@ -183,7 +183,11 @@ impl TextSystem {
     ) -> Self {
         // No system font loads here: each comes the first time a text needs it (`load_fallbacks`).
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        let families = if is_default { ("Inter", "IBM Plex Mono") } else { families };
+        let families = if is_default {
+            fonts::web_fallback::web_default_families(cfg!(feature = "embedded-fonts"))
+        } else {
+            families
+        };
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let _ = is_default;
         let (sans, mono) = families::slots(families.0, families.1);
@@ -235,6 +239,8 @@ impl TextSystem {
             language: None,
             language_epoch: 0,
             faces_taken: 0,
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            platform_font_gen: platform_face::generation(),
             sans: String::new(),
             mono: String::new(),
             symbol_families: Vec::new(),
@@ -376,7 +382,13 @@ impl TextSystem {
         query.set_families(resolved.iter().map(|name| parley::fontique::QueryFamily::Named(name)));
         let style = if italic { FontStyle::Italic } else { FontStyle::Normal };
         query.set_attributes(parley::fontique::Attributes::new(parley::fontique::FontWidth::NORMAL, style, FontWeight::new(weight)));
-        query.first_available_font()
+        let first = query.first_available_font();
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if first.is_none() {
+            query.set_families(platform_face::FAMILY.iter().copied().map(parley::fontique::QueryFamily::Named));
+            return query.first_available_font();
+        }
+        first
     }
 
     /// Loads the installed families CSS family list `list` names that aren't registered, by

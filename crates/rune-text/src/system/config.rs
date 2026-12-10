@@ -98,7 +98,7 @@ impl FontConfig {
         }
     }
 
-    /// Appends static embedded font slices (TTF, OTF, TTC, or variable fonts).
+    /// Appends static embedded font slices (TTF, OTF, TTC, WOFF2, or variable fonts).
     ///
     /// Unless [`Self::bundled_fonts`] is explicitly set to `true`, supplying one or more custom
     /// fonts replaces the built-in default faces (matching [`TextSystem::new`]).
@@ -107,7 +107,7 @@ impl FontConfig {
         self
     }
 
-    /// Appends owned or shared font bytes (TTF, OTF, TTC, or variable font).
+    /// Appends owned or shared font bytes (TTF, OTF, TTC, WOFF2, or variable font).
     pub fn with_font(mut self, bytes: impl Into<Arc<[u8]>>) -> Self {
         let arc = bytes.into();
         if !arc.is_empty() {
@@ -259,17 +259,16 @@ impl TextSystem {
         text
     }
 
-    /// Registers font bytes (TTF, OTF, TTC, or variable font) into this `TextSystem`'s collection,
+    /// Registers font bytes (TTF, OTF, TTC, WOFF2, or variable font) into this `TextSystem`'s collection,
     /// returning the registered family names in registration order without mutating process-wide
     /// measurement or epoch state. On an isolated instance built via [`Self::with_config`], the
     /// collection is private; on a [`Self::new`] instance backed by a shared default or cached
     /// custom font store, the registered faces are visible to sibling `TextSystem`s sharing that
     /// same collection.
     pub fn add_font_bytes(&mut self, bytes: impl Into<Arc<[u8]>>) -> Vec<String> {
-        let arc: Arc<[u8]> = bytes.into();
-        if arc.is_empty() {
+        let Some(arc) = crate::fonts::woff2::decode_if_woff2(bytes.into(), crate::fonts::full_faces::MAX_FONT_BYTES) else {
             return Vec::new();
-        }
+        };
         let blob = Blob::new(Arc::new(Arc::clone(&arc)));
         let ids = face_weights::register_blob(
             &mut self.font_cx.collection,

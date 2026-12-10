@@ -119,7 +119,7 @@ impl ApplicationHandler<Wake> for Browser {
             let mut loaded = Vec::new();
             for (url, font) in fonts {
                 match wasm_bindgen_futures::JsFuture::from(font).await {
-                    Ok(bytes) => loaded.push(js_sys::Uint8Array::new(&bytes).to_vec()),
+                    Ok(bytes) => loaded.extend(super::page_fonts::decode_fetched_font(&url, js_sys::Uint8Array::new(&bytes).to_vec())),
                     Err(e) => web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e),
                 }
             }

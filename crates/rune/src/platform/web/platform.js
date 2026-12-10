@@ -1072,11 +1072,46 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
     }
 }
 
+const ownedFontFaces = typeof WeakSet === 'function' ? new WeakSet() : null;
+
 // One face of an app font as the page's own, so the semantic mirror's text sets in it.
 export function addFontFace(family, bytes, weight, style) {
+    if (typeof FontFace !== 'function' || !globalThis.document?.fonts) return;
     const face = new FontFace(family, bytes.slice(), { weight, style });
-    document.fonts.add(face);
+    ownedFontFaces?.add(face);
+    globalThis.document.fonts.add(face);
     face.load().catch(() => {});
+}
+
+// Watches `document.fonts` for external host-page CSS `@font-face` completions (skipping faces
+// added by Rune's own `addFontFace`) so browser/system fallback text updates when page web fonts
+// finish loading. Returns a dispose function.
+export function watchDocumentFonts(onChange) {
+    const fonts = globalThis.document?.fonts;
+    if (!fonts || typeof onChange !== 'function') return () => {};
+    let disposed = false;
+    const onDone = (event) => {
+        if (disposed) return;
+        const faces = event?.fontfaces;
+        if (Array.isArray(faces) && faces.length > 0 && ownedFontFaces && faces.every((f) => ownedFontFaces.has(f))) {
+            return;
+        }
+        onChange();
+    };
+    if (typeof fonts.addEventListener === 'function') {
+        fonts.addEventListener('loadingdone', onDone);
+    }
+    if (fonts.status === 'loading' && fonts.ready && typeof fonts.ready.then === 'function') {
+        fonts.ready.then(() => {
+            if (!disposed) onChange();
+        }).catch(() => {});
+    }
+    return () => {
+        disposed = true;
+        if (typeof fonts.removeEventListener === 'function') {
+            fonts.removeEventListener('loadingdone', onDone);
+        }
+    };
 }
 
 function createHiddenPrintFrame() {
