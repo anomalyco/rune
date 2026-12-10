@@ -7,26 +7,24 @@ use crate::time::Instant;
 
 use super::*;
 
-#[path = "headless/app.rs"]
-mod app;
-#[path = "headless/capture.rs"]
-mod capture;
-#[path = "headless/clip.rs"]
-mod clip;
-#[path = "headless/chrome.rs"]
-mod chrome;
-#[path = "headless/frame.rs"]
-mod frame;
+#[path = "headless/app.rs"] mod app;
+#[path = "headless/capture.rs"] mod capture;
+#[path = "headless/clip.rs"] mod clip;
+#[path = "headless/chrome.rs"] mod chrome;
+#[path = "headless/frame.rs"] mod frame;
 #[path = "headless/gpu_sink.rs"] mod gpu_sink;
 #[cfg(not(target_arch = "wasm32"))] #[path = "headless/inspect.rs"] mod inspect;
 #[cfg(not(target_arch = "wasm32"))] #[path = "headless/overlay.rs"] mod overlay;
 #[path = "headless/plan.rs"] mod plan;
-#[path = "headless/shared.rs"]
-mod shared;
-#[path = "headless/timeline.rs"]
-mod timeline;
-#[path = "headless/windows.rs"]
-mod windows;
+#[path = "headless/rgba.rs"] mod rgba;
+#[path = "headless/shared.rs"] mod shared;
+#[path = "headless/stepper.rs"] mod stepper;
+#[path = "headless/timeline.rs"] mod timeline;
+#[path = "headless/timings.rs"] mod timings;
+#[path = "headless/windows.rs"] mod windows;
+pub use rgba::{HeadlessPixelFormat, HeadlessStepperConfig, LinearRgbaFrame, RgbaFrame};
+pub use stepper::HeadlessStepper;
+pub use timings::{PassTimings, RenderPassTiming};
 #[cfg(test)]
 use app::HeadlessApp;
 use capture::{OutputSink, rebind_capture_target, report_run_summary, resize_capture_target};
@@ -841,3 +839,4 @@ mod gpu_sink_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "headless/overlay_tests.rs"]
 mod overlay_tests;
+#[cfg(test)] #[path = "headless/stepper_tests.rs"] mod stepper_tests;
