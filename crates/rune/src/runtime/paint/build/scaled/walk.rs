@@ -133,7 +133,7 @@ impl RuntimeCore {
 
             let Some(mut p) = self.scene.presented(node_id) else {
                 if is_sub_root {
-                    return Err(format!("element {subtree_key:?} has no presented layout"));
+                    return Err(invalid(format_args!("element {subtree_key:?} has no presented layout")));
                 }
                 continue;
             };
@@ -152,7 +152,7 @@ impl RuntimeCore {
             let parent_cold = pinh.cold;
             if self.tree.nodes[i].hidden() || pinh.anchor_hidden() || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i) {
                 if is_sub_root {
-                    return Err(format!("element {subtree_key:?} is hidden"));
+                    return Err(invalid(format_args!("element {subtree_key:?} is hidden")));
                 }
                 pinh.set_anchor_hidden(true);
                 self.paint.inh_scratch[i] = pinh;
@@ -271,4 +271,11 @@ impl RuntimeCore {
         }
         Ok((target.origin_px, target.size))
     }
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

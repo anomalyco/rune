@@ -93,35 +93,35 @@ pub struct RenderedBundle {
 /// memory.
 pub fn build_bundle(mut input: PreviewBuildInput) -> Result<RenderedBundle, String> {
     if input.viewports.is_empty() || input.viewports.len() > MAX_VIEWPORTS {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "preview bundle requires 1..={MAX_VIEWPORTS} viewports; got {}",
             input.viewports.len()
-        ));
+        )));
     }
     if input.handoff.len() > MAX_VIEWPORTS {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "handoff length {} exceeds maximum {MAX_VIEWPORTS}",
             input.handoff.len()
-        ));
+        )));
     }
     if input.notes.len() > MAX_NOTES {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "notes length {} exceeds maximum {MAX_NOTES}",
             input.notes.len()
-        ));
+        )));
     }
     // Duplicate widths are rejected immediately below, so valid inputs have unique keys.
     input.viewports.sort_unstable_by_key(|v| v.width_px);
     for pair in input.viewports.windows(2) {
         if pair[0].width_px == pair[1].width_px {
-            return Err(format!("duplicate viewport width {}px", pair[0].width_px));
+            return Err(invalid(format_args!("duplicate viewport width {}px", pair[0].width_px)));
         }
     }
     if input.actions.len() > MAX_ACTIONS {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "action script length {} exceeds maximum {MAX_ACTIONS}",
             input.actions.len()
-        ));
+        )));
     }
 
     let security = build_security_policy(input.interactive.is_some());
@@ -373,14 +373,14 @@ pub fn write_bundle(out_dir: &Path, bundle: &RenderedBundle) -> Result<(), Strin
 
     for (rel_path, bytes) in &bundle.files {
         if !is_safe_relative_asset_path(rel_path) {
-            return Err(format!("refusing to write unsafe asset path {rel_path:?}"));
+            return Err(invalid(format_args!("refusing to write unsafe asset path {rel_path:?}")));
         }
         let (parent_rel, file_name) = match rel_path.rsplit_once('/') {
             Some((dir, name)) if !dir.is_empty() && !name.is_empty() => (dir, name),
             _ => {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "refusing to write malformed asset path {rel_path:?}"
-                ));
+                )));
             }
         };
         let parent_dir = ensure_dir_no_symlink(out_dir, parent_rel)?;
@@ -419,17 +419,17 @@ pub fn verify_bundle_assets(bundle_dir: &Path, manifest: &PreviewManifest) -> Re
         let bytes = read_file_with_budget(&full, MAX_SINGLE_ASSET_BYTES, &mut budget)?;
         let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if actual_len != asset.bytes {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "asset {} size mismatch: expected {} bytes, found {actual_len}",
                 asset.path, asset.bytes
-            ));
+            )));
         }
         let actual = content_hash(&bytes);
         if actual != asset.blake3 {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "asset {} blake3 digest mismatch: expected {}, found {actual}",
                 asset.path, asset.blake3
-            ));
+            )));
         }
     }
     Ok(())
@@ -448,4 +448,11 @@ fn split_name_ext<'a>(
         _ if !base.is_empty() => (base, fallback_ext),
         _ => (fallback_stem, fallback_ext),
     }
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }
