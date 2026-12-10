@@ -672,35 +672,36 @@ fn report_device_lost(intentional_drop: bool, reason: wgpu::DeviceLostReason, me
 
 #[cfg(not(target_arch = "wasm32"))]
 fn print_once(printed: &Mutex<Printed>, message: String) {
-    let entry = {
+    let stderr_line = {
         let mut printed = printed.lock().unwrap_or_else(|e| e.into_inner());
         if printed.silenced || printed.seen.contains(&message) {
             None
         } else if printed.seen.len() < PRINTED {
-            let diag = format!("a GPU error went uncaptured: {message}");
-            printed.seen.push(message);
-            Some((
-                rune_core::diagnostic::DiagnosticSeverity::Error,
-                rune_core::diagnostic::DiagnosticCode::GpuUncapturedError,
-                diag,
-            ))
+            let line = format!("a GPU error went uncaptured: {message}");
+            printed.seen.push(message.clone());
+            Some((line, true))
         } else {
             printed.silenced = true;
-            Some((
-                rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                rune_core::diagnostic::DiagnosticCode::DiagnosticsMuted,
-                format!("{PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"),
-            ))
+            let line = format!("{PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown");
+            Some((line, false))
         }
     };
-    if let Some((severity, code, diag)) = entry {
-        eprintln!("rune: {diag}");
-        // `rune_core::diagnostic::emit` runs hooks inside `catch_unwind` so a panicking hook
-        // never unwinds through wgpu's `on_uncaptured_error` callback.
+    let mut diag = None;
+    if let Some((line, is_error)) = stderr_line {
+        eprintln!("rune: {line}");
+        if is_error {
+            diag = Some(line);
+        }
+    }
+    if rune_core::diagnostic::has_listeners() {
+        let diag = diag.unwrap_or_else(|| format!("a GPU error went uncaptured: {message}"));
+        // `rune_core::diagnostic::emit` handles per-sink deduplication/muting independently of
+        // stderr and runs hooks inside `catch_unwind` so a panicking hook never unwinds through
+        // wgpu's `on_uncaptured_error` callback.
         rune_core::diagnostic::emit(
             rune_core::diagnostic::DiagnosticSubsystem::Gpu,
-            severity,
-            code,
+            rune_core::diagnostic::DiagnosticSeverity::Error,
+            rune_core::diagnostic::DiagnosticCode::GpuUncapturedError,
             None,
             &diag,
         );
