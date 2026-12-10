@@ -1,18 +1,24 @@
 //! Verification of Rune git URLs, revisions, `[patch.crates-io]` entries, and `Cargo.lock`.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod entries;
+mod lock;
+
+use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value as JsonValue;
-use toml_edit::{DocumentMut, Item, TableLike};
+use toml_edit::{DocumentMut, Item};
 
 use crate::args::CheckArgs;
 use crate::config::{find_manifest, find_workspace_root, parse_toml};
 use crate::git_rev;
 use crate::{CliError, DEFAULT_REPO_URL, default_patches};
+
+pub(crate) use entries::collect_dep_entries;
+use lock::check_lock;
 
 /// File written beside a downstream workspace's `Cargo.toml` by `rune pins sync`.
 pub const RUNE_PIN_FILE: &str = ".rune-pin.json";
@@ -378,250 +384,6 @@ pub fn check_pins(
     }
 
     Ok(problems)
-}
-
-/// Returns true for a package that came from crates.io instead of a patch source.
-fn is_crates_io_source(source: &str) -> bool {
-    source.starts_with("registry+https://github.com/rust-lang/crates.io-index")
-        || source.starts_with("sparse+https://index.crates.io")
-}
-
-/// The crates.io versions of a required-patch crate that its patch should have replaced.
-///
-/// A patch replaces only semver-compatible versions, so a crates.io copy at another major
-/// version (`0.29` beside a patched `0.30`) is legitimate. A crates.io copy is a leak when
-/// nothing of that name resolved from the patch at all, or when it is compatible with a
-/// patched version.
-fn registry_leaks<'a>(registry: &'a [String], patched: Option<&[String]>) -> Vec<&'a str> {
-    registry
-        .iter()
-        .filter(|version| match patched {
-            None => true,
-            Some(patched) => patched
-                .iter()
-                .any(|patched| semver_compatible(version, patched)),
-        })
-        .map(String::as_str)
-        .collect()
-}
-
-/// Cargo's caret rule: versions are compatible when they share the leftmost nonzero component.
-fn semver_compatible(a: &str, b: &str) -> bool {
-    match (semver_compat_key(a), semver_compat_key(b)) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    }
-}
-
-fn semver_compat_key(version: &str) -> Option<(u64, u64, u64)> {
-    let core = version.split_once(['-', '+']).map_or(version, |(c, _)| c);
-    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
-    let major = parts.next().flatten()?;
-    let minor = parts.next().flatten().unwrap_or(0);
-    let patch = parts.next().flatten().unwrap_or(0);
-    Some(if major > 0 {
-        (major, 0, 0)
-    } else if minor > 0 {
-        (0, minor, 0)
-    } else {
-        (0, 0, patch)
-    })
-}
-
-fn check_lock(
-    lock_text: &str,
-    urls: &BTreeSet<String>,
-    revs: &BTreeSet<String>,
-    required_patches: &BTreeSet<String>,
-    wasm_bindgen_cli: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let doc = lock_text
-        .parse::<DocumentMut>()
-        .map_err(|err| toml_err("Cargo.lock", &err))?;
-    let mut problems = Vec::new();
-    let mut commits: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut wasm_versions: BTreeSet<String> = BTreeSet::new();
-    // Locked versions of each required-patch crate, split by where they resolved from.
-    let mut registry_versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut patched_versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-    if let Some(packages) = doc.get("package").and_then(Item::as_array_of_tables) {
-        for pkg in packages.iter() {
-            let name = pkg.get("name").and_then(Item::as_str).unwrap_or("");
-            if name == "wasm-bindgen"
-                && let Some(ver) = pkg.get("version").and_then(Item::as_str)
-            {
-                wasm_versions.insert(ver.to_string());
-            }
-            let source = pkg.get("source").and_then(Item::as_str).unwrap_or("");
-            if !name.is_empty() && required_patches.contains(name) {
-                let version = pkg.get("version").and_then(Item::as_str).unwrap_or("");
-                let versions = if is_crates_io_source(source) {
-                    &mut registry_versions
-                } else {
-                    &mut patched_versions
-                };
-                versions
-                    .entry(name.to_string())
-                    .or_default()
-                    .push(version.to_string());
-            }
-            if let Some(rest) = source.strip_prefix("git+")
-                && let Some((url_part, commit)) = rest.split_once('#')
-            {
-                let base_url = url_part.split_once('?').map_or(url_part, |(b, _)| b);
-                if urls.contains(norm_url(base_url)) {
-                    commits
-                        .entry(commit.to_string())
-                        .or_default()
-                        .push(name.to_string());
-                }
-            }
-        }
-    }
-
-    for (name, versions) in &registry_versions {
-        let leaked = registry_leaks(versions, patched_versions.get(name).map(Vec::as_slice));
-        if !leaked.is_empty() {
-            problems.push(format!(
-                "Cargo.lock: {name} {} resolves from crates.io, not its [patch.crates-io] entry; \
-                 check that entry's git URL and rev, then run `rune pins sync`",
-                Csv(leaked.as_slice())
-            ));
-        }
-    }
-
-    if commits.is_empty() {
-        problems.push(
-            "Cargo.lock: no package from the Rune git URL; run `cargo update -p rune`".to_string(),
-        );
-    } else if commits.len() > 1 {
-        problems.push(
-            "Cargo.lock: Rune's crates resolve to more than one commit (two copies of Rune):"
-                .to_string(),
-        );
-        for (commit, names) in &mut commits {
-            names.sort_unstable();
-            problems.push(format!("  {commit}: {}", Csv(names.as_slice())));
-        }
-    }
-
-    if !revs.is_empty() {
-        for commit in commits.keys() {
-            if !revs.iter().any(|rev| rev_matches(rev, commit)) {
-                problems.push(format!(
-                    "Cargo.lock: Rune is locked at {commit}, not the manifest's rev; run `cargo update -p rune`"
-                ));
-            }
-        }
-    }
-
-    if let Some(expected_cli) = wasm_bindgen_cli {
-        if wasm_versions.is_empty() {
-            problems.push(
-                "Cargo.lock: no wasm-bindgen package to compare with --wasm-bindgen-cli".to_string(),
-            );
-        } else if wasm_versions.len() != 1 || !wasm_versions.contains(expected_cli) {
-            problems.push(format!(
-                "wasm-bindgen: Cargo.lock has {}, the CLI pin is {expected_cli}; make them match",
-                CsvSet(&wasm_versions)
-            ));
-        }
-    }
-
-    Ok(problems)
-}
-
-struct Csv<'a, T>(&'a [T]);
-
-impl<T: fmt::Display> fmt::Display for Csv<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, item) in self.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            fmt::Display::fmt(item, f)?;
-        }
-        Ok(())
-    }
-}
-
-struct CsvSet<'a>(&'a BTreeSet<String>);
-
-impl fmt::Display for CsvSet<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, item) in self.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            f.write_str(item)?;
-        }
-        Ok(())
-    }
-}
-
-pub(crate) fn collect_dep_entries(doc: &DocumentMut) -> Vec<DepEntry> {
-    let mut entries = Vec::new();
-    for table_name in DEP_TABLES {
-        if let Some(tbl) = doc.get(table_name).and_then(Item::as_table_like) {
-            push_table_entries(&mut entries, table_name, tbl);
-        }
-    }
-    if let Some(ws_deps) = doc
-        .get("workspace")
-        .and_then(Item::as_table_like)
-        .and_then(|w| w.get("dependencies"))
-        .and_then(Item::as_table_like)
-    {
-        push_table_entries(&mut entries, "workspace.dependencies", ws_deps);
-    }
-    if let Some(targets) = doc.get("target").and_then(Item::as_table_like) {
-        for (cfg, item) in targets.iter() {
-            if let Some(target_tbl) = item.as_table_like() {
-                for dep_table in DEP_TABLES {
-                    if let Some(tbl) = target_tbl.get(dep_table).and_then(Item::as_table_like) {
-                        push_table_entries(&mut entries, &["target.", cfg, ".", *dep_table].concat(), tbl);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(patches) = doc.get("patch").and_then(Item::as_table_like) {
-        for (source, item) in patches.iter() {
-            if let Some(tbl) = item.as_table_like() {
-                push_table_entries(&mut entries, &["patch.", source].concat(), tbl);
-            }
-        }
-    }
-    entries
-}
-
-fn push_table_entries(entries: &mut Vec<DepEntry>, where_key: &str, tbl: &dyn TableLike) {
-    for (key, item) in tbl.iter() {
-        let Some(spec) = item.as_table_like() else {
-            continue;
-        };
-        let crate_name = spec
-            .get("package")
-            .and_then(Item::as_str)
-            .unwrap_or(key)
-            .to_string();
-        let git_url = spec
-            .get("git")
-            .and_then(Item::as_str)
-            .map(|url| norm_url(url).to_string());
-        let rev = spec.get("rev").and_then(Item::as_str).map(ToString::to_string);
-        let is_path = spec.get("path").and_then(Item::as_str).is_some();
-        if git_url.is_some() || is_path {
-            entries.push(DepEntry {
-                where_key: where_key.to_string(),
-                crate_name,
-                git_url,
-                rev,
-                is_path,
-            });
-        }
-    }
 }
 
 /// Builds the "failed to read" error off the happy path.
