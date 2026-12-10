@@ -16,6 +16,13 @@ pub(crate) const HDR10_CONTENT_INFO_LEN: usize = 4;
 /// `CAEDRMetadata.HLGMetadataWithAmbientViewingEnvironment:`.
 pub(crate) const HLG_AMBIENT_VIEWING_ENV_LEN: usize = 8;
 
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// Surface pixel formats advertised by `MetalSurface::get_capabilities`.
 pub(crate) const SURFACE_FORMATS: [wgpu::TextureFormat; 4] = [
     wgpu::TextureFormat::Bgra8Unorm,
@@ -213,52 +220,52 @@ pub(crate) fn validate_color_space(
             if SURFACE_FORMATS.contains(&format) {
                 Ok(ColorSpaceAction::Tag(CgColorSpaceKey::DisplayP3))
             } else {
-                Err(format!(
+                Err(invalid(format_args!(
                     "RUNE_GPU_BACKEND=metal: surface color space {color_space:?} is not supported for format {format:?}"
-                ))
+                )))
             }
         }
         CS::ExtendedSrgbLinear => {
             if format == F::Rgba16Float {
                 Ok(ColorSpaceAction::Tag(CgColorSpaceKey::ExtendedSrgbLinear))
             } else {
-                Err(format!(
+                Err(invalid(format_args!(
                     "RUNE_GPU_BACKEND=metal: surface color space {color_space:?} requires Rgba16Float (got {format:?})"
-                ))
+                )))
             }
         }
         CS::ExtendedSrgb => {
             if format == F::Rgba16Float {
                 Ok(ColorSpaceAction::Tag(CgColorSpaceKey::ExtendedSrgb))
             } else {
-                Err(format!(
+                Err(invalid(format_args!(
                     "RUNE_GPU_BACKEND=metal: surface color space {color_space:?} requires Rgba16Float (got {format:?})"
-                ))
+                )))
             }
         }
         CS::ExtendedDisplayP3 => {
             if format != F::Rgba16Float {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "RUNE_GPU_BACKEND=metal: surface color space {color_space:?} requires Rgba16Float (got {format:?})"
-                ));
+                )));
             }
             if !support.extended_display_p3 {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "RUNE_GPU_BACKEND=metal: surface color space {color_space:?} is unavailable in CoreGraphics on this OS"
-                ));
+                )));
             }
             Ok(ColorSpaceAction::Tag(CgColorSpaceKey::ExtendedDisplayP3))
         }
         CS::Bt2100Pq | CS::Bt2100Hlg => {
             if !matches!(format, F::Rgba16Float | F::Rgb10a2Unorm) {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "RUNE_GPU_BACKEND=metal: surface color space {color_space:?} requires Rgba16Float or Rgb10a2Unorm (got {format:?})"
-                ));
+                )));
             }
             if !support.bt2100 {
-                return Err(format!(
+                return Err(invalid(format_args!(
                     "RUNE_GPU_BACKEND=metal: surface color space {color_space:?} requires macOS 11.0+ or iOS 14.0+"
-                ));
+                )));
             }
             let key = if color_space == CS::Bt2100Pq {
                 CgColorSpaceKey::Bt2100Pq

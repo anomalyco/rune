@@ -108,7 +108,7 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
     const MAX_ITEMS: usize = 100_000;
     let len = ctx.array_len(items).unwrap_or(0);
     if len > MAX_ITEMS {
-        return Err(ctx.error(&format!("ui.each: too many items ({len}; max {MAX_ITEMS})")));
+        return Err(each_too_many_err(ctx, len, MAX_ITEMS));
     }
     if len == 0 {
         return Ok(ctx.new_array(0));
@@ -132,7 +132,7 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         let ver_val =
             eval_picker(ctx, item, i, ver_by, ver_field.as_deref()).map_err(|m| ctx.error(&m))?;
         let version = version_hash_budget(ctx, ver_val, &mut total_budget)
-            .map_err(|e| ctx.error(&format!("ui.each: item {i}: {e}")))?;
+            .map_err(|e| each_item_err(ctx, i, &e))?;
 
         let mut failed: Option<String> = None;
         let el = rune::memo::memo_with_hash(id_buf.as_str(), mix(version, salt), || {
@@ -163,6 +163,18 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
 #[inline(never)]
 fn memo_key_err(ctx: &mut HostCtx<'_>, what: &str) -> Val {
     ctx.error(&format!("view.Memo key must be a string or number, got {what}"))
+}
+
+#[cold]
+#[inline(never)]
+fn each_too_many_err(ctx: &mut HostCtx<'_>, len: usize, max: usize) -> Val {
+    ctx.error(&format!("ui.each: too many items ({len}; max {max})"))
+}
+
+#[cold]
+#[inline(never)]
+fn each_item_err(ctx: &mut HostCtx<'_>, i: usize, why: &str) -> Val {
+    ctx.error(&format!("ui.each: item {i}: {why}"))
 }
 
 #[cold]

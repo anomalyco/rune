@@ -29,7 +29,7 @@ pub(crate) fn ui_rich(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
     let items = args.get(0);
     if !ctx.is_array(items) {
         let what = props::with_value(ctx, items, name);
-        return Err(ctx.error(&format!("ui.rich needs a list of segments, got {what}")));
+        return Err(not_a_list_err(ctx, what));
     }
     let a1 = args.get(1);
     let a2 = args.get(2);
@@ -58,9 +58,7 @@ pub(crate) fn read_segments(
     const MAX_SEGMENTS: usize = 100_000;
     let len = ctx.array_len(arr).unwrap_or(0);
     if len > MAX_SEGMENTS {
-        return Err(format!(
-            "ui.rich: too many segments ({len}; max {MAX_SEGMENTS})"
-        ));
+        return Err(too_many_segments_err(len, MAX_SEGMENTS));
     }
     for i in 0..len {
         let item = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
@@ -106,6 +104,20 @@ pub(crate) fn read_segments(
         links,
     };
     Ok((content, rich))
+}
+
+/// `ui.rich needs a list of segments, got <type>`, built off the call path.
+#[cold]
+#[inline(never)]
+fn not_a_list_err(ctx: &mut HostCtx<'_>, what: &str) -> Val {
+    ctx.error(&format!("ui.rich needs a list of segments, got {what}"))
+}
+
+/// `ui.rich: too many segments (<len>; max <max>)`, built off the call path.
+#[cold]
+#[inline(never)]
+fn too_many_segments_err(len: usize, max: usize) -> String {
+    format!("ui.rich: too many segments ({len}; max {max})")
 }
 
 /// `ui.rich: segment <i> <rule>, got <type>`, built off the per-segment hot path.

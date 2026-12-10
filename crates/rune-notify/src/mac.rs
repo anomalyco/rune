@@ -320,7 +320,7 @@ pub(super) unsafe fn click(response: *mut AnyObject) -> Click {
                     pairs.push((string(key).unwrap_or_default(), string(value).unwrap_or_default()));
                 }
             }
-            pairs.sort();
+            pairs.sort_unstable();
         }
         // A button: its identifier (not the notification's own default or dismiss action), and a
         // text box's words.

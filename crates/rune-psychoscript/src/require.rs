@@ -376,8 +376,15 @@ impl ModuleLoader {
 fn eval_json(ctx: &mut HostCtx<'_>, json_text: &str, path: &str) -> Result<Val, Val> {
     ctx.parse_json(json_text).map_err(|e| {
         let msg = ctx.format_val(e);
-        ctx.error(&format!("{path}: {msg}"))
+        json_parse_err(ctx, path, &msg)
     })
+}
+
+/// The `require` error for a JSON module that does not parse.
+#[cold]
+#[inline(never)]
+fn json_parse_err(ctx: &mut HostCtx<'_>, path: &str, msg: &str) -> Val {
+    ctx.error(&format!("{path}: {msg}"))
 }
 
 struct CycleChain<'a>(&'a [String], &'a str);
