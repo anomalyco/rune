@@ -6,7 +6,7 @@
 
 use std::borrow::Borrow;
 use std::fmt;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 use crate::text::Span;
@@ -171,6 +171,11 @@ impl Deref for SharedSpans {
     type Target = [Span];
     #[inline(always)]
     fn deref(&self) -> &[Span] { self.as_slice() }
+}
+
+impl DerefMut for SharedSpans {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Span] { self.as_mut_slice() }
 }
 
 impl AsRef<[Span]> for SharedSpans {
