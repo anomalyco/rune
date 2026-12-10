@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <!--robots-->
     <title>__TITLE__</title>
@@ -33,7 +33,7 @@
         height: 100%;
         overflow: hidden;
         overscroll-behavior: none;
-        touch-action: none;
+        touch-action: pinch-zoom;
         background: #0b0b0c;
         color: #ededed;
         font: 400 14px/20px system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -41,6 +41,7 @@
       @media (prefers-color-scheme: light) {
         html, body { background: #fafafa; color: #171717; }
       }
+      :focus-visible { outline: 2px solid var(--rune-focus, Highlight); outline-offset: 2px; border-radius: 4px; }
       #status {
         position: fixed;
         inset: 0;
@@ -56,10 +57,10 @@
     </style>
   </head>
   <body>
-    <div id="status">
+    <main id="status" aria-live="polite">
       <div>Loading Rune component gallery…</div>
       <a href="__BASE_URL__">Back to Rune</a>
-    </div>
+    </main>
     <script type="module">
       const status = document.querySelector("#status");
       try {

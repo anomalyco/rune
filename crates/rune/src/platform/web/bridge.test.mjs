@@ -8150,3 +8150,130 @@ test('preserveHostFocus supports Tab entry without trapping Tab, popup menu focu
         bridge.destroy(h);
     }
 });
+
+test('full-window and document apps synchronize <html lang> while embedded and click-through islands leave host lang untouched', () => {
+    // 1. Full-window mount on host page with no <html lang> applies fallback and restores on destroy.
+    {
+        const { doc, h } = setup();
+        assert.equal(doc.documentElement.getAttribute('lang'), 'en', 'missing <html lang> gets WCAG 3.1.1 fallback');
+        bridge.syncA11y(h, JSON.stringify({ p: 1, lang: 'ar-EG' }));
+        assert.equal(h.a11y.getAttribute('lang'), 'ar-EG');
+        assert.equal(doc.documentElement.getAttribute('lang'), 'ar-EG');
+        bridge.syncA11y(h, JSON.stringify({ p: 1, lang: '' }));
+        assert.equal(h.a11y.getAttribute('lang'), null);
+        assert.equal(doc.documentElement.getAttribute('lang'), 'en', 'clearing explicit lang keeps fallback while mounted');
+        bridge.destroy(h);
+        assert.equal(doc.documentElement.getAttribute('lang'), null, 'destroy restores original missing <html lang>');
+    }
+
+    // 2. Host page with existing <html lang="fr"> preserves it across override, clear, and destroy.
+    {
+        const { doc, body } = installDom();
+        doc.documentElement.setAttribute('lang', 'fr');
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const h = bridge.mount(canvas, () => {}, false, false, true);
+        try {
+            assert.equal(doc.documentElement.getAttribute('lang'), 'fr');
+            bridge.syncA11y(h, JSON.stringify({ p: 1, lang: 'de-DE' }));
+            assert.equal(doc.documentElement.getAttribute('lang'), 'de-DE');
+            bridge.syncA11y(h, JSON.stringify({ p: 1, lang: '' }));
+            assert.equal(doc.documentElement.getAttribute('lang'), 'fr');
+        } finally {
+            bridge.destroy(h);
+        }
+        assert.equal(doc.documentElement.getAttribute('lang'), 'fr');
+    }
+
+    // 3. Embedded and click-through islands never mutate <html lang>.
+    for (const [embedded, clickThrough] of [[true, false], [false, true]]) {
+        const { doc, body } = installDom();
+        doc.documentElement.setAttribute('lang', 'ja');
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const h = bridge.mount(canvas, () => {}, embedded, false, false, 'data-testid', false, clickThrough, false);
+        try {
+            bridge.syncA11y(h, JSON.stringify({ p: 1, lang: 'es-ES' }));
+            assert.equal(h.a11y.getAttribute('lang'), 'es-ES');
+            assert.equal(doc.documentElement.getAttribute('lang'), 'ja', 'embedded/click-through must not mutate <html lang>');
+        } finally {
+            bridge.destroy(h);
+        }
+        assert.equal(doc.documentElement.getAttribute('lang'), 'ja');
+    }
+});
+
+test('semantic <main> skip-link target receives programmatic focus in document mode without breaking native hash scroll', () => {
+    const { doc, events, h } = setup({ page: true });
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'link', p: '#0/skip', r: [0, 0, 140, 24], t: 'Skip to main content', h: '#main-content' },
+            { k: 'group', g: 'main', p: '#0/main', r: [0, 40, 320, 400], i: 'main-content' },
+            { k: 'heading', p: '#0/main/h1', r: [0, 0, 200, 32], l: 1, t: 'Welcome', a: 1 },
+        ]));
+
+        const skipLink = h.a11yNodes.get('a:#0/skip');
+        const mainEl = h.a11yNodes.get('main:#0/main');
+        assert.ok(skipLink && mainEl);
+        assert.equal(mainEl.getAttribute('tabindex'), '-1', '<main id> is programmatically focusable for skip links');
+        assert.equal(mainEl.tabIndex, -1);
+
+        let prevented = false;
+        skipLink.dispatchEvent({
+            type: 'click',
+            button: 0,
+            defaultPrevented: false,
+            preventDefault() { prevented = true; },
+        });
+        assert.equal(prevented, false, 'same-page #fragment skip link preserves native hash scroll');
+        assert.equal(doc.activeElement, mainEl, 'activating skip link moves DOM focus to <main>');
+        assert.equal(events.some(e => e.kind === 'a11y_press'), false);
+
+        // Removing id clears tabindex="-1" cleanly.
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'main', p: '#0/main', r: [0, 40, 320, 400] },
+        ]));
+        assert.equal(mainEl.getAttribute('tabindex'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('announceA11y exposes polite status and assertive alert live regions and drops stale overlapping rAF writes', () => {
+    const origRafDesc = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const rafQueue = [];
+    Object.defineProperty(globalThis, 'requestAnimationFrame', {
+        value: cb => { rafQueue.push(cb); return rafQueue.length; },
+        configurable: true,
+        writable: true,
+    });
+    const { h } = setup();
+    try {
+        bridge.announceA11y(h, 'Saving...', false);
+        bridge.announceA11y(h, 'Saved', false);
+        bridge.announceA11y(h, 'Invalid email address', true);
+
+        const polite = h.live.polite;
+        const assertive = h.live.assertive;
+        assert.equal(polite.getAttribute('role'), 'status');
+        assert.equal(polite.getAttribute('aria-live'), 'polite');
+        assert.equal(polite.getAttribute('aria-atomic'), 'true');
+        assert.equal(polite.getAttribute('aria-relevant'), 'additions text');
+        assert.equal(assertive.getAttribute('role'), 'alert');
+        assert.equal(assertive.getAttribute('aria-live'), 'assertive');
+        assert.equal(assertive.getAttribute('aria-atomic'), 'true');
+        assert.equal(assertive.getAttribute('aria-relevant'), 'additions text');
+
+        // Running the stale first rAF callback must NOT overwrite with 'Saving...'.
+        rafQueue[0]();
+        assert.equal(polite.textContent, '');
+        rafQueue[1]();
+        assert.equal(polite.textContent, 'Saved');
+        rafQueue[2]();
+        assert.equal(assertive.textContent, 'Invalid email address');
+    } finally {
+        bridge.destroy(h);
+        if (origRafDesc) Object.defineProperty(globalThis, 'requestAnimationFrame', origRafDesc);
+        else delete globalThis.requestAnimationFrame;
+    }
+});
