@@ -314,8 +314,11 @@ pub fn wgpu_for(wanted: wgpu::Features) -> bool {
 /// `compose::Frame::device`. `RUNE_GPU_LOG=1` prints it for each window and overlay GPU Rune makes.
 pub fn describe(device: &wgpu::Device) -> String {
     let info = device.adapter_info();
-    let backend = if native(device) { "Rune's Metal backend".to_string() } else { format!("wgpu {:?}", info.backend) };
-    let why = reason(native(device));
+    let is_native = native(device);
+    // Borrows the fixed native label instead of allocating it; only wgpu's needs formatting.
+    let backend: std::borrow::Cow<'static, str> =
+        if is_native { "Rune's Metal backend".into() } else { format!("wgpu {:?}", info.backend).into() };
+    let why = reason(is_native);
     if why.is_empty() { format!("{backend} on {}", info.name) } else { format!("{backend} on {} ({why})", info.name) }
 }
 

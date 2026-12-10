@@ -279,7 +279,7 @@ fn group_overlay<S: 'static>(
                     row()
                         .key(format!("knobs-group-hit-{idx}"))
                         .role("option")
-                        .label(format!("{} — {}", d.title(), gname))
+                        .label([d.title(), " — ", gname].concat())
                         .w_full()
                         .h(MENU_ROW_H)
                         .px(8.0)

@@ -540,7 +540,11 @@ fn render_tape_v_bars(
     let inv_ceil = plot_w / ceil;
     let base_min = (pad_left + 1.0).min(x_tip_start);
     let tip_min = (x_tip_start + px).min(w);
-    let cap_w = (w - x_tip_start).clamp(0.0, 1.75);
+    // The over-ceiling cap width is the same for every bar: worked out once, not per bar.
+    let cap_w = match (w - x_tip_start).clamp(0.0, 1.75) {
+        cw if cw > 0.0 => cw,
+        _ => 1.75f32.min(w),
+    };
 
     for (i, bar) in bars.enumerate() {
         let Some(ms) = bar.work_ms_pos() else {
@@ -568,8 +572,7 @@ fn render_tape_v_bars(
                 }
             }
             if ms > ceil {
-                let cw = if cap_w > 0.0 { cap_w } else { 1.75f32.min(w) };
-                shape = shape.rect([w - cw, y0, cw, bar_h], theme.vermilion);
+                shape = shape.rect([w - cap_w, y0, cap_w, bar_h], theme.vermilion);
             }
         }
     }

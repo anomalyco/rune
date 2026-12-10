@@ -117,7 +117,8 @@ impl LayerSurfacePools {
 
     /// Whether every class is zero.
     pub fn is_empty(&self) -> bool {
-        self.classes.iter().all(|c| *c == OwnerResidency::ZERO)
+        // One derived whole-array compare against `ZERO` instead of a per-class iterator walk.
+        *self == Self::ZERO
     }
 
     /// Whether every class satisfies [`OwnerResidency::check_invariants`].
