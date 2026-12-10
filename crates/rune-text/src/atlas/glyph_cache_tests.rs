@@ -708,3 +708,114 @@ fn touch_glyph_cache_layout_preserves_visible_entries_across_advanced_frame_rest
     assert_eq!(ts.glyph_cache.flattened, flat_before, "touched layout replays with zero re-flattening");
     drop(cold);
 }
+
+/// Soft trim (`TextSystem::trim_unused()`) evicts stale cache-only entries (`strong_count() == 1`
+/// held solely in `TextSystem::layouts`) after more than `SOFT_TRIM_STALE_FRAMES` frames without
+/// painting, never evicts mounted `Keep::Owned` layouts (also `strong_count() == 1`) or mounted
+/// cached layouts (`strong_count() >= 2`), shrinks surviving entries' Vec slack, and preserves
+/// `Glyph <= 40 B`.
+#[test]
+fn soft_trim_evicts_old_cache_only_entries_keeps_mounted_and_owned_and_shrinks_slack() {
+    #[cfg(target_pointer_width = "64")]
+    assert!(size_of::<Glyph>() <= 40);
+
+    let mut ts = TextSystem::default();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+    let style = TextStyle::new(13.0, 400.0);
+
+    // Frame 1 (commit 0): one transient layout to seed `spare` on frame 2, one mounted cached
+    // layout (`strong_count() == 2`), one mounted `Keep::Owned` layout (`strong_count() == 1`,
+    // never in `ts.layouts`), and two cache-only layouts (`strong_count() == 1` in `ts.layouts`).
+    ts.begin_frame();
+    let big_temp = Rc::new(
+        (*ts.layout_rich(&PROSE.repeat(10), &[], style, 2.0, Some(280.0))).clone(),
+    );
+    let _ = cached(&mut ts, &big_temp, [0.0, 0.0], 1.0, false, all.clone());
+    drop(big_temp);
+
+    let mounted = ts.layout_rich("Mounted offscreen label", &[], style, 2.0, None);
+    let _ = cached(&mut ts, &mounted, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(Rc::strong_count(&mounted), 2);
+
+    let owned_spec = TextInput::plain("Mounted owned paragraph line", &[], style);
+    let owned_mounted = ts.layout_input(&owned_spec, 2.0, None, Alignment::Start, Keep::Owned);
+    assert_eq!(Rc::strong_count(&owned_mounted), 1);
+    let owned_key = Rc::as_ptr(&owned_mounted) as usize;
+    let _ = cached(&mut ts, &owned_mounted, [0.0, 0.0], 1.0, false, all.clone());
+
+    let stale_old = ts.layout_rich("Stale cache-only label from old frame", &[], style, 2.0, None);
+    let stale_old_key = Rc::as_ptr(&stale_old) as usize;
+    let _ = cached(&mut ts, &stale_old, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(Rc::strong_count(&stale_old), 2);
+    drop(stale_old);
+
+    // Pre-cache a second cache-only entry in commit 0 that will not paint until frame 121.
+    let stale_recent = ts.layout_rich("Recently painted cache-only label", &[], style, 2.0, None);
+    ts.end_commit();
+
+    // Frame 2: `big_temp` retires into `spare`; `mounted_slack` reuses `spare` so its `glyphs`
+    // Vec has substantial over-allocated capacity.
+    ts.begin_frame();
+    let mounted_slack = ts.layout_rich("Short label reusing spare", &[], style, 2.0, None);
+    let _ = cached(&mut ts, &mounted_slack, [0.0, 0.0], 1.0, false, all.clone());
+    let slack_key = Rc::as_ptr(&mounted_slack) as usize;
+    let slack_entry = ts
+        .glyph_cache
+        .entries
+        .iter()
+        .find(|(k, _)| k.layout == slack_key)
+        .expect("mounted_slack entry")
+        .1;
+    let slack_len = slack_entry.glyphs.len();
+    assert!(
+        slack_entry.glyphs.capacity() > slack_len,
+        "spare reuse should leave Vec capacity slack",
+    );
+
+    // Advance to frame 121: `stale_old` and `owned_mounted` have age 120 (<= 120), so soft trim
+    // keeps all 5 entries while shrinking `mounted_slack`'s Vec slack.
+    for _ in 0..119 {
+        ts.begin_frame();
+    }
+    assert_eq!(ts.glyph_cache.frame, 121);
+    let _ = cached(&mut ts, &stale_recent, [0.0, 0.0], 1.0, false, all);
+    drop(stale_recent);
+
+    ts.trim_unused();
+    assert_eq!(ts.glyph_cache.len(), 5, "age == 120 stays warm during soft trim");
+    let slack_after = ts
+        .glyph_cache
+        .entries
+        .iter()
+        .find(|(k, _)| k.layout == slack_key)
+        .expect("mounted_slack kept")
+        .1
+        .glyphs
+        .capacity();
+    assert_eq!(slack_after, slack_len, "trim_unused shrinks per-entry Vec slack");
+
+    // Frame 122: `stale_old` now has age 121 (> 120) and is held only by `ts.layouts`, so
+    // `trim_unused()` evicts it while keeping mounted `Keep::Owned` (`strong_count() == 1`),
+    // mounted cached (`strong_count() == 2`), and recently painted cache-only entries.
+    ts.begin_frame();
+    assert_eq!(ts.glyph_cache.frame, 122);
+    ts.trim_unused();
+    assert_eq!(ts.glyph_cache.len(), 4, "stale cache-only entry older than 120 frames must evict");
+    assert!(
+        !ts.glyph_cache.entries.keys().any(|k| k.layout == stale_old_key),
+        "stale cache-only layout must be evicted",
+    );
+    assert!(
+        ts.glyph_cache.entries.keys().any(|k| k.layout == owned_key),
+        "mounted Keep::Owned layout must survive trim_unused past 120 frames",
+    );
+    assert_eq!(
+        ts.glyph_cache.bytes(),
+        ts.glyph_cache.entries.values().map(Entry::size).sum::<usize>()
+    );
+    if procwatch::gauges_enabled() {
+        assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+    }
+    drop((mounted, owned_mounted, mounted_slack));
+}

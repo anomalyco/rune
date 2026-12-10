@@ -45,6 +45,15 @@ pub(crate) struct ShapeInstanceId {
     variations: Option<Box<[FontVariation]>>,
 }
 
+impl ShapeInstanceId {
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.variations
+            .as_ref()
+            .map_or(0, |v| v.len() * size_of::<FontVariation>())
+    }
+}
+
 pub(crate) struct ShapeInstanceKey<'a> {
     /// The font collection's blob ID.
     font_blob_id: u64,
@@ -98,6 +107,13 @@ pub(crate) struct RunMetricsId {
     font_size: u32,
 }
 
+impl RunMetricsId {
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.instance.heap_bytes()
+    }
+}
+
 pub(crate) struct RunMetricsKey<'a> {
     instance: ShapeInstanceKey<'a>,
     font_size: f32,
@@ -140,6 +156,17 @@ pub(crate) struct ShapePlanId {
     language: Option<harfrust::Language>,
     features: Box<[harfrust::Feature]>,
     variations: Option<Box<[FontVariation]>>,
+}
+
+impl ShapePlanId {
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.features.len() * size_of::<harfrust::Feature>()
+            + self
+                .variations
+                .as_ref()
+                .map_or(0, |v| v.len() * size_of::<FontVariation>())
+    }
 }
 
 pub(crate) struct ShapePlanKey<'a> {

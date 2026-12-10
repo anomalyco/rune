@@ -103,18 +103,18 @@ fn primary_traks_and_axes_stay_bounded_and_trim_at_rest() {
 }
 
 #[test]
-fn stale_cache_retains_over_three_mib_across_commits_and_trims_on_rest() {
+fn stale_cache_retains_dense_inactive_tab_across_commits_and_trims_on_rest() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
-    let pad = "a".repeat(440);
-    // 120 entries * (451 * 64 + 2048) = 3,709,440 B (~3.54 MiB): exceeds 3 MiB while fitting
-    // comfortably inside the 5 MiB STALE_BYTES budget so dense inactive tabs return warm.
+    let pad = "a".repeat(350);
+    // 120 entries * (361 * 40 + 1280) = 1,886,400 B (~1.80 MiB): exceeds 1.5 MiB while fitting
+    // comfortably inside the 2 MiB STALE_BYTES budget so dense inactive tabs return warm.
     let entries: Vec<String> = (0..120).map(|i| format!("entry {i:04} {pad}")).collect();
     for s in &entries {
         text.layout_rich(s, &[], style, 1.0, None);
     }
     let cost_before: usize = text.layouts.values().map(|e| e.cost as usize).sum();
-    assert!(cost_before > (3 << 20), "test corpus should exceed 3 MiB: {cost_before}");
+    assert!(cost_before > (3 << 19), "test corpus should exceed 1.5 MiB: {cost_before}");
     assert!(cost_before < super::STALE_BYTES, "test corpus should fit inside STALE_BYTES: {cost_before}");
     text.end_commit();
 
@@ -292,16 +292,16 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
 fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     use super::{STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
 
-    assert_eq!(STALE_BYTES, 5 << 20);
-    assert_eq!(STALE_PARAGRAPH_BYTES, 1 << 20);
+    assert_eq!(STALE_BYTES, 2 << 20);
+    assert_eq!(STALE_PARAGRAPH_BYTES, 512 << 10);
     assert_eq!(STALE_ELISION_BYTES, 512 << 10);
     assert_eq!(STALE_RUN_BYTES, 512 << 10);
-    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 7 << 20);
+    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 3584 << 10);
 
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let base = text.layout_rich("base", &[], style, 1.0, None);
-    // Insert > 2 MiB of elision entries (each drawn_len = 500 -> 500 * 64 + 2048 = 34,048 B; 100 = ~3.25 MiB).
+    // Insert > 2 MiB of elision entries (each drawn_len = 500 -> 500 * 40 + 1280 = 21,280 B; 100 = ~2.03 MiB).
     for i in 0..100u64 {
         text.insert_elision(
             i + 1,

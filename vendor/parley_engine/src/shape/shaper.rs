@@ -5,6 +5,7 @@
 
 use alloc::vec::Vec;
 use core::mem;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use harfrust::ShapeOptions as HarfShapeOptions;
 use linebender_resource_handle::{Blob, FontData};
 use parlance::{FontFeature, FontVariation, Language};
@@ -84,29 +85,47 @@ impl From<FontInstanceRef<'_>> for FontInstance {
     }
 }
 
+static TOTAL_SHAPER_BYTES: AtomicUsize = AtomicUsize::new(0);
+
 /// Reusable scratch to shape text using [`Self::shape_text`].
 pub struct Shaper {
     shape_data_cache: LruCache<cache::ShapeDataKey, harfrust::ShaperData>,
     shape_instance_cache: LruCache<cache::ShapeInstanceId, harfrust::ShaperInstance>,
     shape_plan_cache: LruCache<cache::ShapePlanId, harfrust::ShapePlan>,
-    /// Each run's font metrics and units per em (Rune: vendor/parley_engine.patch).
+    /// Each run's font metrics and units per em (Rune: `vendor/parley_engine.patch`).
     run_metrics_cache: LruCache<cache::RunMetricsId, (FontMetrics, f32)>,
     unicode_buffer: Option<harfrust::UnicodeBuffer>,
     features: Vec<harfrust::Feature>,
     char_cluster: CharCluster,
+    peak_buffer_chars: usize,
+    reported_bytes: usize,
 }
 
 impl Default for Shaper {
     fn default() -> Self {
-        const MAX_ENTRIES: usize = 16;
+        const MAX_SHAPE_DATA_ENTRIES: usize = 12;
+        const MAX_SHAPE_INSTANCE_ENTRIES: usize = 12;
+        const MAX_SHAPE_PLAN_ENTRIES: usize = 12;
+        const MAX_RUN_METRICS_ENTRIES: usize = 16;
         Self {
-            shape_data_cache: LruCache::new(MAX_ENTRIES),
-            shape_instance_cache: LruCache::new(MAX_ENTRIES),
-            shape_plan_cache: LruCache::new(MAX_ENTRIES),
-            run_metrics_cache: LruCache::new(MAX_ENTRIES),
+            shape_data_cache: LruCache::new(MAX_SHAPE_DATA_ENTRIES),
+            shape_instance_cache: LruCache::new(MAX_SHAPE_INSTANCE_ENTRIES),
+            shape_plan_cache: LruCache::new(MAX_SHAPE_PLAN_ENTRIES),
+            run_metrics_cache: LruCache::new(MAX_RUN_METRICS_ENTRIES),
             unicode_buffer: Some(harfrust::UnicodeBuffer::new()),
             features: Vec::new(),
             char_cluster: CharCluster::default(),
+            peak_buffer_chars: 0,
+            reported_bytes: 0,
+        }
+    }
+}
+
+impl Drop for Shaper {
+    fn drop(&mut self) {
+        if self.reported_bytes > 0 {
+            TOTAL_SHAPER_BYTES.fetch_sub(self.reported_bytes, Ordering::Relaxed);
+            self.reported_bytes = 0;
         }
     }
 }
@@ -118,6 +137,69 @@ impl core::fmt::Debug for Shaper {
 }
 
 impl Shaper {
+    /// Approximate heap bytes retained by this shaper's LRU caches and scratch buffers
+    /// (Rune: `vendor/parley_engine.patch`).
+    pub fn retained_bytes(&self) -> usize {
+        // Conservative per-entry Rust-heap overhead for opaque HarfRust `OtCache`/`AatCache`
+        // lookup tables inside `ShaperData` and `hb_ot_map_t` vectors inside `ShapePlan`.
+        const SHAPE_DATA_OVERHEAD: usize = 8_192;
+        const SHAPE_PLAN_OVERHEAD: usize = 1_024;
+
+        let shape_data = self.shape_data_cache.retained_vec_bytes()
+            + self.shape_data_cache.len() * SHAPE_DATA_OVERHEAD;
+        let shape_instances = self.shape_instance_cache.retained_vec_bytes()
+            + self
+                .shape_instance_cache
+                .entries()
+                .iter()
+                .map(|e| e.id.heap_bytes())
+                .sum::<usize>();
+        let shape_plans = self.shape_plan_cache.retained_vec_bytes()
+            + self.shape_plan_cache.len() * SHAPE_PLAN_OVERHEAD
+            + self
+                .shape_plan_cache
+                .entries()
+                .iter()
+                .map(|e| e.id.heap_bytes())
+                .sum::<usize>();
+        let run_metrics = self.run_metrics_cache.retained_vec_bytes()
+            + self
+                .run_metrics_cache
+                .entries()
+                .iter()
+                .map(|e| e.id.heap_bytes())
+                .sum::<usize>();
+        let features = self.features.capacity() * size_of::<harfrust::Feature>();
+        let char_cluster = self.char_cluster.retained_bytes();
+        let unicode_buffer = self.peak_buffer_chars
+            * (size_of::<harfrust::GlyphInfo>() + size_of::<harfrust::GlyphPosition>());
+
+        shape_data
+            + shape_instances
+            + shape_plans
+            + run_metrics
+            + features
+            + char_cluster
+            + unicode_buffer
+    }
+
+    /// Total approximate heap bytes retained across all live [`Self`] instances
+    /// (Rune: `vendor/parley_engine.patch`).
+    #[inline]
+    pub fn total_retained_bytes() -> usize {
+        TOTAL_SHAPER_BYTES.load(Ordering::Relaxed)
+    }
+
+    fn sync_retained_bytes(&mut self) {
+        let bytes = self.retained_bytes();
+        if bytes > self.reported_bytes {
+            TOTAL_SHAPER_BYTES.fetch_add(bytes - self.reported_bytes, Ordering::Relaxed);
+        } else if bytes < self.reported_bytes {
+            TOTAL_SHAPER_BYTES.fetch_sub(self.reported_bytes - bytes, Ordering::Relaxed);
+        }
+        self.reported_bytes = bytes;
+    }
+
     /// Shape text into glyphs, overwriting `shaped_text`.
     ///
     /// The `text` passed in must be the same as used for producing `analysis`.
@@ -151,15 +233,19 @@ impl Shaper {
         mut select_font: impl FontSelector,
         shaped_text: &mut ShapedText,
     ) {
-        shaped_text.clear();
-        shaped_text.reserve(text.len());
-
         let char_count = analysis.char_info().len();
+        shaped_text.clear();
+        shaped_text.reserve(char_count);
+
         debug_assert_eq!(
             char_style_indices.len(),
             char_count,
             "The number of character style indices must be equal to the character count"
         );
+
+        let features_cap_before = self.features.capacity();
+        let cluster_bytes_before = self.char_cluster.retained_bytes();
+        let mut shaper_grew = false;
 
         let mut previous_item_end = 0;
         let mut itemizer = analysis.itemize(text);
@@ -191,14 +277,21 @@ impl Shaper {
                     analysis.char_info(),
                     char_style_indices,
                     shaped_text,
+                    &mut shaper_grew,
                 )
                 .is_err()
                 {
                     // Abort on error. This happens iff `FontSelector::select_font` failed to return a
                     // font. By aborting we ensure `ShapedText` covers the source text contiguously (as
                     // we need a font to construct `ShapedRun`).
+                    if shaper_grew
+                        || self.features.capacity() != features_cap_before
+                        || self.char_cluster.retained_bytes() != cluster_bytes_before
+                    {
+                        self.sync_retained_bytes();
+                    }
                     return;
-                };
+                }
 
                 debug_assert!(
                     segment.range.char_range.end <= item.char_end as usize,
@@ -210,6 +303,13 @@ impl Shaper {
             }
 
             previous_item_end = item.char_end;
+        }
+
+        if shaper_grew
+            || self.features.capacity() != features_cap_before
+            || self.char_cluster.retained_bytes() != cluster_bytes_before
+        {
+            self.sync_retained_bytes();
         }
 
         assert_eq!(
@@ -237,6 +337,7 @@ fn shape_segment(
     char_info: &[CharInfo],
     char_style_indices: &[u16],
     shaped_text: &mut ShapedText,
+    shaper_grew: &mut bool,
 ) -> Result<(), ()> {
     select_font.begin_segment(segment, options);
 
@@ -289,7 +390,10 @@ fn shape_segment(
         // Create harfrust shaper
         let shaper_data = scx.shape_data_cache.entry(
             cache::ShapeDataKey::new(font.font.data.id(), font.font.index),
-            || harfrust::ShaperData::new(&font_ref),
+            || {
+                *shaper_grew = true;
+                harfrust::ShaperData::new(&font_ref)
+            },
         );
         let instance = scx.shape_instance_cache.entry(
             cache::ShapeInstanceKey::new(
@@ -299,6 +403,7 @@ fn shape_segment(
                 Some(options.variations),
             ),
             || {
+                *shaper_grew = true;
                 harfrust::ShaperInstance::from_variations(
                     &font_ref,
                     variations_iter(&font.synthesis, options.variations),
@@ -322,6 +427,7 @@ fn shape_segment(
                 Some(options.variations),
             ),
             || {
+                *shaper_grew = true;
                 harfrust::ShapePlan::new(
                     &harf_shaper,
                     direction,
@@ -339,7 +445,12 @@ fn shape_segment(
 
         // Use the entire run text including newlines.
         let run_text = &text[range.byte_range.clone()];
-        buffer.reserve(run_text.len());
+        let run_chars = range.char_range.len();
+        buffer.reserve(run_chars);
+        if run_chars > scx.peak_buffer_chars {
+            scx.peak_buffer_chars = run_chars;
+            *shaper_grew = true;
+        }
         #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
         for (i, ch) in run_text.chars().enumerate() {
             // Ensure that each cluster's index matches the index into `infos`. This is required
@@ -381,6 +492,7 @@ fn shape_segment(
                 options.font_size,
             ),
             || {
+                *shaper_grew = true;
                 let font_ref =
                     skrifa::FontRef::from_index(font.font.data.as_ref(), font.font.index).unwrap();
                 let metrics = skrifa::metrics::Metrics::new(

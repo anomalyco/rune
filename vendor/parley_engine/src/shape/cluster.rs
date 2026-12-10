@@ -42,6 +42,11 @@ impl CharCluster {
     pub fn is_emoji(&self) -> bool {
         self.emoji_presentation_style.is_emoji()
     }
+
+    #[inline]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.chars.capacity() * size_of::<Char>()
+    }
 }
 
 /// Source range of a cluster in code units.

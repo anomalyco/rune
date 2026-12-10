@@ -129,7 +129,8 @@ impl TextSystem {
         self.primary_traks = Default::default();
         self.primary_axes = Default::default();
         self.layout_ids = Default::default();
-        self.layout_cx = parley::LayoutContext::new();
+        self.layout_cx.reset();
+        parley_engine::trim_thread_caches();
         self.layout_cx_scratch.step(crate::layout::cache::LayoutCxScratchEvent::Cleared);
         self.cluster_scratch = Vec::new();
         self.ink_spans = Vec::new();
