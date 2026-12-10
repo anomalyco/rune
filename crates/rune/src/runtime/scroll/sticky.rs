@@ -15,7 +15,7 @@ pub(in crate::runtime) const UNBOUNDED: [f32; 8] = [f32::NEG_INFINITY, f32::INFI
 pub(in crate::runtime) const SHADOW_RAMP: f32 = 8.0;
 
 mod keeps;
-pub(in crate::runtime) use keeps::{Hold, Keep, KeepCandidate, Reveal, keep_y};
+pub(in crate::runtime) use keeps::{Hold, Keep, Reveal, keep_y};
 
 /// The nearest vertical scroll viewport around node `i` of `nodes`.
 fn vertical_viewport(nodes: &[Node], i: usize) -> Option<usize> {

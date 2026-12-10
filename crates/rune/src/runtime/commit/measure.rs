@@ -572,7 +572,7 @@ impl Measurement<'_> {
             // Root constraints are part of the retained style, not a dirty write after flattening.
             // A window that fits its content lays the root out at its natural height.
             relayout::apply_root_sizing(&mut root.style, self.viewport, self.content_sizing, self.content_limits);
-            let (mut pending, mut reused, root_id, missed_virtual_memo) = {
+            let (mut pending, reused, root_id, missed_virtual_memo) = {
                 let mut pending = std::mem::take(&mut self.memo.pending_scratch);
                 pending.clear();
                 let mut reused = std::mem::take(&mut self.memo.reused_scratch);
