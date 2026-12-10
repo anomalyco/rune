@@ -120,6 +120,9 @@ impl RuntimeCore {
                 if c.material.is_some() {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
                 }
+                if j > root_idx && c.scroll_chrome.is_some() {
+                    pose_blocked = true;
+                }
                 if c.sticky.is_some()
                     || (j > root_idx && (c.above.is_some() || c.retained_layer.is_some()))
                     || node.is_portal_surface()

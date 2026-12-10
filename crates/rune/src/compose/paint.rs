@@ -52,7 +52,18 @@ fn try_consume_staged_pose_ui(
     };
     match op {
         StagedPoseOp::PoseOnly(plan) => {
-            renderer.try_draw_staged_pose_only(device, queue, encoder, target, clear, plan)
+            if renderer
+                .try_draw_staged_pose_only_with_stats(device, queue, encoder, target, clear, plan)
+                .is_some()
+            {
+                true
+            } else {
+                rt.retire_and_reconcile_failed_pose(
+                    plan.encoded_frame_id,
+                    crate::present::PoseRejectReason::AtlasOrBindingChanged,
+                );
+                false
+            }
         }
         StagedPoseOp::ArmAndDraw {
             plan,

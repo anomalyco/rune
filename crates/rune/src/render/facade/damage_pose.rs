@@ -130,7 +130,10 @@ impl Renderer {
             .note_armed_dirty_image(instances, first_dirty_image);
     }
 
-    #[cfg_attr(not(any(test, target_os = "macos", target_os = "android")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, target_os = "macos", target_os = "android")),
+        allow(dead_code)
+    )]
     #[inline]
     pub(crate) fn before_submit(&self, encoder: &mut wgpu::CommandEncoder) {
         self.core.before_submit(encoder);
@@ -530,6 +533,18 @@ impl Renderer {
         self.core.can_execute_pose_plan(plan)
     }
 
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn can_preflight_pose(
+        &self,
+        layer_id: rune_present::RetainedLayerId,
+        content_key: rune_present::LayerContentKey,
+        viewport: (u32, u32),
+    ) -> bool {
+        self.core
+            .can_preflight_pose(layer_id, content_key, viewport)
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     #[inline]
@@ -565,7 +580,7 @@ impl Renderer {
     }
 
     #[inline]
-    pub(crate) fn try_draw_staged_pose_only(
+    pub(crate) fn draw_pose_only_with_stats(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -573,9 +588,23 @@ impl Renderer {
         view: &wgpu::TextureView,
         clear: [f32; 4],
         plan: rune_present::PosePlan,
-    ) -> bool {
+    ) -> Option<rune_present::PoseSubmit> {
         self.core
-            .try_draw_staged_pose_only(device, queue, encoder, view, clear, plan)
+            .draw_pose_only_with_stats(device, queue, encoder, view, clear, plan)
+    }
+
+    #[inline]
+    pub(crate) fn try_draw_staged_pose_only_with_stats(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        clear: [f32; 4],
+        plan: rune_present::PosePlan,
+    ) -> Option<rune_present::PoseSubmit> {
+        self.core
+            .try_draw_staged_pose_only_with_stats(device, queue, encoder, view, clear, plan)
     }
 
     #[inline]
@@ -605,6 +634,28 @@ impl Renderer {
     #[inline]
     pub fn pose_16b_writes(&self) -> u64 {
         self.core.pose_16b_writes()
+    }
+
+    #[inline]
+    pub fn pose_chrome_quad_writes(&self) -> u64 {
+        self.core.pose_chrome_quad_writes()
+    }
+
+    #[inline]
+    pub fn pose_chrome_bytes(&self) -> u64 {
+        self.core.pose_chrome_bytes()
+    }
+
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn last_pose_submit(&self) -> Option<rune_present::PoseSubmit> {
+        self.core.last_pose_submit()
+    }
+
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_last_pose_submit(&mut self) -> Option<rune_present::PoseSubmit> {
+        self.core.take_last_pose_submit()
     }
 
     #[inline]

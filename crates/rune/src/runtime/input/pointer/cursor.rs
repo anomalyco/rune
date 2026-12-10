@@ -38,6 +38,7 @@ impl RuntimeCore {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
         if self.pointer_position_locked() { return; }
+        self.sync_presented_scroll_chrome_for_input();
         let was_left = self.pointer.left();
         let moved = self.pointer.pos != Some((x, y));
         if moved || was_left || self.pointer.is_touch_input() { self.pointer.hover_paused = false; self.release_hover_hold(); }

@@ -244,6 +244,15 @@ impl RuntimeCore {
         {
             return false;
         }
+        if let Some(chrome) = n
+            .cold
+            .get()
+            .and_then(|c| c.rare.get())
+            .and_then(|r| r.scroll_chrome.as_ref())
+            && chrome.snapshot_vertical_native(self.clock).is_none()
+        {
+            return false;
+        }
         true
     }
 
@@ -352,8 +361,15 @@ impl RuntimeCore {
             binding_epoch,
             &mut self.hit.overlay_hits,
         );
+        let applied_chrome = match &res {
+            Ok(plan) => bridge.apply_pose_chrome_for_frame(plan.encoded_frame_id),
+            Err(_) => None,
+        };
         self.paint.present = Some(bridge);
         if res.is_ok() {
+            if let Some((root_node, chrome, eval, changed)) = applied_chrome {
+                self.apply_evaluated_scroll_chrome(root_node, &chrome, &eval, true, changed);
+            }
             self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
             self.pointer.hover_dirty = true;
         }

@@ -20,6 +20,15 @@ fn opt_rc_eq<T: ?Sized>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
 }
 
 #[inline]
+fn opt_rc_addr_eq<T: ?Sized>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => std::ptr::addr_eq(Rc::as_ptr(x), Rc::as_ptr(y)),
+        _ => false,
+    }
+}
+
+#[inline]
 fn opt_box_eq<T: PartialEq>(a: &Option<Box<T>>, b: &Option<Box<T>>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -511,7 +520,7 @@ fn same_node_rare(
         matched, matched_motion, above, above_boundary, portal, span_y_of, resolved_anchor,
         scroll_edges, wheel_scrolls, stick_bottom_stop, scroll_snap, sticky, growth, glide,
         pixel_aspect, aspect_fit, material, native_view, help_icons, help_cut_target,
-        help_cut_rest, help_delay, help_anchor, data, retained_layer,
+        help_cut_rest, help_delay, help_anchor, data, retained_layer, scroll_chrome,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
@@ -567,6 +576,7 @@ fn same_node_rare(
             (None, None) => true,
             _ => false,
         }
+        && opt_rc_addr_eq(&a.scroll_chrome, scroll_chrome)
 }
 
 fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCold>) -> bool {

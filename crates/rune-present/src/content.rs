@@ -8,7 +8,7 @@ use rune_motion::{NodeId, Spring, Vec2};
 use rune_paint::Instance;
 
 use super::geom::PresentRect;
-use super::pose::PaintedCoverage;
+use super::pose::{ArmedScrollChrome, PaintedCoverage};
 use super::types::{
     LayerTraits, ResourceFence, RetainedLayerId, ScrollConfig, TargetGeneration, TargetId,
     sanitize_opacity, sanitize_scale, sanitize_vec2,
@@ -276,6 +276,8 @@ pub struct RetainedLayerContent {
     /// Optional certified virtual-list window bounds when `root_node` owns a single settled
     /// vertical indexed `virtual_rows` list.
     pub virtual_window: Option<VirtualWindowCertificate>,
+    /// Optional certified declarative vertical native scrollbar bound to this viewport.
+    pub scroll_chrome: Option<ArmedScrollChrome>,
     /// Content hash over scale, base bounds, base clip, and raw instance bytes.
     pub content_hash: u64,
 }

@@ -12,6 +12,7 @@ fn needs_node_rare_meta(meta: &ColdMeta) -> bool {
         || meta.pixel_aspect.is_some()
         || meta.aspect_fit.is_some()
         || meta.input.is_some()
+        || meta.scroll_chrome.is_some()
 }
 
 #[inline(always)]
@@ -120,6 +121,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             help_anchor: None,
             data: Vec::new(),
             retained_layer: None,
+            scroll_chrome: meta.scroll_chrome,
             #[cfg(debug_assertions)]
             scroll_source: None,
         })
@@ -212,6 +214,7 @@ macro_rules! node_cold_from {
                 help_anchor: take_field!($mode, $c.help_anchor),
                 data: take_field!($mode, $c.data),
                 retained_layer: take_field!($mode, $c.retained_layer),
+                scroll_chrome: $m.scroll_chrome,
                 #[cfg(debug_assertions)]
                 scroll_source: $c.scroll_source,
             })
