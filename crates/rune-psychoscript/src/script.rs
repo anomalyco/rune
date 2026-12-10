@@ -54,7 +54,7 @@ pub(crate) struct Inner {
     pub(crate) reduced_motion: Cell<bool>,
     pub(crate) force_reduced_motion: Cell<bool>,
     pub(crate) clock: Cell<f64>,
-    deadline: Cell<f64>,
+    pub(crate) deadline: Cell<f64>,
     pub(crate) metrics: Cell<Metrics>,
     pub(crate) log: RefCell<VecDeque<LogLine>>,
     pub(crate) warned: Rc<RefCell<FxHashSet<String>>>,
@@ -126,13 +126,15 @@ impl Script {
 
     /// Replaces the colour palette at runtime and invalidates cached memos.
     pub fn set_palette(&self, palette: Palette) {
-        *self.inner.palette.borrow_mut() = palette;
+        let prev = self.inner.palette.replace(palette);
+        drop(prev);
         self.inner.bump_salt();
     }
 
     /// Replaces the elevation shadows resolver at runtime and invalidates cached memos.
     pub fn set_shadows(&self, shadows: Option<Shadows>) {
-        *self.inner.shadows.borrow_mut() = shadows;
+        let prev = self.inner.shadows.replace(shadows);
+        drop(prev);
         self.inner.bump_salt();
     }
 
@@ -393,15 +395,23 @@ impl Script {
     /// Runs `f` with the live PsychoScript [`Session`], or returns `None` if not running or re-entered.
     pub fn with_session<R>(&self, f: impl FnOnce(&mut Session) -> R) -> Option<R> {
         let vm = self.inner.vm()?;
-        let mut session = vm.session.try_borrow_mut().ok()?;
-        Some(f(&mut session))
+        let out = {
+            let mut session = vm.session.try_borrow_mut().ok()?;
+            f(&mut session)
+        };
+        self.inner.note_schedule(&vm);
+        Some(out)
     }
 
     /// Runs `f` with a borrowed [`HostCtx`] of the live VM, or returns `None` if not running or re-entered.
     pub fn with_ctx<R>(&self, f: impl FnOnce(&mut HostCtx<'_>) -> R) -> Option<R> {
         let vm = self.inner.vm()?;
-        let mut session = vm.session.try_borrow_mut().ok()?;
-        session.with_ctx(f).ok()
+        let out = {
+            let mut session = vm.session.try_borrow_mut().ok()?;
+            session.with_ctx(f).ok()
+        };
+        self.inner.note_schedule(&vm);
+        out
     }
 
     #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
@@ -578,21 +588,24 @@ impl Inner {
                 deadline,
                 s.wait_for(deadline),
                 s.has_defers(),
+                s.has_live_defers(),
                 s.take_changed(),
             )
         });
         drop(session);
-        let Some((errors, deadline, wait, has_defers, changed)) = sched else {
+        let Some((errors, deadline, wait, has_defers, has_live_defers, changed)) = sched else {
             return;
         };
-        for e in errors {
-            self.log(LogLevel::Error, &e.message);
-        }
-        self.deadline.set(if has_defers {
+        // Publish the scheduler deadline before invoking `on_log` so any re-entrant call from
+        // `on_log` that schedules or cancels a timer is not overwritten on unwind/return.
+        self.deadline.set(if has_live_defers {
             self.clock.get()
         } else {
             deadline.unwrap_or(f64::INFINITY)
         });
+        for e in errors {
+            self.log(LogLevel::Error, &e.message);
+        }
         if has_defers {
             self.shared.mark();
             match tx {
@@ -609,24 +622,6 @@ impl Inner {
                 (None, Some(_)) if changed => self.shared.wake(),
                 _ => {}
             }
-        }
-    }
-
-    pub(crate) fn note_schedule(&self, vm: &Vm) {
-        let session = vm.session.borrow();
-        let Some((changed, deadline, defers)) = session.with_user_data_mut::<Sched, _>(|s| {
-            (s.take_changed(), s.next_deadline(), s.has_defers())
-        }) else {
-            return;
-        };
-        if changed || defers {
-            self.deadline.set(if defers {
-                self.clock.get()
-            } else {
-                deadline.unwrap_or(f64::INFINITY)
-            });
-            self.shared.mark();
-            self.shared.wake();
         }
     }
 

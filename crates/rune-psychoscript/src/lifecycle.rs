@@ -1,7 +1,7 @@
 //! VM swap, hot-reload state transfer, spare-VM prewarm/disposal, and idle host-buffer trimming
 //! for [`crate::script::Inner`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -10,17 +10,148 @@ use std::time::Duration;
 use rustc_hash::FxHashSet;
 
 use crate::bridge::Val;
-use crate::options::{LogLevel, LogLine, Reload};
-use crate::script::Inner;
+use crate::options::{LogLevel, LogLine, Reload, Shadows};
+use crate::script::{Inner, Script};
 use crate::sources::Compiled;
-use crate::task;
+use crate::task::{self, Sched};
 use crate::ui::host::HostNode;
-use crate::ui::{ColorCache, Templates};
+use crate::ui::{ColorCache, Env, Palette, Templates};
 use crate::vm::{Base, Setup, Vm, export_fn_in_ctx};
 use crate::workers::Shared;
 use crate::{Data, ErrorKind, ScriptError};
 
+impl Script {
+    /// Earliest scheduled JS timer or live deferred-task deadline on this script's frame clock
+    /// (in seconds), or `None` when no finite timer or live deferred task is pending.
+    ///
+    /// A returned value `<=` the current frame clock means a timer or live deferred task is due
+    /// immediately. Asynchronous host-job completions (`Host::async_function`) are not reported
+    /// here; they signal readiness via [`Script::set_waker`].
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<f64> {
+        let due = self.inner.deadline.get();
+        due.is_finite().then_some(due)
+    }
+}
+
 impl Inner {
+    pub(crate) fn note_schedule(&self, vm: &Vm) {
+        if self
+            .vm
+            .try_borrow()
+            .ok()
+            .and_then(|v| v.as_ref().map(|cur| cur.id))
+            != Some(vm.id)
+        {
+            return;
+        }
+        let Ok(session) = vm.session.try_borrow() else {
+            return;
+        };
+        let Some((changed, deadline, has_defers, has_live_defers)) =
+            session.try_with_user_data_mut::<Sched, _>(|s| {
+                (
+                    s.take_changed(),
+                    s.next_deadline(),
+                    s.has_defers(),
+                    s.has_live_defers(),
+                )
+            })
+        else {
+            return;
+        };
+        self.deadline.set(if has_live_defers {
+            self.clock.get()
+        } else {
+            deadline.unwrap_or(f64::INFINITY)
+        });
+        if changed || has_defers {
+            self.shared.mark();
+            self.shared.wake();
+        }
+    }
+
+    pub(crate) fn env(
+        &self,
+        vm: &Vm,
+        surface: Rc<str>,
+        dark: bool,
+        reduced_motion: bool,
+        event_tag: Option<u64>,
+    ) -> Rc<Env> {
+        let cached = vm
+            .env_cache
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(mut cached) = cached
+            && let Some(env) = Rc::get_mut(&mut cached)
+        {
+            env.render = crate::ui::next_render();
+            env.salt = self.salt.get();
+            env.version = self.version.get();
+            env.dark = dark;
+            env.reduced_motion = reduced_motion;
+            env.event_tag = event_tag;
+            env.memo_failed.set(false);
+            // Clone any replacement Rc under the RefCell borrow and drop the old Rc afterward
+            // so a custom Drop implementation cannot re-enter `RefCell::borrow_mut`.
+            let next_palette = {
+                let palette_ref = self.palette.borrow();
+                let palette: &Palette = &palette_ref;
+                (!Rc::ptr_eq(&env.palette, palette)).then(|| Rc::clone(palette))
+            };
+            if let Some(palette) = next_palette {
+                env.palette = palette;
+            }
+            let next_shadows = {
+                let shadows_ref = self.shadows.borrow();
+                let shadows: Option<&Shadows> = shadows_ref.as_ref();
+                let same_shadows = match (env.shadows.as_ref(), shadows) {
+                    (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                (!same_shadows).then(|| shadows.cloned())
+            };
+            if let Some(shadows) = next_shadows {
+                env.shadows = shadows;
+            }
+            env.surface = surface;
+            env.list_seq.set(0);
+            env.each_seq.set(0);
+            env.text_color.set(None);
+            *env.recording.get_mut() = None;
+            return cached;
+        }
+        Rc::new(Env {
+            script: self.weak.clone(),
+            vm: vm.id,
+            render: crate::ui::next_render(),
+            salt: self.salt.get(),
+            version: self.version.get(),
+            dark,
+            reduced_motion,
+            event_tag,
+            strict_props: self.options.strict_props,
+            memo_failed: Cell::new(false),
+            palette: self.palette.borrow().clone(),
+            shadows: self.shadows.borrow().clone(),
+            text: self.options.text,
+            weights: self.options.weights,
+            prefix: self.prefix.clone(),
+            surface,
+            list_seq: Cell::new(0),
+            each_seq: Cell::new(0),
+            nodes: self.nodes.clone(),
+            warned: self.warned.clone(),
+            colors: vm.colors.clone(),
+            text_color: Cell::new(None),
+            templates: vm.templates.clone(),
+            recording: RefCell::new(None),
+        })
+    }
+
     /// Swaps in a freshly compiled, unshared bundle and immediately releases any unused `.psbc`
     /// slots (including when `swap` fails).
     pub(crate) fn swap_private(&self, compiled: Compiled) -> Result<Reload, ScriptError> {
@@ -61,59 +192,68 @@ impl Inner {
             }
         });
 
-        let base = match self.spare.take() {
-            Some(base) => base,
-            None => self.base()?,
-        };
-        let (vm, loader) = Vm::new(base, &compiled, self.clock.get())?;
-        let vm = Rc::new(vm);
-        let staging = self.shared.begin_staging(vm.id);
+        let swapped = (|| -> Result<(), ScriptError> {
+            let base = match self.spare.take() {
+                Some(base) => base,
+                None => self.base()?,
+            };
+            let (vm, loader) = Vm::new(base, &compiled, self.clock.get())?;
+            let vm = Rc::new(vm);
+            let staging = self.shared.begin_staging(vm.id);
 
-        self.timed(&vm, |vm, session| -> Result<(), ScriptError> {
-            session
-                .with_ctx(|ctx| -> Result<(), ScriptError> {
-                    let entry_val = loader.load_entry(ctx).map_err(|err_val| {
-                        ScriptError::new(ErrorKind::Runtime, ctx.format_val(err_val))
-                    })?;
-                    vm.set_module_in_ctx(ctx, entry_val)?;
-                    Ok(())
-                })
-                .map_err(ScriptError::from)?
-        })?;
-
-        if let Some(start_fn) = self.options.start.clone() {
-            let module = vm.module_handle();
-            let vm_id = vm.id;
-            self.timed(&vm, |_, session| -> Result<(), ScriptError> {
+            self.timed(&vm, |vm, session| -> Result<(), ScriptError> {
                 session
                     .with_ctx(|ctx| -> Result<(), ScriptError> {
-                        let mod_val = module.map_or(Val::UNDEFINED, |h| ctx.get_val(h));
-                        start_fn(ctx, mod_val, vm_id).map_err(ScriptError::from)
-                    })
-                    .map_err(ScriptError::from)?
-            })?;
-        }
-
-        if let Some(saved) = saved {
-            let module = vm.module_handle();
-            self.timed(&vm, |_, session| -> Result<(), ScriptError> {
-                session
-                    .with_ctx(|ctx| -> Result<(), ScriptError> {
-                        if let Some(load) = export_fn_in_ctx(ctx, module, "loadHotState") {
-                            let arg = saved.to_val(ctx);
-                            ctx.call_fn_val(load, Val::UNDEFINED, &[arg]).map_err(|e| {
-                                ScriptError::new(ErrorKind::Runtime, ctx.format_val(e))
-                            })?;
-                        }
+                        let entry_val = loader.load_entry(ctx).map_err(|err_val| {
+                            ScriptError::new(ErrorKind::Runtime, ctx.format_val(err_val))
+                        })?;
+                        vm.set_module_in_ctx(ctx, entry_val)?;
                         Ok(())
                     })
                     .map_err(ScriptError::from)?
             })?;
-        }
 
-        self.timed(&vm, |_, session| task::drain_defers(session));
-        *self.vm.borrow_mut() = Some(vm);
-        staging.commit();
+            if let Some(start_fn) = self.options.start.clone() {
+                let module = vm.module_handle();
+                let vm_id = vm.id;
+                self.timed(&vm, |_, session| -> Result<(), ScriptError> {
+                    session
+                        .with_ctx(|ctx| -> Result<(), ScriptError> {
+                            let mod_val = module.map_or(Val::UNDEFINED, |h| ctx.get_val(h));
+                            start_fn(ctx, mod_val, vm_id).map_err(ScriptError::from)
+                        })
+                        .map_err(ScriptError::from)?
+                })?;
+            }
+
+            if let Some(saved) = saved {
+                let module = vm.module_handle();
+                self.timed(&vm, |_, session| -> Result<(), ScriptError> {
+                    session
+                        .with_ctx(|ctx| -> Result<(), ScriptError> {
+                            if let Some(load) = export_fn_in_ctx(ctx, module, "loadHotState") {
+                                let arg = saved.to_val(ctx);
+                                ctx.call_fn_val(load, Val::UNDEFINED, &[arg]).map_err(|e| {
+                                    ScriptError::new(ErrorKind::Runtime, ctx.format_val(e))
+                                })?;
+                            }
+                            Ok(())
+                        })
+                        .map_err(ScriptError::from)?
+                })?;
+            }
+
+            self.timed(&vm, |_, session| task::drain_defers(session));
+            *self.vm.borrow_mut() = Some(vm);
+            staging.commit();
+            Ok(())
+        })();
+        if let Err(err) = swapped {
+            if let Some(old_vm) = old.as_ref() {
+                self.note_schedule(old_vm);
+            }
+            return Err(err);
+        }
         *self.compiled.borrow_mut() = Some(compiled);
         *self.failed.borrow_mut() = None;
         self.warned.borrow_mut().clear();
@@ -346,6 +486,12 @@ impl Inner {
                 if let Ok(colors) = vm.colors.try_borrow() {
                     bytes = bytes.saturating_add(colors.retained_bytes());
                 }
+            }
+            if let Ok(env_slot) = vm.env_cache.try_borrow()
+                && let Some(env) = env_slot.as_ref()
+                && seen_shared.insert(Rc::as_ptr(env) as usize)
+            {
+                bytes = bytes.saturating_add(RC_HEADER + std::mem::size_of::<crate::ui::Env>());
             }
             if let Ok(session) = vm.session.try_borrow() {
                 bytes = bytes.saturating_add(session.host_retained_bytes(seen_shared));

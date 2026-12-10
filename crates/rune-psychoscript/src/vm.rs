@@ -148,6 +148,7 @@ pub(crate) struct Vm {
     pub(crate) last_reduced_motion: Cell<Option<bool>>,
     pub(crate) templates: Rc<RefCell<crate::ui::Templates>>,
     pub(crate) colors: Rc<RefCell<crate::ui::ColorCache>>,
+    pub(crate) env_cache: RefCell<Option<Rc<crate::ui::Env>>>,
     signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
     pub(crate) run_task: FnHandle,
     dispose_abort: FnHandle,
@@ -566,6 +567,7 @@ impl Vm {
             last_reduced_motion: Cell::new(None),
             templates: Rc::default(),
             colors: Rc::default(),
+            env_cache: RefCell::new(None),
             signals,
             run_task,
             dispose_abort,
@@ -670,6 +672,9 @@ impl Vm {
         }
         if let Ok(mut colors) = self.colors.try_borrow_mut() {
             colors.trim();
+        }
+        if let Ok(mut env) = self.env_cache.try_borrow_mut() {
+            *env = None;
         }
         if let Ok(mut signals) = self.signals.try_borrow_mut() {
             if signals.is_empty() {

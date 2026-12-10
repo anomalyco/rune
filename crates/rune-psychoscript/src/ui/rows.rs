@@ -1,6 +1,7 @@
 //! `ui.virtualList({ count, estimatedRowHeight, renderRow, rowKey?, version?, rowVersions?, onVisibleRows?, scrollToIndex?, key, ... })`:
 //! vertical virtualized list over `El::virtual_rows` using JS 0-based indexing (`0..count`).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
@@ -17,6 +18,54 @@ use crate::script::Inner;
 
 const KEY_CACHE_CAP: usize = 65_536;
 const ROW_KEY_BATCH: usize = 64;
+const SMALL_INDEX_KEYS_LEN: usize = 1024;
+const SMALL_INDEX_BYTES_LEN: usize = 10 + 90 * 2 + 900 * 3 + 24 * 4;
+
+const SMALL_INDEX_TABLE: ([u8; SMALL_INDEX_BYTES_LEN], [(u16, u8); SMALL_INDEX_KEYS_LEN]) = {
+    let mut buf = [0u8; SMALL_INDEX_BYTES_LEN];
+    let mut spans = [(0u16, 0u8); SMALL_INDEX_KEYS_LEN];
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    while i < SMALL_INDEX_KEYS_LEN {
+        let start = pos;
+        if i >= 1000 {
+            buf[pos] = b'0' + (i / 1000) as u8;
+            pos += 1;
+        }
+        if i >= 100 {
+            buf[pos] = b'0' + ((i / 100) % 10) as u8;
+            pos += 1;
+        }
+        if i >= 10 {
+            buf[pos] = b'0' + ((i / 10) % 10) as u8;
+            pos += 1;
+        }
+        buf[pos] = b'0' + (i % 10) as u8;
+        pos += 1;
+        spans[i] = (start as u16, (pos - start) as u8);
+        i += 1;
+    }
+    assert!(pos == SMALL_INDEX_BYTES_LEN);
+    (buf, spans)
+};
+
+static SMALL_INDEX_BYTES: [u8; SMALL_INDEX_BYTES_LEN] = SMALL_INDEX_TABLE.0;
+static SMALL_INDEX_SPANS: [(u16, u8); SMALL_INDEX_KEYS_LEN] = SMALL_INDEX_TABLE.1;
+static SMALL_INDEX_STR: &str = match std::str::from_utf8(&SMALL_INDEX_BYTES) {
+    Ok(s) => s,
+    Err(_) => panic!("ASCII decimal table is valid UTF-8"),
+};
+
+#[inline]
+fn unkeyed_row_key(i: usize) -> Cow<'static, str> {
+    if let Some(&(start, len)) = SMALL_INDEX_SPANS.get(i) {
+        let start = usize::from(start);
+        let end = start + usize::from(len);
+        Cow::Borrowed(&SMALL_INDEX_STR[start..end])
+    } else {
+        Cow::Owned(i.to_string())
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Spec {
@@ -367,7 +416,7 @@ pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
                 .as_ref()
                 .to_owned()
                 .into(),
-                None => i.to_string().into(),
+                None => unkeyed_row_key(i),
             },
             move |s: &S, i| {
                 let Some(script) = upgrade(&rows.render.script) else {

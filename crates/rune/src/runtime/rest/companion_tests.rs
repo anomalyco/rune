@@ -218,3 +218,115 @@ fn thread_trim_hooks_guard_reentrancy_so_each_hook_runs_once() {
     .join()
     .unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn trim_unused_releases_spare_nodes_after_zero_commit_window_and_keeps_warm_during_commits() {
+    use crate::{Color, LoopSpec, col, text};
+
+    struct AnimState {
+        tick: u32,
+    }
+
+    fn anim_view(s: &AnimState, _: &mut Cx<AnimState>) -> El {
+        col()
+            .key("root")
+            .size(800.0, 600.0)
+            .child(
+                el().key("spinner")
+                    .size(16.0, 16.0)
+                    .fill(Color::WHITE)
+                    .looping(LoopSpec::rotation(1.0)),
+            )
+            .children((0..512).map(|i| {
+                el().key(format!("item-{i}"))
+                    .h(12.0)
+                    .child(text(format!("Row {i} ({})", s.tick)))
+            }))
+    }
+
+    let mut rt = Runtime::new(
+        AnimState { tick: 0 },
+        anim_view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    #[cfg(debug_assertions)]
+    rt.set_paint_keep_strict(true);
+    // Two commits populate `spare_nodes` with ping-pong capacity matching the live tree.
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let live_nodes = rt.tree.nodes.len();
+    assert!(live_nodes >= 1000, "expected >= 1000 nodes, got {live_nodes}");
+    assert!(
+        rt.tree.spare_nodes.capacity() >= live_nodes,
+        "second commit must populate spare_nodes ping-pong capacity: {}",
+        rt.tree.spare_nodes.capacity()
+    );
+
+    // 1. First sustained-trim pass after commits happened keeps `spare_nodes` warm.
+    rt.core_mut().trim_unused();
+    assert!(
+        rt.tree.spare_nodes.capacity() >= live_nodes,
+        "trim_unused after recent commits must keep spare_nodes warm: {}",
+        rt.tree.spare_nodes.capacity()
+    );
+
+    // 2. Another commit before the next trim keeps `spare_nodes` warm across active editing.
+    rt.update(|s, tx| {
+        s.tick = 2;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.core_mut().trim_unused();
+    assert!(
+        rt.tree.spare_nodes.capacity() >= live_nodes,
+        "active commit between trims must keep spare_nodes warm: {}",
+        rt.tree.spare_nodes.capacity()
+    );
+
+    // 3. Pure animation/loop frames with zero commits followed by a 30 s sustained-trim pass
+    //    must release `spare_nodes` completely and reduce `TreeState::retained_bytes` (`NODES_GAUGE`).
+    let commits_before = rt.stats.commits;
+    for _ in 0..10 {
+        assert!(rt.frame(1.0 / 60.0), "spinner loop keeps animating");
+    }
+    assert_eq!(rt.stats.commits, commits_before, "loop frames run zero commits");
+    let spare_cap_before = rt.tree.spare_nodes.capacity();
+    let retained_before = rt.tree.retained_bytes(!rt.commit.memo.is_empty());
+    assert!(spare_cap_before >= live_nodes);
+
+    rt.core_mut().trim_unused();
+    assert_eq!(
+        rt.tree.spare_nodes.capacity(),
+        0,
+        "zero commits in the last 30 s window must drop spare_nodes backing buffer"
+    );
+    let retained_after = rt.tree.retained_bytes(!rt.commit.memo.is_empty());
+    assert!(
+        retained_before.saturating_sub(retained_after)
+            >= spare_cap_before * std::mem::size_of::<crate::runtime::Node>(),
+        "TreeState::retained_bytes must drop by freed spare_nodes bytes ({retained_before} -> {retained_after})"
+    );
+
+    // Pure animation continues smoothly with zero rebuilds after dropping spare_nodes.
+    assert!(rt.frame(1.0 / 60.0), "spinner loop keeps animating after dropping spare_nodes");
+    assert_eq!(rt.stats.commits, commits_before);
+    assert_eq!(rt.tree.spare_nodes.capacity(), 0);
+
+    // Subsequent state change commits and paints cleanly, re-warming spare_nodes for active commits.
+    rt.update(|s, tx| {
+        s.tick = 3;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.stats.commits, commits_before + 1);
+    assert!(!rt.instances.is_empty());
+    rt.core_mut().trim_unused();
+    assert!(rt.tree.spare_nodes.capacity() >= live_nodes);
+}
