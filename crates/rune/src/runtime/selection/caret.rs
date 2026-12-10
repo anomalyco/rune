@@ -359,6 +359,7 @@ impl RuntimeCore {
                 // its input method area and screen-reader runs are: the layout box leaves those
                 // out, and put the caret above the drawn line. The layout box before a first paint.
                 if let Some(r) = self.paint.drawn.get(i).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0) {
+                    let r = self.offset_xywh_for_presented(i, r);
                     let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
                     return Some([r[0] + lx * z, r[1] + y * z, width_pt, h * z]);
                 }

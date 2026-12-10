@@ -394,7 +394,7 @@ impl RuntimeCore {
     pub(super) fn node_visible_clip(&self, i: usize, extra: Option<[f32; 4]>) -> [f32; 4] {
         let viewport = [0.0, 0.0, self.viewport.0, self.viewport.1];
         let mut clip = if self.tree.built && self.paint.inh_scratch.len() == self.tree.nodes.len() {
-            intersect(self.screen_clip_of_parent(Some(i)).map(|v| v / self.env.scale), viewport)
+            intersect(self.presented_clip_for(i, self.screen_clip_of_parent(Some(i)).map(|v| v / self.env.scale), true), viewport)
         } else {
             viewport
         };

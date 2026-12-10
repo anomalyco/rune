@@ -219,8 +219,9 @@ impl caret::TextInputState {
 impl RuntimeCore {
     /// Node `i`'s border box as drawn this frame (points, x0 y0 x1 y1).
     pub(crate) fn drawn_box(&self, i: usize) -> [f32; 4] {
-        self.paint.drawn.get(i).filter(|d| d[2] > 0.0 || d[3] > 0.0)
-            .map_or_else(|| self.target_box_in_window(i), |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
+        let r = self.paint.drawn.get(i).filter(|d| d[2] > 0.0 || d[3] > 0.0)
+            .map_or_else(|| self.target_box_in_window(i), |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]]);
+        self.offset_rect_for_presented(i, r)
     }
 
     /// Inline font-metric boxes `(x0, y0, x1, y1)` in window points for each `(start, end)` byte
@@ -598,8 +599,7 @@ impl RuntimeCore {
                 let (b, ux, uy) = self.unturned_box_and_point(i, x, y);
                 (b, Some((ux, uy)))
             }
-            Some((x, y)) => ([d[0], d[1], d[0] + d[2], d[1] + d[3]], Some((x, y))),
-            None => ([d[0], d[1], d[0] + d[2], d[1] + d[3]], None),
+            other => (self.offset_rect_for_presented(i, [d[0], d[1], d[0] + d[2], d[1] + d[3]]), other),
         };
         let mut boxes = self.link_boxes_for(i, k, rect).into_iter().map(|(_, r)| [r[0] - scroll_x, r[1], r[2] - scroll_x, r[3]]);
         let first = boxes.next()?;

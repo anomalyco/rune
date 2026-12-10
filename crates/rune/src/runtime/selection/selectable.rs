@@ -634,7 +634,7 @@ impl RuntimeCore {
         if self.paint.drawn.get(j).is_none_or(|d| d[2] <= 0.0 || d[3] <= 0.0) {
             return None;
         }
-        let c = self.screen_clip_of_parent(Some(j)).map(|v| v / self.env.scale);
+        let c = self.presented_clip_for(j, self.screen_clip_of_parent(Some(j)).map(|v| v / self.env.scale), true);
         let v = [r[0].max(c[0]), r[1].max(c[1]), r[2].min(c[2]), r[3].min(c[3])];
         (v[0] < v[2] && v[1] < v[3]).then_some(v)
     }

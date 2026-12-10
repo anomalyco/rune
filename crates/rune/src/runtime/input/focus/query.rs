@@ -549,6 +549,7 @@ impl RuntimeCore {
             (self.paint.drawn.len() == nodes.len())
                 .then(|| self.paint.drawn[i])
                 .filter(|r| r[2] > 0.0 || r[3] > 0.0)
+                .map(|r| self.offset_xywh_for_presented(i, r))
         };
         // Not above (Shift+Tab: not below) each scrolled view from `j` out to `v`.
         let in_view = |j: usize| {

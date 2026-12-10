@@ -240,7 +240,7 @@ impl RuntimeCore {
         let key = self.tree.nodes[i].cold.get()?.help_anchor.as_deref()?;
         let j = self.help_anchor_node(i, key)?;
         let d = self.paint.drawn.get(j).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0)?;
-        Some([d[0], d[1], d[0] + d[2], d[1] + d[3]])
+        Some(self.offset_rect_for_presented(j, [d[0], d[1], d[0] + d[2], d[1] + d[3]]))
     }
 
     /// During `build`: the line boxes of node `i`'s links that have help, for border box
