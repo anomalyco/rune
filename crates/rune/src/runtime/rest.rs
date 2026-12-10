@@ -53,13 +53,14 @@ impl paint_state::PaintState {
 }
 
 impl types::TreeState {
-    pub(super) fn rest(&mut self, idle_rest: bool, memo_active: bool) {
+    pub(super) fn rest(&mut self, drop_spare: bool, memo_active: bool) {
         let live = self.nodes.len();
         let input_fresh = self.fresh_input_indices().is_some();
         shrink_vec(&mut self.nodes, 64);
-        // On periodic active trims keep spare_nodes large enough to ping-pong the current tree
-        // without reallocating on the next commit; on true idle rest release it completely.
-        if idle_rest {
+        // On periodic active trims with recent commits keep spare_nodes large enough to ping-pong
+        // the current tree without reallocating on the next commit; on true idle rest or after a
+        // 30 s sustained-trim window with zero commits release it completely.
+        if drop_spare {
             self.spare_nodes = Vec::new();
         } else {
             self.spare_nodes.clear();
@@ -218,6 +219,7 @@ impl RuntimeCore {
     /// `build_for_show()` or visible frame rebuilds and re-uploads cleanly on reopen.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn release_hidden(&mut self) {
+        self.host.companion.note_rest_commits(self.commit.commits);
         self.drop_images();
         for node in &mut self.tree.nodes {
             if node.has_text() {
@@ -284,10 +286,12 @@ impl RuntimeCore {
     /// and `App::on_rest`, never disturbs active loops or springs, and never marks the view dirty.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_unused(&mut self) {
-        // Release `spare_nodes` before trimming text/images so stale `Rc<Layout>` references from
-        // prior commits drop their strong counts on this pass.
+        // Release `spare_nodes` elements before trimming text/images so stale `Rc<Layout>`
+        // references from prior commits drop their strong counts on this pass; if zero view
+        // commits occurred in the last 30 s window, drop `spare_nodes`'s backing buffer too.
+        let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
         self.prune_path_ids();
-        self.tree.rest(false, !self.commit.memo.is_empty());
+        self.tree.rest(drop_spare, !self.commit.memo.is_empty());
         let now_s = self.now_clock();
         self.commit.trim_unused(now_s);
         self.text.trim_unused();
@@ -303,6 +307,7 @@ impl RuntimeCore {
     /// overlay rests (`window::rest`). Callers resting an unseen/hidden surface call
     /// [`Self::drop_images`] first so retained `Pixels` references and CPU image atlas pages go too.
     pub(crate) fn rest(&mut self) {
+        self.host.companion.note_rest_commits(self.commit.commits);
         self.prune_path_ids();
         self.tree.rest(true, !self.commit.memo.is_empty());
         self.commit.rest();

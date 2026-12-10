@@ -643,3 +643,51 @@ module.exports = {
         logged.borrow()
     );
 }
+
+#[test]
+fn ui_each_single_vec_preserves_order_and_memoization() {
+    let src = r#"
+const ui = require("@rune/ui");
+let builds = 0;
+let items = [];
+for (let i = 0; i < 32; i += 1) {
+    items.push({ id: "k" + i, ver: 1, label: "item-" + i });
+}
+module.exports = {
+    render() {
+        return ui.col({ key: "list", w: 200, h: 400 }, ui.each(items, "id", "ver", (item) => {
+            builds += 1;
+            return ui.box({ key: "inner-" + item.id, w: 200, h: 12 }, [ui.text(item.label)]);
+        }));
+    },
+    bumpOne(idx) {
+        items[idx].ver += 1;
+        items[idx].label = "updated-" + idx;
+    },
+    builds() {
+        return builds;
+    },
+};
+"#;
+    let script = Script::new("each_single_vec", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 400.0),
+        RuneEnv::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(eval_state(&rt.state, "builds").as_i64(), Some(32));
+    assert!(rt.find("inner-k0").is_some());
+    assert!(rt.find("inner-k31").is_some());
+
+    // Bumping one item's version rebuilds only that item while reusing the other 31 memos.
+    rt.state
+        .call("bumpOne", [Data::from(7_i64)])
+        .expect("bumpOne");
+    rt.invalidate();
+    rt.frame(0.016);
+    assert_eq!(eval_state(&rt.state, "builds").as_i64(), Some(33));
+    assert!(rt.find("inner-k7").is_some());
+}

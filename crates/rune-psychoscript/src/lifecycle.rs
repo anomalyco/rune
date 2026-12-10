@@ -11,7 +11,7 @@ use rustc_hash::FxHashSet;
 
 use crate::bridge::Val;
 use crate::options::{LogLevel, LogLine, Reload};
-use crate::script::Inner;
+use crate::script::{Inner, Script};
 use crate::sources::Compiled;
 use crate::task;
 use crate::ui::host::HostNode;
@@ -19,6 +19,16 @@ use crate::ui::{ColorCache, Templates};
 use crate::vm::{Base, Setup, Vm, export_fn_in_ctx};
 use crate::workers::Shared;
 use crate::{Data, ErrorKind, ScriptError};
+
+impl Script {
+    /// Earliest scheduled JS timer or deferred-task deadline on this script's frame clock
+    /// (in seconds), or `None` when no timer or deferred task is pending.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<f64> {
+        let due = self.inner.deadline.get();
+        due.is_finite().then_some(due)
+    }
+}
 
 impl Inner {
     /// Swaps in a freshly compiled, unshared bundle and immediately releases any unused `.psbc`
@@ -346,6 +356,12 @@ impl Inner {
                 if let Ok(colors) = vm.colors.try_borrow() {
                     bytes = bytes.saturating_add(colors.retained_bytes());
                 }
+            }
+            if let Ok(env_slot) = vm.env_cache.try_borrow()
+                && let Some(env) = env_slot.as_ref()
+                && seen_shared.insert(Rc::as_ptr(env) as usize)
+            {
+                bytes = bytes.saturating_add(RC_HEADER + std::mem::size_of::<crate::ui::Env>());
             }
             if let Ok(session) = vm.session.try_borrow() {
                 bytes = bytes.saturating_add(session.host_retained_bytes(seen_shared));

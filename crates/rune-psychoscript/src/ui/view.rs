@@ -122,7 +122,9 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
     let ver_field = ctx.as_str(ver_by);
     let each_prefix = format!("{prefix}{surface}:each:{each_seq}:");
     let mut id_buf = String::with_capacity(each_prefix.len() + 32);
-    let mut handles: Vec<u64> = Vec::with_capacity(len.min(1024));
+    // Store raw 52-bit arena handles as `Val::Num` during the JS callback loop so no unrooted
+    // wrapper objects exist while user JS can trigger GC, then wrap each slot in place below.
+    let mut out: Vec<Val> = Vec::with_capacity(len.min(1024));
     let mut total_budget = MAX_LIST_VERSION_ITEMS;
 
     for i in 0..len {
@@ -160,9 +162,12 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         let handle = top(|f| f.put(el))
             .ok_or_else(|| ctx.error("ui.each can only be called while rendering"))?
             .map_err(|m| ctx.error(&m))?;
-        handles.push(handle);
+        out.push(Val::num(handle as f64));
     }
-    let out: Vec<Val> = handles.into_iter().map(|h| wrap_handle(ctx, h)).collect();
+    for slot in &mut out {
+        let handle = slot.as_f64().unwrap_or(0.0) as u64;
+        *slot = wrap_handle(ctx, handle);
+    }
     Ok(ctx.new_array_from(&out))
 }
 

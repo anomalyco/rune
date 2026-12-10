@@ -550,11 +550,11 @@ impl Inner {
         is_row: bool,
         call: impl FnOnce(&mut HostCtx<'_>, Val) -> Result<Val, ScriptError>,
     ) -> Result<Option<El>, ScriptError> {
-        let env = self.env(vm, surface, dark, reduced_motion, event_tag);
         let Some(view_handle) = vm.view else {
             return Err(ui_disabled());
         };
-        let built = with_frame(attach::<S>(), env.clone(), || {
+        let env = self.env(vm, surface, dark, reduced_motion, event_tag);
+        let built = with_frame(attach::<S>(), Rc::clone(&env), || {
             self.timed(vm, |vm, session| -> Result<Option<El>, ScriptError> {
                 session
                     .with_ctx(|ctx| -> Result<Option<El>, ScriptError> {
@@ -573,6 +573,13 @@ impl Inner {
                     .map_err(ScriptError::from)?
             })
         });
+        let memo_failed = env.memo_failed.get();
+        if Rc::strong_count(&env) == 1
+            && let Ok(mut slot) = vm.env_cache.try_borrow_mut()
+            && slot.is_none()
+        {
+            *slot = Some(env);
+        }
         let mut m = self.metrics.get();
         if is_row {
             m.rows += 1;
@@ -581,7 +588,7 @@ impl Inner {
         }
         self.metrics.set(m);
         self.note_schedule(vm);
-        if env.memo_failed.get() {
+        if memo_failed {
             self.bump_salt();
         }
         built.inspect_err(|err| {
@@ -679,6 +686,47 @@ impl Inner {
         reduced_motion: bool,
         event_tag: Option<u64>,
     ) -> Rc<Env> {
+        let cached = vm
+            .env_cache
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(mut cached) = cached
+            && let Some(env) = Rc::get_mut(&mut cached)
+        {
+            env.render = crate::ui::next_render();
+            env.salt = self.salt.get();
+            env.version = self.version.get();
+            env.dark = dark;
+            env.reduced_motion = reduced_motion;
+            env.event_tag = event_tag;
+            env.memo_failed.set(false);
+            {
+                let palette_ref = self.palette.borrow();
+                let palette: &crate::ui::Palette = &palette_ref;
+                if !Rc::ptr_eq(&env.palette, palette) {
+                    env.palette = Rc::clone(palette);
+                }
+            }
+            {
+                let shadows_ref = self.shadows.borrow();
+                let shadows: Option<&crate::options::Shadows> = shadows_ref.as_ref();
+                let same_shadows = match (env.shadows.as_ref(), shadows) {
+                    (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same_shadows {
+                    env.shadows = shadows.cloned();
+                }
+            }
+            env.surface = surface;
+            env.list_seq.set(0);
+            env.each_seq.set(0);
+            env.text_color.set(None);
+            *env.recording.get_mut() = None;
+            return cached;
+        }
         Rc::new(Env {
             script: self.weak.clone(),
             vm: vm.id,

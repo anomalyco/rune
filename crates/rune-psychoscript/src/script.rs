@@ -54,7 +54,7 @@ pub(crate) struct Inner {
     pub(crate) reduced_motion: Cell<bool>,
     pub(crate) force_reduced_motion: Cell<bool>,
     pub(crate) clock: Cell<f64>,
-    deadline: Cell<f64>,
+    pub(crate) deadline: Cell<f64>,
     pub(crate) metrics: Cell<Metrics>,
     pub(crate) log: RefCell<VecDeque<LogLine>>,
     pub(crate) warned: Rc<RefCell<FxHashSet<String>>>,
@@ -619,12 +619,12 @@ impl Inner {
         }) else {
             return;
         };
+        self.deadline.set(if defers {
+            self.clock.get()
+        } else {
+            deadline.unwrap_or(f64::INFINITY)
+        });
         if changed || defers {
-            self.deadline.set(if defers {
-                self.clock.get()
-            } else {
-                deadline.unwrap_or(f64::INFINITY)
-            });
             self.shared.mark();
             self.shared.wake();
         }
