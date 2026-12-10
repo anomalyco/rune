@@ -59,8 +59,8 @@ impl PaintedDeco {
     }
 
     #[doc(hidden)]
-    pub fn with_pattern(deco: Deco, pattern: DecoPattern) -> Self {
-        Self { deco, ring: None, corners: None, pattern: Some(pattern), byte: 0 }
+    pub fn with_pattern(deco: Deco, pattern: DecoPattern, byte: u32) -> Self {
+        Self { deco, ring: None, corners: None, pattern: Some(pattern), byte }
     }
 }
 
@@ -201,7 +201,8 @@ impl TextSystem {
                     let y = (origin[1] + run_base + 2.0 * scale).round();
                     let end = *line_end.get_or_insert_with(|| super::underline::line_end(&line));
                     let (l, r) = super::underline::underline_edges_with_end(end, origin[0], gr.offset(), gr.offset() + w);
-                    out.push(D::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, 0));
+                    let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
+                    out.push(D::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, byte));
                 }
             }
         }
@@ -366,9 +367,10 @@ impl TextSystem {
                 let (base, (off, h, gap)) = best.unwrap_or((m.baseline, fallback));
                 let x0 = origin[0] + bb.x0 as f32;
                 let y = (origin[1] + base - off).round();
-                out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, 0));
+                let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
+                out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte));
                 if gap > 0.0 {
-                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, 0));
+                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte));
                 }
             }
         }

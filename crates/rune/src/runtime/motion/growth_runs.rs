@@ -75,7 +75,7 @@ impl GrowthRun {
     fn step(&mut self, steps: crate::growth::Substeps, spring: rune_motion::Spring, edge: &crate::growth::StreamEdge, grows: &mut HashMap<NodeId, GrowTrack>) -> f32 {
         let GrowthRun::Formed { rows, extents, track, .. } = self else { return 0.0 };
         for dt in steps {
-            track.step_by(dt, spring, edge, false);
+            track.step_by(dt, spring, edge, false, false);
         }
         let (mut left, mut grown) = (track.h, 0.0);
         for (id, &extent) in rows.iter().zip(&*extents) {
@@ -133,8 +133,20 @@ impl tracks::MotionState {
         spec: crate::el::GrowthSpec,
     ) -> (Vec<(NodeId, bool)>, f32) {
         let (mut rows, mut grown) = (Vec::new(), 0.0);
+        let order = &stack.order;
+        let closing = &stack.closing;
         stack.runs.retain_mut(|run| {
             rows.extend(run.rows().iter().map(|&id| (id, grows.get(&id).is_some_and(|g| g.h <= 1e-4))));
+            let waiting_on_paced = matches!(run, GrowthRun::Formed { rows: r, track, .. }
+                if track.h <= 1e-4 && track.target > 0.0 && r.first().is_some_and(|&first| {
+                    order.iter().take_while(|&&id| id != first).any(|id| {
+                        !closing.contains_key(id)
+                            && grows.get(id).is_some_and(|g| !g.streaming && g.paced() && g.h + 1.0 < g.target)
+                    })
+                }));
+            if waiting_on_paced {
+                return true;
+            }
             grown += run.step(steps, spec.spring, &spec.edge, grows);
             run.moving()
         });

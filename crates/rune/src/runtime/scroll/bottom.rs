@@ -117,7 +117,7 @@ impl Slack {
             // (`target > h`), which would otherwise grow one and keep `moving()` true after it lands.
             let edge = crate::StreamEdge { mask_max: 0.0, floor: 0.0, ..spec.edge };
             for step in crate::growth::substeps(dt) {
-                self.track.step_by(step, spec.spring, &edge, false);
+                self.track.step_by(step, spec.spring, &edge, false, false);
             }
             self.phase = if self.track.moving() { SlackPhase::Closing } else {
                 self.track = GrowTrack::default();

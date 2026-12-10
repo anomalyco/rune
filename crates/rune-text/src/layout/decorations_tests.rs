@@ -329,7 +329,8 @@ fn reference_decorations_with_rings(
                 let y = (origin[1] + m.baseline + 2.0 * scale).round();
                 let end = *line_end.get_or_insert_with(|| super::super::underline::line_end(&line));
                 let (l, r) = super::super::underline::underline_edges_with_end(end, origin[0], gr.offset(), gr.offset() + w);
-                out.push(PaintedDeco::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, 0));
+                let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
+                out.push(PaintedDeco::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, byte));
             }
         }
     }
@@ -387,7 +388,8 @@ fn reference_strike_decorations(
             }
             let x0 = origin[0] + bb.x0 as f32;
             let y = (origin[1] + m.baseline - strike_off).round();
-            out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, 0));
+            let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
+            out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte));
         }
     }
 }

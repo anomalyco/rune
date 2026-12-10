@@ -370,3 +370,197 @@ fn underlined_words_in_a_row_meet_without_gaps() {
         assert_eq!(w[0].1, w[1].0, "each line meets the next: {lines:?}");
     }
 }
+
+/// Ringless inline code pill backgrounds (`Span::bg` with `ring: None`) fade in locked sync
+/// with their glyphs under `El::reveal` instead of painting at full opacity on frame 0 before
+/// the words inside them fade in.
+#[test]
+fn ringless_inline_code_pill_fades_with_streaming_word_reveal() {
+    use crate::el::{col, rich};
+    use crate::render::KIND_RECT;
+    use crate::{Color, Cx, El, Env, Runtime};
+
+    const PILL: Color = Color { r: 0.25, g: 0.25, b: 0.28, a: 1.0 };
+    fn view(src: &String, _: &mut Cx<String>) -> El {
+        let mut spans = Vec::new();
+        if let Some(i) = src.find("invalid duration") {
+            spans.push(Span::new(i, i + "invalid duration".len()).mono().bg(PILL, 4.0));
+        }
+        col().w(360.0).child(rich(src.clone(), spans).wrap().w_full().reveal(0.20))
+    }
+
+    let mut rt = Runtime::new("prefix words ".to_owned(), view, (360.0, 120.0), Env::new(true, 2.0));
+    rt.set_srgb_blend(false);
+    rt.frame(0.0);
+    for _ in 0..30 {
+        rt.frame(1.0 / 120.0);
+    }
+
+    // Append multi-word inline code span; at dt = 0 the newly queued words start at alpha == 0.
+    rt.update(|s, _| s.push_str("fell into the invalid duration throw"));
+    rt.frame(0.0);
+    let pill_alpha_t0 = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_RECT && i.radii[0] > 0.0)
+        .map_or(0.0, |i| i.fill[3]);
+    assert!(
+        pill_alpha_t0 < 0.05,
+        "ringless inline code pill must start near 0 alpha before its words fade in, got {pill_alpha_t0}"
+    );
+
+    // Mid-fade: pill alpha is strictly between 0 and 1.
+    for _ in 0..10 {
+        rt.frame(1.0 / 120.0);
+    }
+    let pill_alpha_mid = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_RECT && i.radii[0] > 0.0)
+        .expect("pill rect mounted mid-fade")
+        .fill[3];
+    assert!(
+        pill_alpha_mid > pill_alpha_t0 && pill_alpha_mid < 0.98,
+        "ringless inline code pill must ramp smoothly during word_fade, got {pill_alpha_mid}"
+    );
+
+    // Settled: reaches full alpha 1.0.
+    for _ in 0..40 {
+        rt.frame(1.0 / 120.0);
+    }
+    let pill_alpha_end = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_RECT && i.radii[0] > 0.0)
+        .expect("pill rect present at rest")
+        .fill[3];
+    assert!((pill_alpha_end - 1.0).abs() < 1e-3, "settled pill must reach 1.0 alpha, got {pill_alpha_end}");
+}
+
+/// Multi-paragraph (`El::by_line`, `TextFlow::Paragraphs`) streaming reveal remaps `PillIcon.start`
+/// to full-content byte offsets so paragraph 2+ pill icons fade with their own words instead of
+/// reading paragraph 1's settled byte offset, and wrapped multi-line link hover decorations clamp
+/// `byte` per visual line.
+#[test]
+fn multi_paragraph_reveal_remaps_pill_icon_start_and_wrapped_link_decos() {
+    use crate::el::{PillStyle, col, text};
+    use crate::render::{KIND_GLYPH, KIND_RECT};
+    use crate::text::{Icon, Link, LinkPaint};
+    use crate::{Color, Cx, El, Env, Runtime};
+
+    static CHECK_ICON: Icon = Icon {
+        name: "para-pill-check",
+        view: 16.0,
+        body: r#"<path d="M3 8l3 3 7-7" stroke="currentColor" stroke-width="2" fill="none"/>"#,
+    };
+    const ICON_FG: Color = Color { r: 0.12, g: 0.88, b: 0.52, a: 1.0 };
+    const CHIP_BG: Color = Color { r: 0.22, g: 0.24, b: 0.30, a: 1.0 };
+
+    fn para_view(src: &String, _: &mut Cx<String>) -> El {
+        let mut t = text(src.clone()).w_full().wrap().by_line().reveal(0.24);
+        for tag in ["@foo", "@bar"] {
+            if let Some(i) = src.find(tag) {
+                t = t.pill(i..i + tag.len(), PillStyle::new().icon(&CHECK_ICON).bg(CHIP_BG).fg(ICON_FG));
+            }
+        }
+        col().w(320.0).child(t)
+    }
+
+    // Both paragraphs put the pill at piece-local byte offset 7 ("Para 1 @foo" / "Para 2 @bar").
+    let mut rt = Runtime::new("Para 1 @foo\n".to_owned(), para_view, (320.0, 140.0), Env::new(true, 2.0));
+    rt.set_srgb_blend(false);
+    rt.frame(0.0);
+    for _ in 0..40 {
+        rt.frame(1.0 / 120.0);
+    }
+
+    // Find the unique atlas UV slot of `CHECK_ICON` from paragraph 1's settled square icon quad.
+    let icon_uv = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_GLYPH && i.rect[2] == i.rect[3] && i.rect[2] >= 16.0)
+        .map(|i| (i.uv[0], i.uv[1], i.params[2]))
+        .expect("paragraph 1 pill icon mounted");
+    let icon_alphas = |rt: &Runtime<String>| -> Vec<f32> {
+        let mut icons: Vec<(f32, f32)> = rt
+            .instances
+            .iter()
+            .filter(|i| {
+                i.params[1] == KIND_GLYPH
+                    && (i.uv[0] - icon_uv.0).abs() <= 1.5
+                    && (i.uv[1] - icon_uv.1).abs() <= 1.5
+                    && i.params[2] == icon_uv.2
+            })
+            .map(|i| (i.rect[1], i.fill[3]))
+            .collect();
+        icons.sort_by(|a, b| a.0.total_cmp(&b.0));
+        icons.into_iter().map(|(_, a)| a).collect()
+    };
+    let settled_p1 = icon_alphas(&rt);
+    assert_eq!(settled_p1.len(), 1);
+    assert!((settled_p1[0] - 1.0).abs() < 1e-3);
+
+    // Append paragraph 2 with @bar at identical piece-local start=7 (full-content start=19).
+    rt.update(|s, _| s.push_str("Para 2 @bar"));
+    rt.frame(0.0);
+    let t0 = icon_alphas(&rt);
+    assert_eq!(t0.len(), 2, "both paragraph pill icons emit quads: {t0:?}");
+    assert!((t0[0] - 1.0).abs() < 1e-3, "paragraph 1 icon stays at 1.0, got {}", t0[0]);
+    assert!(t0[1] < 0.05, "paragraph 2 icon must start near 0.0 (not read para 1 byte 7), got {}", t0[1]);
+
+    for _ in 0..10 {
+        rt.frame(1.0 / 120.0);
+    }
+    let mid = icon_alphas(&rt);
+    assert!(mid[1] > 0.08 && mid[1] < 0.98, "paragraph 2 icon must ramp smoothly mid-reveal, got {}", mid[1]);
+
+    for _ in 0..50 {
+        rt.frame(1.0 / 120.0);
+    }
+    let end = icon_alphas(&rt);
+    assert!((end[0] - 1.0).abs() < 1e-3 && (end[1] - 1.0).abs() < 1e-3, "both settle to 1.0: {end:?}");
+
+    // Wrapped multi-line hovered link clamps hover underline/background byte to each visual line.
+    const HOVER_UL: Color = Color { r: 0.95, g: 0.35, b: 0.25, a: 1.0 };
+    const HOVER_BG: Color = Color { r: 0.20, g: 0.50, b: 0.90, a: 1.0 };
+    fn link_view(src: &String, _: &mut Cx<String>) -> El {
+        let mut t = text(src.clone()).key("lnk").w(150.0).wrap().selectable(true).reveal(0.30);
+        if let Some(i) = src.find("alpha") {
+            let paint = LinkPaint { color: None, bg: Some(HOVER_BG), underline: Some(HOVER_UL), ring: None };
+            t = t.link(Link::new(i..src.len(), "wrapped").hover(paint)).on_link(|_: &mut String, _, _| {});
+        }
+        col().w(180.0).child(t)
+    }
+
+    let mut lrt = Runtime::new("Lead: ".to_owned(), link_view, (180.0, 140.0), Env::new(true, 1.0));
+    lrt.set_srgb_blend(false);
+    lrt.frame(0.0);
+    for _ in 0..30 {
+        lrt.frame(1.0 / 120.0);
+    }
+    lrt.update(|s, _| s.push_str("alpha bravo charlie delta echo foxtrot golf"));
+    lrt.frame(0.0);
+    let (lx, ly) = lrt.find("wrapped").expect("wrapped link mounted");
+    lrt.pointer_move(lx, ly);
+    // Step far enough into the staggered word-reveal chain that line 1's words are fading in
+    // while line 2's trailing word is still queued behind them.
+    let mut saw_line1_ahead = false;
+    for _ in 0..45 {
+        lrt.frame(1.0 / 120.0);
+        let mut uls: Vec<(f32, f32)> = lrt
+            .instances
+            .iter()
+            .filter(|i| i.params[1] == KIND_RECT && i.radii[0] == 0.0 && i.rect[3] <= 2.0)
+            .map(|i| (i.rect[1], i.fill[3]))
+            .collect();
+        uls.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if uls.len() >= 2 && uls[0].1 > uls.last().unwrap().1 + 0.15 {
+            saw_line1_ahead = true;
+            break;
+        }
+    }
+    assert!(
+        saw_line1_ahead,
+        "wrapped hovered link line 1 underline must fade with line 1's end byte ahead of line 2's end byte"
+    );
+}

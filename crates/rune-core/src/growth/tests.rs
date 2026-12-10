@@ -462,7 +462,7 @@ fn has_lift_and_ride_to_landing_keep_screen_step_under_one_point() {
     while tall.moving() && frames < 120 {
         let was_staged = tall.staged();
         for dt in substeps(1.0 / 120.0) {
-            tall.step_by(dt, GROWTH, &edge, false);
+            tall.step_by(dt, GROWTH, &edge, false, false);
         }
         let shift = tall.h + tall.lift();
         let step = shift - prev_screen_shift;
@@ -487,4 +487,212 @@ fn has_lift_and_ride_to_landing_keep_screen_step_under_one_point() {
         "expected ~6,864 pt handed off to restore, got {}",
         tall.restore
     );
+}
+
+#[test]
+fn stream_edge_trail_and_accel_keep_continuous_feather_and_smooth_landing() {
+    let custom = StreamEdge {
+        mask_max: 24.0,
+        shrink: 240.0,
+        line_lag: false,
+        trail: 18.0,
+        accel: 1100.0,
+        ..edge::FEATHER
+    };
+    let mut t = GrowTrack::settled(48.0);
+    t.set_kind(true, false, None);
+    let mut prev_v = 0.0_f32;
+    let mut max_dv = 0.0_f32;
+    let mut masks = Vec::new();
+    let mut stalls = 0usize;
+    // Simulate 8 wrapped lines arriving on bursty 120 ms intervals at 120 Hz on the actual last row
+    // (`carrying_tail = false`, `superseded = false`).
+    for wrap in 1..=8 {
+        t.retarget(48.0 + wrap as f32 * 22.4);
+        for f in 0..14 {
+            let h0 = t.h;
+            for dt in substeps(1.0 / 120.0) {
+                t.step_by(dt, GROWTH, &custom, false, false);
+            }
+            let v = (t.h - h0) * 120.0;
+            if wrap >= 2 && v < 1.0 {
+                stalls += 1;
+            }
+            if t.h - 48.0 >= 24.0 {
+                masks.push(t.mask);
+            }
+            if wrap > 1 || f > 0 {
+                max_dv = max_dv.max((v - prev_v).abs());
+            }
+            prev_v = v;
+        }
+    }
+    assert_eq!(stalls, 0, "continuous cushion must prevent inter-batch velocity stalls");
+    let min_mid_mask = masks.iter().copied().fold(f32::INFINITY, f32::min);
+    assert!(min_mid_mask >= 14.0, "bottom feather must stay deep mid-stream: min={min_mid_mask}");
+
+    // Flip streaming off: compare last-row landing (`carrying_tail = false, superseded = false`)
+    // against superseded handoff (`carrying_tail = true, superseded = true`).
+    t.set_kind(false, false, None);
+    let mut sup = t;
+    let v_at_end = prev_v;
+    let mut max_land_v = 0.0_f32;
+    let mut max_land_dv = 0.0_f32;
+    let mut land_frames = 0usize;
+    for _ in 0..120 {
+        if !t.moving() {
+            break;
+        }
+        let h0 = t.h;
+        for dt in substeps(1.0 / 120.0) {
+            t.step_by(dt, GROWTH, &custom, false, false);
+        }
+        assert!(!t.superseded(), "last row without waiting successor must keep superseded == false");
+        let v = (t.h - h0) * 120.0;
+        max_land_v = max_land_v.max(v);
+        max_land_dv = max_land_dv.max((v - prev_v).abs());
+        prev_v = v;
+        land_frames += 1;
+    }
+    assert!(!t.moving() && (t.h - t.target).abs() < 1e-3 && t.mask == 0.0);
+    assert!(
+        max_land_v <= v_at_end + 12.0,
+        "last-row landing must not kick velocity above streaming speed ({v_at_end} -> {max_land_v})"
+    );
+    assert!(max_land_dv < 24.0, "landing deceleration must stay C^2 smooth (max |Δv| = {max_land_dv})");
+
+    let mut sup_frames = 0usize;
+    for _ in 0..120 {
+        if !sup.moving() {
+            break;
+        }
+        for dt in substeps(1.0 / 120.0) {
+            sup.step_by(dt, GROWTH, &custom, true, true);
+        }
+        if sup.moving() {
+            assert!(sup.superseded(), "superseded row must report superseded() == true while climbing");
+        }
+        sup_frames += 1;
+    }
+    assert!(!sup.moving() && !sup.superseded() && (sup.h - sup.target).abs() < 1e-3);
+    assert!(sup_frames < land_frames, "superseded row must hand off faster ({sup_frames} vs {land_frames})");
+}
+
+#[test]
+fn on_screen_ride_to_settles_cleanly_without_stalling_staged() {
+    for with_fold in [false, true] {
+        let mut g = GrowTrack::settled(54.0);
+        if with_fold {
+            g.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, f32::INFINITY)));
+        }
+        g.retarget(201.0);
+        g.ride_up_within(201.0, 320.0, 100.0);
+        assert!(g.staged());
+        let mut frames = 0usize;
+        while g.moving() && frames < 240 {
+            for dt in substeps(1.0 / 120.0) {
+                g.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+            }
+            frames += 1;
+        }
+        assert!(!g.moving(), "with_fold={with_fold}: RideTo must finish within 2 s");
+        assert!(!g.staged(), "with_fold={with_fold}: settled RideTo must clear stage");
+        assert!((g.h - 201.0).abs() <= 1e-4, "with_fold={with_fold}: expected h=201.0, got {}", g.h);
+        assert_eq!(g.v, 0.0, "with_fold={with_fold}: settled RideTo must zero velocity");
+        assert_eq!(g.lift(), 0.0, "with_fold={with_fold}: settled RideTo must clear lift");
+    }
+}
+
+#[test]
+fn short_one_line_streaming_pause_reveals_promptly_without_stalling() {
+    let full_line = StreamEdge {
+        mask_max: 24.0,
+        shrink: 240.0,
+        line_lag: false,
+        trail: 18.0,
+        accel: 1100.0,
+        ..edge::FEATHER
+    };
+    for edge in [edge::FEATHER, full_line] {
+        for target in [18.0_f32, 19.0, 20.0] {
+            let mut t = GrowTrack::settled(0.0);
+            t.set_kind(true, false, None);
+            t.retarget(target);
+            let mut h_300ms = 0.0_f32;
+            let mut settled_at_ms = None;
+            for frame in 1..=120 {
+                for dt in substeps(1.0 / 120.0) {
+                    t.step_by(dt, GROWTH, &edge, false, false);
+                }
+                assert!(t.h <= target + 1e-4, "{}: overshoot {} > {target}", edge.name, t.h);
+                if frame == 36 {
+                    h_300ms = t.h;
+                }
+                if settled_at_ms.is_none() && !t.moving() {
+                    settled_at_ms = Some((frame as f32 * 1000.0 / 120.0).round() as u32);
+                }
+            }
+            assert!(
+                h_300ms >= target * 0.90,
+                "edge={} target={target}: 1-line block stalled at {h_300ms:.2}/{target} after 300 ms",
+                edge.name
+            );
+            let ms = settled_at_ms.expect("1-line paused block must settle well within 1.0 s");
+            assert!(
+                ms <= 550,
+                "edge={} target={target}: 1-line block took {ms} ms to settle during pause",
+                edge.name
+            );
+            assert_eq!(t.h, target);
+            assert_eq!(t.mask, 0.0);
+        }
+    }
+}
+
+/// The climb's steady speed with the row held `rem` points short of its target on a steady
+/// `rate` pt/s arrival pace, stepped at 120 Hz: how the pacer would move if that distance held.
+fn climb_speed_at(rem: f32, rate: f32) -> f32 {
+    let mut t = GrowTrack::settled(0.0);
+    t.set_kind(true, false, None);
+    t.target = 1000.0;
+    for _ in 0..120 {
+        for dt in substeps(1.0 / 120.0) {
+            // One steady pace and one steady remaining distance: the pacer's speed is a function
+            // of `rem` at a fixed `rate`, so sweeping `rem` at 120 Hz sweeps that function.
+            t.rate = rate;
+            t.raw_rate = rate;
+            t.h = 1000.0 - rem;
+            t.climb(dt, &edge::FEATHER, false);
+        }
+    }
+    t.v
+}
+
+#[test]
+fn a_steady_climb_passes_the_cushion_edge_without_chattering() {
+    // A steady 45-100 pt/s climb spends its last cushion's worth of distance below `rem == c_eff`.
+    // The speed there must rise monotonically and without a step. A creep slope clamped between
+    // `creep_floor` and `creep_ceil` fell from the arrival rate to ~11-29 pt/s in a single frame at
+    // the edge (a 22-63 pt/s cliff at 90 pt/s), and the controller answered that discontinuity
+    // with a ~10 Hz sliding-mode limit cycle. Swept finely at 120 Hz, the speed never reverses
+    // (no acceleration flips) and never jumps across the edge.
+    for rate in [45.0f32, 60.0, 90.0, 100.0] {
+        let step = 0.1;
+        let mut rem = step;
+        let mut prev = climb_speed_at(rem, rate);
+        while rem < 40.0 {
+            rem += step;
+            let v = climb_speed_at(rem, rate);
+            assert!(
+                v >= prev - 0.3,
+                "{rate} pt/s: climb speed reverses at rem={rem:.1}: {prev:.1} -> {v:.1} pt/s"
+            );
+            assert!(
+                v - prev < 3.0,
+                "{rate} pt/s: climb speed jumps at rem={rem:.1}: {prev:.1} -> {v:.1} pt/s"
+            );
+            prev = v;
+        }
+        assert!(prev > rate, "{rate} pt/s: the climb still climbs at rem=40 pt: {prev:.1} pt/s");
+    }
 }

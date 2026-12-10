@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::text::{Icon, Span, TextHighlight};
 use crate::{
-    Color, Cx, El, Env, FrameSnapshot, PaintCommand, Pixels, Runtime, ScrollSpec, Shape, TextEdit,
-    TextStyle, Transition, col, el, icon, rich, row, text, text_input,
+    Color, Cx, El, Env, FrameSnapshot, InlineIcon, PaintCommand, PillStyle, Pixels, Runtime,
+    ScrollSpec, Shape, TextEdit, TextStyle, Transition, col, el, icon, rich, row, text, text_input,
 };
 
 static TEST_ICON: Icon = Icon {
@@ -654,4 +654,117 @@ fn sticky_header_and_exiting_element_order_and_animating_flag() {
     let mid_gpu = rt_gpu.frame(1.0 / 60.0);
     assert_eq!(mid.animating, mid_gpu);
     assert_balanced(&mid.snapshot);
+}
+
+#[test]
+fn snapshot_reveal_fades_multi_paragraph_pill_bare_and_color_icons() {
+    const CHIP: Color = Color { r: 0.20, g: 0.22, b: 0.26, a: 1.0 };
+    const FG: Color = Color { r: 0.30, g: 0.90, b: 0.55, a: 1.0 };
+
+    fn view(src: &String, _: &mut Cx<String>) -> El {
+        let mut t = text(src.clone()).w(360.0).wrap().by_line().reveal(0.24);
+        for tag in ["@p1", "@p2"] {
+            if let Some(i) = src.find(tag) {
+                t = t.pill(i..i + tag.len(), PillStyle::new().icon(&TEST_ICON).bg(CHIP).fg(FG));
+            }
+        }
+        if let Some(i) = src.find("@col") {
+            t = t.pill(i..i + 4, PillStyle::new().icon(&COLOR_ICON).bg(CHIP).fg(FG));
+        }
+        if let Some(i) = src.find("baremono") {
+            t = t.inline_icon(i, InlineIcon::glyph(&TEST_ICON).color(FG).size(14.0));
+        }
+        if let Some(i) = src.find("barecol") {
+            t = t.inline_icon(i, InlineIcon::glyph(&COLOR_ICON).size(14.0));
+        }
+        col().w(360.0).child(t)
+    }
+
+    // Extract `(icon_name, effective_alpha, used_opacity_group)` for each emitted `PaintCommand::Icon`.
+    fn inspect_icons(snap: &FrameSnapshot) -> Vec<(String, f32, bool)> {
+        let mut group_stack: Vec<f32> = Vec::new();
+        let mut kind_stack: Vec<bool> = Vec::new();
+        let mut out = Vec::new();
+        for cmd in &snap.commands {
+            match cmd {
+                PaintCommand::PushOpacityGroup(a) => {
+                    group_stack.push(*a);
+                    kind_stack.push(true);
+                }
+                PaintCommand::PushTransform(_) | PaintCommand::PushClip(_) => {
+                    kind_stack.push(false);
+                }
+                PaintCommand::Pop => {
+                    if kind_stack.pop() == Some(true) {
+                        group_stack.pop();
+                    }
+                }
+                PaintCommand::Icon { name, tint, .. } => {
+                    let group_a: f32 = group_stack.iter().copied().product();
+                    let used_group = !group_stack.is_empty();
+                    let a = tint.map_or(group_a, |c| c.a * group_a);
+                    out.push((name.to_string(), a, used_group));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    // Paragraph 1 ("Lead @p1\n") puts `@p1` at piece-local byte 5; settle it completely.
+    let mut rt = Runtime::new("Lead @p1\n".to_owned(), view, (360.0, 160.0), Env::new(true, 2.0));
+    let _ = rt.frame_snapshot(0.0);
+    for _ in 0..40 {
+        let _ = rt.frame_snapshot(1.0 / 120.0);
+    }
+
+    // Paragraph 2 ("Next @p2 @col baremono barecol") also puts `@p2` at piece-local byte 5!
+    rt.update(|s, _| s.push_str("Next @p2 @col baremono barecol"));
+    let t0 = rt.frame_snapshot(0.0);
+    assert_balanced(&t0.snapshot);
+    let icons_t0 = inspect_icons(&t0.snapshot);
+    assert_eq!(
+        icons_t0.len(),
+        1,
+        "at dt=0 only settled paragraph 1 icon may emit (unrevealed para 2 pill/bare/color icons must stay <= 0.0005): {icons_t0:?}"
+    );
+    assert!((icons_t0[0].1 - 1.0).abs() < 1e-3);
+
+    // Advance until all 4 paragraph-2 icons have entered their mid-fade ramp.
+    let mut saw_all_mid = false;
+    for _ in 0..40 {
+        let mid = rt.frame_snapshot(1.0 / 120.0);
+        assert_balanced(&mid.snapshot);
+        let icons = inspect_icons(&mid.snapshot);
+        if icons.len() == 5 {
+            let p2 = &icons[1..];
+            let all_ramping = p2.iter().all(|(_, a, _)| *a > 0.02 && *a < 0.98);
+            let color_wrapped = p2
+                .iter()
+                .filter(|(n, _, _)| n == "test-badge")
+                .all(|(_, _, used_group)| *used_group);
+            let mono_tinted = p2
+                .iter()
+                .filter(|(n, _, _)| n == "test-check")
+                .all(|(_, _, used_group)| !*used_group);
+            if all_ramping && color_wrapped && mono_tinted {
+                saw_all_mid = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_all_mid, "all 4 paragraph-2 pill/bare mono & color icons must fade smoothly in snapshots");
+
+    // Settle completely: all 5 icons at alpha 1.0 with zero PushOpacityGroup wrappers needed at rest.
+    for _ in 0..80 {
+        let _ = rt.frame_snapshot(1.0 / 120.0);
+    }
+    let settled = rt.frame_snapshot(0.0);
+    assert_balanced(&settled.snapshot);
+    let icons_end = inspect_icons(&settled.snapshot);
+    assert_eq!(icons_end.len(), 5, "{icons_end:?}");
+    for (name, a, used_group) in &icons_end {
+        assert!((*a - 1.0).abs() < 1e-3, "{name} expected alpha 1.0, got {a}");
+        assert!(!*used_group, "{name} at full opacity must not wrap in PushOpacityGroup");
+    }
 }
