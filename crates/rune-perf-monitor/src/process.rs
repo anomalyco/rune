@@ -22,9 +22,13 @@ pub struct MemorySample {
 impl MemorySample {
     /// Reads OS memory counters and counted live heap bytes synchronously.
     ///
-    /// Blocking I/O on Linux (`/proc/self/status`) and allocates FD lists on macOS: invoke from
-    /// a background worker thread, never on the UI thread hot path. Performs no OS calls on
-    /// `wasm32`.
+    /// Performs blocking I/O on Linux (`/proc/self/status`): invoke from a background worker
+    /// thread, never on the UI thread hot path. Uses [`procwatch::memory_usage`] so macOS skips
+    /// `PROC_PIDLISTFDS` FD enumeration/allocation and Windows/Linux skip CPU-time syscalls;
+    /// consequently `usage.fds` and `usage.cpu_time` (and projected `MemoryPoint.fds` /
+    /// `MemoryPoint.cpu_secs`) are always `None` for samples acquired via `read()`. Callers
+    /// needing open FD counts or process CPU time should call [`procwatch::usage`] directly.
+    /// Performs no OS calls on `wasm32`.
     pub fn read() -> Self {
         #[cfg(target_arch = "wasm32")]
         {
@@ -36,7 +40,7 @@ impl MemorySample {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let usage = procwatch::usage();
+            let usage = procwatch::memory_usage();
             let heap_live_bytes = procwatch::alloc::live_bytes();
             Self {
                 at: rune::time::now(),

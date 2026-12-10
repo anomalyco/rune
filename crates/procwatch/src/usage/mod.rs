@@ -70,6 +70,35 @@ pub fn usage() -> Usage {
     }
 }
 
+/// Process memory counters only, skipping open file descriptor enumeration and CPU-time syscalls.
+///
+/// Leaves `fds` and `cpu_time` as `None` on every platform:
+/// - macOS: `footprint`, `footprint_peak`, and `resident` via a single `proc_pid_rusage`
+///   (`RUSAGE_INFO_V4`) call (zero `PROC_PIDLISTFDS` syscalls and zero heap allocations).
+/// - Windows: `resident`, `resident_peak`, `private_commit`, and `anonymous_resident` via
+///   `K32GetProcessMemoryInfo` (skips `GetProcessTimes`).
+/// - Linux: `resident` (`VmRSS`), `resident_peak` (`VmHWM`), and `anonymous_resident` (`RssAnon`)
+///   from `/proc/self/status` (skips `getrusage(RUSAGE_SELF)`).
+/// - Other targets (including `wasm32`, Android, and iOS): all fields `None`.
+pub fn memory_usage() -> Usage {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_memory_usage()
+    }
+    #[cfg(windows)]
+    {
+        windows::memory_usage()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::memory_usage()
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    {
+        Usage::default()
+    }
+}
+
 /// Converts mach `rusage_info` user and system tick counts to a [`Duration`] using a
 /// `(numer, denom)` ratio from `mach_timebase_info` (`nanos = ticks * numer / denom`).
 #[cfg(any(target_os = "macos", test))]

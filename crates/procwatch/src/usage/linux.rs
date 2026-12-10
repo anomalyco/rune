@@ -9,11 +9,16 @@ const LINE_CAP: usize = 256;
 const READ_BUF: usize = 4096;
 
 #[cfg(target_os = "linux")]
-pub(crate) fn usage() -> Usage {
-    let mut out = match std::fs::File::open("/proc/self/status") {
+pub(crate) fn memory_usage() -> Usage {
+    match std::fs::File::open("/proc/self/status") {
         Ok(file) => parse_proc_status_reader(file),
         Err(_) => Usage::default(),
-    };
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn usage() -> Usage {
+    let mut out = memory_usage();
     out.cpu_time = read_cpu_time();
     out
 }
