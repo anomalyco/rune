@@ -129,11 +129,12 @@ impl Layers {
     pub fn is_explicit_format(&self, f: wgpu::TextureFormat) -> bool { self.explicit_formats.contains(&f) }
 
     /// Advances `frame_stamp` on loop-only frames that skip `prepare_layers`, so unshown
-    /// `El::cache` targets in `retained` still age out during sustained animation while live
-    /// targets keep a fresh stamp and receive their full grace if hidden later.
+    /// `El::cache` targets in `retained` and parked targets in `spare` still age out during
+    /// sustained animation while live targets keep a fresh stamp and receive their full grace if
+    /// hidden later.
     #[inline]
     pub fn tick_retained_age(&mut self) {
-        if !self.retained.is_empty() || !self.tiled.retained.is_empty() {
+        if !self.retained.is_empty() || !self.tiled.retained.is_empty() || !self.spare.is_empty() {
             self.frame_stamp += 1;
             for t in self.targets.iter_mut().flatten().chain(self.tiled.active_targets_mut()) {
                 t.last_used = self.frame_stamp;
@@ -245,7 +246,7 @@ impl Default for Layers {
 
 pub struct Target {
     pub identity: u64,
-    pub composite_parent: Option<u64>,
+    pub composite_parent: Option<(u64, u32)>,
     pub composite_slab_gen: u64,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
@@ -383,7 +384,11 @@ impl Renderer {
             }
         }
         self.layers.targets.resize_with(self.layers.plan.len(), || None);
-        if !self.layers.plan.is_empty() || !self.layers.retained.is_empty() || !self.layers.tiled.retained.is_empty() {
+        if !self.layers.plan.is_empty()
+            || !self.layers.retained.is_empty()
+            || !self.layers.tiled.retained.is_empty()
+            || !self.layers.spare.is_empty()
+        {
             self.layers.frame_stamp += 1;
         }
         let max_dim = self.max_texture_dim.min(MAX_CACHE_DIM);
@@ -449,15 +454,16 @@ impl Renderer {
             if self.layers.targets[index].is_none() { continue; }
             let parent = self.layer_target(self.layers.plan[index].parent);
             let t = self.layers.targets[index].as_ref().unwrap();
-            let parent_identity = parent.map(|p| self.layers.targets[p].as_ref().unwrap().identity);
-            if t.composite_parent == parent_identity && (parent_identity.is_none() || t.composite_slab_gen == slab_gen) { continue; }
-            let parent_proj = parent.and_then(|p| {
-                self.layers.slabs.projection_binding(self.layers.targets[p].as_ref().unwrap().slab_slot.index())
+            let parent_key = parent.map(|p| {
+                let pt = self.layers.targets[p].as_ref().unwrap();
+                (pt.identity, pt.slab_slot.index())
             });
+            if t.composite_parent == parent_key && (parent_key.is_none() || t.composite_slab_gen == slab_gen) { continue; }
+            let parent_proj = parent_key.and_then(|(_, slot)| self.layers.slabs.projection_binding(slot));
             let composite = slab::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &t.texture, &self.image_sampler, parent_proj);
             let t = self.layers.targets[index].as_mut().unwrap();
             t.composite = composite;
-            t.composite_parent = parent_identity;
+            t.composite_parent = parent_key;
             t.composite_slab_gen = slab_gen;
         }
         if !self.layers.tiled.active.is_empty() {

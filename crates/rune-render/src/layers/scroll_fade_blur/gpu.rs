@@ -41,7 +41,7 @@ pub struct StripTarget {
     pass2_uniform: wgpu::Buffer,
     pub pass2_bind: wgpu::BindGroup,
     pub composite: wgpu::BindGroup,
-    composite_parent: Option<u64>,
+    composite_parent: Option<(u64, u32)>,
     composite_slab_gen: u64,
     pub quad: wgpu::Buffer,
     pass1_cache: DescriptorSlot<SCROLL_FADE_BLUR_UNIFORM_BYTES>,
@@ -676,15 +676,14 @@ impl Renderer {
                     .as_ref()
                     .map(|t| (t.identity, t.slab_slot.index()))
             });
-            let parent_identity = parent_info.map(|(id, _)| id);
             let outlines = self.uber.outlines();
             let layers = &mut self.layers;
             let slabs = &layers.slabs;
             let targets = &layers.targets;
             let parent_proj = parent_info.and_then(|(_, slot)| slabs.projection_binding(slot));
             for st in layers.scroll_fade_blur.active[i].strips.iter_mut().flatten() {
-                if st.composite_parent != parent_identity
-                    || (parent_identity.is_some() && st.composite_slab_gen != slab_gen)
+                if st.composite_parent != parent_info
+                    || (parent_info.is_some() && st.composite_slab_gen != slab_gen)
                 {
                     st.composite = slab::bind_group(
                         device,
@@ -696,7 +695,7 @@ impl Renderer {
                         &self.image_sampler,
                         parent_proj,
                     );
-                    st.composite_parent = parent_identity;
+                    st.composite_parent = parent_info;
                     st.composite_slab_gen = slab_gen;
                 }
                 if st.child_composites_slab_gen != slab_gen {

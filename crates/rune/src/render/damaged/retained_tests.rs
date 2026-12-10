@@ -30,22 +30,22 @@ fn retained_state_machine_requires_two_consecutive_matching_frames_before_alloca
 
     // Prime completes cleanly -> Primed; a whole frame resets Primed -> Cold (sparse boot / scroll).
     assert_eq!(st.step(RetainedEvent::Arm(s1)).0, RetainedEffect::PrimeDirect);
-    assert_eq!(st.step(RetainedEvent::FinishDraw).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::FinishDraw { partial: false }).0, RetainedEffect::None);
     assert!(matches!(st, RetainedState::Primed(p) if p == s1));
     assert_eq!(st.step(RetainedEvent::DrawFailedOrUnarmed).0, RetainedEffect::None);
     assert!(matches!(st, RetainedState::Cold));
 
     // Geometry or mode mismatch between frame 1 and frame 2 re-primes instead of allocating.
     assert_eq!(st.step(RetainedEvent::Arm(s1)).0, RetainedEffect::PrimeDirect);
-    assert_eq!(st.step(RetainedEvent::FinishDraw).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::FinishDraw { partial: false }).0, RetainedEffect::None);
     assert_eq!(st.step(RetainedEvent::Arm(s2)).0, RetainedEffect::PrimeDirect);
     assert_eq!(st.priming_spec(), Some(s2));
-    assert_eq!(st.step(RetainedEvent::FinishDraw).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::FinishDraw { partial: false }).0, RetainedEffect::None);
     assert_eq!(st.step(RetainedEvent::Arm(s1_blit)).0, RetainedEffect::PrimeDirect);
     assert_eq!(st.priming_spec(), Some(s1_blit));
 
     // Two consecutive matching frames trigger Allocate.
-    assert_eq!(st.step(RetainedEvent::FinishDraw).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::FinishDraw { partial: false }).0, RetainedEffect::None);
     assert_eq!(st.step(RetainedEvent::Arm(s1_blit)).0, RetainedEffect::Allocate);
     assert!(!st.is_allocated());
 
@@ -86,16 +86,16 @@ fn apple_tbdr_bypasses_retained_damage_above_32_mib_and_keeps_laptop_windows() {
 
     // Laptop displays and <= 32 MiB targets still walk Cold -> Priming -> Primed -> Allocate.
     assert_eq!(st.step_with_apple_tbdr(RetainedEvent::Arm(macbook_pro_14), true).0, RetainedEffect::PrimeDirect);
-    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw, true).0, RetainedEffect::None);
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true).0, RetainedEffect::None);
     assert_eq!(st.step_with_apple_tbdr(RetainedEvent::Arm(macbook_pro_14), true).0, RetainedEffect::Allocate);
     assert_eq!(st.step_with_apple_tbdr(RetainedEvent::Arm(exact_cap), true).0, RetainedEffect::PrimeDirect);
-    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw, true).0, RetainedEffect::None);
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true).0, RetainedEffect::None);
     assert_eq!(st.step_with_apple_tbdr(RetainedEvent::Arm(exact_cap), true).0, RetainedEffect::Allocate);
 
     // Non-Apple / Intel Mac backends keep retained partial damage even at 5K.
     let mut non_apple = RetainedState::Cold;
     assert_eq!(non_apple.step_with_apple_tbdr(RetainedEvent::Arm(retina_5k), false).0, RetainedEffect::PrimeDirect);
-    assert_eq!(non_apple.step_with_apple_tbdr(RetainedEvent::FinishDraw, false).0, RetainedEffect::None);
+    assert_eq!(non_apple.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, false).0, RetainedEffect::None);
     assert_eq!(non_apple.step_with_apple_tbdr(RetainedEvent::Arm(retina_5k), false).0, RetainedEffect::Allocate);
 }
 
@@ -122,7 +122,7 @@ fn apple_tbdr_resize_above_32_mib_retires_existing_retained_texture_to_cold() {
         blit_bind: None,
         hazards: RetainedHazards::default(),
     });
-    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw, true).0, RetainedEffect::None);
+    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true).0, RetainedEffect::None);
     assert!(st.is_current());
 
     let retina_5k = spec((5120, 2696), wgpu::TextureFormat::Bgra8Unorm, true);
@@ -157,7 +157,7 @@ fn retained_behind_expires_to_cold_after_threshold_and_resets_on_recovery() {
         hazards: RetainedHazards::default(),
     });
     assert_eq!(st.behind_frames(), Some(0));
-    assert_eq!(st.step(RetainedEvent::FinishDraw).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::FinishDraw { partial: false }).0, RetainedEffect::None);
     assert!(st.is_current());
     assert_eq!(st.behind_frames(), None);
 
@@ -172,7 +172,7 @@ fn retained_behind_expires_to_cold_after_threshold_and_resets_on_recovery() {
     }
     assert_eq!(st.step(RetainedEvent::Arm(s1)).0, RetainedEffect::Reuse);
     assert_eq!(st.step(RetainedEvent::BeginDraw).0, RetainedEffect::None);
-    assert_eq!(st.step(RetainedEvent::FinishDraw).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::FinishDraw { partial: false }).0, RetainedEffect::None);
     assert!(st.is_current());
     assert_eq!(st.behind_frames(), None);
 
@@ -513,4 +513,297 @@ fn give_back_clears_dx12_hal_shader_cache_while_keeping_pipelines_valid() {
         "fresh WGSL pipeline must populate DX12 shader_cache and clear_dx12_shader_cache must evict it",
     );
     assert_eq!(Renderer::clear_dx12_shader_cache(&gpu.device), 0);
+}
+
+#[test]
+fn retained_state_machine_idle_trim_and_active_trim_unallocated_transitions() {
+    assert_eq!(ACTIVE_TRIM_RELEASE_FRAMES, BEHIND_RELEASE_FRAMES);
+    let s1 = spec((1280, 720), OFFSCREEN_FORMAT, false);
+
+    // ActiveTrim leaves unallocated states untouched.
+    let mut st = RetainedState::Cold;
+    let (effect, retired) = st.step(RetainedEvent::ActiveTrim);
+    assert_eq!(effect, RetainedEffect::None);
+    assert!(retired.is_none());
+    assert!(matches!(st, RetainedState::Cold));
+
+    assert_eq!(st.step(RetainedEvent::Arm(s1)).0, RetainedEffect::PrimeDirect);
+    assert_eq!(st.step(RetainedEvent::ActiveTrim).0, RetainedEffect::None);
+    assert_eq!(st.priming_spec(), Some(s1));
+
+    assert_eq!(st.step(RetainedEvent::FinishDraw { partial: false }).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::ActiveTrim).0, RetainedEffect::None);
+    assert!(matches!(st, RetainedState::Primed(p) if p == s1));
+
+    // IdleTrim resets priming/primed states back to Cold without retiring a texture.
+    let (effect, retired) = st.step(RetainedEvent::IdleTrim);
+    assert_eq!(effect, RetainedEffect::None);
+    assert!(retired.is_none());
+    assert!(matches!(st, RetainedState::Cold));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn retained_state_machine_idle_and_active_trim_retire_allocated_textures() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let s1 = spec((64, 64), OFFSCREEN_FORMAT, false);
+    let make_retained = || {
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("retained-trim-test"),
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        Retained {
+            texture,
+            view,
+            view_format: OFFSCREEN_FORMAT,
+            blit_bind: None,
+            hazards: RetainedHazards::default(),
+        }
+    };
+
+    // ActiveTrim keeps Current below ACTIVE_TRIM_RELEASE_FRAMES, resets on partial FinishDraw,
+    // and retires Current once frames_since_partial reaches ACTIVE_TRIM_RELEASE_FRAMES.
+    let mut st = RetainedState::Cold;
+    st.install(make_retained());
+    assert_eq!(st.frames_since_partial(), Some(0));
+    assert_eq!(st.step(RetainedEvent::FinishDraw { partial: true }).0, RetainedEffect::None);
+    assert!(st.is_current());
+    assert_eq!(st.frames_since_partial(), Some(0));
+
+    // Oscillate Current -> Behind(1) -> Current (whole catch-up) 179 times = 358 non-partial frames.
+    for _ in 0..(ACTIVE_TRIM_RELEASE_FRAMES / 2 - 1) {
+        assert_eq!(st.step(RetainedEvent::DrawFailedOrUnarmed).0, RetainedEffect::None);
+        assert_eq!(st.step(RetainedEvent::Arm(s1)).0, RetainedEffect::Reuse);
+        assert_eq!(st.step(RetainedEvent::BeginDraw).0, RetainedEffect::None);
+        assert_eq!(st.step(RetainedEvent::FinishDraw { partial: false }).0, RetainedEffect::None);
+    }
+    assert!(st.is_current());
+    assert_eq!(st.frames_since_partial(), Some(ACTIVE_TRIM_RELEASE_FRAMES - 2));
+    let (effect, retired) = st.step(RetainedEvent::ActiveTrim);
+    assert_eq!(effect, RetainedEffect::None);
+    assert!(retired.is_none());
+    assert!(st.is_current());
+
+    // One more non-partial pair hits ACTIVE_TRIM_RELEASE_FRAMES while still Current -> ActiveTrim retires it.
+    assert_eq!(st.step(RetainedEvent::DrawFailedOrUnarmed).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::Arm(s1)).0, RetainedEffect::Reuse);
+    assert_eq!(st.step(RetainedEvent::BeginDraw).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::FinishDraw { partial: false }).0, RetainedEffect::None);
+    assert!(st.is_current());
+    assert_eq!(st.frames_since_partial(), Some(ACTIVE_TRIM_RELEASE_FRAMES));
+    let (effect, retired) = st.step(RetainedEvent::ActiveTrim);
+    assert_eq!(effect, RetainedEffect::None);
+    assert!(retired.is_some());
+    assert!(matches!(st, RetainedState::Cold));
+    assert_eq!(st.frames_since_partial(), None);
+
+    // Partial draw resets frames_since_partial to 0 even right before threshold.
+    st.install(make_retained());
+    assert_eq!(st.step(RetainedEvent::FinishDraw { partial: false }).0, RetainedEffect::None);
+    assert_eq!(st.frames_since_partial(), Some(1));
+    assert_eq!(st.step(RetainedEvent::BeginDraw).0, RetainedEffect::None);
+    assert_eq!(st.step(RetainedEvent::FinishDraw { partial: true }).0, RetainedEffect::None);
+    assert_eq!(st.frames_since_partial(), Some(0));
+
+    // IdleTrim drops both Current and Behind to Cold and hands back the retired GPU texture.
+    let (effect, retired) = st.step(RetainedEvent::IdleTrim);
+    assert_eq!(effect, RetainedEffect::None);
+    assert!(retired.is_some());
+    assert!(matches!(st, RetainedState::Cold));
+
+    st.install(make_retained());
+    let (effect, retired) = st.step(RetainedEvent::IdleTrim);
+    assert_eq!(effect, RetainedEffect::None);
+    assert!(retired.is_some());
+    assert!(matches!(st, RetainedState::Cold));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn give_back_false_releases_retained_damage_on_all_platforms_and_keeps_psos_warm() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    fn view(_: &u8, _: &mut Cx<u8>) -> El {
+        el().w_full()
+            .h_full()
+            .child(el().absolute(8.0, 8.0).size(24.0, 24.0).fill(Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 }))
+    }
+    let size = (64u32, 64u32);
+    let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("idle-trim-damage-target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let tex_view = tex.create_view(&Default::default());
+    let clear = [0.0f32; 4];
+
+    let draw_armed_once = |renderer: &mut Renderer, rt: &mut Runtime<u8>| {
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+        renderer.arm_damage(&gpu.device, &gpu.queue, &[[4, 4, 32, 32]], clear, size, OFFSCREEN_FORMAT, false);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &tex_view, clear);
+        let drawn = renderer.damage_drawn();
+        renderer.submit(&gpu.queue, enc);
+        drawn
+    };
+
+    assert_eq!(draw_armed_once(&mut renderer, &mut rt), Ok(KeptDraw::Whole));
+    assert_eq!(draw_armed_once(&mut renderer, &mut rt), Ok(KeptDraw::Whole));
+    assert_eq!(draw_armed_once(&mut renderer, &mut rt), Ok(KeptDraw::Partial));
+    assert!(renderer.has_retained_damage());
+    assert!(renderer.retained_damage_residency().is_some());
+    {
+        let d = lock(&renderer.damage);
+        assert!(d.retained.is_current());
+        assert!(d.blit.is_some());
+        assert!(d.clear_transparent.is_some());
+    }
+
+    // Visible idle rest releases `DamageState::retained` on every platform (including Windows and
+    // Linux) without dropping the warm Blit / Clear PSOs, and reports whether damage was dropped.
+    let dropped_first = {
+        let core = rt.core_mut();
+        renderer.give_back(false, &mut core.text.atlas.resident_caches, &core.images)
+    };
+    assert!(dropped_first, "first give_back(false) must report releasing retained damage");
+    assert!(!renderer.has_retained_damage(), "give_back(false) must release retained damage on all platforms");
+    assert!(renderer.retained_damage_residency().is_none());
+    {
+        let d = lock(&renderer.damage);
+        assert!(matches!(d.retained, RetainedState::Cold));
+        assert_eq!(d.retained.frames_since_partial(), None);
+        assert!(d.blit.is_some(), "give_back(false) must keep Blit PSO warm");
+        assert!(d.clear_transparent.is_some(), "give_back(false) must keep Clear PSO warm");
+    }
+    let dropped_second = {
+        let core = rt.core_mut();
+        renderer.give_back(false, &mut core.text.atlas.resident_caches, &core.images)
+    };
+    assert!(!dropped_second, "repeat give_back(false) with no retained damage must report false");
+    assert!(renderer.residency().check_invariants());
+
+    // Subsequent partial-damage wake cleanly re-primes in two frames and resumes Partial on frame 3.
+    assert_eq!(draw_armed_once(&mut renderer, &mut rt), Ok(KeptDraw::Whole));
+    assert!(!renderer.has_retained_damage());
+    assert_eq!(draw_armed_once(&mut renderer, &mut rt), Ok(KeptDraw::Whole));
+    assert!(renderer.has_retained_damage());
+    assert_eq!(draw_armed_once(&mut renderer, &mut rt), Ok(KeptDraw::Partial));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn trim_unused_expires_current_after_360_non_partial_frames_and_keeps_active_partial() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    fn view(_: &u8, _: &mut Cx<u8>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(Color { r: 0.1, g: 0.1, b: 0.12, a: 1.0 })
+            .child(el().absolute(8.0, 8.0).size(24.0, 24.0).fill(Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 }))
+    }
+    let size = (64u32, 64u32);
+    let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("active-trim-damage-target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let tex_view = tex.create_view(&Default::default());
+    let draw_once = |renderer: &mut Renderer, rt: &mut Runtime<u8>, arm: bool| {
+        let clear = rt.clear_color();
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+        if arm {
+            renderer.arm_damage_culled(
+                &gpu.device,
+                &gpu.queue,
+                &rt.instances,
+                &[[4, 4, 32, 32]],
+                clear,
+                size,
+                OFFSCREEN_FORMAT,
+                true,
+            );
+        }
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &tex_view, clear);
+        let drawn = renderer.damage_drawn();
+        renderer.submit(&gpu.queue, enc);
+        drawn
+    };
+
+    // Prime, allocate, and establish an active partial-damage window (`frames_since_partial == Some(0)`).
+    assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
+    assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
+    assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Partial));
+    assert_eq!(lock(&renderer.damage).retained.frames_since_partial(), Some(0));
+
+    // Periodic trim_unused preserves Current while partial draws are active.
+    {
+        let core = rt.core_mut();
+        renderer.trim_unused(&mut core.text.atlas.resident_caches, &core.images);
+    }
+    assert!(renderer.has_retained_damage());
+    assert!(lock(&renderer.damage).retained.is_current());
+
+    // Alternating unarmed + whole catch-up frames keep returning to Current (so Behind.frames never
+    // exceeds 1), while `frames_since_partial` climbs with zero KeptDraw::Partial draws.
+    for _ in 0..(ACTIVE_TRIM_RELEASE_FRAMES / 2 - 1) {
+        assert_eq!(draw_once(&mut renderer, &mut rt, false), Err("not armed"));
+        assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
+    }
+    assert!(lock(&renderer.damage).retained.is_current());
+    assert_eq!(
+        lock(&renderer.damage).retained.frames_since_partial(),
+        Some(ACTIVE_TRIM_RELEASE_FRAMES - 2),
+    );
+    {
+        let core = rt.core_mut();
+        renderer.trim_unused(&mut core.text.atlas.resident_caches, &core.images);
+    }
+    assert!(renderer.has_retained_damage(), "trim_unused must keep Current below 360 non-partial frames");
+    assert!(lock(&renderer.damage).retained.is_current());
+
+    // Reaching 360 non-partial frames while still in Current lets trim_unused expire Current cleanly.
+    assert_eq!(draw_once(&mut renderer, &mut rt, false), Err("not armed"));
+    assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
+    assert!(lock(&renderer.damage).retained.is_current());
+    assert_eq!(
+        lock(&renderer.damage).retained.frames_since_partial(),
+        Some(ACTIVE_TRIM_RELEASE_FRAMES),
+    );
+    {
+        let core = rt.core_mut();
+        renderer.trim_unused(&mut core.text.atlas.resident_caches, &core.images);
+    }
+    assert!(!renderer.has_retained_damage(), "trim_unused must expire Current at 360 non-partial frames");
+    assert!(matches!(lock(&renderer.damage).retained, RetainedState::Cold));
+    assert_eq!(lock(&renderer.damage).retained.frames_since_partial(), None);
+
+    // Resuming partial damage cleanly re-primes and re-allocates.
+    assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
+    assert!(!renderer.has_retained_damage());
+    assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Whole));
+    assert!(renderer.has_retained_damage());
+    assert_eq!(draw_once(&mut renderer, &mut rt, true), Ok(KeptDraw::Partial));
+    assert_eq!(lock(&renderer.damage).retained.frames_since_partial(), Some(0));
 }

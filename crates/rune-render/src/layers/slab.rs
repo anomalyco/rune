@@ -621,6 +621,32 @@ impl LayerSlabs {
         }
     }
 
+    /// Whether the allocated GPU slab exceeds [`INITIAL_CAPACITY`] and can shrink once spares compact.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn capacity_exceeds_initial(&self) -> bool {
+        matches!(&self.storage, SlabStorage::Allocated(alloc) if alloc.capacity > INITIAL_CAPACITY)
+    }
+
+    /// Moves a spare target's [`SlabSlot`] to a strictly lower free index; caller invalidates `slab_gen`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn try_lower_slot(&mut self, slot: &mut SlabSlot) -> bool {
+        if !Arc::ptr_eq(&self.pool, &slot.pool) {
+            debug_assert!(false, "try_lower_slot called with a SlabSlot from another LayerSlabs");
+            return false;
+        }
+        let new_index = {
+            let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(&Reverse(lowest)) = st.free.peek() else { return false };
+            if lowest >= slot.index { return false; }
+            st.free.pop(); st.free.push(Reverse(slot.index));
+            lowest
+        };
+        self.reset_slot(slot.index); self.reset_slot(new_index);
+        slot.index = new_index;
+        true
+    }
+
     /// Releases temporary CPU upload scratch while live targets remain resident, and shrinks
     /// oversized GPU slab buffers with 4× hysteresis (`highest_live_slot + 1 <= capacity / 4` and
     /// `capacity > INITIAL_CAPACITY`) down to `next_slab_capacity(needed * 2)` (2× headroom) when
