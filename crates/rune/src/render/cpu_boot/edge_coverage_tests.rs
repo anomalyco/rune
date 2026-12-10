@@ -605,13 +605,14 @@ fn asymmetric_continuous_corner_midline_pixel_equivalence() {
     let size = (65, 33);
     let bg = rect_inst([0.0, 0.0, 65.0, 65.0], [0.9, 0.15, 0.1, 0.6], [0.0; 4], NO_CLIP, [0; 4]);
     let fg = rect_inst([0.0, 0.0, 65.0, 65.0], [0.1, 0.45, 0.9, 1.0], [0.0, -32.5, 0.0, 0.0], NO_CLIP, [0; 4]);
-    let scene = Scene::new(&[bg, fg], &atlas, &images, size, CLEAR).srgb_blend(true);
+    let instances = [bg, fg];
+    let scene = Scene::new(&instances, &atlas, &images, size, CLEAR).srgb_blend(true);
     let bins = Bins::of(&scene);
     assert!(
         !bins.covered[3],
         "asymmetric continuous top-right corner must NOT mark clipped bottom-right tile (64, 32) covered",
     );
-    assert_matches_ref("65x65 asymmetric continuous top-right (-32.5, 0) in 65x33", &[bg, fg], size, CLEAR);
+    assert_matches_ref("65x65 asymmetric continuous top-right (-32.5, 0) in 65x33", &instances, size, CLEAR);
 
     for (label, radii) in [
         ("top-left -32.5", [-32.5, 0.0, 0.0, 0.0]),
