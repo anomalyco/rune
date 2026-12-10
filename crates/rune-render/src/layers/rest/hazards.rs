@@ -144,6 +144,9 @@ impl Layers {
     pub fn record_hazards(&mut self, instances: &[Instance]) {
         use crate::damaged::{LayerContentSig, LayerHazard, f32_bits, f32x4_bits, hash_instances, padded_edges_to_i32};
         self.hazards.clear();
+        if self.element_shaders.as_ref().is_some_and(element_shader::Cache::checking) {
+            self.hazards.has_shader = true;
+        }
         for (i, l) in self.plan.iter().enumerate() {
             let disp = match self.planner.dispositions.get(i).copied() {
                 Some(d @ (Disposition::Render { .. } | Disposition::Cached { .. })) => d,

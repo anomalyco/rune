@@ -166,6 +166,7 @@ pub(crate) struct Host {
     /// Per-window one-shot device-loss wake guard under `GpuLossPolicy::Recover` (drops before `gpu`).
     pub(in crate::window) recover_wake: gpu_loss::RecoverLossWake,
     pub(in crate::window) prewarm_effects: crate::PrewarmEffects,
+    pub(in crate::window) prewarm_shaders: Vec<crate::ShaderSpec>,
     pub(in crate::window) open_at_start: bool,
     /// `App::float_on_open`: each window maps at a fixed size, then takes its own limits.
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]

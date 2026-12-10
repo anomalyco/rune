@@ -76,6 +76,7 @@ fn same_element_shader(
         && a.state_hash == b.state_hash
         && a.spec.content_hash() == b.spec.content_hash()
         && a.param_count == b.param_count
+        && a.pending == b.pending
         && a.logical_size.map(canon_f32_bits) == b.logical_size.map(canon_f32_bits)
         && a.element_rect.map(canon_f32_bits) == b.element_rect.map(canon_f32_bits)
         && canon_f32_bits(a.scale) == canon_f32_bits(b.scale)

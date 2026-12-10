@@ -356,6 +356,40 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Registers custom [`ShaderSpec`](crate::ShaderSpec)s to compile on a background thread once
+    /// the first frame completes (alongside [`Self::prewarm_effects`]), so their pipelines are
+    /// already cached before first display on this window and any overlays that inherit from it.
+    ///
+    /// Deduplicates by [`ShaderSpec::content_hash`](crate::ShaderSpec::content_hash) up to the
+    /// renderer's shader pipeline cache capacity. Overlays that set their own
+    /// [`OverlaySpec::prewarm_shaders`](crate::OverlaySpec::prewarm_shaders) keep their explicit
+    /// list instead of inheriting. Ignored on `wasm32`.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, ShaderSpec, el};
+    ///
+    /// let reveal = ShaderSpec::new(
+    ///     "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv) * rune_param(0u); }",
+    /// );
+    /// App::new(AppSpec::new("Reveal", (640.0, 480.0), || (), |_, _| el()))
+    ///     .prewarm_shaders([reveal])
+    ///     .run();
+    /// ```
+    pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
+        self.set_prewarm_shaders_inner(rune_render::element_shader::dedup_prewarm_specs(specs));
+        self
+    }
+
+    fn set_prewarm_shaders_inner(&mut self, specs: Vec<crate::ShaderSpec>) {
+        self.prewarm_shaders = specs;
+        #[cfg(not(target_arch = "wasm32"))]
+        for overlay in &mut self.overlays {
+            overlay.inherit_prewarm_shaders(&self.prewarm_shaders);
+        }
+    }
+
     /// Sets an explicit idle-worker floor for Rune's shared native task pool (disabling default
     /// deep-idle hibernation).
     ///

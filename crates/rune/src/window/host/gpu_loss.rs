@@ -255,6 +255,7 @@ impl Host {
         let raw_size = window.inner_size();
         let prev = self.win.as_ref().map(|w| (w.config.width, w.config.height));
         let srgb_blend = self.app.rt().srgb_blend();
+        let prewarm_shaders = self.prewarm_shaders.clone();
         let params = SurfaceParams {
             srgb_blend,
             frame_callback_paced: self.wayland,
@@ -263,6 +264,7 @@ impl Host {
             vsync: self.vsync,
             frame_latency: crate::window::window_frame_latency(self.frame_latency, &window),
             prewarm_effects: self.prewarm_effects,
+            prewarm_shaders: &prewarm_shaders,
         };
         let transparent = self.options.transparent;
         let client_frame = self.client_frame(&window);

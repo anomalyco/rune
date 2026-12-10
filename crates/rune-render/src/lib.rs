@@ -109,7 +109,7 @@ pub use effect_warm::PrewarmEffects;
 pub use frame_profile::report_pinned;
 pub use element_shader::{
     ELEMENT_SHADER_PRELUDE_WGSL, ElementShaderDraw, LAYER_SHADER_PARAM, MAX_SHADER_UNIFORM_BYTES,
-    MAX_SHADER_UNIFORM_FLOATS, ShaderSpec,
+    MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec,
 };
 #[doc(hidden)]
 pub use fill::FillDrift;

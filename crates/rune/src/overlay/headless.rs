@@ -684,6 +684,7 @@ pub(crate) fn overlay_defaults_from_app<S: 'static>(app: &crate::app::App<S>) ->
         app.prewarm_effects,
         app.gpu_loss_latch.clone(),
     )
+    .with_prewarm_shaders(app.prewarm_shaders.clone())
 }
 
 /// Draws `rt`'s UI into `target`, wrapping the frame in an isolated `Kind::Layer` group when

@@ -31,8 +31,6 @@ use std::sync::{Mutex, atomic::AtomicBool};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::super::pipelines::cache::{ElementShaderPipelineKey, WeakCache};
-#[cfg(not(target_arch = "wasm32"))]
-use super::MAX_SHADER_PIPELINES;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct CompileJob {
@@ -162,16 +160,7 @@ impl CompileWorker {
     }
 
     pub fn set_prewarm_specs(&mut self, specs: impl IntoIterator<Item = ShaderSpec>) {
-        let specs = specs.into_iter();
-        let mut deduped = Vec::with_capacity(specs.size_hint().0.min(MAX_SHADER_PIPELINES));
-        for spec in specs {
-            if deduped.len() >= MAX_SHADER_PIPELINES {
-                break;
-            }
-            if !deduped.iter().any(|s: &ShaderSpec| s.content_hash() == spec.content_hash()) {
-                deduped.push(spec);
-            }
-        }
+        let deduped = super::dedup_prewarm_specs(specs);
         if self.prewarm_specs == deduped {
             return;
         }
@@ -221,19 +210,7 @@ impl CompileWorker {
     pub fn cancel_pending(&mut self) {}
 
     pub fn set_prewarm_specs(&mut self, specs: impl IntoIterator<Item = ShaderSpec>) {
-        self.prewarm_specs.clear();
-        for spec in specs {
-            if self.prewarm_specs.len() >= super::MAX_SHADER_PIPELINES {
-                break;
-            }
-            if !self
-                .prewarm_specs
-                .iter()
-                .any(|s: &ShaderSpec| s.content_hash() == spec.content_hash())
-            {
-                self.prewarm_specs.push(spec);
-            }
-        }
+        self.prewarm_specs = super::dedup_prewarm_specs(specs);
     }
 
     pub fn prewarm_specs(&self) -> &[ShaderSpec] {

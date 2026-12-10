@@ -92,6 +92,7 @@ fn element_shader_eq(
     a.layer_instance == b.layer_instance
         && a.state_hash == b.state_hash
         && a.param_count == b.param_count
+        && a.pending == b.pending
         && a.scale.to_bits() == b.scale.to_bits()
         && a.time.to_bits() == b.time.to_bits()
         && a.logical_size.map(f32::to_bits) == b.logical_size.map(f32::to_bits)

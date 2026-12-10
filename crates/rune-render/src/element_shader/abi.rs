@@ -245,6 +245,24 @@ const _: () = {
     assert!(offset_of!(UniformBlock, params) == 48);
 };
 
+/// What Rune draws for an `El::shader` layer while its GPU pipeline is compiling
+/// asynchronously (on a native background worker thread or a WebGPU async error scope).
+///
+/// Defaults to [`Self::Unshaded`], which draws the element and its subtree without the shader
+/// until compilation settles. Reveal-style shaders that mount the element masked or cut away can
+/// opt into [`Self::Hidden`] so the unmasked element never flashes on screen during first compile.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShaderPending {
+    /// Draw the element and its subtree unshaded while its shader pipeline compiles (default).
+    #[default]
+    Unshaded = 0,
+    /// Skip drawing the layer and its subtree while its shader pipeline compiles. Once
+    /// compilation settles, the worker wakes the window so the shaded element renders on the next
+    /// frame. If compilation fails, the layer still falls back to drawing unshaded.
+    Hidden = 1,
+}
+
 /// Resolved per-frame draw descriptor emitted by `RuntimeCore` for one `El::shader` layer.
 #[derive(Clone, Debug)]
 pub struct ElementShaderDraw {
@@ -264,6 +282,8 @@ pub struct ElementShaderDraw {
     pub params: [[f32; 4]; 16],
     /// Active `f32` scalar count (`0..=64`).
     pub param_count: u32,
+    /// Pending-compile behavior while the pipeline compiles asynchronously.
+    pub pending: ShaderPending,
     /// Bitwise hash of shader identity and all resolved uniform inputs, packed into the
     /// `Kind::Layer` marker's `uv` field so `Damage::plan` detects uniform/time updates.
     pub state_hash: u64,
@@ -281,6 +301,7 @@ impl ElementShaderDraw {
         params: [[f32; 4]; 16],
         param_count: u32,
     ) -> Self {
+        let pending = ShaderPending::Unshaded;
         let state_hash = hash_draw_state(
             spec.content_hash(),
             logical_size,
@@ -289,6 +310,7 @@ impl ElementShaderDraw {
             time,
             &params,
             param_count,
+            pending,
         );
         Self {
             layer_instance,
@@ -299,8 +321,26 @@ impl ElementShaderDraw {
             time,
             params,
             param_count,
+            pending,
             state_hash,
         }
+    }
+
+    /// Sets how this layer behaves while its shader pipeline is compiling asynchronously,
+    /// updating `state_hash` so damage and frame-equality checks observe changes.
+    pub fn with_pending(mut self, pending: ShaderPending) -> Self {
+        self.pending = pending;
+        self.state_hash = hash_draw_state(
+            self.spec.content_hash(),
+            self.logical_size,
+            self.element_rect,
+            self.scale,
+            self.time,
+            &self.params,
+            self.param_count,
+            self.pending,
+        );
+        self
     }
 
     /// Translates the element rect in device pixels (used by isolated subtree captures and
@@ -317,6 +357,7 @@ impl ElementShaderDraw {
             self.time,
             &self.params,
             self.param_count,
+            self.pending,
         );
     }
 
@@ -346,6 +387,7 @@ fn hash_draw_state(
     time: f32,
     params: &[[f32; 4]; 16],
     param_count: u32,
+    pending: ShaderPending,
 ) -> u64 {
     use std::hash::Hasher;
     let mut h = rune_motion::Fx::default();
@@ -355,6 +397,7 @@ fn hash_draw_state(
     h.write_u32(scale.to_bits());
     h.write_u32(time.to_bits());
     h.write_u32(param_count);
+    h.write_u8(pending as u8);
     let active_vecs = (param_count as usize).div_ceil(4).min(16);
     for v in &params[..active_vecs] {
         for lane in v {
