@@ -167,18 +167,18 @@ pub(crate) fn render_fast_paths_strip(
 ) -> El {
     let rem = format_remount_fast_path(&fp.remount);
     let rem_help = format_remount_fast_path_help(&fp.remount);
-    let rem_cell = cell(format!("{key_prefix}-fpr"), "Rem", rem, rem_help, theme);
+    let rem_cell = cell([key_prefix, "-fpr"].concat(), "Rem", rem, rem_help, theme);
     let mut values = row().gap(6.0).items_center().shrink_by(0.0).child(rem_cell);
     if let Some(u) = &fp.upload {
         let (up, help) = (format_upload_fast_path(u), format_upload_fast_path_help(u));
-        let up_cell = cell(format!("{key_prefix}-fpu"), "Up", up, help, theme);
+        let up_cell = cell([key_prefix, "-fpu"].concat(), "Up", up, help, theme);
         values = values
-            .child(sep_dot(&format!("{key_prefix}-fp1"), theme))
+            .child(sep_dot(&[key_prefix, "-fp1"].concat(), theme))
             .child(up_cell);
     }
 
     row()
-        .key(format!("{key_prefix}-fast-paths"))
+        .key([key_prefix, "-fast-paths"].concat())
         .w_full()
         .h(17.0)
         .items_center()

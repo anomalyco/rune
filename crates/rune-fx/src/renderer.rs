@@ -247,6 +247,15 @@ const _: () = {
     assert!(std::mem::offset_of!(Globals, srgb) == 12);
 };
 
+/// Panics for a device with fewer than `FRAGMENT_STORAGE_BUFFERS` storage buffers per stage: the
+/// cold, outlined tail of [`FxRenderer::with_pipeline_cache`].
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn storage_buffers_unsupported(allowed: u32) -> ! {
+    panic!("{}", FxUnsupported::StorageBuffers { needed: crate::support::FRAGMENT_STORAGE_BUFFERS, allowed })
+}
+
 impl FxRenderer {
     /// Whether rune-fx can draw on this adapter and device. Effects read storage buffers in vertex
     /// and fragment shaders, which WebGL2 and some downlevel adapters lack; skip effects when this
@@ -279,7 +288,7 @@ impl FxRenderer {
         let pipeline_cache = pipeline_cache.cloned();
         let allowed = device.limits().max_storage_buffers_per_shader_stage;
         if allowed < crate::support::FRAGMENT_STORAGE_BUFFERS {
-            panic!("{}", FxUnsupported::StorageBuffers { needed: crate::support::FRAGMENT_STORAGE_BUFFERS, allowed });
+            storage_buffers_unsupported(allowed);
         }
         let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None };
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;

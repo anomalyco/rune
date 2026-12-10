@@ -344,7 +344,13 @@ fn non_apple_reason_for(gles_enabled: bool, env: Option<&str>) -> String {
         && let Some(raw) = env
         && wgpu_backends_override_for(Some(raw)).is_some()
     {
-        return format!("RUNE_GPU_BACKEND={}", raw.trim().to_ascii_lowercase());
+        const KEY: &str = "RUNE_GPU_BACKEND=";
+        let value = raw.trim();
+        let mut reason = String::with_capacity(KEY.len() + value.len());
+        reason.push_str(KEY);
+        reason.push_str(value);
+        reason[KEY.len()..].make_ascii_lowercase();
+        return reason;
     }
     String::new()
 }

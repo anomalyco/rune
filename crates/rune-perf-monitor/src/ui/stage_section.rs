@@ -107,7 +107,7 @@ pub(crate) fn render_stage_section<S: 'static>(
         .child(nowrap_ltr("Stages", typo::SECTION_TITLE, theme.text_muted).shrink_by(0.0));
     if show_culprit && let Some(pretty) = culprit_pretty {
         hdr_left = hdr_left
-            .child(sep_dot(&format!("{key_prefix}-cs"), theme))
+            .child(sep_dot(&[key_prefix, "-cs"].concat(), theme))
             .child(truncate_ltr(pretty, typo::MICRO_MED, theme.text_muted));
     }
 
@@ -116,7 +116,7 @@ pub(crate) fn render_stage_section<S: 'static>(
         .items_center()
         .shrink_by(0.0)
         .child(ghost_button(
-            &format!("{key_prefix}-avg"),
+            &[key_prefix, "-avg"].concat(),
             ctx,
             "Avg",
             "Average stage durations",
@@ -125,9 +125,9 @@ pub(crate) fn render_stage_section<S: 'static>(
             None,
             PerfAction::SetStageMode(StageMode::Avg),
         ))
-        .child(sep_dot(&format!("{key_prefix}-ms"), theme))
+        .child(sep_dot(&[key_prefix, "-ms"].concat(), theme))
         .child(ghost_button(
-            &format!("{key_prefix}-spike"),
+            &[key_prefix, "-spike"].concat(),
             ctx,
             "Spike",
             "Spike stage durations",
@@ -141,7 +141,7 @@ pub(crate) fn render_stage_section<S: 'static>(
     }
 
     let header = row()
-        .key(format!("{key_prefix}-shdr"))
+        .key([key_prefix, "-shdr"].concat())
         .w_full()
         .h(18.0)
         .items_center()
@@ -184,8 +184,8 @@ pub(crate) fn render_stage_section<S: 'static>(
         .then(|| ctx.fast_paths.as_deref().map(|fp| (*fp, *theme)))
         .flatten();
     let stage_body_ver = (main_ver, spans_ver, caches_ver, fast_paths_ver);
-    let stage_body = rune::memo(format!("{key_prefix}-sbody"), stage_body_ver, || {
-        let main_row = rune::memo(format!("{key_prefix}-smain"), main_ver, || {
+    let stage_body = rune::memo([key_prefix, "-sbody"].concat(), stage_body_ver, || {
+        let main_row = rune::memo([key_prefix, "-smain"].concat(), main_ver, || {
             let ring_opts = ChartOpts {
                 stage_mode: mode,
                 stroke_width: Some(sw),
@@ -193,11 +193,11 @@ pub(crate) fn render_stage_section<S: 'static>(
                 ..ChartOpts::default()
             };
             let ring_box = el()
-                .key(format!("{key_prefix}-ring-box"))
+                .key([key_prefix, "-ring-box"].concat())
                 .size(rs, rs)
                 .shrink_by(0.0)
                 .child(chart_el(
-                    &format!("{key_prefix}-ring"),
+                    &[key_prefix, "-ring"].concat(),
                     ctx,
                     PerfChartKind::StageRing,
                     ring_opts,
@@ -245,7 +245,7 @@ pub(crate) fn render_stage_section<S: 'static>(
                     8
                 };
                 let mut rcol = col()
-                    .key(format!("{key_prefix}-srows"))
+                    .key([key_prefix, "-srows"].concat())
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(row_gap)
@@ -295,7 +295,7 @@ pub(crate) fn render_stage_section<S: 'static>(
             };
 
             row()
-                .key(format!("{key_prefix}-smain"))
+                .key([key_prefix, "-smain"].concat())
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -306,7 +306,7 @@ pub(crate) fn render_stage_section<S: 'static>(
         });
 
         let mut sec = col()
-            .key(format!("{key_prefix}-sbody"))
+            .key([key_prefix, "-sbody"].concat())
             .w_full()
             .grow(1.0)
             .min_h(0.0)
@@ -314,15 +314,15 @@ pub(crate) fn render_stage_section<S: 'static>(
             .child(main_row);
 
         if let Some(sv) = spans_ver {
-            sec = sec.child(rune::memo(format!("{key_prefix}-hspans"), sv, || {
+            sec = sec.child(rune::memo([key_prefix, "-hspans"].concat(), sv, || {
                 render_host_spans(key_prefix, ctx.attribution.spans, max_host_spans, theme)
             }));
         }
 
         if let Some(cv) = caches_ver {
             sec = sec
-                .child(h_rule(&format!("{key_prefix}-cr"), theme))
-                .child(rune::memo(format!("{key_prefix}-caches"), cv, || {
+                .child(h_rule(&[key_prefix, "-cr"].concat(), theme))
+                .child(rune::memo([key_prefix, "-caches"].concat(), cv, || {
                     let (memo_s, memo_cold) = format_cache_pct(w.caches.memo);
                     let (paint_s, paint_cold) = format_cache_pct(w.caches.paint);
                     let (app_s, app_cold) = format_cache_pct(w.caches.app);
@@ -343,18 +343,18 @@ pub(crate) fn render_stage_section<S: 'static>(
                         .gap(6.0)
                         .items_center()
                         .shrink_by(0.0)
-                        .child(pair(format!("{key_prefix}-cm"), "Memo", memo_s, memo_cold))
-                        .child(sep_dot(&format!("{key_prefix}-c1"), theme))
+                        .child(pair([key_prefix, "-cm"].concat(), "Memo", memo_s, memo_cold))
+                        .child(sep_dot(&[key_prefix, "-c1"].concat(), theme))
                         .child(pair(
-                            format!("{key_prefix}-cp"),
+                            [key_prefix, "-cp"].concat(),
                             "Paint",
                             paint_s,
                             paint_cold,
                         ))
-                        .child(sep_dot(&format!("{key_prefix}-c2"), theme))
-                        .child(pair(format!("{key_prefix}-ca"), "App", app_s, app_cold));
+                        .child(sep_dot(&[key_prefix, "-c2"].concat(), theme))
+                        .child(pair([key_prefix, "-ca"].concat(), "App", app_s, app_cold));
                     row()
-                        .key(format!("{key_prefix}-caches"))
+                        .key([key_prefix, "-caches"].concat())
                         .w_full()
                         .h(17.0)
                         .items_center()
@@ -369,9 +369,9 @@ pub(crate) fn render_stage_section<S: 'static>(
                 && let Some(fp) = ctx.fast_paths.as_deref()
             {
                 sec = sec
-                    .child(h_rule(&format!("{key_prefix}-fpr-rule"), theme))
+                    .child(h_rule(&[key_prefix, "-fpr-rule"].concat(), theme))
                     .child(rune::memo(
-                        format!("{key_prefix}-fast-paths-m"),
+                        [key_prefix, "-fast-paths-m"].concat(),
                         fpv,
                         || render_fast_paths_strip(key_prefix, fp, theme),
                     ));
@@ -382,7 +382,7 @@ pub(crate) fn render_stage_section<S: 'static>(
     });
 
     col()
-        .key(format!("{key_prefix}-stages"))
+        .key([key_prefix, "-stages"].concat())
         .w_full()
         .h_full()
         .gap(6.0)
@@ -409,14 +409,14 @@ fn render_host_spans(
         ranked.sort_unstable_by_key(|&(idx, sp)| (std::cmp::Reverse(sp.duration_us), idx));
     }
     let mut box_col = col()
-        .key(format!("{key_prefix}-hspans"))
+        .key([key_prefix, "-hspans"].concat())
         .w_full()
         .gap(1.5)
         .shrink_by(0.0)
-        .child(h_rule(&format!("{key_prefix}-hsr"), theme));
+        .child(h_rule(&[key_prefix, "-hsr"].concat(), theme));
     for (idx, (_, sp)) in ranked.into_iter().enumerate() {
         let label = match sp.stage {
-            Some(st) => format!("{st}/{}", sp.name),
+            Some(st) => [st, "/", sp.name].concat(),
             None => sp.name.to_owned(),
         };
         let mut r = row()

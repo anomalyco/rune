@@ -101,7 +101,13 @@ impl TraceChannels {
         }
         for (key, values) in [("cm", metas), ("c", values), ("cg", gone)] {
             if !values.is_empty() {
-                write!(line, r#",{key:?}:[{values}]"#).ok();
+                // `key` is a plain ASCII literal, so quoting it by hand matches `{key:?}`.
+                line.reserve(key.len() + values.len() + 6);
+                line.push_str(",\"");
+                line.push_str(key);
+                line.push_str("\":[");
+                line.push_str(&values);
+                line.push(']');
             }
         }
     }
