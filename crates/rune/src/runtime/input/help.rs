@@ -620,7 +620,7 @@ impl RuntimeCore {
         let srgb = self.paint.srgb_blend;
         let radii = [look.radius * s * k; 4];
         let cast = super::shadow_paint::Caster {
-            rect: r, radii, shape: radii, k_px: s, scale: s, opacity: alpha, srgb, clip: NO_CLIP, fade: [0.0; 4], hole: None,
+            rect: r, radii, shape: radii, k_px: s, opacity: alpha, srgb, clip: NO_CLIP, fade: [0.0; 4], hole: None,
             opaque: look.fill.a >= 1.0,
         };
         for sh in look.shadows.iter().flatten().filter(|sh| sh.color.a > 0.0) {

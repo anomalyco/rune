@@ -42,15 +42,14 @@ pub(in crate::runtime) fn fill_under(boxed: Instance, shrink: bool) -> Instance 
 }
 
 /// The inset shadow `sh` in premultiplied `fill`, inside the box `inner` (the padding box, so
-/// inside any border). `scale` is device pixels per point and the window's scale.
-pub(in crate::runtime) fn inset_shadow(sh: &crate::el::Shadow, fill: [f32; 4], inner: ([f32; 4], [f32; 4]), scale: (f32, f32), clip: [f32; 4], fade: [f32; 4]) -> Instance {
-    let (k_px, s) = scale;
+/// inside any border). `k_px` is device pixels per local point (element scale times window scale).
+pub(in crate::runtime) fn inset_shadow(sh: &crate::el::Shadow, fill: [f32; 4], inner: ([f32; 4], [f32; 4]), k_px: f32, clip: [f32; 4], fade: [f32; 4]) -> Instance {
     Instance {
         rect: inner.0,
         radii: inner.1,
         fill,
         border: [0.0; 4],
-        params: [sh.spread * k_px, KIND_INSET, if sh.blur > 0.0 { (sh.blur * s * 0.5).max(0.5) } else { 0.0 }, 1.0],
+        params: [sh.spread * k_px, KIND_INSET, if sh.blur > 0.0 { (sh.blur * k_px * 0.5).max(0.5) } else { 0.0 }, 1.0],
         uv: [sh.x * k_px, sh.y * k_px, 0.0, 0.0],
         clip,
         fade: crate::render::pack_fade(fade, clip, clip),
