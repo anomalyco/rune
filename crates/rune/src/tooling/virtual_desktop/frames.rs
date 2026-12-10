@@ -235,32 +235,32 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                     });
                 }
                 Kind::Shortcut(shortcut) => fire(&desk, |m| m.shortcut(shortcut))
-                    .map_err(|e| StartError::Headless(format!("script shortcut: {e}")))?,
+                    .map_err(|e| script_failed("shortcut", e))?,
                 Kind::Menu(item) => fire(&desk, |m| m.menu(item))
-                    .map_err(|e| StartError::Headless(format!("script menu: {e}")))?,
+                    .map_err(|e| script_failed("menu", e))?,
                 Kind::PopupMenu(picked) => {
                     let open = desk.focus.key().into_iter().chain(desk.z.iter().rev().copied()).find(|&i| desk.members[i].popup_open());
                     let i = open.or(desk.focus.key()).or(selected).unwrap_or(0);
                     desk.members[i].resolve_popup(picked.as_deref())
-                        .map_err(|e| StartError::Headless(format!("script pop-up menu: {e}")))?;
+                        .map_err(|e| script_failed("pop-up menu", e))?;
                 }
                 Kind::FileDialog(path) => {
                     let open = desk.focus.key().into_iter().chain(desk.z.iter().rev().copied()).find(|&i| desk.members[i].file_dialog_open());
                     let i = open.or(desk.focus.key()).or(selected).unwrap_or(0);
                     desk.members[i].resolve_file_dialog(path.clone())
-                        .map_err(|e| StartError::Headless(format!("script file dialog: {e}")))?;
+                        .map_err(|e| script_failed("file dialog", e))?;
                 }
                 Kind::FileDialogFiles(paths) => {
                     let open = desk.focus.key().into_iter().chain(desk.z.iter().rev().copied()).find(|&i| desk.members[i].file_dialog_open());
                     let i = open.or(desk.focus.key()).or(selected).unwrap_or(0);
                     desk.members[i].resolve_file_dialog_files(Some(paths.clone()))
-                        .map_err(|e| StartError::Headless(format!("script file dialog: {e}")))?;
+                        .map_err(|e| script_failed("file dialog", e))?;
                 }
                 Kind::UserPresence(res) => {
                     let open = desk.focus.key().into_iter().chain(desk.z.iter().rev().copied()).find(|&i| desk.members[i].user_presence_open());
                     let i = open.or(desk.focus.key()).or(selected).unwrap_or(0);
                     desk.members[i].resolve_user_presence(res.clone())
-                        .map_err(|e| StartError::Headless(format!("script user presence: {e}")))?;
+                        .map_err(|e| script_failed("user presence", e))?;
                 }
                 // While another app is active, as after a click on the backdrop, keys go to it.
                 Kind::Key(..) | Kind::KeyUp(_) | Kind::Physical(_) | Kind::PhysicalKey(..) | Kind::Paste(_) | Kind::Ime(_) | Kind::PointerMotion(..) | Kind::FocusKey { .. } => {
@@ -436,4 +436,10 @@ fn fire<E>(desk: &Desk, f: impl Fn(&dyn Member) -> Result<(), E>) -> Result<(), 
         }
     }
     first.map_or(Ok(()), Err)
+}
+
+#[cold]
+#[inline(never)]
+fn script_failed(what: &str, e: impl std::fmt::Display) -> StartError {
+    StartError::Headless(format!("script {what}: {e}"))
 }

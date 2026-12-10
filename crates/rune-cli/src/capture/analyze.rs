@@ -112,7 +112,7 @@ pub fn first_semantic_diff_typed(
                 capture_id: u64::from(id),
                 static_name: en.static_name.clone(),
                 changed_fields: Vec::new(),
-                detail: format!("capture node #{id} present in expected snapshot is missing"),
+                detail: missing_detail(u64::from(id)),
             });
         }
     }
@@ -125,7 +125,7 @@ pub fn first_semantic_diff_typed(
                 capture_id: u64::from(id),
                 static_name: an.static_name.clone(),
                 changed_fields: Vec::new(),
-                detail: format!("unexpected capture node #{id} added"),
+                detail: added_detail(u64::from(id)),
             });
         }
     }
@@ -166,6 +166,18 @@ pub fn first_semantic_diff_typed(
     None
 }
 
+#[cold]
+#[inline(never)]
+fn missing_detail(id: u64) -> String {
+    format!("capture node #{id} present in expected snapshot is missing")
+}
+
+#[cold]
+#[inline(never)]
+fn added_detail(id: u64) -> String {
+    format!("unexpected capture node #{id} added")
+}
+
 /// Finds the first difference between two serialized allowlisted semantic snapshots.
 pub fn first_semantic_diff(expected: &Value, actual: &Value) -> Option<SemanticDiff> {
     let exp_rev = expected["revision"].as_u64().unwrap_or(0);
@@ -191,7 +203,7 @@ pub fn first_semantic_diff(expected: &Value, actual: &Value) -> Option<SemanticD
                 capture_id: id,
                 static_name: en["name"].as_str().map(str::to_owned),
                 changed_fields: Vec::new(),
-                detail: format!("capture node #{id} present in expected snapshot is missing"),
+                detail: missing_detail(id),
             });
         }
     }
@@ -204,7 +216,7 @@ pub fn first_semantic_diff(expected: &Value, actual: &Value) -> Option<SemanticD
                 capture_id: id,
                 static_name: an["name"].as_str().map(str::to_owned),
                 changed_fields: Vec::new(),
-                detail: format!("unexpected capture node #{id} added"),
+                detail: added_detail(id),
             });
         }
     }

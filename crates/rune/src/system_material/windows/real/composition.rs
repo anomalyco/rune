@@ -26,6 +26,17 @@ fn vec2_zero<T: Default>(_: fn(&SpriteVisual) -> windows::core::Result<T>) -> T 
     T::default()
 }
 
+/// Labels a failed WinRT call for the `String` errors of this module.
+fn err_at<E: std::fmt::Display>(call: &'static str) -> impl FnOnce(E) -> String {
+    move |e| failed(call, &e)
+}
+
+#[cold]
+#[inline(never)]
+fn failed(call: &str, e: &dyn std::fmt::Display) -> String {
+    format!("{call}: {e}")
+}
+
 enum RealClip {
     None,
     Rect(RectangleClip),
@@ -160,7 +171,7 @@ impl WindowsMaterialSeam for RealSeam<'_> {
 
     fn create_target(&mut self, hwnd: isize) -> Result<(), String> {
         ensure_dispatcher_queue()?;
-        let compositor = Compositor::new().map_err(|e| format!("Compositor::new: {e}"))?;
+        let compositor = Compositor::new().map_err(err_at("Compositor::new"))?;
         let interop: ICompositorDesktopInterop = match compositor.cast() {
             Ok(i) => i,
             Err(e) => {
@@ -226,15 +237,15 @@ impl WindowsMaterialSeam for RealSeam<'_> {
         let visual = ts
             .compositor
             .CreateSpriteVisual()
-            .map_err(|e| format!("CreateSpriteVisual: {e}"))?;
-        visual.SetBrush(&ts.brush).map_err(|e| format!("SetBrush: {e}"))?;
-        visual.SetIsVisible(false).map_err(|e| format!("SetIsVisible: {e}"))?;
-        visual.SetOpacity(0.0).map_err(|e| format!("SetOpacity: {e}"))?;
+            .map_err(err_at("CreateSpriteVisual"))?;
+        visual.SetBrush(&ts.brush).map_err(err_at("SetBrush"))?;
+        visual.SetIsVisible(false).map_err(err_at("SetIsVisible"))?;
+        visual.SetOpacity(0.0).map_err(err_at("SetOpacity"))?;
         ts.root
             .Children()
-            .map_err(|e| format!("root.Children: {e}"))?
+            .map_err(err_at("root.Children"))?
             .InsertAtTop(&visual)
-            .map_err(|e| format!("InsertAtTop: {e}"))?;
+            .map_err(err_at("InsertAtTop"))?;
         ts.visuals.insert(
             slot_id,
             RealSlot { visual, clip: RealClip::None, tint: None, applied_brush: None },
@@ -269,9 +280,9 @@ impl WindowsMaterialSeam for RealSeam<'_> {
         };
         if slot.applied_brush != Some(choice) {
             if let Some(effect_brush) = acrylic_brush.as_ref() {
-                slot.visual.SetBrush(effect_brush).map_err(|e| format!("SetBrush(Acrylic): {e}"))?;
+                slot.visual.SetBrush(effect_brush).map_err(err_at("SetBrush(Acrylic)"))?;
             } else {
-                slot.visual.SetBrush(&ts.brush).map_err(|e| format!("SetBrush(HostBackdrop): {e}"))?;
+                slot.visual.SetBrush(&ts.brush).map_err(err_at("SetBrush(HostBackdrop)"))?;
             }
             slot.applied_brush = Some(choice);
         }
@@ -279,17 +290,17 @@ impl WindowsMaterialSeam for RealSeam<'_> {
         offset.X = spec.offset[0];
         offset.Y = spec.offset[1];
         offset.Z = 0.0;
-        slot.visual.SetOffset(offset).map_err(|e| format!("SetOffset: {e}"))?;
+        slot.visual.SetOffset(offset).map_err(err_at("SetOffset"))?;
 
         let mut size = vec2_zero(SpriteVisual::Size);
         size.X = spec.size[0];
         size.Y = spec.size[1];
-        slot.visual.SetSize(size).map_err(|e| format!("SetSize: {e}"))?;
-        slot.visual.SetOpacity(spec.opacity).map_err(|e| format!("SetOpacity: {e}"))?;
+        slot.visual.SetSize(size).map_err(err_at("SetSize"))?;
+        slot.visual.SetOpacity(spec.opacity).map_err(err_at("SetOpacity"))?;
 
         if spec.radius <= 0.0 {
             if !matches!(slot.clip, RealClip::None) {
-                slot.visual.SetClip(None).map_err(|e| format!("SetClip(None): {e}"))?;
+                slot.visual.SetClip(None).map_err(err_at("SetClip(None)"))?;
                 std::mem::replace(&mut slot.clip, RealClip::None).close();
             }
         } else {
@@ -299,14 +310,14 @@ impl WindowsMaterialSeam for RealSeam<'_> {
             match spec.clip {
                 ClipKind::Rectangle => match &slot.clip {
                     RealClip::Rect(rc) => {
-                        rc.SetLeft(0.0).map_err(|e| format!("RectangleClip::SetLeft: {e}"))?;
-                        rc.SetTop(0.0).map_err(|e| format!("RectangleClip::SetTop: {e}"))?;
-                        rc.SetRight(spec.size[0]).map_err(|e| format!("RectangleClip::SetRight: {e}"))?;
-                        rc.SetBottom(spec.size[1]).map_err(|e| format!("RectangleClip::SetBottom: {e}"))?;
-                        rc.SetTopLeftRadius(radius).map_err(|e| format!("SetTopLeftRadius: {e}"))?;
-                        rc.SetTopRightRadius(radius).map_err(|e| format!("SetTopRightRadius: {e}"))?;
-                        rc.SetBottomRightRadius(radius).map_err(|e| format!("SetBottomRightRadius: {e}"))?;
-                        rc.SetBottomLeftRadius(radius).map_err(|e| format!("SetBottomLeftRadius: {e}"))?;
+                        rc.SetLeft(0.0).map_err(err_at("RectangleClip::SetLeft"))?;
+                        rc.SetTop(0.0).map_err(err_at("RectangleClip::SetTop"))?;
+                        rc.SetRight(spec.size[0]).map_err(err_at("RectangleClip::SetRight"))?;
+                        rc.SetBottom(spec.size[1]).map_err(err_at("RectangleClip::SetBottom"))?;
+                        rc.SetTopLeftRadius(radius).map_err(err_at("SetTopLeftRadius"))?;
+                        rc.SetTopRightRadius(radius).map_err(err_at("SetTopRightRadius"))?;
+                        rc.SetBottomRightRadius(radius).map_err(err_at("SetBottomRightRadius"))?;
+                        rc.SetBottomLeftRadius(radius).map_err(err_at("SetBottomLeftRadius"))?;
                     }
                     _ => {
                         let rc = ts
@@ -315,8 +326,8 @@ impl WindowsMaterialSeam for RealSeam<'_> {
                                 0.0, 0.0, spec.size[0], spec.size[1],
                                 radius, radius, radius, radius,
                             )
-                            .map_err(|e| format!("CreateRectangleClipWithSidesAndRadius: {e}"))?;
-                        slot.visual.SetClip(&rc).map_err(|e| format!("SetClip(RectangleClip): {e}"))?;
+                            .map_err(err_at("CreateRectangleClipWithSidesAndRadius"))?;
+                        slot.visual.SetClip(&rc).map_err(err_at("SetClip(RectangleClip)"))?;
                         slot.clip = RealClip::Rect(rc);
                     }
                 },
@@ -324,23 +335,23 @@ impl WindowsMaterialSeam for RealSeam<'_> {
                     let origin = vec2_zero(SpriteVisual::Size);
                     match &slot.clip {
                         RealClip::Geo(_, geo) => {
-                            geo.SetOffset(origin).map_err(|e| format!("Geometry::SetOffset: {e}"))?;
-                            geo.SetSize(size).map_err(|e| format!("Geometry::SetSize: {e}"))?;
-                            geo.SetCornerRadius(radius).map_err(|e| format!("Geometry::SetCornerRadius: {e}"))?;
+                            geo.SetOffset(origin).map_err(err_at("Geometry::SetOffset"))?;
+                            geo.SetSize(size).map_err(err_at("Geometry::SetSize"))?;
+                            geo.SetCornerRadius(radius).map_err(err_at("Geometry::SetCornerRadius"))?;
                         }
                         _ => {
                             let geo = ts
                                 .compositor
                                 .CreateRoundedRectangleGeometry()
-                                .map_err(|e| format!("CreateRoundedRectangleGeometry: {e}"))?;
-                            geo.SetOffset(origin).map_err(|e| format!("Geometry::SetOffset: {e}"))?;
-                            geo.SetSize(size).map_err(|e| format!("Geometry::SetSize: {e}"))?;
-                            geo.SetCornerRadius(radius).map_err(|e| format!("Geometry::SetCornerRadius: {e}"))?;
+                                .map_err(err_at("CreateRoundedRectangleGeometry"))?;
+                            geo.SetOffset(origin).map_err(err_at("Geometry::SetOffset"))?;
+                            geo.SetSize(size).map_err(err_at("Geometry::SetSize"))?;
+                            geo.SetCornerRadius(radius).map_err(err_at("Geometry::SetCornerRadius"))?;
                             let gc = ts
                                 .compositor
                                 .CreateGeometricClipWithGeometry(&geo)
-                                .map_err(|e| format!("CreateGeometricClipWithGeometry: {e}"))?;
-                            slot.visual.SetClip(&gc).map_err(|e| format!("SetClip(GeometricClip): {e}"))?;
+                                .map_err(err_at("CreateGeometricClipWithGeometry"))?;
+                            slot.visual.SetClip(&gc).map_err(err_at("SetClip(GeometricClip)"))?;
                             slot.clip = RealClip::Geo(gc, geo);
                         }
                     }
@@ -354,30 +365,30 @@ impl WindowsMaterialSeam for RealSeam<'_> {
                 let win_color = WinColor { A: argb[0], R: argb[1], G: argb[2], B: argb[3] };
                 if let Some(tint) = slot.tint.as_mut() {
                     if tint.color != argb {
-                        tint.brush.SetColor(win_color).map_err(|e| format!("tint SetColor: {e}"))?;
+                        tint.brush.SetColor(win_color).map_err(err_at("tint SetColor"))?;
                         tint.color = argb;
                     }
                 } else {
                     let tint_vis = ts
                         .compositor
                         .CreateSpriteVisual()
-                        .map_err(|e| format!("tint CreateSpriteVisual: {e}"))?;
+                        .map_err(err_at("tint CreateSpriteVisual"))?;
                     let brush = ts
                         .compositor
                         .CreateColorBrushWithColor(win_color)
-                        .map_err(|e| format!("tint CreateColorBrushWithColor: {e}"))?;
-                    tint_vis.SetBrush(&brush).map_err(|e| format!("tint SetBrush: {e}"))?;
+                        .map_err(err_at("tint CreateColorBrushWithColor"))?;
+                    tint_vis.SetBrush(&brush).map_err(err_at("tint SetBrush"))?;
                     let mut rel = vec2_zero(SpriteVisual::Size);
                     rel.X = 1.0;
                     rel.Y = 1.0;
                     tint_vis
                         .SetRelativeSizeAdjustment(rel)
-                        .map_err(|e| format!("tint SetRelativeSizeAdjustment: {e}"))?;
+                        .map_err(err_at("tint SetRelativeSizeAdjustment"))?;
                     slot.visual
                         .Children()
-                        .map_err(|e| format!("slot.Children: {e}"))?
+                        .map_err(err_at("slot.Children"))?
                         .InsertAtTop(&tint_vis)
-                        .map_err(|e| format!("tint InsertAtTop: {e}"))?;
+                        .map_err(err_at("tint InsertAtTop"))?;
                     slot.tint = Some(RealTint { visual: tint_vis, brush, color: argb });
                 }
             }
@@ -391,7 +402,7 @@ impl WindowsMaterialSeam for RealSeam<'_> {
             }
         }
 
-        slot.visual.SetIsVisible(true).map_err(|e| format!("SetIsVisible(true): {e}"))?;
+        slot.visual.SetIsVisible(true).map_err(err_at("SetIsVisible(true)"))?;
         ts.evict_unused_acrylic_brushes();
         Ok(())
     }
@@ -401,8 +412,8 @@ impl WindowsMaterialSeam for RealSeam<'_> {
             return Ok(());
         };
         if let Some(slot) = ts.visuals.get(&slot_id) {
-            slot.visual.SetIsVisible(false).map_err(|e| format!("SetIsVisible(false): {e}"))?;
-            slot.visual.SetOpacity(0.0).map_err(|e| format!("SetOpacity(0): {e}"))?;
+            slot.visual.SetIsVisible(false).map_err(err_at("SetIsVisible(false)"))?;
+            slot.visual.SetOpacity(0.0).map_err(err_at("SetOpacity(0)"))?;
         }
         Ok(())
     }
@@ -431,7 +442,7 @@ impl WindowsMaterialSeam for RealSeam<'_> {
         let action = ts
             .compositor
             .RequestCommitAsync()
-            .map_err(|e| format!("RequestCommitAsync: {e}"))?;
+            .map_err(err_at("RequestCommitAsync"))?;
         drop(action);
         Ok(())
     }

@@ -426,6 +426,8 @@ fn defaulted(env: Option<&str>, chosen: Option<GpuBackend>) -> bool {
         && chosen.is_none()
 }
 
+#[cold]
+#[inline(never)]
 fn emit_backend_degraded(code: rune_core::diagnostic::DiagnosticCode, message: &str) {
     eprintln!("rune: {message}");
     rune_core::diagnostic::emit(

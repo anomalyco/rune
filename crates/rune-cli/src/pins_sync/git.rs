@@ -123,18 +123,27 @@ pub fn peer_rune_rev(peer_manifest: &Path) -> Result<String, CliError> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    match revs.len() {
-        0 => Err(CliError::new(format!(
+    if revs.len() == 1 {
+        return Ok(revs.swap_remove(0));
+    }
+    Err(peer_rev_error(peer_manifest, &revs))
+}
+
+/// The error for a peer manifest that pins no Rune rev, or more than one.
+#[cold]
+#[inline(never)]
+fn peer_rev_error(peer_manifest: &Path, revs: &[String]) -> CliError {
+    if revs.is_empty() {
+        return CliError::new(format!(
             "{} has no anomalyco/rune git dependency with a `rev`; pin the peer first",
             peer_manifest.display()
-        ))),
-        1 => Ok(revs.swap_remove(0)),
-        _ => Err(CliError::new(format!(
-            "{} pins more than one Rune rev ({}); make the peer agree first",
-            peer_manifest.display(),
-            revs.join(", ")
-        ))),
+        ));
     }
+    CliError::new(format!(
+        "{} pins more than one Rune rev ({}); make the peer agree first",
+        peer_manifest.display(),
+        revs.join(", ")
+    ))
 }
 
 /// Fetches `Cargo.toml` at `rev` from `url` without downloading the rest of the tree.

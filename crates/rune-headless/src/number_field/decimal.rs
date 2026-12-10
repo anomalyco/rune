@@ -46,7 +46,7 @@ fn parse_ascii_decimal(raw: &str, scale: u8, sep: char, alt: Option<char>) -> As
     };
     let frac = frac_opt.unwrap_or("");
     let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    if int_part.len() + frac.len() == 0 || !all_digits(int_part) || !all_digits(frac) {
+    if (int_part.is_empty() && frac.is_empty()) || !all_digits(int_part) || !all_digits(frac) {
         return AsciiDecimal::Invalid;
     }
     let scale_usize = usize::from(scale);
