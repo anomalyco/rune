@@ -96,6 +96,8 @@ fn old_is_unkeyed(old: &Node, nodes: &[Node], node_index: &NodeIndex) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn emit_warning(
     parent_path: &str,
     child_path: &str,

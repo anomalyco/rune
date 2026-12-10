@@ -147,6 +147,8 @@ impl<'s> Collector<'s> {
         self.replace(pos, pos, text);
     }
 
+    #[cold]
+    #[inline(never)]
     fn reject(&mut self, span: Span, msg: &str) {
         if self.error.is_none() {
             let (line, col) = byte_to_line_col(self.source, span.start as usize);

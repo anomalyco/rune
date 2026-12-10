@@ -220,6 +220,8 @@ impl WindowPool {
         self.windows.iter().fold(wgpu::Features::empty(), |f, w| f | w.app.compositor_features())
     }
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::tooling::headless) fn missing_window_error(&self) -> String {
         match &self.target_key {
             Some(key) => format!("no window {key:?}; use --list-windows"),

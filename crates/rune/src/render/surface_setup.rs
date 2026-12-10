@@ -340,6 +340,8 @@ pub(super) const fn should_refresh_stale_instance(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
 fn report_surface_adapter_fallback(
     first: &wgpu::AdapterInfo,
     what: &str,

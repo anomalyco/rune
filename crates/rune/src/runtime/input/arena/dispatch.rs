@@ -172,7 +172,7 @@ impl GestureArenaState {
         if let Some(active) = self.active.as_deref_mut() {
             for p in &mut active.participants {
                 if p.path == old {
-                    p.path = next.to_owned();
+                    next.clone_into(&mut p.path);
                 }
             }
         }
