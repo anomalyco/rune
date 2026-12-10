@@ -273,7 +273,7 @@ fn promotion_state_machine_deduplicates_transitions_and_honors_unsupported() {
 
 #[test]
 fn promotion_native_source_uses_linked_common_modes_and_runtime_guards() {
-    let src = include_str!("promotion.rs");
+    let src = concat!(include_str!("promotion.rs"), include_str!("promotion/native.rs"));
     assert!(
         src.contains("static NSRunLoopCommonModes: &'static NSString;"),
         "promotion.rs must link Foundation's NSRunLoopCommonModes extern static"
@@ -441,7 +441,7 @@ fn media_target_time_and_tick_age_conversion() {
 
 #[test]
 fn unified_ca_display_link_source_guards() {
-    let promo_src = include_str!("promotion.rs");
+    let promo_src = concat!(include_str!("promotion.rs"), include_str!("promotion/native.rs"));
     let link_src = concat!(
         include_str!("display_link/mod.rs"),
         include_str!("display_link/backend.rs"),
