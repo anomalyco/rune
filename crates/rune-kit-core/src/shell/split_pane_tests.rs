@@ -1,4 +1,9 @@
+use super::drag::{SplitMap, active_drag, cached_span, kept, path_contains, pointer_all};
 use super::*;
+use crate::Kit;
+use rune_headless::split_drag::ratio_bounds;
+use rune::el;
+use std::cell::RefCell;
 
 #[test]
 fn ratio_bounds_and_clamping_respect_per_side_minimums() {
