@@ -285,7 +285,13 @@ pub(crate) fn threads_summary() -> String {
             None => seen.push((name, priority, 1)),
         }
     });
-    seen.iter().map(|(n, p, c)| if *c > 1 { format!("{n} ({p}) x{c}") } else { format!("{n} ({p})") }).collect::<Vec<_>>().join(", ")
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(seen.len().saturating_mul(24));
+    for (i, (n, p, c)) in seen.iter().enumerate() {
+        if i > 0 { out.push_str(", "); }
+        if *c > 1 { write!(out, "{n} ({p}) x{c}").ok(); } else { write!(out, "{n} ({p})").ok(); }
+    }
+    out
 }
 
 /// Raises this process's threads whose name passes `named` and whose priority is under `floor` to
@@ -321,7 +327,7 @@ fn for_each_own_thread(mut f: impl FnMut(windows_sys::Win32::Foundation::HANDLE)
     static NEXT: std::sync::OnceLock<Option<NextThread>> = std::sync::OnceLock::new();
     // SAFETY: ntdll is loaded in every process; NtGetNextThread has this signature since Vista.
     let next = *NEXT.get_or_init(|| unsafe {
-        let ntdll = GetModuleHandleW("ntdll.dll\0".encode_utf16().collect::<Vec<_>>().as_ptr());
+        let ntdll = GetModuleHandleW(windows_sys::core::w!("ntdll.dll"));
         if ntdll.is_null() { return None; }
         GetProcAddress(ntdll, c"NtGetNextThread".as_ptr().cast()).map(|p| std::mem::transmute::<_, NextThread>(p))
     });

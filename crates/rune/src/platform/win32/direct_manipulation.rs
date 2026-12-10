@@ -56,7 +56,7 @@ pub(crate) struct ComApartmentState { needs_uninit: bool }
 
 impl ComApartmentState {
     pub(crate) const fn initialized() -> Self { Self { needs_uninit: true } }
-    pub(crate) fn take_uninit(&mut self) -> bool { std::mem::replace(&mut self.needs_uninit, false) }
+    pub(crate) fn take_uninit(&mut self) -> bool { std::mem::take(&mut self.needs_uninit) }
 }
 
 /// Runs a COM callback body inside `catch_unwind` so panics never cross the `extern "system"` ABI.

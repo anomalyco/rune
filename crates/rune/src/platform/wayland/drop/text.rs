@@ -74,7 +74,17 @@ pub(crate) fn decode_drop_text(mut bytes: Vec<u8>, encoding: TextEncoding) -> Op
     let text = match encoding {
         TextEncoding::Utf8 => String::from_utf8(bytes)
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-        TextEncoding::Latin1 => bytes.into_iter().map(char::from).collect(),
+        TextEncoding::Latin1 => {
+            if bytes.is_ascii() {
+                String::from_utf8(bytes).unwrap_or_default()
+            } else {
+                let mut out = String::with_capacity(bytes.len());
+                for b in bytes {
+                    out.push(char::from(b));
+                }
+                out
+            }
+        }
     };
     (!text.is_empty()).then_some(text)
 }
