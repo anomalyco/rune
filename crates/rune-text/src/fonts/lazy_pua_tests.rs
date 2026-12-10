@@ -173,7 +173,8 @@ fn append_pua_inserts_before_rune_platform_and_skips_case_insensitive_duplicates
     );
 
     let only_platform = [FontFamilyName::named(PLATFORM_FAMILY_NAME)];
-    let combined_only = append_pua(&only_platform, &["OpenMono Icons".to_owned()]);
+    let single = ["OpenMono Icons".to_owned()];
+    let combined_only = append_pua(&only_platform, &single);
     assert_eq!(
         combined_only,
         vec![
