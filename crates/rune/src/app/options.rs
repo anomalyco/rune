@@ -398,7 +398,8 @@ impl<S: 'static> App<S> {
         /// ```
         aspect_ratio(ratio: (f32, f32)) => aspect_ratio = crate::window::spec::sanitize_aspect_ratio(Some(ratio));
         /// Cap the swap chain's frame latency on macOS (`1` = 2 drawables, `2` = 3 drawables; clamped
-        /// to `1..=2`; default `1` at `<= 65 Hz`, `2` above/unknown). Ignored on Windows, Linux, web.
+        /// to `1..=2`; steady default `2` across all refresh rates, with explicit `.frame_latency(1)`
+        /// opt-in for auxiliary windows). Ignored on Windows, Linux, web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at
         /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely

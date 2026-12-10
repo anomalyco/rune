@@ -517,7 +517,8 @@ impl<T: 'static> OverlaySpec<T> {
         /// platform default for this overlay even if the app sets a custom distance.
         wheel_line(points: f32) => wheel_line = Some(crate::app::normalize_wheel_line(points));
         /// Cap the swap chain's frame latency on macOS (`1` = 2 drawables, `2` = 3 drawables; clamped
-        /// to `1..=2`; default `1` at `<= 65 Hz`, `2` above/unknown). Ignored on Windows, Linux, web.
+        /// to `1..=2`; steady default `2` across all refresh rates, with explicit `.frame_latency(1)`
+        /// opt-in for auxiliary overlays). Ignored on Windows, Linux, web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at
         /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely

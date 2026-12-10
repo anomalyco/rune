@@ -25,7 +25,7 @@ pub(crate) enum LaunchDrawables {
 pub(crate) enum LaunchDrawablesEvent {
     /// A frame finished on screen at `now`; `idle` is true when no further frame is queued.
     Settle { idle: bool, now: Instant },
-    /// The window's display refresh rate now resolves to `target` (`1..=2`), while the surface
+    /// The surface's steady target latency is `target` (`1..=2`), while the surface
     /// configuration currently holds `current`.
     DisplayTarget { target: u32, current: u32 },
 }
@@ -52,7 +52,7 @@ impl LaunchDrawables {
         matches!(self, Self::Capped { .. })
     }
 
-    /// Pure state transition for launch capping and display refresh-rate changes.
+    /// Pure state transition for launch capping and target latency reconciliation.
     pub(crate) fn step(&mut self, event: LaunchDrawablesEvent) -> Option<LaunchDrawablesEffect> {
         match (*self, event) {
             (Self::Capped { steady, since }, LaunchDrawablesEvent::Settle { idle, now }) => {

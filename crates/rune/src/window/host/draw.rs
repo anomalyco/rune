@@ -511,10 +511,11 @@ impl WindowFrame<'_> {
 
 #[cfg(target_os = "macos")]
 impl Host {
-    /// Reconciles `desired_maximum_frame_latency` against the current macOS display without
-    /// calling `configure`, returning `Some(next)` when the caller must configure the surface
-    /// (unless an upcoming `resize_surface` already does). Skips hidden, shrunk (`1×1`),
-    /// minimized, zero-sized, or unconfigured surfaces so hidden drawables are never expanded.
+    /// Reconciles `desired_maximum_frame_latency` against the macOS target (`FRAME_LATENCY`, 3
+    /// drawables across all refresh rates) without calling `configure`, returning `Some(next)`
+    /// when the caller must configure the surface (unless an upcoming `resize_surface` already
+    /// does). Skips hidden, shrunk (`1×1`), minimized, zero-sized, or unconfigured surfaces so
+    /// hidden drawables are never expanded.
     pub(in crate::window) fn stage_display_frame_latency(&mut self) -> Option<u32> {
         if self.frame_latency.is_some() || !self.life.shown() { return None; }
         let l = self.win.as_mut()?;

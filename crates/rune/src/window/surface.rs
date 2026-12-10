@@ -132,7 +132,7 @@ pub(crate) const FRAME_LATENCY: u32 = if cfg!(target_os = "windows") { 1 } else 
 /// while the next is queued/rendering, so capping a 60 Hz main window to 2 drawables blocks
 /// `nextDrawable()` for ~11–14 ms and drops continuous trackpad scrolling to 30 Hz. With 3
 /// drawables, `LaunchDrawables` still caps new windows to 2 drawables through launch and Metal
-/// allocates the third lazily only when active scrolling overlaps. Explicit `.frame_latency(1)`
+/// allocates the third lazily when any frame needs one while the other two are held. Explicit `.frame_latency(1)`
 /// callers (such as auxiliary windows) continue to receive `1` (2 drawables).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn effective_frame_latency(
