@@ -573,7 +573,7 @@ fn write_tree_pretty(path: &std::path::Path, tree: &serde_json::Value) -> Result
         serde_json::to_writer_pretty(&mut out, tree)?;
         out.flush()
     });
-    written.map_err(|e| format!("{}: {e}", path.display()))
+    written.map_err(|e| crate::tooling::path_error(path, &e))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

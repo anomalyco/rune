@@ -114,7 +114,7 @@ pub(crate) fn build_item_el(
     if crate::input::key_diagnostics::clean(&item) {
         return item;
     }
-    let duplicates = crate::input::key_diagnostics::repair_at(&mut item, &format!("{path}/{key}"));
+    let duplicates = crate::input::key_diagnostics::repair_at(&mut item, &[path, "/", key].concat());
     key_diagnostics.record_duplicates(duplicates);
     item
 }

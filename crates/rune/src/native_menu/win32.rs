@@ -382,10 +382,16 @@ fn plan_entries(
 /// Plans a Win32 menu bar from `descriptions`, turning each distinct `Location::Named` group into
 /// a top-level menu titled with `label_menu(name)`. `Location::App` and `Location::Dock` items are
 /// macOS-only and omitted from the Windows menu bar.
+#[inline]
 pub(super) fn plan_menu_bar(
     descriptions: &[Description],
     label_menu: impl Fn(&str) -> String,
 ) -> BarPlan {
+    plan_menu_bar_dyn(descriptions, &label_menu)
+}
+
+/// Non-generic body of [`plan_menu_bar`], compiled once for every `label_menu` closure.
+fn plan_menu_bar_dyn(descriptions: &[Description], label_menu: &dyn Fn(&str) -> String) -> BarPlan {
     let mut groups: Vec<(&str, Vec<&Description>)> = Vec::new();
     for d in descriptions {
         let Location::Named(name) = &d.meta.location else {

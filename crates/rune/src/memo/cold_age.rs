@@ -163,7 +163,7 @@ impl super::MemoCache {
             .chain(self.digest_entries.values())
             .filter(|e| !proven_cold(e, since))
         {
-            stack.extend(e.nested.iter().cloned());
+            stack.extend_from_slice(&e.nested);
         }
         while let Some(id) = stack.pop() {
             let entry = match &id {
@@ -173,7 +173,7 @@ impl super::MemoCache {
             if let Some(e) = entry
                 && reached.insert(id)
             {
-                stack.extend(e.nested.iter().cloned());
+                stack.extend_from_slice(&e.nested);
             }
         }
         reached

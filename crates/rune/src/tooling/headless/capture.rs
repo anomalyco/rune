@@ -64,7 +64,7 @@ impl OutputSink<'_> {
             let px = rgba8.as_deref().expect("snap frame requires RGBA8 pixels");
             if let (Some(path), Some(r)) = (&self.args.snap, self.snap_crop.get()) {
                 crate::render::write_png(path, r[2], r[3], &crate::tooling::crop::crop(px, wp, r))
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                    .map_err(|e| crate::tooling::path_error(path, &e))?;
             } else {
                 self.writer.set_size((wp, hp));
                 self.writer.png(self.args.snap.clone().unwrap(), px.to_vec())?;

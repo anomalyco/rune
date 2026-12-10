@@ -407,7 +407,7 @@ impl DxgiPresentTracker {
         let mut stopped = false;
         match action {
             PollAction::Completed => {
-                after_out.extend(completions.iter().copied());
+                after_out.extend_from_slice(&completions);
                 reports.apply_completions(completions.drain(..));
             }
             PollAction::StopWaiting => {

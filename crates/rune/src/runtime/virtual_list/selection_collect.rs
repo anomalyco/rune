@@ -69,7 +69,7 @@ impl RuntimeCore {
                 let state = app.states_ref();
                 let mut row = rows.build_row_unrecorded(state, r).key(key.as_str());
                 if !crate::input::key_diagnostics::clean(&row) {
-                    let _ = crate::input::key_diagnostics::repair_at(&mut row, &format!("{list_path}/{key}"));
+                    let _ = crate::input::key_diagnostics::repair_at(&mut row, &[list_path, "/", key.as_str()].concat());
                 }
                 collect_virtual_row_selection(&row, list_path, key, r, group_path, inert, off, texts, providers);
                 crate::runtime::selectable::freeze::apply_frozen_offscreen(&row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
