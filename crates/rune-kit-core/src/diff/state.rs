@@ -31,6 +31,9 @@ pub(super) fn empty_shared_files() -> SharedFileDiffs {
 }
 
 use chunks::ChunkCache;
+pub(crate) use layout::CompactDiffKey;
+#[cfg(test)]
+use layout::DiffKeyKind;
 use layout::gaps_with_len;
 pub(crate) use measure::mono_advance;
 use prepared::{AttachedText, FileMetrics, GapEvent, GapFold, GapReveal, is_file_monotonic};
@@ -192,7 +195,7 @@ pub struct DiffState {
     file_widths: RefCell<Option<measure::MeasuredWidths>>,
     split_scroll_x: rune::Live<[f32; 2]>,
     pub(crate) rows: Vec<Row>,
-    pub(crate) keys: Vec<String>,
+    pub(crate) keys: Vec<CompactDiffKey>,
     file_rows: Vec<u32>,
     hunk_rows: Vec<u32>,
     pub(crate) rev: u64,

@@ -207,6 +207,12 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     /// hysteresis while keeping warm entries cached.
     pub(crate) fn trim_unused(&mut self) {
         let now = self.current_commit();
+        self.trim_unused_at(now);
+    }
+
+    /// Sweeps stale entries older than [`STALE_COMMITS`] relative to `now` (this runtime's commit
+    /// generation for per-runtime slots) and shrinks sparse capacity with hysteresis.
+    pub(crate) fn trim_unused_at(&mut self, now: u64) {
         if now > 0 {
             self.sweep_stale(now);
         }

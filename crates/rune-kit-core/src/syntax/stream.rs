@@ -385,6 +385,7 @@ thread_local! {
     // Pure font-independent syntax lexers shared across windows; rested once all runtimes rest.
     pub(super) static LEXERS: RefCell<Lexers> = {
         rune::register_thread_rest_hook(rest_syntax_cache);
+        rune::register_thread_trim_hook(super::trim_unused);
         RefCell::new(Lexers::default())
     };
 }

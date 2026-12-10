@@ -313,3 +313,25 @@ fn scenes_slot_isolates_rests_and_drops_per_runtime() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn scenes_trim_unused_at_sweeps_stale_commits_and_keeps_fresh_scenes() {
+    let style = DiagramStyle::neutral(true);
+    let mut cache = Cache::default();
+    let stale_key = Lookup::with_epoch("flowchart LR\n  Old --> Scene", &style, None, false, 1);
+    let fresh_key = Lookup::with_epoch("flowchart LR\n  New --> Scene", &style, None, false, 1);
+    cache.insert_sized(&stale_key, none(), 4_096);
+    cache.insert_sized(&fresh_key, none(), 4_096);
+    // Stamp commits explicitly to test STALE_COMMITS boundary directly.
+    for e in &mut cache.entries {
+        if e.is(&stale_key) {
+            e.commit = 10;
+        } else if e.is(&fresh_key) {
+            e.commit = 10 + STALE_COMMITS;
+        }
+    }
+    cache.trim_unused_at(10 + STALE_COMMITS + 1);
+    assert!(!cache.contains(&stale_key), "scene older than STALE_COMMITS must be evicted");
+    assert!(cache.contains(&fresh_key), "fresh scene within STALE_COMMITS must stay warm");
+    assert_eq!(cache.bytes(), 4_096);
+}

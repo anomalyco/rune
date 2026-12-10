@@ -1,0 +1,389 @@
+//! Per-runtime companion slot storage and thread-shared rest/soft-trim hooks.
+
+use std::cell::RefCell;
+
+use super::super::commit_generation;
+
+type SlotCallback = std::rc::Rc<dyn Fn(&dyn std::any::Any, u64)>;
+
+struct CompanionSlot {
+    value: std::rc::Rc<dyn std::any::Any>,
+    rest: Option<SlotCallback>,
+    trim: Option<SlotCallback>,
+}
+
+#[derive(Default)]
+struct CompanionInner {
+    slots: std::collections::HashMap<std::any::TypeId, CompanionSlot>,
+    commit_gen: std::cell::Cell<u64>,
+}
+
+#[derive(Default)]
+struct ThreadRuntimes {
+    /// Live runtime IDs on this thread that have committed since their last `rest()`.
+    active: std::collections::HashSet<u64>,
+    /// Most recent global `commit_generation()` recorded by each live committed runtime.
+    last_commit: std::collections::HashMap<u64, u64>,
+}
+
+thread_local! {
+    /// Thread-shared font-independent rest callbacks; fired only once every live runtime rests.
+    static REST_HOOKS: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
+    /// Thread-shared font-independent soft-trim callbacks; fired on active `trim_unused` and
+    /// when a resting runtime leaves another sibling runtime active on this thread.
+    static TRIM_HOOKS: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
+    /// Scoped handle to the currently building runtime's per-runtime companion store.
+    static ACTIVE_COMPANION: RefCell<Option<std::rc::Rc<RefCell<CompanionInner>>>> = const { RefCell::new(None) };
+    /// Detached fallback store for standalone helper/unit-test calls outside any `Runtime` build.
+    static DETACHED_COMPANION: std::rc::Rc<RefCell<CompanionInner>> =
+        std::rc::Rc::new(RefCell::new(CompanionInner::default()));
+    /// Active/resting runtime membership and last commit stamps for thread-shared cache rest gating.
+    static THREAD_RUNTIMES: RefCell<ThreadRuntimes> = RefCell::new(ThreadRuntimes::default());
+}
+
+/// Restores the outer `ACTIVE_COMPANION` scope when a view build finishes or unwinds.
+#[must_use]
+pub(in crate::runtime) struct CompanionScope(Option<std::rc::Rc<RefCell<CompanionInner>>>);
+
+impl Drop for CompanionScope {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_COMPANION
+            .try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    *slot = prev;
+                }
+            })
+            .ok();
+    }
+}
+
+/// Per-runtime type-indexed storage for companion crates (`rune-kit`, `rune-mermaid`).
+///
+/// Owned by `HostState` so normal field drop glue releases every slot when its `Runtime<S>`
+/// drops without implementing `Drop` on `RuntimeCore`.
+pub(in crate::runtime) struct CompanionStore {
+    runtime_id: u64,
+    inner: std::rc::Rc<RefCell<CompanionInner>>,
+    gpu_residency: std::cell::Cell<Option<crate::render::WindowResidency>>,
+    gpu_resources: std::cell::Cell<Option<crate::render::GpuResourceUsage>>,
+    gpu_resources_hosted: std::cell::Cell<bool>,
+    release_damage_copy: std::cell::Cell<bool>,
+    gpu_resource_reads: RefCell<Vec<crate::el::GpuResourcesRead>>,
+}
+
+impl CompanionStore {
+    pub(in crate::runtime) fn new(runtime_id: u64) -> Self {
+        Self {
+            runtime_id,
+            inner: std::rc::Rc::new(RefCell::new(CompanionInner::default())),
+            gpu_residency: std::cell::Cell::new(None),
+            gpu_resources: std::cell::Cell::new(None),
+            gpu_resources_hosted: std::cell::Cell::new(false),
+            release_damage_copy: std::cell::Cell::new(false),
+            gpu_resource_reads: RefCell::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn runtime_id(&self) -> u64 {
+        self.runtime_id
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn gpu_residency(&self) -> Option<crate::render::WindowResidency> {
+        self.gpu_residency.get()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(in crate::runtime) fn set_gpu_residency(&self, snapshot: Option<crate::render::WindowResidency>) {
+        self.gpu_residency.set(snapshot);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn gpu_resources(&self) -> Option<crate::render::GpuResourceUsage> {
+        self.gpu_resources.get()
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(in crate::runtime) fn set_gpu_resources(&self, usage: Option<crate::render::GpuResourceUsage>) {
+        self.gpu_resources.set(usage);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn gpu_resources_hosted(&self) -> bool {
+        self.gpu_resources_hosted.get()
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(in crate::runtime) fn set_gpu_resources_hosted(&self, hosted: bool) {
+        self.gpu_resources_hosted.set(hosted);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn request_release_damage_copy(&self) {
+        self.release_damage_copy.set(true);
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(in crate::runtime) fn take_release_damage_copy(&self) -> bool {
+        self.release_damage_copy.replace(false)
+    }
+
+    pub(in crate::runtime) fn push_gpu_resource_reads(&self, reads: Vec<crate::el::GpuResourcesRead>) {
+        self.gpu_resource_reads.borrow_mut().extend(reads);
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(in crate::runtime) fn has_pending_gpu_resource_reads(&self) -> bool {
+        !self.gpu_resource_reads.borrow().is_empty()
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(in crate::runtime) fn take_gpu_resource_reads(&self) -> Vec<crate::el::GpuResourcesRead> {
+        std::mem::take(&mut *self.gpu_resource_reads.borrow_mut())
+    }
+
+    pub(in crate::runtime) fn note_commit(&self, global_commit: u64) {
+        THREAD_RUNTIMES
+            .try_with(|tr| {
+                if let Ok(mut tr) = tr.try_borrow_mut() {
+                    tr.active.insert(self.runtime_id);
+                    tr.last_commit.insert(self.runtime_id, global_commit);
+                }
+            })
+            .ok();
+    }
+
+    pub(in crate::runtime) fn scope(&self, runtime_commit_gen: u64) -> CompanionScope {
+        self.inner.borrow().commit_gen.set(runtime_commit_gen);
+        let prev = ACTIVE_COMPANION
+            .try_with(|cell| cell.borrow_mut().replace(std::rc::Rc::clone(&self.inner)))
+            .ok()
+            .flatten();
+        CompanionScope(prev)
+    }
+
+    fn run_callbacks(
+        &self,
+        runtime_commit_gen: u64,
+        pick: fn(&CompanionSlot) -> Option<&SlotCallback>,
+    ) {
+        let callbacks: Vec<(std::rc::Rc<dyn std::any::Any>, SlotCallback)> = {
+            let inner = self.inner.borrow();
+            inner.commit_gen.set(runtime_commit_gen);
+            inner
+                .slots
+                .values()
+                .filter_map(|s| {
+                    pick(s).map(|cb| (std::rc::Rc::clone(&s.value), std::rc::Rc::clone(cb)))
+                })
+                .collect()
+        };
+        for (value, cb) in callbacks {
+            cb(value.as_ref(), runtime_commit_gen);
+        }
+    }
+
+    pub(in crate::runtime) fn rest(&mut self, runtime_commit_gen: u64) {
+        self.run_callbacks(runtime_commit_gen, |s| s.rest.as_ref());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime) fn trim_unused(&mut self, runtime_commit_gen: u64) {
+        self.run_callbacks(runtime_commit_gen, |s| s.trim.as_ref());
+    }
+
+    pub(in crate::runtime) fn mark_at_rest(&self) -> bool {
+        THREAD_RUNTIMES
+            .try_with(|tr| {
+                if let Ok(mut tr) = tr.try_borrow_mut() {
+                    tr.active.remove(&self.runtime_id);
+                    tr.active.is_empty()
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for CompanionStore {
+    fn drop(&mut self) {
+        THREAD_RUNTIMES
+            .try_with(|tr| {
+                if let Ok(mut tr) = tr.try_borrow_mut() {
+                    tr.active.remove(&self.runtime_id);
+                    tr.last_commit.remove(&self.runtime_id);
+                }
+            })
+            .ok();
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.slots.clear();
+        }
+    }
+}
+
+fn current_companion() -> std::rc::Rc<RefCell<CompanionInner>> {
+    ACTIVE_COMPANION
+        .try_with(|cell| cell.borrow().clone())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| DETACHED_COMPANION.with(std::rc::Rc::clone))
+}
+
+fn wrap_slot_callback<T: 'static>(cb: Option<fn(&mut T, u64)>) -> Option<SlotCallback> {
+    cb.map(|f| {
+        std::rc::Rc::new(move |any: &dyn std::any::Any, commit_gen: u64| {
+            if let Some(cell) = any.downcast_ref::<RefCell<T>>()
+                && let Ok(mut guard) = cell.try_borrow_mut()
+            {
+                f(&mut guard, commit_gen);
+            }
+        }) as SlotCallback
+    })
+}
+
+/// Returns the active runtime's per-runtime slot of type `T`, creating it with `init` on first
+/// access and registering an optional per-runtime `rest(slot, runtime_commit_gen)` callback.
+/// Outside a `Runtime` view build, uses a detached thread-local store so standalone builders and
+/// unit tests never touch any live `Runtime`.
+#[doc(hidden)]
+pub fn runtime_slot<T: 'static>(
+    init: impl FnOnce() -> T,
+    rest: Option<fn(&mut T, u64)>,
+) -> std::rc::Rc<RefCell<T>> {
+    runtime_slot_with_trim(init, rest, None)
+}
+
+/// Returns the active runtime's per-runtime slot of type `T`, creating it with `init` on first
+/// access and registering optional per-runtime `rest(slot, runtime_commit_gen)` and periodic
+/// active `trim(slot, runtime_commit_gen)` callbacks.
+#[doc(hidden)]
+pub fn runtime_slot_with_trim<T: 'static>(
+    init: impl FnOnce() -> T,
+    rest: Option<fn(&mut T, u64)>,
+    trim: Option<fn(&mut T, u64)>,
+) -> std::rc::Rc<RefCell<T>> {
+    let store = current_companion();
+    let tid = std::any::TypeId::of::<T>();
+    if let Some(existing) = store.borrow().slots.get(&tid).map(|s| std::rc::Rc::clone(&s.value))
+        && let Ok(typed) = existing.downcast::<RefCell<T>>()
+    {
+        return typed;
+    }
+    let created = std::rc::Rc::new(RefCell::new(init()));
+    let rest_cb = wrap_slot_callback(rest);
+    let trim_cb = wrap_slot_callback(trim);
+    let mut guard = store.borrow_mut();
+    let entry = guard.slots.entry(tid).or_insert_with(|| CompanionSlot {
+        value: std::rc::Rc::clone(&created) as std::rc::Rc<dyn std::any::Any>,
+        rest: rest_cb,
+        trim: trim_cb,
+    });
+    std::rc::Rc::clone(&entry.value)
+        .downcast::<RefCell<T>>()
+        .unwrap_or(created)
+}
+
+/// Returns the active building runtime's own 1-based commit generation, or
+/// [`commit_generation`] when called outside a `Runtime` view build.
+#[doc(hidden)]
+pub fn runtime_commit_generation() -> u64 {
+    ACTIVE_COMPANION
+        .try_with(|cell| cell.borrow().as_ref().map(|s| s.borrow().commit_gen.get()))
+        .ok()
+        .flatten()
+        .unwrap_or_else(commit_generation)
+}
+
+/// Whether global `commit` matches the most recent commit of any live runtime on this thread
+/// (falling back to `commit == commit_generation()` when no committed runtime is live).
+#[doc(hidden)]
+pub fn is_live_commit(commit: u64) -> bool {
+    if commit == 0 {
+        return false;
+    }
+    THREAD_RUNTIMES
+        .try_with(|tr| {
+            tr.try_borrow().ok().map(|tr| {
+                if tr.last_commit.is_empty() {
+                    commit == commit_generation()
+                } else {
+                    tr.last_commit.values().any(|&c| c == commit)
+                }
+            })
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| commit == commit_generation())
+}
+
+/// Registers a thread-local cache rest callback (for companion crates such as `rune-kit`).
+/// Deduplicated by function pointer; runs once every live runtime on this thread is at rest.
+#[doc(hidden)]
+pub fn register_thread_rest_hook(hook: fn()) {
+    REST_HOOKS
+        .try_with(|hooks| {
+            if let Ok(mut list) = hooks.try_borrow_mut()
+                && !list.iter().any(|&f| std::ptr::fn_addr_eq(f, hook))
+            {
+                list.push(hook);
+            }
+        })
+        .ok();
+}
+
+pub(super) fn run_thread_rest_hooks() {
+    let mut i = 0;
+    loop {
+        let hook = REST_HOOKS
+            .try_with(|hooks| hooks.try_borrow().ok().and_then(|list| list.get(i).copied()))
+            .ok()
+            .flatten();
+        let Some(f) = hook else { break };
+        f();
+        i += 1;
+    }
+}
+
+/// Registers a thread-local cache soft-trim callback (for companion crates such as `rune-kit`).
+/// Deduplicated by function pointer; runs on periodic active `trim_unused` and when a window
+/// rests while a sibling runtime on this thread remains active. Callbacks must preserve live
+/// entries belonging to active sibling runtimes (for example via [`is_live_commit`]) and guard
+/// thread-local borrows with `try_borrow_mut()`.
+#[doc(hidden)]
+pub fn register_thread_trim_hook(hook: fn()) {
+    TRIM_HOOKS
+        .try_with(|hooks| {
+            if let Ok(mut list) = hooks.try_borrow_mut()
+                && !list.iter().any(|&f| std::ptr::fn_addr_eq(f, hook))
+            {
+                list.push(hook);
+            }
+        })
+        .ok();
+}
+
+pub(super) fn run_thread_trim_hooks() {
+    let mut i = 0;
+    loop {
+        let hook = TRIM_HOOKS
+            .try_with(|hooks| hooks.try_borrow().ok().and_then(|list| list.get(i).copied()))
+            .ok()
+            .flatten();
+        let Some(f) = hook else { break };
+        f();
+        i += 1;
+    }
+}
+
+#[cfg(test)]
+#[path = "companion_tests.rs"]
+mod tests;
