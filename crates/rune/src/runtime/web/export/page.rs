@@ -4,7 +4,8 @@
 //! breakpoint differs. Identical rules share a class.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+use rustc_hash::FxHashMap;
 use std::fmt::Write;
 
 use super::ExportNode;
@@ -290,7 +291,7 @@ fn merge_children<'a>(
 }
 
 fn flatten_merged<'a>(roots: Vec<MergedNode<'a>>) -> Vec<FlatNode<'a>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(roots.len());
     let mut stack: Vec<(usize, MergedNode<'a>)> = roots.into_iter().rev().map(|n| (0, n)).collect();
     while let Some((depth, node)) = stack.pop() {
         let children = node.children;
@@ -348,7 +349,7 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
     let count = flat.len();
 
     // Per range: declaration text to class name.
-    let mut classes: Vec<BTreeMap<String, String>> = vec![BTreeMap::new(); width_count];
+    let mut classes: Vec<FxHashMap<String, String>> = vec![FxHashMap::default(); width_count];
     let mut node_classes: Vec<Vec<String>> = Vec::with_capacity(count);
     let mut props: Vec<&'static str> = Vec::new();
     let mut decl_buf = String::new();
@@ -413,7 +414,7 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
             continue;
         }
         let mut sorted: Vec<(&String, &String)> = rules.iter().collect();
-        sorted.sort_by(|a, b| a.1.len().cmp(&b.1.len()).then(a.1.cmp(b.1)));
+        sorted.sort_unstable_by(|a, b| a.1.len().cmp(&b.1.len()).then(a.1.cmp(b.1)));
         if k > 0 {
             write!(css, "@media (min-width:{}px){{", widths[k].0).ok();
         }

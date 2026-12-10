@@ -6,11 +6,11 @@
 //! 3. X11 `XFixesSelectSelectionInput` on `CLIPBOARD` (`#[cfg(x11)]`) on a private `poll(2)`
 //!    thread (zero idle polling).
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use rustc_hash::FxHashMap;
 use wayland_client::globals::{GlobalList, registry_queue_init};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, EventQueue, QueueHandle};
@@ -148,8 +148,8 @@ enum WaylandAttempt {
 
 struct WlWatchState {
     manager: DataControlManager,
-    seats: HashMap<u32, (WlSeat, DataControlDevice)>,
-    pending_offers: HashMap<u32, DataControlOffer>,
+    seats: FxHashMap<u32, (WlSeat, DataControlDevice)>,
+    pending_offers: FxHashMap<u32, DataControlOffer>,
     tracker: SelectionTracker,
     ready: bool,
     emit: EmitFn,
@@ -265,8 +265,8 @@ fn start_wayland(emit: EmitFn) -> WaylandAttempt {
             };
             let mut state = WlWatchState {
                 manager,
-                seats: HashMap::new(),
-                pending_offers: HashMap::new(),
+                seats: FxHashMap::default(),
+                pending_offers: FxHashMap::default(),
                 tracker: SelectionTracker::default(),
                 ready: false,
                 emit,

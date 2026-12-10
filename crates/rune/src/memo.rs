@@ -70,6 +70,9 @@ mod deferred_tests;
 mod regression_tests;
 #[cfg(test)]
 mod derived_tests;
+mod key;
+#[cfg(test)]
+mod key_digest_tests;
 mod reads;
 mod region;
 pub mod retained;
@@ -98,7 +101,8 @@ pub(crate) use reads::{
     read_unoccluded_viewport_size, read_visible_viewport, read_window_size, recording,
     recording_with,
 };
-use cached::{PrepStep, StepKey, finish_build, prepare_step};
+use cached::{PrepStep, ScopeFrame, StepKey, finish_build, prepare_step};
+use key::{DigestKey, EntryKey, MemoKeySlot};
 use reads::Seen;
 #[cfg(test)]
 use reads::dedup_states;
@@ -114,6 +118,7 @@ pub(crate) use region::{Verification, print_el};
 
 #[doc(hidden)]
 pub use cached::{PairHasher, cached, digest};
+pub use key::IntoMemoKey;
 pub use reads::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
     window_layout, window_layout_in, window_layout_in_with, window_layout_with,
@@ -130,16 +135,20 @@ pub use verify::{
 };
 
 struct Entry {
-    id: Rc<str>,
+    id: EntryKey,
+    /// Nearest enclosing named memo/region full path for `EntryKey::Digest` entries (`None` for
+    /// top-level `cached()` and for `EntryKey::Named`), so `evict_prefix` drops nested `cached()`
+    /// entries without allocating any string.
+    owner_path: Option<Rc<str>>,
     version: u64,
     /// Exact chain of active `Provided::id`s when built (no strong refs to values).
     provided: Option<Rc<provided::IdNode>>,
     built: Rc<Built>,
-    key: Option<String>,
+    key: Option<Rc<str>>,
     /// The `Cx` and `Tracked` reads its build made, its nested memos' included.
     reads: Reads,
     /// Memos built inside this one's closure, kept while this one is reused.
-    nested: Vec<Rc<str>>,
+    nested: Vec<EntryKey>,
     /// The view build that last used it.
     pass: u64,
     /// `0` while live; otherwise the `keep_epoch` when this entry first went unmounted.
@@ -152,12 +161,23 @@ struct Entry {
     virtual_row: u64,
     /// `0` outside a [`RetainedRegion`], else the owning region's monotonic id.
     retained_region: u64,
+    /// Nesting depth when built, used to evict enclosing parents before nested children on ties.
+    depth: u16,
+}
+
+struct ColdEvictItem {
+    cold_since: u64,
+    pass: u64,
+    depth: u16,
+    sort_len: usize,
+    id: EntryKey,
 }
 
 /// One window's cached subtrees.
 #[derive(Default)]
 pub(crate) struct MemoCache {
     entries: HashMap<Rc<str>, Entry>,
+    digest_entries: HashMap<DigestKey, Entry>,
     pub(crate) flattened: crate::runtime::HashMap<u64, crate::runtime::memo_reuse::FlattenedMemo>,
     pub(crate) flattened_lists: crate::runtime::HashMap<u64, crate::runtime::memo_reuse::FlattenedMemo>,
     pub(crate) flattened_siblings: crate::runtime::HashMap<crate::runtime::memo_reuse::SiblingSpanKey, crate::runtime::memo_reuse::FlattenedMemo>,
@@ -169,10 +189,10 @@ pub(crate) struct MemoCache {
     pub(crate) remount_old_to_new: Vec<u32>,
     pub(crate) path_scratch: String,
     id_scratch: String,
-    pure_counts: HashMap<(u64, u64, u64), u32>,
-    nested_scratch: Vec<(Rc<str>, u64)>,
+    pure_counts: HashMap<(u64, u64, u64, u64), u32>,
+    nested_scratch: Vec<(EntryKey, u64)>,
     live_ids_scratch: crate::runtime::HashSet<u64>,
-    cold_evict_scratch: Vec<(u64, u64, Rc<str>)>,
+    cold_evict_scratch: Vec<ColdEvictItem>,
     pub(crate) present_len: usize,
     pass: u64,
     last_since: u64,
@@ -197,6 +217,7 @@ pub(crate) struct MemoCache {
 impl MemoCache {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.digest_entries.clear();
         self.flattened.clear();
         self.flattened_lists.clear();
         self.flattened_siblings.clear();
@@ -207,11 +228,12 @@ impl MemoCache {
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.digest_entries.is_empty()
     }
 
     pub(crate) fn has_pixels(&self) -> bool {
         self.entries.values().any(|e| e.built.has_pixels)
+            || self.digest_entries.values().any(|e| e.built.has_pixels)
     }
 
 
@@ -261,7 +283,7 @@ impl MemoCache {
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.digest_entries.len()
     }
 
     /// The pass the next view build will be.
@@ -272,9 +294,32 @@ impl MemoCache {
     /// Drops the memos whose own id starts with `prefix`, wherever they nest, and those built
     /// inside them (live and cold entries alike).
     pub(crate) fn evict_prefix(&mut self, prefix: &str) {
-        let before = self.entries.len();
-        self.entries.retain(|id, _| !(id.starts_with(prefix) || id.match_indices('/').any(|(i, _)| id[i + 1..].starts_with(prefix))));
-        if self.entries.len() < before {
+        #[inline]
+        fn id_matches_prefix(id: &str, prefix: &str) -> bool {
+            id.starts_with(prefix)
+                || id.match_indices('/').any(|(i, _)| id[i + 1..].starts_with(prefix))
+        }
+        #[inline]
+        fn owner_matches_prefix(owner: &str, prefix: &str) -> bool {
+            let prefix_dir = prefix.strip_suffix('/');
+            let matches_tail = |tail: &str| {
+                tail.starts_with(prefix) || prefix_dir.is_some_and(|dir| tail == dir)
+            };
+            matches_tail(owner)
+                || owner.match_indices('/').any(|(i, _)| matches_tail(&owner[i + 1..]))
+        }
+        let before = self.entries.len() + self.digest_entries.len();
+        self.entries.retain(|id, _| !id_matches_prefix(id, prefix));
+        if !self.digest_entries.is_empty() {
+            if prefix.is_empty() {
+                self.digest_entries.clear();
+            } else {
+                self.digest_entries.retain(|_, e| {
+                    !e.owner_path.as_deref().is_some_and(|id| owner_matches_prefix(id, prefix))
+                });
+            }
+        }
+        if self.entries.len() + self.digest_entries.len() < before {
             self.prune_flattened();
             self.flattened_lists.clear();
             self.sync_gauges();
@@ -293,10 +338,10 @@ struct Scope {
     scale: f32,
     virtual_row: u64,
     retained_region: u64,
-    /// The ids of the memos whose closures are running, innermost last.
-    path: Vec<Rc<str>>,
+    /// The frames of the memos whose closures are running, innermost last.
+    path: Vec<ScopeFrame>,
     /// The memos each running closure has created so far.
-    nested: Vec<Vec<Rc<str>>>,
+    nested: Vec<Vec<EntryKey>>,
     /// The `Cx` and `Tracked` reads each running closure has made so far.
     reads: Vec<Reads>,
     seen: Seen,
@@ -459,7 +504,7 @@ fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bo
     let mut nested = std::mem::take(&mut cache.nested_scratch);
     nested.clear();
     let live_since = cache.last_since;
-    for e in cache.entries.values_mut() {
+    for e in cache.entries.values_mut().chain(cache.digest_entries.values_mut()) {
         if e.pass >= live_since && keep(e) {
             e.pass = pass;
             retention::revive_entry(&mut cache.gauges, e);
@@ -554,12 +599,13 @@ pub(crate) fn hash_of(v: &impl Hash) -> u64 {
 
 /// `el` keyed `key`; debug builds warn once per call site when it already had another key.
 #[cfg_attr(debug_assertions, track_caller)]
-fn keyed(el: El, key: String) -> El {
+fn keyed(mut el: El, key: Rc<str>) -> El {
     #[cfg(debug_assertions)]
     if let Some(existing) = el.key.as_deref() {
         crate::tooling::perf_warn::memo_key_replaced(&key, existing, std::panic::Location::caller());
     }
-    el.key(key)
+    el.key.set_rc(key);
+    el
 }
 
 fn bump_pass() {
@@ -611,7 +657,7 @@ pub fn as_next_build<R>(f: impl FnOnce() -> R) -> R {
 /// it just builds.
 #[inline]
 #[cfg_attr(debug_assertions, track_caller)]
-pub fn memo(id: impl Into<String>, version: impl Hash, build: impl FnOnce() -> El) -> El {
+pub fn memo(id: impl IntoMemoKey, version: impl Hash, build: impl FnOnce() -> El) -> El {
     memo_with_hash(id, hash_of(&version), build)
 }
 
@@ -620,53 +666,58 @@ pub fn memo(id: impl Into<String>, version: impl Hash, build: impl FnOnce() -> E
 /// still joins it, as it does `memo`'s.
 #[inline]
 #[cfg_attr(debug_assertions, track_caller)]
-pub fn memo_with_hash(id: impl Into<String>, version: u64, build: impl FnOnce() -> El) -> El {
+pub fn memo_with_hash(id: impl IntoMemoKey, version: u64, build: impl FnOnce() -> El) -> El {
+    let mut key = Some(id);
     let mut build = Some(build);
-    memo_inner(id.into(), version, false, &mut || build.take().expect("memo builds once")())
+    memo_inner(&mut key, version, false, &mut || build.take().expect("memo builds once")())
 }
 
 /// A memo, or with `region` a [`region`]: a region's reads of [`Tracked`](crate::Tracked)
 /// values join its reads. A memo's don't: its version says when it builds again, as it always
 /// has, so a cell that moves every frame (a clock) it reads doesn't rebuild it.
 #[cfg_attr(debug_assertions, track_caller)]
-fn memo_inner(key: String, raw_version: u64, region: bool, build: &mut dyn FnMut() -> El) -> El {
-    let (id, version, store) = match prepare_step(StepKey::Named { key: &key, raw_version }) {
-        PrepStep::Reuse(built, _) => {
+fn memo_inner(key: &mut dyn MemoKeySlot, raw_version: u64, region: bool, build: &mut dyn FnMut() -> El) -> El {
+    let (id, root_key, version, store) = match prepare_step(StepKey::Named { key, raw_version }) {
+        PrepStep::Reuse(built, cached_key) => {
             #[cfg(debug_assertions)]
             if !region && let Some(strict) = verify::should_verify_hit() {
-                let check_key = key.clone();
-                let el = built.placeholder(Some(key));
-                verify::verify_memo_hit(&el, &built, check_key, strict, build);
+                let el = built.placeholder(cached_key);
+                verify::verify_memo_hit(&el, &built, key.as_str(), strict, build);
                 return el;
             }
-            return built.placeholder(Some(key));
+            return built.placeholder(cached_key);
         }
-        PrepStep::Plain => return keyed(build(), key),
-        PrepStep::Build { id, version, store } => (id, version, store),
+        PrepStep::Plain => return keyed(build(), key.take_rc()),
+        PrepStep::Build { id, root_key, version, store } => (id, root_key, version, store),
     };
     #[cfg(debug_assertions)]
-    if !store {
-        crate::tooling::perf_warn::memo_id_reused(&id, std::panic::Location::caller());
+    if !store && let EntryKey::Named(ref name) = id {
+        crate::tooling::perf_warn::memo_id_reused(name, std::panic::Location::caller());
     }
+    let key_rc = root_key.unwrap_or_else(|| key.take_rc());
     // A region's `Tracked` and `Selector` reads join its reads; a memo's closure records none of
     // its own (a region inside it still does, and they reach it as any nested read does).
     let (el, states, deps) = if region {
         let scope = crate::tracked::ReadScope::new();
-        let el = keyed(build(), key);
+        let el = keyed(build(), key_rc);
         let (states, deps) = scope.finish_generational_with_deps();
         (el, states, deps)
     } else {
         let _paused = crate::tracked::Paused::new();
-        let el = keyed(build(), key);
+        let el = keyed(build(), key_rc);
         (el, Vec::new(), Vec::new())
     };
     finish_build(el, id, version, store, region, true, states, deps)
 }
 
 /// Marks the memos built inside a reused one as used, so they survive to its next build.
-fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(Rc<str>, u64)>, pass: u64) {
+fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass: u64) {
     while let Some((id, virtual_row)) = ids.pop() {
-        if let Some(e) = cache.entries.get_mut(&id)
+        let entry = match &id {
+            EntryKey::Named(name) => cache.entries.get_mut(name),
+            EntryKey::Digest(dk) => cache.digest_entries.get_mut(dk),
+        };
+        if let Some(e) = entry
             && e.pass != pass
         {
             e.pass = pass;

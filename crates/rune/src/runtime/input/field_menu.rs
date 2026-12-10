@@ -12,13 +12,13 @@ use crate::{Key, Label, Mods, PopupItem, PopupMenu};
 
 /// What a field menu's items act on once one is picked.
 pub(crate) struct FieldMenu {
-    path: String,
+    path: Box<str>,
     /// The misspelled word the menu offers suggestions for: its byte range and text.
-    word: Option<(usize, usize, String)>,
-    suggestions: Vec<String>,
+    word: Option<(usize, usize, Box<str>)>,
+    suggestions: Box<[Box<str>]>,
     toggle: Option<(bool, crate::el::WindowFocusFn)>,
     /// The dictionaries checking text when the menu opened, and what keeps a new choice.
-    languages: Option<(Vec<String>, crate::el::LanguagesFn)>,
+    languages: Option<(Box<[Box<str>]>, crate::el::LanguagesFn)>,
     /// App customization hook (`El::field_menu`) for non-built-in item picks.
     custom_pick: Option<(crate::el::FieldMenuPickFn, crate::FieldMenuContext)>,
 }
@@ -107,8 +107,11 @@ impl RuntimeCore {
             let word = spell
                 .then(|| crate::spell::misspelled(&e.text, None))
                 .filter(|found| found.contains(&(a, b)))
-                .map(|_| (a, b, e.text[a..b].to_owned()));
-            let suggestions = word.as_ref().map(|w| crate::spell::suggest(&w.2)).unwrap_or_default();
+                .map(|_| (a, b, Box::<str>::from(&e.text[a..b])));
+            let suggestions: Box<[Box<str>]> = word
+                .as_ref()
+                .map(|w| crate::spell::suggest(&w.2).into_iter().map(String::into_boxed_str).collect())
+                .unwrap_or_default();
             (a, b, e.focus, word, suggestions, e.has_any_selection())
         };
         let mut menu = PopupMenu::new();
@@ -116,7 +119,7 @@ impl RuntimeCore {
             if suggestions.is_empty() {
                 menu = menu.item(PopupItem::new("no-guesses", label(Label::NoGuesses)).enabled(false));
             }
-            menu = menu.items(suggestions.iter().enumerate().map(|(n, s)| PopupItem::new(format!("suggestion-{n}"), s.clone())));
+            menu = menu.items(suggestions.iter().enumerate().map(|(n, s)| PopupItem::new(format!("suggestion-{n}"), &**s)));
             menu = menu.separator().item(PopupItem::new("learn-spelling", label(Label::LearnSpelling))).separator();
         }
         let selected = has_selection && !secure;
@@ -151,7 +154,7 @@ impl RuntimeCore {
                     PopupItem::new(format!("language-{tag}"), name).checked(current.contains(tag)).enabled(!only(tag))
                 });
                 menu = menu.submenu_enabled(label(Label::SpellcheckLanguages), PopupMenu::new().items(items), *on);
-                languages = Some((current, keep));
+                languages = Some((current.into_iter().map(String::into_boxed_str).collect(), keep));
             }
         }
         let custom_pick = if let Some((build, on_pick)) = custom_hook {
@@ -170,7 +173,7 @@ impl RuntimeCore {
         if menu.entries().is_empty() {
             return None;
         }
-        Some((menu, FieldMenu { path, word, suggestions, toggle, languages, custom_pick }))
+        Some((menu, FieldMenu { path: path.into_boxed_str(), word, suggestions, toggle, languages, custom_pick }))
     }
 
     pub(in crate::runtime) fn field_menu(&mut self, app: &mut dyn AppDriver, path: String, at: (f32, f32), hit_at: Option<(f32, f32)>, one: &mut Tx) -> bool {
@@ -256,7 +259,7 @@ impl RuntimeCore {
             self.host.field_menu_fallback = Some(Box::new(PendingFieldMenu { token, menu: menu.clone(), field }));
             one.cold_mut().field_menu_opened = true;
             self.trace_event("field-menu:open");
-            let request = crate::FieldMenuRequest::new(field_key.map(|k| k.into_string()), path, crate::PointerPress { x: at.0, y: at.1 }, menu);
+            let request = crate::FieldMenuRequest::new(field_key.as_deref().map(str::to_owned), path, crate::PointerPress { x: at.0, y: at.1 }, menu);
             app.on_field_menu(request, one);
             return true;
         }
@@ -332,8 +335,8 @@ impl RuntimeCore {
 
     /// Does what `picked` in field menu `menu` asks, on its field.
     pub(in crate::runtime) fn field_menu_pick(&mut self, app: &mut dyn AppDriver, menu: FieldMenu, picked: &str, one: &mut Tx) {
-        if self.kbd.focus.path() != Some(menu.path.as_str()) && self.live(&menu.path).is_some() {
-            self.set_focus(app, Some(menu.path.clone()), false);
+        if self.kbd.focus.path() != Some(&*menu.path) && self.live(&menu.path).is_some() {
+            self.set_focus(app, Some(menu.path.into_string()), false);
         }
         let key_platform = self.kbd.key_platform;
         match picked {
@@ -370,13 +373,14 @@ impl RuntimeCore {
                 }
             }
             id if id.starts_with("language-") => {
-                if let (Some((mut current, keep)), Some(tag)) = (menu.languages, id.strip_prefix("language-")) {
-                    match current.iter().position(|t| t == tag) {
-                        Some(n) => _ = current.remove(n),
-                        None => current.push(tag.to_owned()),
+                if let (Some((current, keep)), Some(tag)) = (menu.languages, id.strip_prefix("language-")) {
+                    let mut next: Vec<String> = current.into_vec().into_iter().map(String::from).collect();
+                    match next.iter().position(|t| t == tag) {
+                        Some(n) => _ = next.remove(n),
+                        None => next.push(tag.to_owned()),
                     }
-                    crate::spell::set_languages(&current);
-                    keep(app.states(), current, one);
+                    crate::spell::set_languages(&next);
+                    keep(app.states(), next, one);
                     self.commit.dirty = true;
                 }
             }
@@ -384,13 +388,13 @@ impl RuntimeCore {
             id if id.starts_with("suggestion-") => {
                 let n = id.strip_prefix("suggestion-").and_then(|n| n.parse::<usize>().ok());
                 if !self.focused_input_read_only()
-                    && let (Some((a, b, _)), Some(suggestion)) = (menu.word, n.and_then(|n| menu.suggestions.get(n).cloned()))
+                    && let (Some((a, b, _)), Some(suggestion)) = (menu.word, n.and_then(|n| menu.suggestions.get(n)))
                 {
                     self.with_focused(
                         app,
                         |e| {
                             e.set_selection(a, b);
-                            e.paste(&suggestion)
+                            e.paste(suggestion)
                         },
                         one,
                     );

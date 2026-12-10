@@ -16,6 +16,7 @@ use objc2_av_foundation::{
     AVURLAssetShouldSupportAliasDataReferencesKey,
 };
 use objc2_foundation::{NSData, NSDictionary, NSError, NSLocalizedDescriptionKey, NSNumber, NSString, NSURL};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Bytes handed to one `respondWithData:` call.
@@ -124,50 +125,69 @@ fn respond(stream: &dyn ByteStream, data: &AVAssetResourceLoadingDataRequest) ->
 /// The UTI to announce: the extension's mapping, or a MIME fallback. Only when neither says what
 /// the container is (`public.data`) does one of the request's own allowed types win, so a known
 /// UTI is never replaced by an unrelated one.
-fn content_type(info: &AVAssetResourceLoadingContentInformationRequest, stream: &dyn ByteStream) -> String {
+fn content_type(info: &AVAssetResourceLoadingContentInformationRequest, stream: &dyn ByteStream) -> Cow<'static, str> {
     let preferred = uti_for(stream.ext(), stream.mime());
     // SAFETY: `info` is the live content information request from the loading request.
     let allowed = unsafe { info.allowedContentTypes() };
-    let Some(allowed) = allowed else { return preferred };
+    let Some(allowed) = allowed else { return Cow::Borrowed(preferred) };
     if preferred != "public.data" || allowed.iter().any(|t| t.to_string() == preferred) {
-        return preferred;
+        return Cow::Borrowed(preferred);
     }
-    allowed.iter().next().map_or(preferred, |t| t.to_string())
+    allowed.iter().next().map_or(Cow::Borrowed(preferred), |t| Cow::Owned(t.to_string()))
 }
 
 /// The `public.` UTI for a container extension, falling back to the MIME type.
-fn uti_for(ext: &str, mime: &str) -> String {
-    let ext = ext.to_ascii_lowercase();
-    let from_ext = match ext.as_str() {
-        "mp4" | "m4v" | "mp4v" => Some("public.mpeg-4"),
-        "mov" | "qt" => Some("com.apple.quicktime-movie"),
-        "mp3" | "mp2" | "mpga" => Some("public.mp3"),
-        "wav" | "wave" => Some("com.microsoft.waveform-audio"),
-        "m4a" | "m4b" | "m4p" => Some("public.mpeg-4-audio"),
-        "aac" => Some("public.aac-audio"),
-        "aif" | "aiff" | "aifc" => Some("public.aiff-audio"),
-        "flac" => Some("org.xiph.flac"),
-        "caf" => Some("com.apple.coreaudio-format"),
-        "3gp" | "3gpp" => Some("public.3gpp"),
-        "3g2" | "3gp2" => Some("public.3gpp2"),
-        _ => None,
-    };
-    if let Some(uti) = from_ext {
-        return uti.into();
+fn uti_for(ext: &str, mime: &str) -> &'static str {
+    const EXT_UTIS: &[(&str, &str)] = &[
+        ("mp4", "public.mpeg-4"),
+        ("m4v", "public.mpeg-4"),
+        ("mp4v", "public.mpeg-4"),
+        ("mov", "com.apple.quicktime-movie"),
+        ("qt", "com.apple.quicktime-movie"),
+        ("mp3", "public.mp3"),
+        ("mp2", "public.mp3"),
+        ("mpga", "public.mp3"),
+        ("wav", "com.microsoft.waveform-audio"),
+        ("wave", "com.microsoft.waveform-audio"),
+        ("m4a", "public.mpeg-4-audio"),
+        ("m4b", "public.mpeg-4-audio"),
+        ("m4p", "public.mpeg-4-audio"),
+        ("aac", "public.aac-audio"),
+        ("aif", "public.aiff-audio"),
+        ("aiff", "public.aiff-audio"),
+        ("aifc", "public.aiff-audio"),
+        ("flac", "org.xiph.flac"),
+        ("caf", "com.apple.coreaudio-format"),
+        ("3gp", "public.3gpp"),
+        ("3gpp", "public.3gpp"),
+        ("3g2", "public.3gpp2"),
+        ("3gp2", "public.3gpp2"),
+    ];
+    const MIME_UTIS: &[(&str, &str)] = &[
+        ("video/mp4", "public.mpeg-4"),
+        ("video/quicktime", "com.apple.quicktime-movie"),
+        ("audio/mp4", "public.mpeg-4-audio"),
+        ("audio/m4a", "public.mpeg-4-audio"),
+        ("audio/x-m4a", "public.mpeg-4-audio"),
+        ("audio/mpeg", "public.mp3"),
+        ("audio/mp3", "public.mp3"),
+        ("audio/wav", "com.microsoft.waveform-audio"),
+        ("audio/wave", "com.microsoft.waveform-audio"),
+        ("audio/x-wav", "com.microsoft.waveform-audio"),
+        ("audio/aiff", "public.aiff-audio"),
+        ("audio/x-aiff", "public.aiff-audio"),
+        ("audio/flac", "org.xiph.flac"),
+        ("audio/x-flac", "org.xiph.flac"),
+        ("audio/aac", "public.aac-audio"),
+    ];
+    if let Some(&(_, uti)) = EXT_UTIS.iter().find(|&&(e, _)| ext.eq_ignore_ascii_case(e)) {
+        return uti;
     }
-    let mime = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
-    match mime.as_str() {
-        "video/mp4" => "public.mpeg-4",
-        "video/quicktime" => "com.apple.quicktime-movie",
-        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "public.mpeg-4-audio",
-        "audio/mpeg" | "audio/mp3" => "public.mp3",
-        "audio/wav" | "audio/wave" | "audio/x-wav" => "com.microsoft.waveform-audio",
-        "audio/aiff" | "audio/x-aiff" => "public.aiff-audio",
-        "audio/flac" | "audio/x-flac" => "org.xiph.flac",
-        "audio/aac" => "public.aac-audio",
-        _ => "public.data",
-    }
-    .into()
+    let mime = mime.split(';').next().unwrap_or(mime).trim();
+    MIME_UTIS
+        .iter()
+        .find(|&&(m, _)| mime.eq_ignore_ascii_case(m))
+        .map_or("public.data", |&(_, uti)| uti)
 }
 
 /// An asset opened from memory together with the loader that must outlive it.

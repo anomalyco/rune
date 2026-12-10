@@ -17,9 +17,10 @@ use std::sync::{Mutex, OnceLock, RwLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub(crate) use ctx::clear_obj_entries_pool;
 pub use ctx::HostCtx;
+pub(crate) use ctx::clear_obj_entries_pool;
 use raw::RawCtx;
+pub(crate) use retained::{cached_runtimes_retained_bytes_dedup, try_lock_unpoisoned};
 
 static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -544,9 +545,12 @@ impl From<psychoscript::Limits> for LimitsKey {
     }
 }
 
+static RUNTIME_CACHE: OnceLock<Mutex<FxHashMap<LimitsKey, psychoscript::Runtime>>> =
+    OnceLock::new();
+static EMPTY_PROGRAM_COMPILED: OnceLock<Option<psychoscript::Compiled>> = OnceLock::new();
+
 fn cached_runtime(limits: psychoscript::Limits) -> psychoscript::Runtime {
-    static CACHE: OnceLock<Mutex<FxHashMap<LimitsKey, psychoscript::Runtime>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
+    let cache = RUNTIME_CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
     let key = LimitsKey::from(limits);
     let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(rt) = map.get(&key) {
@@ -562,8 +566,7 @@ fn cached_runtime(limits: psychoscript::Limits) -> psychoscript::Runtime {
 
 fn empty_program_code() -> psychoscript::Code<'static> {
     const BOOT: &str = "return undefined;";
-    static COMPILED: OnceLock<Option<psychoscript::Compiled>> = OnceLock::new();
-    match COMPILED
+    match EMPTY_PROGRAM_COMPILED
         .get_or_init(|| psychoscript::Runtime::make().compile(BOOT).ok())
         .as_ref()
     {

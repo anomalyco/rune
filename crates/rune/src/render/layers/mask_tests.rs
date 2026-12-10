@@ -145,7 +145,7 @@ fn stop_normalization_clamping_hard_stops_and_eval_alpha() {
         ],
     );
     let mask = e.vis.mask.as_deref().expect("normalized mask");
-    assert_eq!(mask.stops, vec![(0.0, 1.0), (0.5, 1.0), (0.5, 0.25), (0.75, 0.0), (1.0, 0.0)]);
+    assert_eq!(&*mask.stops, &[(0.0, 1.0), (0.5, 1.0), (0.5, 0.25), (0.75, 0.0), (1.0, 0.0)][..]);
 
     // Cap at MAX_MASK_STOPS (16).
     let many: Vec<(f32, f32)> = (0..24).map(|k| (k as f32 / 23.0, (k % 2) as f32)).collect();
@@ -155,8 +155,8 @@ fn stop_normalization_clamping_hard_stops_and_eval_alpha() {
     // Edge fade helpers (non-overlapping and overlapping).
     let fx = el().mask_fade_x(0.1, 0.2);
     assert_eq!(
-        fx.vis.mask.as_deref().unwrap().stops,
-        vec![(0.0, 0.0), (0.1, 1.0), (0.8, 1.0), (1.0, 0.0)],
+        &*fx.vis.mask.as_deref().unwrap().stops,
+        &[(0.0, 0.0), (0.1, 1.0), (0.8, 1.0), (1.0, 0.0)][..],
     );
     let fx_overlap = el().mask_fade_x(0.75, 0.75);
     let ov = &fx_overlap.vis.mask.as_deref().unwrap().stops;

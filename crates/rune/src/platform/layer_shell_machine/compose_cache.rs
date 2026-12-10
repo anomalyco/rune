@@ -1,6 +1,7 @@
 //! Bounded per-locale cache and off-thread prewarm pool for Wayland XKB compose tables,
 //! kept cross-platform so reuse, fallback, concurrency and eviction tests run on every host.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Maximum resolved locales retained in the UI thread's compose-table cache.
@@ -34,31 +35,34 @@ pub(crate) fn compile_for_locale<T>(locale: &str, try_c_fallback: bool, mut comp
 pub(crate) struct TableCache<T> {
     cap: usize,
     /// Ordered least-recently used (front) to most-recently used (back).
-    entries: Vec<(String, Option<T>)>,
+    entries: VecDeque<(Box<str>, Option<T>)>,
 }
 
 impl<T> TableCache<T> {
-    pub(crate) fn new(cap: usize) -> Self { Self { cap: cap.max(1), entries: Vec::new() } }
+    pub(crate) fn new(cap: usize) -> Self { Self { cap: cap.max(1), entries: VecDeque::new() } }
     pub(crate) fn cap(&self) -> usize { self.cap }
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize { self.entries.len() }
-    pub(crate) fn contains(&self, locale: &str) -> bool { self.entries.iter().any(|(k, _)| k == locale) }
+    pub(crate) fn contains(&self, locale: &str) -> bool { self.entries.iter().any(|(k, _)| &**k == locale) }
     #[cfg(test)]
     pub(crate) fn clear(&mut self) { self.entries.clear(); }
 
     pub(crate) fn insert(&mut self, locale: String, table: Option<T>) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &locale) { self.entries.remove(pos); }
-        while self.entries.len() >= self.cap { self.entries.remove(0); }
-        self.entries.push((locale, table));
+        if let Some(pos) = self.entries.iter().position(|(k, _)| &**k == locale.as_str()) { self.entries.remove(pos); }
+        while self.entries.len() >= self.cap { self.entries.pop_front(); }
+        self.entries.push_back((locale.into_boxed_str(), table));
     }
 }
 
 impl<T: Clone> TableCache<T> {
     pub(crate) fn get(&mut self, locale: &str) -> Option<Option<T>> {
-        let pos = self.entries.iter().position(|(k, _)| k == locale)?;
-        let entry = self.entries.remove(pos);
+        let pos = self.entries.iter().position(|(k, _)| &**k == locale)?;
+        if pos + 1 == self.entries.len() {
+            return Some(self.entries[pos].1.clone());
+        }
+        let entry = self.entries.remove(pos)?;
         let value = entry.1.clone();
-        self.entries.push(entry);
+        self.entries.push_back(entry);
         Some(value)
     }
 
@@ -97,15 +101,25 @@ pub(crate) enum Lookup<T> { Ready(Option<T>), Pending }
 
 enum JobState<S> { Running, Done(Compiled<S>), Empty }
 
-struct Job<S> { locale: String, shared: Arc<(Mutex<JobState<S>>, Condvar)> }
+struct Job<S> { locale: Box<str>, shared: Arc<(Mutex<JobState<S>>, Condvar)> }
 
 /// Wakes waiters if a worker thread exits unexpectedly before writing `JobState::Done`.
 struct FinishGuard<S>(Option<Arc<(Mutex<JobState<S>>, Condvar)>>);
 impl<S> Drop for FinishGuard<S> {
     fn drop(&mut self) {
         if let Some(shared) = self.0.take() {
-            let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*state, JobState::Running) { *state = JobState::Empty; shared.1.notify_all(); }
+            let notify = {
+                let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*state, JobState::Running) {
+                    *state = JobState::Empty;
+                    true
+                } else {
+                    false
+                }
+            };
+            if notify {
+                shared.1.notify_all();
+            }
         }
     }
 }
@@ -130,7 +144,7 @@ impl<T: Clone, S: Send + 'static> ComposePool<T, S> {
                 JobState::Running => { drop(state); idx += 1; }
                 JobState::Empty => { drop(state); self.in_flight.swap_remove(idx); }
                 JobState::Done(compiled) => {
-                    if matches!(compiled, Compiled::Miss) && self.in_flight[idx].locale != "C" && !self.cache.contains("C") {
+                    if matches!(compiled, Compiled::Miss) && &*self.in_flight[idx].locale != "C" && !self.cache.contains("C") {
                         drop(state); idx += 1; continue;
                     }
                     let taken = std::mem::replace(&mut *state, JobState::Empty);
@@ -147,7 +161,7 @@ impl<T: Clone, S: Send + 'static> ComposePool<T, S> {
     pub(crate) fn warm<F>(&mut self, locale: &str, into_table: impl Fn(S) -> T, compile_worker: F) -> bool
     where F: FnOnce(&str, bool) -> Compiled<S> + Send + 'static {
         self.sweep_ready(&into_table);
-        if self.cache.contains(locale) || self.in_flight.iter().any(|j| j.locale == locale) || self.in_flight.len() >= self.cache.cap() {
+        if self.cache.contains(locale) || self.in_flight.iter().any(|j| &*j.locale == locale) || self.in_flight.len() >= self.cache.cap() {
             return false;
         }
         let try_c = locale != "C" && !self.cache.contains("C");
@@ -157,19 +171,21 @@ impl<T: Clone, S: Send + 'static> ComposePool<T, S> {
         let spawned = std::thread::Builder::new().name("rune-xkb-compose".into()).spawn(move || {
             let mut guard = FinishGuard(Some(Arc::clone(&worker_shared)));
             let compiled = compile_worker(&worker_locale, try_c);
-            let mut state = worker_shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            *state = JobState::Done(compiled);
-            guard.0 = None;
+            {
+                let mut state = worker_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                *state = JobState::Done(compiled);
+                guard.0 = None;
+            }
             worker_shared.1.notify_all();
         });
-        if spawned.is_ok() { self.in_flight.push(Job { locale: locale.to_owned(), shared }); true } else { false }
+        if spawned.is_ok() { self.in_flight.push(Job { locale: Box::from(locale), shared }); true } else { false }
     }
 
     pub(crate) fn try_get<F>(&mut self, locale: &str, into_table: impl Fn(S) -> T, compile_worker: F, mut sync_compile: impl FnMut(&str) -> Option<T>) -> Lookup<T>
     where F: FnOnce(&str, bool) -> Compiled<S> + Send + 'static {
         self.sweep_ready(&into_table);
         if let Some(cached) = self.cache.get(locale) { return Lookup::Ready(cached); }
-        if let Some(pos) = self.in_flight.iter().position(|j| j.locale == locale) {
+        if let Some(pos) = self.in_flight.iter().position(|j| &*j.locale == locale) {
             let mut state = self.in_flight[pos].shared.0.lock().unwrap_or_else(|e| e.into_inner());
             match &*state {
                 JobState::Running => return Lookup::Pending,
@@ -191,7 +207,7 @@ impl<T: Clone, S: Send + 'static> ComposePool<T, S> {
     pub(crate) fn wait(&mut self, locale: &str, into_table: impl Fn(S) -> T, mut sync_compile: impl FnMut(&str) -> Option<T>) -> Option<T> {
         self.sweep_ready(&into_table);
         if let Some(cached) = self.cache.get(locale) { return cached; }
-        if let Some(pos) = self.in_flight.iter().position(|j| j.locale == locale) {
+        if let Some(pos) = self.in_flight.iter().position(|j| &*j.locale == locale) {
             let job = self.in_flight.swap_remove(pos);
             let mut state = job.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             while matches!(*state, JobState::Running) {

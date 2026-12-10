@@ -75,21 +75,30 @@ pub(super) struct Launch {
     pub(super) phase: LaunchPhase,
 }
 
+/// Pending launch payload boxed behind [`LaunchPhase::Waiting`] so airborne launches stay compact.
+pub(super) struct WaitingLaunch {
+    source: NodeId,
+    target: Box<str>,
+    from: [f32; 2],
+    from_clip: Option<[f32; 4]>,
+    source_rect: [f32; 4],
+    gate: Option<crate::Live<f32>>,
+}
+
 /// Where a launch is between being asked for and landing.
 pub(super) enum LaunchPhase {
     /// `Tx::launch`: its source's text was at `from` on screen (inside `from_clip`), and it
     /// waits for the commit that mounts `target`. Its answer carries the attempt back.
-    Waiting {
-        source: NodeId,
-        target: String,
-        from: [f32; 2],
-        from_clip: Option<[f32; 4]>,
-        source_rect: [f32; 4],
-        gate: Option<crate::Live<f32>>,
-    },
+    Waiting(Box<WaitingLaunch>),
     /// In the air, at the node it flies to.
     Airborne(Airborne),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<LaunchPhase>() <= 24);
+    assert!(std::mem::size_of::<Launch>() <= 32);
+};
 
 /// A flight in the air: a `Tx::launch`, which flies a path of its own, or an `El::matched`
 /// flight started under `Tx::unclipped_flights`, which flies the scene's and draws outside
@@ -142,7 +151,7 @@ impl Launch {
     /// The node it flies to, once it has one.
     pub(super) fn airborne_id(&self) -> Option<NodeId> {
         match &self.phase {
-            LaunchPhase::Waiting { .. } => None,
+            LaunchPhase::Waiting(_) => None,
             LaunchPhase::Airborne(Airborne::Launched(flight)) => Some(flight.id),
             LaunchPhase::Airborne(Airborne::Unclipped { id }) => Some(*id),
         }
@@ -150,7 +159,7 @@ impl Launch {
 
     fn gate(&self) -> Option<&crate::Live<f32>> {
         match &self.phase {
-            LaunchPhase::Waiting { gate, .. } => gate.as_ref(),
+            LaunchPhase::Waiting(w) => w.gate.as_ref(),
             LaunchPhase::Airborne(Airborne::Launched(flight)) => flight.gate.as_ref(),
             LaunchPhase::Airborne(Airborne::Unclipped { .. }) => None,
         }
@@ -158,7 +167,7 @@ impl Launch {
 
     fn take_gate(&mut self) -> Option<crate::Live<f32>> {
         match &mut self.phase {
-            LaunchPhase::Waiting { gate, .. } => gate.take(),
+            LaunchPhase::Waiting(w) => w.gate.take(),
             LaunchPhase::Airborne(Airborne::Launched(flight)) => flight.gate.take(),
             LaunchPhase::Airborne(Airborne::Unclipped { .. }) => None,
         }
@@ -166,7 +175,7 @@ impl Launch {
 
     fn into_gate(self) -> Option<crate::Live<f32>> {
         match self.phase {
-            LaunchPhase::Waiting { gate, .. } => gate,
+            LaunchPhase::Waiting(w) => w.gate,
             LaunchPhase::Airborne(Airborne::Launched(flight)) => flight.gate,
             LaunchPhase::Airborne(Airborne::Unclipped { .. }) => None,
         }
@@ -236,7 +245,7 @@ impl Pass {
 }
 
 impl Launches {
-    pub(in crate::runtime) fn pending(&self) -> bool { self.launches.iter().any(|l| matches!(l.phase, LaunchPhase::Waiting { .. })) }
+    pub(in crate::runtime) fn pending(&self) -> bool { self.launches.iter().any(|l| matches!(l.phase, LaunchPhase::Waiting(_))) }
 
     pub(super) fn push_trace(&mut self, tracing: bool, ev: LaunchTraceEvent) {
         if tracing && self.trace_events.len() < MAX_TRACE_EVENTS {
@@ -325,29 +334,36 @@ impl Launches {
                 let attempt = self.seq.next();
                 self.launches.push(Launch {
                     attempt,
-                    phase: LaunchPhase::Waiting { source, target, from, from_clip, source_rect, gate },
+                    phase: LaunchPhase::Waiting(Box::new(WaitingLaunch {
+                        source,
+                        target: target.into_boxed_str(),
+                        from,
+                        from_clip,
+                        source_rect,
+                        gate,
+                    })),
                 });
                 (Effects::none(), false)
             }
             LaunchEvent::Commit => {
                 let mut mounts = Effects::none();
                 for launch in &self.launches {
-                    if let LaunchPhase::Waiting { source, target, from, from_clip, source_rect, gate } = &launch.phase {
+                    if let LaunchPhase::Waiting(w) = &launch.phase {
                         mounts.push(LaunchEffect::Mount {
                             attempt: launch.attempt,
-                            source: *source,
-                            target: target.clone(),
-                            from: *from,
-                            from_clip: *from_clip,
-                            source_rect: *source_rect,
-                            gate: gate.clone(),
+                            source: w.source,
+                            target: String::from(&*w.target),
+                            from: w.from,
+                            from_clip: w.from_clip,
+                            source_rect: w.source_rect,
+                            gate: w.gate.clone(),
                         });
                     }
                 }
                 (mounts, false)
             }
             LaunchEvent::TakeOff { attempt, flight } => {
-                let waiting = self.launches.iter().position(|l| l.attempt == attempt && matches!(l.phase, LaunchPhase::Waiting { .. }));
+                let waiting = self.launches.iter().position(|l| l.attempt == attempt && matches!(l.phase, LaunchPhase::Waiting(_)));
                 let mut flipped = false;
                 if let Some(at) = waiting {
                     let to = flight.id;
@@ -369,12 +385,12 @@ impl Launches {
                 let mut released = Vec::new();
                 let mut missed_targets = Vec::new();
                 self.launches.retain_mut(|l| {
-                    let drop_it = l.attempt == attempt && matches!(l.phase, LaunchPhase::Waiting { .. });
-                    if drop_it && let LaunchPhase::Waiting { target, gate, .. } = &mut l.phase {
+                    let drop_it = l.attempt == attempt && matches!(l.phase, LaunchPhase::Waiting(_));
+                    if drop_it && let LaunchPhase::Waiting(w) = &mut l.phase {
                         if tracing {
-                            missed_targets.push(std::mem::take(target));
+                            missed_targets.push(String::from(std::mem::take(&mut w.target)));
                         }
-                        if let Some(g) = gate.take() {
+                        if let Some(g) = w.gate.take() {
                             released.push(g);
                         }
                     }
@@ -505,7 +521,7 @@ impl Launches {
                 continue;
             }
             let still_overlapping = self.launches.iter().any(|l| match &l.phase {
-                LaunchPhase::Waiting { source, .. } => *source == entry.source,
+                LaunchPhase::Waiting(w) => w.source == entry.source,
                 LaunchPhase::Airborne(Airborne::Launched(f)) if f.source == entry.source => {
                     let Some(&idx) = node_index.get(&f.id) else { return false };
                     let Some(&r) = drawn.get(idx) else { return true };
@@ -529,7 +545,7 @@ impl Launches {
 
     fn has_active_launch_from(&self, source: NodeId) -> bool {
         self.launches.iter().any(|l| match &l.phase {
-            LaunchPhase::Waiting { source: s, .. } => *s == source,
+            LaunchPhase::Waiting(w) => w.source == source,
             LaunchPhase::Airborne(Airborne::Launched(f)) => f.source == source,
             _ => false,
         })
@@ -569,7 +585,7 @@ impl Launches {
             .launches
             .iter()
             .filter_map(|l| match &l.phase {
-                LaunchPhase::Waiting { source: s, .. } => Some(*s),
+                LaunchPhase::Waiting(w) => Some(w.source),
                 LaunchPhase::Airborne(Airborne::Launched(f)) => Some(f.source),
                 _ => None,
             })

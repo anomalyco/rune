@@ -226,7 +226,7 @@ impl SelectionCopyJob {
 
 type ValidEnds = (EndRef, EndRef, EndRef, usize, EndRef, usize);
 
-fn hash_keys(keys: &[String]) -> u64 {
+fn hash_keys(keys: &[crate::el::virtual_list::RowKey]) -> u64 {
     let mut h = rustc_hash::FxHasher::default();
     keys.hash(&mut h);
     h.finish()

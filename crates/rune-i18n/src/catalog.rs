@@ -112,13 +112,20 @@ impl Messages {
 /// Normalizes a BCP 47 tag to lowercase `-`-separated subtags, treating `_` as `-` and
 /// skipping surrounding whitespace or empty segments.
 pub(crate) fn normalize_tag(tag: &str) -> String {
-    let mut out = String::with_capacity(tag.len());
-    for segment in tag.trim().split(['-', '_']).filter(|s| !s.is_empty()) {
+    let trimmed = tag.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    for segment in trimmed.split(['-', '_']).filter(|s| !s.is_empty()) {
         if !out.is_empty() {
             out.push('-');
         }
-        for c in segment.chars() {
-            out.push(c.to_ascii_lowercase());
+        if segment.is_ascii() {
+            for b in segment.bytes() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            for c in segment.chars() {
+                out.push(c.to_ascii_lowercase());
+            }
         }
     }
     out
@@ -262,8 +269,12 @@ pub(crate) fn resolve_rtl_fallback<'m, 's>(
     ancestor_message: impl Fn(usize, &str) -> Option<&'s str>,
 ) -> Option<&'s str> {
     if let Some((base, category)) = plural_key(key, plurals) {
-        let other_key = format!("{base}.{}", PluralCategory::Other.suffix());
         if category != PluralCategory::Other {
+            let suffix = PluralCategory::Other.suffix();
+            let mut other_key = String::with_capacity(base.len() + 1 + suffix.len());
+            other_key.push_str(base);
+            other_key.push('.');
+            other_key.push_str(suffix);
             if own(&other_key).is_some() {
                 return None;
             }
@@ -279,10 +290,10 @@ pub(crate) fn resolve_rtl_fallback<'m, 's>(
         }
         for anc in ancestors {
             if is_rtl(anc) {
-                if ancestor_message(anc, &other_key).is_some() || ancestor_has_any_plural_form(anc, base, &ancestor_message) {
+                if ancestor_message(anc, key).is_some() || ancestor_has_any_plural_form(anc, base, &ancestor_message) {
                     return None;
                 }
-            } else if let Some(msg) = ancestor_message(anc, &other_key) {
+            } else if let Some(msg) = ancestor_message(anc, key) {
                 return Some(msg);
             }
         }
@@ -438,6 +449,7 @@ pub struct Key(pub(crate) u32);
 impl Key {
     /// The key called `name` in `keys`, the generated sorted key list. Called in a `const`, a name
     /// missing from the catalog fails the build.
+    #[track_caller]
     pub const fn named(keys: &[&str], name: &str) -> Key {
         match find(keys, name) {
             Some(index) => Key(index as u32),
@@ -458,6 +470,7 @@ pub struct PluralKey(pub(crate) u32);
 impl PluralKey {
     /// The plural base `name` in `plurals`, the generated sorted base list. Called in a `const`,
     /// a base without `.one` and `.other` messages fails the build.
+    #[track_caller]
     pub const fn named(plurals: &[&str], name: &str) -> PluralKey {
         match find(plurals, name) {
             Some(index) => PluralKey(index as u32),
@@ -465,6 +478,13 @@ impl PluralKey {
         }
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<LocaleInfo>() <= 56);
+    assert!(core::mem::size_of::<Key>() == 4);
+    assert!(core::mem::size_of::<PluralKey>() == 4);
+};
 
 /// Binary search for `name` in byte-sorted `keys`, usable in `const`.
 pub const fn find(keys: &[&str], name: &str) -> Option<usize> {

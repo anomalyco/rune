@@ -76,7 +76,7 @@ use direction_keys::FieldDir;
 use display_map::PlainMapCache;
 use history::{EditKind, EditedTag, Group};
 use multi_caret::SecondaryCaret;
-use replace::{count_newlines, is_line_break};
+use replace::{count_newlines, flat_offset, flat_runs, flatten_line};
 use secure::{EditRevision, LineMode};
 use typing::Typing;
 

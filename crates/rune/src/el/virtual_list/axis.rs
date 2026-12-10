@@ -336,7 +336,7 @@ impl super::VirtualList {
         }
         self.grid_cols = cols;
         let rows = self.row_count();
-        self.measured = vec![None; rows];
+        self.measured = vec![super::OptExtent::NONE; rows];
         self.known.clear();
         self.estimates = Vec::new();
         self.heights_cache.clear_stamp();
@@ -355,7 +355,11 @@ impl super::VirtualList {
     pub(crate) fn set_row_height(&mut self, row: usize, height: f32) {
         if row >= self.measured.len() { return; }
         self.set_measured_slot(row, Some(height));
-        self.extents.set_extent(row, f64::from(height));
+        if height.is_finite() {
+            self.extents.set_extent(row, f64::from(height));
+        } else {
+            self.sync_row_extent(row);
+        }
         self.finish_reconcile_if_clean();
     }
 }

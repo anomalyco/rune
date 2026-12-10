@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
 use serde_json::{Map, Value};
 
 use crate::color::Color;
@@ -268,7 +269,8 @@ fn lower_layers<'a>(
     ctx.count_layers(layers.len())?;
     ctx.count_walk_steps(layers.len().max(1))?;
 
-    let mut by_ind: HashMap<i64, usize> = HashMap::new();
+    let mut by_ind: FxHashMap<i64, usize> =
+        FxHashMap::with_capacity_and_hasher(layers.len(), Default::default());
     let mut matte_sources = vec![false; layers.len()];
 
     for (idx, lv) in layers.iter().enumerate() {
@@ -295,7 +297,7 @@ fn lower_layers<'a>(
         }
     }
 
-    let mut matte_cache: HashMap<usize, Option<Track<Path>>> = HashMap::new();
+    let mut matte_cache: FxHashMap<usize, Option<Track<Path>>> = FxHashMap::default();
     let mut out = Vec::new();
     for idx in (0..layers.len()).rev() {
         if matte_sources[idx] {
@@ -483,7 +485,7 @@ fn wrap_with_parents(
     layer: &Map<String, Value>,
     mut group: VectorGroup,
     layers: &[Value],
-    by_ind: &HashMap<i64, usize>,
+    by_ind: &FxHashMap<i64, usize>,
     time: TimeMap,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<VectorGroup, LottieError> {

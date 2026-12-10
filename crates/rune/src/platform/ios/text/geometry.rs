@@ -191,7 +191,7 @@ pub(crate) fn selection_rects_for_range(
         return Vec::new();
     }
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(lines.len().min(32));
     for line in lines {
         if let Some(rect) = line_selection_rect(line, a, b) {
             out.push(rect);

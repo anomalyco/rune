@@ -370,20 +370,21 @@ impl TimelineState {
         if !self.clips.iter().any(|c| &c.id == id) {
             return false;
         }
-        let before = self.selected_clips.clone();
         if additive {
             if !self.selected_clips.remove(id) {
                 self.selected_clips.insert(id.clone());
             }
+            self.sync_lanes_shape();
+            true
         } else {
+            if self.selected_clips.len() == 1 && self.selected_clips.contains(id) {
+                return false;
+            }
             self.selected_clips.clear();
             self.selected_clips.insert(id.clone());
-        }
-        let changed = self.selected_clips != before;
-        if changed {
             self.sync_lanes_shape();
+            true
         }
-        changed
     }
 
     /// Clears all clip selections.
@@ -515,6 +516,9 @@ impl TimelineState {
 
     /// Identifiers of clips that survive both horizontal and vertical viewport culling.
     pub fn visible_clip_ids(&self, overscan_px: f32) -> Vec<ClipId> {
+        if self.clips.is_empty() || self.tracks.is_empty() {
+            return Vec::new();
+        }
         let [_, vh] = self.cached_viewport.get();
         let (vis_start, vis_end) = self.visible_frame_range(overscan_px);
         let vis_tracks: BTreeSet<&TrackId> = visible_track_bands(&self.tracks, self.scroll_y, vh)

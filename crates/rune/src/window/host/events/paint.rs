@@ -130,7 +130,7 @@ impl Host {
         self.redraw();
         self.shell(event_loop);
         #[cfg(target_os = "windows")]
-        if dm_keep_polling && let Some(l) = &self.win {
+        if dm_keep_polling && let Some(l) = &self.win && !l.waits_for_slot() {
             l.request_redraw();
         }
         // What asked for a frame while it painted waits for the turn's end.

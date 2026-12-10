@@ -1,0 +1,292 @@
+//! Unit tests for `PresentBridge`'s `Arc<Vec<Instance>>` & capture-buffer recycle pools,
+//! `CommittedLayerMeta::hit_regions` capacity reuse, and `rest()` cleanup.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use rune_motion::{NodeId, Vec2};
+use rune_paint::{Instance, KIND_RECT, NO_CLIP};
+
+use super::{CapturedLayer, PresentBridge};
+use crate::content::{RetainedLayerContent, RetainedLayerSpec, RetainedTargetBinding};
+use crate::geom::PresentRect;
+use crate::pose::PaintedCoverage;
+use crate::types::{RetainedLayerId, TargetId};
+
+fn rect_inst(x: f32, y: f32, w: f32, h: f32) -> Instance {
+    Instance {
+        rect: [x, y, w, h],
+        clip: NO_CLIP,
+        params: [0.0, KIND_RECT, 0.0, 0.0],
+        ..bytemuck::Zeroable::zeroed()
+    }
+}
+
+fn push_pooled_capture(
+    bridge: &mut PresentBridge,
+    layer_id: RetainedLayerId,
+    frame_idx: usize,
+    inst_count: usize,
+    target_count: usize,
+    with_marks: bool,
+) {
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let key = bridge.alloc_content_key();
+    let mut inst_arc = bridge.take_pooled_instance_arc(inst_count);
+    {
+        let vec = Arc::make_mut(&mut inst_arc);
+        for j in 0..inst_count {
+            vec.push(rect_inst(
+                (frame_idx as f32) + j as f32,
+                j as f32 * 4.0,
+                20.0,
+                10.0,
+            ));
+        }
+    }
+    let marks = with_marks.then(|| {
+        let mut mark_arc = bridge.take_pooled_mark_arc(inst_count);
+        Arc::make_mut(&mut mark_arc).resize(inst_count, frame_idx as u32);
+        mark_arc
+    });
+    let mut targets = bridge.take_pooled_targets(target_count);
+    for t in 0..target_count {
+        let node_id = NodeId(100 + t as u64);
+        let target = TargetId(node_id.0);
+        let generation = bridge.target_generation_for(target);
+        targets.push(RetainedTargetBinding {
+            target,
+            generation,
+            node_id,
+            local_rect: PresentRect::new(0.0, (frame_idx + t) as f32, 80.0, 20.0),
+        });
+    }
+    let mut wheel_targets = bridge.take_pooled_wheel_targets(2);
+    wheel_targets.push((NodeId(200), PresentRect::new(0.0, 0.0, 400.0, 300.0)));
+    let mut help_targets = bridge.take_pooled_help_targets(2);
+    help_targets.push((
+        NodeId(201),
+        PresentRect::new(4.0, 4.0, 40.0, 16.0),
+        0,
+        None,
+    ));
+    let mut overlay_local_rects = bridge.take_pooled_overlay_local_rects(2);
+    overlay_local_rects.push(PresentRect::new(8.0, 8.0, 32.0, 12.0));
+    let mut overlay_occluders = bridge.take_pooled_overlay_occluders();
+    overlay_occluders.push(PresentRect::new(0.0, 0.0, 10.0, 10.0));
+
+    let content = RetainedLayerContent {
+        key,
+        layer_id,
+        root_node: NodeId(layer_id.0),
+        base_bounds: PresentRect::new(0.0, 0.0, 400.0, 300.0),
+        base_clip: vp,
+        base_scroll_offset: Vec2::ZERO,
+        dpi_scale: 1.0,
+        instances: inst_arc,
+        marks,
+        z_slot: 0,
+        surface_slot: 0,
+        hit_slot: 0,
+        wheel_slot: 0,
+        help_slot: 0,
+        drop_slot: 0,
+        overlay_slot: 0,
+        overlay_occluders,
+        occluders_overflowed: false,
+        targets,
+        wheel_targets,
+        help_targets,
+        overlay_local_rects,
+        glyph_pages_mask: 0,
+        painted_coverage: PaintedCoverage::default(),
+        virtual_window: None,
+        scroll_chrome: None,
+        content_hash: (frame_idx as u64).wrapping_add(1),
+    };
+    bridge.frame_captures.push(CapturedLayer::Eligible {
+        spec: Box::new(RetainedLayerSpec::new(layer_id)),
+        content: Box::new(content),
+    });
+}
+
+#[test]
+fn pooled_instance_arcs_and_capture_vecs_reuse_capacity_and_clear_on_rest() {
+    let epoch = rune_core::time::now();
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let mut bridge = PresentBridge::new(vp, 1.0, true, false, epoch);
+    let id = RetainedLayerId(1);
+
+    let mut inst_ptrs = HashSet::new();
+    let mut mark_ptrs = HashSet::new();
+    let mut target_ptrs = HashSet::new();
+    let mut hit_region_ptrs = HashSet::new();
+
+    for frame in 0..12 {
+        push_pooled_capture(&mut bridge, id, frame, 64, 8, true);
+        let emitted = bridge.commit_captures(vp, 1.0, frame as f64 * 0.016);
+        assert!(emitted.is_some());
+        let live = &bridge.contents[0];
+        if frame >= 2 {
+            inst_ptrs.insert(live.instances.as_ptr() as usize);
+            mark_ptrs.insert(live.marks.as_ref().unwrap().as_ptr() as usize);
+            target_ptrs.insert(live.targets.as_ptr() as usize);
+            hit_region_ptrs.insert(bridge.committed.get(&id).unwrap().hit_regions.as_ptr() as usize);
+            assert_eq!(
+                bridge.pooled_instance_arc_count(),
+                1,
+                "steady-state streaming should recycle exactly one displaced instance Arc"
+            );
+        }
+    }
+
+    assert_eq!(
+        inst_ptrs.len(),
+        2,
+        "steady-state frames must ping-pong across 2 pooled Arc<Vec<Instance>> buffers (got {})",
+        inst_ptrs.len()
+    );
+    assert_eq!(
+        mark_ptrs.len(),
+        2,
+        "steady-state frames must ping-pong across 2 pooled Arc<Vec<u32>> mark buffers"
+    );
+    assert_eq!(
+        target_ptrs.len(),
+        2,
+        "steady-state frames must ping-pong across 2 pooled targets Vecs"
+    );
+    assert_eq!(
+        hit_region_ptrs.len(),
+        1,
+        "CommittedLayerMeta::hit_regions must reuse its Vec buffer in place across commits"
+    );
+
+    // An external Arc clone pins the live buffer so displacement must NOT mutate or recycle it.
+    let pinned = Arc::clone(&bridge.contents[0].instances);
+    let pinned_ptr = pinned.as_ptr() as usize;
+    let pinned_first = pinned[0].rect;
+    push_pooled_capture(&mut bridge, id, 99, 64, 8, true);
+    let _ = bridge.commit_captures(vp, 1.0, 2.0);
+    assert_eq!(pinned[0].rect, pinned_first, "shared Arc buffer must never be mutated");
+    assert_eq!(
+        bridge.pooled_instance_arc_count(),
+        0,
+        "shared displaced Arc (strong_count > 1) must not enter the recycle pool"
+    );
+    assert_ne!(bridge.contents[0].instances.as_ptr() as usize, pinned_ptr);
+    drop(pinned);
+
+    // Next commit displaces a uniquely-owned buffer back into the pool, then `rest()` clears it.
+    push_pooled_capture(&mut bridge, id, 100, 64, 8, true);
+    let _ = bridge.commit_captures(vp, 1.0, 2.1);
+    assert_eq!(bridge.pooled_instance_arc_count(), 1);
+    let bytes_before_rest = bridge.approx_heap_bytes();
+    let dropped_bridge = bridge.rest(false);
+    assert!(!dropped_bridge, "live retained layer keeps bridge active on soft rest");
+    assert_eq!(
+        bridge.pooled_instance_arc_count(),
+        0,
+        "rest() must clear pooled Arc<Vec<Instance>> buffers"
+    );
+    assert!(
+        bridge.approx_heap_bytes() < bytes_before_rest,
+        "rest() must release pooled heap bytes"
+    );
+}
+
+#[test]
+fn pool_is_bounded_and_prev_content_hits_live_contents_on_second_frame() {
+    let epoch = rune_core::time::now();
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let mut bridge = PresentBridge::new(vp, 1.0, true, false, epoch);
+
+    // Frame 1: commit 12 distinct layers so all 12 live in `bridge.contents`.
+    for i in 1..=12u64 {
+        push_pooled_capture(&mut bridge, RetainedLayerId(i), i as usize, 16, 2, false);
+    }
+    let _ = bridge.commit_captures(vp, 1.0, 0.0);
+
+    // Frame 2 before commit: `prev_content` must hit `bridge.contents` immediately on frame 2.
+    assert!(
+        bridge.prev_content(RetainedLayerId(1)).is_some(),
+        "prev_content must resolve frame-1 live contents on frame 2 for zero-copy reuse"
+    );
+
+    // Frame 2: replace all 12 layers with new captures -> pool caps strictly at 8 buffers.
+    for i in 1..=12u64 {
+        push_pooled_capture(&mut bridge, RetainedLayerId(i), 100 + i as usize, 16, 2, false);
+    }
+    let _ = bridge.commit_captures(vp, 1.0, 0.016);
+    assert_eq!(
+        bridge.pooled_instance_arc_count(),
+        8,
+        "free_instance_arcs must stay bounded at MAX_POOLED_BUFFERS (8)"
+    );
+
+    // Unmount all layers and rest(true): bridge clears pool and returns true to drop itself.
+    let _ = bridge.commit_captures(vp, 1.0, 0.032);
+    let _ = bridge.commit_captures(vp, 1.0, 0.048);
+    assert!(bridge.rest(true));
+    assert_eq!(bridge.pooled_instance_arc_count(), 0);
+}
+
+#[test]
+fn pool_enforces_byte_cap_zero_min_cap_and_rejects_oversized_buffers_for_tiny_layers() {
+    let epoch = rune_core::time::now();
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let mut bridge = PresentBridge::new(vp, 1.0, true, false, epoch);
+    let big_id = RetainedLayerId(10);
+
+    // Retire one large 10,000-instance (~1.28 MiB) buffer into the pool.
+    push_pooled_capture(&mut bridge, big_id, 0, 10_000, 4, false);
+    let _ = bridge.commit_captures(vp, 1.0, 0.0);
+    push_pooled_capture(&mut bridge, big_id, 1, 10_000, 4, false);
+    let _ = bridge.commit_captures(vp, 1.0, 0.016);
+    assert_eq!(bridge.pooled_instance_arc_count(), 1);
+
+    // Exact-size `min_cap == 0` must short-circuit without consuming warm pooled capacity.
+    let empty_arc = bridge.take_pooled_instance_arc(0);
+    assert_eq!(empty_arc.capacity(), 0);
+    assert_eq!(bridge.pooled_instance_arc_count(), 1);
+
+    // A tiny 2-instance layer must NOT pin the retired 10,000-instance buffer.
+    let tiny_arc = bridge.take_pooled_instance_arc(2);
+    assert!(
+        tiny_arc.capacity() <= 64,
+        "tiny layer must not pin a 10,000-instance buffer (got cap={})",
+        tiny_arc.capacity()
+    );
+    assert_eq!(
+        bridge.pooled_instance_arc_count(),
+        1,
+        "declined large buffer stays pooled for large sibling layers"
+    );
+
+    // Retiring 6 x 10,000-instance (~7.68 MiB) layers must stay strictly within MAX_POOL_BYTES (4 MiB).
+    for i in 1..=6u64 {
+        push_pooled_capture(&mut bridge, RetainedLayerId(i), i as usize, 10_000, 1, false);
+    }
+    let _ = bridge.commit_captures(vp, 1.0, 0.032);
+    for i in 1..=6u64 {
+        push_pooled_capture(
+            &mut bridge,
+            RetainedLayerId(i),
+            100 + i as usize,
+            10_000,
+            1,
+            false,
+        );
+    }
+    let _ = bridge.commit_captures(vp, 1.0, 0.048);
+    assert!(
+        bridge.capture_pool.approx_heap_bytes() <= (4 << 20) + 4096,
+        "pool retained bytes ({}) must stay bounded by MAX_POOL_BYTES",
+        bridge.capture_pool.approx_heap_bytes()
+    );
+    assert!(
+        bridge.pooled_instance_arc_count() <= 3,
+        "at most three 1.28 MiB instance buffers fit inside the 4 MiB pool cap (got {})",
+        bridge.pooled_instance_arc_count()
+    );
+}

@@ -271,6 +271,7 @@ impl RuntimeCore {
         let shaped0 = self.text.shaped;
         self.settled = false;
         self.motion.clear_landing_holds();
+        self.motion.landed.begin_frame();
         // `RUNE_LOOP_CHECK=1`: the frame that runs instead of a checked step samples at its clock
         // and animation time so the two compare one instant.
         let check_t = self.paint.take_cycle_check_t();
@@ -587,6 +588,8 @@ impl RuntimeCore {
         self.frame.queue.extend(changes);
         if self.needs_frame_interaction() {
             self.update_interaction(None);
+        } else {
+            self.land_carried_interaction();
         }
         #[cfg(test)]
         if let Some(publish) = tests::MID_FRAME.with(|hook| hook.borrow_mut().take()) { publish(); }

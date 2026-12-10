@@ -115,7 +115,7 @@ impl RuntimeCore {
             if v.range.contains(&next_row) {
                 return None;
             }
-            let row_key = v.keys.get(next_row)?.clone();
+            let row_key = v.keys.get(next_row)?.as_str().to_owned();
             return Some(Target {
                 scope: Scope::default(),
                 host_path: host_path.to_string(),
@@ -152,7 +152,7 @@ impl RuntimeCore {
                         host_path: host_path.to_string(),
                         list_path,
                         row_index: 0,
-                        row_key: v.keys[0].clone(),
+                        row_key: v.keys[0].as_str().to_owned(),
                         rel_path: None,
                         landing,
                         shift,
@@ -180,7 +180,7 @@ impl RuntimeCore {
                         host_path: host_path.to_string(),
                         list_path,
                         row_index: last,
-                        row_key: v.keys[last].clone(),
+                        row_key: v.keys[last].as_str().to_owned(),
                         rel_path: None,
                         landing,
                         shift,
@@ -216,7 +216,7 @@ impl RuntimeCore {
                 host_path: host_path.to_string(),
                 list_path: list_path.clone(),
                 row_index: 0,
-                row_key: v.keys[0].clone(),
+                row_key: v.keys[0].as_str().to_owned(),
                 rel_path: None,
                 landing: Landing::Start,
                 shift,
@@ -239,7 +239,7 @@ impl RuntimeCore {
                 host_path: host_path.to_string(),
                 list_path: list_path.clone(),
                 row_index: last,
-                row_key: v.keys[last].clone(),
+                row_key: v.keys[last].as_str().to_owned(),
                 rel_path: None,
                 landing: Landing::End,
                 shift,
@@ -311,7 +311,7 @@ impl RuntimeCore {
         if v.range.contains(&target_row) {
             return None;
         }
-        let row_key = v.keys.get(target_row)?.clone();
+        let row_key = v.keys.get(target_row)?.as_str().to_owned();
         Some(Target {
             scope: Scope::default(),
             host_path: self.tree.nodes[host].path.to_string(),
@@ -391,7 +391,7 @@ impl RuntimeCore {
             CaretMove::LineEnd => (cur_row, Landing::End, 0),
             CaretMove::DocStart | CaretMove::DocEnd => unreachable!(),
         };
-        let row_key = v.keys.get(row_index)?.clone();
+        let row_key = v.keys.get(row_index)?.as_str().to_owned();
         Some(Target {
             scope: Scope::default(),
             host_path: host_path.to_string(),
@@ -495,7 +495,7 @@ impl RuntimeCore {
             } else {
                 idx.checked_sub(1)
             };
-            ni.and_then(|r| v.keys.get(r).map(|k| (r, k.clone())))
+            ni.and_then(|r| v.keys.get(r).map(|k| (r, k.as_str().to_owned())))
         } else {
             None
         };

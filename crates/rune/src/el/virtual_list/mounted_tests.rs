@@ -18,7 +18,7 @@ fn virtual_list_commit_mounted_matches_fresh_sets_through_window_and_key_changes
         let start = (step * 17) % 75;
         list.range = start..start + 25;
         list.pinned_header = (start > 0 && step % 2 == 0).then_some(0);
-        let expected: HashSet<_> = list.mounted_indices().map(|i| list.keys[i].clone()).collect();
+        let expected: HashSet<String> = list.mounted_indices().map(|i| list.keys[i].as_str().to_owned()).collect();
         list.commit_mounted();
         assert_eq!(list.shown, expected);
         assert_eq!(list.mounted, Some(Mounted::of(&list)));

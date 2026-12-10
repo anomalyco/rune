@@ -3,9 +3,8 @@
 //! `@rune/signal`, host bindings, and the loaded entry module.
 
 use std::cell::{Cell, RefCell};
-use std::collections::hash_map::Entry;
+use std::collections::{HashSet, hash_map::Entry};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use psychoscript::{Clock, Limits};
@@ -28,51 +27,61 @@ const PRELUDE: &str = include_str!("prelude.js");
 static PRELUDE_BASE: OnceLock<Result<psychoscript::Runtime, String>> = OnceLock::new();
 static RUNTIME_CACHE: OnceLock<Mutex<FxHashMap<(u64, u64), psychoscript::Runtime>>> =
     OnceLock::new();
-static BOOT_IMAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-/// Approximate Rust-heap bytes permanently retained by the process-wide `prelude.js` `BootImage`
-/// shared prototypes (`AllocatedBytes::protos_shared`) and cached `psychoscript::Runtime`
-/// configurations (`PRELUDE_BASE` + `RUNTIME_CACHE`), even when zero [`Script`](crate::Script)
-/// VMs are currently live.
+/// Approximate Rust-heap bytes permanently retained by the process-wide `prelude.js` `BootImage`,
+/// cached `psychoscript::Runtime` configurations (`PRELUDE_BASE`, `RUNTIME_CACHE`, and
+/// `bridge`'s `RUNTIME_CACHE`), and the compiled empty boot program (`bridge`'s
+/// `EMPTY_PROGRAM_COMPILED`), deduplicating shared `Arc` allocations against `seen_shared` using
+/// the same pointer keys as [`Script::allocated_bytes_dedup`](crate::Script::allocated_bytes_dedup)
+/// and [`Script::host_retained_bytes_dedup`](crate::Script::host_retained_bytes_dedup).
 ///
-/// Returns `0` until at least one script VM has initialized `PRELUDE_BASE` (never initializes
-/// eagerly, and does no heap walk during VM startup). Excludes per-VM session slabs
-/// (`heap_chunks`, `heap_payload`, `atoms`, `vm_tables`) that drop with each [`Script`](crate::Script).
-/// Because `protos_shared` is shared via `Arc` with live VMs, do not add it again on top of
-/// `Script::allocated_bytes_dedup` while live scripts are running.
-pub fn boot_image_retained_bytes() -> usize {
-    let Some(Ok(base_rt)) = PRELUDE_BASE.get() else {
-        return 0;
-    };
-    let mut bytes = BOOT_IMAGE_BYTES.load(Ordering::Relaxed);
-    if bytes == 0 {
-        if let Ok(live) = base_rt.live_session(
-            psychoscript::Code::Source("return undefined;"),
-            &psychoscript::ProgramOptions::new(),
-        ) {
-            let protos = live.allocated_bytes().protos_shared;
-            if protos > 0 {
-                BOOT_IMAGE_BYTES.fetch_max(protos, Ordering::Relaxed);
-                bytes = BOOT_IMAGE_BYTES.load(Ordering::Relaxed);
+/// Read-only: never initializes any process-wide runtime or `BootImage` cache eagerly, never
+/// boots a probe VM, and returns `0` when no runtime cache has been initialized yet.
+#[must_use]
+pub fn boot_image_retained_bytes_dedup(seen_shared: &mut HashSet<usize>) -> usize {
+    let mut bytes = 0usize;
+    if let Some(base) = PRELUDE_BASE.get() {
+        match base {
+            Ok(base_rt) => {
+                bytes = bytes.saturating_add(base_rt.retained_bytes_dedup(seen_shared));
             }
-        }
-        if bytes == 0 {
-            bytes = std::mem::size_of::<psychoscript::Runtime>();
+            Err(msg) => {
+                if seen_shared.insert(std::ptr::from_ref(msg).addr()) {
+                    bytes = bytes.saturating_add(msg.capacity());
+                }
+            }
         }
     }
     if let Some(cache) = RUNTIME_CACHE.get()
-        && let Ok(map) = cache.try_lock()
+        && let Some(map) = crate::bridge::try_lock_unpoisoned(cache)
     {
-        let table = map
-            .capacity()
-            .saturating_mul(std::mem::size_of::<((u64, u64), psychoscript::Runtime)>() + 1);
-        // Each cached entry holds an `Arc<Setup>` cloned from `PRELUDE_BASE` with its own `Limits`.
-        let entries = map
-            .len()
-            .saturating_mul(2 * std::mem::size_of::<usize>() + 256);
-        bytes = bytes.saturating_add(table).saturating_add(entries);
+        if seen_shared.insert(std::ptr::from_ref(cache).addr()) {
+            let entry_bytes = std::mem::size_of::<((u64, u64), psychoscript::Runtime)>() + 1;
+            bytes = bytes.saturating_add(map.capacity().saturating_mul(entry_bytes));
+        }
+        for rt in map.values() {
+            bytes = bytes.saturating_add(rt.retained_bytes_dedup(seen_shared));
+        }
     }
-    bytes
+    bytes.saturating_add(crate::bridge::cached_runtimes_retained_bytes_dedup(
+        seen_shared,
+    ))
+}
+
+/// Approximate Rust-heap bytes permanently retained by the process-wide `prelude.js` `BootImage`
+/// and cached `psychoscript::Runtime` / boot-program caches, even when zero
+/// [`Script`](crate::Script) VMs are currently live.
+///
+/// Delegates to [`boot_image_retained_bytes_dedup`] with a fresh `HashSet`. When summing across
+/// live or prewarmed scripts, share one `seen_shared` set between
+/// [`boot_image_retained_bytes_dedup`],
+/// [`Script::allocated_bytes_dedup`](crate::Script::allocated_bytes_dedup), and
+/// [`Script::host_retained_bytes_dedup`](crate::Script::host_retained_bytes_dedup) so shared
+/// `BootImage` and boot-program prototypes are counted once.
+#[must_use]
+pub fn boot_image_retained_bytes() -> usize {
+    let mut seen_shared = HashSet::new();
+    boot_image_retained_bytes_dedup(&mut seen_shared)
 }
 
 /// Base `psychoscript::Runtime` holding `prelude.js` as a precompiled boot module.

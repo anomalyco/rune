@@ -248,6 +248,22 @@ impl Lane {
     }
 }
 
+pub(super) struct GroupReorderRelease {
+    pub(super) id: String,
+    pub(super) from: Range<usize>,
+    pub(super) to: usize,
+    pub(super) from_group: usize,
+    pub(super) to_group: usize,
+    pub(super) tab_ids: Box<[String]>,
+}
+
+pub(super) struct GroupTearOutRelease {
+    pub(super) id: String,
+    pub(super) range: Range<usize>,
+    pub(super) tab_ids: Box<[String]>,
+    pub(super) offset: [f32; 2],
+}
+
 /// What a release did.
 pub(super) enum Release {
     None,
@@ -255,21 +271,12 @@ pub(super) enum Release {
     Click,
     Reorder { from: usize, to: usize },
     TearOut { from: usize, offset: [f32; 2] },
-    GroupReorder {
-        id: String,
-        from: Range<usize>,
-        to: usize,
-        from_group: usize,
-        to_group: usize,
-        tab_ids: Vec<String>,
-    },
-    GroupTearOut {
-        id: String,
-        range: Range<usize>,
-        tab_ids: Vec<String>,
-        offset: [f32; 2],
-    },
+    GroupReorder(Box<GroupReorderRelease>),
+    GroupTearOut(Box<GroupTearOutRelease>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Release>() <= 24);
 
 impl TabDragState {
     pub fn new() -> Self {
@@ -647,7 +654,14 @@ impl TabDragState {
                     drop: DropState::Group { id: id.clone(), from: from.clone(), to },
                     swallow_click: on_target && !grab.past_slop,
                 },
-                Release::GroupReorder { id, from, to, from_group, to_group, tab_ids },
+                Release::GroupReorder(Box::new(GroupReorderRelease {
+                    id,
+                    from,
+                    to,
+                    from_group,
+                    to_group,
+                    tab_ids: tab_ids.into_boxed_slice(),
+                })),
             ),
             Gesture::Dragging {
                 active: ActiveDrag::Group(GroupDragActive::TearOut { id, from, tab_ids, offset, .. }),
@@ -655,7 +669,12 @@ impl TabDragState {
                 ..
             } if !cancelled => (
                 Gesture::Idle { swallow_click: on_target && !grab.past_slop },
-                Release::GroupTearOut { id, range: from, tab_ids, offset },
+                Release::GroupTearOut(Box::new(GroupTearOutRelease {
+                    id,
+                    range: from,
+                    tab_ids: tab_ids.into_boxed_slice(),
+                    offset,
+                })),
             ),
             Gesture::Dragging { grab, .. } => (Gesture::Idle { swallow_click: !cancelled && on_target && !grab.past_slop }, Release::None),
             other => (other, Release::None),

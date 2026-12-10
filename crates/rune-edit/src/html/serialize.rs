@@ -38,7 +38,7 @@ pub(crate) fn serialize_html(edit: &TextEdit, range: Range<usize>) -> String {
 
     let all_paras = edit.paragraphs();
     // Collect paragraphs intersecting `start..end`
-    let mut paras: Vec<(usize, Range<usize>, Block, bool)> = Vec::new();
+    let mut paras: Vec<(usize, Range<usize>, Block, bool)> = Vec::with_capacity(all_paras.len());
     for p in &all_paras {
         let p_end_with_nl = if p.range.end < edit.text.len() { p.range.end + 1 } else { p.range.end };
         if p.range.start <= end && p_end_with_nl >= start {
@@ -53,7 +53,7 @@ pub(crate) fn serialize_html(edit: &TextEdit, range: Range<usize>) -> String {
     }
 
     let dirs = block_dirs(edit, &all_paras, &paras);
-    let mut out = String::new();
+    let mut out = String::with_capacity(end.saturating_sub(start));
     let mut idx = 0;
     while idx < paras.len() {
         let (_, _, block, _) = paras[idx];
@@ -214,7 +214,9 @@ fn serialize_marks(edit: &TextEdit, range: Range<usize>, out: &mut String) {
         escape_html(&edit.text[range], out);
         return;
     }
-    let mut bounds = vec![range.start, range.end];
+    let mut bounds = Vec::with_capacity(2 + overlapping.len() * 2);
+    bounds.push(range.start);
+    bounds.push(range.end);
     for m in &overlapping {
         bounds.push(m.start.clamp(range.start, range.end));
         bounds.push(m.end.clamp(range.start, range.end));
@@ -223,7 +225,8 @@ fn serialize_marks(edit: &TextEdit, range: Range<usize>, out: &mut String) {
     bounds.dedup();
 
     // `overlapping` is sorted by start (as `marks()` is): sweep it instead of rescanning.
-    let mut covering: Vec<&MarkRange> = Vec::new();
+    let mut covering: Vec<&MarkRange> = Vec::with_capacity(overlapping.len());
+    let mut active: Vec<MarkTag<'_>> = Vec::with_capacity(7);
     let mut next = 0;
     for w in bounds.windows(2) {
         let (a, b) = (w[0], w[1]);
@@ -237,9 +240,11 @@ fn serialize_marks(edit: &TextEdit, range: Range<usize>, out: &mut String) {
             }
             next += 1;
         }
-        let mut active: Vec<_> = covering.iter().filter_map(|m| mark_tag(&m.mark)).collect();
-        // Canonical nesting order: Link, Color, Bold, Italic, Underline, Strike, Code
-        active.sort_by_key(|t| t.order);
+        active.clear();
+        active.extend(covering.iter().filter_map(|m| mark_tag(&m.mark)));
+        // Canonical nesting order: Link, Color, Bold, Italic, Underline, Strike, Code.
+        // Normalized marks never overlap within a kind, so `order` is unique per covering span.
+        active.sort_unstable_by_key(|t| t.order);
         for t in &active {
             out.push('<');
             out.push_str(t.tag);

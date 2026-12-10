@@ -4,7 +4,7 @@
 
 use std::num::NonZeroU64;
 
-use super::VirtualList;
+use super::{OptExtent, VirtualList};
 use super::anchor::DirtyExtents;
 
 /// Normalizes an `f32` into canonical comparison bits (`-0.0` -> `0.0`, non-finite -> `u32::MAX`).
@@ -392,12 +392,12 @@ impl HeightsCache {
 impl VirtualList {
     #[inline]
     pub(crate) fn known_height(&self, row: usize) -> Option<f32> {
-        self.known.get(row).copied().flatten()
+        self.known.get(row).copied().and_then(OptExtent::to_option)
     }
 
     #[inline]
     pub(crate) fn row_estimate(&self, row: usize) -> Option<f32> {
-        self.estimates.get(row).copied().flatten()
+        self.estimates.get(row).copied().and_then(OptExtent::to_option)
     }
 
     /// Whether at least one row currently has an app-supplied known height
@@ -422,7 +422,7 @@ impl VirtualList {
     #[cfg(test)]
     #[inline]
     pub(crate) fn measured_height(&self, row: usize) -> Option<f32> {
-        self.measured.get(row).copied().flatten()
+        self.measured.get(row).copied().and_then(OptExtent::to_option)
     }
 
     /// Whether a nested list's known per-row heights (`El::virtual_row_heights`) and unmeasured
@@ -528,7 +528,7 @@ impl VirtualList {
         }
         if let Some(p) = pinned_row
             && !mounted_rows.contains(&p)
-            && self.measured.get(p).copied().flatten().is_some()
+            && self.measured.get(p).is_some_and(|m| m.is_some())
         {
             mounted_measured += 1;
         }
@@ -601,7 +601,7 @@ impl VirtualList {
             self.heights_cache.clear_reconcile();
             self.known.clear();
             self.estimates = Vec::new();
-            self.measured.fill(None);
+            self.measured.fill(OptExtent::NONE);
             self.heights_cache.measured_count = 0;
             self.heights_cache.known_count = 0;
             self.heights_cache.estimates_count = 0;
@@ -669,7 +669,7 @@ impl VirtualList {
         let mut any_known = false;
         let mut dirty = DirtyExtents::new(rows);
         if !self.known.is_empty() && self.known.len() != rows {
-            self.known.resize(rows, None);
+            self.known.resize(rows, OptExtent::NONE);
         }
         for r in 0..rows {
             let new_h = if cols > 0 {
@@ -734,8 +734,8 @@ impl VirtualList {
         for (r, old) in std::mem::take(&mut self.known).into_iter().enumerate() {
             if old.is_some() {
                 changed = true;
-                if self.measured.get(r).copied().flatten().is_none() {
-                    if self.estimates.get(r).copied().flatten().is_none() {
+                if self.measured.get(r).is_none_or(|m| m.is_none()) {
+                    if self.estimates.get(r).is_none_or(|e| e.is_none()) {
                         self.heights_cache.estimates.clear_stamp();
                     }
                     dirty.push(r);
@@ -757,7 +757,7 @@ impl VirtualList {
     ) -> bool {
         let rows = self.keys.len();
         if !self.known.is_empty() && self.known.len() != rows {
-            self.known.resize(rows, None);
+            self.known.resize(rows, OptExtent::NONE);
         }
         let mut changed = false;
         let mut dirty = DirtyExtents::new(rows);

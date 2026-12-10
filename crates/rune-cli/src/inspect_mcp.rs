@@ -1,6 +1,7 @@
 //! Cross-platform client transport (Unix domain socket + Windows local named pipe) and thin
 //! optional MCP (Model Context Protocol) stdio JSON-RPC 2.0 adapter (`rune inspect mcp`).
 
+use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -89,9 +90,14 @@ pub fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
     if raw.chars().any(char::is_control) {
         return Err("Windows named pipe path must not contain control characters".into());
     }
-    let normalized = raw.replace('/', "\\");
-    let lower = normalized.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix(r"\\.\pipe\").map(|_| &normalized[9..]) else {
+    let normalized: Cow<'_, str> = if raw.contains('/') {
+        Cow::Owned(raw.replace('/', "\\"))
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let Some(rest) = (normalized.len() >= 9
+        && normalized.as_bytes()[..9].eq_ignore_ascii_case(br"\\.\pipe\"))
+    .then(|| &normalized[9..]) else {
         return Err(format!(
             "Windows inspect transport requires a local named pipe path starting with \\\\.\\pipe\\ (got {raw:?})"
         ));
@@ -109,7 +115,9 @@ pub fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
             "Windows pipe path contains invalid relative or empty segment (got {raw:?})"
         ));
     }
-    let canonical = format!(r"\\.\pipe\{rest}");
+    let mut canonical = String::with_capacity(9 + rest.len());
+    canonical.push_str(r"\\.\pipe\");
+    canonical.push_str(rest);
     let utf16_len = canonical.encode_utf16().count();
     if utf16_len > MAX_WINDOWS_PIPE_UNITS {
         return Err(format!(
@@ -390,7 +398,7 @@ fn split_paced_input_buckets(params: &Map<String, Value>) -> Option<Vec<Vec<Valu
         return None;
     }
 
-    tagged.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    tagged.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut buckets: Vec<Vec<Value>> = Vec::new();
     let mut current_bits: Option<u64> = None;

@@ -947,7 +947,7 @@ module.exports = { render() { return null; }, len() { return lib.pad.length; } }
     assert_eq!(alloc_first.total() + host_second, alloc_second.total() + host_first);
     assert_eq!(s1.host_retained_bytes_dedup(&mut seen_a), 0, "revisiting same Script must return 0");
 
-    // trim_idle drops the spare VM and stale-theme templates without running full JS GC.
+    // trim_idle drops the spare VM and stale-theme templates and trims idle VM/thread state.
     s1.trim_idle();
     assert!(!s1.inner.has_spare_for_test());
     let after_trim = s1.host_retained_bytes();

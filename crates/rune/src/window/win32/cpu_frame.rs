@@ -232,7 +232,13 @@ impl Host {
                 nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
                 nv
             };
-            Native { cloak, frame, aspect_ratio, mode, a11y_start, native_views, ..Default::default() }
+            let slot = {
+                let handle = self.native_handle.clone();
+                super::slot::Slot::with_wake(Arc::new(move |ticket| {
+                    handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
+                }))
+            };
+            Native { cloak, frame, aspect_ratio, slot, mode, a11y_start, native_views, ..Default::default() }
         };
         let init = CpuWinInit {
             size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,

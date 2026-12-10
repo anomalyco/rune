@@ -64,6 +64,8 @@ pub(crate) struct MotionState {
     pub(super) fold_headers: HashMap<NodeId, String>,
     /// What this frame's commits held at their landing width (`El::hold_landing_width`).
     pub(super) landing_holds: landing_hold::LandingHolds,
+    /// Intentional cuts landed on the current frame while tracing (`--trace`).
+    pub(in crate::runtime) landed: landed::Landed,
     pub(super) reveals: HashMap<NodeId, RevealPhase>,
     /// The reveal states `reveals` keeps for texts that have left the tree, newest first, at
     /// most `prune::REVEALS_KEPT` of them (see `prune_exited`).
@@ -113,6 +115,7 @@ impl MotionState {
             stacks: HashMap::default(),
             fold_headers: HashMap::default(),
             landing_holds: Default::default(),
+            landed: Default::default(),
             reveals: HashMap::default(),
             reveals_kept: Vec::new(),
             reveal_chain: RevealChain::default(),
@@ -152,6 +155,7 @@ impl MotionState {
             .retain(|id, _| node_index.contains_key(id));
         shrink_map(&mut self.fold_headers, 16);
         self.landing_holds.rest();
+        self.landed.rest();
         shrink_map(&mut self.reveals, 32);
         shrink_vec(&mut self.reveals_kept, 16);
         shrink_vec(&mut self.matched, 16);

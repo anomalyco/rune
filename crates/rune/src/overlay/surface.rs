@@ -574,7 +574,7 @@ impl OverlayCore {
             handover,
             // A new swap chain holds none of ours, and its waitable object is its own.
             #[cfg(target_os = "windows")]
-            slot: Slot::default(),
+            slot: self.slot_wake.clone().map_or_else(Slot::default, Slot::with_wake),
             #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
             poll_pace: crate::window::poll_pace::PollPace::default(),
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

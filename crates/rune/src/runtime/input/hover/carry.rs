@@ -1,0 +1,203 @@
+//! Carries pre-commit hover flips across a tree-mutating commit so surviving elements start
+//! their hover visuals on the input frame instead of waiting for `finish_paint_frame`.
+use super::hold::hover_scale_anim;
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct CarriedFlip {
+    pub(super) id: NodeId,
+    pub(super) on: bool,
+    pub(super) target: f32,
+    pub(super) anim: Anim,
+    pub(super) kind: FlipKind,
+    pub(super) snap_unseen: bool,
+}
+
+#[derive(Default)]
+pub(super) struct CarriedInteraction {
+    pub(super) flips: Vec<CarriedFlip>,
+    pub(super) ready: bool,
+}
+
+impl CarriedInteraction {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.flips.clear();
+        self.ready = false;
+    }
+}
+
+impl RuntimeCore {
+    /// Snapshots pending hover track flips against the last built tree before a commit mutates
+    /// `self.tree.nodes`. If the commit adds or removes elements (`!self.tree.built_matches()`),
+    /// [`Self::land_carried_interaction`] applies surviving flips by `NodeId` before motion steps
+    /// and paint samples the frame.
+    pub(in crate::runtime) fn carry_interaction(&mut self) {
+        if self.pointer.hover_hold.carried.ready
+            || !self.tree.built_matches()
+            || !self.tree.has_hover_or_press_visuals
+            || !self.needs_frame_interaction()
+        {
+            return;
+        }
+        let top = self.pos_top();
+        let mut candidates = std::mem::take(&mut self.pointer.hover_hold.candidates);
+        self.fill_candidates(top, None, &mut candidates);
+        let mut flips = std::mem::take(&mut self.pointer.hover_hold.flips);
+        let mut shared = std::mem::take(&mut self.pointer.hover_hold.shared_hovered);
+        self.collect_flips(top, &candidates, &mut flips, &mut shared);
+        shared.clear();
+        self.pointer.hover_hold.shared_hovered = shared;
+        self.pointer.hover_hold.candidates = candidates;
+
+        if !flips.iter().any(|f| f.changed) {
+            flips.clear();
+            self.pointer.hover_hold.flips = flips;
+            return;
+        }
+        let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
+        let tracked = self.within_tracked();
+        if tracked {
+            self.within_next(top, &mut within);
+        }
+        let captured = self.hover_captured_path();
+        let hovered = (!self.pointer.left())
+            .then_some(self.pointer.pos)
+            .flatten()
+            .filter(|_| self.pointer.hover_may_hold())
+            .and_then(|(x, y)| self.hover_target(top, x, y))
+            .filter(|&i| self.capture_allows_hovered(i, captured));
+        let held = self.decide_hold(hovered, tracked.then_some(&within), Some(&flips), top);
+        self.pointer.hover_hold.within = within;
+
+        let mut unseen: Option<Vec<bool>> = None;
+        let mut carried = std::mem::take(&mut self.pointer.hover_hold.carried.flips);
+        carried.clear();
+        for f in flips.drain(..) {
+            if !f.changed {
+                continue;
+            }
+            if held && !f.now && (f.on || !self.hand_carries(f.i)) {
+                continue;
+            }
+            let snap_unseen = f.kind == FlipKind::Hover
+                && unseen
+                    .get_or_insert_with(|| self.drew_nothing())
+                    .get(f.i)
+                    .copied()
+                    .unwrap_or(false);
+            carried.push(CarriedFlip {
+                id: f.id,
+                on: f.on,
+                target: f.target,
+                anim: f.anim,
+                kind: f.kind,
+                snap_unseen,
+            });
+        }
+        self.pointer.hover_hold.flips = flips;
+        let ready = !carried.is_empty();
+        self.pointer.hover_hold.carried.flips = carried;
+        self.pointer.hover_hold.carried.ready = ready;
+    }
+
+    /// Applies hover flips carried across a tree-mutating commit by `NodeId` to surviving nodes,
+    /// before motion steps and paint samples the frame.
+    pub(in crate::runtime) fn land_carried_interaction(&mut self) {
+        if !self.pointer.hover_hold.carried.ready {
+            return;
+        }
+        self.pointer.hover_hold.carried.ready = false;
+        if self.tree.built_matches() {
+            self.pointer.hover_hold.carried.flips.clear();
+            return;
+        }
+        let mut carried = std::mem::take(&mut self.pointer.hover_hold.carried.flips);
+        let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
+        let pointer_away =
+            (self.pointer.left() || self.pointer.is_touch_input()) && !self.kbd.focus.keyboard();
+        for f in carried.drain(..) {
+            let Some(&i) = self.tree.node_index.get(&f.id) else {
+                continue;
+            };
+            if self.subtree_exiting(i) || (f.on && pointer_away) {
+                continue;
+            }
+            let n = &self.tree.nodes[i];
+            let (target, anim) = match f.kind {
+                FlipKind::Hover => {
+                    if f.on
+                        && (!self.allowed(i)
+                            || !(n.vis.tracks_hover_paint() || n.vis_flags.hover_group()))
+                    {
+                        continue;
+                    }
+                    let anim = match n.hover_motion() {
+                        Some((enter, exit)) => if f.on { enter } else { exit },
+                        None if f.on => Anim::INSTANT,
+                        None => rune_motion::Curve::tween(0.1, rune_motion::Easing::EASE_OUT).into(),
+                    };
+                    (f.on as u8 as f32, anim)
+                }
+                FlipKind::GroupLit => {
+                    let gm = n.vis.cold.get().and_then(|c| c.group_motion.as_deref()).copied();
+                    let lit_ok = self.group_above(i).is_some()
+                        || group_focused(self.kbd.focus.keyboard(), self.kbd.focus.path(), n);
+                    if f.on && (!self.allowed(i) || gm.is_none() || !lit_ok) {
+                        continue;
+                    }
+                    let anim = match gm {
+                        Some((enter, exit)) => if f.on { enter } else { exit },
+                        None => f.anim,
+                    };
+                    (f.on as u8 as f32, anim)
+                }
+                FlipKind::HoverScale => {
+                    let scale = n.vis.cold.get().and_then(|c| c.hover_scale);
+                    if f.on && (!self.hover_scale_enabled(i) || self.reduced_motion || scale.is_none()) {
+                        continue;
+                    }
+                    let target = if f.on { scale.unwrap_or(f.target) } else { 1.0 };
+                    let anim = hover_scale_anim(n.hover_motion(), f.on);
+                    (target, anim)
+                }
+                FlipKind::GroupScale => {
+                    let vc = n.vis.cold.get();
+                    let scale = vc.and_then(|c| c.group_scale);
+                    let group_idx = self.group_above(i);
+                    let lit_ok = group_idx.is_some()
+                        || group_focused(self.kbd.focus.keyboard(), self.kbd.focus.path(), n);
+                    if f.on
+                        && (!self.hover_scale_enabled(i)
+                            || self.reduced_motion
+                            || scale.is_none()
+                            || !lit_ok)
+                    {
+                        continue;
+                    }
+                    let target = if f.on { scale.unwrap_or(f.target) } else { 1.0 };
+                    let curves = vc
+                        .and_then(|c| c.group_motion.as_deref())
+                        .copied()
+                        .or_else(|| group_idx.and_then(|g| self.tree.nodes[g].hover_motion()))
+                        .or_else(|| n.hover_motion());
+                    let anim = hover_scale_anim(curves, f.on);
+                    (target, anim)
+                }
+            };
+            if f.on {
+                track_active_id(&mut active_tracks, f.id);
+            }
+            let (prop, rest) = (f.kind.prop(), f.kind.rest());
+            if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, rest, target) {
+                if f.snap_unseen {
+                    self.scene.set(f.id, prop, target);
+                } else {
+                    self.scene.animate(f.id, prop, target, anim);
+                }
+            }
+        }
+        self.pointer.hover_hold.active_tracks = active_tracks;
+        self.pointer.hover_hold.carried.flips = carried;
+    }
+}

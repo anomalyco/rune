@@ -312,7 +312,7 @@ fn plan_hold_layout_collapses(
         }
         let holds = if is_exiting {
             old.collapsing()
-        } else if node_instant || tx.unprompted {
+        } else if node_instant || tx.unprompted || old.vis.exit_delay > 0.0 {
             false
         } else {
             let tr = nodes[parent_idx]
@@ -611,6 +611,7 @@ pub(super) fn retire_removed_nodes(
     exit_parents: &HashSet<NodeId>,
     scratch: &mut apply_scratch::ApplyScratch,
     pruned: &mut Vec<Node>,
+    mut landed: Option<&mut crate::runtime::motion::landed::Landed>,
 ) {
     scratch.old_ids.clear();
     scratch.old_ids.extend(old_nodes.iter().map(|n| n.id));
@@ -622,6 +623,10 @@ pub(super) fn retire_removed_nodes(
         node_index, scene, taffy, virtuals, flying, reduced_motion,
         nodes, old_nodes, old_ids, old_present_len, present_len, tx, instant, drew_nothing, exit_parents,
     );
+    let declared_cut_old = if landed.is_some() {
+        crate::runtime::motion::landed::collect_cut_declared(old_nodes, old_ids, nodes, present_len, node_index)
+    } else { HashSet::default() };
+    let mut cut_unmounted: HashSet<NodeId> = HashSet::default();
     // Only the nodes that left are moved out; the rest drop where they are.
     for (oi, mut old) in old_nodes.drain(..).enumerate() {
         if old.is_moved_stub() {
@@ -631,21 +636,31 @@ pub(super) fn retire_removed_nodes(
         if node_index.contains_key(&old.id) {
             continue;
         }
+        let old_parent_id = old.parent().and_then(|p| old_ids.get(p).copied());
         if !scene.contains(old.id) {
+            if let Some(l) = landed.as_mut() && old_parent_id.is_some_and(|pid| cut_unmounted.contains(&pid)) {
+                l.note_gone(old.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
+                cut_unmounted.insert(old.id);
+            }
             pruned.push(old);
             continue;
         }
-        let old_parent_id = old.parent().and_then(|p| old_ids.get(p).copied());
         let parent_remained_present =
             old_parent_id.is_none_or(|pid| node_index.get(&pid).is_some_and(|&i| i < present_len));
         let mut collapse = None;
         if parent_remained_present {
             let parent_now_instant = old_parent_id.and_then(|pid| node_index.get(&pid)).is_some_and(|&p| nodes[p].instant_changes());
             let kept_its_exit = old.animated_changes() && !old.instant_changes();
-            let instant = instant || (parent_now_instant && !kept_its_exit);
+            let instant_cut = parent_now_instant && !kept_its_exit;
+            let instant = instant || instant_cut;
             let rides_parent = old_parent_id.is_some_and(|p| exit_parents.contains(&p));
             let is_exiting = matches!(scene.phase(old.id), Some(PresencePhase::Exiting { .. }));
-            if tx.commit.lands() || ((instant || tx.unprompted) && !rides_parent && !is_exiting) || drew_nothing.get(oi).copied().unwrap_or(false) {
+            let unseen_cut = drew_nothing.get(oi).copied().unwrap_or(false);
+            if tx.commit.lands() || ((instant || tx.unprompted) && !rides_parent && !is_exiting) || unseen_cut {
+                if let Some(l) = landed.as_mut() && ((instant_cut && !rides_parent && !is_exiting) || unseen_cut || declared_cut_old.contains(&old.id)) {
+                    l.note_gone(old.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
+                    cut_unmounted.insert(old.id);
+                }
                 scene.unmount(old.id);
             } else {
                 if let Some(vis) = old_parent_id.and_then(|pid| node_index.get(&pid)).map(|&p| &nodes[p].vis) {
@@ -691,7 +706,7 @@ pub(super) fn retire_removed_nodes(
                         scene.set_transition_opacity_motion(old.id, enter, exit);
                     }
                 }
-                scene.remove(old.id);
+                scene.remove_delayed(old.id, old.vis.exit_delay);
                 if let Some(plan) = collapses.get(&oi).copied() && scene.contains(old.id) {
                     if plan.retarget {
                         scene.set_frame(old.id, plan.scene, plan.anim);

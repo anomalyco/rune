@@ -21,7 +21,7 @@ pub(in crate::runtime) const RECENT_VIRTUALS_CAP: usize = 16;
 pub(in crate::runtime) const RECENT_VIRTUALS_MAX_KEYS: usize = 65_536;
 
 struct ParkedVirtual {
-    path: String,
+    path: Box<str>,
     list: VirtualList,
 }
 
@@ -31,7 +31,7 @@ struct ParkedVirtual {
 pub(crate) struct RecentVirtuals {
     entries: VecDeque<ParkedVirtual>,
     total_keys: usize,
-    probe_paths: Vec<String>,
+    probe_paths: Vec<Box<str>>,
 }
 
 impl RecentVirtuals {
@@ -58,7 +58,7 @@ impl RecentVirtuals {
             }
         }
         self.total_keys += keys_len;
-        self.entries.push_back(ParkedVirtual { path, list });
+        self.entries.push_back(ParkedVirtual { path: path.into_boxed_str(), list });
     }
 
     /// Pops a parked table for `path` and marks it `restored_pending` for the active commit,
@@ -70,7 +70,7 @@ impl RecentVirtuals {
         horizontal: bool,
         env: VirtualParkEnv,
     ) -> Option<VirtualList> {
-        let idx = self.entries.iter().position(|e| e.path == path)?;
+        let idx = self.entries.iter().position(|e| &*e.path == path)?;
         let mut entry = self.entries.remove(idx)?;
         self.total_keys = self.total_keys.saturating_sub(entry.list.keys.len());
         entry.list.mark_restored(horizontal, env);
@@ -81,13 +81,13 @@ impl RecentVirtuals {
     /// non-committing `measure_pass(..., false)` probe (`content_height` / `measure_content`) so
     /// `rollback_probes` removes it in `discard_measured` without shadowing any parked entry.
     pub(in crate::runtime) fn note_probe(&mut self, path: &str) {
-        self.probe_paths.push(path.to_owned());
+        self.probe_paths.push(path.into());
     }
 
     /// Removes any temporary non-committing probe entries added to `virtuals`.
     pub(in crate::runtime) fn rollback_probes(&mut self, virtuals: &mut HashMap<String, VirtualList>) {
         for path in self.probe_paths.drain(..) {
-            virtuals.remove(&path);
+            virtuals.remove(&*path);
         }
     }
 
@@ -120,17 +120,17 @@ impl RecentVirtuals {
     pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
         let entries_bytes = self.entries.iter().fold(
             self.entries.capacity().saturating_mul(size_of::<ParkedVirtual>()),
-            |acc, e| acc.saturating_add(e.path.capacity()).saturating_add(e.list.estimated_bytes()),
+            |acc, e| acc.saturating_add(e.path.len()).saturating_add(e.list.estimated_bytes()),
         );
         let probes_bytes = self.probe_paths.iter().fold(
-            self.probe_paths.capacity().saturating_mul(size_of::<String>()),
-            |acc, p| acc.saturating_add(p.capacity()),
+            self.probe_paths.capacity().saturating_mul(size_of::<Box<str>>()),
+            |acc, p| acc.saturating_add(p.len()),
         );
         entries_bytes.saturating_add(probes_bytes)
     }
 
     fn remove_path(&mut self, path: &str) {
-        if let Some(idx) = self.entries.iter().position(|e| e.path == path)
+        if let Some(idx) = self.entries.iter().position(|e| &*e.path == path)
             && let Some(old) = self.entries.remove(idx)
         {
             self.total_keys = self.total_keys.saturating_sub(old.list.keys.len());
@@ -144,7 +144,7 @@ impl RecentVirtuals {
 
     #[cfg(test)]
     pub(crate) fn contains_key(&self, path: &str) -> bool {
-        self.entries.iter().any(|e| e.path == path)
+        self.entries.iter().any(|e| &*e.path == path)
     }
 }
 

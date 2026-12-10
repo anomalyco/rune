@@ -3,6 +3,7 @@
 //! `PageUp`/`PageDown`, empty-query `Home`/`End`, composition-safe `Enter`/`Escape`, and
 //! disabled-option skipping) without any default visual chrome.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::rc::Rc;
 
@@ -118,8 +119,13 @@ impl ComboboxState {
                 Effects::none()
             }
             (ComboboxPhase::Open { highlight }, ComboboxEvent::Highlight { id, reveal }) => {
-                *highlight = Some(id.clone());
-                if reveal { Effects::one(ComboboxEffect::Reveal(id)) } else { Effects::none() }
+                if reveal {
+                    *highlight = Some(id.clone());
+                    Effects::one(ComboboxEffect::Reveal(id))
+                } else {
+                    *highlight = Some(id);
+                    Effects::none()
+                }
             }
             (ComboboxPhase::Closed, _) => Effects::none(),
         }
@@ -181,16 +187,15 @@ impl ComboboxFilter {
             Self::External => (0..options.len()).collect(),
             Self::Custom(f) => {
                 let mut seen = vec![false; options.len()];
-                f(options, query)
-                    .into_iter()
-                    .filter(|&i| match seen.get_mut(i) {
-                        Some(slot) if !*slot => {
-                            *slot = true;
-                            true
-                        }
-                        _ => false,
-                    })
-                    .collect()
+                let mut out = f(options, query);
+                out.retain(|&i| match seen.get_mut(i) {
+                    Some(slot) if !*slot => {
+                        *slot = true;
+                        true
+                    }
+                    _ => false,
+                });
+                out
             }
         }
     }
@@ -198,7 +203,11 @@ impl ComboboxFilter {
 
 /// Standard option element key inside a [`Combobox`]: `{key}-option-{option_id}`.
 pub fn combobox_option_key(key: &str, option_id: &str) -> String {
-    format!("{key}-option-{option_id}")
+    let mut out = String::with_capacity(key.len() + "-option-".len() + option_id.len());
+    out.push_str(key);
+    out.push_str("-option-");
+    out.push_str(option_id);
+    out
 }
 
 /// Case-insensitive subsequence match score; contiguous runs and word-boundary matches rank first.
@@ -230,7 +239,7 @@ pub fn score_combobox_match(query: &str, value: &str) -> Option<i32> {
     let mut score = 0;
     let mut previous = false;
     let mut boundary = true;
-    for c in value.to_lowercase().chars() {
+    let mut step = |c: char| {
         if expected == Some(c) {
             score += 10 + if previous { 12 } else { 0 } + if boundary { 8 } else { 0 };
             previous = true;
@@ -240,6 +249,17 @@ pub fn score_combobox_match(query: &str, value: &str) -> Option<i32> {
             score -= 1;
         }
         boundary = !c.is_alphanumeric();
+    };
+    // Context-sensitive final sigma (`Σ` -> `ς`) is the only case where `str::to_lowercase`
+    // differs from per-character `char::to_lowercase`; stream without allocation otherwise.
+    if value.contains('\u{03A3}') {
+        for c in value.to_lowercase().chars() {
+            step(c);
+        }
+    } else {
+        for c in value.chars().flat_map(char::to_lowercase) {
+            step(c);
+        }
     }
     expected.is_none().then_some(score)
 }
@@ -247,10 +267,16 @@ pub fn score_combobox_match(query: &str, value: &str) -> Option<i32> {
 /// Filters and ranks `options` using [`score_combobox_match`] over `label` and `detail`.
 /// Blank queries return all indices in original order; ties preserve slice order.
 pub fn filter_combobox_options(options: &[ComboboxOption], query: &str) -> Vec<usize> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return (0..options.len()).collect();
     }
+    let query: Cow<'_, str> =
+        if trimmed.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            Cow::Borrowed(trimmed)
+        } else {
+            Cow::Owned(trimmed.to_lowercase())
+        };
     let mut matches: Vec<_> = options
         .iter()
         .enumerate()

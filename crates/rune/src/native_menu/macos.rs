@@ -247,11 +247,10 @@ impl Native {
                 super::set_layout_direction(&top);
             }
         }
-        DOCK.with(|slot| {
-            if let Some(dock) = slot.borrow().as_ref() {
-                super::set_layout_direction(dock);
-            }
-        });
+        let dock = DOCK.with(|slot| slot.borrow().clone());
+        if let Some(dock) = dock {
+            super::set_layout_direction(&dock);
+        }
         Ok(())
         }
     }

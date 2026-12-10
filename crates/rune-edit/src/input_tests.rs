@@ -555,3 +555,147 @@ fn return_inserts_newline_guards_ime_read_only_and_single_line() {
     assert!(out.submit);
     assert_eq!(single.text, "subject");
 }
+
+/// The dense per-byte table single-line rich paste mapped offsets with before `flat_offset`.
+fn dense_flat_map(text: &str) -> (String, Vec<usize>) {
+    let (mut clean, mut map) = (String::new(), vec![0; text.len() + 1]);
+    for (i, ch) in text.char_indices() {
+        map[i] = clean.len();
+        if !crate::replace::is_line_break(ch) {
+            clean.push(ch);
+        } else if ch == '\n' && !clean.ends_with(' ') && !clean.is_empty() {
+            clean.push(' ');
+        }
+    }
+    map[text.len()] = clean.len();
+    (clean, map)
+}
+
+/// Checks `flatten_line`, `flat_runs` and `flat_offset` against `dense_flat_map` at every
+/// offset of `text` and past its end, and returns the run count.
+fn check_flat(text: &str) -> usize {
+    use crate::replace::{flat_offset, flat_runs, flatten_line};
+    let (clean, dense) = dense_flat_map(text);
+    let (mut out, mut n) = (String::new(), 0);
+    assert_eq!(
+        flatten_line(text, Some(&mut out), |_, _| n += 1),
+        clean.len(),
+        "{text:?}"
+    );
+    assert_eq!(out, clean, "{text:?}");
+    let runs = flat_runs(text, n);
+    assert_eq!(runs.len(), n, "{text:?}");
+    assert!(
+        n <= text.len().div_ceil(2),
+        "never more runs than a dense table has bytes / 2"
+    );
+    assert_eq!(
+        runs.last().map_or(0, |r| r.1),
+        text.len() - clean.len(),
+        "{text:?}"
+    );
+    for at in 0..text.len() + 3 {
+        assert_eq!(
+            flat_offset(text, &runs, at),
+            dense[at.min(text.len())],
+            "{text:?} at {at}"
+        );
+    }
+    n
+}
+
+#[test]
+fn flat_offset_matches_the_dense_byte_map() {
+    for text in [
+        "",
+        "abc",
+        "é\n\nX",
+        "\nA\r\n\nB",
+        "A\n B",
+        "\r\n\r\n",
+        "a\u{2028}b",
+        "\u{2029}\u{2028}x\u{a0}\n\t\n😀\r",
+    ] {
+        check_flat(text);
+    }
+    // Deterministic mixes of CR, CRLF, LF, LS, PS, spaces, tabs, NBSP and 1-4 byte UTF-8.
+    let pieces = [
+        "a", "é", "€", "😀", " ", "\t", "\u{a0}", "\n", "\r", "\r\n", "\u{2028}", "\u{2029}",
+    ];
+    let mut seed = 0x9e37_79b9_u32;
+    for _ in 0..4000 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let len = (seed >> 27) as usize;
+        let text: String = (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                pieces[(seed >> 16) as usize % pieces.len()]
+            })
+            .collect();
+        check_flat(&text);
+    }
+    // Break-dense and multi-megabyte inputs: all-CR is one run, alternating is the worst case.
+    assert_eq!(check_flat(&"\r".repeat(100_000)), 1);
+    assert_eq!(check_flat(&"\u{2028}\r\n\u{2029}".repeat(20_000)), 1);
+    assert_eq!(check_flat(&"a\r".repeat(50_000)), 50_000);
+    assert_eq!(check_flat(&"éa€😀 \tb".repeat(200_000)), 0);
+    check_flat(&"éa€\u{2028}😀\r\n b\n\n".repeat(100_000));
+}
+
+#[test]
+fn flat_offset_maps_interior_removed_and_past_end_endpoints() {
+    use crate::replace::{flat_offset, flat_runs};
+    let text = "é\n\nX";
+    let runs = flat_runs(text, 1);
+    assert_eq!(runs, [(4, 1)]);
+    let got: Vec<_> = (0..=7).map(|at| flat_offset(text, &runs, at)).collect();
+    assert_eq!(
+        got,
+        [0, 0, 2, 3, 3, 4, 4, 4],
+        "interior bytes map to 0 and past the end clamps"
+    );
+    // Inserted at byte 7: mark 1..2 lands on 7..9, and the reversed 2..1 is dropped.
+    let at = |b| 7 + flat_offset(text, &runs, b);
+    assert_eq!((at(1), at(2)), (7, 9));
+    assert!(at(2) >= at(1));
+    // A dropped LS: its start keeps the pre-removal position, its interior bytes map to 0.
+    let ls = "a\u{2028}b";
+    let runs = flat_runs(ls, 1);
+    assert_eq!(
+        (0..=5)
+            .map(|at| flat_offset(ls, &runs, at))
+            .collect::<Vec<_>>(),
+        [0, 1, 0, 0, 1, 2]
+    );
+    // Nothing dropped needs no table.
+    assert_eq!(flat_offset("a\nb", &[], 3), 3);
+}
+
+#[test]
+fn single_line_rich_paste_maps_marks_across_dropped_breaks() {
+    let mut e = TextEdit::new("xy").rich();
+    e.set_single_line(true);
+    e.set_caret(1);
+    e.paste_html("<p><b>a</b></p><p><i>b</i></p>", "a\nb");
+    assert_eq!(e.text, "xa by");
+    assert_eq!(
+        e.marks(),
+        &[
+            MarkRange::new(1..2, Mark::Bold),
+            MarkRange::new(3..4, Mark::Italic)
+        ]
+    );
+    e.undo();
+    assert_eq!(e.text, "xy");
+    assert!(e.marks().is_empty());
+
+    let mut many = TextEdit::new("").rich();
+    many.set_single_line(true);
+    let html: String = (0..64).map(|_| "<p><b>w</b></p>").collect();
+    many.paste_html(&html, &["w"; 64].join("\n"));
+    assert_eq!(many.text, ["w"; 64].join(" "));
+    let bold: Vec<_> = (0..64)
+        .map(|k| MarkRange::new(2 * k..2 * k + 1, Mark::Bold))
+        .collect();
+    assert_eq!(many.marks(), bold.as_slice());
+}

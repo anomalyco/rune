@@ -62,14 +62,23 @@ impl std::fmt::Debug for Unhandled {
     }
 }
 
+pub(in crate::runtime) struct HeldActivation {
+    physical: Option<PhysicalKeyCode>,
+    key: Option<crate::Key>,
+    focus: Option<Box<str>>,
+}
+
 /// Whether an activation key (Enter, Escape, Space) is held down: its physical code (native and
 /// physical input) or logical key (`Runtime::key`), and the focus its first press landed on.
 #[derive(Default)]
 pub(in crate::runtime) enum Activation {
     #[default]
     Up,
-    Held { physical: Option<PhysicalKeyCode>, key: Option<crate::Key>, focus: Option<String> },
+    Held(Box<HeldActivation>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Activation>() == 8);
 
 impl focus_machine::KeyboardState {
     /// Remember an activation key's first press and the focus it landed on; true drops a
@@ -83,12 +92,20 @@ impl focus_machine::KeyboardState {
                 | Code::CapsLock | Code::Fn)) || key.is_some_and(|k| matches!(k, Key::Modifier { .. })) { return false; }
             let activation = physical.is_some_and(|c| matches!(c, Code::Enter | Code::NumpadEnter | Code::Escape | Code::Space))
                 || key.is_some_and(|k| matches!(k, Key::Enter | Key::Escape) || matches!(k, Key::Text(t) if t == " "));
-            self.held = if activation { Activation::Held { physical, key: key.cloned(), focus: self.focus.owned() } } else { Activation::Up };
+            self.held = if activation {
+                Activation::Held(Box::new(HeldActivation {
+                    physical,
+                    key: key.cloned(),
+                    focus: self.focus.owned().map(String::into_boxed_str),
+                }))
+            } else {
+                Activation::Up
+            };
             return false;
         }
-        let Activation::Held { physical: held, key: held_key, focus } = &self.held else { return false };
-        let same = match physical { Some(code) => *held == Some(code), None => held_key.as_ref() == key };
-        same && focus.as_deref() != self.focus.path()
+        let Activation::Held(held) = &self.held else { return false };
+        let same = match physical { Some(code) => held.physical == Some(code), None => held.key.as_ref() == key };
+        same && held.focus.as_deref() != self.focus.path()
     }
 
     #[inline]
@@ -98,7 +115,7 @@ impl focus_machine::KeyboardState {
 
     #[inline]
     pub(super) fn release_held(&mut self, key: PhysicalKeyCode) {
-        if matches!(&self.held, Activation::Held { physical, .. } if *physical == Some(key)) {
+        if matches!(&self.held, Activation::Held(held) if held.physical == Some(key)) {
             self.held = Activation::Up;
         }
     }

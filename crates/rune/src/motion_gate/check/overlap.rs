@@ -132,7 +132,7 @@ pub(super) fn frame_leaves(rec: &Recording, k: usize) -> Vec<(usize, [f32; 4], f
             Some((i, r, area(&r)))
         })
         .collect();
-    leaves.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+    leaves.sort_unstable_by(|a, b| a.1[1].total_cmp(&b.1[1]).then_with(|| a.0.cmp(&b.0)));
     leaves
 }
 
@@ -222,7 +222,7 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
         }
     }
     let mut rest: Vec<_> = active.into_iter().collect();
-    rest.sort_by_key(|(_, ep)| ep.0);
+    rest.sort_unstable_by_key(|&(pair, ep)| (ep.0, pair));
     for (pair, ep) in rest {
         emit(out, pair, ep);
     }

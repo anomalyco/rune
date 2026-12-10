@@ -2,12 +2,23 @@
 //! track. Only local vertical edges that changed at their seam need a presentation delta.
 use super::*;
 
+#[derive(Clone, Debug)]
+pub(in crate::runtime) struct GrowingHandoff {
+    row: NodeId,
+    viewport: NodeId,
+    frames: Box<[(NodeId, rune_motion::Rect, f32, f32)]>,
+    rows: Box<[(NodeId, f32, f32)]>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(in crate::runtime) enum Handoff {
     #[default]
     Idle,
-    Growing { row: NodeId, viewport: NodeId, frames: Vec<(NodeId, rune_motion::Rect, f32, f32)>, rows: Vec<(NodeId, f32, f32)> },
+    Growing(Box<GrowingHandoff>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Handoff>() == 8);
 
 impl types::TreeState {
     #[allow(clippy::too_many_arguments)]
@@ -33,7 +44,7 @@ impl types::TreeState {
         let mut chain: HashSet<usize> = ancestors(viewport).collect();
         chain.extend(ancestors(r));
         let end = r + 1 + nodes[r+1..].iter().take_while(|n| n.parent() >= Some(r)).count();
-        let frames = nodes.iter().enumerate().filter(|(k,n)| chain.contains(k) || (r..end).contains(k)
+        let frames: Box<[_]> = nodes.iter().enumerate().filter(|(k,n)| chain.contains(k) || (r..end).contains(k)
             || (n.parent() == panel.parent() && old(n.id).is_some_and(|o| o.target == n.target)))
             .filter_map(|(_,n)| {
                 if n.has_live_rect() { return None; }
@@ -43,21 +54,33 @@ impl types::TreeState {
             }).collect();
         // A kept row can lose its footer to the arriving row. Tie that height to the same
         // progress too: independent whole-row and fold springs land at different tolerances.
-        let rows = nodes.iter().filter(|n| n.parent() == Some(stack) && (n.whole() || n.glide.is_some()) && !n.streaming() && n.id != row.id)
+        let rows: Box<[_]> = nodes.iter().filter(|n| n.parent() == Some(stack) && (n.whole() || n.glide.is_some()) && !n.streaming() && n.id != row.id)
             .filter_map(|n| { let from = grows.get(&n.id)?.h;
                 (from != n.local.h).then_some((n.id, from, n.local.h)) }).collect();
-        Some(Handoff::Growing { row: row.id, viewport: view.id, frames, rows })
+        Some(Handoff::Growing(Box::new(GrowingHandoff { row: row.id, viewport: view.id, frames, rows })))
     }
 }
 
 impl Handoff {
     /// The row a running handoff grows.
     pub(in crate::runtime) fn row(&self) -> Option<NodeId> {
-        match self { Self::Growing { row, .. } => Some(*row), Self::Idle => None }
+        match self { Self::Growing(g) => Some(g.row), Self::Idle => None }
+    }
+
+    /// Updates each tracked handoff row's starting height to match its current growth track.
+    pub(in crate::runtime) fn sync_row_heights(&mut self, grows: &HashMap<NodeId, GrowTrack>) {
+        if let Self::Growing(g) = self {
+            for (id, from, _) in g.rows.iter_mut() {
+                if let Some(track) = grows.get(id) {
+                    *from = track.h;
+                }
+            }
+        }
     }
 
     pub(in crate::runtime) fn place(&mut self, grows: &mut HashMap<NodeId, GrowTrack>, scene: &mut rune_motion::Scene, nodes: &[Node], index: &NodeIndex, scrolls: &mut HashMap<NodeId, ScrollState>) -> bool {
-        let Self::Growing { row, viewport, frames, rows } = self else { return false };
+        let Self::Growing(g) = self else { return false };
+        let GrowingHandoff { row, viewport, frames, rows } = g.as_ref();
         let (left, rate) = grows.get(row).filter(|g| g.target > 0.0).map_or((0.0, 0.0), |g| ((1.0 - g.h / g.target).clamp(0.0, 1.0), g.v / g.target));
         for &(id, from, to) in rows.iter() {
             if let Some(g) = grows.get_mut(&id) && g.target == to { g.h = to + (from - to) * left; g.v = (to - from) * rate; }

@@ -77,52 +77,72 @@ impl super::MemoCache {
     /// `flattened` spans and resyncs the gauges when anything went. Returns how many went.
     pub(super) fn expire_aged_cold(&mut self, now_s: f64, max_age_s: f64) -> usize {
         let since = self.last_since;
-        if !now_s.is_finite() || since == 0 || self.entries.is_empty() {
+        if !now_s.is_finite()
+            || since == 0
+            || (self.entries.is_empty() && self.digest_entries.is_empty())
+        {
             return 0;
         }
-        self.cold_evict_scratch.clear();
-        self.cold_evict_scratch.extend(
+        let mut scratch = std::mem::take(&mut self.cold_evict_scratch);
+        scratch.clear();
+        scratch.extend(
             self.entries
                 .values()
+                .chain(self.digest_entries.values())
                 .filter(|e| proven_cold(e, since) && aged(e.cold_at_s, now_s, max_age_s))
-                .map(|e| (e.cold_since, e.pass, e.id.clone())),
+                .map(|e| super::ColdEvictItem {
+                    cold_since: e.cold_since,
+                    pass: e.pass,
+                    depth: e.depth,
+                    sort_len: e.id.sort_len(),
+                    id: e.id.clone(),
+                }),
         );
-        if self.cold_evict_scratch.is_empty() {
+        if scratch.is_empty() {
+            self.cold_evict_scratch = scratch;
             return 0;
         }
         let live = self.live_reachable(since);
-        let mut dropped: crate::runtime::HashSet<std::rc::Rc<str>> =
+        let mut dropped: crate::runtime::HashSet<super::EntryKey> =
             crate::runtime::HashSet::default();
-        for (_, _, id) in self.cold_evict_scratch.drain(..) {
-            if !live.contains(&id) && self.entries.remove(&id).is_some() {
-                dropped.insert(id);
+        for item in scratch.drain(..) {
+            if !live.contains(&item.id) && self.remove_entry(&item.id).is_some() {
+                dropped.insert(item.id);
             }
         }
         // A cold parent's `Built` and reads cover the dropped child; drop the parent too, so a
         // later hit can't revive a parent whose nested memo is gone. Only cold parents cascade:
         // a live root (or anything it reaches) stops the walk.
         while !dropped.is_empty() {
-            self.cold_evict_scratch.clear();
-            self.cold_evict_scratch.extend(
+            scratch.clear();
+            scratch.extend(
                 self.entries
                     .values()
+                    .chain(self.digest_entries.values())
                     .filter(|e| {
                         proven_cold(e, since)
                             && !live.contains(&e.id)
                             && e.nested.iter().any(|nid| dropped.contains(nid))
                     })
-                    .map(|e| (e.cold_since, e.pass, e.id.clone())),
+                    .map(|e| super::ColdEvictItem {
+                        cold_since: e.cold_since,
+                        pass: e.pass,
+                        depth: e.depth,
+                        sort_len: e.id.sort_len(),
+                        id: e.id.clone(),
+                    }),
             );
-            if self.cold_evict_scratch.is_empty() {
+            if scratch.is_empty() {
                 break;
             }
-            for (_, _, id) in self.cold_evict_scratch.drain(..) {
-                if self.entries.remove(&id).is_some() {
-                    dropped.insert(id);
+            for item in scratch.drain(..) {
+                if self.remove_entry(&item.id).is_some() {
+                    dropped.insert(item.id);
                 }
             }
         }
-        self.cold_evict_scratch.clear();
+        scratch.clear();
+        self.cold_evict_scratch = scratch;
         if dropped.is_empty() {
             return 0;
         }
@@ -133,15 +153,24 @@ impl super::MemoCache {
 
     /// Every memo id a live entry reaches through `nested`, transitively. Live entries
     /// themselves fail `proven_cold`, so only their nested closure needs recording.
-    fn live_reachable(&self, since: u64) -> crate::runtime::HashSet<std::rc::Rc<str>> {
-        let mut reached: crate::runtime::HashSet<std::rc::Rc<str>> =
+    fn live_reachable(&self, since: u64) -> crate::runtime::HashSet<super::EntryKey> {
+        let mut reached: crate::runtime::HashSet<super::EntryKey> =
             crate::runtime::HashSet::default();
-        let mut stack: Vec<std::rc::Rc<str>> = Vec::new();
-        for e in self.entries.values().filter(|e| !proven_cold(e, since)) {
+        let mut stack: Vec<super::EntryKey> = Vec::new();
+        for e in self
+            .entries
+            .values()
+            .chain(self.digest_entries.values())
+            .filter(|e| !proven_cold(e, since))
+        {
             stack.extend(e.nested.iter().cloned());
         }
         while let Some(id) = stack.pop() {
-            if let Some(e) = self.entries.get(&id)
+            let entry = match &id {
+                super::EntryKey::Named(name) => self.entries.get(name),
+                super::EntryKey::Digest(dk) => self.digest_entries.get(dk),
+            };
+            if let Some(e) = entry
                 && reached.insert(id)
             {
                 stack.extend(e.nested.iter().cloned());

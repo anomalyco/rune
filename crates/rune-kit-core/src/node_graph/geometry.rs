@@ -108,13 +108,12 @@ pub fn eval_cubic(p0: [f32; 2], c1: [f32; 2], c2: [f32; 2], p3: [f32; 2], t: f32
     ]
 }
 
-/// Computes orthogonal step polyline vertices in world points between `from` and `to`.
-pub fn step_edge_points(
+fn step_edge_points_inline(
     from: [f32; 2],
     from_side: PortSide,
     to: [f32; 2],
     to_side: PortSide,
-) -> Vec<[f32; 2]> {
+) -> ([[f32; 2]; 6], usize) {
     let stub = 20.0;
     let n1 = from_side.outward_normal();
     let n2 = to_side.outward_normal();
@@ -127,22 +126,33 @@ pub fn step_edge_points(
     if horizontal_from && horizontal_to {
         let going_forward = (to[0] - from[0]) * n1[0] >= stub * 2.0;
         if going_forward {
-            vec![from, [mid_x, from[1]], [mid_x, to[1]], to]
+            ([from, [mid_x, from[1]], [mid_x, to[1]], to, [0.0, 0.0], [0.0, 0.0]], 4)
         } else {
-            vec![from, s1, [s1[0], mid_y], [s2[0], mid_y], s2, to]
+            ([from, s1, [s1[0], mid_y], [s2[0], mid_y], s2, to], 6)
         }
     } else if !horizontal_from && !horizontal_to {
         let going_forward = (to[1] - from[1]) * n1[1] >= stub * 2.0;
         if going_forward {
-            vec![from, [from[0], mid_y], [to[0], mid_y], to]
+            ([from, [from[0], mid_y], [to[0], mid_y], to, [0.0, 0.0], [0.0, 0.0]], 4)
         } else {
-            vec![from, s1, [mid_x, s1[1]], [mid_x, s2[1]], s2, to]
+            ([from, s1, [mid_x, s1[1]], [mid_x, s2[1]], s2, to], 6)
         }
     } else if horizontal_from {
-        vec![from, s1, [s2[0], s1[1]], s2, to]
+        ([from, s1, [s2[0], s1[1]], s2, to, [0.0, 0.0]], 5)
     } else {
-        vec![from, s1, [s1[0], s2[1]], s2, to]
+        ([from, s1, [s1[0], s2[1]], s2, to, [0.0, 0.0]], 5)
     }
+}
+
+/// Computes orthogonal step polyline vertices in world points between `from` and `to`.
+pub fn step_edge_points(
+    from: [f32; 2],
+    from_side: PortSide,
+    to: [f32; 2],
+    to_side: PortSide,
+) -> Vec<[f32; 2]> {
+    let (pts, len) = step_edge_points_inline(from, from_side, to, to_side);
+    pts[..len].to_vec()
 }
 
 /// Builds a vector [`Path`] for an edge in world coordinates.
@@ -175,9 +185,9 @@ pub(crate) fn projected_edge_path(
         }
         EdgeStyle::Straight => Path::new().move_to(project(from_world)).line_to(project(to_world)),
         EdgeStyle::Step => {
-            let pts = step_edge_points(from_world, from_side, to_world, to_side);
+            let (pts, len) = step_edge_points_inline(from_world, from_side, to_world, to_side);
             let mut path = Path::new();
-            if let Some((&first, rest)) = pts.split_first() {
+            if let Some((&first, rest)) = pts[..len].split_first() {
                 path = path.move_to(project(first));
                 for &pt in rest {
                     path = path.line_to(project(pt));
@@ -203,8 +213,8 @@ pub fn edge_midpoint(
         }
         EdgeStyle::Straight => [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5],
         EdgeStyle::Step => {
-            let pts = step_edge_points(from, from_side, to, to_side);
-            polyline_midpoint(&pts)
+            let (pts, len) = step_edge_points_inline(from, from_side, to, to_side);
+            polyline_midpoint(&pts[..len])
         }
     }
 }
@@ -259,8 +269,9 @@ pub fn distance_to_edge(
     match style {
         EdgeStyle::Straight => distance_to_segment(point, from, to),
         EdgeStyle::Step => {
-            let pts = step_edge_points(from, from_side, to, to_side);
-            pts.windows(2)
+            let (pts, len) = step_edge_points_inline(from, from_side, to, to_side);
+            pts[..len]
+                .windows(2)
                 .map(|w| distance_to_segment(point, w[0], w[1]))
                 .fold(f32::INFINITY, f32::min)
         }
@@ -306,7 +317,8 @@ pub(crate) fn edge_bounds(
             }
         }
         EdgeStyle::Step => {
-            for p in step_edge_points(from, from_side, to, to_side) {
+            let (pts, len) = step_edge_points_inline(from, from_side, to, to_side);
+            for &p in &pts[..len] {
                 min_x = min_x.min(p[0]);
                 min_y = min_y.min(p[1]);
                 max_x = max_x.max(p[0]);

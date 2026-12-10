@@ -7,6 +7,8 @@
 //! origin, and fractional scale, falling back to winit's values when `zxdg_output_manager_v1` is
 //! unavailable.
 
+use rustc_hash::FxHashMap;
+
 /// Rotation/reflection advertised by `wl_output.geometry`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum OutputTransform {
@@ -126,7 +128,7 @@ pub(crate) fn resolve(raw: Option<&RawOutput>, fallback: ResolvedOutput) -> Reso
 #[derive(Default)]
 pub(crate) struct OutputTracker {
     has_xdg_manager: bool,
-    entries: std::collections::HashMap<u32, TrackedRaw>,
+    entries: FxHashMap<u32, TrackedRaw>,
 }
 
 #[cfg_attr(
@@ -148,7 +150,7 @@ struct TrackedRaw {
 )]
 impl OutputTracker {
     pub(crate) fn new(has_xdg_manager: bool) -> Self {
-        Self { has_xdg_manager, entries: std::collections::HashMap::new() }
+        Self { has_xdg_manager, entries: FxHashMap::default() }
     }
 
     pub(crate) fn set_has_xdg_manager(&mut self, has_xdg_manager: bool) {
@@ -261,7 +263,7 @@ impl TrackedRaw {
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod wayland {
-    use std::collections::HashMap;
+    use super::FxHashMap;
 
     use raw_window_handle::RawDisplayHandle;
     use wayland_backend::client::Backend;
@@ -280,7 +282,7 @@ mod wayland {
 
     #[derive(Default)]
     struct State {
-        outputs: HashMap<u32, RawOutput>,
+        outputs: FxHashMap<u32, RawOutput>,
     }
 
     impl Dispatch<WlRegistry, GlobalListContents> for State {
@@ -380,23 +382,23 @@ mod wayland {
     /// (`NativeDisplayId::Wayland`). Returns an empty map off Wayland or when
     /// `zxdg_output_manager_v1` is unavailable so callers keep winit's values.
     #[allow(unsafe_code)]
-    pub(crate) fn query(display: RawDisplayHandle) -> HashMap<u32, RawOutput> {
+    pub(crate) fn query(display: RawDisplayHandle) -> FxHashMap<u32, RawOutput> {
         let RawDisplayHandle::Wayland(display) = display else {
-            return HashMap::new();
+            return FxHashMap::default();
         };
         // SAFETY: winit owns this `wl_display` for the life of the event loop, which outlives
         // this synchronous query; a foreign backend never closes it.
         let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
         let conn = Connection::from_backend(backend);
         let Ok((globals, mut queue)) = registry_queue_init::<State>(&conn) else {
-            return HashMap::new();
+            return FxHashMap::default();
         };
         let qh = queue.handle();
         let Ok(manager) = globals.bind::<ZxdgOutputManagerV1, _, _>(&qh, 1..=3, ()) else {
             destroy_globals(&conn, globals);
             let _ = drain_queue(&mut queue, &mut State::default());
             queue.flush().ok();
-            return HashMap::new();
+            return FxHashMap::default();
         };
 
         let wl_outputs: Vec<(u32, WlOutput)> = globals.contents().with_list(|list| {
@@ -442,7 +444,7 @@ mod wayland {
         let _ = drain_queue(&mut queue, &mut state);
         queue.flush().ok();
 
-        if ok { state.outputs } else { HashMap::new() }
+        if ok { state.outputs } else { FxHashMap::default() }
     }
 
     struct OutputProxies {
@@ -453,7 +455,7 @@ mod wayland {
     #[derive(Default)]
     struct WatchState {
         manager: Option<(u32, ZxdgOutputManagerV1)>,
-        outputs: HashMap<u32, OutputProxies>,
+        outputs: FxHashMap<u32, OutputProxies>,
         tracker: OutputTracker,
         needs_flush: bool,
     }
@@ -641,7 +643,7 @@ mod wayland {
             let mut state = WatchState {
                 tracker: OutputTracker::new(manager.is_some()),
                 manager,
-                outputs: HashMap::new(),
+                outputs: FxHashMap::default(),
                 needs_flush: false,
             };
 

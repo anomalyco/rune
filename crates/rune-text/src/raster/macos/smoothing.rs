@@ -404,7 +404,7 @@ fn roots(p: [Point; 4], axis: usize) -> Vec<f64> {
         vec![q / a, (p[1][1] - p[0][1]) / q]
     };
     ts.retain(|t| t.is_finite() && *t >= 1e-10 && *t <= 0.9999999999);
-    ts.sort_by(|a, b| a.total_cmp(b));
+    ts.sort_unstable_by(f64::total_cmp);
     ts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
     ts
 }
@@ -412,8 +412,9 @@ fn roots(p: [Point; 4], axis: usize) -> Vec<f64> {
 fn monotonic_parts(p: [Point; 4], axis: usize) -> Vec<[Point; 4]> {
     let mut prev = 0.0;
     let mut rem = p;
-    let mut out = vec![];
-    for t in roots(p, axis) {
+    let roots = roots(p, axis);
+    let mut out = Vec::with_capacity(roots.len() + 1);
+    for t in roots {
         let (a, b) = split(rem, (t - prev) / (1.0 - prev));
         out.push(a);
         rem = b;

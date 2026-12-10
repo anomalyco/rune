@@ -3,8 +3,11 @@
 /// Normalize a `#rgb` or `#rrggbb` hex colour (trimmed, ASCII case-insensitive) to lowercase
 /// `#rrggbb`. Returns `None` for any other input.
 pub(crate) fn normalize_hex(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    let hex = s.strip_prefix('#')?;
+    let hex = raw.trim().strip_prefix('#')?;
+    normalize_hex_digits(hex)
+}
+
+fn normalize_hex_digits(hex: &str) -> Option<String> {
     if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -30,6 +33,18 @@ pub(crate) fn normalize_hex(raw: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+#[inline]
+fn format_hex_rgb(r: u8, g: u8, b: u8) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(7);
+    out.push('#');
+    for byte in [r, g, b] {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Parse a CSS `color` value into normalized lowercase `#rrggbb`.
@@ -108,8 +123,8 @@ pub(crate) fn parse_font_color(raw: &str) -> Option<String> {
     if let Some(c) = parse_css_color(s) {
         return Some(c);
     }
-    if matches!(s.len(), 3 | 6) && s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return normalize_hex(&format!("#{s}"));
+    if matches!(s.len(), 3 | 6) {
+        return normalize_hex_digits(s);
     }
     None
 }
@@ -131,15 +146,16 @@ fn split_color_args(inner: &str) -> Option<([&str; 3], Option<&str>)> {
         if inner.contains('/') {
             return None;
         }
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if parts.iter().any(|p| p.is_empty()) {
-            return None;
-        }
-        match parts.as_slice() {
-            [a, b, c] => Some(([a, b, c], None)),
-            [a, b, c, alpha] => Some(([a, b, c], Some(alpha))),
-            _ => None,
-        }
+        let mut parts = inner.split(',').map(str::trim);
+        let a = parts.next().filter(|p| !p.is_empty())?;
+        let b = parts.next().filter(|p| !p.is_empty())?;
+        let c = parts.next().filter(|p| !p.is_empty())?;
+        let alpha = match parts.next() {
+            None => None,
+            Some(p) if !p.is_empty() && parts.next().is_none() => Some(p),
+            _ => return None,
+        };
+        Some(([a, b, c], alpha))
     } else {
         let (rgb_part, alpha_part) = match inner.split_once('/') {
             Some((left, right)) => {
@@ -154,11 +170,14 @@ fn split_color_args(inner: &str) -> Option<([&str; 3], Option<&str>)> {
             }
             None => (inner, None),
         };
-        let parts: Vec<&str> = rgb_part.split_whitespace().collect();
-        match parts.as_slice() {
-            [a, b, c] => Some(([a, b, c], alpha_part)),
-            _ => None,
+        let mut parts = rgb_part.split_whitespace();
+        let a = parts.next()?;
+        let b = parts.next()?;
+        let c = parts.next()?;
+        if parts.next().is_some() {
+            return None;
         }
+        Some(([a, b, c], alpha_part))
     }
 }
 
@@ -206,7 +225,7 @@ fn parse_rgb_fn(inner: &str) -> Option<String> {
     let r = parse_rgb_channel(rs)?;
     let g = parse_rgb_channel(gs)?;
     let b = parse_rgb_channel(bs)?;
-    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+    Some(format_hex_rgb(r, g, b))
 }
 
 fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
@@ -261,7 +280,7 @@ fn parse_hsl_fn(inner: &str) -> Option<String> {
         let c = l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0);
         (c * 255.0).clamp(0.0, 255.0).round() as u8
     };
-    Some(format!("#{:02x}{:02x}{:02x}", f(0.0), f(8.0), f(4.0)))
+    Some(format_hex_rgb(f(0.0), f(8.0), f(4.0)))
 }
 
 fn lookup_named_color(name: &str) -> Option<&'static str> {

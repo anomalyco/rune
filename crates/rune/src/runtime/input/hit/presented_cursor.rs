@@ -24,6 +24,9 @@ pub(super) struct HitRun {
     pub(super) end: usize,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<HitRun>() == 40);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PresentedRunStamp {
     frame_id: FrameId,
@@ -63,6 +66,7 @@ impl PresentedRunCache {
 
     fn rebuild(&mut self, stamp: PresentedRunStamp, bridge: &PresentBridge, frame: &PresentedFrame, base_len: usize) {
         self.prefix_targets.clear();
+        self.prefix_targets.reserve(bridge.contents.len());
         let mut total = 0usize;
         for c in &bridge.contents {
             self.prefix_targets.push(total);
@@ -94,7 +98,7 @@ impl PresentedRunCache {
             self.runs.push(HitRun { content_idx, hit_slot, prefix_targets: self.prefix_targets[content_idx], start, end: i });
         }
         if needs_sort {
-            self.runs.sort_by_key(|r| std::cmp::Reverse(r.hit_slot));
+            self.runs.sort_unstable_by_key(|r| (std::cmp::Reverse(r.hit_slot), r.start));
         }
         self.stamp = Some(stamp);
         #[cfg(test)]

@@ -419,6 +419,7 @@ impl RetainedRegion {
         key: impl Into<String>,
         build: impl Fn(&S, &mut Cx<S>) -> El + 'static,
     ) -> El {
+        let key: String = key.into();
         crate::el().key(key).retained(self, build)
     }
 
@@ -438,6 +439,7 @@ impl RetainedRegion {
             let el = build(input, &mut cx);
             (el, cx.core)
         });
+        let key: String = key.into();
         let mut el = crate::el().key(key);
         el.cold_mut().retained = Some(self.make_spec(builder));
         el

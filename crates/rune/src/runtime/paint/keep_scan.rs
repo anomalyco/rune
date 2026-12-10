@@ -315,6 +315,27 @@ impl ScanCtx {
     }
 }
 
+/// Matches current nodes to previous paint indices via cursor advance, 1-step lookahead, and suffix-only `by_id`.
+pub(super) fn match_prev_ids(nodes: &[Node], prev: &[PaintRec], prev_max_id: u64, old: &mut Vec<u32>, by_id: &mut HashMap<NodeId, u32>) -> u64 {
+    old.clear(); old.resize(nodes.len(), NONE); by_id.clear();
+    let (mut cursor, mut unvisited_lo, mut built, mut cur_max) = (0usize, 0usize, false, 0u64);
+    for (i, node) in nodes.iter().enumerate() {
+        let id = node.id;
+        if id.0 != u64::MAX { cur_max = cur_max.max(id.0.saturating_add(1)); }
+        let o = if prev.get(cursor).is_some_and(|r| r.id == id) {
+            if unvisited_lo == cursor { unvisited_lo = cursor + 1; }
+            Some(cursor)
+        } else if id.0 >= prev_max_id { None }
+        else if prev.get(cursor + 1).is_some_and(|r| r.id == id) { Some(cursor + 1) }
+        else {
+            if !built { by_id.extend(prev[unvisited_lo..].iter().enumerate().map(|(d, r)| (r.id, (unvisited_lo + d) as u32))); built = true; }
+            by_id.get(&id).map(|&o| o as usize)
+        };
+        if let Some(o) = o { old[i] = o as u32; cursor = o + 1; }
+    }
+    cur_max
+}
+
 /// Fills `k.fits` (`static_ok` per node), reusing the whole slice across non-committing frames
 /// when neither `nodes_gen` nor `EPOCH` moved.
 pub(super) fn fill_fits(rt: &mut RuntimeCore) {
@@ -421,17 +442,14 @@ pub(super) fn own_and_keep(rt: &RuntimeCore, i: usize) -> (u64, bool) {
 /// Any descendant whose recorded range contains that folded primitive now points at an instance
 /// mutated by `owner`'s clip, fade or opacity, so it cannot be copied independently of `owner`
 /// on a later paint (including scroll-shifted reuse when `owner` itself cannot shift).
-pub(super) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize) {
+pub(super) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize, owner_slot: u8) {
     let hi = k.hi.max(owner + 1);
     for rec in &mut k.recs[owner + 1..hi] {
-        for v in rec.inst.iter_mut() {
-            if *v as usize > start { *v -= 1; }
-        }
-        if rec.inst[0] as usize <= start && start < rec.inst[1] as usize {
-            rec.keep = false;
-        }
+        if rec.capture_slot != owner_slot { continue; }
+        for v in rec.inst.iter_mut() { if *v as usize > start { *v -= 1; } }
+        if rec.inst[0] as usize <= start && start < rec.inst[1] as usize { rec.keep = false; }
     }
-    RuntimeCore::unmark_dot_cycles_after(k, start);
+    RuntimeCore::unmark_dot_cycles_after(k, start, owner_slot);
     #[cfg(test)]
     { k.unmarked += 1; }
     #[cfg(test)]
@@ -538,9 +556,7 @@ impl PaintKeep {
         let target = u32::try_from(instance_index).ok()?;
         let mut best: Option<(usize, u32)> = None;
         for (i, (rec, node)) in self.recs.iter().zip(nodes.iter()).enumerate() {
-            if rec.id != node.id {
-                continue;
-            }
+            if rec.id != node.id || rec.capture_slot != 0 { continue; }
             let [start, end] = rec.inst;
             if start <= target && target < end {
                 let span = end - start;
@@ -587,7 +603,7 @@ impl PaintKeep {
         shrink_clear(&mut self.open, 64);
         self.fits_stamp = None;
         self.base_cache = None;
-        self.by_id.clear();
+        self.by_id.clear(); self.retained.rest(idle_rest);
         shrink_map(&mut self.by_id, scratch_nf);
         #[cfg(debug_assertions)]
         {
@@ -609,7 +625,7 @@ impl PaintKeep {
             + vb(&self.pages) + vb(&self.prev_pages) + vb(&self.images) + vb(&self.prev_images) + vb(&self.dot_cycles) + vb(&self.prev_dot_cycles)
             + vb(&self.moved) + vb(&self.moved_at) + self.prev_focus.as_ref().map_or(0, String::capacity)
             + vb(&self.old) + vb(&self.end) + vb(&self.clean) + vb(&self.fits) + vb(&self.ranged) + vb(&self.own_at) + vb(&self.keep_at) + vb(&self.lifted_excl) + vb(&self.open)
-            + self.by_id.capacity().saturating_mul(size_of::<(NodeId, u32)>() + 1) + dbg
+            + self.by_id.capacity().saturating_mul(size_of::<(NodeId, u32)>() + 1) + self.retained.retained_bytes() + dbg
     }
 }
 
@@ -623,18 +639,11 @@ impl RuntimeCore {
         new_insts: &[Instance],
         spliced_rev: u64,
     ) {
-        let new_own = own_key_with(
-            self,
-            self.tree.has_dissolve,
-            self.active_modal().is_some(),
-            self.tree.has_versioned_shapes(),
-            self.paint.passive_shape_mode,
-            Some(spliced_rev),
-            i,
-        );
+        let new_own = own_key_with(self, self.tree.has_dissolve, self.active_modal().is_some(), self.tree.has_versioned_shapes(), self.paint.passive_shape_mode, Some(spliced_rev), i);
         let k = &mut self.paint.keep;
         if delta != 0 {
             for (r_idx, rec) in k.recs.iter_mut().enumerate() {
+                if rec.capture_slot != 0 { continue; }
                 if r_idx < i {
                     if rec.end as usize > i {
                         rec.inst[1] = (rec.inst[1] as isize + delta) as u32;

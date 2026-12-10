@@ -95,6 +95,15 @@ impl ImeText {
     }
 }
 
+/// Cold heap payload for an active IME composition so idle [`TextEdit`](crate::TextEdit)
+/// fields pay only an 8-byte null-niche pointer instead of 72 bytes inline.
+#[derive(Clone, PartialEq, Hash)]
+pub(super) struct ComposingState {
+    text: String,
+    cursor: Option<(usize, usize)>,
+    clauses: Vec<Clause>,
+}
+
 /// Whether a field's input method is composing: the marked text it draws at the caret, not
 /// yet part of the field's text, the byte range of its cursor or selection in it, and its
 /// clauses.
@@ -102,8 +111,11 @@ impl ImeText {
 pub(super) enum Composition {
     #[default]
     Idle,
-    Composing { text: String, cursor: Option<(usize, usize)>, clauses: Vec<Clause> },
+    Composing(Box<ComposingState>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Composition>() == 8);
 
 /// What steps a [`Composition`]: the input method, or the field ending it on its own.
 pub(super) enum Event<'a> {
@@ -130,7 +142,7 @@ impl Composition {
     pub(super) fn preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
         match self {
             Composition::Idle => None,
-            Composition::Composing { text, cursor, .. } => Some((text.as_str(), *cursor)),
+            Composition::Composing(state) => Some((state.text.as_str(), state.cursor)),
         }
     }
 
@@ -140,10 +152,17 @@ impl Composition {
     pub(super) fn clauses(&self) -> Vec<Clause> {
         match self {
             Composition::Idle => Vec::new(),
-            Composition::Composing { clauses, .. } if !clauses.is_empty() => clauses.clone(),
-            Composition::Composing { text, .. } => match self.target() {
-                Some((a, b)) => [Clause::new(0..a), Clause::new(a..b).target(), Clause::new(b..text.len())].into_iter().filter(|c| !c.range.is_empty()).collect(),
-                None => vec![Clause::new(0..text.len())],
+            Composition::Composing(state) if !state.clauses.is_empty() => state.clauses.clone(),
+            Composition::Composing(state) => match self.target() {
+                Some((a, b)) => [
+                    Clause::new(0..a),
+                    Clause::new(a..b).target(),
+                    Clause::new(b..state.text.len()),
+                ]
+                .into_iter()
+                .filter(|c| !c.range.is_empty())
+                .collect(),
+                None => vec![Clause::new(0..state.text.len())],
             },
         }
     }
@@ -151,12 +170,12 @@ impl Composition {
     /// The clause being converted, a byte range of the preedit: the input method's target
     /// clause, else a cursor range that isn't empty.
     pub(super) fn target(&self) -> Option<(usize, usize)> {
-        let Composition::Composing { text, cursor, clauses } = self else { return None };
-        if let Some(c) = clauses.iter().find(|c| c.target && c.range.end <= text.len()) {
+        let Composition::Composing(state) = self else { return None };
+        if let Some(c) = state.clauses.iter().find(|c| c.target && c.range.end <= state.text.len()) {
             return Some((c.range.start, c.range.end));
         }
-        match cursor {
-            Some((a, b)) if a < b && *b <= text.len() => Some((*a, *b)),
+        match state.cursor {
+            Some((a, b)) if a < b && b <= state.text.len() => Some((a, b)),
             _ => None,
         }
     }
@@ -170,9 +189,18 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
             wipe(&mut old);
             if !text.is_empty() {
                 // Clauses that don't fit the text or a char boundary are the platform's mistake: dropped.
-                let fits = |c: &Clause| c.range.start < c.range.end && c.range.end <= text.len() && text.is_char_boundary(c.range.start) && text.is_char_boundary(c.range.end);
+                let fits = |c: &Clause| {
+                    c.range.start < c.range.end
+                        && c.range.end <= text.len()
+                        && text.is_char_boundary(c.range.start)
+                        && text.is_char_boundary(c.range.end)
+                };
                 let clauses = if clauses.iter().all(fits) { clauses.clone() } else { Vec::new() };
-                *composition = Composition::Composing { text: text.clone(), cursor: *cursor, clauses };
+                *composition = Composition::Composing(Box::new(ComposingState {
+                    text: text.clone(),
+                    cursor: *cursor,
+                    clauses,
+                }));
             }
             Effects::none()
         }
@@ -180,9 +208,11 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
             wipe(&mut old);
             Effects::one(Effect::Commit(text.clone()))
         }
-        (Composition::Idle, Event::Ime(Ime::Select(range))) => Effects::one(Effect::Select(range.clone())),
+        (Composition::Idle, Event::Ime(Ime::Select(range))) => {
+            Effects::one(Effect::Select(range.clone()))
+        }
         // Mid-composition the input method converts what it already has.
-        (old @ Composition::Composing { .. }, Event::Ime(Ime::Select(_))) => {
+        (old @ Composition::Composing(_), Event::Ime(Ime::Select(_))) => {
             *composition = old;
             Effects::none()
         }
@@ -190,7 +220,7 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
             *composition = old;
             Effects::none()
         }
-        (Composition::Composing { text, .. }, Event::Finish) => Effects::one(Effect::Commit(text)),
+        (Composition::Composing(state), Event::Finish) => Effects::one(Effect::Commit(state.text)),
         (Composition::Idle, Event::Finish) => Effects::none(),
         (mut old, Event::Cancel) => {
             wipe(&mut old);
@@ -200,7 +230,9 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
 }
 
 fn wipe(composition: &mut Composition) {
-    if let Composition::Composing { text, .. } = composition { text.zeroize(); }
+    if let Composition::Composing(state) = composition {
+        state.text.zeroize();
+    }
 }
 
 /// Default UTF-8 byte budget for a multi-line platform IME window (4 KiB).
@@ -240,21 +272,41 @@ fn snap_window_end(t: &str, raw: usize, b: usize, start: usize, max_bytes: usize
 impl crate::TextEdit {
     /// Iterate the `\n`-delimited paragraphs of `self.text` with their byte range and [`crate::Block`].
     pub fn paragraphs(&self) -> Vec<crate::ParagraphInfo> {
-        let mut out = Vec::new();
+        let line_count = 1 + crate::count_newlines(self.text.as_bytes());
+        let mut out = Vec::with_capacity(line_count);
+        let soft = self.soft_breaks.as_slice();
+        let mut sb = 0usize;
+        let mut is_soft = |line: usize| {
+            let key = line as u32;
+            while sb < soft.len() && soft[sb] < key {
+                sb += 1;
+            }
+            soft.get(sb) == Some(&key)
+        };
         let mut line_start = 0;
         let mut idx = 0;
         for (i, b) in self.text.bytes().enumerate() {
             if b == b'\n' {
                 let block = self.blocks.get(idx);
-                let soft_break = self.soft_breaks.binary_search(&(idx as u32)).is_ok();
-                out.push(crate::ParagraphInfo { index: idx, range: line_start..i, block, soft_break });
+                let soft_break = is_soft(idx);
+                out.push(crate::ParagraphInfo {
+                    index: idx,
+                    range: line_start..i,
+                    block,
+                    soft_break,
+                });
                 line_start = i + 1;
                 idx += 1;
             }
         }
         let block = self.blocks.get(idx);
-        let soft_break = self.soft_breaks.binary_search(&(idx as u32)).is_ok();
-        out.push(crate::ParagraphInfo { index: idx, range: line_start..self.text.len(), block, soft_break });
+        let soft_break = is_soft(idx);
+        out.push(crate::ParagraphInfo {
+            index: idx,
+            range: line_start..self.text.len(),
+            block,
+            soft_break,
+        });
         out
     }
 

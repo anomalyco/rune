@@ -91,8 +91,11 @@ pub(crate) struct LinearMask {
     /// CSS gradient angle in radians (`0.0` bottom-to-top, `FRAC_PI_2` left-to-right, `PI` top-to-bottom).
     pub(crate) angle: f32,
     /// Sorted `(position, alpha)` stops in `0.0..=1.0`, `2..=MAX_GRADIENT_STOPS`.
-    pub(crate) stops: Vec<(f32, f32)>,
+    pub(crate) stops: Box<[(f32, f32)]>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<LinearMask>() <= 24);
 
 impl LinearMask {
     /// Returns `Some(alpha)` when every stop carries the exact same alpha value.
@@ -133,7 +136,7 @@ fn normalize_alpha_mask_stops(angle: f32, raw: &[(f32, f32)]) -> Option<LinearMa
         stops[0].0 = 0.0;
         stops.push((1.0, a));
     }
-    Some(LinearMask { angle, stops })
+    Some(LinearMask { angle, stops: stops.into_boxed_slice() })
 }
 
 fn edge_fade_stops(start: f32, end: f32) -> Option<([(f32, f32); 4], usize)> {
