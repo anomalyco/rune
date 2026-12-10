@@ -550,7 +550,7 @@ fn step_single_end(
     if matches!(f.mode, Mode::Pending { tap_focus: true, .. }) {
         effects.push(TouchEffect::CommitTap(release_pos));
     }
-    if f.mode == Mode::Drag {
+    if f.mode == Mode::Drag && release_pos != f.pos {
         effects.push(TouchEffect::PointerMove(release_pos));
     }
     effects.push(TouchEffect::PointerUp(release_pos));
