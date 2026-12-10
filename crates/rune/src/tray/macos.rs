@@ -45,7 +45,7 @@ use menu::{MenuTarget, build_menu, clear_menu_targets, populate_menu};
 pub(super) use native_handle::Native;
 pub(super) use registry::remove_all;
 #[cfg(test)]
-use registry::remove_item;
+use registry::{remove_all_on_main, remove_item};
 use registry::{ITEMS, LiveItem, apply_menu, live_entry, reapply_highlight, refresh_rect};
 pub(super) use status_item::StatusItemHost;
 

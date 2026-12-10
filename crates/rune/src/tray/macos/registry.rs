@@ -13,7 +13,7 @@ use objc2_app_kit::NSMenu;
 
 use super::super::{TrayError, primary_click_opens_menu};
 use super::menu::{clear_menu_targets, make_image};
-use super::{ButtonTarget, Model, StatusItemHost};
+use super::{ButtonTarget, Model, StatusItemHost, non_empty};
 
 pub(super) struct LiveItem {
     pub(super) host: Rc<dyn StatusItemHost>,
@@ -147,7 +147,7 @@ pub(super) fn remove_item(id: u64) {
     live.host.remove();
 }
 
-fn remove_all_on_main() {
+pub(super) fn remove_all_on_main() {
     let ids: Vec<u64> = ITEMS.try_with(|map| map.borrow().keys().copied().collect()).unwrap_or_default();
     for id in ids {
         remove_item(id);

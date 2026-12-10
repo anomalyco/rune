@@ -13,9 +13,11 @@ pub(super) use cleanup::collect_quit_cleanup_hooks;
 pub(super) use exit::prepare_fast_exit_wayland;
 #[cfg(test)]
 use exit::{prepare_fast_exit_wayland_with, run_display_close};
+#[cfg(any(test, all(debug_assertions, not(target_os = "android"))))]
+pub(super) use exit::is_error_exit;
 pub(super) use exit::{
     ExitFlags, ExitStep, cleanup_hosts, exiting_hosts, finish_orderly_exiting,
-    finish_wayland_teardown, is_error_exit, quit_hosts,
+    finish_wayland_teardown, quit_hosts,
 };
 
 /// Drains pending `Tx::focus_window(key)` requests across all hosts (including hosts that finished
