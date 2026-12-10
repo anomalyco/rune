@@ -623,9 +623,10 @@ impl Renderer<'_> {
             _ => None,
         };
         match b {
-            Block::Para(inl) => self.para(inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, inl_map)),
+            Block::Para(inl) => self.para(InlineBlockKind::Paragraph, inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, inl_map)),
             Block::Heading(l, inl) => self
                 .para(
+                    InlineBlockKind::Heading(*l),
                     inl,
                     inl_map,
                     s.headings[(*l as usize).clamp(1, 4) - 1],

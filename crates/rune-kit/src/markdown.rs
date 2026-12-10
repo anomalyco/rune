@@ -80,6 +80,7 @@ mod emoji;
 mod find;
 mod highlight;
 mod image;
+mod inline_text;
 mod interrupt;
 mod link_icon;
 mod links;
@@ -99,6 +100,7 @@ mod transform;
 pub use dialect::Dialect;
 pub use find::{Case, Rendered, find, find_with, find_with_transform};
 pub use image::{ImageFrame, MissingImage};
+pub use inline_text::{InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineTextCtx};
 pub use style::MarkdownStyle;
 pub use table::TableShrink;
 pub use task::TaskActiveMark;
@@ -332,6 +334,8 @@ pub struct Markdown {
     link_targets: Option<LinkTargets>,
     code_link: Option<CodeLink>,
     text_links: Option<text_links::TextLinksWire>,
+    inline_text: Option<inline_text::InlineTextWire>,
+    inline_text_key: Option<u64>,
     selectable: bool,
     copy_source: bool,
     scroll_wide: bool,
@@ -366,7 +370,7 @@ thread_local! {
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: MarkdownSource::Owned(src.into()), stream_key: None, style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, streaming_motion: true, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
+        Markdown { src: MarkdownSource::Owned(src.into()), stream_key: None, style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, streaming_motion: true, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None, inline_text: None, inline_text_key: None,
             on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
             #[cfg(feature = "mermaid")]
             diagram_frame: None,
@@ -718,7 +722,7 @@ impl Markdown {
             && self.on_link.is_none() && self.on_link_secondary.is_none() && self.on_link_hover.is_none()
             && self.link_look.is_none() && self.link_help.is_none() && self.link_ring.is_none()
             && self.link_targets.is_none() && self.code_link.is_none() && self.input_transform.is_none()
-            && self.text_links.is_none() && self.on_task.is_none() && !(self.selectable && self.copy_source)
+            && self.text_links.is_none() && self.inline_text.is_none() && self.on_task.is_none() && !(self.selectable && self.copy_source)
             && self.highlighter.is_builtin() && self.code_frame.is_none() && self.diff_frame.is_none()
             && self.code_wrap.is_none() && self.quote_frame.is_none() && self.link_favicon.is_none()
             && self.emoji.is_none() && self.images.is_none() && self.on_image.is_none()

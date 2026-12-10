@@ -320,7 +320,7 @@ impl Renderer<'_> {
         src_at: usize,
         task_at: usize,
     ) -> Option<(u64, u64)> {
-        if !self.highlights.is_empty() || self.emoji.is_some() {
+        if !self.highlights.is_empty() || self.emoji.is_some() || !self.can_memo_inline_text() {
             return None;
         }
         if summary.meta_flags & (CHUNK_OPEN_SOURCE | CHUNK_MATH_FENCE | CHUNK_DEEP_TAIL) != 0 {

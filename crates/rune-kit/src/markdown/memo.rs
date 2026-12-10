@@ -394,7 +394,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     let Markdown {
         src: _, stream_key: _, style: _, block_keys: _, highlights, dialect, input_transform: _, reveal, reveal_unit, reveal_caret: _, streaming, streaming_motion,
         on_link: _, on_link_secondary: _, on_link_hover: _, link_keys: _, link_menu, link_look: _, link_help: _,
-        on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, text_links: _, selectable, copy_source: _,
+        on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, text_links: _, inline_text: _, inline_text_key: _, selectable, copy_source: _,
         scroll_wide, wrap_code: _, wrap_anywhere, tentative: _, highlighter: _,
         #[cfg(feature = "mermaid")]
         diagram_frame: _,
@@ -406,6 +406,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     } = *cfg;
     let mut h = PairHasher::new();
     (s, highlights, reveal.to_bits(), *reveal_unit, *dialect, [*streaming, *streaming_motion, *tasks_read_only, *selectable, *scroll_wide, *wrap_anywhere, *link_menu, *justify], reveal_lines.map(f32::to_bits), *missing_image).hash(&mut h);
+    r.hash_inline_text_meta(&mut h);
     h.finish128()
 }
 
@@ -696,6 +697,7 @@ impl Renderer<'_> {
         Content: FnOnce(&mut PairHasher) -> bool,
         Highlights: FnOnce(&mut PairHasher),
     {
+        if !self.can_memo_inline_text() { return None; }
         let srcs = self.sources.get(src_at..src_at + src_n)?;
         if srcs.iter().any(|s| s.open) { return None; }
         let tasks = self.tasks.get(task_at..task_at + task_n)?;
@@ -750,6 +752,7 @@ impl Renderer<'_> {
         table_dir: Option<rune::Direction>, natural: &[f32], min: &[f32], widths: Option<&[f32]>,
         font: TextStyle, color: Color, pad: [f32; 2], cell_role: &'static str, key: &str, extra: u64,
     ) -> Option<(u64, u64)> {
+        if !self.can_memo_inline_text() { return None; }
         let mut h = PairHasher::new();
         (4u8, self.base_hash(), cell_role, key, extra, font, color, pad.map(f32::to_bits), table_dir).hash(&mut h);
         match pre.filter(|p| self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0) && (self.link_targets.is_none() || p.links.is_empty())) {
@@ -779,11 +782,15 @@ impl Renderer<'_> {
     }
 
     pub(super) fn table_row_width_key(
-        &self, cells: &[Inline], pre: Option<&PreRow>, n: usize,
+        &self, cells: &[Inline], pre: Option<&PreRow>, (n, is_head, cell_color): (usize, bool, Color),
         fkey: &(u32, u32, u32, u32, String), inline_code_key: (u32, u32, u32, u32, bool, Family), epoch: u64,
     ) -> (u64, u64) {
         let mut h = PairHasher::new();
         (n, fkey, inline_code_key, epoch, cells.len().min(n)).hash(&mut h);
+        if self.inline_text.is_some() {
+            let flow = self.flow.get();
+            (self.base_hash(), is_head, cell_color, flow.lists, flow.quoted).hash(&mut h);
+        }
         match pre.filter(|p| cells.len() <= n && self.emoji.is_none() && (self.code_link.is_none() || p.flags & HAS_INLINE_CODE == 0) && (self.link_targets.is_none() || p.links.is_empty())) {
             Some(p) => {
                 p.digest.hash(&mut h);

@@ -199,36 +199,14 @@ pub use image_zoom::Preview;
 pub use image_zoom::PreviewFrame;
 pub use image_zoom::Stage;
 pub use image_zoom::StageZoom;
-#[cfg(feature = "markdown")]
-pub use markdown::Case;
-#[cfg(feature = "markdown")]
-pub use markdown::CodeFrame;
 #[cfg(feature = "mermaid")]
 pub use markdown::DiagramFrame;
 #[cfg(feature = "markdown")]
-pub use markdown::DiffFrame;
-#[cfg(feature = "markdown")]
-pub use markdown::Highlight;
-#[cfg(feature = "markdown")]
-pub use markdown::ImageFrame;
-#[cfg(feature = "markdown")]
-pub use markdown::InputEdit;
-#[cfg(feature = "markdown")]
-pub use markdown::InputTransform;
-#[cfg(feature = "markdown")]
-pub use markdown::Markdown;
-#[cfg(feature = "markdown")]
-pub use markdown::MarkdownStyle;
-#[cfg(feature = "markdown")]
-pub use markdown::MissingImage;
-#[cfg(feature = "markdown")]
-pub use markdown::QuoteFrame;
-#[cfg(feature = "markdown")]
-pub use markdown::TableShrink;
-#[cfg(feature = "markdown")]
-pub use markdown::TaskActiveMark;
-#[cfg(feature = "markdown")]
-pub use markdown::TextLink;
+pub use markdown::{
+    Case, CodeFrame, DiffFrame, Highlight, ImageFrame, InlineBlockKind, InlineBoxItem,
+    InlineBoxPlacement, InlineDecorations, InlineTextCtx, InputEdit, InputTransform, Markdown,
+    MarkdownStyle, MissingImage, QuoteFrame, TableShrink, TaskActiveMark, TextLink,
+};
 pub use node_graph::COARSE_NUDGE_MULTIPLIER;
 pub use node_graph::ChangePhase;
 pub use node_graph::ConnectionError;

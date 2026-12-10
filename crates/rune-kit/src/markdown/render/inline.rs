@@ -444,15 +444,21 @@ impl Renderer<'_> {
         }
     }
 
-    pub(in crate::markdown) fn para(&self, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color, justify: ParaJustify) -> El {
+    pub(in crate::markdown) fn para(&self, kind: InlineBlockKind, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color, justify: ParaJustify) -> El {
         let resolved = self.resolve_links(inl);
         let shortcuts = self.shortcut_hits(&resolved);
-        let highlights = self.text_highlights_ranked(&inl.text, map);
+        let mut highlights = self.text_highlights_ranked(&inl.text, map);
         // Lines keep their own 22.4 points, as a page's do, so a long list doesn't drift a
         // point per item. Unjustified prose stays greedy; opted-in justification also keeps
         // greedy breaks on an actively growing streaming tail so earlier closed lines stay put
         // until the paragraph closes, then applies total-fit justification.
-        let (spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, style);
+        let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, style);
+        let images = map.map_or(&[][..], |m| &*m.1);
+        let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, style, color);
+        if let Some(d) = &mut decor {
+            spans.append(&mut d.spans);
+            highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
+        }
         let mut e = rich(inl.text.clone(), spans).font(style).color(color).exact_lines();
         if !span_styles.is_empty() {
             e = e.span_styles(span_styles);
@@ -474,6 +480,7 @@ impl Renderer<'_> {
             e = e.wrap_anywhere();
         }
         let e = self.with_shortcuts(self.with_emoji(self.with_math(e, inl, style, color), inl, style), &shortcuts, &resolved, &highlights, style, color);
+        let e = self.with_inline_decorations(e, decor);
         let e = self.with_reveal(e).w_full();
         let e = bidi::directed(bidi::isolated(e, inl), bidi::inline_dir(inl));
         // A copy puts a blank line around a paragraph, one newline around a list item's first
