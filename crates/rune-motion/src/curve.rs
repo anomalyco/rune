@@ -165,12 +165,13 @@ pub struct Anim {
     pub preserve_reduced_easing: bool,
     /// Optional per-animation settle position threshold, in the property's own units.
     ///
-    /// When `Some(pos)` with a finite positive `pos`, springs and decays settle once both
-    /// `|offset| <= pos` and `|velocity| <= pos * 10.0` (matching
-    /// [`PropClass::eps`](crate::PropClass::eps) and
-    /// [`Spring::settling_duration_from`](crate::Spring::settling_duration_from)) and snap both
-    /// position and velocity to `(target, 0)`. When `None` (the default), or when set directly
-    /// to a non-finite, zero, or negative value, the property class default is used.
+    /// When `Some(pos)` with a finite positive `pos`, springs and decays settle once the
+    /// remaining future position envelope stays within `pos` (position-only envelope, never
+    /// snapping early on an overshoot or zero-crossing), snapping both position and velocity to
+    /// `(target, 0)`. [`PropClass::eps`](crate::PropClass::eps) and
+    /// [`Spring::settling_duration_from`](crate::Spring::settling_duration_from) remain unchanged.
+    /// When `None` (the default), or when set directly to a non-finite, zero, or negative value,
+    /// the property class default is used.
     pub rest_within: Option<f32>,
 }
 
@@ -285,12 +286,15 @@ pub trait AnimExt: Into<Anim> + Sized {
     fn preserve_reduced_easing(self) -> Anim {
         Anim { preserve_reduced_easing: true, ..self.into() }
     }
-    /// Set the settle position threshold, in the property's own units (with velocity threshold
-    /// derived as `pos * 10.0`).
+    /// Set the settle position threshold, in the property's own units.
     ///
-    /// For example, `spring.rest_within(0.5 / scale)` lets a point-valued offset settle once
-    /// within half a device pixel of its target instead of waiting for `PropClass::Spatial`'s
-    /// default `1 / (128 * scale)` pt tail, snapping both position and velocity to `(target, 0)`.
+    /// Springs and decays settle once the remaining future position envelope stays within `pos`
+    /// (position-only envelope, never snapping early on an overshoot or zero-crossing), snapping
+    /// both position and velocity to `(target, 0)`. For example, `spring.rest_within(0.5 / scale)`
+    /// lets a point-valued offset settle once within half a device pixel of its target instead of
+    /// waiting for `PropClass::Spatial`'s default `1 / (128 * scale)` pt tail. Default
+    /// [`PropClass::eps`](crate::PropClass::eps) and
+    /// [`Spring::settling_duration_from`](crate::Spring::settling_duration_from) remain unchanged.
     /// Non-finite (`NaN`, `±inf`), zero, or negative values clear the override and fall back to
     /// the property class's default [`PropClass::eps`](crate::PropClass::eps).
     fn rest_within(self, pos: f32) -> Anim {

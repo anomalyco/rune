@@ -445,9 +445,9 @@ impl<T: LiveValue> Binding<T> {
         self.leave = Some(anim);
         self
     }
-    /// Set the settle position threshold in property units (velocity threshold `pos * 10.0`).
-    /// Applies to `enter` and `leave` regardless of order relative to [`Self::rest`]; non-finite,
-    /// zero, or negative values restore the property class default. No-op when unsmoothed.
+    /// Set the settle position threshold in property units (position-only future envelope; never
+    /// snaps early on overshoots or zero-crossings). Applies to `enter` and `leave` regardless of
+    /// order relative to [`Self::rest`]; invalid values restore the default. No-op if unsmoothed.
     pub fn rest_within(mut self, pos: f32) -> Self {
         let threshold = Anim::INSTANT.rest_within(pos).rest_within;
         self.rest_within = threshold;

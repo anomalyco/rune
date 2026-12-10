@@ -56,14 +56,28 @@ fn coarser_threshold_settles_earlier_at_exact_target_with_zero_velocity() {
     let (custom_frames, custom_samples, cur_pos, cur_vel) =
         run_offset_slide(scale, spring.rest_within(half_px));
 
-    // Matches Spring::settling_duration_from with eps = 0.25 (~0.498 s, 60 frames)
-    // vs default 1/(128*2) (~0.714 s, 86 frames) at 120 Hz.
+    // Default PropClass::Spatial and Spring::settling_duration_from keep their coupled
+    // (pos, 10 * pos) thresholds unchanged (~0.714 s, 86 frames at 120 Hz).
     let expected_default =
         (spring.settling_duration_from(-390.0, 0.0, 0.0, PropClass::Spatial.eps(scale).pos) as f64 / DT).ceil() as usize;
-    let expected_custom =
+    let coupled_custom =
         (spring.settling_duration_from(-390.0, 0.0, 0.0, half_px) as f64 / DT).ceil() as usize;
     assert_eq!(default_frames, expected_default);
-    assert_eq!(custom_frames, expected_custom);
+    // Position-only rest_within settles without the 4-frame quarter-pixel speed tail
+    // (~0.464 s, 56 frames vs coupled ~0.498 s, 60 frames).
+    assert!(
+        custom_frames < coupled_custom,
+        "position-only rest_within ({custom_frames}) must settle earlier than speed-coupled ({coupled_custom})"
+    );
+    let last_outside_frame = custom_samples
+        .iter()
+        .rposition(|x| x.abs() >= half_px)
+        .expect("slide starts well outside half_px")
+        + 1;
+    assert!(
+        custom_frames - last_outside_frame <= 2,
+        "must settle within <= 2 frames of last frame >= 0.5 device px: settle={custom_frames}, last_outside={last_outside_frame}"
+    );
     assert!(
         default_frames - custom_frames >= 20,
         "expected >= 20 fewer 120 Hz frames: default={default_frames}, custom={custom_frames}"
@@ -289,4 +303,190 @@ fn scene_layout_anim_honors_rest_within() {
     let def_f = run_scene(LayoutAnim::new(spring));
     let cus_f = run_scene(LayoutAnim::new(spring.rest_within(0.25)));
     assert!(def_f - cus_f >= 20, "layout custom={cus_f} must beat default={def_f}");
+}
+
+#[test]
+fn underdamped_rest_within_does_not_snap_early_on_zero_crossing_or_overshoot() {
+    let spring = Spring::new(0.3, 0.3);
+    let pos_eps = 0.5;
+    let (frames, samples, final_pos, final_vel) = run_offset_slide(2.0, spring.rest_within(pos_eps));
+
+    // Must cross x = 0 at high speed and reach a large positive overshoot rather than snapping at
+    // the zero crossing.
+    let max_overshoot = samples.iter().copied().fold(0.0f32, f32::max);
+    assert!(
+        max_overshoot > 10.0,
+        "bouncy spring must not snap at first zero crossing: max_overshoot={max_overshoot}"
+    );
+    assert_eq!((final_pos, final_vel), (Vec2::ZERO, Vec2::ZERO));
+
+    // Once settled, the remaining analytical trajectory stays within `pos_eps`.
+    let settle_t = frames as f64 * DT;
+    for i in 0..200 {
+        let t = (settle_t + i as f64 * 0.002) as f32;
+        let (x, _) = spring.sample(-390.0, 0.0, 0.0, t);
+        assert!(
+            x.abs() <= pos_eps + 1e-4,
+            "future underdamped offset exceeded rest_within at t={t}: |{x}| > {pos_eps}"
+        );
+    }
+
+    // Starting directly at the target with high velocity must also wait for the oscillation envelope.
+    let mut store = AnimationStore::new();
+    let node = NodeId(21);
+    store.set(node, prop::OFFSET, Vec2::ZERO);
+    store.tick_at(0.0);
+    store.animate_with_velocity(
+        node,
+        prop::OFFSET,
+        Vec2::ZERO,
+        Vec2::new(500.0, 0.0),
+        spring.rest_within(pos_eps),
+    );
+    let mut peak = 0.0f32;
+    let mut impulse_frames = 0;
+    while impulse_frames < 360 {
+        impulse_frames += 1;
+        store.tick_at(impulse_frames as f64 * DT);
+        peak = peak.max(store.get(node, prop::OFFSET).unwrap().x.abs());
+        if !store.is_animating(node, prop::OFFSET) {
+            break;
+        }
+    }
+    assert!(peak > 5.0, "zero-offset high-velocity impulse must not snap at t=0: peak={peak}");
+    assert!(impulse_frames > 10, "impulse must run until envelope decays: frames={impulse_frames}");
+    assert_eq!(store.get(node, prop::OFFSET), Some(Vec2::ZERO));
+    assert_eq!(store.velocity(node, prop::OFFSET), Some(Vec2::ZERO));
+}
+
+#[test]
+fn critical_and_overdamped_launched_past_target_wait_for_peak_and_tail() {
+    let pos_eps = 0.5;
+    for (spring, v0) in [(Spring::new(0.3, 0.0), 1000.0), (Spring::new(0.3, -0.3), 2000.0)] {
+        let mut store = AnimationStore::new();
+        let node = NodeId(22);
+        store.set(node, prop::OFFSET, Vec2::new(-10.0, 0.0));
+        store.tick_at(0.0);
+        store.animate_with_velocity(
+            node,
+            prop::OFFSET,
+            Vec2::ZERO,
+            Vec2::new(v0, 0.0),
+            spring.rest_within(pos_eps),
+        );
+
+        let mut samples = Vec::new();
+        let mut frames = 0;
+        while frames < 360 {
+            frames += 1;
+            store.tick_at(frames as f64 * DT);
+            samples.push(store.get(node, prop::OFFSET).unwrap().x);
+            if !store.is_animating(node, prop::OFFSET) {
+                break;
+            }
+        }
+
+        let max_overshoot = samples.iter().copied().fold(0.0f32, f32::max);
+        assert!(
+            max_overshoot > 5.0,
+            "{spring:?} launched with v0={v0} must cross 0 and overshoot past peak: max={max_overshoot}"
+        );
+        let last_outside_frame = samples
+            .iter()
+            .rposition(|x| x.abs() >= pos_eps)
+            .expect("overshoot exceeds pos_eps")
+            + 1;
+        assert!(
+            frames - last_outside_frame <= 2,
+            "{spring:?} must settle promptly once tail enters pos_eps: frames={frames}, last_outside={last_outside_frame}"
+        );
+        let settle_t = frames as f64 * DT;
+        for i in 0..100 {
+            let t = (settle_t + i as f64 * 0.005) as f32;
+            let (x, _) = spring.sample(-10.0, v0, 0.0, t);
+            assert!(
+                x.abs() <= pos_eps + 1e-4,
+                "{spring:?} exceeded rest_within after settle at t={t}: |{x}| > {pos_eps}"
+            );
+        }
+        assert_eq!(store.get(node, prop::OFFSET), Some(Vec2::ZERO));
+        assert_eq!(store.velocity(node, prop::OFFSET), Some(Vec2::ZERO));
+    }
+}
+
+#[test]
+fn overdamped_already_within_threshold_snaps_immediately() {
+    for bounce in [-0.01, -0.3] {
+        let mut store = AnimationStore::new();
+        let node = NodeId(23);
+        store.set(node, prop::OFFSET, Vec2::new(-0.1, 0.0));
+        store.tick_at(0.0);
+        store.animate_with_velocity(
+            node,
+            prop::OFFSET,
+            Vec2::ZERO,
+            Vec2::ZERO,
+            Spring::new(0.3, bounce).rest_within(0.25),
+        );
+        store.tick_at(0.0);
+        assert!(!store.is_animating(node, prop::OFFSET), "bounce={bounce} must settle at t=0");
+        assert_eq!(store.get(node, prop::OFFSET), Some(Vec2::ZERO));
+        assert_eq!(store.velocity(node, prop::OFFSET), Some(Vec2::ZERO));
+    }
+}
+
+#[test]
+fn decay_rest_within_settles_at_position_threshold() {
+    let decay = Decay::IOS_FAST;
+    let pos_eps = 0.5;
+    let mut store = AnimationStore::new();
+    let node = NodeId(24);
+    store.set(node, prop::BLUR, 0.0);
+    store.tick_at(0.0);
+    store.animate_with_velocity(
+        node,
+        prop::BLUR,
+        0.0,
+        200.0,
+        Curve::Decay(decay).rest_within(pos_eps),
+    );
+
+    let mut samples = Vec::new();
+    let mut frames = 0;
+    while frames < 360 {
+        frames += 1;
+        store.tick_at(frames as f64 * DT);
+        samples.push(store.get(node, prop::BLUR).unwrap());
+        if !store.is_animating(node, prop::BLUR) {
+            break;
+        }
+    }
+    let rest_x = store.get(node, prop::BLUR).unwrap();
+    let expected_rest = 200.0 / decay.rate;
+    assert!((rest_x - expected_rest).abs() < 1e-3, "rest_x={rest_x}, expected={expected_rest}");
+    assert_eq!(store.velocity(node, prop::BLUR), Some(0.0));
+
+    let last_outside_frame = samples
+        .iter()
+        .rposition(|x| (x - rest_x).abs() >= pos_eps)
+        .expect("decay starts outside pos_eps")
+        + 1;
+    assert!(
+        frames - last_outside_frame <= 2,
+        "decay must settle within <= 2 frames of |x - target| <= {pos_eps}: frames={frames}, last_outside={last_outside_frame}"
+    );
+    let analytic_rem = (200.0 / decay.rate) * (-decay.rate * (frames as f32 * DT as f32)).exp();
+    assert!(analytic_rem <= pos_eps + 1e-4, "remaining decay offset={analytic_rem} > {pos_eps}");
+
+    // Already within pos_eps (|a| = 2 / 10.05 ≈ 0.199 < 0.5) and f32::MAX settle immediately.
+    for (v0, eps) in [(2.0, pos_eps), (200.0, f32::MAX)] {
+        let mut s = AnimationStore::new();
+        s.set(node, prop::BLUR, 0.0);
+        s.tick_at(0.0);
+        s.animate_with_velocity(node, prop::BLUR, 0.0, v0, Curve::Decay(decay).rest_within(eps));
+        s.tick_at(0.0);
+        assert!(!s.is_animating(node, prop::BLUR), "v0={v0} eps={eps} must settle at t=0");
+        assert_eq!(s.velocity(node, prop::BLUR), Some(0.0));
+        assert!((s.get(node, prop::BLUR).unwrap() - v0 / decay.rate).abs() < 1e-4);
+    }
 }
