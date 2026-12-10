@@ -102,6 +102,7 @@ pub(super) struct ComposingState {
     text: String,
     cursor: Option<(usize, usize)>,
     clauses: Vec<Clause>,
+    display_map: crate::display_map::PreeditMapCache,
 }
 
 /// Whether a field's input method is composing: the marked text it draws at the caret, not
@@ -143,6 +144,28 @@ impl Composition {
         match self {
             Composition::Idle => None,
             Composition::Composing(state) => Some((state.text.as_str(), state.cursor)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn preedit_map_cache(&self) -> Option<&crate::display_map::PreeditMapCache> {
+        match self {
+            Composition::Idle => None,
+            Composition::Composing(state) => Some(&state.display_map),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn forget_display_map(&mut self) {
+        if let Composition::Composing(state) = self {
+            state.display_map.forget();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn forget_display_map_if_stale(&mut self, model_len: usize, sel: (usize, usize)) {
+        if let Composition::Composing(state) = self {
+            state.display_map.forget_if_stale(model_len, sel);
         }
     }
 
@@ -200,6 +223,7 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
                     text: text.clone(),
                     cursor: *cursor,
                     clauses,
+                    display_map: crate::display_map::PreeditMapCache::default(),
                 }));
             }
             Effects::none()

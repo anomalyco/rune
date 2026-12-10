@@ -238,6 +238,7 @@ impl TextEdit {
         self.column = Column::Free;
         self.affinity = parley::Affinity::Downstream;
         self.normalize_carets();
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
     }
 
     /// Drop all secondary carets, keeping only the primary `anchor` / `focus`. Returns `true` if

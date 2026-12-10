@@ -10,6 +10,21 @@ use super::{
 };
 use crate::{TextEdit, next_char, prev_backspace, prev_char};
 
+#[cfg(test)]
+std::thread_local! {
+    static PREEDIT_MAP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_preedit_map_builds() {
+    PREEDIT_MAP_BUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn preedit_map_builds() -> usize {
+    PREEDIT_MAP_BUILDS.with(std::cell::Cell::get)
+}
+
 /// One raw model byte-range replacement `at..at + del -> ins` bytes, recorded in forward order
 /// when an undo step's edits differ from its single whole-text diff span (e.g. multi-caret edits,
 /// undo groups, or a prefix-drifted diff) so undo/redo rebases `concealed` and `replacements`
@@ -130,11 +145,11 @@ impl TextEdit {
     pub fn set_concealed(&mut self, ranges: impl IntoIterator<Item = Range<usize>>) {
         if self.secure {
             self.concealed.clear();
-            self.plain_map.forget();
+            self.forget_display_maps();
             return;
         }
         self.concealed = canonicalize_concealed(&self.text, ranges);
-        self.plain_map.forget();
+        self.forget_display_maps();
     }
 
     /// Builder form of [`set_concealed`](Self::set_concealed).
@@ -146,7 +161,7 @@ impl TextEdit {
     /// Remove all concealed ranges.
     pub fn clear_concealed(&mut self) {
         self.concealed.clear();
-        self.plain_map.forget();
+        self.forget_display_maps();
     }
 
     /// Canonical sorted, disjoint `(model_range, replacement_text)` entries drawn in place of
@@ -177,11 +192,11 @@ impl TextEdit {
     ) {
         if self.secure {
             self.replacements.clear();
-            self.plain_map.forget();
+            self.forget_display_maps();
             return;
         }
         self.replacements = canonicalize_replacements(&self.text, replacements);
-        self.plain_map.forget();
+        self.forget_display_maps();
     }
 
     /// Builder form of [`set_replacements`](Self::set_replacements).
@@ -196,7 +211,7 @@ impl TextEdit {
     /// Remove all replacement text ranges.
     pub fn clear_replacements(&mut self) {
         self.replacements.clear();
-        self.plain_map.forget();
+        self.forget_display_maps();
     }
 
     /// Whether this field draws strictly left-to-right in logical byte order (bypassing UAX #9
@@ -264,6 +279,13 @@ impl TextEdit {
         merged
     }
 
+    /// Drops both the plain and active preedit cached display maps.
+    #[inline]
+    pub(crate) fn forget_display_maps(&mut self) {
+        self.plain_map.forget();
+        self.composition.forget_display_map();
+    }
+
     /// Bidirectional model <-> display byte-offset map for the field's current text, concealed
     /// ranges, replacement ranges, and any active IME preedit.
     ///
@@ -271,34 +293,7 @@ impl TextEdit {
     /// active (and for masked secure fields returns the identity map over `self.text`, since
     /// secure masking uses [`display_index`](Self::display_index) / [`model_index`](Self::model_index)).
     pub fn display_map(&self) -> DisplayMap {
-        if self.secure {
-            return DisplayMap::identity(self.text.len());
-        }
-        let pre = self.preedit().map(|(p, _)| (self.range(), p.len()));
-        let Some(((sel_a, sel_b), pre_len)) = pre else {
-            // No composition: the frame's cached map already describes these transforms, so a
-            // caller that maps a range per line reads it instead of building another.
-            return self.display_map_plain().into_owned();
-        };
-        let transforms = self.active_transforms();
-        let mut pairs: Vec<(Range<usize>, usize)> = Vec::with_capacity(transforms.len() + 1);
-        for (r, s) in transforms {
-            if r.end <= sel_a || r.start >= sel_b {
-                pairs.push((r, s.len()));
-            } else if s.is_empty() {
-                if r.start < sel_a {
-                    pairs.push((r.start..sel_a, 0));
-                }
-                if r.end > sel_b {
-                    pairs.push((sel_b..r.end, 0));
-                }
-            }
-        }
-        DisplayMap::from_replacements_with_preedit(
-            self.text.len(),
-            &pairs,
-            Some((sel_a..sel_b, pre_len)),
-        )
+        self.display_map_cow().into_owned()
     }
 
     /// Plain (no IME preedit) display map used by offset and hit-test helpers when transforms
@@ -327,15 +322,57 @@ impl TextEdit {
     }
 
     /// [`display_map`](Self::display_map) without copying a cached map: the one a frame's line,
-    /// pill and block builders share. Borrows the plain cache whenever no IME composition is
-    /// active; during a composition the preedit splice needs a map of its own, built here.
+    /// pill, decoration, and block builders share. Borrows the plain cache when no IME
+    /// composition is active, and the composition's preedit-adjusted cache while composing.
     #[doc(hidden)]
     pub fn display_map_cow(&self) -> Cow<'_, DisplayMap> {
-        if self.secure || self.preedit().is_none() {
-            self.display_map_plain()
-        } else {
-            Cow::Owned(self.display_map())
+        if self.secure {
+            return Cow::Owned(DisplayMap::identity(self.text.len()));
         }
+        let Some(cache) = self.composition.preedit_map_cache() else {
+            return self.display_map_plain();
+        };
+        let model_len = self.text.len();
+        let sel = self.range();
+        match cache.get() {
+            Some(cached) if cached.model_len == model_len && cached.sel == sel => {
+                Cow::Borrowed(&cached.map)
+            }
+            Some(_) => Cow::Owned(self.build_preedit_map(sel)),
+            None => Cow::Borrowed(
+                &cache.get_or_build(model_len, sel, || self.build_preedit_map(sel)).map,
+            ),
+        }
+    }
+
+    /// Build a preedit-adjusted display map for `self.text` and selection `sel` without reading
+    /// or writing the cache.
+    fn build_preedit_map(&self, (sel_a, sel_b): (usize, usize)) -> DisplayMap {
+        #[cfg(test)]
+        PREEDIT_MAP_BUILDS.with(|c| c.set(c.get() + 1));
+
+        let Some((p, _)) = self.preedit() else {
+            return self.build_plain_map();
+        };
+        let transforms = self.active_transforms();
+        let mut pairs: Vec<(Range<usize>, usize)> = Vec::with_capacity(transforms.len() + 1);
+        for (r, s) in transforms {
+            if r.end <= sel_a || r.start >= sel_b {
+                pairs.push((r, s.len()));
+            } else if s.is_empty() {
+                if r.start < sel_a {
+                    pairs.push((r.start..sel_a, 0));
+                }
+                if r.end > sel_b {
+                    pairs.push((sel_b..r.end, 0));
+                }
+            }
+        }
+        DisplayMap::from_replacements_with_preedit(
+            self.text.len(),
+            &pairs,
+            Some((sel_a..sel_b, p.len())),
+        )
     }
 
     /// A plain display map for `self.text` as it stands, without reading or writing the cache.
@@ -622,6 +659,7 @@ impl TextEdit {
         let (a, f) = self.snap_pair_to_display_transforms(self.anchor, self.focus);
         self.anchor = a;
         self.focus = f;
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
     }
 
     pub(crate) fn snap_pair_to_display_transforms(
@@ -653,7 +691,7 @@ impl TextEdit {
         b: usize,
         ins_len: usize,
     ) {
-        self.plain_map.forget();
+        self.forget_display_maps();
         if self.concealed.is_empty() && self.replacements.is_empty() {
             return;
         }
@@ -669,7 +707,7 @@ impl TextEdit {
         ops: &[TransformShift],
         reverse: bool,
     ) {
-        self.plain_map.forget();
+        self.forget_display_maps();
         if self.concealed.is_empty() && self.replacements.is_empty() {
             return;
         }
@@ -700,16 +738,17 @@ impl TextEdit {
         // An app that assigned `text` directly can leave transforms that are still canonical
         // while the cached map describes the old length; drop it either way.
         self.plain_map.forget_if_stale(self.text.len());
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
         if !self.concealed.is_empty() && !is_canonical_concealed(&self.text, &self.concealed) {
             self.concealed = canonicalize_concealed(&self.text, std::mem::take(&mut self.concealed));
-            self.plain_map.forget();
+            self.forget_display_maps();
         }
         if !self.replacements.is_empty()
             && !is_canonical_replacements(&self.text, &self.replacements)
         {
             self.replacements =
                 canonicalize_replacements(&self.text, std::mem::take(&mut self.replacements));
-            self.plain_map.forget();
+            self.forget_display_maps();
         }
     }
 
