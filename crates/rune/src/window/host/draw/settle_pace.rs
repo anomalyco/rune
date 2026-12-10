@@ -35,13 +35,9 @@ mod machine {
     /// scheduled frames/s at 60 Hz.
     pub(crate) const UNPACED_STREAK: u8 = 2;
 
-    /// Software-paced frames in `Unpaced` mode before issuing one immediate `Probing` redraw to
-    /// check whether authoritative compositor feedback has resumed.
+    /// Fallback software-paced frames in `Unpaced` mode before issuing one immediate `Probing`
+    /// redraw when no explicit compositor callback or presentation signal has arrived.
     pub(crate) const UNPACED_PROBE_INTERVAL: u32 = 120;
-
-    /// Upper bound on compositor/driver wait (`gap + acquire`) treated as feedbackless, capped to
-    /// `period / 4` on high-refresh displays.
-    const IMMEDIATE_WAIT_CEILING: Duration = Duration::from_millis(2);
 
     /// Active pacing mode of [`UnpacedPresent`].
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -172,17 +168,28 @@ mod machine {
             *self = Self::default();
         }
 
-        /// Records explicit authoritative compositor backpressure (such as Win32 DXGI
-        /// `Slot::Take::Later`), handing control seamlessly back with zero double-pacing.
-        pub(crate) fn on_compositor_wait(&mut self, submitted: Instant) {
+        /// Records an authoritative compositor frame callback or presentation signal (such as a
+        /// Wayland frame/presentation callback or Windows DXGI wait completion), exiting `Unpaced`
+        /// or `Probing` immediately without waiting for the 120-frame fallback probe.
+        ///
+        /// Returns `true` when a deferred self-redraw deadline was cancelled so the caller should
+        /// immediately request a redraw; returns `false` when idle or no deadline was pending.
+        pub(crate) fn on_compositor_feedback(&mut self) -> bool {
+            let was_deferred = self.pending_deadline.take().is_some();
             self.mode = UnpacedMode::Authoritative;
-            self.pending_deadline = None;
             self.scheduled_wake = FrameWakeKind::External;
             self.current_wake = FrameWakeKind::External;
             self.immediate_streak = 0;
-            self.last_submitted = Some(submitted);
             self.grid = None;
             self.grid_sampled_at = None;
+            was_deferred
+        }
+
+        /// Records explicit authoritative compositor backpressure (such as Win32 DXGI
+        /// `Slot::Take::Later`), handing control seamlessly back with zero double-pacing.
+        pub(crate) fn on_compositor_wait(&mut self, submitted: Instant) {
+            let _ = self.on_compositor_feedback();
+            self.last_submitted = Some(submitted);
         }
 
         /// For an unchanged quiet frame that remains active without presenting: if already in
@@ -221,6 +228,7 @@ mod machine {
                 return SettlePaceAction::ImmediateRedraw;
             }
             if !sample.vsync_enabled {
+                self.mode = UnpacedMode::Authoritative;
                 self.pending_deadline = None;
                 self.immediate_streak = 0;
                 self.last_submitted = Some(sample.submitted);
@@ -241,7 +249,10 @@ mod machine {
                 self.grid_sampled_at = Some(sample.submitted);
             }
             let slack = Duration::from_millis(1).min(period / 8);
-            let wait_ceiling = IMMEDIATE_WAIT_CEILING.min(period / 4);
+            // Symmetric with `deferred_wait >= period / 2`: tolerates modest dispatch/acquire
+            // overhead (e.g. ~3 ms on a feedbackless 60 Hz window) while staying well below a
+            // real FIFO or compositor VSync wait.
+            let wait_ceiling = period / 2;
             let acquire_dur = sample.post_acquire.saturating_duration_since(sample.frame_start);
             let wake = if sample.external_wake {
                 FrameWakeKind::External
@@ -333,15 +344,15 @@ mod machine {
 }
 
 #[cfg(any(
-    test,
     target_os = "windows",
     all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
 ))]
-pub(crate) use machine::{
-    PresentTiming, SettlePaceAction, UnpacedPresent,
-};
-#[cfg(test)]
-pub(crate) use machine::{UNPACED_PROBE_INTERVAL, UNPACED_STREAK, UnpacedMode};
+pub(crate) use machine::UnpacedPresent;
+#[cfg(any(
+    target_os = "windows",
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+))]
+use machine::{PresentTiming, SettlePaceAction};
 
 #[cfg(any(
     target_os = "windows",
@@ -586,3 +597,7 @@ impl WindowFrame<'_> {
         l.request_redraw();
     }
 }
+
+#[cfg(test)]
+#[path = "settle_pace_tests.rs"]
+mod tests;

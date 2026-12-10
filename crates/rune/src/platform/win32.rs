@@ -213,10 +213,10 @@ pub(crate) fn next_vblank(now: std::time::Instant) -> std::time::Instant {
     // waits on DWM for 2-2.5 ms, in front of the first input. A refresh from now does for that one.
     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return now + crate::window::surface::TIMER_FRAME;
+        return now + crate::window::TIMER_FRAME;
     }
     query_dwm_grid(now)
-        .map_or(now + crate::window::surface::TIMER_FRAME, |grid| {
+        .map_or(now + crate::window::TIMER_FRAME, |grid| {
             crate::window::poll_pace::next_tick(now, grid)
         })
 }

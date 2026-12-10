@@ -253,8 +253,21 @@ impl Host {
         let mut outcomes = Vec::new();
         wp.poll_outcomes(&mut outcomes);
         if !outcomes.is_empty() {
+            let had_presented = outcomes
+                .iter()
+                .any(|&(_, o)| matches!(o, PresentedOutcome::Presented(Some(_))));
             self.frame_presented.apply_completions(outcomes.iter().map(|&(seq, o)| (seq, o.presented_at())));
             self.apply_wayland_after_presented(&outcomes, allow_retry);
+            if had_presented
+                && let Some(w) = self.win.as_ref()
+                && w.note_settle_pace_compositor_feedback()
+                && !self.idle
+                && self.life.uncovered()
+                && !w.minimized()
+                && !w.backing_off(crate::time::now())
+            {
+                w.request_redraw();
+            }
         }
     }
 }

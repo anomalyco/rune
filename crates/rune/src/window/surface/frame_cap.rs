@@ -123,6 +123,16 @@ impl super::Win {
         self.native.settle_pace.set(pace);
     }
 
+    /// Exits `Unpaced` mode immediately when an authoritative compositor callback or presentation
+    /// signal arrives (Wayland presentation feedback or Windows DXGI wait), returning `true` when
+    /// a deferred self-redraw deadline was cancelled so the caller should request a redraw now.
+    pub(in crate::window) fn note_settle_pace_compositor_feedback(&self) -> bool {
+        let mut pace = self.native.settle_pace.get();
+        let was_deferred = pace.on_compositor_feedback();
+        self.native.settle_pace.set(pace);
+        was_deferred
+    }
+
     pub(in crate::window) fn arm_frame_cap_urgent(&self) {
         let mut cap = self.native.frame_cap.get();
         cap.arm_urgent();
