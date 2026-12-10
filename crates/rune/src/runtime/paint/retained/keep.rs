@@ -11,7 +11,9 @@ use std::ops::Range;
 
 use rune_motion::NodeId;
 use rune_paint::Instance;
-use rune_present::{OpenRetainedCapture, POSE_MAX_RETAINED_INSTANCES, RetainedLayerId};
+use rune_present::POSE_MAX_RETAINED_INSTANCES;
+
+use crate::present::{OpenRetainedCapture, RetainedLayerId};
 
 use super::super::keep::PaintRec;
 use super::super::state::PaintState;
