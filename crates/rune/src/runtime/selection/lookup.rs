@@ -27,6 +27,111 @@ pub(super) fn is_lookup_word(word: &str) -> bool {
     !word.is_empty() && word.chars().any(char::is_alphanumeric)
 }
 
+/// Previous UTF-8 character boundary before `drawn_byte` in the laid-out string, skipping
+/// synthetic ellipsis bytes inserted by truncation.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn prev_drawn_byte(n: &Node, spec: &TextSpec, drawn_byte: usize) -> Option<usize> {
+    if drawn_byte == 0 {
+        return None;
+    }
+    if let Some(inp) = n.input.as_deref() {
+        let text = spec.display_str(Some(inp));
+        let clamped = drawn_byte.min(text.len());
+        return (clamped > 0).then(|| text.floor_char_boundary(clamped - 1));
+    }
+    let text = spec.content_str();
+    if let Some(elided) = n.elided {
+        if drawn_byte <= elided.head {
+            let clamped = drawn_byte.min(text.len());
+            return (clamped > 0).then(|| text.floor_char_boundary(clamped - 1));
+        }
+        if drawn_byte <= elided.after() {
+            return None;
+        }
+        let content_byte = elided.content(drawn_byte).min(text.len());
+        if content_byte <= elided.tail {
+            return None;
+        }
+        let prev_content = text.floor_char_boundary(content_byte - 1);
+        return (prev_content >= elided.tail)
+            .then(|| elided.after() + (prev_content - elided.tail));
+    }
+    let clamped = drawn_byte.min(text.len());
+    (clamped > 0).then(|| text.floor_char_boundary(clamped - 1))
+}
+
+/// Resolves the lookup-worthy word at `drawn_byte`, returning
+/// `(word, drawn_start, drawn_end, style_content_byte)`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn resolve_drawn_word(
+    n: &Node,
+    spec: &TextSpec,
+    drawn_byte: usize,
+) -> Option<(String, usize, usize, usize)> {
+    if let Some(inp) = n.input.as_deref() {
+        let text = spec.display_str(Some(inp));
+        if text.is_empty() || drawn_byte >= text.len() {
+            return None;
+        }
+        let (a, b) = selectable::unit_at(text, drawn_byte, Unit::Word);
+        let slice = text.get(a..b)?;
+        if !is_lookup_word(slice) {
+            return None;
+        }
+        Some((slice.to_owned(), a, b, a))
+    } else if let Some(elided) = n.elided {
+        // Skip Look Up on the truncation ellipsis itself.
+        if drawn_byte >= elided.head && drawn_byte < elided.after() {
+            return None;
+        }
+        let text = spec.content_str();
+        if text.is_empty() {
+            return None;
+        }
+        let content_byte = elided.content(drawn_byte);
+        if content_byte >= text.len() {
+            return None;
+        }
+        let mut range = selectable::unit_at(text, content_byte, Unit::Word);
+        if !spec.cold.uncopied.is_empty() {
+            range = selectable::trim_uncopied(&spec.cold.uncopied, range);
+        }
+        let (a, b) = range;
+        // If elision cut through this word, keep only the visible portion.
+        let (va, vb) = if b <= elided.head || a >= elided.tail {
+            (a, b)
+        } else if content_byte < elided.head {
+            (a, b.min(elided.head))
+        } else {
+            (a.max(elided.tail), b)
+        };
+        let slice = text.get(va..vb)?;
+        if !is_lookup_word(slice) {
+            return None;
+        }
+        let (da, db) = elided.mark(va, vb, false);
+        if da >= db {
+            return None;
+        }
+        Some((slice.to_owned(), da, db, va))
+    } else {
+        let text = spec.content_str();
+        if text.is_empty() || drawn_byte >= text.len() {
+            return None;
+        }
+        let mut range = selectable::unit_at(text, drawn_byte, Unit::Word);
+        if !spec.cold.uncopied.is_empty() {
+            range = selectable::trim_uncopied(&spec.cold.uncopied, range);
+        }
+        let (a, b) = range;
+        let slice = text.get(a..b)?;
+        if !is_lookup_word(slice) {
+            return None;
+        }
+        Some((slice.to_owned(), a, b, a))
+    }
+}
+
 impl RuntimeCore {
     /// Returns the visible, non-redacted word under logical view point `(x, y)` (top-down points)
     /// along with its baseline origin in view points and effective font size.
@@ -150,77 +255,30 @@ impl RuntimeCore {
         let fx = (ux - ox) * px;
         let fy = (uy - oy) * px;
         let hit = flow.hit(fx, fy);
-        let drawn_byte = hit.before.unwrap_or(hit.index);
-
-        let (word, da, db, style_byte) = if let Some(inp) = n.input.as_deref() {
-            let text = spec.display_str(Some(inp));
-            if text.is_empty() {
-                return None;
-            }
-            let at = drawn_byte.min(text.len());
-            let (a, b) = selectable::unit_at(text, at, Unit::Word);
-            let slice = text.get(a..b)?;
-            if !is_lookup_word(slice) {
-                return None;
-            }
-            (slice.to_owned(), a, b, a)
-        } else if let Some(elided) = n.elided {
-            // Skip Look Up on the truncation ellipsis itself.
-            if drawn_byte >= elided.head && drawn_byte < elided.after() {
-                return None;
-            }
-            let text = spec.content_str();
-            if text.is_empty() {
-                return None;
-            }
-            let content_byte = elided.content(drawn_byte).min(text.len());
-            let mut range = selectable::unit_at(text, content_byte, Unit::Word);
-            if !spec.cold.uncopied.is_empty() {
-                range = selectable::trim_uncopied(&spec.cold.uncopied, range);
-            }
-            let (a, b) = range;
-            // If elision cut through this word, keep only the visible portion.
-            let (va, vb) = if b <= elided.head || a >= elided.tail {
-                (a, b)
-            } else if content_byte < elided.head {
-                (a, b.min(elided.head))
-            } else {
-                (a.max(elided.tail), b)
-            };
-            let slice = text.get(va..vb)?;
-            if !is_lookup_word(slice) {
-                return None;
-            }
-            let (da, db) = elided.mark(va, vb, false);
-            if da >= db {
-                return None;
-            }
-            (slice.to_owned(), da, db, va)
+        let primary = hit.before.unwrap_or(hit.index);
+        let secondary = if hit.before.is_some() {
+            (hit.before != Some(hit.index)).then_some(hit.index)
         } else {
-            let text = spec.content_str();
-            if text.is_empty() {
-                return None;
-            }
-            let at = drawn_byte.min(text.len());
-            let mut range = selectable::unit_at(text, at, Unit::Word);
-            if !spec.cold.uncopied.is_empty() {
-                range = selectable::trim_uncopied(&spec.cold.uncopied, range);
-            }
-            let (a, b) = range;
-            let slice = text.get(a..b)?;
-            if !is_lookup_word(slice) {
-                return None;
-            }
-            (slice.to_owned(), a, b, a)
+            prev_drawn_byte(n, spec, primary)
         };
 
-        let boxes = flow.range_boxes(da, db, false);
-        let (bb, baseline) = boxes.into_iter().find(|(bb, _)| {
-            fx >= bb.x0 as f32 - 1.0
-                && fx <= bb.x1 as f32 + 1.0
-                && fy >= bb.y0 as f32 - 1.0
-                && fy <= bb.y1 as f32 + 1.0
-        })?;
+        // Check strict half-open glyph bounds `[x0, x1) x [y0, y1)` so clicks inside whitespace
+        // or punctuation gaps never snap to a neighboring word, while clicks on the right half of
+        // a word's final cluster still resolve that word via `secondary`.
+        let (word, style_byte, bb, baseline) = [Some(primary), secondary]
+            .into_iter()
+            .flatten()
+            .find_map(|drawn_byte| {
+                let (word, da, db, style_byte) = resolve_drawn_word(n, spec, drawn_byte)?;
+                let (bb, baseline) =
+                    flow.range_boxes(da, db, false).into_iter().find(|(bb, _)| {
+                        fx >= bb.x0 as f32
+                            && fx < bb.x1 as f32
+                            && fy >= bb.y0 as f32
+                            && fy < bb.y1 as f32
+                    })?;
+                Some((word, style_byte, bb, baseline))
+            })?;
 
         let bx = ox + bb.x0 as f32 / px;
         let by = oy + baseline / px;
@@ -259,12 +317,16 @@ impl RuntimeCore {
     ) -> Option<LookupWord> {
         let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
         let [sx, sy] = tf.to_source(ux, uy)?;
-        let (byte, _) = pt.hit(sx, sy);
+        let (caret, cluster) = pt.hit(sx, sy);
         let text = pt.text();
         if text.is_empty() {
             return None;
         }
-        let (a, b) = selectable::unit_at(text, byte.min(text.len()), Unit::Word);
+        let byte = cluster.unwrap_or(caret);
+        if byte >= text.len() {
+            return None;
+        }
+        let (a, b) = selectable::unit_at(text, byte, Unit::Word);
         let slice = text.get(a..b)?;
         if !is_lookup_word(slice) {
             return None;
@@ -275,10 +337,10 @@ impl RuntimeCore {
                 return;
             }
             let box_rect = tf.rect_x0y0x1y1(r);
-            if ux >= box_rect[0] - 1.0
-                && ux <= box_rect[2] + 1.0
-                && uy >= box_rect[1] - 1.0
-                && uy <= box_rect[3] + 1.0
+            if ux >= box_rect[0]
+                && ux < box_rect[2]
+                && uy >= box_rect[1]
+                && uy < box_rect[3]
             {
                 matched = Some(box_rect);
             }

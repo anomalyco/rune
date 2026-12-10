@@ -88,6 +88,42 @@ fn word_at_point_extracts_words_baseline_and_font_size_from_visible_text() {
     assert!((label_words[2].font_size - 14.0).abs() < 0.01);
 }
 
+/// Returns the measured view-space `[x0, y0, x1, y1]` box of `needle` inside the text node
+/// keyed by `key`.
+fn substring_box<S: 'static>(rt: &Runtime<S>, key: &str, needle: &str) -> [f32; 4] {
+    let core = rt.core();
+    let (idx, node) = core
+        .tree
+        .nodes
+        .iter()
+        .enumerate()
+        .find(|(_, n)| n.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing text node {key:?}"));
+    let spec = node.text().expect("node must be text");
+    let text = spec.content_str();
+    let start = text
+        .find(needle)
+        .unwrap_or_else(|| panic!("missing substring {needle:?} in {text:?}"));
+    let end = start + needle.len();
+    let flow = node.text_layout().expect("text layout").view();
+    let s = core.env.scale;
+    let z = core.paint.drawn_scale.get(idx).copied().unwrap_or(1.0).max(1e-4);
+    let px = s / z;
+    let rect = core.drawn_box(idx);
+    let [ox, oy] = super::super::links::origin(node, spec, flow, rect, s, z);
+    let (bb, _) = flow
+        .range_boxes(start, end, false)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("missing range box for {needle:?}"));
+    [
+        ox + bb.x0 as f32 / px,
+        oy + bb.y0 as f32 / px,
+        ox + bb.x1 as f32 / px,
+        oy + bb.y1 as f32 / px,
+    ]
+}
+
 #[test]
 fn word_at_point_handles_multibyte_utf8_and_skips_punctuation_and_spaces() {
     let mut rt = Runtime::new(
@@ -113,15 +149,35 @@ fn word_at_point_handles_multibyte_utf8_and_skips_punctuation_and_spaces() {
     let names: Vec<&str> = words.iter().map(|w| w.word.as_str()).collect();
     assert_eq!(names, vec!["café", "naïve", "Привет"]);
 
-    // Verify gaps (spaces / punctuation) between words return None.
-    let mid_y = rect[1] + rect[3] * 0.5;
-    let gap_x = (words[0].baseline_origin[0] + words[1].baseline_origin[0]) * 0.5;
-    let gap_hits_space_or_punct = (0..12).any(|dx| {
-        rt.core()
-            .word_at_point(gap_x - 6.0 + dx as f32, mid_y)
-            .is_none()
-    });
-    assert!(gap_hits_space_or_punct, "whitespace/punctuation gap should produce None");
+    // Probe measured midpoints and near-edge interiors of every whitespace/punctuation gap
+    // (including the `" — "` gap) to guarantee clicks in gaps never snap to adjacent words.
+    for gap in [",   ", " — ", "!"] {
+        let g = substring_box(&rt, "utf8", gap);
+        let mid_y = (g[1] + g[3]) * 0.5;
+        let mid_x = (g[0] + g[2]) * 0.5;
+        let left_edge_x = (g[0] + 0.05).min(mid_x);
+        let right_edge_x = (g[2] - 0.05).max(mid_x);
+        for (label, x) in [("left", left_edge_x), ("mid", mid_x), ("right", right_edge_x)] {
+            assert_eq!(
+                rt.core().word_at_point(x, mid_y),
+                None,
+                "gap {gap:?} ({label} x={x:.2}, box={g:?}) should produce None",
+            );
+        }
+    }
+
+    // Trailing glyph halves inside each word must still resolve to that word.
+    for word in ["café", "naïve", "Привет"] {
+        let w = substring_box(&rt, "utf8", word);
+        let mid_y = (w[1] + w[3]) * 0.5;
+        let trailing_x = (w[2] - 0.25).max((w[0] + w[2]) * 0.5);
+        assert_eq!(
+            rt.core().word_at_point(trailing_x, mid_y).map(|hit| hit.word),
+            Some(word.to_owned()),
+            "trailing edge inside {word:?} (x={trailing_x:.2}, box={w:?}) should resolve that word",
+        );
+    }
+
     assert!(!is_lookup_word(""));
     assert!(!is_lookup_word("   "));
     assert!(!is_lookup_word(".,!—"));

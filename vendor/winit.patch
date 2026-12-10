@@ -5418,7 +5418,7 @@ index 0000000..dcb6330
 +    }
 +}
 diff --git a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
-index c7ca5bc..cab2b3f 100644
+index c7ca5bc..95471a7 100644
 --- a/src/platform_impl/macos/view.rs
 +++ b/src/platform_impl/macos/view.rs
 @@ -7,8 +7,9 @@ use objc2::rc::{Retained, WeakId};
@@ -5970,13 +5970,13 @@ index c7ca5bc..cab2b3f 100644
 +                unsafe { event.locationInWindow() }
 +            };
 +            let view_point = self.convertPoint_fromView(window_point, None);
-+            let frame = self.frame();
++            let bounds = self.bounds();
 +            if !view_point.x.is_finite()
 +                || !view_point.y.is_finite()
-+                || view_point.x.is_sign_negative()
-+                || view_point.y.is_sign_negative()
-+                || view_point.x > frame.size.width
-+                || view_point.y > frame.size.height
++                || view_point.x < bounds.origin.x
++                || view_point.y < bounds.origin.y
++                || view_point.x > bounds.origin.x + bounds.size.width
++                || view_point.y > bounds.origin.y + bounds.size.height
 +            {
 +                return;
 +            }

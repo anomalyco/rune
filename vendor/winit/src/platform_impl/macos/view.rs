@@ -899,13 +899,13 @@ declare_class!(
                 unsafe { event.locationInWindow() }
             };
             let view_point = self.convertPoint_fromView(window_point, None);
-            let frame = self.frame();
+            let bounds = self.bounds();
             if !view_point.x.is_finite()
                 || !view_point.y.is_finite()
-                || view_point.x.is_sign_negative()
-                || view_point.y.is_sign_negative()
-                || view_point.x > frame.size.width
-                || view_point.y > frame.size.height
+                || view_point.x < bounds.origin.x
+                || view_point.y < bounds.origin.y
+                || view_point.x > bounds.origin.x + bounds.size.width
+                || view_point.y > bounds.origin.y + bounds.size.height
             {
                 return;
             }
