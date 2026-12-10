@@ -14,6 +14,7 @@ use crate::runtime::Runtime;
 pub use crate::runtime::{PaintBuffers, ScaledPaint};
 
 mod paint;
+pub(crate) use paint::draw_default_ui;
 
 /// Draws a frame in place of Rune's default.
 ///
