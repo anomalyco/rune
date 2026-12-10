@@ -210,9 +210,8 @@ impl Renderer {
         let mut local_glyph_pack = self.uploads.glyph_pack.is_enabled().then(GlyphPackStats::new);
         let shadow_instances = local_glyph_pack.is_some().then(|| self.uploads.shadow_instances()).flatten();
         let eligible_window_pass = pinned_enabled && target.is_none() && self.vertex_entry == "vs";
-        let compact_active = self
-            .compact_glyphs
-            .as_deref()
+        let compact_gpu = self.compact_glyphs.active();
+        let compact_active = compact_gpu
             .filter(|cg| {
                 target.is_none()
                     && self.vertex_entry == "vs"
@@ -222,6 +221,16 @@ impl Renderer {
             })
             .and_then(|cg| cg.pipeline_for(format, self.format).map(|pipe| (cg, pipe)));
         let compact_runs = compact_active.map_or(&[][..], |(cg, _)| &cg.plan.runs[..]);
+        let wide_skipped_guard: &[std::ops::Range<u32>] = match (compact_active, compact_gpu) {
+            (None, Some(cg)) if target.is_none() && !cg.wide_skipped.is_empty() => {
+                debug_assert!(
+                    false,
+                    "compact glyph pipeline unavailable for root format {format:?} while wide_skipped is non-empty",
+                );
+                &cg.wide_skipped
+            }
+            _ => &[],
+        };
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum BoundVertex {
             None,
@@ -270,17 +279,19 @@ impl Renderer {
                 let mut is_split = false;
                 compact_glyph::for_each_draw_segment(vis, compact_runs, |seg| match seg {
                     compact_glyph::DrawSegment::Wide(sub) => {
-                        if bound_vertex != BoundVertex::Wide {
-                            pass.set_vertex_buffer(0, self.instances.slice(..));
-                            bound_vertex = BoundVertex::Wide;
-                            if let Some(stats) = &mut local_glyph_pack {
-                                stats.vertex_buffer_binds += 1;
+                        compact_glyph::for_each_excluding(sub.start as usize..sub.end as usize, wide_skipped_guard, |safe| {
+                            let safe_sub = safe.start as u32..safe.end as u32;
+                            if bound_vertex != BoundVertex::Wide {
+                                pass.set_vertex_buffer(0, self.instances.slice(..));
+                                bound_vertex = BoundVertex::Wide;
+                                if let Some(stats) = &mut local_glyph_pack {
+                                    stats.vertex_buffer_binds += 1;
+                                }
                             }
-                        }
-                        // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
-                        // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
-                        // per run cost more than the smaller shader saves.
-                        let wide_split = emit_span_draws(&self.kinds, sub, pinned_ready, is_lcd_pass, force_split, |run, slot| {
+                            // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
+                            // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
+                            // per run cost more than the smaller shader saves.
+                            let wide_split = emit_span_draws(&self.kinds, safe_sub, pinned_ready, is_lcd_pass, force_split, |run, slot| {
                             let pipeline = match (pinned_slice, slot) {
                                 (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
                                 (None, _) => frame_pipeline,
@@ -315,9 +326,10 @@ impl Renderer {
                                     stats.record_shadow_absent_draw(&self.kinds, run.clone());
                                 }
                             }
-                            pass.draw(0..4, run);
+                                pass.draw(0..4, run);
+                            });
+                            is_split |= wide_split;
                         });
-                        is_split |= wide_split;
                     }
                     compact_glyph::DrawSegment::Compact { wide, compact, style_block } => {
                         let Some((cg, compact_pipe)) = compact_active else { return };

@@ -54,7 +54,7 @@ fn vs_glyph_compact(i: In) -> Out {
     var hi = lo + i.rect.zw;
     // Match `shader.wgsl`'s `base_vs` axis-aligned clip clamp (±1 px AA apron).
     let clip_finite = all((bitcast<vec4<u32>>(style.clip) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
-    let quad_finite = all((bitcast<vec4<u32>>(vec4<f32>(lo, hi)) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+    let quad_finite = all((bitcast<vec4<u32>>(vec4<f32>(lo, hi)) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x7F800000u));
     if (clip_finite && quad_finite) {
         if (style.clip.z <= style.clip.x || style.clip.w <= style.clip.y) {
             hi = lo;

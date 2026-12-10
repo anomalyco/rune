@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Phase 2 `24 B` compact gray-glyph GPU stream (`128 B -> 24 B` per glyph, `-81.25%`).
 //!
 //! Root-level contiguous runs of `>= MIN_COMPACT_GLYPH_RUN` eligible gray-atlas glyphs
@@ -12,6 +13,7 @@
 //! and fitting 4x under WebGL2 / GLES 3.0's 16 KiB `MAX_UNIFORM_BLOCK_SIZE` floor.
 
 pub mod gpu;
+pub mod pipeline;
 
 use std::ops::Range;
 
@@ -23,7 +25,10 @@ use super::classify::{
 };
 use crate::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
 
-pub use gpu::{CompactGlyphGpu, CompactGpuSync};
+pub use gpu::{
+    CompactGlyphGpu, CompactGlyphState, CompactGpuSync, CompactSyncEffect, CompactSyncEvent,
+};
+pub use pipeline::supports_compact_glyphs;
 
 /// Minimum contiguous eligible gray-glyph run length routed through the `24 B` compact GPU stream.
 /// Shorter runs stay on the wide `128 B` stream to avoid paying an extra pipeline + vertex-buffer

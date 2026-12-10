@@ -124,8 +124,7 @@ impl Renderer {
         let wide_shrunk = self.instances.shrink_if_oversized(&device, used_bytes, INSTANCE_BUFFER_MIN_BYTES);
         let compact_shrunk = self.shrink_compact_glyphs_if_oversized(&device);
         if wide_shrunk || compact_shrunk {
-            self.uploads.forget_instances();
-            self.forget_compact_glyphs();
+            self.forget_instances();
             self.clear_damage_loop_units();
             self.disarm_pose();
         }
@@ -140,12 +139,8 @@ impl Renderer {
     pub fn clear_images(&mut self) -> bool {
         let had = self.images.iter().any(Option::is_some);
         self.count = 0;
-        if self
-            .compact_glyphs
-            .take()
-            .is_some_and(|cg| !cg.wide_skipped.is_empty())
-        {
-            self.uploads.forget_instances();
+        if self.compact_glyphs.reset_to_inactive() {
+            self.forget_instances();
         }
         self.image_batches.clear();
         self.effects.clear();
@@ -172,6 +167,8 @@ impl Renderer {
     /// texture was dropped.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prune_images(&mut self, images: &ImageAtlas) -> bool {
+        // Trim quiet CPU compact-glyph delta shadows independently of live GPU device availability.
+        self.trim_compact_glyph_cpu_shadow(Some(rune_core::time::now()));
         let used_bytes = u64::from(self.count).saturating_mul(std::mem::size_of::<Instance>() as u64);
         let shrunk = self.shrink_instance_buffer_if_oversized(used_bytes);
         let mut dropped = false;

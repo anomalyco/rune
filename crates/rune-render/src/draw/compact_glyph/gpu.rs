@@ -1,5 +1,6 @@
-//! GPU pipeline caching, `GrowBuffer` residency, incremental delta upload, and trim/shrink
-//! lifecycle for the `24 B` compact gray-glyph stream (`glyph_compact.wgsl`).
+#![forbid(unsafe_code)]
+//! GPU buffer ownership, explicit [`CompactGpuSync`] state machine, incremental delta upload,
+//! and trim/shrink lifecycle for the `24 B` compact gray-glyph stream.
 
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -11,15 +12,11 @@ use super::super::classify::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::COMPACT_GLYPH_BUFFER_MIN_BYTES;
+use super::pipeline::{get_or_build_base, get_or_build_pipeline, supports_compact_glyphs};
 use super::{
     COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphPlan, CompactGlyphStyle,
-    compact_glyph_vertex_layout, has_compact_glyph_candidate,
 };
-use crate::{
-    Blend, Instance, Renderer, blend_state, metallib,
-    pipelines::cache::{self, CompactGlyphBase, UberKey},
-    shader_check, uber_wgsl,
-};
+use crate::pipelines::cache::UberKey;
 
 /// Explicit synchronization state of the GPU compact glyph & style buffers relative to
 /// [`CompactGlyphGpu::plan`].
@@ -35,10 +32,116 @@ pub enum CompactGpuSync {
     SyncedIdle,
 }
 
+/// Input events driving [`CompactGpuSync::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactSyncEvent {
+    /// Underlying vertex or style GPU buffer was recreated/shrunk and needs a full re-upload.
+    BuffersRecreated,
+    /// Compact vertices and styles were uploaded and mirrored into the CPU delta shadow.
+    UploadedWithShadow,
+    /// Quiet/idle trim released the CPU delta shadow while leaving GPU buffers intact.
+    ShadowReleased,
+    /// Instance upload baseline was forgotten; clear plan, wide-skip ranges, and CPU shadow.
+    Forgotten,
+}
+
+/// Side effect returned by [`CompactGpuSync::step`] for [`CompactGlyphGpu::apply_sync`] to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactSyncEffect {
+    None,
+    ClearShadow,
+    ClearPlanAndShadow,
+}
+
 impl CompactGpuSync {
     #[inline]
     pub const fn is_synced(self) -> bool {
         matches!(self, Self::SyncedWithShadow | Self::SyncedIdle)
+    }
+
+    /// Pure transition function keeping GPU sync state and CPU shadow invariants structural.
+    #[inline]
+    pub fn step(&mut self, event: CompactSyncEvent) -> CompactSyncEffect {
+        match (*self, event) {
+            (_, CompactSyncEvent::BuffersRecreated) => {
+                *self = Self::Unsynced;
+                CompactSyncEffect::None
+            }
+            (_, CompactSyncEvent::UploadedWithShadow) => {
+                *self = Self::SyncedWithShadow;
+                CompactSyncEffect::None
+            }
+            (Self::SyncedWithShadow, CompactSyncEvent::ShadowReleased) => {
+                *self = Self::SyncedIdle;
+                CompactSyncEffect::ClearShadow
+            }
+            (Self::Unsynced | Self::SyncedIdle, CompactSyncEvent::ShadowReleased) => {
+                CompactSyncEffect::ClearShadow
+            }
+            (_, CompactSyncEvent::Forgotten) => {
+                *self = Self::Unsynced;
+                CompactSyncEffect::ClearPlanAndShadow
+            }
+        }
+    }
+}
+
+/// Explicit per-renderer lifecycle state of the `24 B` compact gray-glyph stream.
+pub enum CompactGlyphState {
+    /// Not yet allocated on the GPU; holds a reusable CPU planning scratch so frames with zero
+    /// eligible runs (e.g. all-LCD or outline text) allocate nothing.
+    Inactive(CompactGlyphPlan),
+    /// Compact pipeline and GPU buffers are built and active.
+    Active(Box<CompactGlyphGpu>),
+    /// Device limits are insufficient or shader/pipeline compilation failed for the active uber
+    /// layout; stays on the wide `128 B` stream without retrying every frame.
+    Unsupported,
+}
+
+impl Default for CompactGlyphState {
+    fn default() -> Self {
+        Self::Inactive(CompactGlyphPlan::default())
+    }
+}
+
+impl CompactGlyphState {
+    #[inline]
+    pub fn active(&self) -> Option<&CompactGlyphGpu> {
+        match self {
+            Self::Active(cg) => Some(cg),
+            Self::Inactive(_) | Self::Unsupported => None,
+        }
+    }
+
+    #[inline]
+    pub fn active_mut(&mut self) -> Option<&mut CompactGlyphGpu> {
+        match self {
+            Self::Active(cg) => Some(cg),
+            Self::Inactive(_) | Self::Unsupported => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    #[inline]
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, Self::Unsupported)
+    }
+
+    /// Drops active GPU buffers back to [`Self::Inactive`] (preserving [`Self::Unsupported`]),
+    /// returning whether any wide-skipped ranges were held.
+    pub fn reset_to_inactive(&mut self) -> bool {
+        match std::mem::replace(self, Self::Inactive(CompactGlyphPlan::default())) {
+            Self::Active(cg) => !cg.wide_skipped.is_empty(),
+            Self::Inactive(_) => false,
+            Self::Unsupported => {
+                *self = Self::Unsupported;
+                false
+            }
+        }
     }
 }
 
@@ -51,6 +154,8 @@ pub struct CompactGlyphGpu {
     pub wide_skipped: Vec<Range<u32>>,
     prev_glyphs: Vec<CompactGlyphInstance>,
     prev_styles: Vec<CompactGlyphStyle>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_uploaded: rune_core::time::Instant,
     pub vertex_buffer: GrowBuffer,
     pub style_buffer: wgpu::Buffer,
     pub style_bind_group: wgpu::BindGroup,
@@ -63,7 +168,7 @@ pub struct CompactGlyphGpu {
 }
 
 impl CompactGlyphGpu {
-    fn style_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    pub(super) fn style_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("compact glyph styles"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -115,105 +220,6 @@ impl CompactGlyphGpu {
         (buffer, bind_group)
     }
 
-    fn get_or_build_base(
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        uber_bgl: &wgpu::BindGroupLayout,
-    ) -> CompactGlyphBase {
-        let device_cache = cache::for_device(device);
-        if let Some(base) = device_cache
-            .as_ref()
-            .and_then(|c| c.get_compact_glyph_base(uber_key))
-        {
-            return base;
-        }
-        let style_bgl = Self::style_bgl(device);
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("compact glyph"),
-            bind_group_layouts: &[Some(uber_bgl), Some(&style_bgl)],
-            immediate_size: 0,
-        });
-        let base = CompactGlyphBase {
-            style_bgl,
-            pipeline_layout,
-            module: None,
-        };
-        if let Some(c) = &device_cache {
-            c.put_compact_glyph_base(uber_key, base.clone());
-        }
-        base
-    }
-
-    fn get_or_build_pipeline(
-        device: &wgpu::Device,
-        uber_key: UberKey,
-        base: &mut CompactGlyphBase,
-        format: wgpu::TextureFormat,
-    ) -> Option<wgpu::RenderPipeline> {
-        let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
-            .then(|| cache::for_device(device))
-            .flatten();
-        if let Some(pipeline) = device_cache
-            .as_ref()
-            .and_then(|c| c.get_compact_glyph_pipeline(uber_key, format))
-        {
-            return Some(pipeline);
-        }
-        let built = shader_check::checked_sync(device, || {
-            let module = base.module.get_or_insert_with(|| {
-                let m = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("compact glyph"),
-                    source: wgpu::ShaderSource::Wgsl(uber_wgsl::glyph_compact().into()),
-                });
-                if let Some(c) = &device_cache {
-                    c.put_compact_glyph_base(
-                        uber_key,
-                        CompactGlyphBase {
-                            style_bgl: base.style_bgl.clone(),
-                            pipeline_layout: base.pipeline_layout.clone(),
-                            module: Some(m.clone()),
-                        },
-                    );
-                }
-                m
-            });
-            let pipeline_cache = cache::borrow_pipeline_cache(device);
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("compact glyph"),
-                layout: Some(&base.pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some("vs_glyph_compact"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(compact_glyph_vertex_layout())],
-                },
-                primitive: metallib::uber_primitive(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some("fs_glyph_compact"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(blend_state(Blend::SourceOver)),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: pipeline_cache.as_deref(),
-            });
-            cache::note_pipeline_compiled(device);
-            pipeline
-        })
-        .ok()?;
-        if let Some(c) = &device_cache {
-            c.put_compact_glyph_pipeline(uber_key, format, built.clone());
-        }
-        cache::flush_pipeline_cache_async(device);
-        Some(built)
-    }
-
     pub fn try_new(
         device: &wgpu::Device,
         uber_key: UberKey,
@@ -221,11 +227,17 @@ impl CompactGlyphGpu {
         format: wgpu::TextureFormat,
         extra_formats: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
     ) -> Option<Self> {
-        let mut base = Self::get_or_build_base(device, uber_key, uber_bgl);
-        let pipeline = Self::get_or_build_pipeline(device, uber_key, &mut base, format)?;
+        if !supports_compact_glyphs(device) {
+            return None;
+        }
+        let mut base = get_or_build_base(device, uber_key, uber_bgl);
+        let pipeline = get_or_build_pipeline(device, uber_key, &mut base, format)?;
         let mut extra_pipelines = Vec::with_capacity(extra_formats.len());
         for &(extra_fmt, _) in extra_formats {
-            let p = Self::get_or_build_pipeline(device, uber_key, &mut base, extra_fmt)?;
+            if extra_fmt == format || extra_pipelines.iter().any(|(f, _)| *f == extra_fmt) {
+                continue;
+            }
+            let p = get_or_build_pipeline(device, uber_key, &mut base, extra_fmt)?;
             extra_pipelines.push((extra_fmt, p));
         }
         let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(4);
@@ -251,6 +263,8 @@ impl CompactGlyphGpu {
             wide_skipped: Vec::new(),
             prev_glyphs: Vec::new(),
             prev_styles: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            last_uploaded: rune_core::time::now(),
             vertex_buffer,
             style_buffer,
             style_bind_group,
@@ -263,9 +277,41 @@ impl CompactGlyphGpu {
         })
     }
 
+    /// Drives [`CompactGpuSync::step`] and applies the returned cleanup effect.
+    pub fn apply_sync(&mut self, event: CompactSyncEvent) {
+        match self.sync.step(event) {
+            CompactSyncEffect::None => {}
+            CompactSyncEffect::ClearShadow => {
+                self.prev_glyphs = Vec::new();
+                self.prev_styles = Vec::new();
+            }
+            CompactSyncEffect::ClearPlanAndShadow => {
+                self.wide_skipped.clear();
+                self.prev_glyphs.clear();
+                self.prev_styles.clear();
+                self.plan.clear();
+            }
+        }
+    }
+
+    /// Clears the active plan and shadow while preserving `wide_skipped` so the caller can repair
+    /// previously skipped wide slots cleanly.
+    pub(super) fn clear_plan_preserving_skipped(&mut self) {
+        self.plan.clear();
+        self.prev_glyphs.clear();
+        self.prev_styles.clear();
+        self.apply_sync(CompactSyncEvent::UploadedWithShadow);
+        self.sync_gauge();
+    }
+
     #[inline]
     pub fn dynamic_offset(&self, block: u32) -> u32 {
-        (u64::from(block) * self.style_block_stride) as u32
+        let byte_offset = u64::from(block).saturating_mul(self.style_block_stride);
+        debug_assert!(
+            u32::try_from(byte_offset).is_ok(),
+            "compact glyph style dynamic offset {byte_offset} overflows u32"
+        );
+        byte_offset as u32
     }
 
     #[inline]
@@ -284,27 +330,71 @@ impl CompactGlyphGpu {
         }
     }
 
-    /// Ensures a cached compact pipeline exists for `format` (updating `self.pipeline` when
-    /// `is_primary` is true).
-    pub fn ensure_format(
+    /// Ensures a cached compact pipeline exists in `extra_pipelines` for `format`.
+    pub fn ensure_extra_format(
         &mut self,
         device: &wgpu::Device,
         uber_key: UberKey,
         uber_bgl: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
-        is_primary: bool,
+        primary: wgpu::TextureFormat,
     ) -> bool {
-        if !is_primary && self.extra_pipelines.iter().any(|(f, _)| *f == format) {
+        if format == primary || self.extra_pipelines.iter().any(|(f, _)| *f == format) {
             return true;
         }
-        let mut base = Self::get_or_build_base(device, uber_key, uber_bgl);
-        let Some(p) = Self::get_or_build_pipeline(device, uber_key, &mut base, format) else {
+        let mut base = get_or_build_base(device, uber_key, uber_bgl);
+        let Some(p) = get_or_build_pipeline(device, uber_key, &mut base, format) else {
             return false;
         };
-        if is_primary {
-            self.pipeline = p;
-        } else {
-            self.extra_pipelines.push((format, p));
+        self.extra_pipelines.push((format, p));
+        true
+    }
+
+    /// Promotes `new_primary` to `self.pipeline` (removing any duplicate from `extra_pipelines`)
+    /// and stashes the old primary under `old_primary` in `extra_pipelines`.
+    pub fn promote_format(
+        &mut self,
+        device: &wgpu::Device,
+        uber_key: UberKey,
+        uber_bgl: &wgpu::BindGroupLayout,
+        old_primary: wgpu::TextureFormat,
+        new_primary: wgpu::TextureFormat,
+    ) -> bool {
+        if old_primary == new_primary {
+            return true;
+        }
+        let next = match self.extra_pipelines.iter().position(|(f, _)| *f == new_primary) {
+            Some(i) => self.extra_pipelines.swap_remove(i).1,
+            None => {
+                let mut base = get_or_build_base(device, uber_key, uber_bgl);
+                let Some(p) = get_or_build_pipeline(device, uber_key, &mut base, new_primary)
+                else {
+                    return false;
+                };
+                p
+            }
+        };
+        let old = std::mem::replace(&mut self.pipeline, next);
+        if !self.extra_pipelines.iter().any(|(f, _)| *f == old_primary) {
+            self.extra_pipelines.push((old_primary, old));
+        }
+        true
+    }
+
+    /// Ensures every format present in `extra` (including formats inserted by `breaker` or
+    /// `effect_warm`) has a compact pipeline before wide writes are skipped.
+    pub fn reconcile_extra_formats(
+        &mut self,
+        device: &wgpu::Device,
+        uber_key: UberKey,
+        uber_bgl: &wgpu::BindGroupLayout,
+        primary: wgpu::TextureFormat,
+        extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
+    ) -> bool {
+        for &(fmt, _) in extra {
+            if !self.ensure_extra_format(device, uber_key, uber_bgl, fmt, primary) {
+                return false;
+            }
         }
         true
     }
@@ -319,14 +409,17 @@ impl CompactGlyphGpu {
         primary: wgpu::TextureFormat,
         extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
     ) -> bool {
-        let mut base = Self::get_or_build_base(device, uber_key, uber_bgl);
-        let Some(primary_pipe) = Self::get_or_build_pipeline(device, uber_key, &mut base, primary)
+        let mut base = get_or_build_base(device, uber_key, uber_bgl);
+        let Some(primary_pipe) = get_or_build_pipeline(device, uber_key, &mut base, primary)
         else {
             return false;
         };
         let mut next_extra = Vec::with_capacity(extra.len());
         for &(fmt, _) in extra {
-            let Some(p) = Self::get_or_build_pipeline(device, uber_key, &mut base, fmt) else {
+            if fmt == primary || next_extra.iter().any(|(f, _)| *f == fmt) {
+                continue;
+            }
+            let Some(p) = get_or_build_pipeline(device, uber_key, &mut base, fmt) else {
                 return false;
             };
             next_extra.push((fmt, p));
@@ -341,16 +434,20 @@ impl CompactGlyphGpu {
     /// Ensures GPU capacities and uploads only the changed slice of `plan.glyphs` and each
     /// active block of `plan.styles`. Returns `(uploaded_glyphs, uploaded_style_bytes)`.
     pub fn upload_delta(&mut self, device: &wgpu::Device, staging: &Staging) -> (u64, u64) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.last_uploaded = rune_core::time::now();
+        }
         if self.plan.is_empty() {
-            self.sync = CompactGpuSync::SyncedWithShadow;
             self.prev_glyphs.clear();
             self.prev_styles.clear();
+            self.apply_sync(CompactSyncEvent::UploadedWithShadow);
             self.sync_gauge();
             return (0, 0);
         }
 
         if self.vertex_buffer.ensure(device, self.plan.glyphs.len()) {
-            self.sync = CompactGpuSync::Unsynced;
+            self.apply_sync(CompactSyncEvent::BuffersRecreated);
         }
         let needed_blocks = self.plan.style_blocks.max(1);
         if needed_blocks > self.style_capacity_blocks {
@@ -365,14 +462,13 @@ impl CompactGlyphGpu {
             );
             self.style_buffer = sb;
             self.style_bind_group = bg;
-            self.sync = CompactGpuSync::Unsynced;
+            self.apply_sync(CompactSyncEvent::BuffersRecreated);
         }
 
         let mut uploaded_glyphs = 0u64;
         let mut uploaded_style_bytes = 0u64;
         let use_shadow = self.sync == CompactGpuSync::SyncedWithShadow;
 
-        // 1. Tight delta upload for `24 B` compact glyphs.
         let new_g = &self.plan.glyphs;
         if use_shadow {
             let shared = new_g.len().min(self.prev_glyphs.len());
@@ -407,7 +503,6 @@ impl CompactGlyphGpu {
         }
         self.prev_glyphs.clone_from(new_g);
 
-        // 2. Per-block tight delta upload for `64 B` style entries.
         let new_s = &self.plan.styles;
         for b in 0..self.plan.style_blocks {
             let b_start = (b as usize) * COMPACT_MAX_STYLES;
@@ -454,17 +549,13 @@ impl CompactGlyphGpu {
             }
         }
         self.prev_styles.clone_from(new_s);
-        self.sync = CompactGpuSync::SyncedWithShadow;
+        self.apply_sync(CompactSyncEvent::UploadedWithShadow);
         self.sync_gauge();
         (uploaded_glyphs, uploaded_style_bytes)
     }
 
     pub fn forget(&mut self) {
-        self.sync = CompactGpuSync::Unsynced;
-        self.wide_skipped.clear();
-        self.prev_glyphs.clear();
-        self.prev_styles.clear();
-        self.plan.clear();
+        self.apply_sync(CompactSyncEvent::Forgotten);
         self.sync_gauge();
     }
 
@@ -496,21 +587,29 @@ impl CompactGlyphGpu {
         }
     }
 
-    /// Releases CPU diff shadows (`prev_glyphs`/`prev_styles`) and shrinks oversized GPU vertex
-    /// and style buffers with 4x hysteresis. Returns `true` when any GPU buffer was replaced.
+    /// Trims CPU delta shadows (`prev_glyphs`/`prev_styles`) and oversized CPU scratch vectors
+    /// independently of GPU device availability.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn trim_and_shrink(&mut self, device: &wgpu::Device) -> bool {
-        self.prev_glyphs = Vec::new();
-        self.prev_styles = Vec::new();
-        if self.sync == CompactGpuSync::SyncedWithShadow {
-            self.sync = CompactGpuSync::SyncedIdle;
+    pub fn trim_cpu_shadow(&mut self, quiet_now: Option<rune_core::time::Instant>) {
+        let should_release = quiet_now.is_none_or(|now| {
+            now.saturating_duration_since(self.last_uploaded)
+                >= crate::upload::block_hash::SHADOW_QUIET_AFTER
+        });
+        if should_release {
+            self.apply_sync(CompactSyncEvent::ShadowReleased);
         }
         self.plan.shrink_oversized();
         let ws_target = self.wide_skipped.len().max(16);
         if self.wide_skipped.capacity() > ws_target.saturating_mul(2) {
             self.wide_skipped.shrink_to(ws_target);
         }
+        self.sync_gauge();
+    }
 
+    /// Shrinks oversized GPU vertex and style buffers with 4x hysteresis. Returns `true` when
+    /// any GPU buffer was replaced (caller must forget upload baselines).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn shrink_gpu_buffers_if_oversized(&mut self, device: &wgpu::Device) -> bool {
         let used_glyph_bytes =
             (self.plan.glyphs.len() as u64).saturating_mul(COMPACT_GLYPH_BYTES);
         let mut gpu_replaced = self.vertex_buffer.shrink_if_oversized(
@@ -540,9 +639,8 @@ impl CompactGlyphGpu {
             }
         }
         if gpu_replaced {
-            self.sync = CompactGpuSync::Unsynced;
+            self.apply_sync(CompactSyncEvent::BuffersRecreated);
         }
-        self.sync_gauge();
         gpu_replaced
     }
 }
@@ -555,111 +653,4 @@ fn glyph_eq(a: &CompactGlyphInstance, b: &CompactGlyphInstance) -> bool {
 #[inline]
 fn style_eq(a: &CompactGlyphStyle, b: &CompactGlyphStyle) -> bool {
     bytemuck::bytes_of(a) == bytemuck::bytes_of(b)
-}
-
-impl Renderer {
-    #[inline]
-    pub(crate) fn compact_glyphs_allowed(&self) -> bool {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if !self.compact_glyphs_enabled {
-            return false;
-        }
-        self.vertex_entry == "vs"
-    }
-
-    pub(crate) fn forget_compact_glyphs(&mut self) {
-        if let Some(cg) = &mut self.compact_glyphs {
-            cg.forget();
-        }
-    }
-
-    pub(crate) fn ensure_compact_glyph_format(
-        &mut self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        is_primary: bool,
-    ) {
-        let Some(cg) = self.compact_glyphs.as_mut() else {
-            return;
-        };
-        if !cg.ensure_format(device, self.uber_key, &self.bind_layout, format, is_primary) {
-            self.compact_glyphs = None;
-            self.uploads.forget_instances();
-        }
-    }
-
-    pub(crate) fn rebind_compact_glyphs_for_uber(&mut self, device: &wgpu::Device) {
-        let Some(cg) = self.compact_glyphs.as_mut() else {
-            return;
-        };
-        if !cg.rebuild_for_uber(
-            device,
-            self.uber_key,
-            &self.bind_layout,
-            self.format,
-            &self.extra,
-        ) {
-            self.compact_glyphs = None;
-            self.uploads.forget_instances();
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn shrink_compact_glyphs_if_oversized(&mut self, device: &wgpu::Device) -> bool {
-        let Some(cg) = self.compact_glyphs.as_mut() else {
-            return false;
-        };
-        cg.trim_and_shrink(device)
-    }
-
-    /// Plans and uploads the `24 B` compact gray-glyph stream for `instances` (lazily allocating
-    /// [`CompactGlyphGpu`] on the first frame containing an eligible run). Returns
-    /// `(uploaded_glyphs, uploaded_style_bytes)` and leaves `cg.plan.runs` current for wide-write
-    /// exclusion and draw dispatch.
-    pub(crate) fn prepare_compact_glyphs(
-        &mut self,
-        device: &wgpu::Device,
-        staging: &Staging,
-        instances: &[Instance],
-        allow_compact: bool,
-    ) -> (u64, u64) {
-        if !allow_compact || !self.compact_glyphs_allowed() {
-            if let Some(cg) = &mut self.compact_glyphs {
-                cg.plan.clear();
-                cg.prev_glyphs.clear();
-                cg.prev_styles.clear();
-                cg.sync = CompactGpuSync::SyncedWithShadow;
-                cg.sync_gauge();
-            }
-            return (0, 0);
-        }
-        if self.compact_glyphs.is_none() {
-            if !has_compact_glyph_candidate(instances) {
-                return (0, 0);
-            }
-            let mut plan = CompactGlyphPlan::default();
-            plan.pack(instances);
-            if plan.is_empty() {
-                return (0, 0);
-            }
-            let Some(mut cg) = CompactGlyphGpu::try_new(
-                device,
-                self.uber_key,
-                &self.bind_layout,
-                self.format,
-                &self.extra,
-            ) else {
-                return (0, 0);
-            };
-            cg.plan = plan;
-            let stats = cg.upload_delta(device, staging);
-            self.compact_glyphs = Some(Box::new(cg));
-            return stats;
-        }
-        let Some(cg) = self.compact_glyphs.as_mut() else {
-            return (0, 0);
-        };
-        cg.plan.pack(instances);
-        cg.upload_delta(device, staging)
-    }
 }

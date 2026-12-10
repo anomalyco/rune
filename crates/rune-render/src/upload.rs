@@ -566,8 +566,7 @@ impl Renderer {
         glyph_atlas_stage.end();
         let buffer_reallocated = self.instances.ensure(device, instances.len());
         if buffer_reallocated {
-            self.uploads.forget_instances();
-            self.forget_compact_glyphs();
+            self.forget_instances();
         }
         let mode = (
             self.srgb_blend,

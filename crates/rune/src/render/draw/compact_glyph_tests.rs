@@ -9,15 +9,20 @@ use super::classify::{
 };
 use super::compact_glyph::{
     COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphPlan,
-    CompactGlyphRun, CompactGlyphStyle, DrawSegment, MIN_COMPACT_GLYPH_RUN,
-    compact_glyph_vertex_layout, for_each_draw_segment, for_each_excluding, for_each_repair_range,
-    has_compact_glyph_candidate,
+    CompactGlyphRun, CompactGlyphState, CompactGlyphStyle, CompactGpuSync, CompactSyncEffect,
+    CompactSyncEvent, DrawSegment, MIN_COMPACT_GLYPH_RUN, compact_glyph_vertex_layout,
+    for_each_draw_segment, for_each_excluding, for_each_repair_range, has_compact_glyph_candidate,
 };
 use crate::render::{
-    ClipCurve, Gpu, GpuResourceKind, Instance, KIND_GLYPH, KIND_IMAGE, KIND_RECT, LayerSpec,
-    NO_CLIP, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, ResourceOwner,
-    pack_fade, shader_consts,
+    ClipCurve, Instance, KIND_GLYPH, KIND_IMAGE, KIND_RECT, LayerSpec, NO_CLIP, pack_fade,
+    shader_consts,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::render::{
+    Gpu, GpuResourceKind, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer,
+    ResourceOwner,
+};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::text::ATLAS_SIZE;
 
 fn gray_glyph(x: f32, y: f32, w: f32, h: f32, uv_x: f32, uv_y: f32, fill: [f32; 4]) -> Instance {
@@ -86,7 +91,6 @@ fn compact_glyph_abi_size_alignment_and_vertex_layout() {
         (2, 20, wgpu::VertexFormat::Uint32),
     );
 
-    // Style key round-trip preserves exact IEEE-754 bits.
     let g = Instance {
         clip: [1.5, 2.25, 100.5, 80.75],
         params: [0.0, KIND_GLYPH, 0.0, 1.35],
@@ -100,6 +104,37 @@ fn compact_glyph_abi_size_alignment_and_vertex_layout() {
     assert_eq!(style.clip.map(f32::to_bits), g.clip.map(f32::to_bits));
     assert_eq!(style.fade, [0; 4]);
     assert_eq!(style.gamma_and_pad[0].to_bits(), g.params[3].to_bits());
+}
+
+#[test]
+fn compact_gpu_sync_state_machine_transitions_are_explicit() {
+    let mut sync = CompactGpuSync::default();
+    assert_eq!(sync, CompactGpuSync::Unsynced);
+    assert!(!sync.is_synced());
+
+    assert_eq!(sync.step(CompactSyncEvent::UploadedWithShadow), CompactSyncEffect::None);
+    assert_eq!(sync, CompactGpuSync::SyncedWithShadow);
+    assert!(sync.is_synced());
+
+    assert_eq!(sync.step(CompactSyncEvent::ShadowReleased), CompactSyncEffect::ClearShadow);
+    assert_eq!(sync, CompactGpuSync::SyncedIdle);
+    assert!(sync.is_synced());
+
+    assert_eq!(sync.step(CompactSyncEvent::ShadowReleased), CompactSyncEffect::ClearShadow);
+    assert_eq!(sync, CompactGpuSync::SyncedIdle);
+
+    assert_eq!(sync.step(CompactSyncEvent::BuffersRecreated), CompactSyncEffect::None);
+    assert_eq!(sync, CompactGpuSync::Unsynced);
+    assert!(!sync.is_synced());
+
+    assert_eq!(sync.step(CompactSyncEvent::UploadedWithShadow), CompactSyncEffect::None);
+    assert_eq!(sync.step(CompactSyncEvent::Forgotten), CompactSyncEffect::ClearPlanAndShadow);
+    assert_eq!(sync, CompactGpuSync::Unsynced);
+
+    // Unsupported state stays sticky across reset_to_inactive.
+    let mut state = CompactGlyphState::Unsupported;
+    assert!(!state.reset_to_inactive());
+    assert!(state.is_unsupported());
 }
 
 #[test]
@@ -137,8 +172,7 @@ fn compact_glyph_planner_enforces_threshold_page_layer_and_style_block_splitting
     assert_eq!(plan.styles.len(), 1);
     assert_eq!(plan.style_blocks, 1);
 
-    // 3. Overflowing `COMPACT_MAX_STYLES` (80 distinct colors across 80 glyphs):
-    //    splits cleanly into block 0 (64 glyphs) + block 1 (16 glyphs).
+    // 3. Overflowing `COMPACT_MAX_STYLES` (80 distinct colors): block 0 (64) + block 1 (16).
     let over_styles: Vec<Instance> = (0..80)
         .map(|i| {
             gray_glyph(
@@ -154,10 +188,8 @@ fn compact_glyph_planner_enforces_threshold_page_layer_and_style_block_splitting
         .collect();
     plan.pack(&over_styles);
     assert_eq!(plan.runs.len(), 2);
-    assert_eq!(plan.runs[0].wide_range(), 0..64);
-    assert_eq!(plan.runs[0].style_block, 0);
-    assert_eq!(plan.runs[1].wide_range(), 64..80);
-    assert_eq!(plan.runs[1].style_block, 1);
+    assert_eq!((plan.runs[0].wide_range(), plan.runs[0].style_block), (0..64, 0));
+    assert_eq!((plan.runs[1].wide_range(), plan.runs[1].style_block), (64..80, 1));
     assert_eq!(plan.style_blocks, 2);
     assert_eq!(plan.glyphs.len(), 80);
     assert!(plan.glyphs.iter().all(|g| (g.style_index as usize) < COMPACT_MAX_STYLES));
@@ -168,21 +200,17 @@ fn compact_glyph_planner_enforces_threshold_page_layer_and_style_block_splitting
     assert_eq!(plan.runs[0].wide_range(), 0..64);
     assert_eq!(plan.style_blocks, 1);
 
-    // 5. Multi-page split + isolated layer exclusion + mixed disqualifiers (LCD, rotated, scaled,
-    //    rounded clip, soft fade, color emoji) all keep exact bounds and fallback cleanly.
+    // 5. Multi-page split + isolated layer exclusion + mixed disqualifiers.
     let mut mixed = Vec::new();
-    // Root page 0 run (10 glyphs) -> compact run 0 (0..10)
     for i in 0..10 {
         mixed.push(gray_glyph(i as f32 * 8.0, 0.0, 8.0, 12.0, 0.0, 0.0, [1.0; 4]));
     }
-    // Root page 1 run (10 glyphs) -> compact run 1 (10..20, page 1, shares style block 0!)
     for i in 0..10 {
         mixed.push(Instance {
             params: [0.0, KIND_GLYPH, 1.0, 1.0],
             ..gray_glyph(i as f32 * 8.0, 16.0, 8.0, 12.0, 0.0, 0.0, [1.0; 4])
         });
     }
-    // Disqualifiers: LCD, rotated, scaled, clip-fade, rounded-clip, color emoji.
     mixed.push(lcd_atlas_glyph(0.0, 32.0));
     mixed.push(Instance {
         params: [0.25, KIND_GLYPH, 0.0, 1.0],
@@ -207,13 +235,11 @@ fn compact_glyph_planner_enforces_threshold_page_layer_and_style_block_splitting
         uv: [0.0, 0.0, 16.0, 16.0],
         ..rect_inst(40.0, 32.0, 16.0, 16.0, [0.0, 0.0, 0.0, 1.0])
     });
-    // Isolated layer containing 12 gray glyphs -> MUST stay excluded (wide)!
     mixed.push(Instance::begin_layer([0.0, 0.0, 128.0, 64.0], NO_CLIP, LayerSpec::default()));
     for i in 0..12 {
         mixed.push(gray_glyph(i as f32 * 8.0, 48.0, 8.0, 12.0, 0.0, 0.0, [1.0; 4]));
     }
     mixed.push(Instance::end_layer());
-    // Trailing root run (9 glyphs) -> compact run 2
     let tail_start = mixed.len() as u32;
     for i in 0..9 {
         mixed.push(gray_glyph(i as f32 * 8.0, 64.0, 8.0, 12.0, 0.0, 0.0, [0.7, 0.8, 1.0, 1.0]));
@@ -227,8 +253,8 @@ fn compact_glyph_planner_enforces_threshold_page_layer_and_style_block_splitting
         (plan.runs[2].wide_range(), plan.runs[2].page, plan.runs[2].style_block),
         (tail_start..tail_start + 9, 0, 0),
     );
-    assert_eq!(plan.style_blocks, 1, "all 3 runs share one 4 KiB style block");
-    assert_eq!(plan.styles.len(), 2, "only 2 unique styles across all 29 compact glyphs");
+    assert_eq!(plan.style_blocks, 1);
+    assert_eq!(plan.styles.len(), 2);
 }
 
 #[test]
@@ -238,7 +264,6 @@ fn draw_segment_partitioning_and_wide_repair_ranges_are_exact() {
         CompactGlyphRun { wide_start: 40, wide_end: 55, compact_start: 20, style_block: 1, page: 0 },
     ];
 
-    // Full span partitions cleanly into Wide / Compact / Wide / Compact / Wide.
     let mut segs = Vec::new();
     for_each_draw_segment(0..60, &runs, |s| segs.push(s));
     assert_eq!(
@@ -252,7 +277,6 @@ fn draw_segment_partitioning_and_wide_repair_ranges_are_exact() {
         ],
     );
 
-    // Partial occlusion slice cutting through both runs maps exact compact subranges.
     segs.clear();
     for_each_draw_segment(15..45, &runs, |s| segs.push(s));
     assert_eq!(
@@ -264,13 +288,11 @@ fn draw_segment_partitioning_and_wide_repair_ranges_are_exact() {
         ],
     );
 
-    // Range exclusion skips compact runs without dropping surrounding wide slots.
     let excluded = [10u32..30, 40..55];
     let mut wide_parts = Vec::new();
     for_each_excluding(5..50, &excluded, |r| wide_parts.push(r));
     assert_eq!(wide_parts, vec![5..10, 30..40]);
 
-    // Repair emits only `prev_skipped \ new_skipped \ already_flushed` clamped to `max_len`.
     let prev_skipped = [0u32..25, 40..60];
     let new_skipped = [6u32..25];
     let already_flushed = [5usize..6];
@@ -279,21 +301,25 @@ fn draw_segment_partitioning_and_wide_repair_ranges_are_exact() {
     assert_eq!(repairs, vec![0..5, 40..50]);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const ICON_A: crate::Icon = crate::Icon {
     name: "compact_a",
     view: 16.0,
     body: r#"<rect x="2" y="2" width="12" height="12" fill="currentColor"/>"#,
 };
+#[cfg(not(target_arch = "wasm32"))]
 const BIG_A: crate::Icon = crate::Icon {
     name: "compact_big_a",
     view: 16.0,
     body: r#"<rect x="1" y="1" width="14" height="14" fill="currentColor"/>"#,
 };
+#[cfg(not(target_arch = "wasm32"))]
 const BIG_B: crate::Icon = crate::Icon {
     name: "compact_big_b",
     view: 16.0,
     body: r#"<path d="M0 0 L16 0 L8 16 Z" fill="currentColor"/>"#,
 };
+#[cfg(not(target_arch = "wasm32"))]
 const Q0_ICON: crate::Icon = crate::Icon {
     name: "compact_p0_glyph",
     view: 16.0,
@@ -302,6 +328,7 @@ const Q0_ICON: crate::Icon = crate::Icon {
 
 /// Seeds deterministic grayscale mask patterns onto atlas page 0 (and optional overflow page 1)
 /// so pixel-parity tests exercise real `textureLoad(atlas, ...)` texels across multiple pages.
+#[cfg(not(target_arch = "wasm32"))]
 fn seed_atlas_patterns(text: &mut crate::text::TextSystem, with_page1: bool) -> (u32, u32) {
     text.begin_frame();
     let q0 = text.icon_quad(&ICON_A, 16, [0.0, 0.0]).expect("page 0 icon");
@@ -310,7 +337,6 @@ fn seed_atlas_patterns(text: &mut crate::text::TextSystem, with_page1: bool) -> 
     if !with_page1 {
         return (u0 as u32, v0 as u32);
     }
-    // Fill page 0 past halfway so the second tall icon spills cleanly onto overflow page 1.
     assert!(text.icon_quad(&BIG_A, 1000, [0.0, 0.0]).is_some());
     let q1 = text.icon_quad(&BIG_B, 1042, [0.0, 0.0]).expect("page 1 icon");
     assert_eq!(q1.atlas_page(), 1, "expected overflow glyph on atlas page 1");
@@ -349,30 +375,35 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
     let (w, h) = (256u32, 160u32);
 
     // 1. Multi-format (sRGB-blend + byte-source `prepare_ui`, and linear-blend `prepare`),
-    //    multi-page (page 0 + page 1), clipped, translucent, multi-gamma, mixed + run-break repair.
+    //    multi-page (page 0 + page 1), clipped, translucent, multi-gamma, mixed + run-break repair,
+    //    compared against an independent wide-only reference renderer.
     for (format, use_ui_prepare) in [
         (OFFSCREEN_FORMAT, true),
         (OFFSCREEN_FORMAT_LINEAR, false),
     ] {
-        let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
-        // Seed page 0 (16x16 gradient mask at (0, 0)) and trigger overflow page 1 via tall icons.
-        let (u1, v1) = seed_atlas_patterns(&mut text, true);
-        let q0 = text.icon_quad(&Q0_ICON, 16, [0.0, 0.0]).expect("p0 glyph");
+        let mut text_wide = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+        let mut text_compact = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+        let (u1, v1) = seed_atlas_patterns(&mut text_wide, true);
+        let (u1_c, v1_c) = seed_atlas_patterns(&mut text_compact, true);
+        assert_eq!((u1, v1), (u1_c, v1_c));
+        let q0 = text_wide.icon_quad(&Q0_ICON, 16, [0.0, 0.0]).expect("p0 glyph");
+        let q0_c = text_compact.icon_quad(&Q0_ICON, 16, [0.0, 0.0]).expect("p0 glyph compact");
+        assert_eq!((q0.atlas_uv(), q0.atlas_page()), (q0_c.atlas_uv(), q0_c.atlas_page()));
         let [u0, v0] = q0.atlas_uv();
         let p0_page = q0.atlas_page() as f32;
 
         let mut instances = Vec::new();
-        // Background card rect.
+        // Index 0: background card rect.
         instances.push(rect_inst(4.0, 4.0, 248.0, 152.0, [0.14, 0.16, 0.22, 1.0]));
 
-        // Compact run A (14 glyphs on p0_page): varying colors, opacity, gamma, partial & full clips.
+        // Indices 1..15: Compact run A (14 glyphs on p0_page).
         for i in 0..14 {
             let x = 10.0 + i as f32 * 16.0;
             let (fill, gamma, clip) = match i % 4 {
                 0 => ([0.95, 0.96, 0.98, 1.0], 1.0, NO_CLIP),
                 1 => ([0.20, 0.55, 0.90, 0.72], 1.35, [14.0, 12.0, 236.0, 30.0]),
                 2 => ([0.35, 0.15, 0.20, 0.45], 0.85, [10.0, 10.0, 240.0, 32.0]),
-                _ => ([0.10, 0.40, 0.25, 0.60], 1.15, [250.0, 0.0, 252.0, 10.0]), // clipped out
+                _ => ([0.10, 0.40, 0.25, 0.60], 1.15, [250.0, 0.0, 252.0, 10.0]),
             };
             instances.push(Instance {
                 params: [0.0, KIND_GLYPH, p0_page, gamma],
@@ -380,6 +411,9 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
                 ..gray_glyph(x, 12.0, 16.0, 16.0, u0, v0, fill)
             });
         }
+
+        // Index 15: explicit non-glyph separator isolating Compact run A from the 3-glyph island.
+        instances.push(rect_inst(6.0, 40.0, 244.0, 2.0, [0.22, 0.25, 0.32, 1.0]));
 
         // Mixed non-compact island: 3 gray glyphs (< MIN_COMPACT_GLYPH_RUN), rotated, scaled, rounded clip.
         for i in 0..3 {
@@ -422,7 +456,7 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
             });
         }
 
-        // Isolated layer with 10 gray glyphs (must stay on wide path and match 0-LSB).
+        // Isolated layer with 10 gray glyphs (must stay wide and match 0-LSB).
         instances.push(Instance::begin_layer(
             [12.0, 108.0, 220.0, 36.0],
             NO_CLIP,
@@ -439,44 +473,44 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
         }
         instances.push(Instance::end_layer());
 
-        let target = Offscreen::with_format(&gpu.device, w, h, format);
-        let mut renderer = Renderer::new(&gpu.device, format);
-        renderer.set_glyph_pack_telemetry(true);
+        let target_wide = Offscreen::with_format(&gpu.device, w, h, format);
+        let target_compact = Offscreen::with_format(&gpu.device, w, h, format);
+        let mut wide_r = Renderer::new(&gpu.device, format);
+        wide_r.set_compact_glyphs_enabled(false);
+        wide_r.set_glyph_pack_telemetry(true);
+        let mut compact_r = Renderer::new(&gpu.device, format);
+        compact_r.set_glyph_pack_telemetry(true);
 
-        renderer.set_compact_glyphs_enabled(false);
-        let wide_pixels = render_pixels(&gpu, &mut renderer, &mut text.atlas, &target, &instances, use_ui_prepare);
-        let wide_stats = renderer.take_glyph_pack_stats();
+        let wide_pixels = render_pixels(&gpu, &mut wide_r, &mut text_wide.atlas, &target_wide, &instances, use_ui_prepare);
+        let wide_stats = wide_r.take_glyph_pack_stats();
         assert_eq!(wide_stats.compact_drawn_runs, 0, "wide reference must not draw compact");
 
-        renderer.set_compact_glyphs_enabled(true);
-        let compact_pixels = render_pixels(&gpu, &mut renderer, &mut text.atlas, &target, &instances, use_ui_prepare);
-        let compact_stats = renderer.take_glyph_pack_stats();
+        let compact_pixels = render_pixels(&gpu, &mut compact_r, &mut text_compact.atlas, &target_compact, &instances, use_ui_prepare);
+        let compact_stats = compact_r.take_glyph_pack_stats();
         assert_eq!(compact_stats.compact_drawn_runs, 2, "{format:?}: expected 2 compact runs (page 0 + page 1)");
         assert_eq!(compact_stats.compact_drawn_glyphs, 26, "{format:?}: expected 14 + 12 compact glyphs");
         assert_eq!(
             compact_pixels, wide_pixels,
-            "{format:?} (ui={use_ui_prepare}): 24 B compact gray-glyph stream must be 0-LSB pixel-identical to 128 B wide path",
+            "{format:?} (ui={use_ui_prepare}): 24 B compact gray-glyph stream must match independent 128 B wide renderer 0-LSB",
         );
 
-        // Mutate mid-stream: break compact run A at index 5 (leaving 4 wide glyphs + 1 rect + 9 compact glyphs)
-        // to verify `prev_wide_skipped \ new_compact_runs` repairs the wide buffer with 0-LSB parity.
+        // Mutate mid-stream: break compact run A at index 5 (4 wide glyphs + 1 rect + 9 compact glyphs).
         let mut broken = instances.clone();
         broken[5] = rect_inst(74.0, 14.0, 14.0, 14.0, [0.85, 0.25, 0.30, 1.0]);
-        let repaired_compact = render_pixels(&gpu, &mut renderer, &mut text.atlas, &target, &broken, use_ui_prepare);
-        let repair_stats = renderer.take_glyph_pack_stats();
+        let repaired_compact = render_pixels(&gpu, &mut compact_r, &mut text_compact.atlas, &target_compact, &broken, use_ui_prepare);
+        let repair_stats = compact_r.take_glyph_pack_stats();
         assert_eq!(repair_stats.compact_drawn_runs, 2);
         assert_eq!(repair_stats.compact_drawn_glyphs, 21);
 
-        renderer.set_compact_glyphs_enabled(false);
-        let repaired_wide = render_pixels(&gpu, &mut renderer, &mut text.atlas, &target, &broken, use_ui_prepare);
+        let repaired_wide = render_pixels(&gpu, &mut wide_r, &mut text_wide.atlas, &target_wide, &broken, use_ui_prepare);
         assert_eq!(
             repaired_compact, repaired_wide,
             "{format:?}: wide repair after breaking a compact run must match 0-LSB",
         );
     }
 
-    // 2. Real shaped & rasterized `Runtime` text at both 1.0x and 2.0x HiDPI scales.
-    for scale in [1.0f32, 2.0f32] {
+    // 2. Real shaped & rasterized `Runtime` text at 1.0x, fractional 1.5x, and 2.0x HiDPI scales.
+    for scale in [1.0f32, 1.5f32, 2.0f32] {
         use crate::{Color, Cx, El, Env, Runtime, TextStyle, col, el, text};
         fn text_view(_: &(), _: &mut Cx<()>) -> El {
             el().size(220.0, 90.0)
@@ -494,37 +528,28 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
         }
         let pw = (220.0 * scale) as u32;
         let ph = (90.0 * scale) as u32;
-        let target = Offscreen::with_format(&gpu.device, pw, ph, OFFSCREEN_FORMAT);
-        // Classic renderer + FontSmoothing::Off guarantees grayscale R8 atlas masks on every OS.
-        let mut renderer = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
-        renderer.mark_windfoil_unavailable();
-        renderer.set_glyph_pack_telemetry(true);
-        let mut rt = Runtime::new((), text_view, (220.0, 90.0), Env::new(true, scale));
-        rt.text.set_font_smoothing(crate::text::FontSmoothing::Off);
-        renderer.attach_text(&mut rt.text.atlas);
-        rt.frame(0.0);
+        let target_w = Offscreen::with_format(&gpu.device, pw, ph, OFFSCREEN_FORMAT);
+        let target_c = Offscreen::with_format(&gpu.device, pw, ph, OFFSCREEN_FORMAT);
+        let mut wide_r = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
+        wide_r.mark_windfoil_unavailable();
+        wide_r.set_compact_glyphs_enabled(false);
+        let mut compact_r = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
+        compact_r.mark_windfoil_unavailable();
+        compact_r.set_glyph_pack_telemetry(true);
 
-        renderer.set_compact_glyphs_enabled(false);
-        let wide_px = render_pixels(
-            &gpu,
-            &mut renderer,
-            &mut rt.text.atlas,
-            &target,
-            &rt.instances,
-            true,
-        );
-        let _ = renderer.take_glyph_pack_stats();
+        let mut rt_w = Runtime::new((), text_view, (220.0, 90.0), Env::new(true, scale));
+        rt_w.text.set_font_smoothing(crate::text::FontSmoothing::Off);
+        wide_r.attach_text(&mut rt_w.text.atlas);
+        rt_w.frame(0.0);
 
-        renderer.set_compact_glyphs_enabled(true);
-        let compact_px = render_pixels(
-            &gpu,
-            &mut renderer,
-            &mut rt.text.atlas,
-            &target,
-            &rt.instances,
-            true,
-        );
-        let stats = renderer.take_glyph_pack_stats();
+        let mut rt_c = Runtime::new((), text_view, (220.0, 90.0), Env::new(true, scale));
+        rt_c.text.set_font_smoothing(crate::text::FontSmoothing::Off);
+        compact_r.attach_text(&mut rt_c.text.atlas);
+        rt_c.frame(0.0);
+
+        let wide_px = render_pixels(&gpu, &mut wide_r, &mut rt_w.text.atlas, &target_w, &rt_w.instances, true);
+        let compact_px = render_pixels(&gpu, &mut compact_r, &mut rt_c.text.atlas, &target_c, &rt_c.instances, true);
+        let stats = compact_r.take_glyph_pack_stats();
         assert!(
             stats.compact_drawn_glyphs >= MIN_COMPACT_GLYPH_RUN as u64,
             "scale={scale}: real Runtime text must draw through 24 B compact stream (got {})",
@@ -535,6 +560,118 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
             "scale={scale}: real HiDPI text on 24 B compact stream must match 128 B wide path 0-LSB",
         );
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn compact_nonzero_style_block_patched_layer_and_pose_roundtrip_match_0_lsb() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let (w, h) = (256u32, 128u32);
+    let mut text_w = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let mut text_c = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let (u0, v0) = seed_atlas_patterns(&mut text_w, false);
+    let _ = seed_atlas_patterns(&mut text_c, false);
+
+    // 1. > 64 unique styles (76 glyphs = 64 in style_block 0 + 12 in style_block 1 at nonzero
+    //    dynamic uniform offset 4096) must render 0-LSB identical to wide 128 B path.
+    let multi_block: Vec<Instance> = (0..76)
+        .map(|i| {
+            let x = (i % 16) as f32 * 16.0;
+            let y = (i / 16) as f32 * 18.0;
+            let r = ((i * 7) % 100) as f32 / 100.0;
+            let g = ((i * 13) % 100) as f32 / 100.0;
+            let b = ((i * 29) % 100) as f32 / 100.0;
+            gray_glyph(x, y, 14.0, 14.0, u0 as f32, v0 as f32, [r, g, b, 0.92])
+        })
+        .collect();
+    let target_w = Offscreen::with_format(device, w, h, OFFSCREEN_FORMAT);
+    let target_c = Offscreen::with_format(device, w, h, OFFSCREEN_FORMAT);
+    let mut wide_r = Renderer::new(device, OFFSCREEN_FORMAT);
+    wide_r.set_compact_glyphs_enabled(false);
+    let mut compact_r = Renderer::new(device, OFFSCREEN_FORMAT);
+    compact_r.set_glyph_pack_telemetry(true);
+
+    let wide_mb = render_pixels(&gpu, &mut wide_r, &mut text_w.atlas, &target_w, &multi_block, true);
+    let compact_mb = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &multi_block, true);
+    let mb_stats = compact_r.take_glyph_pack_stats();
+    assert_eq!(mb_stats.compact_drawn_runs, 2, "76 unique styles must split across 2 style blocks");
+    assert_eq!(mb_stats.compact_drawn_glyphs, 76);
+    assert_eq!(compact_mb, wide_mb, "nonzero dynamic style_block offset must match wide 0-LSB");
+
+    // 2. Patched layer-marker invalidation: patch sentinel rects at 0 and 17 into `Kind::Layer` /
+    //    `Kind::LayerEnd` around 16 compacted gray glyphs and verify 0-LSB parity.
+    let mut base = Vec::with_capacity(18);
+    base.push(rect_inst(0.0, 0.0, 2.0, 2.0, [0.0; 4]));
+    for i in 0..16 {
+        base.push(gray_glyph(8.0 + i as f32 * 14.0, 20.0, 14.0, 14.0, u0 as f32, v0 as f32, [0.9, 0.95, 1.0, 1.0]));
+    }
+    base.push(rect_inst(0.0, 0.0, 2.0, 2.0, [0.0; 4]));
+    compact_r.next_instances(77, None, &base);
+    let _ = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &base, true);
+    let _ = compact_r.take_glyph_pack_stats();
+
+    let mut layered = base.clone();
+    layered[0] = Instance::begin_layer(
+        [4.0, 16.0, 240.0, 32.0],
+        NO_CLIP,
+        LayerSpec { opacity: 0.5, ..LayerSpec::default() },
+    );
+    layered[17] = Instance::end_layer();
+    compact_r.next_instances(77, Some(vec![0, 17]), &layered);
+    let patched_c = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &layered, true);
+    let patched_stats = compact_r.take_glyph_pack_stats();
+    assert_eq!(patched_stats.compact_drawn_runs, 0, "patched Layer/LayerEnd must drop inner compact run");
+    let patched_w = render_pixels(&gpu, &mut wide_r, &mut text_w.atlas, &target_w, &layered, true);
+    assert_eq!(patched_c, patched_w, "patched layer markers around compact run must repair wide slots 0-LSB");
+
+    // 3. `arm_pose_ui` / `disarm_pose` roundtrip: arming pose on compact gray glyphs repairs wide
+    //    `self.instances` cleanly, and disarming resumes compact draws identically.
+    let prefix = [rect_inst(0.0, 0.0, w as f32, 12.0, [0.1, 0.12, 0.16, 1.0])];
+    let retained: Vec<Instance> = (0..12)
+        .map(|i| gray_glyph(8.0 + i as f32 * 16.0, 20.0, 14.0, 14.0, u0 as f32, v0 as f32, [0.95, 0.9, 0.8, 1.0]))
+        .collect();
+    let suffix = [rect_inst(0.0, 100.0, w as f32, 12.0, [0.15, 0.2, 0.25, 1.0])];
+    let mut all = Vec::new();
+    all.extend_from_slice(&prefix);
+    all.extend_from_slice(&retained);
+    all.extend_from_slice(&suffix);
+    let _ = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &all, true);
+    let _ = compact_r.take_glyph_pack_stats();
+
+    let plan = rune_present::PosePlan {
+        encoded_frame_id: rune_present::FrameId(1),
+        layer_id: rune_present::RetainedLayerId(1),
+        content_key: rune_present::LayerContentKey(1),
+        prefix_end: prefix.len() as u32,
+        retained_start: prefix.len() as u32,
+        retained_end: (prefix.len() + retained.len()) as u32,
+        total_instances: all.len() as u32,
+        projection: [0.0, -4.0, 0.0, 0.0],
+        scissor_px: [0, 12, w, 88],
+        chrome_count: 0,
+        chrome: [rune_present::PoseChromeQuad::default(); rune_present::POSE_MAX_CHROME_QUADS],
+    };
+    assert!(compact_r.arm_pose_ui(device, queue, &mut text_c.atlas, &prefix, &retained, &suffix, (w, h), plan));
+    assert!(wide_r.arm_pose_ui(device, queue, &mut text_w.atlas, &prefix, &retained, &suffix, (w, h), plan));
+    let mut enc_c = device.create_command_encoder(&Default::default());
+    assert!(compact_r.draw_pose_only(device, queue, &mut enc_c, &target_c.view, [0.08, 0.10, 0.14, 1.0], plan));
+    target_c.copy(&mut enc_c);
+    compact_r.submit(queue, enc_c);
+    let mut enc_w = device.create_command_encoder(&Default::default());
+    assert!(wide_r.draw_pose_only(device, queue, &mut enc_w, &target_w.view, [0.08, 0.10, 0.14, 1.0], plan));
+    target_w.copy(&mut enc_w);
+    wide_r.submit(queue, enc_w);
+    assert_eq!(target_c.read(device), target_w.read(device), "armed pose draw after compact frame must match 0-LSB");
+
+    compact_r.disarm_pose();
+    let after_c = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &all, true);
+    let after_stats = compact_r.take_glyph_pack_stats();
+    assert_eq!(after_stats.compact_drawn_glyphs, 12, "compact stream must resume cleanly after disarm_pose");
+    let after_w = render_pixels(&gpu, &mut wide_r, &mut text_w.atlas, &target_w, &all, true);
+    assert_eq!(after_c, after_w);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -569,7 +706,6 @@ fn compact_gray_glyph_stream_cuts_upload_bytes_and_tracks_residency_and_trim() {
             .collect()
     };
 
-    // Measure steady scrolling staging bytes on wide vs compact.
     let mut wide_r = Renderer::new(device, OFFSCREEN_FORMAT);
     wide_r.set_compact_glyphs_enabled(false);
     let frame0 = make_scroll(0.0);
@@ -585,51 +721,45 @@ fn compact_gray_glyph_stream_cuts_upload_bytes_and_tracks_residency_and_trim() {
     compact_r.prepare_ui(device, queue, &mut text.atlas, &frame0, size);
     let _ = compact_r.take_glyph_pack_stats();
 
-    // Unchanged frame writes 0 bytes to both wide and compact buffers.
     let unchanged_before = compact_r.uploads.stats().bytes;
     compact_r.prepare_ui(device, queue, &mut text.atlas, &frame0, size);
-    assert_eq!(
-        compact_r.uploads.stats().bytes - unchanged_before,
-        0,
-        "unchanged compact glyph frame must write zero staging bytes",
-    );
+    assert_eq!(compact_r.uploads.stats().bytes - unchanged_before, 0);
     let unchanged_stats = compact_r.take_glyph_pack_stats();
     assert_eq!(unchanged_stats.compact_upload_glyphs, 0);
     assert_eq!(unchanged_stats.compact_style_upload_bytes, 0);
 
-    // Scrolling frame moves all 200 glyphs with unchanged styles: uploads ONLY 200 * 24 B = 4800 B (-81.25%).
     let scroll_before = compact_r.uploads.stats().bytes;
     compact_r.prepare_ui(device, queue, &mut text.atlas, &frame1, size);
     let compact_delta = compact_r.uploads.stats().bytes - scroll_before;
-    assert_eq!(
-        compact_delta,
-        (n as u64) * COMPACT_GLYPH_BYTES,
-        "scrolling 200 gray glyphs must upload 24 B/glyph (0 style bytes, 0 wide bytes)",
-    );
+    assert_eq!(compact_delta, (n as u64) * COMPACT_GLYPH_BYTES);
     assert_eq!(wide_delta - compact_delta, (n as u64) * 104);
     let scroll_stats = compact_r.take_glyph_pack_stats();
     assert_eq!(scroll_stats.compact_upload_glyphs, n as u64);
     assert_eq!(scroll_stats.compact_upload_bytes, (n as u64) * 24);
     assert_eq!(scroll_stats.compact_style_upload_bytes, 0);
 
-    // Residency accounting includes compact vertex + style buffers and satisfies all invariants.
     let snap = compact_r.residency_snapshot(1, Some(&text.atlas), None);
     assert!(snap.check_invariants());
     let ib_owner = snap.owner(ResourceOwner::InstanceBuffers);
     assert!(
         ib_owner.allocated_bytes
             >= compact_r.instances.buffer().size() + COMPACT_STYLE_BLOCK_BYTES + 256 * 24,
-        "InstanceBuffers residency must include compact vertex and style buffers",
     );
     let usage = compact_r.gpu_resource_usage();
     assert!(usage.count(GpuResourceKind::InstanceBuffers) >= 2);
     assert!(usage.count(GpuResourceKind::UniformBuffers) >= 2);
 
+    // Empty non-UI frame after a compact frame must clear stale compact plan & wide_skipped.
+    compact_r.prepare(device, queue, &mut text.atlas, &[], size);
+    if let Some(cg) = compact_r.compact_glyphs.active() {
+        assert!(cg.plan.is_empty() && cg.wide_skipped.is_empty());
+    }
+
     // Hidden rest (`give_back(true)`) releases compact GPU buffers cleanly; next frame recovers.
     let images = crate::pixels::ImageAtlas::default();
     compact_r.give_back(true, &mut text.atlas.resident_caches, &images);
-    assert!(compact_r.compact_glyphs.is_none());
+    assert!(!compact_r.compact_glyphs.is_active());
     compact_r.prepare_ui(device, queue, &mut text.atlas, &frame0, size);
-    assert!(compact_r.compact_glyphs.is_some());
+    assert!(compact_r.compact_glyphs.is_active());
     assert!(ATLAS_SIZE <= u16::MAX as u32);
 }

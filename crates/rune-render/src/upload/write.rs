@@ -40,6 +40,11 @@ fn push_dirty_bytes(
 }
 
 #[inline]
+fn affects_compact_plan(inst: &Instance) -> bool {
+    matches!(inst.kind(), Some(Kind::Glyph | Kind::Layer | Kind::LayerEnd))
+}
+
+#[inline]
 fn slot_in_ranges(ranges: &[Range<u32>], slot: u32) -> bool {
     ranges
         .binary_search_by(|r| {
@@ -60,7 +65,7 @@ impl Renderer {
     #[inline]
     fn compact_synced_for(&self, allow_compact: bool) -> bool {
         let effective = allow_compact && self.compact_glyphs_allowed();
-        match &self.compact_glyphs {
+        match self.compact_glyphs.active() {
             None => true,
             Some(cg) => {
                 cg.sync.is_synced()
@@ -80,16 +85,15 @@ impl Renderer {
         dirty_spans: &[(Range<usize>, SpanImageScan)],
         allow_compact: bool,
     ) -> (u64, u64) {
-        let (compact_glyphs, compact_style_bytes) =
-            self.prepare_compact_glyphs(device, staging, instances, allow_compact);
+        let outcome = self.prepare_compact_glyphs(device, staging, instances, allow_compact);
 
         let mut prev_skipped = self
             .compact_glyphs
-            .as_mut()
+            .active_mut()
             .map_or_else(Vec::new, |cg| std::mem::take(&mut cg.wide_skipped));
 
         let mut new_skipped = Vec::new();
-        if let Some(cg) = &self.compact_glyphs
+        if let Some(cg) = self.compact_glyphs.active()
             && !cg.plan.is_empty()
             && cg.sync.is_synced()
         {
@@ -151,14 +155,16 @@ impl Renderer {
             );
         }
 
-        if let Some(cg) = &mut self.compact_glyphs {
+        if outcome.latch_unsupported {
+            self.compact_glyphs = draw::compact_glyph::CompactGlyphState::Unsupported;
+        } else if let Some(cg) = self.compact_glyphs.active_mut() {
             prev_skipped.clear();
             prev_skipped.extend(new_skipped);
             cg.wide_skipped = prev_skipped;
             cg.sync_gauge();
         }
 
-        (compact_glyphs, compact_style_bytes)
+        (outcome.uploaded_glyphs, outcome.uploaded_style_bytes)
     }
 
     /// Writes the spans of instances that differ from what the buffer holds, comparing a block
@@ -211,32 +217,31 @@ impl Renderer {
         {
             let touches_compact = {
                 let held_slice = self.uploads.shadow_instances().unwrap_or(&[]);
-                match &self.compact_glyphs {
+                match self.compact_glyphs.active() {
                     Some(cg) => {
                         !self.compact_synced_for(allow_compact)
                             || patched.iter().any(|&slot| {
                                 let i = slot as usize;
                                 slot_in_ranges(&cg.wide_skipped, slot)
-                                    || instances
-                                        .get(i)
-                                        .is_some_and(|inst| inst.kind() == Some(Kind::Glyph))
-                                    || held_slice
-                                        .get(i)
-                                        .is_some_and(|inst| inst.kind() == Some(Kind::Glyph))
+                                    || instances.get(i).is_some_and(affects_compact_plan)
+                                    || held_slice.get(i).is_some_and(affects_compact_plan)
                             })
                     }
                     None => {
                         compact_allowed
                             && patched.iter().any(|&slot| {
-                                instances
-                                    .get(slot as usize)
-                                    .is_some_and(|inst| inst.kind() == Some(Kind::Glyph))
+                                let i = slot as usize;
+                                instances.get(i).is_some_and(affects_compact_plan)
+                                    || held_slice.get(i).is_some_and(affects_compact_plan)
                             })
                     }
                 }
             };
             let prev_len = instances.len();
-            let prev_promoted_cap = self.uploads.promoted.capacity();
+            let prev_scratch_caps = (
+                self.uploads.promoted.capacity(),
+                self.uploads.dirty_spans.capacity(),
+            );
             let mut dirty_spans = std::mem::take(&mut self.uploads.dirty_spans);
             dirty_spans.clear();
             let diff = {
@@ -301,7 +306,11 @@ impl Renderer {
             if diff.invalidate_occlusion {
                 self.uploads.occlusion.invalidate();
             }
-            if self.uploads.promoted.capacity() != prev_promoted_cap {
+            if (
+                self.uploads.promoted.capacity(),
+                self.uploads.dirty_spans.capacity(),
+            ) != prev_scratch_caps
+            {
                 self.uploads.sync_gauge();
             }
             if let Some(before) = before_staging {
@@ -361,12 +370,13 @@ impl Renderer {
         let prev_bytes = (
             self.uploads.baseline.heap_bytes(),
             self.uploads.promoted.capacity(),
+            self.uploads.dirty_spans.capacity(),
         );
         let mut shadow_prev_len = None;
         let mut occ_empty_valid = false;
         let has_prev_compact = self
             .compact_glyphs
-            .as_ref()
+            .active()
             .is_some_and(|cg| !cg.wide_skipped.is_empty() || !cg.plan.is_empty());
         let compact_synced = self.compact_synced_for(allow_compact);
         let mut dirty_spans = std::mem::take(&mut self.uploads.dirty_spans);
@@ -400,8 +410,10 @@ impl Renderer {
                     skip_prefix,
                     |span, scan| dirty_spans.push((span, scan)),
                 );
-                needs_compact_sync =
-                    !dirty_spans.is_empty() || prev_len != instances.len() || !compact_synced;
+                needs_compact_sync = !dirty_spans.is_empty()
+                    || prev_len != instances.len()
+                    || (instances.is_empty() && has_prev_compact)
+                    || !compact_synced;
                 res
             }
             (Baseline::Empty, true) => {
@@ -437,8 +449,10 @@ impl Renderer {
                         prev_len,
                         |off, bytes| push_dirty_bytes(&mut dirty_spans, off, bytes.len()),
                     );
-                    needs_compact_sync =
-                        !dirty_spans.is_empty() || prev_len != instances.len() || !compact_synced;
+                    needs_compact_sync = !dirty_spans.is_empty()
+                        || prev_len != instances.len()
+                        || (instances.is_empty() && has_prev_compact)
+                        || !compact_synced;
                     r
                 } else {
                     diff_with_hashes(
@@ -479,8 +493,10 @@ impl Renderer {
                         digests,
                         gpu_len: instances.len(),
                     };
-                    needs_compact_sync =
-                        !dirty_spans.is_empty() || prev_len != instances.len() || !compact_synced;
+                    needs_compact_sync = !dirty_spans.is_empty()
+                        || prev_len != instances.len()
+                        || (instances.is_empty() && has_prev_compact)
+                        || !compact_synced;
                     r
                 } else {
                     baseline.diff_non_ui(
@@ -526,6 +542,7 @@ impl Renderer {
         let now_bytes = (
             self.uploads.baseline.heap_bytes(),
             self.uploads.promoted.capacity(),
+            self.uploads.dirty_spans.capacity(),
         );
         if now_bytes != prev_bytes {
             self.uploads.sync_gauge();
@@ -592,8 +609,7 @@ impl Renderer {
     /// The staging lost writes (an encoder holding them was dropped unsubmitted): forget what
     /// the buffers are thought to hold, so this frame writes it all again.
     pub fn resend_uploads(&mut self, atlas: &mut Atlas) {
-        self.uploads.forget_instances();
-        self.forget_compact_glyphs();
+        self.forget_instances();
         self.uploads.viewport.store(u64::MAX, Ordering::Relaxed);
         self.uploads.srgb = None;
         atlas.resend_rows();

@@ -388,7 +388,7 @@ macro_rules! def_renderer {
             $vis images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
             $vis image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
             $vis instances: rune_staging::GrowBuffer,
-            $vis compact_glyphs: Option<Box<draw::compact_glyph::CompactGlyphGpu>>,
+            $vis compact_glyphs: draw::compact_glyph::CompactGlyphState,
             #[cfg(any(test, feature = "test-hooks"))]
             $vis compact_glyphs_enabled: bool,
             $vis count: u32,
@@ -444,12 +444,18 @@ impl Renderer {
 
     /// Test-only: enables or disables routing eligible gray-glyph runs through the `24 B` compact
     /// GPU stream (default `true`), for 0-LSB pixel-parity comparison against the `128 B` wide path.
+    /// Forgets both the wide instance upload baseline and any compact gray-glyph GPU state so
+    /// the next `prepare` repopulates both buffers cleanly from scratch.
+    pub(crate) fn forget_instances(&mut self) {
+        self.uploads.forget_instances();
+        self.forget_compact_glyphs();
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_compact_glyphs_enabled(&mut self, enabled: bool) {
         if self.compact_glyphs_enabled != enabled {
             self.compact_glyphs_enabled = enabled;
-            self.uploads.forget_instances();
-            self.forget_compact_glyphs();
+            self.forget_instances();
         }
     }
 

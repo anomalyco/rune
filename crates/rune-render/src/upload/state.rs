@@ -190,7 +190,9 @@ impl Uploads {
     pub fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
             let scratch = (self.lists.capacity() + self.promoted.capacity())
-                * std::mem::size_of::<Instance>();
+                * std::mem::size_of::<Instance>()
+                + self.dirty_spans.capacity()
+                    * std::mem::size_of::<(std::ops::Range<usize>, image_fast::SpanImageScan)>();
             self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
     }
