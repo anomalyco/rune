@@ -828,7 +828,7 @@ fn gpu_upload_drops_cpu_page_buffers_and_survives_growth_device_loss_and_cpu_pai
     let out1 = draw(&mut renderer, &mut images, &mut atlas);
     assert_eq!(images.backing(), Backing::Gpu);
     assert_eq!(images.cpu_bytes(), 0, "GPU upload must release all CPU ImagePage::data buffers");
-    assert!(images.pages.iter().all(|p| p.data.is_empty() && p.data.capacity() == 0));
+    assert!(images.pages.iter().all(|p| p.data().is_empty() && p.data_capacity() == 0));
     near(&out1, 4, [220, 40, 30, 255], "initial left");
     near(&out1, 12, [30, 210, 60, 255], "initial right");
     near(&out1, 20, [40, 80, 230, 255], "initial mip");

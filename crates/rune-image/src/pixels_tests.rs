@@ -119,13 +119,13 @@ fn frames_copy_in_once_per_generation_and_resize_moves_the_slot() {
     px.set(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 128]);
     assert_eq!(atlas.place(&px, [2.0, 1.0]).unwrap().rect, [0, 0, 2, 1]);
     assert_eq!(atlas.pages[0].dirty.take(), Some((0, 1)));
-    assert_eq!(&atlas.pages[0].data[..8], &[255, 0, 0, 255, 0, 255, 0, 128]);
+    assert_eq!(&atlas.pages[0].data()[..8], &[255, 0, 0, 255, 0, 255, 0, 128]);
     atlas.place(&px, [2.0, 1.0]);
     assert_eq!(atlas.pages[0].dirty, None, "an unchanged frame uploads nothing");
     px.set(3, 2, vec![7; 24]);
     let [x, y, w, h] = atlas.place(&px, [3.0, 2.0]).unwrap().rect;
     assert_eq!((w, h), (3, 2));
-    assert_eq!(atlas.pages[0].data[((y * IMAGE_ATLAS_SIZE + x) * 4) as usize], 7);
+    assert_eq!(atlas.pages[0].data()[((y * IMAGE_ATLAS_SIZE + x) * 4) as usize], 7);
     let other = Pixels::new();
     other.set(1, 1, vec![1; 4]);
     atlas.place(&other, [1.0, 1.0]);
@@ -199,7 +199,7 @@ fn an_image_resized_between_two_draws_keeps_the_first_draws_pixels() {
     let second = atlas.place(&px, [600.0; 2]).unwrap();
     assert_ne!(second.page, first.page);
     let [x, y, ..] = first.rect;
-    assert_eq!(atlas.pages[first.page].data[((y * IMAGE_ATLAS_SIZE + x) * 4) as usize], 1);
+    assert_eq!(atlas.pages[first.page].data()[((y * IMAGE_ATLAS_SIZE + x) * 4) as usize], 1);
 }
 
 #[test]
@@ -224,7 +224,7 @@ fn pages_expand_reclaim_and_keep_streaming_slots_stable() {
     atlas.place(&full, [1024.0; 2]);
     atlas.end_frame();
     assert_eq!(atlas.pages.len(), 3);
-    assert!(atlas.pages[second.page].data.is_empty(), "unused middle standalone page releases storage");
+    assert!(atlas.pages[second.page].data().is_empty(), "unused middle standalone page releases storage");
     assert_eq!(atlas.place(&stream, [112.0, 64.0]).unwrap(), first);
     atlas.end_frame();
     assert_eq!(atlas.pages.len(), 1, "unused trailing pages release their storage");
@@ -305,7 +305,7 @@ fn pixels_set_does_not_wait_for_atlas_copy_and_copy_stays_consistent() {
     let first_row = first_pixel.repeat(w as usize);
     for line in 0..h as usize {
         let start = (placed.rect[1] as usize + line) * stride + placed.rect[0] as usize * 4;
-        assert_eq!(&page.data[start..start + (w as usize * 4)], first_row.as_slice(), "row {line} must match the snapshotted first frame");
+        assert_eq!(&page.data()[start..start + (w as usize * 4)], first_row.as_slice(), "row {line} must match the snapshotted first frame");
     }
 
     let next = atlas.place(&px, [w as f32, h as f32]).unwrap();
@@ -315,7 +315,7 @@ fn pixels_set_does_not_wait_for_atlas_copy_and_copy_stays_consistent() {
     let second_row = second_pixel.repeat(w as usize);
     for line in 0..h as usize {
         let start = (next.rect[1] as usize + line) * stride + next.rect[0] as usize * 4;
-        assert_eq!(&page.data[start..start + (w as usize * 4)], second_row.as_slice(), "row {line} must match the frame set mid-copy");
+        assert_eq!(&page.data()[start..start + (w as usize * 4)], second_row.as_slice(), "row {line} must match the frame set mid-copy");
     }
 
     assert_eq!(atlas.place(&px, [w as f32, h as f32]), Some(next));
@@ -332,7 +332,7 @@ fn pixels_set_resize_during_copy_finishes_old_frame_and_next_place_resizes() {
         let expected_row = pixel.repeat(w as usize);
         for line in 0..h as usize {
             let start = (y as usize + line) * stride + x as usize * 4;
-            assert_eq!(&page.data[start..start + w as usize * 4], expected_row.as_slice(), "row {line}");
+            assert_eq!(&page.data()[start..start + w as usize * 4], expected_row.as_slice(), "row {line}");
         }
     };
 
@@ -438,7 +438,7 @@ fn pixels_concurrent_sets_during_copy_stay_bounded_to_one_extra_frame() {
     assert_eq!(w4.strong_count(), 1, "atlas must not retain a reference to the frame buffer");
     let page = &atlas.pages[next.page];
     let offset = (next.rect[1] as usize * page.width as usize + next.rect[0] as usize) * 4;
-    assert_eq!(&page.data[offset..offset + 4], &[40, 0, 0, 255]);
+    assert_eq!(&page.data()[offset..offset + 4], &[40, 0, 0, 255]);
 
     // Clearing releases the final frame buffer.
     px.set(0, 0, Vec::new());
@@ -676,7 +676,7 @@ fn pixels_replace_during_concurrent_atlas_copy_returns_empty_and_drops_old_after
     assert_eq!(w1.strong_count(), 0, "in-flight snapshot drops when place_at finishes");
     let page = &atlas.pages[placed.page];
     let offset = (placed.rect[1] as usize * page.width as usize + placed.rect[0] as usize) * 4;
-    assert_eq!(&page.data[offset..offset + 4], &[10, 10, 10, 10]);
+    assert_eq!(&page.data()[offset..offset + 4], &[10, 10, 10, 10]);
     assert_eq!(px.with_rgba(|_, _, bytes| bytes[0]), Some(30));
 }
 
@@ -770,7 +770,7 @@ fn empty_middle_shelf_page_frees_buffer_and_reuses_cleanly() {
     assert_eq!(p2_placed.page, 2);
     atlas.end_frame();
 
-    let before_bytes: usize = atlas.pages.iter().map(|p| p.data.len()).sum();
+    let before_bytes: usize = atlas.pages.iter().map(|p| p.data().len()).sum();
     assert_eq!(atlas.pages.len(), 3);
     let start_bytes = 1024 * crate::atlas::IMAGE_PAGE_START_ROWS as usize * 4;
     assert_eq!(before_bytes, 4 * 1024 * 1024 + 4 * 1024 * 1024 + start_bytes);
@@ -780,14 +780,14 @@ fn empty_middle_shelf_page_frees_buffer_and_reuses_cleanly() {
     atlas.end_frame();
 
     assert_eq!(atlas.pages.len(), 3);
-    assert_eq!(atlas.pages[0].data.len(), 4 * 1024 * 1024, "page 0 keeps its cached slots");
+    assert_eq!(atlas.pages[0].data().len(), 4 * 1024 * 1024, "page 0 keeps its cached slots");
     assert!(
-        atlas.pages[1].data.is_empty() && atlas.pages[1].data.capacity() == 0,
+        atlas.pages[1].data().is_empty() && atlas.pages[1].data_capacity() == 0,
         "empty middle shelf page must free its 4 MiB buffer, still holds {} bytes",
-        atlas.pages[1].data.len(),
+        atlas.pages[1].data().len(),
     );
-    assert_eq!(atlas.pages[2].data.len(), start_bytes);
-    let after_bytes: usize = atlas.pages.iter().map(|p| p.data.len()).sum();
+    assert_eq!(atlas.pages[2].data().len(), start_bytes);
+    let after_bytes: usize = atlas.pages.iter().map(|p| p.data().len()).sum();
     assert_eq!(after_bytes, before_bytes - 4 * 1024 * 1024);
 
     // invalidate() must not mark an empty freed page dirty.
@@ -804,10 +804,10 @@ fn empty_middle_shelf_page_frees_buffer_and_reuses_cleanly() {
     assert_eq!(reused_placed.page, 1);
     assert_eq!(reused_placed.rect, [0, 0, 64, 64]);
     assert_eq!(atlas.pages[1].height, crate::atlas::IMAGE_PAGE_START_ROWS);
-    assert_eq!(&atlas.pages[1].data[..4], &[77, 88, 99, 255]);
+    assert_eq!(&atlas.pages[1].data()[..4], &[77, 88, 99, 255]);
     assert_eq!(atlas.place(&p0[0], [512.0; 2]), Some(p0_placed[0]));
     assert_eq!(atlas.place(&p2, [64.0; 2]), Some(p2_placed));
-    assert_eq!(&atlas.pages[2].data[..4], &[200, 100, 50, 255]);
+    assert_eq!(&atlas.pages[2].data()[..4], &[200, 100, 50, 255]);
 }
 
 #[test]
@@ -850,7 +850,7 @@ fn pixels_from_rgba_moves_buffer_zero_copy_and_rejects_mismatched_lengths() {
     let mut atlas = ImageAtlas::default();
     let placed = atlas.place(&px, [2.0, 1.0]).expect("from_rgba must place on first frame");
     assert_eq!(placed.rect, [0, 0, 2, 1]);
-    assert_eq!(&atlas.pages[placed.page].data[..8], &[11, 22, 33, 255, 44, 55, 66, 128]);
+    assert_eq!(&atlas.pages[placed.page].data()[..8], &[11, 22, 33, 255, 44, 55, 66, 128]);
 
     // Replacing returns the exact original Vec allocation.
     let returned = px.replace(0, 0, Vec::new());

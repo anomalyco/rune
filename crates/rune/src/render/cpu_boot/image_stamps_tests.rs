@@ -495,7 +495,7 @@ fn gpu_backed_read_page_rgba_bypasses_stamp_cache_and_detects_live_pixel_updates
     let px = Pixels::from_rgba(16, 16, [255u8, 0, 0, 255].repeat(16 * 16));
     let slot = images.place(&px, [16.0, 16.0]).expect("place live image");
     images.set_backing(Backing::Gpu);
-    assert!(images.pages[slot.page].data.is_empty());
+    assert!(images.pages[slot.page].data().is_empty());
     assert!(images.pages[slot.page].is_active());
     let gen_before = images.pages[slot.page].content_gen();
 
@@ -610,4 +610,46 @@ fn parallel_miss_map_is_capped_and_soft_trim_and_give_back_drop_stale_crops() {
     // Full rest via give_back(true) releases all retained crop digests.
     assert!(!painter.give_back(true, &mut resident));
     assert_eq!(painter.image_stamp_stats().cached_entries, 0);
+}
+
+#[test]
+fn direct_data_mut_auto_bumps_content_gen_and_invalidates_cached_cpu_crop() {
+    let atlas = Atlas::new();
+    let mut images = ImageAtlas::default();
+    let (w, h) = (64u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let mut painter = CpuPainter::new(1);
+
+    let px = Pixels::from_rgba(16, 16, [255u8, 0, 0, 255].repeat(16 * 16));
+    let slot = images.place(&px, [16.0, 16.0]).expect("place 16x16 red");
+    let instances = [image_inst(slot.page, [8.0, 8.0, 16.0, 16.0], slot.rect.map(|v| v as f32))];
+
+    painter
+        .paint(&Scene::new(&instances, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
+        .expect("initial paint");
+    assert_eq!(pixel_bgra(&buf, w, 12, 12), [0, 0, 255, 255]); // BGRA red
+
+    // Direct in-place texel mutation via `data_mut()` must automatically advance `content_gen`.
+    let gen_before = images.pages[slot.page].content_gen();
+    let page_w = images.pages[slot.page].width;
+    let [sx, sy, sw, sh] = slot.rect;
+    {
+        let data = images.pages[slot.page].data_mut();
+        for y in sy..sy + sh {
+            for x in sx..sx + sw {
+                let at = ((y * page_w + x) * 4) as usize;
+                data[at..at + 4].copy_from_slice(&[0, 255, 0, 255]); // RGBA green
+            }
+        }
+    }
+    assert!(images.pages[slot.page].content_gen() > gen_before);
+
+    painter.reset_image_stamp_stats();
+    let p2 = painter
+        .paint(&Scene::new(&instances, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))
+        .expect("repaint after data_mut");
+    assert!(p2.dirty_tiles > 0, "data_mut texel edit must dirty painted tiles");
+    assert_eq!(painter.image_stamp_stats().bytes_hashed, 16 * 16 * 4);
+    assert_eq!(pixel_bgra(&buf, w, 12, 12), [0, 255, 0, 255]); // BGRA green
 }

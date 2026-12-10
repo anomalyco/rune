@@ -163,7 +163,7 @@ impl ImageAtlas {
         match backing {
             Backing::Gpu => {
                 for page in &mut self.pages {
-                    if !page.data.is_empty() {
+                    if !page.data().is_empty() {
                         if page.dirty.is_some() { page.full_upload = true; }
                         page.drop_cpu_data();
                     }
@@ -171,10 +171,9 @@ impl ImageAtlas {
             }
             Backing::Cpu => {
                 for index in 0..self.pages.len() {
-                    if self.pages[index].is_active() && self.pages[index].data.is_empty() {
+                    if self.pages[index].is_active() && self.pages[index].data().is_empty() {
                         let buf = self.read_page_rgba(index);
-                        self.pages[index].data = buf;
-                        self.pages[index].bump_content_gen();
+                        *self.pages[index].data_mut() = buf;
                     }
                 }
             }
@@ -277,7 +276,7 @@ impl ImageAtlas {
             let Some(page) = self.pages.get_mut(slot.page) else { continue };
             let (sx, sy, sw, sh) = (slot.x, slot.y, slot.w, slot.h);
             let slot_rect = [sx, sy, sw, sh];
-            if !page.data.is_empty() {
+            if !page.data().is_empty() {
                 let Some(bytes) = data.slice(0, 0, sw, sh) else { continue };
                 if let Some(rects) = dirty_rects {
                     for r in rects {
@@ -331,7 +330,7 @@ impl ImageAtlas {
     pub fn can_copy_rows_on_grow(&self, index: usize) -> bool {
         self.pages
             .get(index)
-            .is_some_and(|p| p.is_active() && p.data.is_empty() && !p.full_upload && p.resized)
+            .is_some_and(|p| p.is_active() && p.data().is_empty() && !p.full_upload && p.resized)
     }
 
     /// Flags high-`y` live slots on sparse shelf pages (`height >= IMAGE_PAGE_START_ROWS * 2`,
@@ -458,7 +457,7 @@ impl ImageAtlas {
             return;
         }
         let (page_w, page_h) = (page.width, page.height);
-        if !page.data.is_empty() {
+        if !page.data().is_empty() {
             let rows = if force_full || page.full_upload || page.resized {
                 page.dirty = None;
                 Some((0, page_h))
@@ -472,10 +471,10 @@ impl ImageAtlas {
             page.dirty_overflow = false;
             if let Some((y0, y1)) = rows {
                 let row_bytes = page_w as usize * 4;
-                let max_y = (page.data.len() / row_bytes.max(1)) as u32;
+                let max_y = (page.data().len() / row_bytes.max(1)) as u32;
                 let y1 = y1.min(page_h).min(max_y);
                 if y1 > y0 {
-                    upload(0, y0, page_w, y1 - y0, &page.data[(y0 as usize * row_bytes)..(y1 as usize * row_bytes)]);
+                    upload(0, y0, page_w, y1 - y0, &page.data()[(y0 as usize * row_bytes)..(y1 as usize * row_bytes)]);
                 }
             }
             self.sync_gauge();
@@ -527,7 +526,7 @@ impl ImageAtlas {
     pub fn read_page_rgba(&self, index: usize) -> Vec<u8> {
         let Some(page) = self.pages.get(index) else { return Vec::new() };
         if !page.is_active() { return Vec::new(); }
-        if !page.data.is_empty() { return page.data.clone(); }
+        if !page.data().is_empty() { return page.data().to_vec(); }
         let mut out = vec![0u8; page.pixel_bytes()];
         let stride = page.width as usize * 4;
         let blit = |out: &mut [u8], x: u32, y: u32, w: u32, h: u32, bytes: &[u8]| {

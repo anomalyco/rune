@@ -390,8 +390,9 @@ pub struct ImagePage {
     pub width: u32,
     pub height: u32,
     /// Optional CPU-side RGBA8 shadow buffer (empty in GPU-backed mode once uploaded).
-    /// Direct mutations outside `ImageAtlas` methods must call [`Self::bump_content_gen`].
-    pub data: Vec<u8>,
+    /// Private so callers cannot mutate texels without advancing `content_gen`; use
+    /// [`Self::data`] for read-only access or [`Self::data_mut`] for mutable access.
+    data: Vec<u8>,
     /// Rows `[y0, y1)` changed since the last upload.
     pub dirty: Option<(u32, u32)>,
     pub(crate) shelves: Shelves,
@@ -438,7 +439,28 @@ impl ImagePage {
         (pw as usize).saturating_mul(ph as usize).saturating_mul(4)
     }
 
-    /// Whether this page currently holds a live allocation (distinct from `data.is_empty()`, which
+    /// Read-only view of the CPU-side RGBA8 shadow buffer (empty in GPU-backed mode once uploaded).
+    #[inline]
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Mutable access to the CPU-side RGBA8 shadow buffer.
+    /// Automatically advances [`Self::content_gen`] so CPU observers cannot keep stale digests
+    /// after in-place texel edits.
+    #[inline]
+    pub fn data_mut(&mut self) -> &mut Vec<u8> {
+        self.bump_content_gen();
+        &mut self.data
+    }
+
+    /// Allocated capacity in bytes of the CPU-side RGBA8 shadow buffer.
+    #[inline]
+    pub fn data_capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    /// Whether this page currently holds a live allocation (distinct from `data().is_empty()`, which
     /// is also true in GPU-backed mode once the CPU shadow buffer is released).
     pub fn is_active(&self) -> bool {
         self.active
@@ -762,5 +784,16 @@ mod tests {
         page.bump_content_gen();
         assert_eq!(page.content_gen(), 0);
         assert_eq!(page.page_id(), 0);
+    }
+
+    #[test]
+    fn data_mut_auto_bumps_content_gen_and_read_does_not() {
+        let mut page = ImagePage::new(8, 8, true);
+        let gen0 = page.content_gen();
+        assert!(!page.data().is_empty());
+        assert_eq!(page.content_gen(), gen0);
+        page.data_mut()[0] = 42;
+        assert_eq!(page.content_gen(), gen0 + 1);
+        assert_eq!(page.data()[0], 42);
     }
 }

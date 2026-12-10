@@ -114,9 +114,9 @@ fn update_rects_patches_in_place_and_uploads_only_dirty_subrects_gpu_and_cpu() {
     assert_eq!(copied_rows, 15, "CPU atlas copies only dirty sub-rect rows");
     assert_eq!(cpu_atlas.pages[p_cpu.page].dirty, Some((p_cpu.rect[1] + 6, p_cpu.rect[1] + 34)));
     let page = &cpu_atlas.pages[p_cpu.page];
-    assert_eq!(pixel_at(&page.data, page.width, p_cpu.rect[0] + 5, p_cpu.rect[1] + 7), [200, 40, 20, 255]);
-    assert_eq!(pixel_at(&page.data, page.width, p_cpu.rect[0] + 45, p_cpu.rect[1] + 28), [20, 210, 90, 255]);
-    assert_eq!(pixel_at(&page.data, page.width, p_cpu.rect[0], p_cpu.rect[1]), [10, 20, 30, 255]);
+    assert_eq!(pixel_at(page.data(), page.width, p_cpu.rect[0] + 5, p_cpu.rect[1] + 7), [200, 40, 20, 255]);
+    assert_eq!(pixel_at(page.data(), page.width, p_cpu.rect[0] + 45, p_cpu.rect[1] + 28), [20, 210, 90, 255]);
+    assert_eq!(pixel_at(page.data(), page.width, p_cpu.rect[0], p_cpu.rect[1]), [10, 20, 30, 255]);
 }
 
 #[test]

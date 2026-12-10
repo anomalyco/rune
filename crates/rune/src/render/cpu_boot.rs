@@ -190,10 +190,10 @@ impl<'a> Scene<'a> {
             }
         }).collect();
         let images = images.pages.iter().enumerate().map(|(index, p)| {
-            if !p.data.is_empty() {
+            if !p.data().is_empty() {
                 Image {
                     width: p.width,
-                    data: std::borrow::Cow::Borrowed(p.data.as_slice()),
+                    data: std::borrow::Cow::Borrowed(p.data()),
                     page_id: p.page_id(),
                     content_gen: p.content_gen(),
                 }

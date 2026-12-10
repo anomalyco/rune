@@ -31,7 +31,7 @@ fn cpu_pixels<S>(rt: &Runtime<S>) -> Vec<[u8; 4]> {
         .map(|q| {
             let page = &rt.images.pages[q.params[0] as usize];
             let at = ((q.uv[1] as u32 * page.width + q.uv[0] as u32) * 4) as usize;
-            page.data.get(at..at + 4).map_or([0; 4], |p| p.try_into().unwrap())
+            page.data().get(at..at + 4).map_or([0; 4], |p| p.try_into().unwrap())
         })
         .collect()
 }
