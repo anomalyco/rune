@@ -192,6 +192,142 @@ fn runtime_certifies_bit_exact_prefix_and_stops_on_scroll_clip_and_portal() {
     }
 }
 
+/// Cross-platform runtime proof test verifying that an unlifted anchored `.above(...)` overlay
+/// no longer triggers a blanket bailout: `UploadPrefixProof` certifies the bit-identical prefix
+/// up to the first `above.is_some()` node and stops cleanly there, while a lifted `above` node
+/// (mounted before its anchor in tree order) still fails closed to `prefix_len == 0`.
+#[test]
+fn runtime_certifies_prefix_up_to_unlifted_above_node_and_bails_on_lifted_above() {
+    #[derive(Clone, Copy)]
+    enum AbovePlacement {
+        AfterTail,
+        BeforeTail,
+        LiftedBeforeAnchor,
+    }
+    struct AboveScene {
+        placement: AbovePlacement,
+        tail: LiveText,
+    }
+    fn build_above_view(s: &AboveScene, _: &mut Cx<AboveScene>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        let anchor = row()
+            .key("anchor_hdr")
+            .w_full()
+            .h(18.0)
+            .px(4.0)
+            .fill(rgb(0.14, 0.16, 0.22))
+            .child(el().key("anchor_dot").size(8.0, 8.0).fill(rgb(0.2, 0.8, 0.5)));
+        let mut static_list = col().key("static_list").w_full().gap(2.0);
+        for idx in 0..48usize {
+            static_list = static_list.child(
+                row()
+                    .key(format!("sr-{idx}"))
+                    .w_full()
+                    .h(4.0)
+                    .fill(rgb(0.12, 0.14, 0.20))
+                    .child(el().key(format!("sa-{idx}")).size(4.0, 4.0).fill(rgb(0.7, 0.3, 0.4)))
+                    .child(el().key(format!("sb-{idx}")).size(6.0, 4.0).fill(rgb(0.3, 0.6, 0.8))),
+            );
+        }
+        let pop = el()
+            .key("anchored_pop")
+            .size(64.0, 18.0)
+            .fill(rgb(0.95, 0.72, 0.20))
+            .above("anchor_dot", 4.0);
+        let tail_card = row()
+            .key("tail_card")
+            .w_full()
+            .h(22.0)
+            .fill(rgb(0.18, 0.15, 0.24))
+            .child(
+                text("seed")
+                    .key("tail_live")
+                    .size(200.0, 18.0)
+                    .font(font)
+                    .color(Color::WHITE)
+                    .live_text(&s.tail),
+            );
+        let root = col().key("root").w_full().h_full().fill(rgb(0.06, 0.07, 0.10));
+        match s.placement {
+            AbovePlacement::AfterTail => root.child(anchor).child(static_list).child(tail_card).child(pop),
+            AbovePlacement::BeforeTail => root.child(anchor).child(static_list).child(pop).child(tail_card),
+            AbovePlacement::LiftedBeforeAnchor => root.child(pop).child(anchor).child(static_list).child(tail_card),
+        }
+    }
+
+    let dt = 1.0 / 60.0;
+    for copies_mode in [false, true] {
+        // 1. Unlifted `above` after tail: certifies entire static list before dirty tail.
+        let mut rt_after = Runtime::new(
+            AboveScene { placement: AbovePlacement::AfterTail, tail: LiveText::new("v0") },
+            build_above_view,
+            (320.0, 360.0),
+            Env::new(true, 1.0),
+        );
+        rt_after.set_paint_keep_strict(true);
+        rt_after.set_paint_keep_copies(copies_mode);
+        rt_after.frame(0.0);
+        let prev_after = rt_after.instances.clone();
+        rt_after.state.tail.set("v1 streaming with unlifted above after tail");
+        rt_after.frame(dt);
+        let pop_after_idx = rt_after
+            .instances
+            .iter()
+            .position(|inst| (inst.rect[2] - 64.0).abs() < 0.5 && (inst.rect[3] - 18.0).abs() < 0.5)
+            .expect("anchored_pop emitted after tail");
+        let p_after = rt_after.upload_prefix_proof().expect("proof with after-tail above");
+        assert!(
+            p_after.prefix_len >= 2 * BLOCK && p_after.prefix_len < pop_after_idx,
+            "expected large prefix before tail and before above node ({pop_after_idx}), got {}",
+            p_after.prefix_len
+        );
+        assert!(same(&rt_after.instances[..p_after.prefix_len], &prev_after[..p_after.prefix_len]));
+
+        // 2. Unlifted `above` between static list and dirty tail: stops cleanly at the `above` node.
+        let mut rt_before = Runtime::new(
+            AboveScene { placement: AbovePlacement::BeforeTail, tail: LiveText::new("v0") },
+            build_above_view,
+            (320.0, 360.0),
+            Env::new(true, 1.0),
+        );
+        rt_before.set_paint_keep_strict(true);
+        rt_before.set_paint_keep_copies(copies_mode);
+        rt_before.frame(0.0);
+        let prev_before = rt_before.instances.clone();
+        rt_before.state.tail.set("v1 streaming after unlifted above");
+        rt_before.frame(dt);
+        let pop_inst0 = rt_before
+            .instances
+            .iter()
+            .position(|inst| (inst.rect[2] - 64.0).abs() < 0.5 && (inst.rect[3] - 18.0).abs() < 0.5)
+            .expect("anchored_pop emitted before tail");
+        let p_before = rt_before.upload_prefix_proof().expect("proof with before-tail above");
+        assert!(p_before.prefix_len >= 2 * BLOCK);
+        assert!(
+            p_before.prefix_len <= pop_inst0,
+            "certified prefix {} must stop at or before above node's first instance {}",
+            p_before.prefix_len,
+            pop_inst0
+        );
+        assert!(same(&rt_before.instances[..p_before.prefix_len], &prev_before[..p_before.prefix_len]));
+
+        // 3. Lifted `above` (mounted before its anchor): fails closed to `prefix_len == 0`.
+        let mut rt_lifted = Runtime::new(
+            AboveScene { placement: AbovePlacement::LiftedBeforeAnchor, tail: LiveText::new("v0") },
+            build_above_view,
+            (320.0, 360.0),
+            Env::new(true, 1.0),
+        );
+        rt_lifted.set_paint_keep_strict(true);
+        rt_lifted.set_paint_keep_copies(copies_mode);
+        rt_lifted.frame(0.0);
+        rt_lifted.state.tail.set("v1 streaming with lifted above");
+        rt_lifted.frame(dt);
+        let p_lifted = rt_lifted.upload_prefix_proof().expect("lifted frame proof");
+        assert_eq!(p_lifted.prefix_len, 0, "lifted above node must fail closed to prefix_len == 0");
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct ParityRig<'a> {
     gpu: &'a Gpu,

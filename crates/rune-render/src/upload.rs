@@ -35,6 +35,8 @@ pub use state::Uploads;
 
 #[cfg(test)]
 mod prefix_tests;
+#[cfg(test)]
+mod streaming_tests;
 
 /// Largest rectangle gathered into rows for a glyph atlas upload before the whole dirty row band
 /// goes up instead: the scratch stays under a megabyte, and a page-sized update copies no more.
@@ -584,8 +586,7 @@ impl Renderer {
             atlas_rebound,
             atlas_gen_before,
         );
-        let (matched_ui, layers_touched, same_layer_structure, installed_proof) =
-            self.write_instances(&staging, instances, is_ui, &prefix_env);
+        let write_out = self.write_instances(&staging, instances, is_ui, &prefix_env);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
         if self
             .uploads
@@ -623,7 +624,11 @@ impl Renderer {
         self.count = instances.len() as u32;
         self.ground = draw::ground::ground_of(instances.first(), viewport, self.srgb_blend);
         if !self.uploads.batched {
-            self.batch(instances);
+            if let Some((fc, prev_len)) = write_out.batch_resume {
+                self.batch_from(fc, prev_len, instances);
+            } else {
+                self.batch(instances);
+            }
         } else {
             // Same batches: only the effects' copies of their instances can be out of date.
             for (at, effect) in &mut self.effects {
@@ -638,10 +643,10 @@ impl Renderer {
         // scope untouched under matching renderer state, keeps the last frame's layer plan.
         let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
             || (has_layers
-                && !layers_touched
+                && !write_out.layers_touched
                 && self.can_keep_unchanged_layers(instances.len(), viewport, &staging));
         if !layers_kept {
-            let scoped = has_layers && same_layer_structure;
+            let scoped = has_layers && write_out.same_layer_structure;
             self.prepare_layers_inner(
                 device,
                 queue,
@@ -664,12 +669,12 @@ impl Renderer {
         self.prepare_backdrops(device, viewport);
         // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
         self.prepare_backdrop_blur(device, queue, instances, viewport);
-        self.finalize_shadow_prefix_stamp(installed_proof, viewport, mode);
+        self.finalize_shadow_prefix_stamp(write_out.installed_proof, viewport, mode);
         if self.first_frame_submitted.load(Ordering::Acquire) {
             self.warm_effects(device);
         }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
-        matched_ui
+        write_out.matched_ui
     }
 }

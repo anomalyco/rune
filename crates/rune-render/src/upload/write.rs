@@ -6,6 +6,14 @@ use rune_staging::Staging;
 
 use super::*;
 
+pub(super) struct WriteInstancesOutcome {
+    pub(super) matched_ui: bool,
+    pub(super) layers_touched: bool,
+    pub(super) same_layer_structure: bool,
+    pub(super) installed_proof: Option<prefix::UploadPrefixProof>,
+    pub(super) batch_resume: Option<(usize, usize)>,
+}
+
 impl Renderer {
     /// Writes the spans of instances that differ from what the buffer holds, comparing a block
     /// at a time. Spans less than a block apart merge, so a scroll writes one span and a frame
@@ -17,7 +25,7 @@ impl Renderer {
         instances: &[Instance],
         is_ui: bool,
         prefix_env: &prefix::PrefixEnv,
-    ) -> (bool, bool, bool, Option<prefix::UploadPrefixProof>) {
+    ) -> WriteInstancesOutcome {
         let id = (instances.as_ptr() as usize, instances.len());
         let next = self
             .uploads
@@ -56,6 +64,7 @@ impl Renderer {
             }
             self.uploads.patched = true;
             self.uploads.shadow_stamp = None;
+            let prev_len = held.len();
             let prev_promoted_cap = self.uploads.promoted.capacity();
             let diff = write_patched_slots(
                 self.instances.buffer(),
@@ -90,12 +99,20 @@ impl Renderer {
                     self.instances.buffer().size(),
                 );
             }
-            return (
-                true,
-                diff.layers_touched,
-                was_batched && !diff.layer_structure_changed && layer_scopes.is_some(),
-                None,
-            );
+            let batch_resume = (was_batched && diff.rebatch)
+                .then_some(diff.first_changed)
+                .flatten()
+                .filter(|&fc| fc > 0)
+                .map(|fc| (fc, prev_len));
+            return WriteInstancesOutcome {
+                matched_ui: true,
+                layers_touched: diff.layers_touched,
+                same_layer_structure: was_batched
+                    && !diff.layer_structure_changed
+                    && layer_scopes.is_some(),
+                installed_proof: None,
+                batch_resume,
+            };
         }
         let shadow_view = match &self.uploads.baseline {
             Baseline::Shadow {
@@ -126,7 +143,8 @@ impl Renderer {
             self.uploads.baseline.heap_bytes(),
             self.uploads.promoted.capacity(),
         );
-        let mut same_shadow_len = false;
+        let mut shadow_prev_len = None;
+        let mut occ_empty_valid = false;
         let (diff, diff_compared) = match (&mut self.uploads.baseline, keep_ui_shadow) {
             (
                 Baseline::Shadow {
@@ -142,14 +160,17 @@ impl Renderer {
                 {
                     *last_used = rune_core::time::now();
                 }
-                same_shadow_len = instances.len() == held.len();
-                diff_with_shadow_from(
+                let prev_len = held.len();
+                shadow_prev_len = Some(prev_len);
+                occ_empty_valid = self.uploads.occlusion.is_valid_empty_for(prev_len);
+                block_hash::diff_with_shadow_from_occ(
                     self.instances.buffer(),
                     held,
                     &mut self.uploads.promoted,
                     staging,
                     instances,
                     occ_valid,
+                    occ_empty_valid,
                     layer_scopes,
                     skip_prefix,
                 )
@@ -212,6 +233,8 @@ impl Renderer {
         self.uploads.batched &= !diff.rebatch;
         if diff.invalidate_occlusion {
             self.uploads.occlusion.invalidate();
+        } else if occ_empty_valid {
+            self.uploads.occlusion.keep_empty_for(instances.len());
         }
         let now_bytes = (
             self.uploads.baseline.heap_bytes(),
@@ -231,16 +254,25 @@ impl Renderer {
                 self.instances.buffer().size(),
             );
         }
-        let installed = if is_ui { next_prefix } else { None };
-        (
+        let installed_proof = if is_ui { next_prefix } else { None };
+        let same_shadow_len = shadow_prev_len == Some(instances.len());
+        let batch_resume = shadow_prev_len
+            .filter(|_| was_batched && diff.rebatch)
+            .and_then(|prev_len| {
+                diff.first_changed
+                    .filter(|&fc| fc > 0)
+                    .map(|fc| (fc, prev_len))
+            });
+        WriteInstancesOutcome {
             matched_ui,
-            diff.layers_touched,
-            same_shadow_len
+            layers_touched: diff.layers_touched,
+            same_layer_structure: same_shadow_len
                 && was_batched
                 && !diff.layer_structure_changed
                 && layer_scopes.is_some(),
-            installed,
-        )
+            installed_proof,
+            batch_resume,
+        }
     }
 
     /// The last `prepare_ui` frame's instances, shared with `Damage` to avoid a duplicate copy.

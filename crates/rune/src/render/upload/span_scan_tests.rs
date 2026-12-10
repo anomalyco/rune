@@ -131,6 +131,7 @@ fn ref_diff_with_shadow(
         layers_touched: !same_len || layer_scopes.is_none(),
         uploaded_spans: 0,
         uploaded_instances: 0,
+        first_changed: None,
     };
     let scopes = layer_scopes.unwrap_or(&[]);
     held.resize(next.len(), Instance::zeroed());
@@ -193,6 +194,9 @@ fn ref_diff_with_shadow(
             (start + 1..end).find(differs).unwrap_or(start)
         };
         let last = (first..end).rfind(differs).map_or(end, |i| i + 1);
+        if outcome.first_changed.is_none() {
+            outcome.first_changed = Some(first);
+        }
         match &mut open {
             Some(o) if first <= o.end + BLOCK => o.end = last,
             _ => {
@@ -201,6 +205,9 @@ fn ref_diff_with_shadow(
                 }
             }
         }
+    }
+    if !same_len && outcome.first_changed.is_none() {
+        outcome.first_changed = Some(shared);
     }
     if next.len() > shared {
         match &mut open {

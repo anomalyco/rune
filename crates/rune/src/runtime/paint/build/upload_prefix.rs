@@ -213,7 +213,6 @@ impl RuntimeCore {
             || self.paint.is_snapshot()
             || self.paint.fast.last_build_tree_order
             || self.tree.has_raise
-            || self.tree.has_above
             || self.paint.has_lifted_anchors()
             || !self.motion.flying.is_empty()
             || !self.motion.flights().is_empty()
@@ -256,6 +255,9 @@ impl RuntimeCore {
         let mut i = 0usize;
 
         while i < n {
+            if self.tree.has_above && self.tree.nodes[i].above.is_some() {
+                break;
+            }
             let o_raw = k.old[i];
             if o_raw == NONE {
                 break;

@@ -67,6 +67,8 @@ pub struct Occlusion {
     pub scratch_fences: Vec<u32>,
     /// Reusable stack of open `Kind::LayerEnd` indices seen during the reverse scan.
     pub layer_ends: Vec<u32>,
+    /// Instance count this occlusion map was built or validated for.
+    pub built_len: usize,
     pub valid: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     pub rebuilds: u64,
@@ -85,12 +87,59 @@ impl Occlusion {
         self.valid
     }
 
+    /// Returns `true` when the cached occlusion map is valid for `prev_len` and has zero culled
+    /// instances (`occluded_by` empty).
+    #[inline]
+    pub fn is_valid_empty_for(&self, prev_len: usize) -> bool {
+        self.valid
+            && self.culled_count == 0
+            && self.occluded_by.is_empty()
+            && self.built_len == prev_len
+            && prev_len < VISIBLE as usize
+    }
+
+    /// Updates `built_len` after the caller proved that `[0..first_changed)` is unchanged and
+    /// neither `prev[first_changed..]` nor `instances[first_changed..]` breaks empty occlusion.
+    #[inline]
+    pub fn keep_empty_for(&mut self, new_len: usize) {
+        debug_assert!(self.valid && self.culled_count == 0 && self.occluded_by.is_empty());
+        self.built_len = new_len;
+    }
+
+    /// Fast-path for streaming tail changes when `self` is a valid empty occlusion map for
+    /// `prev.len()`: keeps `occluded_by` empty in `O(|tail|)` if no removed, modified, or
+    /// appended instance in `prev[first_changed..]` or `new_instances[first_changed..]` can
+    /// introduce an opaque occluder or alter layer-scope closing. Returns `true` when kept.
+    pub fn try_keep_empty_tail(
+        &mut self,
+        prev: &[Instance],
+        new_instances: &[Instance],
+        first_changed: usize,
+    ) -> bool {
+        if !self.is_valid_empty_for(prev.len())
+            || first_changed > prev.len()
+            || first_changed > new_instances.len()
+        {
+            return false;
+        }
+        if prev[first_changed..].iter().any(tail_breaks_empty_occlusion)
+            || new_instances[first_changed..]
+                .iter()
+                .any(tail_breaks_empty_occlusion)
+        {
+            return false;
+        }
+        self.built_len = new_instances.len();
+        true
+    }
+
     /// Drops the current occlusion map while retaining allocated capacities for reuse.
     #[inline]
     pub fn invalidate(&mut self) {
         self.valid = false;
         self.occluded_by.clear();
         self.culled_count = 0;
+        self.built_len = 0;
     }
 
     /// Releases heap buffers when the renderer rests (`Renderer::give_back(true)`).
@@ -98,6 +147,7 @@ impl Occlusion {
     pub fn give_back(&mut self) {
         self.valid = false;
         self.culled_count = 0;
+        self.built_len = 0;
         self.occluded_by = Vec::new();
         self.surface_fences = Vec::new();
         self.scratch_fences = Vec::new();
@@ -228,6 +278,7 @@ impl Occlusion {
         self.occluded_by.clear();
         self.culled_count = 0;
         self.layer_ends.clear();
+        self.built_len = instances.len();
         #[cfg(any(test, feature = "test-hooks"))]
         {
             self.rebuilds += 1;
@@ -369,6 +420,24 @@ pub fn preserves_occlusion(old: &Instance, new: &Instance) -> bool {
         return false;
     }
     kind != Kind::Rect || occluder_opaque_box_max_area(old) == occluder_opaque_box_max_area(new)
+}
+
+/// Returns `true` when `inst` in a changed/appended/removed tail can break an otherwise empty
+/// occlusion map (either an opaque occluder passing `occluder_opaque_box_max_area` or a
+/// `Kind::Layer` / `Kind::LayerEnd` marker that can shift layer-scope pairing during reverse scan).
+#[inline]
+pub fn tail_breaks_empty_occlusion(inst: &Instance) -> bool {
+    match inst.kind() {
+        Some(Kind::Layer | Kind::LayerEnd) => true,
+        Some(Kind::Rect) => {
+            inst.fill[3] == 1.0
+                && inst.rect[2] > 0.0
+                && inst.rect[3] > 0.0
+                && inst.rect[2] * inst.rect[3] >= MIN_OCCLUDER_AREA
+                && occluder_opaque_box_max_area(inst).is_some()
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy)]

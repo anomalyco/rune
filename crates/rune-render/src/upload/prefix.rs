@@ -556,6 +556,51 @@ impl Renderer {
         self.uploads.strict_prefix_check = strict;
     }
 
+    /// Returns the certified unchanged leading instance count `[0..skip_prefix)` shared between
+    /// [`Self::last_instances`] and `instances` when `proof` matches the renderer's currently
+    /// held UI shadow generation, or `0` otherwise.
+    #[inline]
+    pub fn damage_skip_prefix(
+        &self,
+        proof: Option<UploadPrefixProof>,
+        instances: &[Instance],
+    ) -> usize {
+        let Some(proof) = proof else {
+            return 0;
+        };
+        if proof.prefix_len == 0 || proof.base_stream_gen == 0 {
+            return 0;
+        }
+        let (
+            super::Baseline::Shadow {
+                instances: held,
+                held_paint,
+                ..
+            },
+            Some(stamp),
+        ) = (&self.uploads.baseline, self.uploads.shadow_stamp.as_ref())
+        else {
+            return 0;
+        };
+        if *held_paint != Some(proof.base_paint)
+            || stamp.stream_gen != proof.base_stream_gen
+            || held.len() != proof.base_len
+            || proof.prefix_len > instances.len().min(held.len())
+            || proof.scale_bits != stamp.scale_bits
+            || proof.paint_vp_bits != stamp.paint_vp_bits
+            || proof.text_emit_key != stamp.text_emit_key
+        {
+            return 0;
+        }
+        #[cfg(debug_assertions)]
+        assert_prefix_matches_shadow(instances, held, proof.prefix_len);
+        #[cfg(not(debug_assertions))]
+        if !check_release_boundary_guard(instances, held, proof.prefix_len).0 {
+            return 0;
+        }
+        proof.prefix_len
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_prefix_env(
         &self,
