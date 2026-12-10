@@ -83,55 +83,33 @@ pub(crate) fn step(
     state: &mut FrameRetryState,
     event: FrameRetryEvent,
 ) -> Effects<FrameRetryEffect> {
-    match event {
-        FrameRetryEvent::Reset => {
+    let now = match event {
+        FrameRetryEvent::Sync { now, has_retryable } if has_retryable => now,
+        FrameRetryEvent::Sync { .. } | FrameRetryEvent::Reset => {
             *state = FrameRetryState::Idle;
-            Effects::none()
+            return Effects::none();
         }
-        FrameRetryEvent::Sync {
-            has_retryable: false,
-            ..
-        } => {
-            *state = FrameRetryState::Idle;
-            Effects::none()
-        }
-        FrameRetryEvent::Sync {
-            now,
-            has_retryable: true,
-        } => {
-            if !now.is_finite() || now < 0.0 {
-                return Effects::none();
-            }
-            match *state {
-                FrameRetryState::Idle => {
-                    let due = now + backoff_delay_secs(0);
-                    if !due.is_finite() {
-                        return Effects::none();
-                    }
-                    *state = FrameRetryState::Scheduled { attempt: 1, due };
-                    Effects::one(FrameRetryEffect::WakeAt(due))
-                }
-                FrameRetryState::Scheduled { due, .. } if now < due => {
-                    Effects::one(FrameRetryEffect::WakeAt(due))
-                }
-                FrameRetryState::Scheduled { attempt, .. } => {
-                    if attempt >= MAX_FRAME_RETRY_ATTEMPTS {
-                        *state = FrameRetryState::Exhausted;
-                        return Effects::none();
-                    }
-                    let due = now + backoff_delay_secs(attempt);
-                    if !due.is_finite() {
-                        *state = FrameRetryState::Exhausted;
-                        return Effects::none();
-                    }
-                    *state = FrameRetryState::Scheduled {
-                        attempt: attempt + 1,
-                        due,
-                    };
-                    Effects::one(FrameRetryEffect::WakeAt(due))
-                }
-                FrameRetryState::Exhausted => Effects::none(),
-            }
-        }
+    };
+    if !now.is_finite() || now < 0.0 {
+        return Effects::none();
     }
+    // `None` while idle; the attempt already made while scheduled and past due.
+    let attempt = match *state {
+        FrameRetryState::Idle => None,
+        FrameRetryState::Scheduled { due, .. } if now < due => {
+            return Effects::one(FrameRetryEffect::WakeAt(due));
+        }
+        FrameRetryState::Scheduled { attempt, .. } => Some(attempt),
+        FrameRetryState::Exhausted => return Effects::none(),
+    };
+    let due = now + backoff_delay_secs(attempt.unwrap_or(0));
+    if attempt.is_some_and(|a| a >= MAX_FRAME_RETRY_ATTEMPTS) || !due.is_finite() {
+        if attempt.is_some() {
+            *state = FrameRetryState::Exhausted;
+        }
+        return Effects::none();
+    }
+    let attempt = attempt.map_or(1, |a| a + 1);
+    *state = FrameRetryState::Scheduled { attempt, due };
+    Effects::one(FrameRetryEffect::WakeAt(due))
 }
