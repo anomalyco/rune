@@ -282,6 +282,53 @@ pub fn sample_outer_clip_px(
     }
 }
 
+/// Appends `src` translated by `(dx_px, dy_px)` and clipped to `outer_clip_px`, hoisting the
+/// zero-translation branch outside the per-instance loop (`Instance::translate(±0.0, ±0.0)` is a
+/// bit-exact no-op).
+fn push_transformed_instances(
+    src: &[Instance],
+    dx_px: f32,
+    dy_px: f32,
+    outer_clip_px: [f32; 4],
+    out: &mut Vec<Instance>,
+) {
+    out.reserve(src.len());
+    if dx_px == 0.0 && dy_px == 0.0 {
+        for &raw in src {
+            let mut inst = raw;
+            if !matches!(inst.kind(), Some(Kind::LayerEnd)) {
+                inst.clip = intersect_instance_clip(inst.clip, outer_clip_px);
+            }
+            out.push(inst);
+        }
+    } else {
+        for &raw in src {
+            let mut inst = raw;
+            if !matches!(inst.kind(), Some(Kind::LayerEnd)) {
+                inst.translate(dx_px, dy_px);
+                inst.clip = intersect_instance_clip(inst.clip, outer_clip_px);
+            }
+            out.push(inst);
+        }
+    }
+}
+
+/// Bulk-appends `count` per-instance marks from `src_marks`, zero-padding any missing tail entries.
+fn push_layer_marks(src_marks: Option<&[u32]>, count: usize, marks: &mut Vec<u32>) {
+    marks.reserve(count);
+    let copied = match src_marks {
+        Some(m) => {
+            let n = m.len().min(count);
+            marks.extend_from_slice(&m[..n]);
+            n
+        }
+        None => 0,
+    };
+    if copied < count {
+        marks.resize(marks.len() + (count - copied), 0);
+    }
+}
+
 /// Emits one visible retained layer's translated, clipped GPU instances into `out`.
 ///
 /// Sub-unit group opacity (`CompositingMode::IsolatedGroup`) ALWAYS wraps the unmodified full-alpha
@@ -306,20 +353,12 @@ pub fn append_sampled_layer_instances(
     let (dx_px, dy_px) = sample_translation_px(sample, content, s);
     let start = out.len();
     let src_marks = content.marks.as_deref();
-    let mut out_marks = out_marks;
 
     match sample.compositing {
         CompositingMode::Direct => {
-            for (idx, &raw) in content.instances.iter().enumerate() {
-                let mut inst = raw;
-                if !matches!(inst.kind(), Some(Kind::LayerEnd)) {
-                    inst.translate(dx_px, dy_px);
-                    inst.clip = intersect_instance_clip(inst.clip, outer_clip_px);
-                }
-                out.push(inst);
-                if let Some(marks) = out_marks.as_deref_mut() {
-                    marks.push(src_marks.and_then(|m| m.get(idx).copied()).unwrap_or(0));
-                }
+            push_transformed_instances(&content.instances, dx_px, dy_px, outer_clip_px, out);
+            if let Some(marks) = out_marks {
+                push_layer_marks(src_marks, content.instances.len(), marks);
             }
         }
         CompositingMode::IsolatedGroup { group_opacity } => {
@@ -353,24 +392,15 @@ pub fn append_sampled_layer_instances(
                 },
             );
             let root_mark = src_marks.and_then(|m| m.first().copied()).unwrap_or(0);
+            out.reserve(content.instances.len() + 2);
             out.push(begin);
-            if let Some(marks) = out_marks.as_deref_mut() {
-                marks.push(root_mark);
-            }
-            for (idx, &raw) in content.instances.iter().enumerate() {
-                let mut inst = raw;
-                if !matches!(inst.kind(), Some(Kind::LayerEnd)) {
-                    inst.translate(dx_px, dy_px);
-                    inst.clip = intersect_instance_clip(inst.clip, outer_clip_px);
-                }
-                // Preserve full authored child opacity (`sample.child_opacity_scale() == 1.0`).
-                out.push(inst);
-                if let Some(marks) = out_marks.as_deref_mut() {
-                    marks.push(src_marks.and_then(|m| m.get(idx).copied()).unwrap_or(0));
-                }
-            }
+            // Preserve full authored child opacity (`sample.child_opacity_scale() == 1.0`).
+            push_transformed_instances(&content.instances, dx_px, dy_px, outer_clip_px, out);
             out.push(Instance::end_layer());
             if let Some(marks) = out_marks {
+                marks.reserve(content.instances.len() + 2);
+                marks.push(root_mark);
+                push_layer_marks(src_marks, content.instances.len(), marks);
                 marks.push(root_mark);
             }
         }
