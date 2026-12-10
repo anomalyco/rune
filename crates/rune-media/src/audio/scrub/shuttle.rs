@@ -506,7 +506,12 @@ pub fn step_shuttle(
 ) -> ShuttleEffects {
     let mut effects = ShuttleEffects::empty();
     let total_f = config.total_frames as f64;
-    let cur_pos = state.position_frames().clamp(0.0, total_f);
+    let pos = state.position_frames();
+    let cur_pos = if pos.is_finite() {
+        pos.clamp(0.0, total_f)
+    } else {
+        0.0
+    };
 
     match event {
         ShuttleEvent::PressK => {

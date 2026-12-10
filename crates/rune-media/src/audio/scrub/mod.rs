@@ -21,6 +21,7 @@ mod streamer;
 #[cfg(test)]
 mod tests;
 mod transport;
+mod worker;
 
 pub use ring::StreamingPcmRing;
 pub use shuttle::ShuttleConfig;

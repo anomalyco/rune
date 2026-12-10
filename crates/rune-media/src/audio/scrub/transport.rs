@@ -395,7 +395,7 @@ impl ShuttleTransport {
         let w = self.config.ola_window_len();
         let search = if correlate { self.ola_search } else { 0 };
         let span = w + 2 * search;
-        let total = self.config.total_frames() as i64;
+        let total = i64::try_from(self.config.total_frames()).unwrap_or(i64::MAX);
 
         // For forward grains, grain[0..w] reads source[anchor + lag .. anchor + lag + w].
         // For reverse grains, grain[0..w] reads source[anchor + lag - i] for i in 0..w,
@@ -408,12 +408,12 @@ impl ShuttleTransport {
 
         self.ola_search_buf[..span * ch].fill(0.0);
         let valid_start = buf_start_i64.max(0);
-        let valid_end = (buf_start_i64 + span as i64).min(total);
+        let valid_end = buf_start_i64.saturating_add(span as i64).min(total);
         if valid_end > valid_start {
             let dst_offset = (valid_start - buf_start_i64) as usize;
             let want = (valid_end - valid_start) as usize;
             let dst_slice = &mut self.ola_search_buf[dst_offset * ch..(dst_offset + want) * ch];
-            let read = source.read_window(valid_start as u64, dst_slice)?;
+            let read = source.read_window(valid_start as u64, dst_slice)?.min(want);
             for s in &mut dst_slice[..read * ch] {
                 *s = sanitize_sample(*s);
             }

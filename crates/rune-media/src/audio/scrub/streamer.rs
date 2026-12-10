@@ -1,6 +1,9 @@
 //! Off-UI-thread bounded PCM window prefetch worker ([`PcmWindowStreamer`]) with `wasm32` inline
 //! fallback and [`WakerSlot`] readiness notifications.
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::worker::worker_loop;
+use super::worker::{CURSOR_FRAME_MASK, CursorAtomics, compute_next_plan, execute_plan};
 use super::{PcmWindowSource, ScrubError, StreamingPcmRing};
 use crate::lock::{lock, try_lock};
 use crate::video::WakerSlot;
@@ -18,67 +21,6 @@ const DEFAULT_RING_FRAMES: usize = 24_000;
 const DEFAULT_CHUNK_FRAMES: usize = 2_048;
 /// Default behind-cursor warm margin (~85.3 ms at 48 kHz) so instant direction reversals stay hit.
 const DEFAULT_PREFETCH_BEHIND: usize = 4_096;
-/// Bit flag packing the scrub direction into the high bit of the atomic cursor `u64`.
-const CURSOR_REVERSE_BIT: u64 = 1u64 << 63;
-/// Frame-index mask for the packed atomic cursor `u64`.
-const CURSOR_FRAME_MASK: u64 = CURSOR_REVERSE_BIT - 1;
-/// Short grace wait after completing work so a cursor update that missed `try_lock` right before
-/// parking is still observed promptly while genuinely idle workers park indefinitely.
-#[cfg(not(target_arch = "wasm32"))]
-const WORKER_IDLE_GRACE: Duration = Duration::from_millis(5);
-
-#[inline]
-const fn pack_cursor(frame: u64, reverse: bool) -> u64 {
-    (frame & CURSOR_FRAME_MASK) | if reverse { CURSOR_REVERSE_BIT } else { 0 }
-}
-
-#[inline]
-const fn unpack_cursor(packed: u64) -> (u64, bool) {
-    (packed & CURSOR_FRAME_MASK, (packed & CURSOR_REVERSE_BIT) != 0)
-}
-
-/// Lock-free cursor publication shared between audio-thread `set_cursor` and the prefetch worker.
-struct CursorAtomics {
-    packed: AtomicU64,
-    generation: AtomicU64,
-    #[cfg(not(target_arch = "wasm32"))]
-    wake_pending: AtomicBool,
-}
-
-impl CursorAtomics {
-    fn new() -> Self {
-        Self {
-            packed: AtomicU64::new(0),
-            generation: AtomicU64::new(1),
-            #[cfg(not(target_arch = "wasm32"))]
-            wake_pending: AtomicBool::new(false),
-        }
-    }
-
-    fn update(&self, frame: u64, reverse: bool) -> bool {
-        let packed = pack_cursor(frame, reverse);
-        if self.packed.swap(packed, Ordering::AcqRel) != packed {
-            self.generation.fetch_add(1, Ordering::Release);
-            #[cfg(not(target_arch = "wasm32"))]
-            self.wake_pending.store(true, Ordering::SeqCst);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn sync_into(&self, st: &mut StreamerState) -> bool {
-        let gen_id = self.generation.load(Ordering::Acquire);
-        let (frame, reverse) = unpack_cursor(self.packed.load(Ordering::Acquire));
-        let changed = st.target_frame != frame || st.reverse != reverse || st.generation != gen_id;
-        if changed {
-            st.target_frame = frame;
-            st.reverse = reverse;
-            st.generation = gen_id;
-        }
-        changed
-    }
-}
 
 /// Configuration builder for [`PcmWindowStreamer`].
 #[derive(Clone)]
@@ -149,59 +91,30 @@ impl WindowStreamConfig {
 }
 
 pub(super) struct StreamerState {
-    ring: StreamingPcmRing,
-    target_frame: u64,
-    reverse: bool,
-    generation: u64,
-    last_error: Option<ScrubError>,
-    stop: bool,
+    pub(super) ring: StreamingPcmRing,
+    pub(super) target_frame: u64,
+    pub(super) reverse: bool,
+    pub(super) generation: u64,
+    pub(super) last_error: Option<ScrubError>,
+    pub(super) stop: bool,
 }
 
-#[derive(Clone, Copy)]
-enum FetchPlan {
-    Reset {
-        start: u64,
-        len: usize,
-        generation: u64,
-    },
-    AppendBack {
-        start: u64,
-        len: usize,
-        generation: u64,
-    },
-    PrependFront {
-        start: u64,
-        len: usize,
-        generation: u64,
-    },
-}
-
-impl FetchPlan {
-    const fn generation(self) -> u64 {
-        match self {
-            Self::Reset { generation, .. }
-            | Self::AppendBack { generation, .. }
-            | Self::PrependFront { generation, .. } => generation,
-        }
-    }
-}
-
-struct StreamerCore {
-    source: Arc<dyn PcmWindowSource>,
-    sample_rate: u32,
-    channels: u16,
-    total_frames: u64,
-    capacity_frames: usize,
-    chunk_frames: usize,
-    prefetch_behind: usize,
-    state: Mutex<StreamerState>,
-    cursor: CursorAtomics,
-    waker: WakerSlot,
-    windows_loaded: AtomicU64,
-    wake_generation: AtomicU64,
-    stopped: AtomicBool,
+pub(super) struct StreamerCore {
+    pub(super) source: Arc<dyn PcmWindowSource>,
+    pub(super) sample_rate: u32,
+    pub(super) channels: u16,
+    pub(super) total_frames: u64,
+    pub(super) capacity_frames: usize,
+    pub(super) chunk_frames: usize,
+    pub(super) prefetch_behind: usize,
+    pub(super) state: Mutex<StreamerState>,
+    pub(super) cursor: CursorAtomics,
+    pub(super) waker: WakerSlot,
+    pub(super) windows_loaded: AtomicU64,
+    pub(super) wake_generation: AtomicU64,
+    pub(super) stopped: AtomicBool,
     #[cfg(not(target_arch = "wasm32"))]
-    condvar: Condvar,
+    pub(super) condvar: Condvar,
 }
 
 struct StreamerShared {
@@ -551,12 +464,7 @@ impl PcmWindowStreamer {
         let Some(plan) = plan else {
             return Ok(false);
         };
-        let len = match plan {
-            FetchPlan::Reset { len, .. }
-            | FetchPlan::AppendBack { len, .. }
-            | FetchPlan::PrependFront { len, .. } => len,
-        };
-        let mut scratch = vec![0.0f32; len * usize::from(core.channels)];
+        let mut scratch = vec![0.0f32; plan.frame_len() * usize::from(core.channels)];
         execute_plan(core, plan, &mut scratch)
     }
 }
@@ -587,253 +495,5 @@ impl PcmWindowSource for PcmWindowStreamer {
             return Ok(0);
         }
         Ok(self.read_range(start_frame, dst))
-    }
-}
-
-fn desired_window(
-    target_frame: u64,
-    reverse: bool,
-    total_frames: u64,
-    capacity_frames: usize,
-    prefetch_behind: usize,
-) -> Range<u64> {
-    if total_frames == 0 {
-        return 0..0;
-    }
-    let cap = (capacity_frames as u64).min(total_frames);
-    let behind = (prefetch_behind as u64).min(cap.saturating_sub(1));
-    if !reverse {
-        let mut start = target_frame.saturating_sub(behind);
-        let end = start.saturating_add(cap).min(total_frames);
-        start = end.saturating_sub(cap);
-        start..end
-    } else {
-        let mut end = target_frame.saturating_add(behind).min(total_frames);
-        let start = end.saturating_sub(cap);
-        end = start.saturating_add(cap).min(total_frames);
-        start..end
-    }
-}
-
-fn compute_next_plan(
-    st: &StreamerState,
-    total_frames: u64,
-    capacity_frames: usize,
-    chunk_frames: usize,
-    prefetch_behind: usize,
-) -> Option<FetchPlan> {
-    if st.stop || total_frames == 0 {
-        return None;
-    }
-    let want = desired_window(
-        st.target_frame,
-        st.reverse,
-        total_frames,
-        capacity_frames,
-        prefetch_behind,
-    );
-    if want.start >= want.end {
-        return None;
-    }
-    let cur = st.ring.buffered_range();
-    let chunk = chunk_frames as u64;
-
-    if st.ring.is_empty() || cur.end <= want.start || cur.start >= want.end {
-        let start = if !st.reverse {
-            st.target_frame.clamp(want.start, want.end.saturating_sub(1))
-        } else {
-            let anchor = st.target_frame.clamp(want.start, want.end);
-            anchor.saturating_sub(chunk).max(want.start)
-        };
-        let len = (want.end - start).min(chunk) as usize;
-        return (len > 0).then_some(FetchPlan::Reset {
-            start,
-            len,
-            generation: st.generation,
-        });
-    }
-
-    if !st.reverse {
-        if cur.end < want.end {
-            let len = (want.end - cur.end).min(chunk) as usize;
-            return (len > 0).then_some(FetchPlan::AppendBack {
-                start: cur.end,
-                len,
-                generation: st.generation,
-            });
-        }
-        if cur.start > want.start {
-            let start = cur.start.saturating_sub(chunk).max(want.start);
-            let len = (cur.start - start) as usize;
-            return (len > 0).then_some(FetchPlan::PrependFront {
-                start,
-                len,
-                generation: st.generation,
-            });
-        }
-    } else {
-        if cur.start > want.start {
-            let start = cur.start.saturating_sub(chunk).max(want.start);
-            let len = (cur.start - start) as usize;
-            return (len > 0).then_some(FetchPlan::PrependFront {
-                start,
-                len,
-                generation: st.generation,
-            });
-        }
-        if cur.end < want.end {
-            let len = (want.end - cur.end).min(chunk) as usize;
-            return (len > 0).then_some(FetchPlan::AppendBack {
-                start: cur.end,
-                len,
-                generation: st.generation,
-            });
-        }
-    }
-
-    None
-}
-
-fn execute_plan(
-    core: &StreamerCore,
-    plan: FetchPlan,
-    scratch: &mut [f32],
-) -> Result<bool, ScrubError> {
-    let channels = usize::from(core.channels);
-    let generation = plan.generation();
-    let (start, len) = match plan {
-        FetchPlan::Reset { start, len, .. }
-        | FetchPlan::AppendBack { start, len, .. }
-        | FetchPlan::PrependFront { start, len, .. } => (start, len),
-    };
-    let sample_cap = len * channels;
-    let read_frames = match core.source.read_window(start, &mut scratch[..sample_cap]) {
-        Ok(n) => n.min(len),
-        Err(err) => {
-            lock(&core.state).last_error = Some(err.clone());
-            #[cfg(not(target_arch = "wasm32"))]
-            core.condvar.notify_all();
-            let g = core.wake_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-            core.waker.tell(g);
-            return Err(err);
-        }
-    };
-    if read_frames == 0 {
-        if len > 0 {
-            let err = ScrubError::Source(format!(
-                "PCM window source returned 0 frames at offset {start} (requested {len})"
-            ));
-            lock(&core.state).last_error = Some(err.clone());
-            #[cfg(not(target_arch = "wasm32"))]
-            core.condvar.notify_all();
-            return Err(err);
-        }
-        return Ok(false);
-    }
-
-    let samples = &scratch[..read_frames * channels];
-    let committed = {
-        let mut st = lock(&core.state);
-        core.cursor.sync_into(&mut st);
-        if st.stop || st.generation != generation {
-            false
-        } else {
-            st.last_error = None;
-            match plan {
-                FetchPlan::Reset { .. } => {
-                    st.ring.clear_at(start);
-                    st.ring.push_back_rolling(samples).is_ok()
-                }
-                FetchPlan::AppendBack { .. } => {
-                    if st.ring.buffered_range().end == start {
-                        st.ring.push_back_rolling(samples).is_ok()
-                    } else {
-                        false
-                    }
-                }
-                FetchPlan::PrependFront { .. } => {
-                    if st.ring.buffered_range().start == start.saturating_add(read_frames as u64) {
-                        st.ring.push_front_rolling(samples).is_ok()
-                    } else {
-                        false
-                    }
-                }
-            }
-        }
-    };
-
-    if committed {
-        core.windows_loaded.fetch_add(1, Ordering::Release);
-        #[cfg(not(target_arch = "wasm32"))]
-        core.condvar.notify_all();
-        let g = core.wake_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-        core.waker.tell(g);
-    }
-    Ok(committed)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn worker_loop(core: Arc<StreamerCore>) {
-    let channels = usize::from(core.channels);
-    let mut scratch = vec![0.0f32; core.chunk_frames * channels].into_boxed_slice();
-    let mut had_work = false;
-    loop {
-        if core.stopped.load(Ordering::Acquire) {
-            break;
-        }
-        let plan = {
-            let mut st = lock(&core.state);
-            loop {
-                if st.stop || core.stopped.load(Ordering::Acquire) {
-                    return;
-                }
-                core.cursor.sync_into(&mut st);
-                core.cursor.wake_pending.store(false, Ordering::Release);
-                if let Some(plan) = compute_next_plan(
-                    &st,
-                    core.total_frames,
-                    core.capacity_frames,
-                    core.chunk_frames,
-                    core.prefetch_behind,
-                ) {
-                    break plan;
-                }
-                if st.generation != core.cursor.generation.load(Ordering::Acquire)
-                    || core.cursor.wake_pending.load(Ordering::SeqCst)
-                {
-                    continue;
-                }
-                if had_work {
-                    had_work = false;
-                    let (guard, _) = core
-                        .condvar
-                        .wait_timeout(st, WORKER_IDLE_GRACE)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    st = guard;
-                } else {
-                    st = core
-                        .condvar
-                        .wait(st)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                }
-            }
-        };
-        had_work = true;
-
-        let plan_gen = plan.generation();
-        if execute_plan(&core, plan, &mut scratch).is_err() {
-            // Wait for cursor change or stop before retrying after a source error.
-            let mut st = lock(&core.state);
-            core.cursor.sync_into(&mut st);
-            if st.stop || core.stopped.load(Ordering::Acquire) {
-                return;
-            }
-            if st.generation == plan_gen && !core.cursor.wake_pending.load(Ordering::SeqCst) {
-                let _guard = core
-                    .condvar
-                    .wait(st)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-        }
     }
 }
