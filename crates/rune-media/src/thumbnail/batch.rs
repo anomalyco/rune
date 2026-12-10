@@ -167,7 +167,20 @@ impl BatchState {
         }
     }
 
-    pub(super) fn fail_all_unsettled(&self, error: &ThumbnailStripError) {
+    pub(super) fn fail_if_queued(&self, error: &ThumbnailStripError) -> bool {
+        if self
+            .phase
+            .compare_exchange(PHASE_QUEUED, PHASE_RUNNING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.fail_all_unsettled(error);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn fail_all_unsettled(&self, error: &ThumbnailStripError) {
         let indices: Vec<usize> = (0..self.timestamps.len()).collect();
         self.fail_slots(&indices, error);
         self.finish_done();
@@ -428,16 +441,12 @@ impl BatchState {
             }
             ThumbnailQuality::KeyframePreview => {
                 if sample.requested_pts == seek_pts {
+                    let key = ThumbnailCacheKey::preview(self.asset_id, seek_pts, self.size_spec);
+                    drop(pool.cache.insert(key, sample.clone()));
                     for &target_pts in gop_targets {
-                        let mut preview_sample = sample.clone();
-                        preview_sample.requested_pts = target_pts;
-                        let key = ThumbnailCacheKey::preview(
-                            self.asset_id,
-                            target_pts,
-                            self.size_spec,
-                        );
-                        drop(pool.cache.insert(key, preview_sample.clone()));
                         if let Some(slots) = target_slots.get(&target_pts) {
+                            let mut preview_sample = sample.clone();
+                            preview_sample.requested_pts = target_pts;
                             drop(self.apply_preview(slots, &preview_sample));
                         }
                     }

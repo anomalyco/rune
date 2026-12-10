@@ -13,7 +13,7 @@ use crate::video::WakerSlot;
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
@@ -83,6 +83,7 @@ pub(super) struct PoolInner {
     queue: Mutex<QueueState>,
     scopes: Mutex<HashMap<StripScopeId, Arc<AtomicU64>>>,
     idle_decoders: Mutex<Vec<IdleDecoder>>,
+    shutdown: AtomicBool,
     global_generation: Arc<AtomicU64>,
     total_batches_submitted: AtomicU64,
     pub(super) total_batches_completed: AtomicU64,
@@ -101,7 +102,13 @@ impl PoolInner {
         &self,
         asset_id: ThumbnailAssetId,
     ) -> Option<Box<dyn GopDecoderSession>> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return None;
+        }
         let mut idle = lock(&self.idle_decoders);
+        if self.shutdown.load(Ordering::SeqCst) {
+            return None;
+        }
         let pos = idle.iter().rposition(|entry| entry.asset_id == asset_id)?;
         Some(idle.remove(pos).session)
     }
@@ -112,17 +119,44 @@ impl PoolInner {
         session: Box<dyn GopDecoderSession>,
     ) {
         let max_idle = self.config.max_idle_decoders;
-        let is_shutdown = lock(&self.queue).shutdown;
-        if max_idle == 0 || is_shutdown {
+        if max_idle == 0 || self.shutdown.load(Ordering::SeqCst) {
             drop(session);
             return;
         }
-        let evicted = {
+        let dropped_session = {
             let mut idle = lock(&self.idle_decoders);
-            idle.push(IdleDecoder { asset_id, session });
-            if idle.len() > max_idle { Some(idle.remove(0).session) } else { None }
+            if self.shutdown.load(Ordering::SeqCst) {
+                Some(session)
+            } else {
+                idle.push(IdleDecoder { asset_id, session });
+                if idle.len() > max_idle { Some(idle.remove(0).session) } else { None }
+            }
         };
-        drop(evicted);
+        drop(dropped_session);
+    }
+
+    fn clear_idle_decoders(&self) -> usize {
+        let drained: Vec<IdleDecoder> = {
+            let mut idle = lock(&self.idle_decoders);
+            std::mem::take(&mut *idle)
+        };
+        let count = drained.len();
+        drop(drained);
+        count
+    }
+
+    fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let drained_batches: Vec<Arc<BatchState>> = {
+            let mut q = lock(&self.queue);
+            q.shutdown = true;
+            std::mem::take(&mut q.heap).into_iter().map(|item| item.batch).collect()
+        };
+        drop(self.global_generation.fetch_add(1, Ordering::AcqRel));
+        for batch in drained_batches {
+            batch.cancel_if_queued();
+        }
+        drop(self.clear_idle_decoders());
     }
 
     fn prune_cancelled_queued(&self) {
@@ -148,25 +182,40 @@ impl PoolInner {
     }
 }
 
+struct PoolOwner {
+    inner: Arc<PoolInner>,
+}
+
+impl Drop for PoolOwner {
+    fn drop(&mut self) {
+        self.inner.shutdown();
+    }
+}
+
 /// Shared, pooled GOP-batched video thumbnail strip decoder (`samples_at_timestamps`).
 ///
 /// Cloning is O(1) (`Arc` handle) so take grids, filmstrips, and timeline clips share one bounded
-/// LRU cache, worker pool, and idle decoder pool.
+/// LRU cache, worker pool, and idle decoder pool. Dropping the last pool handle invokes
+/// [`Self::shutdown`], cancelling queued and in-flight work and releasing parked idle decoders.
 #[derive(Clone)]
 pub struct ThumbnailStripPool {
-    inner: Arc<PoolInner>,
+    owner: Arc<PoolOwner>,
 }
 
 impl fmt::Debug for ThumbnailStripPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ThumbnailStripPool")
-            .field("config", &self.inner.config)
+            .field("config", &self.inner().config)
             .field("stats", &self.stats())
             .finish()
     }
 }
 
 impl ThumbnailStripPool {
+    fn inner(&self) -> &Arc<PoolInner> {
+        &self.owner.inner
+    }
+
     /// Creates a new [`ThumbnailStripPool`] with its own [`ThumbnailStripCache`] enforcing
     /// `config.cache_budget`.
     #[must_use]
@@ -189,6 +238,7 @@ impl ThumbnailStripPool {
             queue: Mutex::new(QueueState::new()),
             scopes: Mutex::new(HashMap::new()),
             idle_decoders: Mutex::new(Vec::new()),
+            shutdown: AtomicBool::new(false),
             global_generation: Arc::new(AtomicU64::new(0)),
             total_batches_submitted: AtomicU64::new(0),
             total_batches_completed: AtomicU64::new(0),
@@ -196,47 +246,47 @@ impl ThumbnailStripPool {
             total_gop_batches_executed: AtomicU64::new(0),
             total_seeks_saved: AtomicU64::new(0),
         });
-        Self { inner }
+        Self { owner: Arc::new(PoolOwner { inner }) }
     }
 
     /// Returns the shared [`ThumbnailStripCache`].
     #[must_use]
     pub fn cache(&self) -> &ThumbnailStripCache {
-        &self.inner.cache
+        &self.inner().cache
     }
 
     /// Returns the pool's [`ThumbnailPoolConfig`].
     #[must_use]
     pub fn config(&self) -> ThumbnailPoolConfig {
-        self.inner.config
+        self.inner().config
     }
 
     /// Returns the current global cancellation generation.
     #[must_use]
     pub fn global_generation(&self) -> u64 {
-        self.inner.global_generation.load(Ordering::Acquire)
+        self.inner().global_generation.load(Ordering::Acquire)
     }
 
     /// Returns the current cancellation generation for `scope`.
     #[must_use]
     pub fn scope_generation(&self, scope: StripScopeId) -> u64 {
-        self.inner.scope_atomic(scope).load(Ordering::Acquire)
+        self.inner().scope_atomic(scope).load(Ordering::Acquire)
     }
 
     /// Advances `scope`'s generation, immediately cancelling all queued and in-flight batches from
     /// earlier generations in `scope` (for example during timeline scroll or zoom).
     pub fn advance_scope(&self, scope: StripScopeId) -> u64 {
-        let atomic = self.inner.scope_atomic(scope);
+        let atomic = self.inner().scope_atomic(scope);
         let next = atomic.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        self.inner.prune_cancelled_queued();
+        self.inner().prune_cancelled_queued();
         next
     }
 
     /// Advances the pool's global generation, immediately cancelling every queued and in-flight
     /// batch from earlier generations across all scopes and takes (for example on shot change).
     pub fn advance_global_generation(&self) -> u64 {
-        let next = self.inner.global_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        self.inner.prune_cancelled_queued();
+        let next = self.inner().global_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.inner().prune_cancelled_queued();
         next
     }
 
@@ -263,7 +313,7 @@ impl ThumbnailStripPool {
     /// number of cached thumbnails evicted.
     pub fn evict_asset(&self, asset_id: ThumbnailAssetId) -> usize {
         let evicted_decoders: Vec<Box<dyn GopDecoderSession>> = {
-            let mut idle = lock(&self.inner.idle_decoders);
+            let mut idle = lock(&self.inner().idle_decoders);
             let mut removed = Vec::new();
             let mut idx = 0usize;
             while idx < idle.len() {
@@ -276,71 +326,55 @@ impl ThumbnailStripPool {
             removed
         };
         drop(evicted_decoders);
-        self.inner.cache.evict_asset(asset_id)
+        self.inner().cache.evict_asset(asset_id)
     }
 
     /// Drops all warm idle decoder sessions parked in the pool. Returns the count dropped.
     pub fn clear_idle_decoders(&self) -> usize {
-        let drained: Vec<IdleDecoder> = {
-            let mut idle = lock(&self.inner.idle_decoders);
-            std::mem::take(&mut *idle)
-        };
-        let count = drained.len();
-        drop(drained);
-        count
+        self.inner().clear_idle_decoders()
     }
 
     /// Shuts down the pool, cancelling every queued and in-flight batch and releasing all idle
     /// decoder sessions. Subsequent requests fail immediately with
     /// [`ThumbnailStripError::PoolShutdown`].
     pub fn shutdown(&self) {
-        let drained_batches: Vec<Arc<BatchState>> = {
-            let mut q = lock(&self.inner.queue);
-            q.shutdown = true;
-            std::mem::take(&mut q.heap).into_iter().map(|item| item.batch).collect()
-        };
-        drop(self.inner.global_generation.fetch_add(1, Ordering::AcqRel));
-        for batch in drained_batches {
-            batch.cancel_if_queued();
-        }
-        drop(self.clear_idle_decoders());
+        self.inner().shutdown();
     }
 
     /// Returns a point-in-time operational telemetry snapshot for the pool and its shared cache.
     #[must_use]
     pub fn stats(&self) -> ThumbnailPoolStats {
+        let inner = self.inner();
         let (active_workers, queued_batches) = {
-            let q = lock(&self.inner.queue);
+            let q = lock(&inner.queue);
             (q.active_workers, q.heap.len())
         };
-        let idle_decoders = lock(&self.inner.idle_decoders).len();
+        let idle_decoders = lock(&inner.idle_decoders).len();
         ThumbnailPoolStats {
             active_workers,
             queued_batches,
             idle_decoders,
-            global_generation: self.inner.global_generation.load(Ordering::Acquire),
-            total_batches_submitted: self.inner.total_batches_submitted.load(Ordering::Acquire),
-            total_batches_completed: self.inner.total_batches_completed.load(Ordering::Acquire),
-            total_batches_cancelled: self.inner.total_batches_cancelled.load(Ordering::Acquire),
-            total_gop_batches_executed: self
-                .inner
-                .total_gop_batches_executed
-                .load(Ordering::Acquire),
-            total_seeks_saved: self.inner.total_seeks_saved.load(Ordering::Acquire),
-            cache: self.inner.cache.stats(),
+            global_generation: inner.global_generation.load(Ordering::Acquire),
+            total_batches_submitted: inner.total_batches_submitted.load(Ordering::Acquire),
+            total_batches_completed: inner.total_batches_completed.load(Ordering::Acquire),
+            total_batches_cancelled: inner.total_batches_cancelled.load(Ordering::Acquire),
+            total_gop_batches_executed: inner.total_gop_batches_executed.load(Ordering::Acquire),
+            total_seeks_saved: inner.total_seeks_saved.load(Ordering::Acquire),
+            cache: inner.cache.stats(),
         }
     }
 
     fn submit(&self, request: ThumbnailStripRequest, synchronous: bool) -> ThumbnailStripHandle {
-        self.inner.total_batches_submitted.fetch_add(1, Ordering::AcqRel);
+        let inner = self.inner();
+        inner.total_batches_submitted.fetch_add(1, Ordering::AcqRel);
 
-        let expected_global_gen = self.inner.global_generation.load(Ordering::Acquire);
+        let expected_global_gen = inner.global_generation.load(Ordering::Acquire);
         let (scope_gen, generation) = match request.scope {
             Some(scope_id) => {
-                let atomic = self.inner.scope_atomic(scope_id);
+                let atomic = inner.scope_atomic(scope_id);
                 let expected = if request.replace_scope {
                     let next = atomic.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-                    self.inner.prune_cancelled_queued();
+                    inner.prune_cancelled_queued();
                     next
                 } else {
                     atomic.load(Ordering::Acquire)
@@ -351,14 +385,14 @@ impl ThumbnailStripPool {
         };
 
         let cancel = StripCancelToken::new(
-            Arc::clone(&self.inner.global_generation),
+            Arc::clone(&inner.global_generation),
             expected_global_gen,
             scope_gen,
         );
 
-        let progressive = request.progressive.unwrap_or(self.inner.config.progressive_keyframes);
+        let progressive = request.progressive.unwrap_or(inner.config.progressive_keyframes);
         let total_slots = request.timestamps.len();
-        let is_shutdown = lock(&self.inner.queue).shutdown;
+        let is_shutdown = inner.shutdown.load(Ordering::SeqCst);
         let initial_error = if is_shutdown {
             Some(ThumbnailStripError::PoolShutdown)
         } else {
@@ -389,7 +423,7 @@ impl ThumbnailStripPool {
                     completed += 1;
                     continue;
                 }
-                match self.inner.cache.get_best(
+                match inner.cache.get_best(
                     request.asset_id,
                     pts,
                     request.size_spec,
@@ -448,7 +482,7 @@ impl ThumbnailStripPool {
             stats: Mutex::new(batch_stats),
             on_sample: request.on_sample,
             waker: WakerSlot::default(),
-            pool_cancelled_counter: Arc::clone(&self.inner.total_batches_cancelled),
+            pool_cancelled_counter: Arc::clone(&inner.total_batches_cancelled),
             #[cfg(not(target_arch = "wasm32"))]
             done_lock: Mutex::new(!needs_decode),
             #[cfg(not(target_arch = "wasm32"))]
@@ -464,23 +498,27 @@ impl ThumbnailStripPool {
         }
 
         if !needs_decode {
-            self.inner.total_batches_completed.fetch_add(1, Ordering::AcqRel);
+            inner.total_batches_completed.fetch_add(1, Ordering::AcqRel);
             state.finish_done();
         } else if synchronous {
-            state.run(&self.inner);
+            state.run(inner);
         } else {
-            match enqueue_batch(&self.inner, Arc::clone(&state), request.priority) {
+            match enqueue_batch(inner, Arc::clone(&state), request.priority) {
                 EnqueueOutcome::Enqueued => {}
                 EnqueueOutcome::AlreadyCancelled => state.cancel_if_queued(),
                 EnqueueOutcome::Shutdown => {
-                    self.inner.total_batches_completed.fetch_add(1, Ordering::AcqRel);
-                    state.fail_all_unsettled(&ThumbnailStripError::PoolShutdown);
+                    if state.fail_if_queued(&ThumbnailStripError::PoolShutdown) {
+                        inner.total_batches_completed.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
                 EnqueueOutcome::SpawnFailed => {
-                    self.inner.total_batches_completed.fetch_add(1, Ordering::AcqRel);
-                    state.fail_all_unsettled(&ThumbnailStripError::DecodeFailed(
+                    if state.cancel.is_cancelled() {
+                        state.cancel_if_queued();
+                    } else if state.fail_if_queued(&ThumbnailStripError::DecodeFailed(
                         "couldn't start a thumbnail strip worker".to_string(),
-                    ));
+                    )) {
+                        inner.total_batches_completed.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
             }
         }
@@ -500,10 +538,11 @@ fn enqueue_batch(pool: &Arc<PoolInner>, batch: Arc<BatchState>, priority: u32) -
     if batch.cancel.is_cancelled() {
         return EnqueueOutcome::AlreadyCancelled;
     }
+    let submitted = Arc::clone(&batch);
     let mut pruned = Vec::new();
     let should_spawn = {
         let mut q = lock(&pool.queue);
-        if q.shutdown {
+        if q.shutdown || pool.shutdown.load(Ordering::SeqCst) {
             return EnqueueOutcome::Shutdown;
         }
         q.prune_cancelled(&mut pruned);
@@ -531,13 +570,38 @@ fn enqueue_batch(pool: &Arc<PoolInner>, batch: Arc<BatchState>, priority: u32) -
         return EnqueueOutcome::Enqueued;
     }
 
-    let mut q = lock(&pool.queue);
-    q.active_workers = q.active_workers.saturating_sub(1);
-    if q.active_workers > 0 {
-        return EnqueueOutcome::Enqueued;
+    settle_after_spawn_failure(pool, &submitted)
+}
+
+fn settle_after_spawn_failure(pool: &PoolInner, submitted: &Arc<BatchState>) -> EnqueueOutcome {
+    let drained: Vec<Arc<BatchState>> = {
+        let mut q = lock(&pool.queue);
+        q.active_workers = q.active_workers.saturating_sub(1);
+        if q.active_workers > 0 {
+            return EnqueueOutcome::Enqueued;
+        }
+        std::mem::take(&mut q.heap).into_iter().map(|item| item.batch).collect()
+    };
+    let spawn_err = ThumbnailStripError::DecodeFailed(
+        "couldn't start a thumbnail strip worker".to_string(),
+    );
+    let mut submitted_in_drained = false;
+    for queued in drained {
+        if Arc::ptr_eq(&queued, submitted) {
+            submitted_in_drained = true;
+            continue;
+        }
+        if queued.cancel.is_cancelled() {
+            queued.cancel_if_queued();
+        } else if queued.fail_if_queued(&spawn_err) {
+            pool.total_batches_completed.fetch_add(1, Ordering::AcqRel);
+        }
     }
-    drop(q.heap.pop());
-    EnqueueOutcome::SpawnFailed
+    if submitted_in_drained {
+        EnqueueOutcome::SpawnFailed
+    } else {
+        EnqueueOutcome::Enqueued
+    }
 }
 
 fn worker_loop(pool: Arc<PoolInner>) {
@@ -574,10 +638,15 @@ fn worker_loop(pool: Arc<PoolInner>) {
                             Vec::new()
                         }
                     };
+                    let restart_err = ThumbnailStripError::DecodeFailed(
+                        "couldn't restart thumbnail strip worker".to_string(),
+                    );
                     for batch in drained {
-                        batch.fail_all_unsettled(&ThumbnailStripError::DecodeFailed(
-                            "couldn't restart thumbnail strip worker".to_string(),
-                        ));
+                        if batch.cancel.is_cancelled() {
+                            batch.cancel_if_queued();
+                        } else if batch.fail_if_queued(&restart_err) {
+                            self.pool.total_batches_completed.fetch_add(1, Ordering::AcqRel);
+                        }
                     }
                 }
             }

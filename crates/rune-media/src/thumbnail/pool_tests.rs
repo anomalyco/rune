@@ -2,10 +2,10 @@ use super::*;
 use crate::clock::{FrameRate, RationalTime};
 use crate::frame::{CropRect, DisplayGeometry, FrameMemory, Rotation, VideoFrame};
 use crate::native_surface::{ByteFrame, ColorInfo, Format};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Condvar, mpsc};
+use std::sync::{Barrier, Condvar, mpsc};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
@@ -72,10 +72,19 @@ struct MockGopSession {
     geometry: DisplayGeometry,
     metrics: MockMetrics,
     frame_release_counter: Option<Arc<AtomicUsize>>,
+    session_drop_counter: Option<Arc<AtomicUsize>>,
     #[cfg(not(target_arch = "wasm32"))]
     gate_first_gop: Option<DecodeGate>,
     #[cfg(not(target_arch = "wasm32"))]
     gated_once: bool,
+}
+
+impl Drop for MockGopSession {
+    fn drop(&mut self) {
+        if let Some(ref counter) = self.session_drop_counter {
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
+    }
 }
 
 impl MockGopSession {
@@ -207,6 +216,7 @@ fn build_mock_pool(
                 geometry,
                 metrics: factory_metrics.clone(),
                 frame_release_counter: release_counter.clone(),
+                session_drop_counter: None,
                 #[cfg(not(target_arch = "wasm32"))]
                 gate_first_gop: None,
                 #[cfg(not(target_arch = "wasm32"))]
@@ -448,6 +458,7 @@ fn timeline_zoom_replace_scope_cancels_stale_batch_mid_gop() {
                 geometry,
                 metrics: factory_metrics.clone(),
                 frame_release_counter: None,
+                session_drop_counter: None,
                 gate_first_gop: first_gate,
                 gated_once: false,
             }))
@@ -531,6 +542,7 @@ fn shot_change_global_generation_and_shutdown_cancel_cleanly_with_bounded_memory
                 geometry,
                 metrics: factory_metrics.clone(),
                 frame_release_counter: Some(Arc::clone(&factory_released)),
+                session_drop_counter: None,
                 gate_first_gop: maybe_gate,
                 gated_once: false,
             }))
@@ -599,6 +611,7 @@ fn panicking_decoder_and_callback_settle_batch_without_leaking_workers() {
                 geometry: DisplayGeometry::from_coded([320, 180]).unwrap(),
                 metrics: MockMetrics::new(),
                 frame_release_counter: None,
+                session_drop_counter: None,
                 gate_first_gop: None,
                 gated_once: false,
             }))
@@ -630,4 +643,259 @@ fn panicking_decoder_and_callback_settle_batch_without_leaking_workers() {
     healthy.wait();
     assert!(healthy.is_done());
     assert_eq!(healthy.ready_count(), 1);
+}
+
+#[test]
+fn shared_keyframe_preview_charges_cache_once_per_gop() {
+    let metrics = MockMetrics::new();
+    let index = GopIndex::uniform(RationalTime::from_secs(4), RationalTime::from_secs(4));
+    let geometry = DisplayGeometry::from_coded([160, 90]).unwrap();
+    let expected_frame_bytes = 160u64 * 90u64 * 4u64;
+
+    let pool = build_mock_pool(
+        ThumbnailPoolConfig::new()
+            .with_progressive_keyframes(true)
+            .with_cache_budget(ThumbnailCacheBudget::new(64, 64 * 1024 * 1024)),
+        index,
+        geometry,
+        metrics,
+        None,
+    );
+
+    let cache_for_cb = pool.cache().clone();
+    let preview_events = Arc::new(AtomicUsize::new(0));
+    let preview_events_cb = Arc::clone(&preview_events);
+    let max_entries_during_preview = Arc::new(AtomicUsize::new(0));
+    let max_entries_cb = Arc::clone(&max_entries_during_preview);
+    let max_bytes_during_preview = Arc::new(AtomicU64::new(0));
+    let max_bytes_cb = Arc::clone(&max_bytes_during_preview);
+
+    // 16 sibling targets inside GOP 0 (keyframe at 0ms).
+    let timestamps: Vec<RationalTime> =
+        (1..=16).map(|i| RationalTime::from_millis(i * 100)).collect();
+    let handle = pool.samples_at_timestamps_sync(
+        ThumbnailStripRequest::new(ThumbnailAssetId::new(55))
+            .timestamps(timestamps)
+            .max_size(160)
+            .on_sample(Arc::new(move |ev| {
+                if let StripSampleEvent::Preview { .. } = ev {
+                    preview_events_cb.fetch_add(1, Ordering::AcqRel);
+                    let stats = cache_for_cb.stats();
+                    max_entries_cb.fetch_max(stats.resident_entries, Ordering::AcqRel);
+                    max_bytes_cb
+                        .fetch_max(stats.resident_memory.total_bytes(), Ordering::AcqRel);
+                }
+            })),
+    );
+
+    assert!(handle.is_done());
+    assert_eq!(handle.ready_count(), 16);
+    assert_eq!(preview_events.load(Ordering::Acquire), 16);
+    assert_eq!(max_entries_during_preview.load(Ordering::Acquire), 1);
+    assert_eq!(max_bytes_during_preview.load(Ordering::Acquire), expected_frame_bytes);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shutdown_and_checkin_decoder_race_drops_in_flight_session_without_leak() {
+    let sessions_dropped = Arc::new(AtomicUsize::new(0));
+    let index = GopIndex::uniform(RationalTime::from_secs(2), RationalTime::from_secs(6));
+    let geometry = DisplayGeometry::from_coded([1920, 1080]).unwrap();
+    let (gate, entered_rx) = DecodeGate::new();
+    let gate_holder = Arc::new(Mutex::new(Some(gate.clone())));
+    let drop_counter = Arc::clone(&sessions_dropped);
+
+    let pool = ThumbnailStripPool::new(
+        ThumbnailPoolConfig::new()
+            .with_max_workers(1)
+            .with_max_idle_decoders(4)
+            .with_progressive_keyframes(false),
+        Arc::new(
+            move |_asset_id: ThumbnailAssetId| -> Result<Box<dyn GopDecoderSession>, ThumbnailStripError> {
+                let maybe_gate = gate_holder.lock().unwrap().take();
+                Ok(Box::new(MockGopSession {
+                    index: index.clone(),
+                    geometry,
+                    metrics: MockMetrics::new(),
+                    frame_release_counter: None,
+                    session_drop_counter: Some(Arc::clone(&drop_counter)),
+                    gate_first_gop: maybe_gate,
+                    gated_once: false,
+                }))
+            },
+        ),
+    );
+
+    let handle = pool.samples_at_timestamps(
+        ThumbnailStripRequest::new(ThumbnailAssetId::new(1))
+            .timestamps([RationalTime::from_millis(100), RationalTime::from_millis(500)])
+            .max_size(160),
+    );
+    assert!(entered_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+
+    // Shut down while the worker holds the checked-out decoder session.
+    pool.shutdown();
+    assert_eq!(sessions_dropped.load(Ordering::Acquire), 0);
+
+    // Release the worker; checkin_decoder must observe shutdown and drop the session instead of
+    // parking it in idle_decoders.
+    gate.open();
+    handle.wait();
+    assert!(handle.is_done());
+    assert!(handle.stats().cancelled);
+    assert_eq!(pool.stats().idle_decoders, 0);
+    assert_eq!(sessions_dropped.load(Ordering::Acquire), 1);
+
+    // Repeat tight head-to-head races between shutdown() and checkin_decoder() via a barrier.
+    struct BarrierSession {
+        index: GopIndex,
+        geometry: DisplayGeometry,
+        barrier: Arc<Barrier>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl Drop for BarrierSession {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    impl GopDecoderSession for BarrierSession {
+        fn gop_index(&self) -> GopIndex {
+            self.index.clone()
+        }
+
+        fn source_geometry(&self) -> DisplayGeometry {
+            self.geometry
+        }
+
+        fn decode_gop_batch(
+            &mut self,
+            _request: &GopDecodeRequest,
+            _cancel: &StripCancelToken,
+            _on_frame: &mut dyn FnMut(DecodedThumbnail),
+        ) -> Result<(), ThumbnailStripError> {
+            drop(self.barrier.wait());
+            Ok(())
+        }
+    }
+
+    for _ in 0..32 {
+        let barrier = Arc::new(Barrier::new(2));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let b_worker = Arc::clone(&barrier);
+        let d_worker = Arc::clone(&dropped);
+        let idx = GopIndex::uniform(RationalTime::from_secs(2), RationalTime::from_secs(4));
+        let race_pool = ThumbnailStripPool::new(
+            ThumbnailPoolConfig::new()
+                .with_max_workers(1)
+                .with_max_idle_decoders(4)
+                .with_progressive_keyframes(false),
+            Arc::new(
+                move |_asset_id: ThumbnailAssetId| -> Result<Box<dyn GopDecoderSession>, ThumbnailStripError> {
+                    Ok(Box::new(BarrierSession {
+                        index: idx.clone(),
+                        geometry,
+                        barrier: Arc::clone(&b_worker),
+                        dropped: Arc::clone(&d_worker),
+                    }))
+                },
+            ),
+        );
+
+        let batch = race_pool.samples_at_timestamps(
+            ThumbnailStripRequest::new(ThumbnailAssetId::new(7))
+                .at_secs(0.5)
+                .max_size(160),
+        );
+        drop(barrier.wait());
+        race_pool.shutdown();
+        batch.wait();
+
+        assert!(batch.is_done());
+        assert_eq!(race_pool.stats().idle_decoders, 0);
+        assert_eq!(dropped.load(Ordering::Acquire), 1);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dropping_last_pool_handle_shuts_down_workers_and_releases_decoders() {
+    let sessions_dropped = Arc::new(AtomicUsize::new(0));
+    let index = GopIndex::uniform(RationalTime::from_secs(2), RationalTime::from_secs(6));
+    let geometry = DisplayGeometry::from_coded([1920, 1080]).unwrap();
+    let (gate, entered_rx) = DecodeGate::new();
+    let gate_holder = Arc::new(Mutex::new(Some(gate.clone())));
+    let drop_counter = Arc::clone(&sessions_dropped);
+
+    let pool = ThumbnailStripPool::new(
+        ThumbnailPoolConfig::new()
+            .with_max_workers(1)
+            .with_max_idle_decoders(4)
+            .with_progressive_keyframes(false),
+        Arc::new(
+            move |asset_id: ThumbnailAssetId| -> Result<Box<dyn GopDecoderSession>, ThumbnailStripError> {
+                let maybe_gate = if asset_id.get() == 1 {
+                    gate_holder.lock().unwrap().take()
+                } else {
+                    None
+                };
+                Ok(Box::new(MockGopSession {
+                    index: index.clone(),
+                    geometry,
+                    metrics: MockMetrics::new(),
+                    frame_release_counter: None,
+                    session_drop_counter: Some(Arc::clone(&drop_counter)),
+                    gate_first_gop: maybe_gate,
+                    gated_once: false,
+                }))
+            },
+        ),
+    );
+
+    // Park one idle decoder for asset 99, then verify dropping a non-last clone keeps the pool
+    // alive.
+    let warm = pool.samples_at_timestamps_sync(
+        ThumbnailStripRequest::new(ThumbnailAssetId::new(99))
+            .at_secs(0.5)
+            .max_size(160),
+    );
+    assert_eq!(warm.ready_count(), 1);
+    assert_eq!(pool.stats().idle_decoders, 1);
+    assert_eq!(sessions_dropped.load(Ordering::Acquire), 0);
+
+    let extra_handle = pool.clone();
+    drop(extra_handle);
+    assert_eq!(pool.stats().idle_decoders, 1);
+    assert_eq!(sessions_dropped.load(Ordering::Acquire), 0);
+
+    // Block the single worker on asset 1 and enqueue asset 2 behind it.
+    let running = pool.samples_at_timestamps(
+        ThumbnailStripRequest::new(ThumbnailAssetId::new(1))
+            .timestamps([RationalTime::from_millis(100), RationalTime::from_millis(500)])
+            .max_size(160),
+    );
+    assert!(entered_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+
+    let queued = pool.samples_at_timestamps(
+        ThumbnailStripRequest::new(ThumbnailAssetId::new(2))
+            .timestamps([RationalTime::from_millis(100), RationalTime::from_millis(500)])
+            .max_size(160),
+    );
+    assert!(!queued.is_done());
+
+    // Dropping the last pool handle triggers shutdown: queued batch settles as cancelled, parked
+    // idle decoder is dropped immediately, and the running batch is cancelled.
+    drop(pool);
+    assert_eq!(sessions_dropped.load(Ordering::Acquire), 1);
+    assert!(queued.is_done());
+    assert!(matches!(queued.slot(0).unwrap(), ThumbnailSlotState::Cancelled));
+    assert!(running.is_cancelled());
+
+    // Once unblocked, the in-flight worker drops its checked-out session and exits cleanly.
+    gate.open();
+    running.wait();
+    assert!(running.is_done());
+    assert!(running.stats().cancelled);
+    assert_eq!(sessions_dropped.load(Ordering::Acquire), 2);
 }
