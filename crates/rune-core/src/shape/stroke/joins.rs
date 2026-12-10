@@ -3,9 +3,9 @@
 
 use std::f64::consts::{PI, TAU};
 
-use crate::shape::{FillRule, LineCap, triangulate_compound};
+use crate::shape::LineCap;
 
-use super::{ExpandedTriangles, GEOM_EPS, LineJoin, PieceContours};
+use super::{GEOM_EPS, LineJoin};
 
 /// Maximum chord sagitta error (in the caller's coordinate unit) when tessellating round arcs.
 const ARC_TOLERANCE: f64 = 0.15;
@@ -128,7 +128,7 @@ pub(super) fn push_ccw_arc(out: &mut Vec<[f64; 2]>, center: [f64; 2], u: [f64; 2
 }
 
 /// Polygonal step count for an arc of radius `r` and angle `sweep` within [`ARC_TOLERANCE`].
-fn arc_steps(r: f64, sweep: f64) -> usize {
+pub(super) fn arc_steps(r: f64, sweep: f64) -> usize {
     if !r.is_finite() || r <= 0.0 || !sweep.is_finite() || sweep <= 1e-4 {
         return 1;
     }
@@ -139,27 +139,23 @@ fn arc_steps(r: f64, sweep: f64) -> usize {
     tol_steps.clamp(min_steps, max_steps.max(min_steps).min(MAX_CIRCLE_STEPS))
 }
 
-/// Clusters dash pieces whose AABBs overlap and triangulates each cluster independently under
-/// [`FillRule::NonZero`] so disjoint dashes avoid cross-piece intersection sweeps while touching
-/// or overlapping dashes union with zero double-blending.
-pub(super) fn triangulate_clustered(pieces: Vec<PieceContours>) -> ExpandedTriangles {
-    let count = pieces.len();
-    if count == 1 {
-        return triangulate_compound(&pieces[0].0, FillRule::NonZero);
-    }
-
+/// Clusters piece indices whose conservative AABBs overlap via X-sweep + union-find so
+/// disjoint dash pieces expand directly in O(N) while touching or overlapping dashes union
+/// together under `FillRule::NonZero`.
+pub(super) fn cluster_aabbs(boxes: &[[f64; 4]]) -> Vec<Vec<usize>> {
+    let count = boxes.len();
     let mut parent: Vec<usize> = (0..count).collect();
     let mut order: Vec<usize> = (0..count).collect();
-    // Unique indices break equal-`min_x` ties exactly as the stable sort did.
-    order.sort_unstable_by(|&a, &b| pieces[a].1[0].total_cmp(&pieces[b].1[0]).then(a.cmp(&b)));
+    // Unique indices break equal-`min_x` ties deterministically.
+    order.sort_unstable_by(|&a, &b| boxes[a][0].total_cmp(&boxes[b][0]).then(a.cmp(&b)));
     let pad_of = |b: [f64; 4]| (b[2] - b[0]).max(b[3] - b[1]).max(1.0) * 1e-5;
 
     for idx_a in 0..count {
         let i = order[idx_a];
-        let bi = pieces[i].1;
+        let bi = boxes[i];
         let pad_i = pad_of(bi);
         for &j in &order[idx_a + 1..] {
-            let bj = pieces[j].1;
+            let bj = boxes[j];
             let pad = pad_i.max(pad_of(bj));
             if bj[0] > bi[2] + pad {
                 break;
@@ -170,27 +166,12 @@ pub(super) fn triangulate_clustered(pieces: Vec<PieceContours>) -> ExpandedTrian
         }
     }
 
-    let mut groups: Vec<Vec<Vec<[f32; 2]>>> = vec![Vec::new(); count];
-    for (i, (contours, _)) in pieces.into_iter().enumerate() {
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for i in 0..count {
         let root = uf_find(&mut parent, i);
-        groups[root].extend(contours);
+        groups[root].push(i);
     }
-
-    let mut all_verts = Vec::new();
-    let mut all_tris = Vec::new();
-    for group in groups {
-        if group.is_empty() {
-            continue;
-        }
-        let (verts, tris) = triangulate_compound(&group, FillRule::NonZero);
-        if tris.is_empty() {
-            continue;
-        }
-        let base = all_verts.len();
-        all_verts.extend(verts);
-        all_tris.extend(tris.into_iter().map(|([a, b, c], aa)| ([a + base, b + base, c + base], aa)));
-    }
-    (all_verts, all_tris)
+    groups
 }
 
 fn uf_find(parent: &mut [usize], mut x: usize) -> usize {

@@ -382,3 +382,123 @@ fn shape_styled_builders_overlaps_rotate_and_trim() {
     assert!(svg.drawn(0.0).is_empty());
     assert_eq!(svg.drawn(1.0), svg);
 }
+
+#[test]
+fn large_1024_segment_open_and_closed_polylines_expand_in_linear_tri_count_without_overlap() {
+    let open_wave: Vec<[f32; 2]> = (0..=1024)
+        .map(|i| {
+            let t = i as f32;
+            [t * 2.5, 40.0 + (t * 0.04).sin() * 24.0]
+        })
+        .collect();
+    let closed_loop: Vec<[f32; 2]> = (0..1024)
+        .map(|i| {
+            let ang = std::f32::consts::TAU * (i as f32) / 1024.0;
+            let r = 320.0 + (ang * 5.0).sin() * 18.0;
+            [400.0 + r * ang.cos(), 400.0 + r * ang.sin()]
+        })
+        .collect();
+
+    for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
+        for join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
+            let style = StrokeStyle::new().with_cap(cap).with_join(join);
+
+            let (ov, ot) = expand_stroke(&open_wave, false, 3.0, &style);
+            assert_all_finite(&ov);
+            assert!(!ot.is_empty(), "open 1024-seg {cap:?}/{join:?} must emit triangles");
+            assert!(
+                ot.len() <= 6 * 1024 + 128,
+                "open 1024-seg {cap:?}/{join:?} triangle count must stay O(N), got {}",
+                ot.len()
+            );
+            for &([a, b, c], _) in &ot {
+                assert!(a < ov.len() && b < ov.len() && c < ov.len());
+            }
+            for idx in [1usize, 128, 512, 896, 1023] {
+                let p = open_wave[idx];
+                assert_eq!(
+                    hits_at(&ov, &ot, p),
+                    1,
+                    "open 1024-seg {cap:?}/{join:?} joint {idx} must be covered exactly once"
+                );
+            }
+
+            let (cv, ct) = expand_stroke(&closed_loop, true, 3.0, &style);
+            assert_all_finite(&cv);
+            assert!(!ct.is_empty(), "closed 1024-seg {cap:?}/{join:?} must emit triangles");
+            assert!(
+                ct.len() <= 6 * 1024 + 128,
+                "closed 1024-seg {cap:?}/{join:?} triangle count must stay O(N), got {}",
+                ct.len()
+            );
+            for idx in [0usize, 256, 512, 768] {
+                assert_eq!(
+                    hits_at(&cv, &ct, closed_loop[idx]),
+                    1,
+                    "closed 1024-seg {cap:?}/{join:?} joint {idx} must be covered exactly once"
+                );
+            }
+            // Center of the large closed loop must remain unfilled (interior hole).
+            assert_eq!(hits_at(&cv, &ct, [400.0, 400.0]), 0);
+        }
+    }
+}
+
+#[test]
+fn large_self_crossing_hairpin_and_coincident_polylines_never_double_cover() {
+    // 1024-segment figure-8 self-crossing loop exercises planar arrangement Y-sweep fallback.
+    let fig8: Vec<[f32; 2]> = (0..1024)
+        .map(|i| {
+            let t = std::f32::consts::TAU * (i as f32) / 1024.0;
+            [200.0 + 140.0 * t.sin(), 200.0 + 70.0 * (2.0 * t).sin()]
+        })
+        .collect();
+    let round = StrokeStyle::new().with_cap(LineCap::Round).with_join(LineJoin::Round);
+    let (fv, ft) = expand_stroke(&fig8, true, 4.0, &round);
+    assert_all_finite(&fv);
+    assert!(!ft.is_empty());
+    // Exact center crossing (200, 200) must be covered at most once (zero double-blending).
+    assert_eq!(hits_at(&fv, &ft, [200.0, 200.0]), 1);
+    assert_eq!(hits_at(&fv, &ft, fig8[128]), 1);
+    assert_eq!(hits_at(&fv, &ft, fig8[640]), 1);
+
+    // Sharp hairpin zigzag + repeated coincident points.
+    let mut zigzag = Vec::new();
+    for i in 0..32 {
+        let x = i as f32 * 4.0;
+        let y = if i % 2 == 0 { 0.0 } else { 18.0 };
+        zigzag.push([x, y]);
+        if i % 5 == 0 {
+            zigzag.push([x, y]);
+        }
+    }
+    let (zv, zt) = expand_stroke(&zigzag, false, 6.0, &round);
+    assert_all_finite(&zv);
+    assert!(!zt.is_empty());
+    for probe in [[4.0, 9.0], [16.0, 9.0], [40.0, 9.0], [80.0, 9.0]] {
+        assert!(hits_at(&zv, &zt, probe) <= 1, "hairpin zigzag double-coverage at {probe:?}");
+    }
+}
+
+#[test]
+fn dashed_1024_segment_polyline_and_expand_stroke_into_buffer_reuse_match() {
+    let pts: Vec<[f32; 2]> = (0..=1024)
+        .map(|i| [i as f32 * 3.0, 30.0 + ((i as f32) * 0.05).sin() * 14.0])
+        .collect();
+    let dashed = StrokeStyle::new()
+        .with_cap(LineCap::Square)
+        .with_join(LineJoin::Bevel)
+        .with_dash_array([12.0, 8.0])
+        .with_dash_offset(3.0);
+    let (v1, t1) = expand_stroke(&pts, false, 3.0, &dashed);
+    assert_all_finite(&v1);
+    assert!(!t1.is_empty());
+
+    let mut reuse_v = Vec::new();
+    let mut reuse_t = Vec::new();
+    for _ in 0..3 {
+        crate::shape::expand_stroke_into(&pts, false, 3.0, &dashed, &mut reuse_v, &mut reuse_t);
+        assert_eq!(reuse_v, v1);
+        assert_eq!(reuse_t, t1);
+    }
+}
