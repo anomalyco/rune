@@ -165,12 +165,12 @@ impl Target {
     }
 
     /// Drops all per-page bind groups and clears `needed_*` lists while preserving `Vec`
-    /// capacities (used when parking a target or leaving a retained cache unshown).
+    /// capacities and `cached_images` (cleared only on `Target::recycle` or invalidation so hidden
+    /// retained `El::cache` targets still invalidate if an image atlas page mutates while hidden).
     pub fn clear_page_bindings(&mut self) {
         self.clear_bound_pages();
         self.needed_images.clear();
         self.needed_glyphs.clear();
-        self.cached_images.clear();
     }
 
     /// Drops only image page bind groups while preserving capacity.

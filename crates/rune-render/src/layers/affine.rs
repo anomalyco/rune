@@ -14,7 +14,9 @@ use super::*;
 /// - For perspective (`params.w == 5.0`): row-major 3×3 homography with
 ///   `border = [h00, h01, h10, h11]`, `uv.xy = [h02, h12]`, `fill.xyz = [h20, h21, h22]`
 /// - `uv.zw = [content_w, content_h]` (optional resized cached layer extent; zero when 1:1)
-/// - `fill.a` carries layer opacity
+/// - `fill.a` carries layer opacity; for affine (`params.w == 3.0`), `fill.x == 1.0` opts
+///   presence-scale turns into hardware bilinear interior sampling (keeping legacy `scale_xy`,
+///   skew, `transform_matrix`, and perspective on exact f32 4-tap sampling)
 /// - `params.x == 1.0` marks `Blend::PlusLighter` source clamping before bilinear filtering
 /// - `radii` carries an optional `El::cutout_circle` hole `[cx, cy, r_in, r_out]`
 pub const WGSL: &str = r#"
@@ -121,8 +123,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         p = p * span / i.rect.zw;
     }
     let additive = i.params.x == 1.0;
+    let hw_bilinear = i.params.w == 3.0 && i.fill.x == 1.0;
     var color: vec4<f32>;
-    if (!additive && all(p >= vec2<f32>(0.5)) && all(p <= span - vec2<f32>(0.5))) {
+    if (hw_bilinear && !additive && all(p >= vec2<f32>(0.5)) && all(p <= span - vec2<f32>(0.5))) {
         let dims = vec2<f32>(textureDimensions(images, 0));
         color = textureSampleLevel(images, image_sampler, p / dims, 0.0);
     } else {

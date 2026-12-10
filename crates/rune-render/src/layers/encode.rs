@@ -3,6 +3,26 @@ use std::ops::Range;
 use super::plan::{Disposition, Planned};
 use super::*;
 
+struct EncodeDropGuard {
+    drop_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    completed: bool,
+}
+
+impl EncodeDropGuard {
+    #[inline]
+    fn complete(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for EncodeDropGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.drop_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
 impl Layers {
     /// Summarizes how the `Kind::Layer` starting at instance index `begin` writes into its
     /// enclosing pass, for `backdrop_blur` batch dependency planning.
@@ -144,6 +164,7 @@ impl Renderer {
         self.layers.tiled.drawn_instances.store(0, std::sync::atomic::Ordering::Relaxed);
         self.flush_uploads(encoder);
         let mut first = true;
+        let mut any_uncached_encoded = false;
         for (index, l) in self.layers.plan.iter().enumerate().rev() {
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
@@ -206,11 +227,27 @@ impl Renderer {
             if let Some(blur) = &target.blur {
                 self.layers.blur.as_ref().unwrap().encode(encoder, blur, &target.view);
             }
-            target.encoded_submit_gen.store(
-                self.layers.submit_gen.load(std::sync::atomic::Ordering::Acquire),
-                std::sync::atomic::Ordering::Release,
-            );
-            target.encoded.store(true, std::sync::atomic::Ordering::Release);
+            if matches!(disposition, Disposition::Render { cache: None, .. }) {
+                any_uncached_encoded = true;
+                target.encoded_drop_gen.store(
+                    self.layers.encode_drop_gen.load(std::sync::atomic::Ordering::Acquire),
+                    std::sync::atomic::Ordering::Release,
+                );
+                target.encoded_submit_gen.store(
+                    self.layers.submit_gen.load(std::sync::atomic::Ordering::Acquire),
+                    std::sync::atomic::Ordering::Release,
+                );
+                target.encoded.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        if any_uncached_encoded {
+            let mut guard = EncodeDropGuard {
+                drop_gen: std::sync::Arc::clone(&self.layers.encode_drop_gen),
+                completed: false,
+            };
+            encoder.on_submitted_work_done(move || {
+                guard.complete();
+            });
         }
     }
 

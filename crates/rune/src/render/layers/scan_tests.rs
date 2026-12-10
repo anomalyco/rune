@@ -384,10 +384,16 @@ fn gpu_affine_presence_scale_reused_layer_matches_cold_reference_pixels() {
     let make_frame = |k: f32, alpha: f32| {
         let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
         let lt = LayerTransform::Affine([k, 0.0, 0.0, k, cx - k * cx, cy - k * cy]);
+        let mut layer = Instance::begin_layer(
+            [4.0, 4.0, 56.0, 56.0],
+            NO_CLIP,
+            LayerSpec { opacity: alpha, ..Default::default() },
+        )
+        .with_layer_transform(lt);
+        layer.fill[0] = 1.0;
         vec![
             clipped_rect([0.0, 0.0, w as f32, h as f32], NO_CLIP, [0.1, 0.2, 0.4, 1.0]),
-            Instance::begin_layer([4.0, 4.0, 56.0, 56.0], NO_CLIP, LayerSpec { opacity: alpha, ..Default::default() })
-                .with_layer_transform(lt),
+            layer,
             clipped_rect([4.0, 4.0, 56.0, 56.0], NO_CLIP, [0.9, 0.25, 0.15, 1.0]),
             clipped_rect([16.0, 16.0, 32.0, 32.0], NO_CLIP, [0.15, 0.85, 0.3, 1.0]),
             Instance::end_layer(),
@@ -423,4 +429,131 @@ fn gpu_affine_presence_scale_reused_layer_matches_cold_reference_pixels() {
     let cold_px = render_px(&mut cold, &mut atlas, &f2);
     let max_diff = reused_px.iter().zip(&cold_px).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
     assert!(max_diff <= 1, "reused affine layer drifted from cold reference by {max_diff} LSB");
+}
+
+#[test]
+fn dropped_or_held_encoder_with_unrelated_submit_and_detached_renderer_fail_closed() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (w, h) = (64u32, 64u32);
+    let target = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+
+    let layer_frame = |alpha: f32, color: [f32; 4]| {
+        vec![
+            Instance::begin_layer(
+                [0.0, 0.0, w as f32, h as f32],
+                NO_CLIP,
+                LayerSpec { opacity: alpha, ..Default::default() },
+            ),
+            clipped_rect([0.0, 0.0, w as f32, h as f32], NO_CLIP, color),
+            Instance::end_layer(),
+        ]
+    };
+    let plain_bg = vec![clipped_rect([0.0, 0.0, w as f32, h as f32], NO_CLIP, [0.1, 0.1, 0.1, 1.0])];
+
+    // 1. Dropped enc1 + unrelated submit without an intervening prepare must fail closed.
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.5, [0.1, 0.8, 0.2, 1.0]), (w, h));
+    assert_eq!(renderer.layer_stats().extra_passes, 1);
+    let mut enc1 = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc1, &target.view, [0.0; 4]);
+    drop(enc1);
+    let enc2 = gpu.device.create_command_encoder(&Default::default());
+    renderer.submit(&gpu.queue, enc2);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.75, [0.1, 0.8, 0.2, 1.0]), (w, h));
+    assert_eq!(
+        renderer.layer_stats().extra_passes,
+        1,
+        "dropped enc1 followed by unrelated submit must not skip unwritten target",
+    );
+
+    // 2. Held enc1 while Frame 2 hides the layer and submits enc2 must fail closed on Frame 3.
+    let mut enc_held = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc_held, &target.view, [0.0; 4]);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &plain_bg, (w, h));
+    let mut enc_other = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc_other, &target.view, [0.0; 4]);
+    renderer.submit(&gpu.queue, enc_other);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.85, [0.1, 0.8, 0.2, 1.0]), (w, h));
+    assert_eq!(
+        renderer.layer_stats().extra_passes,
+        1,
+        "held enc1 followed by hidden Frame 2 submit must not skip unwritten target on Frame 3",
+    );
+    drop(enc_held);
+
+    // 3. Standalone Renderer without `attach_gpu` stays fail-closed even after `submit`.
+    let mut detached = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    detached.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.5, RED), (w, h));
+    assert_eq!(detached.layer_stats().extra_passes, 1);
+    let mut enc_det = gpu.device.create_command_encoder(&Default::default());
+    detached.draw(&mut enc_det, &target.view, [0.0; 4]);
+    detached.submit(&gpu.queue, enc_det);
+    detached.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.8, RED), (w, h));
+    assert_eq!(
+        detached.layer_stats().extra_passes,
+        1,
+        "standalone Renderer without host_hooks must stay fail-closed",
+    );
+}
+
+#[test]
+fn hidden_cached_layer_invalidates_when_image_atlas_page_mutates_while_hidden() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (w, h) = (64u32, 64u32);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
+    let target = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let mut images = ImageAtlas::default();
+
+    let px = Pixels::new();
+    px.set(4, 4, [240, 20, 20, 255].repeat(16));
+    let placed = images.place(&px, [4.0, 4.0]).expect("place on page 0");
+    assert_eq!(placed.page, 0);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+
+    let cached_scene = vec![
+        cached_layer_begin([0.0, 0.0, 64.0, 64.0], NO_CLIP, 77, 1),
+        Instance {
+            rect: [4.0, 4.0, 32.0, 32.0],
+            radii: [0.0; 4],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [placed.page as f32, KIND_IMAGE, 0.0, 1.0],
+            uv: placed.rect.map(|v| v as f32),
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+        Instance::end_layer(),
+    ];
+    let hidden_scene = vec![clipped_rect([0.0, 0.0, 64.0, 64.0], NO_CLIP, [0.1, 0.1, 0.1, 1.0])];
+
+    // Frame 1: populate cached El::cache target referencing image page 0.
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_scene, (w, h));
+    assert_eq!(renderer.layer_stats().extra_passes, 1);
+    let mut enc1 = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc1, &target.view, [0.0; 4]);
+    renderer.submit(&gpu.queue, enc1);
+
+    // Frame 2: hide cached layer so it moves into `retained` and clears GPU bind groups.
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &hidden_scene, (w, h));
+    let mut enc2 = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc2, &target.view, [0.0; 4]);
+    renderer.submit(&gpu.queue, enc2);
+
+    // Overwrite image atlas page 0 while the cached target is hidden in `retained`.
+    px.set(4, 4, [20, 240, 40, 255].repeat(16));
+    let placed2 = images.place(&px, [4.0, 4.0]).expect("replace on page 0");
+    assert_eq!(placed2.page, 0);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+
+    // Frame 3: re-show with the exact same cache key (77, 1) -> MUST re-render, never serve stale pixels.
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_scene, (w, h));
+    assert_eq!(
+        renderer.layer_stats().extra_passes,
+        1,
+        "hidden retained El::cache target must invalidate when its baked image page mutates",
+    );
 }

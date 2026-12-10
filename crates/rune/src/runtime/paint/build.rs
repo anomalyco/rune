@@ -232,7 +232,7 @@ impl RuntimeCore {
             let other_scale_active = prop_scale_anim || own_scale_anim || scale_settling || has_live_scale
                 || (static_k - 1.0).abs() > 1e-5 || (press_k - 1.0).abs() > 1e-5 || loop_scale.is_some();
             let gpu_presence_k = gpu_presence_scale(
-                n, &p, &pinh, &pcold, self.host.renderer_kind.is_cpu(), self.paint.is_snapshot(),
+                &self.tree.nodes, i, &p, &pinh, &pcold, self.host.renderer_kind.is_cpu(), self.paint.is_snapshot(),
                 isolate, has_children, presence_scales, other_scale_active, dissolve, additive_parent, is_flight, own_rotate_y,
             );
             let (own_sc_rest, own_sc, cpu_presence_scales, cpu_pres_scale) = if gpu_presence_k.is_some() {
@@ -560,6 +560,9 @@ impl RuntimeCore {
                 if direct_shape_turn.is_none() && !pinh.skip_paint() && !node_turn.is_some_and(Turn::is_singular) && !empty_clip {
                     turned_layer_idx = snapshot::open_turned_or_snapshot(&mut self.paint, &mut self.instances, &mut layers, (i, n.key.as_deref(), self.surfaces.len()),
                         [r[0], r[1], w, h], lt, (&mut clip, &mut fade, &mut fade_origin, &mut rounded), s);
+                    if gpu_presence_k.is_some() && let Some(t_idx) = turned_layer_idx {
+                        self.instances[t_idx].fill[0] = 1.0;
+                    }
                 } else if direct_shape_turn.is_none() {
                     let next_clip = if node_turn.is_some_and(Turn::is_singular) || empty_clip { [0.0; 4] } else { NO_CLIP };
                     (clip, fade, fade_origin, rounded) = (next_clip, [0.0; 4], NO_CLIP, None);

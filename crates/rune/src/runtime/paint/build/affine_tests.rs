@@ -649,3 +649,204 @@ fn rotate_with_opacity_folds_into_single_layer() {
     assert!(approx(layers[0].fill[3], 0.6, 1e-4), "folded opacity preserved: {}", layers[0].fill[3]);
     assert!(layers[0].layer_transform().is_some(), "rotation transform preserved");
 }
+
+#[test]
+fn turned_opacity_does_not_fold_across_rounded_clip_or_backdrop_effects() {
+    // 1. Rounded clip: overlapping fills inside a turned + opaque rounded-clip group must keep
+    //    their inner rounded-clip isolating layer so the completed group clips once.
+    let mut rt_round = Runtime::new(
+        (),
+        |(), _: &mut Cx<()>| {
+            el().size(200.0, 200.0).child(
+                el().key("card")
+                    .absolute(40.0, 40.0)
+                    .size(80.0, 60.0)
+                    .fill(RED)
+                    .clip_rounded(12.0)
+                    .rotate(0.35)
+                    .opacity(0.6)
+                    .child(el().size(80.0, 60.0).fill(BLUE)),
+            )
+        },
+        (200.0, 200.0),
+        Env::new(false, 1.0),
+    );
+    rt_round.frame(0.0);
+    let round_layers: Vec<&Instance> = rt_round.instances.iter().filter(|q| q.params[1] == KIND_LAYER).collect();
+    assert_eq!(round_layers.len(), 2, "rounded clip must keep separate inner isolating layer");
+    assert!(approx(round_layers[0].fill[3], 1.0, 1e-4), "outer turned layer must stay opaque");
+    assert!(approx(round_layers[1].fill[3], 0.6, 1e-4), "inner rounded-clip layer carries opacity");
+    assert_ne!(round_layers[1].fade[3], 0, "inner layer carries rounded clip corners");
+
+    // 2. Backdrop blur: backdrop blur already received group opacity inside the turned layer, so
+    //    folding opacity onto the outer turned layer would double-multiply alpha (0.5 * 0.5).
+    let mut rt_blur = Runtime::new(
+        (),
+        |(), _: &mut Cx<()>| {
+            el().size(200.0, 200.0).child(
+                el().key("glass")
+                    .absolute(40.0, 40.0)
+                    .size(80.0, 60.0)
+                    .fill(RED)
+                    .backdrop_blur(8.0)
+                    .rotate(0.35)
+                    .opacity(0.5)
+                    .child(el().size(40.0, 30.0).fill(BLUE)),
+            )
+        },
+        (200.0, 200.0),
+        Env::new(false, 1.0),
+    );
+    rt_blur.frame(0.0);
+    let blur_layers: Vec<&Instance> = rt_blur.instances.iter().filter(|q| q.params[1] == KIND_LAYER).collect();
+    assert_eq!(blur_layers.len(), 2, "backdrop_blur must not fold opacity onto outer turned layer");
+    assert!(approx(blur_layers[0].fill[3], 1.0, 1e-4), "outer turned layer must stay opaque to avoid double alpha");
+    assert!(approx(blur_layers[1].fill[3], 0.5, 1e-4), "inner opacity layer applies alpha once to children");
+
+    // 3. Backdrop effect with `effect_applies_opacity(true)`: same no-double-alpha invariant.
+    let mut rt_fx = Runtime::new(
+        (),
+        |(), _: &mut Cx<()>| {
+            el().size(200.0, 200.0).child(
+                el().key("fx")
+                    .absolute(40.0, 40.0)
+                    .size(80.0, 60.0)
+                    .effect_backdrop(true)
+                    .effect_applies_opacity(true)
+                    .rotate(0.35)
+                    .opacity(0.5)
+                    .child(el().size(40.0, 30.0).fill(BLUE)),
+            )
+        },
+        (200.0, 200.0),
+        Env::new(false, 1.0),
+    );
+    rt_fx.frame(0.0);
+    let fx_layers: Vec<&Instance> = rt_fx.instances.iter().filter(|q| q.params[1] == KIND_LAYER).collect();
+    assert_eq!(fx_layers.len(), 2, "backdrop effect applying opacity must not fold onto outer turned layer");
+    assert!(approx(fx_layers[0].fill[3], 1.0, 1e-4), "outer turned layer must stay opaque");
+    assert!(approx(fx_layers[1].fill[3], 0.5, 1e-4), "inner layer carries opacity once");
+}
+
+#[test]
+fn presence_scale_excludes_screen_text_native_view_native_surface_and_scopes_hw_bilinear() {
+    use crate::{NativeSurface, NativeView, Spring, SpringPair, SurfaceFit, TextStyle, Transition, col, text};
+
+    let make_transition = || {
+        Transition::opacity()
+            .combined(Transition::scale(0.92))
+            .springs(SpringPair::new(Spring::new(0.24, 0.0), Spring::new(0.20, 0.0)))
+    };
+
+    // 1. Descendant with `screen_text(true)` must NOT hoist onto GPU affine layer.
+    let mut rt_screen = Runtime::new(
+        false,
+        |open: &bool, _: &mut Cx<bool>| {
+            let mut root = col().key("root").size(240.0, 180.0);
+            if *open {
+                root = root.child(
+                    col().key("panel").size(200.0, 120.0).fill(RED).transition(make_transition())
+                        .child(text("Pinned").font(TextStyle::new(14.0, 500.0)).color(Color::WHITE).screen_text(true)),
+                );
+            }
+            root
+        },
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    rt_screen.frame(0.0);
+    rt_screen.update(|open, _| *open = true);
+    rt_screen.frame(2.0 / 60.0);
+    assert!(
+        rt_screen.instances.iter().all(|q| !q.is_affine_layer()),
+        "subtree with screen_text(true) descendant must not hoist presence scale onto GPU affine layer",
+    );
+
+    // 2. Descendant with OS `NativeView` must NOT hoist onto GPU affine layer.
+    let nv = NativeView::new();
+    let mut rt_nv = Runtime::new(
+        (false, nv),
+        |(open, nv): &(bool, NativeView), _: &mut Cx<(bool, NativeView)>| {
+            let mut root = col().key("root").size(240.0, 180.0);
+            if *open {
+                root = root.child(
+                    col().key("panel").size(200.0, 120.0).fill(RED).transition(make_transition())
+                        .child(el().key("host").size(80.0, 40.0).native_view(nv)),
+                );
+            }
+            root
+        },
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    rt_nv.frame(0.0);
+    rt_nv.update(|s, _| s.0 = true);
+    rt_nv.frame(2.0 / 60.0);
+    assert!(
+        rt_nv.instances.iter().all(|q| !q.is_affine_layer()),
+        "subtree with NativeView descendant must not hoist presence scale onto GPU affine layer",
+    );
+
+    // 3. Descendant with `NativeSurface` must NOT hoist onto GPU affine layer.
+    let surf = NativeSurface::new();
+    let mut rt_surf = Runtime::new(
+        (false, surf),
+        |(open, surf): &(bool, NativeSurface), _: &mut Cx<(bool, NativeSurface)>| {
+            let mut root = col().key("root").size(240.0, 180.0);
+            if *open {
+                root = root.child(
+                    col().key("panel").size(200.0, 120.0).fill(RED).transition(make_transition())
+                        .child(el().key("video").size(80.0, 40.0).native_surface(surf, SurfaceFit::Fill)),
+                );
+            }
+            root
+        },
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    rt_surf.frame(0.0);
+    rt_surf.update(|s, _| s.0 = true);
+    rt_surf.frame(2.0 / 60.0);
+    assert!(
+        rt_surf.instances.iter().all(|q| !q.is_affine_layer()),
+        "subtree with NativeSurface descendant must not hoist presence scale onto GPU affine layer",
+    );
+
+    // 4. Hardware bilinear flag (`fill[0] == 1.0`) is set ONLY on presence-scale turns, never on
+    //    legacy `scale_xy` / `skew_xy` / `transform_matrix` affine layers.
+    let mut rt_pres = Runtime::new(
+        false,
+        |open: &bool, _: &mut Cx<bool>| {
+            let mut root = col().key("root").size(240.0, 180.0);
+            if *open {
+                root = root.child(
+                    col().key("panel").size(200.0, 120.0).fill(RED).transition(make_transition())
+                        .child(el().size(60.0, 30.0).fill(BLUE)),
+                );
+            }
+            root
+        },
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    rt_pres.frame(0.0);
+    rt_pres.update(|open, _| *open = true);
+    rt_pres.frame(2.0 / 60.0);
+    let pres_marker = rt_pres.instances.iter().find(|q| q.is_affine_layer()).expect("presence scale affine layer");
+    assert_eq!(pres_marker.fill[0], 1.0, "presence-scale affine turn opts into hardware bilinear");
+
+    let mut rt_legacy = Runtime::new(
+        (),
+        |(), _: &mut Cx<()>| {
+            el().size(200.0, 200.0).child(
+                el().key("scaled").size(80.0, 60.0).fill(RED).scale_xy(1.2, 0.8)
+                    .child(el().size(40.0, 30.0).fill(BLUE)),
+            )
+        },
+        (200.0, 200.0),
+        Env::new(false, 1.0),
+    );
+    rt_legacy.frame(0.0);
+    let legacy_marker = rt_legacy.instances.iter().find(|q| q.is_affine_layer()).expect("scale_xy affine layer");
+    assert_eq!(legacy_marker.fill[0], 0.0, "legacy scale_xy affine layer stays on exact f32 sampling");
+}

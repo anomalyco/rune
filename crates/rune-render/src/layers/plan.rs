@@ -45,6 +45,8 @@ pub struct Layer {
     /// Turned, or inside a turned layer: the window, clips and filter limits above don't line
     /// up with this layer's pixels, so `frame` bounds it instead.
     pub free: bool,
+    /// True only for hoisted presence-scale affine layers that opt into hardware bilinear sampling.
+    pub hw_bilinear: bool,
     /// For a free layer, the edges of its contents that can reach the window.
     pub frame: [f32; 4],
     /// The round hole its composite cuts (`El::cutout_circle`): centre, then the radii it's clear

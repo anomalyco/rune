@@ -33,7 +33,7 @@ fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         cached_hit: false,
         planned: Planned::Inline,
         turn: None,
-        free: false,
+        free: false, hw_bilinear: false,
         frame: [0.0; 4],
         hole: [0.0; 4],
     }

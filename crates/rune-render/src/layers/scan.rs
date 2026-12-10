@@ -53,6 +53,7 @@ impl Target {
         self.skip_render = false;
         self.encoded.store(false, std::sync::atomic::Ordering::Release);
         self.encoded_submit_gen.store(0, std::sync::atomic::Ordering::Release);
+        self.encoded_drop_gen.store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -405,7 +406,7 @@ impl Renderer {
                 cached_hit,
                 planned,
                 turn,
-                free,
+                free, hw_bilinear: i.is_affine_layer() && i.fill[0] == 1.0,
                 frame,
                 // A cached scope's `radii` name its node instead.
                 hole: if cache.is_some() { [0.0; 4] } else { i.radii },
@@ -667,19 +668,17 @@ impl Renderer {
         slot: u32,
         ctx: descriptor::DescriptorCtx,
         slabs: &slab::LayerSlabs,
-        submit_gen: u64,
-        unsubmitted_flush: bool,
-        host_lost: bool,
+        (submit_gen, encode_drop_gen, unsubmitted_flush): (u64, u64, bool),
     ) -> bool {
         let encoded_gen = t.encoded_submit_gen.load(std::sync::atomic::Ordering::Acquire);
-        let submitted_in_order = encoded_gen != 0
+        encoded_gen != 0
             && encoded_gen < submit_gen
             && !unsubmitted_flush
-            && !host_lost
+            && !ctx.device_lost
+            && t.encoded_drop_gen.load(std::sync::atomic::Ordering::Acquire) == encode_drop_gen
             && t.encoded_lost_gen == ctx.lost_gen
             && t.encoded_error_gen == ctx.error_gen
-            && slabs.projection_has_no_conflicting_writers(slot);
-        submitted_in_order || slabs.projection_is_confirmed(slot, ctx)
+            && slabs.projection_is_submitted(slot, ctx)
     }
 
     pub fn update_layer_render_reuse(
@@ -689,8 +688,9 @@ impl Renderer {
     ) {
         let ctx = self.descriptor_ctx(staging);
         let submit_gen = self.layers.submit_gen.load(std::sync::atomic::Ordering::Acquire);
+        let encode_drop_gen = self.layers.encode_drop_gen.load(std::sync::atomic::Ordering::Acquire);
         let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
-        let host_lost = self.host_hooks.as_ref().is_some_and(|h| h.is_lost());
+        self.layers.clear_unsubmitted_render_reuse(submit_gen);
         for index in 0..self.layers.plan.len() {
             let Some(Disposition::Render { rect, cache: None }) =
                 self.layers.planner.dispositions.get(index).copied()
@@ -701,22 +701,17 @@ impl Renderer {
                 continue;
             };
             if self.ancestor_skip_render(index) {
-                if let Some(t) = self.layers.targets[index].as_mut() {
-                    t.skip_render = true;
-                }
+                if let Some(t) = self.layers.targets[index].as_mut() { t.skip_render = true; }
                 continue;
             }
             let sig_and_mask = self.compute_layer_render_sig(index, rect, instances);
             let layers = &mut self.layers;
             if let Some(t) = layers.targets[index].as_mut() {
-                let (sig, image_mask) = match sig_and_mask {
-                    Some((s, m)) => (Some(s), m),
-                    None => (None, 0),
-                };
+                let (sig, image_mask) = match sig_and_mask { Some((s, m)) => (Some(s), m), None => (None, 0) };
                 if sig.is_some()
                     && t.rendered_sig == sig
                     && t.encoded.load(std::sync::atomic::Ordering::Acquire)
-                    && Self::target_render_confirmed(t, t.slab_slot.index(), ctx, &layers.slabs, submit_gen, unsubmitted_flush, host_lost)
+                    && Self::target_render_confirmed(t, t.slab_slot.index(), ctx, &layers.slabs, (submit_gen, encode_drop_gen, unsubmitted_flush))
                 {
                     t.skip_render = true;
                 } else {
@@ -727,6 +722,7 @@ impl Renderer {
                     t.encoded_error_gen = ctx.error_gen;
                     t.encoded.store(false, std::sync::atomic::Ordering::Release);
                     t.encoded_submit_gen.store(0, std::sync::atomic::Ordering::Release);
+                    t.encoded_drop_gen.store(0, std::sync::atomic::Ordering::Release);
                 }
             }
         }
@@ -747,8 +743,9 @@ impl Renderer {
         let image_gen = self.layers.image_content_gen;
         let ctx = self.descriptor_ctx(staging);
         let submit_gen = self.layers.submit_gen.load(std::sync::atomic::Ordering::Acquire);
+        let encode_drop_gen = self.layers.encode_drop_gen.load(std::sync::atomic::Ordering::Acquire);
         let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
-        let host_lost = self.host_hooks.as_ref().is_some_and(|h| h.is_lost());
+        self.layers.clear_unsubmitted_render_reuse(submit_gen);
         for index in 0..self.layers.plan.len() {
             match self.layers.planner.dispositions.get(index).copied() {
                 Some(Disposition::Cached { .. }) => {
@@ -762,7 +759,7 @@ impl Renderer {
                     let layers = &mut self.layers;
                     let Some(t) = layers.targets[index].as_mut() else { continue; };
                     let slot = t.slab_slot.index();
-                    let confirmed = Self::target_render_confirmed(t, slot, ctx, &layers.slabs, submit_gen, unsubmitted_flush, host_lost);
+                    let confirmed = Self::target_render_confirmed(t, slot, ctx, &layers.slabs, (submit_gen, encode_drop_gen, unsubmitted_flush));
                     if ancestor_skip {
                         t.skip_render = true;
                     } else {
@@ -778,8 +775,11 @@ impl Renderer {
                             t.skip_render = t.encoded.load(std::sync::atomic::Ordering::Acquire);
                         } else if valid {
                             t.skip_render = false;
+                            t.encoded_lost_gen = ctx.lost_gen;
+                            t.encoded_error_gen = ctx.error_gen;
                             t.encoded.store(false, std::sync::atomic::Ordering::Release);
                             t.encoded_submit_gen.store(0, std::sync::atomic::Ordering::Release);
+                            t.encoded_drop_gen.store(0, std::sync::atomic::Ordering::Release);
                         } else {
                             t.invalidate_render_reuse();
                         }

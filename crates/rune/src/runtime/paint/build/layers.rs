@@ -509,6 +509,9 @@ impl RuntimeCore {
         let folded_turn_opacity = !skip_paint
             && *isolate
             && !own_layer_is_non_opacity
+            && !effect_emitted
+            && blur_hole.is_none()
+            && rounded.is_none()
             && *fade == [0.0; 4]
             && turned_layer_idx.is_some_and(|t_idx| {
                 layers.last().is_some_and(|&(owner, idx, _)| owner == i && idx == t_idx)
