@@ -41,7 +41,11 @@ mod a11y;
 mod first_frame;
 mod gpu;
 mod plan;
+mod recovery;
 mod surface;
+
+#[cfg(test)]
+mod reattach_tests;
 
 #[cfg(test)]
 pub(in crate::window) use gpu::{DcompHandoverPlan, dcomp_handover_plan};
@@ -50,6 +54,9 @@ pub(in crate::window) use plan::{macos_defers_initial_show, x11_defers_initial_s
 #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use surface::alpha_mode;
+#[cfg(target_os = "windows")]
+pub(in crate::window) use recovery::HandoverStatus;
+pub(in crate::window) use recovery::{RecoveryGate, recovery_gate};
 #[allow(unused_imports)] // named in `Host::reattach` and handover paths
 pub(in crate::window) use surface::{ReattachError, evict_stale_gpu_pool, install_gpu};
 pub(in crate::window::host) use surface::set_window_alpha;

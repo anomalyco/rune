@@ -227,6 +227,8 @@ impl Host {
             WakeEvent::EdrChanged(_) => {}
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             WakeEvent::MaterialPolicyChanged => {}
+            #[cfg(target_os = "windows")]
+            WakeEvent::SessionRevalidate => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]

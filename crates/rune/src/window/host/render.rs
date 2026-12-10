@@ -646,8 +646,16 @@ pub(super) fn submit_and_present_window(
         )
         && let handover::SurfaceMode::Rebinding { handover } = std::mem::take(&mut l.native.mode)
     {
-        if let Err(error) = handover.commit() { eprintln!("rune: the window's new swap chain couldn't take over: {error}"); }
-        l.native.mode = handover::SurfaceMode::Handed { handover };
+        if let Err(error) = handover.commit() {
+            eprintln!("rune: the window's new swap chain couldn't take over: {error}");
+            handover.invalidate();
+            l.native.mode = handover::SurfaceMode::Rebinding { handover };
+            l.surface_ok = false;
+            l.presented = None;
+            l.request_redraw();
+        } else {
+            l.native.mode = handover::SurfaceMode::Handed { handover };
+        }
     }
     // Synchronized drag resize exit (`RUNE_RESIZE_SYNC=1`): once this normal flip-model frame
     // finishes on the GPU, re-attach DirectComposition and free drag resources.

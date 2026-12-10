@@ -262,6 +262,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 }
                 WakeEvent::DisplaysChanged => {
                     this.display_watch.refresh(event_loop);
+                    #[cfg(target_os = "windows")]
+                    for host in this.hosts.iter_mut().flatten() {
+                        if let Some(window_host) = host.as_inspect_host() {
+                            window_host.revalidate_surface();
+                        }
+                    }
                     this.cleanup(event_loop);
                     return;
                 }
@@ -279,6 +285,17 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 WakeEvent::MaterialPolicyChanged => {
                     for host in this.hosts.iter_mut().flatten() {
                         host.on_material_policy_changed();
+                    }
+                    return;
+                }
+                #[cfg(target_os = "windows")]
+                WakeEvent::SessionRevalidate => {
+                    if crate::platform::win32::session_lock::take_revalidate_pending() {
+                        for host in this.hosts.iter_mut().flatten() {
+                            if let Some(window_host) = host.as_inspect_host() {
+                                window_host.revalidate_surface();
+                            }
+                        }
                     }
                     return;
                 }

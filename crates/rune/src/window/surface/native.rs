@@ -192,6 +192,9 @@ pub(in crate::window) struct Native {
     pub(in crate::window) video_layers: crate::window::win32::video_layer::VideoLayers,
     /// Whether the CPU renderer or the GPU draws its frames (`cpu_frame`).
     pub(in crate::window) mode: crate::window::win32::handover::SurfaceMode,
+    /// Remembered DirectComposition target slot (`topmost`) while an old-generation `Handover`
+    /// awaits reconstruction across bounded retries or `0x0` suspension.
+    pub(in crate::window) lost_handover_topmost: Option<bool>,
     /// Whether its accessibility adapter waits for the first frame (`Host::a11y_after_frame`).
     pub(in crate::window) a11y_start: A11yStart,
     /// Opt-in synchronized drag resize state and D3D11 copy-model resources (`resize_sync`).
