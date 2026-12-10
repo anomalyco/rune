@@ -90,9 +90,9 @@ pub(crate) struct RetainedSlot {
     pub(crate) cache_overflow: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<RetainedSlot>() <= 160);
+const _: () = assert!(core::mem::size_of::<RetainedSlot>() <= 144);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<RetainedSlot>() == 160);
+const _: () = assert!(core::mem::size_of::<RetainedSlot>() == 144);
 
 impl RetainedSlot {
     #[inline(always)]

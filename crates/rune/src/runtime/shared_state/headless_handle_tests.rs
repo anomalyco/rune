@@ -491,7 +491,7 @@ fn setup_waker_and_handle_are_thread_safe_and_cancel_cached_timer_frame() {
 
 #[test]
 fn standalone_runtime_and_el_tx_sizes_stay_unchanged() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     let mut rt = Runtime::new((), |_, _| el().size(40.0, 40.0), (40.0, 40.0), Env::default());

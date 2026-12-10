@@ -10,7 +10,7 @@ use crate::El;
 use super::key::{DigestKey, EntryKey, MemoKeySlot};
 use super::reads::{DepScratch, Read, Reads, Replayed, Seen, dedup_deps, dedup_states, note_reads};
 use super::{
-    Built, Entry, MemoCache, SCOPES, Scope, hash_of, keep_nested_rows, provided, retention,
+    Built, BuiltRc, Entry, MemoCache, SCOPES, Scope, hash_of, keep_nested_rows, provided, retention,
 };
 
 const SCOPE_TAG_RETAINED: u64 = 0x7265_7461_696e_6564;
@@ -62,7 +62,7 @@ fn record_hit_on_entry(
     pass: u64,
     virtual_row: u64,
     retained_region: u64,
-) -> (Rc<Built>, Option<Rc<str>>) {
+) -> (BuiltRc, Option<Rc<str>>) {
     e.pass = pass;
     retention::revive_entry(gauges, e);
     e.virtual_row = virtual_row;
@@ -102,7 +102,7 @@ fn finish_entry_reuse(
     built_id: u64,
     version: u64,
     pass: u64,
-) -> Option<(Rc<Built>, Option<Rc<str>>)> {
+) -> Option<(BuiltRc, Option<Rc<str>>)> {
     let e = match id {
         EntryKey::Named(name) => s.cache.entries.get_mut(name)?,
         EntryKey::Digest(dk) => s.cache.digest_entries.get_mut(dk)?,
@@ -136,7 +136,7 @@ pub(super) enum StepKey<'a> {
 }
 
 pub(super) enum PrepStep {
-    Reuse(Rc<Built>, Option<Rc<str>>),
+    Reuse(BuiltRc, Option<Rc<str>>),
     Build {
         id: EntryKey,
         root_key: Option<Rc<str>>,
@@ -292,7 +292,7 @@ pub(super) fn prepare_step(mut step_key: StepKey<'_>) -> PrepStep {
         let pass = s.cache.pass;
         let mut store = true;
         let mut validate: Option<(EntryKey, u64)> = None;
-        let mut reused: Option<(Rc<Built>, Option<Rc<str>>)> = None;
+        let mut reused: Option<(BuiltRc, Option<Rc<str>>)> = None;
         match &mut step_key {
             StepKey::Named { key, .. } => {
                 let prefixed = write_scope_prefix(

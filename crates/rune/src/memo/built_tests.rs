@@ -28,7 +28,7 @@ fn assert_built_matches_oracle(root: El, scale: f32, label: &str) {
     let mut reference = root.clone();
     reference.key.take_rc();
     reference.flags.set(ElFlags::MEMO_EXTENDED, false);
-    let is_wrapped = reference.children.is_empty() && reference.memo.is_some();
+    let is_wrapped = reference.children.is_empty() && reference.cold.has_memo();
 
     let (built, _) = Built::new(root, scale, false, None);
 
@@ -61,7 +61,7 @@ fn assert_built_matches_oracle(root: El, scale: f32, label: &str) {
         assert_eq!(built.children.has_surface, exp_shared_surface, "{label}: Shared::has_surface");
         assert_eq!(built.children.has_retained, exp_shared_retained, "{label}: Shared::has_retained");
     } else {
-        reference.memo.take();
+        reference.cold.take_memo();
     }
 
     let exp_reusable = built.children.reusable && !built.children.duplicate_keys && el_flatten_reusable(&reference);
@@ -152,7 +152,7 @@ fn single_pass_seal_matches_every_flag_across_nested_portals_and_wrappers() {
     assert_built_matches_oracle(placeholder.clone(), 2.0, "direct-wrapper");
     let (wrapped, _) = Built::new(placeholder, 2.0, false, None);
     assert!(Rc::ptr_eq(&wrapped.children, &inner.children));
-    assert!(crate::cold::Cold::ptr_eq(&wrapped.root.cold, &inner.root.cold));
+    assert!(crate::el::ElColdSlot::cold_ptr_eq(&wrapped.root.cold, &inner.root.cold));
     assert_eq!(wrapped.has_portal, inner.has_portal);
     assert_eq!(wrapped.has_pixels, inner.has_pixels);
     assert_eq!(wrapped.has_path_bind, inner.has_path_bind);

@@ -6,7 +6,7 @@ use crate::{El, Env, Runtime, col, el, row};
 
 #[test]
 fn defaults_empty_and_preserves_el_and_tx_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El size regression");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El size regression");
     assert!(
         std::mem::size_of::<crate::Tx>() <= 400,
         "Tx size exceeded 400 bytes: {}",

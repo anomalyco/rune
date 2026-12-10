@@ -38,8 +38,8 @@ fn click<S: 'static>(rt: &mut Runtime<S>, key: &str) {
 fn default_key_platform_and_size_budgets() {
     #[cfg(target_pointer_width = "64")]
     {
-        assert_eq!(std::mem::size_of::<El>(), 192, "El must stay 192 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 160, "Node must stay 160 bytes");
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must stay 160 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must stay 144 bytes");
     }
     assert!(
         std::mem::size_of::<Tx>() <= 400,

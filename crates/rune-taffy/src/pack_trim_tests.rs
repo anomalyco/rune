@@ -15,9 +15,9 @@ use taffy::tree::{
 
 #[test]
 fn retained_slot_and_compact_cache_size_locks() {
-    assert!(size_of::<RetainedSlot>() <= 160);
+    assert!(size_of::<RetainedSlot>() <= 144);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(size_of::<RetainedSlot>(), 160);
+    assert_eq!(size_of::<RetainedSlot>(), 144);
     assert_eq!(size_of::<CompactCache>(), 64);
     assert_eq!(size_of::<BoxLayout>(), 32);
 }

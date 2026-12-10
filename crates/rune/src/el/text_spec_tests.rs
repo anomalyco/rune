@@ -231,8 +231,8 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
     use crate::{Cx, El, Env, Ime, Key, KeyEvent, Runtime, TextEdit, TextStyle, Tx, text_input};
 
     // Struct size guardrails.
-    assert_eq!(std::mem::size_of::<El>(), 192);
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<TextSpec>(), 112);
     assert!(std::mem::size_of::<TextCold>() <= 96);

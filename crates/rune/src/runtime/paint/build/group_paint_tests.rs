@@ -680,6 +680,6 @@ fn group_fill_border_memo_reuse_helpers_and_size_invariants() {
     assert_eq!(helpers::own_paints(&rt.core().tree.nodes[idx_of(&rt, "both")]), 2);
 
     // Hot type size invariants.
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

@@ -668,6 +668,6 @@ fn a11y_replace_handles_positioned_text_projections_and_noop_cold_allocation() {
     assert!(sec.text.as_ref().unwrap().cold.get().is_none());
 
     // Size budgets remain locked.
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }

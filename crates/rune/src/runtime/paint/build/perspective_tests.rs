@@ -67,10 +67,10 @@ fn make_rotate_y_homography(ry: f32, d: f32, [px, py]: [f32; 2]) -> [f32; 9] {
 
 #[test]
 fn size_invariants_preserved() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain strictly 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 160, "Node must remain strictly 160 bytes");
-    assert_eq!(std::mem::size_of::<Visual>(), 40, "Visual must remain strictly 40 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    assert_eq!(std::mem::size_of::<Visual>(), 32, "Visual must remain strictly 32 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
 }

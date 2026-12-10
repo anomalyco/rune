@@ -148,7 +148,6 @@ fn stub_node(id: u64) -> Node {
         id: NodeId(id),
         path: types::NodePath::empty(),
         key: None,
-        text_node: None,
         handlers: Default::default(),
         cold: Default::default(),
         vis: Visual::default(),
@@ -168,10 +167,10 @@ fn stub_node(id: u64) -> Node {
 
 #[test]
 fn hot_struct_sizes_stay_locked() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 160);
+    assert_eq!(std::mem::size_of::<Node>(), 144);
 }
 
 #[test]

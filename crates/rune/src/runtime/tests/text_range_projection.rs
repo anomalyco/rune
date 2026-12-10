@@ -37,7 +37,7 @@ fn a11y_value<S: 'static>(rt: &mut Runtime<S>, key: &str) -> Option<String> {
 
 #[test]
 fn type_sizes_stay_within_budgets() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

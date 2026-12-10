@@ -94,7 +94,7 @@ mod verify_tests;
 
 #[cfg(test)]
 pub(crate) use built::Shared;
-pub(crate) use built::{Built, RetainedSiblingPlan, el_flatten_reusable, el_has_pixels, has_focused_input};
+pub(crate) use built::{Built, BuiltRc, RetainedSiblingPlan, el_flatten_reusable, el_has_pixels, has_focused_input};
 pub(crate) use reads::{
     Reads, Replayed, read_anchor_placement, read_caret, read_edr_headroom, read_field_selection,
     read_keyboard_resizes_viewport, read_layout, read_layout_with, read_popup_open, read_selection,
@@ -143,7 +143,7 @@ struct Entry {
     version: u64,
     /// Exact chain of active `Provided::id`s when built (no strong refs to values).
     provided: Option<Rc<provided::IdNode>>,
-    built: Rc<Built>,
+    built: BuiltRc,
     key: Option<Rc<str>>,
     /// The `Cx` and `Tracked` reads its build made, its nested memos' included.
     reads: Reads,

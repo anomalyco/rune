@@ -106,10 +106,10 @@ fn pack_rect_lp(r: &Rect<LengthPercentage>) -> Option<([u32; 4], u8)> {
 
 /// Inline fields restored on [`CompactStyle`] when a [`BoxModelStyle`] collapses back to inline.
 pub(super) struct InlineResume {
-    pub(super) gap_w_bf16: u16,
-    pub(super) gap_h_bf16: u16,
-    pub(super) flex_grow_bf16: u16,
-    pub(super) flex_shrink_bf16: u16,
+    pub(super) gap_w_f16: u16,
+    pub(super) gap_h_f16: u16,
+    pub(super) flex_grow_f16: u16,
+    pub(super) flex_shrink_f16: u16,
     pub(super) mode_non_display: u8,
 }
 
@@ -149,8 +149,8 @@ pub(super) struct BoxModelStyle {
 impl BoxModelStyle {
     #[inline]
     pub(super) fn from_inline(cs: &CompactStyle) -> Self {
-        let gap_w_bits = (cs.gap_w_bf16 as u32) << 16;
-        let gap_h_bits = (cs.gap_h_bf16 as u32) << 16;
+        let gap_w_bits = unpack_f16_bits(cs.gap_w_f16);
+        let gap_h_bits = unpack_f16_bits(cs.gap_h_f16);
         let mut tags = BM_INSET_ALL_AUTO;
         if (cs.mode_flags & MODE_GAP_W_PCT) != 0 {
             tags |= BM_GAP_W_BIT;
@@ -167,8 +167,8 @@ impl BoxModelStyle {
             border_vals: [0; 4],
             gap_vals: [gap_w_bits, gap_h_bits],
             flex_basis_val: 0,
-            flex_grow: unpack_bf16(cs.flex_grow_bf16),
-            flex_shrink: unpack_bf16(cs.flex_shrink_bf16),
+            flex_grow: unpack_f16(cs.flex_grow_f16),
+            flex_shrink: unpack_f16(cs.flex_shrink_f16),
             aspect_ratio: None,
             tags,
             grid_row: AUTO_COMPACT_LINE,
@@ -350,11 +350,10 @@ impl BoxModelStyle {
             return None;
         }
         let pos_code = encode_position(self.position)?;
-        if (self.gap_vals[0] & 0xFFFF) != 0 || (self.gap_vals[1] & 0xFFFF) != 0 {
-            return None;
-        }
-        let flex_grow_bf16 = pack_bf16_exact(self.flex_grow)?;
-        let flex_shrink_bf16 = pack_bf16_exact(self.flex_shrink)?;
+        let gap_w_f16 = pack_f16_bits_exact(self.gap_vals[0])?;
+        let gap_h_f16 = pack_f16_bits_exact(self.gap_vals[1])?;
+        let flex_grow_f16 = pack_f16_exact(self.flex_grow)?;
+        let flex_shrink_f16 = pack_f16_exact(self.flex_shrink)?;
         let basis_code = (self.tags >> BM_BASIS_SHIFT) & 0b11;
         let basis_zero = match basis_code {
             2 => false,
@@ -372,10 +371,10 @@ impl BoxModelStyle {
             mode_non_display |= MODE_BASIS_ZERO;
         }
         Some(InlineResume {
-            gap_w_bf16: (self.gap_vals[0] >> 16) as u16,
-            gap_h_bf16: (self.gap_vals[1] >> 16) as u16,
-            flex_grow_bf16,
-            flex_shrink_bf16,
+            gap_w_f16,
+            gap_h_f16,
+            flex_grow_f16,
+            flex_shrink_f16,
             mode_non_display,
         })
     }

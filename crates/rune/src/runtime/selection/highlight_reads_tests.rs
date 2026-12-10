@@ -71,7 +71,7 @@ fn list_view(s: &ListState, _: &mut Cx<ListState>) -> El {
 
 #[test]
 fn size_budgets_are_preserved() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

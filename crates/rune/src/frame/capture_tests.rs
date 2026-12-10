@@ -417,7 +417,7 @@ fn headless_gpu_offscreen_and_async_spawn_native_capture_real_rendered_pixels() 
 }
 #[test]
 fn linear_frame_pixels_accessors_preserve_unclamped_wide_gamut_and_bounds() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     let p3_red = crate::Color::p3(1.0, 0.0, 0.0);

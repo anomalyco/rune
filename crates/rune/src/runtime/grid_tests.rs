@@ -161,7 +161,7 @@ fn laid_row_invalidates_and_drops_stale_layout_on_text_epoch_bump() {
 
 #[test]
 fn laid_row_repaints_fresh_glyphs_after_font_change_without_rebuilding_row() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 
     let style = TextStyle::new(14.0, 400.0).lh(18.0);

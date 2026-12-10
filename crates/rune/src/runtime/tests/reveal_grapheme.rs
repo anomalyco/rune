@@ -61,7 +61,7 @@ fn reveal_fading(rt: &Runtime<RevealDoc>, key: &str) -> bool {
 
 #[test]
 fn size_invariants_hold_for_reveal_unit_and_caret() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<TextSpec>(), 112);
     assert!(std::mem::size_of::<TextCold>() <= 96);

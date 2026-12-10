@@ -505,7 +505,7 @@ fn scroll_to_glide_no_pre_jump_honors_reduced_motion_and_tx_instant() {
 
 #[test]
 fn scroll_to_glide_composes_hand_and_no_pre_jump_and_preserves_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     #[derive(Default)]

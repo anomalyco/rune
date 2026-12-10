@@ -9,7 +9,7 @@ mod tree_state;
 
 pub(crate) use flags::NodeFlags;
 pub(crate) use node_cold::{NodeCold, NodeRare};
-pub(crate) use node_pack::{NodePath, NodeText, ParentIdx};
+pub(crate) use node_pack::{NodeColdSlot, NodePath, NodeText, ParentIdx};
 pub(crate) use tables::NodeTables;
 pub(crate) use tree_state::TreeState;
 pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices};
@@ -48,10 +48,9 @@ pub(crate) struct Node {
     pub id: NodeId,
     pub path: NodePath,
     pub key: Option<Rc<str>>,
-    /// Boxed text spec, shaped layout and text epoch (allocated only on text nodes).
-    pub(super) text_node: Option<Box<NodeText>>,
     pub(crate) handlers: crate::cold::Cold<crate::el::Handlers>,
-    pub(super) cold: crate::cold::Cold<NodeCold>,
+    /// Combined text + cold metadata slot (`8 B` inline on 64-bit).
+    pub(super) cold: NodeColdSlot,
     pub vis: Visual,
     /// Layout target in root space: x0, y0, x1, y1 in points.
     pub target: [f32; 4],
@@ -79,11 +78,11 @@ pub(crate) struct Node {
     pub(super) inset_idx: u8,
 }
 
-// Keep `Node` packed at 160 bytes on 64-bit (down from 192 B, saving 32 B per node across
+// Keep `Node` packed at 144 bytes on 64-bit (down from 160 B, saving 16 B per node across
 // both ping-pong `Vec<Node>` buffers `nodes` and `spare_nodes`, with zero extra heap boxes
-// on keyed nodes or memo roots).
+// on keyed container nodes or memo roots).
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Node>() == 160);
+const _: () = assert!(std::mem::size_of::<Node>() == 144);
 
 impl std::ops::Deref for Node {
     type Target = NodeCold;
@@ -325,9 +324,8 @@ impl Node {
             id: old.id,
             path: NodePath::empty(),
             key: None,
-            text_node: None,
             handlers: Default::default(),
-            cold: Default::default(),
+            cold: NodeColdSlot::NONE,
             vis: Visual::default(),
             target: old.target,
             local: old.local,

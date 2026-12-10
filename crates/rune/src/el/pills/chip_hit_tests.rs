@@ -9,7 +9,7 @@ fn image(w: u32, h: u32) -> crate::Pixels {
 
 #[test]
 fn pill_with_image_and_link_hit_tests_leading_image_and_recolors_chip_on_hover() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
     assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
 

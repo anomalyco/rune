@@ -120,7 +120,7 @@ pub use pills::{InlineIcon, InlineImage};
 pub use portal::{EscapeBand, OverlayTarget};
 pub(crate) use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
 pub use rare::{ImePurpose, OptionAsAlt};
-pub(crate) use rare::{ElCold, ElFlags, ElKey, RoleTag, VirtualFlat};
+pub(crate) use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, RoleTag, VirtualFlat};
 pub use rune_motion::Cycle;
 pub use scroll::{DragAutoScroll, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec};
 pub(crate) use scroll::{AtBottomFn, FadeStyle, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsFn};
@@ -137,7 +137,7 @@ pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::ScrollAnchor;
-pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, VisualFlags};
+pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, VisualColdSlot, VisualFlags};
 pub use visual::{Visual, VisualCold};
 pub(crate) use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
 pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
@@ -456,8 +456,8 @@ pub(crate) type ScrollOffsetFn = Rc<dyn Fn(crate::ScrollPos)>;
 pub(crate) type WindowFocusFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx)>;
 pub(crate) type LanguagesFn = Rc<dyn Fn(crate::states::States<'_>, Vec<String>, &mut Tx)>;
 
-/// An element: layout, paint, children and handlers. Hot fields sit inline in three cache lines;
-/// the rest wait behind `cold`, allocated on the first write.
+/// An element: layout, paint, children and handlers. Hot fields sit inline in 160 bytes on
+/// 64-bit; cold metadata and cached [`memo`](crate::memo) subtrees share `cold`.
 #[derive(Clone)]
 pub struct El {
     pub(crate) style: CompactStyle,
@@ -466,11 +466,8 @@ pub struct El {
     pub(crate) key: ElKey,
     pub(crate) text: Option<crate::cold::SharedBox<TextSpec>>,
     pub(crate) handlers: crate::cold::Cold<Handlers>,
-    /// The cached [`memo`](crate::memo) subtree this placeholder came from. Its children come
-    /// before `children`; once the placeholder is expanded or given extra children,
-    /// `ElFlags::MEMO_EXTENDED` says it is no longer that subtree itself.
-    pub(crate) memo: Option<Rc<crate::memo::Built>>,
-    pub(crate) cold: crate::cold::Cold<ElCold>,
+    /// Combined cold element metadata and cached [`memo`](crate::memo) subtree placeholder.
+    pub(crate) cold: ElColdSlot,
     pub(crate) scale: f32,
     pub(crate) flags: ElFlags,
     pub(crate) role: RoleTag,
@@ -478,11 +475,11 @@ pub struct El {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<El>() == 192);
+const _: () = assert!(std::mem::size_of::<El>() == 160);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Option<El>>() == 192);
+const _: () = assert!(std::mem::size_of::<Option<El>>() == 160);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Visual>() == 40);
+const _: () = assert!(std::mem::size_of::<Visual>() == 32);
 
 #[inline]
 fn base(dir: FlexDirection) -> El {
@@ -496,8 +493,7 @@ fn base(dir: FlexDirection) -> El {
         key: ElKey::NONE,
         text: None,
         handlers: crate::cold::Cold::NONE,
-        memo: None,
-        cold: crate::cold::Cold::NONE,
+        cold: ElColdSlot::NONE,
         scale: 1.0,
         flags: ElFlags::default(),
         role: RoleTag::GROUP,
@@ -761,7 +757,7 @@ impl El {
     /// [`El::child`] in place.
     #[inline]
     pub fn push_child(&mut self, child: El) -> &mut Self {
-        self.flags.set(ElFlags::MEMO_EXTENDED, self.memo.is_some());
+        self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
         if child.flags.has(ElFlags::HAS_VIRTUAL) {
             self.flags.set(ElFlags::HAS_VIRTUAL, true);
         }
@@ -776,7 +772,7 @@ impl El {
     /// [`El::children`] in place.
     #[inline]
     pub fn extend_children(&mut self, children: impl IntoIterator<Item = El>) -> &mut Self {
-        self.flags.set(ElFlags::MEMO_EXTENDED, self.memo.is_some());
+        self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
         let start = self.children.len();
         self.children.extend(children);
         if self.children[start..].iter().any(|c| c.flags.has(ElFlags::HAS_VIRTUAL)) {

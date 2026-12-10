@@ -73,7 +73,7 @@ fn prebuilt_tx_handler_preserves_rc_identity_with_zero_extra_allocation() {
     ));
     assert_eq!(bg.role_name(), "group");
     assert!(!bg.cold.focus.enabled);
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
 }
 
 #[test]

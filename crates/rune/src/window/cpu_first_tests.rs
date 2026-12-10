@@ -505,6 +505,6 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
 #[test]
 fn needs_gpu_diagnostics_preserve_core_type_sizes() {
     assert_eq!(std::mem::size_of::<crate::render::Instance>(), 128);
-    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }

@@ -9,11 +9,11 @@ use super::super::*;
 
 #[test]
 fn gpu_resource_kind_table_and_size_invariants_hold() {
-    assert_eq!(std::mem::size_of::<crate::El>(), 192, "El must remain 192 bytes");
+    assert_eq!(std::mem::size_of::<crate::El>(), 160, "El must remain 160 bytes");
     assert_eq!(
         std::mem::size_of::<crate::runtime::Node>(),
-        192,
-        "Node must remain 192 bytes"
+        144,
+        "Node must remain 144 bytes"
     );
     assert!(
         std::mem::size_of::<crate::Tx>() <= 400,

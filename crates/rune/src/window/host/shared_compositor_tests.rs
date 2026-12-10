@@ -23,7 +23,7 @@ fn unit_view(_: &(), _: &mut Cx<()>) -> El {
 
 #[test]
 fn shared_window_spec_compositor_is_send_and_wires_typed_window_app_isolation() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
 
     fn assert_send<T: Send + 'static>(_: T) {}

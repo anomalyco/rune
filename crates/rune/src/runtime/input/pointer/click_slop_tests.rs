@@ -9,7 +9,7 @@ use crate::{Cx, PointerButton, TouchPhase, Tx, memo};
 
 #[test]
 fn el_and_tx_sizes_and_slop_sanitization() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain strictly 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     assert!(
         std::mem::size_of::<Tx>() <= 400,
         "Tx must remain <= 400 bytes, got {}",

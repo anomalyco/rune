@@ -468,6 +468,6 @@ fn window_script_stamps_coalesced_drag_times_from_scheduled_instants() {
         assert!((got_s - expected_s).abs() <= 1e-6, "drag {idx}: expected {expected_s}, got {got_s}");
         assert_eq!(got_instant, Some(script_start + secs(script_t)), "drag {idx} input_time");
     }
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }

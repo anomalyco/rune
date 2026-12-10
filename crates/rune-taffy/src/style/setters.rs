@@ -81,11 +81,19 @@ fn split_box_placement_style(b: &mut Style) -> Style {
 }
 
 macro_rules! compact_setters {
-    (dim: $( $name:ident($ty:ty) => ($idx:ident, $field:ident . $axis:ident); )*) => {
+    (size_dim: $( $name:ident($ty:ty) => ($idx:ident, $field:ident . $axis:ident); )*) => {
         $(
             #[inline(always)]
             pub fn $name(&mut self, d: $ty) {
-                self.set_dim_slot($idx, d.into_raw(), |s| s.$field.$axis = d);
+                self.set_size_slot($idx, d.into_raw(), |s| s.$field.$axis = d);
+            }
+        )*
+    };
+    (f16_lpa: $( $name:ident($ty:ty) => ($idx:ident, $field:ident . $axis:ident); )*) => {
+        $(
+            #[inline(always)]
+            pub fn $name(&mut self, d: $ty) {
+                self.set_f16_lpa_slot($idx, d.into_raw(), |s| s.$field.$axis = d);
             }
         )*
     };
@@ -93,8 +101,10 @@ macro_rules! compact_setters {
         $(
             #[inline(always)]
             pub fn $name(&mut self, p: f32) {
-                if !self.is_full() {
-                    self.vals[$idx] = p.to_bits();
+                if !self.is_full()
+                    && let Some(h) = pack_f16_exact(p)
+                {
+                    self.f16_vals[$idx] = h;
                     self.len_tags &= !(1 << $bit);
                 } else {
                     self.modify_cold(|s| s.padding.$side = LengthPercentage::length(p));
@@ -102,14 +112,14 @@ macro_rules! compact_setters {
             }
         )*
     };
-    (bf16: $( $name:ident => ($hot:ident, $cold:ident); )*) => {
+    (f16: $( $name:ident => ($hot:ident, $cold:ident); )*) => {
         $(
             #[inline(always)]
             pub fn $name(&mut self, v: f32) {
                 if self.extra.is_none()
-                    && let Some(b) = pack_bf16_exact(v)
+                    && let Some(h) = pack_f16_exact(v)
                 {
-                    self.$hot = b;
+                    self.$hot = h;
                     return;
                 }
                 if !self.is_full() {
@@ -194,14 +204,39 @@ macro_rules! compact_setters {
 
 impl CompactStyle {
     #[inline(always)]
-    fn set_dim_slot(&mut self, idx: usize, raw: CompactLength, cold_set: impl FnOnce(&mut Style)) {
+    fn set_size_slot(&mut self, idx: usize, raw: CompactLength, cold_set: impl FnOnce(&mut Style)) {
         if !self.is_full() {
             let (v, t) = pack_raw_len(raw);
             if let Some(code) = encode_dim_tag(t) {
-                self.vals[idx] = v;
+                self.size_vals[idx] = if code >= 2 { 0 } else { v };
                 let shift = idx * 2;
                 self.len_tags = (self.len_tags & !(0b11 << shift)) | (code << shift);
                 return;
+            }
+        }
+        self.modify_cold(cold_set);
+    }
+
+    #[inline(always)]
+    fn set_f16_lpa_slot(
+        &mut self,
+        f16_idx: usize,
+        raw: CompactLength,
+        cold_set: impl FnOnce(&mut Style),
+    ) {
+        if !self.is_full() {
+            let (v, t) = pack_raw_len(raw);
+            if let Some(code) = encode_dim_tag(t) {
+                let shift = (f16_idx + 2) * 2;
+                if code >= 2 {
+                    self.f16_vals[f16_idx] = 0;
+                    self.len_tags = (self.len_tags & !(0b11 << shift)) | (code << shift);
+                    return;
+                } else if let Some(h) = pack_f16_bits_exact(v) {
+                    self.f16_vals[f16_idx] = h;
+                    self.len_tags = (self.len_tags & !(0b11 << shift)) | (code << shift);
+                    return;
+                }
             }
         }
         self.modify_cold(cold_set);
@@ -241,13 +276,17 @@ impl CompactStyle {
     }
 
     compact_setters! {
-        dim:
+        size_dim:
         set_width(Dimension) => (IDX_SIZE_W, size.width);
         set_height(Dimension) => (IDX_SIZE_H, size.height);
-        set_min_width(LengthPercentageAuto) => (IDX_MIN_W, min_size.width);
-        set_min_height(LengthPercentageAuto) => (IDX_MIN_H, min_size.height);
-        set_max_width(LengthPercentageAuto) => (IDX_MAX_W, max_size.width);
-        set_max_height(LengthPercentageAuto) => (IDX_MAX_H, max_size.height);
+    }
+
+    compact_setters! {
+        f16_lpa:
+        set_min_width(LengthPercentageAuto) => (F16_MIN_W, min_size.width);
+        set_min_height(LengthPercentageAuto) => (F16_MIN_H, min_size.height);
+        set_max_width(LengthPercentageAuto) => (F16_MAX_W, max_size.width);
+        set_max_height(LengthPercentageAuto) => (F16_MAX_H, max_size.height);
     }
 
     #[inline(always)]
@@ -258,16 +297,18 @@ impl CompactStyle {
 
     compact_setters! {
         pad:
-        set_pad_left => (IDX_PAD_L, 12, left);
-        set_pad_right => (IDX_PAD_R, 13, right);
-        set_pad_top => (IDX_PAD_T, 14, top);
-        set_pad_bottom => (IDX_PAD_B, 15, bottom);
+        set_pad_left => (F16_PAD_L, 12, left);
+        set_pad_right => (F16_PAD_R, 13, right);
+        set_pad_top => (F16_PAD_T, 14, top);
+        set_pad_bottom => (F16_PAD_B, 15, bottom);
     }
 
     #[inline(always)]
     pub fn set_padding_all(&mut self, p: f32) {
-        if !self.is_full() {
-            self.vals[IDX_PAD_L..=IDX_PAD_B].fill(p.to_bits());
+        if !self.is_full()
+            && let Some(h) = pack_f16_exact(p)
+        {
+            self.f16_vals[F16_PAD_L..=F16_PAD_B].fill(h);
             self.len_tags &= !0xF000;
         } else {
             let lp = LengthPercentage::length(p);
@@ -285,10 +326,10 @@ impl CompactStyle {
     #[inline(always)]
     pub fn set_gap(&mut self, column: f32, row: f32) {
         if self.extra.is_none()
-            && let (Some(cw), Some(rh)) = (pack_bf16_exact(column), pack_bf16_exact(row))
+            && let (Some(cw), Some(rh)) = (pack_f16_exact(column), pack_f16_exact(row))
         {
-            self.gap_w_bf16 = cw;
-            self.gap_h_bf16 = rh;
+            self.gap_w_f16 = cw;
+            self.gap_h_f16 = rh;
             self.mode_flags &= !(MODE_GAP_W_PCT | MODE_GAP_H_PCT);
             return;
         }
@@ -307,10 +348,10 @@ impl CompactStyle {
     #[inline(always)]
     pub fn set_grow(&mut self, g: f32) {
         if self.extra.is_none()
-            && let Some(gb) = pack_bf16_exact(g)
+            && let Some(gb) = pack_f16_exact(g)
         {
-            self.flex_grow_bf16 = gb;
-            self.flex_shrink_bf16 = ONE_BF16;
+            self.flex_grow_f16 = gb;
+            self.flex_shrink_f16 = ONE_F16;
             self.mode_flags |= MODE_BASIS_ZERO;
             return;
         }
@@ -330,9 +371,9 @@ impl CompactStyle {
     }
 
     compact_setters! {
-        bf16:
-        set_flex_grow => (flex_grow_bf16, flex_grow);
-        set_flex_shrink => (flex_shrink_bf16, flex_shrink);
+        f16:
+        set_flex_grow => (flex_grow_f16, flex_grow);
+        set_flex_shrink => (flex_shrink_f16, flex_shrink);
     }
 
     #[inline(always)]
@@ -547,20 +588,22 @@ impl CompactStyle {
             let hidden = (self.mode_flags & MODE_DISPLAY_MASK) == encode_display(Display::None);
             let moved = MODE_POS_MASK | MODE_BASIS_ZERO;
             let mut outer = Self::rune_base(FlexDirection::Column);
-            outer.vals[..6].copy_from_slice(&self.vals[..6]);
+            outer.size_vals = self.size_vals;
+            outer.f16_vals[..4].copy_from_slice(&self.f16_vals[..4]);
             outer.len_tags = (outer.len_tags & !0x0FFF) | (self.len_tags & 0x0FFF);
-            outer.flex_grow_bf16 = self.flex_grow_bf16;
-            outer.flex_shrink_bf16 = self.flex_shrink_bf16;
+            outer.flex_grow_f16 = self.flex_grow_f16;
+            outer.flex_shrink_f16 = self.flex_shrink_f16;
             outer.mode_flags = (outer.mode_flags & !(MODE_DISPLAY_MASK | moved))
                 | encode_display(if hidden { Display::None } else { Display::Flex })
                 | (self.mode_flags & moved);
             outer.align_self_u8 = self.align_self_u8;
             outer.box_flags = (outer.box_flags & 0x0F) | (self.box_flags & 0xF0);
 
-            self.vals[..6].fill(0);
+            self.size_vals = [0; 2];
+            self.f16_vals[..4].fill(0);
             self.len_tags = (self.len_tags & 0xF000) | 0b0000_1010_0000_1010;
-            self.flex_grow_bf16 = ONE_BF16;
-            self.flex_shrink_bf16 = ONE_BF16;
+            self.flex_grow_f16 = ONE_F16;
+            self.flex_shrink_f16 = ONE_F16;
             self.mode_flags = (self.mode_flags & !(MODE_DISPLAY_MASK | moved))
                 | encode_display(Display::Flex)
                 | (1 << MODE_POS_SHIFT);

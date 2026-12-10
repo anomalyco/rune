@@ -734,7 +734,7 @@ fn deeply_nested_three_levels_keep_and_offscreen_focus_rebuilds_and_outer_sticky
         rt.state.edit.text,
     );
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
 

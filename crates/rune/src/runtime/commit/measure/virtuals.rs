@@ -112,11 +112,11 @@ impl Measurement<'_> {
             return;
         }
         let memo_region = el
-            .memo
-            .as_ref()
-            .or_else(|| el.cold.get().and_then(|c| c.expanded_memo.as_ref()))
+            .cold
+            .memo_ref()
+            .or_else(|| el.cold.get().and_then(|c| c.expanded_memo.as_deref()))
             .map(|b| b.region);
-        let had_memo = el.memo.is_some();
+        let had_memo = el.cold.has_memo();
         let root_matches = el.memo_built().is_some_and(|b| memo_reuse::same_root_el(el, b, false));
         el.expand_memo();
         // Caller-applied modifiers on a memo root (e.g. `.opacity(..)` or `.py(..)` on a region

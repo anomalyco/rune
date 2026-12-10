@@ -506,6 +506,6 @@ fn same_frame_consecutive_keys_see_live_caret_and_custom_geometry_respects_affin
 
 #[test]
 fn el_and_tx_sizes_stay_within_budget() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }

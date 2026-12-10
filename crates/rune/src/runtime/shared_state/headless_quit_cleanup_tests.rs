@@ -47,7 +47,7 @@ fn issue_4107_repro_synchronous_finish_runs_cleanup_once() {
     assert_eq!(rt.quit_reason(), Some(QuitReason::User));
     assert_eq!(rt.quit_cleanup_status(), QuitCleanupStatus::Completed);
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

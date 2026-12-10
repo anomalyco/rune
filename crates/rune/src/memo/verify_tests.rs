@@ -92,7 +92,7 @@ fn bumped_version_rebuilds_cleanly_with_zero_warnings() {
 
 #[test]
 fn hot_struct_sizes_stay_pinned() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

@@ -37,9 +37,9 @@ fn assert_rgba_near(actual: [u8; 4], expected: [u8; 4], tol: u8, label: &str) {
 
 #[test]
 fn size_invariants_preserved() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain strictly 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 160, "Node must remain strictly 160 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(std::mem::size_of::<MaskUniforms>(), 160, "MaskUniforms ABI must remain 160 bytes");
 }

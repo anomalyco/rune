@@ -729,32 +729,34 @@ pub(super) fn retire_removed_nodes(
         // Exit visuals outlive their model. Never call an accessor captured by
         // a deleted row while normalizing a later focus change.
         if old.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.input.is_some()) {
-            let cold = &mut *old.cold;
-            if let Some(input) = cold.rare.get_mut_if_some().and_then(|r| r.input.as_deref_mut()) {
-                let was_revealed = input.edit.masking() == crate::edit::Masking::Shown;
-                input.access = None;
-                input.key = None;
-                input.change = None;
-                input.selection_change = None;
-                input.on_pill_press = None;
-                input.on_pill_secondary = None;
-                input.on_input_press = None;
-                input.field_menu = None;
-                input.edit.focused = false;
-                input.edit.cancel_composition();
-                input.edit.conceal();
-                if was_revealed && let Some(tn) = old.text_node.as_deref_mut() {
-                    let spec = &mut tn.spec;
-                    spec.replace_content(input.edit.display().0.into());
-                    if input.edit.is_hidden_multiline() { spec.wrap = false; }
-                    let w = (old.local.w - old_ins[0] - old_ins[2]).max(0.0);
-                    let wrap = spec.wrap.then_some(w * scale);
-                    tn.layout = Some(TextLayout::Single(text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))));
-                    cold.elided = None;
-                    tn.epoch = text.text_epoch();
+            if let Some(ex) = old.cold.extra_mut() {
+                let cold = &mut *ex.cold;
+                if let Some(input) = cold.rare.get_mut_if_some().and_then(|r| r.input.as_deref_mut()) {
+                    let was_revealed = input.edit.masking() == crate::edit::Masking::Shown;
+                    input.access = None;
+                    input.key = None;
+                    input.change = None;
+                    input.selection_change = None;
+                    input.on_pill_press = None;
+                    input.on_pill_secondary = None;
+                    input.on_input_press = None;
+                    input.field_menu = None;
+                    input.edit.focused = false;
+                    input.edit.cancel_composition();
+                    input.edit.conceal();
+                    if was_revealed && let Some(tn) = ex.text.as_mut() {
+                        let spec = &mut tn.spec;
+                        spec.replace_content(input.edit.display().0.into());
+                        if input.edit.is_hidden_multiline() { spec.wrap = false; }
+                        let w = (old.local.w - old_ins[0] - old_ins[2]).max(0.0);
+                        let wrap = spec.wrap.then_some(w * scale);
+                        tn.layout = Some(TextLayout::Single(text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))));
+                        cold.elided = None;
+                        tn.epoch = text.text_epoch();
+                    }
                 }
             }
-        } else if let Some(tn) = old.text_node.as_deref_mut()
+        } else if let Some(tn) = old.cold.text_mut()
             && tn.spec.redacted
             && tn.spec.cold.secure_revealed
         {

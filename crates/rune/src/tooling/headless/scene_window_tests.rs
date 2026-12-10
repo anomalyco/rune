@@ -570,6 +570,6 @@ fn scene_window_end_to_end_headless_snap_tree_size_and_isolation() {
 
 #[test]
 fn scene_window_preserves_el_and_tx_size_budgets() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

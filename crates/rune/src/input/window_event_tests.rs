@@ -626,7 +626,7 @@ fn multi_window_and_shared_window_isolation() {
 
 #[test]
 fn el_and_tx_size_and_cold_invariants() {
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert!(
         std::mem::size_of::<Tx>() <= 400,
         "Tx grew past 400 bytes: {}",

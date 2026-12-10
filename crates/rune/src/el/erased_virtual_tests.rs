@@ -117,7 +117,7 @@ fn build_erased_grid(
 
 #[test]
 fn sizes_and_reexports_are_unchanged() {
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(size_of::<Tx>() <= 400);
     assert_eq!(size_of::<StateRef<'_>>(), size_of::<StatesRef<'_>>());
 

@@ -493,7 +493,7 @@ fn sticky_rtl_mirrors_left_and_right_unless_unmirrored() {
 
 #[test]
 fn two_axis_sticky_corners_paint_hit_test_shadow_and_anchor_on_both_axes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     // Chaining order independence and same-axis replacement without losing the other axis.

@@ -618,6 +618,6 @@ fn primary_selection_claims_lazily_and_serves_via_virtual_document_copy() {
 #[test]
 fn size_invariants_preserved() {
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }

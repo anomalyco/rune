@@ -538,7 +538,7 @@ fn sanitization_memo_equality_and_size_invariants() {
     assert!(!memo_reuse::same_visual(&plain.vis, &el().group_radius(0.0).vis));
     assert!(!memo_reuse::same_visual(&el().group_radius(6.0).vis, &el().group_radius(12.0).vis));
 
-    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 192, "Node must remain 192 bytes");
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
 }

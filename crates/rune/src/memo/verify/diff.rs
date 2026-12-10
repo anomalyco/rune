@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::El;
 use crate::cold::{Cold, SharedBox};
 use crate::el::{
-    ElCold, ElFlags, ElPortalCold, FocusSpec, Handlers, InputSpec, TextFlags, TextSpec, Visual,
-    VisualCold,
+    ElCold, ElColdSlot, ElFlags, ElPortalCold, FocusSpec, Handlers, InputSpec, TextFlags,
+    TextSpec, Visual, VisualCold, VisualColdSlot,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +99,7 @@ fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
     if let Some(d) = diff_text(a, b, path) {
         return Some(d);
     }
-    if !Cold::ptr_eq(&a.cold, &b.cold)
+    if !ElColdSlot::cold_ptr_eq(&a.cold, &b.cold)
         && let Some(d) = diff_el_cold(a, b, path)
     {
         return Some(d);
@@ -150,11 +150,13 @@ fn diff_visual(a: &Visual, b: &Visual, path: &str) -> Option<MemoDiff> {
     if !f32_eq(a.opacity, b.opacity) {
         return Some(diff(path, "opacity", Some(format!("{:.3} -> {:.3}", a.opacity, b.opacity))));
     }
-    if !Cold::ptr_eq(&a.box_paint, &b.box_paint) && *a.box_paint != *b.box_paint {
-        return Some(diff(path, "box paint", None));
-    }
-    if !Cold::ptr_eq(&a.cold, &b.cold) && !same_visual_cold_semantic(&a.cold, &b.cold) {
-        return Some(diff(path, "visuals", None));
+    if !VisualColdSlot::extra_ptr_eq(&a.cold, &b.cold) {
+        if *a.box_paint() != *b.box_paint() {
+            return Some(diff(path, "box paint", None));
+        }
+        if !VisualColdSlot::cold_ptr_eq(&a.cold, &b.cold) && !same_visual_cold_semantic(&a.cold, &b.cold) {
+            return Some(diff(path, "visuals", None));
+        }
     }
     None
 }
@@ -504,7 +506,7 @@ fn same_el_cold_other(a: &ElCold, b: &ElCold) -> bool {
         help_cut_target: _, help_cut_rest: _, help_side: _, help_delay: _, help_anchor: _, help_open: _,
         material, native_view, aspect_fit, list_disc, a11y: _, selection_enabled,
         trailing_space_on_double_click, freeze_while_selected, wheel_scrolls, stick_bottom_stop,
-        scroll_snap, on_path, data: _, expanded_memo: _, memo_identity: _, virtual_flat: _,
+        scroll_snap, on_path, data: _, memo: _, expanded_memo: _, memo_identity: _, virtual_flat: _,
         scroll_source: _, virtual_source: _, virtual_append_source: _, virtual_items_source: _,
     } = b;
     opt_box_eq(&a.looping, looping) && a.loop_times == *loop_times && a.trace_name == *trace_name

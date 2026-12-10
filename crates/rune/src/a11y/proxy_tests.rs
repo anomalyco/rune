@@ -86,7 +86,7 @@ fn assert_no_scroll_actions(node: &Node) {
 
 #[test]
 fn el_and_tx_sizes_and_cold_allocation_stay_unchanged() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     let plain = el();
     assert!(plain.cold.a11y.more.is_none());

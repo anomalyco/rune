@@ -582,8 +582,11 @@ fn same_node_rare(
         && opt_rc_addr_eq(&a.scroll_chrome, scroll_chrome)
 }
 
-fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCold>) -> bool {
-    if crate::cold::Cold::ptr_eq(a, b) {
+fn same_node_cold(
+    a: &crate::runtime::types::NodeColdSlot,
+    b: &crate::runtime::types::NodeColdSlot,
+) -> bool {
+    if crate::runtime::types::NodeColdSlot::cold_ptr_eq(a, b) {
         return a.rare.get().is_none_or(|r| {
             r.input.is_none() && r.live.is_empty() && r.live_placeholder.is_none()
         });
@@ -616,7 +619,7 @@ fn same_node(
     text: &TextSystem,
 ) -> bool {
     let Node {
-        id, path: _, key, text_node,
+        id, path: _, key,
         handlers, cold, vis, target: _, local,
         taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags,
         hover_within_idx: _, motion_idx: _, inset_idx: _,
@@ -635,7 +638,7 @@ fn same_node(
         || old.local.w.to_bits() != local.w.to_bits()
         || old.local.h.to_bits() != local.h.to_bits()
         || !old.same_inset_bits(new)
-        || old.text_epoch() != text_node.as_deref().map_or(0, |t| t.epoch)
+        || old.text_epoch() != cold.text_ref().map_or(0, |t| t.epoch)
         || !old.same_motion(new)
         || !old.same_hover_within(new)
         || old.key != *key
@@ -650,7 +653,7 @@ fn same_node(
             .and_then(TextLayout::single)
             .and_then(|l| text.layout_id(l))
     });
-    let new_layout = text_node.as_deref().and_then(|t| t.layout.as_ref());
+    let new_layout = cold.text_ref().and_then(|t| t.layout.as_ref());
     let same_layout = match new_layout {
         None => old_layout_id.is_none() && old.text_layout().is_none(),
         Some(TextLayout::Paragraphs(_) | TextLayout::Columns(_) | TextLayout::Custom(_)) => false,
@@ -660,7 +663,7 @@ fn same_node(
         return false;
     }
 
-    let same_text = match (old.text(), text_node.as_deref().map(|t| &t.spec)) {
+    let same_text = match (old.text(), cold.text_ref().map(|t| &t.spec)) {
         (None, None) => true,
         (Some(a), Some(b)) => same_text_spec(a, b),
         _ => false,

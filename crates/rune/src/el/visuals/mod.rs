@@ -13,6 +13,7 @@ mod motion;
 mod paint;
 mod screen_scale;
 pub(crate) mod shape_builder;
+pub(crate) mod slot;
 
 pub use dot_cycle::{DotCycle, DotCycleDot};
 pub use lottie::{lottie, lottie_fit, lottie_static};

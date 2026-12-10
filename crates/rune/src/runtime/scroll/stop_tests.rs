@@ -578,8 +578,8 @@ fn stop_state_reuses_rc_and_preserves_type_sizes_and_scroll_spec_copy() {
     const SPEC: ScrollSpec = ScrollSpec { stick_bottom: true };
     let copy: ScrollSpec = SPEC;
     assert!(copy.stick_bottom);
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 160);
+    assert_eq!(std::mem::size_of::<Node>(), 144);
 }

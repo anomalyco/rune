@@ -651,6 +651,6 @@ fn paint_keep_and_cache_layer_track_pointer_ring_always_and_within_except_accura
     assert_eq!(h_other_b, h_other_a, "moving between unrelated outside nodes keeps cache hash identical");
 
     // Size invariants.
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

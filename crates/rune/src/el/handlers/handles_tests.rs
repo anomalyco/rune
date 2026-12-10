@@ -64,7 +64,7 @@ fn dummy_drag(phase: Phase, x: f32) -> Drag {
 
 #[test]
 fn sizes_and_reexports_are_compact_and_unchanged() {
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(size_of::<Tx>() <= 400);
 
     // Every handle is a single fat-pointer `Rc<dyn Fn(...)>` with zero extra fields.
@@ -877,7 +877,7 @@ fn tx_handler_try_new_matches_and_silently_skips_mismatched_state() {
         hits: usize,
     }
 
-    assert_eq!(size_of::<El>(), 192);
+    assert_eq!(size_of::<El>(), 160);
     assert!(size_of::<Tx>() <= 400);
     assert_eq!(size_of::<TxHandler>(), size_of::<Rc<dyn Fn()>>());
 

@@ -163,7 +163,7 @@ fn sync_input_rich_matches_per_span_mapping_for_512_concealed_ranges_and_styled_
     assert_eq!(ts.cold.line_widgets[1].at, dmap.model_to_display(widget_after) as u32);
 
     // Confirm core layout size budgets remain untouched.
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

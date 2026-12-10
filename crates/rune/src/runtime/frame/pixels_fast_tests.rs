@@ -462,7 +462,7 @@ fn pixels_dimension_gamut_clear_or_other_state_dirty_falls_back_to_full_build() 
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().paint_count(), p6 + 1, "concurrent commit must trigger full build");
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

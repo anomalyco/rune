@@ -386,7 +386,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         }
         t.memo_ctx.missed_virtual_memo = true;
     }
-    if el_ref.flags.has(ElFlags::HAS_VIRTUAL) && el_ref.memo.is_some() {
+    if el_ref.flags.has(ElFlags::HAS_VIRTUAL) && el_ref.cold.has_memo() {
         t.memo_ctx.missed_virtual_memo = true;
     }
     let (record_built, record_list) = if parent_sx.is_none() {
@@ -443,7 +443,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     let trace_namespace = el_ref.cold.trace_namespace
         .or_else(|| portal_meta.and_then(|m| m.owner_trace_namespace))
         .or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
-    let memo = el_ref.memo.as_ref().and_then(|b| b.identity.clone()).or_else(|| {
+    let memo = el_ref.cold.memo_ref().and_then(|b| b.identity.clone()).or_else(|| {
         el_ref.cold.get().and_then(|c| {
             c.expanded_memo.as_ref().and_then(|b| b.identity.clone()).or_else(|| c.memo_identity.clone())
         })
@@ -552,7 +552,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         let c = &*r.cold;
         if c.scroll.is_some() && c.scroll_axes.x() {
             let scroll_axes = c.scroll_axes;
-            let total_children = r.memo.as_ref().map_or(0, |b| b.children.children.len()) + r.children.len();
+            let total_children = r.cold.memo_ref().map_or(0, |b| b.children.children.len()) + r.children.len();
             if total_children == 1 {
                 el.style_mut(&mut s).set_flex_direction(FlexDirection::Row);
                 Some(ScrollXChild::Single { vertical: scroll_axes.y() })
@@ -583,7 +583,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     }
     let on_path = el_r.cold.get().and_then(|c| c.on_path.clone());
     let child_count = if on_path.is_some() {
-        el_r.memo.as_ref().map_or(0, |b| b.children.children.len()) + el_r.children.len()
+        el_r.cold.memo_ref().map_or(0, |b| b.children.children.len()) + el_r.children.len()
     } else {
         0
     };
@@ -702,8 +702,9 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     node_flags.set(types::NodeFlags::IN_SECURE, in_secure);
     t.nodes.push(Node {
         id, path, key,
-        text_node: text.map(|spec| Box::new(types::NodeText::new(spec))),
-        handlers, cold, vis,
+        handlers,
+        cold: types::NodeColdSlot::from_parts(text.map(types::NodeText::new), cold),
+        vis,
         target: [0.0; 4], local: MRect::ZERO,
         taffy: SlotId(0), epoch: crate::runtime::paint_keep::next_epoch(),
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag,

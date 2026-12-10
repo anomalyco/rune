@@ -524,7 +524,7 @@ mod tests {
                 has_surface: false,
                 has_retained: false,
             });
-            root.memo = Some(std::rc::Rc::new(crate::memo::Built {
+            root.cold.set_memo(crate::memo::BuiltRc::new(crate::memo::Built {
                 id: 0,
                 identity: None,
                 reusable: false,

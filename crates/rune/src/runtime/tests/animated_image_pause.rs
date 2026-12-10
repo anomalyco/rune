@@ -328,7 +328,7 @@ fn inline_pill_and_per_image_control_independence_and_update_if_staleness() {
 
 #[test]
 fn animated_image_pause_tx_later_wins_and_sizes_preserved() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     let mut a = Tx::default();

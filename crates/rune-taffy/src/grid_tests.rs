@@ -731,7 +731,9 @@ fn align_content_justify_items_justify_self_and_grid_auto_flow_round_trip_and_ma
 
 #[test]
 fn intrinsic_grid_tracks_round_trip_and_match_baseline() {
-    assert_eq!(core::mem::size_of::<CompactStyle>(), 64);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(core::mem::size_of::<CompactStyle>(), 48);
+    assert!(core::mem::size_of::<CompactStyle>() <= 48);
 
     let cols = [
         auto(),

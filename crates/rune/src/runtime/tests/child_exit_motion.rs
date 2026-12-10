@@ -419,7 +419,7 @@ fn memo_reuse_same_visual_tracks_child_exit_motion() {
 
 #[test]
 fn child_exit_motion_preserves_el_and_tx_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
-    assert_eq!(std::mem::size_of::<crate::el::Visual>(), 40);
+    assert_eq!(std::mem::size_of::<El>(), 160);
+    assert_eq!(std::mem::size_of::<crate::el::Visual>(), 32);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

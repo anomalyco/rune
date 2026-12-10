@@ -318,7 +318,7 @@ impl timer_wake::FrameState {
             let (can_reflow, is_fixed_box) = {
                 let node = &nodes[i];
                 let dirty_reflow = is_present
-                    && node.text_node.as_deref().is_some_and(|tn| {
+                    && node.cold.text_ref().is_some_and(|tn| {
                         tn.spec.cold.live_reflow
                             && tn.spec.cold.live.as_ref().is_some_and(|live| {
                                 live.is_dirty(node.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
@@ -331,18 +331,19 @@ impl timer_wake::FrameState {
             };
             {
                 let node = &mut nodes[i];
-                let live_dirty = node.text_node.as_deref().is_some_and(|tn| {
+                let live_dirty = node.cold.text_ref().is_some_and(|tn| {
                     tn.spec.cold.live.as_ref().is_some_and(|live| {
                         live.is_dirty(node.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
                     })
                 });
                 if live_dirty
                     && !crate::runtime::selectable::freeze::suppress_frozen_live_node(frozen_texts, node)
-                    && let Some(tn) = node.text_node.as_deref_mut()
+                    && let Some(ex) = node.cold.extra_mut()
+                    && let Some(tn) = ex.text.as_mut()
                     && let Some(live) = tn.spec.cold.live.clone()
                 {
                     let spec = &mut tn.spec;
-                    let cold = &mut *node.cold;
+                    let cold = &mut *ex.cold;
                     let rare = &mut *cold.rare;
                     let seen = &mut rare.live_text_seen;
                     // Commit builds nodes unread and flatten seeds reflowing text; the first read
@@ -415,7 +416,7 @@ impl timer_wake::FrameState {
                                 // Defer re-wrapping/elision until after Taffy assigns the new box width.
                                 rare.tabular_layout = None;
                                 cold.elided = None;
-                                node.set_text_layout(None);
+                                tn.layout = None;
                                 deferred_reflow = true;
                                 self.live_text_reflows.push(super::super::commit::live_size::LiveTextReflow {
                                     id: node.id,
@@ -586,7 +587,7 @@ impl timer_wake::FrameState {
                         let p = match bound.property {
                             Property::Fill => { node.vis.fill = c; P_FILL }
                             Property::TextColor => {
-                                if let Some(tn) = node.text_node.as_deref_mut() { if tn.spec.color != c { tn.spec.color = c; } }
+                                if let Some(tn) = node.cold.text_mut() { if tn.spec.color != c { tn.spec.color = c; } }
                                 else if node.vis.icon.as_ref().is_some_and(|(_, ic)| *ic != c) && let Some((_, ic)) = &mut node.vis.cold_mut().icon { *ic = c; }
                                 P_TEXT
                             }

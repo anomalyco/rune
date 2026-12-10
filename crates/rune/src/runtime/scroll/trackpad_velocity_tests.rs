@@ -15,7 +15,7 @@ fn velocity_track_is_compact_copy_and_preserves_el_tx_sizes() {
     assert_copy::<VelocityTrack>();
     assert_copy::<State>();
     assert_eq!(std::mem::size_of::<VelocityTrack>(), 200);
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

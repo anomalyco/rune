@@ -49,7 +49,7 @@ fn literal_types_and_struct_sizes_unchanged() {
     };
     assert_eq!(style.line_px(), 20.0);
     assert_eq!(span.size, Some(24.0));
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

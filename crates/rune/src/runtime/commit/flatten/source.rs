@@ -117,7 +117,7 @@ pub(super) fn apply_scroll_x_child(style: &mut CompactStyle, sx: ScrollXChild) {
 
 #[cold]
 #[inline(never)]
-fn take_cold_input(cold: &mut crate::cold::Cold<crate::el::ElCold>) -> Option<Box<InputSpec>> {
+fn take_cold_input(cold: &mut crate::el::ElColdSlot) -> Option<Box<InputSpec>> {
     cold.get_mut_if_some().and_then(|c| c.input.take())
 }
 
@@ -320,7 +320,7 @@ pub(super) trait FlattenEl: sealed::Sealed {
         children: Self::Children,
         env: ChildEnv,
         t: &mut FlattenTarget<'_, '_>,
-        retained_siblings: Option<Rc<crate::memo::Built>>,
+        retained_siblings: Option<crate::memo::BuiltRc>,
     ) -> bool;
 }
 
@@ -443,8 +443,8 @@ fn flatten_children_with_retained_siblings(
 impl FlattenEl for El {
     type Scratch = ();
     type Style = CompactStyle;
-    type Cold = crate::cold::Cold<crate::el::ElCold>;
-    type Children = (Option<Rc<crate::memo::Built>>, Vec<El>);
+    type Cold = crate::el::ElColdSlot;
+    type Children = (Option<crate::memo::BuiltRc>, Vec<El>);
 
     #[inline(always)] fn as_el(&self) -> &El { self }
     #[inline(always)] fn new_scratch(&mut self) -> ((), Option<Box<InputSpec>>) {
@@ -461,7 +461,8 @@ impl FlattenEl for El {
     #[inline(always)] fn text_and_vis_mut<'a>(&'a mut self, _: &'a mut ()) -> (&'a mut Option<crate::cold::SharedBox<TextSpec>>, &'a mut Visual) { (&mut self.text, &mut self.vis) }
     #[inline(always)] fn style_mut_and_vis<'a>(&'a mut self, _: &'a mut ()) -> (&'a mut CompactStyle, &'a Visual) { (&mut self.style, &self.vis) }
     #[inline(always)] fn finish(self, _: ()) -> FinishedWork<Self::Style, Self::Cold, Self::Children> {
-        let El { key, handlers, text, vis, cold, style, memo, children, .. } = self;
+        let El { key, handlers, text, vis, mut cold, style, children, .. } = self;
+        let memo = cold.take_memo();
         (key.into_rc(), handlers, text, vis, cold, style, (memo, children))
     }
     #[inline(always)] fn cold_is_empty(cold: &Self::Cold) -> bool { cold.is_empty() }
@@ -472,7 +473,7 @@ impl FlattenEl for El {
         (memo, children): Self::Children,
         env: ChildEnv,
         t: &mut FlattenTarget<'_, '_>,
-        retained_siblings: Option<Rc<crate::memo::Built>>,
+        retained_siblings: Option<crate::memo::BuiltRc>,
     ) -> bool {
         if memo.is_none()
             && env.attach_taffy
@@ -533,7 +534,7 @@ impl<'e> FlattenEl for &'e El {
         el: Self::Children,
         env: ChildEnv,
         t: &mut FlattenTarget<'_, '_>,
-        _retained_siblings: Option<Rc<crate::memo::Built>>,
+        _retained_siblings: Option<crate::memo::BuiltRc>,
     ) -> bool {
         let mut children_dirty = false;
         for (i, c) in el.all_children().enumerate() {

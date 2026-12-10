@@ -106,7 +106,7 @@ fn read_anchor_now(rt: &mut Runtime<ListState>, key: &str) -> Option<(String, f3
 
 #[test]
 fn size_guards_unchanged() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

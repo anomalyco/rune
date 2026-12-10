@@ -510,7 +510,7 @@ fn content_and_outer_inset_conversion_round_trips_titled_and_borderless_rects() 
 
 #[test]
 fn frame_spring_api_preserves_el_and_tx_size_budgets() {
-    assert_eq!(std::mem::size_of::<crate::El>(), 192, "El must remain strictly 192 bytes");
+    assert_eq!(std::mem::size_of::<crate::El>(), 160, "El must remain strictly 160 bytes");
     assert!(
         std::mem::size_of::<crate::Tx>() <= 400,
         "Tx must remain <= 400 bytes, got {}",

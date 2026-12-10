@@ -554,7 +554,7 @@ fn lru_budget_cap_eviction_and_rest_trim_cleanup() {
 
 #[test]
 fn cached_layer_handles_nested_parent_rounded_clip_plus_lighter_and_image_invalidation() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     let text = TextSystem::default();

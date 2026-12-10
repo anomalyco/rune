@@ -75,7 +75,7 @@ fn assert_live_handle_traits<T: Clone + Default + std::fmt::Debug + Send + Sync 
 fn live_shape_and_rev_traits_eq_dedup_capacity_recycle_and_unlocked_callback() {
     assert_live_handle_traits::<LiveShape>();
     assert_live_handle_traits::<LiveRev>();
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 
     let shape = LiveShape::default();

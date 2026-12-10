@@ -73,7 +73,7 @@ fn expected_default(word: &str, trailing: &str) -> String {
 
 #[test]
 fn unset_element_allocates_no_cold_block_and_preserves_el_and_text_spec_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
 
     let plain_box = el().key("b");

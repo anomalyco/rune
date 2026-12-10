@@ -718,7 +718,7 @@ fn reset_preserves_simultaneous_pairs_and_ignores_non_finite_input() {
 
 #[test]
 fn el_and_tx_size_guardrails() {
-    assert_eq!(std::mem::size_of::<crate::El>(), 192, "El must remain 192 bytes");
+    assert_eq!(std::mem::size_of::<crate::El>(), 160, "El must remain 160 bytes");
     assert!(
         std::mem::size_of::<crate::Tx>() <= 400,
         "Tx must remain <= 400 bytes, got {}",

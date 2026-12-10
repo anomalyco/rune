@@ -321,8 +321,8 @@ fn ranks_raised_sticky_anchored_and_isolated_layers_composite_cleanly() {
 fn exit_order_preserves_struct_size_budgets() {
     #[cfg(target_pointer_width = "64")]
     {
-        assert_eq!(std::mem::size_of::<El>(), 192);
-        assert_eq!(std::mem::size_of::<Node>(), 160);
+        assert_eq!(std::mem::size_of::<El>(), 160);
+        assert_eq!(std::mem::size_of::<Node>(), 144);
     }
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
