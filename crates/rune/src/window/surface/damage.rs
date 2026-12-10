@@ -327,7 +327,7 @@ impl Damage {
             (_, _, _, _, _, false, _) => (Area::All, "glyph atlas fill"),
             (_, _, _, _, _, _, None) => (Area::All, "no previous frame"),
             (_, _, _, _, _, _, Some(last)) => {
-                let (now, why, mut seen) = classify_changed(last, instances, size, atlas, prev_rasterized, &mut self.scratch, skip_prefix);
+                let (now, why, mut seen) = classify_changed_from(last, instances, size, atlas, prev_rasterized, &mut self.scratch, skip_prefix);
                 let (now, why) = match now {
                     Area::Rects(existing) if !dirty_images.is_empty() => {
                         match images::collect_image_damage(instances, dirty_images, size, &mut self.scratch.clip_stack) {
@@ -401,7 +401,19 @@ fn all_glyphs_covered(instances: &[Instance], rects: &[[u32; 4]], size: (u32, u3
     has_visible_glyph
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn classify_changed(
+    last: &[Instance],
+    instances: &[Instance],
+    size: (u32, u32),
+    atlas: GlyphAtlas,
+    prev_rasterized: u64,
+    scratch: &mut Scratch,
+) -> (Area, &'static str, Option<[u32; 4]>) {
+    classify_changed_from(last, instances, size, atlas, prev_rasterized, scratch, 0)
+}
+
+fn classify_changed_from(
     last: &[Instance],
     instances: &[Instance],
     size: (u32, u32),
@@ -497,7 +509,7 @@ impl PresentDamage {
         let prev_rasterized = self.atlas_rasterized;
         let glyph_refill = input.atlas.pending_fills && input.atlas.rasterized == prev_rasterized;
         let now = if prev_shape.is_some_and(|s| s == shape) && !glyph_refill {
-            classify_changed(&self.last, instances, input.size, input.atlas, prev_rasterized, &mut self.scratch, 0).0
+            classify_changed(&self.last, instances, input.size, input.atlas, prev_rasterized, &mut self.scratch).0
         } else {
             Area::All
         };

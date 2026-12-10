@@ -229,7 +229,7 @@ fn plan_with_images_combines_same_len_fast_diff_with_dirty_image_rects() {
 #[test]
 fn fast_block_trim_and_skip_prefix_match_reference_across_alignments_and_lengths() {
     fn ref_trim(old: &[Instance], new: &[Instance]) -> (usize, usize) {
-        let b = |i: &Instance| bytemuck::bytes_of(i);
+        fn b(i: &Instance) -> &[u8] { bytemuck::bytes_of(i) }
         let start = old.iter().zip(new).take_while(|(x, y)| b(x) == b(y)).count();
         let end = old[start..]
             .iter()
