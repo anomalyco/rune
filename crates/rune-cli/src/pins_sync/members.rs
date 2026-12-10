@@ -56,7 +56,7 @@ fn cargo_metadata_members(cargo: &OsStr, ws_manifest: &Path) -> Result<Vec<PathB
         let reason = stderr
             .lines()
             .find(|line| line.starts_with("error"))
-            .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
+            .or_else(|| stderr.lines().rfind(|line| !line.trim().is_empty()))
             .unwrap_or("no output")
             .trim();
         return Err(format!("cargo metadata failed ({reason})"));

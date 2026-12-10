@@ -18,6 +18,13 @@ pub(crate) struct SubtreeCaptures {
     callbacks: Vec<(u64, SubtreeCaptureFn)>,
 }
 
+/// The oversize rejection of a capture, formatted out of line: only a failed capture pays for it.
+#[cold]
+#[inline(never)]
+fn too_large_err(key: &str, w: u32, h: u32, max_dim: u32) -> String {
+    format!("element {key:?} ({w}x{h}) exceeds GPU max texture size {max_dim}")
+}
+
 impl RuntimeCore {
     /// Marks whether a live host fulfills queued [`Tx::capture_subtree`] requests.
     pub(crate) fn set_subtree_capture_hosted(&mut self, hosted: bool) {
@@ -56,9 +63,7 @@ impl RuntimeCore {
         let (w, h) = capture.size;
         let max_dim = max_dim.max(1);
         if w > max_dim || h > max_dim {
-            return Err(format!(
-                "element {key:?} ({w}x{h}) exceeds GPU max texture size {max_dim}"
-            ));
+            return Err(too_large_err(key, w, h, max_dim));
         }
         Ok(capture)
     }

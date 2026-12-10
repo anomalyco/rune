@@ -120,7 +120,7 @@ impl Folder {
             0x3000 => ' ',
             // Half-width katakana, and their voiced marks joined to the kana before them.
             0xFF61..=0xFF9F => {
-                if let Some(voiced) = voice(out.chars().last(), c) {
+                if let Some(voiced) = voice(out.chars().next_back(), c) {
                     out.pop();
                     out.push(voiced);
                     return;
