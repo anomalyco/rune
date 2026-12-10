@@ -172,10 +172,11 @@ fn step_key(name: &str) -> String {
 fn step(i: usize, heat: f32, stacked: bool) -> El {
     let (name, note) = STEPS[i];
     let body = if stacked { row().justify_between().gap(16.0) } else { col().gap(4.0).min_h(96.0).w(0.0).grow(1.0) };
-    let glow = ink().alpha(0.35);
+    let accent = ink();
+    let glow = accent.alpha(0.35);
     body.key(step_key(name)).role("listitem").padding(12.0).radius(R2).fill(rune::oklch(0.15, 0.004, 265.0)).border(1.0, line())
         .child(el().key("heat").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(R2)
-            .fill(ink().alpha(0.18)).border(1.0, ink().alpha(0.7)).shadow(0.0, 24.0, glow)
+            .fill(accent.alpha(0.18)).border(1.0, accent.alpha(0.7)).shadow(0.0, 24.0, glow)
             .opacity(heat).a11y_hidden())
         .child(text(name).key("name").font(TEXT_14_MEDIUM).color(fg()))
         .child(text(note).key("note").font(MONO_12).color(fg3()).wrap())

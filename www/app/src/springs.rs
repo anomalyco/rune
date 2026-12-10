@@ -25,6 +25,8 @@ const TRACE_H: f32 = 96.0;
 const PUCK: f32 = 32.0;
 /// How close to the puck's centre a press catches it, in points.
 const GRAB: f32 = 22.0;
+/// Recent pointer points kept for a throw's speed.
+const THROW_POINTS: usize = 6;
 
 fn snap(x: f32) -> f32 {
     let n = (STOPS - 1) as f32;
@@ -123,7 +125,9 @@ impl Demo {
     pub fn press(&mut self, at: f32, travel: f32, now: f64, reduced: bool) {
         let x = self.anim.sample(now);
         let on_puck = ((at - x) * travel).abs() < GRAB;
-        self.grab = Some(Grab { offset: at - x, pts: VecDeque::from([(now, at)]), live: on_puck });
+        let mut pts = VecDeque::with_capacity(THROW_POINTS + 1);
+        pts.push_back((now, at));
+        self.grab = Some(Grab { offset: at - x, pts, live: on_puck });
         if on_puck {
             // Caught: the finger holds it where it is, with no animation while it's held.
             self.anim.set(x);
@@ -136,7 +140,7 @@ impl Demo {
     pub fn drag(&mut self, at: f32, travel: f32, now: f64) {
         let Some(g) = self.grab.as_mut() else { return };
         g.pts.push_back((now, at));
-        if g.pts.len() > 6 {
+        if g.pts.len() > THROW_POINTS {
             g.pts.pop_front();
         }
         if !g.live {

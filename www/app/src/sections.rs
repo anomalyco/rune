@@ -14,7 +14,7 @@ use crate::{BRAND, COMPONENTS, DOCS, REPO, REV, State};
 pub fn section(id: &str, title: &str, bp: Bp) -> El {
     let h2 = bp.h2();
     col().key(id).role("region").label(title).w_full().pt(if bp.phone() { 32.0 } else { 64.0 }).pb(32.0)
-        .child(text(title).key(format!("{id}-h")).role("heading").level(2)
+        .child(text(title).key([id, "-h"].concat()).role("heading").level(2)
             .font(h2).color(fg()).wrap().selectable(true).max_w(h2.size * 22.0))
 }
 
@@ -61,7 +61,8 @@ impl Picture<'_> {
 /// Which file each picture in `pics` shows and whether it has arrived, for a memo's version.
 /// Hold the handles while the memo builds, so its elements find the same images.
 pub fn ready(images: Option<&ImageCache>, cx: &Cx<State>, pics: &[&Picture]) -> (Vec<(Option<String>, bool)>, Vec<Image>) {
-    let held: Vec<Image> = pics.iter().filter_map(|p| p.image(images, cx)).collect();
+    let mut held: Vec<Image> = Vec::with_capacity(pics.len());
+    held.extend(pics.iter().filter_map(|p| p.image(images, cx)));
     (held.iter().map(|i| (i.pixels().source_url().map(str::to_owned), i.is_ready())).collect(), held)
 }
 
@@ -136,13 +137,13 @@ pub fn frame_intro(bp: Bp) -> El {
 
 /// A gallery tile: the render fading into the page's black at its edges, its caption under it.
 fn tile(cx: &Cx<State>, images: Option<&ImageCache>, p: &Picture, caption: &str, frame: impl FnOnce(El) -> El) -> El {
-    let key = format!("{}-frame", p.name);
+    let key = [p.name, "-frame"].concat();
     let [w, h] = cx.layout_size(&key).unwrap_or([360.0, 202.5]);
     let vignette = el().key("vignette").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .radial_gradient([0.5, 0.5], [w / 2.0, h / 2.0], [(0.58, Color::TRANSPARENT), (1.0, Color::BLACK)])
         .a11y_hidden();
     let img = p.el(images, cx, SurfaceFit::Fill).h_full();
-    col().key(format!("{}-tile", p.name)).role("figure").w_full()
+    col().key([p.name, "-tile"].concat()).role("figure").w_full()
         .child(frame(el().key(key).w_full().radius(R2).clip_rounded(R2).child(img).child(vignette)))
         .child(text(caption).key("caption").font(TEXT_13).color(fg3()).w_full().align(rune::Align::Center))
 }
@@ -166,7 +167,7 @@ pub fn gallery(cx: &Cx<State>, images: Option<&ImageCache>, bp: Bp) -> El {
 
 fn screen(cx: &Cx<State>, images: Option<&ImageCache>, p: &Picture) -> El {
     let img = p.el(images, cx, SurfaceFit::Fill).aspect_ratio(p.aspect);
-    col().key(format!("{}-fig", p.name)).role("figure").w_full().radius(R2).clip_rounded(R2)
+    col().key([p.name, "-fig"].concat()).role("figure").w_full().radius(R2).clip_rounded(R2)
         .child(img)
         .child(el().key("outline").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(R2).border(1.0, line()).a11y_hidden())
 }
@@ -217,7 +218,7 @@ pub fn platforms(bp: Bp) -> El {
     for (i, (name, note)) in PLATFORMS.into_iter().enumerate() {
         let item = if stacked { row().justify_between().center_y().gap(16.0) } else { col().gap(4.0) };
         let item = fill(item, stacked, 1.0);
-        let mut item = item.key(name.to_lowercase()).role("listitem").padding(16.0)
+        let mut item = item.key(name.to_ascii_lowercase()).role("listitem").padding(16.0)
             .child(text(name).key("name").font(TEXT_16_MEDIUM).color(fg()))
             .child(text(note).key("note").font(TEXT_13).color(fg3()).wrap().shrink().align(if stacked { rune::Align::End } else { rune::Align::Start }));
         if i > 0 {

@@ -89,10 +89,11 @@ pub(super) fn nt_heaps() -> Vec<super::NtHeap> {
     let mut heaps = [std::ptr::null_mut(); 256];
     // SAFETY: `heaps` holds `heaps.len()` handle slots, matching the count passed.
     let n = unsafe { GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) } as usize;
+    let n = n.min(heaps.len());
     let mut stack_regions = [(0usize, 0u32, 0u32); super::NT_HEAP_STACK_REGIONS];
     let mut stack_big = [(0usize, 0usize); super::NT_HEAP_STACK_BIG];
-    let mut out = Vec::new();
-    for &h in &heaps[..n.min(heaps.len())] {
+    let mut out = Vec::with_capacity(n);
+    for &h in &heaps[..n] {
         if h.is_null() {
             continue;
         }

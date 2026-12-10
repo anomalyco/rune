@@ -77,7 +77,7 @@ impl Bp {
     pub const STEPS: [u16; 6] = [0, 400, 560, 760, 860, 1000];
 
     pub fn of(width: f32) -> Bp {
-        let at = Self::STEPS.iter().rev().copied().find(|&s| width >= f32::from(s)).unwrap_or(0);
+        let at = Self::STEPS.iter().copied().rfind(|&s| width >= f32::from(s)).unwrap_or(0);
         Bp { at }
     }
     /// Under 400: 16 pt gutters.
