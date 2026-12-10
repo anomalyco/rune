@@ -725,6 +725,7 @@ pub(super) fn retire_removed_nodes(
             rare.live.clear();
             rare.native_view = None;
         }
+        let old_ins = tables.node_inset(&old);
         // Exit visuals outlive their model. Never call an accessor captured by
         // a deleted row while normalizing a later focus change.
         if old.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.input.is_some()) {
@@ -746,7 +747,6 @@ pub(super) fn retire_removed_nodes(
                     let spec = &mut tn.spec;
                     spec.replace_content(input.edit.display().0);
                     if input.edit.is_hidden_multiline() { spec.wrap = false; }
-                    let old_ins = tables.node_inset(&old);
                     let w = (old.local.w - old_ins[0] - old_ins[2]).max(0.0);
                     let wrap = spec.wrap.then_some(w * scale);
                     tn.layout = Some(TextLayout::Single(text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))));
@@ -760,7 +760,6 @@ pub(super) fn retire_removed_nodes(
         {
             let spec = &mut tn.spec;
             spec.conceal();
-            let old_ins = tables.node_inset(&old);
             let w = (old.local.w - old_ins[0] - old_ins[2]).max(0.0);
             let wrap = spec.wrap.then_some(w * scale);
             let mut layout = text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec));

@@ -279,7 +279,7 @@ impl Measurement<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn layout_remount_text_at(
-        &self,
+        &mut self,
         taffy: &mut LayoutEngine,
         text: &mut TextSystem,
         nodes: &mut [Node],

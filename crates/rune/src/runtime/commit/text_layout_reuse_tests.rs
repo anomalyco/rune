@@ -29,7 +29,7 @@ struct TextSnapshot {
     height_bits: u32,
 }
 
-fn snapshot_node(n: &Node, tables: &types::NodeTables) -> TextSnapshot {
+fn snapshot_node(n: &Node, tables: &crate::runtime::types::NodeTables) -> TextSnapshot {
     let (lines, width_bits, full_width_bits, height_bits) = match n.text_layout() {
         Some(l) => {
             let v = l.view();
