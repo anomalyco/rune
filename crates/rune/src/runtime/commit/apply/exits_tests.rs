@@ -260,7 +260,7 @@ fn exit_delay_preserves_sizes_cold_alloc_memo_hold_layout_and_exit_slots() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 160, "Node must remain 160 bytes");
         assert_eq!(std::mem::size_of::<Visual>(), 40, "Visual must remain 40 bytes");
     }
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");

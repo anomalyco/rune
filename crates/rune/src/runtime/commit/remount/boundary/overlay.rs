@@ -92,7 +92,7 @@ fn is_oof_fixed_overlay_target_style(st: &CompactStyle, parent_st: &CompactStyle
 #[inline]
 fn leaf_flags_clean(n: &Node) -> bool {
     !n.is_moved_stub()
-        && !n.hidden
+        && !n.hidden()
         && !n.collapsing()
         && !n.in_flow()
         && n.scroll.is_none()

@@ -145,7 +145,7 @@ impl RuntimeCore {
         let Some(scroll_node) = self.tree.nodes.get(viewport_idx) else {
             return Err(());
         };
-        if scroll_node.hidden
+        if scroll_node.hidden()
             || self.subtree_exiting(viewport_idx)
             || scroll_node.virtual_list()
             || scroll_node.virtual_items()
@@ -224,13 +224,13 @@ impl RuntimeCore {
         let lp = list_path.as_ref();
         if list_node.id != list_id
             || list_node.path.as_str() != lp
-            || list_node.hidden
+            || list_node.hidden()
             || self.subtree_exiting(list_idx)
             || !list_node.virtual_list()
             || list_node.virtual_items()
             || list_node.scroll.is_some()
             || list_node.growth.is_none()
-            || list_node.flow != crate::el::Flow::Ltr
+            || list_node.flow() != crate::el::Flow::Ltr
         {
             return Err(());
         }

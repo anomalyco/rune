@@ -249,8 +249,8 @@ fn collapse_container(
     let dir = style.flex_direction();
     let horizontal = matches!(dir, FlexDirection::Row | FlexDirection::RowReverse);
     let reverse = match dir {
-        FlexDirection::Row => parent.flow == crate::el::Flow::Rtl,
-        FlexDirection::RowReverse => parent.flow == crate::el::Flow::Ltr,
+        FlexDirection::Row => parent.flow() == crate::el::Flow::Rtl,
+        FlexDirection::RowReverse => parent.flow() == crate::el::Flow::Ltr,
         FlexDirection::Column => false,
         FlexDirection::ColumnReverse => true,
     };

@@ -445,7 +445,7 @@ pub(crate) fn action_ancestor(view: SemanticView<'_>, i: usize) -> Option<usize>
 
 fn explicit_a11y_allowed(view: SemanticView<'_>, i: usize, action: Ak) -> bool {
     let n = &view.nodes()[i];
-    !tree::view_changed(view) && !n.inert && !view.node_disabled(i) && node::in_tree(view, i)
+    !tree::view_changed(view) && !n.inert() && !view.node_disabled(i) && node::in_tree(view, i)
         && n.a11y.more.as_deref().and_then(|m| m.proxy.actions)
             .is_some_and(|bits| EXPLICIT.into_iter().zip(bits).any(|(a, on)| a == action && on))
 }

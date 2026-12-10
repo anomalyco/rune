@@ -109,7 +109,8 @@ fn eval_wgpu_blend_state(state: wgpu::BlendState, src: [f32; 4], dst: [f32; 4]) 
 fn size_invariants_preserved() {
     assert_eq!(size_of::<El>(), 192, "El must remain strictly 192 bytes");
     assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", size_of::<Tx>());
-    assert_eq!(size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(size_of::<Node>(), 160, "Node must remain strictly 160 bytes");
     assert_eq!(size_of::<Visual>(), 40, "Visual must remain strictly 40 bytes");
     assert_eq!(size_of::<LayerSpec>(), 16, "LayerSpec ABI must remain 16 bytes");
     assert_eq!(size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");

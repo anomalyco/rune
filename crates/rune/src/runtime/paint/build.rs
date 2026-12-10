@@ -49,7 +49,7 @@ impl RuntimeCore {
             self.close_layers_for_node(i, node_parent, &mut layers, &mut active_cache, &mut glyph_count);
             self.keep_open(i, glyph_count);
             let mut pinh = node_parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
-            if self.tree.nodes[i].hidden {
+            if self.tree.nodes[i].hidden() {
                 self.skip_hidden_paint_node(i, pinh);
                 continue;
             }

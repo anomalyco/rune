@@ -495,7 +495,7 @@ impl RuntimeCore {
             if !shift && has_sel && matches!(mov, CaretMove::Left | CaretMove::Right) {
                 let right = mov == CaretMove::Right;
                 let anchor_first = self.tree_order(h) < self.tree_order(EndRef::Offscreen(vi, ti));
-                let forward = right == (self.tree.nodes[host].flow == crate::el::Flow::Ltr);
+                let forward = right == (self.tree.nodes[host].flow() == crate::el::Flow::Ltr);
                 let pick_focus = forward == anchor_first;
                 let target_end = if pick_focus { EndRef::Offscreen(vi, ti) } else { h };
                 let target_off = if pick_focus { focus_byte } else { anchor_byte };

@@ -192,7 +192,7 @@ impl CommitState {
         span_has_matched_or_loop: bool,
         span_has_reveal_text: bool,
     ) -> bool {
-        if new_n.id != old_n.id || new_n.local != old_n.local || new_n.hidden != old_n.hidden || old_n.group_fade() || new_n.vis_flags.ride_trailing() {
+        if new_n.id != old_n.id || new_n.local != old_n.local || new_n.hidden() != old_n.hidden() || old_n.group_fade() || new_n.vis_flags.ride_trailing() {
             return false;
         }
         let is_present = if assume_present {
@@ -386,8 +386,8 @@ pub(in crate::runtime) fn inherited_for(
     let parent_is_stack = parent.is_some_and(|p| nodes[p].growth.is_some());
     let instant_changes = parent.is_some_and(|p| nodes[p].instant_changes());
     let instant_entrances = parent.is_some_and(|p| nodes[p].instant_entrances());
-    let hidden = parent.is_some_and(|p| nodes[p].hidden);
-    let inert = parent.is_some_and(|p| nodes[p].inert);
+    let hidden = parent.is_some_and(|p| nodes[p].hidden());
+    let inert = parent.is_some_and(|p| nodes[p].inert());
     let trace_namespace = parent.and_then(|p| nodes[p].trace_namespace);
     let hover_within = parent.and_then(|p| tables.node_hover_within(&nodes[p]));
     (
@@ -403,7 +403,7 @@ pub(in crate::runtime) fn inherited_for(
             freeze_while_selected: !parent.is_some_and(|p| nodes[p].in_secure())
                 && parent.is_some_and(|p| nodes[p].freeze_while_selected()),
             in_secure: parent.is_some_and(|p| nodes[p].in_secure()),
-            flow: parent.map_or(crate::el::Flow::Ltr, |p| nodes[p].flow),
+            flow: parent.map_or(crate::el::Flow::Ltr, |p| nodes[p].flow()),
             directed: parent.is_some_and(|p| nodes[p].directed()),
             trace_namespace,
             scale_bits: scale.to_bits(),
@@ -505,10 +505,14 @@ fn reuse_flattened_slice(
             let new_idx = new_start + k;
             let slot = &mut ctx.old_nodes[flat.start + k];
             taffy.reuse_slot(slot.taffy, new_idx as u32);
-            let n = if (has_input && slot.input.is_some()) || (has_overflow && slot.has_table_overflow()) {
+            let n = if has_input && slot.input.is_some() {
                 clone_reused_node(slot, k, new_start, flat.start, parent, el, slot.id, None)
             } else {
-                let mut n = Node::take_moved(slot);
+                let mut n = if has_overflow && slot.has_table_overflow() {
+                    Node::clone_moved(slot)
+                } else {
+                    Node::take_moved(slot)
+                };
                 n.set_scale_track(false);
                 n.set_group_fade(false);
                 n.set_virtual_mount(if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false });

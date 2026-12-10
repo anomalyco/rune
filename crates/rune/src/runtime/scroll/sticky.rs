@@ -43,7 +43,7 @@ pub(in crate::runtime) fn max_stuck([dx, dy]: [f32; 2]) -> f32 {
 #[inline]
 pub(in crate::runtime) fn resolve_horizontal_edge(nodes: &[Node], i: usize, edge: StickyEdge) -> StickyEdge {
     let mirror = nodes[i].parent().is_some_and(|p| {
-        nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing
+        nodes[p].flow() == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing
     });
     if !mirror {
         return edge;

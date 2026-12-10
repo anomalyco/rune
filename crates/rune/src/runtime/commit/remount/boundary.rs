@@ -361,8 +361,8 @@ fn validate_boundary_style_and_spine(
         }
         let pn = &nodes[p];
         if pn.is_moved_stub()
-            || pn.hidden
-            || pn.inert
+            || pn.hidden()
+            || pn.inert()
             || pn.collapsing()
             || pn.virtual_list()
             || pn.virtual_items()
@@ -491,7 +491,7 @@ fn validate_boundary_style_and_spine(
                         return Err(RemountBoundaryBlocker::BoundaryStyle);
                     }
                     if c < old_scroll_idx
-                        && !nodes[c].hidden
+                        && !nodes[c].hidden()
                         && !cst.position().is_out_of_flow()
                         && cst.display() != Display::None
                     {
@@ -688,8 +688,8 @@ impl Measurement<'_> {
                 break;
             }
             let inter = &self.nodes[p];
-            if inter.hidden
-                || inter.inert
+            if inter.hidden()
+                || inter.inert()
                 || inter.collapsing()
                 || inter.scroll.is_some()
                 || inter.growth.is_some()
@@ -707,8 +707,8 @@ impl Measurement<'_> {
         if scroll_node.id != scroll_id
             || scroll_node.path != v.scroll_path
             || scroll_node.is_moved_stub()
-            || scroll_node.hidden
-            || scroll_node.inert
+            || scroll_node.hidden()
+            || scroll_node.inert()
             || scroll_node.collapsing()
             || scroll_node.scroll.is_none()
             || scroll_node.scroll_axes != crate::el::ScrollAxes::Y

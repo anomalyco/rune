@@ -16,7 +16,7 @@ use crate::runtime::semantic::SemanticView;
 #[inline]
 pub(in crate::a11y) fn own_content_print(n: &Node) -> u64 {
     if n.a11y.hidden
-        || n.hidden
+        || n.hidden()
         || n.role() == "list-marker"
         || n.vis.opacity <= 0.01
         || n.is_secure()
@@ -170,7 +170,7 @@ pub(super) fn visit_node(
     if !w.gone {
         w.gone = n.is_moved_stub()
             || n.a11y.hidden
-            || n.hidden
+            || n.hidden()
             || n.vis.opacity <= 0.01
             || view.is_exiting(n.id)
             || !view.scene_contains(n.id)
@@ -277,7 +277,7 @@ pub(super) fn visit_node(
     }
     out.kids.push((parent_slot_idx, id));
     let mut node_proxy_focus = None;
-    if n.a11y.more.as_deref().is_some_and(|m| m.proxy.focused) && view.allowed(i) && !n.inert {
+    if n.a11y.more.as_deref().is_some_and(|m| m.proxy.focused) && view.allowed(i) && !n.inert() {
         out.proxy_focus.get_or_insert(id);
         node_proxy_focus = Some(id);
     }

@@ -214,7 +214,7 @@ pub(in crate::runtime) fn has_frozen_live_node(frozen: &FrozenMap, node: &Node) 
         || node.in_secure()
         || node.is_secure()
         || node.selection_off()
-        || node.inert
+        || node.inert()
         || node.input.is_some()
     {
         return false;
@@ -233,7 +233,7 @@ pub(in crate::runtime) fn suppress_frozen_live_node(frozen: &FrozenMap, node: &N
         || node.in_secure()
         || node.is_secure()
         || node.selection_off()
-        || node.inert
+        || node.inert()
         || node.input.is_some()
     {
         return false;
@@ -355,7 +355,7 @@ impl RuntimeCore {
         n.freeze_while_selected()
             && !self.in_secure_subtree(i)
             && !n.selection_off()
-            && !n.inert
+            && !n.inert()
             && n.input.is_none()
             && !self.subtree_exiting(i)
             && self.selection_allowed(i)

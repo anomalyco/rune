@@ -47,6 +47,7 @@ pub(in crate::runtime) struct LivePlaceholder {
 pub(crate) struct Node {
     pub id: NodeId,
     pub path: NodePath,
+    pub key: Option<Rc<str>>,
     /// Boxed text spec, shaped layout and text epoch (allocated only on text nodes).
     pub(super) text_node: Option<Box<NodeText>>,
     pub(crate) handlers: crate::cold::Cold<crate::el::Handlers>,
@@ -67,13 +68,6 @@ pub(crate) struct Node {
     /// Compact 1-byte accessible role tag (`RoleTag::CUSTOM` reads `NodeCold::custom_role`).
     pub(super) role_tag: crate::el::RoleTag,
     pub(crate) vis_flags: crate::el::VisualFlags,
-    /// Inside an `El::hidden(true)` subtree (this element or an ancestor).
-    pub(crate) hidden: bool,
-    /// Inside an `El::inert` subtree (this element or an ancestor, including hidden subtrees).
-    pub(crate) inert: bool,
-    /// The direction it lays out in (`El::dir`, its own or inherited): right to left, its
-    /// children's x mirror inside it and its inset's sides swap.
-    pub(crate) flow: crate::el::Flow,
     /// Per-tree table index for inherited `El::hover_motion_within` (`0` = none, `255` =
     /// `NodeRare::hover_within_overflow`).
     pub(super) hover_within_idx: u8,
@@ -85,10 +79,11 @@ pub(crate) struct Node {
     pub(super) inset_idx: u8,
 }
 
-// Keep `Node` packed at 144 bytes on 64-bit (down from 192 B, saving 48 B per node across
-// both ping-pong `Vec<Node>` buffers `nodes` and `spare_nodes`).
+// Keep `Node` packed at 160 bytes on 64-bit (down from 192 B, saving 32 B per node across
+// both ping-pong `Vec<Node>` buffers `nodes` and `spare_nodes`, with zero extra heap boxes
+// on keyed nodes or memo roots).
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Node>() == 144);
+const _: () = assert!(std::mem::size_of::<Node>() == 160);
 
 impl std::ops::Deref for Node {
     type Target = NodeCold;
@@ -209,13 +204,16 @@ impl Node {
     #[inline(always)] pub(super) const fn virtual_list(&self) -> bool { self.flags.has(NodeFlags::VIRTUAL_LIST) }
     #[inline(always)] pub(super) const fn virtual_items(&self) -> bool { self.flags.has(NodeFlags::VIRTUAL_ITEMS) }
     #[inline(always)] pub(super) const fn selection_group(&self) -> bool { self.flags.has(NodeFlags::SELECTION_GROUP) }
-    #[inline(always)] pub(super) const fn window_drag(&self) -> crate::el::WindowDrag { self.flags.window_drag() }
+    #[inline(always)] pub(super) fn window_drag(&self) -> crate::el::WindowDrag { self.cold.window_drag }
     #[inline(always)] pub(super) const fn ime_cursor(&self) -> bool { self.flags.has(NodeFlags::IME_CURSOR) }
-    #[inline(always)] pub(crate) fn key(&self) -> Option<&str> { self.cold.get().and_then(|c| c.key.as_deref()) }
     #[inline(always)] pub(super) const fn ime_option_as_alt(&self) -> crate::OptionAsAlt { self.flags.ime_option_as_alt() }
     #[inline(always)] pub(super) fn ime_purpose(&self) -> crate::ImePurpose { self.cold.ime_purpose }
+    #[inline(always)] pub(crate) const fn hidden(&self) -> bool { self.flags.has(NodeFlags::HIDDEN) }
+    #[inline(always)] pub(crate) const fn inert(&self) -> bool { self.flags.has(NodeFlags::INERT) }
+    #[inline(always)] pub(in crate::runtime) fn set_inert(&mut self, on: bool) { self.flags.set(NodeFlags::INERT, on); }
     #[inline(always)] pub(crate) const fn selection_off(&self) -> bool { self.flags.has(NodeFlags::SELECTION_OFF) }
     #[inline(always)] pub(in crate::runtime) fn set_selection_off(&mut self, on: bool) { self.flags.set(NodeFlags::SELECTION_OFF, on); }
+    #[inline(always)] pub(crate) const fn flow(&self) -> crate::el::Flow { self.flags.flow() }
     #[inline(always)] pub(super) const fn in_flow(&self) -> bool { self.flags.has(NodeFlags::IN_FLOW) }
     #[inline(always)] pub(in crate::runtime) const fn has_table_overflow(&self) -> bool {
         self.motion_idx == NodeTables::OVERFLOW
@@ -326,6 +324,7 @@ impl Node {
         Node {
             id: old.id,
             path: NodePath::empty(),
+            key: None,
             text_node: None,
             handlers: Default::default(),
             cold: Default::default(),
@@ -338,9 +337,6 @@ impl Node {
             parent_idx: old.parent_idx,
             role_tag: crate::el::RoleTag::GROUP,
             vis_flags: crate::el::VisualFlags::default(),
-            hidden: old.hidden,
-            inert: false,
-            flow: old.flow,
             hover_within_idx: NodeTables::NO_HOVER_WITHIN,
             motion_idx: if old.motion_idx == NodeTables::OVERFLOW { NodeTables::DEFAULT_MOTION } else { old.motion_idx },
             inset_idx: if old.inset_idx == NodeTables::OVERFLOW { NodeTables::ZERO_INSET } else { old.inset_idx },

@@ -286,7 +286,8 @@ fn horizontal_state(snap_type: ScrollSnapType, count: usize, item_w: f32, align:
 fn sizes_and_cold_storage_invariants() {
     assert_eq!(std::mem::size_of::<El>(), 192);
     assert_eq!(ScrollSnapType::Mandatory(ScrollSnapAxis::X), ScrollSnapType::x_mandatory());
-    assert_eq!(std::mem::size_of::<Node>(), 144);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 160);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 
     // ScrollSpec remains literal-constructible and Copy.

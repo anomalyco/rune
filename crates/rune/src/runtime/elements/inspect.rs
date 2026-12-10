@@ -325,7 +325,7 @@ pub(super) fn margin_and_flex(
         resolve_compact(m.right.into_raw(), margin_basis),
         resolve_compact(m.bottom.into_raw(), margin_basis),
     ];
-    if parent.is_some_and(|p| p.flow == crate::el::Flow::Rtl && node.pin() == crate::el::Pin::Flowing) {
+    if parent.is_some_and(|p| p.flow() == crate::el::Flow::Rtl && node.pin() == crate::el::Pin::Flowing) {
         margin.swap(0, 2);
     }
     let layout = (style.display() == Display::Flex).then(|| {
@@ -355,7 +355,7 @@ pub(super) fn innermost_memo(nodes: &[Node], i: usize) -> Option<(String, u64)> 
     let mut cur = i;
     let mut steps = 0usize;
     loop {
-        if let Some((id, version)) = nodes[cur].cold.get().and_then(|c| c.rare.get()).and_then(|r| r.memo.as_ref()) {
+        if let Some((id, version)) = nodes[cur].cold.get().and_then(|c| c.memo.as_ref()) {
             return Some((id.to_string(), *version));
         }
         steps += 1;

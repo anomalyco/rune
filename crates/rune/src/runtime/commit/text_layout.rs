@@ -156,12 +156,11 @@ impl Node {
     /// clamp, or running past its box under `El::truncate_fade`. A fade keeps the whole
     /// content in its layout, so it has no [`Elision`]; it only reads as cut.
     pub(crate) fn text_cut(&self, tables: &types::NodeTables, scale: f32) -> bool {
-        if self.elided.is_some() {
-            return true;
+        self.elided.is_some() || {
+            let ins = tables.node_inset(self);
+            self.text().is_some_and(|t| t.truncate || t.truncate_fade) && self.run_layout.is_none()
+                && self.text_layout().is_some_and(|l| l.view().full_width() > (self.local.w - ins[0] - ins[2]).max(0.0) * scale + 0.5)
         }
-        let ins = tables.node_inset(self);
-        self.text().is_some_and(|t| t.truncate || t.truncate_fade) && self.run_layout.is_none()
-            && self.text_layout().is_some_and(|l| l.view().full_width() > (self.local.w - ins[0] - ins[2]).max(0.0) * scale + 0.5)
     }
 }
 
@@ -284,10 +283,9 @@ pub(in crate::runtime) fn seq_columns_height_changed(spec: &TextSpec, old: &Node
     {
         return false;
     }
-    let old_ins = tables.node_inset(old);
-    let cur_ins = tables.node_inset(cur);
-    let old_h = (old.local.h > 0.0).then(|| (old.local.h - old_ins[1] - old_ins[3]).max(0.0));
-    let new_h = (cur.local.h > 0.0).then(|| (cur.local.h - cur_ins[1] - cur_ins[3]).max(0.0));
+    let (oi, ci) = (tables.node_inset(old), tables.node_inset(cur));
+    let old_h = (old.local.h > 0.0).then(|| (old.local.h - oi[1] - oi[3]).max(0.0));
+    let new_h = (cur.local.h > 0.0).then(|| (cur.local.h - ci[1] - ci[3]).max(0.0));
     old_h != new_h
 }
 
@@ -578,7 +576,7 @@ fn compute_layout_inner(
                 let tp = inline::trailing_layout(
                     single,
                     spec,
-                    nodes[i].flow,
+                    nodes[i].flow(),
                     Some(spec.display_str(nodes[i].input.as_deref())),
                     trailing.gap,
                     child_w,

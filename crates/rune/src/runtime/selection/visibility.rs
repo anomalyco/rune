@@ -34,7 +34,7 @@ impl RuntimeCore {
                 return true;
             }
             let n = &self.tree.nodes[j];
-            if n.hidden || n.vis.opacity <= 0.001 || n.vis.layer_opacity <= 0.001 {
+            if n.hidden() || n.vis.opacity <= 0.001 || n.vis.layer_opacity <= 0.001 {
                 return true;
             }
             layer_opacity *= n.vis.layer_opacity;

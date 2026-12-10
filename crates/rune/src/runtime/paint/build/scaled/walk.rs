@@ -86,7 +86,7 @@ impl RuntimeCore {
                 p.rect = exact;
             }
             let parent_cold = pinh.cold;
-            if self.tree.nodes[i].hidden || pinh.anchor_hidden() || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i) {
+            if self.tree.nodes[i].hidden() || pinh.anchor_hidden() || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i) {
                 if is_sub_root {
                     return Err(format!("element {subtree_key:?} is hidden"));
                 }

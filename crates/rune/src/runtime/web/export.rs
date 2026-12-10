@@ -83,7 +83,7 @@ impl RuntimeCore {
         while i < self.tree.nodes.len() {
             let n = &self.tree.nodes[i];
             let end = self.subtree_end(i);
-            if !self.allowed(i) || n.hidden || self.subtree_exiting(i) || n.vis.opacity <= 0.01 {
+            if !self.allowed(i) || n.hidden() || self.subtree_exiting(i) || n.vis.opacity <= 0.01 {
                 i = end;
                 continue;
             }
@@ -157,7 +157,7 @@ impl RuntimeCore {
         let mut j = i;
         while j < end {
             let m = &self.tree.nodes[j];
-            if j > i && (m.hidden || self.subtree_exiting(j) || m.vis.opacity <= 0.01) {
+            if j > i && (m.hidden() || self.subtree_exiting(j) || m.vis.opacity <= 0.01) {
                 j = self.subtree_end(j);
                 continue;
             }
@@ -211,13 +211,13 @@ impl RuntimeCore {
             let n = &self.tree.nodes[i];
             let end = self.subtree_end(i);
             while stack.last().is_some_and(|&(e, _)| i >= e) { stack.pop(); }
-            if !self.modal_member(i) || n.hidden || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.is_secure() {
+            if !self.modal_member(i) || n.hidden() || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.is_secure() {
                 i = end;
                 continue;
             }
             let inline = stack.iter().any(|&(_, t)| matches!(t, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "span" | "p"));
             let node_root = if i == root { root_box } else { css::RootBox::Child };
-            if n.inert {
+            if n.inert() {
                 let ok = if i < inert_spacer_end {
                     self.inert_spacer_occupies_flow(i)
                 } else if self.is_inert_layout_spacer(i, end) {

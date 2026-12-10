@@ -72,8 +72,28 @@ impl Plan {
 
 impl Node {
     pub(in crate::runtime) fn take_moved(slot: &mut Self) -> Self {
+        debug_assert!(
+            !slot.has_table_overflow(),
+            "Node::take_moved must not replace a table-overflow slot with moved_stub"
+        );
         let stub = Self::moved_stub(slot);
         let mut n = std::mem::replace(slot, stub);
+        if n.is_secure() {
+            n.set_text_layout(None);
+            n.set_elided(None);
+            n.clear_tabular_layout();
+        } else if !n.text().is_some_and(|t| t.cold.live.is_some()) {
+            n.clear_tabular_layout();
+        }
+        n.clear_commit_marks();
+        n.clear_run_layout();
+        n
+    }
+
+    /// Clones a reusable slot carrying a rare table-overflow payload without replacing it with
+    /// `moved_stub`, preserving non-secure `text_layout`, `elided`, and `epoch` for `PaintKeep`.
+    pub(in crate::runtime) fn clone_moved(slot: &Self) -> Self {
+        let mut n = slot.clone();
         if n.is_secure() {
             n.set_text_layout(None);
             n.set_elided(None);
@@ -112,7 +132,7 @@ fn move_slice(
         taffy.reuse_slot(slot.taffy, new_idx as u32);
         let old_parent = slot.parent();
         let virtual_mount = if k == 0 { root_virtual_mount.unwrap_or(false) } else { false };
-        let n = if slot.input.is_some() || slot.has_table_overflow() {
+        let n = if slot.input.is_some() {
             has_input = true;
             let keep_paragraphs = matches!(slot.text_layout(), Some(TextLayout::Paragraphs(_)));
             let mut copy = slot.clone();
@@ -133,7 +153,12 @@ fn move_slice(
             copy.clear_run_layout();
             copy
         } else {
-            let mut n = Node::take_moved(slot);
+            let mut n = if slot.has_table_overflow() {
+                has_input = true;
+                Node::clone_moved(slot)
+            } else {
+                Node::take_moved(slot)
+            };
             n.set_scale_track(false);
             n.set_group_fade(false);
             n.set_virtual_mount(virtual_mount);
@@ -222,7 +247,7 @@ impl EmitCtx<'_> {
         let slot = &mut self.old_nodes[old_idx];
         let old_parent = slot.parent();
         let moved = !slot.has_table_overflow();
-        let mut n = if moved { Node::take_moved(slot) } else { slot.clone() };
+        let mut n = if moved { Node::take_moved(slot) } else { Node::clone_moved(slot) };
         n.set_scale_track(false);
         n.set_group_fade(false);
         n.set_virtual_mount(virtual_mount);

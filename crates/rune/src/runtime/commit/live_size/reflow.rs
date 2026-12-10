@@ -287,11 +287,11 @@ pub(super) fn place_subtree(
         let mut l = taffy.box_layout(nodes[i].taffy);
         if let Some(p) = nodes[i]
             .parent()
-            .filter(|&p| nodes[p].flow == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
+            .filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
         {
             l.x = nodes[p].local.w - l.x - l.w;
         }
-        if nodes[i].flow == Flow::Rtl {
+        if nodes[i].flow() == Flow::Rtl {
             l.inset.swap(0, 2);
         }
         nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);

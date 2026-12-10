@@ -51,7 +51,8 @@ fn tree_el<'a>(tree: &'a serde_json::Value, key: &str) -> &'a serde_json::Value 
 fn struct_sizes_unchanged() {
     assert_eq!(std::mem::size_of::<El>(), 192);
     assert!(std::mem::size_of::<Tx>() <= 400);
-    assert_eq!(std::mem::size_of::<Node>(), 144);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 160);
 }
 
 #[test]

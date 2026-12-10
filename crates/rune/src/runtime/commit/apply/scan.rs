@@ -423,7 +423,7 @@ pub(super) fn sync_scroll_viewports(
             ..ScrollState::default()
         });
         e.x.flow = n.flow;
-        if n.hidden {
+        if n.hidden() {
             e.halt();
             e.spring = None;
             e.x.motion = XMotion::Rest;

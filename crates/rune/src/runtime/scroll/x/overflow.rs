@@ -58,7 +58,7 @@ impl RuntimeCore {
     /// left right to left), negative while it fits.
     fn scroll_overflow_x(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
-        let flow = self.tree.nodes[i].flow;
+        let flow = self.tree.nodes[i].flow();
         let s = self.env.scale;
         let mut content_w = self
             .scroll_children(i)
@@ -164,7 +164,7 @@ impl RuntimeCore {
                         self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.x()
                     })?;
                     let view = &self.tree.nodes[v];
-                    let start = match view.flow {
+                    let start = match view.flow() {
                         crate::el::Flow::Ltr => target_x - view.target[0],
                         crate::el::Flow::Rtl => view.target[2] - (target_x + target_w),
                     };
@@ -191,7 +191,7 @@ impl RuntimeCore {
             let Some((v, left, width, viewport)) = geometry else {
                 return;
             };
-            if self.tree.nodes[v].hidden {
+            if self.tree.nodes[v].hidden() {
                 return;
             }
             let (margin, id) = (

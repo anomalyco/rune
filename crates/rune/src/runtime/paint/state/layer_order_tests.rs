@@ -322,7 +322,7 @@ fn exit_order_preserves_struct_size_budgets() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 192);
-        assert_eq!(std::mem::size_of::<Node>(), 144);
+        assert_eq!(std::mem::size_of::<Node>(), 160);
     }
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }

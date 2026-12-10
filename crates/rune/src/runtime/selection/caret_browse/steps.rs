@@ -41,7 +41,7 @@ impl RuntimeCore {
             return StepOut::Mounted(focus_node, to, parley::Affinity::Downstream);
         }
         let anchor_first = self.tree_order(anchor_end) < self.tree_order(EndRef::Mounted(focus_node));
-        let forward = right == (self.tree.nodes[host].flow == crate::el::Flow::Ltr);
+        let forward = right == (self.tree.nodes[host].flow() == crate::el::Flow::Ltr);
         let pick_focus = forward == anchor_first;
         if pick_focus {
             StepOut::Mounted(focus_node, focus_byte, parley::Affinity::Downstream)

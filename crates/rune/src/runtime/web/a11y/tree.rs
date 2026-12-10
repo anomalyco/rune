@@ -93,10 +93,10 @@ impl RuntimeCore {
                 continue;
             }
             let modal_ok = match mask {
-                Some(m) => !n.inert && m.visible(j),
+                Some(m) => !n.inert() && m.visible(j),
                 None => self.allowed(j),
             };
-            if !modal_ok || n.hidden || self.subtree_exiting(j) || n.vis.opacity <= 0.01
+            if !modal_ok || n.hidden() || self.subtree_exiting(j) || n.vis.opacity <= 0.01
                 || (j > root && (n.a11y.hidden || n.handlers.on_press.is_some() || n.role() == "button" || roles::web_control_role(n.role()).is_some()))
             {
                 j = if j > root { self.subtree_end(j).min(end) } else { j + 1 };
@@ -141,7 +141,7 @@ impl RuntimeCore {
 
     /// Resolved flow of the scene root (`Flow::Ltr` when empty).
     pub(crate) fn web_a11y_root_flow(&self) -> crate::el::Flow {
-        self.tree.nodes.first().map_or(crate::el::Flow::Ltr, |n| n.flow)
+        self.tree.nodes.first().map_or(crate::el::Flow::Ltr, |n| n.flow())
     }
 
     /// HTML `dir` attribute value for `[data-rune-a11y]` (`"ltr"` or `"rtl"`).
@@ -185,7 +185,7 @@ impl RuntimeCore {
             {
                 // Non-modal ancestors holding an open modal or kept popup trigger are entered
                 // silently; everything else outside the modal is omitted.
-                if !n.inert && !n.hidden && !self.subtree_exiting(i) && n.vis.opacity > 0.01 && !n.a11y.hidden && mask.ancestor[i] {
+                if !n.inert() && !n.hidden() && !self.subtree_exiting(i) && n.vis.opacity > 0.01 && !n.a11y.hidden && mask.ancestor[i] {
                     i += 1;
                 } else {
                     i = end;
@@ -193,7 +193,7 @@ impl RuntimeCore {
                 last_flow_parent = None;
                 continue;
             }
-            if n.inert || n.hidden || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.a11y.hidden
+            if n.inert() || n.hidden() || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.a11y.hidden
                 || n.role() == "list-marker"
                 || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i)
             {
@@ -213,7 +213,7 @@ impl RuntimeCore {
             // A page hands every horizontal viewport to the DOM: iOS scrolls it natively, at the
             // compositor's rate, with axis locking, momentum and text selection.
             let parent_flow = parent.map_or(root_flow, |p| item_flows[p]);
-            let node_flow = n.flow;
+            let node_flow = n.flow();
             let item_dir = (node_flow != parent_flow).then(|| flow_name(node_flow));
             let last_item_flow = item_flows.last().copied();
             let mut push = |out: &mut Vec<A11yItem>, mut item: A11yItem| {

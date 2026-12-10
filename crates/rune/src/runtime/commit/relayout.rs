@@ -324,7 +324,7 @@ impl Measurement<'_> {
         nodes.clear();
         nodes.reserve(len);
         for slot in self.nodes.iter_mut() {
-            if slot.input.is_some() || slot.is_secure() || slot.has_table_overflow() || slot.text().is_some_and(|t| t.by_paragraph(false)) {
+            if slot.input.is_some() || slot.is_secure() || slot.text().is_some_and(|t| t.by_paragraph(false)) {
                 // The new nodes lay their text out again; the cache then holds the only reference.
                 // A by-paragraph field's goes with it, to re-break its paragraphs from.
                 let kept = slot.take_text_layout().filter(|l| matches!(l, TextLayout::Paragraphs(_)));
@@ -337,6 +337,10 @@ impl Measurement<'_> {
                 copy.clear_run_layout();
                 copy.clear_tabular_layout();
                 nodes.push(copy);
+            } else if slot.has_table_overflow() {
+                let mut n = Node::clone_moved(slot);
+                n.set_virtual_mount(false);
+                nodes.push(n);
             } else {
                 let mut n = Node::take_moved(slot);
                 n.set_virtual_mount(false);
@@ -438,7 +442,7 @@ impl Measurement<'_> {
                 .copied()
                 .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path && keep(n)))
                 .or_else(|| nodes.iter().position(|n| n.path == path && keep(n)))
-                .is_some_and(|i| nodes[i].hidden)
+                .is_some_and(|i| nodes[i].hidden())
         };
         self.virtuals.iter().any(|(path, v)| {
             if is_hidden_at(path, Node::virtual_list) || is_hidden_at(&v.scroll_path, |_| true) {

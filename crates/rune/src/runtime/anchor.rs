@@ -29,7 +29,7 @@ fn keyed<'a>(nodes: &'a [Node], index: Option<&'a KeyIndex>, key: &'a str) -> im
 fn pick(nodes: &[Node], overlay: usize, keyed: impl Iterator<Item = usize>, exiting: impl Fn(usize) -> bool) -> Option<usize> {
     let mut fallback = None;
     for idx in keyed {
-        if idx == overlay || (idx > overlay && in_subtree(nodes, idx, overlay)) || nodes[idx].hidden { continue; }
+        if idx == overlay || (idx > overlay && in_subtree(nodes, idx, overlay)) || nodes[idx].hidden() { continue; }
         if !exiting(idx) { return Some(idx); }
         fallback.get_or_insert(idx);
     }
@@ -345,10 +345,10 @@ impl Measurement<'_> {
             self.node_index.insert(id, i);
             let mut l = taffy.box_layout(nodes[i].taffy);
             // Right to left: laid out left to right, then mirrored inside the parent (`El::dir`).
-            if let Some(p) = nodes[i].parent().filter(|&p| nodes[p].flow == Flow::Rtl && nodes[i].pin() == Pin::Flowing) {
+            if let Some(p) = nodes[i].parent().filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing) {
                 l.x = nodes[p].local.w - l.x - l.w;
             }
-            if nodes[i].flow == Flow::Rtl {
+            if nodes[i].flow() == Flow::Rtl {
                 l.inset.swap(0, 2);
             }
             nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);

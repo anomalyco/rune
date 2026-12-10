@@ -135,7 +135,7 @@ impl MotionState {
                 } else {
                     t
                 };
-                if !n.hidden
+                if !n.hidden()
                     && let Some(&spec) = n.looping.as_deref()
                 {
                     let times = n.cold.get().and_then(|c| c.loop_times);
@@ -182,7 +182,7 @@ impl MotionState {
             let Some(n) = node_index.get(id).map(|&i| &nodes[i]) else {
                 continue;
             };
-            if n.hidden {
+            if n.hidden() {
                 continue;
             }
             let now = scene.store().node_time(*id);

@@ -122,16 +122,19 @@ fn clone_visual_node(old: &Node, inset: [f32; 4], preview_tables: &mut types::No
     node_flags.set(types::NodeFlags::INSTANT_ENTRANCES, true);
     node_flags.set(types::NodeFlags::DIRECTED, old.directed());
     node_flags.set_pin(old.pin());
+    node_flags.set(types::NodeFlags::HIDDEN, old.hidden());
+    node_flags.set(types::NodeFlags::INERT, true);
+    node_flags.set_flow(old.flow());
     node_flags.set(types::NodeFlags::SELECTION_OFF, true);
     node_flags.set(types::NodeFlags::IN_FLOW, old.in_flow());
     let mut node = Node {
-        id, path: old.path.clone(),
+        id, path: old.path.clone(), key: old.key.clone(),
         text_node,
         handlers: Default::default(), cold,
         vis: old.vis.clone(),
         target, local, taffy: old.taffy, epoch: old.epoch,
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag: crate::el::RoleTag::GROUP,
-        vis_flags: old.vis_flags, hidden: old.hidden, inert: true, flow: old.flow,
+        vis_flags: old.vis_flags,
         hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
         motion_idx: types::NodeTables::NONE_MOTION,
         inset_idx: types::NodeTables::ZERO_INSET,
@@ -268,16 +271,16 @@ impl RuntimeCore {
             node_index.insert(nodes[i].id, i);
             let mut l = taffy.box_layout(nodes[i].taffy);
             if i == 0 { l.x = 0.0; l.y = 0.0; }
-            if let Some(p) = nodes[i].parent().filter(|&p| nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing) {
+            if let Some(p) = nodes[i].parent().filter(|&p| nodes[p].flow() == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing) {
                 l.x = nodes[p].local.w - l.x - l.w;
             }
-            if nodes[i].flow == crate::el::Flow::Rtl { l.inset.swap(0, 2); }
+            if nodes[i].flow() == crate::el::Flow::Rtl { l.inset.swap(0, 2); }
             nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
             let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
             let (x, y) = (px + l.x, py + l.y);
             nodes[i].target = [x, y, x + l.w, y + l.h];
             tables.set_node_inset(&mut nodes[i], l.inset);
-            nodes[i].inert = true;
+            nodes[i].set_inert(true);
             nodes[i].set_selection_off(true);
         }
         for i in 0..nodes.len() {

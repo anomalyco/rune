@@ -499,7 +499,7 @@ impl RuntimeCore {
                         HelpKind::Link(_) | HelpKind::Icon(_) => None,
                     };
                     let side = explicit_side
-                        .unwrap_or_else(|| if self.tree.nodes[i].flow == crate::el::Flow::Rtl { crate::el::mirror_side(look.side) } else { look.side });
+                        .unwrap_or_else(|| if self.tree.nodes[i].flow() == crate::el::Flow::Rtl { crate::el::mirror_side(look.side) } else { look.side });
                     let t = if motion && look.fade[0] > 0.0 { ((self.clock - since) / look.fade[0]) as f32 } else { 1.0 };
                     let e_in = rune_motion::Easing::EASE_OUT.eval(t.clamp(0.0, 1.0));
                     let icons = if link.is_none() { self.node_help_icons(i, text.len()) } else { Vec::new() };

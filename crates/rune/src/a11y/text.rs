@@ -255,7 +255,7 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
             x1: round(f64::from(r[2]) + w.shift[0]), y1: round(f64::from(r[3]) + w.shift[1]),
         };
         if let Some(bounds) = w.clip_bounds(bounds, w.shift) { link.set_bounds(bounds); }
-        let disabled = view.node_disabled(i) || n.inert;
+        let disabled = view.node_disabled(i) || n.inert();
         if disabled { link.set_disabled(); }
         if view.allowed(i) {
             if !disabled && spec.cold.on_link.is_some() { link.add_action(Ak::Click); }

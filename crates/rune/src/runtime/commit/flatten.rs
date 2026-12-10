@@ -450,7 +450,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     });
     let parent_flow = match portal_meta {
         Some(m) if m.owner_directed() => m.owner_flow,
-        _ => parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow),
+        _ => parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow()),
     };
     let (flow, dir_effect) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
     let directed = flags.dir().is_some()
@@ -458,11 +458,11 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         || parent.is_some_and(|p| t.nodes[p].directed());
     let hidden = el_ref.style.is_hidden()
         || portal_meta.is_some_and(crate::el::PortalMeta::owner_hidden)
-        || parent.is_some_and(|p| t.nodes[p].hidden);
+        || parent.is_some_and(|p| t.nodes[p].hidden());
     let inert = hidden
         || flags.has(ElFlags::INERT)
         || portal_meta.is_some_and(crate::el::PortalMeta::owner_inert)
-        || parent.is_some_and(|p| t.nodes[p].inert);
+        || parent.is_some_and(|p| t.nodes[p].inert());
     let selection_off = crate::el::selection_off(
         el_ref.cold.selection_enabled,
         portal_meta.is_some_and(crate::el::PortalMeta::owner_selection_off) || parent.is_some_and(|p| t.nodes[p].selection_off()),
@@ -656,10 +656,10 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     };
     let (motion_idx, motion_overflow) = t.memo_ctx.tables.intern_motion(motion);
     let cold = if E::cold_is_empty(&cold)
-        && key.is_none()
         && custom_role.is_none()
         && trace_namespace.is_none()
         && memo.is_none()
+        && window_drag == crate::el::WindowDrag::None
         && ime_purpose == crate::ImePurpose::Normal
         && motion_overflow.is_none()
         && hover_within_overflow.is_none()
@@ -673,7 +673,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     {
         crate::cold::Cold::default()
     } else {
-        E::pack_cold(cold, ColdMeta { key, custom_role, trace_namespace, memo, ime_purpose, motion_overflow, hover_within_overflow, mirror, mirror_shadows, pixel_aspect, aspect_fit, input, focus, static_scale, time_scale, scroll_chrome })
+        E::pack_cold(cold, ColdMeta { custom_role, trace_namespace, memo, window_drag, ime_purpose, motion_overflow, hover_within_overflow, mirror, mirror_shadows, pixel_aspect, aspect_fit, input, focus, static_scale, time_scale, scroll_chrome })
     };
     let mut node_flags = types::NodeFlags::default();
     node_flags.set_in_row(in_row);
@@ -689,7 +689,9 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     node_flags.set(types::NodeFlags::VIRTUAL_LIST, virtual_list);
     node_flags.set(types::NodeFlags::VIRTUAL_ITEMS, virtual_items);
     node_flags.set(types::NodeFlags::SELECTION_GROUP, flags.has(ElFlags::SELECTION_GROUP));
-    node_flags.set_window_drag(window_drag);
+    node_flags.set(types::NodeFlags::HIDDEN, hidden);
+    node_flags.set(types::NodeFlags::INERT, inert);
+    node_flags.set_flow(flow);
     node_flags.set(types::NodeFlags::IME_CURSOR, flags.has(ElFlags::IME_CURSOR));
     node_flags.set_ime_option_as_alt(option_as_alt);
     node_flags.set(types::NodeFlags::SELECTION_OFF, selection_off);
@@ -699,13 +701,13 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     node_flags.set(types::NodeFlags::FREEZE_WHILE_SELECTED, freeze_while_selected);
     node_flags.set(types::NodeFlags::IN_SECURE, in_secure);
     t.nodes.push(Node {
-        id, path,
+        id, path, key,
         text_node: text.map(|spec| Box::new(types::NodeText::new(spec))),
         handlers, cold, vis,
         target: [0.0; 4], local: MRect::ZERO,
         taffy: SlotId(0), epoch: crate::runtime::paint_keep::next_epoch(),
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag,
-        vis_flags, hidden, inert, flow,
+        vis_flags,
         hover_within_idx, motion_idx, inset_idx: types::NodeTables::ZERO_INSET,
     });
     if let Some((live_placeholder, live_text_seen)) = frozen_live_state

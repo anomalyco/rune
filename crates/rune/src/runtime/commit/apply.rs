@@ -270,7 +270,7 @@ impl RuntimeCore {
             let live_growing = in_growth && self.motion.grows.get(&id).is_some_and(|g| g.moving());
             let cut_for_enter = if nodes[i].enter_in_instant { first || concealing || tx.commit.lands() || (tx.unprompted && !live_growing) }
                 else if live_growing { first || concealing || (tx.commit.snaps() && tx.commit != Commit::Unprompted) } else { cut };
-            let hidden_snap = nodes[i].hidden || old.is_some_and(|o| self.tree.nodes[o].hidden);
+            let hidden_snap = nodes[i].hidden() || old.is_some_and(|o| self.tree.nodes[o].hidden());
             let instant_child_enter = nodes[i].parent().is_some_and(|p| nodes[p].instant_changes()) && nodes[i].instant_changes();
             let enters_at_once = cut_for_enter || hidden_snap || instant_child_enter;
             let lands = instant || nodes[i].instant_changes() || hidden_snap;
@@ -283,7 +283,7 @@ impl RuntimeCore {
                 self.reenter_unseen_row(&nodes, i, &unseen_ids);
                 if self.scene.phase(id) != Some(PresencePhase::Present) { scratch.entering_ids.insert(id); }
             }
-            if !nodes[i].hidden && let Some((key, _)) = &nodes[i].matched {
+            if !nodes[i].hidden() && let Some((key, _)) = &nodes[i].matched {
                 arrivals.push((key.clone(), i, !was_present || was_exiting));
             }
             if !was_present || was_exiting {
@@ -675,7 +675,7 @@ impl RuntimeCore {
         // Scroll viewports: a new sticky viewport opens at the end.
         scan::sync_scroll_viewports(&mut self.scroll.scrolls, &nodes, &next_summary.scroll, &concealed, self.viewport, tx);
         if let Some(ts) = self.pointer.touch_scroll()
-            && next_summary.scroll.iter().any(|&si| nodes[si].id == ts.id() && nodes[si].hidden)
+            && next_summary.scroll.iter().any(|&si| nodes[si].id == ts.id() && nodes[si].hidden())
         {
             *self.pointer.touch_scroll_mut() = None;
         }

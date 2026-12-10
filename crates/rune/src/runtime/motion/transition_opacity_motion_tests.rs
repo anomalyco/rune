@@ -205,6 +205,7 @@ fn memo_reuse_and_struct_sizes_hold_for_transition_opacity_motion() {
 
     assert_eq!(std::mem::size_of::<El>(), 192);
     assert_eq!(std::mem::size_of::<crate::el::Visual>(), 40);
-    assert_eq!(std::mem::size_of::<Node>(), 144);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

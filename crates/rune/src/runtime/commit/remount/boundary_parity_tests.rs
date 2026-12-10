@@ -73,8 +73,8 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             "{label}: parent mismatch at node {i} ({p:?})"
         );
         assert_eq!(
-            (a.hidden, a.inert, a.flow, a.pin()),
-            (b.hidden, b.inert, b.flow, b.pin()),
+            (a.hidden(), a.inert(), a.flow(), a.pin()),
+            (b.hidden(), b.inert(), b.flow(), b.pin()),
             "{label}: flags mismatch at node {i} ({p:?})"
         );
         assert_eq!(

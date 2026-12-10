@@ -267,7 +267,7 @@ impl Measurement<'_> {
             let direct_in_growth = container.in_row() == RowLayout::Free
                 && container.parent().is_some_and(|p| self.nodes[p].growth.is_some());
             if direct_in_growth
-                || container.hidden
+                || container.hidden()
                 || container.scroll.is_some()
                 || container.growth.is_some()
                 || container.virtual_list()
@@ -524,7 +524,7 @@ impl Measurement<'_> {
                 let slot = &mut self.nodes[old_idx];
                 let old_parent = slot.parent();
                 let container_moved = !slot.has_table_overflow();
-                let mut container = if container_moved { Node::take_moved(slot) } else { slot.clone() };
+                let mut container = if container_moved { Node::take_moved(slot) } else { Node::clone_moved(slot) };
                 container.set_scale_track(false);
                 container.set_group_fade(false);
                 container.set_virtual_mount(false);

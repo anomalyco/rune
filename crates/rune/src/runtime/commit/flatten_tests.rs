@@ -109,8 +109,9 @@ fn assert_nodes_match(
         assert_eq!(a.animated_changes(), b.animated_changes(), "node {i} animated_changes");
         assert_eq!(a.streaming(), b.streaming(), "node {i} streaming");
         assert_eq!(a.whole(), b.whole(), "node {i} whole");
-        assert_eq!(a.inert, b.inert, "node {i} inert");
-        assert_eq!(a.flow, b.flow, "node {i} flow");
+        assert_eq!(a.hidden(), b.hidden(), "node {i} hidden");
+        assert_eq!(a.inert(), b.inert(), "node {i} inert");
+        assert_eq!(a.flow(), b.flow(), "node {i} flow");
         assert_eq!(a.directed(), b.directed(), "node {i} directed");
         assert_eq!(a.pin(), b.pin(), "node {i} pin");
         assert_eq!(a.ime_option_as_alt(), b.ime_option_as_alt(), "node {i} ime_option_as_alt");
@@ -177,13 +178,9 @@ fn cold_packing_handles_el_only_cold_meta_only_and_shared_clones() {
     let px = sample_pixels();
     let own_spring = Spring::new(0.15, 0.0);
     let tree = col().key("root").size(200.0, 120.0)
-        // Unkeyed plain node: empty ElCold, no metadata -> empty NodeCold.
-        .child(el().size(20.0, 20.0))
-        // Unkeyed node with non-empty ElCold whose fields stay off NodeCold -> empty NodeCold.
-        .child(el().size(20.0, 20.0).motion(own_spring).animated_changes().ime_option_as_alt(true))
-        // Keyed plain node: key lives in core NodeCold without allocating NodeRare.
+        // Plain node: empty ElCold, no metadata -> empty NodeCold (even when keyed).
         .child(el().key("plain").size(20.0, 20.0))
-        // Non-empty ElCold with key -> core NodeCold only, no NodeRare.
+        // Non-empty ElCold containing only fields that do not live in NodeCold -> still empty NodeCold.
         .child(el().key("el-only").size(20.0, 20.0).motion(own_spring).animated_changes().ime_option_as_alt(true))
         // Common core NodeCold fields pack without allocating NodeRare (both debug & release).
         .child(el().key("cold-packed").size(20.0, 20.0).scale(1.5).time_scale(0.5).focusable(true).label("Core").help("Core tip").transition(crate::Transition::opacity()))
@@ -207,12 +204,8 @@ fn cold_packing_handles_el_only_cold_meta_only_and_shared_clones() {
     fn by_key<'a>(nodes: &'a [Node], k: &str) -> &'a Node {
         nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
-    assert!(owned_unique[1].cold.is_empty(), "unkeyed plain node must keep NodeCold empty");
-    assert!(owned_unique[2].cold.is_empty(), "unkeyed el-only node must keep NodeCold empty");
-    assert_eq!(tables_unique.node_motion(&owned_unique[2]), own_spring);
-    assert!(!by_key(&owned_unique, "plain").cold.is_empty());
-    assert!(by_key(&owned_unique, "plain").cold.rare.is_empty(), "key stays in core NodeCold");
-    assert!(by_key(&owned_unique, "el-only").cold.rare.is_empty(), "key + el-only stays off NodeRare");
+    assert!(by_key(&owned_unique, "plain").cold.is_empty());
+    assert!(by_key(&owned_unique, "el-only").cold.is_empty());
     assert_eq!(tables_unique.node_motion(by_key(&owned_unique, "el-only")), own_spring);
     assert!(by_key(&owned_unique, "el-only").animated_changes());
     let cold_packed = by_key(&owned_unique, "cold-packed");

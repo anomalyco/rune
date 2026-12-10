@@ -282,6 +282,7 @@ fn matched_flight_crossing_still_pointer_still_holds_hover() {
 #[test]
 fn el_node_tx_sizes_unchanged() {
     assert_eq!(std::mem::size_of::<El>(), 192);
-    assert_eq!(std::mem::size_of::<Node>(), 144);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

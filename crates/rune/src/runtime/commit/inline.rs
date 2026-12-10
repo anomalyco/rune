@@ -438,7 +438,7 @@ fn place_inline_children_inner(
         let ch = l.h.max(0.0);
         let spec = nodes[parent_idx].text_spec().unwrap();
         let content = nodes[parent_idx].elided.is_none().then_some(spec.display_str(nodes[parent_idx].input.as_deref()));
-        let tp = trailing_layout(&layout, spec, nodes[parent_idx].flow, content, tr.gap, cw, ch, Some(container_w), scale);
+        let tp = trailing_layout(&layout, spec, nodes[parent_idx].flow(), content, tr.gap, cw, ch, Some(container_w), scale);
         let cy = if tp.on_last_line { oy + tp.y } else { y0 + tp.y };
         placed[tr.child as usize] = Some([x0 + tp.x, cy, cw, ch]);
     }
@@ -466,7 +466,7 @@ fn place_inline_children_inner(
     for (&(child_idx, sub_end), rect) in direct.iter().zip(&placed) {
         if let Some([cx, cy, cw, ch]) = *rect {
             let mut l = taffy.box_layout(nodes[child_idx].taffy);
-            if nodes[child_idx].flow == Flow::Rtl {
+            if nodes[child_idx].flow() == Flow::Rtl {
                 l.inset.swap(0, 2);
             }
             let w = if l.w > 0.0 || cw == 0.0 { l.w } else { cw };
@@ -479,10 +479,10 @@ fn place_inline_children_inner(
 
             for d in child_idx + 1..sub_end {
                 let mut dl = taffy.box_layout(nodes[d].taffy);
-                if let Some(p) = nodes[d].parent().filter(|&p| nodes[p].flow == Flow::Rtl && nodes[d].pin() == Pin::Flowing) {
+                if let Some(p) = nodes[d].parent().filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[d].pin() == Pin::Flowing) {
                     dl.x = nodes[p].local.w - dl.x - dl.w;
                 }
-                if nodes[d].flow == Flow::Rtl {
+                if nodes[d].flow() == Flow::Rtl {
                     dl.inset.swap(0, 2);
                 }
                 nodes[d].local = MRect::new(dl.x, dl.y, dl.w, dl.h);
@@ -568,7 +568,7 @@ fn place_line_widgets(
     for (&(child_idx, sub_end), rect) in direct.iter().zip(&placed) {
         if let Some([cx, cy, cw, ch]) = *rect {
             let mut l = taffy.box_layout(nodes[child_idx].taffy);
-            if nodes[child_idx].flow == Flow::Rtl {
+            if nodes[child_idx].flow() == Flow::Rtl {
                 l.inset.swap(0, 2);
             }
             let w = if l.w > 0.0 || cw == 0.0 { l.w } else { cw };
@@ -581,10 +581,10 @@ fn place_line_widgets(
 
             for d in child_idx + 1..sub_end {
                 let mut dl = taffy.box_layout(nodes[d].taffy);
-                if let Some(p) = nodes[d].parent().filter(|&p| nodes[p].flow == Flow::Rtl && nodes[d].pin() == Pin::Flowing) {
+                if let Some(p) = nodes[d].parent().filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[d].pin() == Pin::Flowing) {
                     dl.x = nodes[p].local.w - dl.x - dl.w;
                 }
-                if nodes[d].flow == Flow::Rtl {
+                if nodes[d].flow() == Flow::Rtl {
                     dl.inset.swap(0, 2);
                 }
                 nodes[d].local = MRect::new(dl.x, dl.y, dl.w, dl.h);

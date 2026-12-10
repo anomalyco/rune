@@ -357,7 +357,7 @@ impl TreeState {
 
     /// Retained heap bytes of the node arenas, shared `Rc<str>` path strings (counted once across
     /// `path_ids` and `nodes`), per-text `TextSpec`/`TextCold`/`TextRare` boxes, `Handlers`,
-    /// `VisualBox`/`VisualCold`, `NodeCold`/`NodeRare` boxes + owned inner buffers, `NodeCold::key`,
+    /// `VisualBox`/`VisualCold`, `NodeCold`/`NodeRare` boxes + owned inner buffers, `Node::key`,
     /// per-tree intern tables (`NodeTables`), and id/path/key/input lookup tables.
     ///
     /// For `Rc`-backed boxes that `MemoCache` (`memo`, `region`, `cached`) can share (`TextSpec`,
@@ -478,12 +478,30 @@ impl TreeState {
             .saturating_add(self.key_index.retained_bytes())
     }
 
-    /// Syncs `rune.runtime.nodes` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
+    /// Compacts per-tree `NodeTables` against live `self.nodes` when `spare_nodes` is empty
+    /// and any table crossed its compaction threshold, preventing permanent saturation after
+    /// responsive resize drags or dynamic inset/motion churn.
     #[inline]
-    pub(in crate::runtime) fn sync_nodes_gauge(&mut self, memo_active: bool) {
+    pub(in crate::runtime) fn maybe_compact_tables(&mut self) {
+        if self.spare_nodes.is_empty() && self.tables.needs_compact() {
+            self.tables.compact(&mut self.nodes);
+        }
+    }
+
+    /// Syncs `rune.runtime.nodes` without compacting `NodeTables` (used on post-commit ticks).
+    #[inline]
+    pub(in crate::runtime) fn sync_nodes_gauge_only(&mut self, memo_active: bool) {
         if procwatch::gauges_enabled() {
             self.nodes_gauge.set(self.retained_bytes(memo_active));
         }
+    }
+
+    /// Compacts saturated `NodeTables` (when `spare_nodes` is empty) and syncs
+    /// `rune.runtime.nodes` on `TreeState::rest` / `release_hidden`.
+    #[inline]
+    pub(in crate::runtime) fn sync_nodes_gauge(&mut self, memo_active: bool) {
+        self.maybe_compact_tables();
+        self.sync_nodes_gauge_only(memo_active);
     }
 
     /// Whether any node in the tree is `El::sticky_top` or `El::sticky_bottom`.
@@ -670,7 +688,7 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn sync_arena_gauges(&mut self) {
         self.commit.sync_layout_gauge();
-        self.tree.sync_nodes_gauge(!self.commit.memo.is_empty());
+        self.tree.sync_nodes_gauge_only(!self.commit.memo.is_empty());
         self.paint.sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
         self.sync_interaction_gauge();
     }

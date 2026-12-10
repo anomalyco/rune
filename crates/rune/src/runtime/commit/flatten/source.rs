@@ -269,10 +269,10 @@ pub(super) struct RefScratch<'a> {
 }
 
 pub(super) struct ColdMeta {
-    pub(super) key: Option<Rc<str>>,
     pub(super) custom_role: Option<&'static str>,
     pub(super) trace_namespace: Option<(&'static str, &'static str)>,
     pub(super) memo: Option<(Rc<str>, u64)>,
+    pub(super) window_drag: crate::el::WindowDrag,
     pub(super) ime_purpose: crate::ImePurpose,
     pub(super) motion_overflow: Option<Spring>,
     pub(super) hover_within_overflow: Option<Box<(Anim, Anim)>>,

@@ -367,11 +367,11 @@ fn place_spliced_subtree(
         let mut l = taffy.box_layout(nodes[i].taffy);
         if let Some(p) = nodes[i]
             .parent()
-            .filter(|&p| nodes[p].flow == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
+            .filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
         {
             l.x = nodes[p].local.w - l.x - l.w;
         }
-        if nodes[i].flow == Flow::Rtl {
+        if nodes[i].flow() == Flow::Rtl {
             l.inset.swap(0, 2);
         }
         nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
@@ -517,7 +517,7 @@ pub(super) fn move_slice_preserving_inputs(
         let slot = &mut old_nodes[old_idx];
         taffy.reuse_slot(slot.taffy, new_idx as u32);
         let old_parent = slot.parent();
-        let n = if slot.input.is_some() || slot.has_table_overflow() {
+        let n = if slot.input.is_some() {
             has_input = true;
             let keep_paragraphs =
                 matches!(slot.text_layout(), Some(crate::text::TextLayout::Paragraphs(_)));
@@ -539,7 +539,12 @@ pub(super) fn move_slice_preserving_inputs(
             copy.clear_run_layout();
             copy
         } else {
-            let mut moved = Node::take_moved(slot);
+            let mut moved = if slot.has_table_overflow() {
+                has_input = true;
+                Node::clone_moved(slot)
+            } else {
+                Node::take_moved(slot)
+            };
             moved.set_scale_track(false);
             moved.set_group_fade(false);
             moved.set_virtual_mount(false);

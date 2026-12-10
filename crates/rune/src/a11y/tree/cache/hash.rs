@@ -192,7 +192,7 @@ pub(super) fn step_child_inh(
     if up.flags.has(InhFlags::ANC_FOCUS_DISABLED) || pn.focus.disabled {
         raw |= InhFlags::ANC_FOCUS_DISABLED;
     }
-    if up.flags.has(InhFlags::ANC_INVISIBLE) || pn.inert || pn.hidden || pn.vis.opacity <= 0.0 {
+    if up.flags.has(InhFlags::ANC_INVISIBLE) || pn.inert() || pn.hidden() || pn.vis.opacity <= 0.0 {
         raw |= InhFlags::ANC_INVISIBLE;
     }
     if up.flags.has(InhFlags::ANC_EXITING) || view.is_exiting(pn.id) {
@@ -336,7 +336,7 @@ pub(super) fn node_geom_hash(
         modal_mask.is_some() && view.is_scoped_modal(i),
         n.text_cut(view.node_tables(), view.scale()),
         n.target == [0.0; 4],
-        n.hidden,
+        n.hidden(),
     ])
     .hash(&mut h);
     h.finish()

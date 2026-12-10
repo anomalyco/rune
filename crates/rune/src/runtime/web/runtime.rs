@@ -326,7 +326,7 @@ impl RuntimeCore {
         let eligible = |j: usize| -> Option<&crate::el::InputSpec> {
             if j == focused_idx { return None; }
             let node = &self.tree.nodes[j];
-            if node.inert || self.node_disabled(j) || self.is_node_read_only(j) { return None; }
+            if node.inert() || self.node_disabled(j) || self.is_node_read_only(j) { return None; }
             if self.credential_scope(j) != scope { return None; }
             let inp = node.input.as_deref()?;
             if inp.access.is_none() || matches!(inp.autofill, Some(crate::Autofill::Off | crate::Autofill::OneTimeCode)) {

@@ -563,7 +563,7 @@ impl RuntimeCore {
             n.vis.icon_turn
         };
         let rotation = looped + base_turn;
-        let mirror = matches!((n.flow, n.vis.mirror_rtl), (crate::el::Flow::Rtl, true));
+        let mirror = matches!((n.flow(), n.vis.mirror_rtl), (crate::el::Flow::Rtl, true));
         let icon_one_color = n.vis.icon_one_color;
         if !has_cover && scale_motion == ScaleMotion::Live {
             self.paint.scale_frame = Some(AnotherFrame);

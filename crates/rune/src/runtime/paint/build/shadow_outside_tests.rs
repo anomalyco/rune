@@ -90,7 +90,8 @@ fn first_shadow(instances: &[Instance]) -> Instance {
 #[test]
 fn size_invariants_and_cold_allocation() {
     assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 160, "Node must remain 160 bytes");
     assert_eq!(std::mem::size_of::<Visual>(), 40, "Visual must remain 40 bytes");
     assert!(el().vis.cold.is_empty(), "plain el() must not allocate VisualCold");
     assert!(!el().vis.shadow_outside, "shadow_outside defaults to false");

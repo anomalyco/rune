@@ -3,7 +3,7 @@
 //!
 //! Real UI trees contain thousands of nodes sharing a handful of distinct layout springs,
 //! `hover_motion_within` curves, and padding+border insets. Storing 1-byte table indices inline
-//! on [`super::Node`] keeps `Node` packed at `144 B` (down from `192 B`) with zero per-node
+//! on [`super::Node`] keeps `Node` packed at `160 B` (down from `192 B`) with zero per-node
 //! heap allocations and zero `Rc::clone` traffic during `flatten()`, while index `255`
 //! overflows losslessly into [`super::NodeRare`].
 
@@ -25,12 +25,14 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity().saturating_mul(size_of::<T>())
 }
 
-/// Append-only per-tree deduplicated tables for [`Node::motion_idx`],
-/// [`Node::hover_within_idx`], and [`Node::inset_idx`].
+/// Per-tree deduplicated tables for [`Node::motion_idx`], [`Node::hover_within_idx`], and
+/// [`Node::inset_idx`].
 ///
-/// Entries are append-only while any node or memo slice exists so cached `u8` indices stay
-/// valid across commits and `same_node` equality reduces to single-byte comparisons.
-#[derive(Clone, Default)]
+/// Entries are append-only during commits so cached `u8` indices stay valid across memo reuse
+/// and `same_node` equality reduces to single-byte comparisons. When a table reaches
+/// [`Self::COMPACT_THRESHOLD`] (e.g. after responsive resize drags), [`Self::compact`] re-interns
+/// live entries from `TreeState::nodes` while `spare_nodes` is empty so tables never permanently
+/// saturate.
 pub(crate) struct NodeTables {
     /// Distinct springs beyond `DEFAULT_MOTION` (`0`) and `NONE_MOTION` (`1`), indexed at
     /// `2..=254` (`springs[idx - 2]`).
@@ -41,6 +43,23 @@ pub(crate) struct NodeTables {
     /// Distinct non-zero `[f32; 4]` insets beyond `ZERO_INSET` (`0`), indexed at `1..=254`
     /// (`insets[idx - 1]`).
     insets: Vec<[f32; 4]>,
+    /// O(1) last-hit cache for consecutive siblings sharing the same non-zero inset.
+    last_inset: ([u32; 4], u8),
+    /// O(1) last-hit cache for consecutive nodes sharing the same non-default spring.
+    last_motion: ((u32, u32), u8),
+}
+
+impl Default for NodeTables {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            springs: Vec::new(),
+            hover_withins: Vec::new(),
+            insets: Vec::new(),
+            last_inset: ([0u32; 4], Self::ZERO_INSET),
+            last_motion: (spring_bits(crate::tok::motion::DEFAULT), Self::DEFAULT_MOTION),
+        }
+    }
 }
 
 const _: () = {
@@ -64,6 +83,7 @@ impl NodeTables {
     const MAX_SPRINGS: usize = (Self::OVERFLOW as usize) - 2;
     const MAX_HOVER_WITHINS: usize = (Self::OVERFLOW as usize) - 1;
     const MAX_INSETS: usize = (Self::OVERFLOW as usize) - 1;
+    const COMPACT_THRESHOLD: usize = 128;
 
     /// Interns `spring` into `self.springs`, returning `(idx, overflow)`.
     /// When `idx == Self::OVERFLOW`, `overflow` is `Some(spring)` for storage in `NodeRare`.
@@ -76,12 +96,19 @@ impl NodeTables {
         if key == spring_bits(Spring::NONE) {
             return (Self::NONE_MOTION, None);
         }
+        if key == self.last_motion.0 {
+            return (self.last_motion.1, None);
+        }
         if let Some(pos) = self.springs.iter().position(|&s| spring_bits(s) == key) {
-            return ((pos + 2) as u8, None);
+            let idx = (pos + 2) as u8;
+            self.last_motion = (key, idx);
+            return (idx, None);
         }
         if self.springs.len() < Self::MAX_SPRINGS {
             self.springs.push(spring);
-            return ((self.springs.len() + 1) as u8, None);
+            let idx = (self.springs.len() + 1) as u8;
+            self.last_motion = (key, idx);
+            return (idx, None);
         }
         (Self::OVERFLOW, Some(spring))
     }
@@ -112,12 +139,19 @@ impl NodeTables {
         if bits == [0u32; 4] {
             return (Self::ZERO_INSET, None);
         }
+        if bits == self.last_inset.0 {
+            return (self.last_inset.1, None);
+        }
         if let Some(pos) = self.insets.iter().position(|v| v.map(f32::to_bits) == bits) {
-            return ((pos + 1) as u8, None);
+            let idx = (pos + 1) as u8;
+            self.last_inset = (bits, idx);
+            return (idx, None);
         }
         if self.insets.len() < Self::MAX_INSETS {
             self.insets.push(inset);
-            return (self.insets.len() as u8, None);
+            let idx = self.insets.len() as u8;
+            self.last_inset = (bits, idx);
+            return (idx, None);
         }
         (Self::OVERFLOW, Some(inset))
     }
@@ -134,11 +168,11 @@ impl NodeTables {
                 .and_then(|c| c.rare.get())
                 .and_then(|r| r.motion_overflow)
                 .unwrap_or(crate::tok::motion::DEFAULT),
-            idx => self
-                .springs
-                .get((idx - 2) as usize)
-                .copied()
-                .unwrap_or(crate::tok::motion::DEFAULT),
+            idx => {
+                let slot = (idx - 2) as usize;
+                debug_assert!(slot < self.springs.len(), "motion_idx {idx} out of range (len {})", self.springs.len());
+                self.springs.get(slot).copied().unwrap_or(crate::tok::motion::DEFAULT)
+            }
         }
     }
 
@@ -152,7 +186,15 @@ impl NodeTables {
                 .get()
                 .and_then(|c| c.rare.get())
                 .and_then(|r| r.hover_within_overflow.as_deref().copied()),
-            idx => self.hover_withins.get((idx - 1) as usize).copied(),
+            idx => {
+                let slot = (idx - 1) as usize;
+                debug_assert!(
+                    slot < self.hover_withins.len(),
+                    "hover_within_idx {idx} out of range (len {})",
+                    self.hover_withins.len()
+                );
+                self.hover_withins.get(slot).copied()
+            }
         }
     }
 
@@ -178,8 +220,42 @@ impl NodeTables {
                 .and_then(|c| c.rare.get())
                 .and_then(|r| r.inset_overflow)
                 .unwrap_or([0.0; 4]),
-            idx => self.insets.get((idx - 1) as usize).copied().unwrap_or([0.0; 4]),
+            idx => {
+                let slot = (idx - 1) as usize;
+                debug_assert!(slot < self.insets.len(), "inset_idx {idx} out of range (len {})", self.insets.len());
+                self.insets.get(slot).copied().unwrap_or([0.0; 4])
+            }
         }
+    }
+
+    /// Updates `n`'s motion in place, clearing any prior overflow slot without allocating when
+    /// returning to a tabled or sentinel spring.
+    #[inline]
+    pub(in crate::runtime) fn set_node_motion(&mut self, n: &mut Node, spring: Spring) {
+        let (idx, overflow) = self.intern_motion(spring);
+        if let Some(ov) = overflow {
+            n.cold_mut().rare_mut().motion_overflow = Some(ov);
+        } else if n.motion_idx == Self::OVERFLOW
+            && let Some(r) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+        {
+            r.motion_overflow = None;
+        }
+        n.motion_idx = idx;
+    }
+
+    /// Updates `n`'s inherited `hover_within` in place, clearing any prior overflow slot without
+    /// allocating when returning to a tabled or empty entry.
+    #[inline]
+    pub(in crate::runtime) fn set_node_hover_within(&mut self, n: &mut Node, hw: Option<(Anim, Anim)>) {
+        let (idx, overflow) = self.intern_hover_within(hw);
+        if let Some(ov) = overflow {
+            n.cold_mut().rare_mut().hover_within_overflow = Some(ov);
+        } else if n.hover_within_idx == Self::OVERFLOW
+            && let Some(r) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+        {
+            r.hover_within_overflow = None;
+        }
+        n.hover_within_idx = idx;
     }
 
     /// Updates `n`'s inset in place, clearing any prior overflow slot without allocating when
@@ -195,6 +271,32 @@ impl NodeTables {
             r.inset_overflow = None;
         }
         n.inset_idx = idx;
+    }
+
+    /// Whether any table has grown past half capacity and should compact stale entries on rest.
+    #[inline]
+    pub(in crate::runtime) fn needs_compact(&self) -> bool {
+        self.insets.len() >= Self::COMPACT_THRESHOLD
+            || self.springs.len() >= Self::COMPACT_THRESHOLD
+            || self.hover_withins.len() >= Self::COMPACT_THRESHOLD
+    }
+
+    /// Re-interns every live node's `motion`, `hover_within`, and `inset` into fresh compact
+    /// tables, reclaiming stale entries and pulling recovered overflow nodes back into `u8` slots.
+    ///
+    /// Caller must ensure `nodes` holds every live `Node` referencing `self` (i.e. `spare_nodes`
+    /// is empty).
+    pub(in crate::runtime) fn compact(&mut self, nodes: &mut [Node]) {
+        let mut next = Self::default();
+        for n in nodes.iter_mut() {
+            let spring = self.node_motion(n);
+            let hw = self.node_hover_within(n);
+            let ins = self.node_inset(n);
+            next.set_node_motion(n, spring);
+            next.set_node_hover_within(n, hw);
+            next.set_node_inset(n, ins);
+        }
+        *self = next;
     }
 
     /// Retained heap bytes owned by the per-tree intern tables (for `rune.runtime.nodes`).
