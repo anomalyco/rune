@@ -7,15 +7,11 @@ use std::ops::Range;
 
 use rune_staging::{GrowBuffer, Staging};
 
-use super::super::classify::{
-    COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES,
-};
+use super::super::classify::{COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES};
 #[cfg(not(target_arch = "wasm32"))]
 use super::COMPACT_GLYPH_BUFFER_MIN_BYTES;
 use super::pipeline::{get_or_build_base, get_or_build_pipeline, supports_compact_glyphs};
-use super::{
-    COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphPlan, CompactGlyphStyle,
-};
+use super::{COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphPlan, CompactGlyphStyle};
 use crate::pipelines::cache::UberKey;
 
 /// Explicit synchronization state of the GPU compact glyph & style buffers relative to
@@ -152,6 +148,10 @@ pub struct CompactGlyphGpu {
     pub sync: CompactGpuSync,
     /// Sorted disjoint instance ranges skipped from GPU `Renderer::instances` wide uploads.
     pub wide_skipped: Vec<Range<u32>>,
+    /// Reusable scratch ping-ponged with `wide_skipped` so dirty frames allocate 0 `Vec`s.
+    pub(crate) new_skipped_scratch: Vec<Range<u32>>,
+    /// Reusable scratch for dirty wide span ranges passed to `for_each_repair_range`.
+    pub(crate) flushed_ranges_scratch: Vec<Range<usize>>,
     prev_glyphs: Vec<CompactGlyphInstance>,
     prev_styles: Vec<CompactGlyphStyle>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -261,6 +261,8 @@ impl CompactGlyphGpu {
             plan: CompactGlyphPlan::default(),
             sync: CompactGpuSync::Unsynced,
             wide_skipped: Vec::new(),
+            new_skipped_scratch: Vec::new(),
+            flushed_ranges_scratch: Vec::new(),
             prev_glyphs: Vec::new(),
             prev_styles: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -287,6 +289,8 @@ impl CompactGlyphGpu {
             }
             CompactSyncEffect::ClearPlanAndShadow => {
                 self.wide_skipped.clear();
+                self.new_skipped_scratch.clear();
+                self.flushed_ranges_scratch.clear();
                 self.prev_glyphs.clear();
                 self.prev_styles.clear();
                 self.plan.clear();
@@ -363,7 +367,11 @@ impl CompactGlyphGpu {
         if old_primary == new_primary {
             return true;
         }
-        let next = match self.extra_pipelines.iter().position(|(f, _)| *f == new_primary) {
+        let next = match self
+            .extra_pipelines
+            .iter()
+            .position(|(f, _)| *f == new_primary)
+        {
             Some(i) => self.extra_pipelines.swap_remove(i).1,
             None => {
                 let mut base = get_or_build_base(device, uber_key, uber_bgl);
@@ -410,8 +418,7 @@ impl CompactGlyphGpu {
         extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
     ) -> bool {
         let mut base = get_or_build_base(device, uber_key, uber_bgl);
-        let Some(primary_pipe) = get_or_build_pipeline(device, uber_key, &mut base, primary)
-        else {
+        let Some(primary_pipe) = get_or_build_pipeline(device, uber_key, &mut base, primary) else {
             return false;
         };
         let mut next_extra = Vec::with_capacity(extra.len());
@@ -434,6 +441,18 @@ impl CompactGlyphGpu {
     /// Ensures GPU capacities and uploads only the changed slice of `plan.glyphs` and each
     /// active block of `plan.styles`. Returns `(uploaded_glyphs, uploaded_style_bytes)`.
     pub fn upload_delta(&mut self, device: &wgpu::Device, staging: &Staging) -> (u64, u64) {
+        self.upload_delta_from(device, staging, 0)
+    }
+
+    /// Like [`Self::upload_delta`], skipping the diff scan and shadow copy over `[0..retained_glyphs)`
+    /// retained unchanged by [`CompactGlyphPlan::pack_from`] whenever GPU buffers stay intact and
+    /// `self.sync == CompactGpuSync::SyncedWithShadow`.
+    pub fn upload_delta_from(
+        &mut self,
+        device: &wgpu::Device,
+        staging: &Staging,
+        retained_glyphs: usize,
+    ) -> (u64, u64) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.last_uploaded = rune_core::time::now();
@@ -470,38 +489,17 @@ impl CompactGlyphGpu {
         let use_shadow = self.sync == CompactGpuSync::SyncedWithShadow;
 
         let new_g = &self.plan.glyphs;
-        if use_shadow {
-            let shared = new_g.len().min(self.prev_glyphs.len());
-            let first_diff = (0..shared)
-                .find(|&i| !glyph_eq(&new_g[i], &self.prev_glyphs[i]))
-                .unwrap_or(shared);
-            let last_diff = if new_g.len() > self.prev_glyphs.len() {
-                new_g.len()
-            } else if first_diff < shared {
-                (first_diff..shared)
-                    .rfind(|&i| !glyph_eq(&new_g[i], &self.prev_glyphs[i]))
-                    .map_or(first_diff, |i| i + 1)
-            } else {
-                first_diff
-            };
-            if first_diff < last_diff {
-                let offset = (first_diff * std::mem::size_of::<CompactGlyphInstance>()) as u64;
-                staging.write_buffer(
-                    self.vertex_buffer.buffer(),
-                    offset,
-                    bytemuck::cast_slice(&new_g[first_diff..last_diff]),
-                );
-                uploaded_glyphs = (last_diff - first_diff) as u64;
-            }
-        } else {
+        if let Some(range) =
+            diff_and_sync_glyph_shadow(new_g, &mut self.prev_glyphs, use_shadow, retained_glyphs)
+        {
+            let offset = (range.start * std::mem::size_of::<CompactGlyphInstance>()) as u64;
             staging.write_buffer(
                 self.vertex_buffer.buffer(),
-                0,
-                bytemuck::cast_slice(new_g),
+                offset,
+                bytemuck::cast_slice(&new_g[range.clone()]),
             );
-            uploaded_glyphs = new_g.len() as u64;
+            uploaded_glyphs = range.len() as u64;
         }
-        self.prev_glyphs.clone_from(new_g);
 
         let new_s = &self.plan.styles;
         for b in 0..self.plan.style_blocks {
@@ -548,7 +546,11 @@ impl CompactGlyphGpu {
                 uploaded_style_bytes += (block_slice.len() as u64) * COMPACT_STYLE_ENTRY_BYTES;
             }
         }
-        self.prev_styles.clone_from(new_s);
+        if !use_shadow || uploaded_style_bytes > 0 || new_s.len() > self.prev_styles.len() {
+            self.prev_styles.clone_from(new_s);
+        } else {
+            self.prev_styles.truncate(new_s.len());
+        }
         self.apply_sync(CompactSyncEvent::UploadedWithShadow);
         self.sync_gauge();
         (uploaded_glyphs, uploaded_style_bytes)
@@ -576,6 +578,8 @@ impl CompactGlyphGpu {
     pub fn heap_bytes(&self) -> usize {
         self.plan.heap_bytes()
             + self.wide_skipped.capacity() * std::mem::size_of::<Range<u32>>()
+            + self.new_skipped_scratch.capacity() * std::mem::size_of::<Range<u32>>()
+            + self.flushed_ranges_scratch.capacity() * std::mem::size_of::<Range<usize>>()
             + self.prev_glyphs.capacity() * std::mem::size_of::<CompactGlyphInstance>()
             + self.prev_styles.capacity() * std::mem::size_of::<CompactGlyphStyle>()
     }
@@ -595,11 +599,22 @@ impl CompactGlyphGpu {
             now.saturating_duration_since(self.last_uploaded)
                 >= crate::upload::block_hash::SHADOW_QUIET_AFTER
         });
+        let ws_target = self.wide_skipped.len().max(16);
         if should_release {
             self.apply_sync(CompactSyncEvent::ShadowReleased);
+            self.new_skipped_scratch = Vec::new();
+            self.flushed_ranges_scratch = Vec::new();
+        } else {
+            self.new_skipped_scratch.clear();
+            if self.new_skipped_scratch.capacity() > ws_target.saturating_mul(2) {
+                self.new_skipped_scratch.shrink_to(ws_target);
+            }
+            self.flushed_ranges_scratch.clear();
+            if self.flushed_ranges_scratch.capacity() > 32 {
+                self.flushed_ranges_scratch.shrink_to(16);
+            }
         }
         self.plan.shrink_oversized();
-        let ws_target = self.wide_skipped.len().max(16);
         if self.wide_skipped.capacity() > ws_target.saturating_mul(2) {
             self.wide_skipped.shrink_to(ws_target);
         }
@@ -610,8 +625,7 @@ impl CompactGlyphGpu {
     /// any GPU buffer was replaced (caller must forget upload baselines).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn shrink_gpu_buffers_if_oversized(&mut self, device: &wgpu::Device) -> bool {
-        let used_glyph_bytes =
-            (self.plan.glyphs.len() as u64).saturating_mul(COMPACT_GLYPH_BYTES);
+        let used_glyph_bytes = (self.plan.glyphs.len() as u64).saturating_mul(COMPACT_GLYPH_BYTES);
         let mut gpu_replaced = self.vertex_buffer.shrink_if_oversized(
             device,
             used_glyph_bytes,
@@ -643,6 +657,52 @@ impl CompactGlyphGpu {
         }
         gpu_replaced
     }
+}
+
+/// Computes the minimal changed range of `new_g` against `prev_glyphs` (skipping the
+/// guaranteed-unchanged `[0..retained_glyphs)` prefix when `use_shadow` is true) and updates
+/// `prev_glyphs` in place without copying `[0..first_diff)`.
+pub(crate) fn diff_and_sync_glyph_shadow(
+    new_g: &[CompactGlyphInstance],
+    prev_glyphs: &mut Vec<CompactGlyphInstance>,
+    use_shadow: bool,
+    retained_glyphs: usize,
+) -> Option<Range<usize>> {
+    if !use_shadow {
+        prev_glyphs.clear();
+        prev_glyphs.extend_from_slice(new_g);
+        return (!new_g.is_empty()).then_some(0..new_g.len());
+    }
+    let shared = new_g.len().min(prev_glyphs.len());
+    let scan_start = retained_glyphs.min(shared);
+    debug_assert_eq!(
+        bytemuck::cast_slice::<CompactGlyphInstance, u8>(&new_g[..scan_start]),
+        bytemuck::cast_slice::<CompactGlyphInstance, u8>(&prev_glyphs[..scan_start]),
+        "retained_glyphs prefix must be bit-identical to prev_glyphs"
+    );
+    let first_diff = (scan_start..shared)
+        .find(|&i| !glyph_eq(&new_g[i], &prev_glyphs[i]))
+        .unwrap_or(shared);
+    let last_diff = if new_g.len() > prev_glyphs.len() {
+        new_g.len()
+    } else if first_diff < shared {
+        (first_diff..shared)
+            .rfind(|&i| !glyph_eq(&new_g[i], &prev_glyphs[i]))
+            .map_or(first_diff, |i| i + 1)
+    } else {
+        first_diff
+    };
+    if first_diff < last_diff {
+        let overlap_end = last_diff.min(prev_glyphs.len());
+        if first_diff < overlap_end {
+            prev_glyphs[first_diff..overlap_end].copy_from_slice(&new_g[first_diff..overlap_end]);
+        }
+        if new_g.len() > prev_glyphs.len() {
+            prev_glyphs.extend_from_slice(&new_g[prev_glyphs.len()..]);
+        }
+    }
+    prev_glyphs.truncate(new_g.len());
+    (first_diff < last_diff).then_some(first_diff..last_diff)
 }
 
 #[inline]

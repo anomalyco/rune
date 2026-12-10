@@ -82,12 +82,12 @@ pub(super) fn get_or_build_pipeline(
     let built = shader_check::checked_sync(device, || {
         let module = match base.module.as_ref() {
             Some(m) => m,
-            None => created_module.insert(device.create_shader_module(
-                wgpu::ShaderModuleDescriptor {
+            None => {
+                created_module.insert(device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("compact glyph"),
                     source: wgpu::ShaderSource::Wgsl(uber_wgsl::glyph_compact().into()),
-                },
-            )),
+                }))
+            }
         };
         let pipeline_cache = cache::borrow_pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -164,7 +164,13 @@ impl Renderer {
         let Some(cg) = self.compact_glyphs.active_mut() else {
             return;
         };
-        if !cg.ensure_extra_format(device, self.uber_key, &self.bind_layout, format, self.format) {
+        if !cg.ensure_extra_format(
+            device,
+            self.uber_key,
+            &self.bind_layout,
+            format,
+            self.format,
+        ) {
             self.compact_glyphs = CompactGlyphState::Unsupported;
             self.forget_instances();
         }
@@ -179,7 +185,13 @@ impl Renderer {
         let Some(cg) = self.compact_glyphs.active_mut() else {
             return;
         };
-        if !cg.promote_format(device, self.uber_key, &self.bind_layout, old_format, new_format) {
+        if !cg.promote_format(
+            device,
+            self.uber_key,
+            &self.bind_layout,
+            old_format,
+            new_format,
+        ) {
             self.compact_glyphs = CompactGlyphState::Unsupported;
             self.forget_instances();
         }
@@ -231,12 +243,17 @@ impl Renderer {
     /// Plans and uploads the `24 B` compact gray-glyph stream for `instances` (lazily allocating
     /// [`CompactGlyphGpu`] on the first frame containing an eligible run, or latching
     /// [`CompactGlyphState::Unsupported`] on limit/compile rejection).
+    ///
+    /// When `first_dirty > 0` on an already active compact stream, re-packs incrementally via
+    /// [`CompactGlyphPlan::pack_from`] and skips unchanged prefix diffing in
+    /// [`CompactGlyphGpu::upload_delta_from`].
     pub(crate) fn prepare_compact_glyphs(
         &mut self,
         device: &wgpu::Device,
         staging: &Staging,
         instances: &[Instance],
         allow_compact: bool,
+        first_dirty: usize,
     ) -> CompactPrepareOutcome {
         if !allow_compact || !self.compact_glyphs_allowed() {
             if let Some(cg) = self.compact_glyphs.active_mut() {
@@ -285,7 +302,8 @@ impl Renderer {
                     };
                 };
                 std::mem::swap(&mut cg.plan, scratch);
-                let (uploaded_glyphs, uploaded_style_bytes) = cg.upload_delta(device, staging);
+                let (uploaded_glyphs, uploaded_style_bytes) =
+                    cg.upload_delta_from(device, staging, 0);
                 self.compact_glyphs = CompactGlyphState::Active(Box::new(cg));
                 CompactPrepareOutcome {
                     uploaded_glyphs,
@@ -308,8 +326,9 @@ impl Renderer {
                         latch_unsupported: true,
                     };
                 }
-                cg.plan.pack(instances);
-                let (uploaded_glyphs, uploaded_style_bytes) = cg.upload_delta(device, staging);
+                let retained_glyphs = cg.plan.pack_from(instances, first_dirty);
+                let (uploaded_glyphs, uploaded_style_bytes) =
+                    cg.upload_delta_from(device, staging, retained_glyphs);
                 CompactPrepareOutcome {
                     uploaded_glyphs,
                     uploaded_style_bytes,

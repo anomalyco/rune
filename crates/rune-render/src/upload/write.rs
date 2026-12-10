@@ -18,11 +18,7 @@ pub(super) struct WriteInstancesOutcome {
 }
 
 #[inline]
-fn push_dirty_bytes(
-    dirty: &mut Vec<(Range<usize>, SpanImageScan)>,
-    offset: u64,
-    bytes_len: usize,
-) {
+fn push_dirty_bytes(dirty: &mut Vec<(Range<usize>, SpanImageScan)>, offset: u64, bytes_len: usize) {
     let stride = std::mem::size_of::<Instance>();
     let start = (offset as usize) / stride;
     let end = start + (bytes_len / stride);
@@ -37,11 +33,6 @@ fn push_dirty_bytes(
     } else {
         dirty.push((start..end, SpanImageScan::Unknown));
     }
-}
-
-#[inline]
-fn affects_compact_plan(inst: &Instance) -> bool {
-    matches!(inst.kind(), Some(Kind::Glyph | Kind::Layer | Kind::LayerEnd))
 }
 
 #[inline]
@@ -84,15 +75,23 @@ impl Renderer {
         instances: &[Instance],
         dirty_spans: &[(Range<usize>, SpanImageScan)],
         allow_compact: bool,
+        first_dirty: usize,
     ) -> (u64, u64) {
-        let outcome = self.prepare_compact_glyphs(device, staging, instances, allow_compact);
+        let outcome =
+            self.prepare_compact_glyphs(device, staging, instances, allow_compact, first_dirty);
 
-        let mut prev_skipped = self
-            .compact_glyphs
-            .active_mut()
-            .map_or_else(Vec::new, |cg| std::mem::take(&mut cg.wide_skipped));
+        let (mut prev_skipped, mut new_skipped, mut flushed_ranges) =
+            if let Some(cg) = self.compact_glyphs.active_mut() {
+                (
+                    std::mem::take(&mut cg.wide_skipped),
+                    std::mem::take(&mut cg.new_skipped_scratch),
+                    std::mem::take(&mut cg.flushed_ranges_scratch),
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
 
-        let mut new_skipped = Vec::new();
+        new_skipped.clear();
         if let Some(cg) = self.compact_glyphs.active()
             && !cg.plan.is_empty()
             && cg.sync.is_synced()
@@ -136,8 +135,8 @@ impl Renderer {
         }
 
         if !prev_skipped.is_empty() {
-            let flushed_ranges: Vec<Range<usize>> =
-                dirty_spans.iter().map(|(r, _)| r.clone()).collect();
+            flushed_ranges.clear();
+            flushed_ranges.extend(dirty_spans.iter().map(|(r, _)| r.clone()));
             draw::compact_glyph::for_each_repair_range(
                 &prev_skipped,
                 &new_skipped,
@@ -154,13 +153,15 @@ impl Renderer {
                 },
             );
         }
+        flushed_ranges.clear();
 
         if outcome.latch_unsupported {
             self.compact_glyphs = draw::compact_glyph::CompactGlyphState::Unsupported;
         } else if let Some(cg) = self.compact_glyphs.active_mut() {
             prev_skipped.clear();
-            prev_skipped.extend(new_skipped);
-            cg.wide_skipped = prev_skipped;
+            cg.wide_skipped = new_skipped;
+            cg.new_skipped_scratch = prev_skipped;
+            cg.flushed_ranges_scratch = flushed_ranges;
             cg.sync_gauge();
         }
 
@@ -223,16 +224,24 @@ impl Renderer {
                             || patched.iter().any(|&slot| {
                                 let i = slot as usize;
                                 slot_in_ranges(&cg.wide_skipped, slot)
-                                    || instances.get(i).is_some_and(affects_compact_plan)
-                                    || held_slice.get(i).is_some_and(affects_compact_plan)
+                                    || instances
+                                        .get(i)
+                                        .is_some_and(draw::compact_glyph::affects_compact_plan)
+                                    || held_slice
+                                        .get(i)
+                                        .is_some_and(draw::compact_glyph::affects_compact_plan)
                             })
                     }
                     None => {
                         compact_allowed
                             && patched.iter().any(|&slot| {
                                 let i = slot as usize;
-                                instances.get(i).is_some_and(affects_compact_plan)
-                                    || held_slice.get(i).is_some_and(affects_compact_plan)
+                                instances
+                                    .get(i)
+                                    .is_some_and(draw::compact_glyph::affects_compact_plan)
+                                    || held_slice
+                                        .get(i)
+                                        .is_some_and(draw::compact_glyph::affects_compact_plan)
                             })
                     }
                 }
@@ -283,18 +292,25 @@ impl Renderer {
             };
             self.uploads.patched = true;
             self.uploads.shadow_stamp = None;
-            let (compact_glyphs, compact_style_bytes) =
-                if touches_compact && (!dirty_spans.is_empty() || !self.compact_synced_for(allow_compact)) {
-                    self.sync_compact_and_flush_wide(
-                        device,
-                        staging,
-                        instances,
-                        &dirty_spans,
-                        allow_compact,
-                    )
+            let (compact_glyphs, compact_style_bytes) = if touches_compact
+                && (!dirty_spans.is_empty() || !self.compact_synced_for(allow_compact))
+            {
+                let first_dirty = if self.compact_synced_for(allow_compact) {
+                    diff.first_changed.unwrap_or(instances.len())
                 } else {
-                    (0, 0)
+                    0
                 };
+                self.sync_compact_and_flush_wide(
+                    device,
+                    staging,
+                    instances,
+                    &dirty_spans,
+                    allow_compact,
+                    first_dirty,
+                )
+            } else {
+                (0, 0)
+            };
             dirty_spans.clear();
             self.uploads.dirty_spans = dirty_spans;
             self.uploads.record_patched_upload_stats(
@@ -382,6 +398,7 @@ impl Renderer {
         let mut dirty_spans = std::mem::take(&mut self.uploads.dirty_spans);
         dirty_spans.clear();
         let mut needs_compact_sync = false;
+        let mut compact_first_dirty = 0usize;
 
         let (diff, diff_compared) = match (&mut self.uploads.baseline, keep_ui_shadow) {
             (
@@ -410,10 +427,26 @@ impl Renderer {
                     skip_prefix,
                     |span, scan| dirty_spans.push((span, scan)),
                 );
-                needs_compact_sync = !dirty_spans.is_empty()
-                    || prev_len != instances.len()
-                    || (instances.is_empty() && has_prev_compact)
-                    || !compact_synced;
+                let wide_skipped = self
+                    .compact_glyphs
+                    .active()
+                    .map_or(&[][..], |cg| cg.wide_skipped.as_slice());
+                let can_bypass = draw::compact_glyph::can_bypass_compact_for_shadow_spans(
+                    prev_len,
+                    instances,
+                    dirty_spans.iter().map(|(r, _)| r.clone()),
+                    wide_skipped,
+                    res.0.rebatch,
+                    compact_synced,
+                    has_prev_compact,
+                );
+                needs_compact_sync = !can_bypass;
+                if needs_compact_sync && compact_synced {
+                    compact_first_dirty = res
+                        .0
+                        .first_changed
+                        .unwrap_or_else(|| prev_len.min(instances.len()));
+                }
                 res
             }
             (Baseline::Empty, true) => {
@@ -435,7 +468,14 @@ impl Renderer {
                     0,
                 )
             }
-            (Baseline::Hashes { digests, gpu_len, wake }, true) => {
+            (
+                Baseline::Hashes {
+                    digests,
+                    gpu_len,
+                    wake,
+                },
+                true,
+            ) => {
                 let prev_len = *gpu_len;
                 let maybe_compact = has_prev_compact
                     || !compact_synced
@@ -453,6 +493,12 @@ impl Renderer {
                         || prev_len != instances.len()
                         || (instances.is_empty() && has_prev_compact)
                         || !compact_synced;
+                    if needs_compact_sync && compact_synced {
+                        let shared_len = prev_len.min(instances.len());
+                        compact_first_dirty = dirty_spans
+                            .first()
+                            .map_or(shared_len, |(span, _)| span.start.min(shared_len));
+                    }
                     r
                 } else {
                     diff_with_hashes(
@@ -483,7 +529,9 @@ impl Renderer {
                 let res = if maybe_compact {
                     baseline.demote_to_hashes();
                     let (mut digests, prev_len) = match std::mem::take(baseline) {
-                        Baseline::Hashes { digests, gpu_len, .. } => (digests, gpu_len),
+                        Baseline::Hashes {
+                            digests, gpu_len, ..
+                        } => (digests, gpu_len),
                         Baseline::Empty => (Vec::new(), 0),
                         Baseline::Shadow { .. } => unreachable!(),
                     };
@@ -506,6 +554,12 @@ impl Renderer {
                         || prev_len != instances.len()
                         || (instances.is_empty() && has_prev_compact)
                         || !compact_synced;
+                    if needs_compact_sync && compact_synced {
+                        let shared_len = prev_len.min(instances.len());
+                        compact_first_dirty = dirty_spans
+                            .first()
+                            .map_or(shared_len, |(span, _)| span.start.min(shared_len));
+                    }
                     r
                 } else {
                     baseline.diff_non_ui(
@@ -527,8 +581,22 @@ impl Renderer {
                 instances,
                 &dirty_spans,
                 allow_compact,
+                compact_first_dirty,
             )
         } else {
+            if !dirty_spans.is_empty() {
+                let inst_buf = self.instances.buffer();
+                for (span, scan) in &dirty_spans {
+                    image_fast::write_promoted_classified(
+                        inst_buf,
+                        staging,
+                        &mut self.uploads.promoted,
+                        span.start,
+                        &instances[span.clone()],
+                        *scan,
+                    );
+                }
+            }
             (0, 0)
         };
         dirty_spans.clear();
