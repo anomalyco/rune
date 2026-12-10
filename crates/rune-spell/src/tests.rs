@@ -75,7 +75,7 @@ fn chosen_languages_match_case_underscores_and_regional_variants() {
 
 #[test]
 fn active_dicts_excludes_deselected_loaded_dictionaries() {
-    let loaded = vec![("en-US".to_owned(), 1u8), ("de-DE".to_owned(), 2u8)];
+    let loaded: Vec<(Box<str>, u8)> = vec![("en-US".into(), 1), ("de-DE".into(), 2)];
     assert_eq!(active_dicts(&loaded, &s(&["en-US"])), vec![&1]);
     assert_eq!(active_dicts(&loaded, &s(&["de_de"])), vec![&2]);
     assert_eq!(active_dicts(&loaded, &s(&["en-US", "de-DE"])), vec![&1, &2]);

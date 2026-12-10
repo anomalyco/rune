@@ -17,7 +17,7 @@ pub(crate) enum Dict<T> {
 /// Pure dictionary registry and per-dictionary waiter table shared by the wasm32 backend and
 /// native unit tests.
 pub(crate) struct DictStore<T> {
-    dicts: Vec<(String, Dict<T>)>,
+    dicts: Vec<(Box<str>, Dict<T>)>,
 }
 
 impl<T> Default for DictStore<T> {
@@ -66,7 +66,7 @@ impl<T> DictStore<T> {
                     if let Some(w) = wake {
                         waiters.push(Arc::downgrade(w));
                     }
-                    self.dicts.push((tag.clone(), Dict::Loading(waiters)));
+                    self.dicts.push((Box::<str>::from(tag.as_str()), Dict::Loading(waiters)));
                     to_load.push(tag.clone());
                     ready = false;
                 }
