@@ -815,6 +815,8 @@ declare_class!(
                 let Some(context) = ivars.context.upgrade() else {
                     return false;
                 };
+                // Rune (vendor/accesskit_macos.patch): record external custom-action activity.
+                crate::subclass::note_ax_query(&context.last_ax_query_ms);
                 let tree = context.tree.borrow();
                 let state = tree.state();
                 let Some(node) = state.node_by_id(ivars.node_id) else {
@@ -2087,6 +2089,8 @@ impl PlatformNode {
     {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let context = self.ivars().context.upgrade()?;
+            // Rune (vendor/accesskit_macos.patch): record external PlatformNode selector activity.
+            crate::subclass::note_ax_query(&context.last_ax_query_ms);
             let tree = context.tree.borrow();
             let state = tree.state();
             let node = state.node_by_id(self.ivars().node_id)?;

@@ -16,7 +16,7 @@ pub(crate) fn install_app_accessibility() {
 #[allow(unsafe_code)]
 mod native {
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use objc2::runtime::{AnyClass, AnyObject};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -38,8 +38,12 @@ mod native {
 
     pub(in super::super) struct Adapter {
         adapter: accesskit_macos::SubclassingAdapter,
+        shared: Arc<Shared>,
+        direct_view_active: Arc<AtomicBool>,
+        workspace_options_dirty: Arc<AtomicBool>,
+        lease: state::DirectViewLease,
         _display_options: DisplayOptions,
-        _registration: state::WindowRegistration,
+        registration: state::WindowRegistration,
     }
 
     impl Adapter {
@@ -67,34 +71,96 @@ mod native {
                 return None;
             }
             app::install();
-            let (_registration, direct_view_active) = app::register_window(&activation.0);
-            let _display_options = DisplayOptions::watch(activation.0.clone());
-            let mac_activation = MacActivation { inner: activation, direct_view_active };
+            let shared = activation.0.clone();
+            let (registration, direct_view_active) = app::register_window(&shared);
+            let workspace_options_dirty = Arc::new(AtomicBool::new(false));
+            let _display_options = DisplayOptions::watch(
+                Arc::clone(&shared),
+                Arc::clone(&workspace_options_dirty),
+            );
+            let mac_activation = MacActivation {
+                inner: activation,
+                direct_view_active: Arc::clone(&direct_view_active),
+            };
             // SAFETY: `view` is a valid NSView that outlives the adapter (the window owns it, and
             // hosts drop the adapter before the window).
             let adapter =
                 unsafe { accesskit_macos::SubclassingAdapter::new(view, mac_activation, actions) };
-            Some(Adapter { adapter, _display_options, _registration })
+            Some(Adapter {
+                adapter,
+                shared,
+                direct_view_active,
+                workspace_options_dirty,
+                lease: state::DirectViewLease::Inactive,
+                _display_options,
+                registration,
+            })
         }
 
         pub(in super::super) fn update(&mut self, update: accesskit::TreeUpdate) {
             if let Some(events) = self.adapter.update_if_active(|| update) {
-                events.raise();
+                accesskit_macos::SubclassingAdapter::raise_events(events);
             }
         }
 
         pub(in super::super) fn focus(&mut self, focused: bool) {
             if let Some(events) = self.adapter.update_view_focus_state(focused) {
-                events.raise();
+                accesskit_macos::SubclassingAdapter::raise_events(events);
             }
         }
 
         pub(in super::super) fn ensure_active(&mut self) {
             let _transitioned = self.adapter.activate_placeholder();
+            let now = crate::time::now();
+            if self.workspace_options_dirty.swap(false, Ordering::AcqRel) {
+                let _ = state::step_direct_view_lease(
+                    &mut self.lease,
+                    state::DirectViewEvent::WorkspaceOptionsChanged { now },
+                );
+            }
+            if self.direct_view_active.load(Ordering::Acquire)
+                && self.lease == state::DirectViewLease::Inactive
+            {
+                let _ = state::step_direct_view_lease(
+                    &mut self.lease,
+                    state::DirectViewEvent::Activated { now },
+                );
+            }
         }
 
         pub(in super::super) fn deactivate(&mut self) {
+            let _ = state::step_direct_view_lease(
+                &mut self.lease,
+                state::DirectViewEvent::Disarmed,
+            );
             let _was_active = self.adapter.deactivate();
+        }
+
+        pub(in super::super) fn idle_deadline(&self) -> Option<crate::time::Instant> {
+            self.lease.deadline()
+        }
+
+        pub(in super::super) fn try_deactivate_idle(&mut self, now: crate::time::Instant) -> bool {
+            if self.workspace_options_dirty.swap(false, Ordering::AcqRel) {
+                let _ = state::step_direct_view_lease(
+                    &mut self.lease,
+                    state::DirectViewEvent::WorkspaceOptionsChanged { now },
+                );
+            }
+            let outcome = state::poll_direct_view_lease(
+                &mut self.lease,
+                &self.registration,
+                &self.direct_view_active,
+                &self.shared,
+                now,
+                || self.adapter.last_ax_query_elapsed(),
+                app::workspace_at_active,
+            );
+            if outcome == state::LeaseTickOutcome::Deactivated {
+                let _was_active = self.adapter.deactivate();
+                return true;
+            }
+            false
         }
     }
 
@@ -108,10 +174,11 @@ mod native {
     }
 
     impl DisplayOptions {
-        fn watch(shared: Arc<Shared>) -> Self {
+        fn watch(shared: Arc<Shared>, workspace_options_dirty: Arc<AtomicBool>) -> Self {
             use objc2::{class, msg_send};
             let block = block2::RcBlock::new(move |_: *mut AnyObject| {
                 app::on_workspace_display_options_changed();
+                workspace_options_dirty.store(true, Ordering::Release);
                 shared.push(|i| i.settings = true);
             });
             // SAFETY: main thread (the adapter is made there); NSWorkspace's notification center

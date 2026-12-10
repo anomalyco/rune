@@ -419,9 +419,10 @@ pub(crate) fn view_changed(view: SemanticView<'_>) -> bool {
 #[inline]
 pub(crate) fn active(view: SemanticView<'_>) -> bool { view.a11y().is_some() }
 
-/// Commit causes eligible for streaming accessibility pacing when no input or layout reset ran.
+/// Commit causes eligible for streaming or background poll accessibility pacing when no input
+/// or layout reset ran.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-const STREAMING_COMMIT_WHY: u16 =
+const PACED_COMMIT_WHY: u16 =
     CommitWhy::POLL | CommitWhy::RETAINED | CommitWhy::VIRTUAL | CommitWhy::DIRTY;
 
 /// Animation sources identifying active streaming text growth or word reveal.
@@ -442,13 +443,41 @@ fn is_streaming_commit(view: SemanticView<'_>) -> bool {
     streaming_active(view)
         && why != 0
         && (why & CommitWhy::INPUT) == 0
-        && (why & !STREAMING_COMMIT_WHY) == 0
+        && (why & !PACED_COMMIT_WHY) == 0
+}
+
+/// Whether the accumulated commit causes since the last accessibility sync came from an
+/// unprompted `poll()` or `RetainedRegion` update with no user input or layout reset.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(super) fn is_background_poll_commit(view: SemanticView<'_>) -> bool {
+    let why = view.a11y_commit_why();
+    let background_trigger = CommitWhy::POLL | CommitWhy::RETAINED;
+    (why & background_trigger) != 0
+        && (why & CommitWhy::INPUT) == 0
+        && (why & !PACED_COMMIT_WHY) == 0
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn urgent_non_commit(view: SemanticView<'_>, last: &Stamp) -> bool {
+    let ann = view.announcement();
+    if last.live_texts != view.live_text_gen()
+        || last.announced != ann.said()
+        || ann.has_queued()
+        || last.focus != stamp::focus_hash(view)
+        || last.modal != view.modal_signature()
+        || last.caret_sel != stamp::caret_sel_hash(view)
+    {
+        return true;
+    }
+    last.commits != view.commits() && last.urgent_props != stamp::urgent_a11y_props_hash(view)
 }
 
 /// `O(1)` check for changes that must flush immediately to desktop AccessKit even while
 /// scroll, drag, or streaming text-growth motion is active: activation, held announcement,
 /// non-streaming commit (or any input commit), live-text change, focus or link-focus move,
-/// modal toggle, caret-browse selection change, or `Tx::announce`.
+/// modal toggle, caret-browse selection change, `Tx::announce`, or `El::a11y_focused` /
+/// `El::a11y_modal` / live-region change.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn urgent(view: SemanticView<'_>) -> bool {
     let Some(tree) = view.a11y() else { return false };
@@ -462,17 +491,30 @@ pub(crate) fn urgent(view: SemanticView<'_>) -> bool {
     let Some(last) = tree.stamp.as_ref() else {
         return true;
     };
-    let ann = view.announcement();
-    if last.live_texts != view.live_text_gen()
-        || last.announced != ann.said()
-        || ann.has_queued()
-        || last.focus != stamp::focus_hash(view)
-        || last.modal != view.modal_signature()
-        || last.caret_sel != stamp::caret_sel_hash(view)
-    {
+    if urgent_non_commit(view, last) {
         return true;
     }
     last.commits != view.commits() && !is_streaming_commit(view)
+}
+
+/// Urgent check for unprompted `poll()` / `RetainedRegion` commits without `GROWTH | REVEAL`
+/// motion: flushes at 0 ms on activation, held announcements, focus/proxy-focus, modal /
+/// `a11y_modal`, live-text, live-region, caret-browse, or `Tx::announce` changes, while pacing
+/// ordinary background content commits to [`super::throttle::SYNC_INTERVAL`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn poll_commit_urgent(view: SemanticView<'_>) -> bool {
+    let Some(tree) = view.a11y() else { return false };
+    let nodes = view.nodes();
+    if view.drawn().len() != nodes.len() || nodes.is_empty() {
+        return false;
+    }
+    if tree.full || tree.held {
+        return true;
+    }
+    let Some(last) = tree.stamp.as_ref() else {
+        return true;
+    };
+    urgent_non_commit(view, last)
 }
 
 /// Whether live region `id` is temporarily muted after returning unchanged from behind a modal.

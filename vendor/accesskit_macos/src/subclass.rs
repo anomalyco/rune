@@ -23,12 +23,20 @@ use objc2_foundation::{MainThreadMarker, NSArray, NSObject, NSPoint};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
-    sync::Mutex,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use crate::{Adapter, event::QueuedEvents};
 
 static SUBCLASSES: Mutex<Vec<(&'static AnyClass, &'static AnyClass)>> = Mutex::new(Vec::new());
+
+// Rune (vendor/accesskit_macos.patch): process-wide monotonic origin for per-adapter
+// `last_ax_query_ms` timestamps.
+static AX_QUERY_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 static ASSOCIATED_OBJECT_KEY: u8 = 0;
 
@@ -44,6 +52,8 @@ struct AssociatedObjectState {
 struct AssociatedObjectIvars {
     state: RefCell<AssociatedObjectState>,
     prev_class: &'static AnyClass,
+    // Rune (vendor/accesskit_macos.patch): lock-free per-adapter AX query timestamp handle.
+    last_ax_query_ms: Arc<AtomicU64>,
 }
 
 declare_class!(
@@ -66,11 +76,16 @@ impl AssociatedObject {
         activation_handler: impl 'static + ActivationHandler,
         prev_class: &'static AnyClass,
     ) -> Id<Self> {
+        let last_ax_query_ms = Arc::clone(adapter.last_ax_query_ms());
         let state = RefCell::new(AssociatedObjectState {
             adapter,
             activation_handler: Box::new(activation_handler),
         });
-        let this = Self::alloc().set_ivars(AssociatedObjectIvars { state, prev_class });
+        let this = Self::alloc().set_ivars(AssociatedObjectIvars {
+            state,
+            prev_class,
+            last_ax_query_ms,
+        });
 
         unsafe { msg_send_id![super(this), init] }
     }
@@ -159,6 +174,11 @@ unsafe fn is_self_or_ancestor(view: &NSView, candidate: *const AnyObject) -> boo
 
 thread_local! {
     static IN_NATIVE_FOCUS: Cell<bool> = const { Cell::new(false) };
+    // Rune (vendor/accesskit_macos.patch): suppresses self-triggered AppKit selector callbacks
+    // (such as `NSAccessibilityUnignoredAncestor` inside `NSAccessibilityPostNotification`)
+    // while Rune raises events, deactivates, or drops an adapter, and prevents re-activating an
+    // inactive adapter during teardown notifications.
+    static IN_INTERNAL_NOTIFICATION: Cell<u32> = const { Cell::new(0) };
 }
 
 struct NativeFocusGuard;
@@ -167,6 +187,50 @@ impl Drop for NativeFocusGuard {
     fn drop(&mut self) {
         IN_NATIVE_FOCUS.with(|flag| flag.set(false));
     }
+}
+
+struct InternalNotificationGuard;
+
+impl InternalNotificationGuard {
+    fn enter() -> Self {
+        IN_INTERNAL_NOTIFICATION.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for InternalNotificationGuard {
+    fn drop(&mut self) {
+        IN_INTERNAL_NOTIFICATION.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+#[inline]
+fn in_internal_notification() -> bool {
+    IN_INTERNAL_NOTIFICATION.with(|depth| depth.get() != 0)
+}
+
+// Rune (vendor/accesskit_macos.patch): records an incoming external `NSAccessibility` query
+// on this adapter's `NSView` or any live `PlatformNode` / `CustomActionTarget` so `Lazy`-mode
+// direct-view idle deactivation never fires while an assistive client is actively reading it.
+#[inline]
+pub(crate) fn note_ax_query(slot: &AtomicU64) {
+    if in_internal_notification() {
+        return;
+    }
+    let epoch = *AX_QUERY_EPOCH.get_or_init(Instant::now);
+    let ms = epoch.elapsed().as_millis().min(u128::from(u64::MAX - 1)) as u64;
+    slot.store(ms + 1, Ordering::Release);
+}
+
+fn last_ax_query_elapsed(slot: &AtomicU64) -> Option<Duration> {
+    let recorded = slot.load(Ordering::Acquire);
+    if recorded == 0 {
+        return None;
+    }
+    let epoch = AX_QUERY_EPOCH.get()?;
+    let now_ms = epoch.elapsed().as_millis().min(u128::from(u64::MAX - 1)) as u64;
+    let recorded_ms = recorded - 1;
+    Some(Duration::from_millis(now_ms.saturating_sub(recorded_ms)))
 }
 
 // Rune (vendor/accesskit_macos.patch): when the window's first responder is a native subview
@@ -210,6 +274,11 @@ unsafe extern "C" fn children(this: &NSView, _cmd: Sel) -> *mut NSArray<NSObject
         let Ok(mut state) = associated.ivars().state.try_borrow_mut() else {
             return unsafe { msg_send![super(this, prev), accessibilityChildren] };
         };
+        if in_internal_notification() && !state.adapter.is_active() {
+            drop(state);
+            return unsafe { msg_send![super(this, prev), accessibilityChildren] };
+        }
+        note_ax_query(&associated.ivars().last_ax_query_ms);
         let state_mut = &mut *state;
         state_mut
             .adapter
@@ -245,6 +314,11 @@ unsafe extern "C" fn focus(this: &NSView, _cmd: Sel) -> *mut NSObject {
     let Ok(mut state) = associated.ivars().state.try_borrow_mut() else {
         return unsafe { msg_send![super(this, prev), accessibilityFocusedUIElement] };
     };
+    if in_internal_notification() && !state.adapter.is_active() {
+        drop(state);
+        return unsafe { msg_send![super(this, prev), accessibilityFocusedUIElement] };
+    }
+    note_ax_query(&associated.ivars().last_ax_query_ms);
     let state_mut = &mut *state;
     state_mut.adapter.focus(&mut *state_mut.activation_handler)
 }
@@ -266,6 +340,11 @@ unsafe extern "C" fn hit_test(this: &NSView, _cmd: Sel, point: NSPoint) -> *mut 
     let Ok(mut state) = associated.ivars().state.try_borrow_mut() else {
         return native_hit;
     };
+    if in_internal_notification() && !state.adapter.is_active() {
+        drop(state);
+        return native_hit;
+    }
+    note_ax_query(&associated.ivars().last_ax_query_ms);
     let state_mut = &mut *state;
     state_mut
         .adapter
@@ -460,13 +539,39 @@ impl SubclassingAdapter {
             state.adapter.take_active_state()
         };
         let was_active = dropped.is_some();
+        let _guard = InternalNotificationGuard::enter();
         drop(dropped);
         was_active
+    }
+
+    // Rune (vendor/accesskit_macos.patch): raises queued NSAccessibility notifications while
+    // suppressing self-triggered AppKit selector callbacks from refreshing `last_ax_query_elapsed`.
+    pub fn raise_events(events: QueuedEvents) {
+        let _guard = InternalNotificationGuard::enter();
+        events.raise();
+    }
+
+    // Rune (vendor/accesskit_macos.patch): monotonic elapsed time since the most recent external
+    // `NSView` or `PlatformNode` accessibility selector query on this adapter, if any.
+    pub fn last_ax_query_elapsed(&self) -> Option<Duration> {
+        last_ax_query_elapsed(&self.associated.ivars().last_ax_query_ms)
     }
 }
 
 impl Drop for SubclassingAdapter {
     fn drop(&mut self) {
+        let _guard = InternalNotificationGuard::enter();
+        // Rune (vendor/accesskit_macos.patch): drop any active Context inside
+        // `InternalNotificationGuard` and outside `state`'s `RefCell` borrow before detaching
+        // the associated object so destruction notifications cannot re-activate or re-enter.
+        let dropped = self
+            .associated
+            .ivars()
+            .state
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut state| state.adapter.take_active_state());
+        drop(dropped);
         let prev_class = self.associated.ivars().prev_class;
         let view = Id::as_ptr(&self.view) as *mut NSView;
         unsafe {
