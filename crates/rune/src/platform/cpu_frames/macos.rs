@@ -140,12 +140,15 @@ impl<S: LayerSink> MacFrames<S> {
         })
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn stride(&self) -> usize { self.size.0 as usize * 4 }
+
     pub(crate) fn present(&mut self, put: Put<'_>) -> bool {
         self.painted = true;
         if self.size.0 == 0 || self.size.1 == 0 {
             return false;
         }
-        if let Put::Rects(rects) = put
+        if let Some(rects) = put.present_rects()
             && bounds(rects, self.size).is_none()
         {
             return false;

@@ -20,7 +20,7 @@ use crate::render::cpu_boot::CpuPainter;
 use crate::time::Instant;
 use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuLogGate, NeedsGpuPaint};
 use crate::window::cpu_first::frame_host::{
-    CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, backoff_to_refresh,
+    CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, PreparedFrame, backoff_to_refresh,
     initial_cpu_render_tier, install_cpu_win, log_needs_gpu, mark_first_paint, paint_cpu_frames,
     run_cpu_frame, sync_cpu_win_after_create,
 };
@@ -239,7 +239,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
         host.sync_wayland_drop();
     }
 
-    fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<Option<Vec<[u32; 4]>>> {
+    fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<PreparedFrame> {
         let has_comp = host.app.has_compositor();
         let mode = host.effective_cpu_first();
         let policy = crate::gpu::pick::env_policy();
@@ -274,7 +274,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
             |why| mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).paint == NeedsGpuPaint::PaintDegraded,
             |bytes, stride, rects| clear_corners(bytes, stride, size, radius, rects),
         ) {
-            Ok((rects, kept, degraded)) => {
+            Ok((mut plan, kept, degraded)) => {
                 if let Some((why, cause_idx)) = degraded {
                     crate::marks::mark("cpu_first.degraded_paint");
                     mark_first_paint();
@@ -298,7 +298,8 @@ impl CpuFrameBackend for LinuxCpuFrame {
                     }
                 }
                 if !kept { state.owed = true; }
-                RenderPrep::Ready(Some(rects))
+                if radius > 0. { plan.clear_scroll_blit(); }
+                RenderPrep::Ready(Some(plan))
             }
             Err(None) => {
                 // The compositor holds every buffer, or there's no memory for one: tried again soon.
@@ -330,19 +331,21 @@ impl CpuFrameBackend for LinuxCpuFrame {
         }
     }
 
-    fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut Option<Vec<[u32; 4]>>) -> bool {
-        let Some(rects) = prepared.as_deref() else { return false };
+    fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut PreparedFrame) -> bool {
+        let Some(plan) = prepared.as_ref() else { return false };
         let Some(l) = host.win.as_mut() else { return false };
+        let size = (l.config.width, l.config.height);
         let Some(cpu) = l.native.mode.cpu() else { return false };
         // A frame that changed nothing looks again, having waited for the display, whether it
         // wants the window's pixels: the request that asked for this frame may be why. Also poll
         // non-blockingly when rects are present so an `Expose` drained during X11 SHM completion
         // wait still repaints the whole window.
-        let owed = state.owed || cpu.frames.exposed(rects.is_empty());
-        let put = if owed { Put::All } else { Put::Rects(rects) };
+        let owed = state.owed || cpu.frames.exposed(plan.is_empty());
+        let upload = plan.upload_plan(size, cpu.frames.stride());
+        let put = Put::from_plan(upload, owed);
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
         // winit asks the compositor for the next frame's time with what is committed now.
-        if owed || !rects.is_empty() { l.window.pre_present_notify(); }
+        if owed || !plan.is_empty() { l.window.pre_present_notify(); }
         self.sent = cpu.frames.present(put);
         #[cfg(x11)]
         if !host.wayland && self.sent {

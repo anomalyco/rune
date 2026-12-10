@@ -1,8 +1,7 @@
 #[cfg(target_os = "linux")]
 use super::wayland::{Fill, Slots};
-#[cfg(target_os = "linux")]
-use super::Put;
-use super::bounds;
+use super::{Put, ScrollPut, bounds};
+use crate::render::cpu_boot::{ScrollBlit, UploadPlan};
 
 const A: [u32; 4] = [0, 0, 64, 32];
 const B: [u32; 4] = [64, 32, 128, 64];
@@ -12,6 +11,31 @@ fn bounds_is_the_rectangle_around_all_cut_to_the_frame() {
     assert_eq!(bounds(&[], (100, 100)), None);
     assert_eq!(bounds(&[A, B], (100, 100)), Some([0, 0, 100, 64]));
     assert_eq!(bounds(&[[120, 0, 160, 10]], (100, 100)), None);
+}
+
+#[test]
+fn put_from_plan_carries_scroll_copy_and_conservative_present_rects_unless_owed() {
+    let blit = ScrollBlit { src_x: 0, src_y: 48, dst_x: 0, dst_y: 32, width: 128, height: 64 };
+    let uploads = [[0, 96, 128, 112]];
+    let present = [[0, 32, 128, 112]];
+    let scroll_plan = UploadPlan { blit: Some(blit), uploads: &uploads, present_rects: &present };
+
+    let put = Put::from_plan(scroll_plan.clone(), false);
+    assert_eq!(put.scroll_copy(), Some((blit, uploads.as_slice())));
+    assert_eq!(put.present_rects(), Some(present.as_slice()));
+    assert!(!put.is_empty());
+
+    let owed = Put::from_plan(scroll_plan, true);
+    assert_eq!(owed.scroll_copy(), None);
+    assert_eq!(owed.present_rects(), None);
+    assert!(!owed.is_empty());
+
+    let plain = Put::from_plan(UploadPlan { blit: None, uploads: &present, present_rects: &present }, false);
+    assert_eq!(plain.scroll_copy(), None);
+    assert_eq!(plain.present_rects(), Some(present.as_slice()));
+
+    let empty = Put::from_plan(UploadPlan { blit: None, uploads: &[], present_rects: &[] }, false);
+    assert!(empty.is_empty());
 }
 
 #[cfg(target_os = "linux")]
@@ -121,6 +145,23 @@ fn buffer_that_missed_too_many_rectangles_takes_the_whole_frame() {
     slots.released(second);
     // The newest is held, so the second is picked: past the limit it copies everything.
     assert_eq!(slots.pick(), Some((second, Fill::All { from: first })));
+}
+
+#[test]
+fn wayland_slots_track_conservative_present_rects_for_scroll_put() {
+    let mut slots = Slots::default();
+    let (first, _) = slots.pick().unwrap();
+    slots.committed(first, Put::All);
+    let (second, _) = slots.pick().unwrap();
+    let blit = ScrollBlit { src_x: 0, src_y: 48, dst_x: 0, dst_y: 32, width: 128, height: 64 };
+    let strip = [0, 96, 128, 112];
+    let moved_full = [0, 32, 128, 112];
+    slots.committed(
+        second,
+        Put::Scroll(ScrollPut { blit, uploads: &[strip], present_rects: &[moved_full] }),
+    );
+    slots.released(first);
+    assert_eq!(slots.pick(), Some((first, Fill::Rects { from: second, rects: vec![moved_full] })));
 }
 
 #[test]

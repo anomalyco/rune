@@ -33,6 +33,114 @@ pub(super) struct Shift {
     pub clean: Vec<bool>,
 }
 
+/// One validated self-copy on a retained surface: copy `width × height` pixels from `(src_x, src_y)`
+/// to `(dst_x, dst_y)`. Both source and destination rectangles lie strictly within target bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScrollBlit {
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ScrollBlit {
+    /// Source rectangle `[x0, y0, x1, y1)` strictly inside the target surface.
+    pub(crate) const fn src_rect(self) -> [u32; 4] {
+        [self.src_x, self.src_y, self.src_x + self.width, self.src_y + self.height]
+    }
+
+    /// Destination rectangle `[x0, y0, x1, y1)` strictly inside the target surface.
+    pub(crate) const fn dst_rect(self) -> [u32; 4] {
+        [self.dst_x, self.dst_y, self.dst_x + self.width, self.dst_y + self.height]
+    }
+
+    /// Whether this self-copy is non-empty, moves vertically (`src_y != dst_y`), and keeps both
+    /// source and destination rectangles strictly inside `size`.
+    pub(crate) const fn is_valid_for(self, size: (u32, u32)) -> bool {
+        match (
+            self.src_x.checked_add(self.width),
+            self.src_y.checked_add(self.height),
+            self.dst_x.checked_add(self.width),
+            self.dst_y.checked_add(self.height),
+        ) {
+            (Some(src_x1), Some(src_y1), Some(dst_x1), Some(dst_y1)) => {
+                self.width > 0
+                    && self.height > 0
+                    && self.src_x == self.dst_x
+                    && self.src_y != self.dst_y
+                    && src_x1 <= size.0
+                    && src_y1 <= size.1
+                    && dst_x1 <= size.0
+                    && dst_y1 <= size.1
+            }
+            _ => false,
+        }
+    }
+}
+
+/// How a host with a retained surface updates it from a painted frame: an optional validated
+/// in-surface scroll self-blit, the dirty-only `uploads` strips to copy from the CPU buffer
+/// afterwards, and the conservative full changed footprint (`present_rects`) for non-scroll
+/// presenters, captures, and after-present damage tracking.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UploadPlan<'a> {
+    pub blit: Option<ScrollBlit>,
+    pub uploads: &'a [[u32; 4]],
+    pub present_rects: &'a [[u32; 4]],
+}
+
+/// Validates `scrolled` against a `size` surface and turns it into source/destination copy bounds.
+pub(super) fn blit_for(scrolled: Option<([u32; 4], i32)>, size: (u32, u32)) -> Option<ScrollBlit> {
+    let ([x0, y0, x1, y1], dy) = scrolled?;
+    if dy == 0 || x1 <= x0 || y1 <= y0 || x1 > size.0 || y1 > size.1 {
+        return None;
+    }
+    let src_y0 = i64::from(y0) - i64::from(dy);
+    let src_y1 = i64::from(y1) - i64::from(dy);
+    if src_y0 < 0 || src_y1 > i64::from(size.1) {
+        return None;
+    }
+    let blit = ScrollBlit {
+        src_x: x0,
+        src_y: src_y0 as u32,
+        dst_x: x0,
+        dst_y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    };
+    blit.is_valid_for(size).then_some(blit)
+}
+
+/// Whether every rectangle in `rects` is well-formed and clamped strictly inside `size`.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    allow(dead_code)
+)]
+pub(super) fn rects_within_bounds(rects: &[[u32; 4]], size: (u32, u32)) -> bool {
+    rects.iter().all(|&[x0, y0, x1, y1]| x0 <= x1 && x1 <= size.0 && y0 <= y1 && y1 <= size.1)
+}
+
+/// Whether any backdrop blur's sampled region (including its 1 px bilinear border) overlaps the
+/// source or destination rectangle of `blit`.
+pub(super) fn blur_overlaps_blit(blurs: &[(u32, super::backdrop::Record)], blit: ScrollBlit) -> bool {
+    let src = blit.src_rect();
+    let dst = blit.dst_rect();
+    blurs.iter().any(|(_, rec)| {
+        let bx0 = (rec.region[0].floor().max(0.0) as u32).saturating_sub(1);
+        let by0 = (rec.region[1].floor().max(0.0) as u32).saturating_sub(1);
+        let bx1 = (rec.region[2].ceil().max(0.0) as u32).saturating_add(1);
+        let by1 = (rec.region[3].ceil().max(0.0) as u32).saturating_add(1);
+        let overlaps = |r: [u32; 4]| bx0 < r[2] && bx1 > r[0] && by0 < r[3] && by1 > r[1];
+        overlaps(src) || overlaps(dst)
+    })
+}
+
 fn words(i: &Instance) -> &[u32; INSTANCE_WORDS] { bytemuck::cast_ref(i) }
 
 /// An instance's bytes with every y-coordinate moved by a vertical scroll left out.

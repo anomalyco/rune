@@ -11,7 +11,7 @@ use crate::frame::capture::CaptureClient;
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, RenderPrep, StepInfo};
 use crate::frame::stage::{FrameStage, FrameStageScope, StageGuard};
-use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
+use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Painted, Scene, ScrollBlit, Target, UploadPlan};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::DriverBridge;
@@ -67,7 +67,67 @@ impl CpuFrameState {
     }
 }
 
-pub(in crate::window) type PreparedRects = Option<Vec<[u32; 4]>>;
+/// Owned presentation plan for one painted CPU frame.
+///
+/// [`CpuPainter::paint`] has already moved any integer-scrolled rows in the retained CPU target
+/// buffer once; presenters must never re-run the buffer row-move. Presenters with a separate
+/// retained display surface can consume `blit` + `uploads` (Wave C3), while `present_rects`
+/// carries the conservative full changed footprint for non-scroll presenters, post-paint hooks,
+/// captures, and after-present damage tracking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::window) struct CpuPresentPlan {
+    pub(in crate::window) blit: Option<ScrollBlit>,
+    pub(in crate::window) uploads: Vec<[u32; 4]>,
+    pub(in crate::window) present_rects: Vec<[u32; 4]>,
+    pub(in crate::window) size: (u32, u32),
+    pub(in crate::window) stride: usize,
+}
+
+impl CpuPresentPlan {
+    fn from_painted(painter: &CpuPainter, painted: Painted, size: (u32, u32), stride: usize) -> Self {
+        let plan = painter.upload_plan_for(&painted, size, stride);
+        let blit = plan.blit;
+        let uploads = if blit.is_some() { plan.uploads.to_vec() } else { Vec::new() };
+        Self { blit, uploads, present_rects: painted.rects, size, stride }
+    }
+
+    /// Borrowed [`UploadPlan`] re-validated against the presenter's current `(size, stride)`.
+    /// Falls back cleanly to no scroll-copy blit if dimensions or stride no longer match.
+    pub(in crate::window) fn upload_plan(&self, size: (u32, u32), stride: usize) -> UploadPlan<'_> {
+        if self.size == size
+            && self.stride == stride
+            && let Some(blit) = self.blit.filter(|b| b.is_valid_for(size))
+        {
+            UploadPlan {
+                blit: Some(blit),
+                uploads: &self.uploads,
+                present_rects: &self.present_rects,
+            }
+        } else {
+            UploadPlan {
+                blit: None,
+                uploads: &self.present_rects,
+                present_rects: &self.present_rects,
+            }
+        }
+    }
+
+    /// Whether this frame changed zero pixels.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(in crate::window) fn is_empty(&self) -> bool {
+        self.present_rects.is_empty()
+    }
+
+    /// Clears the scroll-copy blit hint when a post-paint hook (such as rounded CSD corner
+    /// clearing) alters pixels outside the painter's tile model, preserving `present_rects`.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(in crate::window) fn clear_scroll_blit(&mut self) {
+        self.blit = None;
+        self.uploads.clear();
+    }
+}
+
+pub(in crate::window) type PreparedFrame = Option<CpuPresentPlan>;
 
 /// Platform-specific hooks for the shared CPU-first [`FrameHost`] driver.
 pub(in crate::window) trait CpuFrameBackend {
@@ -83,8 +143,8 @@ pub(in crate::window) trait CpuFrameBackend {
     }
     fn before_sync_platform(&mut self, _host: &mut Host, _info: &mut StepInfo) {}
     fn after_sync_platform(&mut self, _host: &mut Host, _info: &StepInfo) {}
-    fn prepare_render(&mut self, h: &mut Host, s: &mut CpuFrameState) -> RenderPrep<PreparedRects>;
-    fn render(&mut self, h: &mut Host, s: &mut CpuFrameState, p: &mut PreparedRects) -> bool;
+    fn prepare_render(&mut self, h: &mut Host, s: &mut CpuFrameState) -> RenderPrep<PreparedFrame>;
+    fn render(&mut self, h: &mut Host, s: &mut CpuFrameState, p: &mut PreparedFrame) -> bool;
     fn on_presented_win(&mut self, _win: &mut Win, _state: &CpuFrameState) {}
     fn painter_of(win: &mut Win) -> Option<&mut CpuPainter>;
     fn after_submit(&mut self, _host: &mut Host, _info: &StepInfo) {}
@@ -128,7 +188,7 @@ struct CpuFrame<'a, B> {
 
 impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
     type Drawable = ();
-    type Prepared = Option<Vec<[u32; 4]>>;
+    type Prepared = PreparedFrame;
 
     fn gate(&mut self) -> Gate {
         self.backend.gate(self.host, &mut self.state)
@@ -194,20 +254,20 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         self.backend.after_sync_platform(self.host, info);
     }
 
-    fn prepare_render(&mut self, _: (), _: &mut StepInfo) -> RenderPrep<PreparedRects> {
+    fn prepare_render(&mut self, _: (), _: &mut StepInfo) -> RenderPrep<PreparedFrame> {
         self.backend.prepare_render(self.host, &mut self.state)
     }
 
-    fn render(&mut self, prepared: &mut PreparedRects, _: &StepInfo) -> bool {
+    fn render(&mut self, prepared: &mut PreparedFrame, _: &StepInfo) -> bool {
         self.backend.render(self.host, &mut self.state, prepared)
     }
 
-    fn submit_and_present(&mut self, prepared: Option<Vec<[u32; 4]>>, info: &StepInfo) -> Instant {
+    fn submit_and_present(&mut self, prepared: PreparedFrame, info: &StepInfo) -> Instant {
         self.encoded = self.host.frame_reports.stamp();
         crate::window::frame_presented();
-        if let Some(rects) = prepared.as_deref() {
+        if let Some(plan) = prepared.as_ref() {
             let rt = self.host.app.rt_mut();
-            rt.record_presented_damage_u32(rects);
+            rt.record_presented_damage_u32(&plan.present_rects);
             if B::RECORD_AFTER_PRESENTED {
                 let ids = rt.take_after_presented();
                 self.host
@@ -305,9 +365,9 @@ pub(in crate::window) struct CpuPaintOpts {
 
 /// Outcome of painting one CPU frame into a target buffer.
 pub(in crate::window) enum CpuPaintOutcome {
-    Exact(Vec<[u32; 4]>),
+    Exact(CpuPresentPlan),
     Degraded {
-        rects: Vec<[u32; 4]>,
+        plan: CpuPresentPlan,
         why: NeedsGpu,
         cause_idx: Option<usize>,
     },
@@ -360,7 +420,7 @@ pub(in crate::window) fn paint_cpu_buffer(
             painter.paint(&scene, &mut Target::with_stride(bytes, w, h, stride))
         };
         match first {
-            Ok(p) => Ok((p.rects, None)),
+            Ok(p) => Ok((p, None)),
             Err(why) => {
                 let mut report = if why.is_cosmetic_modifier()
                     && let Some(hard) = scene.hard_needs_gpu_cause()
@@ -372,7 +432,7 @@ pub(in crate::window) fn paint_cpu_buffer(
                 if allow_degraded(report.0) {
                     let deg = scene.degraded(true);
                     match painter.paint(&deg, &mut Target::with_stride(bytes, w, h, stride)) {
-                        Ok(p) => Ok((p.rects, Some(report))),
+                        Ok(p) => Ok((p, Some(report))),
                         Err(blk) => {
                             if opts.report_degraded_blocker {
                                 report = (blk, deg.blocking_needs_gpu_cause().and_then(|(_, i)| i));
@@ -386,14 +446,14 @@ pub(in crate::window) fn paint_cpu_buffer(
             }
         }
     };
-    let (rects, degraded) = match painted {
-        Ok(v) => v,
+    let (plan, degraded) = match painted {
+        Ok((p, deg)) => (CpuPresentPlan::from_painted(painter, p, opts.size, stride), deg),
         Err((why, cause_idx)) => return CpuPaintOutcome::NeedsGpu { why, cause_idx },
     };
     if opts.sync_resident_caches {
         painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
     }
-    post_paint(bytes, stride, &rects);
+    post_paint(bytes, stride, &plan.present_rects);
     let captures = rt.take_frame_captures();
     if !captures.is_empty() {
         let send = &mut |id, res| frame_capture.send(id, res);
@@ -409,10 +469,10 @@ pub(in crate::window) fn paint_cpu_buffer(
     match degraded {
         None => {
             mark_first_paint();
-            CpuPaintOutcome::Exact(rects)
+            CpuPaintOutcome::Exact(plan)
         }
         Some((why, cause_idx)) => CpuPaintOutcome::Degraded {
-            rects,
+            plan,
             why,
             cause_idx,
         },
@@ -420,7 +480,7 @@ pub(in crate::window) fn paint_cpu_buffer(
 }
 
 /// Fills queued CPU masks, acquires a [`crate::platform::cpu_frames::Frames`] canvas, and paints
-/// into it via [`paint_cpu_buffer`]. Returns `Ok((rects, kept, degraded))`, `Err(None)` if no
+/// into it via [`paint_cpu_buffer`]. Returns `Ok((plan, kept, degraded))`, `Err(None)` if no
 /// buffer was available, or `Err(Some((why, cause_idx)))` on a blocking `NeedsGpu`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::window) fn paint_cpu_frames(
@@ -431,7 +491,7 @@ pub(in crate::window) fn paint_cpu_frames(
     opts: CpuPaintOpts,
     allow_degraded: impl FnOnce(NeedsGpu) -> bool,
     post_paint: impl FnOnce(&mut [u8], usize, &[[u32; 4]]),
-) -> Result<(Vec<[u32; 4]>, bool, Option<(NeedsGpu, Option<usize>)>), Option<(NeedsGpu, Option<usize>)>> {
+) -> Result<(CpuPresentPlan, bool, Option<(NeedsGpu, Option<usize>)>), Option<(NeedsGpu, Option<usize>)>> {
     fill_cpu_masks(painter, rt);
     let canvas = frames.begin(opts.size).ok_or(None)?;
     if !canvas.kept {
@@ -448,8 +508,8 @@ pub(in crate::window) fn paint_cpu_frames(
         allow_degraded,
         post_paint,
     ) {
-        CpuPaintOutcome::Exact(rects) => Ok((rects, kept, None)),
-        CpuPaintOutcome::Degraded { rects, why, cause_idx } => Ok((rects, kept, Some((why, cause_idx)))),
+        CpuPaintOutcome::Exact(plan) => Ok((plan, kept, None)),
+        CpuPaintOutcome::Degraded { plan, why, cause_idx } => Ok((plan, kept, Some((why, cause_idx)))),
         CpuPaintOutcome::NeedsGpu { why, cause_idx } => Err(Some((why, cause_idx))),
     }
 }

@@ -68,31 +68,18 @@ pub struct CpuPainter {
     /// Per-page content-epoch observation and bounded crop-digest cache, decoupled from GPU
     /// `ImagePage::dirty` upload rects so CPU-only windows avoid re-hashing unchanged images.
     image_stamps: ImageStamps,
+    /// Monotonic generation bumped on every paint, recolour, or `forget()`; `upload_plan_for`
+    /// trusts a scroll-copy plan only for the matching generation, size, and stride.
+    generation: u64,
 }
 
 /// Instances a frame may recolour and still take `recoloured`.
 const RECOLOURED_MAX: usize = 256;
 
-/// One self-copy on a retained surface: copy `width × height` pixels from `(src_x, src_y)` to
-/// `(dst_x, dst_y)`.
-#[cfg(any(target_arch = "wasm32", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ScrollBlit {
-    pub src_x: u32,
-    pub src_y: u32,
-    pub dst_x: u32,
-    pub dst_y: u32,
-    pub width: u32,
-    pub height: u32,
-}
-
-/// How a host with a retained surface updates it from a painted frame: an optional self-blit of
-/// the scrolled region followed by uploading `uploads` from the CPU buffer.
-#[cfg(any(target_arch = "wasm32", test))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct UploadPlan<'a> {
-    pub blit: Option<ScrollBlit>,
-    pub uploads: &'a [[u32; 4]],
+/// Advances the monotonic painter generation while reserving `0` for default/unpainted state.
+const fn next_generation(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 { 1 } else { next }
 }
 
 /// What a frame painted.
@@ -112,6 +99,21 @@ pub struct Painted {
     /// Of that, telling whether the frame scrolled (`scroll.rs`), and moving the rows.
     pub plan_ns: u64,
     pub move_ns: u64,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+        allow(dead_code)
+    )]
+    pub(crate) generation: u64,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+        allow(dead_code)
+    )]
+    pub(crate) size: (u32, u32),
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+        allow(dead_code)
+    )]
+    pub(crate) stride: usize,
 }
 
 impl CpuPainter {
@@ -138,6 +140,7 @@ impl CpuPainter {
             redo: Vec::new(),
             layer_cache: LayerCache::default(),
             image_stamps: ImageStamps::default(),
+            generation: 0,
         }
     }
 
@@ -158,6 +161,7 @@ impl CpuPainter {
     /// every tile. A buffer that keeps its row pitch when the window resizes needn't: tiles
     /// whole in both sizes keep what they held, and only those that changed paint.
     pub fn forget(&mut self) {
+        self.generation = next_generation(self.generation);
         self.hashes.clear();
         self.dirty.clear();
         self.dirty_rects.clear();
@@ -242,15 +246,49 @@ impl CpuPainter {
         super::fill::fill_with(atlas, &|threads| Threads { pool: &self.pool, extra: (threads - 1).min(self.pool.threads() - 1) })
     }
 
-    /// How a host with a retained surface updates it for `painted` on a `size` surface: when the
-    /// frame scrolled cleanly, returns the in-surface blit and the dirty-only rectangles to upload;
-    /// otherwise returns no blit and `painted.rects`.
-    #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn upload_plan<'a>(&'a self, painted: &'a Painted, size: (u32, u32)) -> UploadPlan<'a> {
-        match scroll_blit(painted.scrolled, size) {
-            Some(blit) => UploadPlan { blit: Some(blit), uploads: &self.dirty_rects },
-            None => UploadPlan { blit: None, uploads: &painted.rects },
+    /// How a host with a retained surface updates it for `painted` on a `size` surface with row
+    /// pitch `stride` bytes: when `painted` matches this painter's current generation, size, and
+    /// stride with retained tile state intact and scrolled cleanly, returns the validated in-surface
+    /// blit, the dirty-only upload strips (`uploads`), and the conservative full changed footprint
+    /// (`present_rects`); otherwise falls back to no blit with `uploads == present_rects == &painted.rects`.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn upload_plan_for<'a>(
+        &'a self,
+        painted: &'a Painted,
+        size: (u32, u32),
+        stride: usize,
+    ) -> scroll::UploadPlan<'a> {
+        let row_bytes = (size.0 as usize).checked_mul(4);
+        let trusted = painted.generation != 0
+            && self.generation == painted.generation
+            && !self.hashes.is_empty()
+            && self.size == size
+            && painted.size == size
+            && self.stride == stride
+            && painted.stride == stride
+            && row_bytes.is_some_and(|rb| stride >= rb);
+        let blit = if trusted { scroll::blit_for(painted.scrolled, size) } else { None };
+        match blit {
+            Some(blit) if scroll::rects_within_bounds(&self.dirty_rects, size) => scroll::UploadPlan {
+                blit: Some(blit),
+                uploads: &self.dirty_rects,
+                present_rects: &painted.rects,
+            },
+            _ => scroll::UploadPlan {
+                blit: None,
+                uploads: &painted.rects,
+                present_rects: &painted.rects,
+            },
         }
+    }
+
+    /// Convenience wrapper around [`Self::upload_plan_for`] using `painted`'s recorded stride.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn upload_plan<'a>(&'a self, painted: &'a Painted, size: (u32, u32)) -> scroll::UploadPlan<'a> {
+        self.upload_plan_for(painted, size, painted.stride)
     }
 
     /// Paints `scene` into `target`, which holds the frame this painter painted last unless
@@ -343,10 +381,11 @@ impl CpuPainter {
         // either completely inside it (moved cleanly or overwritten by `dirty_rects`) or disjoint
         // from it (unchanged or overwritten by `dirty_rects`), and both source and destination
         // stay within `scene.size` because `tile_moved` verified `back` for every clean tile.
-        let scrolled = shift.as_ref().and_then(|s| {
+        let tile_count = bins.tile_count();
+        let moved = shift.as_ref().and_then(|s| {
             let mut r = [u32::MAX, u32::MAX, 0u32, 0u32];
-            for t in 0..self.next.len() {
-                if touched(s, t) && !bins.quiet[t] && s.clean[t] {
+            for t in 0..tile_count {
+                if touched(s, t) && !self.marked[t] {
                     let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
                     r[0] = r[0].min(tx * TILE_W);
                     r[1] = r[1].min(ty * TILE_H);
@@ -357,8 +396,17 @@ impl CpuPainter {
             (r[0] < r[2] && r[1] < r[3]).then_some((r, s.dy))
         });
         let mut rects = dirty_rects.clone();
-        if let Some((r, _)) = scrolled { damage::add(&mut rects, r, MAX_RECTS); }
+        if let Some((r, _)) = moved { damage::add(&mut rects, r, MAX_RECTS); }
+        // Suppress the presenter scroll-copy plan if any backdrop blur (previous or current frame)
+        // overlaps either the source or destination copy rect; `rects` still covers `moved`.
+        let scrolled = moved.filter(|&(r, dy)| {
+            scroll::blit_for(Some((r, dy)), scene.size).is_some_and(|blit| {
+                let prev_blurs = self.prev.as_ref().map_or(&[][..], |p| p.bins.blurs.as_slice());
+                !scroll::blur_overlaps_blit(&bins.blurs, blit) && !scroll::blur_overlaps_blit(prev_blurs, blit)
+            })
+        });
         self.dirty_rects = dirty_rects;
+        self.generation = next_generation(self.generation);
         match &mut self.prev {
             Some(prev) => {
                 prev.instances.clear();
@@ -372,7 +420,7 @@ impl CpuPainter {
                 });
             }
         }
-        Ok(Painted { dirty_tiles: self.dirty.len(), tiles: report.tiles, rects, scrolled, hash_ns: super::ns(hashed - binned), plan_ns: super::ns(moving - planning), move_ns: super::ns(moved - moving), report })
+        Ok(Painted { dirty_tiles: self.dirty.len(), tiles: report.tiles, rects, scrolled, hash_ns: super::ns(hashed - binned), plan_ns: super::ns(moving - planning), move_ns: super::ns(moved - moving), report, generation: self.generation, size: scene.size, stride: target.stride })
     }
 }
 
@@ -392,9 +440,10 @@ impl CpuPainter {
         if images_unchanged && bytemuck::cast_slice::<Instance, u8>(scene.instances) == bytemuck::cast_slice::<Instance, u8>(&prev.instances) {
             self.dirty.clear();
             self.dirty_rects.clear();
+            self.generation = next_generation(self.generation);
             let mut report = Report { total_ns: super::ns(start.elapsed()), tiles: prev.bins.tile_count(), ..Report::default() };
             report.raster_ns = 0;
-            return Some(Painted { tiles: report.tiles, hash_ns: report.total_ns, report, ..Painted::default() });
+            return Some(Painted { tiles: report.tiles, hash_ns: report.total_ns, report, generation: self.generation, size: scene.size, stride: target.stride, ..Painted::default() });
         }
         self.changed.clear();
         for (n, (new, old)) in scene.instances.iter().zip(&prev.instances).enumerate() {
@@ -463,7 +512,8 @@ impl CpuPainter {
         let rects = damage::rects(&self.dirty, bins.cols, scene.size, MAX_RECTS);
         self.dirty_rects.clone_from(&rects);
         self.image_stamps.observe_scene(scene);
-        Some(Painted { dirty_tiles: self.dirty.len(), tiles, rects, scrolled: None, hash_ns: super::ns(hashed - start), plan_ns: 0, move_ns: 0, report })
+        self.generation = next_generation(self.generation);
+        Some(Painted { dirty_tiles: self.dirty.len(), tiles, rects, scrolled: None, hash_ns: super::ns(hashed - start), plan_ns: 0, move_ns: 0, report, generation: self.generation, size: scene.size, stride: target.stride })
     }
 }
 
@@ -490,28 +540,6 @@ fn propagate_blur_damage(bins: &Bins, dirty: &mut [bool]) {
             break;
         }
     }
-}
-
-/// Validates `scrolled` against a `size` surface and turns it into source/destination copy bounds.
-#[cfg(any(target_arch = "wasm32", test))]
-fn scroll_blit(scrolled: Option<([u32; 4], i32)>, size: (u32, u32)) -> Option<ScrollBlit> {
-    let ([x0, y0, x1, y1], dy) = scrolled?;
-    if dy == 0 || x1 <= x0 || y1 <= y0 || x1 > size.0 || y1 > size.1 {
-        return None;
-    }
-    let src_y0 = i64::from(y0) - i64::from(dy);
-    let src_y1 = i64::from(y1) - i64::from(dy);
-    if src_y0 < 0 || src_y1 > i64::from(size.1) {
-        return None;
-    }
-    Some(ScrollBlit {
-        src_x: x0,
-        src_y: src_y0 as u32,
-        dst_x: x0,
-        dst_y: y0,
-        width: x1 - x0,
-        height: y1 - y0,
-    })
 }
 
 /// Whether `new` is `old` in other colours: every word the same but its fill, a box's border and

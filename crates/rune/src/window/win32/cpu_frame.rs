@@ -29,9 +29,9 @@ use crate::window::{DriverBridge, WakeEvent};
 use crate::window::chrome;
 use crate::window::cpu_first::NeedsGpuLogGate;
 use crate::window::cpu_first::frame_host::{
-    CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuPaintOutcome, CpuWinInit, fill_cpu_masks,
-    initial_cpu_render_tier, install_cpu_win, log_needs_gpu, mark_first_paint, paint_cpu_buffer,
-    run_cpu_frame, sync_cpu_win_after_create,
+    CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuPaintOutcome, CpuWinInit, PreparedFrame,
+    fill_cpu_masks, initial_cpu_render_tier, install_cpu_win, log_needs_gpu, mark_first_paint,
+    paint_cpu_buffer, run_cpu_frame, sync_cpu_win_after_create,
 };
 use crate::window::host::Host;
 use crate::window::surface::{BackoffEvent, Native, TIMER_FRAME, Win, drawable_size, max_surface_dim, native, win};
@@ -514,7 +514,7 @@ impl CpuFrameBackend for Win32CpuFrame {
         if quiet_now { host.native_handle.send(WakeEvent::GpuReady); }
     }
 
-    fn prepare_render(&mut self, host: &mut Host, _state: &mut CpuFrameState) -> RenderPrep<Option<Vec<[u32; 4]>>> {
+    fn prepare_render(&mut self, host: &mut Host, _state: &mut CpuFrameState) -> RenderPrep<PreparedFrame> {
         let has_comp = host.app.has_compositor();
         let mode = host.effective_cpu_first();
         let policy = crate::gpu::pick::env_policy();
@@ -599,11 +599,11 @@ impl CpuFrameBackend for Win32CpuFrame {
             |_, _, _| {},
         );
         match outcome {
-            CpuPaintOutcome::Exact(rects) => {
+            CpuPaintOutcome::Exact(plan) => {
                 cpu.last_frame = CpuLastFrame::Exact;
-                RenderPrep::Ready(Some(rects))
+                RenderPrep::Ready(Some(plan))
             }
-            CpuPaintOutcome::Degraded { rects, why, cause_idx } => {
+            CpuPaintOutcome::Degraded { plan, why, cause_idx } => {
                 cpu.last_frame = CpuLastFrame::Degraded;
                 let d = decision.unwrap_or_else(|| {
                     win32_needs_gpu_decision(
@@ -639,7 +639,7 @@ impl CpuFrameBackend for Win32CpuFrame {
                         log_and_start_gpu(host, why, cause_idx, first_frame_ready);
                     }
                 }
-                RenderPrep::Ready(Some(rects))
+                RenderPrep::Ready(Some(plan))
             }
             CpuPaintOutcome::NeedsGpu { why, cause_idx } => {
                 cpu.last_frame = CpuLastFrame::Held;
@@ -674,8 +674,8 @@ impl CpuFrameBackend for Win32CpuFrame {
         }
     }
 
-    fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut Option<Vec<[u32; 4]>>) -> bool {
-        let Some(rects) = prepared.as_deref() else { return false };
+    fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut PreparedFrame) -> bool {
+        let Some(plan) = prepared.as_ref() else { return false };
         let Some(l) = host.win.as_mut() else { return false };
         let (width, height) = (l.config.width, l.config.height);
         let scale_bits = (l.window.scale_factor() as f32).to_bits();
@@ -683,9 +683,10 @@ impl CpuFrameBackend for Win32CpuFrame {
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
         let mut present_failed = false;
         if let Buffer::Ready(dib) = &cpu.buffer {
+            let upload = plan.upload_plan((width, height), dib.stride());
             let mut full_copied_hwnd = None;
             let (next, failed) = cpu.shown.advance_render(
-                (width, height), state.owed, cpu.shown_scale_bits != scale_bits, cpu.backing_lost, rects,
+                (width, height), state.owed, cpu.shown_scale_bits != scale_bits, cpu.backing_lost, upload.present_rects,
                 |blit| {
                     let Some(hwnd) = crate::platform::win32::hwnd(&l.window) else { return false };
                     let is_all = matches!(blit, Blit::All);

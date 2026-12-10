@@ -59,8 +59,11 @@ mod tests;
 
 pub use drift::{Drift, Pixels, drift, drift_wanted, last_drift};
 pub use fill::{FillReport, attach_text, fill_masks};
-#[cfg(test)]
-pub(crate) use painter::UploadPlan;
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+    allow(unused_imports)
+)]
+pub(crate) use scroll::{ScrollBlit, UploadPlan};
 pub use painter::{CpuPainter, Painted};
 
 /// Inline storage for up to `N` atlas pages so steady-frame `Scene::new` performs zero heap
