@@ -44,8 +44,14 @@ impl El {
     ///
     /// Ranges are clamped to UTF-8 char boundaries, sorted, and merged when overlapping or
     /// touching. Ignored on [`El::secure`] elements.
-    pub fn conceal(mut self, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
-        let ranges: Vec<std::ops::Range<usize>> = ranges.into_iter().collect();
+    #[inline]
+    pub fn conceal(self, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
+        let mut iter = ranges.into_iter();
+        self.conceal_inner(&mut iter)
+    }
+
+    fn conceal_inner(mut self, ranges: &mut dyn Iterator<Item = std::ops::Range<usize>>) -> Self {
+        let ranges: Vec<std::ops::Range<usize>> = ranges.collect();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             if !inp.edit.is_secure() {
                 inp.edit.set_concealed(ranges);
@@ -77,12 +83,20 @@ impl El {
     /// Draw literal `replacement` in place of authored UTF-8 byte `range` on a
     /// [`text`](crate::text()), [`rich`], or [`text_input`] without mutating the authored string
     /// (appending to any existing replacements; see [`El::replace_ranges`]).
+    #[inline]
     pub fn replace_range(
-        mut self,
+        self,
         range: std::ops::Range<usize>,
         replacement: impl Into<String>,
     ) -> Self {
-        let replacement = replacement.into();
+        self.replace_range_inner(range, replacement.into())
+    }
+
+    fn replace_range_inner(
+        mut self,
+        range: std::ops::Range<usize>,
+        replacement: String,
+    ) -> Self {
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             if !inp.edit.is_secure() {
                 let mut list = inp.edit.replacements().to_vec();
@@ -135,12 +149,20 @@ impl El {
     ///   displayed bytes.
     ///
     /// Ignored on [`El::secure`] elements.
+    #[inline]
     pub fn replace_ranges<S: Into<String>>(
-        mut self,
+        self,
         replacements: impl IntoIterator<Item = (std::ops::Range<usize>, S)>,
     ) -> Self {
-        let list: Vec<(std::ops::Range<usize>, String)> =
-            replacements.into_iter().map(|(r, s)| (r, s.into())).collect();
+        let mut iter = replacements.into_iter().map(|(r, s)| (r, s.into()));
+        self.replace_ranges_inner(&mut iter)
+    }
+
+    fn replace_ranges_inner(
+        mut self,
+        replacements: &mut dyn Iterator<Item = (std::ops::Range<usize>, String)>,
+    ) -> Self {
+        let list: Vec<(std::ops::Range<usize>, String)> = replacements.collect();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             if !inp.edit.is_secure() {
                 inp.edit.set_replacements(list);
@@ -218,7 +240,19 @@ impl El {
         self.span_boxes([(range, style)])
     }
     /// Padded [`SpanBox`](crate::SpanBox)es for multiple non-overlapping byte ranges (see [`El::span_box`]).
-    pub fn span_boxes(mut self, boxes: impl IntoIterator<Item = (std::ops::Range<usize>, crate::text::SpanBox)>) -> Self {
+    #[inline]
+    pub fn span_boxes(
+        self,
+        boxes: impl IntoIterator<Item = (std::ops::Range<usize>, crate::text::SpanBox)>,
+    ) -> Self {
+        let mut iter = boxes.into_iter();
+        self.span_boxes_inner(&mut iter)
+    }
+
+    fn span_boxes_inner(
+        mut self,
+        boxes: &mut dyn Iterator<Item = (std::ops::Range<usize>, crate::text::SpanBox)>,
+    ) -> Self {
         if self.cold.input.is_some() {
             return self;
         }
@@ -255,11 +289,20 @@ impl El {
         self
     }
     /// Strikethrough lines `(start, end, color)` for multiple byte ranges (see [`El::strike`]).
-    pub fn strikes(mut self, strikes: impl IntoIterator<Item = (usize, usize, Option<Color>)>) -> Self {
+    #[inline]
+    pub fn strikes(self, strikes: impl IntoIterator<Item = (usize, usize, Option<Color>)>) -> Self {
+        let mut iter = strikes.into_iter();
+        self.strikes_inner(&mut iter)
+    }
+
+    fn strikes_inner(
+        mut self,
+        strikes: &mut dyn Iterator<Item = (usize, usize, Option<Color>)>,
+    ) -> Self {
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             let before = inp.decoration_strikes.len();
             inp.decoration_strikes.extend(
-                strikes.into_iter().filter(|&(s, e, _)| s < e).map(|(s, e, c)| (s as u32, e as u32, c)),
+                strikes.filter(|&(s, e, _)| s < e).map(|(s, e, c)| (s as u32, e as u32, c)),
             );
             if inp.decoration_strikes.len() != before {
                 self.sync_input_rich();
@@ -556,7 +599,16 @@ impl El {
     }
     /// Attaches multiple per-range [`SpanStyle`](crate::SpanStyle) overrides (see
     /// [`El::span_style`]).
-    pub fn span_styles(mut self, styles: impl IntoIterator<Item = crate::text::SpanStyle>) -> Self {
+    #[inline]
+    pub fn span_styles(self, styles: impl IntoIterator<Item = crate::text::SpanStyle>) -> Self {
+        let mut iter = styles.into_iter();
+        self.span_styles_inner(&mut iter)
+    }
+
+    fn span_styles_inner(
+        mut self,
+        styles: &mut dyn Iterator<Item = crate::text::SpanStyle>,
+    ) -> Self {
         if self.cold.input.is_some() {
             return self;
         }

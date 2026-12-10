@@ -29,7 +29,13 @@ impl El {
     }
 
     /// [`El::pill`] for several ranges.
-    pub fn pills(mut self, pills: impl IntoIterator<Item = (Range<usize>, PillStyle)>) -> Self {
+    #[inline]
+    pub fn pills(self, pills: impl IntoIterator<Item = (Range<usize>, PillStyle)>) -> Self {
+        let mut iter = pills.into_iter();
+        self.pills_inner(&mut iter)
+    }
+
+    fn pills_inner(mut self, pills: &mut dyn Iterator<Item = (Range<usize>, PillStyle)>) -> Self {
         let Some(t) = self.static_text_mut() else { return self };
         for (r, st) in pills {
             let ok = r.start < r.end && t.content.is_char_boundary(r.start) && t.content.is_char_boundary(r.end) && r.end <= t.content.len();

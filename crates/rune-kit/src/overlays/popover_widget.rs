@@ -65,9 +65,14 @@ pub struct Popover {
 }
 
 impl Popover {
+    #[inline]
     pub fn new(key: impl Into<String>) -> Popover {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Popover {
         Popover {
-            key: key.into(),
+            key,
             trigger: None,
             anchor: PopoverAnchor::Trigger,
             title: None,

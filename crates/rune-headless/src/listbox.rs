@@ -78,10 +78,15 @@ impl ListboxItem {
     ///
     /// `id` must be unique among items in the same [`Listbox`] or [`Menu`]: each option element is
     /// keyed `{key}-item-{id}` (duplicate ids are renamed by Rune's duplicate-key diagnostics).
+    #[inline]
     pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::new_inner(id.into(), label.into())
+    }
+
+    fn new_inner(id: String, label: String) -> Self {
         Self {
-            id: id.into(),
-            label: label.into(),
+            id,
+            label,
             description: None,
             role: None,
             checked: None,
@@ -219,9 +224,14 @@ impl Listbox {
     ///
     /// Each option element is keyed `{key}-item-{id}` using its [`ListboxItem`] `id`, which must
     /// be unique within the listbox.
+    #[inline]
     pub fn new(key: impl Into<String>) -> Self {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            key: key.into(),
+            key,
             container_role: "listbox",
             item_role: "option",
             label: None,
@@ -476,10 +486,14 @@ impl Menu {
     ///
     /// Inline menus key options as `{key}-menu-item-{id}` and anchored menus as
     /// `{key}-content-item-{id}`; item ids must be unique within the menu.
+    #[inline]
     pub fn new(key: impl Into<String>) -> Self {
-        let key = key.into();
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            listbox: Listbox::new(format!("{key}-menu")).as_menu(),
+            listbox: Listbox::new_inner(format!("{key}-menu")).as_menu(),
             key,
             trigger: None,
             open: false,

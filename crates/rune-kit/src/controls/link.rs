@@ -71,9 +71,14 @@ pub struct Link {
 
 impl Link {
     /// Creates an enabled accent link with `label` as both its visible text and accessible name.
+    #[inline]
     pub fn new(label: impl Into<String>) -> Link {
+        Self::new_inner(label.into())
+    }
+
+    fn new_inner(label: String) -> Link {
         Link {
-            label: label.into(),
+            label,
             variant: LinkVariant::Accent,
             underline: LinkUnderline::Hover,
             size: ControlSize::Regular,

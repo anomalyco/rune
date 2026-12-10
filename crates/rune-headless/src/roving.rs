@@ -162,6 +162,7 @@ impl RovingFocus {
 
     /// Jumps to the next enabled item matching typed `text` at clock time `now` (seconds),
     /// accumulating multi-character prefixes and cycling repeated characters.
+    #[inline]
     pub fn type_ahead<'a>(
         &mut self,
         text: &str,
@@ -169,6 +170,17 @@ impl RovingFocus {
         len: usize,
         label_at: impl Fn(usize) -> &'a str,
         is_disabled: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        self.type_ahead_inner(text, now, len, &label_at, &is_disabled)
+    }
+
+    fn type_ahead_inner<'a>(
+        &mut self,
+        text: &str,
+        now: f64,
+        len: usize,
+        label_at: &dyn Fn(usize) -> &'a str,
+        is_disabled: &dyn Fn(usize) -> bool,
     ) -> Option<usize> {
         if len == 0 || text.trim().is_empty() {
             return None;
@@ -201,6 +213,7 @@ impl RovingFocus {
 
     /// Processes a [`KeyEvent`] using the configured axis, text direction, wrapping, and
     /// type-ahead settings, skipping disabled items.
+    #[inline]
     pub fn handle_key<'a>(
         &mut self,
         ev: &KeyEvent,
@@ -209,6 +222,18 @@ impl RovingFocus {
         len: usize,
         label_at: impl Fn(usize) -> &'a str,
         is_disabled: impl Fn(usize) -> bool,
+    ) -> RovingOutcome {
+        self.handle_key_inner(ev, dir, now, len, &label_at, &is_disabled)
+    }
+
+    fn handle_key_inner<'a>(
+        &mut self,
+        ev: &KeyEvent,
+        dir: Direction,
+        now: f64,
+        len: usize,
+        label_at: &dyn Fn(usize) -> &'a str,
+        is_disabled: &dyn Fn(usize) -> bool,
     ) -> RovingOutcome {
         if ev.key == Key::Escape && ev.mods == rune::Mods::default() {
             self.type_ahead.reset();
@@ -223,7 +248,7 @@ impl RovingFocus {
             if self.type_ahead_enabled
                 && let Key::Text(t) = &ev.key
                 && !t.trim().is_empty()
-                && let Some(idx) = self.type_ahead(t, now, len, label_at, is_disabled)
+                && let Some(idx) = self.type_ahead_inner(t, now, len, label_at, is_disabled)
             {
                 return RovingOutcome::Moved(idx);
             }
@@ -259,7 +284,7 @@ impl RovingFocus {
             let target = self
                 .active
                 .filter(|&i| i < len && !is_disabled(i))
-                .or_else(|| Self::first_enabled(len, &is_disabled));
+                .or_else(|| Self::first_enabled(len, is_disabled));
             return match target {
                 Some(idx) => {
                     self.active = Some(idx);
@@ -272,7 +297,7 @@ impl RovingFocus {
         if self.type_ahead_enabled
             && let Key::Text(t) = &ev.key
             && !t.trim().is_empty()
-            && let Some(idx) = self.type_ahead(t, now, len, label_at, is_disabled)
+            && let Some(idx) = self.type_ahead_inner(t, now, len, label_at, is_disabled)
         {
             return RovingOutcome::Moved(idx);
         }

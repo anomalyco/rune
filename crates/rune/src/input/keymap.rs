@@ -660,12 +660,23 @@ impl Keymap {
     /// Pass `|chord| text_focused && types_character(chord)` so bare typing keys are never eaten
     /// while a text field holds keyboard focus, while continuation strokes inside an already
     /// pending chord (`strokes.len() > 1`, such as `c` in `ctrl+k c`) still match normally.
+    #[inline]
     pub fn match_strokes_filtered(
         &self,
         strokes: &[StrokeRef<'_>],
         resolved: &KeyContext,
         root_to_leaf: &[&KeyContext],
         suppress_first: impl Fn(Chord) -> bool,
+    ) -> StrokeMatch {
+        self.match_strokes_filtered_inner(strokes, resolved, root_to_leaf, &suppress_first)
+    }
+
+    fn match_strokes_filtered_inner(
+        &self,
+        strokes: &[StrokeRef<'_>],
+        resolved: &KeyContext,
+        root_to_leaf: &[&KeyContext],
+        suppress_first: &dyn Fn(Chord) -> bool,
     ) -> StrokeMatch {
         let n = strokes.len();
         if n == 0 || self.bindings.is_empty() {
