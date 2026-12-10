@@ -66,7 +66,7 @@ fn is_paste_key_action(action: &Action) -> bool {
     match action {
         Action::Key { ev, .. } => ev.edit_command() == Some('v'),
         Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, Some(fb), _) => {
-            fb.key().edit_command() == Some('v')
+            fb.key().is_some_and(|k| k.edit_command() == Some('v'))
         }
         _ => false,
     }

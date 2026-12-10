@@ -20,6 +20,11 @@ pub(in crate::runtime) struct Fallback {
 
 impl Fallback {
     #[inline]
+    pub(in crate::runtime) fn key(&self) -> Option<&KeyEvent> {
+        self.key.as_ref()
+    }
+
+    #[inline]
     pub(in crate::runtime) fn has_commands(&self) -> bool {
         !self.commands.is_empty()
     }

@@ -64,8 +64,8 @@ fn option_f_b_d_and_ctrl_w_selectors_edit_focused_text_input_without_inserting_o
         view,
         (280.0, 80.0),
         Env::default(),
-    )
-    .on_key(|s: &mut State, ev, _| {
+    );
+    rt.on_key = Some(|s, ev, _| {
         s.app_keys.push(ev.key.clone());
         true
     });
@@ -252,8 +252,8 @@ fn app_input_key_and_capture_precede_selectors_and_non_text_focus_keeps_shortcut
         view,
         (240.0, 100.0),
         Env::default(),
-    )
-    .on_key(|s: &mut State, _, _| {
+    );
+    rt.on_key = Some(|s, _, _| {
         s.app_keys += 1;
         true
     });
@@ -277,7 +277,7 @@ fn app_input_key_and_capture_precede_selectors_and_non_text_focus_keeps_shortcut
     // When focus leaves the text input (to a non-text element), app on_key receives the shortcut.
     rt.update(|s, tx| {
         s.intercept_input = false;
-        tx.focus("btn");
+        tx.focus("btn", false);
     });
     rt.frame(0.0);
     send_key_with_selectors(
@@ -353,7 +353,7 @@ fn kill_yank_across_fields_dead_key_selector_and_read_only_field() {
 
     rt.update(|s, tx| {
         s.b.set_caret(s.b.text.len());
-        tx.focus("b");
+        tx.focus("b", false);
     });
     rt.frame(0.0);
     send_key_with_selectors(
@@ -382,7 +382,7 @@ fn kill_yank_across_fields_dead_key_selector_and_read_only_field() {
     assert_eq!(rt.state.b.focus, rt.state.b.text.len());
 
     // Read-only field allows movement selectors and swallows mutating selectors without text change.
-    rt.update(|_, tx| tx.focus("ro"));
+    rt.update(|_, tx| tx.focus("ro", false));
     rt.frame(0.0);
     send_key_with_selectors(
         &mut rt,
