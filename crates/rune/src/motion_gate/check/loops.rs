@@ -96,8 +96,10 @@ pub(super) fn jumps(rec: &Recording, out: &mut Vec<Finding>) {
         let moving: Vec<(usize, usize, f32)> = steps.windows(2).filter(|w| w[0].2 > 0.0 && w[1].2 > 0.0).map(|w| w[1]).collect();
         let mut sorted: Vec<f32> = moving.iter().filter(|s| s.1 == 1).map(|s| s.2).collect();
         if sorted.len() < 4 { continue; }
-        sorted.sort_by(f32::total_cmp);
-        let usual = sorted[sorted.len() / 2];
+        // Only the median is read: an O(n) select, not a full sort. `total_cmp` ties are
+        // bit-identical, so it picks the same value.
+        let mid = sorted.len() / 2;
+        let usual = *sorted.select_nth_unstable_by(mid, f32::total_cmp).1;
         let off = |&(_, frames, d): &(usize, usize, f32)| {
             let x = (d - frames as f32 * usual).rem_euclid(1.0);
             x.min(1.0 - x)

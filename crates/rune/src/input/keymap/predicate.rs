@@ -277,7 +277,7 @@ fn fmt_value(f: &mut fmt::Formatter<'_>, val: &str) -> fmt::Result {
             match c {
                 '\\' => f.write_str("\\\\")?,
                 '"' => f.write_str("\\\"")?,
-                c => write!(f, "{c}")?,
+                c => fmt::Write::write_char(f, c)?,
             }
         }
         f.write_str("\"")
@@ -298,12 +298,26 @@ pub struct KeyPredicate {
     expr: Expr,
 }
 
+/// Panics, at the app's line, on a predicate literal that doesn't parse; outlined off
+/// [`KeyPredicate::new`].
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn bad_literal(e: &KeymapError) -> ! {
+    panic!("{e}")
+}
+
 impl KeyPredicate {
     /// Parses a predicate literal, panicking on syntax errors. For user-edited configuration
     /// files, use [`Self::parse`] or [`str::parse`].
     #[track_caller]
     pub fn new(expr: &str) -> Self {
-        Self::parse(expr).unwrap_or_else(|e| panic!("{e}"))
+        // A `match`, not `unwrap_or_else`: a closure would drop `#[track_caller]` and report
+        // this line instead of the caller's.
+        match Self::parse(expr) {
+            Ok(predicate) => predicate,
+            Err(e) => bad_literal(&e),
+        }
     }
 
     /// Parses a predicate expression string.

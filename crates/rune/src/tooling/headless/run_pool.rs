@@ -396,7 +396,7 @@ pub(super) fn run_headless_pool(
             win.limits = state.limits;
             win.frame_anim = state.frame_anim;
             win.idle = state.idle;
-            win.placed = state.placed.clone();
+            win.placed.clone_from(&state.placed);
             if pool.windows[cap].app.rt_mut().take_user_close_request() && !pool.quitting() {
                 pool.windows[cap].close_requested();
             }
@@ -470,7 +470,11 @@ pub(super) fn run_headless_pool(
     clip::write(&args, &state, &script[..next_ev], pixel_size, written, stop.idle_at()).map_err(StartError::Headless)?;
     if let (Some(g), Some(p)) = (state.gate.take(), &gate_out) {
         crate::motion_gate::evidence("", &g.rec, Some(p.display().to_string()));
-        let text: String = crate::motion_gate::check(&g.rec).iter().map(|f| format!("{f}\n")).collect();
+        // One growing buffer: each finding is written in place, not formatted into its own `String`.
+        let mut text = String::new();
+        for f in crate::motion_gate::check(&g.rec) {
+            std::fmt::Write::write_fmt(&mut text, format_args!("{f}\n")).ok();
+        }
         std::fs::write(p, text).map_err(|e| StartError::Headless(format!("{}: {e}", p.display())))?;
     }
 
