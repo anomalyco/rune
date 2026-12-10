@@ -21,6 +21,9 @@ mod stage_view;
 mod timeline_view;
 
 #[cfg(test)]
+#[path = "index_tests.rs"]
+mod index_tests;
+#[cfg(test)]
 mod tests;
 
 pub use analysis::{
