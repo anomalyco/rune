@@ -366,7 +366,8 @@ fn ellipse_hits_segment(
     let mut prev = [center.x + rx, center.y];
     for i in 1..=count {
         let theta = (i as f32 / count as f32) * std::f32::consts::TAU;
-        let curr = [center.x + rx * theta.cos(), center.y + ry * theta.sin()];
+        let (sin, cos) = theta.sin_cos();
+        let curr = [center.x + rx * cos, center.y + ry * sin];
         if segment_to_segment_distance_aspect(prev, curr, a, b, aspect) <= threshold {
             return true;
         }
@@ -383,7 +384,8 @@ pub(crate) fn sample_ellipse_norm(center: NormPoint, radius: [f32; 2], segments:
     let mut pts = Vec::with_capacity(count + 1);
     for i in 0..=count {
         let theta = (i as f32 / count as f32) * std::f32::consts::TAU;
-        pts.push([center.x + rx * theta.cos(), center.y + ry * theta.sin()]);
+        let (sin, cos) = theta.sin_cos();
+        pts.push([center.x + rx * cos, center.y + ry * sin]);
     }
     pts
 }
