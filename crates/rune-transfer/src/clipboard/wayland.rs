@@ -171,9 +171,9 @@ impl DataControlBoard {
     fn read_kind(&self, kind: SelectionKind, mime: &str) -> Option<Vec<u8>> {
         if self.worker.is_none() {
             // The window's device reads the clipboard; Rune reads the primary selection natively.
-            let mime = mime.to_owned();
+            // Copy `mime` only when a clipboard read is actually sent: primary reads return `None`.
             return (kind == SelectionKind::Clipboard)
-                .then(|| Self::ask(|reply| ClipboardCmd::Read { mime, max_bytes: MAX_FORMAT_BYTES, reply }))
+                .then(|| Self::ask(|reply| ClipboardCmd::Read { mime: mime.to_owned(), max_bytes: MAX_FORMAT_BYTES, reply }))
                 .flatten()
                 .flatten();
         }

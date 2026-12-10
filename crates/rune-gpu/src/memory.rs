@@ -124,7 +124,9 @@ pub fn to_wgpu_hints(policy: &GpuMemoryPolicy) -> wgpu::MemoryHints {
 
 /// Returns `wgpu::MemoryHints` for the currently configured process-wide startup policy.
 pub fn wgpu_hints() -> wgpu::MemoryHints {
-    to_wgpu_hints(&current())
+    // Map the policy under the lock instead of cloning it out first (`to_wgpu_hints` never locks).
+    let policy = POLICY.lock().unwrap_or_else(|e| e.into_inner());
+    to_wgpu_hints(&policy)
 }
 
 #[cfg(test)]

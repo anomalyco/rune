@@ -235,9 +235,8 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
                 if let Some(fx) = fx_entrance {
                     acts.extend([Act::LandFx(0.0), Act::RunFx { target: 1.0, anim: fx }]);
                 }
-                let seconds = fx_entrance.map_or(entrance.curve.logical_duration(), |fx| {
-                    entrance.curve.logical_duration().max(fx.curve.logical_duration())
-                });
+                let base = entrance.curve.logical_duration();
+                let seconds = fx_entrance.map_or(base, |fx| base.max(fx.curve.logical_duration()));
                 acts.push(Act::Intent { bits: Intent::TRANSITION | Intent::OPACITY, seconds });
                 *state = Entering { at0: look, at1: FX_ID };
             } else {
@@ -274,9 +273,8 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
             if let Some(fx) = fx_entrance {
                 acts.extend([Act::EnsureFx(p_fx), Act::RunFx { target: 1.0, anim: fx }]);
             }
-            let seconds = fx_entrance.map_or(entrance.curve.logical_duration(), |fx| {
-                entrance.curve.logical_duration().max(fx.curve.logical_duration())
-            });
+            let base = entrance.curve.logical_duration();
+            let seconds = fx_entrance.map_or(base, |fx| base.max(fx.curve.logical_duration()));
             acts.push(Act::Intent { bits: Intent::TRANSITION | Intent::OPACITY, seconds });
         }
         Event::Land { ins } => {
@@ -369,9 +367,8 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
                 }
                 acts.push(Act::RunFx { target: 0.0, anim: fx });
             }
-            let seconds = fx_exit.map_or(exit.curve.logical_duration(), |fx| {
-                exit.curve.logical_duration().max(fx.curve.logical_duration())
-            });
+            let base = exit.curve.logical_duration();
+            let seconds = fx_exit.map_or(base, |fx| base.max(fx.curve.logical_duration()));
             acts.push(Act::Intent { bits: Intent::TRANSITION | Intent::OPACITY, seconds });
         }
         Event::Settle => match state {

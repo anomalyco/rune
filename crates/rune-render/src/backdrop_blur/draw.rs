@@ -129,7 +129,9 @@ impl Renderer {
         }
         blur.ensure_composite(device, main_format);
         for (format, _) in extra { blur.ensure_composite(device, *format); }
-        if layers.targets.iter().any(Option::is_some) { blur.ensure_composite(device, layer_fmt); }
+        // `layers` is a shared borrow for the whole pass, so one scan serves both composite sets.
+        let any_layer_target = layers.targets.iter().any(Option::is_some);
+        if any_layer_target { blur.ensure_composite(device, layer_fmt); }
         let slots = blur.ensure_capacity(device, inputs.len(), &self.backdrops);
         inputs.truncate(slots);
         if inputs.is_empty() {
@@ -223,15 +225,16 @@ impl Renderer {
             filtered.truncate(cap);
             filter_gpu.ensure_composite(device, main_format);
             for (format, _) in extra { filter_gpu.ensure_composite(device, *format); }
-            if layers.targets.iter().any(Option::is_some) { filter_gpu.ensure_composite(device, layer_fmt); }
+            if any_layer_target { filter_gpu.ensure_composite(device, layer_fmt); }
             if let Some(pyr) = &blur.pyramid {
                 filter_gpu.ensure_result(device, pyr.generation, &pyr.up[0], &blur.warmed.sampler);
             }
             filter_gpu.scratch.clear();
             filter_gpu.scratch.resize(filtered.len() * SLOT as usize, 0);
             for (slot_idx, (rec_idx, uniform)) in filtered.into_iter().enumerate() {
-                blur.records[rec_idx].filter_slot = Some(slot_idx);
-                blur.records[rec_idx].filter_preserves_alpha = uniform.preserves_alpha();
+                let rec = &mut blur.records[rec_idx];
+                rec.filter_slot = Some(slot_idx);
+                rec.filter_preserves_alpha = uniform.preserves_alpha();
                 let at = slot_idx * SLOT as usize;
                 filter_gpu.scratch[at..at + std::mem::size_of::<BackdropCompositeUniform>()]
                     .copy_from_slice(bytemuck::bytes_of(&uniform));
