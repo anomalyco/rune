@@ -4,8 +4,9 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::OnceLock;
+
+use rustc_hash::FxHashMap;
 
 use windows::Foundation::Numerics::Plane;
 use windows::System::{DispatcherQueue, DispatcherQueueController};
@@ -256,13 +257,13 @@ struct TargetState {
     /// Bounded LRU cache of lazily created Acrylic effect brushes keyed by [`AcrylicBrushKey`];
     /// closes cached brushes and latches flat-tint fallback on failure.
     acrylic_cache: AcrylicBrushCache<CompositionEffectBrush>,
-    visuals: HashMap<usize, RealSlot>,
+    visuals: FxHashMap<usize, RealSlot>,
 }
 
 impl TargetState {
     fn close(mut self) {
         // Best-effort teardown of WinRT composition objects (may already be closed on device loss).
-        for (_, slot) in self.visuals {
+        for slot in self.visuals.into_values() {
             slot.clip.close();
             if let Some(tint) = slot.tint {
                 tint.visual.Close().ok();
@@ -393,7 +394,7 @@ impl WindowsMaterialSeam for RealSeam<'_> {
             root,
             brush,
             acrylic_cache: AcrylicBrushCache::new(),
-            visuals: HashMap::new(),
+            visuals: FxHashMap::default(),
         });
         Ok(())
     }

@@ -743,3 +743,53 @@ fn streaming_reset_and_trim_unused_shrink_oversized_buffers_keeping_active_strea
     });
     LEXERS.with_borrow_mut(Lexers::rest);
 }
+
+#[cfg(feature = "syntax")]
+#[test]
+fn shared_spans_caches_rc_distinguishes_theme_and_offset_evicts_and_rests_gauge() {
+    rest_syntax_cache();
+    assert_eq!(shared_span_cache_stats(), (0, 0, 0));
+
+    let hl = Highlighter::builtin();
+    let dark = SyntaxTheme::neutral(true);
+    let light = SyntaxTheme::neutral(false);
+    let src = "fn add(a: i32, b: i32) -> i32 { a + b }\n";
+
+    // Cache hit returns the exact same Rc<[Span]> allocation.
+    let s1 = hl.shared_spans(Some("rust"), src, &dark, 0);
+    let s2 = hl.shared_spans(Some("rust"), src, &dark, 0);
+    assert!(!s1.is_empty());
+    assert!(Rc::ptr_eq(&s1, &s2), "shared_spans cache hit must return same Rc<[Span]>");
+
+    // Different theme and different byte offset produce distinct cached entries without colliding.
+    let s_light = hl.shared_spans(Some("rust"), src, &light, 0);
+    let s_off = hl.shared_spans(Some("rust"), src, &dark, 12);
+    assert!(!Rc::ptr_eq(&s1, &s_light));
+    assert!(!Rc::ptr_eq(&s1, &s_off));
+    assert_eq!(s_off[0].start, s1[0].start + 12);
+    let (entries, bytes, gauge) = shared_span_cache_stats();
+    assert_eq!(entries, 3);
+    assert_eq!(gauge, bytes);
+    assert!(SYNTAX_GAUGE.get() >= gauge as i64);
+
+    // Filling past SHARED_SPAN_CACHE_BYTES evicts older entries so retained bytes stay bounded.
+    for i in 0..40 {
+        let block: String = (0..180)
+            .map(|j| format!("let v_{i}_{j}: usize = compute_{j}(alpha_{i}, beta_{j}) + {j};\n"))
+            .collect();
+        let _ = hl.shared_spans(Some("rust"), &block, &dark, 0);
+    }
+    let (entries_after, bytes_after, gauge_after) = shared_span_cache_stats();
+    assert!(entries_after > 0 && entries_after < 43, "expected LRU eviction under budget, got {entries_after} entries");
+    assert_eq!(gauge_after, bytes_after);
+    assert!(
+        bytes_after <= SHARED_SPAN_CACHE_BYTES,
+        "shared span cache must evict under budget (got {bytes_after} B, budget {SHARED_SPAN_CACHE_BYTES} B)",
+    );
+
+    // trim_unused preserves warm entries while rest_syntax_cache drops them and releases gauge bytes.
+    trim_unused();
+    assert_eq!(shared_span_cache_stats().2, bytes_after);
+    rest_syntax_cache();
+    assert_eq!(shared_span_cache_stats(), (0, 0, 0));
+}

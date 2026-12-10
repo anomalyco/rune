@@ -43,7 +43,7 @@ fn node<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
 }
 
 fn content<S>(rt: &Runtime<S>, key: &str) -> String {
-    node(rt, key).text().unwrap().content.clone()
+    node(rt, key).text().unwrap().content.to_string()
 }
 
 /// Every node's path, layout rect and text line count.

@@ -585,7 +585,7 @@ impl RuntimeCore {
         }
         let ins = self.tree.tables.node_inset(n);
         let (mut spec, w) = (n.text().cloned()?, n.target[2] - n.target[0] - ins[0] - ins[2]);
-        spec.replace_content(n.input.as_ref()?.edit.display().0);
+        spec.replace_content(n.input.as_ref()?.edit.display().0.into());
         let input = spec.as_text_input(s, false);
         if self.text.has_measurer() {
             let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };

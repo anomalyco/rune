@@ -279,6 +279,8 @@ pub struct Atlas {
     pub pages: Vec<AtlasPage>,
     pub(crate) resets: u64,
     pub(crate) rasterized: u64,
+    missed: u64,
+    missed_this_frame: bool,
     shelf: Shelf,
     backing: AtlasBacking,
     sparse: SparsePage,
@@ -453,6 +455,16 @@ impl Atlas {
         self.rasterized
     }
 
+    /// Number of capacity-overflow glyph/icon placements (`Unplaced`) since creation.
+    #[doc(hidden)]
+    #[inline]
+    pub fn missed(&self) -> u64 { self.missed }
+
+    /// Whether any glyph/icon placement overflowed (`Unplaced`) in the current frame.
+    #[doc(hidden)]
+    #[inline]
+    pub fn missed_this_frame(&self) -> bool { self.missed_this_frame }
+
     /// Rasterized glyph entries, for tests that bound the atlas.
     #[doc(hidden)]
     pub fn glyph_entries(&self) -> usize { self.map.len() }
@@ -474,6 +486,8 @@ impl Atlas {
             pages: Vec::new(),
             resets: 0,
             rasterized: 0,
+            missed: 0,
+            missed_this_frame: false,
             shelf: Shelf::new(1),
             backing: AtlasBacking::Cpu,
             sparse: SparsePage::default(),
@@ -569,6 +583,7 @@ impl Atlas {
     }
 
     pub(crate) fn begin_frame(&mut self, pinned_mask: u32) {
+        self.missed_this_frame = false;
         // A text flight's glyphs keep their outline records until it lands.
         if self.outlines.begin_frame(pinned_mask != 0) {
             self.forget_outline_masks();
@@ -679,6 +694,8 @@ impl Atlas {
         // Every page is referenced by this frame (or pinned by a text flight). Never
         // overwrite emitted quads to satisfy a later request. Failure is not cached,
         // so the request can succeed after a subsequent frame frees capacity.
+        self.missed = self.missed.wrapping_add(1);
+        self.missed_this_frame = true;
         None
     }
 

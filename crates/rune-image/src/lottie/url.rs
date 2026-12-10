@@ -7,6 +7,7 @@
 //! On native targets, local paths and `file://` URLs additionally reject Windows UNC network
 //! shares and device paths.
 
+use std::fmt::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -378,8 +379,7 @@ impl LottieUrlPolicy {
         if let Some(p) = port
             && p != default_port
         {
-            canonical.push(':');
-            canonical.push_str(&p.to_string());
+            write!(canonical, ":{p}").ok();
         }
         if path_raw.is_empty() {
             canonical.push('/');
@@ -451,11 +451,11 @@ impl ParsedHost<'_> {
 
     fn write_authority(&self, out: &mut String) {
         match self {
-            Self::Ipv4(v4) => out.push_str(&v4.to_string()),
+            Self::Ipv4(v4) => {
+                write!(out, "{v4}").ok();
+            }
             Self::Ipv6(v6) => {
-                out.push('[');
-                out.push_str(&v6.to_string());
-                out.push(']');
+                write!(out, "[{v6}]").ok();
             }
             Self::Domain(d) => {
                 if !d.bytes().any(|b| b.is_ascii_uppercase()) {

@@ -2,18 +2,23 @@
 use crate::cold::{Cold, Empty};
 use crate::color::Color;
 use crate::el::{Align, LinkFn, LinkHoverFn, LinkSecondaryFn};
-use crate::text::{Link, Span};
+use crate::text::Link;
 use crate::tok::TextStyle;
 
 mod decorations;
 mod ranges;
+mod shared_spans;
 mod style_ref;
+mod text_str;
 
 pub use decorations::{LineFill, TextShadow, TextStroke};
 pub(crate) use decorations::{Elide, MAX_TEXT_SHADOW_BLUR, MAX_TEXT_STROKE_WIDTH};
 pub(crate) use ranges::{Extract, LinkIds, sort_dedup_a11y_replacements, wipe_links, wipe_string};
+pub use shared_spans::SharedSpans;
+pub(crate) use shared_spans::spans_already_flat;
 pub use style_ref::StyleBox;
 pub(crate) use style_ref::StyleRef;
+pub use text_str::{InlineTextStr, IntoTextStr, TextStr};
 
 /// What streaming text reveal ([`El::reveal`](crate::El::reveal)) schedules fade starts for.
 #[repr(u8)]
@@ -33,8 +38,8 @@ pub enum RevealUnit {
 /// rules, authored `source`, live text) wait behind `cold`, allocated on the first write.
 #[derive(Clone)]
 pub struct TextSpec {
-    pub content: String,
-    pub spans: Vec<Span>,
+    pub content: TextStr,
+    pub spans: SharedSpans,
     /// Interned `TextStyle` (`None` = `BODY`), read as `spec.style` via `Deref<Target = StyleBox>`.
     pub(crate) style_ref: StyleRef,
     pub(crate) cold: Cold<TextCold>,
@@ -395,10 +400,10 @@ const _: () = assert!(std::mem::size_of::<TextCold>() <= 96);
 
 impl TextSpec {
     /// A plain text showing `content`, in the body style.
-    pub(crate) fn new(content: String) -> TextSpec {
+    pub(crate) fn new(content: TextStr) -> TextSpec {
         TextSpec {
             content,
-            spans: Vec::new(),
+            spans: SharedSpans::EMPTY,
             style_ref: StyleRef::NONE,
             cold: Cold::NONE,
             shape_key: 0,
@@ -506,7 +511,7 @@ impl TextSpec {
     /// A glyph-less positioned text layer backed by `positioned` (selectable by default,
     /// leaving `content` empty so view builds copy zero bytes).
     pub(crate) fn new_positioned(positioned: crate::text::PositionedText) -> TextSpec {
-        let mut spec = TextSpec::new(String::new());
+        let mut spec = TextSpec::new(TextStr::EMPTY);
         spec.selectable = true;
         spec.flags.set(TextFlags::SELECTABLE_CURSOR, true);
         spec.cold.positioned = Some(positioned);
@@ -550,13 +555,13 @@ impl TextSpec {
     pub(crate) fn sync_input_content(&mut self, edit: &crate::edit::TextEdit) {
         if edit.is_direct_display() {
             if !self.content.is_empty() || self.content.capacity() > 0 {
-                if self.redacted { wipe_string(&mut self.content); }
-                self.content = String::new();
+                if self.redacted { self.content.wipe(); }
+                self.content = TextStr::EMPTY;
             }
             self.set_input_plain_content(true);
             self.clear_shape();
         } else {
-            self.replace_content(edit.display().0);
+            self.replace_content(edit.display().0.into());
         }
     }
 
@@ -742,8 +747,8 @@ impl TextSpec {
     pub(crate) fn retained_bytes(&self, seen: &mut crate::runtime::HashSet<usize>) -> usize {
         let rc_hdr = 2 * std::mem::size_of::<usize>();
         let mut bytes = std::mem::size_of::<Self>()
-            .saturating_add(self.content.capacity())
-            .saturating_add(vec_cap_bytes(&self.spans));
+            .saturating_add(self.content.retained_bytes(seen))
+            .saturating_add(self.spans.retained_bytes(seen));
         if let Some(tc) = self.cold.get()
             && (self.cold.strong_count() == 1 || seen.insert(std::ptr::from_ref(tc).addr()))
         {

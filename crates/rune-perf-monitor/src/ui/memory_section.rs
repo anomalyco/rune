@@ -31,7 +31,7 @@ fn metric(label: &'static str, value: String, help: Option<Cow<'static, str>>) -
 }
 
 /// No-wrap left-to-right text in `font` and `color`.
-fn ltr(content: impl Into<String>, font: TextStyle, color: Color) -> El {
+fn ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
     text(content)
         .font(font)
         .color(color)

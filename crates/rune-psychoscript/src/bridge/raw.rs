@@ -170,6 +170,9 @@ impl<'a, 'b> RawCtx<'a, 'b> {
         if let Some(n) = v.as_f64() {
             return Val::Num(n);
         }
+        if let Some(tok) = v.as_token() {
+            return Val::from_raw_token(tok);
+        }
         let kind = match self.inner.type_of(v) {
             "string" => SlotKind::Str,
             "function" => SlotKind::Function,
@@ -201,6 +204,7 @@ impl<'a, 'b> RawCtx<'a, 'b> {
             Val::Null => psychoscript::Val::null(),
             Val::Bool(b) => psychoscript::Val::bool(b),
             Val::Num(n) => psychoscript::Val::num(n),
+            Val::Token(bits) => psychoscript::Val::token(bits.raw()),
             Val::Slot(fgen, idx, _) => {
                 debug_assert_eq!(
                     fgen, self.frame_gen,
@@ -228,7 +232,8 @@ pub(crate) trait RawHost {
     fn format_val(&mut self, v: Val) -> String;
     fn parse_json(&mut self, text: &str) -> Result<Val, Val>;
     fn new_str(&mut self, s: &str) -> Val;
-    fn new_object(&mut self) -> Val;
+    fn new_object(&mut self, capacity: usize) -> Val;
+    fn new_array_with_capacity(&mut self, capacity: usize) -> Val;
     fn new_array_from(&mut self, items: &[Val]) -> Val;
     fn new_bytes(&mut self, bytes: &[u8]) -> Val;
     fn error(&mut self, msg: &str) -> Val;
@@ -326,12 +331,20 @@ impl RawHost for RawCtx<'_, '_> {
         self.intern_with_kind(v, SlotKind::Str)
     }
 
-    fn new_object(&mut self) -> Val {
-        let v = self.inner.object();
+    fn new_object(&mut self, capacity: usize) -> Val {
+        let v = self.inner.object_with_capacity(capacity);
         self.intern_with_kind(v, SlotKind::Object)
     }
 
+    fn new_array_with_capacity(&mut self, capacity: usize) -> Val {
+        let v = self.inner.array_with_capacity(capacity);
+        self.intern_with_kind(v, SlotKind::Array)
+    }
+
     fn new_array_from(&mut self, items: &[Val]) -> Val {
+        if items.is_empty() {
+            return self.new_array_with_capacity(0);
+        }
         let mut stack = [psychoscript::Val::undefined(); INLINE_VALS];
         let v = if items.len() <= stack.len() {
             for (dst, &src) in stack[..items.len()].iter_mut().zip(items) {
@@ -339,9 +352,15 @@ impl RawHost for RawCtx<'_, '_> {
             }
             self.inner.array(&stack[..items.len()])
         } else {
-            let vals: Vec<psychoscript::Val<'_>> =
-                items.iter().map(|&v| self.to_inner(v)).collect();
-            self.inner.array(&vals)
+            let arr = self.inner.array_with_capacity(items.len());
+            for &item in items {
+                let iv = self.to_inner(item);
+                match self.inner.array_push(arr, iv) {
+                    Ok(ok) => debug_assert!(ok),
+                    Err(_) => break,
+                }
+            }
+            arr
         };
         self.intern_with_kind(v, SlotKind::Array)
     }
@@ -419,6 +438,9 @@ impl RawHost for RawCtx<'_, '_> {
 
     fn array_len(&mut self, a: Val) -> Option<usize> {
         let ia = self.to_inner(a);
+        if let Some(len) = self.inner.array_len(ia) {
+            return Some(len);
+        }
         let len = self.inner.get(ia, "length").ok()?.as_f64()?;
         (len.is_finite() && len >= 0.0 && len <= u32::MAX as f64).then_some(len as usize)
     }

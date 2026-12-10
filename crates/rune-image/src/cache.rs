@@ -308,7 +308,11 @@ impl ImageCache {
         if limits.is_default() {
             return self.load_scaled(bytes, size_pt, scale);
         }
-        let bytes = bytes.into();
+        self.load_scaled_limited(bytes.into(), size_pt, scale, limits)
+    }
+
+    /// Non-generic body of [`ImageCache::load_scaled_with_limits`] for non-default `limits`.
+    fn load_scaled_limited(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32, limits: ImageLimits) -> Image {
         let max_px = scaled_pixels(size_pt, scale);
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-encoded-scaled-limited\0");
@@ -405,7 +409,12 @@ impl ImageCache {
         if limits.is_default() {
             return self.file_scaled(path, size_pt, scale);
         }
-        let path = path.as_ref().to_path_buf();
+        self.file_scaled_limited(path.as_ref(), size_pt, scale, limits)
+    }
+
+    /// Non-generic body of [`ImageCache::file_scaled_with_limits`] for non-default `limits`.
+    fn file_scaled_limited(&self, path: &std::path::Path, size_pt: f32, scale: f32, limits: ImageLimits) -> Image {
+        let path = path.to_path_buf();
         let max_px = scaled_pixels(size_pt, scale);
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-file-scaled-limited\0");

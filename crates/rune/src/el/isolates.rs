@@ -103,7 +103,7 @@ impl TextSpec {
             let at = cold.uncopied.partition_point(|r| r.0 < b + before + MARK);
             cold.uncopied.insert(at, (b + before + MARK, b + before + 2 * MARK));
         }
-        self.content = content;
+        self.content = content.into();
         self.clear_shape();
     }
 }

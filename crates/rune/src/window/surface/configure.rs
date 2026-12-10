@@ -176,6 +176,8 @@ fn lost_device(config: &wgpu::SurfaceConfiguration) -> String {
 }
 
 /// wgpu's error text on one line, with the configuration it refused.
+#[cold]
+#[inline(never)]
 fn format_error(text: &str, width: u32, height: u32, format: wgpu::TextureFormat, alpha: wgpu::CompositeAlphaMode, present: wgpu::PresentMode) -> String {
     let mut out = String::with_capacity(text.len() + 64);
     let mut first = true;

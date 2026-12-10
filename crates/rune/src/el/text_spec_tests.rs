@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use super::*;
-use crate::{InlineImage, Pixels, PillStyle, TextCase, text};
+use crate::{InlineImage, PillStyle, Pixels, Span, TextCase, text};
 
 fn spec_of(el: crate::El) -> TextSpec { el.text.as_deref().expect("a text").clone() }
 

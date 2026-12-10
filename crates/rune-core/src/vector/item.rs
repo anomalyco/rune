@@ -1,19 +1,22 @@
 //! Drawable vector leaf ([`VectorShape`]) and geometry primitives ([`VectorGeometry`]).
 
 use crate::color::Color;
-use crate::shape::{Area, Gradient as ShapeGradient, Path, Subpath};
+use crate::shape::{Area, Gradient as ShapeGradient, Path};
 
-use super::morph::{MorphPath, ellipse_path, rounded_rect_path, trim_path};
-use super::sink::VectorSink;
+use super::morph::MorphPath;
 use super::style::{VectorFill, VectorStroke, max_dur};
 use super::track::{Track, TrackActivity};
-use super::transform::{Affine2, Transform2D};
+use super::transform::Transform2D;
 
-const ALPHA_EPS: f32 = 1e-4;
+mod emit;
 
 #[inline]
 pub(super) fn clamp_alpha(a: f32) -> f32 {
-    if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 }
+    if a.is_finite() {
+        a.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// Geometry primitive owned by a [`VectorShape`].
@@ -44,9 +47,14 @@ impl VectorGeometry {
         match self {
             Self::Path(_) | Self::Area(_) => 0.0,
             Self::Morph(m) => m.duration(),
-            Self::Rect { origin, size, radii } => {
-                max_dur(max_dur(origin.duration(), size.duration()), radii.duration())
-            }
+            Self::Rect {
+                origin,
+                size,
+                radii,
+            } => max_dur(
+                max_dur(origin.duration(), size.duration()),
+                radii.duration(),
+            ),
             Self::Ellipse { center, radius } => max_dur(center.duration(), radius.duration()),
         }
     }
@@ -55,9 +63,11 @@ impl VectorGeometry {
         match self {
             Self::Path(_) | Self::Area(_) => true,
             Self::Morph(m) => m.is_constant(),
-            Self::Rect { origin, size, radii } => {
-                origin.is_constant() && size.is_constant() && radii.is_constant()
-            }
+            Self::Rect {
+                origin,
+                size,
+                radii,
+            } => origin.is_constant() && size.is_constant() && radii.is_constant(),
             Self::Ellipse { center, radius } => center.is_constant() && radius.is_constant(),
         }
     }
@@ -66,7 +76,11 @@ impl VectorGeometry {
         match self {
             Self::Path(_) | Self::Area(_) => TrackActivity::Static,
             Self::Morph(m) => m.activity_at(t, forward),
-            Self::Rect { origin, size, radii } => origin
+            Self::Rect {
+                origin,
+                size,
+                radii,
+            } => origin
                 .activity_at(t, forward)
                 .merge(size.activity_at(t, forward), forward)
                 .merge(radii.activity_at(t, forward), forward),
@@ -160,10 +174,7 @@ impl VectorShape {
     }
 
     /// Creates an ellipse with static or animated `center` and `radius = [rx, ry]`.
-    pub fn ellipse(
-        center: impl Into<Track<[f32; 2]>>,
-        radius: impl Into<Track<[f32; 2]>>,
-    ) -> Self {
+    pub fn ellipse(center: impl Into<Track<[f32; 2]>>, radius: impl Into<Track<[f32; 2]>>) -> Self {
         Self::from_geometry(VectorGeometry::Ellipse {
             center: center.into(),
             radius: radius.into(),
@@ -237,15 +248,13 @@ impl VectorShape {
         if !self.visible {
             return 0.0;
         }
-        let mut d = max_dur(self.geometry.duration(), self.transform.duration());
-        d = max_dur(d, self.opacity.duration());
-        if let Some(fill) = &self.fill {
-            d = max_dur(d, fill.duration());
-        }
-        if let Some(stroke) = &self.stroke {
-            d = max_dur(d, stroke.duration());
-        }
-        d
+        // `max_dur` clamps to finite non-negative, so an absent fill or stroke's `0.0` is a no-op.
+        let (transform, opacity) = (self.transform.duration(), self.opacity.duration());
+        let fill = self.fill.as_ref().map_or(0.0, VectorFill::duration);
+        let stroke = self.stroke.as_ref().map_or(0.0, VectorStroke::duration);
+        [transform, opacity, fill, stroke]
+            .into_iter()
+            .fold(self.geometry.duration(), max_dur)
     }
 
     pub(super) fn is_constant(&self) -> bool {
@@ -275,175 +284,5 @@ impl VectorShape {
             act = act.merge(stroke.activity_at(t, forward), forward);
         }
         act
-    }
-
-    pub(super) fn evaluate(
-        &self,
-        t: f64,
-        parent_xform: Affine2,
-        parent_opacity: f32,
-        sink: &mut impl VectorSink,
-    ) {
-        if !self.visible || (self.fill.is_none() && self.stroke.is_none()) {
-            return;
-        }
-        let node_opacity = parent_opacity * clamp_alpha(self.opacity.sample(t));
-        if node_opacity <= ALPHA_EPS {
-            return;
-        }
-        let world = parent_xform.concat(self.transform.sample(t).to_affine());
-        if !world.is_finite() {
-            return;
-        }
-
-        let sampled_morph = match &self.geometry {
-            VectorGeometry::Morph(m) => Some(m.sample(t)),
-            _ => None,
-        };
-        let sampled_rect = match &self.geometry {
-            VectorGeometry::Rect { origin, size, radii } => {
-                let o = origin.sample(t);
-                let s = size.sample(t);
-                Some(([o[0], o[1], s[0], s[1]], radii.sample(t)))
-            }
-            _ => None,
-        };
-        let sampled_ellipse = match &self.geometry {
-            VectorGeometry::Ellipse { center, radius } => {
-                Some(ellipse_path(center.sample(t), radius.sample(t)))
-            }
-            _ => None,
-        };
-
-        if self.stroke_first {
-            self.emit_stroke(t, world, node_opacity, sampled_morph.as_ref(), sampled_rect, sampled_ellipse.as_ref(), sink);
-            self.emit_fill(t, world, node_opacity, sampled_morph.as_ref(), sampled_rect, sampled_ellipse.as_ref(), sink);
-        } else {
-            self.emit_fill(t, world, node_opacity, sampled_morph.as_ref(), sampled_rect, sampled_ellipse.as_ref(), sink);
-            self.emit_stroke(t, world, node_opacity, sampled_morph.as_ref(), sampled_rect, sampled_ellipse.as_ref(), sink);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_fill(
-        &self,
-        t: f64,
-        world: Affine2,
-        node_opacity: f32,
-        sampled_morph: Option<&Path>,
-        sampled_rect: Option<([f32; 4], [f32; 4])>,
-        sampled_ellipse: Option<&Path>,
-        sink: &mut impl VectorSink,
-    ) {
-        let Some(fill) = &self.fill else { return };
-        let opacity = node_opacity * clamp_alpha(fill.opacity.sample(t));
-        if opacity <= ALPHA_EPS {
-            return;
-        }
-        let paint = fill.paint.sample(t);
-        match &self.geometry {
-            VectorGeometry::Path(path) => {
-                sink.fill_path(path, fill.rule, fill.anti_alias, paint, world, opacity);
-            }
-            VectorGeometry::Area(area) => {
-                sink.fill_area(area, fill.anti_alias, paint, world, opacity);
-            }
-            VectorGeometry::Morph(_) => {
-                if let Some(path) = sampled_morph {
-                    sink.fill_path(path, fill.rule, fill.anti_alias, paint, world, opacity);
-                }
-            }
-            VectorGeometry::Rect { .. } => {
-                if let Some((rect, radii)) = sampled_rect {
-                    sink.fill_rect(rect, radii, fill.anti_alias, paint, world, opacity);
-                }
-            }
-            VectorGeometry::Ellipse { .. } => {
-                if let Some(path) = sampled_ellipse {
-                    sink.fill_path(path, fill.rule, fill.anti_alias, paint, world, opacity);
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_stroke(
-        &self,
-        t: f64,
-        world: Affine2,
-        node_opacity: f32,
-        sampled_morph: Option<&Path>,
-        sampled_rect: Option<([f32; 4], [f32; 4])>,
-        sampled_ellipse: Option<&Path>,
-        sink: &mut impl VectorSink,
-    ) {
-        let Some(stroke) = &self.stroke else { return };
-        let opacity = node_opacity * clamp_alpha(stroke.opacity.sample(t));
-        if opacity <= ALPHA_EPS {
-            return;
-        }
-        let width = stroke.width.sample(t);
-        if !width.is_finite() || width <= 0.0 {
-            return;
-        }
-        let color = stroke.color.sample(t);
-        let ts = stroke.trim_start.sample(t);
-        let te = stroke.trim_end.sample(t);
-        let to = stroke.trim_offset.sample(t);
-        let full = VectorStroke::is_full_trim(ts, te);
-
-        let area_path;
-        let rect_path;
-        let base_path: &Path = match &self.geometry {
-            VectorGeometry::Path(path) => path,
-            VectorGeometry::Area(area) => {
-                area_path = Path {
-                    subpaths: area
-                        .contours()
-                        .iter()
-                        .map(|c| Subpath { points: c.clone(), closed: true })
-                        .collect(),
-                };
-                &area_path
-            }
-            VectorGeometry::Morph(_) => {
-                let Some(path) = sampled_morph else { return };
-                path
-            }
-            VectorGeometry::Rect { .. } => {
-                let Some((rect, radii)) = sampled_rect else { return };
-                rect_path = rounded_rect_path(rect, radii);
-                &rect_path
-            }
-            VectorGeometry::Ellipse { .. } => {
-                let Some(path) = sampled_ellipse else { return };
-                path
-            }
-        };
-
-        let trimmed;
-        let final_path: &Path = if full {
-            base_path
-        } else {
-            trimmed = trim_path(base_path, ts, te, to);
-            if trimmed.subpaths.is_empty() {
-                return;
-            }
-            &trimmed
-        };
-        if stroke.is_styled() {
-            let style = stroke.resolved_style(t);
-            sink.stroke_path_styled(
-                final_path,
-                width,
-                &style,
-                color,
-                stroke.scale_width,
-                world,
-                opacity,
-            );
-        } else {
-            sink.stroke_path(final_path, width, stroke.cap, color, stroke.scale_width, world, opacity);
-        }
     }
 }

@@ -150,6 +150,9 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) image_resume_pending: bool,
     /// Monotonic counter bumped whenever `loop_step` patches `RuntimeCore::instances` in place.
     pub(in crate::runtime) loop_steps: u64,
+    /// Whether the prior non-snapshot paint frame dropped glyphs from atlas overflow, bounding
+    /// automatic recovery wakes to one retry so permanently overflowing frames cannot spin idly.
+    pub(in crate::runtime) prev_frame_missed_glyphs: bool,
     pub(in crate::runtime) idle_stamp: Option<crate::runtime::frame::idle_paint::IdlePaintStamp>,
     /// Per-runtime stream generation and certified unchanged prefix proof for `Uploads`.
     pub(in crate::runtime) upload_prefix: UploadPrefixTracker,

@@ -41,12 +41,12 @@ pub(crate) struct Faces {
 impl Faces {
     pub(crate) fn heap_bytes(&self) -> usize {
         let table = self.map.capacity() * (std::mem::size_of::<((u64, u32), CachedSiblings)>() + 1);
-        let mut seen: Vec<usize> = Vec::new();
+        // Faces of one family share one `Rc` slice: count each once by address (an O(1) set
+        // probe per face, not a linear scan of the families seen so far).
+        let mut seen: rune_core::HashSet<usize> = rune_core::HashSet::default();
         let mut slices = 0usize;
         for (sibs, _) in self.map.values().filter_map(|v| v.as_ref()) {
-            let ptr = Rc::as_ptr(sibs) as *const Sibling as usize;
-            if !seen.contains(&ptr) {
-                seen.push(ptr);
+            if seen.insert(Rc::as_ptr(sibs).cast::<Sibling>().addr()) {
                 slices += std::mem::size_of_val(sibs.as_ref());
             }
         }

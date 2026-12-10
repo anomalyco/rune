@@ -309,7 +309,7 @@ fn tabbed(
 ) -> El {
     let (shown, spans, highlights, uncopied) = prepare_code_spans(code, spans, highlights, style);
     uncopied.into_iter().fold(
-        rich(shown.into_owned(), spans.into_vec()).text_highlights(highlights),
+        rich(shown, spans.into_vec()).text_highlights(highlights),
         |el, (start, end)| el.uncopied(start..end),
     )
 }
@@ -336,12 +336,25 @@ impl Renderer<'_> {
             None if plain => (s.code_block_fill, s.code_block_border, s.plain_code_text.or(s.code_text).unwrap_or(s.text)),
             None => (s.code_block_fill, s.code_block_border, s.code_text.unwrap_or(s.text)),
         };
-        let spans = if shell.is_some() {
-            rune::text::CertifiedSpans::new()
+        let needs_tab_pad = code.contains('\t') && !matches!(s.code_block.family, Family::Mono | Family::SystemMono);
+        let body = if shell.is_none() && !needs_tab_pad && let Some(shared) = self.shared_syntax_spans(code, source) {
+            match shared {
+                rune::SharedSpans::Empty => rich(code, Vec::new()),
+                rune::SharedSpans::Shared(rc) => El::rich_shared(code, rc),
+                other => rich(code, other.into_vec()),
+            }
+            .text_highlights(highlights)
         } else {
-            self.certified_syntax_spans(code, source)
-        };
-        let body = tabbed(code, spans, highlights, s.code_block).font(s.code_block).color(ink).by_line();
+            let spans = if shell.is_some() {
+                rune::text::CertifiedSpans::new()
+            } else {
+                self.certified_syntax_spans(code, source)
+            };
+            tabbed(code, spans, highlights, s.code_block)
+        }
+        .font(s.code_block)
+        .color(ink)
+        .by_line();
         // Under `scroll_wide`, unwrapped code sits inside `scroll_x()` with unconstrained width
         // (`max_width = None`), so `wrap_anywhere().wrap_greedy()` has zero effect while unwrapped
         // and keeps `shape_key`/`style_key` identical across wrap toggles so already-shaped lines
@@ -377,6 +390,31 @@ impl Renderer<'_> {
             return frame.child(viewport.child(inner));
         }
         frame.px(s.code_block_pad[0]).py(s.code_block_pad[1]).child(self.select(body.w_full()))
+    }
+
+    /// Cached shared spans for settled code fences (returns `None` while an open streaming fence
+    /// is still growing so streaming fences keep reusing the incremental lexer frontier).
+    fn shared_syntax_spans(&self, code: &str, source: Option<&Source>) -> Option<rune::SharedSpans> {
+        let src = source.filter(|_| self.s.highlight)?;
+        if self.streaming && src.open {
+            return None;
+        }
+        let lang = src.lang.as_deref();
+        #[cfg(feature = "syntax")]
+        if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
+            return Some(rune::SharedSpans::EMPTY);
+        }
+        #[cfg(not(feature = "syntax"))]
+        if self.highlighter.is_builtin() {
+            return Some(rune::SharedSpans::EMPTY);
+        }
+        let prefix = code.get(..src.coloured)?;
+        if prefix.is_empty() {
+            return Some(rune::SharedSpans::EMPTY);
+        }
+        Some(rune::SharedSpans::from_shared(
+            self.highlighter.shared_spans(lang, prefix, &self.s.syntax, 0),
+        ))
     }
 
     /// Syntax [`CertifiedSpans`](rune::text::CertifiedSpans) for `code`, classifying actual

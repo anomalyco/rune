@@ -21,7 +21,11 @@ fn shown(s: &DiffState) -> Vec<String> {
             Row::EditTail { new, .. } => format!("-|{new}"),
             Row::Line { .. } | Row::Pair { .. } => {
                 let (o, n) = (s.row_line(r, Side::Old), s.row_line(r, Side::New));
-                format!("{}|{}", o.map_or("-".into(), |v| v.to_string()), n.map_or("-".into(), |v| v.to_string()))
+                format!(
+                    "{}|{}",
+                    o.map_or_else(|| "-".into(), |v| v.to_string()),
+                    n.map_or_else(|| "-".into(), |v| v.to_string())
+                )
             }
         })
         .collect()

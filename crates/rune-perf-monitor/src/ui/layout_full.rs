@@ -70,14 +70,25 @@ pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let card_w = (ctx.viewport[0] - 16.0).max(240.0);
     let card_h = bottom_full_height(ctx.avail_height);
     let inner_h = card_h - 20.0;
-    let alloc_h = 14.0f32;
-    // Fixed siblings + gaps + tray pads with inline alloc label: 61 + alloc_h = 75 (unstacked), + 23 = 98 (stacked).
-    let unstacked_plot_h = (inner_h - 75.0).max(34.0);
-    let stacked_plot_h = (inner_h - 98.0).max(34.0);
     let spark_h = (inner_h - 89.0).max(40.0);
     let full_reserve = BOTTOM_CTL_RIGHT + BOTTOM_CTL_PAIR_W - 14.0;
     let show_mem = card_w >= 720.0;
     let show_stages = card_w >= 540.0;
+    let frame = |frame_w: f32, stacked: bool, dock: Option<El>| {
+        // Fixed siblings + gaps + tray pads with inline alloc label (14 pt): 75 unstacked, 98 stacked.
+        let plot_h = (inner_h - if stacked { 98.0 } else { 75.0 }).max(34.0);
+        let section = render_frame_section(ctx, "bf", frame_w - 32.0, plot_h, 14.0, stacked, dock);
+        col()
+            .key("bf-c1")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h_full()
+            .child(section)
+    };
+    let fixed = |key: &'static str, w: f32, section: El| {
+        col().key(key).w(w).shrink_by(0.0).h_full().child(section)
+    };
 
     let mut deck = row()
         .key("perf-bottom-full")
@@ -98,47 +109,18 @@ pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             .floor()
             .clamp(54.0, 86.0);
         let stacked = ctx.export_enabled && frame_w < 268.0;
-        let tight_act = mem_w < 280.0;
-        let dock_link = slot_action_link("bf", ctx, PerfLayout::RightFull, tight_act, full_reserve);
-
+        let tight = mem_w < 280.0;
+        let dock_link = slot_action_link("bf", ctx, PerfLayout::RightFull, tight, full_reserve);
+        let frame = frame(frame_w, stacked, None);
+        let caches = stage_w >= 245.0 && inner_h >= 170.0 && ctx.attribution.spans.is_empty();
+        let stages = render_stage_section(ctx, "bf", ring_size, caches, 0.0, stage_w, 3);
+        let memory = render_memory_section(ctx, "bf", mem_w - 10.0, spark_h, Some(dock_link), 3);
         deck = deck
-            .child(
-                col()
-                    .key("bf-c1")
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .h_full()
-                    .child(render_frame_section(
-                        ctx,
-                        "bf",
-                        frame_w - 32.0,
-                        if stacked {
-                            stacked_plot_h
-                        } else {
-                            unstacked_plot_h
-                        },
-                        alloc_h,
-                        stacked,
-                        None,
-                    )),
-            )
+            .child(frame)
             .child(v_rule("bf-div-1", theme))
-            .child(col().key("bf-c2").w(stage_w).shrink_by(0.0).h_full().child(
-                render_stage_section(
-                    ctx,
-                    "bf",
-                    ring_size,
-                    stage_w >= 245.0 && inner_h >= 170.0 && ctx.attribution.spans.is_empty(),
-                    0.0,
-                    stage_w,
-                    3,
-                ),
-            ))
+            .child(fixed("bf-c2", stage_w, stages))
             .child(v_rule("bf-div-2", theme))
-            .child(col().key("bf-c3").w(mem_w).shrink_by(0.0).h_full().child(
-                render_memory_section(ctx, "bf", mem_w - 10.0, spark_h, Some(dock_link), 3),
-            ));
+            .child(fixed("bf-c3", mem_w, memory));
     } else if show_stages {
         let avail = (card_w - 57.0).max(200.0);
         let stage_w = (avail * 0.40).floor().clamp(200.0, 270.0);
@@ -149,58 +131,18 @@ pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             .clamp(54.0, 74.0);
         let stacked = frame_w < if ctx.export_enabled { 364.0 } else { 340.0 };
         let dock_link = slot_action_link("bf", ctx, PerfLayout::RightFull, true, 0.0);
-
+        let frame = frame(frame_w, stacked, Some(dock_link));
+        let stages =
+            render_stage_section(ctx, "bf", ring_size, false, full_reserve + 2.0, stage_w, 2);
         deck = deck
-            .child(
-                col()
-                    .key("bf-c1")
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .h_full()
-                    .child(render_frame_section(
-                        ctx,
-                        "bf",
-                        frame_w - 32.0,
-                        if stacked {
-                            stacked_plot_h
-                        } else {
-                            unstacked_plot_h
-                        },
-                        alloc_h,
-                        stacked,
-                        Some(dock_link),
-                    )),
-            )
+            .child(frame)
             .child(v_rule("bf-div-1", theme))
-            .child(col().key("bf-c2").w(stage_w).shrink_by(0.0).h_full().child(
-                render_stage_section(ctx, "bf", ring_size, false, full_reserve + 2.0, stage_w, 2),
-            ));
+            .child(fixed("bf-c2", stage_w, stages));
     } else {
         let frame_w = (card_w - 28.0).max(160.0);
         let stacked = frame_w < if ctx.export_enabled { 444.0 } else { 420.0 };
         let dock_link = slot_action_link("bf", ctx, PerfLayout::RightFull, true, full_reserve);
-        deck = deck.child(
-            col()
-                .key("bf-c1")
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .h_full()
-                .child(render_frame_section(
-                    ctx,
-                    "bf",
-                    frame_w - 32.0,
-                    if stacked {
-                        stacked_plot_h
-                    } else {
-                        unstacked_plot_h
-                    },
-                    alloc_h,
-                    stacked,
-                    Some(dock_link),
-                )),
-        );
+        deck = deck.child(frame(frame_w, stacked, Some(dock_link)));
     }
 
     let pinned = pinned_card_controls(
@@ -211,18 +153,21 @@ pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         BOTTOM_CTL_SIZE,
         BOTTOM_CTL_ICON,
     );
+    let card = el().key("perf-bottom-card").w_full().h(card_h);
+    full_card(ctx, card, deck, pinned)
+}
 
-    el().key("perf-bottom-card")
-        .role("region")
+/// Wraps `body` and its `pinned` dock controls in the bordered region card shared by both
+/// expanded layouts; `card` carries the card's key and size.
+fn full_card<S: 'static>(ctx: &PanelViewCtx<'_, S>, card: El, body: El, pinned: El) -> El {
+    card.role("region")
         .label(ctx.title)
-        .w_full()
-        .h(card_h)
-        .fill(theme.bg_base)
-        .border(0.5, theme.border_base)
+        .fill(ctx.theme.bg_base)
+        .border(0.5, ctx.theme.border_base)
         .radius(CARD_CORNER_RADIUS)
         .clip_rounded(CARD_CORNER_RADIUS)
         .shrink_by(0.0)
-        .child(deck)
+        .child(body)
         .child(pinned)
 }
 
@@ -245,9 +190,6 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     } else {
         inner_h
     };
-    let alloc_h = 15.0f32;
-    // Fixed siblings + gaps + tray pads (stacked, inline alloc label): 61 + 15 + 23 = 99.
-    let plot_h = (frame_h - 99.0).max(34.0);
     let ring_size: f32 = if inner_w >= 300.0 {
         84.0
     } else if inner_w >= 230.0 {
@@ -269,26 +211,26 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let mem_avail_h = (inner_h - frame_h - stages_h - 49.0).max(120.0);
     let spark_h = (mem_avail_h - 89.0).max(40.0);
 
-    let dock_link = slot_action_link("rf", ctx, PerfLayout::BottomFull, true, full_reserve);
-    let mut s1 = col()
-        .key("rf-s1")
-        .w_full()
-        .shrink_by(0.0)
-        .child(render_frame_section(
-            ctx,
-            "rf",
-            inner_w - 26.0,
-            plot_h,
-            alloc_h,
-            true,
-            Some(dock_link),
-        ));
-    s1 = if has_lower {
-        s1.h(frame_h)
-    } else {
-        s1.grow(1.0).min_h(0.0)
+    // Fixed-height (`Some`) or growing (`None`) stacked section.
+    let section = |key: &'static str, h: Option<f32>, body: El| {
+        let s = col().key(key).w_full().shrink_by(0.0).child(body);
+        match h {
+            Some(h) => s.h(h),
+            None => s.grow(1.0).min_h(0.0),
+        }
     };
-
+    // Fixed siblings + gaps + tray pads (stacked, inline alloc label): 61 + 15 + 23 = 99.
+    let plot_h = (frame_h - 99.0).max(34.0);
+    let dock_link = slot_action_link("rf", ctx, PerfLayout::BottomFull, true, full_reserve);
+    let frame = render_frame_section(
+        ctx,
+        "rf",
+        inner_w - 26.0,
+        plot_h,
+        15.0,
+        true,
+        Some(dock_link),
+    );
     let mut stack = col()
         .key("perf-right-full")
         .w_full()
@@ -296,45 +238,22 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         .px(14.0)
         .py(RIGHT_CTL_TOP)
         .gap(12.0)
-        .child(s1);
+        .child(section("rf-s1", has_lower.then_some(frame_h), frame));
 
     if show_stages {
-        let mut s2 = col()
-            .key("rf-s2")
-            .w_full()
-            .shrink_by(0.0)
-            .child(render_stage_section(
-                ctx,
-                "rf",
-                ring_size,
-                inner_w >= 230.0,
-                0.0,
-                inner_w,
-                4,
-            ));
-        s2 = if show_mem {
-            s2.h(stages_h)
-        } else {
-            s2.grow(1.0).min_h(0.0)
-        };
-        stack = stack.child(h_rule("rf-div-1", theme)).child(s2);
+        let stages = render_stage_section(ctx, "rf", ring_size, inner_w >= 230.0, 0.0, inner_w, 4);
+        let stages = section("rf-s2", show_mem.then_some(stages_h), stages);
+        stack = stack.child(h_rule("rf-div-1", theme)).child(stages);
     }
     if show_mem {
-        stack = stack.child(h_rule("rf-div-2", theme)).child(
-            col()
-                .key("rf-s3")
-                .w_full()
-                .grow(1.0)
-                .min_h(120.0)
-                .child(render_memory_section(
-                    ctx,
-                    "rf",
-                    inner_w - 8.0,
-                    spark_h,
-                    None,
-                    4,
-                )),
-        );
+        let memory = render_memory_section(ctx, "rf", inner_w - 8.0, spark_h, None, 4);
+        let memory = col()
+            .key("rf-s3")
+            .w_full()
+            .grow(1.0)
+            .min_h(120.0)
+            .child(memory);
+        stack = stack.child(h_rule("rf-div-2", theme)).child(memory);
     }
 
     let pinned = pinned_card_controls(
@@ -345,17 +264,6 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         RIGHT_CTL_SIZE,
         RIGHT_CTL_ICON,
     );
-
-    el().key("perf-right-card")
-        .role("region")
-        .label(ctx.title)
-        .w(card_w)
-        .h_full()
-        .fill(theme.bg_base)
-        .border(0.5, theme.border_base)
-        .radius(CARD_CORNER_RADIUS)
-        .clip_rounded(CARD_CORNER_RADIUS)
-        .shrink_by(0.0)
-        .child(stack)
-        .child(pinned)
+    let card = el().key("perf-right-card").w(card_w).h_full();
+    full_card(ctx, card, stack, pinned)
 }

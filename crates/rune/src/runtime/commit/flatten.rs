@@ -207,7 +207,7 @@ fn prepare_text(
     {
         let cur = live.get();
         if t.source_text() != &*cur {
-            t.replace_content(cur.to_string());
+            t.replace_content(crate::el::TextStr::from(&*cur));
             t.remap_inline_boxes_for_live();
         }
     }

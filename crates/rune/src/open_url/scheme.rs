@@ -235,6 +235,8 @@ pub(crate) fn register(scheme: String, reply: Reply) {
 /// Points `scheme` at this executable for the user, as an installer would.
 #[cfg(target_os = "windows")]
 fn write_registry(scheme: &str) -> Result<(), UrlSchemeError> {
+    #[cold]
+    #[inline(never)]
     fn failed(what: &str, e: impl std::fmt::Display) -> UrlSchemeError { UrlSchemeError::Failed(format!("{what}: {e}")) }
     let exe = std::env::current_exe().map_err(|e| UrlSchemeError::Failed(format!("current exe: {e}")))?;
     let exe = exe.to_string_lossy();

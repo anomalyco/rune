@@ -6,7 +6,9 @@
 //! not a loop. Without a phase, an element that changes on most frames and keeps turning back
 //! loops, unless its turns follow inputs: a list a person keeps toggling turns too.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Finding, Recording, Snap, Track, rule, short};
 
@@ -33,7 +35,7 @@ pub(crate) fn loops(rec: &Recording) -> HashSet<usize> {
     let answering = |k: usize| rec.inputs.iter().any(|i| i.0 <= k && k <= i.0 + answer);
     let changed = |a: &Snap, b: &Snap| (0..4).any(|i| (a.rect[i] - b.rect[i]).abs() > 0.01) || (a.op - b.op).abs() > 0.002;
     let mut busy = vec![0usize; tr.len()];
-    let mut group_busy: HashMap<usize, HashSet<usize>> = HashMap::new();
+    let mut group_busy: FxHashMap<usize, FxHashSet<usize>> = FxHashMap::default();
     for (i, t) in tr.iter().enumerate() {
         for w in t.frames.windows(2) {
             if w[1].0 == w[0].0 + 1 && changed(&w[0].1, &w[1].1) {

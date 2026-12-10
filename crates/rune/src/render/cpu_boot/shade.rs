@@ -279,7 +279,9 @@ fn deco_line_cov(local: [f32; 2], size: [f32; 2], thickness: f32, uv: [f32; 4]) 
         }
     }
     for _ in 0..2 {
-        let (f, fp) = (amp * (k * t).sin() - y, amp * k * (k * t).cos());
+        // One `sin_cos` per Newton step instead of separate `sin` and `cos` of the same angle.
+        let (s, c) = (k * t).sin_cos();
+        let (f, fp) = (amp * s - y, amp * k * c);
         t = (t - ((t - u) + f * fp) / (1.0 + fp * fp)).clamp(-quarter_p, quarter_p);
     }
     let dy = amp * (k * t).sin() - y;

@@ -56,10 +56,14 @@ mod shader;
 mod sticky;
 mod text;
 
-pub fn text(content: impl Into<String>) -> El {
+#[inline]
+pub fn text(content: impl IntoTextStr) -> El {
+    text_inner(content.into_text_str())
+}
+pub(crate) fn text_inner(content: TextStr) -> El {
     let mut e = base(FlexDirection::Row);
     e.role = RoleTag::TEXT;
-    e.text = Some(crate::cold::SharedBox::new(TextSpec::new(content.into())));
+    e.text = Some(crate::cold::SharedBox::new(TextSpec::new(content)));
     e
 }
 mod text_spec;
@@ -106,7 +110,7 @@ pub(crate) use handlers::android_tilt_orientation_to_tilt;
 pub use help::{HelpKey, TextHelp};
 pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
 pub use input::{Autofill, InputMode, InputSpec, TextGeometryLine, auto_grow, edit_access, text_input};
-pub use text::{InputPress, edit_access_opt, secret_edit_access, secret_edit_access_opt, secret_input};
+pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_static};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
 pub use layout::{AlignContent, GridAutoFlow, GridTrack, JustifyItems, JustifySelf};
@@ -124,8 +128,8 @@ pub(crate) use selection_scope::{apply_selection_off, freeze_selected, selection
 pub use selection_style::{CaretStyle, SelectionStyle};
 pub use shader::{ElementShader, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderSpec, ShaderUniforms};
 pub(crate) use sticky::{Sticky, StickyEdge};
-pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, step_text_dir, wipe_links, wipe_string};
-pub use text_spec::{LineFill, RevealUnit, TextShadow, TextSpec, TextStroke};
+pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
+pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SharedSpans, TextShadow, TextSpec, TextStr, TextStroke};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use tx::PreparedRequest;
 pub(crate) use tx::{Commit, FocusAsk, GpuResourcesRead, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
@@ -542,18 +546,15 @@ pub fn rule(width: f32, c: Color) -> El {
 
 /// Text with styled byte ranges; wraps at its width.
 #[inline]
-pub fn rich(content: impl Into<String>, spans: Vec<Span>) -> El {
-    rich_inner(content.into(), spans)
+pub fn rich(content: impl IntoTextStr, spans: Vec<Span>) -> El {
+    rich_inner(content.into_text_str(), spans)
 }
 
-fn rich_inner(content: String, spans: Vec<Span>) -> El {
-    let mut e = text(content);
+fn rich_inner(content: TextStr, spans: Vec<Span>) -> El {
+    let mut e = text_inner(content);
     if let Some(t) = &mut e.text {
-        t.spans = if spans.len() <= 1 || spans.windows(2).all(|w| w[0].start < w[0].end && w[0].end <= w[1].start) {
-            spans
-        } else {
-            crate::text::flatten_spans(&spans)
-        };
+        let flat = if spans_already_flat(&spans) { spans } else { crate::text::flatten_spans(&spans) };
+        t.spans = SharedSpans::from_vec(flat);
         t.wrap = true;
     }
     e

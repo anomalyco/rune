@@ -383,13 +383,12 @@ enum ChildrenArg {
 fn classify_arg(ctx: &HostCtx<'_>, v: Val) -> ArgKind {
     if v.is_nullish() {
         ArgKind::Nullish
+    } else if let Some(h) = unwrap_handle(v) {
+        ArgKind::El(h)
     } else if ctx.is_array(v) {
         ArgKind::Array(v)
     } else if is_props_obj(ctx, v) {
-        match unwrap_handle(ctx, v) {
-            Some(h) => ArgKind::El(h),
-            None => ArgKind::Props(v),
-        }
+        ArgKind::Props(v)
     } else {
         ArgKind::Other
     }
@@ -488,7 +487,7 @@ pub(crate) fn ui_host(
     })();
 
     let handle = built.map_err(|msg| ctx.error(&msg))?;
-    Ok(wrap_handle(ctx, handle))
+    Ok(wrap_handle(handle))
 }
 
 #[inline]
@@ -666,7 +665,7 @@ fn data_from_val_checked(
         });
         return Data::Map(fields);
     }
-    // Functions inside arrays and `SlotKind::Other` (symbols, bigints, etc.) are not cached.
+    // Functions inside arrays, `Val::Token` handles, and `SlotKind::Other` (symbols, bigints, etc.) are not cached.
     *cacheable = false;
     Data::Nil
 }

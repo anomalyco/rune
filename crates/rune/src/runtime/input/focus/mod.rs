@@ -243,10 +243,11 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
             if spec.is_input_plain_content() {
                 // Copy instead of moving so `input.edit`'s old buffer is wiped by `TextEdit::drop`
                 // below while keeping the shaped layout valid; `redacted = true` wipes this copy on drop.
-                spec.content.clone_from(&input.edit.text);
+                spec.content = crate::el::TextStr::owned_from_str(&input.edit.text);
                 spec.set_input_plain_content(false);
             }
             spec.redacted = true;
+            spec.content.materialize_owned();
             spec.clear_shape();
         }
         // Drop the previous copy whole so `TextEdit::drop` wipes its buffer instead of freeing
@@ -263,11 +264,12 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
             if let Some(spec) = text_spec.filter(|t| t.is_input_plain_content()) {
                 // Preserve the pre-sync bytes in `spec.content` so `text_layout` and `shape_key`
                 // remain aligned if the app mutated `edit.text` between commit and focus sync;
-                // keep `text`'s buffer for in-place reuse when `edit.text` fits in its capacity.
+                // copy out of `text` (inline for short strings) when `edit.text` fits in `text`'s
+                // capacity so `text` keeps its buffer for `clone_from` below, otherwise move `text`.
                 spec.content = if edit.text.len() <= text.capacity() {
-                    text.clone()
+                    crate::el::TextStr::from(text.as_str())
                 } else {
-                    std::mem::take(&mut text)
+                    crate::el::TextStr::from(std::mem::take(&mut text))
                 };
                 spec.set_input_plain_content(false);
             }
@@ -275,7 +277,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
         } else if !input.edit.is_direct_display()
             && let Some(spec) = text_spec.filter(|t| t.is_input_plain_content())
         {
-            spec.content.clone_from(&text);
+            spec.content = crate::el::TextStr::from(text.as_str());
             spec.set_input_plain_content(false);
         }
         input.edit.text = text;

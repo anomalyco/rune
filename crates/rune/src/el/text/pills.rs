@@ -425,7 +425,7 @@ impl El {
                 line_fills.push(LineFill { start: ds, end: de, ..fill });
             }
         }
-        t.spans = flat;
+        t.spans = SharedSpans::from_vec(flat);
         t.cold.strikes = strikes;
         t.cold.double_strikes = double_strikes;
         t.cold.double_underlines = double_underlines;

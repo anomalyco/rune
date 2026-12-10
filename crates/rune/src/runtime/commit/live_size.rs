@@ -147,7 +147,7 @@ impl RuntimeCore {
                 && let Some((cur, _)) = live.read_mode(&mut n.cold.rare_mut().live_text_seen)
                 && tn.spec.source_text() != &*cur
             {
-                tn.spec.replace_content(cur.to_string());
+                tn.spec.replace_content(crate::el::TextStr::from(&*cur));
                 tn.spec.remap_inline_boxes_for_live();
                 tn.spec.apply_case();
                 let cold = &mut *n.cold;

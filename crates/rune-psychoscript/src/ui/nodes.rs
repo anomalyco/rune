@@ -412,7 +412,7 @@ fn build(
     }) else {
         return Err("ui nodes can only be built while rendering".into());
     };
-    Ok(wrap_handle(ctx, handle?))
+    Ok(wrap_handle(handle?))
 }
 
 /// Decodes an optional props object onto `el` and returns its pinned `onPress` callback if set.
@@ -547,7 +547,7 @@ pub(crate) fn take_node_or_fragment_opt(
     if out.is_nullish() {
         return Ok(None);
     }
-    if let Some(handle) = unwrap_handle(ctx, out) {
+    if let Some(handle) = unwrap_handle(out) {
         return top(|f| f.take(handle))
             .unwrap_or_else(|| Err("no render in progress".into()))
             .map(Some);
@@ -669,7 +669,7 @@ impl Iterator for Children<'_, '_> {
                 }
                 continue;
             }
-            if let Some(handle) = unwrap_handle(self.ctx, item) {
+            if let Some(handle) = unwrap_handle(item) {
                 match self.slots.slot(handle) {
                     Ok(slot) if slot.is_some() => return slot.take(),
                     Ok(_) => {

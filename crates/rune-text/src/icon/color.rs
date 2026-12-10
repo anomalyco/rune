@@ -209,7 +209,7 @@ impl ColorIcons {
 impl TextSystem {
     fn kind_cached(&mut self, icon: &'static Icon) -> (&'static Icon, IconCacheKey, Kind) {
         let icon = super::swapped(icon);
-        let at = icon as *const Icon as usize;
+        let at = std::ptr::from_ref(icon).addr();
         let key = IconCacheKey::Static(at);
         let k = *self
             .color_icons
