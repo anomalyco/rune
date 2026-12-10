@@ -308,17 +308,51 @@ impl RuntimeCore {
             .max_by_key(|&i| self.tree.nodes[i].path.len())
     }
 
+    /// Whether `start` or any of its ancestors belongs to `hover_group_shared(key)`.
+    pub(super) fn ancestor_has_hover_share(&self, start: usize, key: &Rc<str>) -> bool {
+        focus::ancestor_indices(&self.tree.nodes, Some(start)).any(|k| {
+            self.tree.nodes[k].vis.cold.get().and_then(|c| c.hover_share.as_ref()) == Some(key)
+        })
+    }
+
+    /// Whether node `i` (with `hover_group_shared(key)`) under the pointer may keep `key` active
+    /// while `captured` holds the pointer: `i` holds the capture, `captured` is an ancestor of an
+    /// already-lit `i`, or an active text-selection drag anchored inside `key` is over `i`.
+    #[inline]
+    fn capture_allows_shared_member(
+        &self,
+        i: usize,
+        key: &Rc<str>,
+        captured: Option<&str>,
+        sel_anchor: Option<usize>,
+    ) -> bool {
+        let Some(cap) = captured else { return true };
+        let n = &self.tree.nodes[i];
+        holds(&n.path, cap)
+            || (holds(cap, &n.path) && self.scene.store().target(n.id, P_HOVER).unwrap_or(0.0) > 0.0)
+            || sel_anchor.is_some_and(|a| self.ancestor_has_hover_share(a, key))
+    }
+
     /// Fills `out` with `hover_group_shared` keys under the pointer or holding keyboard focus.
     pub(super) fn fill_shared_hovered(&self, top: Option<usize>, candidates: &[u32], out: &mut Vec<Rc<str>>) {
         out.clear();
         if !self.tree.has_hover_share { return; }
         let captured = self.hover_captured_path();
+        let sel_anchor = captured
+            .filter(|_| self.edit.selectable.phase.dragging())
+            .and_then(|_| self.edit.selectable.phase.selection())
+            .and_then(|s| self.tree.index_of_path(&s.path));
         for &idx in candidates {
             let i = idx as usize;
-            let Some(vc) = self.tree.nodes[i].vis.cold.get() else { continue };
+            let n = &self.tree.nodes[i];
+            let Some(vc) = n.vis.cold.get() else { continue };
             let Some(key) = vc.hover_share.as_ref() else { continue };
-            let ptr = self.pointer_hovers(i, top) && captured.is_none_or(|cap| holds(&self.tree.nodes[i].path, cap));
-            if !self.subtree_exiting(i) && self.allowed(i) && (ptr || (!vc.hover_pointer_only && self.keyboard_within(i))) {
+            let ptr = self.pointer_hovers(i, top)
+                && self.capture_allows_shared_member(i, key, captured, sel_anchor);
+            let kbd = !vc.hover_pointer_only
+                && self.keyboard_within(i)
+                && captured.is_none_or(|cap| holds(&n.path, cap));
+            if !self.subtree_exiting(i) && self.allowed(i) && (ptr || kbd) {
                 out.push(key.clone());
             }
         }
@@ -346,15 +380,16 @@ impl RuntimeCore {
             self.kbd.focus.path() == Some(n.path.as_str())
                 || (n.vis_flags.hover_group() && self.keyboard_within(i))
         );
-        let inside = pointer_inside
-            || (!shared.is_empty() && vc.hover_share.as_ref().is_some_and(|k| shared.contains(k)))
-            || kbd_hit;
+        let shared_on = !shared.is_empty() && vc.hover_share.as_ref().is_some_and(|k| shared.contains(k));
+        let inside = pointer_inside || shared_on || kbd_hit;
         let held = captured == Some(n.path.as_str()) && if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
         let enabled = self.hover_scale_enabled(i);
         let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.nodes[a].path));
         let prev = self.scene.store().target(n.id, P_HOVER_SCALE).unwrap_or(1.0);
         let on = enabled && (inside || held) && !shadowed
-            && (captured.is_none_or(|p| holds(&n.path, p)) || (prev != 1.0 && pointer_inside));
+            && captured.is_none_or(|p| {
+                holds(&n.path, p) || shared_on || (prev != 1.0 && pointer_inside && holds(p, &n.path))
+            });
         let active = on && !self.reduced_motion;
         let target = if active { scale } else { 1.0 };
         let anim = hover_scale_anim(n.hover_motion(&self.tree.tables), active);
