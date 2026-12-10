@@ -63,17 +63,44 @@ pub fn probe_raster(bytes: &[u8], limits: ImageLimits) -> Result<RasterInfo, Ima
     })
 }
 
-/// Returns upright `[width, height]` for web scaled preflight when `createImageBitmap` can safely
-/// resize directly from bounded header dimensions.
+/// Returns upright `[width, height]` for formats whose dimensions and EXIF orientation are cheaply
+/// readable from the file header without decoding pixels or applying source-size caps, matching
+/// `scaled::web_resize_target`'s preflight contract (PNG, JPEG, BMP `BITMAPINFOHEADER+`, and GIF).
+///
+/// Container-dependent formats (WebP, including animated WebP, ICO/CUR, AVIF, and JPEG XL) return
+/// `None` so web scaled loads fall back to browser sizing instead of forcing a resize box.
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
-pub(crate) fn web_upright_dimensions(bytes: &[u8], limits: ImageLimits) -> Option<[u32; 2]> {
-    // Browsers choose which entry to decode inside multi-size ICO/CUR containers, so leave ICO
-    // sizing to the browser rather than forcing a resize target from the largest entry.
-    if header::is_ico(bytes) {
-        return None;
+pub(crate) fn web_upright_dimensions(bytes: &[u8]) -> Option<[u32; 2]> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let head = bytes.get(..24)?;
+        if &head[12..16] != b"IHDR" {
+            return None;
+        }
+        let w = u32::from_be_bytes(head[16..20].try_into().ok()?);
+        let h = u32::from_be_bytes(head[20..24].try_into().ok()?);
+        return png_upright_size(bytes, w, h);
     }
-    let (w, h) = header::probe_dimensions_with_limits(bytes, limits.for_web_scaled_preflight()).ok()?;
-    upright_size_for_validated(bytes, w, h)
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        let (dims, orient) = scan_jpeg_header(bytes)?;
+        let (w, h) = dims?;
+        return apply_exif_orientation(orient, w, h);
+    }
+    if bytes.starts_with(b"BM") && bytes.len() >= 26 {
+        let dib_size = u32::from_le_bytes(bytes[14..18].try_into().ok()?);
+        if dib_size >= 40 {
+            let w = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
+            let h = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
+            if w > 0 && h != 0 && h != i32::MIN {
+                return Some([w as u32, h.unsigned_abs()]);
+            }
+        }
+    }
+    if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) && bytes.len() >= 10 {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        return Some([w, h]);
+    }
+    None
 }
 
 fn upright_size_for_validated(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
@@ -124,12 +151,18 @@ fn png_upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
 }
 
 fn jpeg_upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
+    let (_, orient) = scan_jpeg_header(bytes)?;
+    apply_exif_orientation(orient, w, h)
+}
+
+fn scan_jpeg_header(bytes: &[u8]) -> Option<(Option<(u32, u32)>, Option<ExifOrientation>)> {
     let mut i = 2usize;
     let mut segments = 0usize;
+    let mut dims: Option<(u32, u32)> = None;
     let mut found: Option<ExifOrientation> = None;
     while i < bytes.len() {
         if segments >= MAX_ORIENTATION_SCAN_ITEMS {
-            return found.and_then(|orient| apply_exif_orientation(Some(orient), w, h));
+            return None;
         }
         if bytes[i] != 0xff {
             break;
@@ -150,29 +183,29 @@ fn jpeg_upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
             0x00 | 0xd9 | 0xda => break,
             _ => {}
         }
-        let Some(len_bytes) = i.checked_add(2).and_then(|end| bytes.get(i..end)) else {
-            break;
-        };
+        let len_bytes = i.checked_add(2).and_then(|end| bytes.get(i..end))?;
         let seg_len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
         if seg_len < 2 {
             break;
         }
-        let Some(seg_end) = i.checked_add(seg_len) else {
-            break;
-        };
-        let Some(payload) = bytes.get(i + 2..seg_end) else {
-            break;
-        };
-        if marker == 0xe1 && found.is_none() {
+        let seg_end = i.checked_add(seg_len)?;
+        let payload = bytes.get(i + 2..seg_end)?;
+        if marker == 0xe1 {
             if let Some(tiff) = payload.strip_prefix(b"Exif\0\0") {
                 if let Some(orient) = exif_orientation(tiff) {
                     found = Some(orient);
                 }
             }
+        } else if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf)
+            && payload.len() >= 5
+        {
+            let h = u32::from(u16::from_be_bytes([payload[1], payload[2]]));
+            let w = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
+            dims = Some((w, h));
         }
         i = seg_end;
     }
-    apply_exif_orientation(found, w, h)
+    Some((dims, found))
 }
 
 fn webp_upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {

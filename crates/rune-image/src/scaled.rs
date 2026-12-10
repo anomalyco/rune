@@ -539,7 +539,7 @@ pub(crate) fn web_resize_target(
     max_px: u32,
     limits: ImageLimits,
 ) -> Result<Option<(u32, u32)>, ImageError> {
-    let Some([w, h]) = crate::probe::web_upright_dimensions(bytes, limits) else {
+    let Some([w, h]) = crate::probe::web_upright_dimensions(bytes) else {
         return Ok(None);
     };
     let (nw, nh) = scaled_dimensions(w, h, max_px);

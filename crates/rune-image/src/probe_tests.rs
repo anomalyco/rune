@@ -720,3 +720,53 @@ fn probe_matches_decoded_upright_size_and_never_mutates_image_cache() {
         assert_eq!(decoded_size, upright, "{name} decoded size must match probe_raster upright_size");
     }
 }
+
+#[test]
+fn web_resize_target_preserves_format_limit_and_jpeg_exif_compat() {
+    let lim = ImageLimits::new();
+
+    // WebP (animated without EXIF and still), ICO, and BMP core headers fall back to browser sizing.
+    let vp8x_anim = riff_webp(&[(b"VP8X", &webp_vp8x_payload(0x02, 2000, 1000))]);
+    let vp8l = riff_webp(&[(b"VP8L", &webp_vp8l_payload(2000, 1000))]);
+    let ico = ico_with_payloads(&[&png_header(2000, 1000)]);
+    assert_eq!(crate::scaled::web_resize_target(&vp8x_anim, 500, lim), Ok(None));
+    assert_eq!(crate::scaled::web_resize_target(&vp8l, 500, lim), Ok(None));
+    assert_eq!(crate::scaled::web_resize_target(&ico, 500, lim), Ok(None));
+    assert_eq!(crate::scaled::web_resize_target(&bmp_core(2000, 1000), 500, lim), Ok(None));
+
+    // PNG, BMP BITMAPINFOHEADER+, and GIF compute resize targets even when source exceeds output max_side.
+    let tight = lim.with_max_side(512);
+    let big_png = png_header(2000, 1000);
+    assert_eq!(crate::scaled::web_resize_target(&big_png, 500, tight), Ok(Some((500, 250))));
+    assert!(crate::scaled::web_resize_target(&big_png, 600, tight).is_err());
+    assert_eq!(crate::scaled::web_resize_target(&bmp_info(2000, 1000), 500, tight), Ok(Some((500, 250))));
+    assert_eq!(
+        crate::scaled::web_resize_target(&gif_header(b"GIF89a", 2000, 1000), 500, tight),
+        Ok(Some((500, 250))),
+    );
+
+    // Multiple JPEG APP1 EXIF segments follow last-valid-segment precedence.
+    let make_multi_exif_jpeg = |first_orient: u16, second_orient: u16| {
+        let mut out = vec![0xff, 0xd8];
+        for orient in [first_orient, second_orient] {
+            let mut app1 = b"Exif\0\0".to_vec();
+            app1.extend_from_slice(&tiff_exif_orientation(orient, true));
+            push_jpeg_segment(&mut out, 0xe1, &app1);
+        }
+        let mut sof = vec![8u8];
+        sof.extend_from_slice(&1000u16.to_be_bytes());
+        sof.extend_from_slice(&2000u16.to_be_bytes());
+        sof.extend_from_slice(&[1, 1, 0x11, 0]);
+        push_jpeg_segment(&mut out, 0xc0, &sof);
+        out.extend_from_slice(&[0xff, 0xd9]);
+        out
+    };
+    assert_eq!(
+        crate::scaled::web_resize_target(&make_multi_exif_jpeg(6, 1), 500, lim),
+        Ok(Some((500, 250))),
+    );
+    assert_eq!(
+        crate::scaled::web_resize_target(&make_multi_exif_jpeg(1, 6), 500, lim),
+        Ok(Some((250, 500))),
+    );
+}

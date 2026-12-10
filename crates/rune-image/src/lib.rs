@@ -20,6 +20,7 @@ mod freedesktop_tests;
 mod from_url;
 #[cfg(feature = "svg")]
 mod gzip;
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg")), allow(dead_code))]
 mod header;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod icc;
