@@ -9,77 +9,24 @@ use std::sync::{Arc, Mutex, Weak};
 use rune_core::{DotLottieLimits, LottieError, LottieImageAsset, Waker};
 
 use crate::decode::hash_limits;
-use crate::{ImageCache, ImageLimits};
+use crate::ImageCache;
 
+use super::config::{LottieCacheConfig, LottieCacheStats};
 use super::handle::{Lottie, LottieId, State};
-use super::worker::{LoadInput, LoadSpec, spawn_load};
+use super::key::{hash_dotlottie_limits, hash_opt_str, immediate_error, url_cache_id};
 use super::url::{LottieUrlPolicy, LottieUrlTarget};
+use super::worker::{LoadInput, LoadSpec, spawn_load};
+
+/// Rust-heap gauge tracking estimated CPU bytes retained strongly in [`LottieCache`]'s bounded LRU
+/// (pending loads and uncached mounted entries outside the LRU are excluded).
+pub(super) static LOTTIE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.image.lottie");
 
 const MIN_SWEEP_INTERVAL: usize = 64;
 const SWEEP_DIVISOR: usize = 8;
 
-/// Default maximum completed animations retained strongly in [`LottieCache`]'s bounded LRU.
-const DEFAULT_LOTTIE_CACHE_MAX_ENTRIES: usize = 64;
-/// Default maximum estimated CPU memory retained strongly in [`LottieCache`]'s bounded LRU
-/// (`32 MiB`).
-const DEFAULT_LOTTIE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
-/// Default per-asset raster side cap for Lottie image decoding (`2048 px`).
-const DEFAULT_LOTTIE_IMAGE_MAX_SIDE: u32 = 2048;
-/// Default per-asset decoded RGBA8 buffer cap for Lottie image decoding (`16 MiB`).
-const DEFAULT_LOTTIE_IMAGE_MAX_ALLOC: u64 = 16 * 1024 * 1024;
-
-/// Configuration for [`LottieCache`]: bounded LRU budgets, parse/archive limits, embedded image
-/// decode limits, and URL security policy.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LottieCacheConfig {
-    /// Maximum number of completed animations retained strongly by the bounded LRU cache
-    /// (default `64`). Set to `0` for weak-only deduplication without LRU retention.
-    pub max_entries: usize,
-    /// Maximum total estimated CPU bytes retained strongly by the bounded LRU cache
-    /// (default `32 MiB`). Items larger than `max_bytes` still load and share via weak handles
-    /// while held, without evicting smaller LRU entries.
-    pub max_bytes: usize,
-    /// Default parse and `.lottie` ZIP archive resource limits.
-    pub limits: DotLottieLimits,
-    /// Per-image raster decode limits applied to embedded, inline, and resolved image assets.
-    pub image_limits: ImageLimits,
-    /// Default URL scheme and SSRF policy applied by [`LottieCache::url`].
-    pub url_policy: LottieUrlPolicy,
-}
-
-impl Default for LottieCacheConfig {
-    fn default() -> Self {
-        let max_px = u64::from(DEFAULT_LOTTIE_IMAGE_MAX_SIDE)
-            * u64::from(DEFAULT_LOTTIE_IMAGE_MAX_SIDE);
-        Self {
-            max_entries: DEFAULT_LOTTIE_CACHE_MAX_ENTRIES,
-            max_bytes: DEFAULT_LOTTIE_CACHE_MAX_BYTES,
-            limits: DotLottieLimits::default(),
-            image_limits: ImageLimits::new()
-                .with_max_side(DEFAULT_LOTTIE_IMAGE_MAX_SIDE)
-                .with_max_pixels(max_px)
-                .with_max_alloc(DEFAULT_LOTTIE_IMAGE_MAX_ALLOC),
-            url_policy: LottieUrlPolicy::strict(),
-        }
-    }
-}
-
-/// Snapshot of [`LottieCache`] occupancy and hit/miss/eviction counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LottieCacheStats {
-    /// Active entries currently tracked in the weak deduplication table (including LRU entries).
-    pub live_entries: usize,
-    /// Completed entries currently retained strongly in the bounded LRU.
-    pub lru_entries: usize,
-    /// Total estimated CPU bytes currently retained strongly in the bounded LRU.
-    pub lru_bytes: usize,
-    /// Cumulative cache hits served without re-parsing.
-    pub hits: u64,
-    /// Cumulative cache misses dispatched for loading.
-    pub misses: u64,
-    /// Cumulative LRU evictions triggered by `max_entries` or `max_bytes` budgets.
-    pub evictions: u64,
-}
+/// Maximum unmounted (`strong_count == 1`) LRU bytes retained across [`LottieCache::trim_unused`]
+/// (`4 MiB`).
+const TRIM_UNUSED_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 struct LruSlot {
     /// Retained strongly so `weak_map` upgrades succeed while resident in the LRU.
@@ -92,6 +39,7 @@ pub(crate) struct CacheInner {
     weak_map: HashMap<LottieId, Weak<State>>,
     lru: HashMap<LottieId, LruSlot>,
     lru_bytes: usize,
+    gauge: procwatch::Lease,
     tick: u64,
     max_entries: usize,
     max_bytes: usize,
@@ -107,6 +55,7 @@ impl CacheInner {
             weak_map: HashMap::new(),
             lru: HashMap::new(),
             lru_bytes: 0,
+            gauge: procwatch::Lease::empty(&LOTTIE_GAUGE),
             tick: 0,
             max_entries,
             max_bytes,
@@ -115,6 +64,11 @@ impl CacheInner {
             evictions: 0,
             inserts_since_sweep: 0,
         }
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        self.gauge.set(self.lru_bytes);
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -157,6 +111,7 @@ impl CacheInner {
             self.lru_bytes = self.lru_bytes.saturating_sub(prev.bytes);
         }
         if self.max_entries == 0 || self.max_bytes == 0 || bytes > self.max_bytes {
+            self.sync_gauge();
             return;
         }
         let tick = self.next_tick();
@@ -188,12 +143,14 @@ impl CacheInner {
                 self.evictions = self.evictions.saturating_add(1);
             }
         }
+        self.sync_gauge();
     }
 
     fn evict(&mut self, id: LottieId) -> bool {
         let mut removed = false;
         if let Some(slot) = self.lru.remove(&id) {
             self.lru_bytes = self.lru_bytes.saturating_sub(slot.bytes);
+            self.sync_gauge();
             removed = true;
         }
         if self.weak_map.remove(&id).is_some() {
@@ -207,6 +164,89 @@ impl CacheInner {
         self.lru_bytes = 0;
         self.weak_map.clear();
         self.inserts_since_sweep = 0;
+        self.sync_gauge();
+    }
+
+    fn rest(&mut self) {
+        let mut kept_bytes = 0usize;
+        let mut evicted = 0u64;
+        self.lru.retain(|_, slot| {
+            if Arc::strong_count(&slot._state) == 1 {
+                evicted = evicted.saturating_add(1);
+                false
+            } else {
+                kept_bytes = kept_bytes.saturating_add(slot.bytes);
+                true
+            }
+        });
+        self.lru_bytes = kept_bytes;
+        self.evictions = self.evictions.saturating_add(evicted);
+        self.lru.shrink_to_fit();
+        self.weak_map.retain(|_, v| v.strong_count() > 0);
+        self.weak_map.shrink_to_fit();
+        self.inserts_since_sweep = 0;
+        self.sync_gauge();
+    }
+
+    fn trim_unused(&mut self) {
+        self.trim_unused_to(TRIM_UNUSED_MAX_BYTES);
+    }
+
+    fn trim_unused_to(&mut self, max_unmounted_bytes: usize) {
+        let mut unmounted_bytes: usize = self
+            .lru
+            .values()
+            .filter(|slot| Arc::strong_count(&slot._state) == 1)
+            .map(|slot| slot.bytes)
+            .fold(0usize, usize::saturating_add);
+        while unmounted_bytes > max_unmounted_bytes {
+            let victim = self
+                .lru
+                .iter()
+                .filter(|(_, slot)| Arc::strong_count(&slot._state) == 1)
+                .min_by_key(|(_, slot)| slot.last_used)
+                .map(|(k, _)| *k);
+            let Some(victim_id) = victim else {
+                break;
+            };
+            if let Some(removed) = self.lru.remove(&victim_id) {
+                self.lru_bytes = self.lru_bytes.saturating_sub(removed.bytes);
+                unmounted_bytes = unmounted_bytes.saturating_sub(removed.bytes);
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+        self.weak_map.retain(|_, v| v.strong_count() > 0);
+        let max_weak_cap = self
+            .weak_map
+            .len()
+            .saturating_mul(4)
+            .max(MIN_SWEEP_INTERVAL * 4);
+        if self.weak_map.capacity() > max_weak_cap {
+            self.weak_map
+                .shrink_to(self.weak_map.len().saturating_mul(2).max(MIN_SWEEP_INTERVAL));
+        }
+        let max_lru_cap = self.lru.len().saturating_mul(4).max(MIN_SWEEP_INTERVAL);
+        if self.lru.capacity() > max_lru_cap {
+            self.lru
+                .shrink_to(self.lru.len().saturating_mul(2).max(16));
+        }
+        self.inserts_since_sweep = 0;
+        self.sync_gauge();
+    }
+
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    pub(super) fn gauge_bytes(&self) -> usize {
+        self.gauge.bytes()
+    }
+
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    pub(super) fn weak_map_len(&self) -> usize {
+        self.weak_map.len()
+    }
+
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    pub(super) fn insert_weak_for_test(&mut self, id: LottieId, state: Weak<State>) {
+        self.weak_map.insert(id, state);
     }
 
     fn stats(&self) -> LottieCacheStats {
@@ -330,6 +370,28 @@ impl LottieCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    /// Drops all unmounted LRU entries (entries held only by this cache with no live caller
+    /// [`Lottie`] handle), shrinks the LRU and weak tables, syncs the `rune.image.lottie`
+    /// LRU-resident heap gauge, and keeps mounted animations deduplicated in the weak table.
+    /// Call from the host's idle rest hook (`App::on_rest`).
+    pub fn rest(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rest();
+    }
+
+    /// Caps unmounted LRU entries (entries held only by this cache with no live caller [`Lottie`]
+    /// handle) to 4 MiB in least-recently-used order, sweeps dead weak entries, and syncs the
+    /// `rune.image.lottie` LRU-resident heap gauge while keeping all mounted animations alive
+    /// and deduplicated. Call from the host's periodic active trim hook (`App::on_active_trim`).
+    pub fn trim_unused(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim_unused();
     }
 
     /// Loads plain `.json` or `.lottie` (dotLottie v1/v2) bytes off the UI thread, deduplicated by
@@ -707,72 +769,4 @@ impl LottieCache {
         spawn_load(&handle, weak, cache_weak, spec, self.waker.clone());
         handle
     }
-}
-
-fn immediate_error(
-    id: LottieId,
-    source_url: Option<Arc<str>>,
-    animation_id: Option<&str>,
-    err: LottieError,
-) -> Lottie {
-    let state = Arc::new(State::new(
-        id,
-        source_url,
-        animation_id.map(Arc::from),
-    ));
-    state.result.set(Err(err)).ok();
-    Lottie::new(state)
-}
-
-fn url_cache_id(
-    url: &str,
-    animation_id: Option<&str>,
-    limits: &DotLottieLimits,
-    image_limits: ImageLimits,
-) -> LottieId {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"rune-lottie-url\0");
-    hash.update(url.as_bytes());
-    hash_opt_str(&mut hash, animation_id);
-    hash_dotlottie_limits(&mut hash, limits);
-    hash_limits(&mut hash, image_limits);
-    *hash.finalize().as_bytes()
-}
-
-fn hash_opt_str(hash: &mut blake3::Hasher, value: Option<&str>) {
-    match value {
-        None => {
-            hash.update(&[0]);
-        }
-        Some(s) => {
-            hash.update(&[1]);
-            hash.update(&(s.len() as u64).to_le_bytes());
-            hash.update(s.as_bytes());
-        }
-    }
-}
-
-fn hash_dotlottie_limits(hash: &mut blake3::Hasher, limits: &DotLottieLimits) {
-    let l = &limits.lottie;
-    hash.update(&(l.max_bytes as u64).to_le_bytes());
-    hash.update(&(l.max_json_depth as u64).to_le_bytes());
-    hash.update(&(l.max_json_values as u64).to_le_bytes());
-    hash.update(&l.max_dimension.to_bits().to_le_bytes());
-    hash.update(&(l.max_layers as u64).to_le_bytes());
-    hash.update(&(l.max_shapes as u64).to_le_bytes());
-    hash.update(&(l.max_keyframes as u64).to_le_bytes());
-    hash.update(&(l.max_total_keyframes as u64).to_le_bytes());
-    hash.update(&(l.max_vertices as u64).to_le_bytes());
-    hash.update(&(l.max_total_vertices as u64).to_le_bytes());
-    hash.update(&(l.max_precomp_depth as u64).to_le_bytes());
-    hash.update(&(l.max_repeater_copies as u64).to_le_bytes());
-    hash.update(&(l.max_markers as u64).to_le_bytes());
-    hash.update(&(limits.max_archive_bytes as u64).to_le_bytes());
-    hash.update(&(limits.max_entries as u64).to_le_bytes());
-    hash.update(&(limits.max_entry_bytes as u64).to_le_bytes());
-    hash.update(&(limits.max_total_decompressed_bytes as u64).to_le_bytes());
-    hash.update(&(limits.max_compression_ratio as u64).to_le_bytes());
-    hash.update(&(limits.max_manifest_bytes as u64).to_le_bytes());
-    hash.update(&(limits.max_image_assets as u64).to_le_bytes());
-    hash.update(&(limits.max_image_bytes as u64).to_le_bytes());
 }
