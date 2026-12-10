@@ -206,28 +206,26 @@ fn mk_upload(
     fallbacks: u64,
     layer_rejects: u64,
 ) -> UploadFastPathSnapshot {
-    UploadFastPathSnapshot {
-        write_calls,
-        patched_calls: patched,
-        prefix_hits: hits,
-        prefix_fallbacks: fallbacks,
-        skipped_prefix_instances: hits * 200,
-        skipped_prefix_bytes: hits * 200 * 128,
-        scanned_instances: (write_calls - hits) * 100,
-        scanned_bytes: (write_calls - hits) * 100 * 128,
-        compared_instances: (write_calls - hits) * 100 + hits * 3,
-        proof_compared_instances: hits * 3,
-        uploaded_spans: write_calls,
-        uploaded_instances: write_calls * 10,
-        uploaded_bytes: write_calls * 10 * 128,
-        reject_reasons: UploadRejectCounts {
-            layer_or_effect_active: layer_rejects,
-            atlas_epoch_changed: fallbacks.saturating_sub(layer_rejects),
-            ..UploadRejectCounts::default()
-        },
-        ..UploadFastPathSnapshot::default()
-    }
-    .with_producer(dev_ep, stats_ep)
+    let mut snap = UploadFastPathSnapshot::new();
+    snap.write_calls = write_calls;
+    snap.patched_calls = patched;
+    snap.prefix_hits = hits;
+    snap.prefix_fallbacks = fallbacks;
+    snap.skipped_prefix_instances = hits * 200;
+    snap.skipped_prefix_bytes = hits * 200 * 128;
+    snap.scanned_instances = (write_calls - hits) * 100;
+    snap.scanned_bytes = (write_calls - hits) * 100 * 128;
+    snap.compared_instances = (write_calls - hits) * 100 + hits * 3;
+    snap.proof_compared_instances = hits * 3;
+    snap.uploaded_spans = write_calls;
+    snap.uploaded_instances = write_calls * 10;
+    snap.uploaded_bytes = write_calls * 10 * 128;
+    snap.reject_reasons = UploadRejectCounts {
+        layer_or_effect_active: layer_rejects,
+        atlas_epoch_changed: fallbacks.saturating_sub(layer_rejects),
+        ..UploadRejectCounts::default()
+    };
+    snap.with_producer(dev_ep, stats_ep)
 }
 
 fn feed_frame(

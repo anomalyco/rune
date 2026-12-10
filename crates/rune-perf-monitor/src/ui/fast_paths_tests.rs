@@ -137,14 +137,12 @@ fn panel_publishes_fast_paths_on_cadence_pins_freeze_and_keeps_summary_schema_un
             1,
             seq,
             RemountFastPathSnapshot::new(7, b, RemountBlockerCounts::default()),
-            Some(
-                UploadFastPathSnapshot {
-                    write_calls: seq,
-                    prefix_hits: hits,
-                    ..UploadFastPathSnapshot::default()
-                }
-                .with_producer(1, 1),
-            ),
+            Some({
+                let mut u = UploadFastPathSnapshot::new();
+                u.write_calls = seq;
+                u.prefix_hits = hits;
+                u.with_producer(1, 1)
+            }),
         );
         obs.observe_fast_paths_for_test(&fp);
         obs.observe_encoded_parts_for_test(

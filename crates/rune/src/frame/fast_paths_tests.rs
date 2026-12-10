@@ -103,14 +103,12 @@ fn fast_paths_orders_after_redraw_end_and_before_encoded_with_zero_disabled_over
             ep,
             seq,
             rt.core().fast_path_remount_snapshot(),
-            Some(
-                UploadFastPathSnapshot {
-                    write_calls: 4,
-                    prefix_hits: 3,
-                    ..UploadFastPathSnapshot::default()
-                }
-                .with_producer(10, 20),
-            ),
+            Some({
+                let mut u = UploadFastPathSnapshot::new();
+                u.write_calls = 4;
+                u.prefix_hits = 3;
+                u.with_producer(10, 20)
+            }),
         );
         reports.deliver_fast_paths(&snap);
         reports.drawn(stamp, None, started, 0.5);

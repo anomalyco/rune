@@ -225,6 +225,38 @@ pub struct UploadFastPathSnapshot {
 }
 
 impl UploadFastPathSnapshot {
+    /// Creates an empty zero-initialized upload fast-path snapshot.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            device_epoch: 0,
+            stats_epoch: 0,
+            write_calls: 0,
+            patched_calls: 0,
+            prefix_hits: 0,
+            prefix_fallbacks: 0,
+            skipped_prefix_instances: 0,
+            skipped_prefix_bytes: 0,
+            scanned_instances: 0,
+            scanned_bytes: 0,
+            compared_instances: 0,
+            proof_compared_instances: 0,
+            uploaded_spans: 0,
+            uploaded_instances: 0,
+            uploaded_bytes: 0,
+            reject_reasons: UploadRejectCounts {
+                no_shadow_baseline: 0,
+                stream_or_paint_mismatch: 0,
+                device_or_buffer_changed: 0,
+                atlas_epoch_changed: 0,
+                image_epoch_changed: 0,
+                surface_or_env_changed: 0,
+                layer_or_effect_active: 0,
+                guard_mismatch: 0,
+            },
+        }
+    }
+
     /// Tags this snapshot with the renderer's internal `(device_epoch, stats_epoch)` producer key.
     #[inline]
     pub const fn with_producer(mut self, device_epoch: u64, stats_epoch: u64) -> Self {
