@@ -138,6 +138,118 @@ pub(crate) fn explicit_power(
     }
 }
 
+/// Known software rasterizer driver/adapter tokens (never VM vendor substrings, so accelerated
+/// virtual GPUs such as `Virtio-GPU Venus`, `virgl`, and `SVGA3D` stay hardware).
+const KNOWN_SOFTWARE_DRIVERS: &[&str] = &[
+    "llvmpipe",
+    "lavapipe",
+    "softpipe",
+    "swrast",
+    "swiftshader",
+    "microsoft basic render driver",
+    "mesa offscreen",
+    "software rasterizer",
+];
+
+fn is_software_driver_name(text: &str) -> bool {
+    !text.is_empty() && KNOWN_SOFTWARE_DRIVERS.iter().any(|token| contains_ignore_case(text, token))
+}
+
+/// Whether `info` describes a software/CPU rasterizer (`wgpu::DeviceType::Cpu`, DX12 WARP
+/// `0x1414:0x008C`, or a known software driver identity such as `lavapipe`, `llvmpipe`,
+/// `softpipe`, `swrast`, `swiftshader`, or `Microsoft Basic Render Driver`).
+pub fn is_software_info(info: &wgpu::AdapterInfo) -> bool {
+    crate::fallback::is_software_adapter(info)
+        || crate::present_policy::is_dx12_warp(info)
+        || is_software_driver_name(&info.name)
+        || is_software_driver_name(&info.driver)
+}
+
+/// Failure returned by hardware-aware adapter selection ([`pick_quiet_with_requirement`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickError {
+    /// `hardware_only` was requested (with no pinned `WGPU_ADAPTER_NAME` override), and only
+    /// software adapters qualified.
+    NoHardwareAdapter(String),
+    /// No qualifying adapter existed or the backend returned an error.
+    Unavailable(String),
+}
+
+impl PickError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::NoHardwareAdapter(msg) | Self::Unavailable(msg) => msg,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_with_requirement<A, E, D, R, S>(
+    env_name: Option<&str>,
+    env_power: Option<wgpu::PowerPreference>,
+    app_power: Option<wgpu::PowerPreference>,
+    compositor: Option<&str>,
+    displays: D,
+    has_surface: bool,
+    presented: bool,
+    hardware_only: bool,
+    mut enumerate: E,
+    mut request: R,
+    mut software_label: S,
+) -> Result<(A, Reason, Option<usize>), PickError>
+where
+    E: FnMut() -> (Vec<A>, Vec<(wgpu::AdapterInfo, bool)>),
+    D: FnOnce() -> Vec<(u32, u32)>,
+    R: FnMut(wgpu::PowerPreference) -> Result<A, String>,
+    S: FnMut(&A) -> Option<String>,
+{
+    let mut cached: Option<(Vec<A>, Vec<(wgpu::AdapterInfo, bool)>)> = None;
+    let mut enumerated = None;
+    if let Some(name) = env_name {
+        let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
+        let found = by_name(name, infos);
+        enumerated = Some(infos.len());
+        let Some(index) = found else {
+            return Err(PickError::Unavailable(format!("no GPU adapter matches WGPU_ADAPTER_NAME={name:?}")));
+        };
+        return Ok((adapters.swap_remove(index), Reason::EnvName, enumerated));
+    }
+    let check_hw = |adapter: A, reason: Reason, count: Option<usize>, software_label: &mut S| {
+        if hardware_only && let Some(label) = software_label(&adapter) {
+            return Err(PickError::NoHardwareAdapter(format!(
+                "only software GPU adapter available ({label})"
+            )));
+        }
+        Ok((adapter, reason, count))
+    };
+    if let Some((power, reason)) = explicit_power(env_power, app_power) {
+        let adapter = request(power).map_err(PickError::Unavailable)?;
+        return check_hw(adapter, reason, enumerated, &mut software_label);
+    }
+    if let Some(pci) = compositor {
+        let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
+        enumerated = Some(infos.iter().filter(|(info, _)| !is_software_info(info)).count());
+        if let Some(index) = by_pci(pci, infos)
+            && (!hardware_only || !is_software_info(&infos[index].0))
+        {
+            return Ok((adapters.swap_remove(index), Reason::Compositor, enumerated));
+        }
+    }
+    // Every device takes the GPU a window would get; `presented` only names the reason.
+    let displays = displays();
+    if !displays.is_empty() {
+        let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
+        enumerated = Some(infos.iter().filter(|(info, _)| !is_software_info(info)).count());
+        if let Some(index) = by_display(&displays, infos) {
+            let reason = if has_surface || presented { Reason::Display } else { Reason::WindowGpu };
+            return Ok((adapters.swap_remove(index), reason, enumerated));
+        }
+    }
+    let adapter = request(wgpu::PowerPreference::LowPower).map_err(PickError::Unavailable)?;
+    check_hw(adapter, Reason::LowPower, enumerated, &mut software_label)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pick_with<A, E, D, R>(
     env_name: Option<&str>,
@@ -147,65 +259,59 @@ pub(crate) fn pick_with<A, E, D, R>(
     displays: D,
     has_surface: bool,
     presented: bool,
-    mut enumerate: E,
-    mut request: R,
+    enumerate: E,
+    request: R,
 ) -> Result<(A, Reason, Option<usize>), String>
 where
     E: FnMut() -> (Vec<A>, Vec<(wgpu::AdapterInfo, bool)>),
     D: FnOnce() -> Vec<(u32, u32)>,
     R: FnMut(wgpu::PowerPreference) -> Result<A, String>,
 {
-    let mut cached: Option<(Vec<A>, Vec<(wgpu::AdapterInfo, bool)>)> = None;
-    let mut enumerated = None;
-    if let Some(name) = env_name {
-        let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
-        let found = by_name(name, infos);
-        enumerated = Some(infos.len());
-        let Some(index) = found else {
-            return Err(format!("no GPU adapter matches WGPU_ADAPTER_NAME={name:?}"));
-        };
-        return Ok((adapters.swap_remove(index), Reason::EnvName, enumerated));
-    }
-    if let Some((power, reason)) = explicit_power(env_power, app_power) {
-        let adapter = request(power)?;
-        return Ok((adapter, reason, enumerated));
-    }
-    if let Some(pci) = compositor {
-        let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
-        enumerated = Some(infos.iter().filter(|(info, _)| !crate::fallback::is_software_adapter(info)).count());
-        if let Some(index) = by_pci(pci, infos) {
-            return Ok((adapters.swap_remove(index), Reason::Compositor, enumerated));
-        }
-    }
-    // Every device takes the GPU a window would get; `presented` only names the reason.
-    let displays = displays();
-    if !displays.is_empty() {
-        let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
-        enumerated = Some(infos.iter().filter(|(info, _)| !crate::fallback::is_software_adapter(info)).count());
-        if let Some(index) = by_display(&displays, infos) {
-            let reason = if has_surface || presented { Reason::Display } else { Reason::WindowGpu };
-            return Ok((adapters.swap_remove(index), reason, enumerated));
-        }
-    }
-    let adapter = request(wgpu::PowerPreference::LowPower)?;
-    Ok((adapter, Reason::LowPower, enumerated))
+    pick_with_requirement(
+        env_name,
+        env_power,
+        app_power,
+        compositor,
+        displays,
+        has_surface,
+        presented,
+        false,
+        enumerate,
+        request,
+        |_| None,
+    )
+    .map_err(PickError::into_message)
 }
 
-/// Like [`pick`], without printing or emitting a `GpuNoAdapter` diagnostic on failure.
-/// Callers holding an internal lock (such as `GPU_INIT`) call this under the lock and pass any
-/// `Err` to [`report_failure`] after releasing the lock.
+/// Like [`pick_quiet`], optionally rejecting software adapters with [`PickError::NoHardwareAdapter`]
+/// before device creation when `hardware_only` is true (while preserving pinned `WGPU_ADAPTER_NAME`
+/// overrides and hardware adapter selection).
 #[doc(hidden)]
-pub fn pick_quiet(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, presented: bool) -> Result<Pick, String> {
+pub fn pick_quiet_with_requirement(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+    presented: bool,
+    hardware_only: bool,
+) -> Result<Pick, PickError> {
     // DX12: the same order through DXGI's adapter list, and only the chosen adapter goes to wgpu.
     #[cfg(target_os = "windows")]
     if let Some(picked) = dxgi::pick(instance, surface, presented) {
-        let (pick, adapters) = picked?;
+        let (pick, adapters) = picked.map_err(PickError::Unavailable)?;
+        if hardware_only && pick.reason != Reason::EnvName {
+            let info = pick.adapter.get_info();
+            if is_software_info(&info) {
+                let label = if info.name.is_empty() { format!("{:?}", info.device_type) } else { info.name };
+                return Err(PickError::NoHardwareAdapter(format!(
+                    "only software GPU adapter available ({label})"
+                )));
+            }
+        }
         return Ok(log(pick, Some(adapters)));
     }
     let usable = |adapter: &wgpu::Adapter| surface.is_none_or(|s| adapter.is_surface_supported(s));
     let compositor = compositor_pci();
     let env_name = rune_core::env::var("WGPU_ADAPTER_NAME");
-    let (adapter, reason, enumerated) = pick_with(
+    let (adapter, reason, enumerated) = pick_with_requirement(
         env_name.as_deref(),
         wgpu::PowerPreference::from_env(),
         crate::power::preferred(),
@@ -213,14 +319,29 @@ pub fn pick_quiet(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>
         display_devices,
         surface.is_some(),
         presented,
+        hardware_only,
         || {
             let adapters = pollster::block_on(instance.enumerate_adapters(crate::backend::default_wgpu_backends()));
             let infos: Vec<_> = adapters.iter().map(|a| (a.get_info(), usable(a))).collect();
             (adapters, infos)
         },
         |power| request(instance, surface, power),
+        |adapter| {
+            let info = adapter.get_info();
+            is_software_info(&info).then(|| {
+                if info.name.is_empty() { format!("{:?}", info.device_type) } else { info.name }
+            })
+        },
     )?;
     Ok(log(Pick { adapter, reason, compositor }, enumerated))
+}
+
+/// Like [`pick`], without printing or emitting a `GpuNoAdapter` diagnostic on failure.
+/// Callers holding an internal lock (such as `GPU_INIT`) call this under the lock and pass any
+/// `Err` to [`report_failure`] after releasing the lock.
+#[doc(hidden)]
+pub fn pick_quiet(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, presented: bool) -> Result<Pick, String> {
+    pick_quiet_with_requirement(instance, surface, presented, false).map_err(PickError::into_message)
 }
 
 /// The adapter for `surface` (or for offscreen work without one, unless it's for a surface not
@@ -306,7 +427,7 @@ mod dxgi;
 /// primary display's first) that has one.
 fn by_display(displays: &[(u32, u32)], adapters: &[(wgpu::AdapterInfo, bool)]) -> Option<usize> {
     displays.iter().find_map(|ids| {
-        adapters.iter().position(|(info, usable)| *usable && !crate::fallback::is_software_adapter(info) && (info.vendor, info.device) == *ids)
+        adapters.iter().position(|(info, usable)| *usable && !is_software_info(info) && (info.vendor, info.device) == *ids)
     })
 }
 

@@ -732,3 +732,67 @@ fn by_name_prefers_vulkan_over_gl_for_matching_adapter() {
     assert_eq!(by_name("nvidia", &adapters), Some(1));
 }
 
+#[test]
+fn hardware_only_pick_rejects_software_and_preserves_hardware_and_pinned_overrides() {
+    use super::{PickError, Reason, WARP_DEVICE_ID, WARP_VENDOR_ID, is_software_info, pick_with_requirement};
+    use wgpu::Backend::{Dx12, Gl, Vulkan};
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, Other, VirtualGpu};
+
+    // Known software adapters classify as software; accelerated virtual GPUs stay hardware.
+    let lavapipe = info("llvmpipe (LLVM 19.1.0, 256 bits)", Vulkan, Cpu);
+    let misclassified_lava = wgpu::AdapterInfo { driver: "lavapipe".into(), ..info("Mesa CPU", Vulkan, Other) };
+    let warp_id = wgpu::AdapterInfo { vendor: WARP_VENDOR_ID, device: WARP_DEVICE_ID, ..info("Basic", Dx12, Other) };
+    let venus = info("Virtio-GPU Venus", Vulkan, VirtualGpu);
+    let svga = info("SVGA3D; build: RELEASE; LLVM;", Gl, Other);
+    let radeon = info("AMD Radeon RX 7900", Vulkan, DiscreteGpu);
+    assert!(is_software_info(&lavapipe) && is_software_info(&misclassified_lava) && is_software_info(&warp_id));
+    assert!(!is_software_info(&venus) && !is_software_info(&svga) && !is_software_info(&radeon));
+
+    let sw_label = |a: &wgpu::AdapterInfo| is_software_info(a).then(|| a.name.clone());
+
+    // hardware_only == true rejects software-only adapters with distinct NoHardwareAdapter.
+    let err = pick_with_requirement(
+        None, None, None, None, Vec::new, false, true, true,
+        || (vec![lavapipe.clone()], vec![(lavapipe.clone(), true)]),
+        |_| Ok(lavapipe.clone()),
+        sw_label,
+    ).unwrap_err();
+    assert!(matches!(err, PickError::NoHardwareAdapter(_)), "got {err:?}");
+
+    // Distinct from missing/unavailable driver errors.
+    let err = pick_with_requirement::<wgpu::AdapterInfo, _, _, _, _>(
+        None, None, None, None, Vec::new, false, true, true,
+        || (Vec::new(), Vec::new()),
+        |_| Err("no GPU adapter: none".into()),
+        sw_label,
+    ).unwrap_err();
+    assert!(matches!(err, PickError::Unavailable(_)), "got {err:?}");
+
+    // Hardware adapter still succeeds under hardware_only == true.
+    let (picked, reason, _) = pick_with_requirement(
+        None, None, None, None, Vec::new, false, true, true,
+        || (vec![radeon.clone()], vec![(radeon.clone(), true)]),
+        |_| Ok(radeon.clone()),
+        sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("AMD Radeon RX 7900", Reason::LowPower));
+
+    // Explicit WGPU_ADAPTER_NAME still permits software even when hardware_only == true.
+    let (picked, reason, _) = pick_with_requirement(
+        Some("llvmpipe"), None, None, None, Vec::new, false, true, true,
+        || (vec![lavapipe.clone()], vec![(lavapipe.clone(), true)]),
+        |_| Err("must not call request".into()),
+        sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), (lavapipe.name.as_str(), Reason::EnvName));
+
+    // hardware_only == false still permits software when requested.
+    let (picked, reason, _) = pick_with_requirement(
+        None, None, None, None, Vec::new, false, true, false,
+        || (vec![lavapipe.clone()], vec![(lavapipe.clone(), true)]),
+        |_| Ok(lavapipe.clone()),
+        sw_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), (lavapipe.name.as_str(), Reason::LowPower));
+}
+

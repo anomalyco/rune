@@ -44,6 +44,40 @@ pub(crate) enum ShutdownOutcome {
     TimedOut { remaining: usize },
 }
 
+/// Outcome of a background GPU warm-up build (`make`).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) enum BuildOutcome<T> {
+    /// A GPU device and warm renderer were built and are ready to park.
+    Ready(T),
+    /// A `hardware_only` probe found only software adapters and stopped before `request_device`.
+    NoHardwareAdapter,
+    /// Build failed or was cancelled.
+    Failed,
+}
+
+/// Completion class recorded for the most recent warm-up build in [`WarmSlot`].
+#[cfg_attr(not(any(target_os = "linux", all(test, not(target_os = "macos")))), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildFinish {
+    Ready,
+    NoHardwareAdapter,
+    Failed,
+}
+
+/// Outcome reported to `warm_then_checked`'s `done` callback.
+#[cfg_attr(not(any(target_os = "linux", all(test, not(target_os = "macos")))), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WarmOutcome {
+    /// A warmed device waited in the slot and `frame` completed.
+    Ready,
+    /// A `hardware_only` build rejected software-only adapters before `request_device` and
+    /// shader compilation, leaving the slot clean for other windows or explicit software work.
+    NoHardwareAdapter,
+    /// No device could be built (missing drivers, transient failure, or lost device).
+    Failed,
+}
+
 /// Explicit lifecycle state of GPU warm-up ownership.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum State {

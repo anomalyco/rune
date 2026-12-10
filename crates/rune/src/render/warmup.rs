@@ -104,10 +104,11 @@ pub(crate) fn warm_gpu_with_owner(
 #[cfg(target_os = "linux")]
 pub(crate) fn warm_gpu_then(
     features: wgpu::Features,
+    hardware_only: bool,
     frame: impl FnOnce(&super::Gpu, &mut Renderer) + Send + 'static,
-    done: impl FnOnce() + Send + 'static,
+    done: impl FnOnce(super::warm_machine::WarmOutcome) + Send + 'static,
 ) -> std::io::Result<()> {
-    super::prewarm::warm_then(features, frame, done)
+    super::prewarm::warm_then(features, hardware_only, frame, done)
 }
 
 #[cfg(target_os = "linux")]
