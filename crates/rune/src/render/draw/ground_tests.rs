@@ -1,7 +1,8 @@
 use bytemuck::Zeroable as _;
 
-use super::ground::{
-    GroundFill, clear_matches_ground, cleared_ground_range, format_matches_blend, ground_of,
+use super::{
+    GroundFill, PassTarget, clear_matches_ground, cleared_ground_range, format_matches_blend,
+    ground_of,
 };
 use crate::render::{
     Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE,
@@ -23,29 +24,43 @@ fn wgpu_color(c: [f32; 4]) -> wgpu::Color {
     wgpu::Color { r: f64::from(c[0]), g: f64::from(c[1]), b: f64::from(c[2]), a: f64::from(c[3]) }
 }
 
+fn plain_target(format: wgpu::TextureFormat, viewport: (u32, u32)) -> PassTarget {
+    PassTarget {
+        renderer_format: format,
+        pass_format: format,
+        tex_format: format,
+        viewport,
+        tex_size: viewport,
+        plain_tex: true,
+    }
+}
+
 #[test]
 fn ground_of_accepts_plain_opaque_full_target_rects() {
     let vp = (1179, 2556);
     let fill = [0.95468706, 0.95468706, 0.95468706, 1.0];
 
-    assert_eq!(ground_of(Some(&full_rect(vp, fill)), vp, true), Some(GroundFill { fill, srgb_blend: true }));
-    assert_eq!(ground_of(Some(&full_rect(vp, fill)), vp, false), Some(GroundFill { fill, srgb_blend: false }));
+    assert_eq!(ground_of(Some(&full_rect(vp, fill)), vp, true), Some(GroundFill { fill, viewport: vp, srgb_blend: true }));
+    assert_eq!(ground_of(Some(&full_rect(vp, fill)), vp, false), Some(GroundFill { fill, viewport: vp, srgb_blend: false }));
 
     let exact_clip = Instance { clip: [0.0, 0.0, vp.0 as f32, vp.1 as f32], ..full_rect(vp, fill) };
-    assert_eq!(ground_of(Some(&exact_clip), vp, true), Some(GroundFill { fill, srgb_blend: true }));
+    assert_eq!(ground_of(Some(&exact_clip), vp, true), Some(GroundFill { fill, viewport: vp, srgb_blend: true }));
 
     let oversized = Instance {
         rect: [-8.0, -4.0, vp.0 as f32 + 16.0, vp.1 as f32 + 8.0],
         params: [0.0, KIND_RECT, 0.5, 1.0],
         ..full_rect(vp, fill)
     };
-    assert_eq!(ground_of(Some(&oversized), vp, true), Some(GroundFill { fill, srgb_blend: true }));
+    assert_eq!(ground_of(Some(&oversized), vp, true), Some(GroundFill { fill, viewport: vp, srgb_blend: true }));
 
     let wide = [1.22, -0.04, 0.85, 1.0];
-    assert_eq!(ground_of(Some(&full_rect((64, 64), wide)), (64, 64), false), Some(GroundFill { fill: wide, srgb_blend: false }));
+    assert_eq!(
+        ground_of(Some(&full_rect((64, 64), wide)), (64, 64), false),
+        Some(GroundFill { fill: wide, viewport: (64, 64), srgb_blend: false }),
+    );
     assert_eq!(
         ground_of(Some(&full_rect((1, 1), [0.2, 0.4, 0.6, 1.0])), (1, 1), true),
-        Some(GroundFill { fill: [0.2, 0.4, 0.6, 1.0], srgb_blend: true }),
+        Some(GroundFill { fill: [0.2, 0.4, 0.6, 1.0], viewport: (1, 1), srgb_blend: true }),
     );
 }
 
@@ -143,22 +158,54 @@ fn ground_of_rejects_non_plain_or_partial_instances() {
 fn cleared_ground_range_enforces_exact_match_and_fail_closed_guards() {
     use wgpu::TextureFormat as F;
 
+    let vp = (320, 240);
     let srgb_fill = [0.7353569, 0.7353569, 0.7353569, 1.0];
     let linear_fill = [0.5, 0.5, 0.5, 1.0];
-    let srgb_ground = Some(GroundFill { fill: srgb_fill, srgb_blend: true });
-    let lin_ground = Some(GroundFill { fill: linear_fill, srgb_blend: false });
+    let srgb_ground = Some(GroundFill { fill: srgb_fill, viewport: vp, srgb_blend: true });
+    let lin_ground = Some(GroundFill { fill: linear_fill, viewport: vp, srgb_blend: false });
     let clear_srgb = wgpu::LoadOp::Clear(wgpu_color(srgb_fill));
     let clear_lin = wgpu::LoadOp::Clear(wgpu_color(linear_fill));
 
     // Exact match on cleared whole passes skips index 0.
-    assert_eq!(cleared_ground_range(srgb_ground, true, F::Rgba8Unorm, false, true, &clear_srgb, 0..12), 1..12);
-    assert_eq!(cleared_ground_range(srgb_ground, true, F::Bgra8Unorm, false, true, &clear_srgb, 0..1), 1..1);
-    assert_eq!(cleared_ground_range(lin_ground, false, F::Rgba8UnormSrgb, false, true, &clear_lin, 0..4), 1..4);
-    assert_eq!(cleared_ground_range(lin_ground, false, F::Rgba16Float, false, true, &clear_lin, 0..4), 1..4);
-    assert_eq!(cleared_ground_range(srgb_ground, true, F::Rgba16Float, false, true, &clear_srgb, 0..4), 1..4);
+    assert_eq!(cleared_ground_range(srgb_ground, true, plain_target(F::Rgba8Unorm, vp), false, true, &clear_srgb, 0..12), 1..12);
+    assert_eq!(cleared_ground_range(srgb_ground, true, plain_target(F::Bgra8Unorm, vp), false, true, &clear_srgb, 0..1), 1..1);
+    assert_eq!(cleared_ground_range(lin_ground, false, plain_target(F::Rgba8UnormSrgb, vp), false, true, &clear_lin, 0..4), 1..4);
+    assert_eq!(cleared_ground_range(lin_ground, false, plain_target(F::Bgra8UnormSrgb, vp), false, true, &clear_lin, 0..4), 1..4);
+    assert_eq!(cleared_ground_range(lin_ground, false, plain_target(F::Rgba16Float, vp), false, true, &clear_lin, 0..4), 1..4);
+    assert_eq!(cleared_ground_range(lin_ground, false, plain_target(F::Rgb10a2Unorm, vp), false, true, &clear_lin, 0..4), 1..4);
+
+    // Wide-colour / 10-bit targets require linear light (`!srgb_blend`) strictly.
+    assert!(!format_matches_blend(F::Rgba16Float, true));
+    assert!(!format_matches_blend(F::Rgb10a2Unorm, true));
+    assert!(format_matches_blend(F::Rgba16Float, false));
+    assert!(format_matches_blend(F::Rgb10a2Unorm, false));
+    assert_eq!(cleared_ground_range(srgb_ground, true, plain_target(F::Rgba16Float, vp), false, true, &clear_srgb, 0..4), 0..4);
+    assert_eq!(cleared_ground_range(srgb_ground, true, plain_target(F::Rgb10a2Unorm, vp), false, true, &clear_srgb, 0..4), 0..4);
+
+    // Exact bit equality distinguishes `+0.0` from `-0.0` (critical on `Rgba16Float`).
+    let pos_zero = [0.0f32, 0.0, 0.0, 1.0];
+    let neg_zero = [-0.0f32, 0.0, 0.0, 1.0];
+    assert!(clear_matches_ground(wgpu_color(pos_zero), pos_zero));
+    assert!(clear_matches_ground(wgpu_color(neg_zero), neg_zero));
+    assert!(!clear_matches_ground(wgpu_color(neg_zero), pos_zero));
+    assert!(!clear_matches_ground(wgpu_color(pos_zero), neg_zero));
+    assert!(!clear_matches_ground(
+        wgpu::Color { r: f64::NAN, g: 0.0, b: 0.0, a: 1.0 },
+        [f32::NAN, 0.0, 0.0, 1.0],
+    ));
+    let pos_ground = Some(GroundFill { fill: pos_zero, viewport: vp, srgb_blend: false });
+    let neg_ground = Some(GroundFill { fill: neg_zero, viewport: vp, srgb_blend: false });
+    assert_eq!(
+        cleared_ground_range(pos_ground, false, plain_target(F::Rgba16Float, vp), false, true, &wgpu::LoadOp::Clear(wgpu_color(neg_zero)), 0..4),
+        0..4,
+    );
+    assert_eq!(
+        cleared_ground_range(neg_ground, false, plain_target(F::Rgba16Float, vp), false, true, &wgpu::LoadOp::Clear(wgpu_color(neg_zero)), 0..4),
+        1..4,
+    );
 
     // Partial damage / retained load (`LoadOp::Load`) never skips.
-    assert_eq!(cleared_ground_range(srgb_ground, true, F::Rgba8Unorm, false, true, &wgpu::LoadOp::Load, 0..12), 0..12);
+    assert_eq!(cleared_ground_range(srgb_ground, true, plain_target(F::Rgba8Unorm, vp), false, true, &wgpu::LoadOp::Load, 0..12), 0..12);
 
     // Mismatched clear colour (1 ULP delta, transparent, linear-vs-sRGB, NaN) never skips.
     let one_ulp = [f32::from_bits(srgb_fill[0].to_bits() + 1), srgb_fill[1], srgb_fill[2], 1.0];
@@ -171,7 +218,7 @@ fn cleared_ground_range_enforces_exact_match_and_fail_closed_guards() {
     ] {
         assert!(!clear_matches_ground(bad_clear, srgb_fill));
         let load = wgpu::LoadOp::Clear(bad_clear);
-        assert_eq!(cleared_ground_range(srgb_ground, true, F::Rgba8Unorm, false, true, &load, 0..12), 0..12);
+        assert_eq!(cleared_ground_range(srgb_ground, true, plain_target(F::Rgba8Unorm, vp), false, true, &load, 0..12), 0..12);
     }
 
     // `srgb_blend` mismatch against prepared ground or target format never skips.
@@ -180,16 +227,45 @@ fn cleared_ground_range_enforces_exact_match_and_fail_closed_guards() {
     assert!(!format_matches_blend(F::Rgba8UnormSrgb, true));
     assert!(!format_matches_blend(F::Bgra8UnormSrgb, true));
     assert!(!format_matches_blend(F::R8Unorm, true));
-    assert_eq!(cleared_ground_range(srgb_ground, false, F::Rgba8UnormSrgb, false, true, &clear_srgb, 0..5), 0..5);
-    assert_eq!(cleared_ground_range(lin_ground, false, F::Rgba8Unorm, false, true, &clear_lin, 0..5), 0..5);
-    assert_eq!(cleared_ground_range(srgb_ground, true, F::Rgba8UnormSrgb, false, true, &clear_srgb, 0..5), 0..5);
+    assert_eq!(cleared_ground_range(srgb_ground, false, plain_target(F::Rgba8UnormSrgb, vp), false, true, &clear_srgb, 0..5), 0..5);
+    assert_eq!(cleared_ground_range(lin_ground, false, plain_target(F::Rgba8Unorm, vp), false, true, &clear_lin, 0..5), 0..5);
+    assert_eq!(cleared_ground_range(srgb_ground, true, plain_target(F::Rgba8UnormSrgb, vp), false, true, &clear_srgb, 0..5), 0..5);
+
+    // Sub-viewport / target dimension / target format / non-plain texture mismatches fail closed.
+    let base_target = plain_target(F::Rgba8Unorm, vp);
+    for bad_target in [
+        PassTarget { tex_size: (400, 300), ..base_target },
+        PassTarget { tex_size: (200, 160), ..base_target },
+        PassTarget { viewport: (320, 200), tex_size: (320, 200), ..base_target },
+        PassTarget { viewport: (0, 240), tex_size: (0, 240), ..base_target },
+        PassTarget { plain_tex: false, ..base_target },
+        PassTarget { pass_format: F::Bgra8Unorm, tex_format: F::Bgra8Unorm, ..base_target },
+        PassTarget { tex_format: F::Bgra8Unorm, ..base_target },
+    ] {
+        assert_eq!(
+            cleared_ground_range(srgb_ground, true, bad_target, false, true, &clear_srgb, 0..5),
+            0..5,
+            "mismatched target {bad_target:?} must fail closed",
+        );
+    }
+
+    // Valid sRGB-twin swapchain view (`Bgra8Unorm` view on `Bgra8UnormSrgb` texture) still skips.
+    let twin_target = PassTarget {
+        renderer_format: F::Bgra8Unorm,
+        pass_format: F::Bgra8Unorm,
+        tex_format: F::Bgra8UnormSrgb,
+        viewport: vp,
+        tex_size: vp,
+        plain_tex: true,
+    };
+    assert_eq!(cleared_ground_range(srgb_ground, true, twin_target, false, true, &clear_srgb, 0..5), 1..5);
 
     // Active native surfaces, non-"vs" entry, sub-ranges starting > 0, empty range, or missing ground never skip.
-    assert_eq!(cleared_ground_range(srgb_ground, true, F::Rgba8Unorm, true, true, &clear_srgb, 0..5), 0..5);
-    assert_eq!(cleared_ground_range(srgb_ground, true, F::Rgba8Unorm, false, false, &clear_srgb, 0..5), 0..5);
-    assert_eq!(cleared_ground_range(srgb_ground, true, F::Rgba8Unorm, false, true, &clear_srgb, 1..5), 1..5);
-    assert_eq!(cleared_ground_range(srgb_ground, true, F::Rgba8Unorm, false, true, &clear_srgb, 0..0), 0..0);
-    assert_eq!(cleared_ground_range(None, true, F::Rgba8Unorm, false, true, &clear_srgb, 0..5), 0..5);
+    assert_eq!(cleared_ground_range(srgb_ground, true, base_target, true, true, &clear_srgb, 0..5), 0..5);
+    assert_eq!(cleared_ground_range(srgb_ground, true, base_target, false, false, &clear_srgb, 0..5), 0..5);
+    assert_eq!(cleared_ground_range(srgb_ground, true, base_target, false, true, &clear_srgb, 1..5), 1..5);
+    assert_eq!(cleared_ground_range(srgb_ground, true, base_target, false, true, &clear_srgb, 0..0), 0..0);
+    assert_eq!(cleared_ground_range(None, true, base_target, false, true, &clear_srgb, 0..5), 0..5);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -260,6 +336,8 @@ mod gpu_tests {
 
     #[test]
     fn matching_clear_skips_root_draw_with_zero_pixel_delta_in_srgb_and_linear() {
+        use wgpu::TextureFormat as F;
+
         let Some(gpu) = Gpu::test_headless() else { return };
         let size = (96u32, 80u32);
         fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -270,7 +348,13 @@ mod gpu_tests {
             )
         }
 
-        for (format, srgb_blend) in [(OFFSCREEN_FORMAT, true), (OFFSCREEN_FORMAT_LINEAR, false)] {
+        for (format, srgb_blend) in [
+            (OFFSCREEN_FORMAT, true),
+            (OFFSCREEN_FORMAT_LINEAR, false),
+            (F::Bgra8Unorm, true),
+            (F::Bgra8UnormSrgb, false),
+            (F::Rgba16Float, false),
+        ] {
             let mut rt = Runtime::new((), view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
             rt.set_srgb_blend(srgb_blend);
             rt.frame(0.0);
@@ -281,11 +365,14 @@ mod gpu_tests {
             let mut renderer = Renderer::new(&gpu.device, format);
             assert_eq!(renderer.srgb_blend(), srgb_blend);
             renderer.set_glyph_pack_telemetry(true);
+            let check_target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
+            let expected_bytes = (size.0 * size.1 * format.block_copy_size(None).unwrap()) as usize;
 
             let skipped = render_pixels(&gpu, &mut renderer, &mut rt.text.atlas, &rt.instances, size, format, clear);
             let skipped_stats = renderer.take_glyph_pack_stats();
+            assert_eq!(skipped.len(), expected_bytes, "raw target byte count for {format:?}");
             assert_eq!(
-                renderer.cleared_range(&wgpu::LoadOp::Clear(wgpu_color(clear)), format, 0..count),
+                renderer.cleared_range(&check_target.view, &wgpu::LoadOp::Clear(wgpu_color(clear)), format, 0..count),
                 1..count,
                 "exact clear match must skip instance 0 for {format:?}",
             );
@@ -293,7 +380,7 @@ mod gpu_tests {
 
             let drawn_all = render_via_caller_pass(&gpu, &mut renderer, &mut rt.text.atlas, &rt.instances, size, format, clear);
             assert_eq!(renderer.take_glyph_pack_stats().emitted_instances, u64::from(count));
-            assert_eq!(skipped, drawn_all, "zero pixel delta required for {format:?}");
+            assert_eq!(skipped, drawn_all, "zero raw target-byte delta required for {format:?}");
 
             // Root-only frame emits zero draws on matching clear, one draw on mismatched clear.
             let root_only = [rt.instances[0]];
@@ -301,10 +388,10 @@ mod gpu_tests {
             assert_eq!(renderer.take_glyph_pack_stats().emitted_draws, 0);
 
             let wrong_clear = [0.0, 0.0, 0.0, 1.0];
-            assert_eq!(renderer.cleared_range(&wgpu::LoadOp::Clear(wgpu_color(wrong_clear)), format, 0..1), 0..1);
+            assert_eq!(renderer.cleared_range(&check_target.view, &wgpu::LoadOp::Clear(wgpu_color(wrong_clear)), format, 0..1), 0..1);
             let wrong_px = render_pixels(&gpu, &mut renderer, &mut rt.text.atlas, &root_only, size, format, wrong_clear);
             assert_eq!(renderer.take_glyph_pack_stats().emitted_draws, 1);
-            assert_eq!(wrong_px, root_px);
+            assert_eq!(wrong_px, root_px, "root-only raw target bytes must match for {format:?}");
 
             let opposite_clear = if srgb_blend {
                 [0.75, 0.82, 0.90, 1.0]
@@ -317,11 +404,135 @@ mod gpu_tests {
                 ]
             };
             assert_eq!(
-                renderer.cleared_range(&wgpu::LoadOp::Clear(wgpu_color(opposite_clear)), format, 0..1),
+                renderer.cleared_range(&check_target.view, &wgpu::LoadOp::Clear(wgpu_color(opposite_clear)), format, 0..1),
                 0..1,
-                "mismatched sRGB/linear clear must not skip",
+                "mismatched sRGB/linear clear must not skip for {format:?}",
             );
         }
+    }
+
+    #[test]
+    fn quantization_boundaries_signed_zero_and_target_guards_preserve_exact_bytes() {
+        use wgpu::TextureFormat as F;
+
+        let Some(gpu) = Gpu::test_headless() else { return };
+        let size = (32u32, 24u32);
+        let mut atlas = crate::text::Atlas::new();
+
+        // 1. Raw target-byte parity at 8-bit UNORM, 8-bit sRGB, and Rgba16Float quantization boundaries.
+        let unorm_fills: &[[f32; 4]] = &[
+            [0.0, 1.0 / 255.0, 254.0 / 255.0, 1.0],
+            [0.5, 127.0 / 255.0, 128.0 / 255.0, 1.0],
+            [127.49 / 255.0, 127.51 / 255.0, 0.51 / 255.0, 1.0],
+        ];
+        let srgb_fills: &[[f32; 4]] = &[
+            [0.0, 0.0031308, 0.212, 1.0],
+            [0.216, 0.75, 0.99, 1.0],
+            [0.001, 0.18, 0.92, 1.0],
+        ];
+        let f16_fills: &[[f32; 4]] = &[
+            [1.25, -0.0625, 0.5, 1.0],
+            [0.00006103515625, 0.1, 0.33333334, 1.0],
+        ];
+
+        for (format, fills) in [
+            (F::Rgba8Unorm, unorm_fills),
+            (F::Bgra8Unorm, unorm_fills),
+            (F::Rgba8UnormSrgb, srgb_fills),
+            (F::Bgra8UnormSrgb, srgb_fills),
+            (F::Rgba16Float, f16_fills),
+        ] {
+            let mut renderer = Renderer::new(&gpu.device, format);
+            renderer.set_glyph_pack_telemetry(true);
+            let probe = Offscreen::with_format(&gpu.device, size.0, size.1, format);
+            for &fill in fills {
+                let root = [full_rect(size, fill)];
+                let skipped = render_pixels(&gpu, &mut renderer, &mut atlas, &root, size, format, fill);
+                assert_eq!(renderer.take_glyph_pack_stats().emitted_draws, 0, "format={format:?} fill={fill:?}");
+                assert_eq!(renderer.cleared_range(&probe.view, &wgpu::LoadOp::Clear(wgpu_color(fill)), format, 0..1), 1..1);
+
+                let mismatch = if fill[0] == 0.0 { [1.0, 1.0, 1.0, 1.0] } else { [0.0, 0.0, 0.0, 1.0] };
+                let drawn = render_pixels(&gpu, &mut renderer, &mut atlas, &root, size, format, mismatch);
+                assert_eq!(renderer.take_glyph_pack_stats().emitted_draws, 1, "format={format:?} fill={fill:?}");
+                assert_eq!(skipped, drawn, "raw target-byte quantization parity failed for {format:?} fill={fill:?}");
+            }
+        }
+
+        // 2. Signed zero (`+0.0` vs `-0.0`) and `srgb_blend` override fail closed on `Rgba16Float`.
+        let mut r16 = Renderer::new(&gpu.device, F::Rgba16Float);
+        r16.set_glyph_pack_telemetry(true);
+        let probe16 = Offscreen::with_format(&gpu.device, size.0, size.1, F::Rgba16Float);
+        let pos_zero = [0.0f32, 0.0, 0.0, 1.0];
+        let neg_zero = [-0.0f32, 0.0, 0.0, 1.0];
+        let pos_root = [full_rect(size, pos_zero)];
+        let px_pos = render_pixels(&gpu, &mut r16, &mut atlas, &pos_root, size, F::Rgba16Float, neg_zero);
+        assert_eq!(r16.take_glyph_pack_stats().emitted_draws, 1, "-0.0 clear must not skip +0.0 root on Rgba16Float");
+        assert_eq!(r16.cleared_range(&probe16.view, &wgpu::LoadOp::Clear(wgpu_color(neg_zero)), F::Rgba16Float, 0..1), 0..1);
+        assert_eq!(u16::from_le_bytes([px_pos[0], px_pos[1]]), 0x0000, "drawn +0.0 root must store +0.0 f16 bits");
+
+        r16.set_srgb_blend(true);
+        r16.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &pos_root, size);
+        assert_eq!(r16.cleared_range(&probe16.view, &wgpu::LoadOp::Clear(wgpu_color(pos_zero)), F::Rgba16Float, 0..1), 0..1);
+
+        // 3. Sub-viewport / mismatched target dimensions / mismatched offscreen format fail closed.
+        let bg = [0.2, 0.4, 0.6, 1.0];
+        let pair = [
+            full_rect(size, bg),
+            Instance {
+                rect: [4.0, 4.0, 12.0, 10.0],
+                fill: [0.9, 0.2, 0.1, 1.0],
+                params: [0.0, KIND_RECT, 0.0, 1.0],
+                clip: NO_CLIP,
+                ..Instance::zeroed()
+            },
+        ];
+        let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        r.set_glyph_pack_telemetry(true);
+        r.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &pair, size);
+
+        for bad_size in [(48u32, 36u32), (20u32, 16u32)] {
+            let t = Offscreen::with_format(&gpu.device, bad_size.0, bad_size.1, OFFSCREEN_FORMAT);
+            assert_eq!(
+                r.cleared_range(&t.view, &wgpu::LoadOp::Clear(wgpu_color(bg)), OFFSCREEN_FORMAT, 0..2),
+                0..2,
+                "target size {bad_size:?} != viewport {size:?} must fail closed",
+            );
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.draw(&mut enc, &t.view, bg);
+            r.submit(&gpu.queue, enc);
+            assert_eq!(r.take_glyph_pack_stats().emitted_instances, 2, "sub-viewport pass must draw root for {bad_size:?}");
+        }
+
+        r.add_format(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+        let lin_target = Offscreen::with_format(&gpu.device, size.0, size.1, OFFSCREEN_FORMAT_LINEAR);
+        assert_eq!(r.cleared_range(&lin_target.view, &wgpu::LoadOp::Clear(wgpu_color(bg)), OFFSCREEN_FORMAT_LINEAR, 0..2), 0..2);
+
+        let bgra_target = Offscreen::with_format(&gpu.device, size.0, size.1, F::Bgra8Unorm);
+        assert_eq!(r.cleared_range(&bgra_target.view, &wgpu::LoadOp::Clear(wgpu_color(bg)), OFFSCREEN_FORMAT, 0..2), 0..2);
+
+        // 4. Valid sRGB-twin swapchain view (`Bgra8Unorm` view over `Bgra8UnormSrgb` texture) still skips.
+        let mut r_bgra = Renderer::new(&gpu.device, F::Bgra8Unorm);
+        r_bgra.set_glyph_pack_telemetry(true);
+        r_bgra.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &pair, size);
+        let twin_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ground-srgb-twin"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: F::Bgra8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[F::Bgra8Unorm],
+        });
+        let twin_view = twin_tex.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(F::Bgra8Unorm),
+            ..Default::default()
+        });
+        assert_eq!(r_bgra.cleared_range(&twin_view, &wgpu::LoadOp::Clear(wgpu_color(bg)), F::Bgra8Unorm, 0..2), 1..2);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        r_bgra.draw(&mut enc, &twin_view, bg);
+        r_bgra.submit(&gpu.queue, enc);
+        assert_eq!(r_bgra.take_glyph_pack_stats().emitted_instances, 1);
     }
 
     #[test]
@@ -329,6 +540,7 @@ mod gpu_tests {
         let Some(gpu) = Gpu::test_headless() else { return };
         let size = (64u32, 64u32);
         let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let target = Offscreen::new(&gpu.device, size.0, size.1);
 
         let check_not_skipped = |renderer: &mut Renderer, view: fn(&(), &mut Cx<()>) -> El, label: &str| -> Vec<Instance> {
             let mut rt = Runtime::new((), view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
@@ -338,7 +550,7 @@ mod gpu_tests {
             assert!(count > 0, "{label}: expected at least one instance");
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             assert_eq!(
-                renderer.cleared_range(&wgpu::LoadOp::Clear(wgpu_color(clear)), OFFSCREEN_FORMAT, 0..count),
+                renderer.cleared_range(&target.view, &wgpu::LoadOp::Clear(wgpu_color(clear)), OFFSCREEN_FORMAT, 0..count),
                 0..count,
                 "{label} must fail closed and draw instance 0",
             );
@@ -426,7 +638,7 @@ mod gpu_tests {
         let blur_target = Offscreen::new(&gpu.device, size.0, size.1);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut blur_rt.text.atlas, &blur_rt.instances, size);
         assert_eq!(
-            renderer.cleared_range(&wgpu::LoadOp::Clear(wgpu_color(blur_clear)), OFFSCREEN_FORMAT, 0..blur_count),
+            renderer.cleared_range(&blur_target.view, &wgpu::LoadOp::Clear(wgpu_color(blur_clear)), OFFSCREEN_FORMAT, 0..blur_count),
             1..blur_count,
         );
         let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -497,7 +709,8 @@ mod gpu_tests {
         assert_eq!(partial_kind, Ok(KeptDraw::Partial));
 
         let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        let full_px = render_pixels(&gpu, &mut fresh, &mut dmg_rt.text.atlas, &dmg_rt.instances, size, OFFSCREEN_FORMAT, dmg_rt.clear_color());
+        let clear = dmg_rt.clear_color();
+        let full_px = render_pixels(&gpu, &mut fresh, &mut dmg_rt.text.atlas, &dmg_rt.instances, size, OFFSCREEN_FORMAT, clear);
         assert_eq!(partial_px, full_px, "partial damage redraw must restore the root fill with zero delta");
 
         // 4. `draw_target_range_with` on a full-target rect followed by another rect matches reference.

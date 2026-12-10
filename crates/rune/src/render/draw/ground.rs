@@ -20,18 +20,30 @@ const MAX_GROUND_COORD: f32 = 1e6;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::render) struct GroundFill {
     pub(in crate::render) fill: [f32; 4],
+    pub(in crate::render) viewport: (u32, u32),
     pub(in crate::render) srgb_blend: bool,
 }
 
-/// Whether `format`'s colour transfer agrees with `srgb_blend` (or is a wide-colour / 10-bit
-/// target that supports both linear and extended-sRGB encoding directly).
+/// Target geometry and format metadata for a cleared render pass.
+#[derive(Clone, Copy, Debug)]
+struct PassTarget {
+    renderer_format: wgpu::TextureFormat,
+    pass_format: wgpu::TextureFormat,
+    tex_format: wgpu::TextureFormat,
+    viewport: (u32, u32),
+    tex_size: (u32, u32),
+    plain_tex: bool,
+}
+
+/// Whether `format`'s colour transfer agrees with `srgb_blend`: non-sRGB 8-bit targets pair with
+/// `srgb_blend == true`, while `*Srgb` and linear wide-colour / 10-bit targets (`Rgba16Float`,
+/// `Rgb10a2Unorm`) pair strictly with `srgb_blend == false` (linear light).
 #[inline]
-pub(super) const fn format_matches_blend(format: wgpu::TextureFormat, srgb_blend: bool) -> bool {
+const fn format_matches_blend(format: wgpu::TextureFormat, srgb_blend: bool) -> bool {
     use wgpu::TextureFormat as F;
     match format {
         F::Bgra8Unorm | F::Rgba8Unorm => srgb_blend,
-        F::Bgra8UnormSrgb | F::Rgba8UnormSrgb => !srgb_blend,
-        F::Rgba16Float | F::Rgb10a2Unorm => true,
+        F::Bgra8UnormSrgb | F::Rgba8UnormSrgb | F::Rgba16Float | F::Rgb10a2Unorm => !srgb_blend,
         _ => false,
     }
 }
@@ -114,25 +126,29 @@ pub(in crate::render) fn ground_of(
         return None;
     }
 
-    Some(GroundFill { fill: i.fill, srgb_blend })
+    Some(GroundFill { fill: i.fill, viewport, srgb_blend })
 }
 
-/// Returns whether `clear` matches `ground` bit-for-bit (`f32 -> f64` exact equality) with
-/// opaque alpha `1.0`.
+/// Returns whether `clear` matches `ground` bit-for-bit (`f64::to_bits` exact equality, so
+/// `+0.0` and `-0.0` stay distinct on floating-point targets such as `Rgba16Float`).
 #[inline]
-pub(super) fn clear_matches_ground(clear: wgpu::Color, ground: [f32; 4]) -> bool {
-    clear.r == f64::from(ground[0])
-        && clear.g == f64::from(ground[1])
-        && clear.b == f64::from(ground[2])
-        && clear.a == f64::from(ground[3])
+fn clear_matches_ground(clear: wgpu::Color, ground: [f32; 4]) -> bool {
+    clear.r.is_finite()
+        && clear.g.is_finite()
+        && clear.b.is_finite()
+        && clear.a.is_finite()
+        && clear.r.to_bits() == f64::from(ground[0]).to_bits()
+        && clear.g.to_bits() == f64::from(ground[1]).to_bits()
+        && clear.b.to_bits() == f64::from(ground[2]).to_bits()
+        && clear.a.to_bits() == f64::from(ground[3]).to_bits()
 }
 
 /// Pure decision function for skipping `instances[0]` on a render pass that opens with `load`.
 #[inline]
-pub(super) fn cleared_ground_range(
+fn cleared_ground_range(
     ground: Option<GroundFill>,
     srgb_blend: bool,
-    format: wgpu::TextureFormat,
+    target: PassTarget,
     has_active_surfaces: bool,
     vertex_entry_is_vs: bool,
     load: &wgpu::LoadOp<wgpu::Color>,
@@ -144,8 +160,16 @@ pub(super) fn cleared_ground_range(
     let (wgpu::LoadOp::Clear(clear), Some(ground)) = (load, ground) else {
         return range;
     };
-    if ground.srgb_blend != srgb_blend
-        || !format_matches_blend(format, srgb_blend)
+    let target_ok = target.plain_tex
+        && target.viewport.0 > 0
+        && target.viewport.1 > 0
+        && target.viewport == ground.viewport
+        && target.tex_size == target.viewport
+        && target.pass_format == target.renderer_format
+        && target.tex_format.remove_srgb_suffix() == target.pass_format.remove_srgb_suffix();
+    if !target_ok
+        || ground.srgb_blend != srgb_blend
+        || !format_matches_blend(target.pass_format, srgb_blend)
         || !clear_matches_ground(*clear, ground.fill)
     {
         return range;
@@ -159,15 +183,28 @@ impl Renderer {
     #[inline]
     pub(in crate::render) fn cleared_range(
         &self,
+        view: &wgpu::TextureView,
         load: &wgpu::LoadOp<wgpu::Color>,
         format: wgpu::TextureFormat,
         range: Range<u32>,
     ) -> Range<u32> {
         let has_active_surfaces = self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing());
+        let tex = view.texture();
+        let [vw, vh] = self.target_frame(None).1;
+        let target = PassTarget {
+            renderer_format: self.format,
+            pass_format: format,
+            tex_format: tex.format(),
+            viewport: (vw, vh),
+            tex_size: (tex.width(), tex.height()),
+            plain_tex: tex.dimension() == wgpu::TextureDimension::D2
+                && tex.sample_count() == 1
+                && tex.mip_level_count() == 1,
+        };
         cleared_ground_range(
             self.ground,
             self.srgb_blend,
-            format,
+            target,
             has_active_surfaces,
             self.vertex_entry == "vs",
             load,
@@ -175,3 +212,7 @@ impl Renderer {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "ground_tests.rs"]
+mod ground_tests;

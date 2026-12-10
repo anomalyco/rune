@@ -359,7 +359,7 @@ impl Renderer {
         };
         let target_size = self.target_frame(None).1;
         let load = wgpu::LoadOp::Clear(clear_color);
-        let prefix = self.cleared_range(&load, self.format, 0..plan.prefix_end);
+        let prefix = self.cleared_range(view, &load, self.format, 0..plan.prefix_end);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame-pose-only"),
