@@ -17,7 +17,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::{Cell, UnsafeCell};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 /// One sample per this many bytes asked for.
 pub const INTERVAL: usize = 32 << 10;
@@ -53,11 +53,10 @@ struct Live {
     weight: usize,
 }
 
-struct Tables {
-    sites: *mut Site,
-    live: *mut Live,
-    used_sites: usize,
-}
+struct Tables { sites: *mut Site, live: *mut Live }
+
+#[repr(align(64))]
+struct AlignedFilter([AtomicU64; FILTER_BITS / 64]);
 
 /// The calls sampling makes into the system. `zeroed` and `release` run under the sampler's lock
 /// and must not allocate; `capture` and `start_dumper` run after it, with the thread marked
@@ -77,9 +76,19 @@ struct Sampler {
     lock: AtomicBool,
     ready: AtomicBool,
     tables: UnsafeCell<Tables>,
-    /// A bit per address hash: set while some sampled block may hash there, so most frees skip the lock.
-    filter: [AtomicU64; FILTER_BITS / 64],
+    used_sites: AtomicUsize,
     dropped: AtomicU64,
+    /// A bit per address hash: set while some sampled block may hash there, so most frees skip the lock.
+    /// Padded to its own 64-byte cacheline so `lock` and `tables` writes do not bounce lock-free `freed()` loads.
+    filter: AlignedFilter,
+}
+
+/// Releases `Sampler::lock` on drop so even an unwinding call cannot leave the allocator spinlock wedged.
+struct SamplerGuard<'a>(&'a Sampler);
+
+impl Drop for SamplerGuard<'_> {
+    #[inline]
+    fn drop(&mut self) { self.0.lock.store(false, Release); }
 }
 
 // SAFETY: every access to `tables` is synchronized under `lock`.
@@ -202,20 +211,19 @@ impl Sampler {
         Sampler {
             lock: AtomicBool::new(false),
             ready: AtomicBool::new(false),
-            tables: UnsafeCell::new(Tables { sites: std::ptr::null_mut(), live: std::ptr::null_mut(), used_sites: 0 }),
-            filter: [const { AtomicU64::new(0) }; FILTER_BITS / 64],
+            tables: UnsafeCell::new(Tables { sites: std::ptr::null_mut(), live: std::ptr::null_mut() }),
+            used_sites: AtomicUsize::new(0),
             dropped: AtomicU64::new(0),
+            filter: AlignedFilter([const { AtomicU64::new(0) }; FILTER_BITS / 64]),
         }
     }
 
-    fn lock(&self) {
+    #[inline]
+    fn lock(&self) -> SamplerGuard<'_> {
         while self.lock.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
-            std::hint::spin_loop();
+            while self.lock.load(Relaxed) { std::hint::spin_loop(); }
         }
-    }
-
-    fn unlock(&self) {
-        self.lock.store(false, Release);
+        SamplerGuard(self)
     }
 
     fn allocated(&self, host: &impl Host, ptr: usize, size: usize) {
@@ -223,10 +231,11 @@ impl Sampler {
         let Some(_inside) = Inside::enter() else { return };
         let mut frames = [0usize; FRAMES];
         let depth = host.capture(&mut frames).min(FRAMES);
-        self.lock();
-        // SAFETY: under the lock.
-        let made = unsafe { self.record(host, ptr, weight, &frames[..depth]) };
-        self.unlock();
+        let made = {
+            let _guard = self.lock();
+            // SAFETY: `_guard` holds the lock.
+            unsafe { self.record(host, ptr, weight, &frames[..depth]) }
+        };
         // After unlocking: a thread's start allocates, and the lock isn't reentrant.
         if made {
             host.start_dumper();
@@ -235,13 +244,12 @@ impl Sampler {
 
     fn freed(&self, ptr: usize) {
         let (word, bit) = filter_bit(ptr);
-        if self.filter[word].load(Relaxed) & bit == 0 || inside() {
+        if self.filter.0[word].load(Relaxed) & bit == 0 || inside() {
             return;
         }
-        self.lock();
-        // SAFETY: under the lock.
+        let _guard = self.lock();
+        // SAFETY: `_guard` holds the lock.
         unsafe { self.forget(ptr) };
-        self.unlock();
     }
 
     /// Remembers a sample, making the tables on the first. True when this call made them, so the
@@ -281,11 +289,12 @@ impl Sampler {
                 break i;
             }
             if s.hash == 0 {
-                if t.used_sites * 4 > SITES * 3 {
+                let used = self.used_sites.load(Relaxed);
+                if used * 4 > SITES * 3 {
                     self.dropped.fetch_add(1, Relaxed);
                     return;
                 }
-                t.used_sites += 1;
+                self.used_sites.store(used + 1, Relaxed);
                 s.hash = hash;
                 s.depth = frames.len() as u8;
                 s.frames[..frames.len()].copy_from_slice(frames);
@@ -305,7 +314,7 @@ impl Sampler {
                 s.live_blocks += 1;
                 s.sampled_bytes += weight as u64;
                 let (word, bit) = filter_bit(ptr);
-                self.filter[word].fetch_or(bit, Relaxed);
+                self.filter.0[word].fetch_or(bit, Relaxed);
                 return;
             }
             j = (j + 1) & (LIVE - 1);
@@ -353,26 +362,10 @@ fn report() -> String {
     for (base, size, path) in os::modules() {
         writeln!(out, "module {base:x} {size:x} {path}").ok();
     }
-    if !SAMPLER.ready.load(Acquire) {
-        return out;
-    }
-    SAMPLER.lock();
-    // SAFETY: under the lock; `ready` says the tables exist.
-    let t = unsafe { &*SAMPLER.tables.get() };
-    let mut lines = Vec::new();
-    for i in 0..SITES {
-        // SAFETY: `i < SITES`.
-        let s = unsafe { *t.sites.add(i) };
-        if s.hash != 0 && s.live_bytes != 0 {
-            lines.push(s);
-        }
-    }
-    SAMPLER.unlock();
-    for s in lines {
+    if !SAMPLER.ready.load(Acquire) { return out; }
+    for s in collect_live_sites(&SAMPLER) {
         write!(out, "site {} {} {}", s.live_bytes, s.live_blocks, s.sampled_bytes).ok();
-        for f in &s.frames[..s.depth as usize] {
-            write!(out, " {f:x}").ok();
-        }
+        for f in &s.frames[..s.depth as usize] { write!(out, " {f:x}").ok(); }
         out.push('\n');
     }
     out.push_str("section nt-heaps\n");
@@ -387,6 +380,37 @@ fn report() -> String {
     }
     run_sections(&mut out);
     out
+}
+
+/// Snapshots every site with non-zero `live_bytes`, pre-reserving heap capacity outside
+/// `sampler.lock()` so the global allocator is never invoked while the spinlock is held.
+#[cfg(any(windows, test))]
+fn collect_live_sites(sampler: &Sampler) -> Vec<Site> {
+    if !sampler.ready.load(Acquire) { return Vec::new(); }
+    let mut cap = sampler.used_sites.load(Relaxed).saturating_add(64).min(SITES);
+    let mut lines = Vec::with_capacity(cap);
+    loop {
+        lines.clear();
+        let needed = {
+            let _guard = sampler.lock();
+            // SAFETY: `_guard` holds `sampler.lock`, and `ready` guarantees `sites` points to `SITES` initialized slots when non-null.
+            let sites = unsafe {
+                let ptr = (*sampler.tables.get()).sites;
+                if ptr.is_null() { &[] } else { std::slice::from_raw_parts(ptr, SITES) }
+            };
+            let mut total = 0usize;
+            for &s in sites {
+                if s.hash != 0 && s.live_bytes != 0 {
+                    total += 1;
+                    if lines.len() < lines.capacity() { lines.push(s); }
+                }
+            }
+            total
+        };
+        if needed <= lines.len() || cap >= SITES { return lines; }
+        cap = needed.saturating_add(64).min(SITES);
+        lines.reserve_exact(cap - lines.capacity());
+    }
 }
 
 /// Writes every contributed section into `out`, under `section <name>`.
@@ -487,14 +511,7 @@ impl NtHeap {
 /// Counts produced by one locked `HeapWalk` pass into caller-owned fixed slices.
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct HeapWalkStats {
-    regions_len: usize,
-    regions_dropped: usize,
-    big_len: usize,
-    big_dropped: usize,
-    busy: u64,
-    blocks: u64,
-}
+struct HeapWalkStats { regions_len: usize, regions_dropped: usize, big_len: usize, big_dropped: usize, busy: u64, blocks: u64 }
 
 /// Releases a locked NT heap on drop so even an unwinding walk never leaves a process heap locked.
 #[cfg(any(windows, test))]
@@ -549,14 +566,7 @@ impl<'a> HeapWalkAcc<'a> {
 /// Locks `handle` via [`HeapLockGuard`] and drains `next_entry` into fixed slices without
 /// allocating. Returns `None` if `lock` returns `false`, without invoking `unlock` or `next_entry`.
 #[cfg(any(windows, test))]
-fn walk_locked_heap<H: Copy>(
-    handle: H,
-    regions: &mut [HeapRegion],
-    big: &mut [HeapBigBlock],
-    lock: impl FnOnce(H) -> bool,
-    unlock: impl FnMut(H),
-    mut next_entry: impl FnMut(H) -> Option<HeapWalkEntry>,
-) -> Option<HeapWalkStats> {
+fn walk_locked_heap<H: Copy>(handle: H, regions: &mut [HeapRegion], big: &mut [HeapBigBlock], lock: impl FnOnce(H) -> bool, unlock: impl FnMut(H), mut next_entry: impl FnMut(H) -> Option<HeapWalkEntry>) -> Option<HeapWalkStats> {
     let _guard = HeapLockGuard::acquire(handle, lock, unlock)?;
     let mut acc = HeapWalkAcc::new(regions, big);
     while let Some(entry) = next_entry(handle) { acc.record(entry); }
@@ -574,13 +584,7 @@ fn try_zeroed_vec<T: Copy>(zero: T, len: usize) -> Option<Vec<T>> {
 /// Walks `handle` into fixed stack slices first; on saturation, allocates bounded scratch `Vec`s
 /// after unlock and runs one retry pass into their fixed slices before truncating after unlock.
 #[cfg(any(windows, test))]
-fn collect_nt_heap<H: Copy>(
-    handle: H,
-    handle_addr: usize,
-    stack_regions: &mut [HeapRegion],
-    stack_big: &mut [HeapBigBlock],
-    mut walk: impl FnMut(H, &mut [HeapRegion], &mut [HeapBigBlock]) -> Option<HeapWalkStats>,
-) -> Option<NtHeap> {
+fn collect_nt_heap<H: Copy>(handle: H, handle_addr: usize, stack_regions: &mut [HeapRegion], stack_big: &mut [HeapBigBlock], mut walk: impl FnMut(H, &mut [HeapRegion], &mut [HeapBigBlock]) -> Option<HeapWalkStats>) -> Option<NtHeap> {
     let first = walk(handle, stack_regions, stack_big)?;
     let need_retry = (first.regions_dropped > 0 && stack_regions.len() < NT_HEAP_MAX_REGIONS)
         || (first.big_dropped > 0 && stack_big.len() < NT_HEAP_MAX_BIG);

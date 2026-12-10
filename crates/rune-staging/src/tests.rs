@@ -203,15 +203,25 @@ fn mixed_size_return_displaces_smaller_free_chunk_for_steady_1mib_reuse() {
 }
 
 pub(crate) fn kept_normal_bytes(staging: &Staging) -> u64 {
-    let mut s = staging.lock();
-    s.receive(&staging.counters);
-    s.free.iter().map(|c| c.buffer.size()).sum()
+    let mut retired = Vec::new();
+    let sum = {
+        let mut s = staging.lock();
+        s.receive(&staging.shared.atomics, &mut retired);
+        s.free.iter().map(|c| c.buffer.size()).sum()
+    };
+    drop(retired);
+    sum
 }
 
 fn kept_oversized(staging: &Staging) -> (usize, u64) {
-    let mut s = staging.lock();
-    s.receive(&staging.counters);
-    (s.oversized_free.len(), s.oversized_bytes())
+    let mut retired = Vec::new();
+    let out = {
+        let mut s = staging.lock();
+        s.receive(&staging.shared.atomics, &mut retired);
+        (s.oversized_free.len(), s.oversized_bytes())
+    };
+    drop(retired);
+    out
 }
 
 /// First oversized upload (8 MiB or 1080x2400 = 10.44 MiB) is one-shot: it allocates at 64 KiB
@@ -952,4 +962,28 @@ fn grow_buffer_shrink_if_oversized_recreates_at_4x_hysteresis() {
     assert!(buf.shrink_if_oversized(&device, 0, min_bytes));
     assert_eq!(buf.capacity(), 256);
     assert_eq!(buf.buffer().size(), min_bytes);
+}
+
+#[test]
+fn single_arc_handle_and_trim_drop_in_flight_after_staging_teardown() {
+    assert_eq!(std::mem::size_of::<Staging>(), std::mem::size_of::<usize>());
+    assert_eq!(std::mem::align_of::<StagingAtomics>(), 64);
+    let Some((device, queue)) = gpu() else { return };
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging teardown buf"),
+        size: 1 << 20,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let st = Staging::new(&device, &queue);
+    let cloned = st.clone();
+    st.write_buffer(&buf, 0, &vec![0xABu8; 512 << 10]);
+    let mut enc = device.create_command_encoder(&Default::default());
+    st.flush(&mut enc);
+    let sub = queue.submit([enc.finish()]);
+    // Dropping all Staging handles while a submission is still in flight must release Inner
+    // immediately so the completion callback drops the returned buffer without leaking or panicking.
+    drop(st);
+    drop(cloned);
+    device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None }).unwrap();
 }
