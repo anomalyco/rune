@@ -55,7 +55,14 @@ fn display_name(path: &Path) -> String {
 }
 
 fn names(files: &[PathBuf]) -> String {
-    files.iter().map(|f| display_name(f)).collect::<Vec<_>>().join(", ")
+    let mut out = String::new();
+    for (i, f) in files.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&display_name(f));
+    }
+    out
 }
 
 fn dropped(s: &mut State, target: &'static str, files: &[PathBuf]) {

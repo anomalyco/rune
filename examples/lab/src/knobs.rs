@@ -104,8 +104,14 @@ fn sw(id: &'static str, label: &'static str, palette: &'static [u32]) -> KnobSpe
 
 /// A slider over an effect's own knob: its range and default come from the typed params.
 fn fx(knobs: &'static [Knob], name: &'static str, label: &'static str, dec: u8) -> KnobSpec {
-    let k = knobs.iter().find(|k| k.name == name).unwrap_or_else(|| panic!("no knob {name}"));
+    let Some(k) = knobs.iter().find(|k| k.name == name) else { missing_knob(name) };
     KnobSpec { id: k.name, label, min: k.min, max: k.max, default: k.default, kind: Kind::Slider(dec) }
+}
+
+#[cold]
+#[inline(never)]
+fn missing_knob(name: &str) -> ! {
+    panic!("no knob {name}")
 }
 
 pub fn specs(scene: Scene) -> &'static [KnobSpec] {

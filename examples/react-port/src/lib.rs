@@ -186,7 +186,7 @@ impl State {
         let mut deleted_title = String::new();
         if let LoadState::Ready(items) = &mut self.load {
             if let Some(item) = items.iter().find(|item| item.id == current_id) {
-                deleted_title = item.title.clone();
+                deleted_title.clone_from(&item.title);
             }
             items.retain(|item| item.id != current_id);
         }

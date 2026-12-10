@@ -83,11 +83,11 @@ fn accordion_content(k: &Kit, s: &str, padded: bool) -> El {
 
 /// The web story's `value="first"` arrives as a control arg and renders closed; so does this.
 pub(super) fn accordion_basic(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    let open = s.picked("acc", "").to_owned();
+    let open = s.picked("acc", "");
     let pick = |v: &'static str| {
         move |s: &mut G| {
-            let cur = s.picked("acc", "").to_owned();
-            s.pick.insert("acc".into(), if cur == v { String::new() } else { v.into() });
+            let next = if s.picked("acc", "") == v { String::new() } else { v.into() };
+            s.pick.insert("acc".into(), next);
         }
     };
     col().w(420.0).gap(8.0).child(

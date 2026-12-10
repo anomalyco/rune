@@ -146,7 +146,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         let mut row_el = col()
             .key(format!("doc-row-{i}"))
             .role("listitem")
-            .label(format!("{}{suffix}", item.title))
+            .label([item.title.as_str(), suffix].concat())
             .focusable(true)
             .w_full()
             .px(space::S2)
@@ -160,7 +160,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 open_row_context_menu(i, slot, press, is_dirty, can_delete, doc_id.clone(), tx);
             })
             .child(
-                text(format!("{}{suffix}", item.title))
+                text([item.title.as_str(), suffix].concat())
                     .font(type_::BODY)
                     .color(if selected { Color::WHITE } else { t.text }),
             );
