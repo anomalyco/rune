@@ -29,6 +29,21 @@ impl<ID, T> LruCache<ID, T> {
         }
     }
 
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(crate) fn entries(&self) -> &[Entry<ID, T>] {
+        &self.entries
+    }
+
+    #[inline]
+    pub(crate) fn retained_vec_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<Entry<ID, T>>()
+    }
+
     /// Returns a reference to the entry with the given ID. If the entry is not
     /// found, it is created and returned using `make_data`.
     ///

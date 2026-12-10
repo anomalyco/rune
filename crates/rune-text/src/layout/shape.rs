@@ -85,7 +85,7 @@ impl TextSystem {
         self.follow_language();
         self.follow_script_fonts();
         let cache = keep == Keep::Cached;
-        let shared = (keep == Keep::Secret).then(|| std::mem::replace(&mut self.layout_cx, LayoutContext::new()));
+        let shared = (keep == Keep::Secret).then(|| std::mem::replace(&mut *self.layout_cx, LayoutContext::new()));
         let has_indented_blocks = blocks.iter().any(|&b| b != crate::Block::Paragraph);
         // Total-fit text shapes its spaces narrower (`justify`), so it keys apart.
         let fit = spec.total_fit && align == Alignment::Justify && justify::eligible(text, blocks, style, base);
@@ -774,9 +774,7 @@ impl TextSystem {
             self.layouts.insert(key, Entry::new(l.clone(), g, text.len(), shape_key).with_single_line_adv(adv).with_unconstrained(max_width.is_none()));
             self.shapes.insert(shape_key, key);
         }
-        if let Some(shared) = shared {
-            self.layout_cx = shared;
-        }
+        if let Some(shared) = shared { *self.layout_cx = shared; super::shaper_gauge::sync_shaper_gauge(); }
         l
     }
 }

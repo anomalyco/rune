@@ -64,7 +64,7 @@ fn next_fonts_generation() -> u64 {
 }
 
 /// Layouts kept between evictions (each eviction keeps those used since the one before).
-const EVICT_EVERY: u32 = 512;
+const EVICT_EVERY: u32 = 64;
 
 struct Measurer {
     generation: u64,
@@ -83,15 +83,15 @@ thread_local! {
     static LENT: RefCell<Option<TextSystem>> = const { RefCell::new(None) };
 }
 
-/// Trims this thread's fallback measurement `TextSystem` (when one was created) at rest.
+/// Drops this thread's fallback measurement `TextSystem` (when one was created) at rest.
+/// The underlying font collection stays `Arc`-shared in `SharedDefaultFonts`, so a subsequent
+/// out-of-view measurement rebuilds cheaply without re-parsing font files.
 pub(crate) fn rest() {
-    MEASURER.try_with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut()
-            && let Some(m) = slot.as_mut()
-        {
-            m.text.rest();
-        }
-    }).ok();
+    let dropped = MEASURER
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten();
+    drop(dropped);
 }
 
 /// Runs `f` (a window's or overlay's `setup` or view) with [`measure`] and the rest using

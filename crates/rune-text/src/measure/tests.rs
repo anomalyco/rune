@@ -465,3 +465,27 @@ fn dropping_override_guards_at_thread_exit_after_override_destroyed_does_not_abo
     .join()
     .expect("thread with TLS FontsGuard exited cleanly");
 }
+
+#[test]
+fn rest_drops_fallback_measurer_and_rebuilds_cleanly() {
+    assert_eq!(EVICT_EVERY, 64);
+    let style = TextStyle::new(14.0, 400.0);
+
+    std::thread::spawn(move || {
+        let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
+        assert!(MEASURER.with_borrow(Option::is_none));
+        let before = measure("Fallback measurer rest drop check", &[], style, None);
+        assert!(before.0 > 50.0 && before.1 > 0.0);
+        assert!(MEASURER.with_borrow(Option::is_some), "measure populates thread-local MEASURER");
+
+        rest();
+        assert!(MEASURER.with_borrow(Option::is_none), "measure::rest drops fallback MEASURER");
+
+        let after = measure("Fallback measurer rest drop check", &[], style, None);
+        assert_eq!(after.0.to_bits(), before.0.to_bits());
+        assert_eq!(after.1.to_bits(), before.1.to_bits());
+        assert!(MEASURER.with_borrow(Option::is_some), "subsequent measure rebuilds MEASURER");
+    })
+    .join()
+    .unwrap();
+}

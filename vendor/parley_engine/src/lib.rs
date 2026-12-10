@@ -209,3 +209,10 @@ pub(crate) fn is_no_wrap_analysis() -> bool {
         false
     }
 }
+
+/// Clears thread-local caches held by `parley_engine` (such as the per-thread
+/// [`FontMetrics`] memo) and releases their backing allocations
+/// (Rune: `vendor/parley_engine.patch`).
+pub fn trim_thread_caches() {
+    shape::shaped_text::trim_font_metrics_memo();
+}
