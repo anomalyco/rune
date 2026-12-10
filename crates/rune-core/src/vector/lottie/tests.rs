@@ -222,7 +222,7 @@ fn lowers_gradients_strokes_dashes_trim_paths_polystar_and_parent_chains() {
 
 #[test]
 fn lowers_precomp_solid_mask_and_alpha_track_matte_clipping() {
-    let json = r#"{
+    let json = r##"{
       "v": "5.12.2",
       "fr": 30,
       "ip": 0,
@@ -284,7 +284,7 @@ fn lowers_precomp_solid_mask_and_alpha_track_matte_clipping() {
           ]
         }
       ]
-    }"#;
+    }"##;
     let anim = LottieAnimation::from_json_str(json).expect("valid matte + mask + precomp");
     let shape = anim.sample_shape(0.0);
     assert!(!shape.is_empty(), "clipped precomp solid should emit geometry");
@@ -625,7 +625,7 @@ fn rejects_matte_precomp_layer_amplification() {
         })
         .collect();
     inner_layers.push(
-        r#"{"ind":11,"ty":1,"sw":20,"sh":20,"sc":"#ffffff","ip":0,"op":30}"#.to_owned(),
+        r##"{"ind":11,"ty":1,"sw":20,"sh":20,"sc":"#ffffff","ip":0,"op":30}"##.to_owned(),
     );
     let refs: Vec<String> = (1..=5)
         .map(|ind| format!(r#"{{"ind":{ind},"ty":0,"refId":"matte_pack","st":0,"ip":0,"op":30}}"#))
