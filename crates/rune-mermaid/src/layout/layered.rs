@@ -536,8 +536,8 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
                         if [a, z].iter().any(|&u| node_chains[u].contains(&c)) {
                             continue;
                         }
-                        let left = match first_on_rank[c].get(&r) {
-                            Some(&w) => pos[v] < pos[w],
+                        let left = match on_rank(Item::Cluster(c), r) {
+                            Some(w) => pos[v] < pos[w],
                             None => x[v] < (b[0] + b[2]) / 2.0,
                         };
                         shift[v] += if left { lo - x[v] } else { hi - x[v] };
