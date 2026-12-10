@@ -143,3 +143,46 @@ fn shaper_retained_bytes_gauge_and_trim_thread_caches() {
     assert_eq!(FontMetrics::memo_len(), 0, "TextSystem::rest clears parley_engine thread memo");
     drop(text);
 }
+
+#[test]
+fn feature_cache_reuses_parsed_css_and_clears_on_idle_rest() {
+    let mut cache = super::span::FeatureCache::default();
+    let empty = cache.resolve("", &[]);
+    assert!(empty.features().is_empty());
+    assert_eq!(empty.ligated(), Some(&super::span::LIGATURES_ON[..]));
+    assert!(empty.tracked());
+    assert!(!empty.stripped());
+    assert_eq!(cache.len(), 0, "empty features must not populate cache");
+
+    let tnum_a = cache.resolve("'tnum' 1", &[]);
+    assert_eq!(cache.len(), 1);
+    let tnum_b = cache.resolve("'tnum' 1", &[]);
+    assert_eq!(cache.len(), 1, "repeat lookup must hit cache");
+    assert_eq!(tnum_a.features(), tnum_b.features());
+    assert_eq!(tnum_a.features().len(), 1);
+    assert_eq!(tnum_a.features()[0].tag, parley::setting::Tag::new(b"tnum"));
+    assert_eq!(tnum_a.ligated().expect("cached ligated").len(), 3);
+    assert!(tnum_a.tracked());
+    assert!(!tnum_a.stripped());
+
+    let untrak = cache.resolve("'trak' 0, 'ss01' 1", &[]);
+    assert!(!untrak.tracked());
+    assert!(untrak.stripped());
+    assert_eq!(untrak.features().len(), 1);
+    assert_eq!(untrak.features()[0].tag, parley::setting::Tag::new(b"ss01"));
+
+    let overridden = cache.resolve("'trak' 0, 'tnum' 0", &[(*b"trak", 1), (*b"tnum", 1)]);
+    assert!(overridden.tracked());
+    assert!(overridden.stripped());
+    assert_eq!(overridden.features().len(), 1);
+    assert_eq!(overridden.features()[0].value, 1);
+
+    let mut text = TextSystem::default();
+    let style = TextStyle { features: "'tnum' 1", ..TextStyle::new(14.0, 400.0) };
+    let _ = text.layout_rich("0123456789", &[], style, 1.0, None);
+    assert_eq!(text.feature_cache.len(), 1);
+    text.trim_unused();
+    assert_eq!(text.feature_cache.len(), 1, "soft trim keeps feature cache warm");
+    text.rest();
+    assert_eq!(text.feature_cache.len(), 0, "idle rest clears feature cache");
+}

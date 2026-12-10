@@ -92,69 +92,84 @@ impl RuntimeCore {
         self.paint.pill_icons_scratch.clear();
         self.paint.pill_images_scratch.clear();
         self.paint.bare_all_scratch.clear();
-        let pill_bg = spec.cold.pill_colors.map_or(spec.rich_style().link.alpha(0.2), |(bg, _)| bg);
-        for piece in flow.pieces_in(rows.start, rows.end) {
-            let layout = piece.layout;
-            let lines = piece.line_range();
-            let d_origin = [base_d_origin[0] + piece.x, base_d_origin[1] + piece.y];
-            let (spans_here, pills_here, span_boxes_here) = (
-                piece.spans(&spec.spans),
-                piece.pills(&spec.cold.pills),
-                piece.span_boxes(&spec.cold.span_boxes),
-            );
-            // Elided text draws its decorations and pills over the drawn string's offsets.
-            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
-            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
-            let from = self.paint.deco_scratch.len();
-            let icons_from = self.paint.pill_icons_scratch.len();
-            crate::text::pill_chips_with_images_in_lines(
-                layout, lines.clone(), pills, spec.style.size, s, d_origin, pill_bg,
-                &mut self.paint.deco_scratch, &mut self.paint.pill_icons_scratch, &mut self.paint.pill_images_scratch,
-            );
-            if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "span_background"); }
-            let drawn_boxes = n.elided.map(|e| e.span_boxes(&span_boxes_here));
-            crate::text::span_box_decorations_in_lines(
-                layout, lines.clone(), drawn_boxes.as_deref().unwrap_or(&span_boxes_here),
-                spec.style.size, s, d_origin, &mut self.paint.deco_scratch,
-            );
-            if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "span_background"); }
-            let before_spans = self.paint.deco_scratch.len();
-            let drawn_spans = n.elided.map(|e| e.spans(&spans_here));
-            let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
-            let drawn_rings = n.elided.map(|e| e.rings(&spec.cold.rings));
-            self.text.decorations_with_rings_in_lines(
-                layout, lines.clone(), spans, drawn_rings.as_deref().unwrap_or(&spec.cold.rings),
-                spec.cold.span_radius, s, d_origin, &mut self.paint.deco_scratch,
-            );
-            if let Some(r) = roles.as_mut() {
-                for d in &self.paint.deco_scratch[before_spans..] {
-                    let is_line = d.radius == 0.0 && d.corners.is_none() && d.ring.is_none();
-                    r.push(if is_line { "underline" } else { "span_background" });
-                }
-            }
-            if !piece.is_whole() {
-                for d in &mut self.paint.deco_scratch[from..] {
-                    d.byte = piece.content(d.byte as usize) as u32;
-                }
-                for pi in &mut self.paint.pill_icons_scratch[icons_from..] {
-                    pi.start = piece.content(pi.start as usize) as u32;
-                }
-            }
-            if !pills.is_empty() {
-                if n.elided.is_none() && piece.is_whole() {
-                    crate::text::bare_icons_in_lines(layout, lines.clone(), pills, s, d_origin, &mut self.paint.bare_all_scratch);
+        let has_pills = !spec.cold.pills.is_empty();
+        let has_span_boxes = !spec.cold.span_boxes.is_empty();
+        let has_rings = !spec.cold.rings.is_empty();
+        let needs_span_decos = !spec.spans.is_empty()
+            && !flow.span_proof().is_some_and(crate::text::SpanProof::is_paint_only);
+        if has_pills || has_span_boxes || has_rings || needs_span_decos {
+            let pill_bg = spec.cold.pill_colors.map_or(spec.rich_style().link.alpha(0.2), |(bg, _)| bg);
+            for piece in flow.pieces_in(rows.start, rows.end) {
+                let layout = piece.layout;
+                let lines = piece.line_range();
+                let d_origin = [base_d_origin[0] + piece.x, base_d_origin[1] + piece.y];
+                let from = self.paint.deco_scratch.len();
+                let icons_from = self.paint.pill_icons_scratch.len();
+                // Elided text draws its decorations and pills over the drawn string's offsets.
+                let pills_here = has_pills.then(|| piece.pills(&spec.cold.pills));
+                let drawn_pills = pills_here.as_deref().and_then(|ph| n.elided.map(|e| e.pills(ph)));
+                let pills = if let Some(d) = drawn_pills.as_deref() {
+                    d
                 } else {
-                    self.paint.bare_scratch.clear();
-                    crate::text::bare_icons_in_lines(layout, lines.clone(), pills, s, d_origin, &mut self.paint.bare_scratch);
-                    for &(k, at, px) in &self.paint.bare_scratch {
-                        if let Some((orig_idx, _)) = spec.cold.pills.iter().enumerate().filter(|(_, p)| {
-                            if let Some(e) = n.elided {
-                                e.pill_range(p.start as usize, p.end as usize).is_some()
-                            } else {
-                                piece.start <= p.start as usize && p.end as usize <= piece.end && p.start < p.end
+                    pills_here.as_deref().unwrap_or(&[])
+                };
+                if !pills.is_empty() {
+                    crate::text::pill_chips_with_images_in_lines(
+                        layout, lines.clone(), pills, spec.style.size, s, d_origin, pill_bg,
+                        &mut self.paint.deco_scratch, &mut self.paint.pill_icons_scratch, &mut self.paint.pill_images_scratch,
+                    );
+                    if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "span_background"); }
+                }
+                if has_span_boxes {
+                    let span_boxes_here = piece.span_boxes(&spec.cold.span_boxes);
+                    let drawn_boxes = n.elided.map(|e| e.span_boxes(&span_boxes_here));
+                    crate::text::span_box_decorations_in_lines(
+                        layout, lines.clone(), drawn_boxes.as_deref().unwrap_or(&span_boxes_here),
+                        spec.style.size, s, d_origin, &mut self.paint.deco_scratch,
+                    );
+                    if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "span_background"); }
+                }
+                if needs_span_decos || has_rings {
+                    let before_spans = self.paint.deco_scratch.len();
+                    let spans_here = piece.spans_into(&spec.spans, &mut self.paint.piece_spans_scratch);
+                    let drawn_spans = n.elided.map(|e| e.spans(spans_here));
+                    let spans = drawn_spans.as_deref().unwrap_or(spans_here);
+                    let drawn_rings = n.elided.map(|e| e.rings(&spec.cold.rings));
+                    self.text.decorations_with_rings_in_lines(
+                        layout, lines.clone(), spans, drawn_rings.as_deref().unwrap_or(&spec.cold.rings),
+                        spec.cold.span_radius, s, d_origin, &mut self.paint.deco_scratch,
+                    );
+                    if let Some(r) = roles.as_mut() {
+                        for d in &self.paint.deco_scratch[before_spans..] {
+                            let is_line = d.radius == 0.0 && d.corners.is_none() && d.ring.is_none();
+                            r.push(if is_line { "underline" } else { "span_background" });
+                        }
+                    }
+                }
+                if !piece.is_whole() {
+                    for d in &mut self.paint.deco_scratch[from..] {
+                        d.byte = piece.content(d.byte as usize) as u32;
+                    }
+                    for pi in &mut self.paint.pill_icons_scratch[icons_from..] {
+                        pi.start = piece.content(pi.start as usize) as u32;
+                    }
+                }
+                if !pills.is_empty() {
+                    if n.elided.is_none() && piece.is_whole() {
+                        crate::text::bare_icons_in_lines(layout, lines.clone(), pills, s, d_origin, &mut self.paint.bare_all_scratch);
+                    } else {
+                        self.paint.bare_scratch.clear();
+                        crate::text::bare_icons_in_lines(layout, lines.clone(), pills, s, d_origin, &mut self.paint.bare_scratch);
+                        for &(k, at, px) in &self.paint.bare_scratch {
+                            if let Some((orig_idx, _)) = spec.cold.pills.iter().enumerate().filter(|(_, p)| {
+                                if let Some(e) = n.elided {
+                                    e.pill_range(p.start as usize, p.end as usize).is_some()
+                                } else {
+                                    piece.start <= p.start as usize && p.end as usize <= piece.end && p.start < p.end
+                                }
+                            }).nth(k) {
+                                self.paint.bare_all_scratch.push((orig_idx, at, px));
                             }
-                        }).nth(k) {
-                            self.paint.bare_all_scratch.push((orig_idx, at, px));
                         }
                     }
                 }
@@ -168,69 +183,77 @@ impl RuntimeCore {
             );
             if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "highlight"); }
         }
-        for piece in flow.pieces_in(rows.start, rows.end) {
-            let lines = piece.line_range();
-            let d_origin = [base_d_origin[0] + piece.x, base_d_origin[1] + piece.y];
-            let strikes = piece.strikes(&spec.cold.strikes);
-            let double_strikes = piece.double_strikes(&spec.cold.double_strikes);
-            let double_underlines = piece.double_underlines(&spec.cold.double_underlines);
-            let overlines = piece.overlines(&spec.cold.overlines);
-            let styled_decos = piece.text_decorations(&spec.cold.text_decorations);
-            let from = self.paint.deco_scratch.len();
-            // Run link hover/focus/press updates before range line decorations so a hovered link
-            // only recolors resting `Span::underline` rects and never one half of a double line.
-            link_fx.decos_piece(&piece, drawn_len, s, d_origin, &mut self.paint.deco_scratch);
-            if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "underline"); }
-            if !strikes.is_empty()
-                || !double_strikes.is_empty()
-                || !double_underlines.is_empty()
-                || !overlines.is_empty()
-                || !styled_decos.is_empty()
-            {
-                let spans_here = piece.spans(&spec.spans);
-                let drawn_spans = n.elided.map(|e| e.spans(&spans_here));
-                let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
-                if !double_underlines.is_empty() {
-                    let drawn = n.elided.map(|e| e.double_underlines(&double_underlines));
-                    self.text.double_underline_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&double_underlines), color, s, d_origin, &mut self.paint.deco_scratch);
-                    if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "underline"); }
-                }
-                if !strikes.is_empty() {
-                    let drawn = n.elided.map(|e| e.strikes(&strikes));
-                    self.text.strike_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&strikes), color, s, d_origin, &mut self.paint.deco_scratch);
-                    if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "strikethrough"); }
-                }
-                if !double_strikes.is_empty() {
-                    let drawn = n.elided.map(|e| e.double_strikes(&double_strikes));
-                    self.text.double_strike_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&double_strikes), color, s, d_origin, &mut self.paint.deco_scratch);
-                    if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "strikethrough"); }
-                }
-                if !overlines.is_empty() {
-                    let drawn = n.elided.map(|e| e.overlines(&overlines));
-                    self.text.overline_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&overlines), color, s, d_origin, &mut self.paint.deco_scratch);
-                    if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "overline"); }
-                }
-                if !styled_decos.is_empty() {
-                    let drawn = n.elided.map(|e| e.text_decorations(&styled_decos));
-                    let slice = drawn.as_deref().unwrap_or(&styled_decos);
-                    if let Some(r) = roles.as_mut() {
-                        for d in slice {
-                            self.text.styled_decorations_in_lines(piece.layout, lines.clone(), spans, std::slice::from_ref(d), color, s, d_origin, &mut self.paint.deco_scratch);
-                            let role = match d.decoration_line() {
-                                crate::text::DecorationLine::Underline => "underline",
-                                crate::text::DecorationLine::Strikethrough => "strikethrough",
-                                crate::text::DecorationLine::Overline => "overline",
-                            };
-                            r.resize(self.paint.deco_scratch.len(), role);
+        if !link_fx.is_empty()
+            || !spec.cold.strikes.is_empty()
+            || !spec.cold.double_strikes.is_empty()
+            || !spec.cold.double_underlines.is_empty()
+            || !spec.cold.overlines.is_empty()
+            || !spec.cold.text_decorations.is_empty()
+        {
+            for piece in flow.pieces_in(rows.start, rows.end) {
+                let lines = piece.line_range();
+                let d_origin = [base_d_origin[0] + piece.x, base_d_origin[1] + piece.y];
+                let strikes = piece.strikes(&spec.cold.strikes);
+                let double_strikes = piece.double_strikes(&spec.cold.double_strikes);
+                let double_underlines = piece.double_underlines(&spec.cold.double_underlines);
+                let overlines = piece.overlines(&spec.cold.overlines);
+                let styled_decos = piece.text_decorations(&spec.cold.text_decorations);
+                let from = self.paint.deco_scratch.len();
+                // Run link hover/focus/press updates before range line decorations so a hovered link
+                // only recolors resting `Span::underline` rects and never one half of a double line.
+                link_fx.decos_piece(&piece, drawn_len, s, d_origin, &mut self.paint.deco_scratch);
+                if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "underline"); }
+                if !strikes.is_empty()
+                    || !double_strikes.is_empty()
+                    || !double_underlines.is_empty()
+                    || !overlines.is_empty()
+                    || !styled_decos.is_empty()
+                {
+                    let spans_here = piece.spans_into(&spec.spans, &mut self.paint.piece_spans_scratch);
+                    let drawn_spans = n.elided.map(|e| e.spans(spans_here));
+                    let spans = drawn_spans.as_deref().unwrap_or(spans_here);
+                    if !double_underlines.is_empty() {
+                        let drawn = n.elided.map(|e| e.double_underlines(&double_underlines));
+                        self.text.double_underline_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&double_underlines), color, s, d_origin, &mut self.paint.deco_scratch);
+                        if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "underline"); }
+                    }
+                    if !strikes.is_empty() {
+                        let drawn = n.elided.map(|e| e.strikes(&strikes));
+                        self.text.strike_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&strikes), color, s, d_origin, &mut self.paint.deco_scratch);
+                        if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "strikethrough"); }
+                    }
+                    if !double_strikes.is_empty() {
+                        let drawn = n.elided.map(|e| e.double_strikes(&double_strikes));
+                        self.text.double_strike_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&double_strikes), color, s, d_origin, &mut self.paint.deco_scratch);
+                        if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "strikethrough"); }
+                    }
+                    if !overlines.is_empty() {
+                        let drawn = n.elided.map(|e| e.overlines(&overlines));
+                        self.text.overline_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&overlines), color, s, d_origin, &mut self.paint.deco_scratch);
+                        if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "overline"); }
+                    }
+                    if !styled_decos.is_empty() {
+                        let drawn = n.elided.map(|e| e.text_decorations(&styled_decos));
+                        let slice = drawn.as_deref().unwrap_or(&styled_decos);
+                        if let Some(r) = roles.as_mut() {
+                            for d in slice {
+                                self.text.styled_decorations_in_lines(piece.layout, lines.clone(), spans, std::slice::from_ref(d), color, s, d_origin, &mut self.paint.deco_scratch);
+                                let role = match d.decoration_line() {
+                                    crate::text::DecorationLine::Underline => "underline",
+                                    crate::text::DecorationLine::Strikethrough => "strikethrough",
+                                    crate::text::DecorationLine::Overline => "overline",
+                                };
+                                r.resize(self.paint.deco_scratch.len(), role);
+                            }
+                        } else {
+                            self.text.styled_decorations_in_lines(piece.layout, lines.clone(), spans, slice, color, s, d_origin, &mut self.paint.deco_scratch);
                         }
-                    } else {
-                        self.text.styled_decorations_in_lines(piece.layout, lines.clone(), spans, slice, color, s, d_origin, &mut self.paint.deco_scratch);
                     }
                 }
-            }
-            if !piece.is_whole() {
-                for d in &mut self.paint.deco_scratch[from..] {
-                    d.byte = piece.content(d.byte as usize) as u32;
+                if !piece.is_whole() {
+                    for d in &mut self.paint.deco_scratch[from..] {
+                        d.byte = piece.content(d.byte as usize) as u32;
+                    }
                 }
             }
         }
@@ -275,6 +298,14 @@ impl RuntimeCore {
             [0.0, 0.0]
         };
         if !self.collect_text_decorations(i, s, color, base_d_origin, &leaf.rows, link_fx, None) {
+            return;
+        }
+        if self.paint.deco_scratch.is_empty()
+            && self.paint.pill_icons_scratch.is_empty()
+            && self.paint.pill_images_scratch.is_empty()
+            && self.paint.bare_all_scratch.is_empty()
+        {
+            leaf.inline_image_wake = None;
             return;
         }
         let n = &self.tree.nodes[i];
