@@ -111,21 +111,29 @@ mod chart;
 mod error;
 mod graph;
 mod layout;
+mod parser;
 mod sequence;
 mod sheet;
+mod syntax;
 
 use std::hash::{Hash, Hasher};
 
 use rune::{Color, El, TextStyle, oklch, oklcha, tok};
 
 use canvas::{Scene, scenes};
+use parser::{Diagram, parse, parse_with, try_parse_with};
+#[cfg(test)]
+use parser::{Parsed, cleaned, guarded};
+
 pub(crate) use sheet::{EdgeStyle, NodeStyle, StyleSheet, adapt_fill, adapt_stroke, oklab_mix, parse_color_spec, parse_edge_style_props, parse_px, parse_style_props};
-use error::SourceLine;
+pub(crate) use syntax::{Cur, clean, clean_quoted, keyword, parse_title_rest, statements, word};
+
 pub use canvas::drawing::DrawingModel;
 pub use canvas::drawing::prepare_drawing;
 pub use canvas::drawing::try_prepare_drawing;
 pub use canvas::hover::Hover;
 pub use error::MermaidError;
+pub use parser::may_draw;
 
 /// Colours and type a diagram draws with.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -382,32 +390,6 @@ pub fn supported_with(src: &str, style: &DiagramStyle) -> bool {
     parse_with(src, style.max_items).is_some()
 }
 
-pub(crate) enum Diagram {
-    Flowchart(graph::flowchart::Flowchart),
-    Sequence(sequence::Sequence),
-    State(graph::state::StateDiagram),
-    Class(graph::class::ClassDiagram),
-    Er(graph::er::ErDiagram),
-    Gantt(chart::gantt::Gantt),
-    Pie(chart::pie::Pie),
-    Mindmap(chart::mindmap::Mindmap),
-    Timeline(chart::timeline::Timeline),
-    Journey(chart::journey::Journey),
-    Git(chart::git::GitGraph),
-    Quadrant(chart::quadrant::Quadrant),
-    XyChart(chart::xychart::XyChart),
-    Sankey(chart::sankey::Sankey),
-    Block(graph::block::BlockDiagram),
-    Requirement(graph::requirement::Requirements),
-    C4(graph::c4::C4),
-}
-
-pub(crate) struct Parsed {
-    pub kind: String,
-    pub title: Option<String>,
-    pub diagram: Diagram,
-}
-
 /// Default item cap: diagrams bigger than this are left as source unless a caller opts in via
 /// [`DiagramStyle::max_items`].
 pub(crate) const MAX_ITEMS: usize = 400;
@@ -419,116 +401,6 @@ pub(crate) const MAX_ITEMS_CEILING: usize = 1_500;
 
 /// How deep subgraphs, composite states, frames and other blocks may nest.
 pub(crate) const MAX_DEPTH: usize = 8;
-
-/// Whether `src`, the complete lines of a diagram still arriving, may draw once more arrive: it
-/// has no header yet (only blank lines, comments or front matter), or its header names a type
-/// this crate draws.
-pub fn may_draw(src: &str) -> bool {
-    let (_, mut lines) = cleaned(src);
-    lines.next().is_none_or(|header| KINDS.contains(&header.text.split_once(|c: char| c.is_whitespace() || c == ';').map_or(header.text, |h| h.0)))
-}
-
-/// Every diagram type [`parse`] reads, by its header's first word.
-const KINDS: &[&str] = &[
-    "graph", "flowchart", "sequenceDiagram", "stateDiagram", "stateDiagram-v2", "classDiagram", "erDiagram", "gantt", "pie",
-    "mindmap", "timeline", "journey", "gitGraph", "gitGraph:", "quadrantChart", "xychart-beta", "xychart", "sankey-beta",
-    "sankey", "block-beta", "block", "requirementDiagram", "C4Context", "C4Container", "C4Component", "C4Dynamic",
-    "C4Deployment",
-];
-
-/// `src`'s front-matter title, and its lines with their line numbers and indents, without
-/// comments, directives and front matter.
-fn cleaned(src: &str) -> (Option<String>, impl Iterator<Item = SourceLine<'_>>) {
-    let mut in_directive = false;
-    let mut lines = src.lines().enumerate().filter_map(move |(idx, raw)| {
-        let line = raw.trim();
-        let (indent, text) = if in_directive || line.starts_with("%%{") {
-            let Some((_, rest)) = line.split_once("}%%") else {
-                in_directive = true;
-                return None;
-            };
-            in_directive = false;
-            (0, rest.trim())
-        } else {
-            // Mindmaps nest by indentation.
-            (raw.len() - raw.trim_start().len(), line)
-        };
-        (!text.is_empty() && !text.starts_with("%%")).then_some(SourceLine { line: idx + 1, indent, text })
-    }).peekable();
-    let mut fm_title = None;
-    // A front-matter block (`---` … `---`) may carry `title: …` and config.
-    if lines.peek().map(|l| l.text) == Some("---") {
-        lines.next();
-        for l in lines.by_ref() {
-            if l.text == "---" {
-                break;
-            }
-            if let Some(rest) = l.text.strip_prefix("title:") {
-                let t = clean_quoted(rest);
-                if !t.is_empty() {
-                    fm_title = Some(t);
-                }
-            }
-        }
-    }
-    (fm_title, lines)
-}
-
-pub(crate) fn parse(src: &str) -> Option<Parsed> {
-    parse_with(src, MAX_ITEMS)
-}
-
-pub(crate) fn parse_with(src: &str, max_items: usize) -> Option<Parsed> {
-    try_parse_with(src, max_items).ok()
-}
-
-pub(crate) fn try_parse_with(src: &str, max_items: usize) -> Result<Parsed, MermaidError> {
-    // Defensive: a bug in a parser must cost a diagram, not the app. Search asks whether a fence
-    // draws without laying it out, and so outside the layout's own guard, where a panic would
-    // escape into `find`. The `?` carries the barrier's error (a panic) out; its `Ok` is the
-    // parse's own result.
-    guarded(|| parse_inner(src, max_items))?
-}
-
-/// Runs `f`, turning a panic into [`MermaidError::InternalError`].
-fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, MermaidError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| MermaidError::InternalError)
-}
-
-fn parse_inner(src: &str, max_items: usize) -> Result<Parsed, MermaidError> {
-    let max_items = max_items.clamp(1, MAX_ITEMS_CEILING);
-    let (fm_title, mut lines) = cleaned(src);
-    let Some(header_line) = lines.next() else {
-        return Err(MermaidError::Empty);
-    };
-    let (kind, rest) = header_line.text.split_once(|c: char| c.is_whitespace() || c == ';').unwrap_or((header_line.text, ""));
-    let header = SourceLine { line: header_line.line, indent: 0, text: rest };
-    let body: Vec<SourceLine<'_>> = lines.collect();
-    let res = match kind {
-        "graph" | "flowchart" => graph::flowchart::parse(header, &body, max_items).map(|f| (f.title.clone(), Diagram::Flowchart(f))),
-        "sequenceDiagram" => sequence::parse(header, &body, max_items).map(|s| (s.title.clone(), Diagram::Sequence(s))),
-        "stateDiagram" | "stateDiagram-v2" => graph::state::parse(header, &body, max_items).map(|s| (s.title.clone(), Diagram::State(s))),
-        "classDiagram" => graph::class::parse(header, &body, max_items).map(|c| (c.title.clone(), Diagram::Class(c))),
-        "erDiagram" => graph::er::parse(header, &body, max_items).map(|e| (e.title.clone(), Diagram::Er(e))),
-        "gantt" => chart::gantt::parse(header, &body, max_items).map(|g| (g.title.clone(), Diagram::Gantt(g))),
-        "pie" => chart::pie::parse(header, &body, max_items).map(|p| (p.title.clone(), Diagram::Pie(p))),
-        "mindmap" => chart::mindmap::parse(&body, max_items).map(|m| (None, Diagram::Mindmap(m))),
-        "timeline" => chart::timeline::parse(rest, &body, max_items).map(|t| (t.title.clone(), Diagram::Timeline(t))),
-        "journey" => chart::journey::parse(&body, max_items).map(|j| (j.title.clone(), Diagram::Journey(j))),
-        "gitGraph" | "gitGraph:" => chart::git::parse(rest, &body, max_items).map(|g| (None, Diagram::Git(g))),
-        "quadrantChart" => chart::quadrant::parse(&body, max_items).map(|q| (q.title.clone(), Diagram::Quadrant(q))),
-        "xychart-beta" | "xychart" => chart::xychart::parse(rest, &body, max_items).map(|x| (x.title.clone(), Diagram::XyChart(x))),
-        "sankey-beta" | "sankey" => chart::sankey::parse(&body, max_items).map(|s| (None, Diagram::Sankey(s))),
-        "block-beta" | "block" => graph::block::parse(&body, max_items).map(|b| (None, Diagram::Block(b))),
-        "requirementDiagram" => graph::requirement::parse(&body, max_items).map(|r| (None, Diagram::Requirement(r))),
-        "C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment" => {
-            graph::c4::parse(kind, &body, max_items).map(|c| (c.title.clone(), Diagram::C4(c)))
-        }
-        _ => return Err(MermaidError::UnsupportedDiagram { header: kind.to_owned() }),
-    };
-    let (body_title, diagram) = res.map_err(|fail| fail.into_error(kind))?;
-    Ok(Parsed { kind: kind.to_owned(), title: body_title.or(fm_title), diagram })
-}
 
 #[cfg(test)]
 pub(crate) fn scene(src: &str, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Scene> {
@@ -573,157 +445,6 @@ pub(crate) fn try_scene(src: &str, paint: &DiagramStyle, hover: Option<(Hover, C
         });
     };
     Ok(s.with_title(parsed.title))
-}
-
-/// Strips one pair of surrounding `"…"` quotes (unescaping `\"`), then runs [`clean`].
-pub(crate) fn clean_quoted(s: &str) -> String {
-    let t = s.trim();
-    if let Some(inner) = t.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
-        return clean(&inner.replace("\\\"", "\""));
-    }
-    clean(t)
-}
-
-/// The first word of a statement, split at whitespace or `:` (`subgraph` in
-/// `subgraph one[One]`).
-pub(crate) fn keyword(s: &str) -> &str {
-    s.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("")
-}
-
-/// A `title` statement's text, cleaned; `None` when it says nothing.
-pub(crate) fn parse_title_rest(s: &str) -> Option<String> {
-    let t = clean_quoted(s["title".len()..].trim());
-    (!t.is_empty()).then_some(t)
-}
-
-/// Mermaid label markup to plain text: `<br>` and `\n` breaks, entity codes, markdown-string backticks.
-pub(crate) fn clean(s: &str) -> String {
-    let s = s.trim();
-    // A markdown string's wrapping pair; backticks inside it mark code ([`canvas::code`]).
-    let s = s.strip_prefix('`').and_then(|s| s.strip_suffix('`')).filter(|s| !s.contains('`')).unwrap_or(s);
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find(['<', '#', '&', '\\']) {
-        out.push_str(&rest[..i]);
-        rest = &rest[i..];
-        let bytes = rest.as_bytes();
-        let (rep, len) = if bytes.get(..4).is_some_and(|b| b.eq_ignore_ascii_case(b"<br>")) {
-            ("\n", 4)
-        } else if bytes.get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"<br/>")) {
-            ("\n", 5)
-        } else if bytes.get(..6).is_some_and(|b| b.eq_ignore_ascii_case(b"<br />")) {
-            ("\n", 6)
-        } else if rest.starts_with("\\n") {
-            ("\n", 2)
-        } else if rest.starts_with("#quot;") {
-            ("\"", 6)
-        } else if rest.starts_with("#59;") {
-            (";", 4)
-        } else if rest.starts_with("#35;") {
-            ("#", 4)
-        } else if rest.starts_with("&amp;") {
-            ("&", 5)
-        } else if rest.starts_with("&lt;") {
-            ("<", 4)
-        } else if rest.starts_with("&gt;") {
-            (">", 4)
-        } else if rest.starts_with("&quot;") {
-            ("\"", 6)
-        } else if rest.starts_with("&apos;") || rest.starts_with("#apos;") {
-            ("'", 6)
-        } else {
-            (&rest[..1], 1)
-        };
-        out.push_str(rep);
-        rest = &rest[len..];
-    }
-    out.push_str(rest);
-    let mut trimmed = String::with_capacity(out.len());
-    for (i, line) in out.lines().enumerate() {
-        if i > 0 {
-            trimmed.push('\n');
-        }
-        trimmed.push_str(line.trim());
-    }
-    trimmed
-}
-
-/// What follows keyword `w` and a space, trimmed.
-pub(crate) fn word<'a>(l: &'a str, w: &str) -> Option<&'a str> {
-    l.strip_prefix(w).filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).map(str::trim)
-}
-
-/// A line split at `;` outside quotes and brackets (and never at an HTML entity's `;`).
-pub(crate) fn statements(line: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut start, mut quoted, mut escaped, mut brackets) = (0usize, false, false, 0usize);
-    for (i, c) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if quoted {
-            match c {
-                '\\' => escaped = true,
-                '"' => quoted = false,
-                _ => {}
-            }
-            continue;
-        }
-        match c {
-            '"' => quoted = true,
-            '[' | '(' | '{' => brackets += 1,
-            ']' | ')' | '}' => brackets = brackets.saturating_sub(1),
-            ';' if brackets == 0 => {
-                out.push(&line[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(&line[start..]);
-    out.into_iter().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("%%")).collect()
-}
-
-/// A byte cursor over one statement.
-pub(crate) struct Cur<'a> {
-    pub s: &'a str,
-    pub i: usize,
-}
-
-impl<'a> Cur<'a> {
-    pub fn new(s: &'a str) -> Self {
-        Cur { s, i: 0 }
-    }
-    pub fn rest(&self) -> &'a str {
-        &self.s[self.i..]
-    }
-    pub fn peek(&self) -> Option<char> {
-        self.rest().chars().next()
-    }
-    pub fn peek2(&self) -> Option<char> {
-        self.rest().chars().nth(1)
-    }
-    pub fn bump(&mut self) {
-        if let Some(c) = self.peek() {
-            self.i += c.len_utf8();
-        }
-    }
-    pub fn eat(&mut self, t: &str) -> bool {
-        let hit = self.rest().starts_with(t);
-        if hit {
-            self.i += t.len();
-        }
-        hit
-    }
-    pub fn skip_ws(&mut self) {
-        while self.peek().is_some_and(char::is_whitespace) {
-            self.bump();
-        }
-    }
-    pub fn done(&self) -> bool {
-        self.i >= self.s.len()
-    }
 }
 
 #[cfg(test)]
