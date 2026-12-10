@@ -84,6 +84,7 @@ impl TextSystem {
             (spec.shape_key, spec.content, spec.spans, spec.blocks, spec.text_indent, spec.hanging_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.no_wrap_ranges, spec.span_styles, spec.element_features, spec.style, spec.wrap_anywhere, spec.pretty, spec.base());
         self.follow_language();
         self.follow_script_fonts();
+        self.ensure_lazy_pua_fonts(text);
         let cache = keep == Keep::Cached;
         let shared = (keep == Keep::Secret).then(|| std::mem::replace(&mut *self.layout_cx, LayoutContext::new()));
         let has_indented_blocks = blocks.iter().any(|&b| b != crate::Block::Paragraph);
@@ -459,6 +460,16 @@ impl TextSystem {
                 }
             }
         }
+        let (pua_ranges, pua_families) = self.lazy_pua_families_for(text);
+        let (pua_stacks, pua_routed) = crate::fonts::lazy_pua::build_pua_stacks(
+            &pua_ranges,
+            &pua_families,
+            sans,
+            mono,
+            has_mono_span,
+            &mono_spans,
+            &resolved_styles.families,
+        );
         let line_height_mode = spec.line_height_mode;
         let line_px = style.line_px();
         let rel_ratio = if style.size > 0.0 { line_px / style.size } else { 1.25 };
@@ -606,6 +617,9 @@ impl TextSystem {
             }
             for (range, stack) in &routed {
                 b.push(FontFamily::from(stacks[*stack].as_deref().unwrap_or_default()), range.clone());
+            }
+            for (range, stack) in &pua_routed {
+                b.push(FontFamily::from(pua_stacks[*stack].as_slice()), range.clone());
             }
             for (range, v) in &span_ls.pushed { b.push(StyleProperty::LetterSpacing(*v), range.clone()); }
             for (range, v) in exact { b.push(StyleProperty::LetterSpacing(*v), range.clone()); }

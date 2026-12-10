@@ -34,12 +34,22 @@ fn slice_identity(data: &'static [u8]) -> (usize, usize) {
     (data.as_ptr() as usize, data.len())
 }
 
+/// Tracks runtime-added faces (`full_faces::ARRIVED`) already swapped into a shared
+/// `fontique::Collection` and the deduplicated `FamilyId`s they registered, so sibling and
+/// newly opened `TextSystem`s populate `fallbacks.own_families` identically to boot fonts.
+#[derive(Default)]
+pub(crate) struct SharedRuntimeFaces {
+    pub(crate) applied: usize,
+    pub(crate) families: Vec<FamilyId>,
+}
+
 /// Coordinates collection-wide mutations across every `TextSystem` sharing one
 /// `fontique::Collection` (either the default store or a cached custom `&'static [u8]` font set).
 pub(crate) struct SharedCollectionState {
-    /// Count of runtime-added faces (`full_faces::ARRIVED`) already swapped into the shared
-    /// collection, so `add_font` / `arrive` swaps faces once instead of racing across windows.
-    pub(crate) faces_applied: Mutex<usize>,
+    /// Count and registered `FamilyId`s of runtime-added faces (`full_faces::ARRIVED`) already
+    /// swapped into the shared collection, so `add_font` / `add_static_font` / `arrive` swaps
+    /// faces once instead of racing across windows.
+    pub(crate) faces_applied: Mutex<SharedRuntimeFaces>,
     /// Monotonic union of CJK fallback `FamilyId`s registered in the shared collection, so one
     /// window's `sync_cjk_fallbacks` or `record_system_cjk_ids` never clears fallbacks loaded by
     /// another window.
@@ -55,7 +65,7 @@ pub(crate) struct SharedCollectionState {
 impl Default for SharedCollectionState {
     fn default() -> Self {
         Self {
-            faces_applied: Mutex::new(0),
+            faces_applied: Mutex::new(SharedRuntimeFaces::default()),
             cjk_fallbacks: Mutex::new(Vec::new()),
             script_fallbacks: Mutex::new(()),
             collection_gauge: Mutex::new(procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE)),

@@ -240,3 +240,70 @@ fn tx_and_runtime_add_font_register_invalidate_deduplicate_and_propagate_body() 
     .join()
     .unwrap();
 }
+
+#[test]
+fn tx_and_runtime_add_static_font_register_deduplicate_and_invalidate() {
+    crate::support::run_isolated(
+        "add_font::tx_and_runtime_add_static_font_register_deduplicate_and_invalidate",
+        tx_and_runtime_add_static_font_register_deduplicate_and_invalidate_body,
+    );
+}
+
+fn tx_and_runtime_add_static_font_register_deduplicate_and_invalidate_body() {
+    let mut rt = launch(&[INTER], ("Inter", "Inter"));
+    rt.frame(1.0 / 120.0);
+    let sans_before = width_of(&rt, "sans");
+    let named_before = width_of(&rt, "named");
+    let epoch0 = font_epoch();
+
+    // Empty and invalid static slices are no-ops.
+    let stale_bad = rt.update_if(|_, tx| {
+        assert!(tx.add_static_font(&[]).is_empty());
+        assert!(tx.add_static_font(b"bad static font").is_empty());
+        false
+    });
+    assert!(!stale_bad);
+    assert!(rt.add_static_font(&[]).is_empty());
+    assert_eq!(font_epoch(), epoch0);
+
+    // `Tx::add_static_font` registers zero-copy static bytes and invalidates layouts.
+    let mut returned = Vec::new();
+    let stale_add = rt.update_if(|_, tx| {
+        returned = tx.add_static_font(PLEX);
+        if let Some(family) = returned.first() {
+            tx.set_font_families(family.clone(), family.clone());
+        }
+        false
+    });
+    assert_eq!(returned, vec!["IBM Plex Mono"]);
+    assert!(stale_add);
+    let epoch1 = font_epoch();
+    assert_ne!(epoch1, epoch0);
+    rt.frame(1.0 / 120.0);
+    assert!((width_of(&rt, "sans") - sans_before).abs() > 10.0);
+
+    // Repeat static and owned calls deduplicate with zero invalidation.
+    let commits_dup = rt.stats.commits;
+    let stale_dup = rt.update_if(|_, tx| {
+        assert_eq!(tx.add_static_font(PLEX), vec!["IBM Plex Mono"]);
+        assert_eq!(tx.add_font(PLEX.to_vec()), vec!["IBM Plex Mono"]);
+        false
+    });
+    assert!(!stale_dup);
+    assert_eq!(font_epoch(), epoch1);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.stats.commits, commits_dup);
+
+    // `Runtime::add_static_font` updates `Family::Named` immediately and deduplicates repeats.
+    assert_eq!(rt.add_static_font(GEIST_MONO), vec!["Geist Mono"]);
+    let epoch2 = font_epoch();
+    assert_ne!(epoch2, epoch1);
+    rt.frame(1.0 / 120.0);
+    let named_after = width_of(&rt, "named");
+    assert!((named_after - named_before).abs() > 10.0);
+
+    let commits_rt_dup = rt.stats.commits;
+    assert_eq!(rt.add_static_font(GEIST_MONO), vec!["Geist Mono"]);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.stats.commits, commits_rt_dup);
+}

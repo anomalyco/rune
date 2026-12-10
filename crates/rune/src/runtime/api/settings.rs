@@ -496,6 +496,10 @@ impl<S: 'static> Runtime<S> {
         /// }
         /// ```
         pub fn add_font(bytes: impl Into<std::sync::Arc<[u8]>>) -> Vec<String>;
+        /// Registers static embedded font bytes (`&'static [u8]`) into the process-wide font
+        /// collection at runtime with zero heap copy for raw SFNT (TTF, OTF, TTC, or variable
+        /// font) slices, returning the registered family names in registration order.
+        pub fn add_static_font(bytes: &'static [u8]) -> Vec<String>;
         pub(crate) fn follow_font_families() -> bool;
     }
 

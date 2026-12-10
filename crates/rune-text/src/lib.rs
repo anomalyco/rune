@@ -97,7 +97,9 @@ pub use fonts::families::resolved_family_of;
 #[doc(hidden)]
 pub use fonts::full_faces;
 pub use fonts::full_faces::add_font;
+pub use fonts::full_faces::add_static_font;
 pub use fonts::language::set_language;
+pub use fonts::lazy_pua::register_lazy_pua_fonts;
 #[doc(hidden)]
 pub use fonts::script_fonts::ScriptFallbackMap;
 pub use fonts::script_fonts::ScriptTag;
@@ -599,6 +601,8 @@ pub struct TextSystem {
     pub(crate) instance_id: u64,
     /// When `true` (`TextSystem::with_config`), never reads or mutates global font/measurement state.
     isolated: bool,
+    /// Optional per-instance deferred PUA font state (`FontConfig::lazy_pua_fonts`).
+    local_lazy_pua: Option<Box<fonts::lazy_pua::LazyPuaState>>,
     /// Optional per-instance OS system-font discovery override (`None` inherits process switch).
     system_fonts: Option<bool>,
     /// Optional pluggable host text measurer (`None` on the default Parley path).

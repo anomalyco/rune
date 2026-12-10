@@ -140,6 +140,20 @@ impl Tx {
         families
     }
 
+    /// Registers static embedded font bytes (`&'static [u8]`) into the process-wide font
+    /// collection at runtime with zero heap copy for raw SFNT (TTF, OTF, TTC, or variable font)
+    /// slices, returning the registered family names in registration order.
+    ///
+    /// Identical to [`Self::add_font`], but wraps raw SFNT `&'static [u8]` slices directly
+    /// without copying bytes into a heap `Arc<[u8]>`. WOFF2 slices are still decoded on demand
+    /// when WOFF2 support is enabled. Duplicate slices deduplicate in `O(1)` without invalidating
+    /// layouts or advancing [`rune::text::font_epoch`](crate::text::font_epoch).
+    pub fn add_static_font(&mut self, bytes: &'static [u8]) -> Vec<String> {
+        let (families, added) = crate::text::full_faces::add_static_font_checked(bytes);
+        if added { self.cold_mut().fonts_added = true; }
+        families
+    }
+
     /// Shapes and breaks the text of `view` into the window's layout cache in its next idle turn,
     /// laid out as the window would lay it out (at its own size, or at `size` in points), without
     /// mounting it: nothing draws, hits, animates or is announced, and no handler runs. A view shown

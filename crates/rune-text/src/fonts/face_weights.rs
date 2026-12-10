@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use parley::fontique::{Blob, Collection, FamilyId, FontInfoOverride, FontWeight};
+use parley::fontique::{Blob, Collection, FamilyId, FontInfo, FontInfoOverride, FontWeight};
 
 /// One face's declared weights: the face of `family` whose own weight (its `OS/2` weight class)
 /// is `weight` answers every weight in `range`, of either style.
@@ -39,6 +39,25 @@ fn range_in(faces: &[FaceWeights], family: &str, weight: f32) -> Option<(f32, f3
     faces.iter().find(|f| f.family.eq_ignore_ascii_case(family) && f.weight == weight).map(|f| f.range)
 }
 
+/// Returns the process-wide declared face-weight overrides set via [`set_face_weights`].
+pub(crate) fn declared_snapshot() -> &'static [FaceWeights] {
+    DECLARED.lock().map_or(&[][..], |d| *d)
+}
+
+fn single_face_override(
+    collection: &mut Collection,
+    added: &[(FamilyId, Vec<FontInfo>)],
+    faces: &[FaceWeights],
+) -> Option<FontWeight> {
+    // An override applies to every face of the file, so a collection file stays as it is.
+    let [(id, fonts)] = added else { return None };
+    let [font] = fonts.as_slice() else { return None };
+    let range = collection
+        .family_name(*id)
+        .and_then(|name| range_in(faces, name, font.weight().value()))?;
+    Some(FontWeight::new(range.1))
+}
+
 /// Registers the font file `data`, a declared face at the top of its range. Parley's matching
 /// knows a face by one weight; at the tops of their ranges, CSS's rules pick each face for every
 /// weight its range holds when the ranges meet end to end and each ends above 500, as Desktop's
@@ -50,11 +69,10 @@ pub(crate) fn register(
     aliases: &mut super::aliases::FamilyAliases,
     data: &'static [u8],
 ) -> Vec<FamilyId> {
-    let faces = DECLARED.lock().map_or(&[][..], |d| *d);
     let Some(blob) = super::woff2::normalize_static_font(data) else {
         return Vec::new();
     };
-    register_blob_with(collection, aliases, blob, faces)
+    register_blob_with(collection, aliases, blob, declared_snapshot())
 }
 
 pub(crate) fn register_blob(
@@ -63,7 +81,6 @@ pub(crate) fn register_blob(
     blob: Blob<u8>,
     data: &[u8],
 ) -> Vec<FamilyId> {
-    let faces = DECLARED.lock().map_or(&[][..], |d| *d);
     let blob = if super::woff2::is_woff2(data) {
         let Some(decoded) = super::woff2::decode_woff2_for_registration(
             data,
@@ -75,7 +92,52 @@ pub(crate) fn register_blob(
     } else {
         blob
     };
-    register_blob_with(collection, aliases, blob, faces)
+    register_blob_with(collection, aliases, blob, declared_snapshot())
+}
+
+/// Registers an already-normalized SFNT `blob` (never WOFF2) applying [`set_face_weights`].
+pub(crate) fn register_blob_normalized(
+    collection: &mut Collection,
+    aliases: &mut super::aliases::FamilyAliases,
+    blob: Blob<u8>,
+) -> Vec<FamilyId> {
+    register_blob_with(collection, aliases, blob, declared_snapshot())
+}
+
+/// Replaces any existing faces matching the incoming `blob`'s family, width, style, and raw or
+/// declared weight, applying `faces` overrides and recording localized aliases identically to
+/// boot-time [`register`]. Expects `blob` to already be normalized SFNT (never WOFF2).
+pub(crate) fn replace_blob_with(
+    collection: &mut Collection,
+    aliases: &mut super::aliases::FamilyAliases,
+    blob: Blob<u8>,
+    faces: &[FaceWeights],
+) -> Vec<FamilyId> {
+    let probed = collection.register_fonts(blob.clone(), None);
+    let override_weight = single_face_override(collection, &probed, faces);
+    for (family, fonts) in &probed {
+        for font in fonts {
+            collection.unregister_font(*family, font.width(), font.style(), font.weight());
+            if let Some(weight) = override_weight
+                && weight.value() != font.weight().value()
+            {
+                collection.unregister_font(*family, font.width(), font.style(), weight);
+            }
+        }
+    }
+    let info = override_weight.map(|weight| FontInfoOverride {
+        weight: Some(weight),
+        ..Default::default()
+    });
+    let added = collection.register_fonts(blob.clone(), info);
+    aliases.record_faces(collection, blob.as_ref(), &added);
+    let mut ids = Vec::with_capacity(added.len());
+    for (id, _) in added {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 fn register_blob_with(
@@ -86,13 +148,12 @@ fn register_blob_with(
 ) -> Vec<FamilyId> {
     let added = collection.register_fonts(blob.clone(), None);
     aliases.record_faces(collection, blob.as_ref(), &added);
-    // An override applies to every face of the file, so a collection file stays as it is.
-    if let [(id, fonts)] = added.as_slice()
+    if let Some(override_weight) = single_face_override(collection, &added, faces)
+        && let [(id, fonts)] = added.as_slice()
         && let [font] = fonts.as_slice()
-        && let Some(range) = collection.family_name(*id).and_then(|name| range_in(faces, name, font.weight().value()))
     {
         collection.unregister_font(*id, font.width(), font.style(), font.weight());
-        let weight = FontInfoOverride { weight: Some(FontWeight::new(range.1)), ..Default::default() };
+        let weight = FontInfoOverride { weight: Some(override_weight), ..Default::default() };
         collection.register_fonts(blob, Some(weight));
     }
     added.into_iter().map(|(id, _)| id).collect()

@@ -306,6 +306,7 @@ impl TextSystem {
             outline_coords: Default::default(),
             instance_id: next_instance_id(),
             isolated: false,
+            local_lazy_pua: None,
             system_fonts: None,
             measurer: None,
         }

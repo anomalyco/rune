@@ -332,6 +332,14 @@ fn shared_runtime_add_font_swaps_once_and_invalidates_every_window() {
         1,
         "shared runtime font swap must not duplicate faces across windows"
     );
+    assert!(
+        w1.fallbacks.own_families.contains(&id),
+        "window performing shared swap must record family in fallbacks.own_families"
+    );
+    assert!(
+        w2.fallbacks.own_families.contains(&id),
+        "sibling window following shared swap must also record family in fallbacks.own_families"
+    );
 }
 
 const INTER_REG: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
