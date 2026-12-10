@@ -6,21 +6,21 @@ use std::sync::Arc;
 use rune_motion::Vec2;
 use rustc_hash::FxHashMap;
 
-use super::frame::{
-    DamageReason, DamageRect, FrameStatus, FrameTiming, LayerSample, PresentedFrame, TimestampKind,
-};
+use super::frame::PresentedFrame;
 use super::geom::{ClampedEdges, PresentRect};
-use super::layer::{PrevLayerVisual, RetainedLayer, SceneGauge, push_layer_damage};
+use super::layer::{PrevLayerVisual, RetainedLayer, SceneGauge};
 use super::motion::ScrollTrack;
 use super::patch::{
-    FallbackRejection, PatchOp, PropertyUpdate, ScenePatch, SceneSnapshot, ScrollReport,
-    StructuralOp,
+    FallbackRejection, PatchOp, ScenePatch, SceneSnapshot, ScrollReport, StructuralOp,
 };
 use super::registry::{FenceTracker, TargetRegistry, dedup_fences};
 use super::types::{
-    CompositingMode, DeviceGeneration, FrameId, ResourceFence, RetainedLayerDesc, RetainedLayerId,
-    SceneGeneration, SnapPolicy, SurfaceGeneration, sanitize_scale,
+    DeviceGeneration, ResourceFence, RetainedLayerDesc, RetainedLayerId, SceneGeneration,
+    SnapPolicy, SurfaceGeneration, sanitize_scale,
 };
+
+mod property;
+mod sample;
 
 #[inline]
 fn bump_nonzero(counter: &mut u64) -> u64 {
@@ -373,86 +373,6 @@ impl CommittedScene {
         }
     }
 
-    fn apply_property(&mut self, prop: PropertyUpdate, now_s: f64, out: &mut PatchSceneResult) {
-        let Some(&idx) = self.index_by_id.get(&prop.layer_id()) else {
-            return;
-        };
-        let next_epoch_ref = &mut self.next_scroll_epoch;
-        let layer = &mut self.layers[idx];
-        let viewport = layer.local_bounds.size();
-        match prop {
-            PropertyUpdate::SetTranslation { target, spring, .. } => {
-                layer.translation.retarget(now_s, target, spring);
-            }
-            PropertyUpdate::SetOpacity {
-                target,
-                spring,
-                force_isolated,
-                ..
-            } => {
-                layer.force_isolated = force_isolated.unwrap_or(layer.force_isolated);
-                layer.opacity.retarget(now_s, target, spring);
-            }
-            PropertyUpdate::SetClip { clip_rect, .. } => layer.clip_rect = clip_rect,
-            PropertyUpdate::SetPopulatedRange { populated, .. } => {
-                if let Some(scroll) = &mut layer.scroll {
-                    let (moved, edges) = scroll.set_populated(populated, viewport);
-                    out.record_scroll(scroll, layer.id, moved, edges, Vec2::ZERO);
-                }
-            }
-            PropertyUpdate::SetPinnedForComposition { pinned, .. } => {
-                if pinned && !layer.pinned_for_composition {
-                    layer.pinned_translation = layer.translation.sample(now_s).0;
-                    layer.pinned_scroll = layer
-                        .scroll
-                        .as_ref()
-                        .map_or(Vec2::ZERO, |s| s.peek_offset(now_s, viewport));
-                }
-                layer.pinned_for_composition = pinned;
-            }
-            PropertyUpdate::ScrollDelta { delta, .. } => {
-                if !layer.pinned_for_composition
-                    && let Some(scroll) = &mut layer.scroll
-                {
-                    let (moved, edges) = scroll.apply_delta(delta, now_s, viewport);
-                    out.record_scroll(scroll, layer.id, moved, edges, Vec2::ZERO);
-                }
-            }
-            PropertyUpdate::ScrollImpulse {
-                velocity, decay, ..
-            } => {
-                if !layer.pinned_for_composition
-                    && let Some(scroll) = &mut layer.scroll
-                {
-                    let (moved, edges, vel) =
-                        scroll.start_momentum(velocity, decay, now_s, viewport);
-                    out.record_scroll(scroll, layer.id, moved, edges, vel);
-                }
-            }
-            PropertyUpdate::StopScrollMomentum { .. } => {
-                if let Some(scroll) = &mut layer.scroll {
-                    let s = scroll.stop_momentum(now_s, viewport);
-                    out.record_scroll(scroll, layer.id, s.moved, s.clamped_edges, Vec2::ZERO);
-                }
-            }
-            PropertyUpdate::ScrollCommit { correction, .. } => {
-                if !layer.pinned_for_composition
-                    && let Some(scroll) = &mut layer.scroll
-                {
-                    let res = scroll.apply_commit_correction(correction, now_s, viewport, || {
-                        bump_nonzero(next_epoch_ref)
-                    });
-                    if res.accepted {
-                        let report = res
-                            .emit_report
-                            .then(|| scroll.make_report(layer.id, res.velocity));
-                        out.push_scroll(report, res.clamped_edges.is_any());
-                    }
-                }
-            }
-        }
-    }
-
     fn insert_layer_inner(
         &mut self,
         desc: RetainedLayerDesc,
@@ -504,169 +424,6 @@ impl CommittedScene {
         self.index_by_id.clear();
         for (idx, layer) in self.layers.iter().enumerate() {
             self.index_by_id.insert(layer.id, idx);
-        }
-    }
-
-    /// Evaluates every retained layer at `sample_time_s`, computes old+new dirty rects, builds
-    /// the front-to-back hit-order list matching drawn bounds, and emits scroll reports and
-    /// prefetch advisories. Caller owns GPU in-flight fence pinning for the returned frame.
-    pub(crate) fn sample_frame(
-        &mut self,
-        frame_id: FrameId,
-        sample_time_s: f64,
-        target_present_s: f64,
-    ) -> SampleOutcome {
-        let mut samples = Vec::with_capacity(self.layers.len());
-        let (mut damage, mut prefetch_hints) = (Vec::new(), Vec::new());
-        let (mut scroll_reports, mut scroll_clamps) = (Vec::new(), 0u64);
-        let fence_cap: usize = self.layers.iter().map(|l| l.resource_fences.len()).sum();
-        let mut frame_fences = Vec::with_capacity(fence_cap);
-        let mut any_motion = false;
-
-        self.scratch_visuals.clear();
-        let full_reset = core::mem::take(&mut self.full_damage_pending);
-        if full_reset && !self.viewport.is_empty() {
-            damage.push(DamageRect {
-                rect: self.viewport,
-                reason: DamageReason::FullReset,
-            });
-        }
-
-        for (order, layer) in self.layers.iter_mut().enumerate() {
-            let (opacity, op_moving) = layer.opacity.sample_and_settle(sample_time_s);
-            let compositing = CompositingMode::for_opacity(opacity, layer.force_isolated);
-            let (translation, trans_vel, trans_moving) = if layer.pinned_for_composition {
-                (layer.pinned_translation, Vec2::ZERO, false)
-            } else {
-                layer.translation.sample_and_settle(sample_time_s)
-            };
-            let (mut scroll_offset, mut scroll_vel, mut clamped_edges, mut scroll_moving) =
-                (Vec2::ZERO, Vec2::ZERO, ClampedEdges::NONE, false);
-            let mut populated_scroll = None;
-            if let Some(scroll) = &mut layer.scroll {
-                let pop = scroll.populated();
-                populated_scroll = Some(pop);
-                if layer.pinned_for_composition {
-                    scroll_offset = layer.pinned_scroll;
-                } else {
-                    let vp = layer.local_bounds.size();
-                    let s = scroll.sample(sample_time_s, vp);
-                    let clamped = s.clamped_edges.is_any();
-                    scroll_clamps = scroll_clamps.saturating_add(u64::from(clamped));
-                    if s.moved || clamped {
-                        scroll_reports.push(scroll.make_report(layer.id, s.velocity));
-                    }
-                    prefetch_hints.extend(pop.prefetch_hint(
-                        layer.id,
-                        s.offset,
-                        s.velocity,
-                        vp,
-                        self.prefetch_refill_s,
-                    ));
-                    (scroll_offset, scroll_vel, clamped_edges, scroll_moving) =
-                        (s.offset, s.velocity, s.clamped_edges, s.still_moving);
-                }
-            }
-
-            let layer_moving = op_moving || trans_moving || scroll_moving;
-            any_motion |= layer_moving;
-
-            let snap = |v, moving| self.snap_policy.snap_translation(v, self.dpi_scale, moving);
-            let snapped_translation = snap(translation, trans_moving);
-            let snapped_scroll_offset =
-                populated_scroll.map_or(Vec2::ZERO, |_| snap(scroll_offset, scroll_moving));
-            let screen_bounds = layer.local_bounds.translated(snapped_translation);
-            let visible_bounds = screen_bounds.intersect(layer.clip_rect);
-
-            let visual = PrevLayerVisual {
-                order: order as u32,
-                generation: layer.generation,
-                content_rev: layer.content_rev,
-                screen_bounds,
-                visible_bounds,
-                scroll_offset: snapped_scroll_offset,
-                opacity,
-                compositing,
-            };
-            if !full_reset {
-                push_layer_damage(
-                    self.prev_visuals.get(&layer.id),
-                    &visual,
-                    self.viewport,
-                    &mut damage,
-                );
-            }
-            self.scratch_visuals.insert(layer.id, visual);
-            frame_fences.extend_from_slice(&layer.resource_fences);
-
-            samples.push(LayerSample {
-                id: layer.id,
-                content_id: layer.content_id,
-                local_bounds: layer.local_bounds,
-                clip_rect: layer.clip_rect,
-                screen_bounds,
-                visible_bounds,
-                populated_scroll,
-                translation,
-                snapped_translation,
-                translation_velocity: trans_vel,
-                scroll_offset,
-                snapped_scroll_offset,
-                scroll_velocity: scroll_vel,
-                compositing,
-                opacity,
-                generation: layer.generation,
-                clamped_edges,
-                has_active_motion: layer_moving,
-                pinned_for_composition: layer.pinned_for_composition,
-            });
-        }
-
-        if !full_reset {
-            for (&id, prev) in &self.prev_visuals {
-                if !self.scratch_visuals.contains_key(&id)
-                    && prev.opacity > 0.0
-                    && let Some(rect) = prev.visible_bounds.and_then(|r| r.intersect(self.viewport))
-                {
-                    damage.push(DamageRect {
-                        rect,
-                        reason: DamageReason::LayerRemoved,
-                    });
-                }
-            }
-        }
-
-        core::mem::swap(&mut self.prev_visuals, &mut self.scratch_visuals);
-        self.scratch_visuals.clear();
-        let hit_order = super::layer::build_hit_order(&self.layers, &samples, self.viewport);
-        frame_fences.sort_unstable();
-        frame_fences.dedup();
-        self.update_gauge();
-
-        SampleOutcome {
-            frame: PresentedFrame {
-                frame_id,
-                scene_gen: self.scene_gen,
-                surface_gen: self.surface_gen,
-                device_gen: self.device_gen,
-                dpi_scale: self.dpi_scale,
-                viewport: self.viewport,
-                timing: FrameTiming {
-                    sample_time_s,
-                    target_present_s,
-                    confirmed_present_s: None,
-                    kind: TimestampKind::Predicted,
-                },
-                status: FrameStatus::Submitted,
-                layers: samples,
-                hit_order,
-                damage,
-                prefetch_hints,
-                resource_fences: frame_fences,
-                has_active_motion: any_motion,
-            },
-            scroll_reports,
-            scroll_clamps,
         }
     }
 

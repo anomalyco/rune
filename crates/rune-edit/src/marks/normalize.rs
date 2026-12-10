@@ -1,0 +1,216 @@
+//! Keeping inline marks canonical: a cheap check for already-normalized marks, then clamping,
+//! stripping marks from code, rule and heading lines, and merging same-kind ranges.
+
+use super::*;
+
+impl TextEdit {
+    fn marks_are_canonical(&self, bits: u16, has_strip: bool) -> bool {
+        let (marks, bytes, len) = (self.marks.as_slice(), self.text.as_bytes(), self.text.len());
+        let (mut last_kind, mut prev_key) = ([None::<usize>; 8], None);
+        for (i, m) in marks.iter().enumerate() {
+            let k = m.mark.kind_order();
+            if bits & (1 << k) == 0 || m.start >= m.end || m.end > len
+                || !self.text.is_char_boundary(m.start) || !self.text.is_char_boundary(m.end)
+            {
+                return false;
+            }
+            if let Mark::Color(h) = &m.mark
+                && (h.len() != 7 || !h.starts_with('#') || !h.as_bytes()[1..].iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            {
+                return false;
+            }
+            if matches!(m.mark, Mark::Pill(_)) && bytes[m.start..m.end].contains(&b'\n') {
+                return false;
+            }
+            let key = (m.start, m.end, k);
+            if prev_key.is_some_and(|pk| pk > key) { return false; }
+            prev_key = Some(key);
+            if let Some(prev) = last_kind[k as usize].map(|pi| &marks[pi]) {
+                let ok = match k {
+                    6 => prev.end <= m.start,
+                    5 | 7 => prev.end < m.start || (prev.end == m.start && prev.mark != m.mark),
+                    _ => prev.end < m.start,
+                };
+                if !ok { return false; }
+            }
+            last_kind[k as usize] = Some(i);
+        }
+        if has_strip && !marks.is_empty() {
+            let runs = self.blocks.runs();
+            let stop_line = runs.last().map_or(0, |r| r.end as usize);
+            let (mut mi, mut max_any, mut max_bold, mut ri) = (0usize, 0usize, 0usize, 0usize);
+            let mut line_bad = |idx: usize, ls: usize, le: usize| -> bool {
+                while mi < marks.len() && marks[mi].start < le {
+                    let m = &marks[mi];
+                    max_any = max_any.max(m.end);
+                    if m.mark == Mark::Bold { max_bold = max_bold.max(m.end); }
+                    mi += 1;
+                }
+                while ri < runs.len() && (runs[ri].end as usize) <= idx { ri += 1; }
+                let blk = runs.get(ri).filter(|r| (r.start as usize) <= idx).map_or(Block::Paragraph, |r| r.block);
+                (matches!(blk, Block::Code | Block::Rule) && max_any > ls)
+                    || (blk.is_heading() && max_bold > ls)
+            };
+            let (mut ls, mut idx) = (0, 0);
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'\n' {
+                    if line_bad(idx, ls, i + 1) { return false; }
+                    (ls, idx) = (i + 1, idx + 1);
+                    if idx >= stop_line { return true; }
+                }
+            }
+            if idx < stop_line && line_bad(idx, ls, len) { return false; }
+        }
+        true
+    }
+
+    pub(crate) fn normalize_marks(&mut self) {
+        if self.marks.is_empty() {
+            return;
+        }
+        let bits = self.effective_allowed_marks();
+        let has_strip = self.blocks.any(|b| matches!(b, Block::Code | Block::Rule | Block::Heading(_)));
+        if self.marks_are_canonical(bits, has_strip) {
+            return;
+        }
+        let len = self.text.len();
+        let mut work: Vec<MarkRange> = self
+            .marks
+            .iter()
+            .filter(|m| bits & 1 << m.mark.kind_order() != 0)
+            .filter_map(|m| {
+                let start = Self::clamp_char_boundary(&self.text, m.start);
+                let end = Self::clamp_char_boundary(&self.text, m.end);
+                (start < end && end <= len).then(|| MarkRange { start, end, mark: m.mark.clone() })
+            })
+            .collect();
+        if work.is_empty() {
+            self.marks.clear();
+            return;
+        }
+
+        // Strip all inline marks from `Block::Code` and `Block::Rule` lines, and strip redundant
+        // `Mark::Bold` from `Block::Heading` lines (headings are inherently bold).
+        if has_strip {
+            let mut line_start = 0;
+            let mut idx = 0;
+            let mut strip_all: Vec<Range<usize>> = Vec::new();
+            let mut strip_bold: Vec<Range<usize>> = Vec::new();
+            let push_line = |blk: Block, range: Range<usize>, all: &mut Vec<Range<usize>>, bold: &mut Vec<Range<usize>>| {
+                if matches!(blk, Block::Code | Block::Rule) {
+                    all.push(range.clone());
+                    bold.push(range);
+                } else if blk.is_heading() {
+                    bold.push(range);
+                }
+            };
+            for (i, b) in self.text.bytes().enumerate() {
+                if b == b'\n' {
+                    push_line(self.blocks.get(idx), line_start..i + 1, &mut strip_all, &mut strip_bold);
+                    line_start = i + 1;
+                    idx += 1;
+                }
+            }
+            push_line(self.blocks.get(idx), line_start..len, &mut strip_all, &mut strip_bold);
+            let mut out = Vec::with_capacity(work.len());
+            for m in work.drain(..) {
+                let excluded = if m.mark == Mark::Bold { &strip_bold } else { &strip_all };
+                let mut start = m.start;
+                let first = excluded.partition_point(|cr| cr.end <= start);
+                for cr in &excluded[first..] {
+                    if cr.start >= m.end {
+                        break;
+                    }
+                    if start < cr.start {
+                        out.push(MarkRange { start, end: cr.start, mark: m.mark.clone() });
+                    }
+                    start = start.max(cr.end);
+                }
+                if start < m.end {
+                    out.push(MarkRange { start, end: m.end, mark: m.mark });
+                }
+            }
+            work = out;
+        }
+
+        // Merge overlapping or adjacent ranges of the same mark kind.
+        // For `Mark::Link` and `Mark::Color`, later entries win over earlier overlapping ones.
+        let mut by_kind: [Vec<MarkRange>; 8] = Default::default();
+        for mut m in work.drain(..) {
+            if m.start < m.end {
+                if let Mark::Color(ref mut raw) = m.mark {
+                    let Some(norm) = html::normalize_hex(raw) else { continue };
+                    *raw = norm;
+                }
+                by_kind[m.mark.kind_order() as usize].push(m);
+            }
+        }
+
+        let mut merged = Vec::with_capacity(self.marks.len());
+        for (kind_idx, mut list) in by_kind.into_iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            if kind_idx == 6 {
+                // `Mark::Pill`: whole objects on one line that never merge; the first of two
+                // overlapping pills wins.
+                list.sort_by_key(|m| (m.start, m.end));
+                let mut end = 0;
+                for m in list {
+                    if m.start >= end && !self.text.as_bytes()[m.start..m.end].contains(&b'\n') {
+                        end = m.end;
+                        merged.push(m);
+                    }
+                }
+                continue;
+            }
+            if kind_idx == 5 || kind_idx == 7 {
+                // `Mark::Link` / `Mark::Color`: resolve overlaps so later entries overwrite earlier
+                // ones, then merge adjacent equal values.
+                let mut bounds: Vec<(usize, usize)> = list.iter().map(|m| (m.start, m.end)).collect();
+                bounds.sort_unstable();
+                if bounds.windows(2).any(|w| w[1].0 < w[0].1) {
+                    let mut resolved: Vec<MarkRange> = Vec::with_capacity(list.len());
+                    let mut scratch: Vec<MarkRange> = Vec::with_capacity(list.len());
+                    for entry in list {
+                        scratch.clear();
+                        scratch.reserve(resolved.len() + 1);
+                        for old in resolved.drain(..) {
+                            if old.end <= entry.start || old.start >= entry.end {
+                                scratch.push(old);
+                            } else {
+                                if old.start < entry.start {
+                                    scratch.push(MarkRange { start: old.start, end: entry.start, mark: old.mark.clone() });
+                                }
+                                if old.end > entry.end {
+                                    scratch.push(MarkRange { start: entry.end, end: old.end, mark: old.mark });
+                                }
+                            }
+                        }
+                        scratch.push(entry);
+                        std::mem::swap(&mut resolved, &mut scratch);
+                    }
+                    list = resolved;
+                }
+            }
+            // Post-overlap Link/Color ranges are disjoint and boolean marks carry identical values,
+            // so `(start, end)` is a deterministic total order.
+            list.sort_unstable_by_key(|m| (m.start, m.end));
+            let mut iter = list.into_iter();
+            if let Some(mut cur) = iter.next() {
+                for m in iter {
+                    if m.mark == cur.mark && m.start <= cur.end {
+                        cur.end = cur.end.max(m.end);
+                    } else {
+                        merged.push(cur);
+                        cur = m;
+                    }
+                }
+                merged.push(cur);
+            }
+        }
+
+        merged.sort_unstable_by_key(|m| (m.start, m.end, m.mark.kind_order()));
+        self.marks.replace_if_changed(merged);
+    }
+}
