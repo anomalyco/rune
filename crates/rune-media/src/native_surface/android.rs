@@ -224,12 +224,13 @@ impl HardwareBuffer {
     /// `AHardwareBuffer_release`) — including on drop, push validation error, import error,
     /// `NativeSurface::clear`, or superseding push before draw.
     pub fn on_release(self, f: impl FnOnce() + Send + 'static) -> Self {
-        release::replace(&mut *crate::lock::lock(&self.state.release), f);
+        self.set_release_guard(Arc::new(release::ReleaseGuard::new(f)));
         self
     }
 
     pub(crate) fn set_release_guard(&self, guard: Arc<release::ReleaseGuard>) {
-        if let Some(prev) = crate::lock::lock(&self.state.release).replace(guard) {
+        let prev = crate::lock::lock(&self.state.release).replace(guard);
+        if let Some(prev) = prev {
             release::disarm_if_unique(prev);
         }
     }

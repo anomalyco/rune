@@ -244,15 +244,18 @@ unsafe extern "system" fn native_init(env: *mut JNIEnv, this: jobject) {
         };
         crate::open_url::incoming::prepare();
         HOST.with(|slot| {
-            if let Some(mut old) = slot.borrow_mut().take() { old.shutdown(env); }
+            let old = slot.borrow_mut().take();
+            if let Some(mut old) = old { old.shutdown(env); }
             let mut host = Host::new(bridge);
             PENDING_SPECS.with(|pending| {
-                if let Some(specs) = pending.borrow_mut().take() {
+                let specs = pending.borrow_mut().take();
+                if let Some(specs) = specs {
                     host.stack.set_initial(specs);
                     host.has_initial = true;
                 }
             });
-            *slot.borrow_mut() = Some(host);
+            let prev = slot.borrow_mut().replace(host);
+            drop(prev);
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
         let (pending_translucent, should_settle) = HOST.with(|slot| {

@@ -202,10 +202,15 @@ impl MetalExternalTexture {
 
 impl ExternalTextureInterface for MetalExternalTexture {
     fn destroy(&self) {
-        let mut guard = self.state.lock();
-        if matches!(*guard, ExternalTextureState::Live(_)) {
-            *guard = ExternalTextureState::Destroyed;
-        }
+        let old = {
+            let mut guard = self.state.lock();
+            if matches!(*guard, ExternalTextureState::Live(_)) {
+                Some(std::mem::replace(&mut *guard, ExternalTextureState::Destroyed))
+            } else {
+                None
+            }
+        };
+        drop(old);
     }
 }
 

@@ -187,7 +187,8 @@ impl DocumentPickerDelegate {
     }
 
     fn disarm(&self) {
-        if let Some(cb) = self.ivars().state.borrow_mut().take() {
+        let cb = self.ivars().state.borrow_mut().take();
+        if let Some(cb) = cb {
             cleanup_temp_dir(cb.temp_dir.as_deref());
         }
     }

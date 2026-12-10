@@ -174,7 +174,8 @@ fn install_webgl2_callbacks(
         if terminal {
             gpu_lost_err.store(true, Ordering::Release);
             let PageOnly(slot) = &*on_lost_err;
-            if let Some(lost) = slot.borrow_mut().take() {
+            let taken = slot.borrow_mut().take();
+            if let Some(lost) = taken {
                 lost(format!("uncaptured GPU error ({kind}): {message}, on WebGL2"));
             }
         }
@@ -183,7 +184,8 @@ fn install_webgl2_callbacks(
         gpu_lost.store(true, Ordering::Release);
         if !terminal && reason == wgpu::DeviceLostReason::Destroyed { return; }
         let PageOnly(slot) = &*on_lost;
-        if let Some(lost) = slot.borrow_mut().take() {
+        let taken = slot.borrow_mut().take();
+        if let Some(lost) = taken {
             lost(format!("{reason:?}: {message}, on WebGL2"));
         }
     });
@@ -210,7 +212,8 @@ pub(super) fn watch(
                 log_error_line(&mut log.borrow_mut(), &adapter, &kind, &message);
                 if terminal {
                     gpu_lost.store(true, Ordering::Release);
-                    if let Some(lost) = lost_slot.borrow_mut().take() {
+                    let taken = lost_slot.borrow_mut().take();
+                    if let Some(lost) = taken {
                         lost(format!("uncaptured GPU error ({kind}): {message}, on {adapter}"));
                     }
                 }
@@ -218,7 +221,8 @@ pub(super) fn watch(
         };
         let on_lost = Closure::once_into_js(move |reason: String, message: String| {
             gpu_lost.store(true, Ordering::Release);
-            if let Some(lost) = lost_slot.borrow_mut().take() {
+            let taken = lost_slot.borrow_mut().take();
+            if let Some(lost) = taken {
                 lost(format!("{reason}: {message}, on {adapter}"));
             }
         });
