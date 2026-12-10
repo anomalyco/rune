@@ -442,3 +442,78 @@ fn selectable_text_select_all_and_copy_follow_overridden_platform() {
     rt.frame(0.0);
     assert_eq!(rt.take_copy_request().as_deref(), Some("select me"));
 }
+
+#[test]
+fn command_chord_override_folds_host_mods_and_blocks_text_leak() {
+    // Super+Shift+K (⌘⇧K) and Super+Space (⌘Space) arrive off macOS with `logo: true, cmd: false`.
+    // Under a Mac override they must classify as command chords and never insert into a focused field.
+    let super_shift_k = key_ev(
+        Key::Text("K".into()),
+        Mods { logo: true, shift: true, ..Mods::default() },
+    );
+    let super_space = key_ev(Key::Text(" ".into()), logo_mods());
+
+    assert!(super_shift_k.is_command_chord_on(KeyPlatform::Mac));
+    assert!(!super_shift_k.is_command_chord_on(KeyPlatform::Linux));
+    assert!(!super_shift_k.is_command_chord_on(KeyPlatform::Windows));
+
+    assert!(super_space.is_command_chord_on(KeyPlatform::Mac));
+    assert!(!super_space.is_command_chord_on(KeyPlatform::Linux));
+    assert!(!super_space.is_command_chord_on(KeyPlatform::Windows));
+
+    let mut mac = editor_runtime("hello", KeyPlatform::Mac);
+    mac.state.set_caret(5);
+    mac.frame(0.0);
+    mac.key(super_shift_k);
+    mac.key(super_space);
+    mac.frame(0.0);
+    assert_eq!(mac.state.text, "hello", "⌘⇧K and ⌘Space must not leak text under Mac override");
+
+    // Native macOS Cmd+Option+A arrives with `cmd: true, logo: true, alt: true` (no Ctrl).
+    // Under a Linux/Windows override on macOS it must stay a command chord (Super+Alt, not AltGr)
+    // and never insert into a focused field; on non-macOS hosts `cmd` aliases Ctrl so `cmd+logo+alt`
+    // carries Ctrl+Alt (AltGr).
+    let cmd_opt_a = key_ev(
+        Key::Text("a".into()),
+        Mods { cmd: true, logo: true, alt: true, ..Mods::default() },
+    );
+    let expect_cmd_opt_chord = cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        all(target_arch = "wasm32", target_os = "unknown")
+    ));
+    assert_eq!(cmd_opt_a.is_command_chord_on(KeyPlatform::Linux), expect_cmd_opt_chord);
+    assert_eq!(cmd_opt_a.is_command_chord_on(KeyPlatform::Windows), expect_cmd_opt_chord);
+    assert!(cmd_opt_a.is_command_chord_on(KeyPlatform::Mac));
+
+    let native_logo_alt_a = key_ev(
+        Key::Text("a".into()),
+        Mods {
+            cmd: cfg!(any(target_os = "macos", target_os = "ios")),
+            logo: true,
+            alt: true,
+            ..Mods::default()
+        },
+    );
+    assert!(native_logo_alt_a.is_command_chord_on(KeyPlatform::Linux));
+    assert!(native_logo_alt_a.is_command_chord_on(KeyPlatform::Windows));
+    assert!(native_logo_alt_a.is_command_chord_on(KeyPlatform::Mac));
+
+    let mut linux = editor_runtime("hello", KeyPlatform::Linux);
+    linux.state.set_caret(5);
+    linux.frame(0.0);
+    linux.key(native_logo_alt_a);
+    linux.frame(0.0);
+    assert_eq!(linux.state.text, "hello", "Cmd+Option+A / Super+Alt+A must not leak text under Linux override");
+
+    // Real Ctrl+Alt (AltGr) still inserts under Linux override and remains a chord under Mac override.
+    let altgr_a = key_ev(
+        Key::Text("a".into()),
+        Mods { ctrl: true, alt: true, ..Mods::default() },
+    );
+    assert!(!altgr_a.is_command_chord_on(KeyPlatform::Linux));
+    assert!(altgr_a.is_command_chord_on(KeyPlatform::Mac));
+    linux.key(altgr_a);
+    linux.frame(0.0);
+    assert_eq!(linux.state.text, "helloa");
+}

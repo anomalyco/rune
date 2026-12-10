@@ -440,9 +440,13 @@ impl KeyEvent {
 
     #[doc(hidden)]
     pub fn is_command_chord_on(&self, platform: KeyPlatform) -> bool {
-        let m = self.mods;
+        let h = held(self.mods, platform);
         matches!(self.key, Key::Text(_))
-            && if platform.mac() { m.cmd || m.ctrl } else { (m.cmd || m.ctrl) ^ m.alt }
+            && if platform.mac() {
+                h & (PRIMARY | CTRL) != 0
+            } else {
+                (h & PRIMARY != 0) ^ (h & ALT != 0)
+            }
     }
 
     /// The standard edit command this is (paste, copy, cut, select all, undo, redo, format):
