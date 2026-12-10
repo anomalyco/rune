@@ -53,6 +53,39 @@ impl tracks::MotionState {
         self.record_rewind(clock, viewport, nodes, paint);
     }
 
+    /// Records an incremental O(slots) frame for `changed_nodes` (node indices in ascending
+    /// preorder order) when the attached `Rewind` tape is synced, falling back to a full sample
+    /// pass if another handle resumed, reset, or desynced it concurrently.
+    pub(crate) fn record_rewind_slot_deltas(
+        &self,
+        clock: f64,
+        viewport: (f32, f32),
+        nodes: &[Node],
+        paint: &paint_state::PaintState,
+        changed_nodes: &[usize],
+    ) {
+        let Some(rewind) = &self.rewind else { return };
+        if changed_nodes.is_empty() {
+            self.record_rewind_unchanged(clock, viewport, nodes, paint);
+            return;
+        }
+        if paint.drawn.len() == nodes.len() && paint.inh_scratch.len() == nodes.len() {
+            let mut deltas = Vec::with_capacity(changed_nodes.len());
+            for &i in changed_nodes {
+                let n = &nodes[i];
+                if (n.key.is_none() && n.trace_name.is_none()) || !paint.was_seen(i, true) {
+                    continue;
+                }
+                let q = crate::rewind::quantize(paint.drawn[i], paint.inh_scratch[i].opacity);
+                deltas.push((n.id.0, q, n.is_secure()));
+            }
+            if rewind.record_slot_deltas(self.rewind_writer_id(), clock, viewport, &deltas) {
+                return;
+            }
+        }
+        self.record_rewind(clock, viewport, nodes, paint);
+    }
+
     /// The recorder attached with `Tx::record_rewind`, if any.
     #[inline]
     pub(crate) fn rewind(&self) -> Option<&crate::rewind::Rewind> { self.rewind.as_ref() }

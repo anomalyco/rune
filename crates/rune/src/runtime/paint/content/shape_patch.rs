@@ -500,4 +500,262 @@ impl RuntimeCore {
             && self.paint.keep.recs_len() == self.tree.nodes.len()
             && (!self.track_marks || self.marks.len() == self.instances.len())
     }
+
+    /// Frame preconditions for zero-shift in-place `VersionedShapeSlot` splicing inside
+    /// `RuntimeCore::loop_step` (permits active painted loops and animated icons because instance
+    /// counts stay unchanged and `CyclePaint` indices are never shifted or reset).
+    fn loop_shape_splice_preconditions(&self) -> bool {
+        self.tree.built
+            && self.tree.built_matches()
+            && self.paint.keep.is_recording()
+            && !self.paint.fast.last_build_tree_order
+            && self.motion.flights().is_empty()
+            && self.motion.flying.is_empty()
+            && !self.tree.has_raise
+            && !self.paint.has_lifted_anchors()
+            && self.paint.paint_rank.is_none()
+            && !self.paint.has_busy_retained_layers()
+            && crate::app_drag::peek_global().is_none()
+            && self.paint.keep.recs_len() == self.tree.nodes.len()
+            && (!self.track_marks || self.marks.len() == self.instances.len())
+    }
+
+    /// Validates and prepares same-length in-place splices for every dirty `El::shape_with_rev`
+    /// leaf under the current `PassiveShapeMode` without mutating `self.instances`, `marks`,
+    /// `painted_revs`, or `PaintKeep`. Returns `Err("versioned shape changed")` on any length
+    /// change, cached/culled/wrapped/conflicting shape, or failed precondition.
+    pub(in crate::runtime::paint) fn plan_loop_shape_splices(
+        &mut self,
+    ) -> Result<LoopShapePlan, &'static str> {
+        if !self.tree.has_versioned_shapes() || !self.loop_shape_splice_preconditions() {
+            return Err("versioned shape changed");
+        }
+        let retained_active = self.paint.has_active_retained_layers();
+        let base_len = if retained_active {
+            let Some(bridge) = self.paint.present.as_deref() else {
+                return Err("versioned shape changed");
+            };
+            if self.track_marks
+                && bridge.base_marks.as_ref().is_none_or(|m| m.len() != bridge.base_instances.len())
+            {
+                return Err("versioned shape changed");
+            }
+            bridge.base_instances.len()
+        } else {
+            self.instances.len()
+        };
+        let _blend = crate::theme::scope(self.paint.srgb_blend);
+        let mode = self.paint.passive_shape_mode;
+        let s = self.env.scale;
+        let scale_bits = s.to_bits();
+        let srgb = self.paint.srgb_blend;
+        let inst_len = self.instances.len();
+        let mut scratch = std::mem::take(&mut self.paint.fast.splice_scratch);
+        scratch.clear();
+        let mut patches = Vec::with_capacity(self.tree.versioned_shape_nodes.len());
+        let mut ok = true;
+
+        for &i in &self.tree.versioned_shape_nodes {
+            let Some(n) = self.tree.nodes.get(i) else { ok = false; break };
+            let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else {
+                ok = false; break;
+            };
+            if mode != crate::el::PassiveShapeMode::Live && !sb.is_active() {
+                continue;
+            }
+            if self.shape_painted_rev(n.id, n.epoch) == Some(sb.current_rev()) {
+                continue;
+            }
+            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.leaf_splice_info(i) else {
+                ok = false; break;
+            };
+            let Some(&slot) = self.paint.fast.shape_slots.get(&n.id) else { ok = false; break };
+            let Some(inh) = self.paint.inh_scratch.get(i).copied() else { ok = false; break };
+            let in_cached_subtree = self.tree.has_cache
+                && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(true);
+            if rec_id != n.id
+                || rec_end as usize != i + 1
+                || !slot.painted
+                || !rec_keep
+                || slot.epoch != n.epoch
+                || slot.inh != rec_inh
+                || slot.scale_bits != scale_bits
+                || slot.srgb != srgb
+                || slot.in_open_layer
+                || slot.in_open_cycle
+                || slot.in_retained_capture
+                || slot.isolate_sensitive
+                || slot.emit.direct_turn.is_some()
+                || !slot.emit.cover_is_none
+                || inh.turn != 0
+                || inh.in_cache()
+                || inh.skip_paint()
+                || inh.anchor_hidden()
+                || self.paint.inh_cold_of(&inh).blur != 0.0
+                || in_cached_subtree
+                || !self.scene.presented(n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
+                || self.scene.get(n.id, P_TRIM) != slot.emit.trim
+            {
+                ok = false; break;
+            }
+            let (Some(base_start), Some(base_end)) = (
+                rec_inst[0].checked_add(slot.rel_inst[0]).map(|v| v as usize),
+                rec_inst[0].checked_add(slot.rel_inst[1]).map(|v| v as usize),
+            ) else {
+                ok = false; break;
+            };
+            if base_start > base_end || base_end > rec_inst[1] as usize || rec_inst[1] as usize > base_len {
+                ok = false; break;
+            }
+            let old_len = base_end - base_start;
+            let (abs_start, abs_end) = if retained_active {
+                let Some(bridge) = self.paint.present.as_deref() else { ok = false; break };
+                if old_len == 0 {
+                    (0, 0)
+                } else {
+                    if !bridge.shifts.range_is_contiguous(base_start, base_end) {
+                        ok = false; break;
+                    }
+                    let cs = bridge.shifts.offset_for(base_start as u32) as usize;
+                    let ce = cs.saturating_add(old_len);
+                    if ce > inst_len { ok = false; break; }
+                    (cs, ce)
+                }
+            } else {
+                (base_start, base_end)
+            };
+            if self.paint.keep.cycles.shape_conflicts_with_step_slots(i, abs_start, abs_end) {
+                ok = false; break;
+            }
+            let wrapped_in_layer = old_len > 0
+                && abs_start > 0
+                && self.instances.get(abs_start - 1).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER)
+                && self.instances.get(abs_end).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END);
+            if wrapped_in_layer {
+                ok = false; break;
+            }
+            sb.clear_frame_rev();
+            let new_shape = sb.resolve(slot.emit.shape_size, s, mode);
+            let spliced_rev = sb.take_resolved_rev().unwrap_or_else(|| sb.current_rev());
+            if new_shape.as_deref().is_some_and(shape_uses_outlines) {
+                ok = false; break;
+            }
+            let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
+            let scratch_start = scratch.len();
+            if let Some(shape) = new_shape.as_deref() {
+                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None);
+            }
+            let scratch_end = scratch.len();
+            let has_outline_glyph = scratch[scratch_start..scratch_end]
+                .iter()
+                .any(|q| q.params[1] == crate::render::KIND_GLYPH && q.radii[3] > 0.0);
+            if has_outline_glyph || scratch_end - scratch_start != old_len {
+                ok = false; break;
+            }
+            apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
+            patches.push(LoopShapePatch {
+                node_idx: i,
+                node_id: n.id,
+                node_epoch: n.epoch,
+                rev: spliced_rev,
+                new_overlaps,
+                abs_start,
+                abs_end,
+                scratch_start,
+                scratch_end,
+                mark: slot.post.mark,
+            });
+        }
+
+        if !ok {
+            scratch.clear();
+            self.paint.fast.splice_scratch = scratch;
+            return Err("versioned shape changed");
+        }
+        Ok(LoopShapePlan { patches, scratch })
+    }
+
+    /// Writes planned same-length shape splices into `predicted` for `RUNE_LOOP_CHECK=1` and
+    /// restores the reusable scratch buffer without mutating runtime state.
+    pub(in crate::runtime::paint) fn predict_loop_shape_splices(
+        &mut self,
+        mut plan: LoopShapePlan,
+        predicted: &mut [Instance],
+    ) {
+        for p in &plan.patches {
+            let new_slice = &plan.scratch[p.scratch_start..p.scratch_end];
+            if !new_slice.is_empty() {
+                predicted[p.abs_start..p.abs_end].copy_from_slice(new_slice);
+            }
+        }
+        plan.scratch.clear();
+        self.paint.fast.splice_scratch = plan.scratch;
+    }
+
+    /// Commits planned same-length shape splices into `self.instances` inside `loop_step`,
+    /// appends their patched indices, updates `PaintKeep` and per-window revision tracking, and
+    /// restores the reusable scratch buffer.
+    pub(in crate::runtime::paint) fn apply_loop_shape_splices(
+        &mut self,
+        mut plan: LoopShapePlan,
+        patched: &mut Vec<u32>,
+    ) {
+        for p in &plan.patches {
+            let new_slice = &plan.scratch[p.scratch_start..p.scratch_end];
+            if !new_slice.is_empty() {
+                self.instances[p.abs_start..p.abs_end].copy_from_slice(new_slice);
+                patched.extend((p.abs_start as u32)..(p.abs_end as u32));
+                if self.track_marks {
+                    self.marks[p.abs_start..p.abs_end].fill(p.mark);
+                    if p.mark != 0 {
+                        self.paint.has_compositor_markers = true;
+                    }
+                }
+            }
+            if let Some(slot) = self.paint.fast.shape_slots.get_mut(&p.node_id) {
+                slot.had_overlaps = p.new_overlaps;
+            }
+            self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
+            self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev);
+            if let Some(sb) = self
+                .tree
+                .nodes
+                .get(p.node_idx)
+                .and_then(|n| n.vis.cold.get())
+                .and_then(|vc| vc.shape_builder.as_ref())
+            {
+                sb.mark_live_painted_at(p.rev);
+            }
+        }
+        if !plan.patches.is_empty() {
+            self.paint.fast.invalidate_idle();
+        }
+        plan.scratch.clear();
+        self.paint.fast.splice_scratch = plan.scratch;
+        if self.has_dirty_active_shape() {
+            self.frame.live.waker().notify();
+            if !self.frame.live.visible() {
+                self.frame.live.set();
+            }
+        }
+    }
+}
+
+struct LoopShapePatch {
+    node_idx: usize,
+    node_id: NodeId,
+    node_epoch: u32,
+    rev: u64,
+    new_overlaps: bool,
+    abs_start: usize,
+    abs_end: usize,
+    scratch_start: usize,
+    scratch_end: usize,
+    mark: u32,
+}
+
+/// Validated zero-shift in-place splice plan for dirty `El::shape_with_rev` leaves in `loop_step`.
+pub(in crate::runtime::paint) struct LoopShapePlan {
+    patches: Vec<LoopShapePatch>,
+    scratch: Vec<Instance>,
 }

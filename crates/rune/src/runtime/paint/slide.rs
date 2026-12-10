@@ -35,6 +35,9 @@ pub(in crate::runtime) struct Slide {
     pub(super) glyphs: Range<usize>,
     /// Its instances match this record: verified once on the first step after paint.
     checked: Option<bool>,
+    /// Precomputed at record time: true if any node whose `paint.drawn` moves with this slide
+    /// carries a `key` or `trace_name` (window for `Counter`; `window..end` for `Marquee`).
+    pub(super) has_rewind_target: bool,
     kind: SlideKind,
 }
 
@@ -50,6 +53,13 @@ enum SlideKind {
         net: [f32; 2],
         /// Points of rect per offset point (an ancestor's scale).
         k: f32,
+        /// Parent inherited horizontal translation and scale-anchor X coordinates for exact
+        /// `paint.drawn[window]` updates in `loop_step`.
+        parent_dx: f32,
+        anchor_x: f32,
+        anchor_to_x: f32,
+        snap_disabled: bool,
+        can_update_drawn: bool,
         /// Laid-out size on the grid, which paint lands a rect's size on.
         size: [f32; 2],
         /// Its own fade widths (pixels).
@@ -87,13 +97,85 @@ impl Slide {
             SlideKind::Marquee { .. } => self.window == i,
         }
     }
+
+    /// Whether `apply_slides` can update `paint.drawn` bit-identically to a full `build()` pass.
+    #[inline]
+    pub(super) fn can_update_drawn(&self) -> bool {
+        match self.kind {
+            SlideKind::Counter { can_update_drawn, .. } => can_update_drawn,
+            SlideKind::Marquee { .. } => true,
+        }
+    }
+
+    /// Appends node indices in this slide whose `paint.drawn` moved and that carry a `Rewind` tag.
+    pub(super) fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+        if !self.has_rewind_target {
+            return;
+        }
+        match self.kind {
+            SlideKind::Counter { .. } => {
+                let n = &nodes[self.window];
+                if n.key.is_some() || n.trace_name.is_some() {
+                    out.push(self.window);
+                }
+            }
+            SlideKind::Marquee { .. } => {
+                for (j, n) in nodes.iter().enumerate().take(self.end).skip(self.window) {
+                    if n.key.is_some() || n.trace_name.is_some() {
+                        out.push(j);
+                    }
+                }
+            }
+        }
+    }
 }
 
-/// What a step writes into a `Slide`'s instances.
+/// What a step writes into a `Slide`'s instances and `paint.drawn`.
 #[derive(Clone, Copy)]
 pub(super) enum SlidePose {
-    Counter([f32; 4], [u32; 4]),
-    Marquee(f32),
+    Counter { clip: [f32; 4], fade: [u32; 4], ow_x: f32 },
+    Marquee { target_snap: f32, ow_x: f32 },
+}
+
+/// Exact horizontal `paint.drawn` `[x, w]` (points) for a sideways-sliding node at slide offset
+/// `ow_x`, matching `Scene::present` (`snap_rect`) + `build.rs` (`raw_edges + pinh.dx`, ancestor
+/// scale, 1/32-px residual snap, and `grid(v, s) * s / s`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn slide_drawn_x(
+    scene: &Scene,
+    node: &Node,
+    painted_x: f32,
+    ow_x: f32,
+    parent_dx: f32,
+    k: f32,
+    anchor_x: f32,
+    anchor_to_x: f32,
+    snap_disabled: bool,
+    s: f32,
+) -> Option<[f32; 2]> {
+    let ex = scene.exact_rect(node.id)?;
+    let base_x = f64::from(ex.x) - f64::from(painted_x);
+    let shown_x0 = (base_x + f64::from(ow_x)) as f32;
+    let shown_x1 = shown_x0 + ex.w;
+    let p_rect = rune_motion::Rect::from_edges(grid(shown_x0, s), 0.0, grid(shown_x1, s), 0.0);
+    let edges = p_rect.edges();
+    let raw0 = edges[0] + parent_dx;
+    let raw2 = edges[2] + parent_dx;
+    let (x0, mut x1) = if (k - 1.0).abs() > 1e-5 || anchor_x != anchor_to_x {
+        (anchor_to_x + (raw0 - anchor_x) * k, anchor_to_x + (raw2 - anchor_x) * k)
+    } else {
+        (raw0, raw2)
+    };
+    if !snap_disabled {
+        let target = grid(node.local.w, s);
+        if ((x1 - x0) - target).abs() * s < 1.0 / 32.0 {
+            x1 = x0 + target;
+        }
+    }
+    let rx0 = if snap_disabled { x0 * s } else { grid(x0, s) * s };
+    let rx1 = (if snap_disabled { x1 * s } else { grid(x1, s) * s }).max(rx0);
+    Some([rx0 / s, (rx1 - rx0) / s])
 }
 
 /// Where a sliding window is posed from, kept across paints while its laid-out place holds: its
@@ -293,6 +375,12 @@ impl paint_state::PaintState {
         let n = &nodes[i];
         let off = |j: usize| scene.get(nodes[j].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let (ow, oc) = (off(i), off(counter));
+        let parent = n.parent().map_or(root_inh, |p| self.inh_scratch[p]);
+        let pcold = self.inh_cold_of(&parent);
+        let (parent_dx, anchor_x, anchor_to_x) = (parent.dx, pcold.anchor[0], pcold.anchor_to[0]);
+        let snap_disabled = n.vis_flags.no_pixel_snap();
+        let can_update_drawn = n.static_scale == 1.0 && !n.scale_track() && n.live.is_empty();
+        let has_rewind_target = n.key.is_some() || n.trace_name.is_some();
         // Posed from its anchor (`slide_anchor`, this paint's), else from this paint's own rect.
         let (rect, offset, y) = match self.keep.cycles.anchor { Some((j, a)) if j == i => (a.rect, a.offset, a.y), _ => (rect, [ow.x, ow.y], [r[1], r[3]]) };
         let c = &mut self.keep.cycles;
@@ -309,6 +397,7 @@ impl paint_state::PaintState {
             shown: shown_start..shown_start,
             glyphs: glyph_start..glyph_start,
             checked: None,
+            has_rewind_target,
             kind: SlideKind::Counter {
                 counter,
                 rect,
@@ -316,6 +405,11 @@ impl paint_state::PaintState {
                 y,
                 net: [ow.x + oc.x, ow.y + oc.y],
                 k,
+                parent_dx,
+                anchor_x,
+                anchor_to_x,
+                snap_disabled,
+                can_update_drawn,
                 size: [grid(n.local.w, s), grid(n.local.h, s)],
                 own: n.vis.clip_axes.mask_fade(f).map(|v| (v * sc * s).clamp(-65504.0, 65504.0)),
                 axes: n.child_clip_axes(),
@@ -453,11 +547,12 @@ impl paint_state::PaintState {
                     }
                     let (clip, fade) = Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, ow)
                         .ok_or("a slide shows or hides something")?;
-                    SlidePose::Counter(clip, fade)
+                    SlidePose::Counter { clip, fade, ow_x: ow[0] }
                 }
                 SlideKind::Marquee { .. } => {
                     let ow = at(sl.window)?;
-                    SlidePose::Marquee(marquee::pose(sl, &c.slide_shown, &c.slide_glyphs, ow)?)
+                    let target_snap = marquee::pose(sl, &c.slide_shown, &c.slide_glyphs, ow)?;
+                    SlidePose::Marquee { target_snap, ow_x: ow[0] }
                 }
             };
             self.keep.cycles.slide_poses.push(pose);
@@ -492,13 +587,13 @@ impl paint_state::PaintState {
         let c = &self.keep.cycles;
         for (sl, &pose) in c.slides.iter().zip(&c.slide_poses) {
             match (pose, &sl.kind) {
-                (SlidePose::Counter(clip, fade), SlideKind::Counter { .. }) => {
+                (SlidePose::Counter { clip, fade, .. }, SlideKind::Counter { .. }) => {
                     for q in &mut predicted[sl.instances.clone()] {
                         q.clip = clip;
                         q.fade = fade;
                     }
                 }
-                (SlidePose::Marquee(target_snap), SlideKind::Marquee { applied_snap, .. }) => {
+                (SlidePose::Marquee { target_snap, .. }, SlideKind::Marquee { applied_snap, .. }) => {
                     let step_dx = target_snap - *applied_snap;
                     if step_dx != 0.0 {
                         for q in &mut predicted[sl.instances.clone()] {
@@ -511,21 +606,61 @@ impl paint_state::PaintState {
         }
     }
 
-    /// Applies each slide's computed pose into `instances` and appends patched indices.
-    pub(super) fn apply_slides(&mut self, instances: &mut [Instance], patched: &mut Vec<u32>) {
+    /// Applies each slide's computed pose into `instances`, keeps `paint.drawn` current for
+    /// `Rewind` and hit/inspection tools, and appends patched indices.
+    pub(super) fn apply_slides(
+        &mut self,
+        nodes: &[Node],
+        scene: &Scene,
+        instances: &mut [Instance],
+        patched: &mut Vec<u32>,
+    ) {
         let keep = &mut self.keep;
+        let drawn = &mut self.drawn;
+        let inh_scratch = &self.inh_scratch;
+        let has_drawn = drawn.len() == nodes.len();
+        let has_inh = inh_scratch.len() == nodes.len();
         let c = &mut keep.cycles;
         for (sl, &pose) in c.slides.iter_mut().zip(&c.slide_poses) {
             match (pose, &mut sl.kind) {
-                (SlidePose::Counter(clip, fade), SlideKind::Counter { .. }) => {
+                (
+                    SlidePose::Counter { clip, fade, ow_x },
+                    SlideKind::Counter {
+                        k,
+                        parent_dx,
+                        anchor_x,
+                        anchor_to_x,
+                        snap_disabled,
+                        can_update_drawn,
+                        ..
+                    },
+                ) => {
                     for at in sl.instances.clone() {
                         let q = &mut instances[at];
                         q.clip = clip;
                         q.fade = fade;
                         patched.push(at as u32);
                     }
+                    if *can_update_drawn
+                        && has_drawn
+                        && let Some([dx0, dw]) = slide_drawn_x(
+                            scene,
+                            &nodes[sl.window],
+                            sl.painted[0],
+                            ow_x,
+                            *parent_dx,
+                            *k,
+                            *anchor_x,
+                            *anchor_to_x,
+                            *snap_disabled,
+                            sl.s,
+                        )
+                    {
+                        drawn[sl.window][0] = dx0;
+                        drawn[sl.window][2] = dw;
+                    }
                 }
-                (SlidePose::Marquee(target_snap), SlideKind::Marquee { applied_snap, .. }) => {
+                (SlidePose::Marquee { target_snap, ow_x }, SlideKind::Marquee { applied_snap, .. }) => {
                     let step_dx = target_snap - *applied_snap;
                     if step_dx != 0.0 {
                         for at in sl.instances.clone() {
@@ -538,6 +673,26 @@ impl paint_state::PaintState {
                         if let Some(recs) = keep.recs.get_mut(sl.window..sl.end) {
                             for rec in recs {
                                 rec.keep = false;
+                            }
+                        }
+                    }
+                    if has_drawn && has_inh {
+                        for j in sl.window..sl.end {
+                            let parent_dx = nodes[j].parent().map_or(0.0, |p| inh_scratch[p].dx);
+                            if let Some([dx0, dw]) = slide_drawn_x(
+                                scene,
+                                &nodes[j],
+                                sl.painted[0],
+                                ow_x,
+                                parent_dx,
+                                1.0,
+                                0.0,
+                                0.0,
+                                false,
+                                sl.s,
+                            ) {
+                                drawn[j][0] = dx0;
+                                drawn[j][2] = dw;
                             }
                         }
                     }

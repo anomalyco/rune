@@ -153,6 +153,17 @@ impl Rewind {
         self.lock().record_unchanged(writer_id, t, viewport)
     }
 
+    #[inline]
+    pub(crate) fn record_slot_deltas(
+        &self,
+        writer_id: u64,
+        t: f64,
+        viewport: (f32, f32),
+        deltas: &[(u64, tape::Q, bool)],
+    ) -> bool {
+        self.lock().record_slot_deltas(writer_id, t, viewport, deltas)
+    }
+
     /// Active soft trim: O(1) 2× hysteresis shrink of slack capacities without O(words) compaction.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn trim_unused(&self) {

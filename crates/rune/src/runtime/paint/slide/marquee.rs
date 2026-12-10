@@ -234,6 +234,7 @@ impl paint_state::PaintState {
         let vp = [0.0, 0.0, viewport.0 * s, viewport.1 * s];
         let fade_exact = crate::render::pack_fade(fade, fade_origin, clip);
         let fade_text = crate::render::pack_fade(fade, clip, clip);
+        let has_rewind_target = nodes[i..end].iter().any(|m| m.key.is_some() || m.trace_name.is_some());
         let c = &mut self.keep.cycles;
         let glyph_start = c.slide_glyphs.len();
         let shown_start = c.slide_shown.len();
@@ -249,6 +250,7 @@ impl paint_state::PaintState {
             shown: shown_start..shown_start,
             glyphs: glyph_start..glyph_start,
             checked: None,
+            has_rewind_target,
             kind: SlideKind::Marquee { painted_snap, applied_snap: painted_snap, fade_exact, fade_text },
         });
     }

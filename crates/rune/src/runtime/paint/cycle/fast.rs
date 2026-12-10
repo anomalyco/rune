@@ -67,7 +67,7 @@ pub(super) struct OpacityTrackSlot {
     pub(super) kind: SlotKind,
     descendants: Vec<(usize, f32, f32, bool)>,
     invalidated_keep: bool,
-    has_rewind_target: bool,
+    pub(super) has_rewind_target: bool,
 }
 
 pub(super) struct OpacityPlan {
@@ -232,6 +232,22 @@ impl OpacityTrackSlot {
         let ratio = if effective_opacity > 0.0 { hit_opacity / effective_opacity } else { 1.0 };
         let next = self.pinh_opacity * ratio;
         if next.is_finite() { self.hit_scale = next; }
+    }
+
+    pub(super) fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+        if !self.has_rewind_target {
+            return;
+        }
+        let n = &nodes[self.node];
+        if n.key.is_some() || n.trace_name.is_some() {
+            out.push(self.node);
+        }
+        for &(child, _, _, _) in &self.descendants {
+            let m = &nodes[child];
+            if m.key.is_some() || m.trace_name.is_some() {
+                out.push(child);
+            }
+        }
     }
 }
 
@@ -534,17 +550,6 @@ impl RuntimeCore {
                     if lists.on_visible.iter().any(|&oi| oi >= s.node && oi < s.end) {
                         return Err(if s.source == OpacitySource::LiveTween { "a live value" } else { "motion: a track" });
                     }
-                }
-            }
-        }
-        if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty())
-            && let Some(rewind) = self.motion.rewind()
-            && !rewind.is_paused()
-        {
-            let slots = &self.paint.keep.cycles.track_slots;
-            for &(idx, _) in plan.track_updates.iter().chain(&plan.live_updates) {
-                if slots[idx].has_rewind_target {
-                    return Err("rewind: keyed opacity");
                 }
             }
         }
