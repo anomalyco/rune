@@ -138,6 +138,26 @@ fn query_byte_offset(index: u32, call: &str) -> Result<usize, String> {
         .map_err(|_| format!("{call}: query index {index} byte offset exceeds platform address space"))
 }
 
+#[cold]
+#[inline(never)]
+fn begin_out_of_bounds_err(index: u32, query_count: u32) -> String {
+    format!(
+        "RenderPass::begin_occlusion_query: query index {index} is out of bounds for query set of size {query_count}"
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn begin_while_active_err(index: u32, active: u32) -> String {
+    format!("RenderPass::begin_occlusion_query: query {index} started while query {active} is still active")
+}
+
+#[cold]
+#[inline(never)]
+fn begin_reused_err(index: u32) -> String {
+    format!("RenderPass::begin_occlusion_query: query {index} was already used in this render pass")
+}
+
 /// Per-render-pass occlusion query state machine, heap-allocated behind `Option<Box<_>>` only when
 /// `RenderPassDescriptor::occlusion_query_set` is `Some`.
 ///
@@ -170,24 +190,17 @@ impl OcclusionTracker {
     /// offset for `setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:`.
     pub(crate) fn begin(&mut self, index: u32) -> Result<usize, String> {
         if index >= self.query_count {
-            return Err(format!(
-                "RenderPass::begin_occlusion_query: query index {index} is out of bounds for query set of size {}",
-                self.query_count,
-            ));
+            return Err(begin_out_of_bounds_err(index, self.query_count));
         }
         if let Some(active) = self.active {
-            return Err(format!(
-                "RenderPass::begin_occlusion_query: query {index} started while query {active} is still active"
-            ));
+            return Err(begin_while_active_err(index, active));
         }
         let word = (index / 64) as usize;
         let bit = 1u64 << (index % 64);
         if let Some(slot) = self.used.get(word)
             && (*slot & bit) != 0
         {
-            return Err(format!(
-                "RenderPass::begin_occlusion_query: query {index} was already used in this render pass"
-            ));
+            return Err(begin_reused_err(index));
         }
         let offset = query_byte_offset(index, "RenderPass::begin_occlusion_query")?;
         if let Some(slot) = self.used.get_mut(word) {

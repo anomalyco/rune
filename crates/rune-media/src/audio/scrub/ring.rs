@@ -8,6 +8,22 @@ use std::ops::Range;
 /// roughly 21.8 seconds of 48 kHz stereo audio).
 pub(crate) const MAX_SCRUB_RING_BYTES: usize = 8 * 1024 * 1024;
 
+#[cold]
+#[inline(never)]
+fn oversize_err(byte_len: usize) -> ScrubError {
+    ScrubError::InvalidConfig(format!(
+        "ring buffer size {byte_len} bytes exceeds cap of {MAX_SCRUB_RING_BYTES} bytes"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn misaligned_samples_err(len: usize, channels: usize) -> ScrubError {
+    ScrubError::InvalidFormat(format!(
+        "sample slice length {len} is not a multiple of {channels} channels"
+    ))
+}
+
 /// Fixed-capacity circular interleaved `f32` PCM buffer tracking a contiguous timeline frame range
 /// `[origin_frame, origin_frame + len_frames)`.
 ///
@@ -44,9 +60,7 @@ impl StreamingPcmRing {
             .checked_mul(size_of::<f32>())
             .ok_or_else(|| ScrubError::InvalidConfig("ring byte size overflow".into()))?;
         if byte_len > MAX_SCRUB_RING_BYTES {
-            return Err(ScrubError::InvalidConfig(format!(
-                "ring buffer size {byte_len} bytes exceeds cap of {MAX_SCRUB_RING_BYTES} bytes"
-            )));
+            return Err(oversize_err(byte_len));
         }
         Ok(Self {
             sample_rate,
@@ -128,11 +142,7 @@ impl StreamingPcmRing {
     /// samples are sanitized to `0.0`. Returns the number of frames ingested from `samples`.
     pub fn push_back_rolling(&mut self, samples: &[f32]) -> Result<usize, ScrubError> {
         if !samples.len().is_multiple_of(self.channels) {
-            return Err(ScrubError::InvalidFormat(format!(
-                "sample slice length {} is not a multiple of {} channels",
-                samples.len(),
-                self.channels
-            )));
+            return Err(misaligned_samples_err(samples.len(), self.channels));
         }
         let in_frames = samples.len() / self.channels;
         if in_frames == 0 {
@@ -191,11 +201,7 @@ impl StreamingPcmRing {
     /// samples are sanitized to `0.0`. Returns the number of frames retained from `samples`.
     pub fn push_front_rolling(&mut self, samples: &[f32]) -> Result<usize, ScrubError> {
         if !samples.len().is_multiple_of(self.channels) {
-            return Err(ScrubError::InvalidFormat(format!(
-                "sample slice length {} is not a multiple of {} channels",
-                samples.len(),
-                self.channels
-            )));
+            return Err(misaligned_samples_err(samples.len(), self.channels));
         }
         let in_frames = samples.len() / self.channels;
         if in_frames == 0 {
