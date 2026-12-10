@@ -608,21 +608,20 @@ impl TextEdit {
 
         if self.is_single_line() {
             // Single-line field: strip line breaks from `frag.text` while keeping inline marks.
+            // Offsets move only past dropped runs, so a paste with no marks or nothing dropped
+            // maps them without a table.
             let mut clean = String::with_capacity(frag.text.len());
-            let mut byte_map = vec![0usize; frag.text.len() + 1];
-            for (i, ch) in frag.text.char_indices() {
-                byte_map[i] = clean.len();
-                if !is_line_break(ch) {
-                    clean.push(ch);
-                } else if ch == '\n' && !clean.ends_with(' ') && !clean.is_empty() {
-                    clean.push(' ');
-                }
-            }
-            byte_map[frag.text.len()] = clean.len();
+            let mut runs = 0;
+            flatten_line(&frag.text, Some(&mut clean), |_, _| runs += 1);
+            let runs = if runs == 0 || frag.marks.is_empty() {
+                Vec::new()
+            } else {
+                flat_runs(&frag.text, runs)
+            };
             self.apply_text_and_attr_replace((a, b), &clean, &[], None, false);
             self.marks.extend_from_iter(frag.marks.iter().filter_map(|m| {
-                let s_idx = a + byte_map[m.start.min(frag.text.len())];
-                let e_idx = a + byte_map[m.end.min(frag.text.len())];
+                let s_idx = a + flat_offset(&frag.text, &runs, m.start);
+                let e_idx = a + flat_offset(&frag.text, &runs, m.end);
                 (s_idx < e_idx).then(|| MarkRange { start: s_idx, end: e_idx, mark: m.mark.clone() })
             }));
             self.typing = Typing::Inherited;

@@ -44,6 +44,74 @@ pub(crate) fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
+/// Flattens a single-line field's rich paste: CR, U+2028 and U+2029 are dropped, and LF becomes
+/// one ASCII space unless the output is empty or already ends in one (tabs and NBSP are not).
+/// Pushes the output to `out` when given, calls `dropped(start, end)` once per maximal run of
+/// dropped source bytes, and returns the output's byte length. A kept LF -> space is one byte for
+/// one, so only dropped bytes move later offsets.
+pub(crate) fn flatten_line(
+    text: &str,
+    mut out: Option<&mut String>,
+    mut dropped: impl FnMut(usize, usize),
+) -> usize {
+    let (mut len, mut ends_space, mut run) = (0, false, None);
+    for (i, ch) in text.char_indices() {
+        let kept = if !is_line_break(ch) {
+            ch
+        } else if ch == '\n' && len != 0 && !ends_space {
+            ' '
+        } else {
+            if run.is_none() {
+                run = Some(i);
+            }
+            continue;
+        };
+        if let Some(start) = run.take() {
+            dropped(start, i);
+        }
+        if let Some(out) = &mut out {
+            out.push(kept);
+        }
+        len += kept.len_utf8();
+        ends_space = kept == ' ';
+    }
+    if let Some(start) = run {
+        dropped(start, text.len());
+    }
+    len
+}
+
+/// The `runs` dropped runs [`flatten_line`] reports for `text`, as `(end, bytes dropped up to
+/// end)` for [`flat_offset`]. Runs are split by kept bytes, so there are at most
+/// `(text.len() + 1) / 2` of 16 bytes each: never more than a dense per-byte `usize` table, and
+/// one run for an all-CR paste.
+pub(crate) fn flat_runs(text: &str, runs: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(runs);
+    let mut total = 0;
+    flatten_line(text, None, |start, end| {
+        total += end - start;
+        out.push((end, total));
+    });
+    out
+}
+
+/// Where source offset `at` of `text` lands in its [`flatten_line`] output, given its
+/// [`flat_runs`] (empty when nothing was dropped). Past the end clamps to the end first; then an
+/// offset inside a scalar maps to 0, a boundary inside or at the start of a dropped run maps to
+/// the run's start, and any other boundary moves back by the bytes of every scalar dropped before
+/// it.
+pub(crate) fn flat_offset(text: &str, runs: &[(usize, usize)], at: usize) -> usize {
+    let at = at.min(text.len());
+    if !text.is_char_boundary(at) {
+        return 0;
+    }
+    let k = runs.partition_point(|&(end, _)| end <= at);
+    let before = if k == 0 { 0 } else { runs[k - 1].1 };
+    let at = runs
+        .get(k)
+        .map_or(at, |&(end, total)| at.min(end - (total - before)));
+    at - before
+}
 impl TextEdit {
     /// Text typed, pasted or committed into this field. Single-line fields strip only line breaks
     /// (`\n`, `\r`, U+2028, U+2029 — matching HTML `<input type=text>` / `<input type=password>`
