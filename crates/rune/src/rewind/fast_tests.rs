@@ -661,7 +661,7 @@ fn loop_step_rewind_guard_covers_keyed_cycle_unkeyed_cycle_and_slides() {
                 .child(el().size(12.0, 12.0).fill(Color::WHITE))
                 .child(el().size(12.0, 12.0).fill(Color::WHITE));
             el().size(480.0, 48.0).child(
-                el().key("vp").absolute(40.0, 12.0).size(220.0, 24.0).clip().child(strip),
+                el().key("vp").absolute(40.0, 12.0).size(220.0, 24.0).clip_x().child(strip),
             )
         }
         let mut slide_rt = Runtime::new(
