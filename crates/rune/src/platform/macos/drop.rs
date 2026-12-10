@@ -8,18 +8,37 @@
 
 #![allow(unsafe_code)]
 
+mod staging;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSView};
+#[cfg(test)]
+use objc2_app_kit::NSPasteboardItem;
+use objc2_app_kit::{NSPasteboard, NSView};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSPoint, NSString, NSURL};
 
 use crate::platform::macos::{has_subclass, kvo_observed};
 use crate::window::FileStep;
+
+pub(crate) use staging::file_path;
+#[cfg(test)]
+use staging::{
+    FILE_URL, PLAIN_TEXT, PROMISED_TYPE, StagedImage, UTF8_TEXT, extension, free_name, url_stem,
+    write_staged_image_with,
+};
+use staging::{
+    Item, PendingDrop, StagedEntry, drop_dir, drop_step, expected_promise_files, has_text_item,
+    items, materialize_entries, plain_file_paths, registered_types, spawn_image_drop_with,
+    stage_image, text_from_pasteboard,
+};
 
 struct Dest {
     /// Identifies one window's registration so a late promise from a closed window cannot land in
@@ -49,7 +68,10 @@ pub(crate) struct DropTarget {
 
 impl Drop for DropTarget {
     fn drop(&mut self) {
-        unregister(self.key, self.token);
+        DESTS.try_with(|d| {
+            let mut d = d.borrow_mut();
+            if d.get(&self.key).is_some_and(|dest| dest.token == self.token) { d.remove(&self.key); }
+        }).ok();
     }
 }
 
@@ -65,58 +87,20 @@ fn register(key: usize) -> DropTarget {
     DropTarget { key, token }
 }
 
-fn unregister(key: usize, token: u64) {
-    DESTS.try_with(|d| {
-        let mut d = d.borrow_mut();
-        if d.get(&key).is_some_and(|dest| dest.token == token) {
-            d.remove(&key);
+fn with_dest_mut(key: usize, token: Option<u64>, f: impl FnOnce(&mut Dest)) {
+    DESTS.with(|d| {
+        if let Some(dest) = d.borrow_mut().get_mut(&key).filter(|dest| token.is_none_or(|t| dest.token == t)) {
+            f(dest);
         }
-    }).ok();
-}
-
-const FILE_URL: &str = "public.file-url";
-const UTF8_TEXT: &str = "public.utf8-plain-text";
-const PLAIN_TEXT: &str = "public.plain-text";
-const PROMISED_TYPE: &str = "com.apple.pasteboard.promised-file-content-type";
-/// Image data a drop writes to a file, by pasteboard type, with the file's extension. TIFF, what
-/// most Mac apps drag, is written as PNG.
-const IMAGES: [(&str, &str); 6] = [
-    ("public.png", "png"), ("public.jpeg", "jpg"), ("com.compuserve.gif", "gif"),
-    ("org.webmproject.webp", "webp"), ("public.heic", "heic"), ("public.tiff", "png"),
-];
-
-/// What one pasteboard item gives a drop.
-#[derive(Debug, PartialEq)]
-enum Item {
-    File(PathBuf),
-    /// A file the source writes when asked, with its type's extension when known.
-    Promise(Option<&'static str>),
-    /// Image data: its pasteboard type and file extension.
-    Image(&'static str, &'static str),
-}
-
-impl Item {
-    /// The path a drag over the window reports: the file, else a stand-in named for its type,
-    /// which is all an `El::accepts_files` filter reads.
-    fn hover_path(&self) -> PathBuf {
-        match self {
-            Item::File(path) => path.clone(),
-            Item::Promise(ext) => PathBuf::from(ext.map_or("File".into(), |e| format!("File.{e}"))),
-            Item::Image(_, ext) => PathBuf::from(format!("Image.{ext}")),
-        }
-    }
+    });
 }
 
 /// Installs the `RuneDrops_` subclass on `view` unless already present. Returns `false` when
 /// `view` is already observed with KVO so Rune never places a subclass above KVO's.
 unsafe fn subclass_view(view: &AnyObject) -> bool {
-    if has_subclass(view, b"RuneDrops_") {
-        return true;
-    }
+    if has_subclass(view, b"RuneDrops_") { return true; }
     // SAFETY: caller guarantees `view` is a live ObjC object on the main thread.
-    if unsafe { kvo_observed(view) } {
-        return false;
-    }
+    if unsafe { kvo_observed(view) } { return false; }
     let base = view.class();
     let Ok(name) = std::ffi::CString::new(format!("RuneDrops_{}", base.name().to_string_lossy())) else { return false };
     let class = match ClassBuilder::new(&name, base) {
@@ -145,9 +129,7 @@ pub(crate) fn install(window: &winit::window::Window) -> Option<DropTarget> {
     let key = Retained::as_ptr(&view) as usize;
     // SAFETY: main thread (windows are created there), on winit's live content view.
     unsafe {
-        if !subclass_view(&view) {
-            return None;
-        }
+        if !subclass_view(&view) { return None; }
         view.registerForDraggedTypes(&NSArray::from_retained_slice(&registered_types()));
     }
     Some(register(key))
@@ -155,8 +137,7 @@ pub(crate) fn install(window: &winit::window::Window) -> Option<DropTarget> {
 
 /// The steps of drags over `window` since the last call.
 pub(crate) fn take(window: &winit::window::Window) -> Vec<FileStep> {
-    let Some(view) = crate::platform::macos::content_view(window) else { return Vec::new() };
-    take_key(Retained::as_ptr(&view) as usize)
+    crate::platform::macos::content_view(window).map_or_else(Vec::new, |v| take_key(Retained::as_ptr(&v) as usize))
 }
 
 fn take_key(key: usize) -> Vec<FileStep> {
@@ -165,14 +146,10 @@ fn take_key(key: usize) -> Vec<FileStep> {
 
 /// Syncs the runtime's hovered `DropFeedback` for an active plain-text drag on `window`.
 pub(crate) fn set_feedback(window: &winit::window::Window, feedback: Option<&crate::el::DropFeedback>) {
-    let Some(fb) = feedback else { return };
-    let Some(view) = crate::platform::macos::content_view(window) else { return };
-    let key = Retained::as_ptr(&view) as usize;
+    let (Some(fb), Some(view)) = (feedback, crate::platform::macos::content_view(window)) else { return };
     let accepted = !fb.accepted_operations().is_empty();
-    DESTS.with(|d| {
-        if let Some(dest) = d.borrow_mut().get_mut(&key) && dest.over_text {
-            dest.text_accepted = Some(accepted);
-        }
+    with_dest_mut(Retained::as_ptr(&view) as usize, None, |dest| {
+        if dest.over_text { dest.text_accepted = Some(accepted); }
     });
 }
 
@@ -181,14 +158,10 @@ fn push_into(dest: &mut Dest, step: FileStep) {
     if matches!(step, FileStep::Move(_)) && matches!(dest.steps.last(), Some(FileStep::Move(_))) { dest.steps.pop(); }
     match step {
         FileStep::Enter(..) | FileStep::EnterWith { .. } | FileStep::EnterFilesAndTextWith { .. } => {
-            dest.over = true;
-            dest.over_text = false;
-            dest.text_accepted = None;
+            (dest.over, dest.over_text, dest.text_accepted) = (true, false, None);
         }
         FileStep::EnterTextWith { .. } => {
-            dest.over = true;
-            dest.over_text = true;
-            dest.text_accepted = None;
+            (dest.over, dest.over_text, dest.text_accepted) = (true, true, None);
         }
         FileStep::Move(_) | FileStep::MoveWith { .. } => dest.over = true,
         FileStep::Drop(..)
@@ -196,33 +169,19 @@ fn push_into(dest: &mut Dest, step: FileStep) {
         | FileStep::DropTextWith { .. }
         | FileStep::DropFilesAndTextWith { .. }
         | FileStep::Leave => {
-            dest.over = false;
-            dest.over_text = false;
-            dest.text_accepted = None;
+            (dest.over, dest.over_text, dest.text_accepted) = (false, false, None);
         }
     }
     dest.steps.push(step);
 }
 
-fn push(key: usize, step: FileStep) {
-    DESTS.with(|d| {
-        if let Some(dest) = d.borrow_mut().get_mut(&key) {
-            push_into(dest, step);
-        }
-    });
-}
+fn push(key: usize, step: FileStep) { with_dest_mut(key, None, |dest| push_into(dest, step)); }
 
 fn push_for(key: usize, token: u64, step: FileStep) {
-    DESTS.with(|d| {
-        if let Some(dest) = d.borrow_mut().get_mut(&key).filter(|dest| dest.token == token) {
-            push_into(dest, step);
-        }
-    });
+    with_dest_mut(key, Some(token), |dest| push_into(dest, step));
 }
 
-fn token(key: usize) -> Option<u64> {
-    DESTS.with(|d| d.borrow().get(&key).map(|d| d.token))
-}
+fn token(key: usize) -> Option<u64> { DESTS.with(|d| d.borrow().get(&key).map(|d| d.token)) }
 
 fn drag_state(key: usize) -> (bool, bool, Option<bool>) {
     DESTS.with(|d| d.borrow().get(&key).map_or((false, false, None), |d| (d.over, d.over_text, d.text_accepted)))
@@ -231,56 +190,7 @@ fn drag_state(key: usize) -> (bool, bool, Option<bool>) {
 fn over(key: usize) -> bool { drag_state(key).0 }
 
 fn clear_over(key: usize) {
-    DESTS.with(|d| {
-        if let Some(dest) = d.borrow_mut().get_mut(&key) {
-            dest.over = false;
-            dest.over_text = false;
-            dest.text_accepted = None;
-        }
-    });
-}
-
-fn has_text_item(pb: &NSPasteboard) -> bool {
-    let Some(list) = pb.pasteboardItems() else { return false };
-    list.to_vec().into_iter().any(|item| {
-        item.types().iter().any(|t| {
-            let s = t.to_string();
-            s == UTF8_TEXT || s == PLAIN_TEXT
-        })
-    })
-}
-
-fn text_from_pasteboard(pb: &NSPasteboard) -> Option<String> {
-    let list = pb.pasteboardItems()?;
-    let utf8 = NSString::from_str(UTF8_TEXT);
-    let plain = NSString::from_str(PLAIN_TEXT);
-    let mut out = String::new();
-    for item in list.to_vec() {
-        if let Some(s) = item.stringForType(&utf8).or_else(|| item.stringForType(&plain)) {
-            let s = s.to_string();
-            if !s.is_empty() {
-                if !out.is_empty() { out.push('\n'); }
-                out.push_str(&s);
-            }
-        }
-    }
-    (!out.is_empty()).then_some(out)
-}
-
-fn registered_types() -> Vec<Retained<NSString>> {
-    let mut types: Vec<Retained<NSString>> = [FILE_URL, "NSFilenamesPboardType", UTF8_TEXT, PLAIN_TEXT].into_iter()
-        .chain(IMAGES.iter().map(|(t, _)| *t)).map(NSString::from_str).collect();
-    types.extend(promise_types());
-    types
-}
-
-/// The types a file promise's item carries, new (`NSFilePromiseProvider`) and old.
-fn promise_types() -> Vec<Retained<NSString>> {
-    // SAFETY: a class method returning an array of strings.
-    unsafe {
-        let types: Retained<NSArray<NSString>> = msg_send![class!(NSFilePromiseReceiver), readableDraggedTypes];
-        types.to_vec()
-    }
+    with_dest_mut(key, None, |dest| (dest.over, dest.over_text, dest.text_accepted) = (false, false, None));
 }
 
 /// The operation a drag gets: copy, else what the source calls generic, else none (a Rune
@@ -289,158 +199,6 @@ fn operation(mask: usize) -> usize {
     const COPY: usize = 1;
     const GENERIC: usize = 4;
     if mask & COPY != 0 { COPY } else if mask & GENERIC != 0 { GENERIC } else { 0 }
-}
-
-/// What each item of `pb` gives a drop, in order. An item that gives nothing is left out.
-fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)> {
-    let promises: Vec<String> = promise_types().iter().map(|t| t.to_string()).collect();
-    let Some(list) = pb.pasteboardItems() else { return Vec::new() };
-    list.to_vec().into_iter().filter_map(|item| {
-        let types: Vec<String> = item.types().iter().map(|t| t.to_string()).collect();
-        let has = |t: &str| types.iter().any(|x| x == t);
-        let found = if has(FILE_URL) {
-            let url = item.stringForType(&NSString::from_str(FILE_URL))?;
-            file_path(&url).map(Item::File)
-        } else if types.iter().any(|t| promises.contains(t)) {
-            let uti = item.stringForType(&NSString::from_str(PROMISED_TYPE)).map(|s| s.to_string());
-            Some(Item::Promise(uti.as_deref().and_then(extension)))
-        } else {
-            IMAGES.iter().find(|(t, _)| has(t)).map(|&(t, ext)| Item::Image(t, ext))
-        };
-        found.map(|f| (item, f))
-    }).collect()
-}
-
-/// The path of a `file://` URL, resolving the file-reference form (`file:///.file/id=…`).
-pub(crate) fn file_path(url: &NSString) -> Option<PathBuf> {
-    let url = NSURL::URLWithString(url)?;
-    let url = url.filePathURL()?;
-    Some(PathBuf::from(url.path()?.to_string()))
-}
-
-/// A file extension for a few common types a promise names.
-fn extension(uti: &str) -> Option<&'static str> {
-    Some(match uti {
-        "public.png" => "png",
-        "public.jpeg" => "jpg",
-        "public.tiff" => "tiff",
-        "public.heic" => "heic",
-        "com.compuserve.gif" => "gif",
-        "org.webmproject.webp" => "webp",
-        "com.adobe.pdf" => "pdf",
-        "public.plain-text" | "public.utf8-plain-text" => "txt",
-        "com.apple.quicktime-movie" => "mov",
-        "public.mpeg-4" => "mp4",
-        _ => return None,
-    })
-}
-
-/// A new folder for one drop's files under the system's temporary folder.
-fn drop_dir() -> Option<PathBuf> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let stamp = crate::time::system_now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    let dir = std::env::temp_dir().join("rune-drops").join(format!("{}-{stamp}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok().map(|_| dir)
-}
-
-/// `stem.ext` in `dir`, numbered when the name is taken.
-fn free_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    (1..).map(|i| dir.join(if i == 1 { format!("{stem}.{ext}") } else { format!("{stem} {i}.{ext}") }))
-        .find(|p| !p.exists()).unwrap_or_else(|| dir.join(format!("{stem}.{ext}")))
-}
-
-/// The name an image takes from the URL it came from, if the item has one (a browser's image).
-fn image_stem(item: &NSPasteboardItem) -> String {
-    let url = item.stringForType(&NSString::from_str("public.url")).map(|u| u.to_string());
-    url.as_deref().and_then(url_stem).unwrap_or_else(|| "Image".into())
-}
-
-fn url_stem(url: &str) -> Option<String> {
-    let (_, rest) = url.split_once("://")?;
-    let (_, path) = rest.split(['?', '#']).next()?.split_once('/')?;
-    let last = path.trim_end_matches('/').rsplit('/').next()?;
-    let stem = last.rsplit_once('.').map_or(last, |(s, _)| s);
-    let stem: String = stem.chars().filter(|c| !matches!(c, ':' | '\\' | '\0')).take(80).collect();
-    (!stem.is_empty() && !stem.starts_with('.')).then_some(stem)
-}
-
-/// Image pasteboard bytes and filename stem copied synchronously on the main thread during
-/// `-performDragOperation:` so directory creation, TIFF-to-PNG transcoding, and disk writes run
-/// off the UI thread.
-#[derive(Debug, PartialEq, Eq)]
-struct StagedImage {
-    kind: &'static str,
-    ext: &'static str,
-    stem: String,
-    bytes: Vec<u8>,
-}
-
-/// One drop item captured on the main thread while the drag pasteboard is live.
-#[derive(Debug, PartialEq, Eq)]
-enum StagedEntry {
-    File(PathBuf),
-    Image(StagedImage),
-}
-
-/// Copies an image item's pasteboard bytes and URL-derived stem on the main thread while the drag
-/// pasteboard is live. Performs no filesystem I/O or image transcoding.
-unsafe fn stage_image(item: &NSPasteboardItem, kind: &'static str, ext: &'static str) -> Option<StagedImage> {
-    let data = item.dataForType(&NSString::from_str(kind))?;
-    // SAFETY: `data` is retained for the duration of this call and is not mutated while borrowed.
-    let bytes = unsafe { data.as_bytes_unchecked() }.to_vec();
-    Some(StagedImage { kind, ext, stem: image_stem(item), bytes })
-}
-
-/// Transcodes (when TIFF) and writes one staged image into a directory obtained from `ensure_dir`,
-/// calling `ensure_dir` only once bytes are ready to write so an undecodable TIFF leaves no empty
-/// folder behind. Runs off the UI thread.
-fn write_staged_image_with<'a>(
-    image: &StagedImage,
-    ensure_dir: impl FnOnce() -> Option<&'a Path>,
-) -> Option<PathBuf> {
-    let png;
-    let bytes: &[u8] = if image.kind == "public.tiff" {
-        png = crate::clipboard::tiff_to_png(&image.bytes)?;
-        png.png()
-    } else {
-        &image.bytes
-    };
-    let dir = ensure_dir()?;
-    let path = free_name(dir, &image.stem, image.ext);
-    std::fs::write(&path, bytes).ok().map(|_| path)
-}
-
-/// Materializes staged files and images off the UI thread in original item order, lazily creating
-/// one temporary drop directory only when an image actually has bytes ready to write.
-fn materialize_entries(entries: Vec<StagedEntry>) -> Vec<PathBuf> {
-    let mut dir: Option<Option<PathBuf>> = None;
-    let mut paths = Vec::with_capacity(entries.len());
-    for entry in entries {
-        match entry {
-            StagedEntry::File(path) => paths.push(path),
-            StagedEntry::Image(image) => {
-                if let Some(path) = write_staged_image_with(&image, || dir.get_or_insert_with(drop_dir).as_deref()) {
-                    paths.push(path);
-                }
-            }
-        }
-    }
-    paths
-}
-
-fn plain_file_paths(entries: &[StagedEntry]) -> Vec<PathBuf> {
-    entries
-        .iter()
-        .filter_map(|e| match e {
-            StagedEntry::File(path) => Some(path.clone()),
-            StagedEntry::Image(_) => None,
-        })
-        .collect()
-}
-
-fn drop_step(paths: Vec<PathBuf>, at: (f32, f32)) -> FileStep {
-    if paths.is_empty() { FileStep::Leave } else { FileStep::Drop(paths, Some(at)) }
 }
 
 /// A promise drop's `NSFilePromiseReceiver`s, kept until the drop lands and then released on the
@@ -459,11 +217,7 @@ impl Drop for Receivers {
             struct MainDrop(Vec<Retained<AnyObject>>);
             // SAFETY: moved exclusively onto the main dispatch queue to be dropped on the main thread.
             unsafe impl Send for MainDrop {}
-            impl MainDrop {
-                fn release(self) {
-                    drop(self.0);
-                }
-            }
+            impl MainDrop { fn release(self) { drop(self.0); } }
             let held = MainDrop(std::mem::take(&mut self._held));
             crate::platform::main_queue::on_main(move || held.release());
         }
@@ -481,107 +235,17 @@ fn deliver_on_main(key: usize, token: u64, paths: Vec<PathBuf>, at: (f32, f32), 
     });
 }
 
-/// Where a `PendingDrop` stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Join {
-    /// Receivers are still being asked for their files, so more pieces may be expected.
-    Registering,
-    /// Every piece is expected: the drop lands when the last one finishes.
-    Waiting,
-    /// The drop was handed on; a later piece changes nothing.
-    Delivered,
-}
-
-/// Joins concurrent asynchronous drop work (a background image-writer task and/or
-/// `NSFilePromiseReceiver` callbacks) into one `FileStep::Drop` preserving item order. It hands
-/// the paths on once: a callback after that, or one more than expected, is ignored.
-struct PendingDrop {
-    join: Join,
-    /// Pieces expected; a piece can finish before `add_expected` counts it, while `Registering`.
-    expected: usize,
-    finished: usize,
-    leading: Vec<PathBuf>,
-    promised: Vec<PathBuf>,
-}
-
-impl PendingDrop {
-    /// A join waiting on `remaining` pieces.
-    #[cfg(test)]
-    fn new(remaining: usize, leading: Vec<PathBuf>) -> Self {
-        Self { join: Join::Waiting, expected: remaining, finished: 0, leading, promised: Vec::new() }
-    }
-
-    /// A join whose pieces are counted with `add_expected` until `finish_registering`.
-    fn registering(leading: Vec<PathBuf>) -> Self {
-        Self { join: Join::Registering, expected: 0, finished: 0, leading, promised: Vec::new() }
-    }
-
-    fn add_expected(&mut self, pieces: usize) {
-        if self.join == Join::Registering {
-            self.expected = self.expected.saturating_add(pieces);
-        }
-    }
-
-    fn finish_registering(&mut self) -> Option<Vec<PathBuf>> {
-        if self.join == Join::Registering {
-            self.join = Join::Waiting;
-        }
-        self.deliver_if_done()
-    }
-
-    fn finish_leading(&mut self, leading: Vec<PathBuf>) -> Option<Vec<PathBuf>> {
-        if self.join == Join::Delivered {
-            return None;
-        }
-        self.leading = leading;
-        self.complete_one()
-    }
-
-    fn finish_promise(&mut self, path: Option<PathBuf>) -> Option<Vec<PathBuf>> {
-        if self.join == Join::Delivered {
-            return None;
-        }
-        self.promised.extend(path);
-        self.complete_one()
-    }
-
-    fn complete_one(&mut self) -> Option<Vec<PathBuf>> {
-        self.finished = self.finished.saturating_add(1);
-        self.deliver_if_done()
-    }
-
-    fn deliver_if_done(&mut self) -> Option<Vec<PathBuf>> {
-        if self.join != Join::Waiting || self.finished < self.expected {
-            return None;
-        }
-        self.join = Join::Delivered;
-        let mut paths = std::mem::take(&mut self.leading);
-        paths.extend(std::mem::take(&mut self.promised));
-        Some(paths)
-    }
-}
-
-/// Offloads staged image transcoding and disk writes onto a background thread, then calls
-/// `deliver` with the resulting `FileStep`.
-fn spawn_image_drop_with(
-    entries: Vec<StagedEntry>,
-    at: (f32, f32),
-    deliver: impl FnOnce(FileStep) + Send + 'static,
-) -> bool {
-    std::thread::Builder::new()
-        .name("rune-drop-write".into())
-        .spawn(move || {
-            let paths = materialize_entries(entries);
-            deliver(drop_step(paths, at));
-        })
-        .is_ok()
+fn finish_pending(
+    key: usize, token: u64, at: (f32, f32), pending: &Mutex<PendingDrop>,
+    keep: &Mutex<Option<Receivers>>, step: impl FnOnce(&mut PendingDrop) -> Option<Vec<PathBuf>>,
+) {
+    let done = step(&mut pending.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(paths) = done { deliver_on_main(key, token, paths, at, keep); }
 }
 
 fn spawn_image_drop(key: usize, token: u64, entries: Vec<StagedEntry>, at: (f32, f32)) -> bool {
     spawn_image_drop_with(entries, at, move |step| {
-        crate::platform::main_queue::on_main(move || {
-            push_for(key, token, step);
-        });
+        crate::platform::main_queue::on_main(move || push_for(key, token, step));
     })
 }
 
@@ -614,8 +278,7 @@ unsafe fn update(this: &AnyObject, info: &AnyObject) -> usize {
         unsafe {
             let key = key(this);
             let mask: usize = msg_send![info, draggingSourceOperationMask];
-            let op = operation(mask);
-            let at = location(view(this), info);
+            let (op, at) = (operation(mask), location(view(this), info));
             let (is_over, is_text, text_accepted) = drag_state(key);
             if op == 0 {
                 if is_over { push(key, FileStep::Leave); }
@@ -633,10 +296,7 @@ unsafe fn update(this: &AnyObject, info: &AnyObject) -> usize {
             }
             if has_text_item(&pb) {
                 push(key, FileStep::EnterTextWith {
-                    at,
-                    mods: crate::Mods::default(),
-                    allowed: crate::DragOperations::COPY,
-                    operation: None,
+                    at, mods: crate::Mods::default(), allowed: crate::DragOperations::COPY, operation: None,
                 });
                 return op;
             }
@@ -658,28 +318,15 @@ fn contained_named<T>(what: &str, refused: T, body: impl FnOnce() -> T) -> T {
     })
 }
 
-fn expected_promise_files(names_count: usize, types_count: usize) -> usize {
-    if names_count > 0 { names_count } else { types_count.max(1) }
-}
-
 fn make_promise_reader(
-    key: usize,
-    token: u64,
-    at: (f32, f32),
-    pending_files: Arc<Mutex<PendingDrop>>,
+    key: usize, token: u64, at: (f32, f32), pending_files: Arc<Mutex<PendingDrop>>,
     keep_files: Arc<Mutex<Option<Receivers>>>,
     extract: impl Fn(*mut NSURL, *mut NSError) -> Option<PathBuf> + 'static,
 ) -> block2::RcBlock<dyn Fn(*mut NSURL, *mut NSError)> {
     block2::RcBlock::new(move |url: *mut NSURL, error: *mut NSError| {
         contained_named("file promise reader", (), || {
             let path = extract(url, error);
-            let done = {
-                let mut p = pending_files.lock().unwrap_or_else(|e| e.into_inner());
-                p.finish_promise(path)
-            };
-            if let Some(paths) = done {
-                deliver_on_main(key, token, paths, at, &keep_files);
-            }
+            finish_pending(key, token, at, &pending_files, &keep_files, |p| p.finish_promise(path));
         });
     })
 }
@@ -720,30 +367,23 @@ unsafe fn perform_drop(this: &AnyObject, info: &AnyObject) -> Bool {
         // SAFETY: AppKit invokes `-performDragOperation:` on the main thread with this subclassed
         // `NSView` and a live `NSDraggingInfo`.
         unsafe {
-            let at = location(view(this), info);
-            let pb = pasteboard(info);
+            let (at, pb) = (location(view(this), info), pasteboard(info));
             let items = items(&pb);
             let mut entries = Vec::with_capacity(items.len());
-            let mut has_images = false;
-            let mut promised = false;
+            let (mut has_images, mut promised) = (false, false);
             for (item, found) in &items {
                 match found {
                     Item::File(path) => entries.push(StagedEntry::File(path.clone())),
-                    Item::Image(kind, ext) => {
-                        if let Some(staged) = stage_image(item, kind, ext) {
-                            entries.push(StagedEntry::Image(staged));
-                            has_images = true;
-                        }
-                    }
+                    Item::Image(kind, ext) => if let Some(staged) = stage_image(item, kind, ext) {
+                        entries.push(StagedEntry::Image(staged));
+                        has_images = true;
+                    },
                     Item::Promise(_) => promised = true,
                 }
             }
             if promised && let Some(tok) = token(key) {
                 match receive(key, tok, &pb, entries, has_images, at) {
-                    Ok(()) => {
-                        clear_over(key);
-                        return Bool::YES;
-                    }
+                    Ok(()) => { clear_over(key); return Bool::YES; }
                     Err(returned) => entries = returned,
                 }
             }
@@ -764,11 +404,8 @@ unsafe fn perform_drop(this: &AnyObject, info: &AnyObject) -> Bool {
             if paths.is_empty() {
                 if drag_state(key).2 != Some(false) && let Some(text) = text_from_pasteboard(&pb) {
                     push(key, FileStep::DropTextWith {
-                        text,
-                        at,
-                        mods: crate::Mods::default(),
-                        allowed: crate::DragOperations::COPY,
-                        operation: Some(crate::DragOperation::Copy),
+                        text, at, mods: crate::Mods::default(),
+                        allowed: crate::DragOperations::COPY, operation: Some(crate::DragOperation::Copy),
                     });
                     return Bool::YES;
                 }
@@ -785,12 +422,7 @@ unsafe fn perform_drop(this: &AnyObject, info: &AnyObject) -> Bool {
 /// are also present, offloads their transcoding and disk writes onto a background thread. Once
 /// every asynchronous task finishes, all paths drop together at `at`.
 unsafe fn receive(
-    key: usize,
-    token: u64,
-    pb: &NSPasteboard,
-    entries: Vec<StagedEntry>,
-    has_images: bool,
-    at: (f32, f32),
+    key: usize, token: u64, pb: &NSPasteboard, entries: Vec<StagedEntry>, has_images: bool, at: (f32, f32),
 ) -> Result<(), Vec<StagedEntry>> {
     // SAFETY: called on the main thread with a live `NSPasteboard`; Objective-C selectors match
     // `NSPasteboard`/`NSFilePromiseReceiver`/`NSOperationQueue`, `keep` retains every receiver
@@ -800,7 +432,8 @@ unsafe fn receive(
         let Some(class) = AnyClass::get(c"NSFilePromiseReceiver") else { return Err(entries) };
         let Some(class) = Retained::<AnyObject>::retain(class as *const AnyClass as *mut AnyObject) else { return Err(entries) };
         let classes = NSArray::from_retained_slice(&[class]);
-        let Some(receivers): Option<Retained<NSArray<AnyObject>>> = msg_send![pb, readObjectsForClasses: &*classes, options: &*NSDictionary::<NSString, AnyObject>::new()]
+        let opts = NSDictionary::<NSString, AnyObject>::new();
+        let Some(receivers): Option<Retained<NSArray<AnyObject>>> = msg_send![pb, readObjectsForClasses: &*classes, options: &*opts]
         else { return Err(entries) };
         let receivers = receivers.to_vec();
         if receivers.is_empty() { return Err(entries); }
@@ -816,21 +449,10 @@ unsafe fn receive(
         let keep = Arc::new(Mutex::new(Some(Receivers { _held: receivers.clone() })));
         let destination = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir.to_string_lossy()), true);
         for receiver in &receivers {
-            let reader = make_promise_reader(
-                key,
-                token,
-                at,
-                pending.clone(),
-                keep.clone(),
-                |url, error| {
-                    if error.is_null() {
-                        url.as_ref().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string()))
-                    } else {
-                        None
-                    }
-                },
-            );
-            let _: () = msg_send![receiver, receivePromisedFilesAtDestination: &*destination, options: &*NSDictionary::<NSString, AnyObject>::new(),
+            let reader = make_promise_reader(key, token, at, pending.clone(), keep.clone(), |url, error| {
+                error.is_null().then(|| url.as_ref()?.path()).flatten().map(|p| PathBuf::from(p.to_string()))
+            });
+            let _: () = msg_send![receiver, receivePromisedFilesAtDestination: &*destination, options: &*opts,
                 operationQueue: &*queue, reader: &*reader];
             // `fileNames` is populated once `receivePromisedFilesAtDestination:` is called and
             // matches the actual promised files even when `fileTypes` advertises multiple UTIs.
@@ -841,34 +463,16 @@ unsafe fn receive(
         }
         if has_images {
             let fallback_files = plain_file_paths(&entries);
-            let pending_imgs = pending.clone();
-            let keep_imgs = keep.clone();
-            let spawned = std::thread::Builder::new()
-                .name("rune-drop-write".into())
-                .spawn(move || {
-                    let leading = materialize_entries(entries);
-                    let done = {
-                        let mut p = pending_imgs.lock().unwrap_or_else(|e| e.into_inner());
-                        p.finish_leading(leading)
-                    };
-                    if let Some(paths) = done {
-                        deliver_on_main(key, token, paths, at, &keep_imgs);
-                    }
-                });
+            let (pending_imgs, keep_imgs) = (pending.clone(), keep.clone());
+            let spawned = std::thread::Builder::new().name("rune-drop-write".into()).spawn(move || {
+                let leading = materialize_entries(entries);
+                finish_pending(key, token, at, &pending_imgs, &keep_imgs, |p| p.finish_leading(leading));
+            });
             if spawned.is_err() {
-                let done = {
-                    let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
-                    p.finish_leading(fallback_files)
-                };
-                if let Some(paths) = done {
-                    deliver_on_main(key, token, paths, at, &keep);
-                }
+                finish_pending(key, token, at, &pending, &keep, |p| p.finish_leading(fallback_files));
             }
         }
-        let done = pending.lock().unwrap_or_else(|e| e.into_inner()).finish_registering();
-        if let Some(paths) = done {
-            deliver_on_main(key, token, paths, at, &keep);
-        }
+        finish_pending(key, token, at, &pending, &keep, PendingDrop::finish_registering);
         Ok(())
     }
 }
@@ -928,14 +532,7 @@ mod promise_receiver_tests {
     fn promise_reader_block_contains_panics_across_objc_block_abi() {
         let pending = Arc::new(Mutex::new(PendingDrop::new(1, Vec::new())));
         let keep = Arc::new(Mutex::new(None));
-        let reader = make_promise_reader(
-            0xdead,
-            1,
-            (0.0, 0.0),
-            pending.clone(),
-            keep,
-            |_, _| panic!("reader panic"),
-        );
+        let reader = make_promise_reader(0xdead, 1, (0.0, 0.0), pending.clone(), keep, |_, _| panic!("reader panic"));
         reader.call((std::ptr::null_mut(), std::ptr::null_mut()));
         assert_eq!(pending.lock().unwrap().finished, 0);
     }
@@ -964,13 +561,9 @@ mod promise_receiver_tests {
         );
 
         for _ in 0..50 {
-            if DEALLOC_COUNT.load(Ordering::SeqCst) >= 1 {
-                break;
-            }
+            if DEALLOC_COUNT.load(Ordering::SeqCst) >= 1 { break; }
             // SAFETY: called on the real main thread to drain `_dispatch_main_q`.
-            unsafe {
-                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, 1);
-            }
+            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, 1); }
         }
         assert_eq!(DEALLOC_COUNT.load(Ordering::SeqCst), 1);
         assert!(DEALLOC_ON_MAIN.load(Ordering::SeqCst), "probe must deallocate on the main thread");
