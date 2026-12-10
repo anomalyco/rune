@@ -457,6 +457,10 @@ impl Tape {
                 if w == writer_id && v == viewport_bits(viewport) && !self.frames.is_empty() => {}
             _ => return false,
         }
+        debug_assert!(
+            (0..deltas.len()).all(|a| (a + 1..deltas.len()).all(|b| deltas[a].0 != deltas[b].0)),
+            "record_slot_deltas expects deduplicated node IDs"
+        );
         for &(node, _, _) in deltas {
             let Some(&id) = self.ids.get(&node) else {
                 return false;

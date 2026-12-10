@@ -51,6 +51,11 @@ impl Scene {
         let r = &self.rests[self.slot(id)?];
         r.moving.then(|| snap_rect(r.rect(), self.store.pixel_scale()))
     }
+    /// Unquantized root-space presented horizontal origin (points) accumulated in `f64`.
+    pub fn exact_x_f64(&self, id: NodeId) -> Option<f64> {
+        let i = self.slot(id)?;
+        self.nodes[i].last.is_presented().then(|| self.rests[i].origin_x)
+    }
     /// Unquantized root-space presented vertical origin (points) accumulated in `f64`.
     pub fn exact_y_f64(&self, id: NodeId) -> Option<f64> {
         let i = self.slot(id)?;

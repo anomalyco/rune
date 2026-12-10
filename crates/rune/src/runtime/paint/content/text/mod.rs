@@ -42,6 +42,7 @@ pub(in crate::runtime::paint) struct TextLeaf {
     pub(in crate::runtime::paint) shown: [f32; 2],
     pub(in crate::runtime::paint) shown_x: [f32; 2],
     pub(in crate::runtime::paint) text_fades: bool,
+    pub(in crate::runtime::paint) loop_vis: bool,
     pub(in crate::runtime::paint) input_caret: Option<[f32; 4]>,
     pub(in crate::runtime::paint) caret: Option<[f32; 4]>,
     pub(in crate::runtime::paint) selected_ink: Option<(usize, usize, [f32; 4])>,
@@ -65,7 +66,7 @@ impl RuntimeCore {
         let (s, srgb, now) = (self.env.scale, self.paint.srgb_blend, self.t);
         let LeafBox {
             r, r_exact, exact_off, snaps, sc, o, clip: outer_clip, fade, pressed, press_to,
-            cover, scale_motion, rest, still_r, moving_to_one, gliding, pos_gliding, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
+            cover, scale_motion, rest, still_r, moving_to_one, gliding, pos_gliding, loop_vis, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
         } = *b;
         let text_start = self.instances.len();
         let (node_id, color, tk, raster, zk, zr) = {
@@ -177,7 +178,7 @@ impl RuntimeCore {
         let resting_image = snaps && cover.is_none() && ((scale_motion == ScaleMotion::Still && !gliding) || (moving_to_one && !pos_gliding)) && (tk - 1.0).abs() < 1e-5;
         let mut leaf = TextLeaf {
             i, text_start, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding, resting_image, place_masks, direct,
-            ins, x0, x1, y0, y1, origin, rest_origin, still_origin, glide, off, clip, fade, shown, shown_x, text_fades,
+            ins, x0, x1, y0, y1, origin, rest_origin, still_origin, glide, off, clip, fade, shown, shown_x, text_fades, loop_vis,
             input_caret, caret: None, selected_ink: None, rows: 0.0..0.0, inline_image_wake: None,
         };
         self.paint_block_and_line_fills(&leaf);

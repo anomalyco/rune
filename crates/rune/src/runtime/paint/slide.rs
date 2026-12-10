@@ -53,13 +53,17 @@ enum SlideKind {
         net: [f32; 2],
         /// Points of rect per offset point (an ancestor's scale).
         k: f32,
-        /// Parent inherited horizontal translation and scale-anchor X coordinates for exact
-        /// `paint.drawn[window]` updates in `loop_step`.
+        /// Exact `f64` layout X origin (without `painted[0]`) and unquantized width captured at
+        /// paint time, plus parent translation/anchor state for exact `paint.drawn[window]` math.
+        base_x64: f64,
+        exact_w: f32,
         parent_dx: f32,
         anchor_x: f32,
         anchor_to_x: f32,
+        unscaled_2d: bool,
         snap_disabled: bool,
         can_update_drawn: bool,
+        counter_has_rewind_target: bool,
         /// Laid-out size on the grid, which paint lands a rect's size on.
         size: [f32; 2],
         /// Its own fade widths (pixels).
@@ -138,44 +142,48 @@ pub(super) enum SlidePose {
 }
 
 /// Exact horizontal `paint.drawn` `[x, w]` (points) for a sideways-sliding node at slide offset
-/// `ow_x`, matching `Scene::present` (`snap_rect`) + `build.rs` (`raw_edges + pinh.dx`, ancestor
-/// scale, 1/32-px residual snap, and `grid(v, s) * s / s`).
+/// `ow_x`, matching `Scene::present` (`shown_x64`, `snap_rect`) + `build.rs` (`snap_disabled`,
+/// `raw_edges + pinh.dx`, 2D `unscaled` ancestor scale, 1/32-px residual snap, and `r_exact / s`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn slide_drawn_x(
-    scene: &Scene,
-    node: &Node,
-    painted_x: f32,
+    base_x64: f64,
+    exact_w: f32,
     ow_x: f32,
     parent_dx: f32,
     k: f32,
     anchor_x: f32,
     anchor_to_x: f32,
+    unscaled_2d: bool,
     snap_disabled: bool,
+    local_w: f32,
     s: f32,
-) -> Option<[f32; 2]> {
-    let ex = scene.exact_rect(node.id)?;
-    let base_x = f64::from(ex.x) - f64::from(painted_x);
-    let shown_x0 = (base_x + f64::from(ow_x)) as f32;
-    let shown_x1 = shown_x0 + ex.w;
-    let p_rect = rune_motion::Rect::from_edges(grid(shown_x0, s), 0.0, grid(shown_x1, s), 0.0);
-    let edges = p_rect.edges();
-    let raw0 = edges[0] + parent_dx;
-    let raw2 = edges[2] + parent_dx;
-    let (x0, mut x1) = if (k - 1.0).abs() > 1e-5 || anchor_x != anchor_to_x {
-        (anchor_to_x + (raw0 - anchor_x) * k, anchor_to_x + (raw2 - anchor_x) * k)
+) -> [f32; 2] {
+    let shown_x0 = (base_x64 + f64::from(ow_x)) as f32;
+    let shown_x1 = shown_x0 + exact_w;
+    let (e0, e2) = if snap_disabled {
+        (shown_x0, shown_x1)
     } else {
+        let p_rect = rune_motion::Rect::from_edges(grid(shown_x0, s), 0.0, grid(shown_x1, s), 0.0);
+        let edges = p_rect.edges();
+        (edges[0], edges[2])
+    };
+    let raw0 = e0 + parent_dx;
+    let raw2 = e2 + parent_dx;
+    let (x0, mut x1) = if unscaled_2d {
         (raw0, raw2)
+    } else {
+        (anchor_to_x + (raw0 - anchor_x) * k, anchor_to_x + (raw2 - anchor_x) * k)
     };
     if !snap_disabled {
-        let target = grid(node.local.w, s);
+        let target = grid(local_w, s);
         if ((x1 - x0) - target).abs() * s < 1.0 / 32.0 {
             x1 = x0 + target;
         }
     }
     let rx0 = if snap_disabled { x0 * s } else { grid(x0, s) * s };
     let rx1 = (if snap_disabled { x1 * s } else { grid(x1, s) * s }).max(rx0);
-    Some([rx0 / s, (rx1 - rx0) / s])
+    [rx0 / s, (rx1 - rx0) / s]
 }
 
 /// Where a sliding window is posed from, kept across paints while its laid-out place holds: its
@@ -378,9 +386,24 @@ impl paint_state::PaintState {
         let parent = n.parent().map_or(root_inh, |p| self.inh_scratch[p]);
         let pcold = self.inh_cold_of(&parent);
         let (parent_dx, anchor_x, anchor_to_x) = (parent.dx, pcold.anchor[0], pcold.anchor_to[0]);
-        let snap_disabled = n.vis_flags.no_pixel_snap();
-        let can_update_drawn = n.static_scale == 1.0 && !n.scale_track() && n.live.is_empty();
+        let unscaled_2d = (k - 1.0).abs() <= 1e-5 && pcold.anchor == pcold.anchor_to;
+        let snap_disabled = parent.snap_off() || n.vis_flags.no_pixel_snap();
+        let exact_x64 = scene.exact_x_f64(n.id);
+        let exact_r = scene.exact_rect(n.id);
+        let presented_scale_ok = scene.presented(n.id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() <= 1e-5);
+        let screen_units_ok = !n.vis.resolve_screen_units(pcold.screen_units).screen_text;
+        let can_update_drawn = exact_x64.is_some()
+            && exact_r.is_some()
+            && n.static_scale == 1.0
+            && !n.scale_track()
+            && n.live.is_empty()
+            && crate::runtime::paint::build::pose::size_frac(scene, n)[0].is_none()
+            && presented_scale_ok
+            && screen_units_ok;
+        let base_x64 = exact_x64.map_or(0.0, |x| x - f64::from(ow.x));
+        let exact_w = exact_r.map_or(0.0, |er| er.w);
         let has_rewind_target = n.key.is_some() || n.trace_name.is_some();
+        let counter_has_rewind_target = nodes[counter..end].iter().any(|m| m.key.is_some() || m.trace_name.is_some());
         // Posed from its anchor (`slide_anchor`, this paint's), else from this paint's own rect.
         let (rect, offset, y) = match self.keep.cycles.anchor { Some((j, a)) if j == i => (a.rect, a.offset, a.y), _ => (rect, [ow.x, ow.y], [r[1], r[3]]) };
         let c = &mut self.keep.cycles;
@@ -405,11 +428,15 @@ impl paint_state::PaintState {
                 y,
                 net: [ow.x + oc.x, ow.y + oc.y],
                 k,
+                base_x64,
+                exact_w,
                 parent_dx,
                 anchor_x,
                 anchor_to_x,
+                unscaled_2d,
                 snap_disabled,
                 can_update_drawn,
+                counter_has_rewind_target,
                 size: [grid(n.local.w, s), grid(n.local.h, s)],
                 own: n.vis.clip_axes.mask_fade(f).map(|v| (v * sc * s).clamp(-65504.0, 65504.0)),
                 axes: n.child_clip_axes(),
@@ -515,6 +542,7 @@ impl paint_state::PaintState {
         instances: &[Instance],
         now_t: f64,
         reduced_motion: bool,
+        rewind_active: bool,
         t: f64,
     ) -> Result<(), &'static str> {
         let at = |j: usize| -> Result<[f32; 2], &'static str> {
@@ -539,11 +567,16 @@ impl paint_state::PaintState {
             let c = &self.keep.cycles;
             let sl = &c.slides[k];
             let pose = match sl.kind {
-                SlideKind::Counter { counter, net, .. } => {
+                SlideKind::Counter { counter, net, counter_has_rewind_target, .. } => {
                     let ow = at(sl.window)?;
                     let oc = at(counter)?;
-                    if (ow[0] + oc[0] - net[0]).abs() > 1e-3 || (ow[1] + oc[1] - net[1]).abs() > 1e-3 {
+                    let dx_err = (ow[0] + oc[0] - net[0]).abs();
+                    let dy_err = (ow[1] + oc[1] - net[1]).abs();
+                    if dx_err > 1e-3 || dy_err > 1e-3 {
                         return Err("a slide's content moves");
+                    }
+                    if rewind_active && counter_has_rewind_target && (dx_err > 1e-5 || dy_err > 1e-5) {
+                        return Err("rewind: slide");
                     }
                     let (clip, fade) = Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, ow)
                         .ok_or("a slide shows or hides something")?;
@@ -618,6 +651,7 @@ impl paint_state::PaintState {
         let keep = &mut self.keep;
         let drawn = &mut self.drawn;
         let inh_scratch = &self.inh_scratch;
+        let seen = &self.seen;
         let has_drawn = drawn.len() == nodes.len();
         let has_inh = inh_scratch.len() == nodes.len();
         let c = &mut keep.cycles;
@@ -627,9 +661,12 @@ impl paint_state::PaintState {
                     SlidePose::Counter { clip, fade, ow_x },
                     SlideKind::Counter {
                         k,
+                        base_x64,
+                        exact_w,
                         parent_dx,
                         anchor_x,
                         anchor_to_x,
+                        unscaled_2d,
                         snap_disabled,
                         can_update_drawn,
                         ..
@@ -641,21 +678,20 @@ impl paint_state::PaintState {
                         q.fade = fade;
                         patched.push(at as u32);
                     }
-                    if *can_update_drawn
-                        && has_drawn
-                        && let Some([dx0, dw]) = slide_drawn_x(
-                            scene,
-                            &nodes[sl.window],
-                            sl.painted[0],
+                    if *can_update_drawn && has_drawn {
+                        let [dx0, dw] = slide_drawn_x(
+                            *base_x64,
+                            *exact_w,
                             ow_x,
                             *parent_dx,
                             *k,
                             *anchor_x,
                             *anchor_to_x,
+                            *unscaled_2d,
                             *snap_disabled,
+                            nodes[sl.window].local.w,
                             sl.s,
-                        )
-                    {
+                        );
                         drawn[sl.window][0] = dx0;
                         drawn[sl.window][2] = dw;
                     }
@@ -678,22 +714,31 @@ impl paint_state::PaintState {
                     }
                     if has_drawn && has_inh {
                         for j in sl.window..sl.end {
+                            if nodes[j].hidden() || !seen.get(j).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            let (Some(ex_x64), Some(ex)) =
+                                (scene.exact_x_f64(nodes[j].id), scene.exact_rect(nodes[j].id))
+                            else {
+                                continue;
+                            };
+                            let base_x64 = ex_x64 - f64::from(sl.painted[0]);
                             let parent_dx = nodes[j].parent().map_or(0.0, |p| inh_scratch[p].dx);
-                            if let Some([dx0, dw]) = slide_drawn_x(
-                                scene,
-                                &nodes[j],
-                                sl.painted[0],
+                            let [dx0, dw] = slide_drawn_x(
+                                base_x64,
+                                ex.w,
                                 ow_x,
                                 parent_dx,
                                 1.0,
                                 0.0,
                                 0.0,
+                                true,
                                 false,
+                                nodes[j].local.w,
                                 sl.s,
-                            ) {
-                                drawn[j][0] = dx0;
-                                drawn[j][2] = dw;
-                            }
+                            );
+                            drawn[j][0] = dx0;
+                            drawn[j][2] = dw;
                         }
                     }
                 }

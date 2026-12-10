@@ -358,7 +358,7 @@ impl RuntimeCore {
     }
 
     pub(super) fn paint_text_carets(&mut self, leaf: &TextLeaf) {
-        let &TextLeaf { i, s, tk, o, srgb, color, clip, fade, caret, .. } = leaf;
+        let &TextLeaf { i, s, tk, o, srgb, color, clip, fade, loop_vis, caret, .. } = leaf;
         let Some((c, blink_alpha, style)) = self.resolve_caret_paint(i, color, clip, caret) else {
             return;
         };
@@ -378,7 +378,8 @@ impl RuntimeCore {
         }
         self.paint.extra_carets_scratch.clear();
         let emitted_end = self.instances.len();
-        if emitted_end > emitted_start
+        if loop_vis
+            && emitted_end > emitted_start
             && let Some((target, started, period)) = self.edit.caret_blink.pulsing_state()
         {
             self.maybe_record_caret_pulse_slot(

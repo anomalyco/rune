@@ -140,8 +140,15 @@ fn rec_state_transitions_and_tape_record_unchanged_match_full_recording() {
     dfull.sample_tagged(1, q1_moved, false, Some("title"), || unreachable!());
     dfull.sample_tagged(2, q2, false, None, || "badge".to_owned());
     dfull.end_for(1);
+    // Transitioning an already-interned node to `secure = true` scrubs and zeroizes its name.
+    assert!(dfast.record_slot_deltas(1, 0.04, vp_a, &[(2, q2, true)]));
+    dfull.begin(0.04, vp_a);
+    dfull.sample_tagged(1, q1_moved, false, Some("title"), || unreachable!());
+    dfull.sample_tagged(2, q2, true, None, || unreachable!());
+    dfull.end_for(1);
     let (dc_fast, dc_full) = (Clip::from_tape(&dfast), Clip::from_tape(&dfull));
     assert_eq!(dc_fast.len(), dc_full.len());
+    assert!(dc_fast.frame(dc_fast.len() - 1).iter().all(|(id, _)| dc_fast.name(*id) != "badge"));
     for k in 0..dc_fast.len() {
         assert_eq!(dc_fast.frame(k), dc_full.frame(k));
         assert_eq!(dc_fast.changes(k), dc_full.changes(k));
@@ -693,12 +700,17 @@ fn loop_step_rewind_guard_covers_keyed_cycle_unkeyed_cycle_and_slides() {
         rt.frame(0.0);
         rt
     };
+    // Virtual-clock checked parity across mid-cycle stops (zero Instant subtraction; wasm32-safe).
+    let mut kc_checked = make_keyed_cycle();
+    for step in 1..=6 {
+        assert_eq!(kc_checked.core_mut().loop_step_checked(0.08), Err("checked against an ordinary frame"), "kc checked {step}");
+        kc_checked.frame(0.08);
+        assert_eq!(kc_checked.core_mut().loop_checked(), Some((0, 0.0)), "kc checked {step}");
+    }
     let (mut keyed, mut keyed_ref) = (make_keyed_cycle(), make_keyed_cycle());
+    keyed.core_mut().wall_start = Some(crate::time::now());
     let k_paints0 = keyed.core().paint_count();
     for step in 1..=6u32 {
-        let wall_t = f64::from(step) * 0.08;
-        keyed.core_mut().wall_start =
-            Some(crate::time::now().checked_sub(Duration::from_secs_f64(wall_t)).unwrap_or_else(crate::time::now));
         assert!(keyed.core_mut().loop_step(DT).is_ok(), "keyed cycle step {step} must run on loop_step");
         keyed_ref.core_mut().set_loop_check_clock(keyed.core().clock);
         keyed_ref.frame(DT);

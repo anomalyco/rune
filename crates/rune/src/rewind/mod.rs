@@ -49,7 +49,7 @@ pub use bundle::Bundle;
 pub use clip::{Change, Clip, Shot};
 pub use scrub::{Keyed, Scrub, Sent};
 
-pub(crate) use tape::quantize;
+pub(crate) use tape::{Q, quantize};
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 

@@ -545,6 +545,7 @@ impl RuntimeCore {
             self.instances.len()
         };
         let _blend = crate::theme::scope(self.paint.srgb_blend);
+        self.begin_versioned_shape_frame();
         let mode = self.paint.passive_shape_mode;
         let s = self.env.scale;
         let scale_bits = s.to_bits();
@@ -563,7 +564,8 @@ impl RuntimeCore {
             if mode != crate::el::PassiveShapeMode::Live && !sb.is_active() {
                 continue;
             }
-            if self.shape_painted_rev(n.id, n.epoch) == Some(sb.current_rev()) {
+            let snapped_rev = sb.frame_rev().unwrap_or_else(|| sb.current_rev());
+            if self.shape_painted_rev(n.id, n.epoch) == Some(snapped_rev) {
                 continue;
             }
             let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.leaf_splice_info(i) else {
@@ -573,26 +575,13 @@ impl RuntimeCore {
             let Some(inh) = self.paint.inh_scratch.get(i).copied() else { ok = false; break };
             let in_cached_subtree = self.tree.has_cache
                 && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(true);
-            if rec_id != n.id
-                || rec_end as usize != i + 1
-                || !slot.painted
-                || !rec_keep
-                || slot.epoch != n.epoch
-                || slot.inh != rec_inh
-                || slot.scale_bits != scale_bits
-                || slot.srgb != srgb
-                || slot.in_open_layer
-                || slot.in_open_cycle
-                || slot.in_retained_capture
-                || slot.isolate_sensitive
-                || slot.emit.direct_turn.is_some()
-                || !slot.emit.cover_is_none
-                || inh.turn != 0
-                || inh.in_cache()
-                || inh.skip_paint()
-                || inh.anchor_hidden()
-                || self.paint.inh_cold_of(&inh).blur != 0.0
-                || in_cached_subtree
+            if rec_id != n.id || rec_end as usize != i + 1 || !slot.painted || !rec_keep
+                || slot.epoch != n.epoch || slot.inh != rec_inh || slot.scale_bits != scale_bits
+                || slot.srgb != srgb || slot.in_open_layer || slot.in_open_cycle
+                || slot.in_retained_capture || slot.isolate_sensitive
+                || slot.emit.direct_turn.is_some() || !slot.emit.cover_is_none
+                || inh.turn != 0 || inh.in_cache() || inh.skip_paint() || inh.anchor_hidden()
+                || self.paint.inh_cold_of(&inh).blur != 0.0 || in_cached_subtree
                 || !self.scene.presented(n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
                 || self.scene.get(n.id, P_TRIM) != slot.emit.trim
             {
@@ -613,9 +602,7 @@ impl RuntimeCore {
                 if old_len == 0 {
                     (0, 0)
                 } else {
-                    if !bridge.shifts.range_is_contiguous(base_start, base_end) {
-                        ok = false; break;
-                    }
+                    if !bridge.shifts.range_is_contiguous(base_start, base_end) { ok = false; break; }
                     let cs = bridge.shifts.offset_for(base_start as u32) as usize;
                     let ce = cs.saturating_add(old_len);
                     if ce > inst_len { ok = false; break; }
@@ -627,16 +614,19 @@ impl RuntimeCore {
             if self.paint.keep.cycles.shape_conflicts_with_step_slots(i, abs_start, abs_end) {
                 ok = false; break;
             }
+            let base_insts = if retained_active {
+                self.paint.present.as_deref().map_or(self.instances.as_slice(), |b| b.base_instances.as_slice())
+            } else {
+                self.instances.as_slice()
+            };
             let wrapped_in_layer = old_len > 0
-                && abs_start > 0
-                && self.instances.get(abs_start - 1).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER)
-                && self.instances.get(abs_end).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END);
+                && base_start > 0
+                && base_insts.get(base_start - 1).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER)
+                && base_insts.get(base_end).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END);
             if wrapped_in_layer {
                 ok = false; break;
             }
-            sb.clear_frame_rev();
-            let new_shape = sb.resolve(slot.emit.shape_size, s, mode);
-            let spliced_rev = sb.take_resolved_rev().unwrap_or_else(|| sb.current_rev());
+            let (spliced_rev, new_shape) = sb.resolve_staged(slot.emit.shape_size, s, mode);
             if new_shape.as_deref().is_some_and(shape_uses_outlines) {
                 ok = false; break;
             }
@@ -654,19 +644,13 @@ impl RuntimeCore {
             }
             apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
             patches.push(LoopShapePatch {
-                node_idx: i,
-                node_id: n.id,
-                node_epoch: n.epoch,
-                rev: spliced_rev,
-                new_overlaps,
-                abs_start,
-                abs_end,
-                scratch_start,
-                scratch_end,
-                mark: slot.post.mark,
+                node_idx: i, node_id: n.id, node_epoch: n.epoch, rev: spliced_rev,
+                shape_size: slot.emit.shape_size, staged_shape: new_shape, new_overlaps,
+                abs_start, abs_end, scratch_start, scratch_end, mark: slot.post.mark,
             });
         }
 
+        self.clear_versioned_shape_frame_revs();
         if !ok {
             scratch.clear();
             self.paint.fast.splice_scratch = scratch;
@@ -676,7 +660,7 @@ impl RuntimeCore {
     }
 
     /// Writes planned same-length shape splices into `predicted` for `RUNE_LOOP_CHECK=1` and
-    /// restores the reusable scratch buffer without mutating runtime state.
+    /// restores the reusable scratch buffer without mutating runtime state or builder caches.
     pub(in crate::runtime::paint) fn predict_loop_shape_splices(
         &mut self,
         mut plan: LoopShapePlan,
@@ -693,23 +677,22 @@ impl RuntimeCore {
     }
 
     /// Commits planned same-length shape splices into `self.instances` inside `loop_step`,
-    /// appends their patched indices, updates `PaintKeep` and per-window revision tracking, and
-    /// restores the reusable scratch buffer.
+    /// publishes staged shapes into `ShapeBuilder`, bumps `cycles.paint` so a missed drawable
+    /// never desyncs `arm_loop`'s `held_paint` shadow, and restores the reusable scratch buffer.
     pub(in crate::runtime::paint) fn apply_loop_shape_splices(
         &mut self,
         mut plan: LoopShapePlan,
         patched: &mut Vec<u32>,
     ) {
-        for p in &plan.patches {
+        let s = self.env.scale;
+        for p in &mut plan.patches {
             let new_slice = &plan.scratch[p.scratch_start..p.scratch_end];
             if !new_slice.is_empty() {
                 self.instances[p.abs_start..p.abs_end].copy_from_slice(new_slice);
                 patched.extend((p.abs_start as u32)..(p.abs_end as u32));
                 if self.track_marks {
                     self.marks[p.abs_start..p.abs_end].fill(p.mark);
-                    if p.mark != 0 {
-                        self.paint.has_compositor_markers = true;
-                    }
+                    if p.mark != 0 { self.paint.has_compositor_markers = true; }
                 }
             }
             if let Some(slot) = self.paint.fast.shape_slots.get_mut(&p.node_id) {
@@ -717,26 +700,25 @@ impl RuntimeCore {
             }
             self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
             self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev);
-            if let Some(sb) = self
-                .tree
-                .nodes
-                .get(p.node_idx)
+            if let Some(sb) = self.tree.nodes.get(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
             {
-                sb.mark_live_painted_at(p.rev);
+                sb.commit_staged(p.shape_size, s, p.rev, p.staged_shape.take());
             }
         }
         if !plan.patches.is_empty() {
+            // Bump `paint_id` without clearing `CyclePaint` slots so `Renderer::arm_loop` falls
+            // back to `Damage::plan` partial upload until `held_paint` catches up (missed-drawable
+            // safe; avoids stale shape instances and `block_hash.rs:413` mismatches).
+            self.paint.keep.cycles.bump_paint();
             self.paint.fast.invalidate_idle();
         }
         plan.scratch.clear();
         self.paint.fast.splice_scratch = plan.scratch;
         if self.has_dirty_active_shape() {
             self.frame.live.waker().notify();
-            if !self.frame.live.visible() {
-                self.frame.live.set();
-            }
+            if !self.frame.live.visible() { self.frame.live.set(); }
         }
     }
 }
@@ -746,6 +728,8 @@ struct LoopShapePatch {
     node_id: NodeId,
     node_epoch: u32,
     rev: u64,
+    shape_size: [f32; 2],
+    staged_shape: Option<std::rc::Rc<crate::Shape>>,
     new_overlaps: bool,
     abs_start: usize,
     abs_end: usize,

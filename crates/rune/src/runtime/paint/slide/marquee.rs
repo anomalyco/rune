@@ -337,6 +337,9 @@ impl paint_state::PaintState {
             let Some(p) = scene.presented(m.id) else { return Err("a marquee missing presented state") };
             if p.blur != 0.0 || !p.mask.is_none() || p.transform.rotate != 0.0 || presented_rotate_y(scene, m) != 0.0
                 || m.static_scale != 1.0 || m.scale_track()
+                || crate::runtime::paint::build::pose::size_frac(scene, m)[0].is_some()
+                || m.vis.resolve_screen_units(pcold.screen_units).screen_text
+                || (!m.hidden() && scene.exact_x_f64(m.id).is_none())
                 || (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5
                 || (j == i && p.opacity != 1.0)
                 || (j != i && scene.get(m.id, prop::OFFSET).is_some_and(|o| o != rune_motion::Vec2::ZERO))

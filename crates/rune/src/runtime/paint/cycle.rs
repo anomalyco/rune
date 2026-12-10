@@ -33,6 +33,11 @@ pub(in crate::runtime) struct CyclePaint {
     /// Precomputed at slot record time: true if any recorded `El::cycle` slot (or its descendants)
     /// carries a `key` or `trace_name`, so `loop_step` avoids per-step tree scans with `Rewind`.
     pub(super) has_keyed_cycle: bool,
+    /// True if any keyed `El::cycle` slot (or keyed descendant) has a non-unit opacity factor
+    /// (`opacity_scale != 1.0`), so active `Rewind` falls back to avoid 1-ULP quantization drift.
+    pub(super) has_inexact_rewind_cycle: bool,
+    pub(super) rewind_changed: Vec<usize>,
+    pub(super) rewind_deltas: Vec<(u64, crate::rewind::Q, bool)>,
     mixed: bool,
     pub(super) retained_conflict: bool,
     pub(super) retained_capture_counts: [usize; 6],
@@ -170,6 +175,7 @@ struct Slot {
     /// cycle (`paint_opacity` stays untouched inside the cycle's isolated layer).
     descendants: Vec<(usize, f32, f32)>,
     has_rewind_target: bool,
+    rewind_exact: bool,
 }
 
 enum SlotKind {
@@ -411,6 +417,8 @@ impl CyclePaint {
         shrink_vec(&mut self.track_slots, 16);
         shrink_vec(&mut self.scrolls, 8);
         if let Some(cp) = self.caret_pulse.as_mut() { shrink_vec(&mut cp.rects, 2); }
+        shrink_vec(&mut self.rewind_changed, 16);
+        shrink_vec(&mut self.rewind_deltas, 16);
         shrink_vec(&mut self.anchors, 16);
         shrink_vec(&mut self.next_anchors, 16);
         if let Some(check) = self.check.as_mut() { shrink_vec(check, 64); }
@@ -438,6 +446,9 @@ impl CyclePaint {
         self.missed = None;
         self.opened = (usize::MAX, 0);
         self.has_keyed_cycle = false;
+        self.has_inexact_rewind_cycle = false;
+        self.rewind_changed.clear();
+        self.rewind_deltas.clear();
         self.mixed = false;
         self.retained_conflict = false;
         self.retained_capture_counts = [0; 6];
@@ -457,7 +468,9 @@ impl CyclePaint {
         rect: [f32; 4],
         has_rewind_target: bool,
     ) {
+        let rewind_exact = !has_rewind_target || opacity_scale == 1.0;
         self.has_keyed_cycle |= has_rewind_target;
+        self.has_inexact_rewind_cycle |= !rewind_exact;
         self.slots.push(Slot {
             node,
             curve,
@@ -468,6 +481,7 @@ impl CyclePaint {
             kind: SlotKind::Rect { at, ink, rect },
             descendants: Vec::new(),
             has_rewind_target,
+            rewind_exact,
         });
     }
 
@@ -499,6 +513,7 @@ impl CyclePaint {
             && self.slots.pop().is_some_and(|s| s.has_rewind_target)
         {
             self.has_keyed_cycle = self.slots.iter().any(|s| s.has_rewind_target);
+            self.has_inexact_rewind_cycle = self.slots.iter().any(|s| !s.rewind_exact);
         }
         if self.dot_cycles.last().is_some_and(|s| s.node == node) { self.dot_cycles.pop(); }
         if self.track_slots.last().is_some_and(|s| s.node == node) { self.track_slots.pop(); }
@@ -559,8 +574,14 @@ impl CyclePaint {
         }
         if let Some(cp) = self.caret_pulse.as_mut() {
             if cp.rects.len() == 1 && cp.rects[0].0 == start + 1 {
-                cp.rects[0].0 = start;
-                cp.fold_scale *= opacity;
+                if cp.fold_scale == 1.0 || opacity == 1.0 {
+                    cp.rects[0].0 = start;
+                    cp.fold_scale *= opacity;
+                } else {
+                    // Decline a second non-trivial opacity fold so `(fill * o1) * o2` never
+                    // drifts by 1 ULP from `render::end_layer`.
+                    self.caret_pulse = None;
+                }
             } else if cp.rects.iter().any(|&(at, _)| at == start + 1) {
                 self.caret_pulse = None;
             }

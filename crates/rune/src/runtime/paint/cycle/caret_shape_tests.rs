@@ -1,16 +1,18 @@
-//! Unit tests for `CaretPulseSlot` (`AnimSource::CARET_PULSE`) and same-length in-place
-//! `VersionedShapeSlot` splicing inside `RuntimeCore::loop_step`.
+//! Unit tests for `CaretPulseSlot` (`AnimSource::CARET_PULSE`), same-length in-place
+//! `VersionedShapeSlot` splicing inside `RuntimeCore::loop_step`, `paint_at_scale` isolation,
+//! semi-transparent keyed-cycle fallback, and HiDPI / `pixel_snap(false)` slide `Rewind` parity.
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::el::PassiveShapeMode;
 use crate::render::{Instance, KIND_GLYPH, KIND_RECT};
 use crate::rewind::Rewind;
-use crate::runtime::AnimSource;
 use crate::runtime::selection::blink::{IDLE_TIMEOUT_SECS, PULSE_MIN_ALPHA, pulse_alpha};
+use crate::runtime::{AnimSource, RuntimeCore};
 use crate::{
-    CaretStyle, Color, Cx, El, Env, Runtime, TextEdit, TextStyle, col, el, icon, text_input,
+    CaretStyle, Color, Cx, Cycle, El, Env, Runtime, TextEdit, TextStyle, col, el, icon, text_input,
 };
 
 const CARET_COLOR: Color = Color {
@@ -37,6 +39,7 @@ const BAR_B: Color = Color {
     b: 0.2,
     a: 1.0,
 };
+const CYCLE_STOPS: &[(f32, f32)] = &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)];
 
 static TEST_SPINNER: crate::Icon = crate::Icon {
     name: "caret-shape-test-spinner",
@@ -54,7 +57,7 @@ fn caret_index<S: 'static>(rt: &Runtime<S>) -> usize {
 }
 
 #[test]
-fn caret_pulse_runs_on_loop_step_bit_exact_and_falls_back_on_guards() {
+fn caret_pulse_runs_on_loop_step_bit_exact_and_isolates_paint_at_scale() {
     const DT: f64 = 1.0 / 60.0;
     struct PulseState {
         edit: TextEdit,
@@ -100,7 +103,7 @@ fn caret_pulse_runs_on_loop_step_bit_exact_and_falls_back_on_guards() {
         rt
     };
 
-    // 1. Virtual-clock `loop_step_checked`: bit-for-bit parity with ordinary paint across a full pulse cycle.
+    // 1. Virtual-clock `loop_step_checked`: bit-for-bit parity across a full pulse cycle.
     let mut checked = make(false);
     assert_ne!(
         checked.core().motion.anim_sources() & AnimSource::CARET_PULSE,
@@ -121,17 +124,20 @@ fn caret_pulse_runs_on_loop_step_bit_exact_and_falls_back_on_guards() {
         );
     }
 
-    // 2. Real `loop_step`: patches ONLY the caret `KIND_RECT`, skips full paint, and matches reference bytes & Rewind.
+    // 2. Real `loop_step` (monotonic wall_start; wasm32-safe) + `paint_at_scale` isolation.
     let (mut fast, mut ordinary) = (make(false), make(false));
+    fast.core_mut().wall_start = Some(crate::time::now());
     let caret_at = caret_index(&fast);
     let paints0 = fast.core().paint_count();
+    assert!(
+        fast.paint_at_scale(2.0).is_ok(),
+        "paint_at_scale must succeed"
+    );
+    assert!(
+        fast.core().paint.keep.cycles.caret_pulse.is_some(),
+        "paint_at_scale must never clear or overwrite live CaretPulseSlot"
+    );
     for step in 1..=6u32 {
-        let wall_t = f64::from(step) * 0.08;
-        fast.core_mut().wall_start = Some(
-            crate::time::now()
-                .checked_sub(Duration::from_secs_f64(wall_t))
-                .unwrap_or_else(crate::time::now),
-        );
         let patched = fast
             .core_mut()
             .loop_step(DT)
@@ -139,7 +145,7 @@ fn caret_pulse_runs_on_loop_step_bit_exact_and_falls_back_on_guards() {
         assert_eq!(
             patched,
             vec![caret_at as u32],
-            "step {step}: must patch only the caret rect"
+            "step {step}: must patch only caret rect"
         );
         ordinary.core_mut().set_loop_check_clock(fast.core().clock);
         ordinary.frame(DT);
@@ -178,7 +184,7 @@ fn caret_pulse_runs_on_loop_step_bit_exact_and_falls_back_on_guards() {
     idle_rt.core_mut().clock = IDLE_TIMEOUT_SECS - 0.005;
     assert_eq!(
         idle_rt.core_mut().loop_step_checked(DT),
-        Err("motion: a pulsing caret"),
+        Err("motion: a pulsing caret (idle)"),
         "idle timeout transition must fall back to ordinary frame"
     );
 
@@ -199,23 +205,22 @@ fn caret_pulse_runs_on_loop_step_bit_exact_and_falls_back_on_guards() {
     });
     sel_rt.frame(DT);
     sel_rt.core_mut().wall_start = Some(crate::time::now());
-    assert!(
-        sel_rt.core_mut().loop_step(DT).is_err(),
-        "range selection hides caret and must not pulse on loop_step"
-    );
+    assert!(sel_rt.core_mut().loop_step(DT).is_err());
 }
 
 #[test]
-fn versioned_shape_same_length_splices_in_loop_step_and_length_change_falls_back() {
+fn versioned_shape_same_length_splices_in_loop_step_and_hold_decline_is_atomic() {
     const DT: f64 = 1.0 / 60.0;
     struct ShapeLoopState {
         rev: Rc<Cell<u64>>,
         extra_bar: Rc<Cell<bool>>,
+        builds: Rc<Cell<usize>>,
         rewind: Rewind,
     }
     fn view(s: &ShapeLoopState, _: &mut Cx<ShapeLoopState>) -> El {
         let rev = Rc::clone(&s.rev);
         let extra_bar = Rc::clone(&s.extra_bar);
+        let builds = Rc::clone(&s.builds);
         col()
             .key("root")
             .size(200.0, 100.0)
@@ -230,6 +235,7 @@ fn versioned_shape_same_length_splices_in_loop_step_and_length_change_falls_back
             .child(el().key("bars").size(120.0, 24.0).shape_with_rev(
                 Rc::clone(&rev),
                 move |[_w, h], _, sh| {
+                    builds.set(builds.get() + 1);
                     let r = rev.get() as f32;
                     let sh = sh
                         .rect([0.0, 0.0, 12.0 + r * 6.0, h], BAR_A)
@@ -246,10 +252,12 @@ fn versioned_shape_same_length_splices_in_loop_step_and_length_change_falls_back
     let make = || {
         let rev = Rc::new(Cell::new(0u64));
         let extra_bar = Rc::new(Cell::new(false));
+        let builds = Rc::new(Cell::new(0usize));
         let mut rt = Runtime::new(
             ShapeLoopState {
                 rev: Rc::clone(&rev),
                 extra_bar: Rc::clone(&extra_bar),
+                builds: Rc::clone(&builds),
                 rewind: Rewind::new(),
             },
             view,
@@ -259,11 +267,11 @@ fn versioned_shape_same_length_splices_in_loop_step_and_length_change_falls_back
         rt.set_system_reduced_motion(false);
         rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
         rt.frame(0.0);
-        (rt, rev, extra_bar)
+        (rt, rev, extra_bar, builds)
     };
 
     // 1. Virtual-clock `loop_step_checked` parity on a same-length passive rev bump.
-    let (mut checked, rev_c, _) = make();
+    let (mut checked, rev_c, _, _) = make();
     rev_c.set(1);
     assert_eq!(
         checked.core_mut().loop_step_checked(DT),
@@ -277,11 +285,13 @@ fn versioned_shape_same_length_splices_in_loop_step_and_length_change_falls_back
         "spliced shape instances must match ordinary paint bit-for-bit"
     );
 
-    // 2. Real `loop_step`: splices both bars in place alongside the spinner without full paint.
-    let (mut fast, rev_f, extra_f) = make();
-    let (mut ordinary, rev_o, _) = make();
+    // 2. Real `loop_step`: splices in place, bumps `paint_count` for missed-drawable safety,
+    //    skips full `build()` (`build_gen` unchanged), and matches ordinary paint byte-for-byte.
+    let (mut fast, rev_f, extra_f, builds_f) = make();
+    let (mut ordinary, rev_o, _, _) = make();
     fast.core_mut().wall_start = Some(crate::time::now());
     let paints0 = fast.core().paint_count();
+    let build_gen0 = fast.core().tree.build_gen;
 
     rev_f.set(1);
     rev_o.set(1);
@@ -290,9 +300,14 @@ fn versioned_shape_same_length_splices_in_loop_step_and_length_change_falls_back
         .loop_step(DT)
         .expect("same-length El::shape_with_rev bump must splice inside loop_step");
     assert_eq!(
+        fast.core().tree.build_gen,
+        build_gen0,
+        "shape splice must skip full build"
+    );
+    assert_eq!(
         fast.core().paint_count(),
-        paints0,
-        "in-place shape splice must skip full paint"
+        paints0 + 1,
+        "shape splice must bump paint_id for missed-drawable safety"
     );
     assert!(
         !fast.core().has_dirty_versioned_shape(),
@@ -318,10 +333,7 @@ fn versioned_shape_same_length_splices_in_loop_step_and_length_change_falls_back
         .filter(|q| q.params[1] == KIND_RECT)
         .map(|q| q.rect[2])
         .collect();
-    assert!(
-        widths.contains(&18.0) && widths.contains(&20.0),
-        "bars updated to rev 1: {widths:?}"
-    );
+    assert!(widths.contains(&18.0) && widths.contains(&20.0));
     assert!(
         fast.core()
             .instances
@@ -329,7 +341,11 @@ fn versioned_shape_same_length_splices_in_loop_step_and_length_change_falls_back
             .any(|q| q.params[1] == KIND_GLYPH)
     );
 
-    // 3. Length-changing rev bump (2 rects -> 3 rects) declines cleanly without partial mutation.
+    // A subsequent clean spinner tick does NOT bump `paint_count`.
+    assert!(fast.core_mut().loop_step(DT).is_ok());
+    assert_eq!(fast.core().paint_count(), paints0 + 1);
+
+    // 3. Length-changing rev bump declines atomically without evicting `ShapeBuilder`'s rev-1 cache.
     let instances_before = fast.core().instances.clone();
     extra_f.set(true);
     rev_f.set(2);
@@ -343,9 +359,238 @@ fn versioned_shape_same_length_splices_in_loop_step_and_length_change_falls_back
         bytemuck::cast_slice::<Instance, u8>(&instances_before),
         "declined shape splice must not partially mutate instances"
     );
+    let builds_after_decline = builds_f.get();
+    RuntimeCore::with_passive_shape_mode_in(
+        &mut fast,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| {
+            r.frame(DT);
+        },
+    );
+    assert_eq!(
+        builds_f.get(),
+        builds_after_decline,
+        "Hold pass after declined splice must still hit rev-1 ShapeBuilder cache"
+    );
     fast.frame(DT);
     assert!(
         fast.core_mut().loop_step(DT).is_ok(),
         "loop_step resumes after full paint"
     );
+}
+
+#[test]
+fn keyed_cycle_under_semitransparent_ancestor_falls_back_under_active_rewind() {
+    const DT: f64 = 1.0 / 60.0;
+    struct DimState {
+        parent_op: f32,
+        rewind: Rewind,
+    }
+    fn view(s: &DimState, _: &mut Cx<DimState>) -> El {
+        let curve = Cycle {
+            period: 1.0,
+            phase: 0.0,
+            stops: CYCLE_STOPS,
+            still: 0.6,
+            fps: Cycle::DISPLAY_RATE,
+        };
+        el().size(120.0, 60.0).opacity(s.parent_op).child(
+            el().key("dim-dot")
+                .size(16.0, 16.0)
+                .fill(Color::WHITE)
+                .a11y_hidden()
+                .cycle(curve),
+        )
+    }
+
+    let mut dim = Runtime::new(
+        DimState {
+            parent_op: 0.5,
+            rewind: Rewind::new(),
+        },
+        view,
+        (120.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    dim.set_system_reduced_motion(false);
+    dim.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    dim.frame(0.0);
+    dim.core_mut().wall_start = Some(crate::time::now());
+    assert_eq!(
+        dim.core_mut().loop_step(DT),
+        Err("rewind: keyed cycle"),
+        "semi-transparent ancestor on keyed cycle must fall back under active Rewind"
+    );
+    // Once Rewind is paused, the same cycle runs on loop_step cleanly.
+    drop(dim.state.rewind.freeze());
+    assert!(dim.core_mut().loop_step(DT).is_ok());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hidpi_large_x_and_no_pixel_snap_slides_match_full_rewind_bit_for_bit() {
+    use crate::row;
+    const DT: f64 = 1.0 / 60.0;
+
+    struct ShimmerSt {
+        no_snap: bool,
+        rewind: Rewind,
+    }
+    fn shimmer_view(s: &ShimmerSt, _: &mut Cx<ShimmerSt>) -> El {
+        let band = rune_motion::LoopSpec::slide(1.2, [0.0, 0.0], [1.0, 0.0]);
+        let counter = rune_motion::LoopSpec::slide(1.2, [0.0, 0.0], [-1.0, 0.0]);
+        let mut win = el()
+            .key("shimmer-win")
+            .absolute(513.3, 12.25)
+            .size(80.0, 24.0)
+            .clip_fade(12.0, 0.0, 12.0, 0.0)
+            .looping(band)
+            .child(
+                el().key("shimmer-counter")
+                    .size(80.0, 24.0)
+                    .looping(counter)
+                    .child(el().key("shimmer-bar").size(80.0, 24.0).fill(Color::WHITE)),
+            );
+        if s.no_snap {
+            win = win.pixel_snap(false);
+        }
+        el().key("root").size(800.0, 80.0).child(win)
+    }
+
+    for (scale, no_snap) in [(1.25f32, false), (1.5, false), (2.0, false), (1.5, true)] {
+        let make = || {
+            let mut rt = Runtime::new(
+                ShimmerSt {
+                    no_snap,
+                    rewind: Rewind::new(),
+                },
+                shimmer_view,
+                (800.0, 80.0),
+                Env::new(true, scale),
+            );
+            rt.set_system_reduced_motion(false);
+            rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+            rt.frame(0.0);
+            rt
+        };
+        let (mut fast, mut ordinary) = (make(), make());
+        fast.core_mut().wall_start = Some(crate::time::now());
+        let paints0 = fast.core().paint_count();
+        for step in 1..=8 {
+            assert!(
+                fast.core_mut().loop_step(DT).is_ok(),
+                "scale={scale} no_snap={no_snap} step={step}: shimmer must take loop_step"
+            );
+            ordinary.core_mut().set_loop_check_clock(fast.core().clock);
+            ordinary.frame(DT);
+        }
+        assert_eq!(fast.core().paint_count(), paints0);
+        let cf = fast.state.rewind.freeze();
+        let co = ordinary.state.rewind.freeze();
+        assert_eq!(cf.len(), co.len());
+        for k in 0..cf.len() {
+            assert_eq!(
+                cf.frame(k),
+                co.frame(k),
+                "scale={scale} no_snap={no_snap} frame {k}"
+            );
+            assert_eq!(
+                cf.changes(k),
+                co.changes(k),
+                "scale={scale} no_snap={no_snap} changes {k}"
+            );
+            assert_eq!(
+                cf.frame_words(k),
+                co.frame_words(k),
+                "scale={scale} no_snap={no_snap} words {k}"
+            );
+        }
+    }
+
+    struct MarqueeSt {
+        rewind: Rewind,
+    }
+    fn marquee_view(_: &MarqueeSt, _: &mut Cx<MarqueeSt>) -> El {
+        let spec = rune_motion::LoopSpec::slide(10.0, [0.0, 0.0], [-0.5, 0.0])
+            .easing(rune_motion::Easing::LINEAR);
+        let strip = row()
+            .key("strip")
+            .w(400.0)
+            .h(24.0)
+            .gap(16.0)
+            .looping(spec)
+            .child(el().key("item-a").size(12.0, 12.0).fill(Color::WHITE))
+            .child(
+                el().key("hidden-item")
+                    .size(12.0, 12.0)
+                    .hidden(true)
+                    .fill(Color::WHITE),
+            )
+            .child(el().key("item-b").size(12.0, 12.0).fill(Color::WHITE));
+        el().size(900.0, 60.0).child(
+            el().key("vp")
+                .absolute(513.3, 12.0)
+                .size(260.0, 24.0)
+                .clip_x()
+                .child(strip),
+        )
+    }
+
+    for scale in [1.25f32, 1.5, 2.0] {
+        let make = || {
+            let mut rt = Runtime::new(
+                MarqueeSt {
+                    rewind: Rewind::new(),
+                },
+                marquee_view,
+                (900.0, 60.0),
+                Env::new(true, scale),
+            );
+            rt.set_system_reduced_motion(false);
+            rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+            rt.frame(0.0);
+            rt
+        };
+        let (mut fast, mut ordinary) = (make(), make());
+        fast.core_mut().wall_start = Some(crate::time::now());
+        let paints0 = fast.core().paint_count();
+        for step in 1..=8 {
+            assert!(
+                fast.core_mut().loop_step(DT).is_ok(),
+                "scale={scale} step={step}: marquee must take loop_step"
+            );
+            ordinary.core_mut().set_loop_check_clock(fast.core().clock);
+            ordinary.frame(DT);
+        }
+        assert_eq!(fast.core().paint_count(), paints0);
+        let hidden_idx = fast
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("hidden-item"))
+            .unwrap();
+        assert_eq!(
+            fast.core().paint.drawn[hidden_idx],
+            [0.0; 4],
+            "hidden marquee node drawn must stay zero"
+        );
+        let cf = fast.state.rewind.freeze();
+        let co = ordinary.state.rewind.freeze();
+        assert_eq!(cf.len(), co.len());
+        for k in 0..cf.len() {
+            assert_eq!(cf.frame(k), co.frame(k), "marquee scale={scale} frame {k}");
+            assert_eq!(
+                cf.changes(k),
+                co.changes(k),
+                "marquee scale={scale} changes {k}"
+            );
+            assert_eq!(
+                cf.frame_words(k),
+                co.frame_words(k),
+                "marquee scale={scale} words {k}"
+            );
+        }
+    }
 }
