@@ -199,6 +199,7 @@ impl Renderer {
         self.uploads.patched = false;
         let (occ_valid, was_batched) = (self.uploads.occlusion.is_valid(), self.uploads.batched);
         let layer_scopes = self.layers.top_scopes_for(instances.len());
+        let has_layer_scopes = layer_scopes.is_some();
         let compact_allowed = allow_compact && self.compact_glyphs_allowed();
 
         if let Some((paint, Some(patched), _)) = &next
@@ -326,7 +327,7 @@ impl Renderer {
                 layers_touched: diff.layers_touched,
                 same_layer_structure: was_batched
                     && !diff.layer_structure_changed
-                    && layer_scopes.is_some(),
+                    && has_layer_scopes,
                 installed_proof: None,
                 batch_resume,
             };
@@ -557,7 +558,7 @@ impl Renderer {
             same_layer_structure: same_shadow_len
                 && was_batched
                 && !diff.layer_structure_changed
-                && layer_scopes.is_some(),
+                && has_layer_scopes,
             installed_proof,
             batch_resume,
         }
