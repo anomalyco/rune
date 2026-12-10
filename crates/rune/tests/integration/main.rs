@@ -17,6 +17,7 @@ mod canvas_input;
 mod caret;
 mod caret_blink;
 mod caret_follow;
+mod child_entrance;
 mod clip;
 mod cutout_circles;
 mod deco_api;

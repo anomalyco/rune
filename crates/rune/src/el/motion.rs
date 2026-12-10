@@ -484,6 +484,10 @@ impl El {
     /// open unless they set one, so `.transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))`
     /// on a row also slides and fades it in. Rows a virtual list remounts on scroll never replay it.
     /// [`enter_delay`](Self::enter_delay) holds the whole entrance, as a staggered list does.
+    /// Plain default fades ride an entering ancestor so nested fades do not multiply; an element
+    /// with its own entrance (scale, offset, blur, reveal, draw, or [`enter_delay`](Self::enter_delay))
+    /// plays it even when its parent mounts in the same commit, merging its fade into an entering
+    /// ancestor that is already fading.
     ///
     /// Motion has a cause, in every window an app opens: an entrance or exit plays only in a commit an input in this window
     /// caused (a click, a key, a drag, a hover, a scroll). A commit nothing in the window's input

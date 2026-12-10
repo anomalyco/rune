@@ -5,7 +5,12 @@ use super::*;
 
 impl Scene {
     /// A keyed node appears. On `Mount::Animated` it enters with its transition's insertion
-    /// effect; on `Mount::Initial` (or under an entering parent, which it rides) it just appears.
+    /// effect; on `Mount::Initial` (or under an entering ancestor when it uses only the plain
+    /// default fade, or under an exiting ancestor) it rides without playing its own entrance.
+    /// A child with its own entrance (scale, offset, blur, reveal, draw, a delay, or a custom
+    /// opacity window) still plays it when its parent mounts in the same commit; if an entering
+    /// ancestor is already fading in below half presence, an un-delayed child without a custom
+    /// opacity curve or window drops its own fade so nested fades do not multiply.
     /// If the key is still exiting, `Mount::Animated` revives it from exactly where it is and
     /// `Mount::Initial` lands it present, at rest on `spec.frame`.
     pub fn insert(&mut self, id: NodeId, spec: NodeSpec, mount: Mount) {
@@ -15,7 +20,7 @@ impl Scene {
     /// [`insert`](Self::insert), with a new node's entrance held `delay` seconds of its own
     /// clock: it waits whole at its insertion effect (offset, scale, blur, opacity and reveal
     /// together), then plays the entrance on the transition's enter spring. A node that mounts
-    /// at once, rides an entering parent or revives mid-exit ignores the delay, and
+    /// at once, rides an exiting ancestor or revives mid-exit ignores the delay, and
     /// [`land_waiting`](Self::land_waiting) lands it. Removed while it waits, it unmounts at
     /// once if its insertion effect is invisible, or else leaves from that effect.
     pub fn insert_delayed(&mut self, id: NodeId, spec: NodeSpec, mount: Mount, delay: f32) {
@@ -43,14 +48,15 @@ impl Scene {
             Some(i) => i as u32,
             None => NONE,
         };
-        // A child rides an ancestor that is still mostly to come. Past half its entrance (and in
-        // the ~0.7 s presence tail after it has visibly arrived), riding would show the child at
-        // once at most of its opacity, so it enters on its own instead of popping in. A parent
-        // that rode in itself is present at once, so the entering ancestor above it is the one
-        // to ask for a plain fade: otherwise each level of a subtree mounting together fades on
-        // its own, and the fades multiply until its deep rows show long after it has arrived.
-        // An entrance of its own (anything beyond the plain fade, or a delay) asks only its parent,
-        // so a list staggering its rows in under an entering surface keeps its stagger.
+        // A plain-fade child rides an entering ancestor that is still mostly to come (< 0.5
+        // presence), walking past parents that rode in themselves so nested default fades do not
+        // multiply. Past half its entrance (and in the ~0.7 s presence tail after it has visibly
+        // arrived), riding would pop the child in, so it fades in on its own.
+        // A child with its own entrance (scale, offset, blur, reveal, draw, custom opacity window,
+        // or delay) still plays that entrance when its parent mounts in the same commit; only an
+        // exiting ancestor suppresses it. If an entering ancestor is already fading in below half
+        // presence, an un-delayed child without a custom opacity curve or window drops its own
+        // fade so nested fades do not multiply (and under Reduce Motion rides that fade outright).
         let base_enter = if !self.transition_motion.is_empty()
             && let Some(&(enter, _)) = self.transition_motion.get(&id.0)
         {
@@ -67,25 +73,56 @@ impl Scene {
         let base_fx_delay = base_fx_enter.map_or(0.0, |a| if a.delay.is_finite() { a.delay.max(0.0) } else { 0.0 });
         let extra_delay = if delay.is_finite() { delay.max(0.0) } else { 0.0 };
         let total_delay = base_delay + extra_delay;
-        let plain = total_delay <= 0.0
-            && base_fx_delay <= 0.0
-            && spec.transition.insertion == Transition::opacity().insertion;
-        let rides_parent = {
-            let mut a = parent;
-            loop {
-                if a == NONE { break false; }
-                match self.nodes[a as usize].presence {
-                    Presence::Present { .. } if plain => a = self.nodes[a as usize].parent,
-                    Presence::Present { .. } => break false,
-                    Presence::Entering { .. } => {
-                        let p = self.presence_now(a as usize);
-                        break p.min(self.presence_opacity_now(a as usize, p)) < 0.5;
+        let has_delay = total_delay > 0.0 || base_fx_delay > 0.0;
+        let mut ins = spec.transition.insertion.kit_rules(false);
+        let plain = !has_delay
+            && ins.is_opacity_only()
+            && ins.opacity == 0.0
+            && ins.opacity_window == (0.0, 1.0);
+        let reduced = self.store.reduced_motion();
+        let mut rides_parent = false;
+        let mut ancestor_fading = false;
+        let mut a = parent;
+        while a != NONE {
+            match self.nodes[a as usize].presence {
+                Presence::Present { .. } => a = self.nodes[a as usize].parent,
+                Presence::Entering { at0, at1 } => {
+                    let p = self.presence_now(a as usize);
+                    let p_fx = self.presence_opacity_now(a as usize, p);
+                    let early = p.min(p_fx) < 0.5;
+                    if plain {
+                        rides_parent = early;
+                        break;
                     }
-                    Presence::Exiting { .. } => break true,
+                    if early
+                        && p_fx < 0.5
+                        && at0[0] < 1.0
+                        && at0[0] <= ins.opacity
+                        && sample_fx_split(&at0, &at1, p, p_fx, reduced)[0] < 0.5
+                    {
+                        ancestor_fading = true;
+                    }
+                    a = self.nodes[a as usize].parent;
+                }
+                Presence::Exiting { .. } => {
+                    rides_parent = true;
+                    break;
                 }
             }
-        };
-        let ins = spec.transition.insertion.kit_rules(false);
+        }
+        if !plain
+            && !rides_parent
+            && ancestor_fading
+            && !has_delay
+            && base_fx_enter.is_none()
+            && ins.opacity < 1.0
+            && ins.opacity_window == (0.0, 1.0)
+        {
+            ins.opacity = 1.0;
+            if reduced {
+                rides_parent = true;
+            }
+        }
         // An entrance that changes nothing on screen (an identity insertion) has nothing to play.
         let animate = mount == Mount::Animated && !rides_parent && !ins.shows_nothing();
         let mut entrance = Anim { delay: total_delay, ..base_enter };
