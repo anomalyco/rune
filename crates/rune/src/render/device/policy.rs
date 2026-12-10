@@ -295,6 +295,80 @@ pub(crate) fn reopen_prewarm() {
     prewarm::reopen();
 }
 
+/// Process-wide cache of native `wgpu::Instance`s keyed by `(backends, display_gen)` and whether
+/// the instance is a Linux direct-driver Vulkan instance.
+#[cfg(not(target_arch = "wasm32"))]
+static MADE_INSTANCES: std::sync::Mutex<Vec<((wgpu::Backends, u64), bool, wgpu::Instance)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Active Linux `winit` display handle (Wayland or X11) registered for the lifetime of an
+/// `EventLoop::run_app` call so `wgpu`'s GLES/EGL backend binds to the windowing display rather
+/// than falling back to `EGL_MESA_platform_surfaceless`.
+#[cfg(target_os = "linux")]
+static LINUX_DISPLAY: std::sync::Mutex<(u64, Option<winit::event_loop::OwnedDisplayHandle>)> =
+    std::sync::Mutex::new((0, None));
+
+/// Registers or clears the active Linux windowing display handle for GLES/EGL instance creation,
+/// evicting any display-bound cached `wgpu::Instance`s so handles are never retained past exit.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_linux_display_handle(handle: Option<winit::event_loop::OwnedDisplayHandle>) {
+    {
+        let mut slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let next = slot.0.wrapping_add(1);
+        slot.0 = if next == 0 { 1 } else { next };
+        slot.1 = handle;
+    }
+    let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
+    made.retain(|((_, display_gen), _, _)| *display_gen == 0);
+}
+
+#[cfg(target_os = "linux")]
+fn linux_display_handle() -> Option<winit::event_loop::OwnedDisplayHandle> {
+    LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+}
+
+/// Builds the base `wgpu::InstanceDescriptor`, attaching the active Linux display handle when
+/// `backends` includes `Backends::GL` so Wayland and X11 EGL surfaces configure cleanly.
+pub(super) fn base_instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
+    #[cfg(target_os = "linux")]
+    if backends.contains(wgpu::Backends::GL)
+        && let Some(display) = linux_display_handle()
+    {
+        return wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = backends;
+    wgpu::InstanceDescriptor::new_without_display_handle()
+}
+
+/// Looks up or creates a cached native `wgpu::Instance`, scoping Linux GL-capable instances to
+/// the active display handle generation so windowed apps bind to Wayland/X11 EGL while headless
+/// work uses surfaceless EGL.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn cached_wgpu_instance(
+    backends: wgpu::Backends,
+    unlimited_vulkan: bool,
+    create: impl FnOnce() -> (wgpu::Instance, bool),
+) -> wgpu::Instance {
+    #[cfg(target_os = "linux")]
+    let display_gen = if backends.contains(wgpu::Backends::GL) {
+        let slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.1.is_some() { slot.0 } else { 0 }
+    } else {
+        0
+    };
+    #[cfg(not(target_os = "linux"))]
+    let display_gen = 0u64;
+    let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
+    crate::gpu::health::cached_instance(
+        &mut made,
+        (backends, display_gen),
+        unlimited_vulkan,
+        crate::gpu::health::instance_is_current,
+        create,
+    )
+}
+
 impl super::Gpu {
     /// Why this adapter requires whole-frame rendering and presentation (skipping partial-damage
     /// redraws and DX12 `Present1` `pDirtyRects`), or `None` when partial presentation is safe.

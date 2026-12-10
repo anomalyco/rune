@@ -417,3 +417,60 @@ fn on_software_no_software_adapter_and_replace_failed_transitions() {
     assert_eq!(step_loss(&mut missing, LossEvent::NoSoftwareAdapter), Effects::none());
     assert_eq!(missing, LossState::GivenUp);
 }
+
+#[test]
+fn is_software_adapter_classifies_cpu_and_mesa_software_gl_while_keeping_hardware_gl() {
+    use super::{is_software_adapter, is_software_adapter_fields};
+    use wgpu::Backend::{Dx12, Gl, Vulkan};
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+
+    assert!(is_software_adapter_fields(Vulkan, Cpu, "llvmpipe (LLVM 19.1.0, 256 bits)"));
+    assert!(is_software_adapter_fields(Gl, Cpu, "llvmpipe (LLVM 19.1.0, 256 bits)"));
+    assert!(is_software_adapter_fields(Dx12, Cpu, "Microsoft Basic Render Driver"));
+    for sw_gl in ["softpipe", "Gallium 0.4 on swrast", "Mesa Offscreen", "SwiftShader", "llvmpipe"] {
+        assert!(is_software_adapter_fields(Gl, Other, sw_gl), "software GL must classify as software: {sw_gl}");
+    }
+    for (backend, kind, name) in [
+        (Vulkan, DiscreteGpu, "AMD Radeon RX 7900"),
+        (Vulkan, VirtualGpu, "Virtio-GPU Venus"),
+        (Gl, Other, "NVIDIA GeForce GT 520"),
+        (Gl, Other, "SVGA3D; build: RELEASE; LLVM;"),
+        (Gl, Other, "virgl"),
+        (Gl, IntegratedGpu, "Mesa Intel(R) HD Graphics 4000"),
+    ] {
+        let info = wgpu::AdapterInfo { name: name.into(), ..wgpu::AdapterInfo::new(kind, backend) };
+        assert!(!is_software_adapter(&info), "hardware adapter must not classify as software: {name}");
+    }
+}
+
+#[test]
+fn order_fallbacks_ranks_hardware_vulkan_then_hardware_gl_then_software_vulkan_then_software_gl() {
+    use wgpu::Backend::{Gl, Vulkan};
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other};
+
+    let tried = candidate(0, "Broken Vulkan", Vulkan, DiscreteGpu, 0x10de, 0x1234, "", true, true);
+    let sw_gl_softpipe = candidate(1, "softpipe", Gl, Other, 0x10005, 0, "", true, true);
+    let sw_gl_llvmpipe = candidate(2, "llvmpipe", Gl, Cpu, 0x10005, 0, "", true, true);
+    let sw_vk_lavapipe = candidate(3, "llvmpipe", Vulkan, Cpu, 0x10005, 0, "", true, true);
+    let hw_gl_fermi = candidate(4, "NVIDIA GeForce GT 520", Gl, Other, 0x10de, 0x1040, "", true, true);
+    let hw_gl_igpu = candidate(5, "Mesa Intel HD 4000", Gl, IntegratedGpu, 0x8086, 0x0166, "", true, true);
+    let hw_vk_dgpu = candidate(6, "AMD Radeon RX 6700", Vulkan, DiscreteGpu, 0x1002, 0x73df, "", true, true);
+    let all = [
+        tried.clone(),
+        sw_gl_softpipe,
+        sw_gl_llvmpipe,
+        sw_vk_lavapipe,
+        hw_gl_fermi,
+        hw_gl_igpu,
+        hw_vk_dgpu,
+    ];
+
+    // Strict tier order:
+    // 1. Hardware Vulkan (6, even though DiscreteGpu and enumerated last)
+    // 2. Hardware GL (5 IntegratedGpu before 4 Other)
+    // 3. Software Vulkan (3 lavapipe)
+    // 4. Software GL (1 softpipe / 2 llvmpipe, both ranked after Vulkan software)
+    let ordered = order_fallbacks(std::slice::from_ref(&tried), &all, &[], None, false);
+    assert_eq!(ordered[..4], [6, 5, 4, 3]);
+    assert!(ordered[4..].contains(&1) && ordered[4..].contains(&2));
+}

@@ -9,6 +9,8 @@ pub use policy::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use policy::{cancel_prewarm, reopen_prewarm, shutdown_prewarm};
+#[cfg(target_os = "linux")]
+pub(crate) use policy::set_linux_display_handle;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(in crate::render) use policy::apply_pipeline_cache;
 pub(crate) use policy::{choose_gpu_backend, discard_prewarm};
@@ -185,7 +187,7 @@ impl Gpu {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut widened = false;
         let enumerate = |inst: &wgpu::Instance, tried: &[Candidate]| {
-            let list = pollster::block_on(inst.enumerate_adapters(Self::default_backends()));
+            let list = pollster::block_on(inst.enumerate_adapters(Self::active_backends()));
             let cands: Vec<_> = list.iter().enumerate().map(|(i, o)| Self::candidate_info(i, o, surface)).collect();
             let ordered = fallback::order_fallbacks(tried, &cands, &crate::gpu::pick::display_devices(), compositor.as_deref(), translucent);
             (list, cands, ordered)
@@ -226,7 +228,7 @@ impl Gpu {
                             eprintln!("rune: {msg}");
                             pending.push((rune_core::diagnostic::DiagnosticCode::GpuDirectVulkanFallback, msg));
                             // Already holding `GPU_INIT`; build/fetch the unlimited instance directly.
-                            instance = Self::wgpu_instance_on(Self::default_backends(), true);
+                            instance = Self::wgpu_instance_on(Self::active_backends(), true);
                             let ordered;
                             (adapters, candidates, ordered) = enumerate(&instance, &tried);
                             state = State::need_fallbacks(error);
@@ -557,28 +559,31 @@ impl Gpu {
         if crate::gpu::health::instance_is_current(&instance) { instance } else { Self::instance_for(wanted) }
     }
 
-    /// The wgpu backends Rune creates instances for and enumerates adapters on: DX12 alone on
-    /// Windows, and all wgpu backends elsewhere.
+    /// The default wgpu backends for this target: DX12 alone on Windows, all backends elsewhere.
+    #[cfg_attr(all(target_arch = "wasm32", not(test)), allow(dead_code))]
     pub(crate) const fn default_backends() -> wgpu::Backends {
         crate::gpu::backend::default_wgpu_backends()
     }
 
-    /// wgpu's own backends, whatever `RUNE_GPU_BACKEND` says: DX12 alone on Windows. It's the
-    /// backend that composites transparent surfaces, and a Vulkan instance loads every GPU's Vulkan
-    /// driver, where a broken one (Intel's, on a hybrid laptop) crashed the process before its first
-    /// window (Hex #662). A machine without a hardware D3D12 adapter gets WARP, D3D12's software
-    /// adapter, from the same instance.
+    /// Active wgpu backends honoring `RUNE_GPU_BACKEND=gl` / `gles` on Linux and Android.
+    pub(crate) fn active_backends() -> wgpu::Backends {
+        crate::gpu::backend::active_wgpu_backends()
+    }
+
+    /// wgpu's own backends: DX12 alone on Windows (direct composition transparency, avoiding
+    /// broken vendor Vulkan ICDs, Hex #662; WARP covers hardware-less hosts), and active backends
+    /// elsewhere (Vulkan + GL/GLES fallback on Linux, or GL alone under `RUNE_GPU_BACKEND=gl`).
     pub(crate) fn wgpu_instance() -> wgpu::Instance {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(target_os = "windows")]
         let instance = {
-            let instance = Self::wgpu_instance_on(Self::default_backends(), false);
+            let instance = Self::wgpu_instance_on(Self::active_backends(), false);
             crate::marks::mark("gpu.instance");
             instance
         };
         #[cfg(not(target_os = "windows"))]
         let instance = Self::wgpu_instance_on(
-            Self::default_backends(),
+            Self::active_backends(),
             Self::direct_vulkan_bypassed() || crate::gpu::power::preferred().is_some(),
         );
         instance
@@ -592,15 +597,13 @@ impl Gpu {
         Self::wgpu_instance_on(backends, false)
     }
 
-    /// An unlimited wgpu instance with every installed Vulkan driver loaded (used when a Linux
-    /// direct-driver instance cannot serve a device or surface and the fallback chain needs to
-    /// walk remaining drivers). Identical to `wgpu_instance` on non-Linux platforms.
+    /// An unlimited wgpu instance with every installed Vulkan driver and GL fallback loaded.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn wgpu_instance_unlimited() -> wgpu::Instance {
         #[cfg(target_os = "linux")]
         {
             let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-            Self::wgpu_instance_on(Self::default_backends(), true)
+            Self::wgpu_instance_on(Self::active_backends(), true)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -608,16 +611,11 @@ impl Gpu {
         }
     }
 
-    /// One instance per (backends, direct-vs-unlimited scope) for the whole process: a new one per
-    /// device was a new DXGI factory and adapter list each time a window or overlay made a device
-    /// (hex#1268), while `unlimited_vulkan` keeps a Linux direct-driver instance separate from the
-    /// all-drivers fallback instance.
+    /// One instance per (backends, display-handle, direct-vs-unlimited scope) for the process.
     fn wgpu_instance_on(backends: wgpu::Backends, unlimited_vulkan: bool) -> wgpu::Instance {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            static MADE: std::sync::Mutex<Vec<(wgpu::Backends, bool, wgpu::Instance)>> = std::sync::Mutex::new(Vec::new());
-            let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-            crate::gpu::health::cached_instance(&mut made, backends, unlimited_vulkan, crate::gpu::health::instance_is_current, || Self::new_wgpu_instance(backends, unlimited_vulkan))
+            policy::cached_wgpu_instance(backends, unlimited_vulkan, || Self::new_wgpu_instance(backends, unlimited_vulkan))
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -642,16 +640,15 @@ impl Gpu {
     fn new_wgpu_instance(backends: wgpu::Backends, unlimited_vulkan: bool) -> (wgpu::Instance, bool) {
         #[cfg(target_os = "linux")]
         {
+            let probe = if backends.contains(wgpu::Backends::VULKAN) { wgpu::Backends::VULKAN } else { backends };
             super::vulkan_icd::create_linux_instance(
                 backends,
                 unlimited_vulkan || Self::direct_vulkan_bypassed(),
-                |allow_noncompliant| Self::instance_descriptor(backends, allow_noncompliant),
+                |allow_noncompliant| Self::instance_descriptor(wgpu::Backends::VULKAN, allow_noncompliant),
                 || {
                     Self::select_wgpu_instance(
-                        |allow_noncompliant| {
-                            wgpu::Instance::new(Self::instance_descriptor(backends, allow_noncompliant))
-                        },
-                        |instance| !pollster::block_on(instance.enumerate_adapters(backends)).is_empty(),
+                        |allow_noncompliant| wgpu::Instance::new(Self::instance_descriptor(backends, allow_noncompliant)),
+                        |instance| !pollster::block_on(instance.enumerate_adapters(probe)).is_empty(),
                     )
                 },
             )
@@ -670,7 +667,7 @@ impl Gpu {
         backends: wgpu::Backends,
         allow_noncompliant: bool,
     ) -> wgpu::InstanceDescriptor {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        let mut descriptor = policy::base_instance_descriptor(backends);
         descriptor.backends = backends;
         descriptor.flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
         if allow_noncompliant {
@@ -762,7 +759,7 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn enumerate_adapters_serialized(instance: &wgpu::Instance) -> Vec<wgpu::Adapter> {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        pollster::block_on(instance.enumerate_adapters(Self::default_backends()))
+        pollster::block_on(instance.enumerate_adapters(Self::active_backends()))
     }
 }
 

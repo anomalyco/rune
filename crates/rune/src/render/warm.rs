@@ -29,6 +29,15 @@ pub(crate) const PARKED: Duration = Duration::from_secs(5 * 60);
 /// `srgb_blend` drops the sRGB suffix); a surface in another one rebuilds the pipeline.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
+/// Initial offscreen warm-up format for `backend`: GLES 3.0 guarantees `Rgba8Unorm` render
+/// attachments (matching GL surface formats), while DX12 and Vulkan use `Bgra8Unorm`.
+pub(super) const fn warm_format(backend: wgpu::Backend) -> wgpu::TextureFormat {
+    match backend {
+        wgpu::Backend::Gl => wgpu::TextureFormat::Rgba8Unorm,
+        _ => FORMAT,
+    }
+}
+
 /// Ready device and renderer waiting in a [`WarmSlot`], with optional owning
 /// [`GpuLossLatch`] for [`crate::AppHandle::warm_gpu_with`].
 pub(super) struct Warmed {
@@ -331,7 +340,8 @@ fn make_owned(features: wgpu::Features, owner: Option<Arc<GpuLossLatch>>) -> Opt
         }
         return None;
     }
-    let renderer = match Renderer::try_new_warm(&gpu.device, FORMAT) {
+    let format = warm_format(gpu.backend());
+    let renderer = match Renderer::try_new_warm(&gpu.device, format) {
         Ok(mut renderer) => {
             renderer.device_key = gpu.device_key();
             renderer
@@ -350,7 +360,7 @@ fn make_owned(features: wgpu::Features, owner: Option<Arc<GpuLossLatch>>) -> Opt
         }
         return None;
     }
-    let target = super::Offscreen::with_format(&gpu.device, 8, 8, FORMAT);
+    let target = super::Offscreen::with_format(&gpu.device, 8, 8, format);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("rune warm-up"),
@@ -450,3 +460,13 @@ pub(super) fn reopen() {
 #[cfg(test)]
 #[path = "warm_owner_tests.rs"]
 mod owner_tests;
+
+#[cfg(test)]
+mod format_tests {
+    #[test]
+    fn warm_format_uses_rgba8_for_gl_and_bgra8_for_other_backends() {
+        assert_eq!(super::warm_format(wgpu::Backend::Gl), wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(super::warm_format(wgpu::Backend::Vulkan), wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(super::warm_format(wgpu::Backend::Dx12), wgpu::TextureFormat::Bgra8Unorm);
+    }
+}
