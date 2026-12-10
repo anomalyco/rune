@@ -123,6 +123,8 @@ impl PanicReport {
 }
 
 /// Extracts a readable message from a caught panic payload.
+#[cold]
+#[inline(never)]
 pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_owned()
