@@ -1,0 +1,286 @@
+//! Submission: values on the shared event, the held frame buffer, staged writes, retirement of
+//! what command buffers used, and the callbacks that wait on it.
+
+mod encoders;
+mod pace;
+mod retire;
+
+use std::any::Any;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus};
+use objc2_quartz_core::CAMetalDrawable;
+use parking_lot::MutexGuard;
+use wgpu::custom::*;
+
+use self::pace::PaceWaiter;
+use super::{Obj, Shared};
+
+pub(super) use self::pace::{FrameEntry, IN_FLIGHT, PaceWake};
+
+/// Emptied keep lists kept for the next encoders, so a steady frame allocates none.
+const SPARE_KEEPS: usize = 8;
+
+/// What a command buffer uses, kept alive until it completes, plus in-flight shared texture
+/// usage guards decremented when the buffer retires or is dropped.
+#[derive(Debug, Default)]
+pub(super) struct Keep {
+    objects: Vec<Arc<dyn Any + Send + Sync>>,
+    texture_uses: Vec<Arc<AtomicUsize>>,
+}
+
+impl Keep {
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Keep {
+            objects: Vec::with_capacity(capacity),
+            texture_uses: Vec::new(),
+        }
+    }
+
+    pub(super) fn push(&mut self, item: Arc<dyn Any + Send + Sync>) {
+        self.objects.push(item);
+    }
+
+    pub(super) fn extend(&mut self, items: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>) {
+        self.objects.extend(items);
+    }
+
+    pub(super) fn use_texture(&mut self, uses: &Arc<AtomicUsize>) {
+        uses.fetch_add(1, Ordering::AcqRel);
+        self.texture_uses.push(uses.clone());
+    }
+
+    pub(super) fn texture_use_count(&self, uses: &Arc<AtomicUsize>) -> usize {
+        self.texture_uses
+            .iter()
+            .filter(|u| Arc::ptr_eq(u, uses))
+            .count()
+    }
+
+    pub(super) fn uses_texture(&self, uses: &Arc<AtomicUsize>) -> bool {
+        self.texture_uses.iter().any(|u| Arc::ptr_eq(u, uses))
+    }
+
+    pub(super) fn append(&mut self, other: &mut Self) {
+        self.objects.append(&mut other.objects);
+        self.texture_uses.append(&mut other.texture_uses);
+    }
+
+    pub(super) fn clear(&mut self) {
+        for uses in self.texture_uses.drain(..) {
+            uses.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.objects.clear();
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.objects.capacity() + self.texture_uses.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_ptr(&self) -> *const Arc<dyn Any + Send + Sync> {
+        self.objects.as_ptr()
+    }
+}
+
+impl Drop for Keep {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+pub(super) enum Callback {
+    Map(BufferMapCallback),
+    Done(BoxSubmittedWorkDoneCallback),
+    BlasCompact(Arc<super::ray_query::BlasRaw>, u64, BlasCompactCallback),
+    /// The device's loss, heard before the callbacks of what failed.
+    Lost(BoxDeviceLostCallback, wgpu::DeviceLostReason, String),
+}
+
+/// A committed command buffer and the resources it references without retaining.
+pub(super) struct Pending {
+    pub(super) value: u64,
+    pub(super) cb: Obj<dyn MTLCommandBuffer>,
+    pub(super) keep: Keep,
+    pub(super) drawable: Option<Obj<dyn CAMetalDrawable>>,
+    pub(super) has_external_wait: bool,
+}
+
+/// A frame's command buffer waiting for `present` so `presentDrawable` lands on the same buffer.
+pub(super) struct Held {
+    pub(super) cb: Obj<dyn MTLCommandBuffer>,
+    pub(super) value: u64,
+    pub(super) keep: Keep,
+    pub(super) has_external_wait: bool,
+}
+
+/// Lazy render-pass clears queued since the last submit, committed before `uploads` and any
+/// submitted command buffers, with no blit encoder.
+struct Clears {
+    cb: Obj<dyn MTLCommandBuffer>,
+    keep: Keep,
+}
+
+/// Writes staged since the last submit, committed ahead of it.
+struct Uploads {
+    blit: Obj<dyn MTLBlitCommandEncoder>,
+    cb: Obj<dyn MTLCommandBuffer>,
+    keep: Keep,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    /// The value the last submitted command buffer signals when it completes.
+    pub(super) last: u64,
+    /// The highest value whose command buffer has reached `Completed` or `Error` and been retired.
+    retired: u64,
+    /// A frame's command buffer waiting for its drawable's present. While one is held it is the
+    /// last assigned value, and every other commit commits it first.
+    pub(super) held: Option<Held>,
+    clears: Option<Clears>,
+    uploads: Option<Uploads>,
+    retire: VecDeque<Pending>,
+    pub(super) callbacks: VecDeque<(u64, Callback)>,
+    /// Callbacks popped from `callbacks` and currently executing outside the state lock.
+    running: usize,
+    pub(super) frames: VecDeque<FrameEntry>,
+    pub(super) spare: Vec<Keep>,
+    pace_waiter: Option<Arc<PaceWaiter>>,
+}
+
+impl State {
+    /// Whether no submitted or held GPU work remains and no callbacks are queued or running.
+    fn queue_empty(&self) -> bool {
+        self.retire.is_empty()
+            && self.held.is_none()
+            && self.callbacks.is_empty()
+            && self.running == 0
+    }
+
+    /// Reuses a pooled keep list or allocates one with `default_capacity`.
+    fn take_keep(&mut self, default_capacity: usize) -> Keep {
+        self.spare
+            .pop()
+            .unwrap_or_else(|| Keep::with_capacity(default_capacity))
+    }
+
+    /// Drops front presented-frame entries whose command buffers have already been retired (and
+    /// thus whose `CAMetalDrawable`s are already back in the layer pool).
+    fn prune_retired_frames(&mut self, signaled: u64) {
+        let retired = self.retired;
+        let oldest_pending = self.retire.front().map(|p| p.value);
+        while self
+            .frames
+            .front()
+            .is_some_and(|f| value_retired(f.value, retired, signaled, oldest_pending))
+        {
+            self.frames.pop_front();
+        }
+    }
+
+    /// Counts unretired frames for `surface_id` (or across all surfaces when `None`) and returns
+    /// the oldest matching submission value.
+    fn in_flight_frames(&self, surface_id: Option<u64>) -> (usize, Option<u64>) {
+        let mut count = 0usize;
+        let mut oldest = None;
+        for f in &self.frames {
+            if surface_id.is_none_or(|id| f.surface_id == id) {
+                count += 1;
+                if oldest.is_none() {
+                    oldest = Some(f.value);
+                }
+            }
+        }
+        (count, oldest)
+    }
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("State")
+            .field("last", &self.last)
+            .field("held", &self.held.is_some())
+            .field("running", &self.running)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether submission `value` is already retired (or signaled with no unretired buffer at or
+/// before it).
+fn value_retired(value: u64, retired: u64, signaled: u64, oldest_pending: Option<u64>) -> bool {
+    value <= retired || (value <= signaled && oldest_pending.is_none_or(|p| value < p))
+}
+
+/// `cb`'s error, when it ended with one: the device is lost, whatever the error, as in Dawn and
+/// WebGPU ("lose the device"). Work that failed, a buffer the GPU discarded while recovering from a
+/// hang included, didn't run, and a GPU that timed out on a queue ignores what it commits after.
+fn failed(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<String> {
+    if cb.status() != MTLCommandBufferStatus::Error {
+        return None;
+    }
+    Some(cb.error().map_or_else(
+        || "a Metal command buffer failed".to_owned(),
+        |e| e.localizedDescription().to_string(),
+    ))
+}
+
+fn completed(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {
+    matches!(
+        cb.status(),
+        MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+    )
+}
+
+impl Shared {
+    pub(super) fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock()
+    }
+
+    /// An empty keep list, reusing one a retired command buffer emptied.
+    pub(super) fn keep_list(&self) -> Keep {
+        self.lock().take_keep(32)
+    }
+
+    /// Empties `keep`, releasing what it held, and saves it for a later encoder.
+    pub(super) fn recycle(&self, mut keep: Keep) {
+        keep.clear();
+        if keep.capacity() == 0 {
+            return;
+        }
+        let mut st = self.lock();
+        if st.spare.len() < SPARE_KEEPS {
+            st.spare.push(keep);
+        }
+    }
+
+    /// Records an unknown device loss while holding `st`, releases the lock, and dispatches
+    /// loss/pending callbacks when this call transitioned the device into lost state.
+    fn fail_locked(&self, mut st: MutexGuard<'_, State>, message: &str) {
+        let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, message.to_owned());
+        drop(st);
+        if lost {
+            self.dispatch();
+        }
+    }
+}
+
+impl Drop for Shared {
+    /// Runs what was recorded and waits for Metal to complete every command buffer before
+    /// releasing their resources and the device's own buffers, since command buffers don't
+    /// retain what they use.
+    fn drop(&mut self) {
+        let waiter = {
+            let mut st = self.lock();
+            self.flush_pre_submit(&mut st);
+            st.pace_waiter.take()
+        };
+        if let Some(waiter) = waiter {
+            waiter.close();
+        }
+        self.wait_cbs_through(u64::MAX);
+        self.retire_inner(true, true);
+    }
+}
