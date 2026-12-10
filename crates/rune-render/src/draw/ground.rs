@@ -57,13 +57,7 @@ pub fn ground_of(
     viewport: (u32, u32),
     srgb_blend: bool,
 ) -> Option<GroundFill> {
-    if viewport.0 == 0 || viewport.1 == 0 {
-        return None;
-    }
-    let i = first?;
-    if i.params[1] != KIND_RECT {
-        return None;
-    }
+    let i = first.filter(|i| viewport.0 > 0 && viewport.1 > 0 && i.params[1] == KIND_RECT)?;
     // No border (`params[0] == 0`), no corner radii (`radii == 0`), non-negative softness `<= 0.5`
     // (keeps `base_vs` `grow = 1.0 + params.z * 2.0 >= 1.0` and `soft = max(params.z, 0.5) == 0.5`),
     // no band window / slant / per-side borders (`uv == 0`), no fade or rounded clip (`fade == 0`),
@@ -75,25 +69,18 @@ pub fn ground_of(
         && i.uv == [0.0; 4]
         && i.fade == [0; 4]
         && i.fill[3] == 1.0
-        && i.fill[0].is_finite()
-        && i.fill[1].is_finite()
-        && i.fill[2].is_finite();
+        && i.fill[..3].iter().all(|c| c.is_finite());
     if !plain {
         return None;
     }
 
     let (w, h) = (viewport.0 as f32, viewport.1 as f32);
     let [rx, ry, rw, rh] = i.rect;
-    let finite_rect = rx.is_finite()
-        && ry.is_finite()
-        && rw.is_finite()
-        && rh.is_finite()
+    let finite_rect = i.rect.iter().all(|v| v.is_finite())
         && rw > 0.0
         && rh > 0.0
-        && rx.abs() <= MAX_GROUND_COORD
-        && ry.abs() <= MAX_GROUND_COORD
-        && rw <= 2.0 * MAX_GROUND_COORD
-        && rh <= 2.0 * MAX_GROUND_COORD;
+        && rx.abs().max(ry.abs()) <= MAX_GROUND_COORD
+        && rw.max(rh) <= 2.0 * MAX_GROUND_COORD;
     if !finite_rect || !(rx <= 0.0 && ry <= 0.0 && rx + rw >= w && ry + rh >= h) {
         return None;
     }
@@ -107,26 +94,13 @@ pub fn ground_of(
         && (w - 0.5 - cx).abs() - hx <= -0.5
         && (0.5 - cy).abs() - hy <= -0.5
         && (h - 0.5 - cy).abs() - hy <= -0.5;
-    if !full_sdf {
-        return None;
-    }
 
     // Verify `clip_alpha_stops` evaluates to `1.0` at every pixel centre `[0.5, w - 0.5] x
     // [0.5, h - 0.5]` and that `i.clip` stays finite for `base_vs`.
     let [cx0, cy0, cx1, cy1] = i.clip;
-    let unclipped = cx0.is_finite()
-        && cy0.is_finite()
-        && cx1.is_finite()
-        && cy1.is_finite()
-        && cx0 <= 0.0
-        && cy0 <= 0.0
-        && cx1 >= w
-        && cy1 >= h;
-    if !unclipped {
-        return None;
-    }
-
-    Some(GroundFill {
+    let unclipped =
+        i.clip.iter().all(|v| v.is_finite()) && cx0 <= 0.0 && cy0 <= 0.0 && cx1 >= w && cy1 >= h;
+    (full_sdf && unclipped).then_some(GroundFill {
         fill: i.fill,
         viewport,
         srgb_blend,
@@ -137,14 +111,10 @@ pub fn ground_of(
 /// `+0.0` and `-0.0` stay distinct on floating-point targets such as `Rgba16Float`).
 #[inline]
 pub fn clear_matches_ground(clear: wgpu::Color, ground: [f32; 4]) -> bool {
-    clear.r.is_finite()
-        && clear.g.is_finite()
-        && clear.b.is_finite()
-        && clear.a.is_finite()
-        && clear.r.to_bits() == f64::from(ground[0]).to_bits()
-        && clear.g.to_bits() == f64::from(ground[1]).to_bits()
-        && clear.b.to_bits() == f64::from(ground[2]).to_bits()
-        && clear.a.to_bits() == f64::from(ground[3]).to_bits()
+    [clear.r, clear.g, clear.b, clear.a]
+        .into_iter()
+        .zip(ground)
+        .all(|(c, g)| c.is_finite() && c.to_bits() == f64::from(g).to_bits())
 }
 
 /// Pure decision function for skipping `instances[0]` on a render pass that opens with `load`.
