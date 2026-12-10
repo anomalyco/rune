@@ -453,9 +453,14 @@ impl Slider {
     ///
     /// Defaults to range `0.0..=1.0`, continuous drag (`step = 0.0`, 1/20th keyboard step),
     /// `knob_size = 0.0`, and enabled state.
+    #[inline]
     pub fn new(key: impl Into<String>, value: f32) -> Slider {
+        Slider::new_inner(key.into(), value)
+    }
+
+    fn new_inner(key: String, value: f32) -> Slider {
         Slider {
-            key: key.into(),
+            key,
             value,
             range: 0.0..=1.0,
             step: 0.0,

@@ -185,9 +185,14 @@ pub struct Popover {
 impl Popover {
     /// Creates a headless popover keyed `key` (closed by default, modal dismissal, `BottomStart`
     /// placement, `role="dialog"`, `aria-haspopup="dialog"`).
+    #[inline]
     pub fn new(key: impl Into<String>) -> Self {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            key: key.into(),
+            key,
             trigger: None,
             content: None,
             open: false,

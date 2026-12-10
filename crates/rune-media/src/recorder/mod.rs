@@ -230,9 +230,12 @@ impl Recorder {
     /// WAV writes `.wav`, so `to_file("note")` writes `note.m4a`, and
     /// [`Recording::path`] is always the file written. Nothing happens until
     /// [`start`](Self::start); each start overwrites the file.
+    #[inline]
     pub fn to_file(path: impl Into<PathBuf>) -> Self {
+        Self::to_file_inner(path.into())
+    }
+    fn to_file_inner(path: PathBuf) -> Self {
         HEADLESS_HOOKS.get_or_init(|| (follow_headless, reset_headless));
-        let path = path.into();
         let wav = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"));
         let format = if wav { RecordFormat::Wav } else { RecordFormat::Aac };
         let opts = Options { format, sample_rate: 44_100, channels: 1, device_id: None, fake: None };

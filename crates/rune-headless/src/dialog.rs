@@ -95,9 +95,14 @@ pub struct Dialog {
 impl Dialog {
     /// Creates a headless dialog keyed `key` (closed by default, modal, outside-click enabled,
     /// `role="dialog"`).
+    #[inline]
     pub fn new(key: impl Into<String>) -> Self {
+        Self::new_inner(key.into())
+    }
+
+    fn new_inner(key: String) -> Self {
         Self {
-            key: key.into(),
+            key,
             open: false,
             modal: true,
             click_outside: true,
@@ -118,8 +123,15 @@ impl Dialog {
     /// Creates a headless alert dialog keyed `key` (`role="alertdialog"`, modal,
     /// `click_outside = false` per WAI-ARIA APG so urgent confirmations are not dismissed by an
     /// accidental outside click).
+    #[inline]
     pub fn alert(key: impl Into<String>) -> Self {
-        Self::new(key).role("alertdialog").click_outside(false)
+        Self::alert_inner(key.into())
+    }
+
+    fn alert_inner(key: String) -> Self {
+        Self::new_inner(key)
+            .role("alertdialog")
+            .click_outside(false)
     }
 
     /// Convenience alias for [`dialog_focus_shield`].
