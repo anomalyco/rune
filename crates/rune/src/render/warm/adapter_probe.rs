@@ -493,4 +493,105 @@ mod tests {
         assert_eq!(cancelled_builds.load(Ordering::SeqCst), 0);
         assert_eq!(cancelled_prep.load(Ordering::SeqCst), 0);
     }
+
+    #[test]
+    fn warm_gpu_with_bails_when_discarded_while_waiting_on_hardware_only_build() {
+        let linger = Duration::from_secs(30);
+        let slot = Arc::new(WarmSlot::<u32, _>::new(Arc::new(FakeClock::new(crate::time::now()))));
+
+        // Exercise discard() racing with warm_gpu_with (`start_warm_checked`) while waiting on an
+        // in-flight hardware_only build across scheduling interleavings, including the case where
+        // the old build completes and resets state to NotStarted before the waiter reacquires the
+        // lock. The discarded work must never re-launch.
+        for round in 0..16usize {
+            let gate = Gate::new();
+            let sig_hw = Signal::new();
+            let (g_hw, s_hw) = (Arc::clone(&gate), Arc::clone(&sig_hw));
+            let return_ready = round % 2 == 1;
+            WarmSlot::warm_then_checked(
+                Arc::clone(&slot),
+                linger,
+                true,
+                move || {
+                    g_hw.enter_and_wait();
+                    if return_ready {
+                        BuildOutcome::Ready(7)
+                    } else {
+                        BuildOutcome::NoHardwareAdapter
+                    }
+                },
+                Some,
+                move |outcome| s_hw.fire(outcome),
+            )
+            .expect("spawn hardware_only build");
+            gate.wait_entered();
+
+            let builds = Arc::new(AtomicUsize::new(0));
+            let preps = Arc::new(AtomicUsize::new(0));
+            let (b_bg, p_bg) = (Arc::clone(&builds), Arc::clone(&preps));
+            WarmSlot::start_warm_checked(
+                Arc::clone(&slot),
+                linger,
+                move || {
+                    b_bg.fetch_add(1, Ordering::SeqCst);
+                    Some(99u32)
+                },
+                Some(Box::new(move |_: &u32| {
+                    p_bg.fetch_add(1, Ordering::SeqCst);
+                    true
+                })),
+            );
+            if round % 4 >= 2 {
+                std::thread::yield_now();
+            }
+
+            slot.discard();
+            gate.release();
+
+            assert_eq!(
+                sig_hw.wait(),
+                WarmOutcome::Failed,
+                "round {round}: discarded hardware_only build must finish as Failed"
+            );
+            assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
+            assert_eq!(
+                slot.state(),
+                State::NotStarted { draining: 0 },
+                "round {round}: slot must return cleanly to NotStarted after discard"
+            );
+            assert_eq!(
+                builds.load(Ordering::SeqCst),
+                0,
+                "round {round}: discarded warm_gpu_with must never re-launch make"
+            );
+            assert_eq!(
+                preps.load(Ordering::SeqCst),
+                0,
+                "round {round}: discarded warm_gpu_with must never run prepare"
+            );
+            assert_eq!(
+                slot.take(),
+                None,
+                "round {round}: discarded work must not park a payload"
+            );
+        }
+
+        // Subsequent warm_gpu_with after the discard drains still succeeds cleanly.
+        let post_sig = Signal::new();
+        let ps = Arc::clone(&post_sig);
+        WarmSlot::start_warm_checked(
+            Arc::clone(&slot),
+            linger,
+            || Some(55u32),
+            Some(Box::new(move |val: &u32| {
+                if *val == 55 {
+                    ps.fire(WarmOutcome::Ready);
+                }
+                true
+            })),
+        );
+        assert_eq!(post_sig.wait(), WarmOutcome::Ready);
+        assert_eq!(slot.take(), Some(55));
+        assert_eq!(slot.shutdown(Duration::from_secs(10)), ShutdownOutcome::Drained);
+    }
 }

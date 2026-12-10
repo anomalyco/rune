@@ -8,6 +8,7 @@ struct Inner<T> {
     payload: Option<T>,
     running_hardware_only: bool,
     build_seq: u64,
+    discard_seq: u64,
     #[cfg_attr(not(any(target_os = "linux", all(test, not(target_os = "macos")))), allow(dead_code))]
     last_build: Option<(u64, BuildFinish)>,
 }
@@ -27,6 +28,7 @@ enum StartWarm<T, F> {
     Joined(Option<u64>),
     WaitAndRetry {
         reason: WaitReason,
+        discard_seq: u64,
         make: F,
         prepare: Option<PrepareBox<T>>,
     },
@@ -94,6 +96,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
                 payload: None,
                 running_hardware_only: false,
                 build_seq: 0,
+                discard_seq: 0,
                 last_build: None,
             }),
             changed: Condvar::new(),
@@ -269,9 +272,10 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         };
         if let StartWarm::WaitAndRetry {
             reason: WaitReason::HardwareOnly,
+            discard_seq,
             make,
             prepare,
-        } = Self::try_start_warm_outcome(handle.clone(), linger, false, make, prepare)
+        } = Self::try_start_warm_outcome(handle.clone(), linger, false, None, make, prepare)
         {
             let worker_handle = handle.clone();
             Self::spawn_attached(handle, "rune-gpu-warm", move || {
@@ -282,10 +286,11 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
                         let mut inner = slot.lock();
                         while matches!(inner.state, State::Running { discarded: false, .. })
                             && inner.running_hardware_only
+                            && inner.discard_seq == discard_seq
                         {
                             inner = slot.changed.wait(inner).unwrap_or_else(|e| e.into_inner());
                         }
-                        if inner.state.is_stopped() {
+                        if inner.state.is_stopped() || inner.discard_seq != discard_seq {
                             return;
                         }
                     }
@@ -293,6 +298,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
                         worker_handle.clone(),
                         linger,
                         false,
+                        Some(discard_seq),
                         build,
                         prep,
                     ) {
@@ -302,6 +308,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
                             reason: WaitReason::HardwareOnly,
                             make,
                             prepare,
+                            ..
                         } => {
                             pending = Some((make, prepare));
                         }
@@ -322,6 +329,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         handle: H,
         linger: Duration,
         hardware_only: bool,
+        expected_discard_seq: Option<u64>,
         make: F,
         prepare: Option<PrepareBox<T>>,
     ) -> StartWarm<T, F> {
@@ -329,9 +337,13 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             let slot = handle.slot();
             let now = slot.clock.now();
             let mut inner = slot.lock();
+            if expected_discard_seq.is_some_and(|seq| inner.discard_seq != seq) {
+                return StartWarm::Joined(None);
+            }
             if matches!(inner.state, State::Running { discarded: true, .. }) {
                 return StartWarm::WaitAndRetry {
                     reason: WaitReason::Discarded,
+                    discard_seq: inner.discard_seq,
                     make,
                     prepare,
                 };
@@ -342,6 +354,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             {
                 return StartWarm::WaitAndRetry {
                     reason: WaitReason::HardwareOnly,
+                    discard_seq: inner.discard_seq,
                     make,
                     prepare,
                 };
@@ -473,6 +486,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
                         worker_handle.clone(),
                         linger,
                         hardware_only,
+                        None,
                         build,
                         None,
                     ) {
@@ -602,6 +616,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
     /// completion without waiting.
     pub(crate) fn discard(&self) {
         let mut inner = self.lock();
+        inner.discard_seq = inner.discard_seq.wrapping_add(1);
         inner.last_build = None;
         let fx = step(&mut inner.state, Event::Discard);
         let settle = self.apply_effects(&mut inner, fx, &mut None);
