@@ -210,10 +210,9 @@ pub(super) fn godrays(p: &P) -> Vec<El> {
         "Inbox", "Calendar", "Notes", "Music", "Photos", "Maps", "Files", "Terminal", "Mail", "Weather", "Clock", "Books", "Home", "Wallet",
         "Health", "Code", "Notes", "Rune",
     ];
-    let mut v = vec![
-        label(28.0, 70.0, "Good evening", 30.0, 600.0, p.txt),
-        label(28.0, 114.0, "18 apps · light from behind the grid", 14.0, 400.0, p.txt2),
-    ];
+    let mut v = Vec::with_capacity(2 + 3 * names.len());
+    v.push(label(28.0, 70.0, "Good evening", 30.0, 600.0, p.txt));
+    v.push(label(28.0, 114.0, "18 apps · light from behind the grid", 14.0, 400.0, p.txt2));
     for (i, &name) in names.iter().enumerate() {
         let (rw, c) = (i / 6, i % 6);
         let (x, y) = (28.0 + c as f32 * 124.0, 190.0 + rw as f32 * 124.0);

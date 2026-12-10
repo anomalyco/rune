@@ -184,7 +184,7 @@ pub(crate) fn draw(x: &XyChart, paint: &DiagramStyle) -> Option<Scene> {
     }
     let value_title = measure(&x.y_title, note);
     let band_title = measure(&x.x_title, note);
-    let values: Vec<(f32, Measured)> = ticks.iter().map(|&t| (t, measure(&number(f64::from(t)), note))).collect();
+    let mut values: Vec<(f32, Measured)> = ticks.into_iter().map(|t| (t, measure(&number(f64::from(t)), note))).collect();
     let v01 = |v: f32| ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
     let base = v01(0.0);
 
@@ -218,8 +218,10 @@ pub(crate) fn draw(x: &XyChart, paint: &DiagramStyle) -> Option<Scene> {
 
     // The value axis: grid lines and tick labels.
     if x.horizontal {
-        let ticks: Vec<(f32, Measured)> = values.iter().map(|(t, m)| (point(0.0, v01(*t))[0], m.clone())).collect();
-        axis_x(&mut c, &ticks, [x0, x1], [y0, y1], note, paint);
+        for (t, _) in &mut values {
+            *t = point(0.0, v01(*t))[0];
+        }
+        axis_x(&mut c, &values, [x0, x1], [y0, y1], note, paint);
         if !value_title.text.is_empty() {
             let h = values.iter().map(|v| v.1.size[1]).fold(0.0, f32::max);
             c.label(&value_title, [(x0 + x1) / 2.0, y1 + h + 14.0 + value_title.size[1] / 2.0], note, paint.muted, Align::Center);

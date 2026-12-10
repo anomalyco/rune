@@ -310,7 +310,7 @@ impl Parser {
             return;
         }
         let pairs = from[1..].iter().map(|&f| (f, to[0])).chain(to[1..].iter().map(|&t| (from[0], t)));
-        for (from, to) in pairs.collect::<Vec<_>>() {
+        for (from, to) in pairs {
             if self.budget().is_none() {
                 return;
             }

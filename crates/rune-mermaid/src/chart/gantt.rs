@@ -282,14 +282,12 @@ pub(crate) fn draw(g: &Gantt, paint: &DiagramStyle) -> Option<Scene> {
     let w = room(paint);
     // One pass splits vertical markers from bar rows, keeping each side in source order.
     let (marks, rows): (Vec<&Task>, Vec<&Task>) = g.tasks.iter().partition(|t| t.tags.vert);
-    let used: Vec<usize> = {
-        let mut v: Vec<usize> = rows.iter().filter_map(|t| t.section).collect();
-        v.dedup();
-        v
-    };
     let side = (w * 0.28).floor();
     let titles: Vec<Measured> = g.sections.iter().map(|s| measure_wrap(s, bold, side - 16.0)).collect();
-    let left = used.iter().map(|&s| titles[s].size[0] + 16.0).fold(0.0, f32::max).min(side);
+    let left = rows.iter().filter_map(|t| t.section)
+        .map(|s| titles[s].size[0] + 16.0)
+        .fold(0.0, f32::max)
+        .min(side);
     let (x0, x1) = (left + 4.0, w - 4.0);
     let lo = g.tasks.iter().map(|t| t.start).fold(f64::MAX, f64::min);
     let mut hi = g.tasks.iter().map(|t| t.end).fold(f64::MIN, f64::max);

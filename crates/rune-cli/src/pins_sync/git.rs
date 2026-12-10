@@ -225,16 +225,18 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, CliError> {
         .output()
         .map_err(|err| CliError::new(format!("failed to run git: {err}")))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let lines: Vec<&str> = stderr.lines().collect();
-        let tail = &lines[lines.len().saturating_sub(3)..];
-        return Err(CliError::new(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            tail.join("\n")
-        )));
+        return Err(git_failure(args, &output.stderr));
     }
     Ok(utf8_or_lossy(output.stdout))
+}
+
+#[cold]
+#[inline(never)]
+fn git_failure(args: &[&str], stderr: &[u8]) -> CliError {
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut tail: Vec<_> = stderr.lines().rev().take(3).collect();
+    tail.reverse();
+    CliError::new(format!("git {} failed: {}", args.join(" "), tail.join("\n")))
 }
 
 /// Takes `bytes` as a `String` without a copy when they are valid UTF-8 (git's usual output),

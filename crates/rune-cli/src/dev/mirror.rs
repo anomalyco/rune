@@ -124,9 +124,7 @@ pub fn discover_layout(manifest_path: &Path) -> Result<ProjectLayout, CliError> 
         }
     }
 
-    // One exact-size allocation for both halves instead of a clone that regrows on `extend`.
-    let all_paths = [packages.as_slice(), roots.as_slice()].concat();
-    let base = common_ancestor(&all_paths).ok_or_else(|| {
+    let base = common_ancestor(packages.iter().chain(&roots)).ok_or_else(|| {
         CliError::new(
             "could not compute a common ancestor directory for the app and its local path dependencies (they may live on different Windows drives)",
         )
@@ -413,9 +411,9 @@ fn compute_workspace_overrides(
 }
 
 fn find_staged_workspace_key(crate_key: &str, snapshot: &Snapshot) -> Option<String> {
-    let mut cur = crate_key.to_string();
+    let mut cur = crate_key;
     loop {
-        let key = format!("{cur}/Cargo.toml");
+        let key = [cur, "/Cargo.toml"].concat();
         if let Some(bytes) = snapshot.get(&key)
             && let Ok(text) = std::str::from_utf8(bytes)
             && let Ok(doc) = text.parse::<DocumentMut>()
@@ -423,14 +421,7 @@ fn find_staged_workspace_key(crate_key: &str, snapshot: &Snapshot) -> Option<Str
         {
             return Some(key);
         }
-        if cur == "external" || !cur.contains('/') {
-            return None;
-        }
-        if let Some((parent, _)) = cur.rsplit_once('/') {
-            cur = parent.to_string();
-        } else {
-            return None;
-        }
+        cur = cur.rsplit_once('/')?.0;
     }
 }
 
@@ -463,15 +454,11 @@ fn collect_paths_from_table(
     }
 }
 
-fn common_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
-    let first = paths.first()?;
+fn common_ancestor<'a>(mut paths: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
+    let first = paths.next()?;
     let mut common: Vec<Component<'_>> = first.components().collect();
-    for path in &paths[1..] {
-        let comps: Vec<Component<'_>> = path.components().collect();
-        let mut matched = 0;
-        while matched < common.len() && matched < comps.len() && common[matched] == comps[matched] {
-            matched += 1;
-        }
+    for path in paths {
+        let matched = common.iter().copied().zip(path.components()).take_while(|(a, b)| a == b).count();
         common.truncate(matched);
         if common.is_empty() {
             return None;
