@@ -91,12 +91,7 @@ fn vec_of<T>(
     key: &str,
     parse: impl Fn(usize, &Value) -> Result<T, String>,
 ) -> Result<Vec<T>, String> {
-    let arr = req(obj, key, "array", Value::as_array)?;
-    let mut out = Vec::with_capacity(arr.len());
-    for (i, v) in arr.iter().enumerate() {
-        out.push(parse(i, v)?);
-    }
-    Ok(out)
+    arr.iter().enumerate().map(|(i, item)| parse(i, item)).collect()
 }
 
 /// Parses the object array at `key`, labelling element errors `{prefix}{key}[i]`.
