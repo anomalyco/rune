@@ -435,11 +435,7 @@ impl Props {
                     Value::Bool(true) => Clip::Soft,
                     Value::Bool(false) | Value::Nil => Clip::None,
                     Value::Num(n) if n.is_finite() && n >= 0.0 => Clip::Rounded(n as f32),
-                    Value::Num(n) => {
-                        return Err(format!(
-                            "clip radius must be a non-negative finite number, got {n}"
-                        ));
-                    }
+                    Value::Num(n) => return Err(bad_clip_radius(n)),
                     other => return expect_err("clip must be a boolean or number", other),
                 };
             }
@@ -501,7 +497,7 @@ impl Props {
                     "ltr" => rune::Direction::Ltr,
                     "rtl" => rune::Direction::Rtl,
                     "auto" => rune::Direction::Auto,
-                    s => return Err(format!("unknown dir {s}")),
+                    s => return Err(unknown_dir(s)),
                 };
                 with(e, |e| e.dir(dir));
             }
@@ -539,7 +535,7 @@ impl Props {
                 Value::Str("x") => with(e, |e| e.touch_drag_axis(true)),
                 Value::Str("y") => with(e, |e| e.touch_drag_axis(false)),
                 Value::Nil => {}
-                Value::Str(s) => return Err(format!("dragAxis must be \"x\" or \"y\", got {s:?}")),
+                Value::Str(s) => return Err(bad_drag_axis(s)),
                 other => return expect_err("dragAxis must be \"x\" or \"y\"", other),
             },
             Atom::Bounce => with_some(e, effects::bounce(v)?, |e, s| e.scale_motion(s)),
@@ -636,6 +632,24 @@ fn with_ok<T>(
     let val = val?;
     with(e, |e| f(e, val));
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn bad_clip_radius(n: f64) -> String {
+    format!("clip radius must be a non-negative finite number, got {n}")
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_dir(s: &str) -> String {
+    format!("unknown dir {s}")
+}
+
+#[cold]
+#[inline(never)]
+fn bad_drag_axis(s: &str) -> String {
+    format!("dragAxis must be \"x\" or \"y\", got {s:?}")
 }
 
 #[cold]

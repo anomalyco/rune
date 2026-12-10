@@ -253,9 +253,11 @@ fn shared_primary_family_ids(
     sans: &str,
     mono: &str,
 ) -> Vec<FamilyId> {
-    let sans_ids = slot_family_ids(collection, aliases, sans);
+    let mut shared = slot_family_ids(collection, aliases, sans);
     let mono_ids = slot_family_ids(collection, aliases, mono);
-    sans_ids.into_iter().filter(|id| mono_ids.contains(id)).collect()
+    // Filters the sans list in place instead of collecting a second `Vec`.
+    shared.retain(|id| mono_ids.contains(id));
+    shared
 }
 
 /// Whether family `id`'s default (or first) face maps any CJK codepoint (`is_cjk`) to a non-zero
