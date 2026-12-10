@@ -82,7 +82,7 @@ impl RuntimeCore {
             Action::LongPress(p, _) => ("on_long_press", 3, Some(p)),
             Action::LongPressDrag(p, _) => ("on_long_press_drag", 2, Some(p)),
             Action::EdgeDrag(p, _) => ("on_edge_drag", 2, Some(p)),
-            Action::Wheel { chain, .. } => ("on_wheel", 2, chain.as_deref().and_then(|c| c.first()).map(String::as_str)),
+            Action::Wheel(w) => ("on_wheel", 2, w.chain.as_deref().and_then(|c| c.first()).map(String::as_str)),
             Action::WheelRepost(_) => ("on_wheel", 2, None),
             Action::Gesture(chain, _) => ("gesture", 2, chain.first().map(String::as_str)),
             Action::Touch(ev) => ("on_touch", 2, ev.path()),

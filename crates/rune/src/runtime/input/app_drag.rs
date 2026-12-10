@@ -255,10 +255,10 @@ impl RuntimeCore {
         for effect in effects {
             if let AppDragEffect::Finish { id, source_path, outcome } = effect {
                 crate::app_drag::clear_global_if_owner(self.pointer.app_drag.window_id, id);
-                self.frame.queue.push(Action::AppDrag(AppDragAction::End {
+                self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
                     path: source_path,
                     outcome,
-                }));
+                })));
             }
         }
     }
@@ -314,10 +314,10 @@ impl RuntimeCore {
         self.drop_press();
         for effect in effects {
             if let AppDragEffect::NotifyStart { source_path, payload } = effect {
-                self.frame.queue.push(Action::AppDrag(AppDragAction::Start {
+                self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::Start {
                     path: source_path,
                     payload,
-                }));
+                })));
             }
         }
         self.queue_app_drag_hover_move(id, payload, at);
@@ -334,17 +334,14 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn queue_app_drag_hover_move(&mut self, id: AppDragId, payload: DragPayload, at: (f32, f32)) {
-        if let Some(Action::AppDrag(AppDragAction::HoverMove {
-            id: prev_id,
-            at: prev_at,
-            ..
-        })) = self.frame.queue.last_mut()
+        if let Some(Action::AppDrag(ev)) = self.frame.queue.last_mut()
+            && let AppDragAction::HoverMove { id: prev_id, at: prev_at, .. } = &mut **ev
             && *prev_id == id
         {
             *prev_at = at;
             return;
         }
-        self.frame.queue.push(Action::AppDrag(AppDragAction::HoverMove { id, payload, at }));
+        self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::HoverMove { id, payload, at })));
     }
 
     /// Pointer left this window: clear any hovered in-app drop target here without cancelling the
@@ -352,11 +349,16 @@ impl RuntimeCore {
     pub(super) fn app_drag_pointer_leave(&mut self) {
         self.stop_drag_edge_scroll();
         self.pointer.app_drag.preview.set_pointer_left(true);
-        self.frame.queue.retain(|a| !matches!(a, Action::AppDrag(AppDragAction::HoverMove { .. })));
+        self.frame.queue.retain(|a| {
+            !matches!(a, Action::AppDrag(ev) if matches!(**ev, AppDragAction::HoverMove { .. }))
+        });
         if self.pointer.app_drag.has_hover()
-            && !matches!(self.frame.queue.last_mut(), Some(Action::AppDrag(AppDragAction::HoverLeave)))
+            && !matches!(
+                self.frame.queue.last_mut(),
+                Some(Action::AppDrag(ev)) if matches!(**ev, AppDragAction::HoverLeave)
+            )
         {
-            self.frame.queue.push(Action::AppDrag(AppDragAction::HoverLeave));
+            self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::HoverLeave)));
         }
     }
 
@@ -377,7 +379,7 @@ impl RuntimeCore {
                 let effects = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Release);
                 for effect in effects {
                     if let AppDragEffect::ResolveLocalDrop { id, source_path, payload } = effect {
-                        self.frame.queue.push(Action::AppDrag(AppDragAction::Drop {
+                        self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::Drop {
                             id,
                             payload,
                             at: (x, y),
@@ -385,14 +387,14 @@ impl RuntimeCore {
                             screen,
                             source_window: self.pointer.app_drag.window_id,
                             source_path,
-                        }));
+                        })));
                     }
                 }
             }
             return true;
         }
         if let Some(active) = crate::app_drag::take_global() {
-            self.frame.queue.push(Action::AppDrag(AppDragAction::Drop {
+            self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::Drop {
                 id: active.id,
                 payload: active.payload,
                 at: (x, y),
@@ -400,7 +402,7 @@ impl RuntimeCore {
                 screen,
                 source_window: active.source_window,
                 source_path: active.source_path,
-            }));
+            })));
             return true;
         }
         false
@@ -428,10 +430,10 @@ impl RuntimeCore {
             self.app_drag_pointer_leave();
             for effect in effects {
                 if let AppDragEffect::Finish { id: _, source_path, outcome } = effect {
-                    self.frame.queue.push(Action::AppDrag(AppDragAction::End {
+                    self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
                         path: source_path,
                         outcome,
-                    }));
+                    })));
                 }
             }
             return true;
@@ -473,10 +475,10 @@ impl RuntimeCore {
                     self.pointer.app_drag.handoff = None;
                     self.pointer.note_button_up(crate::PointerButton::Primary);
                     self.leave_after_release(false);
-                    self.frame.queue.push(Action::AppDrag(AppDragAction::End {
+                    self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
                         path: source_path,
                         outcome,
-                    }));
+                    })));
                 }
             }
         }
@@ -598,10 +600,10 @@ impl RuntimeCore {
                 self.app_drag_pointer_leave();
                 for effect in effects {
                     if let AppDragEffect::Finish { source_path, .. } = effect {
-                        self.frame.queue.push(Action::AppDrag(AppDragAction::End {
+                        self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
                             path: source_path,
                             outcome,
-                        }));
+                        })));
                     }
                 }
             }

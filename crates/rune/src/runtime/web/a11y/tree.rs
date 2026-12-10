@@ -259,7 +259,7 @@ impl RuntimeCore {
                         let aria = self.mirror_aria(i);
                         let mut item = A11yItem::new(if is_combo && !automation { "button" } else { "textbox" }, &n.path, rect);
                         if automation {
-                            item.tag = Some(if !is_combo && aria.multiline { "textarea" } else { "input" });
+                            item.tag = Some(if !is_combo && aria.multiline() { "textarea" } else { "input" });
                             if !is_combo { item.secure = secure; }
                         }
                         item.role = Some(if is_combo { "combobox" } else if !secure && n.role() == "searchbox" { "searchbox" } else { "textbox" });

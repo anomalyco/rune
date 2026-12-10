@@ -142,7 +142,7 @@ impl RuntimeCore {
                 }
             }
         }
-        self.frame.queue.push(Action::WheelRepost(action::WheelRepost { target, gesture, ev, phased }));
+        self.frame.queue.push(Action::WheelRepost(Box::new(action::WheelRepost { target, gesture, ev, phased })));
         true
     }
 

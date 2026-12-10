@@ -9,7 +9,7 @@ use rune::{Color, TextStyle, oklch};
 
 use crate::canvas::{Scene, measure_wrap};
 use crate::chart::{bold, ink, small};
-use crate::layout::draw::{ClusterSpec, Dir, DrawNode, Edge, Head, Line, NodeShape, PERSON, draw_layered};
+use crate::layout::draw::{CardNode, ClusterSpec, Dir, DrawNode, Edge, Head, Line, NodeShape, PERSON, draw_layered};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::layout::layered::Spacing;
 use crate::{DiagramStyle, EdgeStyle, Hover, MAX_DEPTH, clean_quoted, word};
@@ -285,7 +285,7 @@ pub(crate) fn draw(d: &C4, paint: &DiagramStyle, hover: Option<(Hover, Color)>) 
             }
             let f = fill(e);
             let border = oklch((f.to_oklab()[0] - 0.1).max(0.2), 0.06, 252.0);
-            DrawNode::Card { shape, lines, size: [w.max(150.0), h.max(64.0)], cluster: e.boundary, colors: [f, border, ink(f)], person }
+            DrawNode::Card(Box::new(CardNode { shape, lines, size: [w.max(150.0), h.max(64.0)], cluster: e.boundary, colors: [f, border, ink(f)], person }))
         })
         .collect();
     let clusters: Vec<ClusterSpec> = d.boundaries.iter().map(|b| ClusterSpec { title: b.title.clone(), parent: b.parent }).collect();

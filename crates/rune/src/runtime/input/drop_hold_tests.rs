@@ -11,7 +11,7 @@ struct Dev {
 
 impl Dev {
     fn hold_files(&mut self, queue: ActionQueue, stale: bool) -> ActionQueue {
-        let aims = |a: &Action| matches!(a, Action::Files(FileEvent::Hover(..) | FileEvent::Move | FileEvent::Drop { .. }));
+        let aims = |a: &Action| matches!(a, Action::Files(FileEvent::Hover(_) | FileEvent::Move | FileEvent::Drop(_)));
         if !queue.iter().any(aims) { return queue; }
         let waited = std::mem::take(&mut self.waited);
         if waited || !stale { return queue; }

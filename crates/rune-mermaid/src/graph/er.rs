@@ -8,7 +8,7 @@ use rune::Color;
 use super::lenient::{Lenient, Reader};
 use crate::canvas::{Measured, Scene, measure_wrap};
 use crate::chart::{bold, small};
-use crate::layout::draw::{Dir, DrawNode, ENTITY_PAD, Edge, Head, Line, draw_layered, entity_row_h};
+use crate::layout::draw::{Dir, DrawNode, ENTITY_PAD, Edge, EntityNode, Head, Line, draw_layered, entity_row_h};
 use crate::error::{ParseFail, SourceLine};
 use crate::layout::layered::Spacing;
 use crate::{DiagramStyle, EdgeStyle, Hover, NodeStyle, StyleSheet, clean, clean_quoted, keyword, parse_title_rest, statements};
@@ -387,7 +387,7 @@ pub(crate) fn draw(d: &ErDiagram, paint: &DiagramStyle, hover: Option<(Hover, Co
                 *last += w - table;
             }
             let h = name.size[1] + ENTITY_PAD[1] * 2.0 + rows.iter().map(|r| entity_row_h(r)).sum::<f32>();
-            DrawNode::Entity { name, rows, cols, size: [w, h.max(36.0)], style: e.style }
+            DrawNode::Entity(Box::new(EntityNode { name, rows, cols, size: [w, h.max(36.0)], style: e.style }))
         })
         .collect();
     draw_layered(d.dir, &nodes, &d.edges, &[], &SPACING, paint, hover)

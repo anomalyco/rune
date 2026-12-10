@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use super::{DragMeta, DragPayload, FileEvent, RuntimeCore, Target, clear_tx_drag, set_tx_drag};
+use super::{DragMeta, DragPayload, DropContent, FileDrop, FileEvent, RuntimeCore, Target, clear_tx_drag, set_tx_drag};
 use crate::Tx;
 use crate::drag_out::{DragOperation, DragOperations};
 use crate::el::FileDragId;
@@ -69,14 +69,14 @@ impl RuntimeCore {
     ) {
         let (id, prev_override) = self.take_over_for_drop();
         let text: String = text.into();
-        self.frame.queue.push(Action::Files(FileEvent::DropText {
+        self.frame.queue.push(Action::Files(FileEvent::Drop(Box::new(FileDrop {
             id,
-            text: Rc::from(text),
+            content: DropContent::Text(Rc::from(text)),
             at,
             meta: DragMeta { mods, allowed, selected: operation },
             operation,
             prev_override,
-        }));
+        }))));
     }
 
     /// Dual drop carrying both local `paths` and plain `text`. Files win whenever any element in
@@ -94,15 +94,14 @@ impl RuntimeCore {
     ) {
         let (id, prev_override) = self.take_over_for_drop();
         let text: String = text.into();
-        self.frame.queue.push(Action::Files(FileEvent::DropFilesAndText {
+        self.frame.queue.push(Action::Files(FileEvent::Drop(Box::new(FileDrop {
             id,
-            paths: paths.into(),
-            text: Rc::from(text),
+            content: DropContent::FilesAndText { paths: paths.into(), text: Rc::from(text) },
             at,
             meta: DragMeta { mods, allowed, selected: operation },
             operation,
             prev_override,
-        }));
+        }))));
     }
 
     /// Whether the active hovering external drag is a pure plain-text drag.

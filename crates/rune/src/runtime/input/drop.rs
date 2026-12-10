@@ -31,52 +31,49 @@ impl DragMeta {
     }
 }
 
+/// Boxed hover payload for [`FileEvent::Hover`].
+pub(crate) struct FileHover {
+    pub(super) id: FileDragId,
+    pub(super) payload: DragPayload,
+    pub(super) at: Option<(f32, f32)>,
+    pub(super) meta: DragMeta,
+}
+
+/// Payload kind carried by [`FileDrop`].
+pub(crate) enum DropContent {
+    Paths(Rc<[PathBuf]>),
+    Handles(Rc<[crate::FileHandle]>),
+    Text(Rc<str>),
+    FilesAndText { paths: Rc<[PathBuf]>, text: Rc<str> },
+}
+
+/// Boxed drop payload for [`FileEvent::Drop`].
+pub(crate) struct FileDrop {
+    pub(super) id: FileDragId,
+    pub(super) content: DropContent,
+    pub(super) at: Option<(f32, f32)>,
+    pub(super) meta: DragMeta,
+    /// Operation already committed to the OS drop source (Windows OLE `*pdwEffect`), or
+    /// `None` to compute it from the target during this drop.
+    pub(super) operation: Option<DragOperation>,
+    /// Per-target `Tx::set_drop_operation` override captured while hovering before drop.
+    pub(super) prev_override: Option<(String, Option<DragOperation>)>,
+}
+
 /// One step of a file drag over the window, queued for the next frame.
 pub(crate) enum FileEvent {
     /// The drag entered or moved. A position the platform can't give is `None`.
-    Hover(FileDragId, DragPayload, Option<(f32, f32)>, DragMeta),
+    Hover(Box<FileHover>),
     /// The drag moved (or its modifiers / allowed operations changed) over a target that follows
     /// it (`El::on_drop_move`), a passive observer (`El::on_drop_move_within`), or a hit chain
     /// with `El::accepts_drag` / `El::drop_feedback`; runs as a hover at the latest point.
     Move,
-    Drop {
-        id: FileDragId,
-        paths: Rc<[PathBuf]>,
-        at: Option<(f32, f32)>,
-        meta: DragMeta,
-        /// Operation already committed to the OS drop source (Windows OLE `*pdwEffect`), or
-        /// `None` to compute it from the target during this drop.
-        operation: Option<DragOperation>,
-        /// Per-target `Tx::set_drop_operation` override captured while hovering before drop.
-        prev_override: Option<(String, Option<DragOperation>)>,
-    },
-    DropHandles {
-        id: FileDragId,
-        handles: Rc<[crate::FileHandle]>,
-        at: Option<(f32, f32)>,
-        meta: DragMeta,
-        operation: Option<DragOperation>,
-        prev_override: Option<(String, Option<DragOperation>)>,
-    },
-    DropText {
-        id: FileDragId,
-        text: Rc<str>,
-        at: Option<(f32, f32)>,
-        meta: DragMeta,
-        operation: Option<DragOperation>,
-        prev_override: Option<(String, Option<DragOperation>)>,
-    },
-    DropFilesAndText {
-        id: FileDragId,
-        paths: Rc<[PathBuf]>,
-        text: Rc<str>,
-        at: Option<(f32, f32)>,
-        meta: DragMeta,
-        operation: Option<DragOperation>,
-        prev_override: Option<(String, Option<DragOperation>)>,
-    },
+    Drop(Box<FileDrop>),
     Leave,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<FileEvent>() <= 16);
 
 #[derive(Default)]
 pub(crate) struct FileDrag {
@@ -239,7 +236,7 @@ impl RuntimeCore {
             id, payload: payload.clone(), at, meta, last_moved: None, aimed, within_aimed,
             checked_commit: self.commit.commits, move_queued: false, tx_op_override: None, tx_desc_override: None, feedback: None,
         });
-        self.frame.queue.push(Action::Files(FileEvent::Hover(id, payload, at, meta)));
+        self.frame.queue.push(Action::Files(FileEvent::Hover(Box::new(FileHover { id, payload, at, meta }))));
     }
 
     /// The file drag is at `at`, with the files it entered with. Queues a step, and returns
@@ -280,7 +277,7 @@ impl RuntimeCore {
         if need_hover {
             if let Some(target) = next_aimed { over.aimed = Some(target); }
             over.within_aimed = within;
-            self.frame.queue.push(Action::Files(FileEvent::Hover(id, payload, at, meta)));
+            self.frame.queue.push(Action::Files(FileEvent::Hover(Box::new(FileHover { id, payload, at, meta }))));
             return true;
         }
         if want_move && !std::mem::replace(&mut over.move_queued, true) {
@@ -306,9 +303,14 @@ impl RuntimeCore {
     /// OS-committed [`DragOperation`].
     pub fn drop_files_with(&mut self, paths: Vec<PathBuf>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: DragOperations, operation: Option<DragOperation>) {
         let (id, prev_override) = self.take_over_for_drop();
-        self.frame.queue.push(Action::Files(FileEvent::Drop {
-            id, paths: paths.into(), at, meta: DragMeta { mods, allowed, selected: operation }, operation, prev_override,
-        }));
+        self.frame.queue.push(Action::Files(FileEvent::Drop(Box::new(FileDrop {
+            id,
+            content: DropContent::Paths(paths.into()),
+            at,
+            meta: DragMeta { mods, allowed, selected: operation },
+            operation,
+            prev_override,
+        }))));
     }
 
     #[inline]
@@ -356,7 +358,10 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn run_files(&mut self, app: &mut dyn AppDriver, event: FileEvent, tx: &mut Tx) -> bool {
         match event {
-            FileEvent::Hover(id, payload, at, meta) => self.hover_files(app, id, &payload, at, meta, true, tx),
+            FileEvent::Hover(hover) => {
+                let FileHover { id, payload, at, meta } = *hover;
+                self.hover_files(app, id, &payload, at, meta, true, tx)
+            }
             FileEvent::Move => {
                 let Some(over) = &mut self.pointer.file_drag.over else { return false };
                 over.move_queued = false;
@@ -367,22 +372,27 @@ impl RuntimeCore {
                 let ran = self.clear_drop_hover(app, tx);
                 ran | self.notify_file_drag_leave(app, tx)
             }
-            FileEvent::DropHandles { id, handles, at, meta, operation, prev_override } => {
-                self.run_drop_handles(app, id, handles, at, meta, operation, prev_override, tx)
-            }
-            FileEvent::DropText { id, text, at, meta, operation, prev_override } => {
-                self.run_drop_text(app, id, text, at, meta, operation, prev_override, tx)
-            }
-            FileEvent::DropFilesAndText { id, paths, text, at, meta, operation, prev_override } => {
-                let chain = self.drop_hit_chain(at);
-                if self.drop_target_in_chain(&chain, Some(app.states_ref()), &DragPayload::Paths(paths.clone())).is_some() {
-                    self.run_drop_paths(app, id, paths, at, meta, operation, prev_override, tx)
-                } else {
-                    self.run_drop_text(app, id, text, at, meta, operation, prev_override, tx)
+            FileEvent::Drop(drop) => {
+                let FileDrop { id, content, at, meta, operation, prev_override } = *drop;
+                match content {
+                    DropContent::Paths(paths) => {
+                        self.run_drop_paths(app, id, paths, at, meta, operation, prev_override, tx)
+                    }
+                    DropContent::Handles(handles) => {
+                        self.run_drop_handles(app, id, handles, at, meta, operation, prev_override, tx)
+                    }
+                    DropContent::Text(text) => {
+                        self.run_drop_text(app, id, text, at, meta, operation, prev_override, tx)
+                    }
+                    DropContent::FilesAndText { paths, text } => {
+                        let chain = self.drop_hit_chain(at);
+                        if self.drop_target_in_chain(&chain, Some(app.states_ref()), &DragPayload::Paths(paths.clone())).is_some() {
+                            self.run_drop_paths(app, id, paths, at, meta, operation, prev_override, tx)
+                        } else {
+                            self.run_drop_text(app, id, text, at, meta, operation, prev_override, tx)
+                        }
+                    }
                 }
-            }
-            FileEvent::Drop { id, paths, at, meta, operation, prev_override } => {
-                self.run_drop_paths(app, id, paths, at, meta, operation, prev_override, tx)
             }
         }
     }

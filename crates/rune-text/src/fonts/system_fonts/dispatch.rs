@@ -15,7 +15,7 @@ use crate::TextSystem;
 use crate::fonts::fallback;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::async_load::FallbackJob;
+use super::async_load::{CjkJob, FallbackJob, MissingCharsJob};
 use super::async_load::{FallbackSlot, PreloadedFont};
 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
 use super::async_load::WINDOWS_TEXT_SYMBOLS;
@@ -318,9 +318,12 @@ impl TextSystem {
                         cached
                     } else if self.fallbacks.async_load.is_enabled() {
                         step_msyh(&mut self.fallbacks.windows_fast.msyh, MsyhEvent::Enqueue(needed_msyh));
-                        self.fallbacks.async_load.enqueue(FallbackJob::Cjk {
-                            chars: cjk, locale: locale.map(str::to_owned), msyh_weights: needed_msyh, windows_fonts_dir: Some(fonts_dir),
-                        });
+                        self.fallbacks.async_load.enqueue(FallbackJob::Cjk(Box::new(CjkJob {
+                            chars: cjk,
+                            locale: locale.map(str::to_owned),
+                            msyh_weights: needed_msyh,
+                            windows_fonts_dir: Some(fonts_dir),
+                        })));
                         return;
                     } else {
                         windows_fast_path::load_msyh_entries_in(&fonts_dir, needed_msyh)
@@ -344,14 +347,14 @@ impl TextSystem {
             cjk,
             cached,
             #[cfg(not(target_arch = "wasm32"))]
-            |_, chars| FallbackJob::Cjk {
+            |_, chars| FallbackJob::Cjk(Box::new(CjkJob {
                 chars,
                 locale: locale.map(str::to_owned),
                 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
                 msyh_weights: MsyhWeights::NONE,
                 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
                 windows_fonts_dir: None,
-            },
+            })),
             |chars| FontSource::Paths(super::platform::fallback_family_files(&chars, locale).into_iter().take(16).collect()),
             |ts, src| { let added = ts.load_font_source(src); ts.record_system_cjk_ids(added) },
         );
@@ -461,10 +464,13 @@ impl TextSystem {
                     } else if self.fallbacks.async_load.is_enabled() {
                         self.fallbacks.asked.extend(missing.iter().copied());
                         step_segoe(&mut self.fallbacks.windows_fast.segoe, SegoeEvent::Enqueue { styles: needed_segoe, with_text_symbols: allow_text_symbols });
-                        self.fallbacks.async_load.enqueue(FallbackJob::MissingChars {
-                            chars: missing, locale: locale.map(str::to_owned), windows_text_symbols: allow_text_symbols,
-                            windows_segoe_styles: needed_segoe, windows_fonts_dir: Some(fonts_dir.clone()),
-                        });
+                        self.fallbacks.async_load.enqueue(FallbackJob::MissingChars(Box::new(MissingCharsJob {
+                            chars: missing,
+                            locale: locale.map(str::to_owned),
+                            windows_text_symbols: allow_text_symbols,
+                            windows_segoe_styles: needed_segoe,
+                            windows_fonts_dir: Some(fonts_dir.clone()),
+                        })));
                         return;
                     } else {
                         windows_fast_path::load_segoe_entries_in(fonts_dir, needed_segoe)
@@ -496,7 +502,7 @@ impl TextSystem {
             |_, (chars, win_dir)| {
                 #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]
                 let _ = win_dir;
-                FallbackJob::MissingChars {
+                FallbackJob::MissingChars(Box::new(MissingCharsJob {
                     chars,
                     locale: locale.map(str::to_owned),
                     #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
@@ -505,7 +511,7 @@ impl TextSystem {
                     windows_segoe_styles: SegoeStyles::NONE,
                     #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
                     windows_fonts_dir: win_dir,
-                }
+                }))
             },
             |(chars, _)| {
                 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]

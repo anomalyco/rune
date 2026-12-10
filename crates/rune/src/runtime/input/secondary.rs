@@ -378,7 +378,12 @@ impl RuntimeCore {
             capture::Secondary::DismissRepost { modal, outer, down, left, activation } => {
                 let dismiss_pending = self.frame.queue.iter().any(|a| matches!(a, Action::Dismiss(p) if *p == modal));
                 if dismiss_pending || !self.tree.built || self.commit.dirty {
-                    self.frame.queue.push_press(Action::SecondaryRepost { modal, outer, down, up: (x, y) }, activation);
+                    self.frame.queue.push_press(
+                        Action::SecondaryRepost {
+                            inner: Box::new(action::SecondaryRepost { modal, outer, down, up: (x, y) }),
+                        },
+                        activation,
+                    );
                 } else if self.repost_allowed(&modal, outer.as_deref()) {
                     self.queue_secondary_repost(app, down, (x, y), activation);
                 }
