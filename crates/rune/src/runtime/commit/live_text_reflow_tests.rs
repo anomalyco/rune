@@ -458,17 +458,22 @@ fn thousand_node_view_relays_out_only_ancestor_chain() {
         rt.frame(DT);
         assert_eq!(rt.stats.commits, commits0);
         assert!(rect_of(&rt, "pill")[2] > w0 + 15.0);
+        assert!(rt.stats.layout_nodes > 0, "fixed_slot={fixed_slot}: expected layout pass to run");
         // `layout_nodes` counts Taffy cache-miss evaluations (ComputeSize + PerformLayout):
         // `fixed_slot=true` scopes to `slot` (3 dirty nodes: 9 evals); `fixed_slot=false` solves
         // from `root` across the 4-node chain `root -> slot -> pill -> lbl` (25 evals across
         // MaxContent/MinContent/Definite passes) while all 500 sibling rows hit cache (0 evals).
-        let max_evals = if fixed_slot { 12 } else { 32 };
-        assert!(
-            rt.stats.layout_nodes > 0 && rt.stats.layout_nodes <= max_evals,
-            "fixed_slot={fixed_slot}: expected only ancestor chain laid out (got {} of {} nodes, limit {max_evals})",
-            rt.stats.layout_nodes,
-            rt.core().tree.nodes.len()
-        );
+        // Under `baseline-taffy`, `last_computed_nodes()` reports the whole tree size instead.
+        #[cfg(not(feature = "baseline-taffy"))]
+        {
+            let max_evals = if fixed_slot { 12 } else { 32 };
+            assert!(
+                rt.stats.layout_nodes <= max_evals,
+                "fixed_slot={fixed_slot}: expected only ancestor chain laid out (got {} of {} nodes, limit {max_evals})",
+                rt.stats.layout_nodes,
+                rt.core().tree.nodes.len()
+            );
+        }
     }
 }
 
