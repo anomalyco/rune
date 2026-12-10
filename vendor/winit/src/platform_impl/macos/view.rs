@@ -25,7 +25,7 @@ use super::event::{
 };
 use super::window::WinitWindow;
 use super::DEVICE_ID;
-use crate::dpi::{LogicalPosition, LogicalSize};
+use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use crate::event::{
     DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase,
     WindowEvent,
@@ -100,6 +100,10 @@ pub struct ViewState {
     app_delegate: Retained<ApplicationDelegate>,
 
     cursor_state: RefCell<CursorState>,
+    /// Last converted physical cursor position (as `f64` bit patterns) emitted via `CursorMoved`.
+    /// Cleared on cursor enter/exit and view geometry or backing scale changes so stationary
+    /// scroll, momentum, and gesture ticks can skip redundant synthetic `CursorMoved` events.
+    last_mouse_location: Cell<Option<(u64, u64)>>,
     ime_position: Cell<NSPoint>,
     ime_size: Cell<NSSize>,
     modifiers: Cell<Modifiers>,
@@ -151,6 +155,7 @@ declare_class!(
         #[method(viewDidMoveToWindow)]
         fn view_did_move_to_window(&self) {
             trace_scope!("viewDidMoveToWindow");
+            self.ivars().last_mouse_location.set(None);
             if let Some(tracking_rect) = self.ivars().tracking_rect.take() {
                 self.removeTrackingRect(tracking_rect);
             }
@@ -166,6 +171,7 @@ declare_class!(
         #[method(frameDidChange:)]
         fn frame_did_change(&self, _event: &NSEvent) {
             trace_scope!("frameDidChange:");
+            self.ivars().last_mouse_location.set(None);
             if let Some(tracking_rect) = self.ivars().tracking_rect.take() {
                 self.removeTrackingRect(tracking_rect);
             }
@@ -183,6 +189,15 @@ declare_class!(
             let logical_size = LogicalSize::new(rect.size.width as f64, rect.size.height as f64);
             let size = logical_size.to_physical::<u32>(self.scale_factor());
             self.queue_event(WindowEvent::Resized(size));
+        }
+
+        #[method(viewDidChangeBackingProperties)]
+        fn view_did_change_backing_properties(&self) {
+            trace_scope!("viewDidChangeBackingProperties");
+            self.ivars().last_mouse_location.set(None);
+            // SAFETY: `WinitView` inherits from `NSView`; forward to `super` so AppKit
+            // keeps the view's backing properties (such as layer `contentsScale`) updated.
+            let _: () = unsafe { objc2::msg_send![super(self), viewDidChangeBackingProperties] };
         }
 
         #[method(drawRect:)]
@@ -709,6 +724,7 @@ declare_class!(
         #[method(mouseEntered:)]
         fn mouse_entered(&self, _event: &NSEvent) {
             trace_scope!("mouseEntered:");
+            self.ivars().last_mouse_location.set(None);
             self.queue_event(WindowEvent::CursorEntered {
                 device_id: DEVICE_ID,
             });
@@ -717,6 +733,7 @@ declare_class!(
         #[method(mouseExited:)]
         fn mouse_exited(&self, _event: &NSEvent) {
             trace_scope!("mouseExited:");
+            self.ivars().last_mouse_location.set(None);
 
             self.queue_event(WindowEvent::CursorLeft {
                 device_id: DEVICE_ID,
@@ -727,7 +744,7 @@ declare_class!(
         fn scroll_wheel(&self, event: &NSEvent) {
             trace_scope!("scrollWheel:");
 
-            self.mouse_motion(event);
+            self.mouse_motion_if_changed(event);
 
             let delta = {
                 let (x, y) = unsafe { (event.scrollingDeltaX(), event.scrollingDeltaY()) };
@@ -751,7 +768,11 @@ declare_class!(
 
             self.update_modifiers(event, false);
 
-            self.ivars().app_delegate.maybe_queue_device_event(DeviceEvent::MouseWheel { delta });
+            if self.ivars().app_delegate.allows_device_events() {
+                self.ivars()
+                    .app_delegate
+                    .maybe_queue_device_event(DeviceEvent::MouseWheel { delta });
+            }
             self.queue_event(WindowEvent::MouseWheel {
                 device_id: DEVICE_ID,
                 delta,
@@ -763,7 +784,8 @@ declare_class!(
         fn magnify_with_event(&self, event: &NSEvent) {
             trace_scope!("magnifyWithEvent:");
 
-            self.mouse_motion(event);
+            self.mouse_motion_if_changed(event);
+            self.update_modifiers(event, false);
 
             #[allow(non_upper_case_globals)]
             let phase = match unsafe { event.phase() } {
@@ -785,7 +807,8 @@ declare_class!(
         fn smart_magnify_with_event(&self, event: &NSEvent) {
             trace_scope!("smartMagnifyWithEvent:");
 
-            self.mouse_motion(event);
+            self.mouse_motion_if_changed(event);
+            self.update_modifiers(event, false);
 
             self.queue_event(WindowEvent::DoubleTapGesture {
                 device_id: DEVICE_ID,
@@ -796,7 +819,8 @@ declare_class!(
         fn rotate_with_event(&self, event: &NSEvent) {
             trace_scope!("rotateWithEvent:");
 
-            self.mouse_motion(event);
+            self.mouse_motion_if_changed(event);
+            self.update_modifiers(event, false);
 
             #[allow(non_upper_case_globals)]
             let phase = match unsafe { event.phase() } {
@@ -838,7 +862,7 @@ declare_class!(
                 return;
             };
 
-            self.mouse_motion(event);
+            self.mouse_motion_if_changed(event);
             self.update_modifiers(event, false);
 
             self.queue_event(WindowEvent::MouseInput {
@@ -913,10 +937,14 @@ declare_class!(
             let id = self.window().id();
             QUICK_LOOK.set(Some((id, view_point.x as f64, view_point.y as f64)));
             let logical = LogicalPosition::new(view_point.x as f64, view_point.y as f64);
+            let position: PhysicalPosition<f64> = logical.to_physical(self.scale_factor());
             self.update_modifiers(event, false);
+            self.ivars()
+                .last_mouse_location
+                .set(Some(physical_position_key(position)));
             self.queue_event(WindowEvent::CursorMoved {
                 device_id: DEVICE_ID,
-                position: logical.to_physical(self.scale_factor()),
+                position,
             });
         }
     }
@@ -982,6 +1010,7 @@ impl WinitView {
         let this = mtm.alloc().set_ivars(ViewState {
             app_delegate: app_delegate.retain(),
             cursor_state: Default::default(),
+            last_mouse_location: Cell::new(None),
             ime_position: Default::default(),
             ime_size: Default::default(),
             modifiers: Default::default(),
@@ -1358,6 +1387,14 @@ impl WinitView {
     }
 
     fn mouse_motion(&self, event: &NSEvent) {
+        self.mouse_motion_inner(event, false);
+    }
+
+    fn mouse_motion_if_changed(&self, event: &NSEvent) {
+        self.mouse_motion_inner(event, true);
+    }
+
+    fn mouse_motion_inner(&self, event: &NSEvent, dedup: bool) {
         let window_point = unsafe { event.locationInWindow() };
         let view_point = self.convertPoint_fromView(window_point, None);
         let frame = self.frame();
@@ -1374,13 +1411,23 @@ impl WinitView {
             }
         }
 
-        let view_point = LogicalPosition::new(view_point.x, view_point.y);
+        let position: PhysicalPosition<f64> =
+            LogicalPosition::new(view_point.x, view_point.y).to_physical(self.scale_factor());
+        if dedup
+            && !should_emit_synthetic_mouse_motion(self.ivars().last_mouse_location.get(), position)
+        {
+            return;
+        }
 
         self.update_modifiers(event, false);
 
+        self.ivars()
+            .last_mouse_location
+            .set(Some(physical_position_key(position)));
+
         self.queue_event(WindowEvent::CursorMoved {
             device_id: DEVICE_ID,
-            position: view_point.to_physical(self.scale_factor()),
+            position,
         });
     }
 }
@@ -1527,6 +1574,19 @@ fn cursor_rect_action(
     Some((CursorRectKind::Custom, rect))
 }
 
+#[inline]
+fn physical_position_key(position: PhysicalPosition<f64>) -> (u64, u64) {
+    (position.x.to_bits(), position.y.to_bits())
+}
+
+#[inline]
+fn should_emit_synthetic_mouse_motion(
+    last_location: Option<(u64, u64)>,
+    position: PhysicalPosition<f64>,
+) -> bool {
+    last_location != Some(physical_position_key(position))
+}
+
 #[allow(non_upper_case_globals)]
 fn scroll_wheel_phase(momentum_phase: NSEventPhase, phase: NSEventPhase) -> TouchPhase {
     match momentum_phase {
@@ -1650,5 +1710,20 @@ mod tests {
         assert_eq!(scroll_wheel_phase(NSEventPhase::Cancelled, NSEventPhase::None), TouchPhase::Cancelled);
         assert_eq!(scroll_wheel_phase(NSEventPhase::Cancelled, NSEventPhase::Ended), TouchPhase::Cancelled);
         assert_eq!(scroll_wheel_phase(NSEventPhase::Ended, NSEventPhase::Cancelled), TouchPhase::Ended);
+    }
+
+    #[test]
+    fn synthetic_mouse_motion_skips_only_exact_cached_location() {
+        let p0 = PhysicalPosition::new(241.0, 680.5);
+        let p1 = PhysicalPosition::new(242.0, 680.5);
+        let p2 = PhysicalPosition::new(241.0, 681.0);
+
+        assert!(should_emit_synthetic_mouse_motion(None, p0));
+        let cached = Some(physical_position_key(p0));
+        assert!(!should_emit_synthetic_mouse_motion(cached, p0));
+        assert!(should_emit_synthetic_mouse_motion(cached, p1));
+        assert!(should_emit_synthetic_mouse_motion(cached, p2));
+        // Clearing on cursor enter/exit, frame resize, or backing scale change re-enables emit.
+        assert!(should_emit_synthetic_mouse_motion(None, p0));
     }
 }
