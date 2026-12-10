@@ -571,7 +571,7 @@ mod win {
                     Ok(())
                 },
             );
-        let _ = settings.AutoHideScrollBarsChanged(&handler);
+        settings.AutoHideScrollBarsChanged(&handler).ok();
     }
 }
 

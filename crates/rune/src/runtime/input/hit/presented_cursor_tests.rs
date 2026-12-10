@@ -125,7 +125,7 @@ fn brute_collect_both(core: &RuntimeCore, x: f32, y: f32) -> Vec<usize> {
     let mut di = drops.len();
     while hi < hits_rev.len() || di > 0 {
         let h_key = hits_rev.get(hi).map(|&(k, _, _)| k);
-        let d_key = di.checked_sub(1).map(|j| core.unified_drop_seq(drops[j].2));
+        let d_key = di.checked_sub(1).map(|j| core.unified_drop_seq(drops[j].2, j));
         let take_drop = match (h_key, d_key) {
             (Some(hk), Some(dk)) => dk > hk,
             (None, Some(_)) => true,
@@ -164,6 +164,14 @@ fn presented_cursor_matches_linear_oracle_across_grid_retained_layers_and_portal
             }
             root = root.child(tile);
         }
+
+        // 1b. Drop-only target directly before ret-low (same hit_slot, d < drop_slot).
+        root = root.child(
+            el().key("drop-below-ret")
+                .absolute(64.0, 56.0)
+                .size(90.0, 70.0)
+                .on_drop_text(|_: &mut (), _, _| {}),
+        );
 
         // 2. Lower retained layer (translated over background tiles, multiple sibling hit targets).
         root = root.child(
@@ -231,6 +239,14 @@ fn presented_cursor_matches_linear_oracle_across_grid_retained_layers_and_portal
                     RetainedLayerSpec::new(RetainedLayerId(102))
                         .with_translation(Vec2::new(-10.0, 12.0)),
                 ),
+        );
+
+        // 4b. Drop-only overlay directly above ret-high (same hit_slot, d >= drop_slot; must win over ret-high!).
+        root = root.child(
+            el().key("drop-above-ret")
+                .absolute(105.0, 95.0)
+                .size(110.0, 70.0)
+                .on_drop_text(|_: &mut (), _, _| {}),
         );
 
         // 5. Topmost overlay target hosting the portal popover.
@@ -328,6 +344,20 @@ fn presented_cursor_matches_linear_oracle_across_grid_retained_layers_and_portal
         1,
         "base SpatialGrid must build once and reuse across all queries",
     );
+    // Drop-only overlay above ret-high beats ret-high at (112, 102) (outside portal-popover [120..240]).
+    let drop_above_idx = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("drop-above-ret")).expect("drop-above-ret");
+    let ret_high_idx = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("ret-high")).expect("ret-high");
+    let mut drop_overlay_hits = Vec::new();
+    core.collect_hits_at(112.0, 102.0, true, true, |id| core.tree.node_index.get(&id).copied(), &mut drop_overlay_hits);
+    let pos_drop = drop_overlay_hits.iter().position(|&i| i == drop_above_idx).expect("drop-above-ret hit");
+    let pos_ret = drop_overlay_hits.iter().position(|&i| i == ret_high_idx).expect("ret-high hit");
+    assert!(pos_drop < pos_ret, "drop-only overlay painted after ret-high must precede ret-high: {drop_overlay_hits:?}");
+    assert_eq!(
+        core.top_drop_or_hit_at(112.0, 102.0, |id| core.tree.node_index.get(&id).copied()),
+        Some(drop_above_idx),
+        "top_drop_or_hit_at must pick drop-only overlay above ret-high",
+    );
+
     assert_eq!(
         core.presented_runs_rebuilds(),
         1,
@@ -335,10 +365,108 @@ fn presented_cursor_matches_linear_oracle_across_grid_retained_layers_and_portal
     );
 }
 
+#[test]
+fn presented_run_cache_invalidates_on_target_and_layer_order_changes_with_same_base_len() {
+    struct MultiState {
+        extra_target: bool,
+        swap_order: bool,
+    }
+    fn view(s: &MultiState, _: &mut Cx<MultiState>) -> El {
+        let mut root = el().key("root").w_full().h_full().fill(BG);
+        for i in 0..(GRID_THRESHOLD + 8) {
+            let col = (i % 12) as f32;
+            let row = (i / 12) as f32;
+            root = root.child(
+                el().key(format!("bg-{i}"))
+                    .absolute(col * 30.0, row * 30.0)
+                    .size(28.0, 28.0)
+                    .on_press(|_: &mut MultiState| {}),
+            );
+        }
+        let mut layer_a = el()
+            .key("layer-a")
+            .absolute(40.0, 40.0)
+            .size(140.0, 100.0)
+            .fill(CARD)
+            .on_press(|_: &mut MultiState| {});
+        if s.extra_target {
+            layer_a = layer_a.child(
+                el().key("layer-a-extra")
+                    .absolute(20.0, 20.0)
+                    .size(80.0, 50.0)
+                    .on_press(|_: &mut MultiState| {}),
+            );
+        }
+        let layer_a = layer_a.retained_layer(RetainedLayerSpec::new(RetainedLayerId(301)));
+        let layer_b = el()
+            .key("layer-b")
+            .absolute(60.0, 50.0)
+            .size(140.0, 100.0)
+            .fill(POPOVER)
+            .on_press(|_: &mut MultiState| {})
+            .retained_layer(RetainedLayerSpec::new(RetainedLayerId(302)));
+        if s.swap_order {
+            root.child(layer_b).child(layer_a)
+        } else {
+            root.child(layer_a).child(layer_b)
+        }
+    }
+
+    let mut rt = Runtime::new(
+        MultiState { extra_target: false, swap_order: false },
+        view,
+        (400.0, 280.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let base_len_0 = rt.core().hit.hits.len();
+    assert!(base_len_0 >= GRID_THRESHOLD);
+
+    let check_frame = |rt: &Runtime<MultiState>, label: &str| {
+        let core = rt.core();
+        for &(x, y) in &[(50.0, 50.0), (80.0, 75.0), (150.0, 100.0), (220.0, 60.0)] {
+            let expected = brute_presented_hits_rev(core, x, y);
+            let mut actual = Vec::new();
+            let _ = core.find_hit_with_presented(x, y, |k, id, r| {
+                if core.hit_contains(id, r, x, y) { actual.push((k, id, r)); }
+                None::<()>
+            });
+            assert_eq!(actual, expected, "{label}: parity mismatch at ({x}, {y})");
+        }
+    };
+
+    check_frame(&rt, "frame0");
+    assert_eq!(rt.core().presented_runs_rebuilds(), 1);
+    let top_0 = rt.core().top_hit_id_at(80.0, 75.0).map(|id| rt.core().tree.nodes[rt.core().tree.node_index[&id]].key.clone());
+    assert_eq!(top_0.flatten().as_deref(), Some("layer-b"));
+
+    // Frame 1: add a retained target inside layer-a while keeping base_len identical.
+    rt.update(|s, _| s.extra_target = true);
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().hit.hits.len(), base_len_0, "base_len must stay identical");
+    check_frame(&rt, "frame1-extra-target");
+    assert_eq!(rt.core().presented_runs_rebuilds(), 2, "run cache must invalidate when retained targets change");
+
+    // Frame 2: swap layer order so layer-a + layer-a-extra sit above layer-b with identical base_len.
+    rt.update(|s, _| s.swap_order = true);
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().hit.hits.len(), base_len_0, "base_len must stay identical");
+    check_frame(&rt, "frame2-swapped-order");
+    assert_eq!(rt.core().presented_runs_rebuilds(), 3, "run cache must invalidate when layer order swaps");
+    let top_2 = rt.core().top_hit_id_at(80.0, 75.0).map(|id| rt.core().tree.nodes[rt.core().tree.node_index[&id]].key.clone());
+    assert_eq!(top_2.flatten().as_deref(), Some("layer-a-extra"));
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_drag_hit_at_matches_drag_hits_with_retained_controls_and_grid() {
-    fn view(_: &(), _: &mut Cx<()>) -> El {
+    struct DragState {
+        zoom: f32,
+    }
+    fn view(s: &DragState, cx: &mut Cx<DragState>) -> El {
+        if s.zoom > 0.0 {
+            cx.zoom(s.zoom);
+        }
         let mut root = el().key("root").w_full().h_full().fill(BG).child(
             el().key("bar")
                 .absolute(0.0, 0.0)
@@ -348,7 +476,7 @@ fn windows_drag_hit_at_matches_drag_hits_with_retained_controls_and_grid() {
                     el().key("ret-btn")
                         .absolute(10.0, 4.0)
                         .size(70.0, 32.0)
-                        .on_press(|_: &mut ()| {})
+                        .on_press(|_: &mut DragState| {})
                         .retained_layer(
                             RetainedLayerSpec::new(RetainedLayerId(201))
                                 .with_translation(Vec2::new(100.0, 0.0)),
@@ -362,13 +490,13 @@ fn windows_drag_hit_at_matches_drag_hits_with_retained_controls_and_grid() {
                 el().key(format!("cell-{i}"))
                     .absolute(col * 44.0, 48.0 + row * 24.0)
                     .size(40.0, 20.0)
-                    .on_press(|_: &mut ()| {}),
+                    .on_press(|_: &mut DragState| {}),
             );
         }
         root
     }
 
-    let mut rt = Runtime::new((), view, (480.0, 320.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(DragState { zoom: 0.0 }, view, (480.0, 320.0), Env::new(true, 1.0));
     let _ = rt.frame(0.0);
     let core = rt.core();
     let drag_hits = core.window_drag_hits();
@@ -395,4 +523,21 @@ fn windows_drag_hit_at_matches_drag_hits_with_retained_controls_and_grid() {
         1,
         "PresentedRunCache must build once across window_drag_hits + all window_drag_hit_at queries",
     );
+
+    // Non-power-of-two zoom (1.1x) parity across titlebar and translated retained button edges.
+    rt.update(|s, _| s.zoom = 1.1);
+    let _ = rt.frame(1.0 / 60.0);
+    let core_z = rt.core();
+    let drag_hits_z = core_z.window_drag_hits();
+    for ix in 0..24 {
+        for iy in 0..8 {
+            let x = 5.0 + ix as f32 * 21.0;
+            let y = 5.0 + iy as f32 * 13.0;
+            assert_eq!(
+                core_z.window_drag_hit_at(x, y),
+                crate::runtime::drag_hit_at(&drag_hits_z, x, y),
+                "1.1x zoom window_drag_hit_at diverged at ({x}, {y})",
+            );
+        }
+    }
 }

@@ -300,6 +300,23 @@ impl SpatialGrid {
         let x_band = &self.x_entries[self.x_offsets[cx] as usize..self.x_offsets[cx + 1] as usize];
         Some([cell, y_band, x_band, &self.overflow])
     }
+
+    /// Whether `(x, y)` and its 1-ULP neighbors map to the same grid cell (or the grid is
+    /// inactive), guaranteeing non-power-of-two `x / zoom` rounding cannot miss a cell edge.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(super) fn cell_safe_for_ulp(&self, x: f32, y: f32) -> bool {
+        if !self.active {
+            return true;
+        }
+        let (x_lo, x_hi) = (x.next_down(), x.next_up());
+        let (y_lo, y_hi) = (y.next_down(), y.next_up());
+        if !(x_lo >= 0.0 && y_lo >= 0.0 && x_hi < self.vw && y_hi < self.vh) {
+            return false;
+        }
+        cell_index(x_lo, self.vw, self.cols) == cell_index(x_hi, self.vw, self.cols)
+            && cell_index(y_lo, self.vh, self.rows) == cell_index(y_hi, self.vh, self.rows)
+    }
 }
 
 /// Descending iterator over pairwise-disjoint ascending `u32` slices, or a full `0..rem` range.
@@ -610,9 +627,19 @@ impl RuntimeCore {
         let hit = self.find_hit_index_at(x, y, |k, id, r| {
             self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten().map(|i| (k, i))
         });
-        let zone = self.find_drop_hit_at(x, y, |id, r, seq| {
-            self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten().map(|i| (self.unified_drop_seq(seq), i))
-        });
+        let zone = self.find_rev_in_grid(
+            GridKind::Drops,
+            &self.hit.drop_hits,
+            x,
+            y,
+            |&(id, r, _)| (id, r),
+            |drop_idx, &(id, r, seq)| {
+                self.hit_contains(id, r, x, y)
+                    .then(|| resolve(id))
+                    .flatten()
+                    .map(|i| (self.unified_drop_seq(seq, drop_idx), i))
+            },
+        );
         match (hit, zone) {
             (Some((k, h)), Some((seq, z))) => Some(if k >= seq { h } else { z }),
             (h, z) => h.or(z).map(|(_, i)| i),

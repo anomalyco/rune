@@ -510,7 +510,7 @@ mod win {
             }
             Ok(())
         });
-        let _ = settings.TextScaleFactorChanged(&handler);
+        settings.TextScaleFactorChanged(&handler).ok();
     }
 }
 

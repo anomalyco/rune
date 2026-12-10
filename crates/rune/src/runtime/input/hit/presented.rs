@@ -125,10 +125,12 @@ impl RuntimeCore {
             .is_some_and(|b| b.contents.iter().any(|c| !c.help_targets.is_empty()))
     }
 
-    /// Maps a base `drop_hits` sequence number into the unified merged hit-index coordinate space
-    /// used by `find_hit_with_presented` when retained layers are active.
+    /// Maps a base `drop_hits` entry at `(seq, drop_idx)` into the unified merged hit-index
+    /// coordinate space used by `find_hit_with_presented` when retained layers are active,
+    /// keeping drop-only overlays emitted after a retained layer (`c.drop_slot <= drop_idx`) above
+    /// that layer's targets.
     #[inline]
-    pub(in crate::runtime::input::hit) fn unified_drop_seq(&self, seq: usize) -> usize {
+    pub(in crate::runtime::input::hit) fn unified_drop_seq(&self, seq: usize, drop_idx: usize) -> usize {
         let Some(bridge) = self.paint.present.as_deref() else {
             return seq;
         };
@@ -138,7 +140,8 @@ impl RuntimeCore {
         let base_len = self.hit.hits.len();
         let mut before = 0usize;
         for c in &bridge.contents {
-            if c.hit_slot.min(base_len) < seq {
+            let slot = c.hit_slot.min(base_len);
+            if slot < seq || (slot == seq && c.drop_slot <= drop_idx) {
                 before = before.saturating_add(c.targets.len());
             }
         }
@@ -290,6 +293,9 @@ impl RuntimeCore {
     /// Streams merged `(idx, NodeId, rect)` hits in ascending then descending painter order for
     /// Windows `titlebar::window_drag_hits` without cloning a merged `Vec`, selecting the
     /// `PresentedFrame` once across both passes and reusing the cached retained run table.
+    ///
+    /// Note: holds a shared `self.hit.grids.borrow()` across visitor callbacks when retained
+    /// layers are active, so callbacks must not mutably borrow `self.hit.grids`.
     #[cfg(target_os = "windows")]
     pub(in crate::runtime::input) fn visit_window_drag_source_hits<S>(
         &self,
@@ -364,7 +370,8 @@ impl RuntimeCore {
 
     /// Zero-allocation point query at window points `(x, y)` answering whether Windows
     /// `WM_NCHITTEST` lands on an uncovered bare `.window_drag()` region (`HTCAPTION`), using
-    /// `SpatialGrid` and the cached retained run table instead of cloning hit lists.
+    /// `SpatialGrid` (with 1-ULP cell-boundary safety for non-power-of-two zoom) and the cached
+    /// retained run table instead of cloning hit lists.
     #[cfg(target_os = "windows")]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn window_drag_hit_at(&self, x: f32, y: f32) -> bool {
@@ -372,25 +379,53 @@ impl RuntimeCore {
         let zoom = self.zoom();
         if !(zoom > 0.0 && zoom.is_finite()) { return false; }
         let (vx, vy) = (x / zoom, y / zoom);
-        let Some((hit_k, hit_i)) = self.find_hit_index_at(vx, vy, |unified_k, id, r| {
+        let exact_zoom = zoom == 1.0 || (vx * zoom == x && vy * zoom == y);
+        let safe_hit_grid = if exact_zoom || !self.should_use_grid(self.hit.hits.len(), vx, vy) {
+            true
+        } else {
+            self.ensure_grid(GridKind::Hits, &self.hit.hits, |&e| e);
+            self.hit.grids.borrow().as_deref().is_some_and(|g| g.hits.cell_safe_for_ulp(vx, vy))
+        };
+        let mut hit_pred = |unified_k: usize, id: NodeId, r: [f32; 4]| {
             let &i = self.tree.node_index.get(&id)?;
             if self.subtree_exiting(i) || !self.allowed(i) { return None; }
             let rect = self.to_window(self.hit_screen_rect(id, r));
             (rect[2] > rect[0] && rect[3] > rect[1] && crate::overlay::options::contains(rect, x, y))
                 .then_some((unified_k, i))
-        }) else {
+        };
+        let top = if self.paint.has_active_retained_layers() {
+            self.find_hit_with_presented_opt_grid(vx, vy, safe_hit_grid, &mut hit_pred)
+        } else if safe_hit_grid {
+            self.find_base_hit_index_at(vx, vy, &mut hit_pred)
+        } else {
+            self.hit.hits.iter().enumerate().rev().find_map(|(k, &(id, r))| hit_pred(k, id, r))
+        };
+        let Some((hit_k, hit_i)) = top else {
             return false;
         };
         if !self.win32_bare_drag_region(hit_i) { return false; }
         if !self.hit.has_help_hits() && !self.has_retained_help_hits() { return true; }
-        let covered_by_help = self.top_help_at(vx, vy, |hid, hr, link| {
+        let mut help_pred = |hid: NodeId, hr: [f32; 4], link: Option<usize>| {
             let Some(&j) = self.tree.node_index.get(&hid) else { return false };
             if self.subtree_exiting(j) || !self.allowed(j) || self.win32_bare_drag_region(j) || self.help_text(j, link).is_none() {
                 return false;
             }
             let rect = self.to_window(self.hit_screen_rect(hid, hr));
             rect[2] > rect[0] && rect[3] > rect[1] && crate::overlay::options::contains(rect, x, y)
-        }).is_some_and(|(_, seq, _)| seq > hit_k);
+        };
+        let safe_help_grid = if exact_zoom || !self.should_use_grid(self.hit.help_hits.len(), vx, vy) {
+            true
+        } else {
+            self.ensure_grid(GridKind::Help, &self.hit.help_hits, |&(id, r, _, _)| (id, r));
+            self.hit.grids.borrow().as_deref().is_some_and(|g| g.help.cell_safe_for_ulp(vx, vy))
+        };
+        let covered_by_help = if safe_help_grid || self.paint.has_active_retained_layers() {
+            self.top_help_at(vx, vy, &mut help_pred).is_some_and(|(_, seq, _)| seq > hit_k)
+        } else {
+            self.hit.help_hits.iter().rev()
+                .find(|&&(id, r, _, link)| help_pred(id, r, link))
+                .is_some_and(|&(_, _, seq, _)| seq > hit_k)
+        };
         !covered_by_help
     }
 
@@ -527,7 +562,8 @@ impl RuntimeCore {
 
     /// Merges interactive `hits`, retained `PresentedFrame::hit_order`, and `drop_hits` at `(x, y)`
     /// in exact reverse (front-to-back) global painter order using `SpatialGrid` for both base
-    /// streams and the cached retained run table.
+    /// streams and the cached retained run table, preserving drop-only overlay z-order via
+    /// `RetainedLayerContent::drop_slot`. Holds a shared `self.hit.grids.borrow()` across `resolve`.
     pub(in crate::runtime::input::hit) fn collect_hits_both_with_presented(
         &self, x: f32, y: f32, mut resolve: impl FnMut(NodeId) -> Option<usize>, out: &mut Vec<usize>,
     ) {
@@ -563,9 +599,9 @@ impl RuntimeCore {
         let (mut next_h, mut next_d, mut ri) = (hc.next(), dc.next(), 0usize);
 
         loop {
-            let key_h = next_h.map(|h| (h + 1, 0u8));
-            let key_d = next_d.map(|d| (drops[d].2, 1u8));
-            let key_r = runs.get(ri).map(|r| (r.hit_slot, 2u8));
+            let key_h = next_h.map(|h| (h + 1, 0usize, 0u8));
+            let key_r = runs.get(ri).map(|r| (r.hit_slot, bridge.map_or(0, |b| b.contents[r.content_idx].drop_slot), 1u8));
+            let key_d = next_d.map(|d| (drops[d].2, d, 2u8));
             if key_h.is_none() && key_d.is_none() && key_r.is_none() { break; }
             if key_r >= key_d && key_r >= key_h {
                 let run = runs[ri];

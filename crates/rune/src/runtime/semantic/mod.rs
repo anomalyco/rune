@@ -16,6 +16,27 @@ use crate::runtime::{AppDriver, HashMap, Node, RuntimeCore};
 
 mod forward;
 
+/// Order-sensitive non-zero hash over active modal `(node_id, optional_host_id)` pairs; returns
+/// `0` only when no modal layer is active.
+#[inline]
+pub(crate) fn hash_modal_layers(layers: impl ExactSizeIterator<Item = (u64, Option<u64>)>) -> u64 {
+    let len = layers.len();
+    if len == 0 {
+        return 0;
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (len as u64);
+    for (id, host) in layers {
+        h = (h.rotate_left(5) ^ id).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let (has_host, host_id) = match host {
+            Some(hid) => (1u64, hid),
+            None => (0u64, 0u64),
+        };
+        h = (h.rotate_left(5) ^ has_host).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h = (h.rotate_left(5) ^ host_id).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h.max(1)
+}
+
 /// Read-only, `Copy`, pointer-sized view over [`RuntimeCore`] for accessibility tree walks,
 /// fingerprints, node building, text extraction, and relation queries.
 #[derive(Clone, Copy)]
@@ -187,13 +208,11 @@ impl<'a> SemanticView<'a> {
             return 0;
         };
         let nodes = &self.core.tree.nodes;
-        let mut h = scope.layers.len() as u64;
-        for layer in &scope.layers {
-            if let Some(n) = nodes.get(layer.index) {
-                h = (h.rotate_left(5) ^ n.id.0).wrapping_mul(0x517c_c1b7_2722_0a95);
-            }
-        }
-        h
+        hash_modal_layers(scope.layers.iter().map(|layer| {
+            let id = nodes.get(layer.index).map_or(0, |n| n.id.0);
+            let host = layer.host.and_then(|hi| nodes.get(hi)).map(|n| n.id.0);
+            (id, host)
+        }))
     }
 
     #[inline(always)]

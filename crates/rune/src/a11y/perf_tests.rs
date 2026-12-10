@@ -884,3 +884,20 @@ fn desktop_throttle_streaming_paces_to_80ms_and_flushes_urgent_input_modal_annou
     assert_eq!(throttle, State::Rest);
     assert_eq!(throttle.deadline(), None);
 }
+
+#[test]
+fn modal_signature_never_collides_with_zero_and_distinguishes_scoped_vs_window_modals() {
+    use crate::runtime::semantic::hash_modal_layers;
+
+    assert_eq!(hash_modal_layers(std::iter::empty()), 0);
+    let win_32 = hash_modal_layers([(32u64, None)].into_iter());
+    let scoped_32 = hash_modal_layers([(32u64, Some(7u64))].into_iter());
+    let scoped_32_zero = hash_modal_layers([(32u64, Some(0u64))].into_iter());
+    assert_ne!(win_32, 0, "single modal NodeId(32) must never collide with inactive 0");
+    assert_ne!(scoped_32, 0);
+    assert_ne!(win_32, scoped_32, "window modal and scoped modal must differ");
+    assert_ne!(win_32, scoped_32_zero, "scoped modal with host 0 must still differ from window modal");
+    for id in 0u64..256 {
+        assert_ne!(hash_modal_layers([(id, None)].into_iter()), 0, "NodeId({id}) collided with 0");
+    }
+}

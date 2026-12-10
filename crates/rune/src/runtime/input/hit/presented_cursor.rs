@@ -27,7 +27,8 @@ pub(super) struct HitRun {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PresentedRunStamp {
     frame_id: FrameId,
-    scene_gen: SceneGeneration,
+    frame_scene_gen: SceneGeneration,
+    bridge_scene_gen: SceneGeneration,
     base_len: usize,
     grid_seq: u64,
     contents_len: usize,
@@ -36,8 +37,8 @@ struct PresentedRunStamp {
     hit_order_ptr: usize,
 }
 
-/// Reusable cache of `(runs, prefix_targets)` keyed by `(frame_id, scene_gen, base_len, grid_seq)`
-/// so repeated point queries against the same `PresentedFrame` allocate zero bytes.
+/// Reusable cache of `(runs, prefix_targets)` keyed by `(frame_id, scene_gen, bridge_scene_gen,
+/// base_len, grid_seq)` so repeated point queries against the same frame allocate zero bytes.
 #[derive(Default)]
 pub(super) struct PresentedRunCache {
     stamp: Option<PresentedRunStamp>,
@@ -58,9 +59,7 @@ impl PresentedRunCache {
     }
 
     #[inline]
-    fn is_fresh(&self, stamp: PresentedRunStamp) -> bool {
-        self.stamp == Some(stamp)
-    }
+    fn is_fresh(&self, stamp: PresentedRunStamp) -> bool { self.stamp == Some(stamp) }
 
     fn rebuild(&mut self, stamp: PresentedRunStamp, bridge: &PresentBridge, frame: &PresentedFrame, base_len: usize) {
         self.prefix_targets.clear();
@@ -87,22 +86,12 @@ impl PresentedRunCache {
         while i < entries.len() {
             let (layer, start) = (entries[i].layer, i);
             i += 1;
-            while i < entries.len() && entries[i].layer == layer {
-                i += 1;
-            }
+            while i < entries.len() && entries[i].layer == layer { i += 1; }
             let Some(content_idx) = resolve_content_idx(bridge, map_ref, layer) else { continue };
             let hit_slot = bridge.contents[content_idx].hit_slot.min(base_len);
-            if hit_slot > prev_slot {
-                needs_sort = true;
-            }
+            if hit_slot > prev_slot { needs_sort = true; }
             prev_slot = hit_slot;
-            self.runs.push(HitRun {
-                content_idx,
-                hit_slot,
-                prefix_targets: self.prefix_targets[content_idx],
-                start,
-                end: i,
-            });
+            self.runs.push(HitRun { content_idx, hit_slot, prefix_targets: self.prefix_targets[content_idx], start, end: i });
         }
         if needs_sort {
             self.runs.sort_by_key(|r| std::cmp::Reverse(r.hit_slot));
@@ -145,7 +134,8 @@ pub(super) fn valid_run_entries<'a>(
 fn run_stamp(bridge: &PresentBridge, frame: &PresentedFrame, base_len: usize, grid_seq: u64) -> PresentedRunStamp {
     PresentedRunStamp {
         frame_id: frame.frame_id,
-        scene_gen: frame.scene_gen,
+        frame_scene_gen: frame.scene_gen,
+        bridge_scene_gen: bridge.scene_gen(),
         base_len,
         grid_seq,
         contents_len: bridge.contents.len(),
@@ -156,7 +146,7 @@ fn run_stamp(bridge: &PresentBridge, frame: &PresentedFrame, base_len: usize, gr
 }
 
 impl RuntimeCore {
-    /// Ensures `HitGrids::presented_runs` is populated for `(frame.frame_id, base_len)`.
+    /// Ensures `HitGrids::presented_runs` is populated for `(frame.frame_id, bridge.scene_gen(), base_len)`.
     pub(super) fn ensure_presented_runs(&self, bridge: &PresentBridge, frame: &PresentedFrame, base_len: usize) {
         let stamp = run_stamp(bridge, frame, base_len, self.hit.grid_seq());
         if self.hit.grids.borrow().as_deref().is_some_and(|g| g.presented_runs.is_fresh(stamp)) {
@@ -175,26 +165,36 @@ impl RuntimeCore {
     /// Walks merged normal UI hits (via `SpatialGrid` when above threshold) and retained
     /// `PresentedFrame::hit_order` entries at `(x, y)` in reverse global painter order with zero
     /// per-query allocations, passing each entry's exact unified global hit index to `f`.
+    ///
+    /// Note: holds a shared `self.hit.grids.borrow()` across `f`, so `f` must not mutably borrow
+    /// `self.hit.grids`.
+    #[inline]
     pub(in crate::runtime::input::hit) fn find_hit_with_presented<T>(
-        &self,
-        x: f32,
-        y: f32,
-        mut f: impl FnMut(usize, NodeId, [f32; 4]) -> Option<T>,
+        &self, x: f32, y: f32, f: impl FnMut(usize, NodeId, [f32; 4]) -> Option<T>,
+    ) -> Option<T> {
+        self.find_hit_with_presented_opt_grid(x, y, true, f)
+    }
+
+    /// Variant of [`Self::find_hit_with_presented`] allowing callers to bypass `SpatialGrid` on
+    /// fractional-zoom 1-ULP cell boundaries while preserving cached retained runs and zero-alloc
+    /// traversal. Holds a shared `self.hit.grids.borrow()` across `f`.
+    pub(super) fn find_hit_with_presented_opt_grid<T>(
+        &self, x: f32, y: f32, allow_grid: bool, mut f: impl FnMut(usize, NodeId, [f32; 4]) -> Option<T>,
     ) -> Option<T> {
         let slice = &self.hit.hits;
         let base_len = slice.len();
         let Some(bridge) = self.paint.present.as_deref() else {
-            return self.find_base_hit_index_at(x, y, f);
+            return if allow_grid {
+                self.find_base_hit_index_at(x, y, f)
+            } else {
+                slice.iter().enumerate().rev().find_map(|(k, &(id, r))| f(k, id, r))
+            };
         };
         let point = Vec2::new(x, y);
         let selected = bridge.select_frame_for_query(&HitQuery::hover(point, self.present_event_time_s())).ok();
-        let use_grid = self.should_use_grid(base_len, x, y);
-        if use_grid {
-            self.ensure_grid(GridKind::Hits, slice, |&e| e);
-        }
-        if let Some((ref frame, _, _)) = selected {
-            self.ensure_presented_runs(bridge, frame, base_len);
-        }
+        let use_grid = allow_grid && self.should_use_grid(base_len, x, y);
+        if use_grid { self.ensure_grid(GridKind::Hits, slice, |&e| e); }
+        if let Some((ref frame, _, _)) = selected { self.ensure_presented_runs(bridge, frame, base_len); }
         let borrow = self.hit.grids.borrow();
         let (runs, total_targets) = match (&selected, borrow.as_deref()) {
             (Some(_), Some(g)) => (g.presented_runs.runs.as_slice(), g.presented_runs.total_targets),
@@ -205,8 +205,7 @@ impl RuntimeCore {
         } else {
             RevCursor::Full(base_len)
         };
-        let (mut ri, mut c_end, mut rem_targets) = (0usize, bridge.contents.len(), total_targets);
-        let mut next_base = base_cur.next();
+        let (mut ri, mut c_end, mut rem_targets, mut next_base) = (0usize, bridge.contents.len(), total_targets, base_cur.next());
 
         loop {
             let take_run = match (runs.get(ri), next_base) {
@@ -219,18 +218,28 @@ impl RuntimeCore {
                 let run = runs[ri];
                 ri += 1;
                 if let Some((ref frame, _, ref targets)) = selected {
-                    if bridge.contents[run.content_idx].is_occluded_at(point) {
-                        continue;
-                    }
+                    let content = &bridge.contents[run.content_idx];
+                    if content.is_occluded_at(point) { continue; }
                     let reg = targets.as_ref();
                     let Some(entries) = valid_run_entries(frame, run, reg) else { continue };
+                    let mut local_cursor = content.targets.len();
                     for entry in entries {
                         if !entry.clipped_rect.contains(point)
                             || reg.check_target(entry.target, entry.target_generation).is_err()
                         {
                             continue;
                         }
-                        let unified_k = run.hit_slot + run.prefix_targets + entry.local_idx as usize;
+                        let idx_u = entry.local_idx as usize;
+                        let local_idx = if content.targets.get(idx_u).is_some_and(|t| t.target == entry.target) {
+                            local_cursor = idx_u;
+                            idx_u
+                        } else {
+                            content.targets[..local_cursor.min(content.targets.len())].iter()
+                                .rposition(|t| t.target == entry.target)
+                                .or_else(|| content.targets.iter().rposition(|t| t.target == entry.target))
+                                .map_or(0, |idx| { local_cursor = idx; idx })
+                        };
+                        let unified_k = run.hit_slot + run.prefix_targets + local_idx;
                         if let Some(out) = f(unified_k, NodeId(entry.target.0), entry.clipped_rect.edges()) {
                             return Some(out);
                         }
@@ -243,21 +252,16 @@ impl RuntimeCore {
                     rem_targets = rem_targets.saturating_sub(bridge.contents[c_end].targets.len());
                 }
                 let (id, r) = slice[k];
-                if let Some(out) = f(k + rem_targets, id, r) {
-                    return Some(out);
-                }
+                if let Some(out) = f(k + rem_targets, id, r) { return Some(out); }
             }
         }
         None
     }
 
     /// Visits merged normal UI hits and retained `PresentedFrame::hit_order` entries at `(x, y)`
-    /// in reverse global painter order until `Break`.
+    /// in reverse global painter order until `Break`. Holds a shared `self.hit.grids.borrow()`.
     pub(in crate::runtime::input::hit) fn for_each_hit_rev_with_presented(
-        &self,
-        x: f32,
-        y: f32,
-        mut f: impl FnMut(NodeId, [f32; 4]) -> ControlFlow<()>,
+        &self, x: f32, y: f32, mut f: impl FnMut(NodeId, [f32; 4]) -> ControlFlow<()>,
     ) {
         let _ = self.find_hit_with_presented(x, y, |_, id, r| match f(id, r) {
             ControlFlow::Continue(()) => None,
@@ -266,12 +270,10 @@ impl RuntimeCore {
     }
 
     /// Visits merged normal UI hits (via `SpatialGrid` when above threshold) and retained
-    /// `PresentedFrame::hit_order` entries at `(x, y)` in ascending global painter order.
+    /// `PresentedFrame::hit_order` entries at `(x, y)` in ascending global painter order. Holds a
+    /// shared `self.hit.grids.borrow()` across `f`.
     pub(in crate::runtime::input::hit) fn for_each_hit_with_presented(
-        &self,
-        x: f32,
-        y: f32,
-        mut f: impl FnMut(NodeId, [f32; 4]),
+        &self, x: f32, y: f32, mut f: impl FnMut(NodeId, [f32; 4]),
     ) {
         let slice = &self.hit.hits;
         let base_len = slice.len();
@@ -285,9 +287,7 @@ impl RuntimeCore {
             return;
         };
         let use_grid = self.should_use_grid(base_len, x, y);
-        if use_grid {
-            self.ensure_grid(GridKind::Hits, slice, |&e| e);
-        }
+        if use_grid { self.ensure_grid(GridKind::Hits, slice, |&e| e); }
         self.ensure_presented_runs(bridge, &frame, base_len);
         let borrow = self.hit.grids.borrow();
         let runs = borrow.as_deref().map_or(&[][..], |g| g.presented_runs.runs.as_slice());
@@ -297,8 +297,7 @@ impl RuntimeCore {
             FwdCursor::Full { cur: 0, end: base_len }
         };
         let reg = targets.as_ref();
-        let mut ri = runs.len();
-        let mut next_base = base_cur.next();
+        let (mut ri, mut next_base) = (runs.len(), base_cur.next());
 
         loop {
             let take_run = match (ri.checked_sub(1).map(|i| runs[i]), next_base) {
@@ -310,9 +309,7 @@ impl RuntimeCore {
             if take_run {
                 ri -= 1;
                 let run = runs[ri];
-                if bridge.contents[run.content_idx].is_occluded_at(point) {
-                    continue;
-                }
+                if bridge.contents[run.content_idx].is_occluded_at(point) { continue; }
                 let Some(entries) = valid_run_entries(&frame, run, reg) else { continue };
                 for entry in entries.iter().rev() {
                     if !entry.clipped_rect.contains(point)

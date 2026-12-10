@@ -228,6 +228,6 @@ mod live {
             }
             Ok(())
         });
-        let _ = settings.ColorValuesChanged(&handler);
+        settings.ColorValuesChanged(&handler).ok();
     }
 }
