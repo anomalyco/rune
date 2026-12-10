@@ -156,24 +156,26 @@ impl Compositor<State> for Gfx {
     fn render(&mut self, f: &mut Frame<'_, State>) {
         let (device, queue, size) = (f.device, f.queue, f.size);
         let t = f.rt.t as f32;
-        let marks = &f.rt.marks;
         let mut at: Vec<u32> = Vec::new();
         let mut layers: Vec<FxLayer> = Vec::new();
         let mut placements: Vec<FxSlot> = Vec::new();
         let mut fire = false;
-        for (n, i) in f.rt.instances.iter().enumerate() {
-            if i.params[1] != KIND_EFFECT {
-                continue;
+        {
+            let paint = f.rt.paint_buffers_mut();
+            for (n, i) in paint.instances.iter().enumerate() {
+                if i.params[1] != KIND_EFFECT {
+                    continue;
+                }
+                let kind = paint.marks.get(n).copied().unwrap_or(0) & 0xff;
+                let k = i.params[3];
+                let [x, y, w, h] = i.rect.map(|v| v / k);
+                let r = i.radii.iter().fold(0.0f32, |a, v| a.max(v.abs())) / k;
+                let Some(l) = layer(kind, i.uv, Shape::rounded(x, y, w, h, r), t) else { continue };
+                fire |= kind == FIRE;
+                at.push(n as u32);
+                layers.push(l);
+                placements.push(FxSlot::default().scale(k).clip(i.clip, i.fade));
             }
-            let kind = marks.get(n).copied().unwrap_or(0) & 0xff;
-            let k = i.params[3];
-            let [x, y, w, h] = i.rect.map(|v| v / k);
-            let r = i.radii.iter().fold(0.0f32, |a, v| a.max(v.abs())) / k;
-            let Some(l) = layer(kind, i.uv, Shape::rounded(x, y, w, h, r), t) else { continue };
-            fire |= kind == FIRE;
-            at.push(n as u32);
-            layers.push(l);
-            placements.push(FxSlot::default().scale(k).clip(i.clip, i.fade));
         }
         let device_key = f.device_key();
         if self.fx.as_ref().is_none_or(|c| c.device_key != device_key || c.format != f.format) {
@@ -193,7 +195,7 @@ impl Compositor<State> for Gfx {
             fx.simulate(queue, f.encoder, None);
         }
         let clear = f.rt.clear_color();
-        f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, size);
+        f.prepare_ui();
         f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |phase, s: &EffectSite<'_>| {
             let Some(k) = at.iter().position(|n| *n == s.index) else { return };
             match phase {

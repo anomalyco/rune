@@ -760,7 +760,8 @@ pub(crate) fn draw_ui(
     renderer.set_element_shaders(rt.element_shaders());
     renderer.set_layer_masks(rt.layer_masks());
     renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
-    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+    let paint = rt.paint_buffers_mut();
+    renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
     renderer.draw(encoder, target, clear);
 }
 

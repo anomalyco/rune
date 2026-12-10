@@ -64,6 +64,7 @@ pub(crate) use driver::{AppDriver, AppRef, AppRefMut, PointerMap, RuntimeHooks, 
 
 pub(crate) mod anchor;
 mod api;
+pub use api::PaintBuffers;
 mod commit;
 mod cx;
 pub(crate) use cx::{PrimaryPointer, viewport::ViewportMetrics};
