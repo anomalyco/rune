@@ -122,7 +122,8 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
   - Skip `report_layout`, `report_drawn` and `report_visible` callbacks when their measured inputs are unchanged.
 - **`VirtualList` & `RetainedRegion`:**
   - Preserve the `RowExtentIndex` `LeafGens` bijection (`extents.has_stale() == heights_cache.is_pending()`).
-  - On a freshly mounted, restored or replaced bottom-pinned list under `tx.commit.lands()`, when no visible row is mounted yet, `SelectBudget::PinnedFirst` mounts visible rows plus `PINNED_FIRST_GUARD` (`0.05` viewport) above on Frame 1 and conditionally schedules an unbudgeted Frame-2 remount (`PinnedFill::Deferred`); if a visible row is already mounted, it selects the full window immediately. Update `PinnedFill` only when `committing`.
+  - The default `PINNED_ROWS` (32) floor on bottom-pinned lists is capped by `(viewport * (1.0 + overscan_vp())).max(PINNED_FLOOR_MIN_PX)` (`1200.0` pt) via `pinned_window_start`, keeping the 32-row floor for compact rows while preventing tall rows from forcing 32 off-screen rows mounted.
+  - On a freshly mounted, restored or replaced bottom-pinned list under `tx.commit.lands()`, when no visible row is mounted yet, `SelectBudget::PinnedFirst` mounts visible rows plus `PINNED_FIRST_GUARD` (`0.05` viewport) above on Frame 1 and schedules incremental `SelectBudget::PinnedFill` (`INDEXED_BUDGET` = `0.5` viewport, >= 1 row/frame) remounts (`PinnedFill::Deferred`) across subsequent frames until `start == full_start`; if a visible row is already mounted, it selects the full window immediately. Update `PinnedFill` only when `committing`.
   - Keep `RetainedRegion` isolated subtree layout calling `touch_kept_layouts()` before `end_commit()`.
 
 ## `rune-kit` & `rune-psychoscript`

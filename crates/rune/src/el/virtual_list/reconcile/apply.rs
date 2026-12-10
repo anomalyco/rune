@@ -286,10 +286,7 @@ impl VirtualList {
             };
             let (mut lo, hi) = self.overscan(eff_offset);
             if ctx.pinned {
-                let floor = self.pinned_rows();
-                if floor > 0 {
-                    lo = lo.min(hi.saturating_sub(floor));
-                }
+                lo = self.pinned_window_start(lo, hi);
             }
             let lo = lo.min(rows);
             let hi = hi.max(lo).min(rows);

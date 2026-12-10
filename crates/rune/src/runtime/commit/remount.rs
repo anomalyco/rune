@@ -123,7 +123,12 @@ impl Measurement<'_> {
                 scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta);
             }
             let shown = std::mem::take(&mut v.shown);
-            v.select_with(offset, pinned, if pinned { crate::el::virtual_list::SelectBudget::None } else { crate::el::virtual_list::SelectBudget::Scroll(&shown) }, true);
+            let budget = if pinned {
+                crate::el::virtual_list::SelectBudget::PinnedFill(&shown)
+            } else {
+                crate::el::virtual_list::SelectBudget::Scroll(&shown)
+            };
+            v.select_with(offset, pinned, budget, true);
             for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.is_mounted(i))) {
                 self.virtual_culled.insert(node_path(&path, Some(key), 0));
             }

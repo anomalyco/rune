@@ -411,7 +411,7 @@ fn pinned_virtual_rows_fresh_settle_defers_offscreen_overscan_to_frame_2_without
 }
 
 #[test]
-fn pinned_virtual_rows_default_overscan_fills_full_32_row_floor_on_frame_2_and_builds_zero_on_frame_3() {
+fn pinned_virtual_rows_default_overscan_fills_32_row_floor_incrementally_and_builds_zero_after_settle() {
     struct State {
         tab: usize,
         tick: u32,
@@ -421,7 +421,8 @@ fn pinned_virtual_rows_default_overscan_fills_full_32_row_floor_on_frame_2_and_b
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let tab = s.tab;
         let built = s.built.clone();
-        // Default overscan (no `.virtual_overscan(...)` override) keeps the 32-row pinned floor.
+        // Default overscan (no `.virtual_overscan(...)` override) keeps the 32-row floor for
+        // compact 30 pt rows (32 * 30 = 960 pt <= 1200 pt ceiling).
         let list = col()
             .key(format!("rows-{tab}"))
             .w_full()
@@ -459,25 +460,40 @@ fn pinned_virtual_rows_default_overscan_fills_full_32_row_floor_on_frame_2_and_b
     let anim_f1 = rt.frame(1.0 / 120.0);
     let path1 = "#0/scroll-1/rows-1";
     let range1 = rt.core().commit.virtuals[path1].range.clone();
-    assert!(range1.len() <= 12 && range1.len() < 32, "Frame 1 must defer 32-row floor offscreen rows: {range1:?}");
-    assert!(anim_f1, "Frame 1 must schedule Frame 2 fill for deferred 32-row floor");
+    assert_eq!(range1, 89..100, "Frame 1 mounts 10 visible + 1 guard row: {range1:?}");
+    assert!(anim_f1, "Frame 1 must schedule incremental fill for deferred 32-row floor");
 
-    // Frame 2 (`Remount`) mounts the entire 32-row floor (`68..100`) in one frame and goes idle.
-    built.borrow_mut().clear();
-    let remounts1 = rt.stats.remounts;
-    let anim_f2 = rt.frame(1.0 / 120.0);
-    let range2 = rt.core().commit.virtuals[path1].range.clone();
-    assert!(rt.stats.remounts > remounts1, "Frame 2 must run virtual Remount");
-    assert_eq!(range2, 68..100, "Frame 2 must reach full 32-row pinned floor + overscan");
-    assert!(!anim_f2, "Frame 2 must settle idle");
+    // Frames 2..N (`Remount` with `SelectBudget::PinnedFill`) fill at most 0.5 vp (5 rows = 150 pt)
+    // per frame until reaching `68..100`, never dumping all 21 remaining rows in Frame 2.
+    let rebuilds1 = rt.stats.rebuilds;
+    let mut prev_start = range1.start;
+    let mut fill_frames = 0usize;
+    loop {
+        built.borrow_mut().clear();
+        let remounts_before = rt.stats.remounts;
+        let anim = rt.frame(1.0 / 120.0);
+        fill_frames += 1;
+        let range = rt.core().commit.virtuals[path1].range.clone();
+        assert_eq!(rt.stats.rebuilds, rebuilds1, "fill frame {fill_frames} must stay on Remount");
+        assert!(rt.stats.remounts > remounts_before, "fill frame {fill_frames} must run Remount");
+        assert!(range.start < prev_start, "strict upward progress on fill frame {fill_frames}: {prev_start} -> {}", range.start);
+        assert!(built.borrow().len() <= 5, "fill frame {fill_frames} budgeted to <= 0.5 vp (5 rows), built {:?}", *built.borrow());
+        prev_start = range.start;
+        if !anim {
+            assert_eq!(range, 68..100, "settled fill reaches full 32-row pinned floor");
+            break;
+        }
+        assert!(fill_frames < 12, "fill must settle well within FILL_FRAMES");
+    }
+    assert_eq!(fill_frames, 5, "21 deferred 30 pt rows fill across 5 frames (5+5+5+5+1)");
 
-    // Frame 3 (next unrelated commit) builds 0 new rows.
+    // Next unrelated commit builds 0 new rows.
     built.borrow_mut().clear();
     rt.update(|s, _| s.tick += 1);
-    let anim_f3 = rt.frame(1.0 / 120.0);
-    assert!(built.borrow().is_empty(), "Frame 3 unrelated commit must build 0 rows, built {:?}", *built.borrow());
+    let anim_after = rt.frame(1.0 / 120.0);
+    assert!(built.borrow().is_empty(), "unrelated commit after settle must build 0 rows, built {:?}", *built.borrow());
     assert_eq!(rt.core().commit.virtuals[path1].range, 68..100);
-    assert!(!anim_f3);
+    assert!(!anim_after);
 
     // Switch to Tab 2 with `tx.settle()` and run a non-committing `content_height()` probe between
     // Frame 1 and Frame 2: the probe must not swallow `PinnedFill::Deferred`.
@@ -487,13 +503,20 @@ fn pinned_virtual_rows_default_overscan_fills_full_32_row_floor_on_frame_2_and_b
     });
     assert!(rt.frame(1.0 / 120.0));
     let path2 = "#0/scroll-2/rows-2";
-    assert!(rt.core().commit.virtuals[path2].range.len() <= 12);
+    assert_eq!(rt.core().commit.virtuals[path2].range, 89..100);
     assert!(rt.content_height() > 0.0);
+    let rebuilds2 = rt.stats.rebuilds;
     let remounts2 = rt.stats.remounts;
     let anim_p2 = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.stats.rebuilds, rebuilds2, "Frame 2 after probe must stay on Remount");
     assert!(rt.stats.remounts > remounts2, "non-committing content_height probe must not swallow Frame 2 Remount");
+    assert_eq!(rt.core().commit.virtuals[path2].range, 84..100, "Frame 2 fills 0.5 vp (5 rows)");
+    assert!(anim_p2, "more fill frames remain after Frame 2");
+    for _ in 0..8 {
+        if !rt.frame(1.0 / 120.0) { break; }
+    }
+    assert_eq!(rt.stats.rebuilds, rebuilds2, "remaining fill frames stay on Remount");
     assert_eq!(rt.core().commit.virtuals[path2].range, 68..100);
-    assert!(!anim_p2);
 }
 
 #[test]
@@ -636,4 +659,132 @@ fn pinned_virtual_rows_zero_overscan_and_in_place_settle_stay_idle() {
     });
     assert!(!rt2.frame(1.0 / 120.0), "in-place tx.settle on already-mounted pinned list stays idle");
     assert_eq!(rt2.core().commit.virtuals["#0/scroll-0/rows-0"].range, full_range);
+}
+
+#[test]
+fn pinned_virtual_rows_tall_rows_cap_floor_and_fill_incrementally_with_zero_scroll_jump() {
+    struct State {
+        tab: usize,
+        tick: u32,
+        built: Rc<RefCell<Vec<(usize, usize)>>>,
+    }
+
+    const COUNT: usize = 60;
+    const VIEW_H: f32 = 600.0;
+    const EST: f32 = 350.0;
+
+    // Offscreen overscan rows (50..57) measure taller (400 pt) than the 350 pt estimate and
+    // taller than the 0.5 vp (300 pt) per-frame budget, exercising both >=1 row/frame forward
+    // progress and 0 px scroll jump as max_offset shifts upward on each fill frame.
+    fn row_height(i: usize) -> f32 {
+        if (50..57).contains(&i) { 400.0 } else { 350.0 }
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let tab = s.tab;
+        let built = s.built.clone();
+        // Default overscan (no override): pixel floor ceiling caps tall rows far below 32.
+        let list = col()
+            .key(format!("rows-{tab}"))
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                COUNT,
+                EST,
+                move |_: &State, i| Cow::Owned(format!("t{tab}-r{i}")),
+                move |_: &State, i| {
+                    let built = built.clone();
+                    memo(format!("t{tab}-r{i}"), 0u32, move || {
+                        built.borrow_mut().push((tab, i));
+                        el().w_full().h(row_height(i)).fill(Color::WHITE)
+                    })
+                },
+            );
+        col()
+            .w_full()
+            .h_full()
+            .child(text(format!("tick {}", s.tick)).h(0.0))
+            .child(col().key(format!("scroll-{tab}")).size(300.0, VIEW_H).scroll(ScrollSpec { stick_bottom: true }).child(list))
+    }
+
+    let visible_rows = |rt: &Runtime<State>, tab: usize| -> Vec<(String, [f32; 4])> {
+        let prefix = format!("t{tab}-r");
+        rt.elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with(&prefix)) && e.visible[3] > 0.0)
+            .map(|e| (e.key.unwrap(), e.rect))
+            .collect()
+    };
+
+    let built = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(State { tab: 0, tick: 0, built: built.clone() }, view, (300.0, VIEW_H), Env::new(true, 1.0));
+    rt.frame(0.0);
+    while rt.frame(1.0 / 120.0) {}
+
+    // 1) Tab 1 switch via tx.settle(): Frame 1 mounts visible (58..60) + guard (57) = 3 rows.
+    built.borrow_mut().clear();
+    rt.update(|s, tx| {
+        s.tab = 1;
+        tx.settle();
+    });
+    let anim_f1 = rt.frame(1.0 / 120.0);
+    let path1 = "#0/scroll-1/rows-1";
+    let range1 = rt.core().commit.virtuals[path1].range.clone();
+    let vis_f1 = visible_rows(&rt, 1);
+    assert_eq!(range1, 57..60, "Frame 1 mounts visible + 1 guard tall row: {range1:?}");
+    assert!(anim_f1, "Frame 1 schedules incremental Remount fill");
+    assert_eq!(vis_f1.len(), 2, "two 350 pt rows cover the 600 pt viewport");
+
+    // Frames 2..3 fill 1 tall row per frame via Remount with 0 px scroll jump on every frame.
+    let rebuilds1 = rt.stats.rebuilds;
+    let mut prev_start = range1.start;
+    let mut fill_frames = 0usize;
+    loop {
+        built.borrow_mut().clear();
+        let remounts_before = rt.stats.remounts;
+        let anim = rt.frame(1.0 / 120.0);
+        fill_frames += 1;
+        let range = rt.core().commit.virtuals[path1].range.clone();
+        let built_now: Vec<usize> = built.borrow().iter().filter(|&&(t, _)| t == 1).map(|&(_, i)| i).collect();
+        assert_eq!(rt.stats.rebuilds, rebuilds1, "tall fill frame {fill_frames} must stay on Remount");
+        assert!(rt.stats.remounts > remounts_before, "tall fill frame {fill_frames} must run Remount");
+        assert_eq!(built_now.len(), 1, "each tall row > 0.5 vp mounts 1 row per frame: {built_now:?}");
+        assert_eq!(range.start, prev_start - 1, "strict 1-row upward progress on frame {fill_frames}");
+        let vis_now = visible_rows(&rt, 1);
+        assert_eq!(vis_now.len(), vis_f1.len());
+        for ((k1, r1), (k2, r2)) in vis_f1.iter().zip(&vis_now) {
+            assert_eq!(k1, k2);
+            assert!((r1[1] - r2[1]).abs() < 1e-3, "0 px scroll jump on {k1} frame {fill_frames}: {} vs {}", r1[1], r2[1]);
+        }
+        prev_start = range.start;
+        if !anim {
+            assert_eq!(range, 55..60, "settled tall window caps at 5 rows instead of 32");
+            break;
+        }
+        assert!(fill_frames < 6, "tall fill must settle promptly");
+    }
+    assert_eq!(fill_frames, 2, "2 deferred tall overscan rows fill across 2 frames");
+
+    // 2) An unrelated non-settling Rebuild mid-fill preserves incremental PinnedFill budgeting
+    //    instead of dumping all remaining deferred rows in one commit.
+    built.borrow_mut().clear();
+    rt.update(|s, tx| {
+        s.tab = 2;
+        tx.settle();
+    });
+    assert!(rt.frame(1.0 / 120.0));
+    let path2 = "#0/scroll-2/rows-2";
+    assert_eq!(rt.core().commit.virtuals[path2].range, 57..60);
+
+    built.borrow_mut().clear();
+    rt.update(|s, _| s.tick += 1);
+    let anim_mid = rt.frame(1.0 / 120.0);
+    let built_mid: Vec<usize> = built.borrow().iter().filter(|&&(t, _)| t == 2).map(|&(_, i)| i).collect();
+    assert_eq!(rt.core().commit.virtuals[path2].range, 56..60, "mid-fill Rebuild still budgets to 1 tall row");
+    assert_eq!(built_mid, [56], "mid-fill Rebuild builds only the single budgeted row");
+    assert!(anim_mid, "remaining deferred row still scheduled");
+
+    let anim_done = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.core().commit.virtuals[path2].range, 55..60);
+    assert!(!anim_done, "settles idle once remaining row mounts");
 }
