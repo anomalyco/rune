@@ -229,3 +229,62 @@ fn active_trim_unused_shrinks_oversized_shadow_drops_promoted_and_shrinks_instan
     assert!(renderer.effects.is_empty());
     assert_eq!(renderer.instances.capacity(), 256);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn trim_unused_fourth_quiet_tick_preserves_direct_draw_and_shrinks_on_next_prepare() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let images = ImageAtlas::default();
+
+    // Grow `self.instances` to 1 MiB (8,192 slots), then settle at 2,400 red squares (300 KiB,
+    // 2x..4x cooldown band) covering pixel (4, 4).
+    let peak: Vec<Instance> = (0..6_000).map(|_| square(0.0, 0.0)).collect();
+    renderer.prepare_ui(device, queue, &mut atlas, &peak, SIZE);
+    assert_eq!(renderer.instances.capacity(), 8_192);
+
+    let steady: Vec<Instance> = (0..2_400).map(|_| square(0.0, 0.0)).collect();
+    renderer.prepare_ui(device, queue, &mut atlas, &steady, SIZE);
+    assert_eq!(renderer.instances.capacity(), 8_192);
+
+    let draw_and_sample = |renderer: &Renderer| -> [u8; 3] {
+        let target = Offscreen::new(device, SIZE.0, SIZE.1);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut encoder);
+        renderer.submit(queue, encoder);
+        let out = target.read(device);
+        let o = (4 * SIZE.0 as usize + 4) * 4;
+        [out[o], out[o + 1], out[o + 2]]
+    };
+
+    // Four consecutive quiet trim ticks arm `ReadyToShrink` without replacing the populated GPU
+    // buffer, so an immediate `draw()` without `prepare()` still renders live red pixels.
+    for tick in 1..=4 {
+        renderer.trim_unused(&mut atlas.resident_caches, &images);
+        assert_eq!(
+            renderer.instances.capacity(),
+            8_192,
+            "tick {tick}: live buffer must stay intact until next prepare()",
+        );
+    }
+    let after_trim_px = draw_and_sample(&renderer);
+    assert!(
+        after_trim_px[0] > 230 && after_trim_px[1] < 15 && after_trim_px[2] < 15,
+        "direct draw() after 4th quiet trim must still render live red geometry, got {after_trim_px:?}",
+    );
+
+    // Next prepare() executes the deferred 2x shrink (8,192 -> 4,096) right before uploading,
+    // and subsequent draw() renders the exact same red pixels without thrashing on repeat trim.
+    renderer.prepare_ui(device, queue, &mut atlas, &steady, SIZE);
+    assert_eq!(renderer.instances.capacity(), 4_096);
+    let after_prepare_px = draw_and_sample(&renderer);
+    assert!(
+        after_prepare_px[0] > 230 && after_prepare_px[1] < 15 && after_prepare_px[2] < 15,
+        "draw() after deferred 2x shrink + prepare() must render red geometry, got {after_prepare_px:?}",
+    );
+    renderer.trim_unused(&mut atlas.resident_caches, &images);
+    assert_eq!(renderer.instances.capacity(), 4_096);
+}
