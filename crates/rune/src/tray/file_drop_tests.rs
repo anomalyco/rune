@@ -398,31 +398,39 @@ mod macos_tests {
             assert!(registered_types(&view).is_empty());
 
             // Dropping registration synchronously inside the callback must not conflict with borrows.
+            thread_local! {
+                static REENTRANT_DROP_REG: RefCell<Option<TrayDropRegistration>> =
+                    const { RefCell::new(None) };
+            }
+            struct ClearReentrantDropReg;
+            impl Drop for ClearReentrantDropReg {
+                fn drop(&mut self) {
+                    let removed = REENTRANT_DROP_REG.with(|cell| cell.borrow_mut().take());
+                    drop(removed);
+                }
+            }
+            let reentrant_guard = ClearReentrantDropReg;
             let called = Arc::new(AtomicBool::new(false));
-            let live_reg: Rc<RefCell<Option<TrayDropRegistration>>> = Rc::new(RefCell::new(None));
-            let live_reg_drop = live_reg.clone();
             let cb_called = called.clone();
-            struct MainDropSlot(Rc<RefCell<Option<TrayDropRegistration>>>);
-            // SAFETY: used strictly inside this main-thread synchronous callback.
-            unsafe impl Send for MainDropSlot {}
-            // SAFETY: used strictly inside this main-thread synchronous callback.
-            unsafe impl Sync for MainDropSlot {}
-            let cb_reg = MainDropSlot(live_reg_drop);
-            *live_reg.borrow_mut() = Some(TrayDropRegistration::install(
+            let reentrant_reg = TrayDropRegistration::install(
                 mtm,
                 &view,
                 Arc::new(move |ev| {
                     assert!(matches!(ev, TrayEvent::FilesDropped(_)));
-                    let removed = cb_reg.0.borrow_mut().take();
+                    let removed = REENTRANT_DROP_REG.with(|cell| cell.borrow_mut().take());
                     drop(removed);
                     cb_called.store(true, Ordering::SeqCst);
                 }),
-            ));
+            );
+            REENTRANT_DROP_REG.with(|cell| {
+                *cell.borrow_mut() = Some(reentrant_reg);
+            });
             // SAFETY: invoking `-performDragOperation:` on main thread; callback drops registration.
             let performed: Bool = unsafe { msg_send![&*view, performDragOperation: &*copy_info] };
             assert!(performed.as_bool());
             assert!(called.load(Ordering::SeqCst));
             assert!(registered_types(&view).is_empty());
+            drop(reentrant_guard);
         } else {
             drop(reg);
             assert!(registered_types(&view).is_empty());

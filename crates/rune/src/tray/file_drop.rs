@@ -192,12 +192,14 @@ mod macos {
     }
 
     fn unregister_target(key: usize, token: u64) {
-        if let Ok(()) = DROP_TARGETS.try_with(|map| {
-            let mut map = map.borrow_mut();
-            if map.get(&key).is_some_and(|entry| entry.token == token) {
-                map.remove(&key);
-            }
-        }) {}
+        DROP_TARGETS
+            .try_with(|map| {
+                let mut map = map.borrow_mut();
+                if map.get(&key).is_some_and(|entry| entry.token == token) {
+                    map.remove(&key);
+                }
+            })
+            .ok();
     }
 
     #[cfg(test)]
