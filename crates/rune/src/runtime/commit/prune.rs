@@ -349,7 +349,7 @@ fn classify_node_flags(
         vc_scale = hs || gs;
         vc_hover_paint = vc.hover_fill.is_some() || vc.hover_border.is_some() || vc.hover_radius.is_some() || vc.hover_brightness.is_some();
         vc_press_paint = vc.press_color.is_some() || vc.press_fill.is_some() || vc.press_border.is_some() || vc.press_brightness.is_some();
-        if vc.pixels.is_some() { bits |= F_LIVE_PIXELS; }
+        if vc.pixels.is_some() || vc.shader.as_ref().is_some_and(|s| s.has_textures()) { bits |= F_LIVE_PIXELS; }
         if vc.shape_builder.as_ref().is_some_and(|sb| sb.is_versioned()) {
             versioned_shape_nodes.push(node_idx);
         }

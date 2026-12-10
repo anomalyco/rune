@@ -474,6 +474,21 @@ impl ImageAtlas {
         Some((placed, next, held))
     }
 
+    /// Returns a content version tag `(pixels_id, generation_and_frame)` for a slot placed by
+    /// `place_at*` on `pixels`, without locking `pixels`.
+    #[doc(hidden)]
+    pub fn placed_version(&self, pixels: &Pixels, placed: &Placed) -> (u64, u64) {
+        for level in 0..16 {
+            if let Some(slot) = self.slots.get(&(pixels.id, level))
+                && slot.page == placed.page
+                && [slot.x, slot.y, slot.w, slot.h] == placed.rect
+            {
+                return (pixels.id, slot.generation ^ ((slot.frame as u64).rotate_left(32)));
+            }
+        }
+        pixels.signature()
+    }
+
     /// Whether placing the still image `held` describes would yield the same placement without
     /// copying or relocating, without touching the slot.
     #[doc(hidden)]

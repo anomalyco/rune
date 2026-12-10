@@ -4,8 +4,11 @@
 pub mod abi;
 pub mod worker;
 
-pub use abi::{ELEMENT_SHADER_PRELUDE_WGSL, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec};
-pub use abi::{ElementShaderDraw, LAYER_SHADER_PARAM, MAX_SHADER_PIPELINES};
+pub use abi::{
+    ELEMENT_SHADER_PRELUDE_WGSL, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,
+    MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderTexUniform,
+};
+pub use abi::{ElementShaderDraw, ElementShaderTexture, LAYER_SHADER_PARAM, MAX_SHADER_PIPELINES};
 
 /// Result of querying or preparing a custom element shader pipeline for a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +96,7 @@ pub struct Cache {
     pub bind_layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
     pub sampler: wgpu::Sampler,
+    pub empty_view: wgpu::TextureView,
     pub entries: Vec<CacheEntry>,
     pub stamp: u64,
 }
@@ -115,6 +119,7 @@ impl Cache {
             bind_layout: base.bind_layout,
             pipeline_layout: base.pipeline_layout,
             sampler: base.sampler,
+            empty_view: base.empty_view,
             entries: Vec::new(),
             stamp: 0,
         }

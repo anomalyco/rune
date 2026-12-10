@@ -139,6 +139,11 @@ impl PageBindings {
         h.max(1)
     }
 
+    #[inline]
+    pub fn image_versions(&self) -> &[u64] {
+        &self.image_versions
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn image_version(&self, page: usize) -> Option<u64> {
         self.image_versions.get(page).copied()
@@ -180,6 +185,9 @@ impl Target {
     pub fn clear_bound_images(&mut self) {
         self.images.clear();
         self.bound_images.clear();
+        if let Some(sh) = &mut self.shader {
+            sh.clear_image_bindings();
+        }
     }
 }
 
@@ -257,6 +265,9 @@ impl Layers {
         let pb = &mut self.page_bindings;
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             drop_stale_slots(&mut t.images, &mut t.bound_images, &pb.image_versions, None, &mut pb.image_bits);
+            if let Some(sh) = &mut t.shader {
+                sh.prune_stale_images(&pb.image_versions);
+            }
         }
     }
 

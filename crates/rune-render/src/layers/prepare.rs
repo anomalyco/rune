@@ -253,7 +253,18 @@ impl Renderer {
                             self.layers.allocations += 1;
                         }
                         let draw = &self.layers.pending_shaders[shader_idx];
-                        t.shader.as_mut().unwrap().prepare(staging, draw, draw.spec.content_hash(), rect, self.srgb_blend);
+                        t.shader.as_mut().unwrap().prepare(
+                            device,
+                            cache,
+                            staging,
+                            draw,
+                            shader_idx,
+                            draw.spec.content_hash(),
+                            rect,
+                            self.srgb_blend,
+                            &self.images,
+                            self.layers.page_bindings.image_versions(),
+                        );
                     }
                     if !skip_render {
                         if l.blur > 0.0 {

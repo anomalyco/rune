@@ -82,6 +82,14 @@ fn same_element_shader(
         && canon_f32_bits(a.scale) == canon_f32_bits(b.scale)
         && canon_f32_bits(a.time) == canon_f32_bits(b.time)
         && a.params.iter().zip(&b.params).all(|(x, y)| x.map(canon_f32_bits) == y.map(canon_f32_bits))
+        && a.textures.iter().zip(&b.textures).all(|(x, y)| {
+            x.page == y.page
+                && x.flags == y.flags
+                && x.content_tag == y.content_tag
+                && x.atlas_uv.map(canon_f32_bits) == y.atlas_uv.map(canon_f32_bits)
+                && x.place_rect.map(canon_f32_bits) == y.place_rect.map(canon_f32_bits)
+                && x.size.map(canon_f32_bits) == y.size.map(canon_f32_bits)
+        })
 }
 
 /// Conservative, fail-closed runtime guard for resting producer-only app invalidations

@@ -535,6 +535,13 @@ impl RuntimeCore {
             marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
             if !keep_border_round_inside { round_layer(&mut marker, *clip, *rounded, &mut layer_round); }
             if p.blur > 0.0 || shader_isolate { layer_round = None; }
+            let node_id = n.id;
+            let shader_tex_ctx = (shader_isolate && own_shader.as_ref().is_some_and(|sh| sh.has_textures()))
+                .then(|| {
+                    let snaps = !(pinh.snap_off() || n.vis_flags.no_pixel_snap());
+                    let snap_u = if snaps { (1.0 - (sc - 1.0).abs() * 32.0).clamp(0.0, 1.0) } else { 0.0 };
+                    (n.vis.surface_place, n.vis.image_filter, snap_u)
+                });
             if shader_isolate && let Some(shader) = own_shader.as_ref() {
                 let eff_scale = (sc * s).max(1e-4);
                 let (params, param_count) = shader.uniform_data().resolve();
@@ -542,7 +549,7 @@ impl RuntimeCore {
                 if shader.uses_clock() && visible {
                     self.paint.shader_clocks_active = true;
                 }
-                let draw = crate::render::ElementShaderDraw::new(
+                let mut draw = crate::render::ElementShaderDraw::new(
                     start_idx as u32,
                     shader.spec().clone(),
                     [w / eff_scale, h / eff_scale],
@@ -553,12 +560,24 @@ impl RuntimeCore {
                     param_count,
                 )
                 .with_pending(shader.pending_mode());
+                if let Some((surface_place, image_filter, snap_u)) = shader_tex_ctx {
+                    let exact_size = [(r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0)];
+                    let textures = self.resolve_element_shader_textures(
+                        shader,
+                        [r[0], r[1], w, h],
+                        exact_size,
+                        surface_place,
+                        image_filter,
+                        snap_u,
+                        now,
+                    );
+                    draw = draw.with_textures(textures);
+                }
                 marker.params[3] = crate::render::LAYER_SHADER_PARAM;
                 marker.uv = crate::render::pack_u64_f32(draw.state_hash);
                 self.paint.element_shaders.push(draw);
             }
             let marker_rect = marker.rect;
-            let node_id = n.id;
             self.instances.push(marker);
             self.maybe_open_cycle_layer(paint_keep::cycle::CycleLayerOpen {
                 node: i,
@@ -685,6 +704,79 @@ impl RuntimeCore {
             surface_start,
             layer_round,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_element_shader_textures(
+        &mut self,
+        shader: &crate::el::ElementShader,
+        el_rect: [f32; 4],
+        exact_size: [f32; 2],
+        surface_place: crate::SurfacePlace,
+        image_filter: crate::ImageFilter,
+        snap_u: f32,
+        now: f64,
+    ) -> [crate::render::ElementShaderTexture; crate::render::MAX_SHADER_TEXTURES] {
+        let mut out = [crate::render::ElementShaderTexture::default(); crate::render::MAX_SHADER_TEXTURES];
+        for (slot_idx, tex) in shader.textures().iter().enumerate().take(crate::render::MAX_SHADER_TEXTURES) {
+            let src_size = tex.pixels().size();
+            if src_size.0 == 0 || src_size.1 == 0 {
+                continue;
+            }
+            let (drawn_rect, crop) = crate::pixels::fit_in_exact(
+                tex.fit(),
+                surface_place,
+                el_rect,
+                exact_size,
+                src_size,
+                snap_u,
+            );
+            let span = [crop[2] - crop[0], crop[3] - crop[1]];
+            let mip_size = if span[0] > 0.0 && span[1] > 0.0 {
+                [drawn_rect[2] / span[0], drawn_rect[3] / span[1]]
+            } else {
+                [0.0; 2]
+            };
+            if drawn_rect[2] > 0.0
+                && drawn_rect[3] > 0.0
+                && span[0] > 0.0
+                && span[1] > 0.0
+                && let Some((image, next, _held)) = self.images.place_at_filtered_held(
+                    tex.pixels(),
+                    mip_size,
+                    Some(now),
+                    image_filter,
+                )
+            {
+                if let Some(at) = next {
+                    self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
+                }
+                let [ax, ay, aw, ah] = image.rect.map(|v| v as f32);
+                let ox = (crop[0] * aw).round().clamp(0.0, (aw - 1.0).max(0.0));
+                let oy = (crop[1] * ah).round().clamp(0.0, (ah - 1.0).max(0.0));
+                let sw = (span[0] * aw).clamp(0.0, aw - ox);
+                let sh = (span[1] * ah).clamp(0.0, ah - oy);
+                let mut flags = crate::runtime::paint::helpers::placed_image_flags(&image);
+                if image_filter == crate::ImageFilter::Nearest {
+                    flags |= crate::render::shader_consts::IMAGE_FLAG_NEAREST;
+                }
+                let content_tag = self.images.placed_version(tex.pixels(), &image);
+                out[slot_idx] = crate::render::ElementShaderTexture {
+                    page: Some(image.page as u32),
+                    atlas_uv: [ax + ox, ay + oy, sw, sh],
+                    place_rect: [
+                        drawn_rect[0] - el_rect[0],
+                        drawn_rect[1] - el_rect[1],
+                        drawn_rect[2],
+                        drawn_rect[3],
+                    ],
+                    size: [src_size.0 as f32, src_size.1 as f32],
+                    flags,
+                    content_tag,
+                };
+            }
+        }
+        out
     }
 }
 

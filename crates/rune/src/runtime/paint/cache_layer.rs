@@ -248,7 +248,7 @@ impl RuntimeCore {
                     || n.above.is_some()
                     || n.vis.cold.get().is_some_and(|vc| {
                         let desc = n.parent().is_some_and(|p| self.paint.cache_inside_scratch[p]);
-                        vc.shader.as_ref().is_some_and(|s| s.uses_clock() || s.has_live())
+                        vc.shader.as_ref().is_some_and(|s| s.uses_clock() || s.has_live() || s.has_textures())
                             || (desc && vc.clip_in_scroll)
                             || (vc.backdrop_blur > 0.0
                                 && !self.host.system_reduced_transparency
