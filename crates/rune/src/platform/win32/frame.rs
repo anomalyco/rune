@@ -383,18 +383,18 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
         };
     }
     // SAFETY: each arm reads the message's own parameters as Windows documents them, on a
-    // live window this thread owns.
+    // live window this thread owns; `WM_NCCALCSIZE` keeps only a raw handle (`nccalcsize`).
     unsafe {
         match message {
             WM_NCCALCSIZE if wparam != 0 => {
-                let params = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
-                let outer = params.rgrc[0];
-                let old_client = params.rgrc[2];
+                let params = super::nccalcsize::NcCalcSize::from_lparam(lparam);
+                let (outer, old_client) = (params.rect(0), params.rect(2));
                 DefSubclassProc(hwnd, message, wparam, lparam);
-                params.rgrc[0] = nccalcsize_restored(outer, params.rgrc[0]);
-                if IsZoomed(hwnd) != 0 { fit_maximized(hwnd, &outer, &mut params.rgrc[0]); }
+                let mut client = nccalcsize_restored(outer, params.rect(0));
+                if IsZoomed(hwnd) != 0 { fit_maximized(hwnd, &outer, &mut client); }
+                params.set_rect(0, client);
                 if super::dpi_drag::wants_valid_rects(hwnd) {
-                    super::dpi_drag::apply_valid_rects(params, old_client);
+                    params.set_valid_rects(client, old_client);
                     return WVR_VALIDRECTS as LRESULT;
                 }
                 return 0;
