@@ -32,6 +32,7 @@ fn holds_whole_then_matches_plain_remove_frame_for_frame() {
     let mut t = 0.0;
     while t < 0.25 - 1e-9 {
         let out = s.frame_at(t);
+        assert!(out.exited.is_empty(), "t={t}: not exited yet");
         let p = s.presented(delayed).expect("delayed node stays drawn while waiting");
         assert_eq!(p.phase, Phase::Exiting { generation: 1 }, "t={t}: phase is exiting");
         assert_eq!((p.rect.y, p.opacity), (0.0, 1.0), "t={t}: stays whole at rest");
@@ -39,7 +40,6 @@ fn holds_whole_then_matches_plain_remove_frame_for_frame() {
             (s.store().waiting_until().expect("waiting_until reported") - 0.25).abs() < 1e-6,
             "t={t}: due at 0.25"
         );
-        assert!(out.exited.is_empty(), "t={t}: not exited yet");
         t += 1.0 / HZ;
     }
 
@@ -117,14 +117,14 @@ fn reduce_motion_keeps_delay_and_only_fades() {
     let mut gone = None;
     let mut t = 0.0;
     while t <= 1.0 + 1e-9 {
-        let out = s.frame_at(t);
+        let exited = s.frame_at(t).exited.contains(&id);
         if let Some(p) = s.presented(id) {
             assert_eq!(p.rect.y, 0.0, "t={t}: nothing travels under Reduce Motion");
             if t < 0.3 - 1e-9 {
                 assert_eq!(p.opacity, 1.0, "t={t}: the fade waits");
             }
         }
-        if out.exited.contains(&id) {
+        if exited {
             gone = Some(t);
             break;
         }
