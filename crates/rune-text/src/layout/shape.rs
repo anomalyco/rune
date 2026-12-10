@@ -174,7 +174,7 @@ impl TextSystem {
                     .then_some((i, r, lead, trail))
             })
             .collect();
-        let mut no_wrap: Vec<(usize, usize)> = Vec::new();
+        let mut no_wrap: Vec<(usize, usize)> = Vec::with_capacity(no_wrap_ranges.len());
         for &(s, e) in no_wrap_ranges {
             let start = (s as usize).min(text.len());
             let end = (e as usize).min(text.len());
@@ -229,14 +229,15 @@ impl TextSystem {
         let _shape_ns = rune_core::marks::Timed::start("text.shape_ns", true);
         let _shape_time = crate::profile::TextScope::enter();
         let mono_style = matches!(style.family, Family::Mono | Family::SystemMono);
-        let tabs = if spec.mono_tab_columns.get() > 1 && text.contains('\t') { mono_tab_stops(text, spans, mono_style, spec.mono_tab_columns) } else { Vec::new() };
+        let first_tab = text.as_bytes().iter().position(|&b| b == b'\t');
+        let tabs = if spec.mono_tab_columns.get() > 1 && first_tab.is_some() { mono_tab_stops(text, spans, mono_style, spec.mono_tab_columns) } else { Vec::new() };
         let widen = if tabs.is_empty() { Vec::new() } else { self.mono_tab_widening(&tabs, spans, style, scale) };
         // Parley has no tab stops and fonts draw a tab as a missing glyph (or nothing): shape it
         // as a space, one byte like the tab, so every byte range still holds. Monospace tabs
         // then widen to the next `mono_tab_columns`-column stop through word spacing.
         let spaced;
-        let text = if text.contains('\t') {
-            spaced = zeroize::Zeroizing::new(text.replace('\t', " "));
+        let text = if let Some(first) = first_tab {
+            spaced = zeroize::Zeroizing::new(super::rich::replace_tabs_with_spaces(text, first));
             spaced.as_str()
         } else {
             text
@@ -255,7 +256,7 @@ impl TextSystem {
         let mut routes = fallback::routes(text);
         if !allow_keyboard_route || matches!(style.family, Family::Mono | Family::SystemMono | Family::Named(_)) {
             routes.retain(|(_, r)| *r != Route::Keyboard);
-        } else if !flat_styles.is_empty() {
+        } else if !flat_styles.is_empty() && routes.iter().any(|(_, r)| *r == Route::Keyboard) {
             let named: Vec<_> = flat_styles.iter().filter(|s| matches!(s.span_family(), Some(crate::SpanFamily::Named(_)))).map(crate::SpanStyle::range).collect();
             fallback::strip_keyboard_routes(&mut routes, &named);
         }

@@ -44,13 +44,25 @@ pub fn parts(template: &str) -> impl Iterator<Item = Part<'_>> {
 
 /// The template with each `{{name}}` replaced by its argument's `Display`.
 pub fn render(template: &str, args: &[(&str, &dyn Display)]) -> String {
+    render_with_fallback(template, args, None)
+}
+
+pub(crate) fn render_with_fallback(
+    template: &str,
+    args: &[(&str, &dyn Display)],
+    fallback: Option<(&str, &dyn Display)>,
+) -> String {
     let mut out = String::with_capacity(template.len() + 16);
     for part in parts(template) {
         match part {
             Part::Text(text) => out.push_str(text),
             Part::Arg(name) => {
                 if let Some((_, value)) = args.iter().find(|(n, _)| *n == name) {
-                    out += &value.to_string();
+                    core::fmt::write(&mut out, format_args!("{value}"))
+                        .expect("Display implementation returned an error");
+                } else if let Some((_, value)) = fallback.filter(|(n, _)| *n == name) {
+                    core::fmt::write(&mut out, format_args!("{value}"))
+                        .expect("Display implementation returned an error");
                 }
             }
         }
