@@ -34,7 +34,7 @@ mod target {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-mod cg {
+pub(crate) mod cg {
     use objc2::encode::{Encoding, RefEncode};
     use std::ffi::c_void;
     #[repr(C)]

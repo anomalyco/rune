@@ -95,6 +95,7 @@ impl Renderer {
         self.core.effects_unchanged();
     }
 
+    #[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
     #[inline]
     pub(crate) fn redraws_in_place(&self, slots: bool) -> Result<(), &'static str> {
         self.core.redraws_in_place(slots)
@@ -247,12 +248,6 @@ impl Renderer {
         done: impl FnOnce() + Send + 'static,
     ) {
         self.core.build_surfaces(device, draws, done);
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn surfaces_pending(&self) -> bool {
-        self.core.surfaces_pending()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -676,12 +671,6 @@ impl Renderer {
         images: Option<&ImageAtlas>,
     ) -> WindowResidency {
         self.core.residency_snapshot(window_id, atlas, images)
-    }
-
-    #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
-    #[inline]
-    pub(crate) fn format_residency_pools(&self) -> String {
-        self.core.format_residency_pools()
     }
 
     #[inline]
