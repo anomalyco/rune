@@ -13,7 +13,8 @@ Try every component live in your browser at [anoma.ly/rune/components/](https://
 | Crate | Holds | Brand-specific? |
 |---|---|---|
 | `crates/rune` | Elements, layout, renderer, `Theme::from_json`, box shadows, gradients, `El::anchored` overlays. | No |
-| `crates/rune-kit` | `Kit` token schema (`Palette`, `Elevation`, `Type`, `Radius`, `Motion`, `Glyphs`, `Metrics`), components, and `Kit::neutral`. | No |
+| `crates/rune-kit-core` | Canonical `Kit` token schema (`Palette`, `Elevation`, `Type`, `Radius`, `Motion`, `Glyphs`, `Metrics`), core components, `Kit::neutral`, and opt-in `studio` widgets. | No |
+| `crates/rune-kit` | 100%-compatible re-export facade over `rune-kit-core` with `studio` always enabled. | No |
 | `themes/opencode` (`rune-theme-opencode`) | OpenCode's resolved light/dark theme tokens (`assets/theme.json`), fonts, icons, and `Kit` mapping. | Yes (only here) |
 | `examples/kit-gallery` | One scene per story ID (`--kit neutral` renders on `Kit::neutral`). | Uses the theme |
 

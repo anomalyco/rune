@@ -1,0 +1,73 @@
+[package]
+name = "rune-kit-core"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Core implementation of generic, themable components for Rune (`Kit`), with optional `studio` components."
+
+[dependencies]
+procwatch = { workspace = true }
+rune = { workspace = true }
+rune-headless = { workspace = true }
+# The built-in syntax highlighter: Desktop's own lexers (syntax).
+rune-highlights = { workspace = true, optional = true }
+rune-mermaid = { workspace = true, optional = true }
+rune-motion = { workspace = true }
+# Search's accent folding (`search`): NFD, the data Parley already links.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+unicode-segmentation = { workspace = true }
+pulldown-cmark = { version = "0.13", default-features = false, optional = true }
+miniz_oxide = { workspace = true, optional = true }
+skrifa = { workspace = true, optional = true }
+tiny-skia = { workspace = true, optional = true }
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+wasmi = { workspace = true, optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = ["Blob", "BlobPropertyBag", "ErrorEvent", "MessageEvent", "Url", "Window", "Worker"] }
+
+[features]
+default = ["syntax"]
+# Authoring and studio components (`ansi_log`, `chart`, `code_editor`, `media_viewer`,
+# `node_graph`, `number_pad`, `sortable`, `swipe_row`, `timeline`, `wheel_picker`, `zoom_pan`).
+# Off by default here; always enabled by the `rune-kit` compatibility facade.
+studio = []
+# Built-in syntax highlighting via `rune-highlights` (80 languages). Disable with
+# `default-features = false` to drop the lexers when an app provides its own highlighter or
+# draws no code.
+syntax = ["dep:rune-highlights"]
+# `Markdown` and `MarkdownStyle`. Built-in code fence highlighting comes from the default
+# `syntax` feature; with `default-features = false, features = ["markdown"]`, fenced code blocks
+# draw as plain monospace text unless a custom highlighter is passed. Add `"syntax"` to keep
+# the built-in `rune-highlights` lexers.
+markdown = ["dep:pulldown-cmark"]
+# Native ```mermaid diagrams in `Markdown` (17 diagram types), and `mermaid`.
+mermaid = ["markdown", "dep:rune-mermaid"]
+# Sandboxed LaTeX display math for closed ```latex and ```math fences in `Markdown`, and `math`:
+# runs `ratex-math.wasm` inside `wasmi` with hard fuel and 16 MiB linear-memory caps on a lazy
+# background worker (native), or browser WebAssembly in a terminable Web Worker (`wasm32`).
+math = [
+    "markdown",
+    "dep:miniz_oxide",
+    "dep:skrifa",
+    "dep:tiny-skia",
+    "dep:wasmi",
+    "dep:js-sys",
+    "dep:wasm-bindgen",
+    "dep:web-sys",
+]
+# Optional `serde` serialization for headless state models such as `DockLayout`.
+serde = ["rune-headless/serde"]
+# Phase timings for the headless benches (`markdown_resize`).
+frame-profile = ["rune/frame-profile"]
+
+[dev-dependencies]
+rune = { workspace = true, default-features = true }
+rune-theme-opencode = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

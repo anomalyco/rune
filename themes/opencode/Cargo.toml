@@ -7,7 +7,7 @@ description = "OpenCode's design language (@opencode/ui tokens, fonts, icons) as
 
 [dependencies]
 rune = { workspace = true }
-rune-kit = { workspace = true }
+rune-kit-core = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]

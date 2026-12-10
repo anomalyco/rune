@@ -4613,12 +4613,23 @@ version = "0.1.0"
 name = "rune-kit"
 version = "0.0.1"
 dependencies = [
+ "procwatch",
+ "resvg",
+ "rune",
+ "rune-kit-core",
+ "rune-theme-opencode",
+ "serde_json",
+]
+
+[[package]]
+name = "rune-kit-core"
+version = "0.0.1"
+dependencies = [
  "icu_normalizer",
  "js-sys",
  "miniz_oxide 0.9.1",
  "procwatch",
  "pulldown-cmark",
- "resvg",
  "rune",
  "rune-headless",
  "rune-highlights",
@@ -4920,6 +4931,7 @@ version = "0.0.1"
 dependencies = [
  "rune",
  "rune-kit",
+ "rune-kit-core",
  "serde_json",
 ]
 

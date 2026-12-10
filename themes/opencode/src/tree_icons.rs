@@ -19,7 +19,7 @@
 mod catalog;
 
 use rune::{Color, Icon, TextStyle};
-use rune_kit::{Kit, TreeItem, TreeStyle};
+use rune_kit_core::{Kit, TreeItem, TreeStyle};
 
 /// A folder row's disclosure (`outline-chevron-right`, 16 points), drawn 1 point low.
 pub static CHEVRON: &Icon = &crate::icons::OUTLINE_CHEVRON_RIGHT;
