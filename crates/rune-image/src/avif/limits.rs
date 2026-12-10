@@ -6,8 +6,12 @@ use crate::header::{be_u32, be_u64, bytes_at};
 use crate::{ImageError, ImageLimits};
 pub(super) const ALPHA_AUX_URN: &[u8] = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
 
+#[cold]
+#[inline(never)]
 pub(super) fn too_large() -> ImageError { ImageError("AVIF is too large".into()) }
 
+#[cold]
+#[inline(never)]
 fn invalid(msg: &str) -> ImageError { ImageError(format!("AVIF: {msg}")) }
 
 fn check_dimensions(w: u32, h: u32, bytes_per_pixel: u64, limits: ImageLimits) -> Result<(), ImageError> {

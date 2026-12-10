@@ -279,8 +279,13 @@ pub struct EditOutcome {
 }
 
 impl TextEdit {
+    #[inline]
     pub fn new(text: impl Into<String>) -> TextEdit {
-        let text = text.into();
+        Self::from_owned(text.into())
+    }
+
+    /// Non-generic body of [`Self::new`], so each `text` type only instantiates the thin shell.
+    fn from_owned(text: String) -> TextEdit {
         let n = text.len();
         TextEdit {
             text,
@@ -524,8 +529,13 @@ impl TextEdit {
 
     /// Replace the whole draft and discard its history, preserving focus and password mode.
     /// To replace the whole text as a discrete undo step, use [`Self::replace_text_recorded`]; to shape user input in place, use [`Self::amend_text`].
+    #[inline]
     pub fn replace_text(&mut self, text: impl Into<String>) {
-        let text = text.into();
+        self.replace_owned_text(text.into());
+    }
+
+    /// Non-generic body of [`Self::replace_text`].
+    fn replace_owned_text(&mut self, text: String) {
         wipe(&mut self.text);
         self.text = text;
         self.content_rev.bump();

@@ -28,14 +28,20 @@ const FEED_CHUNK: usize = 64 * 1024;
 /// channels without allocating an extra full-frame intermediate buffer.
 const STREAM_SCRATCH_SAMPLES: usize = 3072;
 
+#[cold]
+#[inline(never)]
 fn invalid(msg: &str) -> ImageError {
     ImageError(format!("JPEG XL: {msg}"))
 }
 
+#[cold]
+#[inline(never)]
 fn too_large() -> ImageError {
     ImageError("JPEG XL image exceeds pixel budget".into())
 }
 
+#[cold]
+#[inline(never)]
 fn jxl_err(e: Box<dyn std::error::Error + Send + Sync + 'static>) -> ImageError {
     ImageError(format!("JPEG XL: {e}"))
 }
