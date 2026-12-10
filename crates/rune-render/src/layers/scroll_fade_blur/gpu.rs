@@ -284,6 +284,7 @@ impl Renderer {
         device: &wgpu::Device,
         plus_lighter: bool,
     ) {
+        const _: () = assert!(BlendMode::COUNT <= 16);
         let mut mode_bits = 0u16;
         for l in &self.layers.plan {
             if l.planned != Planned::Hidden && l.scroll_fade_blur.is_some() {

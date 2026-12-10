@@ -329,6 +329,7 @@ impl Renderer {
     /// Ensures lazy fixed-function composite pipelines exist for every non-`Normal` [`BlendMode`]
     /// used by visible standard layers this frame, across all active target formats.
     pub fn ensure_blend_mode_pipelines(&mut self, device: &wgpu::Device) {
+        const _: () = assert!(BlendMode::COUNT <= 16);
         let mut mode_bits = 0u16;
         for l in &self.layers.plan {
             if l.planned == Planned::Hidden || l.blend_mode.is_normal() {

@@ -122,7 +122,7 @@ fn fill(store: &OutlineStore, fills: &[QueuedFill], group: &[u32], lanes: FillLa
 fn encode(store: &OutlineStore, fills: &[QueuedFill]) -> Vec<u8> {
     let texels = store.used_texels();
     let mut out = Vec::with_capacity(MAGIC.len() + 8 + texels.len() * 16 + fills.len() * 44);
-    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&MAGIC);
     let mut put = |v: u32| out.extend_from_slice(&v.to_le_bytes());
     put(texels.len() as u32);
     texels.iter().flatten().for_each(|&v| put(v));
