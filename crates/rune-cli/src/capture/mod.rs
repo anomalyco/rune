@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+pub mod view;
+
 use crate::CliError;
 use crate::args::{CaptureCommand, CaptureDiffArgs, CaptureInspectArgs, CaptureSaveArgs};
 use crate::inspect_mcp::send_inspect_rpc;
@@ -651,6 +653,7 @@ pub fn run(cmd: &CaptureCommand) -> Result<(), CliError> {
         CaptureCommand::Inspect(opts) => run_inspect(opts),
         CaptureCommand::Diff(opts) => run_diff(opts),
         CaptureCommand::Save(opts) => run_save(opts),
+        CaptureCommand::View(opts) => view::run_view(opts),
     }
 }
 
