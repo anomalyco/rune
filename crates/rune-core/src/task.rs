@@ -84,14 +84,18 @@ impl Tidy {
         self.on_work_with(now, IDLE, IDLE_MIN_GAP)
     }
 
-    pub(crate) fn wait(self, now: crate::time::Instant, has_hook: bool) -> Option<Duration> {
+    pub(crate) fn due(self, has_hook: bool) -> Option<crate::time::Instant> {
         if !has_hook {
             return None;
         }
         match self {
             Self::Idle { .. } => None,
-            Self::Pending { due, .. } => Some(due.saturating_duration_since(now)),
+            Self::Pending { due, .. } => Some(due),
         }
+    }
+
+    pub(crate) fn wait(self, now: crate::time::Instant, has_hook: bool) -> Option<Duration> {
+        self.due(has_hook).map(|due| due.saturating_duration_since(now))
     }
 
     pub(crate) fn take_due(&mut self, now: crate::time::Instant, has_hook: bool) -> bool {

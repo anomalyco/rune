@@ -24,12 +24,11 @@ pub fn install() {
     macos::install();
 }
 
-/// Wakes Windows' deferred `icu.dll` warmup thread once the first frame is on screen.
+/// Retained no-op hook: Windows' `icu.dll` dictionaries now warm lazily per language on first
+/// complex-script encounter instead of eagerly after the first frame.
 #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
 #[doc(hidden)]
-pub fn first_frame_presented() {
-    win32::first_frame_presented();
-}
+pub fn first_frame_presented() {}
 
 /// Installs the browser's `Intl.Segmenter` word segmenter into Parley.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -151,7 +150,7 @@ pub fn word_starts_for_lengths(text: &str, lengths: &[u8]) -> Vec<u8> {
 
 /// Converts ascending UTF-16 code-unit offsets into strictly ascending UTF-8 byte offsets in
 /// `text`. Offsets landing inside a surrogate pair, duplicates, and offsets past `text` are skipped.
-#[cfg(any(test, all(target_os = "macos", not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
 pub(crate) fn utf16_to_utf8_offsets(text: &str, units: &[usize]) -> Vec<usize> {
     let mut out = Vec::with_capacity(units.len());
     let mut unit = 0usize;
@@ -170,7 +169,7 @@ pub(crate) fn utf16_to_utf8_offsets(text: &str, units: &[usize]) -> Vec<usize> {
 /// Whether byte offset `b` is a valid strictly interior dictionary break in `text` under UAX #14
 /// rules LB9 and LB21 (rejecting breaks after standalone combining marks or before non-starters,
 /// combining marks, and ZWJ).
-#[cfg(any(test, all(target_os = "macos", not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
 pub(crate) fn is_valid_dictionary_boundary(text: &str, b: usize) -> bool {
     b > 0
         && b < text.len()
@@ -179,7 +178,7 @@ pub(crate) fn is_valid_dictionary_boundary(text: &str, b: usize) -> bool {
         && !no_break_before(&text[b..])
 }
 
-#[cfg(any(test, all(target_os = "macos", not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
 fn no_break_before(rest: &str) -> bool {
     use icu_properties::{CodePointMapData, props::LineBreak};
     rest.chars().next().is_some_and(|c| {
@@ -190,7 +189,7 @@ fn no_break_before(rest: &str) -> bool {
     })
 }
 
-#[cfg(any(test, all(target_os = "macos", not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
 fn marks_only(s: &str) -> bool {
     use icu_properties::{CodePointMapData, props::GeneralCategory};
     let category = CodePointMapData::<GeneralCategory>::new();
@@ -206,7 +205,7 @@ fn marks_only(s: &str) -> bool {
 
 /// Dictionary language code for scripts requiring dictionary word segmentation, matching
 /// `parley_engine::dictionary`.
-#[cfg(any(test, all(target_os = "macos", not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
 fn dictionary_language(script: icu_properties::props::Script) -> Option<&'static str> {
     use icu_properties::props::Script;
     Some(match script {
@@ -219,7 +218,7 @@ fn dictionary_language(script: icu_properties::props::Script) -> Option<&'static
     })
 }
 
-#[cfg(any(test, all(target_os = "macos", not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
 fn continues_run(
     ch: char,
     script: icu_properties::props::Script,
@@ -239,7 +238,7 @@ fn continues_run(
 /// Contiguous `(start, end, language)` byte ranges in `text` whose scripts need a dictionary.
 /// Callers skip invoking the dictionary segmenter on single-scalar runs since they have no
 /// strictly interior boundary.
-#[cfg(any(test, all(target_os = "macos", not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
 pub(crate) fn complex_script_runs(text: &str) -> Vec<(usize, usize, &'static str)> {
     use icu_properties::{CodePointMapData, props::{GeneralCategory, Script}};
     if text.is_ascii() {
@@ -269,7 +268,7 @@ pub(crate) fn complex_script_runs(text: &str) -> Vec<(usize, usize, &'static str
 
 /// Whether `slice` joins with an adjacent `ExtendNumLet` character (such as `_`) under UAX #29
 /// rules WB4 + WB13a/WB13b (`Katakana × ExtendNumLet` / `ExtendNumLet × Katakana`).
-#[cfg(any(test, all(target_os = "macos", not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
 fn katakana_edge_joins(
     run_slice: &str,
     neighbor: Option<char>,
@@ -297,7 +296,7 @@ fn katakana_edge_joins(
 /// non-complex gaps (avoiding missing-model log messages on complex runs) and delegating strictly
 /// interior boundaries of multi-scalar complex-script runs to `segment_run`. When `segment_run`
 /// returns `false`, the run stays intact as a fallback (matching `new_for_non_complex_scripts`).
-#[cfg(any(test, all(target_os = "macos", not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
 pub(crate) fn words_with_complex_segmenter(
     text: &str,
     mut segment_run: impl FnMut(&str, &'static str, &mut Vec<usize>) -> bool,
@@ -367,6 +366,195 @@ pub(crate) fn words_with_complex_segmenter(
         out.push(text.len());
     }
     out
+}
+
+/// Explicit per-language load state machine for Windows' lazy `icu.dll` word segmenter.
+///
+/// Kept in `segmenter` (compiled on Windows without `segmenter-dictionaries`, and under
+/// `#[cfg(test)]` on every target) so every state transition is unit-tested cross-platform.
+#[cfg(any(test, all(target_os = "windows", not(feature = "segmenter-dictionaries"))))]
+pub(crate) mod win32_state {
+    use std::ffi::CStr;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    /// Complex-script dictionary language slot for Windows' lazy per-language `icu.dll` loader.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(usize)]
+    pub(crate) enum ComplexLang {
+        Th = 0,
+        Lo = 1,
+        Km = 2,
+        My = 3,
+        Ja = 4,
+    }
+
+    impl ComplexLang {
+        pub(crate) const COUNT: usize = 5;
+
+        pub(crate) fn from_language(language: &str) -> Option<Self> {
+            match language {
+                "th" => Some(Self::Th),
+                "lo" => Some(Self::Lo),
+                "km" => Some(Self::Km),
+                "my" => Some(Self::My),
+                "ja" => Some(Self::Ja),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn locale(self) -> &'static CStr {
+            match self {
+                Self::Th => c"th",
+                Self::Lo => c"lo",
+                Self::Km => c"km",
+                Self::My => c"my",
+                Self::Ja => c"ja",
+            }
+        }
+
+        pub(crate) fn sample(self) -> &'static str {
+            match self {
+                Self::Th => "\u{0E20}\u{0E32}\u{0E29}\u{0E32}\u{0E44}\u{0E17}\u{0E22}",
+                Self::Lo => "\u{0E9E}\u{0EB2}\u{0EAA}\u{0EB2}",
+                Self::Km => "\u{1797}\u{17B6}\u{179F}\u{17B6}",
+                Self::My => "\u{1018}\u{102C}\u{101E}\u{102C}",
+                Self::Ja => "\u{65E5}\u{672C}\u{8A9E}",
+            }
+        }
+
+        pub(crate) fn task_name(self) -> &'static str {
+            match self {
+                Self::Th => "icu-warm-th",
+                Self::Lo => "icu-warm-lo",
+                Self::Km => "icu-warm-km",
+                Self::My => "icu-warm-my",
+                Self::Ja => "icu-warm-ja",
+            }
+        }
+    }
+
+    /// Explicit per-language load state for Windows' lazy `icu.dll` word segmenter.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    pub(crate) enum LangLoadState {
+        /// Neither `icu.dll` nor this language's dictionary has been requested yet.
+        Unloaded = 0,
+        /// One background warm job has been claimed for this language.
+        Warming = 1,
+        /// `icu.dll` loaded and this language's dictionary opened cleanly.
+        Ready = 2,
+        /// `icu.dll` or this language's break iterator is unavailable on this host.
+        Unavailable = 3,
+    }
+
+    impl LangLoadState {
+        pub(crate) fn from_u8(raw: u8) -> Self {
+            match raw {
+                0 => Self::Unloaded,
+                1 => Self::Warming,
+                2 => Self::Ready,
+                _ => Self::Unavailable,
+            }
+        }
+    }
+
+    /// Events driving a single language slot's load state machine.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum LangLoadEvent {
+        /// A complex-script run in this language was encountered on the caller thread.
+        Encountered,
+        /// Dispatching the background warm job failed (rolls back to `Unloaded`).
+        SpawnFailed,
+        /// The background warm job opened this language's dictionary cleanly.
+        WarmSucceeded,
+        /// The background warm job could not load `icu.dll` or open this language's dictionary.
+        WarmFailed,
+    }
+
+    /// Caller effect returned by [`step_lang_load`] and [`LangLoadTable::transition`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum LangLoadEffect {
+        /// Language dictionary is ready; call `icu.dll` synchronously.
+        UseIcu,
+        /// Language dictionary is not ready; return rule-based boundaries without stalling.
+        Fallback,
+        /// Caller won the `Unloaded -> Warming` claim; dispatch one background warm job and return
+        /// rule-based boundaries for this call.
+        SpawnWarmAndFallback,
+    }
+
+    /// Pure transition function for one language slot.
+    pub(crate) fn step_lang_load(
+        state: &mut LangLoadState,
+        event: LangLoadEvent,
+    ) -> LangLoadEffect {
+        match (*state, event) {
+            (LangLoadState::Unloaded, LangLoadEvent::Encountered) => {
+                *state = LangLoadState::Warming;
+                LangLoadEffect::SpawnWarmAndFallback
+            }
+            (LangLoadState::Warming, LangLoadEvent::SpawnFailed) => {
+                *state = LangLoadState::Unloaded;
+                LangLoadEffect::Fallback
+            }
+            (LangLoadState::Warming, LangLoadEvent::WarmSucceeded) => {
+                *state = LangLoadState::Ready;
+                LangLoadEffect::UseIcu
+            }
+            (LangLoadState::Warming, LangLoadEvent::WarmFailed) => {
+                *state = LangLoadState::Unavailable;
+                LangLoadEffect::Fallback
+            }
+            (LangLoadState::Ready, _) => LangLoadEffect::UseIcu,
+            _ => LangLoadEffect::Fallback,
+        }
+    }
+
+    /// Lock-free per-language state table (`[AtomicU8; 5]`) for `Th / Lo / Km / My / Ja`.
+    pub(crate) struct LangLoadTable {
+        slots: [AtomicU8; ComplexLang::COUNT],
+    }
+
+    impl LangLoadTable {
+        pub(crate) const fn new() -> Self {
+            Self {
+                slots: [const { AtomicU8::new(LangLoadState::Unloaded as u8) }; ComplexLang::COUNT],
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn state(&self, lang: ComplexLang) -> LangLoadState {
+            LangLoadState::from_u8(self.slots[lang as usize].load(Ordering::Acquire))
+        }
+
+        /// Applies `event` to `lang`'s slot atomically using [`step_lang_load`]. On the steady
+        /// `Ready` / `Warming` / `Unavailable` encounter paths this performs a single `Acquire` load
+        /// with zero CAS traffic.
+        pub(crate) fn transition(
+            &self,
+            lang: ComplexLang,
+            event: LangLoadEvent,
+        ) -> LangLoadEffect {
+            let slot = &self.slots[lang as usize];
+            let mut cur = LangLoadState::from_u8(slot.load(Ordering::Acquire));
+            loop {
+                let mut next = cur;
+                let effect = step_lang_load(&mut next, event);
+                if next == cur {
+                    return effect;
+                }
+                match slot.compare_exchange_weak(
+                    cur as u8,
+                    next as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return effect,
+                    Err(observed) => cur = LangLoadState::from_u8(observed),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
