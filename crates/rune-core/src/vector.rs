@@ -28,8 +28,9 @@ mod transform;
 
 pub use item::{VectorGeometry, VectorShape};
 pub use lottie::{
-    LottieAnimation, LottieControl, LottieError, LottieLimits, LottieMarker, LottiePlayer,
-    LottieStep, LottieWarning, LottieWarningKind,
+    DotLottieAnimationInfo, DotLottieArchive, DotLottieLimits, DotLottieManifest,
+    DotLottieVersion, LottieAnimation, LottieControl, LottieError, LottieImageAsset, LottieLimits,
+    LottieMarker, LottiePlayer, LottieStep, LottieWarning, LottieWarningKind, is_dotlottie_bytes,
 };
 pub use morph::{
     MorphPath, circle_path, ellipse_path, morph_paths, regular_polygon_path, rounded_rect_path,

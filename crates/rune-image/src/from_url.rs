@@ -537,9 +537,30 @@ async fn browser_reply(url: &str, promise: js_sys::Promise) -> Result<Fetched, I
     Ok(Fetched::Rgba(side(0), side(1), bytes))
 }
 
+/// Fetches raw bytes from `url` in the browser under `max_bytes` and `FETCH_TIMEOUT_MS`,
+/// invoking `on_start` with the cancellation id before awaiting and `on_finish` after.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) async fn fetch_raw_bytes(
+    url: &str,
+    max_bytes: u64,
+    on_start: impl FnOnce(u32),
+    on_finish: impl FnOnce(),
+) -> Result<Vec<u8>, ImageError> {
+    use wasm_bindgen::JsCast;
+    let cancel_id = next_fetch_id();
+    let promise = fetch_bytes(url, max_bytes as f64, FETCH_TIMEOUT_MS, cancel_id);
+    on_start(cancel_id);
+    let mut guard = FetchCancelGuard(cancel_id);
+    let reply = js_await(url, promise).await;
+    guard.0 = 0;
+    on_finish();
+    let reply: js_sys::Array = reply?.unchecked_into();
+    Ok(reply.get(2).unchecked_into::<js_sys::Uint8Array>().to_vec())
+}
+
 /// The file a native `url` names: a path with no scheme, or a `file:` URL.
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
-pub(super) fn file_path(url: &str) -> Result<std::path::PathBuf, ImageError> {
+pub(crate) fn file_path(url: &str) -> Result<std::path::PathBuf, ImageError> {
     let scheme = url.split_once(':').map(|(s, _)| s)
         // A one-letter "scheme" is a Windows drive.
         .filter(|s| s.len() > 1 && s.starts_with(|c: char| c.is_ascii_alphabetic())

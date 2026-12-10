@@ -8,13 +8,20 @@
 mod anim;
 mod compose;
 mod control;
+mod deflate;
+mod dotlottie;
 mod limits;
 mod lower;
 mod parse;
 mod player;
 mod shapes;
+mod zip;
 
 pub use control::LottieControl;
+pub use dotlottie::{
+    DotLottieAnimationInfo, DotLottieArchive, DotLottieLimits, DotLottieManifest,
+    DotLottieVersion, LottieImageAsset, is_dotlottie_bytes,
+};
 pub use limits::{
     LottieAnimation, LottieError, LottieLimits, LottieMarker, LottieWarning, LottieWarningKind,
 };
@@ -23,3 +30,7 @@ pub use player::{LottiePlayer, LottieStep};
 #[cfg(test)]
 #[path = "lottie/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "lottie/dotlottie_tests.rs"]
+mod dotlottie_tests;

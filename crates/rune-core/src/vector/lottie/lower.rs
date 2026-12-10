@@ -12,6 +12,7 @@ use super::anim::{
     LowerCtx, TimeMap, parse_path_track, parse_scalar_track, parse_vec2_track, path_vertex_count,
 };
 use super::compose::parse_transform;
+use super::dotlottie::{DotLottieLimits, LottieImageAsset, decode_data_uri_image, strip_utf8_bom};
 use super::shapes::lower_shape_items;
 use super::limits::{
     LottieAnimation, LottieError, LottieLimits, LottieMarker, LottieWarningKind,
@@ -34,7 +35,29 @@ pub(super) fn parse_lottie_slice(
     bytes: &[u8],
     limits: &LottieLimits,
 ) -> Result<LottieAnimation, LottieError> {
-    let root_val = parse_bounded_json(bytes, limits)?;
+    let defaults = DotLottieLimits::default();
+    parse_lottie_slice_with_resolver(
+        bytes,
+        limits,
+        defaults.max_image_assets,
+        defaults.max_image_bytes,
+        |_| None,
+    )
+}
+
+/// Entry point for parsing and lowering Bodymovin JSON bytes while resolving image assets.
+pub(super) fn parse_lottie_slice_with_resolver<F>(
+    bytes: &[u8],
+    limits: &LottieLimits,
+    max_image_assets: usize,
+    max_image_bytes: usize,
+    mut resolver: F,
+) -> Result<LottieAnimation, LottieError>
+where
+    F: FnMut(&LottieImageAsset) -> Option<Arc<[u8]>>,
+{
+    let clean_bytes = strip_utf8_bom(bytes);
+    let root_val = parse_bounded_json(clean_bytes, limits)?;
     let root = root_val
         .as_object()
         .ok_or(LottieError::InvalidDocument("root must be a JSON object"))?;
@@ -86,13 +109,50 @@ pub(super) fn parse_lottie_slice(
         .map(str::to_owned);
 
     let mut precomps: HashMap<&str, &Map<String, Value>> = HashMap::new();
+    let mut image_assets: Vec<LottieImageAsset> = Vec::new();
     if let Some(assets) = field_array(root, "assets") {
         for asset in assets {
-            if let Some(obj) = asset.as_object()
-                && let Some(id) = field_str(obj, "id")
-                && obj.get("layers").and_then(Value::as_array).is_some()
-            {
+            let Some(obj) = asset.as_object() else { continue };
+            let Some(id) = field_str(obj, "id") else { continue };
+            if obj.get("layers").and_then(Value::as_array).is_some() {
                 precomps.insert(id, obj);
+            } else if let Some(p) = field_str(obj, "p") {
+                if image_assets.len() >= max_image_assets {
+                    return Err(LottieError::ImageAssetLimitExceeded { max: max_image_assets });
+                }
+                let dir = field_str(obj, "u").unwrap_or("").to_owned();
+                let w = field_i64(obj, "w")
+                    .filter(|&v| v > 0)
+                    .map_or(0, |v| v.min(i64::from(u32::MAX)) as u32);
+                let h = field_i64(obj, "h")
+                    .filter(|&v| v > 0)
+                    .map_or(0, |v| v.min(i64::from(u32::MAX)) as u32);
+                let embedded_flag = field_bool(obj, "e");
+                let trimmed = p.trim();
+                let is_data_uri =
+                    trimmed.as_bytes().get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"data:"));
+                let mut entry = LottieImageAsset {
+                    id: id.to_owned(),
+                    width: w,
+                    height: h,
+                    dir,
+                    path: p.to_owned(),
+                    embedded: embedded_flag || is_data_uri,
+                    mime: None,
+                    bytes: None,
+                };
+                if is_data_uri {
+                    if let Some((mime, decoded)) = decode_data_uri_image(p, max_image_bytes)? {
+                        entry.mime = Some(mime);
+                        entry.bytes = Some(decoded);
+                    }
+                } else if let Some(resolved) = resolver(&entry) {
+                    if resolved.len() > max_image_bytes {
+                        return Err(LottieError::ImageAssetLimitExceeded { max: max_image_bytes });
+                    }
+                    entry.bytes = Some(resolved);
+                }
+                image_assets.push(entry);
             }
         }
     }
@@ -136,6 +196,46 @@ pub(super) fn parse_lottie_slice(
         }
     }
 
+    let layers_seen = ctx.layers_seen;
+    let shapes_seen = ctx.shapes_seen;
+    let keys_seen = ctx.keys_seen;
+    let vertices_seen = ctx.vertices_seen;
+    let warnings = ctx.into_warnings();
+    let asset_bytes: usize = image_assets
+        .iter()
+        .map(|a| {
+            std::mem::size_of::<LottieImageAsset>()
+                .saturating_add(a.id.len())
+                .saturating_add(a.dir.len())
+                .saturating_add(a.path.len())
+                .saturating_add(a.bytes.as_ref().map_or(0, |b| b.len()))
+        })
+        .sum();
+    let meta_bytes: usize = name
+        .as_ref()
+        .map_or(0, String::len)
+        .saturating_add(
+            markers
+                .iter()
+                .map(|m| std::mem::size_of::<LottieMarker>() + m.name.len())
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            warnings
+                .iter()
+                .map(|w| std::mem::size_of::<super::limits::LottieWarning>() + w.detail.len())
+                .sum::<usize>(),
+        );
+    let scene_bytes = std::mem::size_of::<LottieAnimation>()
+        .saturating_add(std::mem::size_of::<VectorScene>())
+        .saturating_add(layers_seen.saturating_mul(256))
+        .saturating_add(shapes_seen.saturating_mul(256))
+        .saturating_add(keys_seen.saturating_mul(64))
+        .saturating_add(vertices_seen.saturating_mul(16));
+    let estimated_bytes = scene_bytes
+        .saturating_add(asset_bytes)
+        .saturating_add(meta_bytes);
+
     Ok(LottieAnimation {
         name,
         frame_rate,
@@ -143,7 +243,9 @@ pub(super) fn parse_lottie_slice(
         out_frame,
         scene: Arc::new(scene),
         markers,
-        warnings: ctx.into_warnings(),
+        warnings,
+        image_assets,
+        estimated_bytes,
     })
 }
 
