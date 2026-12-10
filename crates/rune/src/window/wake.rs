@@ -182,6 +182,7 @@ pub(crate) trait AnyHost {
     /// Direct mutable access to a native window `Host` for `--inspect-socket` (overlays return `None`).
     fn as_inspect_host(&mut self) -> Option<&mut Host> { None }
     /// Direct shared access to a native window `Host` for `--inspect-socket` (overlays return `None`).
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
     fn as_inspect_host_ref(&self) -> Option<&Host> { None }
     /// Whether overlays were queued through this host's `AppHandle::overlay`.
     fn has_pending_overlays(&self) -> bool { false }

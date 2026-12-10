@@ -37,7 +37,7 @@ pub(super) use chrome::traffic_light_overlaps;
 use chrome::report_traffic_light_overlaps;
 use frame::{HeadlessFrame, HeadlessLoop};
 pub(crate) use timeline::Timeline;
-#[cfg(not(target_arch = "wasm32"))] pub(crate) use overlay::headless_overlay_standalone;
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))] pub(crate) use overlay::headless_overlay_standalone;
 pub(crate) use windows::{HostedWindow, OpenedGuard};
 use windows::{WindowPool, await_key_in_pool, fire_in_pool};
 

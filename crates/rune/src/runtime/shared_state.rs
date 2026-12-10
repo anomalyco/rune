@@ -702,7 +702,7 @@ impl<S: 'static> HostRuntime<S> {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), any(test, all(debug_assertions, not(target_os = "android")))))]
     pub(crate) fn with_state_ref<R>(&self, f: impl FnOnce(&S) -> R) -> R {
         match self {
             Self::Owned(rt) => f(&rt.state),
