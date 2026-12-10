@@ -12,10 +12,27 @@ use std::ops::Range;
 
 use crate::text::Ink;
 
-struct VisualAtom {
+pub(super) struct VisualAtom {
     clusters: Range<usize>,
     glyph_count: usize,
     style_index: u16,
+    first_byte: usize,
+}
+
+impl VisualAtom {
+    /// Start byte of the atom's leading logical cluster (the first byte of a ligature),
+    /// matching GPU glyph-color resolution in `rune-text`.
+    pub(super) fn first_byte(&self) -> usize {
+        self.first_byte
+    }
+
+    /// Visual clusters belonging to this shaped atom.
+    pub(super) fn clusters<'a, 'b>(
+        &self,
+        all: &'b [parley::Cluster<'a, Ink>],
+    ) -> &'b [parley::Cluster<'a, Ink>] {
+        &all[self.clusters.clone()]
+    }
 }
 
 pub(super) struct RunAtoms<'a> {
@@ -60,6 +77,7 @@ impl<'a> RunAtoms<'a> {
                         clusters: start..idx + 1,
                         glyph_count: cl.glyphs().count(),
                         style_index: cl.style_index(),
+                        first_byte: cl.text_range().start,
                     });
                     start = idx + 1;
                 }
@@ -70,6 +88,7 @@ impl<'a> RunAtoms<'a> {
                     clusters: start..len,
                     glyph_count: head.glyphs().count(),
                     style_index: head.style_index(),
+                    first_byte: head.text_range().start,
                 });
             }
         } else {
@@ -85,6 +104,7 @@ impl<'a> RunAtoms<'a> {
                     clusters: start..idx,
                     glyph_count: head.glyphs().count(),
                     style_index: head.style_index(),
+                    first_byte: head.text_range().start,
                 });
             }
         }
@@ -95,15 +115,15 @@ impl<'a> RunAtoms<'a> {
         run: parley::Run<'a, Ink>,
         gr_style_index: u16,
         gr_glyph_count: usize,
-    ) -> &[parley::Cluster<'a, Ink>] {
+    ) -> (&[VisualAtom], &[parley::Cluster<'a, Ink>]) {
         if self.active_run != Some(run.index()) {
             self.load_run(run);
         }
         if gr_glyph_count == 0 {
-            return &[];
+            return (&[], &[]);
         }
-        let mut cl_start = usize::MAX;
-        let mut cl_end = 0usize;
+        let mut atom_start = usize::MAX;
+        let mut atom_end = 0usize;
         let mut seen_glyphs = 0usize;
         while self.cursor < self.atoms.len() {
             let atom = &self.atoms[self.cursor];
@@ -112,8 +132,8 @@ impl<'a> RunAtoms<'a> {
                     break;
                 }
                 seen_glyphs += atom.glyph_count;
-                cl_start = cl_start.min(atom.clusters.start);
-                cl_end = cl_end.max(atom.clusters.end);
+                atom_start = atom_start.min(self.cursor);
+                atom_end = atom_end.max(self.cursor + 1);
                 self.cursor += 1;
                 if seen_glyphs >= gr_glyph_count {
                     while self.cursor < self.atoms.len()
@@ -127,10 +147,10 @@ impl<'a> RunAtoms<'a> {
                 self.cursor += 1;
             }
         }
-        if cl_start <= cl_end {
-            &self.clusters[cl_start..cl_end]
+        if atom_start < atom_end {
+            (&self.atoms[atom_start..atom_end], &self.clusters)
         } else {
-            &[]
+            (&[], &[])
         }
     }
 }

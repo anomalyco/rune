@@ -250,7 +250,7 @@ pub(super) fn emit_layout_runs(
             let run_x_px = origin_px[0] + gr.offset() * tk;
             let run_adv_px = gr.advance() * tk;
             let gr_glyph_count = gr.glyphs().count();
-            let cl_slice = run_atoms.slice_for(run, gr_style_index, gr_glyph_count);
+            let (atom_slice, all_clusters) = run_atoms.slice_for(run, gr_style_index, gr_glyph_count);
             if run_x_px + run_adv_px < clip[0] || run_x_px > clip[2] {
                 continue;
             }
@@ -321,24 +321,16 @@ pub(super) fn emit_layout_runs(
                 *cur_end = 0;
             };
 
-            for cl in cl_slice {
-                let adv_px = cl.advance() * tk;
-                let shaped_r = cl.text_range();
-                if cl.is_hard_line_break() {
-                    pen_px += adv_px;
+            for atom in atom_slice {
+                let atom_clusters = atom.clusters(all_clusters);
+                if atom_clusters.iter().all(parley::Cluster::is_hard_line_break) {
+                    pen_px += atom_clusters.iter().map(|cl| cl.advance() * tk).sum::<f32>();
                     continue;
                 }
-                let cbyte = piece.map_or(shaped_r.start, |p| p.content(shaped_r.start));
-                let disp_r = if is_whole {
-                    clamp_utf8_range(display, shaped_r.start, shaped_r.end)
-                } else {
-                    let p = piece.unwrap();
-                    let a = p.content(shaped_r.start).saturating_sub(piece_start);
-                    let b = p.content(shaped_r.end).saturating_sub(piece_start);
-                    clamp_utf8_range(display, a, b)
-                };
+                let atom_byte = atom.first_byte();
+                let cbyte = piece.map_or(atom_byte, |p| p.content(atom_byte));
                 let span_c = if has_color_spans {
-                    let b = shaped_r.start as u32;
+                    let b = atom_byte as u32;
                     spans
                         .iter()
                         .rev()
@@ -351,7 +343,7 @@ pub(super) fn emit_layout_runs(
                 let Some(cl_color) = resolved else {
                     // Hidden by streaming reveal (`alpha <= 0.0`).
                     flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
-                    pen_px += adv_px;
+                    pen_px += atom_clusters.iter().map(|cl| cl.advance() * tk).sum::<f32>();
                     continue;
                 };
                 let cl_deco = deco_at_byte(cbyte, span_underline);
@@ -364,15 +356,31 @@ pub(super) fn emit_layout_runs(
                     cur_link = cl_link;
                     cur_x_px = run_x_px + pen_px;
                 }
-                let rel_x_pt = (run_x_px + pen_px - cur_x_px) * inv_s;
-                cur_start = cur_start.min(disp_r.start);
-                cur_end = cur_end.max(disp_r.end);
-                clusters.push(PaintCluster {
-                    bytes: disp_r,
-                    x: rel_x_pt,
-                    advance: adv_px * inv_s,
-                });
-                pen_px += adv_px;
+                for cl in atom_clusters {
+                    let adv_px = cl.advance() * tk;
+                    if cl.is_hard_line_break() {
+                        pen_px += adv_px;
+                        continue;
+                    }
+                    let shaped_r = cl.text_range();
+                    let disp_r = if is_whole {
+                        clamp_utf8_range(display, shaped_r.start, shaped_r.end)
+                    } else {
+                        let p = piece.unwrap();
+                        let a = p.content(shaped_r.start).saturating_sub(piece_start);
+                        let b = p.content(shaped_r.end).saturating_sub(piece_start);
+                        clamp_utf8_range(display, a, b)
+                    };
+                    let rel_x_pt = (run_x_px + pen_px - cur_x_px) * inv_s;
+                    cur_start = cur_start.min(disp_r.start);
+                    cur_end = cur_end.max(disp_r.end);
+                    clusters.push(PaintCluster {
+                        bytes: disp_r,
+                        x: rel_x_pt,
+                        advance: adv_px * inv_s,
+                    });
+                    pen_px += adv_px;
+                }
             }
             flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
         }

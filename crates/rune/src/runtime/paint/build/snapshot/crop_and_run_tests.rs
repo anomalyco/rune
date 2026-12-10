@@ -6,6 +6,7 @@ use crate::{
     PaintTextRun, Pixels, Runtime, Span, SurfaceFit, TextStyle, Tx, col, el, rich, text,
 };
 
+const INTER: &[u8] = include_bytes!("../../../../../assets/Inter-Regular.ttf");
 const ACCENT: Color = Color { r: 0.1, g: 0.5, b: 1.0, a: 1.0 };
 const ACCENT2: Color = Color { r: 0.9, g: 0.2, b: 0.4, a: 1.0 };
 const BG: Color = Color { r: 0.2, g: 0.2, b: 0.2, a: 0.5 };
@@ -96,8 +97,13 @@ fn assert_disjoint_full_coverage(runs: &[&PaintTextRun], expected_len: usize) {
 
 #[test]
 fn hot_struct_sizes_unchanged() {
-    assert_eq!(std::mem::size_of::<El>(), 160);
-    assert_eq!(std::mem::size_of::<crate::runtime::types::Node>(), 144);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160);
+        assert_eq!(std::mem::size_of::<crate::runtime::types::Node>(), 144);
+    }
+    assert!(std::mem::size_of::<El>() <= 160);
+    assert!(std::mem::size_of::<crate::runtime::types::Node>() <= 144);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 
@@ -183,27 +189,33 @@ fn image_command_preserves_surface_fit_and_place_source_crop() {
     let (_, _, plain_crop, _) = img_for("plain");
     assert!(approx_rect(plain_crop, [0.0, 0.0, 1.0, 1.0], 1e-5));
 
-    // Unscaled 4x2 image centred in a 2x2 box at 1x scale crops the middle 2x2 texels.
+    // Unscaled 4x2 image centred in a 2x2 child box at 1x scale crops the middle 2x2 texels.
     let mut rt_unscaled = Runtime::new(
         px,
         |px, _| {
-            el().key("unscaled")
-                .size(2.0, 2.0)
-                .pixels_fit(px, SurfaceFit::Fit)
-                .surface_unscaled(true)
+            col().size(40.0, 40.0).child(
+                el().key("unscaled")
+                    .size(2.0, 2.0)
+                    .pixels_fit(px, SurfaceFit::Fit)
+                    .surface_unscaled(true),
+            )
         },
         (40.0, 40.0),
         Env::new(true, 1.0),
     );
     let snap_u = rt_unscaled.frame_snapshot(0.0).snapshot;
-    let unscaled_crop = snap_u
+    let (unscaled_rect, unscaled_crop) = snap_u
         .commands
         .iter()
         .find_map(|c| match c {
-            PaintCommand::Image { crop, .. } => Some(*crop),
+            PaintCommand::Image { rect, crop, .. } => Some((*rect, *crop)),
             _ => None,
         })
         .expect("unscaled image command");
+    assert!(
+        approx(unscaled_rect[2], 2.0, 1e-4) && approx(unscaled_rect[3], 2.0, 1e-4),
+        "unscaled child box must lay out at 2x2, got {unscaled_rect:?}"
+    );
     assert!(
         approx_rect(unscaled_crop, [0.25, 0.0, 0.75, 1.0], 1e-5),
         "unscaled 4x2 in 2x2 must crop middle two columns, got {unscaled_crop:?}"
@@ -398,4 +410,98 @@ fn parley_split_glyph_runs_handle_ligatures_rtl_and_clipped_prefix() {
     assert_eq!(run_text(clipped[0]), "abcdefghijklmnopqrstuvwxyz0123456789");
     assert!(approx_color(clipped[0].color, ACCENT, 1e-4));
     assert_eq!(clipped[0].underline, Some(DecorationStyle::Solid));
+}
+
+#[test]
+fn span_boundary_inside_ligature_keeps_atom_color_and_single_run() {
+    // Inter's default prose `calt` lookup ligates `"->"` (bytes 1..3 in `"a->b"`) into a single
+    // shaped arrow glyph spanning two visual clusters (`'-'` + ligature continuation `'>'`).
+    const ARROW: &str = "a->b";
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col().size(400.0, 160.0)
+            .child(
+                text(ARROW)
+                    .spans([Span::new(2, ARROW.len()).color(ACCENT)])
+                    .key("lig_tail_color")
+                    .font(style)
+                    .color(Color::WHITE),
+            )
+            .child(
+                text(ARROW)
+                    .spans([Span::new(0, 2).color(ACCENT)])
+                    .key("lig_head_color")
+                    .font(style)
+                    .color(Color::WHITE),
+            )
+            .child(
+                rich(ARROW, vec![Span::new(2, ARROW.len()).color(ACCENT).underline(ACCENT)])
+                    .key("lig_tail_underline")
+                    .font(style)
+                    .color(Color::WHITE),
+            )
+    }
+
+    let ts = crate::text::TextSystem::new(&[INTER], ("Inter", "Inter"));
+    let mut rt = Runtime::with_text((), view, (400.0, 160.0), Env::new(true, 1.0), ts);
+    let out = rt.frame_snapshot(0.0);
+    let snap = &out.snapshot;
+    assert_balanced(snap);
+    assert_eq!(rt.core().text.atlas.rasterized(), 0);
+
+    // Confirm the fixture genuinely shaped `"->"` as a single ligature atom so the assertions
+    // below exercise a real mid-ligature span boundary rather than two unligated glyphs.
+    for key in ["lig_tail_color", "lig_head_color", "lig_tail_underline"] {
+        let layout = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .expect("ligature node by key")
+            .text_layout()
+            .expect("ligature text layout")
+            .single()
+            .expect("single layout");
+        let mut has_lig_cont = false;
+        for line in layout.lines() {
+            for run in line.runs() {
+                if run.visual_clusters().any(|cl| cl.is_ligature_continuation()) {
+                    has_lig_cont = true;
+                }
+            }
+        }
+        assert!(has_lig_cont, "fixture {key:?} must ligate \"->\" into a single visual atom");
+    }
+
+    // 1) Color-only span starting at byte 2 (second half of `"->"`) leaves the whole `"->"`
+    //    ligature in the atom's first-byte color (WHITE), matching GPU rendering, and only
+    //    switches to ACCENT at `'b'`.
+    let tail = runs_for(snap, "lig_tail_color");
+    let tail_texts: Vec<&str> = tail.iter().map(|r| run_text(r)).collect();
+    assert_eq!(tail_texts, vec!["a->", "b"]);
+    assert!(approx_color(tail[0].color, Color::WHITE, 1e-4));
+    assert!(approx_color(tail[1].color, ACCENT, 1e-4));
+    assert_disjoint_full_coverage(&tail, ARROW.len());
+
+    // 2) Color-only span ending at byte 2 (first half of `"->"`) colors the entire `"->"`
+    //    ligature ACCENT (from its first byte `1`), then returns to WHITE at `'b'`.
+    let head = runs_for(snap, "lig_head_color");
+    let head_texts: Vec<&str> = head.iter().map(|r| run_text(r)).collect();
+    assert_eq!(head_texts, vec!["a->", "b"]);
+    assert!(approx_color(head[0].color, ACCENT, 1e-4));
+    assert!(approx_color(head[1].color, Color::WHITE, 1e-4));
+    assert_disjoint_full_coverage(&head, ARROW.len());
+
+    // 3) Brush-splitting underline span starting at byte 2 keeps the whole `"->"` atom inside
+    //    the un-underlined WHITE run and emits `'b'` in the underlined ACCENT run.
+    let ul = runs_for(snap, "lig_tail_underline");
+    let ul_texts: Vec<&str> = ul.iter().map(|r| run_text(r)).collect();
+    assert_eq!(ul_texts, vec!["a->", "b"]);
+    assert!(approx_color(ul[0].color, Color::WHITE, 1e-4));
+    assert_eq!(ul[0].underline, None);
+    assert!(approx_color(ul[1].color, ACCENT, 1e-4));
+    assert_eq!(ul[1].underline, Some(DecorationStyle::Solid));
+    assert_disjoint_full_coverage(&ul, ARROW.len());
 }
