@@ -134,12 +134,12 @@ pub(super) fn notes_view(s: &Notes, _: &mut Cx<Notes>) -> El {
 pub(super) fn launcher_view(s: &Launcher, _: &mut Cx<Launcher>) -> El {
     let t = tok::theme(true);
     let accent = tok::accent(0, true);
-    let found = matches(&s.query.text);
+    let mut found = matches(&s.query.text).peekable();
     let field = text_input(&s.query, type_::BODY.lh(26.0)).key("query").label("Search notes").single_line().grow(1.0)
         .color(t.text).placeholder("Search notes", t.text_secondary)
         .on_edit(|s: &mut Launcher| &mut s.query)
         .on_input_key(|s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx| {
-            let n = matches(&s.query.text).len();
+            let n = matches(&s.query.text).count();
             match ev.key {
                 Key::Down if n > 0 => s.picked = (s.picked + 1) % n,
                 Key::Up if n > 0 => s.picked = (s.picked + n - 1) % n,
@@ -155,9 +155,9 @@ pub(super) fn launcher_view(s: &Launcher, _: &mut Cx<Launcher>) -> El {
         .child(row().h(56.0).px(18.0).gap(12.0).center_y().window_drag()
             .child(text("⌕").font(type_::TITLE.lh(26.0)).color(t.text_secondary))
             .child(field));
-    if !found.is_empty() {
+    if found.peek().is_some() {
         let mut results = col().key("results").padding(6.0).gap(2.0);
-        for (row_i, &i) in found.iter().enumerate() {
+        for (row_i, i) in found.enumerate() {
             let on = row_i == s.picked;
             results = results.child(row().key(format!("result-{i}")).h(36.0).px(12.0).gap(10.0).radius(8.0).center_y()
                 .fill(if on { accent.alpha(0.85) } else { Color::TRANSPARENT })

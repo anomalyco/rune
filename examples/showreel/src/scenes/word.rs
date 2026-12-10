@@ -16,12 +16,12 @@ const GLYPHS: [&str; 4] = [
     "######|######|##....|##....|#####.|#####.|##....|##....|##....|######|######",
 ];
 
-fn ink(rows: &[&str], dx: i32) -> Vec<(i32, i32)> {
+fn ink(glyph: &str) -> Vec<(i32, i32)> {
     let mut v = Vec::new();
-    for (y, r) in rows.iter().enumerate() {
+    for (y, r) in glyph.split('|').enumerate() {
         for (x, ch) in r.chars().enumerate() {
             if ch == '#' {
-                v.push((x as i32 + dx, y as i32));
+                v.push((x as i32, y as i32));
             }
         }
     }
@@ -40,19 +40,20 @@ static WORDMARK: LazyLock<Wordmark> = LazyLock::new(|| {
     let mut width = 0;
     let mut prev: Option<Vec<(i32, i32)>> = None;
     for (g, glyph) in GLYPHS.iter().enumerate() {
-        let rows: Vec<&str> = glyph.split('|').collect();
-        let b = ink(&rows, 0);
+        let mut cells = ink(glyph);
         if let Some(a) = &prev {
             let mut x = at + 1;
-            while a.iter().any(|(ax, ay)| b.iter().any(|(bx, by)| (bx + x - ax).abs() <= 1 && (by - ay).abs() <= 1)) {
+            while a.iter().any(|(ax, ay)| cells.iter().any(|(bx, by)| (bx + x - ax).abs() <= 1 && (by - ay).abs() <= 1)) {
                 x += 1;
             }
             at = x;
         }
-        let placed = ink(&rows, at);
-        out.extend(placed.iter().map(|&(x, y)| (x, y, g)));
-        width = at + rows[0].len() as i32;
-        prev = Some(placed);
+        for (x, y) in &mut cells {
+            *x += at;
+            out.push((*x, *y, g));
+        }
+        width = at + glyph.find('|').unwrap_or(glyph.len()) as i32;
+        prev = Some(cells);
     }
     Wordmark { cells: out.into_boxed_slice(), width }
 });

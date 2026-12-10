@@ -61,16 +61,17 @@ fn level(t: f32, i: usize) -> f32 {
 fn waveform(t: f32, w: f32, h: f32) -> Shape {
     let n = 160;
     let mid = h / 2.0;
-    let top: Vec<[f32; 2]> = (0..n)
-        .map(|i| {
-            [
-                i as f32 * w / (n - 1) as f32,
-                mid - level(t, i) * (mid - 2.0) - 0.5,
-            ]
-        })
-        .collect();
-    let mut envelope = top.clone();
-    envelope.extend(top.iter().rev().map(|p| [p[0], 2.0 * mid - p[1]]));
+    let mut envelope = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        envelope.push([
+            i as f32 * w / (n - 1) as f32,
+            mid - level(t, i) * (mid - 2.0) - 0.5,
+        ]);
+    }
+    for i in (0..n).rev() {
+        let [x, y] = envelope[i];
+        envelope.push([x, 2.0 * mid - y]);
+    }
     let line: Vec<[f32; 2]> = (0..n)
         .map(|i| {
             [

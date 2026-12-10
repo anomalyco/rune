@@ -68,39 +68,39 @@ impl Config {
         }
         while let Some(arg) = args.next() {
             let (flag, inline) = match arg.split_once('=') {
-                Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
-                _ => (arg.clone(), None),
+                Some((f, v)) if f.starts_with("--") => (f, Some(v)),
+                _ => (arg.as_str(), None),
             };
-            let take = |args: &mut dyn Iterator<Item = String>| match &inline {
-                Some(v) => Ok(v.clone()),
-                None => value(&flag, args.next()),
+            let mut take = || match inline {
+                Some(v) => Ok(v.to_owned()),
+                None => value(flag, args.next()),
             };
-            match flag.as_str() {
-                "--seed" => config.seed = number(&flag, &take(&mut args)?)?,
+            match flag {
+                "--seed" => config.seed = number(flag, &take()?)?,
                 "--intensity" => {
-                    config.intensity = number(&flag, &take(&mut args)?)?;
+                    config.intensity = number(flag, &take()?)?;
                     if config.intensity.is_nan() || config.intensity <= 0.0 {
                         return Err("--intensity must be above 0".into());
                     }
                 }
                 "--duration" => {
-                    let v = take(&mut args)?;
+                    let v = take()?;
                     if v != "auto" {
-                        config.duration = number(&flag, &v)?;
+                        config.duration = number(flag, &v)?;
                     }
                     timed = true;
                     rest.push("--duration".into());
                     rest.push(v);
                 }
-                "--metrics" => config.metrics = Some(take(&mut args)?.into()),
-                "--emit-script" => config.emit_script = Some(take(&mut args)?.into()),
-                "--variant" => config.variant = take(&mut args)?,
-                "--load" => fixed = Some(number::<usize>(&flag, &take(&mut args)?)?.max(1)),
-                "--ramp" => ramp = Some(take(&mut args)?),
-                "--hold" => hold = number(&flag, &take(&mut args)?)?,
-                "--frames" => config.frames = Some(take(&mut args)?.into()),
+                "--metrics" => config.metrics = Some(take()?.into()),
+                "--emit-script" => config.emit_script = Some(take()?.into()),
+                "--variant" => config.variant = take()?,
+                "--load" => fixed = Some(number::<usize>(flag, &take()?)?.max(1)),
+                "--ramp" => ramp = Some(take()?),
+                "--hold" => hold = number(flag, &take()?)?,
+                "--frames" => config.frames = Some(take()?.into()),
                 "--hud-from" => {
-                    config.hud_from = Some(take(&mut args)?.into());
+                    config.hud_from = Some(take()?.into());
                     config.hud = true;
                 }
                 "--hud" => config.hud = true,
