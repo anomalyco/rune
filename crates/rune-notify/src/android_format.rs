@@ -7,6 +7,7 @@
 //! verified without an Android device or emulator.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 
 use super::{ACTION, Click, Permission};
 
@@ -427,28 +428,32 @@ pub(crate) fn encode_payload(id: &str, info: &[(String, String)]) -> Option<Stri
     Some(out)
 }
 
+/// Decimal digit count of `n`, so a length prefix is bounds-checked before it is written in
+/// place (no temporary `String` per prefix).
+const fn decimal_len(n: usize) -> usize {
+    match n.checked_ilog10() {
+        Some(d) => d as usize + 1,
+        None => 1,
+    }
+}
+
 fn push_count(out: &mut String, n: usize) -> Option<()> {
-    let digits = n.to_string();
-    if out.len().checked_add(digits.len())?.checked_add(1)? > MAX_PAYLOAD_BYTES {
+    if out.len().checked_add(decimal_len(n))?.checked_add(1)? > MAX_PAYLOAD_BYTES {
         return None;
     }
-    out.push_str(&digits);
-    out.push(':');
-    Some(())
+    write!(out, "{n}:").ok()
 }
 
 fn push_len_prefixed(out: &mut String, s: &str) -> Option<()> {
-    let digits = s.len().to_string();
     let total = out
         .len()
-        .checked_add(digits.len())?
+        .checked_add(decimal_len(s.len()))?
         .checked_add(1)?
         .checked_add(s.len())?;
     if total > MAX_PAYLOAD_BYTES {
         return None;
     }
-    out.push_str(&digits);
-    out.push(':');
+    write!(out, "{}:", s.len()).ok()?;
     out.push_str(s);
     Some(())
 }

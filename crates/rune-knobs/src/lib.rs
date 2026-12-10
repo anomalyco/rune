@@ -457,7 +457,7 @@ impl Knobs {
     /// Sets the filter's text, in the field and in `query`.
     pub fn set_query(&mut self, q: &str) {
         self.close_menu();
-        self.query = q.to_owned();
+        q.clone_into(&mut self.query);
         self.sync_edit();
     }
     /// Brings the field's text to `query`, if the app changed `query` itself.

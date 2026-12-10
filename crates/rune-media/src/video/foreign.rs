@@ -272,7 +272,7 @@ mod tests {
             }
             // A sine, not silence: 1/8 amplitude (lavfi's default), RMS ~0.09.
             let mid = &samples[samples.len() / 4..samples.len() * 3 / 4];
-            let rms = (mid.iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum::<f64>() / mid.len() as f64).sqrt();
+            let rms = (mid.iter().map(|&s| { let x = s as f64 / 32768.0; x * x }).sum::<f64>() / mid.len() as f64).sqrt();
             assert!((0.05..0.6).contains(&rms), "{name}: rms {rms}");
             let path = wav.path().to_owned();
             drop(wav);

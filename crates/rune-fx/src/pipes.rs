@@ -123,7 +123,9 @@ impl Pipes {
             let (name, src) = SOURCES[kind];
             self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(format!("{CLIP}\n{COMMON}\n{src}").into()),
+                // One exact-size allocation for the joined shader text, instead of `format!` regrowing
+                // from zero capacity.
+                source: wgpu::ShaderSource::Wgsl([CLIP, "\n", COMMON, "\n", src].concat().into()),
             })
         })
     }

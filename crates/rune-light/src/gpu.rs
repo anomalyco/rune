@@ -5,7 +5,9 @@ pub(crate) const COMMON: &str = include_str!("shaders/common.wgsl");
 pub(crate) fn module(device: &wgpu::Device, label: &str, src: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}").into()),
+        // `concat` sizes the buffer once; `format!` of only arguments starts at zero capacity and
+        // regrows through the whole shader text.
+        source: wgpu::ShaderSource::Wgsl([COMMON, "\n", src].concat().into()),
     })
 }
 
@@ -14,7 +16,7 @@ pub(crate) fn gi_section(name: &str) -> String {
     let mut parts = src.split("// ---- ");
     let header = parts.next().unwrap_or_default();
     let body = parts.find(|p| p.starts_with(name)).unwrap_or_default();
-    format!("{header}\n// ---- {body}")
+    [header, "\n// ---- ", body].concat()
 }
 
 pub(crate) mod bgl {

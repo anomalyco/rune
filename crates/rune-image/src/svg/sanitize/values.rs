@@ -4,10 +4,14 @@
 
 use super::{PRESENTATION_ATTRS, SanitizeResult, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
 
+#[cold]
+#[inline(never)]
 pub(super) fn bad_attr(tag: &str, attr: &str, msg: impl Into<String>) -> Box<SvgDiagnostic> {
     SvgDiagnostic::err_attr(SvgDiagnosticKind::InvalidValue, tag, attr, msg)
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn limit_attr(tag: &str, attr: &str, msg: impl Into<String>) -> Box<SvgDiagnostic> {
     SvgDiagnostic::err_attr(SvgDiagnosticKind::LimitExceeded, tag, attr, msg)
 }
