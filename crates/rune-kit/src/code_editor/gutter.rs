@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
-use std::hash::{Hash as _, Hasher as _};
+use std::hash::{BuildHasherDefault, Hash as _, Hasher as _};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -39,13 +39,13 @@ struct WrapRowsEntry {
 }
 
 pub(crate) struct GutterCaches {
-    wrap_widths: HashMap<u64, f32>,
+    wrap_widths: HashMap<u64, f32, BuildHasherDefault<rune_motion::Fx>>,
     wrap_rows: Budget<u64, WrapRowsEntry>,
 }
 
 impl GutterCaches {
     fn new() -> Self {
-        Self { wrap_widths: HashMap::new(), wrap_rows: Budget::per_runtime(WRAP_ROWS_BUDGET) }
+        Self { wrap_widths: HashMap::default(), wrap_rows: Budget::per_runtime(WRAP_ROWS_BUDGET) }
     }
 
     fn rest(&mut self, commit_gen: u64) {
@@ -62,15 +62,24 @@ impl GutterCaches {
         if !width.is_finite() || width <= 0.0 {
             return false;
         }
-        if let Some(&prev) = self.wrap_widths.get(&site)
-            && (prev - width).abs() <= 0.5
-        {
-            return false;
+        let at_cap = self.wrap_widths.len() >= MAX_WRAP_WIDTHS;
+        match self.wrap_widths.entry(site) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                if (*occ.get() - width).abs() <= 0.5 {
+                    return false;
+                }
+                *occ.get_mut() = width;
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                if !at_cap {
+                    vac.insert(width);
+                } else {
+                    drop(vac);
+                    self.wrap_widths.clear();
+                    self.wrap_widths.insert(site, width);
+                }
+            }
         }
-        if self.wrap_widths.len() >= MAX_WRAP_WIDTHS && !self.wrap_widths.contains_key(&site) {
-            self.wrap_widths.clear();
-        }
-        self.wrap_widths.insert(site, width);
         true
     }
 

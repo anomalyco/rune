@@ -95,7 +95,7 @@ pub struct OutlineStore {
     glyphs: HashMap<Key, Option<Glyph>, std::hash::BuildHasherDefault<rune_motion::Fx>>,
     /// Number of `None` entries currently cached in `glyphs`.
     empty_glyphs: usize,
-    hints: HashMap<[u32; 11], u32>,
+    hints: rune_core::HashMap<[u32; 11], u32>,
     /// Texel span `[start, end)` changed since the last upload.
     dirty_texels: Option<(usize, usize)>,
     /// A record didn't fit: start again at the next frame.

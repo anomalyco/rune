@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 use rune::{Beat, Easing, Spring};
 
@@ -159,9 +160,10 @@ pub(crate) fn blur_envelope(rows: f32, duration: f32, full: f32) -> [f32; 49] {
 /// and duration (in 10 ms steps) and kept for the life of the thread, at most 256 of them.
 pub(crate) fn blur_beats(rows: u64, duration: f32) -> (Option<&'static [Beat]>, Option<&'static [Beat]>) {
     type Beats = (Option<&'static [Beat]>, Option<&'static [Beat]>);
+    type BeatsCache = HashMap<(u64, u32), Beats, BuildHasherDefault<rune_motion::Fx>>;
     thread_local! {
         // Pure font- and runtime-independent mathematical blur-beat table bounded at 256 entries.
-        static CACHE: RefCell<HashMap<(u64, u32), Beats>> = RefCell::new(HashMap::new());
+        static CACHE: RefCell<BeatsCache> = RefCell::new(HashMap::default());
     }
     let rows = rows.min(12);
     let ms = (duration * 100.0).round() as u32;
@@ -169,19 +171,21 @@ pub(crate) fn blur_beats(rows: u64, duration: f32) -> (Option<&'static [Beat]>, 
         return (None, None);
     }
     CACHE.with_borrow_mut(|cache| {
-        if let Some(b) = cache.get(&(rows, ms)) {
-            return *b;
+        let at_cap = cache.len() >= 256;
+        match cache.entry((rows, ms)) {
+            std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                if at_cap {
+                    return (None, None);
+                }
+                let d = ms as f32 / 100.0;
+                let env = blur_envelope(rows as f32, d, 24.0);
+                let beats = |f: &dyn Fn(f32) -> f32| -> &'static [Beat] {
+                    Box::leak((0..49).map(|i| Beat::new(f64::from(d) * i as f64 / 48.0).opacity(f(env[i])).easing(Easing::LINEAR)).collect::<Vec<_>>().into_boxed_slice())
+                };
+                let b = if env.iter().all(|a| *a == 0.0) { (None, None) } else { (Some(beats(&|a| 1.0 - a)), Some(beats(&|a| a))) };
+                *vac.insert(b)
+            }
         }
-        if cache.len() >= 256 {
-            return (None, None);
-        }
-        let d = ms as f32 / 100.0;
-        let env = blur_envelope(rows as f32, d, 24.0);
-        let beats = |f: &dyn Fn(f32) -> f32| -> &'static [Beat] {
-            Box::leak((0..49).map(|i| Beat::new(f64::from(d) * i as f64 / 48.0).opacity(f(env[i])).easing(Easing::LINEAR)).collect::<Vec<_>>().into_boxed_slice())
-        };
-        let b = if env.iter().all(|a| *a == 0.0) { (None, None) } else { (Some(beats(&|a| 1.0 - a)), Some(beats(&|a| a))) };
-        cache.insert((rows, ms), b);
-        b
     })
 }

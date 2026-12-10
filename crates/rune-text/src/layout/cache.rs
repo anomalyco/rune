@@ -663,7 +663,7 @@ impl TextSystem {
 
     /// The keys of the layouts held now, for [`Self::keep_prepared`].
     #[doc(hidden)]
-    pub fn layout_keys(&self) -> std::collections::HashSet<u64> {
+    pub fn layout_keys(&self) -> rune_core::HashSet<u64> {
         self.layouts.keys().copied().collect()
     }
 
@@ -671,7 +671,7 @@ impl TextSystem {
     /// bytes of prepared layouts no view holds, by the cache's own count: past it the oldest pass's
     /// go first, and never one a mounted text holds. How many this pass added.
     #[doc(hidden)]
-    pub fn keep_prepared(&mut self, before: &std::collections::HashSet<u64>, budget: usize) -> usize {
+    pub fn keep_prepared<S: std::hash::BuildHasher>(&mut self, before: &std::collections::HashSet<u64, S>, budget: usize) -> usize {
         thread_local! { static PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
         let pass = PASS.with(|p| { let next = (p.get().wrapping_add(1) & PREPARED_MASK).max(1); p.set(next); next });
         let mut added = 0;

@@ -176,10 +176,21 @@ impl TextSystem {
                 Rc::new(AsciiLine { advance, widest, height: l.height(), fixed_pitch: (widest - narrowest).abs() <= 1e-4, empty })
             })
         })();
-        if self.ascii.len() >= 512 && !self.ascii.contains_key(&key) {
-            self.ascii.clear();
+        let at_cap = self.ascii.len() >= 512;
+        match self.ascii.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occ) => {
+                *occ.into_mut() = measured.clone();
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                if !at_cap {
+                    vac.insert(measured.clone());
+                } else {
+                    drop(vac);
+                    self.ascii.clear();
+                    self.ascii.insert(key, measured.clone());
+                }
+            }
         }
-        self.ascii.insert(key, measured.clone());
         measured
     }
 

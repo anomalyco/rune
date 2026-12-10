@@ -8,7 +8,7 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 
 use skrifa::instance::NormalizedCoord;
 use skrifa::{FontRef, MetadataProvider, Tag};
@@ -80,7 +80,7 @@ impl DirectWrite {
             let factory2 = factory.cast().ok()?;
             let loader = factory.CreateInMemoryFontFileLoader().ok()?;
             factory.RegisterFontFileLoader(&loader).ok()?;
-            Some(DirectWrite { faces: HashMap::new(), sources: HashMap::new(), loader: Some(loader), factory2, factory, tables: Default::default(), scratch: Vec::new() })
+            Some(DirectWrite { faces: HashMap::default(), sources: HashMap::default(), loader: Some(loader), factory2, factory, tables: Default::default(), scratch: Vec::new() })
         }
     }
 
@@ -160,11 +160,11 @@ impl DirectWrite {
         {
             self.retire_loader();
         }
-        if !self.sources.contains_key(&source_key) {
-            let source = self.source(job.font, job.blob, job.key.1);
-            self.sources.insert(source_key, source);
-        }
-        let source = self.sources.get(&source_key)?.as_ref()?;
+        let source = self
+            .sources
+            .entry(source_key)
+            .or_insert_with(|| Self::make_source(&self.factory, &mut self.loader, job.font, job.blob, job.key.1))
+            .as_ref()?;
         let (mode, em) = rendering_mode(source, job.ppem);
         let face = self.faces.entry(job.key).or_insert_with(|| {
             let axes = axis_values(job.font, job.coords);
@@ -215,24 +215,30 @@ impl DirectWrite {
         self.loader.as_ref().map_or(0, |l| unsafe { l.GetFileCount() })
     }
 
-    fn source(&mut self, font: &FontRef<'_>, blob: &parley::fontique::Blob<u8>, index: u32) -> Option<Source> {
-        if self.loader.is_none() {
-            // SAFETY: plain COM loader creation and registration on `self.factory`.
+    fn make_source(
+        factory: &IDWriteFactory6,
+        loader_slot: &mut Option<IDWriteInMemoryFontFileLoader>,
+        font: &FontRef<'_>,
+        blob: &parley::fontique::Blob<u8>,
+        index: u32,
+    ) -> Option<Source> {
+        if loader_slot.is_none() {
+            // SAFETY: plain COM loader creation and registration on `factory`.
             let loader = unsafe {
-                let loader = self.factory.CreateInMemoryFontFileLoader().ok()?;
-                self.factory.RegisterFontFileLoader(&loader).ok()?;
+                let loader = factory.CreateInMemoryFontFileLoader().ok()?;
+                factory.RegisterFontFileLoader(&loader).ok()?;
                 loader
             };
-            self.loader = Some(loader);
+            *loader_slot = Some(loader);
         }
-        let loader = self.loader.as_ref()?;
+        let loader = loader_slot.as_ref()?;
         let data = blob.as_ref();
         // SAFETY: the owner keeps `data` alive for as long as DirectWrite holds the reference,
         // so it reads the bytes in place instead of copying them.
         let resource = unsafe {
             let owner = owner::new(blob.clone());
-            let file = loader.CreateInMemoryFontFileReference(&self.factory, data.as_ptr().cast(), data.len() as u32, &owner).ok()?;
-            self.factory.CreateFontResource(&file, index).ok()?
+            let file = loader.CreateInMemoryFontFileReference(factory, data.as_ptr().cast(), data.len() as u32, &owner).ok()?;
+            factory.CreateFontResource(&file, index).ok()?
         };
         Some(Source { resource, gasp: gasp(font), hinted: hinted(font) })
     }
