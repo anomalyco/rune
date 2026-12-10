@@ -5,6 +5,7 @@
 //! keys with zero heap allocations.
 
 use std::borrow::Cow;
+use std::str::FromStr;
 
 /// Maximum JSON container (`{}` / `[]`) nesting depth accepted while decoding or skipping values.
 pub(super) const MAX_JSON_DEPTH: usize = 64;
@@ -20,9 +21,26 @@ pub(super) struct JsonCursor<'a> {
     depth: usize,
 }
 
+fn utf8<'s>(bytes: &'s [u8], what: &str) -> Result<&'s str, String> {
+    std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 in JSON {what}: {e}"))
+}
+
+/// Appends `piece` unless that would grow `out` past `limit`; past it, latches `overflowed`
+/// and buffers nothing more.
+fn push_capped(out: &mut String, piece: &str, limit: Option<usize>, overflowed: &mut bool) {
+    if *overflowed {
+        return;
+    }
+    if limit.is_some_and(|lim| out.len() + piece.len() > lim) {
+        *overflowed = true;
+    } else {
+        out.push_str(piece);
+    }
+}
+
 impl<'a> JsonCursor<'a> {
     pub(super) fn new(bytes: &'a [u8]) -> Result<Self, String> {
-        std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 in JSON payload: {e}"))?;
+        utf8(bytes, "payload")?;
         Ok(Self {
             src: bytes,
             pos: 0,
@@ -32,12 +50,8 @@ impl<'a> JsonCursor<'a> {
 
     #[inline]
     fn skip_ws(&mut self) {
-        while let Some(&b) = self.src.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
+        while matches!(self.src.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
         }
     }
 
@@ -47,33 +61,36 @@ impl<'a> JsonCursor<'a> {
         self.src.get(self.pos).copied()
     }
 
+    /// Consumes `word` if the raw input continues with it.
+    fn lit(&mut self, word: &[u8]) -> bool {
+        let hit = self
+            .src
+            .get(self.pos..)
+            .is_some_and(|r| r.starts_with(word));
+        if hit {
+            self.pos += word.len();
+        }
+        hit
+    }
+
+    /// Consumes a run of ASCII digits and returns how many there were.
+    fn digits(&mut self) -> usize {
+        let start = self.pos;
+        while matches!(self.src.get(self.pos), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        self.pos - start
+    }
+
     fn expect_byte(&mut self, expected: u8, ctx: &str) -> Result<(), String> {
-        match self.peek() {
-            Some(b) if b == expected => {
-                self.pos += 1;
-                Ok(())
-            }
-            _ => Err(format!(
+        if self.peek() != Some(expected) {
+            return Err(format!(
                 "expected '{}' in {ctx} at byte {}",
                 expected as char, self.pos
-            )),
-        }
-    }
-
-    #[inline]
-    fn enter_container(&mut self) -> Result<(), String> {
-        if self.depth >= MAX_JSON_DEPTH {
-            return Err(format!(
-                "JSON nesting depth exceeds limit {MAX_JSON_DEPTH}"
             ));
         }
-        self.depth += 1;
+        self.pos += 1;
         Ok(())
-    }
-
-    #[inline]
-    fn leave_container(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
     }
 
     pub(super) fn finish(&mut self) -> Result<(), String> {
@@ -89,51 +106,35 @@ impl<'a> JsonCursor<'a> {
 
     /// Consumes `null` and returns `Ok(true)`, or leaves the cursor unchanged and returns `Ok(false)`.
     pub(super) fn parse_null(&mut self) -> Result<bool, String> {
-        if self.peek() != Some(b'n') {
-            return Ok(false);
-        }
-        if self.src.get(self.pos..).is_some_and(|r| r.starts_with(b"null")) {
-            self.pos += 4;
-            Ok(true)
-        } else {
-            Err(format!("invalid literal at byte {}", self.pos))
+        match self.peek() {
+            Some(b'n') if self.lit(b"null") => Ok(true),
+            Some(b'n') => Err(format!("invalid literal at byte {}", self.pos)),
+            _ => Ok(false),
         }
     }
 
     pub(super) fn parse_bool(&mut self) -> Result<bool, String> {
         match self.peek() {
-            Some(b't') if self.src.get(self.pos..).is_some_and(|r| r.starts_with(b"true")) => {
-                self.pos += 4;
-                Ok(true)
-            }
-            Some(b'f') if self.src.get(self.pos..).is_some_and(|r| r.starts_with(b"false")) => {
-                self.pos += 5;
-                Ok(false)
-            }
+            Some(b't') if self.lit(b"true") => Ok(true),
+            Some(b'f') if self.lit(b"false") => Ok(false),
             _ => Err(format!("expected boolean at byte {}", self.pos)),
         }
     }
 
-    fn parse_hex4(&mut self) -> Result<u16, String> {
-        let end = self
+    fn parse_hex4(&mut self) -> Result<u32, String> {
+        let bytes = self
             .pos
             .checked_add(4)
+            .and_then(|end| self.src.get(self.pos..end))
             .ok_or_else(|| "truncated \\u escape in JSON string".to_owned())?;
-        let bytes = self
-            .src
-            .get(self.pos..end)
-            .ok_or_else(|| "truncated \\u escape in JSON string".to_owned())?;
-        let mut val = 0u16;
+        let mut val = 0;
         for &b in bytes {
-            let d = match b {
-                b'0'..=b'9' => u16::from(b - b'0'),
-                b'a'..=b'f' => u16::from(b - b'a' + 10),
-                b'A'..=b'F' => u16::from(b - b'A' + 10),
-                _ => return Err(format!("invalid hex digit in \\u escape at byte {}", self.pos)),
-            };
+            let d = char::from(b)
+                .to_digit(16)
+                .ok_or_else(|| format!("invalid hex digit in \\u escape at byte {}", self.pos))?;
             val = (val << 4) | d;
         }
-        self.pos = end;
+        self.pos += 4;
         Ok(val)
     }
 
@@ -144,9 +145,7 @@ impl<'a> JsonCursor<'a> {
             .ok_or_else(|| "unterminated JSON string escape".to_owned())?;
         self.pos += 1;
         match esc {
-            b'"' => Ok('"'),
-            b'\\' => Ok('\\'),
-            b'/' => Ok('/'),
+            b'"' | b'\\' | b'/' => Ok(char::from(esc)),
             b'b' => Ok('\u{0008}'),
             b'f' => Ok('\u{000C}'),
             b'n' => Ok('\n'),
@@ -154,120 +153,73 @@ impl<'a> JsonCursor<'a> {
             b't' => Ok('\t'),
             b'u' => {
                 let hi = self.parse_hex4()?;
-                if (0xD800..=0xDBFF).contains(&hi) {
-                    if !self.src.get(self.pos..).is_some_and(|r| r.starts_with(b"\\u")) {
-                        return Err("unpaired high UTF-16 surrogate in JSON string".to_owned());
+                let cp = match hi {
+                    0xD800..=0xDBFF => {
+                        if !self.lit(b"\\u") {
+                            return Err("unpaired high UTF-16 surrogate in JSON string".to_owned());
+                        }
+                        let lo = self.parse_hex4()?;
+                        if !(0xDC00..=0xDFFF).contains(&lo) {
+                            return Err("invalid low UTF-16 surrogate in JSON string".to_owned());
+                        }
+                        0x10000 + (((hi - 0xD800) << 10) | (lo - 0xDC00))
                     }
-                    self.pos += 2;
-                    let lo = self.parse_hex4()?;
-                    if !(0xDC00..=0xDFFF).contains(&lo) {
-                        return Err("invalid low UTF-16 surrogate in JSON string".to_owned());
+                    0xDC00..=0xDFFF => {
+                        return Err("unpaired low UTF-16 surrogate in JSON string".to_owned());
                     }
-                    let cp = 0x10000
-                        + (((u32::from(hi) - 0xD800) << 10) | (u32::from(lo) - 0xDC00));
-                    char::from_u32(cp)
-                        .ok_or_else(|| "invalid Unicode scalar in JSON string".to_owned())
-                } else if (0xDC00..=0xDFFF).contains(&hi) {
-                    Err("unpaired low UTF-16 surrogate in JSON string".to_owned())
-                } else {
-                    char::from_u32(u32::from(hi))
-                        .ok_or_else(|| "invalid Unicode scalar in JSON string".to_owned())
-                }
+                    _ => hi,
+                };
+                char::from_u32(cp).ok_or_else(|| "invalid Unicode scalar in JSON string".to_owned())
             }
             _ => Err(format!("invalid JSON string escape at byte {}", self.pos)),
         }
     }
 
-    fn parse_string_cow(&mut self, max_escaped_len: Option<usize>) -> Result<Option<Cow<'a, str>>, String> {
+    /// Parses a string, borrowing it when it has no escapes. An escaped string decodes into a
+    /// buffer capped at `max_escaped_len` bytes and yields `None` once it would pass the cap.
+    fn parse_string_cow(
+        &mut self,
+        max_escaped_len: Option<usize>,
+    ) -> Result<Option<Cow<'a, str>>, String> {
         self.expect_byte(b'"', "string")?;
         let src = self.src;
-        let start = self.pos;
+        let mut start = self.pos;
+        let mut out: Option<String> = None;
+        let mut overflowed = false;
         while let Some(&b) = src.get(self.pos) {
-            if b == b'"' {
-                let s = std::str::from_utf8(&src[start..self.pos])
-                    .map_err(|e| format!("invalid UTF-8 in JSON string: {e}"))?;
+            if b != b'"' && b != b'\\' {
+                if b < 0x20 {
+                    return Err("unescaped control character in JSON string".to_owned());
+                }
                 self.pos += 1;
-                return Ok(Some(Cow::Borrowed(s)));
+                continue;
             }
-            if b == b'\\' {
-                let mut out = String::new();
-                let mut overflowed = false;
-                let prefix = std::str::from_utf8(&src[start..self.pos])
-                    .map_err(|e| format!("invalid UTF-8 in JSON string: {e}"))?;
-                if max_escaped_len.is_some_and(|lim| prefix.len() > lim) {
-                    overflowed = true;
-                } else {
-                    out.push_str(prefix);
-                }
-                loop {
-                    let cur = *src
-                        .get(self.pos)
-                        .ok_or_else(|| "unterminated JSON string".to_owned())?;
-                    if cur == b'"' {
-                        self.pos += 1;
-                        return Ok((!overflowed).then_some(Cow::Owned(out)));
-                    }
-                    if cur == b'\\' {
-                        self.pos += 1;
-                        let ch = self.parse_escape()?;
-                        if !overflowed {
-                            if max_escaped_len
-                                .is_some_and(|lim| out.len() + ch.len_utf8() > lim)
-                            {
-                                overflowed = true;
-                            } else {
-                                out.push(ch);
-                            }
-                        }
-                        continue;
-                    }
-                    let chunk_start = self.pos;
-                    while let Some(&c) = src.get(self.pos) {
-                        if c == b'"' || c == b'\\' {
-                            break;
-                        }
-                        if c < 0x20 {
-                            return Err("unescaped control character in JSON string".to_owned());
-                        }
-                        self.pos += 1;
-                    }
-                    if !overflowed {
-                        let chunk = std::str::from_utf8(&src[chunk_start..self.pos])
-                            .map_err(|e| format!("invalid UTF-8 in JSON string: {e}"))?;
-                        if max_escaped_len.is_some_and(|lim| out.len() + chunk.len() > lim) {
-                            overflowed = true;
-                        } else {
-                            out.push_str(chunk);
-                        }
-                    }
-                }
-            }
-            if b < 0x20 {
-                return Err("unescaped control character in JSON string".to_owned());
-            }
+            let chunk = utf8(&src[start..self.pos], "string")?;
             self.pos += 1;
+            if b == b'"' {
+                let Some(mut buf) = out else {
+                    return Ok(Some(Cow::Borrowed(chunk)));
+                };
+                push_capped(&mut buf, chunk, max_escaped_len, &mut overflowed);
+                return Ok((!overflowed).then_some(Cow::Owned(buf)));
+            }
+            let buf = out.get_or_insert_with(String::new);
+            push_capped(buf, chunk, max_escaped_len, &mut overflowed);
+            let ch = self.parse_escape()?;
+            push_capped(
+                buf,
+                ch.encode_utf8(&mut [0; 4]),
+                max_escaped_len,
+                &mut overflowed,
+            );
+            start = self.pos;
         }
         Err("unterminated JSON string".to_owned())
     }
 
+    /// Skips a string without allocating: a zero-byte cap never buffers a non-empty piece.
     fn skip_string(&mut self) -> Result<(), String> {
-        self.expect_byte(b'"', "string")?;
-        while let Some(&b) = self.src.get(self.pos) {
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(());
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                self.parse_escape()?;
-                continue;
-            }
-            if b < 0x20 {
-                return Err("unescaped control character in JSON string".to_owned());
-            }
-            self.pos += 1;
-        }
-        Err("unterminated JSON string".to_owned())
+        self.parse_string_cow(Some(0)).map(|_| ())
     }
 
     pub(super) fn parse_string(&mut self) -> Result<String, String> {
@@ -286,55 +238,41 @@ impl<'a> JsonCursor<'a> {
 
     fn scan_number_slice(&mut self) -> Result<&'a str, String> {
         self.skip_ws();
-        let src = self.src;
         let start = self.pos;
-        if src.get(self.pos) == Some(&b'-') {
-            self.pos += 1;
-        }
-        match src.get(self.pos) {
+        self.lit(b"-");
+        match self.src.get(self.pos) {
             Some(b'0') => {
                 self.pos += 1;
-                if matches!(src.get(self.pos), Some(b'0'..=b'9')) {
+                if self.digits() > 0 {
                     return Err(format!("leading zero in JSON number at byte {start}"));
                 }
             }
             Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(src.get(self.pos), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
+                self.digits();
             }
             _ => return Err(format!("expected JSON number at byte {start}")),
         }
-        if src.get(self.pos) == Some(&b'.') {
-            self.pos += 1;
-            if !matches!(src.get(self.pos), Some(b'0'..=b'9')) {
-                return Err(format!("invalid fraction in JSON number at byte {start}"));
-            }
-            while matches!(src.get(self.pos), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
+        if self.lit(b".") && self.digits() == 0 {
+            return Err(format!("invalid fraction in JSON number at byte {start}"));
         }
-        if matches!(src.get(self.pos), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(src.get(self.pos), Some(b'+' | b'-')) {
-                self.pos += 1;
+        if self.lit(b"e") || self.lit(b"E") {
+            if !self.lit(b"+") {
+                self.lit(b"-");
             }
-            if !matches!(src.get(self.pos), Some(b'0'..=b'9')) {
+            if self.digits() == 0 {
                 return Err(format!("invalid exponent in JSON number at byte {start}"));
             }
-            while matches!(src.get(self.pos), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
         }
-        std::str::from_utf8(&src[start..self.pos])
-            .map_err(|e| format!("invalid UTF-8 in JSON number: {e}"))
+        utf8(&self.src[start..self.pos], "number")
+    }
+
+    fn parse_num<T: FromStr>(&mut self, what: &str) -> Result<T, String> {
+        let s = self.scan_number_slice()?;
+        s.parse().map_err(|_| format!("expected {what}, got {s:?}"))
     }
 
     pub(super) fn parse_u64(&mut self) -> Result<u64, String> {
-        let s = self.scan_number_slice()?;
-        s.parse::<u64>()
-            .map_err(|_| format!("expected unsigned integer, got {s:?}"))
+        self.parse_num("unsigned integer")
     }
 
     pub(super) fn parse_u32(&mut self) -> Result<u32, String> {
@@ -343,9 +281,7 @@ impl<'a> JsonCursor<'a> {
     }
 
     pub(super) fn parse_i64(&mut self) -> Result<i64, String> {
-        let s = self.scan_number_slice()?;
-        s.parse::<i64>()
-            .map_err(|_| format!("expected signed integer, got {s:?}"))
+        self.parse_num("signed integer")
     }
 
     pub(super) fn parse_i32(&mut self) -> Result<i32, String> {
@@ -373,35 +309,47 @@ impl<'a> JsonCursor<'a> {
         Ok(f)
     }
 
+    /// Walks one `open`…`close` container, calling `item` with each element's index, while
+    /// enforcing [`MAX_JSON_DEPTH`]. Returns the element count.
+    fn seq<F>(&mut self, [open, close]: [u8; 2], ctx: &str, mut item: F) -> Result<usize, String>
+    where
+        F: FnMut(&mut Self, usize) -> Result<(), String>,
+    {
+        self.expect_byte(open, ctx)?;
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeds limit {MAX_JSON_DEPTH}"));
+        }
+        self.depth += 1;
+        let mut count = 0;
+        if self.peek() != Some(close) {
+            loop {
+                item(self, count)?;
+                count += 1;
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b) if b == close => break,
+                    _ => return Err(format!("expected ',' or '{}' in {ctx}", char::from(close))),
+                }
+            }
+        }
+        self.pos += 1;
+        self.depth = self.depth.saturating_sub(1);
+        Ok(count)
+    }
+
     pub(super) fn parse_object<F>(&mut self, ctx: &str, mut on_entry: F) -> Result<(), String>
     where
         F: FnMut(&mut Self, &str) -> Result<(), String>,
     {
-        self.expect_byte(b'{', ctx)?;
-        self.enter_container()?;
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            self.leave_container();
-            return Ok(());
-        }
-        loop {
-            let key = self.parse_string_cow(Some(MAX_ESCAPED_KEY_BYTES))?;
-            self.expect_byte(b':', ctx)?;
+        self.seq(*b"{}", ctx, |c, _| {
+            let key = c.parse_string_cow(Some(MAX_ESCAPED_KEY_BYTES))?;
+            c.expect_byte(b':', ctx)?;
             match key.as_deref() {
-                Some(k) => on_entry(self, k)?,
-                None => self.skip_value()?,
+                Some(k) => on_entry(c, k),
+                None => c.skip_value(),
             }
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => return Err(format!("expected ',' or '}}' in {ctx}")),
-            }
-        }
-        self.leave_container();
-        Ok(())
+        })
+        .map(|_| ())
     }
 
     pub(super) fn parse_array_bounded<F>(
@@ -413,91 +361,30 @@ impl<'a> JsonCursor<'a> {
     where
         F: FnMut(&mut Self, usize) -> Result<(), String>,
     {
-        self.expect_byte(b'[', ctx)?;
-        self.enter_container()?;
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            self.leave_container();
-            return Ok(0);
-        }
-        let mut count = 0usize;
-        loop {
-            if count >= max {
+        self.seq(*b"[]", ctx, |c, i| {
+            if i >= max {
                 return Err(format!("{ctx} length exceeds limit {max}"));
             }
-            on_item(self, count)?;
-            count += 1;
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => return Err(format!("expected ',' or ']' in {ctx}")),
-            }
-        }
-        self.leave_container();
-        Ok(count)
+            on_item(c, i)
+        })
     }
 
     /// Skips any valid JSON value with zero heap allocations while enforcing [`MAX_JSON_DEPTH`].
     pub(super) fn skip_value(&mut self) -> Result<(), String> {
         match self.peek() {
             Some(b'"') => self.skip_string(),
-            Some(b'{') => {
-                self.pos += 1;
-                self.enter_container()?;
-                if self.peek() == Some(b'}') {
-                    self.pos += 1;
-                    self.leave_container();
-                    return Ok(());
-                }
-                loop {
-                    self.skip_string()?;
-                    self.expect_byte(b':', "skipped object")?;
-                    self.skip_value()?;
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b'}') => {
-                            self.pos += 1;
-                            break;
-                        }
-                        _ => return Err("expected ',' or '}' in skipped object".to_owned()),
-                    }
-                }
-                self.leave_container();
-                Ok(())
-            }
-            Some(b'[') => {
-                self.pos += 1;
-                self.enter_container()?;
-                if self.peek() == Some(b']') {
-                    self.pos += 1;
-                    self.leave_container();
-                    return Ok(());
-                }
-                loop {
-                    self.skip_value()?;
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {
-                            self.pos += 1;
-                            break;
-                        }
-                        _ => return Err("expected ',' or ']' in skipped array".to_owned()),
-                    }
-                }
-                self.leave_container();
-                Ok(())
-            }
+            Some(b'{') => self
+                .seq(*b"{}", "skipped object", |c, _| {
+                    c.skip_string()?;
+                    c.expect_byte(b':', "skipped object")?;
+                    c.skip_value()
+                })
+                .map(|_| ()),
+            Some(b'[') => self
+                .seq(*b"[]", "skipped array", |c, _| c.skip_value())
+                .map(|_| ()),
             Some(b't' | b'f') => self.parse_bool().map(|_| ()),
-            Some(b'n') => {
-                if self.parse_null()? {
-                    Ok(())
-                } else {
-                    Err(format!("invalid literal at byte {}", self.pos))
-                }
-            }
+            Some(b'n') => self.parse_null().map(|_| ()),
             Some(b'-' | b'0'..=b'9') => self.scan_number_slice().map(|_| ()),
             _ => Err(format!("unexpected token in JSON at byte {}", self.pos)),
         }
@@ -512,9 +399,7 @@ pub(super) fn ensure_unset<T>(slot: &Option<T>, field: &str) -> Result<(), Strin
 }
 
 pub(super) fn set_once<T>(slot: &mut Option<T>, val: T, field: &str) -> Result<(), String> {
-    if slot.is_some() {
-        return Err(format!("duplicate field {field:?}"));
-    }
+    ensure_unset(slot, field)?;
     *slot = Some(val);
     Ok(())
 }
