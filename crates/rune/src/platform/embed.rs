@@ -674,6 +674,7 @@ impl<S: 'static> LayerHost<S> {
             }
         }
         rt.rest();
+        self.core.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
         let released_damage = self.core.renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
         if all {
             self.core.damage.reset();

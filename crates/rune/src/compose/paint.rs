@@ -32,8 +32,12 @@ pub(crate) fn draw_default_ui(
     renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
     renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
     renderer.set_backdrop_filters(rt.backdrop_filters());
+    let (clock_before, outlines_before) = (rt.text.atlas.clock(), rt.text.atlas.outlines.generation());
     let paint = rt.paint_buffers_mut();
     renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
+    if rt.text.atlas.clock() != clock_before || rt.text.atlas.outlines.generation() != outlines_before {
+        rt.invalidate();
+    }
     renderer.draw(encoder, target, clear);
 }
 
@@ -71,6 +75,7 @@ fn try_consume_staged_pose_ui(
             base_stream_rev,
         } => {
             let fade_stops = rt.fade_stops();
+            let (clock_before, outlines_before) = (rt.text.atlas.clock(), rt.text.atlas.outlines.generation());
             let armed_draw = {
                 let (paint, atlas) = (&rt.paint, &mut rt.text.atlas);
                 if let Some(bridge) = paint.present.as_deref()
@@ -103,6 +108,9 @@ fn try_consume_staged_pose_ui(
                     None
                 }
             };
+            if rt.text.atlas.clock() != clock_before || rt.text.atlas.outlines.generation() != outlines_before {
+                rt.invalidate();
+            }
             let Some(armed_draw) = armed_draw else {
                 return false;
             };
@@ -144,6 +152,10 @@ impl<S: 'static> Frame<'_, S> {
     #[inline]
     pub fn prepare_ui(&mut self) {
         self.ui.set_fade_stops(self.rt.fade_stops());
+        let (clock_before, outlines_before) = (
+            self.rt.core().text.atlas.clock(),
+            self.rt.core().text.atlas.outlines.generation(),
+        );
         let paint = self.rt.paint_buffers_mut();
         self.ui.prepare(
             self.device,
@@ -152,6 +164,11 @@ impl<S: 'static> Frame<'_, S> {
             paint.instances,
             self.size,
         );
+        if self.rt.core().text.atlas.clock() != clock_before
+            || self.rt.core().text.atlas.outlines.generation() != outlines_before
+        {
+            self.rt.invalidate();
+        }
     }
 
     /// Uploads custom instance `lists` back to back into [`Self::ui`] via
@@ -161,9 +178,20 @@ impl<S: 'static> Frame<'_, S> {
     #[inline]
     pub fn prepare_ui_lists(&mut self, lists: &[&[Instance]]) -> Vec<std::ops::Range<u32>> {
         self.ui.set_fade_stops(self.rt.fade_stops());
+        let (clock_before, outlines_before) = (
+            self.rt.core().text.atlas.clock(),
+            self.rt.core().text.atlas.outlines.generation(),
+        );
         let paint = self.rt.paint_buffers_mut();
-        self.ui
-            .prepare_lists(self.device, self.queue, paint.atlas, lists, self.size)
+        let out = self
+            .ui
+            .prepare_lists(self.device, self.queue, paint.atlas, lists, self.size);
+        if self.rt.core().text.atlas.clock() != clock_before
+            || self.rt.core().text.atlas.outlines.generation() != outlines_before
+        {
+            self.rt.invalidate();
+        }
+        out
     }
 
     /// The default frame: every instance into the target, cleared to the window colour.

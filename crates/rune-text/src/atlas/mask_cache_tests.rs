@@ -303,6 +303,51 @@ fn mask_snapshot_rebuilds_windfoil_fills_after_gpu_outline_drop() {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn mask_snapshot_reconstructs_promoted_gpu_masks_after_rest() {
+    let mut cpu = TextSystem::default();
+    let mut gpu = TextSystem::default();
+    for ts in [&mut cpu, &mut gpu] {
+        ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
+        ts.atlas.outlines.set_support(outline::Support::Drawn);
+    }
+    gpu.atlas.set_backing(crate::AtlasBacking::Gpu);
+    assert!(!gpu.atlas.outlines.set_backing(outline::OutlineBacking::Gpu));
+
+    let style = TextStyle::new(15.0, 400.0);
+    let lc = cpu.layout_rich("Warm boot cache 987", &[], style, 1.0, None);
+    let lg = gpu.layout_rich("Warm boot cache 987", &[], style, 1.0, None);
+    let (mut qc, mut qg) = (Vec::new(), Vec::new());
+    cpu.glyphs_for_layout(&lc, 1.0, [0.0, 0.0], true, &mut qc);
+    gpu.glyphs_for_layout(&lg, 1.0, [0.0, 0.0], true, &mut qg);
+
+    let mut i = 1u32;
+    while gpu.atlas.outlines.rows() <= outline::OutlineStore::MIN_ROWS {
+        assert_ne!(gpu.atlas.outlines.hint([i as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), 0);
+        i += 1;
+    }
+    gpu.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    assert!(!gpu.atlas.take_fills().is_empty());
+    gpu.rest();
+    assert_eq!(gpu.atlas.outlines.rows(), 0);
+    assert!(gpu.atlas.has_gpu_masks());
+
+    let cpu_cache = decode(&cpu.mask_snapshot(78).encode(), Some(78)).expect("cpu cache decodes");
+    let gpu_cache = decode(&gpu.mask_snapshot(78).encode(), Some(78)).expect("gpu cache decodes");
+    assert!(!gpu_cache.entries.is_empty(), "promoted GpuMasks must serialize into boot cache");
+    assert_eq!(gpu_cache.entries.len(), cpu_cache.entries.len());
+    for (k, ce) in &cpu_cache.entries {
+        let ge = gpu_cache.entries.get(k).expect("same glyph key after GpuMask promotion");
+        assert_eq!((ge.w, ge.h, ge.left, ge.top, ge.lcd), (ce.w, ce.h, ce.left, ce.top, ce.lcd));
+        assert_eq!(
+            &gpu_cache.data[ge.at..ge.at + ge.len()],
+            &cpu_cache.data[ce.at..ce.at + ce.len()],
+            "reconstructed GpuMask bytes must match CPU boot snapshot byte-for-byte",
+        );
+    }
+}
 #[test]
 fn mask_snapshot_skips_unmapped_record_or_hint_instead_of_writing_blank_masks() {
     let mut ts = TextSystem::default();

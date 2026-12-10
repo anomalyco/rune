@@ -550,8 +550,12 @@ impl Atlas {
                 for page in 0..self.page_count() {
                     self.merge_sparse_into_cpu_page(page);
                 }
-                if self.outlines.set_backing(crate::outline::OutlineBacking::Cpu) {
+                let outlines_reset = self.outlines.set_backing(crate::outline::OutlineBacking::Cpu);
+                if outlines_reset || self.has_gpu_masks() {
                     self.forget_outline_masks();
+                    if !outlines_reset {
+                        self.outlines.bump_generation();
+                    }
                 }
                 self.sync_gauge();
             }

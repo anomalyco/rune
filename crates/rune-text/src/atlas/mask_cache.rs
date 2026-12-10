@@ -476,6 +476,9 @@ impl TextSystem {
     /// unreferenced font blobs from `masks.fonts` while preserving every font referenced by live
     /// atlas masks, colour glyphs, or outline records.
     pub(crate) fn trim_masks(&mut self, idle_rest: bool) {
+        if idle_rest {
+            self.atlas.rest_outlines();
+        }
         self.masks.trim(idle_rest);
         self.masks.retain_icons(&self.atlas.icons);
         if self.masks.fonts.is_empty() {
@@ -554,6 +557,11 @@ impl TextSystem {
                     let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
                     items.push((*key, Item::Fill(Mask { w, h, left: i32::from(g.left), top: i32::from(g.top), lcd: g.lcd, color: false }, fills.len())));
                     fills.push(QueuedFill { rect: [x, y, w, h], fill });
+                }
+                Residency::GpuMask(g) => {
+                    let (w, h) = (u32::from(g.w), u32::from(g.h));
+                    let Some(bytes) = self.reconstruct_gpu_mask(key, g) else { continue };
+                    items.push((*key, Item::Bytes(Mask { w, h, left: i32::from(g.left), top: i32::from(g.top), lcd: g.lcd, color: false }, bytes)));
                 }
             }
         }

@@ -248,6 +248,17 @@ impl Smoothing {
         autohint(metrics, ppem, if pipeline.dilate { radius } else { 0.0 })
     }
 
+    /// Read-only counterpart to [`Self::hint`] for on-demand `Residency::GpuMask` reconstruction
+    /// from `&TextSystem` (`copy_glyph_mask` and `mask_snapshot`).
+    pub(crate) fn hint_readonly(&self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16], ppem: f64, radius: f64) -> Option<hint::HintTransform> {
+        let pipeline = self.pipeline();
+        if !pipeline.hint || !hint::eligible(ppem) {
+            return None;
+        }
+        let metrics = self.metrics.get(&key).copied().unwrap_or_else(|| truetype_metrics(font, coords))?;
+        autohint(metrics, ppem, if pipeline.dilate { radius } else { 0.0 })
+    }
+
     pub(crate) fn rasterize(&mut self, atlas: &mut Atlas, job: Job<'_>) -> Rasterized {
         let Some((data, at)) = self.mask(&job) else { return Rasterized::Empty };
         if at.width == 0 || at.height == 0 || !data.iter().any(|&c| c != 0) {

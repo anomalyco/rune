@@ -205,6 +205,7 @@ impl Retire<Weak<Gpu>> {
         if !all && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight()) {
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
         }
+        renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
         let released_damage = renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
         if all {
             // Poll once so completed submissions retire and hand back staging chunks before
@@ -236,6 +237,7 @@ impl Retire<Weak<Gpu>> {
         {
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
         }
+        renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
         renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
         republish_residency(renderer, rt, detail)
     }

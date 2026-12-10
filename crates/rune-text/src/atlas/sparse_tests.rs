@@ -2,7 +2,10 @@
 //! Windfoil GPU-filled reservations.
 
 use super::*;
-use crate::atlas::fill::{Fill, Residency};
+use crate::atlas::fill::{
+    Fill, OutlineEpochEffect, OutlineEpochEvent, OutlineEpochState, QUIET_TRIMS_BEFORE_RELEASE,
+    Residency,
+};
 use crate::atlas::{ATLAS_CPU_START_ROWS, GlyphKey};
 
 fn key(glyph: u32) -> GlyphKey {
@@ -400,4 +403,345 @@ fn atlas_missed_tracks_capacity_overflow_and_resets_per_frame_flag() {
     atlas.release_masks_keeping_backing();
     assert_eq!(atlas.missed(), 1);
     assert!(!atlas.missed_this_frame());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn glyph_coords(g: crate::atlas::AtlasGlyph) -> (u8, u16, u16, u16, u16, i16, i16, bool) {
+    (g.page, g.x, g.y, g.w, g.h, g.left, g.top, g.lcd)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn populate_outline_rows(atlas: &mut Atlas, rows: u32) {
+    let mut i = 1u32;
+    while atlas.outlines.rows() < rows {
+        let at = atlas.outlines.hint([i as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_ne!(at, 0);
+        i += 1;
+    }
+}
+
+#[test]
+fn outline_epoch_state_machine_transitions() {
+    let mut state = OutlineEpochState::Empty;
+
+    // Empty -> Filling on FillQueued; TrimUnused / Rest while Filling never release.
+    assert!(state.step(OutlineEpochEvent::FillQueued).is_empty());
+    assert_eq!(state, OutlineEpochState::Filling);
+    assert!(state.step(OutlineEpochEvent::TrimUnused { can_release: true }).is_empty());
+    assert!(state.step(OutlineEpochEvent::Rest { can_release: true }).is_empty());
+    assert_eq!(state, OutlineEpochState::Filling);
+
+    // Filling -> Settled { idle_trims: 0 } when fills drain with records present.
+    assert!(state.step(OutlineEpochEvent::FillsDrained { has_records: true }).is_empty());
+    assert_eq!(state, OutlineEpochState::Settled { idle_trims: 0 });
+
+    // 1st quiet trim increments idle_trims (no release); 2nd emits PromoteAndRelease -> Empty.
+    assert_eq!(QUIET_TRIMS_BEFORE_RELEASE, 2);
+    assert!(state.step(OutlineEpochEvent::TrimUnused { can_release: true }).is_empty());
+    assert_eq!(state, OutlineEpochState::Settled { idle_trims: 1 });
+    let eff: Vec<_> = state
+        .step(OutlineEpochEvent::TrimUnused { can_release: true })
+        .into_iter()
+        .collect();
+    assert_eq!(eff, vec![OutlineEpochEffect::PromoteAndRelease]);
+    assert_eq!(state, OutlineEpochState::Empty);
+
+    // Rest releases immediately from Settled { idle_trims: 0 }.
+    assert!(state.step(OutlineEpochEvent::FillQueued).is_empty());
+    assert!(state.step(OutlineEpochEvent::FillsDrained { has_records: true }).is_empty());
+    let rest_eff: Vec<_> = state
+        .step(OutlineEpochEvent::Rest { can_release: true })
+        .into_iter()
+        .collect();
+    assert_eq!(rest_eff, vec![OutlineEpochEffect::PromoteAndRelease]);
+    assert_eq!(state, OutlineEpochState::Empty);
+
+    // Pinned frame blocks active TrimUnused, Rest, and FillsDrained until unpinned BeginFrame.
+    assert!(
+        state
+            .step(OutlineEpochEvent::BeginFrame {
+                pinned: true,
+                has_pending: false,
+                has_records: true,
+            })
+            .is_empty()
+    );
+    assert_eq!(state, OutlineEpochState::Pinned);
+    assert!(state.step(OutlineEpochEvent::FillsDrained { has_records: true }).is_empty());
+    assert_eq!(state, OutlineEpochState::Pinned);
+    assert!(state.step(OutlineEpochEvent::TrimUnused { can_release: true }).is_empty());
+    assert!(state.step(OutlineEpochEvent::TrimUnused { can_release: true }).is_empty());
+    assert!(state.step(OutlineEpochEvent::Rest { can_release: true }).is_empty());
+    assert_eq!(state, OutlineEpochState::Pinned);
+    assert!(
+        state
+            .step(OutlineEpochEvent::BeginFrame {
+                pinned: false,
+                has_pending: false,
+                has_records: true,
+            })
+            .is_empty()
+    );
+    assert_eq!(state, OutlineEpochState::Settled { idle_trims: 0 });
+    assert!(state.step(OutlineEpochEvent::Cleared).is_empty());
+    assert_eq!(state, OutlineEpochState::Empty);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn settled_filled_masks_promote_to_gpu_mask_and_release_outlines_on_trim_and_rest() {
+    use crate::outline::{OutlineBacking, OutlineStore};
+
+    // 1. Two consecutive quiet trim_unused ticks promote Filled -> GpuMask and release OutlineStore
+    //    down to 0 rows (<= MIN_ROWS) while keeping warm AtlasGlyph hits intact.
+    let mut atlas = Atlas::new();
+    atlas.set_backing(AtlasBacking::Gpu);
+    assert!(!atlas.outlines.set_backing(OutlineBacking::Gpu));
+    populate_outline_rows(&mut atlas, OutlineStore::MIN_ROWS + 2);
+    atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    let g1 = atlas.reserve(key(1), 16, 16, 1, 14, dummy_fill(1)).expect("reserved");
+    assert_eq!(atlas.outline_epoch, OutlineEpochState::Filling);
+    assert!(atlas.has_pending_fills());
+
+    // Pending fills must NEVER drop live outlines on trim_unused or rest.
+    atlas.trim_unused();
+    atlas.trim_unused();
+    atlas.rest_outlines();
+    assert!(atlas.outlines.has_records(), "pending fills must keep OutlineStore live");
+    assert!(matches!(atlas.map[&key(1)], Residency::Pending(..)));
+
+    // Drain fills -> Settled { idle_trims: 0 }.
+    let fills = atlas.take_fills();
+    assert_eq!(fills.len(), 1);
+    assert!(!atlas.has_pending_fills());
+    assert_eq!(atlas.outline_epoch, OutlineEpochState::Settled { idle_trims: 0 });
+    assert!(matches!(atlas.map[&key(1)], Residency::Filled(..)));
+
+    // Pinned frame (active text flight) blocks active trim_unused release.
+    atlas.begin_frame(1);
+    assert_eq!(atlas.outline_epoch, OutlineEpochState::Pinned);
+    atlas.trim_unused();
+    atlas.trim_unused();
+    assert!(atlas.outlines.has_records(), "pinned frame must not release outlines on trim_unused");
+    assert!(matches!(atlas.map[&key(1)], Residency::Filled(..)));
+
+    // Unpinned frame returns to Settled; 1st quiet trim waits, 2nd promotes Filled -> GpuMask.
+    atlas.begin_frame(0);
+    assert_eq!(atlas.outline_epoch, OutlineEpochState::Settled { idle_trims: 0 });
+    atlas.trim_unused();
+    assert_eq!(atlas.outline_epoch, OutlineEpochState::Settled { idle_trims: 1 });
+    assert!(atlas.outlines.has_records(), "1st quiet trim_unused must keep outlines warm");
+
+    let (resets0, clock0) = (atlas.resets(), atlas.clock());
+    atlas.trim_unused();
+    assert_eq!(atlas.outline_epoch, OutlineEpochState::Empty);
+    assert!(atlas.outlines.rows() <= OutlineStore::MIN_ROWS);
+    assert_eq!(atlas.outlines.rows(), 0);
+    assert!(!atlas.outlines.has_records());
+    assert_eq!(atlas.outlines.glyph_entries(), 0);
+    assert_eq!(atlas.outlines.hint_entries(), 0);
+    assert_eq!(atlas.outlines.backing(), OutlineBacking::Gpu);
+    assert_eq!(atlas.resets(), resets0, "promotion must not reset atlas shelves");
+    assert_eq!(atlas.clock(), clock0, "promotion must not invalidate warm glyph lookups");
+    assert!(matches!(atlas.map[&key(1)], Residency::GpuMask(_)));
+    assert_eq!(atlas.map[&key(1)].mask().map(glyph_coords), Some(glyph_coords(g1)));
+    assert!(atlas.has_gpu_masks_on_page(0));
+    assert!(!atlas.has_pending_fills());
+
+    // 2. Idle rest promotes immediately without waiting for 2 trims, and invalidate_outlines
+    //    recovers cleanly even when OutlineStore was already released.
+    let mut atlas2 = Atlas::new();
+    atlas2.set_backing(AtlasBacking::Gpu);
+    assert!(!atlas2.outlines.set_backing(OutlineBacking::Gpu));
+    populate_outline_rows(&mut atlas2, OutlineStore::MIN_ROWS + 2);
+    atlas2.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    let g2 = atlas2.reserve(key(2), 16, 16, 0, 12, dummy_fill(1)).expect("reserved");
+    assert_eq!(atlas2.take_fills().len(), 1);
+    atlas2.rest_outlines();
+    assert_eq!(atlas2.outlines.rows(), 0);
+    assert!(matches!(atlas2.map[&key(2)], Residency::GpuMask(_)));
+    assert_eq!(atlas2.map[&key(2)].mask().map(glyph_coords), Some(glyph_coords(g2)));
+
+    let gen_before = atlas2.outlines.generation();
+    atlas2.invalidate_outlines();
+    assert!(atlas2.outlines.generation() > gen_before);
+    assert!(!atlas2.map.contains_key(&key(2)));
+    assert!(!atlas2.has_gpu_masks_on_page(0));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windfoil_text_system_hits_promoted_gpu_masks_with_zero_refill_and_reextracts_after_clear() {
+    use crate::outline::{OutlineBacking, OutlineStore, Support};
+    use crate::{FontSmoothing, TextStyle, TextSystem};
+
+    let mut ts = TextSystem::default();
+    ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    ts.atlas.outlines.set_support(Support::Drawn);
+    ts.atlas.set_backing(AtlasBacking::Gpu);
+    assert!(!ts.atlas.outlines.set_backing(OutlineBacking::Gpu));
+
+    let style = TextStyle::new(16.0, 400.0);
+    let layout = ts.layout_rich("Settled Windfoil 0123456789", &[], style, 1.0, None);
+    let mut quads1 = Vec::new();
+    ts.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads1);
+    assert!(!quads1.is_empty());
+    assert!(ts.atlas.has_pending_fills());
+
+    populate_outline_rows(&mut ts.atlas, OutlineStore::MIN_ROWS + 2);
+    ts.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    let drained = ts.atlas.take_fills();
+    assert!(!drained.is_empty());
+    assert!(!ts.atlas.has_pending_fills());
+    assert!(ts.atlas.outlines.rows() > OutlineStore::MIN_ROWS);
+
+    // Idle rest promotes Filled -> GpuMask and releases OutlineStore rows & HashMap entries.
+    ts.rest();
+    assert_eq!(ts.atlas.outlines.rows(), 0);
+    assert_eq!(ts.atlas.outlines.glyph_entries(), 0);
+    assert_eq!(ts.atlas.outlines.hint_entries(), 0);
+    assert!(ts.atlas.has_gpu_masks_on_page(0));
+
+    // Re-emitting the same text hits warm GpuMask entries with zero re-fill and zero outline work.
+    let rasterized_before = ts.atlas.rasterized();
+    let mut quads2 = Vec::new();
+    ts.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads2);
+    assert_eq!(quads2.len(), quads1.len());
+    assert_eq!(ts.atlas.rasterized(), rasterized_before, "warm GpuMask hits must not re-rasterize");
+    assert!(!ts.atlas.has_pending_fills(), "warm GpuMask hits must not queue GPU fills");
+    assert!(!ts.atlas.outlines.has_records(), "warm GpuMask hits must not re-extract outlines");
+    for (a, b) in quads1.iter().zip(&quads2) {
+        assert_eq!(a.uv, b.uv);
+        assert_eq!(a.rect, b.rect);
+    }
+
+    // After atlas clear, re-extraction repopulates outlines and queues fresh GPU fills cleanly.
+    ts.release_masks_keeping_backing();
+    assert!(!ts.atlas.has_gpu_masks_on_page(0));
+    let mut quads3 = Vec::new();
+    ts.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads3);
+    assert_eq!(quads3.len(), quads1.len());
+    assert!(ts.atlas.has_pending_fills(), "cleared atlas must queue fresh GPU fills");
+    assert!(ts.atlas.outlines.has_records(), "cleared atlas must re-extract outlines cleanly");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pinned_rest_active_soft_ceiling_and_cpu_fallback_behave_safely() {
+    use crate::outline::{OutlineBacking, OutlineStore};
+
+    // 1. Pinned text flight keeps outlines alive even across `rest_outlines()`, while retained
+    //    glyph page pins (`pinned_pages = 1, pin_outlines = false`) still allow compaction.
+    let mut atlas = Atlas::new();
+    atlas.set_backing(AtlasBacking::Gpu);
+    assert!(!atlas.outlines.set_backing(OutlineBacking::Gpu));
+    populate_outline_rows(&mut atlas, OutlineStore::MIN_ROWS + 2);
+    atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    let g1 = atlas.reserve(key(10), 16, 16, 0, 12, dummy_fill(1)).expect("reserved");
+    assert_eq!(atlas.take_fills().len(), 1);
+
+    atlas.begin_frame_with_pins(1, true);
+    assert_eq!(atlas.outline_epoch, OutlineEpochState::Pinned);
+    atlas.rest_outlines();
+    assert!(atlas.outlines.has_records(), "Pinned + Rest must keep active TextFlight outlines alive");
+    assert!(matches!(atlas.map[&key(10)], Residency::Filled(..)));
+
+    // Retained glyph layers pin page 0 without pinning outlines: 2 quiet trims compact cleanly.
+    atlas.begin_frame_with_pins(1, false);
+    assert_eq!(atlas.outline_epoch, OutlineEpochState::Settled { idle_trims: 0 });
+    atlas.trim_unused();
+    assert!(atlas.outlines.has_records());
+    atlas.trim_unused();
+    assert_eq!(atlas.outlines.rows(), 0);
+    assert!(matches!(atlas.map[&key(10)], Residency::GpuMask(_)));
+    assert_eq!(atlas.map[&key(10)].mask().map(glyph_coords), Some(glyph_coords(g1)));
+
+    // 2. Switching back to AtlasBacking::Cpu after settled outline release forgets GpuMask entries
+    //    and bumps `outlines.generation()` so CPU handover invalidates cached instances.
+    let gen_before_cpu = atlas.outlines.generation();
+    atlas.set_backing(AtlasBacking::Cpu);
+    assert!(atlas.outlines.generation() > gen_before_cpu, "Cpu fallback must bump outlines generation");
+    assert!(!atlas.map.contains_key(&key(10)));
+    assert!(!atlas.has_gpu_masks());
+
+    // 3. ACTIVE_SOFT_ROWS (> 256 rows):
+    //    - CPU-backed store never evicts or resets at 256 rows.
+    let mut cpu_atlas = Atlas::new();
+    populate_outline_rows(&mut cpu_atlas, OutlineStore::ACTIVE_SOFT_ROWS + 2);
+    let _ = cpu_atlas.reserve(key(20), 16, 16, 0, 12, dummy_fill(1)).expect("reserved");
+    assert_eq!(cpu_atlas.take_fills().len(), 1);
+    cpu_atlas.begin_frame_with_pins(0, false);
+    assert!(cpu_atlas.outlines.rows() > OutlineStore::ACTIVE_SOFT_ROWS);
+    assert!(matches!(cpu_atlas.map[&key(20)], Residency::Filled(..)));
+
+    //    - GPU-backed store promotes Filled -> GpuMask at > 256 rows with zero eviction/thrash.
+    let mut gpu_atlas = Atlas::new();
+    gpu_atlas.set_backing(AtlasBacking::Gpu);
+    assert!(!gpu_atlas.outlines.set_backing(OutlineBacking::Gpu));
+    populate_outline_rows(&mut gpu_atlas, OutlineStore::ACTIVE_SOFT_ROWS + 2);
+    gpu_atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    let g30 = gpu_atlas.reserve(key(30), 16, 16, 0, 12, dummy_fill(1)).expect("reserved");
+    assert_eq!(gpu_atlas.take_fills().len(), 1);
+    let (resets0, clock0) = (gpu_atlas.resets(), gpu_atlas.clock());
+    gpu_atlas.begin_frame_with_pins(1, false);
+    assert_eq!(gpu_atlas.outlines.rows(), 0, "GPU soft ceiling must compact OutlineStore");
+    assert_eq!(gpu_atlas.resets(), resets0);
+    assert_eq!(gpu_atlas.clock(), clock0, "GPU soft-ceiling promotion must not evict warm masks");
+    assert!(matches!(gpu_atlas.map[&key(30)], Residency::GpuMask(_)));
+    assert_eq!(gpu_atlas.map[&key(30)].mask().map(glyph_coords), Some(glyph_coords(g30)));
+
+    // 4. Overlapping rows_uploaded evicting GpuMask subtracts live_texels and bumps clock + gen.
+    gpu_atlas.touch(0, g30.texels());
+    let live_before = gpu_atlas.shelf_mut(0).live_texels;
+    let gen_before_upload = gpu_atlas.outlines.generation();
+    gpu_atlas.rows_uploaded(0, (0, ATLAS_SIZE));
+    assert!(!gpu_atlas.map.contains_key(&key(30)));
+    assert_eq!(gpu_atlas.shelf_mut(0).live_texels, live_before.saturating_sub(g30.texels()));
+    assert!(gpu_atlas.clock() > clock0);
+    assert!(gpu_atlas.outlines.generation() > gen_before_upload);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn copy_glyph_mask_reconstructs_promoted_gpu_mask_byte_exact() {
+    use crate::outline::{OutlineBacking, OutlineStore, Support};
+    use crate::{FontSmoothing, TextStyle, TextSystem};
+
+    let mut cpu = TextSystem::default();
+    let mut gpu = TextSystem::default();
+    for ts in [&mut cpu, &mut gpu] {
+        ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
+        ts.atlas.outlines.set_support(Support::Drawn);
+    }
+    gpu.atlas.set_backing(AtlasBacking::Gpu);
+    assert!(!gpu.atlas.outlines.set_backing(OutlineBacking::Gpu));
+
+    let style = TextStyle::new(16.0, 400.0);
+    let lc = cpu.layout_rich("Gradient Parity 42!", &[], style, 1.0, None);
+    let lg = gpu.layout_rich("Gradient Parity 42!", &[], style, 1.0, None);
+    let mut qc = Vec::new();
+    let mut qg = Vec::new();
+    cpu.glyphs_for_layout(&lc, 1.0, [0.0, 0.0], true, &mut qc);
+    gpu.glyphs_for_layout(&lg, 1.0, [0.0, 0.0], true, &mut qg);
+
+    populate_outline_rows(&mut gpu.atlas, OutlineStore::MIN_ROWS + 2);
+    gpu.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    assert!(!gpu.atlas.take_fills().is_empty());
+    gpu.rest();
+    assert_eq!(gpu.atlas.outlines.rows(), 0);
+    assert!(gpu.atlas.has_gpu_masks_on_page(0));
+
+    let (mut mask_cpu, mut mask_gpu) = (Vec::new(), Vec::new());
+    let mut compared = 0usize;
+    for (c, g) in qc.iter().zip(&qg) {
+        let dc = cpu.copy_glyph_mask(c, &mut mask_cpu);
+        let dg = gpu.copy_glyph_mask(g, &mut mask_gpu);
+        assert_eq!(dg, dc, "promoted GpuMask copy_glyph_mask dimensions must match CPU reference");
+        if dc.is_some() {
+            assert_eq!(mask_gpu, mask_cpu, "promoted GpuMask bytes must match CPU reference byte-for-byte");
+            assert!(mask_gpu.iter().any(|&b| b > 0));
+            compared += 1;
+        }
+    }
+    assert!(compared > 0);
 }

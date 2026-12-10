@@ -434,18 +434,28 @@ impl Renderer {
         }
         let (mut atlas_mutated, mut glyph_dropped_or_replaced, mut atlas_changed) =
             self.adopt_windfoil_for_atlas(device, atlas);
-        // The first page's texture grows with what its shelves hold and its pending explicit rows;
-        // a new one starts empty, so every placed row goes up again with those rows and every
-        // GPU-filled mask is filled again (rows_uploaded). Only this page's texture changed: pages
-        // 1..N keep theirs and everything they uploaded.
+        // The first page's texture grows with what its shelves hold and its pending explicit rows.
+        // Pages holding settled `Residency::GpuMask` entries copy existing rows GPU-to-GPU via
+        // `COPY_SRC` (preserving promoted masks with zero re-fill); all other growths start empty
+        // and resend placed rows / refill pending masks (`rows_uploaded`). Pages 1..N keep theirs.
         let rows = atlas.page_rows(0);
         let filled = self.uber.outlines().is_some();
         if rows > self.atlas.height() {
             self.submit_fills();
             let height = rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
-            self.atlas = Self::atlas_texture(device, filled, height);
+            let grown = Self::atlas_texture(device, filled, height);
+            let old = std::mem::replace(&mut self.atlas, grown);
+            let copy_gpu = !staging_lost
+                && old.usage().contains(wgpu::TextureUsages::COPY_SRC)
+                && atlas.has_gpu_masks_on_page(0)
+                && self.uploads.external_atlas_rows(0) == 0
+                && atlas.page_data(0).is_none_or(<[u8]>::is_empty);
+            if copy_gpu {
+                staging.copy_texture_rows(&old, &self.atlas, old.height());
+            } else {
+                atlas.resend_page(0);
+            }
             self.rebind_all(device);
-            atlas.resend_page(0);
             atlas_mutated = true;
         } else if rows == 0
             && self.uploads.external_atlas_rows(0) == 0
@@ -515,11 +525,20 @@ impl Renderer {
                     &self.image_sampler,
                     None,
                 );
-                self.atlas_pages[index] = (texture, bind);
+                let (old, _) = std::mem::replace(&mut self.atlas_pages[index], (texture, bind));
+                let copy_gpu = !staging_lost
+                    && old.usage().contains(wgpu::TextureUsages::COPY_SRC)
+                    && atlas.has_gpu_masks_on_page(index + 1)
+                    && self.uploads.external_atlas_rows(index + 1) == 0
+                    && atlas.page_data(index + 1).is_none_or(<[u8]>::is_empty);
+                if copy_gpu {
+                    staging.copy_texture_rows(&old, &self.atlas_pages[index].0, old.height());
+                } else {
+                    atlas.resend_page(index + 1);
+                }
                 self.layers.bump_glyph_version(index);
                 atlas_changed = true;
                 glyph_dropped_or_replaced = true;
-                atlas.resend_page(index + 1);
             } else if page_rows == 0
                 && self.uploads.external_atlas_rows(index + 1) == 0
                 && self.atlas_pages[index].0.height() > ATLAS_START_ROWS

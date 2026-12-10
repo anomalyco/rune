@@ -78,6 +78,12 @@ pub(crate) struct Paths {
 }
 
 impl Paths {
+    /// Whether no text node is currently drawing straight from outlines (`Moving` or `Landing`).
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.now.is_empty()
+    }
+
     pub(crate) fn begin_frame(&mut self) {
         std::mem::swap(&mut self.now, &mut self.last);
         self.now.clear();

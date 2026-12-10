@@ -7,8 +7,8 @@ use rune_staging::Staging;
 use super::*;
 
 
-/// Rows the texture starts with (256 KB).
-pub const MIN_ROWS: u32 = 16;
+/// Rows the texture starts with (64 KiB), matching [`rune_text::outline::OutlineStore::MIN_ROWS`].
+pub const MIN_ROWS: u32 = rune_text::outline::OutlineStore::MIN_ROWS;
 
 /// On non-Apple targets (`DX12`, `Vulkan`, `WebGPU`, `GL`), outline textures already live in
 /// GPU-private memory, so enabling `COPY_SRC` lets growth copy existing rows GPU-to-GPU and drop
@@ -150,6 +150,14 @@ impl Renderer {
             return true;
         }
         false
+    }
+
+    /// Syncs the last-seen [`rune_text::outline::OutlineStore::rows`] count before idle trim
+    /// (`trim_unused` / `give_back`) so [`Self::shrink_idle_outlines`] immediately reclaims a
+    /// settled outline store released during `TextSystem::trim_unused` or `TextSystem::rest`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sync_outline_used_rows(&mut self, rows: u32) {
+        self.uploads.outline_used_rows = rows;
     }
 
     /// Shrinks oversized glyph atlas pages and idle Windfoil outline textures during `trim_unused`
