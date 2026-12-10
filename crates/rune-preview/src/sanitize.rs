@@ -27,17 +27,22 @@ const STRIP_CONTAINER_TAGS: &[&[u8]] = &[
 /// Standalone / void dangerous tags stripped whenever encountered.
 const STRIP_VOID_TAGS: &[&[u8]] = &[b"embed", b"meta", b"base", b"link", b"use"];
 
-/// Strips `<script ...>...</script>` blocks (case-insensitive) to a fixed point.
-pub fn strip_script_tags(html: &str) -> String {
-    let mut current = html.replace('\0', "");
+fn sanitize_fixed_point(raw: &str, mut pass: impl FnMut(&str) -> String) -> String {
+    let mut current = raw.replace('\0', "");
     for _ in 0..MAX_SANITIZE_PASSES {
-        let next = strip_single_container_pass(&current, b"script");
+        let next = pass(&current);
         if next == current {
             return next;
         }
         current = next;
     }
+    // Fail closed if adversarial nesting did not converge within MAX_SANITIZE_PASSES.
     current.replace('<', "&lt;")
+}
+
+/// Strips `<script ...>...</script>` blocks (case-insensitive) to a fixed point.
+pub fn strip_script_tags(html: &str) -> String {
+    sanitize_fixed_point(html, |s| strip_single_container_pass(s, b"script"))
 }
 
 /// Sanitizes an untrusted HTML snapshot fragment to a fixed point.
@@ -51,16 +56,7 @@ pub fn strip_script_tags(html: &str) -> String {
 /// primitives (`expression(`, `url(`, `@import`, `javascript:`, `vbscript:`, `-moz-binding`,
 /// `behavior:`).
 pub fn sanitize_html_fragment(raw: &str) -> String {
-    let mut current = raw.replace('\0', "");
-    for _ in 0..MAX_SANITIZE_PASSES {
-        let next = sanitize_pass(&current);
-        if next == current {
-            return next;
-        }
-        current = next;
-    }
-    // Fail closed if adversarial nesting did not converge within MAX_SANITIZE_PASSES.
-    current.replace('<', "&lt;")
+    sanitize_fixed_point(raw, sanitize_pass)
 }
 
 /// Escapes CSS text embedded inside an inline `<style>` element so `</style` (any ASCII case)
@@ -140,91 +136,86 @@ pub fn validate_svg_still(bytes: &[u8]) -> Result<(), String> {
             i = end + 1;
             continue;
         }
-        let closing = raw_bytes.get(i + 1) == Some(&b'/');
-        let name_start = if closing { i + 2 } else { i + 1 };
-        let name_end = scan_tag_name_end(raw_bytes, name_start);
-        if name_end > name_start {
-            let tag = &raw_bytes[name_start..name_end];
-            if is_disallowed_tag(tag) {
-                let tag_name = String::from_utf8_lossy(tag);
-                return Err(format!(
-                    "SVG still contains disallowed element <{tag_name}>"
-                ));
-            }
-            let tag_end_opt = if closing {
-                find_closing_tag_delim(raw_bytes, name_end)
-            } else {
-                find_tag_end_stop_at_lt(raw_bytes, name_end)
-            };
-            let Some(tag_end) = tag_end_opt else {
-                return Err("SVG still contains a malformed or unclosed tag".to_owned());
-            };
-            if raw_bytes[tag_end] != b'>' {
-                return Err("SVG still contains nested `<` inside a tag".to_owned());
-            }
-            if !closing {
-                let attr_slice = &text[name_end..tag_end];
-                if let Some(reason) = find_unsafe_attr(attr_slice) {
-                    return Err(format!("SVG still rejected: {reason}"));
-                }
-            }
-            i = tag_end + 1;
-        } else {
+        let Some((closing, name_start, name_end)) = scan_tag_at(raw_bytes, i) else {
             i += 1;
+            continue;
+        };
+        let tag = &raw_bytes[name_start..name_end];
+        if is_disallowed_tag(tag) {
+            let tag_name = String::from_utf8_lossy(tag);
+            return Err(format!(
+                "SVG still contains disallowed element <{tag_name}>"
+            ));
         }
+        let Some(tag_end) = find_tag_delim(raw_bytes, name_end, closing) else {
+            return Err("SVG still contains a malformed or unclosed tag".to_owned());
+        };
+        if raw_bytes[tag_end] != b'>' {
+            return Err("SVG still contains nested `<` inside a tag".to_owned());
+        }
+        if !closing && let Some(reason) = find_unsafe_attr(&text[name_end..tag_end]) {
+            return Err(format!("SVG still rejected: {reason}"));
+        }
+        i = tag_end + 1;
     }
     Ok(())
+}
+
+fn scan_tag_at(bytes: &[u8], lt: usize) -> Option<(bool, usize, usize)> {
+    let closing = bytes.get(lt + 1) == Some(&b'/');
+    let start = lt + 1 + usize::from(closing);
+    let end = scan_tag_name_end(bytes, start);
+    (end > start).then_some((closing, start, end))
+}
+
+fn find_tag_delim(bytes: &[u8], name_end: usize, closing: bool) -> Option<usize> {
+    if closing {
+        find_closing_tag_delim(bytes, name_end)
+    } else {
+        scan_tag_end(bytes, name_end, true)
+    }
+}
+
+fn skip_tag_after(bytes: &[u8], name_end: usize, closing: bool) -> usize {
+    find_tag_delim(bytes, name_end, closing).map_or(bytes.len(), |end| {
+        if bytes[end] == b'>' { end + 1 } else { end }
+    })
+}
+
+fn skip_container_end(bytes: &[u8], name_end: usize, tag: &[u8]) -> usize {
+    let search_from = skip_tag_after(bytes, name_end, false);
+    find_closing_tag_end_ci(bytes, search_from, tag).unwrap_or(bytes.len())
 }
 
 fn strip_single_container_pass(html: &str, tag: &[u8]) -> String {
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len());
-    let mut cursor = 0;
-    let mut i = 0;
+    let (mut cursor, mut i) = (0, 0);
     while i < bytes.len() {
-        if bytes[i] == b'<' {
-            let closing = bytes.get(i + 1) == Some(&b'/');
-            let name_start = if closing { i + 2 } else { i + 1 };
-            let name_end = scan_tag_name_end(bytes, name_start);
-            if name_end > name_start
-                && local_tag_name(&bytes[name_start..name_end]).eq_ignore_ascii_case(tag)
-            {
-                out.push_str(&html[cursor..i]);
-                if closing {
-                    let next = find_closing_tag_delim(bytes, name_end).map_or(bytes.len(), |end| {
-                        if bytes[end] == b'>' { end + 1 } else { end }
-                    });
-                    cursor = next;
-                    i = next;
-                } else {
-                    let search_from =
-                        find_tag_end_stop_at_lt(bytes, name_end).map_or(bytes.len(), |end| {
-                            if bytes[end] == b'>' { end + 1 } else { end }
-                        });
-                    if let Some(close_end) = find_closing_tag_end_ci(bytes, search_from, tag) {
-                        cursor = close_end;
-                        i = close_end;
-                    } else {
-                        cursor = bytes.len();
-                        break;
-                    }
-                }
-                continue;
-            }
+        if bytes[i] == b'<'
+            && let Some((closing, name_start, name_end)) = scan_tag_at(bytes, i)
+            && local_tag_name(&bytes[name_start..name_end]).eq_ignore_ascii_case(tag)
+        {
+            out.push_str(&html[cursor..i]);
+            let next = if closing {
+                skip_tag_after(bytes, name_end, true)
+            } else {
+                skip_container_end(bytes, name_end, tag)
+            };
+            cursor = next;
+            i = next;
+            continue;
         }
         i += 1;
     }
-    if cursor < html.len() {
-        out.push_str(&html[cursor..]);
-    }
+    out.push_str(&html[cursor..]);
     out
 }
 
 fn sanitize_pass(html: &str) -> String {
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len());
-    let mut cursor = 0;
-    let mut i = 0;
+    let (mut cursor, mut i) = (0, 0);
 
     while i < bytes.len() {
         if bytes[i] != b'<' {
@@ -233,69 +224,42 @@ fn sanitize_pass(html: &str) -> String {
         }
         if html[i..].starts_with("<!--") {
             out.push_str(&html[cursor..i]);
-            if let Some(end) = html[i + 4..].find("-->") {
-                cursor = i + 4 + end + 3;
-                i = cursor;
-            } else {
-                cursor = bytes.len();
-                break;
-            }
-            continue;
-        }
-        let closing = bytes.get(i + 1) == Some(&b'/');
-        let name_start = if closing { i + 2 } else { i + 1 };
-        let name_end = scan_tag_name_end(bytes, name_start);
-        if name_end == name_start {
-            i += 1;
-            continue;
-        }
-        let tag = &bytes[name_start..name_end];
-        if !closing && let Some(container) = find_container_tag(tag) {
-            out.push_str(&html[cursor..i]);
-            let search_from = find_tag_end_stop_at_lt(bytes, name_end).map_or(bytes.len(), |end| {
-                if bytes[end] == b'>' { end + 1 } else { end }
-            });
-            if let Some(close_end) = find_closing_tag_end_ci(bytes, search_from, container) {
-                cursor = close_end;
-                i = close_end;
-            } else {
-                cursor = bytes.len();
-                break;
-            }
-            continue;
-        }
-        if is_disallowed_tag(tag) {
-            out.push_str(&html[cursor..i]);
-            let next = find_tag_end_stop_at_lt(bytes, name_end).map_or(bytes.len(), |end| {
-                if bytes[end] == b'>' { end + 1 } else { end }
-            });
+            let next = html[i + 4..]
+                .find("-->")
+                .map_or(bytes.len(), |end| i + 4 + end + 3);
             cursor = next;
             i = next;
             continue;
         }
-        let tag_end_opt = if closing {
-            find_closing_tag_delim(bytes, name_end)
-        } else {
-            find_tag_end_stop_at_lt(bytes, name_end)
-        };
-        let Some(tag_end) = tag_end_opt else {
-            // Unfinished tag reaching EOF: escape `<` so truncated markup stays inert text.
-            out.push_str(&html[cursor..i]);
-            out.push_str("&lt;");
-            cursor = i + 1;
+        let Some((closing, name_start, name_end)) = scan_tag_at(bytes, i) else {
             i += 1;
             continue;
         };
-        if bytes[tag_end] == b'<' {
-            // Truncated tag interrupted by another `<` (for example `<img onerror=x <b>` or
-            // `<scr<script></script>ipt>`): escape the outer `<` as `&lt;` and continue
-            // scanning so nested tags are still sanitized and never leave raw attributes active.
+        let tag = &bytes[name_start..name_end];
+        if !closing && let Some(container) = find_container_tag(tag) {
             out.push_str(&html[cursor..i]);
-            out.push_str("&lt;");
-            cursor = i + 1;
-            i += 1;
+            let next = skip_container_end(bytes, name_end, container);
+            cursor = next;
+            i = next;
             continue;
         }
+        if is_disallowed_tag(tag) {
+            out.push_str(&html[cursor..i]);
+            let next = skip_tag_after(bytes, name_end, false);
+            cursor = next;
+            i = next;
+            continue;
+        }
+        let Some(tag_end) = find_tag_delim(bytes, name_end, closing).filter(|&e| bytes[e] == b'>')
+        else {
+            // Unfinished tag reaching EOF or interrupted by another `<` (e.g. `<img onerror=x <b>`
+            // or `<scr<script></script>ipt>`): escape the outer `<` as `&lt;` and keep scanning.
+            out.push_str(&html[cursor..i]);
+            out.push_str("&lt;");
+            cursor = i + 1;
+            i += 1;
+            continue;
+        };
         out.push_str(&html[cursor..i]);
         let tag_str = &html[name_start..name_end];
         if closing {
@@ -311,9 +275,7 @@ fn sanitize_pass(html: &str) -> String {
         i = tag_end + 1;
     }
 
-    if cursor < html.len() {
-        out.push_str(&html[cursor..]);
-    }
+    out.push_str(&html[cursor..]);
     out
 }
 
@@ -408,24 +370,21 @@ fn write_sanitized_open_tag(out: &mut String, tag: &str, attr_slice: &str) {
         {
             continue;
         }
-        if name.eq_ignore_ascii_case("style") {
-            if let Some(val) = value {
-                let cleaned = sanitize_inline_style(val);
-                if !cleaned.is_empty() {
-                    out.push(' ');
-                    out.push_str(name);
-                    out.push_str("=\"");
-                    push_idempotent_attr_val(out, &cleaned);
-                    out.push('"');
-                }
+        let sanitized = if name.eq_ignore_ascii_case("style") {
+            let Some(val) = value else { continue };
+            let cleaned = sanitize_inline_style(val);
+            if cleaned.is_empty() {
+                continue;
             }
-            continue;
-        }
+            Some(Cow::Owned(cleaned))
+        } else {
+            value.map(Cow::Borrowed)
+        };
         out.push(' ');
         out.push_str(name);
-        if let Some(val) = value {
+        if let Some(val) = sanitized {
             out.push_str("=\"");
-            push_idempotent_attr_val(out, val);
+            push_idempotent_attr_val(out, &val);
             out.push('"');
         }
     }
@@ -441,11 +400,14 @@ fn parse_attrs(slice: &str) -> (Vec<(&str, Option<&str>)>, bool) {
     let mut attrs = Vec::new();
     let mut self_closing = false;
 
+    let skip_ws = |i: &mut usize| {
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    };
     while i < bytes.len() {
         let iter_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        skip_ws(&mut i);
         if i >= bytes.len() {
             break;
         }
@@ -462,14 +424,10 @@ fn parse_attrs(slice: &str) -> (Vec<(&str, Option<&str>)>, bool) {
             i += 1;
         }
         let name = &slice[name_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        skip_ws(&mut i);
         let value = if i < bytes.len() && bytes[i] == b'=' {
             i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
+            skip_ws(&mut i);
             if i >= bytes.len() {
                 Some("")
             } else if bytes[i] == b'"' || bytes[i] == b'\'' {
@@ -525,7 +483,7 @@ fn push_idempotent_attr_val(out: &mut String, val: &str) {
 }
 
 fn is_url_attr(name: &str) -> bool {
-    const URL_ATTRS: [&str; 8] = [
+    [
         "href",
         "src",
         "xlink:href",
@@ -534,8 +492,9 @@ fn is_url_attr(name: &str) -> bool {
         "background",
         "data",
         "cite",
-    ];
-    URL_ATTRS.iter().any(|cand| name.eq_ignore_ascii_case(cand))
+    ]
+    .iter()
+    .any(|cand| name.eq_ignore_ascii_case(cand))
 }
 
 fn is_dangerous_url(raw: &str) -> bool {
@@ -592,57 +551,43 @@ fn decode_entity_at(after_amp: &str) -> Option<(char, usize)> {
         return Some((ch, semi_rel + 1));
     }
     // Also handle semicolon-less numeric HTML5 character references (e.g. `&#106avascript:`).
-    if let Some(rest) = after_amp
-        .strip_prefix("#x")
-        .or_else(|| after_amp.strip_prefix("#X"))
+    let (rest, prefix_len, radix, is_digit): (&str, usize, u32, fn(&u8) -> bool) = if let Some(r) =
+        after_amp
+            .strip_prefix("#x")
+            .or_else(|| after_amp.strip_prefix("#X"))
     {
-        let len = rest
-            .bytes()
-            .take(8)
-            .take_while(u8::is_ascii_hexdigit)
-            .count();
-        if len > 0
-            && let Ok(code) = u32::from_str_radix(&rest[..len], 16)
-            && let Some(ch) = char::from_u32(code)
-        {
-            return Some((ch, 2 + len));
-        }
-    } else if let Some(rest) = after_amp.strip_prefix('#') {
-        let len = rest.bytes().take(8).take_while(u8::is_ascii_digit).count();
-        if len > 0
-            && let Ok(code) = rest[..len].parse::<u32>()
-            && let Some(ch) = char::from_u32(code)
-        {
-            return Some((ch, 1 + len));
-        }
-    }
-    None
+        (r, 2, 16, u8::is_ascii_hexdigit)
+    } else {
+        (after_amp.strip_prefix('#')?, 1, 10, u8::is_ascii_digit)
+    };
+    let len = rest.bytes().take(8).take_while(is_digit).count();
+    (len > 0)
+        .then(|| {
+            u32::from_str_radix(&rest[..len], radix)
+                .ok()
+                .and_then(char::from_u32)
+        })
+        .flatten()
+        .map(|ch| (ch, prefix_len + len))
 }
 
 fn decode_one_entity(body: &str) -> Option<char> {
     if let Some(hex) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
-        let code = u32::from_str_radix(hex, 16).ok()?;
-        return char::from_u32(code);
+        return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
     }
     if let Some(dec) = body.strip_prefix('#') {
-        let code = dec.parse::<u32>().ok()?;
-        return char::from_u32(code);
+        return dec.parse::<u32>().ok().and_then(char::from_u32);
     }
-    if body.eq_ignore_ascii_case("colon") {
-        Some(':')
-    } else if body.eq_ignore_ascii_case("tab") {
-        Some('\t')
-    } else if body.eq_ignore_ascii_case("newline") {
-        Some('\n')
-    } else if body.eq_ignore_ascii_case("amp") {
-        Some('&')
-    } else if body.eq_ignore_ascii_case("quot") {
-        Some('"')
-    } else if body.eq_ignore_ascii_case("apos") {
-        Some('\'')
-    } else {
-        None
-    }
+    [
+        ("colon", ':'),
+        ("tab", '\t'),
+        ("newline", '\n'),
+        ("amp", '&'),
+        ("quot", '"'),
+        ("apos", '\''),
+    ]
+    .iter()
+    .find_map(|&(name, ch)| body.eq_ignore_ascii_case(name).then_some(ch))
 }
 
 fn sanitize_inline_style(raw: &str) -> String {
@@ -670,14 +615,18 @@ fn has_dangerous_css(raw: &str) -> bool {
             compact.push(c.to_ascii_lowercase());
         }
     }
-    compact.contains("expression(")
-        || compact.contains("url(")
-        || compact.contains("@import")
-        || compact.contains("javascript:")
-        || compact.contains("vbscript:")
-        || compact.contains("-moz-binding")
-        || compact.contains("behavior:")
-        || compact.contains("/*")
+    [
+        "expression(",
+        "url(",
+        "@import",
+        "javascript:",
+        "vbscript:",
+        "-moz-binding",
+        "behavior:",
+        "/*",
+    ]
+    .iter()
+    .any(|p| compact.contains(p))
 }
 
 fn scan_tag_name_end(bytes: &[u8], start: usize) -> usize {
@@ -736,22 +685,15 @@ fn scan_tag_end(bytes: &[u8], mut i: usize, stop_at_lt: bool) -> Option<usize> {
 }
 
 /// HTML5 closing tags have no quoted attribute values; terminate at the very first `>` or `<`.
-fn find_closing_tag_delim(bytes: &[u8], mut i: usize) -> Option<usize> {
-    while i < bytes.len() {
-        if bytes[i] == b'>' || bytes[i] == b'<' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+fn find_closing_tag_delim(bytes: &[u8], i: usize) -> Option<usize> {
+    bytes[i..]
+        .iter()
+        .position(|&b| b == b'>' || b == b'<')
+        .map(|rel| i + rel)
 }
 
 pub(super) fn find_tag_end(bytes: &[u8], i: usize) -> Option<usize> {
     scan_tag_end(bytes, i, false)
-}
-
-fn find_tag_end_stop_at_lt(bytes: &[u8], i: usize) -> Option<usize> {
-    scan_tag_end(bytes, i, true)
 }
 
 pub(super) fn find_closing_tag_end_ci(bytes: &[u8], start: usize, tag: &[u8]) -> Option<usize> {
