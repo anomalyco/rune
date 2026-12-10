@@ -531,7 +531,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                         f(s, TabTearOut { id: id.clone(), index: from, offset, window_point: Some(d.window_point()), screen_point: d.screen_point() }, tx);
                     }
                 }
-                Release::GroupReorder { .. } | Release::GroupTearOut { .. } => {}
+                Release::GroupReorder(_) | Release::GroupTearOut(_) => {}
             },
         })
     }
@@ -561,15 +561,24 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                 }
             }
             Phase::Up => match group::drag_up(access(s), d, tx) {
-                Release::GroupReorder { id, from, to, from_group, to_group, tab_ids } => {
+                Release::GroupReorder(r) => {
                     if let Some(f) = &reorder {
-                        f(s, TabGroupReorder { id, from, to, from_group, to_group, tab_ids }, tx);
+                        let drag::GroupReorderRelease { id, from, to, from_group, to_group, tab_ids } = *r;
+                        f(s, TabGroupReorder { id, from, to, from_group, to_group, tab_ids: tab_ids.into_vec() }, tx);
                     }
                     access(s).dropped();
                 }
-                Release::GroupTearOut { id, range, tab_ids, offset } => {
+                Release::GroupTearOut(t) => {
                     if let Some(f) = &tear {
-                        let out = TabGroupTearOut { id, range, tab_ids, offset, window_point: Some(d.window_point()), screen_point: d.screen_point() };
+                        let drag::GroupTearOutRelease { id, range, tab_ids, offset } = *t;
+                        let out = TabGroupTearOut {
+                            id,
+                            range,
+                            tab_ids: tab_ids.into_vec(),
+                            offset,
+                            window_point: Some(d.window_point()),
+                            screen_point: d.screen_point(),
+                        };
                         f(s, out, tx);
                     }
                 }

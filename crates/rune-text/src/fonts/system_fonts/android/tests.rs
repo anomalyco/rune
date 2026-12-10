@@ -174,9 +174,9 @@ fn parses_android_14_weights_italics_and_aliases() {
         .find(|f| f.name.as_deref() == Some("sans-serif"))
         .expect("sans-serif family");
     assert_eq!(sans.fonts.len(), 12);
-    assert!(sans.fonts.iter().any(|f| f.weight == 500 && !f.italic && f.file_name == "Roboto-Medium.ttf"));
-    assert!(sans.fonts.iter().any(|f| f.weight == 500 && f.italic && f.file_name == "Roboto-MediumItalic.ttf"));
-    assert!(sans.fonts.iter().any(|f| f.weight == 900 && f.italic && f.file_name == "Roboto-BlackItalic.ttf"));
+    assert!(sans.fonts.iter().any(|f| f.weight == 500 && !f.italic && &*f.file_name == "Roboto-Medium.ttf"));
+    assert!(sans.fonts.iter().any(|f| f.weight == 500 && f.italic && &*f.file_name == "Roboto-MediumItalic.ttf"));
+    assert!(sans.fonts.iter().any(|f| f.weight == 900 && f.italic && &*f.file_name == "Roboto-BlackItalic.ttf"));
 
     // Chained alias helvetica -> arial -> sans-serif.
     let helv = names_of(cfg.family_files(&["Helvetica"]));
@@ -215,8 +215,8 @@ fn parses_android_15_variable_axes_deduplicates_files_and_skips_ignored() {
         .iter()
         .find(|f| f.name.as_deref() == Some("sans-serif"))
         .expect("sans-serif");
-    assert_eq!(sans.fonts[0].wght_axis_values, vec![400]);
-    assert_eq!(sans.fonts[2].wght_axis_values, vec![700]);
+    assert_eq!(&*sans.fonts[0].wght_axis_values, &[400][..]);
+    assert_eq!(&*sans.fonts[2].wght_axis_values, &[700][..]);
     assert!(sans.fonts[1].italic);
 
     // ignore="true" family is excluded.
@@ -227,7 +227,7 @@ fn parses_android_15_variable_axes_deduplicates_files_and_skips_ignored() {
     assert_eq!(names_of(cfg.monospace_files()), vec!["RobotoMono-Regular.ttf"]);
 
     // CJK TTC entries parse index and deduplicate to the single TTC file.
-    let jp = cfg.families.iter().find(|f| f.langs.iter().any(|l| l.lang == "ja")).unwrap();
+    let jp = cfg.families.iter().find(|f| f.langs.iter().any(|l| &*l.lang == "ja")).unwrap();
     assert_eq!(jp.fonts[0].index, 0);
     let hans = cfg.families.iter().find(|f| f.langs.iter().any(|l| l.script.as_deref() == Some("hans"))).unwrap();
     assert_eq!(hans.fonts[0].index, 2);

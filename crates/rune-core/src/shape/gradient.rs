@@ -46,11 +46,11 @@ pub enum GradientKind {
 
 /// Compact stop storage: `0` or `2` normalized `(position, color)` stops live inline with zero
 /// heap allocation (single-stop inputs always expand to `[(0.0, c), (1.0, c)]`); ramps of `3..`
-/// stops spill to a `Vec`.
+/// stops spill to a boxed slice.
 enum Stops {
     Empty,
     Pair([(f32, Color); 2]),
-    Heap(Vec<(f32, Color)>),
+    Heap(Box<[(f32, Color)]>),
 }
 
 impl Stops {
@@ -59,7 +59,7 @@ impl Stops {
         match self {
             Self::Empty => &[],
             Self::Pair(pair) => pair.as_slice(),
-            Self::Heap(v) => v.as_slice(),
+            Self::Heap(v) => v,
         }
     }
 
@@ -167,7 +167,7 @@ fn normalize_stops(raw: &[(f32, Color)]) -> Stops {
     if let Some(mut vec) = heap {
         vec.sort_by(|a, b| a.0.total_cmp(&b.0));
         vec.truncate(MAX_STOPS);
-        Stops::Heap(vec)
+        Stops::Heap(vec.into_boxed_slice())
     } else {
         match count {
             0 => Stops::Empty,

@@ -11,8 +11,8 @@ pub(super) struct ParsedXml {
 }
 
 struct PendingFamily {
-    name: Option<String>,
-    langs: Vec<LangTag>,
+    name: Option<Box<str>>,
+    langs: Box<[LangTag]>,
     variant: FamilyVariant,
     fonts: Vec<XmlFont>,
 }
@@ -21,7 +21,7 @@ struct PendingFont {
     weight: u16,
     italic: bool,
     index: u32,
-    fallback_for: Option<String>,
+    fallback_for: Option<Box<str>>,
     text: String,
     wght_axis_values: Vec<u16>,
 }
@@ -55,9 +55,10 @@ pub(super) fn parse_familyset(xml: &str, mut resolve_file: impl FnMut(&str) -> O
                             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
                         if !self_closing && !ignore {
                             let fam_name = attr_val(&attrs, "name")
-                                .map(|s| s.trim().to_owned())
-                                .filter(|s| !s.is_empty());
-                            let langs = attr_val(&attrs, "lang")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(Box::<str>::from);
+                            let langs: Box<[LangTag]> = attr_val(&attrs, "lang")
                                 .map(|raw| {
                                     raw.split([',', ' ', '\t', '\n', '\r'])
                                         .filter_map(LangTag::parse)
@@ -78,14 +79,14 @@ pub(super) fn parse_familyset(xml: &str, mut resolve_file: impl FnMut(&str) -> O
                         }
                     } else if name == "alias" {
                         let alias_name = attr_val(&attrs, "name")
-                            .map(|s| s.trim().to_owned())
+                            .map(str::trim)
                             .filter(|s| !s.is_empty());
                         let to = attr_val(&attrs, "to")
-                            .map(|s| s.trim().to_owned())
+                            .map(str::trim)
                             .filter(|s| !s.is_empty());
                         let weight = attr_val(&attrs, "weight").and_then(parse_weight);
                         if let (Some(alias_name), Some(to)) = (alias_name, to) {
-                            aliases.push(XmlAlias { name: alias_name, to, weight });
+                            aliases.push(XmlAlias { name: alias_name.into(), to: to.into(), weight });
                         }
                     }
                 } else if depth == familyset_depth + 1
@@ -102,8 +103,9 @@ pub(super) fn parse_familyset(xml: &str, mut resolve_file: impl FnMut(&str) -> O
                         .and_then(|s| s.trim().parse::<u32>().ok())
                         .unwrap_or(0);
                     let fallback_for = attr_val(&attrs, "fallbackFor")
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty());
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(Box::<str>::from);
                     current_font = Some(PendingFont {
                         weight,
                         italic,
@@ -138,8 +140,8 @@ pub(super) fn parse_familyset(xml: &str, mut resolve_file: impl FnMut(&str) -> O
                         {
                             let file_name = path
                                 .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| raw_file.to_owned());
+                                .map(|n| Box::<str>::from(n.to_string_lossy()))
+                                .unwrap_or_else(|| Box::<str>::from(raw_file));
                             let base_stem = normalize_base_stem(&file_name);
                             fam.fonts.push(XmlFont {
                                 path,
@@ -149,7 +151,7 @@ pub(super) fn parse_familyset(xml: &str, mut resolve_file: impl FnMut(&str) -> O
                                 italic: font.italic,
                                 index: font.index,
                                 fallback_for: font.fallback_for,
-                                wght_axis_values: font.wght_axis_values,
+                                wght_axis_values: font.wght_axis_values.into_boxed_slice(),
                             });
                         }
                     }
@@ -165,7 +167,7 @@ pub(super) fn parse_familyset(xml: &str, mut resolve_file: impl FnMut(&str) -> O
                             name: fam.name,
                             langs: fam.langs,
                             variant: fam.variant,
-                            fonts: fam.fonts,
+                            fonts: fam.fonts.into_boxed_slice(),
                         });
                     }
                 } else if in_familyset && depth == familyset_depth && name == "familyset" {
