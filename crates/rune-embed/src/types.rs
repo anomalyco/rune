@@ -97,50 +97,49 @@ impl ColorSpec {
     }
 }
 
-/// Cross-axis flex alignment (`align-items`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
-pub enum ItemsAlign {
-    Start,
-    Center,
-    End,
-    Stretch,
-    Baseline,
-}
-
-/// Main-axis flex distribution (`justify-content`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
-pub enum Justify {
-    Start,
-    Center,
-    End,
-    Between,
-    Around,
-    Evenly,
-}
-
-/// Horizontal text alignment within a text or input box.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
-pub enum TextAlign {
-    Start,
-    Center,
-    End,
-}
-
-impl TextAlign {
-    #[inline]
-    pub(crate) const fn to_rune(self) -> Align {
-        match self {
-            Self::Start => Align::Start,
-            Self::Center => Align::Center,
-            Self::End => Align::End,
+// Declares a unit-variant wire enum, optionally with a `const` conversion mirroring each
+// variant onto a Rune type of the same variant names, or onto a string.
+macro_rules! wire_enum {
+    ($(#[$m:meta])* $name:ident { $($v:ident),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
+        #[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
+        pub enum $name { $($v),+ }
+    };
+    ($(#[$m:meta])* $name:ident => $to:ident() -> $T:ident { $($v:ident),+ $(,)? }) => {
+        wire_enum!($(#[$m])* $name { $($v),+ });
+        impl $name {
+            #[inline]
+            pub(crate) const fn $to(self) -> $T {
+                match self { $(Self::$v => $T::$v),+ }
+            }
         }
-    }
+    };
+    ($(#[$m:meta])* $name:ident => $to:ident() -> &str { $($v:ident = $s:literal),+ $(,)? }) => {
+        wire_enum!($(#[$m])* $name { $($v),+ });
+        impl $name {
+            #[inline]
+            pub(crate) const fn $to(self) -> &'static str {
+                match self { $(Self::$v => $s),+ }
+            }
+        }
+    };
+}
+
+wire_enum! {
+    /// Cross-axis flex alignment (`align-items`).
+    ItemsAlign { Start, Center, End, Stretch, Baseline }
+}
+
+wire_enum! {
+    /// Main-axis flex distribution (`justify-content`).
+    Justify { Start, Center, End, Between, Around, Evenly }
+}
+
+wire_enum! {
+    /// Horizontal text alignment within a text or input box.
+    TextAlign => to_rune() -> Align { Start, Center, End }
 }
 
 /// Child clipping mode for containers.
@@ -158,152 +157,35 @@ pub enum ClipMode {
     Y,
 }
 
-/// Scroll viewport mode for containers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
-pub enum ScrollMode {
-    Vertical,
-    VerticalStickBottom,
-    Horizontal,
-    Both,
+wire_enum! {
+    /// Scroll viewport mode for containers.
+    ScrollMode { Vertical, VerticalStickBottom, Horizontal, Both }
 }
 
-/// Pointer cursor shape for hit elements.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
-pub enum CursorKind {
-    Default,
-    Pointer,
-    Text,
-    Grab,
-    Grabbing,
-    NotAllowed,
-    Move,
-    AllScroll,
-    ResizeColumn,
-    ResizeRow,
-    ResizeEw,
-    ResizeNs,
-}
-
-impl CursorKind {
-    #[inline]
-    pub(crate) const fn to_rune(self) -> Cursor {
-        match self {
-            Self::Default => Cursor::Default,
-            Self::Pointer => Cursor::Pointer,
-            Self::Text => Cursor::Text,
-            Self::Grab => Cursor::Grab,
-            Self::Grabbing => Cursor::Grabbing,
-            Self::NotAllowed => Cursor::NotAllowed,
-            Self::Move => Cursor::Move,
-            Self::AllScroll => Cursor::AllScroll,
-            Self::ResizeColumn => Cursor::ResizeColumn,
-            Self::ResizeRow => Cursor::ResizeRow,
-            Self::ResizeEw => Cursor::ResizeEw,
-            Self::ResizeNs => Cursor::ResizeNs,
-        }
+wire_enum! {
+    /// Pointer cursor shape for hit elements.
+    CursorKind => to_rune() -> Cursor {
+        Default, Pointer, Text, Grab, Grabbing, NotAllowed, Move, AllScroll, ResizeColumn, ResizeRow,
+        ResizeEw, ResizeNs,
     }
 }
 
-/// Virtual keyboard / HTML `inputmode` hint for [`NodeKind::TextInput`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
-pub enum InputModeKind {
-    Text,
-    Email,
-    Url,
-    Search,
-    Numeric,
-    Decimal,
-    Tel,
-    None,
+wire_enum! {
+    /// Virtual keyboard / HTML `inputmode` hint for [`NodeKind::TextInput`].
+    InputModeKind => to_rune() -> InputMode { Text, Email, Url, Search, Numeric, Decimal, Tel, None }
 }
 
-impl InputModeKind {
-    #[inline]
-    pub(crate) const fn to_rune(self) -> InputMode {
-        match self {
-            Self::Text => InputMode::Text,
-            Self::Email => InputMode::Email,
-            Self::Url => InputMode::Url,
-            Self::Search => InputMode::Search,
-            Self::Numeric => InputMode::Numeric,
-            Self::Decimal => InputMode::Decimal,
-            Self::Tel => InputMode::Tel,
-            Self::None => InputMode::None,
-        }
-    }
-}
-
-/// Curated ARIA / Rune accessibility roles mapped directly to static `&'static str` names so
-/// external strings are never leaked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
-pub enum RoleKind {
-    Group,
-    Button,
-    Text,
-    Heading,
-    Link,
-    Textbox,
-    Searchbox,
-    Checkbox,
-    Switch,
-    Radio,
-    List,
-    ListItem,
-    Listbox,
-    Option,
-    Tab,
-    TabList,
-    TabPanel,
-    Dialog,
-    Region,
-    Main,
-    Navigation,
-    Toolbar,
-    Status,
-    Alert,
-    Separator,
-    None,
-}
-
-impl RoleKind {
-    #[inline]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Group => "group",
-            Self::Button => "button",
-            Self::Text => "text",
-            Self::Heading => "heading",
-            Self::Link => "link",
-            Self::Textbox => "textbox",
-            Self::Searchbox => "searchbox",
-            Self::Checkbox => "checkbox",
-            Self::Switch => "switch",
-            Self::Radio => "radio",
-            Self::List => "list",
-            Self::ListItem => "listitem",
-            Self::Listbox => "listbox",
-            Self::Option => "option",
-            Self::Tab => "tab",
-            Self::TabList => "tablist",
-            Self::TabPanel => "tabpanel",
-            Self::Dialog => "dialog",
-            Self::Region => "region",
-            Self::Main => "main",
-            Self::Navigation => "navigation",
-            Self::Toolbar => "toolbar",
-            Self::Status => "status",
-            Self::Alert => "alert",
-            Self::Separator => "separator",
-            Self::None => "none",
-        }
+wire_enum! {
+    /// Curated ARIA / Rune accessibility roles mapped directly to static `&'static str` names so
+    /// external strings are never leaked.
+    RoleKind => as_str() -> &str {
+        Group = "group", Button = "button", Text = "text", Heading = "heading", Link = "link",
+        Textbox = "textbox", Searchbox = "searchbox", Checkbox = "checkbox", Switch = "switch",
+        Radio = "radio", List = "list", ListItem = "listitem", Listbox = "listbox",
+        Option = "option", Tab = "tab", TabList = "tablist", TabPanel = "tabpanel",
+        Dialog = "dialog", Region = "region", Main = "main", Navigation = "navigation",
+        Toolbar = "toolbar", Status = "status", Alert = "alert", Separator = "separator",
+        None = "none",
     }
 }
 
