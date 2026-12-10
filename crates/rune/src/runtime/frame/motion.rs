@@ -324,6 +324,7 @@ impl RuntimeCore {
         // An instant scroll's hold draws nothing until it ends: wake for the one frame that
         // resolves hover then, taken from the state each frame so a re-arm moves it on.
         if hold_wake.is_some() { self.wake_for_scroll_hold(hold_wake); }
+        self.note_atlas_miss_recovery();
         self.images.end_frame();
         if self.track_marks {
             self.marks.resize(self.instances.len(), 0);
@@ -331,6 +332,20 @@ impl RuntimeCore {
         self.motion.set_anim_sources(sources);
         self.record_idle_paint_stamp(animating, build_anim);
         animating
+    }
+
+    /// Schedules one immediate recovery wake when a non-snapshot frame drops glyphs or icons from
+    /// glyph atlas overflow (`Atlas::missed_this_frame`), without spinning if consecutive frames
+    /// still exceed `MAX_OVERFLOW_PAGES`.
+    pub(in crate::runtime) fn note_atlas_miss_recovery(&mut self) {
+        if self.paint.is_snapshot() {
+            return;
+        }
+        let missed_now = self.text.atlas.missed_this_frame();
+        if missed_now && !self.paint.fast.prev_frame_missed_glyphs {
+            self.schedule_wakes([std::time::Duration::ZERO]);
+        }
+        self.paint.fast.prev_frame_missed_glyphs = missed_now;
     }
 
     /// Whether a pending or scheduled poll wake is already due at the current clock.

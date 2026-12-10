@@ -654,6 +654,7 @@ impl RuntimeCore {
                     paint_hash,
                     pass,
                     has_screen_units: screen_units.any(),
+                    atlas_missed: self.text.atlas.missed(),
                 });
             }
         }

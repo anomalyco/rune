@@ -148,6 +148,9 @@ pub(in crate::runtime) struct PaintFastState {
     /// Set when window-level animated image playback resumes (`true -> false`) so the host paints
     /// once without rebuilding the view, re-anchoring clocks and re-arming image frame deadlines.
     pub(in crate::runtime) image_resume_pending: bool,
+    /// Whether the prior non-snapshot paint frame dropped glyphs from atlas overflow, bounding
+    /// automatic recovery wakes to one retry so permanently overflowing frames cannot spin idly.
+    pub(in crate::runtime) prev_frame_missed_glyphs: bool,
     pub(in crate::runtime) idle_stamp: Option<crate::runtime::frame::idle_paint::IdlePaintStamp>,
     /// Per-runtime stream generation and certified unchanged prefix proof for `Uploads`.
     pub(in crate::runtime) upload_prefix: UploadPrefixTracker,
