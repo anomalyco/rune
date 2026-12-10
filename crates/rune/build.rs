@@ -20,9 +20,10 @@ mod wgsl_minify;
 /// shader.wgsl's atlas glyph branch, which Windfoil puts the outline branch before.
 const GLYPH_BRANCH: &str = "        if i.uv.z > 0.0 || rotated {";
 const OUTLINE_BRANCH: &str = "        if i.radii.w > 0.0 {\n            cov = outline_glyph(i, screen);\n        } else if i.radii.x > 0.5 && !(i.uv.z > 0.0 || rotated) {\n            cov = lcd_mask(i, screen);\n        } else if i.uv.z > 0.0 || rotated {";
-/// Primitive kinds with dedicated precompiled DX12 fragments (`Rect`, `Shadow`, `Glyph`);
-/// cross-checked against `rune_paint::Kind` in `src/render/variant.rs`.
-const PINNED_KINDS: [u8; 3] = [0, 1, 2];
+/// Primitive kinds with dedicated precompiled DX12 fragments (`Rect`, `Shadow`, `Glyph`,
+/// `Triangle`); cross-checked against `rune_paint::Kind` and `variant::DXBC_PINNED` in
+/// `src/render/variant.rs`.
+const DXBC_PINNED_KINDS: [u8; 4] = [0, 1, 2, 6];
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
@@ -61,12 +62,13 @@ fn main() {
     };
     stale("The precompiled DX12 uber shader (uber.vs.dxbc, uber.fs.dxbc)", recorded("src/render/uber/dxbc_hash.rs", "UBER_DXBC_WGSL_BLAKE3"),
         &windfoil_hash, "`cargo run -p rune --example regen_dxbc` on Windows; until then every Windows launch compiles it with FXC, which takes seconds");
-    // The frame pass's fragments pinned per kind (render/variant.rs `PINNED`, `pinned_wgsl`): the WGSL each compiles
-    // from, and the BLAKE3 of the shipped bytecode beside the shared vertex stage. render/dxbc.rs uses a pinned
-    // fragment only while all three agree with what regen_dxbc recorded (uber/dxbc_pinned_hash.rs), so nothing is
-    // hashed at run time, and a fragment left from another shader, another wgpu or another vertex stage isn't used.
+    // The frame pass's fragments pinned per kind (render/variant.rs `DXBC_PINNED`, `pinned_wgsl`): the WGSL each
+    // compiles from, and the BLAKE3 of the shipped bytecode beside the shared vertex stage. render/dxbc.rs uses a
+    // pinned fragment only while all three agree with what regen_dxbc recorded (uber/dxbc_pinned_hash.rs), so
+    // nothing is hashed at run time, and a fragment left from another shader, another wgpu or another vertex stage
+    // isn't used.
     let pinned_off = parse_pinned_kind_decl(&shader_wgsl);
-    let pinned_wgsl: Vec<String> = PINNED_KINDS.iter().map(|kind| {
+    let pinned_wgsl: Vec<String> = DXBC_PINNED_KINDS.iter().map(|kind| {
         assert!(windfoil.matches(pinned_off.as_str()).count() == 1, "src/shaders/shader.wgsl must hold `{pinned_off}` exactly once");
         blake3::hash(windfoil.replacen(pinned_off.as_str(), &format!("const PINNED_KIND: f32 = {kind}.0;"), 1).as_bytes()).to_hex().to_string()
     }).collect();
@@ -74,9 +76,25 @@ fn main() {
         println!("cargo::rerun-if-changed={path}");
         blake3::hash(&std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"))).to_hex().to_string()
     };
-    let pinned_fs: Vec<String> = PINNED_KINDS.iter().map(|kind| file(&format!("shaders/dxbc/uber.fs-k{kind}.dxbc"))).collect();
+    let mut pinned_fs = Vec::with_capacity(DXBC_PINNED_KINDS.len());
+    let mut pinned_bytes = Vec::with_capacity(DXBC_PINNED_KINDS.len());
+    for &kind in &DXBC_PINNED_KINDS {
+        let path = format!("shaders/dxbc/uber.fs-k{kind}.dxbc");
+        println!("cargo::rerun-if-changed={path}");
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                pinned_fs.push(blake3::hash(&bytes).to_hex().to_string());
+                pinned_bytes.push(format!("include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{path}\"))"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                pinned_fs.push(String::new());
+                pinned_bytes.push("b\"\"".to_owned());
+            }
+            Err(e) => panic!("{path}: {e}"),
+        }
+    }
     let pinned_vs = file("shaders/dxbc/uber.vs.dxbc");
-    // What regen_dxbc recorded, in `PINNED` order: a list's quoted entries, in place.
+    // What regen_dxbc recorded, in `DXBC_PINNED` order: a list's quoted entries, in place.
     let recorded_list = |name: &str| {
         let file = read("src/render/uber/dxbc_pinned_hash.rs");
         let at = file.find(&format!("{name}: [&str; ")).unwrap_or_else(|| panic!("dxbc_pinned_hash.rs records no {name}"));
@@ -86,8 +104,12 @@ fn main() {
     };
     let (recorded_wgsl, recorded_fs) = (recorded_list("UBER_DXBC_PINNED_WGSL_BLAKE3"), recorded_list("UBER_DXBC_PINNED_FS_BLAKE3"));
     let recorded_vs = recorded("src/render/uber/dxbc_pinned_hash.rs", "UBER_DXBC_PINNED_VS_BLAKE3");
-    let stale_kinds: Vec<usize> = (0..3).filter(|&at| {
-        recorded_wgsl.get(at) != Some(&pinned_wgsl[at]) || recorded_fs.get(at) != Some(&pinned_fs[at]) || recorded_vs != pinned_vs
+    let stale_kinds: Vec<u8> = DXBC_PINNED_KINDS.iter().enumerate().filter_map(|(at, &kind)| {
+        let stale = pinned_fs[at].is_empty()
+            || recorded_wgsl.get(at) != Some(&pinned_wgsl[at])
+            || recorded_fs.get(at) != Some(&pinned_fs[at])
+            || recorded_vs != pinned_vs;
+        stale.then_some(kind)
     }).collect();
     if !stale_kinds.is_empty() {
         println!("cargo::warning=The precompiled DX12 fragments pinned to kinds {stale_kinds:?} (uber.fs-k*.dxbc) weren't compiled from this \
@@ -153,16 +175,22 @@ fn main() {
          /// BLAKE3 of raw Windfoil WGSL, which Windows and macOS ship bytecode for.\n\
          #[cfg_attr(not(any(target_os = \"macos\", target_os = \"windows\")), allow(dead_code))]\n\
          pub(crate) const WINDFOIL_BLAKE3: &str = \"{windfoil_hash}\";\n\
-         /// BLAKE3 of the WGSL of each fragment pinned to a kind (render/variant.rs `pinned_wgsl`, `PINNED` order).\n\
+         /// BLAKE3 of the WGSL of each fragment pinned to a kind (render/variant.rs `pinned_wgsl`, `DXBC_PINNED` order).\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
-         pub(crate) const PINNED_WGSL_BLAKE3: [&str; 3] = [\"{}\", \"{}\", \"{}\"];\n\
-         /// BLAKE3 of the shipped `uber.fs-k0/k1/k2.dxbc`, and of the `uber.vs.dxbc` they draw beside.\n\
+         pub(crate) const PINNED_WGSL_BLAKE3: [&str; {pinned_n}] = [{pinned_wgsl_lit}];\n\
+         /// BLAKE3 of the shipped `uber.fs-k0/k1/k2/k6.dxbc`, and of the `uber.vs.dxbc` they draw beside.\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
-         pub(crate) const PINNED_FS_BLAKE3: [&str; 3] = [\"{}\", \"{}\", \"{}\"];\n\
+         pub(crate) const PINNED_FS_BLAKE3: [&str; {pinned_n}] = [{pinned_fs_lit}];\n\
+         /// Embedded DXBC bytes for each pinned fragment (`DXBC_PINNED` order; empty slice if not yet generated).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const PINNED_FS_BYTES: [&[u8]; {pinned_n}] = [{pinned_bytes_lit}];\n\
          /// BLAKE3 of the shipped `uber.vs.dxbc`.\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
          pub(crate) const PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n",
-        pinned_wgsl[0], pinned_wgsl[1], pinned_wgsl[2], pinned_fs[0], pinned_fs[1], pinned_fs[2]));
+        pinned_n = DXBC_PINNED_KINDS.len(),
+        pinned_wgsl_lit = pinned_wgsl.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(", "),
+        pinned_fs_lit = pinned_fs.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(", "),
+        pinned_bytes_lit = pinned_bytes.join(", ")));
 }
 
 /// Finds the unique top-level `const PINNED_KIND: f32 = ...;` declaration in `shader.wgsl`.

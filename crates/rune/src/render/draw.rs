@@ -340,6 +340,7 @@ impl Renderer {
                         (Some(p), RunPipeline::PinnedGlyphAtlas) => p.get(variant::PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                         (Some(p), RunPipeline::PinnedImage) => p.get(variant::PINNED_SLOT_IMAGE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                         (Some(p), RunPipeline::PinnedImageFast) => p.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedTriangle) => p.get(variant::PINNED_SLOT_TRIANGLE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                         (Some(_), RunPipeline::General) => &self.pipeline,
                         (Some(_), RunPipeline::Lcd) => lcd_pipeline.unwrap_or(frame_pipeline),
                     };
@@ -546,6 +547,8 @@ pub(super) enum RunKind {
     Image,
     /// Large (`>= LARGE_IMAGE_MIN_AREA`) general `Kind::Image`.
     ImageLarge,
+    /// `Kind::Triangle` (`variant::PINNED_SLOT_TRIANGLE`): routes to `PinnedTriangle` when built.
+    Triangle,
     /// Any other known non-glyph `Kind` (never writes `lcd_cov`): uses single-source `self.pipeline`.
     Other,
     /// Unrecognised / non-integer `params[1]`: conservatively routes to the pass's fallback pipeline.
@@ -562,6 +565,7 @@ pub(super) enum RunPipeline {
     PinnedGlyphAtlas,
     PinnedImage,
     PinnedImageFast,
+    PinnedTriangle,
     General,
     Lcd,
 }
@@ -658,11 +662,11 @@ impl RunKind {
                 (false, true) => Self::ImageLarge,
                 (false, false) => Self::Image,
             },
+            Some(Kind::Triangle) => Self::Triangle,
             Some(
                 Kind::Inset
                 | Kind::Gradient
                 | Kind::Segment
-                | Kind::Triangle
                 | Kind::Layer
                 | Kind::LayerEnd
                 | Kind::Dashed
@@ -703,6 +707,7 @@ impl RunKind {
                 RunPipeline::General
             },
             Self::Image | Self::ImageLarge => if pinned[variant::PINNED_SLOT_IMAGE] { RunPipeline::PinnedImage } else { RunPipeline::General },
+            Self::Triangle => if pinned[variant::PINNED_SLOT_TRIANGLE] { RunPipeline::PinnedTriangle } else { RunPipeline::General },
             Self::Other => RunPipeline::General,
             Self::Unknown => fallback_pipeline(lcd_pass),
         }
@@ -740,13 +745,13 @@ pub(super) const fn can_use_pinned(
 }
 
 #[inline]
-fn pinned_mask(pinned: &[Option<wgpu::RenderPipeline>]) -> [bool; variant::PINNED_SLOTS] {
+pub(super) fn pinned_mask(pinned: &[Option<wgpu::RenderPipeline>]) -> [bool; variant::PINNED_SLOTS] {
     std::array::from_fn(|i| pinned.get(i).and_then(Option::as_ref).is_some())
 }
 
 #[inline]
-fn has_draw_pinned(ready: [bool; variant::PINNED_SLOTS]) -> bool {
-    ready[..variant::PINNED_SLOT_LAYER].iter().any(|&on| on)
+pub(super) fn has_draw_pinned(ready: [bool; variant::PINNED_SLOTS]) -> bool {
+    ready.iter().enumerate().any(|(slot, &on)| on && slot != variant::PINNED_SLOT_LAYER)
 }
 
 /// Whether `span` splits into few enough pipeline runs to draw them with pinned pipelines:

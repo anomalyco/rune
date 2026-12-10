@@ -25,12 +25,16 @@ use super::super::Blend;
 use super::super::dxbc;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use super::super::Kind;
+#[cfg(any(target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+use super::DXBC_PINNED;
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+use super::PINNED_SLOTS;
 #[cfg(target_os = "windows")]
-use super::{PINNED, Source, Uber};
+use super::{Source, Uber};
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use super::{
     PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE, PINNED_SLOT_IMAGE_FAST,
-    PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_SHADOW, PINNED_SLOTS, Uber, compile,
+    PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_SHADOW, Uber, compile,
     image_fast_wgsl, pinned_classic_wgsl, pinned_wgsl, should_build_vulkan_pinned,
 };
 
@@ -291,8 +295,21 @@ impl Renderer {
     }
 }
 
+/// Places compiled DX12 pinned items (in `DXBC_PINNED` order) into a `PINNED_SLOTS`-sized table
+/// keyed by each entry's runtime slot, leaving non-DX12 slots `None`.
+#[cfg(any(target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+pub(super) fn scatter_dxbc_slots<T>(built: Vec<Option<T>>) -> Vec<Option<T>> {
+    let mut slots: Vec<Option<T>> = (0..PINNED_SLOTS).map(|_| None).collect();
+    for (spec, item) in DXBC_PINNED.iter().zip(built) {
+        slots[spec.slot] = item;
+    }
+    slots
+}
+
 /// The pinned pipelines for `format` (`Renderer::start_pinned`'s thread): none taken (refused, or
 /// every fragment stale) is none at all, so nothing is split. Aborts early when `cancel` is set.
+/// Results are placed by explicit runtime slot (`DXBC_PINNED[i].slot`), leaving Vulkan-only slots
+/// (`Image`, `ImageFast`, `GlyphAtlas`, `Layer`) `None`.
 #[cfg(target_os = "windows")]
 fn make_pinned(
     device: &wgpu::Device,
@@ -302,24 +319,26 @@ fn make_pinned(
 ) -> Option<Vec<Option<wgpu::RenderPipeline>>> {
     #[cfg(feature = "frame-profile")]
     let started = crate::time::now();
-    let pinned = compile_slots(PINNED.len(), cancel, |i| {
-        let kind = PINNED[i];
-        dxbc::uber_pinned(device, kind, |shader| {
+    let built = compile_slots(DXBC_PINNED.len(), cancel, |i| {
+        let spec = DXBC_PINNED[i];
+        dxbc::uber_pinned_slot(device, spec.slot, |shader| {
             Renderer::pipeline(device, layout, shader, format, "vs", Blend::SourceOver)
         })
         .map(|(_, p)| p)
     })?;
+    let pinned = scatter_dxbc_slots(built);
     // Frame-profile builds: what making them costs, and what the run-time freshness check before
-    // `PINNED_FRESH` cost (three `pinned_wgsl` and their hashes).
+    // `PINNED_FRESH` cost (each `pinned_wgsl` and its hash).
     #[cfg(feature = "frame-profile")]
     {
         let made = started.elapsed();
         let checked = crate::time::now();
-        let old: usize = PINNED.iter().filter_map(|&kind| super::super::pinned_wgsl_blake3(kind)).map(|h| h.len()).sum();
+        let old: usize = DXBC_PINNED.iter().filter_map(|spec| super::super::pinned_wgsl_blake3(spec.kind)).map(|h| h.len()).sum();
         eprintln!(
-            "rune-warm pinned pipelines: {:.0} us to make {} of 3 on their thread (the run-time check they replace: {:.0} us, {old} hex)",
+            "rune-warm pinned pipelines: {:.0} us to make {} of {} on their thread (the run-time check they replace: {:.0} us, {old} hex)",
             made.as_secs_f64() * 1e6,
             pinned.iter().filter(|p| p.is_some()).count(),
+            DXBC_PINNED.len(),
             checked.elapsed().as_secs_f64() * 1e6,
         );
     }

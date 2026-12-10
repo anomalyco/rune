@@ -108,7 +108,7 @@ fn uber_dxbc_is_fresh() {
     renderer.compile_subpixel_now(&gpu.device).expect("the subpixel pipeline compiles");
     let dual_end = logged_here().len();
     let mut pinned_spans = Vec::new();
-    for &kind in &crate::render::PINNED_KINDS {
+    for &kind in crate::render::DXBC_PINNED_KINDS {
         let from = logged_here().len();
         renderer.compile_pinned_now(&gpu.device, kind).expect("the pinned pipeline compiles");
         pinned_spans.push((kind, from, logged_here().len()));
@@ -126,7 +126,7 @@ fn uber_dxbc_is_fresh() {
     assert_eq!(hlsl, super::UBER_DXBC_HLSL_BLAKE3, "{STALE}");
     assert_eq!(dual, super::UBER_DXBC_DUAL_HLSL_BLAKE3, "{STALE}");
     assert!(vs == super::VERTEX && fs == super::FRAGMENT && vs_dual == super::VERTEX_DUAL && fs_dual == super::FRAGMENT_DUAL, "{STALE}");
-    assert_eq!(super::PINNED_FRESH, [true; 3], "{STALE}");
+    assert_eq!(super::PINNED_FRESH, [true; super::FRAGMENT_PINNED.len()], "{STALE}");
     assert_eq!(blake3::hash(&vs).to_hex().as_str(), super::UBER_DXBC_PINNED_VS_BLAKE3, "{STALE}");
     for (at, &(kind, from, to)) in pinned_spans.iter().enumerate() {
         let fs_pinned = fxc(&stage(&logged[from..to], "fs"), "fs", "ps_5_1");
@@ -201,13 +201,92 @@ fn video_dxbc_is_fresh() {
 fn renderers_load_the_precompiled_uber_shader() {
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
     assert!(super::uber(&gpu.device, |_| ()).is_some(), "a DX12 device takes the uber bytecode");
-    for &kind in &crate::render::PINNED_KINDS {
-        assert!(super::uber_pinned(&gpu.device, kind, |_| ()).is_some(), "pinned kind {kind} loads");
+    for spec in &crate::render::variant::DXBC_PINNED {
+        assert!(
+            super::uber_pinned_slot(&gpu.device, spec.slot, |_| ()).is_some(),
+            "pinned slot {} (kind {}) loads",
+            spec.slot,
+            spec.kind,
+        );
     }
     assert!(super::surface_alpha(&gpu.device, crate::render::surface_alpha::WGSL, |_| ()).is_some(), "straight alpha loads");
     assert!(super::layer_blur(&gpu.device, crate::render::layer_blur::WGSL, |_| ()).is_some(), "layer blur loads");
     assert!(super::backdrop_blur(&gpu.device, crate::render::backdrop_blur::BLUR_WGSL, |_| ()).is_some(), "backdrop blur loads");
     assert!(super::backdrop_composite(&gpu.device, &crate::render::backdrop_blur::composite_wgsl()).is_some(), "backdrop composite loads");
     assert!(super::with_dxbc_enabled(false, || super::uber(&gpu.device, |_| ())).is_none());
+    assert!(
+        super::with_dxbc_enabled(false, || {
+            super::uber_pinned_slot(&gpu.device, crate::render::variant::PINNED_SLOT_TRIANGLE, |_| ())
+        })
+        .is_none()
+    );
     drop(crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm));
+}
+
+#[test]
+fn dxbc_pinned_slot_keying_never_collides_with_raw_kind_or_vulkan_slots() {
+    use crate::render::variant::{
+        DXBC_PINNED, PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE,
+        PINNED_SLOT_IMAGE_FAST, PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_SHADOW,
+        PINNED_SLOT_TRIANGLE, PINNED_SLOTS,
+    };
+
+    // Public 3-kind table stays intact; internal DXBC table adds Triangle on slot 7 (not kind 6).
+    assert_eq!(crate::render::PINNED_KINDS, [0, 1, 2]);
+    assert_eq!(crate::render::DXBC_PINNED_KINDS, &[0, 1, 2, 6]);
+    assert_eq!(DXBC_PINNED.len(), 4);
+    assert_eq!(super::pinned_spec_index(PINNED_SLOT_RECT), Some(0));
+    assert_eq!(super::pinned_spec_index(PINNED_SLOT_SHADOW), Some(1));
+    assert_eq!(super::pinned_spec_index(PINNED_SLOT_GLYPH), Some(2));
+    assert_eq!(super::pinned_spec_index(PINNED_SLOT_TRIANGLE), Some(3));
+    assert_eq!(DXBC_PINNED[3].kind, crate::render::Kind::Triangle.as_u32());
+    assert_ne!(PINNED_SLOT_TRIANGLE, crate::render::Kind::Triangle.as_u32() as usize);
+
+    // Vulkan-only and layer slots (including slot 5 = GlyphAtlas vs kind 5 = Segment, and
+    // slot 6 = Layer vs kind 6 = Triangle) must never resolve to a DXBC pinned fragment.
+    for non_dxbc_slot in [
+        PINNED_SLOT_IMAGE,
+        PINNED_SLOT_IMAGE_FAST,
+        PINNED_SLOT_GLYPH_ATLAS,
+        PINNED_SLOT_LAYER,
+        PINNED_SLOTS,
+    ] {
+        assert_eq!(super::pinned_spec_index(non_dxbc_slot), None, "slot {non_dxbc_slot} must not map to DXBC");
+    }
+
+    if let Some(gpu) = crate::render::Gpu::test_headless() {
+        assert!(super::uber_pinned_slot(&gpu.device, PINNED_SLOT_LAYER, |_| ()).is_none());
+        assert!(super::uber_pinned_slot(&gpu.device, PINNED_SLOT_GLYPH_ATLAS, |_| ()).is_none());
+        assert!(super::uber_pinned_slot(&gpu.device, PINNED_SLOT_IMAGE, |_| ()).is_none());
+        assert!(super::uber_pinned_slot(&gpu.device, PINNED_SLOT_IMAGE_FAST, |_| ()).is_none());
+    }
+}
+
+#[test]
+fn pinned_fresh_at_rejects_cold_missing_or_stale_hashes() {
+    let wgsl = ["w0", "w1", "w2", "w6"];
+    let fs = ["f0", "f1", "f2", "f6"];
+    let vs = "vs";
+
+    for at in 0..4 {
+        assert!(super::pinned_fresh_at(at, &wgsl, &fs, vs, &wgsl, &fs, vs));
+    }
+    // Cold / pre-regen recorded list with only 3 entries leaves slot 3 (Triangle) stale while 0..3 stay fresh.
+    assert!(super::pinned_fresh_at(0, &wgsl, &fs, vs, &wgsl[..3], &fs[..3], vs));
+    assert!(super::pinned_fresh_at(2, &wgsl, &fs, vs, &wgsl[..3], &fs[..3], vs));
+    assert!(!super::pinned_fresh_at(3, &wgsl, &fs, vs, &wgsl[..3], &fs[..3], vs));
+
+    // Missing file produces an empty FS hash and must fail closed even if recorded matches empty.
+    let missing_fs = ["f0", "f1", "f2", ""];
+    assert!(!super::pinned_fresh_at(3, &wgsl, &missing_fs, vs, &wgsl, &missing_fs, vs));
+
+    // Mismatched WGSL or FS hash invalidates only the affected slot; mismatched VS invalidates all slots.
+    let stale_wgsl = ["w0", "w1", "w2", "w6_old"];
+    let stale_fs = ["f0", "f1", "f2", "f6_old"];
+    assert!(super::pinned_fresh_at(0, &wgsl, &fs, vs, &stale_wgsl, &fs, vs));
+    assert!(!super::pinned_fresh_at(3, &wgsl, &fs, vs, &stale_wgsl, &fs, vs));
+    assert!(!super::pinned_fresh_at(3, &wgsl, &fs, vs, &wgsl, &stale_fs, vs));
+    for at in 0..4 {
+        assert!(!super::pinned_fresh_at(at, &wgsl, &fs, vs, &wgsl, &fs, "vs_old"));
+    }
 }

@@ -12,7 +12,7 @@
 //! assignments wgpu's root signature for the uber layout expects. `uber_dxbc_is_fresh`
 //! (Windows) compares the HLSL wgpu generates now with the HLSL the general and subpixel bytecode
 //! came from, and `cargo run -p rune --example regen_dxbc` rewrites everything, the pinned fragments
-//! (`uber.fs-k0/k1/k2.dxbc`) and the hash of the WGSL each came from included: no other path writes
+//! (`uber.fs-k0/k1/k2/k6.dxbc`) and the hash of the WGSL each came from included: no other path writes
 //! those, and a pinned fragment is used only while the build finds that WGSL and those files (`PINNED_FRESH`). The
 //! bytecode is used only while the WGSL hashes as it did when it was compiled, which the build
 //! knows (`build.rs` hashes the WGSL with `\r\n` read as `\n`, so a CRLF checkout matches too, and
@@ -35,18 +35,19 @@ const FRAGMENT: &[u8] = include_bytes!("../../shaders/dxbc/uber.fs.dxbc");
 const VERTEX_DUAL: &[u8] = include_bytes!("../../shaders/dxbc/uber.vs-dual.dxbc");
 #[cfg(target_os = "windows")]
 const FRAGMENT_DUAL: &[u8] = include_bytes!("../../shaders/dxbc/uber.fs-dual.dxbc");
-/// The fragment stage pinned to one kind each (render/variant.rs `pinned_wgsl`, `PINNED`), beside the
-/// shared vertex stage: the frame pass's pipelines for rects, shadows and glyphs.
+/// The fragment stage pinned to one kind each (render/variant.rs `pinned_wgsl`, `DXBC_PINNED`),
+/// beside the shared vertex stage: the frame pass's pipelines for rects, shadows, glyphs and triangles.
 #[cfg(target_os = "windows")]
-const FRAGMENT_PINNED: [&[u8]; 3] = [
-    include_bytes!("../../shaders/dxbc/uber.fs-k0.dxbc"),
-    include_bytes!("../../shaders/dxbc/uber.fs-k1.dxbc"),
-    include_bytes!("../../shaders/dxbc/uber.fs-k2.dxbc"),
-];
-// `FRAGMENT_PINNED` is in `PINNED`'s order and its files are named by kind: the two must agree.
+const FRAGMENT_PINNED: [&[u8]; super::variant::DXBC_PINNED.len()] = super::uber_wgsl::PINNED_FS_BYTES;
+// `FRAGMENT_PINNED` is in `DXBC_PINNED`'s order and its files are named by kind: the two must agree.
 #[cfg(target_os = "windows")]
-const _: () = assert!(super::variant::PINNED[0] == 0 && super::variant::PINNED[1] == 1 && super::variant::PINNED[2] == 2,
-    "render/variant.rs PINNED changed: name FRAGMENT_PINNED's files after it and run regen_dxbc");
+const _: () = assert!(
+    super::variant::DXBC_PINNED[0].kind == 0
+        && super::variant::DXBC_PINNED[1].kind == 1
+        && super::variant::DXBC_PINNED[2].kind == 2
+        && super::variant::DXBC_PINNED[3].kind == 6,
+    "render/variant.rs DXBC_PINNED changed: match build.rs DXBC_PINNED_KINDS and run regen_dxbc",
+);
 
 // The built-in passes besides the uber shader, compiled by regen_dxbc from their WGSL as wgpu
 // would, and the BLAKE3 of the WGSL each came from (`uber/pass_dxbc_hash.rs`).
@@ -138,30 +139,68 @@ pub(super) fn uber_dual<T>(device: &wgpu::Device, make_pipeline: impl FnOnce(&Sh
     load(device, (VERTEX_DUAL, FRAGMENT_DUAL), "subpixel uber", uber_fresh, WGSL, make_pipeline)
 }
 
-/// [`uber`] pinned to `KIND_*` `kind` (render/variant.rs `PINNED`): the shared vertex stage and that kind's fragment,
-/// only while that fragment was compiled from the WGSL `pinned_wgsl(kind)` gives now (`pinned_fresh`). A stale one
-/// isn't used: the general shader draws the kind.
+/// Maps a runtime pinned pipeline slot (`variant::PINNED_SLOT_*`) to its index in `DXBC_PINNED`,
+/// returning `None` for non-DX12 slots (so slot 6 `Layer` never collides with `Kind::Triangle` 6).
 #[cfg(target_os = "windows")]
-pub(super) fn uber_pinned<T>(device: &wgpu::Device, kind: u32, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
-    let at = super::variant::PINNED.iter().position(|&k| k == kind)?;
+pub(super) fn pinned_spec_index(slot: usize) -> Option<usize> {
+    super::variant::DXBC_PINNED.iter().position(|spec| spec.slot == slot)
+}
+
+/// [`uber`] pinned to runtime `slot` (render/variant.rs `DXBC_PINNED`): the shared vertex stage and
+/// that slot's fragment, only while that fragment was compiled from the WGSL `pinned_wgsl(spec.kind)`
+/// gives now (`pinned_fresh`). Keyed by runtime slot (never raw kind discriminant). A cold or stale
+/// fragment isn't used: the general shader draws that kind.
+#[cfg(target_os = "windows")]
+pub(super) fn uber_pinned_slot<T>(device: &wgpu::Device, slot: usize, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
+    let at = pinned_spec_index(slot)?;
+    let kind = super::variant::DXBC_PINNED[at].kind;
     let fragment = Some(FRAGMENT_PINNED[at]).filter(|f| !f.is_empty())?;
     load(device, (VERTEX, fragment), "pinned uber", || uber_fresh() && pinned_fresh(at, kind), "the general shader draws that kind", make_pipeline)
 }
 
-/// Whether each pinned fragment (`PINNED` order) is the one `regen_dxbc` compiled from this build's WGSL beside this
-/// build's vertex stage: the WGSL hash and both files' BLAKE3 that build.rs takes (render/uber_wgsl.rs) against what
-/// `regen_dxbc` recorded with them (`uber/dxbc_pinned_hash.rs`). Settled at compile time, so nothing is hashed at run
-/// time. A fragment left by another shader or beside a regenerated vertex stage (which is how a wgpu or Naga upgrade
-/// shows), a hand-edited hash or a swapped file all fail it, and the general shader draws that kind.
+/// Pure freshness predicate for pinned fragment slot `at`: requires a non-empty fragment hash,
+/// matching WGSL and fragment BLAKE3 against `regen_dxbc`'s recorded hashes, and matching vertex
+/// stage BLAKE3.
 #[cfg(target_os = "windows")]
-const PINNED_FRESH: [bool; 3] = {
+pub(super) const fn pinned_fresh_at(
+    at: usize,
+    wgsl_now: &[&str],
+    fs_now: &[&str],
+    vs_now: &str,
+    wgsl_rec: &[&str],
+    fs_rec: &[&str],
+    vs_rec: &str,
+) -> bool {
     use super::uber_wgsl::same;
-    let mut fresh = [false; 3];
+    if at >= wgsl_now.len() || at >= fs_now.len() || at >= wgsl_rec.len() || at >= fs_rec.len() {
+        return false;
+    }
+    !fs_now[at].is_empty()
+        && same(wgsl_now[at], wgsl_rec[at])
+        && same(fs_now[at], fs_rec[at])
+        && same(vs_now, vs_rec)
+}
+
+/// Whether each pinned fragment (`DXBC_PINNED` order) is the one `regen_dxbc` compiled from this build's WGSL beside
+/// this build's vertex stage: the WGSL hash and both files' BLAKE3 that build.rs takes (render/uber_wgsl.rs) against
+/// what `regen_dxbc` recorded with them (`uber/dxbc_pinned_hash.rs`). Settled at compile time, so nothing is hashed
+/// at run time. A missing fragment, a fragment left by another shader or beside a regenerated vertex stage (which is
+/// how a wgpu or Naga upgrade shows), a hand-edited hash or a swapped file all fail it, and the general shader draws
+/// that kind.
+#[cfg(target_os = "windows")]
+const PINNED_FRESH: [bool; super::variant::DXBC_PINNED.len()] = {
+    let mut fresh = [false; super::variant::DXBC_PINNED.len()];
     let mut at = 0;
-    while at < 3 {
-        fresh[at] = same(super::uber_wgsl::PINNED_WGSL_BLAKE3[at], UBER_DXBC_PINNED_WGSL_BLAKE3[at])
-            && same(super::uber_wgsl::PINNED_FS_BLAKE3[at], UBER_DXBC_PINNED_FS_BLAKE3[at])
-            && same(super::uber_wgsl::PINNED_VS_BLAKE3, UBER_DXBC_PINNED_VS_BLAKE3);
+    while at < fresh.len() {
+        fresh[at] = pinned_fresh_at(
+            at,
+            &super::uber_wgsl::PINNED_WGSL_BLAKE3,
+            &super::uber_wgsl::PINNED_FS_BLAKE3,
+            super::uber_wgsl::PINNED_VS_BLAKE3,
+            &UBER_DXBC_PINNED_WGSL_BLAKE3,
+            &UBER_DXBC_PINNED_FS_BLAKE3,
+            UBER_DXBC_PINNED_VS_BLAKE3,
+        );
         at += 1;
     }
     fresh

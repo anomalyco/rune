@@ -1,6 +1,6 @@
 //! Rewrites the precompiled DX12 uber shader (`uber.vs.dxbc`, `uber.fs.dxbc`, the subpixel
 //! variant's `uber.vs-dual.dxbc` and `uber.fs-dual.dxbc`, the fragments pinned to one kind each
-//! (`uber.fs-k0.dxbc`, `-k1`, `-k2`), and
+//! (`uber.fs-k0.dxbc`, `-k1`, `-k2`, `-k6`), and
 //! `src/render/uber/dxbc_hash.rs`), and the straight-alpha pass's `alpha.vs.dxbc`, `alpha.fs.dxbc` and
 //! `src/render/uber/pass_dxbc_hash.rs`, after `shader.wgsl`, `clip.wgsl`, `outline.wgsl`, the uber layout or wgpu
 //! changes, without building Rune's unit tests: `cargo run -p rune --example regen_dxbc` on
@@ -25,8 +25,8 @@ fn main() {
     let uber_logged = HLSL.lock().unwrap().len();
     // The subpixel variant (render/variant.rs `dual_wgsl`): FXC takes about a minute for it.
     renderer.compile_subpixel_now(&gpu.device).expect("the subpixel pipeline compiles");
-    // The frame pass's pipelines pinned to one kind each (render/variant.rs `pinned_wgsl`).
-    let pinned_logged: Vec<(u32, usize)> = rune::render::PINNED_KINDS.iter().map(|&kind| {
+    // The frame pass's pipelines pinned to one kind each (render/variant.rs `pinned_wgsl`, `DXBC_PINNED`).
+    let pinned_logged: Vec<(u32, usize)> = rune::render::DXBC_PINNED_KINDS.iter().map(|&kind| {
         let at = HLSL.lock().unwrap().len();
         renderer.compile_pinned_now(&gpu.device, kind).expect("the pinned pipeline compiles");
         (kind, at)
@@ -55,7 +55,7 @@ fn main() {
     std::fs::write(format!("{dxbc_dir}/uber.fs.dxbc"), &fs).unwrap();
     std::fs::write(format!("{dxbc_dir}/uber.vs-dual.dxbc"), &vs_dual).unwrap();
     std::fs::write(format!("{dxbc_dir}/uber.fs-dual.dxbc"), &fs_dual).unwrap();
-    // Each pinned fragment beside the shared vertex stage (render/dxbc.rs `uber_pinned`), and its file's BLAKE3.
+    // Each pinned fragment beside the shared vertex stage (render/dxbc.rs `uber_pinned_slot`), and its file's BLAKE3.
     let mut pinned_fs = Vec::new();
     for (n, &(kind, at)) in pinned_logged.iter().enumerate() {
         let end = pinned_logged.get(n + 1).map_or(logged.len(), |p| p.1);
@@ -78,13 +78,15 @@ fn main() {
     let pinned_wgsl: Vec<String> = pinned_logged.iter()
         .map(|&(kind, _)| format!("\"{}\"", rune::render::pinned_wgsl_blake3(kind).expect("shader.wgsl's PINNED_KIND"))).collect();
     let pinned_vs = blake3::hash(&vs).to_hex();
+    let pinned_names: Vec<String> = pinned_logged.iter().map(|&(kind, _)| format!("k{kind}")).collect();
     std::fs::write(format!("{root}/src/render/uber/dxbc_pinned_hash.rs"), format!(
-        "// Written by `cargo run -p rune --example regen_dxbc` on Windows with uber.fs-k0/k1/k2.dxbc; nothing else writes them.\n\
-         /// BLAKE3 of the WGSL each pinned fragment was compiled from (render/variant.rs `pinned_wgsl`, `PINNED` order).\n\
+        "// Written by `cargo run -p rune --example regen_dxbc` on Windows with uber.fs-{names}.dxbc; nothing else writes them.\n\
+         /// BLAKE3 of the WGSL each pinned fragment was compiled from (render/variant.rs `pinned_wgsl`, `DXBC_PINNED` order).\n\
          pub(super) const UBER_DXBC_PINNED_WGSL_BLAKE3: [&str; {n}] = [{}];\n\
          /// BLAKE3 of each pinned fragment's file, and of the `uber.vs.dxbc` it was compiled beside.\n\
          pub(super) const UBER_DXBC_PINNED_FS_BLAKE3: [&str; {n}] = [{}];\n\
-         pub(super) const UBER_DXBC_PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n", pinned_wgsl.join(", "), pinned_fs.join(", "), n = pinned_wgsl.len())).unwrap();
+         pub(super) const UBER_DXBC_PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n",
+        pinned_wgsl.join(", "), pinned_fs.join(", "), names = pinned_names.join("/"), n = pinned_wgsl.len())).unwrap();
     println!("uber.vs.dxbc {} bytes, uber.fs.dxbc {} bytes, uber.fs-dual.dxbc {} bytes, WGSL {wgsl}", vs.len(), fs.len(), fs_dual.len());
     drop(logged);
 

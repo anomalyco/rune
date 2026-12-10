@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering;
 use rune_present::{LayerContentKey, POSE_PROJECTION_UNIFORM_BYTES, PosePlan, RetainedLayerId};
 use rune_text::Atlas;
 
-use super::draw::{RunPipeline, can_use_pinned, emit_span_draws};
+use super::draw::{RunPipeline, can_use_pinned, emit_span_draws, has_draw_pinned, pinned_mask};
 use super::residency::OwnerResidency;
 use super::upload::image_fast;
 use super::{
@@ -621,10 +621,8 @@ impl Renderer {
             format == self.format,
         );
         let pinned = self.pinned.as_deref().and_then(|p| {
-            let ready: [bool; variant::PINNED_SLOTS] =
-                std::array::from_fn(|i| p.get(i).and_then(Option::as_ref).is_some());
-            let has_any = ready[..variant::PINNED_SLOT_LAYER].iter().any(|&on| on);
-            (pinned_enabled && has_any).then_some((p, ready))
+            let ready = pinned_mask(p);
+            (pinned_enabled && has_draw_pinned(ready)).then_some((p, ready))
         });
         let pinned_slice = pinned.map(|(p, _)| p);
         let pinned_ready = pinned.map(|(_, ready)| ready);
@@ -710,6 +708,10 @@ impl Renderer {
                             .unwrap_or(&self.pipeline),
                         (Some(p), RunPipeline::PinnedImageFast) => p
                             .get(variant::PINNED_SLOT_IMAGE_FAST)
+                            .and_then(Option::as_ref)
+                            .unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedTriangle) => p
+                            .get(variant::PINNED_SLOT_TRIANGLE)
                             .and_then(Option::as_ref)
                             .unwrap_or(&self.pipeline),
                         (Some(_), RunPipeline::General) => &self.pipeline,
