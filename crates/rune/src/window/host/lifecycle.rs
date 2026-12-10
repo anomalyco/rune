@@ -184,10 +184,7 @@ impl Host {
 
     /// Whether this window must never take foreground activation on reveal.
     pub(in crate::window) fn no_activate(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        return self.windows_window.no_activate;
-        #[cfg(not(target_os = "windows"))]
-        false
+        (cfg!(target_os = "windows") && self.windows_window.no_activate) || self.inspect_background_locked()
     }
 
     pub(in crate::window) fn set_always_on_top(&mut self, event_loop: &ActiveEventLoop, on: bool) {

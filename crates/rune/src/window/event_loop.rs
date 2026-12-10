@@ -250,6 +250,9 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         config.accessory,
         config.open_inactive,
         std::env::var_os("RUNE_OPEN_INACTIVE").is_some(),
+    )
+    .with_inspect_background(
+        args.inspect_background && crate::tooling::dev_tooling_enabled(),
     );
     // AppKit's saved window state would hold the first window off the screen until the app has
     // launched.
@@ -277,7 +280,9 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     #[cfg(target_os = "macos")]
     if activation.inactive {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        if activation.accessory_policy {
+        if activation.prohibited_policy {
+            builder.with_activation_policy(ActivationPolicy::Prohibited).with_default_menu(false);
+        } else if activation.accessory_policy {
             builder.with_activation_policy(ActivationPolicy::Accessory).with_default_menu(false);
         }
         builder.with_activate_ignoring_other_apps(activation.activate_ignoring_other_apps());
@@ -299,7 +304,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     // the same turn of the launch (`native_menu::bar_ready`): winit's default menu, which it
     // installs before the first window, with it. `RUNE_MENU_BEFORE_WINDOW` keeps the old order.
     #[cfg(target_os = "macos")]
-    if !config.accessory && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none() {
+    if !config.accessory && !activation.prohibited_policy && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none() {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
         crate::native_menu::bar_waits();
@@ -352,7 +357,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
             crate::tooling::dev_tooling_enabled(),
             wake,
         )?;
-        Some(super::host::inspect::InspectBridge::new(server, args.window.clone()))
+        Some(super::host::inspect::InspectBridge::new(server, args.window.clone(), args.inspect_background))
     } else {
         None
     };

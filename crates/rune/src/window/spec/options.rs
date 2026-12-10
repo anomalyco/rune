@@ -12,6 +12,7 @@ pub(crate) struct WindowOptionsExtra {
     pub(crate) windows: Option<WindowsWindowOptions>,
     pub(crate) resize_edges: Option<super::ResizeEdges>,
     pub(crate) transient: super::TransientSpec,
+    pub(crate) inspect_deny_input: bool,
 }
 
 #[non_exhaustive]
@@ -130,6 +131,11 @@ impl WindowOptions {
             min_size: Some((0.0, 0.0)), max_size: None, resizable: true, extra: None,
         }
     }
+    /// Refuses synthetic `--inspect-socket` `input` and `action` calls for this window while
+    /// keeping read-only inspection (`tree`, `tree.diff`, `find`, `snap`) available.
+    pub fn inspect_deny_input(mut self, deny: bool) -> Self { self.extra_mut().inspect_deny_input = deny; self }
+    /// Whether `--inspect-socket` synthetic input and semantic actions are refused for this window.
+    pub fn is_inspect_input_denied(&self) -> bool { self.extra.as_ref().is_some_and(|e| e.inspect_deny_input) }
     pub(crate) fn extra_mut(&mut self) -> &mut WindowOptionsExtra { self.extra.get_or_insert_with(Default::default) }
     pub(crate) fn apply_to(
         mut self, target: &mut WindowOptions, mac: &mut MacWindowOptions,
@@ -144,11 +150,12 @@ impl WindowOptions {
         &mut self, mac: &mut MacWindowOptions, win: &mut WindowsWindowOptions,
         edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
     ) {
-        let Some(extra) = self.extra.take() else { return };
-        if let Some(n) = extra.native { *mac = n; }
-        if let Some(w) = extra.windows { *win = w; }
-        if let Some(e) = extra.resize_edges { *edges = e; }
-        tr.merge_from(extra.transient);
+        let Some(extra) = self.extra.as_mut() else { return };
+        if let Some(n) = extra.native.take() { *mac = n; }
+        if let Some(w) = extra.windows.take() { *win = w; }
+        if let Some(e) = extra.resize_edges.take() { *edges = e; }
+        tr.merge_from(std::mem::take(&mut extra.transient));
+        if !extra.inspect_deny_input { self.extra = None; }
     }
 
     /// The window's minimum and maximum content sizes, with `AppSpec::min_size` as the
@@ -742,14 +749,8 @@ pub(crate) fn normalize_app_id(id: Option<&str>) -> Option<String> {
 /// Resolves the desktop application id for a window: an explicit non-blank per-window override
 /// (`App::app_id` / `WindowSpec::app_id`) takes precedence over the process-wide `rune::set_app_id`.
 #[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
-pub(crate) fn effective_app_id<'a>(
-    window: Option<&'a str>,
-    process: Option<&'a str>,
-) -> Option<&'a str> {
-    window
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .or(process)
+pub(crate) fn effective_app_id<'a>(window: Option<&'a str>, process: Option<&'a str>) -> Option<&'a str> {
+    window.map(str::trim).filter(|id| !id.is_empty()).or(process)
 }
 
 /// Applies the resolved Wayland `app_id` and X11 `WM_CLASS` to winit window creation attributes.

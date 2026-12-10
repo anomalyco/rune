@@ -149,7 +149,7 @@ impl Host {
                 );
                 attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
             }
-            if let Some(token) = token {
+            if !self.no_activate() && let Some(token) = token {
                 let token = winit::window::ActivationToken::from_raw(token);
                 attrs = winit::platform::startup_notify::WindowAttributesExtStartupNotify::with_activation_token(attrs, token);
             }

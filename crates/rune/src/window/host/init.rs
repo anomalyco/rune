@@ -672,7 +672,10 @@ impl Host {
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             window_script,
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
-            inspect: Default::default(),
+            inspect: crate::tooling::inspect_socket::HostInspectState {
+                background_lock: inspect_active && args.inspect_background && crate::tooling::dev_tooling_enabled(),
+                ..Default::default()
+            },
             meter,
             idle_inhibit: crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title),
             #[cfg(target_os = "macos")]

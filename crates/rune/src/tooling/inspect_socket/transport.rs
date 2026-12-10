@@ -421,12 +421,16 @@ mod native {
         }
     }
 
-    /// Running inspector socket server (Unix domain socket or Windows owner-only named pipe).
+    /// Running inspector socket server (Unix domain socket, Windows owner-only named pipe, or
+    /// local `stdin`/`stdout` pipe).
     pub(crate) struct InspectServer {
         rx: mpsc::Receiver<IncomingRequest>,
         idle_disconnect: std::sync::Arc<std::sync::atomic::AtomicBool>,
         snap_writer: Option<SnapWriter>,
         snap_thread: Option<JoinHandle<()>>,
+        is_stdin: bool,
+        #[cfg(any(unix, windows))]
+        stdin: Option<super::super::stdin::StdinGuard>,
         #[cfg(unix)]
         unix: Option<unix_impl::UnixGuard>,
         #[cfg(windows)]
@@ -434,8 +438,8 @@ mod native {
     }
 
     impl InspectServer {
-        /// Starts listening on `path`, waking the host event loop via `wake` whenever a request
-        /// is enqueued.
+        /// Starts listening on `path` (or local `stdin`/`stdout` when `path == "stdin"`), waking
+        /// the host event loop via `wake` whenever a request is enqueued.
         #[cfg_attr(target_os = "android", allow(dead_code))]
         pub(crate) fn bind(
             path: &Path,
@@ -443,6 +447,21 @@ mod native {
             wake: crate::runtime::Waker,
         ) -> Result<Self, String> {
             check_launch_support(dev_tooling)?;
+            #[cfg(any(unix, windows))]
+            if super::super::is_stdin_transport_path(path) {
+                let (req_tx, req_rx) = mpsc::sync_channel(super::super::MAX_PENDING_REQUESTS);
+                let idle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let (snap_writer, snap_thread) = spawn_snap_writer()?;
+                let stdin = match super::super::stdin::start(req_tx, wake, std::sync::Arc::clone(&idle)) {
+                    Ok(g) => g,
+                    Err(err) => { drop(snap_writer); drop(snap_thread.join()); return Err(err); }
+                };
+                return Ok(Self {
+                    rx: req_rx, idle_disconnect: idle, snap_writer: Some(snap_writer),
+                    snap_thread: Some(snap_thread), is_stdin: true, stdin: Some(stdin),
+                    #[cfg(unix)] unix: None, #[cfg(windows)] windows: None,
+                });
+            }
             #[cfg(unix)]
             {
                 let (req_tx, req_rx) = mpsc::sync_channel(super::super::MAX_PENDING_REQUESTS);
@@ -450,9 +469,9 @@ mod native {
                 let (snap_writer, snap_thread) = spawn_snap_writer()?;
                 let unix = match unix_impl::start(path, req_tx, wake, std::sync::Arc::clone(&idle)) {
                     Ok(g) => g,
-                    Err(err) => { drop(snap_writer); snap_thread.join().ok(); return Err(err); }
+                    Err(err) => { drop(snap_writer); drop(snap_thread.join()); return Err(err); }
                 };
-                Ok(Self { rx: req_rx, idle_disconnect: idle, snap_writer: Some(snap_writer), snap_thread: Some(snap_thread), unix: Some(unix) })
+                Ok(Self { rx: req_rx, idle_disconnect: idle, snap_writer: Some(snap_writer), snap_thread: Some(snap_thread), is_stdin: false, stdin: None, unix: Some(unix) })
             }
             #[cfg(windows)]
             {
@@ -461,15 +480,22 @@ mod native {
                 let (snap_writer, snap_thread) = spawn_snap_writer()?;
                 let windows = match super::super::windows::start(path, req_tx, wake, std::sync::Arc::clone(&idle)) {
                     Ok(g) => g,
-                    Err(err) => { drop(snap_writer); snap_thread.join().ok(); return Err(err); }
+                    Err(err) => { drop(snap_writer); drop(snap_thread.join()); return Err(err); }
                 };
-                Ok(Self { rx: req_rx, idle_disconnect: idle, snap_writer: Some(snap_writer), snap_thread: Some(snap_thread), windows: Some(windows) })
+                Ok(Self { rx: req_rx, idle_disconnect: idle, snap_writer: Some(snap_writer), snap_thread: Some(snap_thread), is_stdin: false, stdin: None, windows: Some(windows) })
             }
             #[cfg(not(any(unix, windows)))]
             {
                 let _ = (path, wake);
                 Err(super::super::UNSUPPORTED_PLATFORM_ERROR.to_owned())
             }
+        }
+
+        /// Whether this server uses the local `stdin`/`stdout` pipe transport.
+        #[inline]
+        #[cfg_attr(any(target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+        pub(crate) const fn is_stdin(&self) -> bool {
+            self.is_stdin
         }
 
         /// Returns `true` once after the last connected client disconnects so the UI bridge can
@@ -492,6 +518,10 @@ mod native {
         /// Stops accepting new connections, unlinks the owned socket file, and drains pending
         /// snapshot writes.
         pub(crate) fn shutdown(&mut self) {
+            #[cfg(any(unix, windows))]
+            if let Some(mut stdin) = self.stdin.take() {
+                stdin.shutdown();
+            }
             #[cfg(unix)]
             if let Some(mut unix) = self.unix.take() {
                 unix.shutdown();

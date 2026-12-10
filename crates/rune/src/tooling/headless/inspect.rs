@@ -21,6 +21,8 @@ use super::windows::{HostedWindow, WindowPool};
 mod dispatch;
 #[path = "inspect/input.rs"]
 mod input;
+#[path = "inspect/live.rs"]
+mod live;
 #[path = "inspect/surface.rs"]
 mod surface;
 
