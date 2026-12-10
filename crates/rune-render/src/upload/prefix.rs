@@ -592,10 +592,9 @@ impl Renderer {
         {
             return 0;
         }
-        #[cfg(debug_assertions)]
-        assert_prefix_matches_shadow(instances, held, proof.prefix_len);
-        #[cfg(not(debug_assertions))]
-        if !check_release_boundary_guard(instances, held, proof.prefix_len).0 {
+        if cfg!(debug_assertions) || self.uploads.strict_prefix_check || proof.strict_verify {
+            assert_prefix_matches_shadow(instances, held, proof.prefix_len);
+        } else if !check_release_boundary_guard(instances, held, proof.prefix_len).0 {
             return 0;
         }
         proof.prefix_len

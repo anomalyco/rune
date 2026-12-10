@@ -401,7 +401,7 @@ fn all_glyphs_covered(instances: &[Instance], rects: &[[u32; 4]], size: (u32, u3
     has_visible_glyph
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
 fn classify_changed(
     last: &[Instance],
     instances: &[Instance],

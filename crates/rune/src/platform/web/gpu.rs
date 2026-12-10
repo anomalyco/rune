@@ -475,7 +475,7 @@ pub(super) fn prepare_gpu_frame(
         }).collect();
         (Some(rects), None)
     } else {
-        let skip_prefix = side.renderer.damage_skip_prefix(rt.upload_prefix_proof(false), &rt.instances);
+        let skip_prefix = side.renderer.damage_skip_prefix(rt.upload_prefix_proof(tick), &rt.instances);
         match side.damage.plan_with_prefix(side.renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, fade_stops, in_place, skip_prefix) {
             crate::window::damage::Plan::All(why) => {
                 let reason = if images_changed {

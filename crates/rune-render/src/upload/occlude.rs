@@ -110,6 +110,7 @@ impl Occlusion {
     /// `prev.len()`: keeps `occluded_by` empty in `O(|tail|)` if no removed, modified, or
     /// appended instance in `prev[first_changed..]` or `new_instances[first_changed..]` can
     /// introduce an opaque occluder or alter layer-scope closing. Returns `true` when kept.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn try_keep_empty_tail(
         &mut self,
         prev: &[Instance],
@@ -122,6 +123,7 @@ impl Occlusion {
         {
             return false;
         }
+        debug_assert!(super::same(&prev[..first_changed], &new_instances[..first_changed]));
         if prev[first_changed..].iter().any(tail_breaks_empty_occlusion)
             || new_instances[first_changed..]
                 .iter()

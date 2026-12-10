@@ -31,8 +31,8 @@ pub struct DiffOutcome {
     pub uploaded_spans: u64,
     /// Total instances written to the GPU buffer.
     pub uploaded_instances: u64,
-    /// Smallest differing index from the prior shadow (or `min(prev_len, instances.len())` on
-    /// length-only tail changes) when exact per-instance tracking proved `[0..fc)` unchanged.
+    /// Conservative lower bound on the first differing index from the prior shadow (exact on
+    /// shadow diffs; first dirty span start on `write_patched_slots`), proving `[0..fc)` unchanged.
     pub first_changed: Option<usize>,
 }
 
