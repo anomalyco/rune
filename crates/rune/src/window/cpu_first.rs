@@ -459,6 +459,17 @@ pub(in crate::window) fn record_needs_gpu(
     }
 }
 
+/// Timer backoff interval for unpaced CPU frames from the monitor's refresh rate in millihertz
+/// (defaulting to 60 Hz and clamped to 24..=480 Hz).
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", test)), allow(dead_code))]
+pub(in crate::window) fn monitor_frame_interval(refresh_mhz: Option<u32>) -> std::time::Duration {
+    let hz = refresh_mhz.map_or(60.0, |mhz| f64::from(mhz) / 1000.0);
+    std::time::Duration::from_secs_f64(1.0 / hz.clamp(24.0, 480.0))
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub(in crate::window) mod frame_host;
+
 #[cfg(test)]
 #[path = "cpu_first_tests.rs"]
 mod tests;
