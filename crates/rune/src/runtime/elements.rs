@@ -702,14 +702,15 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let mut shadows: Vec<_> = n.vis.shadows.iter().enumerate().map(|(k, sh)| {
             let sh = self.shadow_at(n.id, k, sh);
-            let mut color = match P_SHADOWS.get(k) {
-                Some(&p) => self.color(n.id, p, sh.color),
-                None => sh.color,
-            };
+            let mut color = P_SHADOWS.get(k).map_or(sh.color, |&p| self.color(n.id, p, sh.color));
             let la = self.shadow_loop_alpha(n.id, k);
             if la != 1.0 { color = color.alpha(color.a * la); }
             crate::el::Shadow { color, ..sh }
         }).collect();
+        for &(slot, sh) in self.motion.retreating_shadows_of(n.id) {
+            let color = self.color(n.id, P_SHADOWS[slot as usize], sh.color);
+            if color.a > 0.0 { shadows.push(crate::el::Shadow { color, ..sh }); }
+        }
         let stuck_k = self.stuck_shadow_alpha(i);
         if stuck_k > 0.0 && let Some(sticky) = &n.sticky {
             shadows.extend(sticky.shadows.iter().map(|&sh| crate::el::Shadow {

@@ -538,7 +538,7 @@ impl RuntimeCore {
                     || (paint_own > 0.001 && paint_own < 1.0
                         && (next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
                             || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
-                            || (n.vis.layer_opacity < 1.0 && own_paints(n) >= 2))));
+                            || (n.vis.layer_opacity < 1.0 && own_paints(n) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id)) >= 2))));
             let (mut clip, mut fade, mut fade_origin, mut rounded) =
                 (pinh.paint_clip, pcold.paint_fade, pcold.paint_fade_origin, pcold.rounded);
 
@@ -558,12 +558,7 @@ impl RuntimeCore {
             let (anchor, anchor_to) = if (own_sc - 1.0).abs() > 1e-5 { (centre, centre_to) } else { (pcold.anchor, pcold.anchor_to) };
             let blur = pcold.blur + p.blur * sc;
             let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
-            let shadow_margin = n.vis.shadows.iter().enumerate().fold(0.0f32, |acc, (k, sh)| {
-                if sh.inset { acc } else {
-                    let at = self.shadow_at(n.id, k, sh);
-                    acc.max((at.x.abs() + at.y.abs() + at.spread.max(0.0) + at.blur * 1.5) * sc * s)
-                }
-            });
+            let shadow_margin = self.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, sc * s);
             let filter_margin = blur * s * 3.0 + shadow_margin + (n.vis.effect.map_or(0.0, |e| e.bleed) + text_bleed) * sc * s;
 
             let mut raw_edges = p.rect.edges();

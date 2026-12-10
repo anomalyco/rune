@@ -7,6 +7,7 @@ mod loops;
 mod reveals;
 mod scrolling;
 
+pub(in crate::runtime) use loops::{scene_color, shadow_at_in, shadow_loop_alpha_in};
 pub(in crate::runtime) use scrolling::{
     SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64,
     virtual_layout_origin_between_in, virtual_omitted_under_in,
@@ -44,6 +45,8 @@ pub(crate) struct MotionState {
     /// `Runtime` keeps every commit's motion.
     pub(in crate::runtime) motion_needs_cause: bool,
     pub(super) loops: HashMap<NodeId, rune_motion::LoopTrack>,
+    /// Shadows removed from a staying element that are still fading out on `P_SHADOWS[slot]`.
+    pub(in crate::runtime) retreating_shadows: HashMap<NodeId, Vec<(u8, crate::el::Shadow)>>,
     /// Shared host deadline for non-image loops, caret blinks, animated icons, and delayed starts:
     /// unscaled wake time and corresponding animation time.
     loop_wake: Option<(f64, f64)>,
@@ -101,6 +104,7 @@ impl MotionState {
             time_scaled: false,
             motion_needs_cause: false,
             loops: HashMap::default(),
+            retreating_shadows: HashMap::default(),
             loop_wake: None,
             image_wake: None,
             launches: Default::default(),
@@ -130,6 +134,8 @@ impl MotionState {
         shrink_vec(&mut self.flying, 16);
         shrink_vec(&mut self.flights, 16);
         shrink_map(&mut self.loops, 16);
+        self.retreating_shadows.retain(|id, _| node_index.contains_key(id));
+        shrink_map(&mut self.retreating_shadows, 16);
         self.launches.rest();
         self.flight_clips.rest();
         shrink_map(&mut self.grows, 32);
@@ -173,6 +179,7 @@ impl MotionState {
         let mut bytes = vb(&self.flying)
             .saturating_add(vb(&self.flights))
             .saturating_add(mb(&self.loops))
+            .saturating_add(mb(&self.retreating_shadows))
             .saturating_add(vb(&self.launches.launches))
             .saturating_add(vb(&self.launches.recent_sources))
             .saturating_add(self.flight_clips.retained_bytes())
@@ -185,6 +192,9 @@ impl MotionState {
             .saturating_add(vb(&self.handovers))
             .saturating_add(self.motion_scratch.try_borrow().map_or(0, |v| vb(&v)))
             .saturating_add(dbg);
+        for list in self.retreating_shadows.values() {
+            bytes = bytes.saturating_add(vb(list));
+        }
         for header in self.fold_headers.values() {
             bytes = bytes.saturating_add(header.capacity());
         }
@@ -240,6 +250,20 @@ impl MotionState {
             self.motion_scratch.borrow().capacity(),
             self.fold_headers.contains_key(&id),
         )
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn retreating_shadows_of(&self, id: NodeId) -> &[(u8, crate::el::Shadow)] {
+        if self.retreating_shadows.is_empty() {
+            &[]
+        } else {
+            self.retreating_shadows.get(&id).map_or(&[], Vec::as_slice)
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_retreating_shadows(&self, id: NodeId) -> bool {
+        !self.retreating_shadows.is_empty() && self.retreating_shadows.contains_key(&id)
     }
 
     #[inline]
@@ -429,6 +453,9 @@ impl MotionState {
     ) {
         if !self.loops.is_empty() {
             self.loops.retain(|id, _| scene.contains(*id));
+        }
+        if !self.retreating_shadows.is_empty() {
+            self.retreating_shadows.retain(|id, _| scene.contains(*id) && node_index.contains_key(id));
         }
         self.cap_reveals(node_index, reveals_limit);
         // A growth stack whose container left the window (a closed tab) goes, and its rows'

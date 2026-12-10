@@ -282,9 +282,7 @@ pub(super) struct ScanCtx {
     has_modal: bool,
     has_versioned_shape: bool,
     passive_shape_mode: crate::el::PassiveShapeMode,
-    has_reveals: bool,
-    has_loops: bool,
-    has_static_scales: bool,
+    has_reveals: bool, has_loops: bool, has_static_scales: bool, has_retreating_shadows: bool,
     has_keeps: bool,
     has_exits: bool,
     has_lifted: bool,
@@ -307,9 +305,8 @@ impl ScanCtx {
             has_modal: rt.active_modal().is_some(),
             has_versioned_shape: rt.tree.has_versioned_shapes(),
             passive_shape_mode: rt.paint.passive_shape_mode,
-            has_reveals: !rt.motion.reveals_is_empty(),
-            has_loops: !rt.motion.loops_is_empty(),
-            has_static_scales: !rt.paint.static_scales.is_empty(),
+            has_reveals: !rt.motion.reveals_is_empty(), has_loops: !rt.motion.loops_is_empty(),
+            has_static_scales: !rt.paint.static_scales.is_empty(), has_retreating_shadows: !rt.motion.retreating_shadows.is_empty(),
             has_keeps: rt.scroll.requests.has_keeps(),
             has_exits: !rt.scene.exiting().is_empty(),
             has_lifted: rt.paint.keep.has_lifted,
@@ -385,11 +382,12 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, ranged: &[bool]) -
     if ranged[i] || rt.paint.row_mask[i] >= 0.0 || ctx.collapsed_caret == Some(i) {
         return false;
     }
-    if ctx.has_reveals || ctx.has_loops || ctx.has_static_scales {
+    if ctx.has_reveals || ctx.has_loops || ctx.has_static_scales || ctx.has_retreating_shadows {
         let id = rt.tree.nodes[i].id;
         if (ctx.has_reveals && rt.motion.reveal_fading(id))
             || (ctx.has_loops && rt.motion.has_loop(id))
             || (ctx.has_static_scales && rt.paint.static_scales.contains_key(&id))
+            || (ctx.has_retreating_shadows && rt.motion.has_retreating_shadows(id))
         {
             return false;
         }
@@ -499,6 +497,7 @@ pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, ranged: &[bool]) -> bool {
     (!rt.motion.reveal_fading(id))
         && (rt.motion.loops_is_empty() || !rt.motion.has_loop(id))
         && (rt.paint.static_scales.is_empty() || !rt.paint.static_scales.contains_key(&id))
+        && !rt.motion.has_retreating_shadows(id)
         && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.nodes[i].path).is_none())
         && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
 }
