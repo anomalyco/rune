@@ -201,6 +201,21 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// On web, prevents Rune from forcibly claiming keyboard focus on the canvas during mount,
+    /// background redraws, or non-focusing pointer clicks and taps, keeping focus on the host page
+    /// until the user explicitly enters Rune (such as tabbing onto the canvas, clicking a focusable
+    /// Rune text field or control, or opening a Rune menu).
+    ///
+    /// When focus later leaves Rune (for example on `Escape`, blurring a Rune text field or
+    /// control, or dismissing a Rune menu), DOM focus is released back to the host page instead of
+    /// moving onto the canvas. Preserves any `tabindex` attribute the host page set on `<canvas>`.
+    /// Composes with [`Self::click_through_empty`] and [`WindowOptions::transparent`](crate::WindowOptions::transparent).
+    /// Ignored in [`Self::web_document`] mode and on native platforms. Defaults to `false`.
+    pub fn preserve_host_focus(mut self, enabled: bool) -> Self {
+        self.preserve_host_focus = enabled;
+        self
+    }
+
     /// Add a font file (TrueType, OpenType, or WOFF2) to [`AppSpec::fonts`] by URL, so a web
     /// app shares one download with the page's own `@font-face`. On web the browser fetches
     /// it, relative to the page, while the GPU starts, and the first frame waits for it; WOFF2

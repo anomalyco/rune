@@ -214,6 +214,7 @@ pub struct App<S: 'static> {
     pub(crate) web_document: bool,
     pub(crate) web_automation: bool,
     pub(crate) click_through_empty: bool,
+    pub(crate) preserve_host_focus: bool,
     /// `App::font_url`'s fonts, which a web app fetches before its first frame.
     #[cfg(target_arch = "wasm32")]
     pub(crate) font_urls: Vec<String>,
@@ -344,6 +345,7 @@ impl<S: 'static> App<S> {
             web_document: false,
             web_automation: false,
             click_through_empty: false,
+            preserve_host_focus: false,
             #[cfg(target_arch = "wasm32")]
             font_urls: Vec::new(),
             #[cfg(target_arch = "wasm32")]
