@@ -1,7 +1,6 @@
 //! Revision, peer, and shallow-fetch resolution for `rune pins sync`.
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -28,33 +27,22 @@ pub(super) fn resolve_target(
     if let Some(peer) = &opts.from_peer {
         let manifest = resolve_peer_manifest(peer, cwd)?;
         let rev = peer_rune_rev(&manifest)?;
-        return Ok(TargetRevision {
-            rev,
-            peer_dir: manifest.parent().map(Path::to_path_buf),
-        });
+        let peer_dir = manifest.parent().map(Path::to_path_buf);
+        return Ok(TargetRevision { rev, peer_dir });
     }
-    if let Some(rev) = &opts.rev {
-        return Ok(TargetRevision {
-            rev: rev.clone(),
-            peer_dir: None,
-        });
-    }
-    if let Some(rune_manifest) = rune_manifest {
-        let dir = rune_manifest.parent().unwrap_or(Path::new("."));
-        return Ok(TargetRevision {
-            rev: checkout_rev(dir)?,
-            peer_dir: None,
-        });
-    }
-    let rev = git_rev::resolve_remote_dev_rev(DEFAULT_REPO_URL).ok_or_else(|| {
-        CliError::new(
-            "could not resolve anomalyco/rune dev via git ls-remote; pass --rev or --rune-manifest",
-        )
-    })?;
-    Ok(TargetRevision {
-        rev,
-        peer_dir: None,
-    })
+    let rev = if let Some(rev) = &opts.rev {
+        rev.clone()
+    } else if let Some(rune_manifest) = rune_manifest {
+        checkout_rev(rune_manifest.parent().unwrap_or(Path::new(".")))?
+    } else {
+        git_rev::resolve_remote_dev_rev(DEFAULT_REPO_URL).ok_or_else(|| {
+            CliError::new(
+                "could not resolve anomalyco/rune dev via git ls-remote; pass --rev or --rune-manifest",
+            )
+        })?
+    };
+    let peer_dir = None;
+    Ok(TargetRevision { rev, peer_dir })
 }
 
 /// The rev a local Rune checkout stands for: its `HEAD` when that is on upstream `dev`,
@@ -122,7 +110,7 @@ pub(super) fn required_patches_at(manifest: &Path, rev: &str) -> Result<Vec<Stri
 pub fn peer_rune_rev(peer_manifest: &Path) -> Result<String, CliError> {
     let text = read_text(peer_manifest)?;
     let doc = parse_toml(&text, peer_manifest)?;
-    let revs: BTreeSet<String> = collect_dep_entries(&doc)
+    let revs: Vec<String> = collect_dep_entries(&doc)
         .into_iter()
         .filter(|entry| {
             entry
@@ -132,26 +120,20 @@ pub fn peer_rune_rev(peer_manifest: &Path) -> Result<String, CliError> {
         })
         .filter_map(|entry| entry.rev)
         .map(|rev| rev.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    let mut revs = revs.into_iter();
-    match (revs.next(), revs.next()) {
-        (None, _) => Err(CliError::new(format!(
+    match revs.as_slice() {
+        [] => Err(CliError::new(format!(
             "{} has no anomalyco/rune git dependency with a `rev`; pin the peer first",
             peer_manifest.display()
         ))),
-        (Some(rev), None) => Ok(rev),
-        (Some(mut listed), Some(second)) => {
-            listed.push_str(", ");
-            listed.push_str(&second);
-            for rev in revs {
-                listed.push_str(", ");
-                listed.push_str(&rev);
-            }
-            Err(CliError::new(format!(
-                "{} pins more than one Rune rev ({listed}); make the peer agree first",
-                peer_manifest.display(),
-            )))
-        }
+        [rev] => Ok(rev.clone()),
+        _ => Err(CliError::new(format!(
+            "{} pins more than one Rune rev ({}); make the peer agree first",
+            peer_manifest.display(),
+            revs.join(", ")
+        ))),
     }
 }
 
@@ -164,7 +146,7 @@ pub fn peer_rune_rev(peer_manifest: &Path) -> Result<String, CliError> {
 /// without it.
 pub fn fetch_manifest_at(url: &str, rev: &str) -> Result<String, CliError> {
     let scratch = FetchScratch::new()?;
-    let dir = scratch.path();
+    let dir = scratch.path.as_path();
     run_git(dir, &["init", "-q"])?;
     run_git(dir, &["remote", "add", "origin", url])?;
     run_git(dir, &["config", "remote.origin.promisor", "true"])?;
@@ -235,12 +217,8 @@ pub(super) fn peer_origin_url(dir: &Path) -> Result<String, CliError> {
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, CliError> {
     let output = Command::new("git")
-        .args([
-            "-c",
-            "http.lowSpeedLimit=1000",
-            "-c",
-            "http.lowSpeedTime=10",
-        ])
+        .args(["-c", "http.lowSpeedLimit=1000"])
+        .args(["-c", "http.lowSpeedTime=10"])
         .args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -248,34 +226,15 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, CliError> {
         .map_err(|err| CliError::new(format!("failed to run git: {err}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let mut tail = [""; 3];
-        let mut count = 0usize;
-        for line in stderr.lines().rev().take(3) {
-            tail[count] = line;
-            count += 1;
-        }
-        tail[..count].reverse();
+        let lines: Vec<&str> = stderr.lines().collect();
+        let tail = &lines[lines.len().saturating_sub(3)..];
         return Err(CliError::new(format!(
             "git {} failed: {}",
-            Joined(args, " "),
-            Joined(&tail[..count], "\n")
+            args.join(" "),
+            tail.join("\n")
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-struct Joined<'a, 'b>(&'a [&'b str], &'static str);
-
-impl fmt::Display for Joined<'_, '_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, part) in self.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str(self.1)?;
-            }
-            f.write_str(part)?;
-        }
-        Ok(())
-    }
 }
 
 /// A fresh temporary folder for one fetch, removed on drop.
@@ -306,10 +265,6 @@ impl FetchScratch {
                 }
             }
         }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
     }
 }
 
