@@ -6,6 +6,7 @@
 //! third-party dependencies cached.
 
 use std::fs;
+use std::io;
 use std::path::Path;
 
 /// Returns `true` if any changed mirror key is a Cargo manifest, lockfile, or Cargo config file.
@@ -48,24 +49,29 @@ pub fn clear_manifest_fingerprints(
     removed
 }
 
+fn entry_is_dir(entry: &fs::DirEntry) -> bool {
+    match entry.file_type() {
+        Ok(ft) if ft.is_dir() => true,
+        Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+        _ => false,
+    }
+}
+
 fn clear_legacy_fingerprints(fp_root: &Path, app_package: &str) -> usize {
     let Ok(entries) = fs::read_dir(fp_root) else {
         return 0;
     };
     let mut removed = 0usize;
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         let Some(pkg) = strip_hex_hash_suffix(&name_str) else {
             continue;
         };
-        if !should_bust_crate(pkg, app_package) {
+        if !should_bust_crate(pkg, app_package) || !entry_is_dir(&entry) {
             continue;
         }
+        let path = entry.path();
         if is_legacy_build_script_unit(&path) {
             continue;
         }
@@ -82,35 +88,31 @@ fn clear_build_dir_fingerprints(build_root: &Path, app_package: &str) -> usize {
     };
     let mut removed = 0usize;
     for pkg_entry in pkg_entries.flatten() {
-        let pkg_path = pkg_entry.path();
-        if !pkg_path.is_dir() {
-            continue;
-        }
         let pkg_name = pkg_entry.file_name();
         let pkg_str = pkg_name.to_string_lossy();
-        if !should_bust_crate(&pkg_str, app_package) {
+        if !should_bust_crate(&pkg_str, app_package) || !entry_is_dir(&pkg_entry) {
             continue;
         }
+        let pkg_path = pkg_entry.path();
         let Ok(hash_entries) = fs::read_dir(&pkg_path) else {
             continue;
         };
         for hash_entry in hash_entries.flatten() {
-            let unit_dir = hash_entry.path();
-            if !unit_dir.is_dir() {
+            if !entry_is_dir(&hash_entry) {
                 continue;
             }
+            let unit_dir = hash_entry.path();
             // Cargo places a sibling `run` directory on build-script execution units; leave those
             // cached so build scripts do not re-run unnecessarily.
             if unit_dir.join("run").is_dir() {
                 continue;
             }
             let fp_path = unit_dir.join("fingerprint");
-            if fp_path.is_dir() {
-                if fs::remove_dir_all(&fp_path).is_ok() {
-                    removed += 1;
-                }
-            } else if fp_path.is_file() && fs::remove_file(&fp_path).is_ok() {
-                removed += 1;
+            match fs::remove_dir_all(&fp_path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(_) if fs::remove_file(&fp_path).is_ok() => removed += 1,
+                Err(_) => {}
             }
         }
     }
