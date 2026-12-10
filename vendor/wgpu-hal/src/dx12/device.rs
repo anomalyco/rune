@@ -132,12 +132,6 @@ impl super::Device {
         // this resource is zeroed by default.
 
         // maximum number of CBV/SRV/UAV descriptors in heap for Tier 1
-        // Rune: D3D12 cannot grow a shader-visible CBV/SRV/UAV heap after creation, so Rune sizes
-        // it from `limits.max_non_sampler_bindings` (defaulting to `MAX_VIEWS = 4_096`, -75% heap
-        // commit vs 16,384: 6 descriptors per Windfoil bind group * 2 bind groups per layer target
-        // = 12/target -> 341-target ceiling, covering MAX_RETAINED_TARGETS (256) +
-        // MAX_SPARE_TARGETS (64) = 3,840 descriptors with headroom and >16x typical 4-window UI
-        // usage <256, while still honoring explicit `set_gpu_limits` raises).
         let capacity_views = limits.max_non_sampler_bindings as u64;
 
         let drain = Arc::new(super::DrainTracker::new(&adapter, &raw));

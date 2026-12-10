@@ -6,7 +6,7 @@ use bytemuck::Zeroable;
 
 use super::super::block_hash::{BLOCK, Baseline, BlockDigest, SHADOW_QUIET_AFTER};
 use super::super::image_fast::SpanImageScan;
-use super::Uploads;
+use super::{HashesWake, Uploads};
 use crate::{Instance, KIND_RECT, NO_CLIP};
 
 fn rect_inst(x: f32, y: f32) -> Instance {
@@ -89,6 +89,7 @@ fn empty_shadow_and_empty_digests_free_capacity_to_zero() {
     let mut hashes = Baseline::Hashes {
         digests: Vec::with_capacity(128),
         gpu_len: 0,
+        wake: HashesWake::Fresh,
     };
     assert!(hashes.heap_bytes() > 0);
     assert!(hashes.shrink_digests());
@@ -106,13 +107,16 @@ fn shrink_digests_reclaims_slack_above_1_5x_floor() {
     let mut hashes = Baseline::Hashes {
         digests,
         gpu_len: 32 * BLOCK,
+        wake: HashesWake::Fresh,
     };
     assert!(
         hashes.shrink_digests(),
         "64 cap > 32 * 1.5 (48) must shrink"
     );
     let cap = match &hashes {
-        Baseline::Hashes { digests, gpu_len } => {
+        Baseline::Hashes {
+            digests, gpu_len, ..
+        } => {
             assert_eq!(*gpu_len, 32 * BLOCK);
             assert_eq!(digests.len(), 32);
             digests.capacity()
@@ -166,5 +170,25 @@ fn trim_unused_shadow_shrinks_active_clears_scratch_and_demotes_when_quiet() {
     assert!(
         !uploads.trim_unused_shadow(after_install + SHADOW_QUIET_AFTER * 2),
         "already-demoted Hashes must not demote twice",
+    );
+}
+
+#[test]
+fn hashes_wake_skips_one_noop_expose_and_restores_shadow_on_second_or_mutation() {
+    let mut wake = HashesWake::Fresh;
+    assert!(
+        !wake.on_ui_frame(false),
+        "first identical no-op UI wake redraw stays in Baseline::Hashes",
+    );
+    assert_eq!(wake, HashesWake::SeenNoop);
+    assert!(
+        wake.on_ui_frame(false),
+        "second consecutive UI redraw restores Baseline::Shadow for partial Damage",
+    );
+
+    let mut fresh_mutated = HashesWake::Fresh;
+    assert!(
+        fresh_mutated.on_ui_frame(true),
+        "any mutated or resized UI frame restores Baseline::Shadow immediately",
     );
 }

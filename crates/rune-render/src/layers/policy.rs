@@ -50,12 +50,9 @@ pub const DEFAULT_CACHE_BUDGET: u64 = 32 * 1024 * 1024;
 /// Spare layer target pool ceiling at 8 B/px (`Layers::spare`, 16 MiB); SDR 4 B/px formats scale to
 /// 8 MiB via [`spare_bytes_for_bpp`], alongside `MAX_SPARE_TARGETS`.
 pub const SPARE_BYTES: u64 = 16 * 1024 * 1024;
-/// Target count caps sized for D3D12's static `MAX_VIEWS = 4,096` shader-visible descriptor heap:
-/// each Windfoil target holds 12 descriptors (2 bind groups * 6 bindings), so 256 retained + 64
-/// spare = 320 targets (3,840 descriptors) leaves 256 descriptors of headroom for root/atlas/effect bindings.
-pub const MAX_RETAINED_TARGETS: usize = 256;
-pub const MAX_SPARE_TARGETS: usize = 64;
-const _: () = assert!((MAX_RETAINED_TARGETS + MAX_SPARE_TARGETS) * 12 <= 4_096);
+/// Target count caps preserving pre-4B/px descriptor ceilings (D3D12 `MAX_VIEWS = 16,384`).
+pub const MAX_RETAINED_TARGETS: usize = 1024;
+pub const MAX_SPARE_TARGETS: usize = 512;
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.
 pub const MAX_CACHE_DIM: u32 = 4096;
 

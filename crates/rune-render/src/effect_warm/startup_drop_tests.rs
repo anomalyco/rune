@@ -4,7 +4,7 @@
 
 use super::{
     Event, PrewarmEffects, StartupShaderDrop, StartupShaderDropEffect, StartupShaderDropEvent,
-    State, step,
+    State, step, worker,
 };
 
 #[test]
@@ -75,4 +75,25 @@ fn effect_warm_no_work_and_spawn_failure_settle_to_consumed_for_startup_drop() {
         matches!(failed, State::Consumed),
         "spawn failure must settle to Consumed"
     );
+}
+
+#[test]
+fn dx12_shader_cache_fallback_respects_attached_host_lease_refusal() {
+    // Standalone renderer before first upload (no attached host, no cached upload device):
+    // safe to drain Windows DX12 shader_cache with the caller-supplied device.
+    assert!(worker::should_fallback_clear_dx12_shader_cache(
+        false, false
+    ));
+
+    // Standalone renderer after first upload already drained via live_device_for_trim().
+    assert!(!worker::should_fallback_clear_dx12_shader_cache(
+        false, true
+    ));
+
+    // Attached host: drop_shader_modules() already queried the host's weak device lease.
+    // A refused lease must never bypass the host guard and touch a potentially removed device.
+    assert!(!worker::should_fallback_clear_dx12_shader_cache(
+        true, false
+    ));
+    assert!(!worker::should_fallback_clear_dx12_shader_cache(true, true));
 }

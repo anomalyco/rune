@@ -49,13 +49,11 @@ pub struct Gpu {
 static DIRECT_VULKAN_BYPASSED: AtomicBool = AtomicBool::new(false);
 
 /// The most views and buffers a device binds at once (`Limits::max_non_sampler_bindings`).
-/// D3D12 sizes its static shader-visible CBV/SRV/UAV heap from it and can't grow it: each Windfoil
-/// layer target holds 12 descriptors (2 bind groups, 6 each including the DX12 sampler-index SRV),
-/// so 4,096 gives a 341-target ceiling — clearing `MAX_RETAINED_TARGETS` (256) + `MAX_SPARE_TARGETS`
-/// (64) = 320 targets (3,840 descriptors) with headroom while cutting static heap commit 75% vs
-/// 16,384 (and >16x typical 4-window UI usage <256). Apps needing more can raise it via `set_gpu_limits`.
+/// D3D12 sizes its shader-visible heap from it and can't grow it: each layer target holds 8–10
+/// descriptors (2 bind groups, 4–5 each), so 1,024 layers need ~10,240+ on Windfoil; 16,384 clears
+/// that with headroom while cutting static heap commit ~75% vs 65,536.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const MAX_VIEWS: u32 = 4_096;
+pub(crate) const MAX_VIEWS: u32 = 16_384;
 
 /// Vulkan loaders crash when two threads create instances or devices at once (seen with
 /// parallel GPU tests on lavapipe), so Rune creates them one at a time.
@@ -306,7 +304,7 @@ impl Gpu {
     /// 16 KiB Android GLES UBOs), taking adapter resolution, alignment, and buffer sizes, clamping
     /// remaining fields to `adapter_limits` via `or_worse_values_from` (so compute-less GLES ES
     /// 3.0 adapters with zero compute/storage limits succeed for Rune's fragment renderer), and
-    /// capping `max_non_sampler_bindings` at `MAX_VIEWS` (4,096) to limit D3D12 heap commit.
+    /// capping `max_non_sampler_bindings` at `MAX_VIEWS` (16,384) to limit D3D12 heap commit.
     #[cfg(not(target_arch = "wasm32"))]
     fn required_device_limits_baseline(adapter_limits: &wgpu::Limits, max_immediate_size: u32) -> wgpu::Limits {
         let defaults = wgpu::Limits::default();

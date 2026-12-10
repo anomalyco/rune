@@ -6,6 +6,34 @@ use rune_staging::Staging;
 
 use super::*;
 
+/// Wake phase for `Baseline::Hashes` on identical no-op UI redraws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HashesWake {
+    /// Freshly demoted or updated: one identical no-op UI wake redraw stays in `Hashes` (`0 B` shadow).
+    #[default]
+    Fresh,
+    /// One identical no-op UI redraw already passed: a second consecutive UI redraw restores
+    /// `Baseline::Shadow` so continuous frames (animations, image-atlas updates) regain partial `Damage`.
+    SeenNoop,
+}
+
+impl HashesWake {
+    /// Steps wake state for a UI frame and returns `true` when `Baseline::Shadow` should be restored.
+    #[inline]
+    pub fn on_ui_frame(&mut self, changed: bool) -> bool {
+        if changed {
+            return true;
+        }
+        match *self {
+            Self::Fresh => {
+                *self = Self::SeenNoop;
+                false
+            }
+            Self::SeenNoop => true,
+        }
+    }
+}
+
 /// Upload state: the staging, and what the instance and globals buffers hold.
 pub struct Uploads {
     /// Made on the first upload, which brings the queue.
@@ -209,8 +237,7 @@ impl Uploads {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn shrink_hashes_and_scratch(&mut self) {
-        self.baseline.shrink_digests();
+    fn clear_transient_scratch(&mut self) {
         self.atlas_rect = Vec::new();
         if self.lists.is_empty() {
             self.lists = Vec::new();
@@ -224,12 +251,14 @@ impl Uploads {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn shrink_idle(&mut self) {
         self.shadow_stamp = None;
-        self.baseline.demote_to_hashes();
-        self.shrink_hashes_and_scratch();
+        if !self.baseline.demote_to_hashes() {
+            self.baseline.shrink_digests();
+        }
+        self.clear_transient_scratch();
     }
     /// Active soft-trim shadow maintenance (`Renderer::trim_unused`): demotes `Shadow` -> `Hashes`
-    /// after `SHADOW_QUIET_AFTER` without a UI upload, trims active shadow slack down to 25% warm
-    /// headroom (or frees empty capacity), releases transient promotion/rect scratch
+    /// after `SHADOW_QUIET_AFTER` without a UI upload, trims active shadow/digest slack down to
+    /// warm headroom (or frees empty capacity), releases transient promotion/rect scratch
     /// unconditionally, and syncs `rune.render.uploads`. Returns `true` when demoted.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn trim_unused_shadow(&mut self, now: rune_core::time::Instant) -> bool {
@@ -239,7 +268,7 @@ impl Uploads {
         } else {
             self.baseline.shrink_if_oversized();
         }
-        self.shrink_hashes_and_scratch();
+        self.clear_transient_scratch();
         demoted
     }
     #[cfg(not(target_arch = "wasm32"))]

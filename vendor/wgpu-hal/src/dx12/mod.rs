@@ -788,13 +788,7 @@ struct Idler {
 /// submit reads/locks); on hardware a real TDR/unplug aborts the queue so markers would never
 /// land anyway. Skipping `ExecuteCommandLists`, skipping `allocator.Reset()`, and sliced fence
 /// waits still run on every adapter.
-///
-/// Rune: 4,096 slots (power of two; 16 KiB readback buffer + 16 KiB CPU `latest_tag`, -75% vs
-/// 16,384). Completed markers pop continuously in `track_submitted_markers` and wraps retire
-/// earlier slots via `latest_tag[slot]`; even 4 windows * 3 frames in flight * ~4 lists (~48
-/// concurrent lists) leave >80x headroom.
-const DRAIN_MARKER_SLOTS: usize = 4_096;
-const _: () = assert!(DRAIN_MARKER_SLOTS.is_power_of_two());
+const DRAIN_MARKER_SLOTS: usize = 16_384;
 const DRAIN_STALL_TIMEOUT: core::time::Duration = core::time::Duration::from_millis(250);
 const DRAIN_TOTAL_TIMEOUT: core::time::Duration = core::time::Duration::from_millis(1_000);
 

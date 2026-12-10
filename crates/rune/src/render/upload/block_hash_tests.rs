@@ -145,15 +145,25 @@ fn trim_unused_shadow_keeps_recent_shadow_and_demotes_after_quiet_threshold() {
     assert_eq!(renderer.uploads.hash_block_count(), 4);
     assert!(!renderer.uploads.trim_unused_shadow(after_second + SHADOW_QUIET_AFTER * 2), "already demoted");
 
-    // Identical no-op UI frame stays in compact Hashes with zero GPU uploads and 0 B shadow.
-    let before_noop = renderer.uploads.stats();
+    // First identical no-op UI wake redraw (e.g. OS expose) stays in compact Hashes (0 B shadow).
+    let before_noop1 = renderer.uploads.stats();
     renderer.prepare_ui(device, queue, &mut atlas, &instances, SIZE);
-    let after_noop = renderer.uploads.stats();
-    assert_eq!(after_noop.writes - before_noop.writes, 0, "identical wake frame writes 0 blocks");
-    assert_eq!(renderer.uploads.shadow_capacity(), 0, "identical wake frame must not re-allocate Shadow");
+    let after_noop1 = renderer.uploads.stats();
+    assert_eq!(after_noop1.writes - before_noop1.writes, 0, "first identical wake writes 0 blocks");
+    assert_eq!(renderer.uploads.shadow_capacity(), 0, "single no-op wake stays in Hashes");
     assert_eq!(renderer.uploads.hash_block_count(), 4);
 
-    // Next UI update with 1 changed instance uploads only that block with zero rebatch.
+    // Second consecutive identical UI frame restores Shadow (still 0 GPU writes) so continuous
+    // animations or image-atlas updates regain partial Damage.
+    renderer.prepare_ui(device, queue, &mut atlas, &instances, SIZE);
+    let after_noop2 = renderer.uploads.stats();
+    assert_eq!(after_noop2.writes - after_noop1.writes, 0, "second identical wake writes 0 blocks");
+    assert_eq!(renderer.uploads.shadow_len(), 4 * BLOCK, "second consecutive UI frame restores Shadow");
+
+    // Re-demote cleanly, then mutate 1 instance: uploads only that block with zero rebatch.
+    let after_restore = crate::time::now();
+    assert!(renderer.uploads.trim_unused_shadow(after_restore + SHADOW_QUIET_AFTER));
+    assert_eq!(renderer.uploads.shadow_capacity(), 0);
     instances[BLOCK + 3].rect[0] += 2.0;
     let before = renderer.uploads.stats();
     renderer.prepare_ui(device, queue, &mut atlas, &instances, SIZE);
@@ -196,8 +206,8 @@ fn active_trim_unused_shrinks_oversized_shadow_drops_promoted_and_shrinks_instan
         renderer.uploads.promoted_capacity(),
     );
 
-    // Active workload settles to 1024 instances (< SHADOW_QUIET_AFTER): shadow shrinks via 2x
-    // hysteresis and promoted scratch drops to 0 even without demoting Shadow -> Hashes.
+    // Active workload settles to 1024 instances (< SHADOW_QUIET_AFTER): shadow trims burst slack
+    // down to 25% warm headroom and promoted scratch drops to 0 without demoting Shadow -> Hashes.
     let steady: Vec<Instance> = (0..1_024).map(|i| square((i % 32) as f32, (i / 32) as f32)).collect();
     renderer.prepare_ui(device, queue, &mut atlas, &steady, SIZE);
     assert_eq!(renderer.uploads.shadow_len(), 1_024);
@@ -209,8 +219,8 @@ fn active_trim_unused_shrinks_oversized_shadow_drops_promoted_and_shrinks_instan
     );
     assert_eq!(renderer.uploads.shadow_len(), 1_024);
     assert!(
-        renderer.uploads.shadow_capacity() <= 2_048,
-        "oversized active shadow must shrink via 2x hysteresis, got cap {}",
+        renderer.uploads.shadow_capacity() <= 1_536,
+        "oversized active shadow must trim burst slack to warm headroom, got cap {}",
         renderer.uploads.shadow_capacity(),
     );
     assert_eq!(renderer.uploads.promoted_capacity(), 0, "active trim must drop promoted scratch");

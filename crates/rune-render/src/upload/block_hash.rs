@@ -11,6 +11,7 @@ use bytemuck::Zeroable;
 use rune_staging::Staging;
 
 use super::image_fast::{self, SpanImageScan};
+pub use super::state::HashesWake;
 use super::{INSTANCE_WORDS, Instance, Kind, RunKind, occlude};
 
 /// Outcome of diffing `instances` against a live `Baseline::Shadow` or `write_patched_slots`.
@@ -94,10 +95,7 @@ pub enum Baseline {
         last_used: rune_core::time::Instant,
     },
     /// Compact per-64-instance digests of what the GPU instance buffer holds (`0 B` shadow).
-    Hashes {
-        digests: Vec<BlockDigest>,
-        gpu_len: usize,
-    },
+    Hashes { digests: Vec<BlockDigest>, gpu_len: usize, wake: HashesWake },
 }
 
 impl Baseline {
@@ -124,7 +122,7 @@ impl Baseline {
         if let Self::Shadow { instances, .. } = self {
             let gpu_len = instances.len();
             let digests = digest_all(instances);
-            *self = Self::Hashes { digests, gpu_len };
+            *self = Self::Hashes { digests, gpu_len, wake: HashesWake::Fresh };
             return true;
         }
         false
@@ -190,13 +188,13 @@ impl Baseline {
     ) -> DiffOutcome {
         self.demote_to_hashes();
         let (mut digests, prev_len) = match std::mem::take(self) {
-            Self::Hashes { digests, gpu_len } => (digests, gpu_len),
+            Self::Hashes { digests, gpu_len, .. } => (digests, gpu_len),
             Self::Empty => (Vec::new(), 0),
             Self::Shadow { .. } => unreachable!(),
         };
         let mut res = diff_with_hashes(buffer, &mut digests, promoted, staging, instances, prev_len);
         if !batched { res.rebatch = true; }
-        *self = Self::Hashes { digests, gpu_len: instances.len() };
+        *self = Self::Hashes { digests, gpu_len: instances.len(), wake: HashesWake::Fresh };
         res
     }
 }

@@ -1,5 +1,20 @@
 use super::*;
 
+/// Whether `maybe_drop_startup_shader_modules` may fall back to the caller-supplied `device` to
+/// drain Windows DX12's `shader_cache` after `drop_shader_modules()` ran.
+///
+/// Only standalone renderers (`!has_host_hooks`) whose `uploads.device` has not yet been
+/// populated may use this fallback. When a host is attached, `drop_shader_modules()` already
+/// queried its weak device lease via `live_device_for_trim()`; a refused lease must never bypass
+/// the host guard and touch a potentially removed DX12 device.
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "windows", test)))]
+pub(super) const fn should_fallback_clear_dx12_shader_cache(
+    has_host_hooks: bool,
+    has_cached_upload_device: bool,
+) -> bool {
+    !has_host_hooks && !has_cached_upload_device
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn checked_build<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> Result<T, String> {
     let (value, errors) = rune_gpu::health::with_error_scopes(device, build);
@@ -397,7 +412,10 @@ impl Renderer {
         {
             self.drop_shader_modules();
             #[cfg(target_os = "windows")]
-            if self.live_device_for_trim().is_none() && !self.is_host_lost_or_terminal_failed() {
+            if should_fallback_clear_dx12_shader_cache(
+                self.host_hooks.is_some(),
+                self.uploads.device.is_some(),
+            ) {
                 Self::clear_dx12_shader_cache(device);
             }
             #[cfg(not(target_os = "windows"))]

@@ -836,15 +836,11 @@ fn bpp_scaled_budgets_match_pixel_capacity_and_target_caps() {
     // HDR (8 B/px): 32 MiB cache / 16 MiB spare preserved.
     assert_eq!(default_cache_budget_for_bpp(8), DEFAULT_CACHE_BUDGET);
     assert_eq!(spare_bytes_for_bpp(8), SPARE_BYTES);
-    // Descriptor-bound target count caps stay well inside the 64x64 byte-budget counts and
-    // D3D12's static MAX_VIEWS = 4,096 heap (12 descriptors per Windfoil target -> 3,840 <= 4,096).
-    assert_eq!(MAX_RETAINED_TARGETS, 256);
-    assert_eq!(MAX_SPARE_TARGETS, 64);
-    assert!((MAX_RETAINED_TARGETS + MAX_SPARE_TARGETS) * 12 <= 4_096);
+    // Exact 1:1 64x64 bucket parity with MAX_RETAINED_TARGETS (1,024) and MAX_SPARE_TARGETS (512).
     for bpp in [4u64, 8] {
         let bucket = 64 * 64 * bpp;
-        assert!(MAX_RETAINED_TARGETS <= (default_cache_budget_for_bpp(bpp) / bucket) as usize);
-        assert!(MAX_SPARE_TARGETS <= (spare_bytes_for_bpp(bpp) / bucket) as usize);
+        assert_eq!((default_cache_budget_for_bpp(bpp) / bucket) as usize, MAX_RETAINED_TARGETS);
+        assert_eq!((spare_bytes_for_bpp(bpp) / bucket) as usize, MAX_SPARE_TARGETS);
     }
     // Full-viewport 2780x1439 (2816x1472 bucket) fits inside SDR cache (15.8125 MiB <= 16 MiB)
     // but drops directly instead of parking in spares (15.8125 MiB > 8 MiB).

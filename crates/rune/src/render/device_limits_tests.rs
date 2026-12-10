@@ -1,14 +1,14 @@
-//! Regression tests for `Gpu::required_device_limits` (`MAX_VIEWS = 4_096` descriptor-heap cap)
+//! Regression tests for `Gpu::required_device_limits` (`MAX_VIEWS = 16_384` descriptor-heap cap)
 //! and startup GPU device limit overrides (`set_gpu_limits` / `App::gpu_limits`).
 #![cfg(not(target_arch = "wasm32"))]
 
 use super::{Gpu, MAX_VIEWS};
 
 #[test]
-fn required_device_limits_caps_max_non_sampler_bindings_at_4096() {
-    assert_eq!(MAX_VIEWS, 4_096);
+fn required_device_limits_caps_max_non_sampler_bindings_at_16384() {
+    assert_eq!(MAX_VIEWS, 16_384);
 
-    for adapter_cap in [1_000_000, 65_536, 16_384, 4_096] {
+    for adapter_cap in [1_000_000, 65_536, 16_384] {
         let mut adapter = wgpu::Limits::default();
         #[allow(clippy::field_reassign_with_default, reason = "wgpu::Limits is non_exhaustive: it can't be a literal")]
         {
@@ -16,13 +16,13 @@ fn required_device_limits_caps_max_non_sampler_bindings_at_4096() {
         }
         let requested = Gpu::required_device_limits(&adapter, 0);
         assert_eq!(
-            requested.max_non_sampler_bindings, 4_096,
-            "adapter cap {adapter_cap} must clamp to MAX_VIEWS (4_096)",
+            requested.max_non_sampler_bindings, 16_384,
+            "adapter cap {adapter_cap} must clamp to MAX_VIEWS (16_384)",
         );
         assert!(requested.check_limits(&adapter));
     }
 
-    for smaller_cap in [2_048, 1_024] {
+    for smaller_cap in [8_192, 4_096, 1_024] {
         let mut adapter = wgpu::Limits::default();
         #[allow(clippy::field_reassign_with_default, reason = "wgpu::Limits is non_exhaustive: it can't be a literal")]
         {
@@ -37,7 +37,7 @@ fn required_device_limits_caps_max_non_sampler_bindings_at_4096() {
     }
 
     // Downlevel fallback adapters follow the same `MAX_VIEWS.min(adapter_cap)` rule.
-    for (adapter_cap, expected) in [(65_536, 4_096), (2_048, 2_048)] {
+    for (adapter_cap, expected) in [(65_536, 16_384), (4_096, 4_096)] {
         let mut downlevel = wgpu::Limits::downlevel_defaults();
         downlevel.max_non_sampler_bindings = adapter_cap;
         let requested = Gpu::required_device_limits(&downlevel, 0);
@@ -47,16 +47,16 @@ fn required_device_limits_caps_max_non_sampler_bindings_at_4096() {
 }
 
 #[test]
-fn headless_device_requests_4096_max_non_sampler_bindings() {
+fn headless_device_requests_16384_max_non_sampler_bindings() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let adapter_cap = gpu.adapter.limits().max_non_sampler_bindings;
     let expected = MAX_VIEWS.min(adapter_cap);
     assert_eq!(
         gpu.device.limits().max_non_sampler_bindings,
         expected,
-        "device must request MAX_VIEWS (4_096) clamped to adapter cap ({adapter_cap})",
+        "device must request MAX_VIEWS (16_384) clamped to adapter cap ({adapter_cap})",
     );
-    assert!(gpu.device.limits().max_non_sampler_bindings <= 4_096);
+    assert!(gpu.device.limits().max_non_sampler_bindings <= 16_384);
     assert!(!gpu.is_lost());
 }
 
@@ -84,7 +84,7 @@ fn modifier_clamps_to_adapter_and_preserves_runes_baselines_across_targets() {
     adapter.max_buffer_size = 1 << 30;
     adapter.max_storage_buffer_binding_size = 512 << 20;
 
-    // Native baseline keeps MAX_VIEWS (4,096) when raising an unrelated limit, clamps above
+    // Native baseline keeps MAX_VIEWS (16,384) when raising an unrelated limit, clamps above
     // adapter caps, keeps Rune's minimums when lowered, and gates max_immediate_size.
     let native_base = Gpu::required_device_limits(&adapter, 0);
     let raised = crate::gpu::limits::apply_with(native_base.clone(), &adapter, wgpu::Features::empty(), |a, limits| {

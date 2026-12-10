@@ -10,9 +10,9 @@ fn group(bounds: [f32; 4], sigma: f32) -> Vec<Instance> {
         rect(bounds, [1.0; 4]), Instance::end_layer()]
 }
 
-/// 256 small groups (4x warm_sized's 64 cap and 4x MAX_SPARE_TARGETS), each with a target of its own.
+/// 1,024 small groups, each with a target of its own.
 fn burst() -> Vec<Instance> {
-    (0..256).flat_map(|index| group([(index % 16) as f32 * 8.0, (index / 16) as f32 * 8.0, 8.0, 8.0], 0.0)).collect()
+    (0..1024).flat_map(|index| group([(index % 32) as f32 * 8.0, (index / 32) as f32 * 8.0, 8.0, 8.0], 0.0)).collect()
 }
 
 /// Whether every one of the plan's scratch buffers holds no more than an ordinary frame keeps.
@@ -28,7 +28,7 @@ fn a_layerless_frame_plans_nothing() {
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &burst(), (256, 256));
-    assert_eq!(renderer.layer_stats().targets, 256, "a frame's worth of layers, every one with a target");
+    assert_eq!(renderer.layer_stats().targets, 1024, "a frame's worth of layers, every one with a target");
 
     // They close: their targets stay parked for the next layer of their size, and the plan's own
     // buffers must not be left behind at a burst's size for every frame after them.
@@ -52,7 +52,7 @@ fn one_layer_left_of_a_burst_reads_no_spare() {
     let visits = renderer.layers.planner.parked.visits;
     let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
     let spare_cap = ((spare_bytes_for_bpp(bpp) / (64 * 64 * bpp)) as usize).min(MAX_SPARE_TARGETS);
-    assert_eq!(spare_cap, MAX_SPARE_TARGETS, "scaled spare cap preserves 64 64x64 targets");
+    assert_eq!(spare_cap, MAX_SPARE_TARGETS, "scaled spare cap preserves 512 64x64 targets");
     for frame in 0..4 {
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &burst[..3], (256, 256));
         assert_eq!(renderer.layers.spare.len(), spare_cap, "the burst's other targets park up to spare_bytes_for_bpp");
@@ -133,7 +133,7 @@ fn a_menu_after_a_burst_opens_and_closes_without_allocating() {
     let (warm, allocations) = (renderer.layers.planner.capacities(), renderer.layer_stats().allocations);
     let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
     let spare_cap = ((spare_bytes_for_bpp(bpp) / (64 * 64 * bpp)) as usize).min(MAX_SPARE_TARGETS);
-    assert_eq!(spare_cap, MAX_SPARE_TARGETS, "scaled spare cap preserves 64 64x64 targets");
+    assert_eq!(spare_cap, MAX_SPARE_TARGETS, "scaled spare cap preserves 512 64x64 targets");
     for toggle in 0..4 {
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (256, 256));
         assert_eq!(renderer.layers.spare.len(), spare_cap, "the burst's targets park up to spare_bytes_for_bpp");
@@ -473,27 +473,27 @@ fn in_place_rejects_active_element_shader_layers() {
     }
 }
 
-/// High-layer-count headroom regression test: a 320-layer burst (25% above MAX_RETAINED_TARGETS =
-/// 256, ~3,840 non-sampler descriptors on Windfoil across `base` + `composite` bind groups)
+/// High-layer-count headroom regression test: a 1,280-layer burst (25% above the 1,024-layer
+/// burst, ~12,800 non-sampler descriptors on Windfoil across `base` + `composite` bind groups)
 /// prepares, draws, and submits cleanly without descriptor-heap exhaustion or device loss under
-/// the `4_096` `MAX_VIEWS` cap (especially on Windows D3D12's static shader-visible heap).
+/// the `16_384` `MAX_VIEWS` cap (especially on Windows D3D12's static shader-visible heap).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn high_layer_count_burst_fits_within_4096_descriptor_limit_with_headroom() {
-    const LAYERS: usize = 320;
+fn high_layer_count_burst_fits_within_16384_descriptor_limit_with_headroom() {
+    const LAYERS: usize = 1_280;
     let Some(gpu) = Gpu::test_headless() else { return };
     let limit = gpu.device.limits().max_non_sampler_bindings;
     assert!(
         limit <= super::super::device::MAX_VIEWS,
-        "device must enforce MAX_VIEWS (4_096), got {limit}",
+        "device must enforce MAX_VIEWS (16_384), got {limit}",
     );
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let target = Offscreen::new(&gpu.device, 320, 256);
     let scene: Vec<Instance> = (0..LAYERS)
         .flat_map(|index| {
-            let x = (index % 20) as f32 * 8.0;
-            let y = (index / 20) as f32 * 8.0;
+            let x = (index % 40) as f32 * 8.0;
+            let y = (index / 40) as f32 * 8.0;
             group([x, y, 8.0, 8.0], 0.0)
         })
         .collect();
@@ -505,7 +505,7 @@ fn high_layer_count_burst_fits_within_4096_descriptor_limit_with_headroom() {
         renderer.submit(&gpu.queue, encoder);
         gpu.device.poll(wgpu::PollType::wait_indefinitely())
     });
-    assert!(poll_res.is_ok(), "device poll failed after 320-layer burst: {poll_res:?}");
+    assert!(poll_res.is_ok(), "device poll failed after 1,280-layer burst: {poll_res:?}");
 
     assert_eq!(renderer.layer_stats().targets, LAYERS);
     assert!(errors.validation.is_none(), "unexpected validation error: {:?}", errors.validation);
@@ -642,14 +642,14 @@ fn sdr_layer_opacity_gamma_and_sdr_hdr_format_switch() {
 fn cached_target_count_cap_prevents_descriptor_exhaustion() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    // Raise byte budget above 32 MiB so MAX_RETAINED_TARGETS = 256 is the active limiter on SDR.
+    // Raise byte budget above 32 MiB so MAX_RETAINED_TARGETS = 1,024 is the active limiter on SDR.
     renderer.set_cache_budget(64 * 1024 * 1024);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let target = crate::render::Offscreen::new(&gpu.device, 256, 256);
 
     // 2,048 distinct 32x32 El::cache scopes (64x64 bucket = 16 KiB @ 4 B/px = 32 MiB raw total).
-    // Without MAX_RETAINED_TARGETS = 256 this would allocate 2,048 targets and blow past
-    // D3D12's MAX_VIEWS = 4,096 descriptor heap limit.
+    // Without MAX_RETAINED_TARGETS = 1,024 this would allocate 2,048 targets and blow past
+    // D3D12's MAX_VIEWS = 16,384 descriptor heap limit.
     let count = 2048u64;
     let scene: Vec<Instance> = (0..count)
         .flat_map(|id| {
