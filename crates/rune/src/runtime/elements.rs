@@ -432,7 +432,7 @@ impl RuntimeCore {
                     in_growing_row |= self.motion.grows.get(&p.id).is_some_and(|g| g.moving());
                     j = pi;
                 }
-                let secure = n.is_secure();
+                let secure = self.tree.node_is_secure(i);
                 let text_size = (!secure).then(|| {
                     let spec = n.text_spec()?;
                     if let (Some(r), Some((_, at))) = (&n.run_layout, &spec.cold.advance_in)
@@ -538,7 +538,7 @@ impl RuntimeCore {
                     scrolled,
                     live_intent,
                     caret: self.caret_rect(&self.tree.nodes, i),
-                    edit_range: n.input.as_ref().filter(|inp| inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
+                    edit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
                     drag_out: n.handlers.drag_out.is_some(),
                     help: self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned()),
                     description: n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned),

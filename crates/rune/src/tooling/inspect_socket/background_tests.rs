@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use super::protocol::{
-    ERR_INVALID_PARAMS, Method, ParseOutcome, SUPPORTED_METHODS, hello_result_with_meta,
-    parse_line,
+    ERR_INVALID_PARAMS, Method, ParseOutcome, SUPPORTED_METHODS, WaitCondition,
+    hello_result_with_meta, parse_line,
 };
 use super::query::{WindowAppearanceScheme, eval_find};
 use super::recording::{
@@ -313,6 +313,194 @@ fn find_query_scoping_ambiguity_and_secure_redaction() {
     assert_eq!(res4["match"]["secure"], true);
     assert!(res4["match"].get("label").is_none());
     assert!(res4["match"].get("text").is_none());
+}
+
+#[test]
+fn secure_node_and_container_descendants_redact_tree_find_wait_and_semantic() {
+    use crate::rewind::capture::{CaptureIdTable, PrivacyPolicy, snapshot_semantic_core};
+    use crate::tooling::tree_json_core;
+
+    struct State {
+        vault_edit: crate::TextEdit,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = crate::TextStyle::new(14.0, 400.0);
+        crate::col()
+            .key("root")
+            .size(320.0, 240.0)
+            .child(
+                crate::text("PUBLIC_TEXT_VALUE")
+                    .key("public-text")
+                    .label("PUBLIC_LABEL")
+                    .help("PUBLIC_HELP")
+                    .description("PUBLIC_DESCRIPTION"),
+            )
+            .child(
+                crate::text("DIRECT_SECRET_VALUE")
+                    .key("direct-secret")
+                    .label("API_KEY_LABEL")
+                    .help("API_KEY_HELP")
+                    .description("API_KEY_DESCRIPTION")
+                    .secure(),
+            )
+            .child(
+                crate::col()
+                    .key("vault")
+                    .label("VAULT_CONTAINER_LABEL")
+                    .help("VAULT_CONTAINER_HELP")
+                    .description("VAULT_CONTAINER_DESC")
+                    .secure()
+                    .child(
+                        crate::text("BOXED_SECRET_VALUE")
+                            .key("vault-child")
+                            .label("BOXED_CHILD_LABEL")
+                            .help("BOXED_CHILD_HELP")
+                            .description("BOXED_CHILD_DESC"),
+                    )
+                    .child(
+                        crate::row().key("vault-nested").child(
+                            crate::text("DEEP_SECRET_VALUE")
+                                .key("vault-grandchild")
+                                .label("DEEP_CHILD_LABEL")
+                                .help("DEEP_CHILD_HELP")
+                                .description("DEEP_CHILD_DESC"),
+                        ),
+                    )
+                    .child(
+                        crate::rich("LINK_SECRET_WORDS", vec![])
+                            .key("vault-rich")
+                            .link(
+                                crate::Link::new(0..4, "https://secret.example")
+                                    .label("SECRET_LINK_LABEL")
+                                    .help("SECRET_LINK_HELP"),
+                            ),
+                    )
+                    .child(
+                        crate::text_input(&s.vault_edit, style)
+                            .single_line()
+                            .key("vault-input")
+                            .label("VAULT_INPUT_LABEL")
+                            .help("VAULT_INPUT_HELP")
+                            .description("VAULT_INPUT_DESC")
+                            .size(160.0, 28.0),
+                    ),
+            )
+    }
+
+    let mut vault_edit = crate::TextEdit::new("INPUT_SECRET_VALUE");
+    vault_edit.focused = true;
+    let mut rt = Runtime::new(State { vault_edit }, view, (320.0, 240.0), Env::new(false, 1.0));
+    rt.frame(1.0 / 60.0);
+
+    let run_find = |params_json: &str| {
+        let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"find","params":{params_json}}}"#);
+        let ParseOutcome::Request(req) = parse_line(&line) else { panic!("expected find: {line}") };
+        let Method::Find(m) = req.method else { panic!("expected Find") };
+        eval_find(rt.core(), &m.query, "main", 1)
+    };
+
+    // 1. `tree` omits text, value, label, help, description, selection, caret, and text metrics
+    //    on direct `.secure()` nodes and every descendant of a `.secure()` container.
+    let tree = tree_json_core(rt.core(), 0.0);
+    let tree_els = tree["elements"].as_array().expect("tree elements array");
+    let find_tree_el = |key: &str| {
+        tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap_or_else(|| panic!("missing {key:?}"))
+    };
+
+    for key in [
+        "direct-secret", "vault", "vault-child", "vault-nested", "vault-grandchild", "vault-rich",
+        "vault-input",
+    ] {
+        let el = find_tree_el(key);
+        assert!(rt.element_is_secure(el["path"].as_str().unwrap()), "{key} must be secure");
+        assert_eq!(el["secure"], true, "{key} must set secure: true: {el}");
+        for field in [
+            "text", "value", "label", "help", "description", "selected", "textSize", "textCut",
+            "baseline", "caret", "selection",
+        ] {
+            assert!(el.get(field).is_none(), "{key} leaked {field:?} in tree: {el}");
+        }
+    }
+    assert!(
+        tree_els.iter().all(|e| e["path"].as_str().is_none_or(|p| !p.contains("#link-"))),
+        "links under a secure container must not emit synthetic #link- elements"
+    );
+
+    let elements_json = serde_json::to_string(&tree["elements"]).expect("serialize elements");
+    for secret in [
+        "DIRECT_SECRET_VALUE", "API_KEY_LABEL", "API_KEY_HELP", "API_KEY_DESCRIPTION",
+        "VAULT_CONTAINER_LABEL", "VAULT_CONTAINER_HELP", "VAULT_CONTAINER_DESC",
+        "BOXED_SECRET_VALUE", "BOXED_CHILD_LABEL", "BOXED_CHILD_HELP", "BOXED_CHILD_DESC",
+        "DEEP_SECRET_VALUE", "DEEP_CHILD_LABEL", "DEEP_CHILD_HELP", "DEEP_CHILD_DESC",
+        "LINK_SECRET_WORDS", "SECRET_LINK_LABEL", "SECRET_LINK_HELP",
+        "INPUT_SECRET_VALUE", "VAULT_INPUT_LABEL", "VAULT_INPUT_HELP", "VAULT_INPUT_DESC",
+    ] {
+        assert!(!elements_json.contains(secret), "tree elements leaked {secret:?}: {elements_json}");
+    }
+
+    // 2. `find` never matches text/label queries on secure nodes or secure-container descendants,
+    //    and key lookups redact text/label while reporting `secure: true`.
+    for needle in [
+        "DIRECT_SECRET_VALUE", "API_KEY_LABEL", "BOXED_SECRET_VALUE", "BOXED_CHILD_LABEL",
+        "DEEP_SECRET_VALUE", "DEEP_CHILD_LABEL", "LINK_SECRET_WORDS", "INPUT_SECRET_VALUE",
+        "VAULT_INPUT_LABEL",
+    ] {
+        let by_text = run_find(&format!(r#"{{"text":"{needle}"}}"#));
+        assert_eq!((&by_text["total"], &by_text["matched"]), (&json!(0), &json!(false)));
+        let by_label = run_find(&format!(r#"{{"label":"{needle}"}}"#));
+        assert_eq!((&by_label["total"], &by_label["matched"]), (&json!(0), &json!(false)));
+    }
+    for key in ["direct-secret", "vault", "vault-child", "vault-grandchild", "vault-input"] {
+        let by_key = run_find(&format!(r#"{{"key":"{key}"}}"#));
+        assert_eq!((&by_key["matched"], &by_key["match"]["secure"]), (&json!(true), &json!(true)));
+        for field in ["text", "value", "label", "help", "description"] {
+            assert!(by_key["match"].get(field).is_none(), "find {key} leaked {field:?}: {by_key}");
+        }
+    }
+
+    // 3. `wait` never matches text or label on secure nodes or secure-container descendants.
+    for needle in [
+        "DIRECT_SECRET_VALUE", "API_KEY_LABEL", "VAULT_CONTAINER_LABEL", "BOXED_SECRET_VALUE",
+        "BOXED_CHILD_LABEL", "DEEP_SECRET_VALUE", "DEEP_CHILD_LABEL", "LINK_SECRET_WORDS",
+        "INPUT_SECRET_VALUE", "VAULT_INPUT_LABEL",
+    ] {
+        assert!(
+            !WaitCondition { text: Some(needle.into()), ..Default::default() }.matches(rt.core(), 1, true),
+            "wait must not match secure needle {needle:?}"
+        );
+    }
+
+    // 4. Semantic snapshot (`tree.diff` / `capture.save`) marks descendants secure and drops names.
+    let mut ids = CaptureIdTable::default();
+    let policy = PrivacyPolicy::Allowlist {
+        keys: ["direct-secret", "vault", "vault-child", "vault-grandchild", "public-text"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    };
+    let (snap, _, _, secure_nodes) = snapshot_semantic_core(rt.core(), &mut ids, &policy);
+    assert!(secure_nodes >= 7, "expected direct node and vault descendants secure, got {secure_nodes}");
+    for key in ["direct-secret", "vault", "vault-child", "vault-grandchild"] {
+        assert!(snap.nodes.iter().all(|n| n.static_name.as_deref() != Some(key)));
+    }
+    assert!(snap.nodes.iter().any(|n| n.static_name.as_deref() == Some("public-text") && !n.flags.secure));
+
+    // 5. Non-secure sibling stays completely visible across `tree`, `find`, and `wait`.
+    let public_el = find_tree_el("public-text");
+    assert!(!rt.element_is_secure(public_el["path"].as_str().unwrap()));
+    assert!(public_el.get("secure").is_none());
+    assert_eq!(public_el["text"], "PUBLIC_TEXT_VALUE");
+    assert_eq!(public_el["label"], "PUBLIC_LABEL");
+    assert_eq!(public_el["help"], "PUBLIC_HELP");
+    assert_eq!(public_el["description"], "PUBLIC_DESCRIPTION");
+
+    let by_text = run_find(r#"{"text":"PUBLIC_TEXT_VALUE"}"#);
+    assert_eq!((&by_text["matched"], &by_text["match"]["secure"]), (&json!(true), &json!(false)));
+    assert_eq!((&by_text["match"]["text"], &by_text["match"]["label"]), (&json!("PUBLIC_TEXT_VALUE"), &json!("PUBLIC_LABEL")));
+    assert_eq!(run_find(r#"{"label":"PUBLIC_LABEL"}"#)["match"]["key"], "public-text");
+    assert!(WaitCondition { text: Some("PUBLIC_TEXT_VALUE".into()), ..Default::default() }.matches(rt.core(), 1, true));
+    assert!(WaitCondition { text: Some("PUBLIC_LABEL".into()), ..Default::default() }.matches(rt.core(), 1, true));
 }
 
 #[test]

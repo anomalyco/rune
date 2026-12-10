@@ -11,7 +11,7 @@ impl tracks::MotionState {
         tape.begin(clock, viewport);
         if paint.drawn.len() == nodes.len() && paint.inh_scratch.len() == nodes.len() {
             for (i, n) in nodes.iter().enumerate() {
-                let secure = n.is_secure();
+                let secure = types::TreeState::node_is_secure_in(nodes, i);
                 if (n.key.is_none() && n.trace_name.is_none()) || !paint.was_seen(i, true) {
                     if secure {
                         tape.scrub_node_name(n.id.0);
@@ -82,7 +82,7 @@ impl tracks::MotionState {
                     continue;
                 }
                 let q = crate::rewind::quantize(paint.drawn[i], paint.inh_scratch[i].opacity);
-                deltas.push((n.id.0, q, n.is_secure()));
+                deltas.push((n.id.0, q, types::TreeState::node_is_secure_in(nodes, i)));
             }
             if rewind.record_slot_deltas(self.rewind_writer_id(), clock, viewport, deltas) {
                 return;
