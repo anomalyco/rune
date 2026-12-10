@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::el::PassiveShapeMode;
@@ -357,4 +358,264 @@ fn fill_diagram_active_update_fails_closed_without_mutating_outline_store() {
     fresh.core_mut().text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     fresh.frame(0.0);
     assert_bit_identical(&rt, &fresh, "FillDiagram fallback full build parity");
+}
+
+#[test]
+fn two_cloned_nodes_sharing_shape_builder_in_one_window_survive_mid_paint_bump() {
+    struct St {
+        shared_el: El,
+        ls_bump: LiveShape,
+        bump_armed: Rc<Cell<bool>>,
+        tick: u32,
+    }
+
+    fn view(st: &St, _: &mut Cx<St>) -> El {
+        let ls_bump = st.ls_bump.clone();
+        let bump_armed = Rc::clone(&st.bump_armed);
+        col()
+            .key("root")
+            .size(160.0, 96.0)
+            .fill(BG)
+            .child(st.shared_el.clone().key("clone-1"))
+            .child(st.shared_el.clone().key("clone-2"))
+            .child(
+                el().key("trigger")
+                    .size(120.0, 20.0)
+                    .fill(if st.tick % 2 == 0 { SIBLING } else { BG })
+                    .shape_with(move |_, _| {
+                        if bump_armed.replace(false) {
+                            // Mid-paint bump after both clones resolved rev 1 and before
+                            // `finish_versioned_shape_frame()` runs: neither clone may record rev 2.
+                            assert!(ls_bump.set(fixed_bars(2, 3, 120.0, 24.0, BAR_A, Shape::new())));
+                        }
+                        Shape::new()
+                    }),
+            )
+    }
+
+    let make_fresh = |sh: Shape, tick: u32| {
+        let ls = LiveShape::new(sh);
+        let shared_el = canvas_live(&ls).size(120.0, 24.0);
+        let mut r = Runtime::new(
+            St { shared_el, ls_bump: ls, bump_armed: Rc::new(Cell::new(false)), tick },
+            view,
+            (160.0, 96.0),
+            Env::new(true, 1.0),
+        );
+        r.core_mut().track_marks = true;
+        r.frame(0.0);
+        r
+    };
+
+    let shared_ls = LiveShape::new(fixed_bars(0, 3, 120.0, 24.0, BAR_A, Shape::new()));
+    let shared_el = canvas_live(&shared_ls).size(120.0, 24.0);
+    let bump_armed = Rc::new(Cell::new(false));
+    let mut rt = Runtime::new(
+        St {
+            shared_el,
+            ls_bump: shared_ls.clone(),
+            bump_armed: Rc::clone(&bump_armed),
+            tick: 0,
+        },
+        view,
+        (160.0, 96.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().track_marks = true;
+    rt.frame(0.0);
+
+    let (id1, epoch1, sb1) = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("clone-1"))
+        .map(|n| {
+            let sb = Rc::clone(
+                n.vis
+                    .cold
+                    .get()
+                    .and_then(|vc| vc.shape_builder.as_ref())
+                    .expect("clone-1 ShapeBuilder"),
+            );
+            (n.id, n.epoch, sb)
+        })
+        .expect("clone-1 node");
+    let (id2, epoch2, sb2) = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("clone-2"))
+        .map(|n| {
+            let sb = Rc::clone(
+                n.vis
+                    .cold
+                    .get()
+                    .and_then(|vc| vc.shape_builder.as_ref())
+                    .expect("clone-2 ShapeBuilder"),
+            );
+            (n.id, n.epoch, sb)
+        })
+        .expect("clone-2 node");
+    assert_ne!(id1, id2);
+    assert!(Rc::ptr_eq(&sb1, &sb2), "cloned nodes in one window must share one Rc<ShapeBuilder>");
+
+    // Advance to rev 1 and force a full build whose later sibling bumps shared_ls to rev 2 mid-paint.
+    let rev1 = fixed_bars(1, 3, 120.0, 24.0, BAR_A, Shape::new());
+    let rev2 = fixed_bars(2, 3, 120.0, 24.0, BAR_A, Shape::new());
+    assert!(shared_ls.set(rev1.clone()));
+    bump_armed.set(true);
+    rt.update(|st, tx| {
+        tx.instant();
+        st.tick = 1;
+    });
+    assert!(!rt.frame(1.0 / 60.0));
+    assert!(!bump_armed.get(), "mid-paint bump hook must have fired");
+    assert_eq!(shared_ls.rev(), 2);
+    assert_eq!(rt.core().shape_painted_rev(id1, epoch1), Some(1));
+    assert_eq!(
+        rt.core().shape_painted_rev(id2, epoch2),
+        Some(1),
+        "second cloned node must record rev 1 before the shared snapshot is cleared",
+    );
+    assert!(rt.core().has_dirty_active_shape());
+    assert!(sb1.is_dirty(), "shared ShapeBuilder::last_painted_rev must remain at rev 1");
+    assert_bit_identical(&rt, &make_fresh(rev1, 1), "mid-paint bump frame emitted rev 1 on both clones");
+
+    // Follow-up frame repaints BOTH clones to rev 2 and settles clean.
+    assert!(!rt.frame(1.0 / 60.0));
+    assert_eq!(rt.core().shape_painted_rev(id1, epoch1), Some(2));
+    assert_eq!(rt.core().shape_painted_rev(id2, epoch2), Some(2));
+    assert!(!rt.core().has_dirty_active_shape());
+    assert!(!sb1.is_dirty());
+    assert_bit_identical(&rt, &make_fresh(rev2, 1), "follow-up frame painted rev 2 on both clones");
+
+    // Resting active update splices BOTH cloned nodes cleanly in one pass.
+    let rev3 = fixed_bars(3, 3, 120.0, 24.0, BAR_A, Shape::new());
+    let build_before_splice = rt.core().tree.build_gen;
+    assert!(shared_ls.set(rev3.clone()));
+    assert!(!rt.frame(1.0 / 60.0));
+    assert_eq!(rt.core().tree.build_gen, build_before_splice);
+    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().cache_counts().paint_misses, 2, "both cloned nodes must splice to rev 3");
+    assert_eq!(rt.core().shape_painted_rev(id1, epoch1), Some(3));
+    assert_eq!(rt.core().shape_painted_rev(id2, epoch2), Some(3));
+    assert!(!rt.core().has_dirty_active_shape());
+    assert_bit_identical(&rt, &make_fresh(rev3, 1), "active splice updated both cloned nodes to rev 3");
+}
+
+#[test]
+fn passive_hold_with_missing_local_painted_rev_does_not_inherit_other_window_rev() {
+    struct WinA {
+        shared_el: El,
+    }
+    struct WinB {
+        shared_el: El,
+    }
+
+    fn view_a(st: &WinA, _: &mut Cx<WinA>) -> El {
+        col().key("root-a").size(160.0, 80.0).fill(BG).child(st.shared_el.clone())
+    }
+
+    fn view_b(st: &WinB, _: &mut Cx<WinB>) -> El {
+        col().key("root-b").size(160.0, 80.0).fill(BG).child(st.shared_el.clone())
+    }
+
+    let make_fresh_b = |rev_val: u64| {
+        let rev = Rc::new(Cell::new(rev_val));
+        let rev_draw = Rc::clone(&rev);
+        let shared_el = el().key("shared-passive").size(120.0, 24.0).shape_with_rev(
+            rev,
+            move |[w, h], _, sh| fixed_bars(rev_draw.get() as u32, 3, w, h, BAR_A, sh),
+        );
+        let mut r = Runtime::new(WinB { shared_el }, view_b, (160.0, 80.0), Env::new(true, 1.0));
+        r.core_mut().track_marks = true;
+        r.frame(0.0);
+        r
+    };
+
+    let rev = Rc::new(Cell::new(0u64));
+    let rev_draw = Rc::clone(&rev);
+    let shared_el = el().key("shared-passive").size(120.0, 24.0).shape_with_rev(
+        Rc::clone(&rev),
+        move |[w, h], _, sh| fixed_bars(rev_draw.get() as u32, 3, w, h, BAR_A, sh),
+    );
+
+    let mut rt_a = Runtime::new(WinA { shared_el: shared_el.clone() }, view_a, (160.0, 80.0), Env::new(true, 1.0));
+    let mut rt_b = Runtime::new(WinB { shared_el }, view_b, (160.0, 80.0), Env::new(true, 1.0));
+    rt_a.core_mut().track_marks = true;
+    rt_b.core_mut().track_marks = true;
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+
+    let sb_a = rt_a
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("shared-passive"))
+        .and_then(|n| n.vis.cold.get())
+        .and_then(|vc| vc.shape_builder.as_ref())
+        .expect("Window A passive ShapeBuilder");
+    let (id_b, epoch_b, sb_b) = rt_b
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("shared-passive"))
+        .map(|n| {
+            let sb = n
+                .vis
+                .cold
+                .get()
+                .and_then(|vc| vc.shape_builder.as_ref())
+                .expect("Window B passive ShapeBuilder");
+            (n.id, n.epoch, sb)
+        })
+        .expect("Window B passive node");
+    assert!(Rc::ptr_eq(sb_a, sb_b), "cloned passive El must share one Rc<ShapeBuilder>");
+    assert_eq!(rt_b.core().shape_painted_rev(id_b, epoch_b), Some(0));
+
+    // Drop Window B's local painted_revs entry, bump passive rev to 1, and live-paint Window A
+    // so shared ShapeBuilder::last_painted_rev advances to Some(1).
+    rt_b.core_mut().release_hidden();
+    assert_eq!(rt_b.core().shape_painted_rev(id_b, epoch_b), None);
+    rev.set(1);
+    assert!(!rt_a.frame(1.0 / 60.0));
+    assert!(!rt_a.core().has_dirty_versioned_shape());
+
+    // A passive Hold pass on Window B must NOT populate its missing local painted_revs entry from
+    // shared ShapeBuilder::last_painted_rev via effective_rev(Hold).
+    RuntimeCore::with_passive_shape_mode_in(&mut rt_b, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
+        assert!(!r.frame(1.0 / 60.0));
+    });
+    assert_eq!(
+        rt_b.core().shape_painted_rev(id_b, epoch_b),
+        None,
+        "Hold pass must leave missing local passive painted_revs entry unrecorded",
+    );
+    assert!(rt_b.core().has_dirty_passive_shape(), "Window B must remain dirty until Live paint");
+    assert!(rt_b.core().has_dirty_versioned_shape());
+
+    // Promoting Window B in Live mode records rev 1 locally and matches a fresh window bit-for-bit.
+    assert!(rt_b.core_mut().repaint_dirty_versioned_shapes());
+    assert_eq!(rt_b.core().shape_painted_rev(id_b, epoch_b), Some(1));
+    assert!(!rt_b.core().has_dirty_passive_shape());
+    assert!(!rt_b.core().has_dirty_versioned_shape());
+    assert_bit_identical(&rt_b, &make_fresh_b(1), "Window B after Live promotion matches rev 1");
+
+    // With an existing same-epoch local entry (Some(1)), bumping rev to 2 + painting Window A +
+    // running Hold on Window B keeps local painted_revs at Some(1) until Window B promotes.
+    rev.set(2);
+    assert!(!rt_a.frame(1.0 / 60.0));
+    RuntimeCore::with_passive_shape_mode_in(&mut rt_b, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
+        assert!(!r.frame(1.0 / 60.0));
+    });
+    assert_eq!(rt_b.core().shape_painted_rev(id_b, epoch_b), Some(1));
+    assert!(rt_b.core().has_dirty_passive_shape());
+    assert!(rt_b.core_mut().repaint_dirty_versioned_shapes());
+    assert_eq!(rt_b.core().shape_painted_rev(id_b, epoch_b), Some(2));
+    assert!(!rt_b.core().has_dirty_passive_shape());
+    assert_bit_identical(&rt_b, &make_fresh_b(2), "Window B after second Live promotion matches rev 2");
 }

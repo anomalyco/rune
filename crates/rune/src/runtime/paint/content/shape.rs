@@ -105,16 +105,17 @@ impl RuntimeCore {
         }
     }
 
-    /// Snapshots active shape revisions once before `prepare_cache_layers` and `keep_begin` so a
-    /// concurrent background-thread update cannot skew keys within a single `build()` pass.
+    /// Snapshots versioned shape revisions once before `prepare_cache_layers` and `keep_begin` so
+    /// concurrent updates or mid-paint bumps cannot skew keys within a single `build()` pass.
     #[inline]
     pub(in crate::runtime::paint) fn begin_versioned_shape_frame(&self) {
         if !self.tree.has_versioned_shapes() {
             return;
         }
+        let mode = self.paint.passive_shape_mode;
         for &i in &self.tree.versioned_shape_nodes {
             if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
-                sb.begin_paint_frame();
+                sb.begin_paint_frame(mode);
             }
         }
     }
@@ -134,8 +135,10 @@ impl RuntimeCore {
 
     /// Advances per-window `painted_revs` and `ShapeBuilder::last_painted_rev` for versioned
     /// shapes observed during this paint pass (`Live` for passive shapes, `Live` or `Hold` for
-    /// active `LiveShape` / `LiveRev`). Runs independently of `PaintKeep` recording / splice
-    /// slots so non-recording passes still isolate per-window dirty checks.
+    /// active `LiveShape` / `LiveRev`). Runs in two passes so cloned nodes sharing one
+    /// `Rc<ShapeBuilder>` in one window all record their exact frame/resolved revision before any
+    /// builder's per-frame snapshot is consumed, and leaves missing/stale passive entries
+    /// unrecorded during `Hold` rather than reading shared `last_painted_rev`.
     #[inline]
     pub(in crate::runtime::paint) fn finish_versioned_shape_frame(&mut self) {
         if !self.tree.has_versioned_shapes() {
@@ -143,28 +146,50 @@ impl RuntimeCore {
         }
         let mode = self.paint.passive_shape_mode;
         let record_window = !self.paint.is_snapshot();
-        for &i in &self.tree.versioned_shape_nodes {
-            let Some(n) = self.tree.nodes.get(i) else { continue };
-            let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else { continue };
-            if record_window && sb.is_versioned() {
-                if sb.is_active() {
+        // Pass 1: record per-window `painted_revs` from non-consuming per-frame snapshots across
+        // every mounted node before any shared `Rc<ShapeBuilder>` snapshot is cleared.
+        if record_window {
+            for &i in &self.tree.versioned_shape_nodes {
+                let Some(n) = self.tree.nodes.get(i) else { continue };
+                let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else { continue };
+                if !sb.is_versioned() {
+                    continue;
+                }
+                let rev = if sb.is_active() {
                     if matches!(mode, crate::el::PassiveShapeMode::Live | crate::el::PassiveShapeMode::Hold) {
-                        let rev = sb
-                            .frame_rev()
-                            .or_else(|| sb.resolved_rev())
-                            .unwrap_or_else(|| sb.current_rev());
-                        self.paint.fast.record_painted_rev(n.id, n.epoch, rev);
+                        sb.frame_rev().or_else(|| sb.resolved_rev())
+                    } else {
+                        None
                     }
                 } else if mode == crate::el::PassiveShapeMode::Live {
-                    let rev = sb.resolved_rev().unwrap_or_else(|| sb.current_rev());
+                    sb.resolved_rev().or_else(|| sb.frame_rev())
+                } else {
+                    // Never populate a missing or stale local passive entry during `Hold`/`Peek`
+                    // from shared `ShapeBuilder::last_painted_rev`; keep any existing same-epoch
+                    // entry or leave absent so this window stays dirty until it paints in `Live`.
+                    None
+                };
+                if let Some(rev) = rev {
                     self.paint.fast.record_painted_rev(n.id, n.epoch, rev);
-                } else if mode == crate::el::PassiveShapeMode::Hold
-                    && self.paint.fast.painted_rev(n.id, n.epoch).is_none()
-                {
-                    self.paint.fast.record_painted_rev(n.id, n.epoch, sb.effective_rev(mode));
                 }
             }
-            sb.mark_live_painted_in_frame(mode);
+        }
+        // Pass 2: update shared `ShapeBuilder::last_painted_rev` and clear per-frame snapshots
+        // only after every node in this window has recorded its painted revision.
+        for &i in &self.tree.versioned_shape_nodes {
+            if let Some(sb) = self
+                .tree
+                .nodes
+                .get(i)
+                .and_then(|n| n.vis.cold.get())
+                .and_then(|vc| vc.shape_builder.as_ref())
+            {
+                if record_window {
+                    sb.mark_live_painted_in_frame(mode);
+                } else {
+                    sb.clear_frame_rev();
+                }
+            }
         }
     }
 
