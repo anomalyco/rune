@@ -412,11 +412,15 @@ impl CpuPainter {
                 prev.instances.clear();
                 prev.instances.extend_from_slice(scene.instances);
                 std::mem::swap(&mut prev.bins, &mut self.spare_bins);
+                scroll::Prev::collect_image_hashes(scene, &self.image_stamps, &mut prev.image_hashes);
             }
             None => {
+                let mut image_hashes = Vec::new();
+                scroll::Prev::collect_image_hashes(scene, &self.image_stamps, &mut image_hashes);
                 self.prev = Some(scroll::Prev {
                     instances: scene.instances.to_vec(),
                     bins: std::mem::take(&mut self.spare_bins),
+                    image_hashes,
                 });
             }
         }
@@ -498,6 +502,9 @@ impl CpuPainter {
         for &n in &self.changed {
             self.each[n as usize] = damage::instance(scene, bins, n as usize, &mut self.image_stamps);
             prev.instances[n as usize] = scene.instances[n as usize];
+            if scene.instances[n as usize].kind() == Some(Kind::Image) {
+                prev.update_image_hash(n, scene, &self.image_stamps);
+            }
         }
         for &t in &self.dirty {
             self.hashes[t as usize] = damage::rehash(scene, bins, &self.each, t as usize);

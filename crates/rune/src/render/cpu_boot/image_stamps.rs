@@ -293,6 +293,28 @@ impl ImageStamps {
         mix(h, digest)
     }
 
+    /// Exact texel digest for `Kind::Image` instance `i`, reusing any cached `(page_id,
+    /// content_gen, crop)` digest in `self` without mutating cache entries or stats, or hashing
+    /// the clamped crop directly when uncached or untracked. Returns `None` when the atlas page is
+    /// absent or the sampled UV crop is empty.
+    pub(super) fn crop_digest(&self, scene: &Scene<'_>, i: &Instance) -> Option<u64> {
+        let page = scene.images.get(i.params[0] as usize)?;
+        let crop = texel_crop(page, i)?;
+        if page.is_tracked() {
+            let key = CropKey {
+                page_id: page.page_id,
+                content_gen: page.content_gen,
+                width: page.width,
+                data_len: page.data.len(),
+                crop,
+            };
+            if let Some(entry) = self.entries.get(&key) {
+                return Some(entry.digest);
+            }
+        }
+        Some(hash_crop_bytes(page, crop).0)
+    }
+
     /// Absorbs misses collected during parallel [`Self::hash_image_shared`] hashing.
     pub(super) fn absorb_misses(&mut self, misses: HashMap<CropKey, u64>) {
         for (key, digest) in misses {

@@ -100,7 +100,9 @@ fn rect_and_atlas_glyph_scroll_votes_stay_unchanged() {
     let images = ImageAtlas::default();
     let old_insts = build(0.0);
     let old_scene = Scene::new(&old_insts, &atlas, &images, size, [0.0; 4]);
-    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts };
+    let mut image_hashes = Vec::new();
+    Prev::collect_image_hashes(&old_scene, &ImageStamps::default(), &mut image_hashes);
+    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts, image_hashes };
     for i in &prev.instances {
         let mut moved = *i;
         moved.translate_geometry(0.0, -24.0);
@@ -174,7 +176,9 @@ fn outline_glyphs_vote_for_a_vertical_scroll_shift() {
     let images = ImageAtlas::default();
     let old_insts = build(0.0);
     let old_scene = Scene::new(&old_insts, &atlas, &images, size, [0.0; 4]);
-    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts };
+    let mut image_hashes = Vec::new();
+    Prev::collect_image_hashes(&old_scene, &ImageStamps::default(), &mut image_hashes);
+    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts, image_hashes };
 
     let new_insts = build(-24.0);
     let new_scene = Scene::new(&new_insts, &atlas, &images, size, [0.0; 4]);
@@ -611,4 +615,145 @@ fn resize_stride_change_forget_and_stale_generation_fall_back_to_dirty_rects() {
     assert!(plan6.blit.is_none(), "first frame after forget() must not emit scroll blit");
     apply_scroll_plan(&mut surf3, &buf3, size2, stride3, &plan6);
     assert_eq!(surf3, reference_frame(&f6, size2, stride3));
+}
+
+#[test]
+fn scrolling_animated_image_repaints_mutated_texels_at_unchanged_uvs_and_keeps_static_image_clean() {
+    let size = (384u32, 320u32);
+    let stride = size.0 as usize * 4;
+    let clip = [0.0, 32.0, 384.0, 320.0];
+    let atlas = Atlas::new();
+    let mut images = ImageAtlas::default();
+
+    let red = [255u8, 0, 0, 255];
+    let blue = [0u8, 0, 255, 255];
+    let green = [0u8, 255, 0, 255];
+    let yellow = [255u8, 255, 0, 255];
+
+    let img_px = crate::Pixels::from_rgba(8, 8, red.repeat(64));
+    let slot = images.place(&img_px, [32.0, 32.0]).expect("place animated image");
+
+    let rewrite_slot = |images: &mut ImageAtlas, rgba: [u8; 4], mark_dirty: bool| {
+        let page = &mut images.pages[slot.page];
+        let pw = page.width as usize;
+        let data = page.data_mut();
+        for y in slot.rect[1] as usize..(slot.rect[1] + slot.rect[3]) as usize {
+            for x in slot.rect[0] as usize..(slot.rect[0] + slot.rect[2]) as usize {
+                let at = (y * pw + x) * 4;
+                data[at..at + 4].copy_from_slice(&rgba);
+            }
+        }
+        page.dirty = mark_dirty.then_some((slot.rect[1], slot.rect[1] + slot.rect[3]));
+    };
+
+    let build = |scroll_y: f32| -> Vec<Instance> {
+        let mut out = parity_list_scene(size, clip, scroll_y);
+        // Animated image inside the scrolling viewport at unchanged atlas UVs.
+        out.push(Instance {
+            rect: [128.0, 360.0 - scroll_y, 32.0, 32.0],
+            fill: [1.0; 4],
+            uv: slot.rect.map(|v| v as f32),
+            clip,
+            params: [slot.page as f32, KIND_IMAGE, 0.0, 1.0],
+            ..Instance::zeroed()
+        });
+        out
+    };
+
+    let ref_with_images = |insts: &[Instance], images: &ImageAtlas| -> Vec<u8> {
+        let scene = Scene::new(insts, &atlas, images, size, PARITY_CLEAR).srgb_blend(true);
+        let mut out = vec![0u8; stride * size.1 as usize];
+        paint(&scene, &mut Target::new(&mut out, size.0, size.1), 1).expect("reference paint");
+        out
+    };
+
+    let mut painter = CpuPainter::new(2);
+    let mut cpu_buf = vec![0u8; stride * size.1 as usize];
+    let mut blit_surface = vec![0u8; stride * size.1 as usize];
+    let mut present_surface = vec![0u8; stride * size.1 as usize];
+
+    // Frame 0: initial paint with red image at y = 180.
+    let f0 = build(180.0);
+    let p0 = painter
+        .paint(&Scene::new(&f0, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+        .expect("frame 0");
+    let plan0 = painter.upload_plan_for(&p0, size, stride);
+    apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan0);
+    apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan0.present_rects);
+    let r0 = ref_with_images(&f0, &images);
+    assert_eq!(cpu_buf, r0);
+    assert_eq!(blit_surface, r0);
+    assert_eq!(present_surface, r0);
+
+    // Frame 1: scroll by +16 while rewriting the animated image to blue at identical atlas UVs.
+    // The scroll blit may still shift clean cards, but the animated image tile MUST repaint blue.
+    rewrite_slot(&mut images, blue, true);
+    let f1 = build(196.0);
+    let p1 = painter
+        .paint(&Scene::new(&f1, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+        .expect("frame 1");
+    let plan1 = painter.upload_plan_for(&p1, size, stride);
+    assert!(plan1.blit.is_some(), "surrounding list rows should still scroll-blit");
+    apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan1);
+    apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan1.present_rects);
+    let r1 = ref_with_images(&f1, &images);
+    assert_eq!(cpu_buf, r1, "frame 1: cpu_buf kept stale animated image pixels across scroll");
+    assert_eq!(blit_surface, r1, "frame 1: scroll-copy surface kept stale animated image pixels");
+    assert_eq!(present_surface, r1, "frame 1: present_rects surface diverged");
+
+    // Frame 2: scroll by +16 while image stays blue (even with ImagePage::dirty still set, as on
+    // CPU-only windows): unchanged image texels stay clean and produce exact parity.
+    assert!(images.pages[slot.page].dirty.is_some());
+    let f2 = build(212.0);
+    let p2 = painter
+        .paint(&Scene::new(&f2, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+        .expect("frame 2");
+    let plan2 = painter.upload_plan_for(&p2, size, stride);
+    assert!(plan2.blit.is_some(), "frame 2: static image scroll should still emit scroll blit");
+    assert!(p2.dirty_tiles < p1.dirty_tiles, "frame 2: unchanged image tile should stay clean");
+    apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan2);
+    apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan2.present_rects);
+    let r2 = ref_with_images(&f2, &images);
+    assert_eq!(cpu_buf, r2);
+    assert_eq!(blit_surface, r2);
+    assert_eq!(present_surface, r2);
+
+    // Frame 3: scroll by +16 while mutating texels to green with dirty cleared (e.g. after a GPU
+    // upload cleared ImagePage::dirty): content hash still catches the mutation and repaints green.
+    rewrite_slot(&mut images, green, false);
+    let f3 = build(228.0);
+    let p3 = painter
+        .paint(&Scene::new(&f3, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+        .expect("frame 3");
+    let plan3 = painter.upload_plan_for(&p3, size, stride);
+    apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan3);
+    apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan3.present_rects);
+    let r3 = ref_with_images(&f3, &images);
+    assert_eq!(cpu_buf, r3, "frame 3: mutated image with cleared dirty flag must still repaint");
+    assert_eq!(blit_surface, r3);
+    assert_eq!(present_surface, r3);
+
+    // Frame 4: stationary recoloured update to yellow (no scroll), then Frame 5 scrolls while
+    // reverting back to green: Prev must track Frame 4's yellow hash so Frame 5 repaints green.
+    rewrite_slot(&mut images, yellow, true);
+    let p4 = painter
+        .paint(&Scene::new(&f3, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+        .expect("frame 4");
+    let plan4 = painter.upload_plan_for(&p4, size, stride);
+    apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan4);
+    apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan4.present_rects);
+    assert_eq!(blit_surface, ref_with_images(&f3, &images));
+
+    rewrite_slot(&mut images, green, true);
+    let f5 = build(244.0);
+    let p5 = painter
+        .paint(&Scene::new(&f5, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+        .expect("frame 5");
+    let plan5 = painter.upload_plan_for(&p5, size, stride);
+    apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan5);
+    apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan5.present_rects);
+    let r5 = ref_with_images(&f5, &images);
+    assert_eq!(cpu_buf, r5, "frame 5: scrolling after recoloured update must repaint reverted pixels");
+    assert_eq!(blit_surface, r5);
+    assert_eq!(present_surface, r5);
 }

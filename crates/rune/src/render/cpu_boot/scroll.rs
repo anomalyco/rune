@@ -23,6 +23,62 @@ use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
 pub(super) struct Prev {
     pub instances: Vec<Instance>,
     pub bins: Bins,
+    /// Sorted `(instance_index, texel_hash)` pairs for `Kind::Image` instances in `instances`,
+    /// hashed from the atlas texels sampled on that frame.
+    pub image_hashes: Vec<(u32, u64)>,
+}
+
+impl Prev {
+    /// Collects sorted `(instance_index, texel_hash)` pairs for every `Kind::Image` instance in
+    /// `scene` whose atlas page covers its UV rectangle, reusing cached crop digests from
+    /// `stamps` when available.
+    pub(super) fn collect_image_hashes(
+        scene: &Scene<'_>,
+        stamps: &ImageStamps,
+        out: &mut Vec<(u32, u64)>,
+    ) {
+        out.clear();
+        for (idx, inst) in scene.instances.iter().enumerate() {
+            if inst.kind() == Some(Kind::Image)
+                && let Some(hash) = stamps.crop_digest(scene, inst)
+            {
+                out.push((idx as u32, hash));
+            }
+        }
+    }
+
+    /// Updates or removes the cached texel hash for `Kind::Image` instance `idx` after an
+    /// in-place `recoloured` repaint so a subsequent scroll compares against the latest pixels.
+    pub(super) fn update_image_hash(
+        &mut self,
+        idx: u32,
+        scene: &Scene<'_>,
+        stamps: &ImageStamps,
+    ) {
+        let pos = self.image_hashes.binary_search_by_key(&idx, |&(i, _)| i);
+        match (stamps.crop_digest(scene, &scene.instances[idx as usize]), pos) {
+            (Some(hash), Ok(at)) => self.image_hashes[at].1 = hash,
+            (Some(hash), Err(at)) => self.image_hashes.insert(at, (idx, hash)),
+            (None, Ok(at)) => {
+                self.image_hashes.remove(at);
+            }
+            (None, Err(_)) => {}
+        }
+    }
+
+    fn image_hash(&self, idx: u32) -> Option<u64> {
+        lookup_image_hash(&self.image_hashes, idx)
+    }
+}
+
+fn lookup_image_hash(hashes: &[(u32, u64)], idx: u32) -> Option<u64> {
+    hashes.binary_search_by_key(&idx, |&(i, _)| i).ok().map(|at| hashes[at].1)
+}
+
+/// Whether scrolled `Kind::Image` instance `n` samples the exact same texels that previous-frame
+/// instance `m` drew.
+fn image_same(prev: &Prev, new_images: &[(u32, u64)], n: u32, m: u32) -> bool {
+    matches!((prev.image_hash(m), lookup_image_hash(new_images, n)), (Some(old), Some(new)) if old == new)
 }
 
 /// Rows `rect` of the new frame come from `dy` rows up of the old buffer (down when negative);
@@ -211,6 +267,13 @@ pub(super) fn plan(prev: &Prev, scene: &Scene<'_>, bins: &Bins, stamps: &ImageSt
     // A backdrop blur's pixels never move: its record is in place in the old tiles that held it,
     // so no tile drawn from them counts as moved.
     if prev.bins.cols != bins.cols { return None; }
+    // Precompute current-frame texel hashes once per `Kind::Image` instance when any page stamp
+    // changed or is untracked, so `same` verifies pixel content in O(log K) per tile without
+    // re-hashing an image across every tile it spans.
+    let mut new_images = Vec::new();
+    if !prev.image_hashes.is_empty() && !stamps.pages_unchanged(scene) {
+        Prev::collect_image_hashes(scene, stamps, &mut new_images);
+    }
     // Any tile may have moved whole: instance for instance is the test, not the rect. Tile rows
     // go to threads.
     let clean: Vec<AtomicBool> = (0..bins.tile_count()).map(|_| AtomicBool::new(false)).collect();
@@ -221,14 +284,24 @@ pub(super) fn plan(prev: &Prev, scene: &Scene<'_>, bins: &Bins, stamps: &ImageSt
         for tx in 0..bins.cols {
             let t = (ty * bins.cols + tx) as usize;
             let r = [tx * TILE_W, ty * TILE_H, ((tx + 1) * TILE_W).min(scene.size.0), ((ty + 1) * TILE_H).min(scene.size.1)];
-            if !bins.quiet[t] && tile_moved(prev, scene, bins, stamps, t, r, dy) { clean[t].store(true, Ordering::Relaxed); }
+            if !bins.quiet[t] && tile_moved(prev, scene, bins, stamps, &new_images, t, r, dy) { clean[t].store(true, Ordering::Relaxed); }
         }
     });
     Some(Shift { rect, dy, clean: clean.into_iter().map(AtomicBool::into_inner).collect() })
 }
 
 /// Whether tile `t` (pixels `r`) draws what the old frame drew `dy` rows back.
-fn tile_moved(prev: &Prev, scene: &Scene<'_>, bins: &Bins, stamps: &ImageStamps, t: usize, r: [u32; 4], dy: i32) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn tile_moved(
+    prev: &Prev,
+    scene: &Scene<'_>,
+    bins: &Bins,
+    stamps: &ImageStamps,
+    new_images: &[(u32, u64)],
+    t: usize,
+    r: [u32; 4],
+    dy: i32,
+) -> bool {
     let back = [r[0] as i32, r[1] as i32 - dy, r[2] as i32, r[3] as i32 - dy];
     if back[1] < 0 || back[3] > scene.size.1 as i32 { return false; }
     let ob = &prev.bins;
@@ -257,7 +330,7 @@ fn tile_moved(prev: &Prev, scene: &Scene<'_>, bins: &Bins, stamps: &ImageStamps,
     let matches = |n: u32, m: u32| {
         let new_r = cut(bins.bounds[n as usize], tile);
         let old_r = cut(prev.bins.bounds[m as usize], back);
-        new_r == [old_r[0], old_r[1] + dy, old_r[2], old_r[3] + dy] && same(scene, bins, prev, stamps, n, m, dy, both)
+        new_r == [old_r[0], old_r[1] + dy, old_r[2], old_r[3] + dy] && same(scene, bins, prev, stamps, new_images, n, m, dy, both)
     };
     let mut news = bins.tile(t).iter().copied();
     // When tile `t` starts with an opaque box covering all of `r`, `Bins` culled everything
@@ -274,12 +347,22 @@ fn tile_moved(prev: &Prev, scene: &Scene<'_>, bins: &Bins, stamps: &ImageStamps,
 
 /// Whether new instance `n` draws over the tile what old instance `m` drew `dy` rows back:
 /// moved with the content, or one colour over `both` (the tile and its old place together).
-fn same(scene: &Scene<'_>, bins: &Bins, prev: &Prev, stamps: &ImageStamps, n: u32, m: u32, dy: i32, both: [f32; 4]) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn same(
+    scene: &Scene<'_>,
+    bins: &Bins,
+    prev: &Prev,
+    stamps: &ImageStamps,
+    new_images: &[(u32, u64)],
+    n: u32,
+    m: u32,
+    dy: i32,
+    both: [f32; 4],
+) -> bool {
     let (a, b) = (&scene.instances[n as usize], &prev.instances[m as usize]);
     let (wa, wb) = (words(a), words(b));
     let kind = a.kind();
     if !movable(kind) { return false; }
-    if kind == Some(Kind::Image) && stamps.page_changed(scene, a) { return false; }
     let marker = matches!(kind, Some(Kind::Layer | Kind::LayerEnd));
     // A turned or cached layer's end composites an offscreen buffer whose source coordinates do
     // not live in the `LayerEnd` marker bytes.
@@ -290,6 +373,15 @@ fn same(scene: &Scene<'_>, bins: &Bins, prev: &Prev, stamps: &ImageStamps, n: u3
         return if marker { layer_same(bins, prev, n, m, 0) && layer_covers(scene, bins, n, both) } else { flat_over(a, both) || rows_alike(a, both) };
     }
     if !moved_by(a, b, dy) { return false; }
+    // An animated or mutated image rewrites texels in place at unchanged atlas UVs, so never treat
+    // a scrolled `Kind::Image` as unchanged unless its page stamp is unchanged or its sampled
+    // atlas texels match the prior frame.
+    if kind == Some(Kind::Image)
+        && stamps.page_changed(scene, a)
+        && !image_same(prev, new_images, n, m)
+    {
+        return false;
+    }
     // Its clip moved with it, or stayed put and cuts every row over both places alike.
     let clip_moved = a.clip[1] == b.clip[1] + dy as f32 && a.clip[3] == b.clip[3] + dy as f32;
     let clip_kept = a.clip[1] == b.clip[1] && a.clip[3] == b.clip[3] && clip_rows_alike(&Clip::of(a), both);
