@@ -151,7 +151,7 @@ fn a_still_pointer_keeps_what_it_hovers_or_lets_go_as_a_streaming_diagram_moves(
             .map(|g| {
                 let inside = format!("{}/", g.path);
                 let mut t: Vec<String> = all.iter().filter(|e| e.path.starts_with(&inside)).filter_map(|e| e.text.clone()).collect();
-                t.sort();
+                t.sort_unstable();
                 t
             })
             .collect()

@@ -265,7 +265,7 @@ fn collect_track_times<T>(track: &Track<T>, out: &mut Vec<f64>, has_non_linear: 
 }
 
 fn dedup_and_subdivide_times(mut times: Vec<f64>, max_keys: usize) -> Vec<f64> {
-    times.sort_by(|a, b| a.total_cmp(b));
+    times.sort_unstable_by(f64::total_cmp);
     let mut unique: Vec<f64> = Vec::with_capacity(times.len());
     for t in times {
         let t = t.max(0.0);
@@ -327,7 +327,7 @@ pub(super) fn combine_pair_tracks(
     let sample_times = if non_linear {
         dedup_and_subdivide_times(times, ctx.limits.max_keyframes)
     } else {
-        times.sort_by(|a, b| a.total_cmp(b));
+        times.sort_unstable_by(f64::total_cmp);
         times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
         times
     };
@@ -465,7 +465,7 @@ pub(super) fn parse_transform(
     let sample_times = if non_linear {
         dedup_and_subdivide_times(times, ctx.limits.max_keyframes)
     } else {
-        times.sort_by(|a, b| a.total_cmp(b));
+        times.sort_unstable_by(f64::total_cmp);
         times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
         times
     };

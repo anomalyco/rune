@@ -194,7 +194,7 @@ pub(crate) fn draw(g: &GitGraph, paint: &DiagramStyle) -> Option<Scene> {
     let head = bold(note);
     // Lanes in `order`, then creation order.
     let mut lanes: Vec<usize> = (0..g.branches.len()).collect();
-    lanes.sort_by(|&a, &b| {
+    lanes.sort_unstable_by(|&a, &b| {
         let key = |i: usize| g.branches[i].order.unwrap_or(if i == 0 { f32::MIN } else { i as f32 });
         key(a).total_cmp(&key(b)).then(a.cmp(&b))
     });

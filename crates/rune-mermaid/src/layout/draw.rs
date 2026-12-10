@@ -336,7 +336,7 @@ fn crossings(paths: &[Vec<[f32; 2]>], y: f32, x0: f32, x1: f32) -> Vec<f32> {
         .map(|w| w[0][0] + (w[1][0] - w[0][0]) * (y - w[0][1]) / (w[1][1] - w[0][1]))
         .filter(|x| (x0..=x1).contains(x))
         .collect();
-    xs.sort_by(f32::total_cmp);
+    xs.sort_unstable_by(f32::total_cmp);
     xs
 }
 
