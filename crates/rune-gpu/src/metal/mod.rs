@@ -295,6 +295,8 @@ pub fn set_edr_metadata(surface: &wgpu::Surface<'_>, metadata: Option<EdrMetadat
     surface::set_edr_metadata(surface, metadata.as_ref())
 }
 
+pub use crate::MetalTimeoutReason;
+
 /// Registers or clears a wake callback invoked off the main thread once a contended in-flight
 /// frame on `surface` finishes and retires its drawable back to `CAMetalLayer`.
 ///
@@ -308,6 +310,30 @@ pub fn set_frame_slot_wake(
     };
     metal.set_pace_wake(wake.map(submit::PaceWake::new));
     true
+}
+
+/// Registers a ticketed wake callback whose active ticket is captured from `ticket` at arm time
+/// (`get_current_texture` backpressure) and passed directly to `wake` when the waiter fires.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+pub fn set_frame_slot_wake_ticketed(
+    surface: &wgpu::Surface<'_>,
+    ticket: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    wake: std::sync::Arc<dyn Fn(u64) + Send + Sync>,
+) -> bool {
+    let Some(metal) = surface.as_custom::<surface::MetalSurface>() else {
+        return false;
+    };
+    metal.set_pace_wake(Some(submit::PaceWake::ticketed(ticket, wake)));
+    true
+}
+
+/// Takes and clears the reason behind the most recent `Timeout` returned by `surface`'s
+/// `get_current_texture()`, returning `None` for non-native surfaces or non-timeout calls.
+pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTimeoutReason> {
+    surface
+        .as_custom::<surface::MetalSurface>()
+        .and_then(surface::MetalSurface::take_last_timeout_reason)
 }
 
 /// The CAMetalLayer a surface of this backend presents into.

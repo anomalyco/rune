@@ -23,13 +23,17 @@ thread_local! {
     /// Frames missed since the last drawn one (occluded, timeout, outdated, unconfigured), and
     /// surfaces `acquire` reconfigured and got a drawable from.
     static MISSED: Cell<([u32; 4], u32)> = const { Cell::new(([0; 4], 0)) };
+    /// Display-link pacing skips since the last drawn frame (`stale`, `submit_gap`, `target_gap`, `drain`).
+    static PACING_SKIPS: Cell<[u32; 4]> = const { Cell::new([0; 4]) };
+    /// Metal surface acquisition backpressure since the last drawn frame (`slot_busy`, `next_drawable_nil`).
+    static ACQUIRE_PRESSURE: Cell<[u32; 2]> = const { Cell::new([0; 2]) };
     /// Test-only in-memory capture sink for asserting logged frame records without touching disk.
-    #[cfg(all(test, target_os = "windows"))]
+    #[cfg(test)]
     static CAPTURED: RefCell<Option<Vec<serde_json::Value>>> = const { RefCell::new(None) };
 }
 
 /// Captures every JSON frame line emitted to [`frame`] on the current thread during `f`.
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 pub(crate) fn capture_frames<R>(f: impl FnOnce() -> R) -> (R, Vec<serde_json::Value>) {
     struct Guard(Option<Vec<serde_json::Value>>);
     impl Drop for Guard {
@@ -51,7 +55,7 @@ pub(crate) fn capture_frames<R>(f: impl FnOnce() -> R) -> (R, Vec<serde_json::Va
 
 /// Whether frames are logged in this process.
 pub(crate) fn on() -> bool {
-    #[cfg(all(test, target_os = "windows"))]
+    #[cfg(test)]
     if CAPTURED.with_borrow(|c| c.is_some()) {
         return true;
     }
@@ -92,6 +96,39 @@ pub(crate) fn missed(kind: usize) {
 pub(crate) fn reconfigured() {
     let (m, r) = MISSED.get();
     MISSED.set((m, r + 1));
+}
+
+/// Records one display-link pacing admission skip (`stale`, `submit_gap`, `target_gap`, or
+/// `drain`) without allocating on the hot path.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn pacing_skip(reason: rune_present::pacing::display_link::PacingSkip) {
+    use rune_present::pacing::display_link::PacingSkip;
+    let idx = match reason {
+        PacingSkip::Stale => 0,
+        PacingSkip::SubmitGap => 1,
+        PacingSkip::TargetGap => 2,
+        PacingSkip::Drain => 3,
+    };
+    let mut counts = PACING_SKIPS.get();
+    counts[idx] += 1;
+    PACING_SKIPS.set(counts);
+}
+
+/// Records one expected Metal GPU-slot backpressure yield (`try_pace_surface` full, completion
+/// wake armed) without allocating on the hot path.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn slot_busy() {
+    let mut p = ACQUIRE_PRESSURE.get();
+    p[0] += 1;
+    ACQUIRE_PRESSURE.set(p);
+}
+
+/// Records one `CAMetalLayer::nextDrawable()` `nil` timeout without allocating on the hot path.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn next_drawable_nil() {
+    let mut p = ACQUIRE_PRESSURE.get();
+    p[1] += 1;
+    ACQUIRE_PRESSURE.set(p);
 }
 
 /// A timer asked for at t, due after wait.
@@ -185,10 +222,30 @@ pub(crate) fn frame(f: Frame) {
     let mut line = line;
     line["looped"] = serde_json::json!(f.looped);
     line["loop_why"] = serde_json::json!(f.loop_why);
+    let pacing_skips = PACING_SKIPS.replace([0; 4]);
+    if pacing_skips != [0; 4] {
+        line["pacing_skip"] = serde_json::json!({
+            "stale": pacing_skips[0],
+            "submit_gap": pacing_skips[1],
+            "target_gap": pacing_skips[2],
+            "drain": pacing_skips[3],
+        });
+    }
     let (missed, reconfigured) = MISSED.replace(([0; 4], 0));
-    if missed != [0; 4] || reconfigured > 0 { line["missed"] = serde_json::json!({ "occluded": missed[0], "timeout": missed[1], "outdated": missed[2], "unconfigured": missed[3], "reconfigured": reconfigured }); }
+    let pressure = ACQUIRE_PRESSURE.replace([0; 2]);
+    if missed != [0; 4] || reconfigured > 0 || pressure != [0; 2] {
+        line["missed"] = serde_json::json!({
+            "occluded": missed[0],
+            "timeout": missed[1],
+            "outdated": missed[2],
+            "unconfigured": missed[3],
+            "reconfigured": reconfigured,
+            "slot_busy": pressure[0],
+            "next_drawable_nil": pressure[1],
+        });
+    }
     line["loop_check"] = serde_json::json!(f.loop_check.map(|(n, d)| [n as f64, if d.is_finite() { f64::from(d) } else { -1.0 }]));
-    #[cfg(all(test, target_os = "windows"))]
+    #[cfg(test)]
     CAPTURED.with_borrow_mut(|slot| {
         if let Some(lines) = slot.as_mut() {
             lines.push(line.clone());

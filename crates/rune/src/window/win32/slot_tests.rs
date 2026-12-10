@@ -715,7 +715,7 @@ mod win32 {
                 }
             }
             fn deliver_slot(&mut self) -> CameBack {
-                note_wake_pacing(&WakeEvent::FrameSlot(0), &mut self.timer, &mut self.loops);
+                note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut self.timer, &mut self.loops);
                 let out = self.slot.came_back();
                 out.apply_quiet_timer(&mut self.timer);
                 out
@@ -879,7 +879,7 @@ mod win32 {
         assert_eq!(slot.take_with_timeout(Some(sem.0), 5_000, move || { tx.send(()).ok(); }), Take::Later);
         slot.reconfigured(true);
         assert_eq!(slot.take(Some(resized.0), || {}), Take::Later);
-        note_wake_pacing(&WakeEvent::FrameSlot(0), &mut timer, &mut loops);
+        note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
         let stale = slot.came_back();
         assert_eq!(stale, CameBack::Stale);
         assert!(!stale.should_redraw() && !stale.should_drain_input());
@@ -887,7 +887,7 @@ mod win32 {
         assert!(slot.waiting());
         sem.release(1);
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
-        note_wake_pacing(&WakeEvent::FrameSlot(0), &mut timer, &mut loops);
+        note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
         let ready = slot.came_back();
         assert_eq!(ready, CameBack::Ready);
         ready.apply_quiet_timer(&mut timer);
@@ -932,7 +932,7 @@ mod win32 {
         // SAFETY: `wait.context` is live while owned by `Slot::Waiting`; an unsignalled manual
         // event with `u32::MAX` (INFINITE) timeout cannot fire concurrently.
         unsafe { (*wait.context).outcome.store(0xFF, Ordering::Release); }
-        note_wake_pacing(&WakeEvent::FrameSlot(0), &mut timer, &mut loops);
+        note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
         let failed = slot.came_back();
         assert_eq!(failed, CameBack::Failed);
         assert!(failed.should_redraw() && !failed.should_drain_input() && !failed.preserves_quiet_timer());
@@ -962,7 +962,7 @@ mod win32 {
         slot.reset();
         assert!(!slot.waiting());
         assert_eq!(slot.came_back(), CameBack::Stale);
-        assert_eq!(classify_latched_wake_event(&WakeEvent::FrameSlot(0)), LatchedWakeAction::Drop);
+        assert_eq!(classify_latched_wake_event(&WakeEvent::FrameSlot(0, 0)), LatchedWakeAction::Drop);
     }
 
     #[test]

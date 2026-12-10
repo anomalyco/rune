@@ -150,7 +150,7 @@ impl AnyHost for OverlayHost {
         }
         self.core.meter.waited();
         #[cfg(target_os = "windows")]
-        if matches!(event, WakeEvent::FrameSlot(_)) {
+        if matches!(event, WakeEvent::FrameSlot(_, _)) {
             // The frame that waited for room in the swap chain draws when signalled, or re-checks
             // swap-chain and GPU liveness on the next `about_to_wait` turn after a timeout. It
             // waited from a turn `frame::turn` said had a frame to draw, and that turn left
@@ -416,6 +416,13 @@ impl AnyHost for OverlayHost {
                 core.native_pointer_leave(app);
             }
             WindowEvent::MouseWheel { delta, phase, .. } if input_enabled => {
+                #[cfg(target_os = "macos")]
+                if matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_))
+                    && let Some(pacing) = core.surface.live_mut().and_then(|l| l.pacing.as_mut())
+                {
+                    let active = matches!(phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved);
+                    pacing.note_precise_scroll(crate::time::now(), active);
+                }
                 core.native_mouse_wheel(app, delta, phase);
             }
             WindowEvent::PinchGesture { delta, phase, .. } if input_enabled => {

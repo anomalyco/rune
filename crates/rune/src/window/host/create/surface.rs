@@ -36,6 +36,8 @@ impl Host {
         let Some(w) = self.win.as_mut() else { return Err(ReattachError::other("there is no window to draw into")) };
         #[cfg(target_os = "windows")]
         w.native.dxgi_present.reset();
+        #[cfg(target_os = "macos")]
+        w.native.slot_wake.detach_surface(w.surface.as_ref());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(wp) = w.native.wayland_present.as_mut() {
             wp.reset();

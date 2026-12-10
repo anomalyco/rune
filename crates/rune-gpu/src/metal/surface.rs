@@ -5,7 +5,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -36,6 +36,10 @@ use super::{MetalDevice, Obj, Shared, send_sync};
 /// Monotonic surface identifier for per-surface in-flight pacing and completion wakes.
 static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 
+const TIMEOUT_NONE: u8 = 0;
+const TIMEOUT_SLOT_BUSY: u8 = 1;
+const TIMEOUT_NEXT_DRAWABLE_NIL: u8 = 2;
+
 struct ConfiguredSurface {
     shared: Arc<Shared>,
     format: wgpu::TextureFormat,
@@ -65,10 +69,15 @@ pub(crate) struct MetalSurface {
     layer: Retained<CAMetalLayer>,
     configured: Mutex<Option<ConfiguredSurface>>,
     pace_wake: Mutex<Option<PaceWake>>,
+    last_timeout: AtomicU8,
+    wake_armed: AtomicBool,
 }
 
 impl Drop for MetalSurface {
     fn drop(&mut self) {
+        *self.pace_wake.get_mut() = None;
+        self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
+        self.wake_armed.store(false, Ordering::Relaxed);
         if let Some(cfg) = self.configured.get_mut().take() {
             cfg.shared.cancel_pace_wake(self.id);
         }
@@ -365,6 +374,8 @@ pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurfac
         layer,
         configured: Mutex::new(None),
         pace_wake: Mutex::new(None),
+        last_timeout: AtomicU8::new(TIMEOUT_NONE),
+        wake_armed: AtomicBool::new(false),
     })
 }
 
@@ -373,6 +384,19 @@ impl MetalSurface {
 
     pub(super) fn set_pace_wake(&self, wake: Option<PaceWake>) {
         *self.pace_wake.lock() = wake;
+        let shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
+        self.wake_armed.store(false, Ordering::Release);
+        if let Some(shared) = shared {
+            shared.cancel_pace_wake(self.id);
+        }
+    }
+
+    pub(super) fn take_last_timeout_reason(&self) -> Option<crate::MetalTimeoutReason> {
+        match self.last_timeout.swap(TIMEOUT_NONE, Ordering::AcqRel) {
+            TIMEOUT_SLOT_BUSY => Some(crate::MetalTimeoutReason::SlotBusy),
+            TIMEOUT_NEXT_DRAWABLE_NIL => Some(crate::MetalTimeoutReason::NextDrawableNil),
+            _ => None,
+        }
     }
 }
 
@@ -670,7 +694,7 @@ impl SurfaceInterface for MetalSurface {
         // the pre-override `colorspace` so returning to `Auto` restores it cleanly.
         let max_in_flight = config.desired_maximum_frame_latency.clamp(1, 2) as usize;
         let current_colorspace = layer.colorspace();
-        let (target_space, wants_edr, replaced_shared) = {
+        let (target_space, wants_edr, prev_shared) = {
             let mut guard = self.configured.lock();
             let prev_shared = guard.as_ref().map(|c| c.shared.clone());
             let prev_override = guard.as_mut().and_then(|c| c.overridden_auto_colorspace.take());
@@ -691,10 +715,11 @@ impl SurfaceInterface for MetalSurface {
                 max_in_flight,
                 overridden_auto_colorspace: saved,
             });
-            let replaced = prev_shared.filter(|prev| !Arc::ptr_eq(prev, &device.shared));
-            (target, action.wants_edr(), replaced)
+            (target, action.wants_edr(), prev_shared)
         };
-        if let Some(prev) = replaced_shared {
+        self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
+        self.wake_armed.store(false, Ordering::Release);
+        if let Some(prev) = prev_shared {
             prev.cancel_pace_wake(self.id);
         }
 
@@ -726,6 +751,7 @@ impl SurfaceInterface for MetalSurface {
     }
 
     fn get_current_texture(&self) -> (Option<DispatchTexture>, wgpu::SurfaceStatus, DispatchSurfaceOutputDetail) {
+        self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
         let (shared, format, usage, max_in_flight) = match self.configured.lock().as_ref() {
             Some(cfg) => (Some(cfg.shared.clone()), cfg.format, cfg.usage, cfg.max_in_flight),
             None => (None, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT, IN_FLIGHT),
@@ -747,7 +773,9 @@ impl SurfaceInterface for MetalSurface {
             } else if let Err(target) = shared.try_pace_surface(surface_id, max_in_flight) {
                 // Non-transactional frame: yield immediately as `Timeout` instead of stalling the
                 // AppKit main thread, while retiring the oldest in-flight frame and waking off-thread.
-                let wake = self.pace_wake.lock().clone();
+                self.last_timeout.store(TIMEOUT_SLOT_BUSY, Ordering::Release);
+                let wake = self.pace_wake.lock().as_ref().map(PaceWake::arm);
+                self.wake_armed.store(true, Ordering::Release);
                 shared.arm_pace_wake(surface_id, target, wake);
                 return none(wgpu::SurfaceStatus::Timeout, Some(shared.clone()));
             }
@@ -757,15 +785,22 @@ impl SurfaceInterface for MetalSurface {
             let texture = drawable.texture();
             Some((drawable, texture))
         }) else {
+            self.last_timeout.store(TIMEOUT_NEXT_DRAWABLE_NIL, Ordering::Release);
             if !transaction
                 && let Some(shared) = &shared
                 && let Some(target) = shared.oldest_in_flight_surface(surface_id)
             {
-                let wake = self.pace_wake.lock().clone();
+                let wake = self.pace_wake.lock().as_ref().map(PaceWake::arm);
+                self.wake_armed.store(true, Ordering::Release);
                 shared.arm_pace_wake(surface_id, target, wake);
             }
             return none(wgpu::SurfaceStatus::Timeout, shared);
         };
+        if self.wake_armed.swap(false, Ordering::AcqRel)
+            && let Some(shared) = &shared
+        {
+            shared.cancel_pace_wake(surface_id);
+        }
         let texture = MetalTexture { raw: Arc::new(TextureRaw::drawable(raw_texture, format, usage)), shared: None };
         let output = MetalOutput { drawable: Some(drawable), transaction: self.layer.presentsWithTransaction(), surface_id, shared };
         (Some(DispatchTexture::custom(texture)), wgpu::SurfaceStatus::Good, DispatchSurfaceOutputDetail::custom(output))

@@ -27,7 +27,7 @@ use objc2_core_video::{CVDisplayLink, CVGetCurrentHostTime, CVGetHostClockFreque
 use winit::{platform::macos::MonitorHandleExtMacOS, window::Window};
 
 use crate::time::Instant;
-use super::display_link_machine::{DisplayLinkCore, LinkEffect, ThermalState, pacing_of, power_poll_due, tick_is_fresh};
+use super::display_link_machine::{DisplayLinkCore, LinkEffect, ThermalState, pacing_of, power_poll_due, tick_is_fresh_for_scroll};
 pub(crate) use super::display_link_machine::Opportunity;
 use super::macos::display_link_recovery::{
     AttachmentEffect, AttachmentEvent, AttachmentState, DisplayWakeObserver, WakeSignal, retry_due,
@@ -414,13 +414,24 @@ impl DisplayLink {
         window: &Window,
         before_claim: impl FnOnce(&mut Self),
     ) -> Opportunity {
+        Self::next_frame_slot_with_retry(slot, window, None, before_claim)
+    }
+
+    /// Like [`Self::next_frame_slot`], also supporting re-admission of a contended GPU-slot retry
+    /// woken by `MetalSurface`'s off-thread completion callback before the next display-link tick.
+    pub(crate) fn next_frame_slot_with_retry(
+        slot: &mut Option<Self>,
+        window: &Window,
+        slot_retry: Option<(Option<Instant>, bool)>,
+        before_claim: impl FnOnce(&mut Self),
+    ) -> Opportunity {
         let Some(pacing) = slot.as_mut() else { return Opportunity::Now };
         if pacing.wake_signal.take_stale() && !pacing.rebuild(window) {
             *slot = None;
             return Opportunity::Now;
         }
         before_claim(pacing);
-        let opp = pacing.next_frame();
+        let opp = pacing.next_frame_with_retry(slot_retry);
         if pacing.is_broken() {
             *slot = None;
         }
@@ -655,7 +666,7 @@ impl DisplayLink {
     /// Claims one display opportunity: a tick and its target presentation time, or at once
     /// when the surface has rested (`rested`) or one-shot urgent admission bypassed `Wait`.
     /// Consume before rendering so a tick arriving during rendering can queue the next opportunity.
-    pub(crate) fn next_frame(&mut self) -> Opportunity {
+    fn next_frame_with_retry(&mut self, slot_retry: Option<(Option<Instant>, bool)>) -> Opportunity {
         let was_coasting = !self.core.paced();
         if !self.start() {
             drop(self.core.take_urgent());
@@ -667,12 +678,18 @@ impl DisplayLink {
             self.refresh_power_state(now);
         }
         self.sync_period();
+        let precise_scroll = self.core.is_precise_scrolling(now);
+        let mut stale_tick = false;
         let tick = (raw_target != 0).then(|| match &self.backend {
             Some(NativeBackend::Ca(_)) => {
                 let media_now = current_media_time();
                 let age = media_tick_age(media_now, f64::from_bits(raw_fired));
-                tick_is_fresh(age, self.core.hw_period(), was_coasting)
-                    .then(|| media_target_time(now, media_now, f64::from_bits(raw_target)))
+                if tick_is_fresh_for_scroll(age, self.core.hw_period(), was_coasting, precise_scroll) {
+                    Some(media_target_time(now, media_now, f64::from_bits(raw_target)))
+                } else {
+                    stale_tick = true;
+                    None
+                }
             }
             Some(NativeBackend::Cv { .. }) | None => {
                 let host_now = CVGetCurrentHostTime();
@@ -681,11 +698,26 @@ impl DisplayLink {
                 } else {
                     Duration::ZERO
                 };
-                tick_is_fresh(age, self.core.hw_period(), was_coasting)
-                    .then(|| target_time(now, host_now, raw_target, self.callback.host_frequency))
+                if tick_is_fresh_for_scroll(age, self.core.hw_period(), was_coasting, precise_scroll) {
+                    Some(target_time(now, host_now, raw_target, self.callback.host_frequency))
+                } else {
+                    stale_tick = true;
+                    None
+                }
             }
         }).flatten();
-        let opportunity = self.core.claim(tick, now);
+        let (opportunity, skip) = match slot_retry {
+            Some((retry_target, retry_urgent)) => {
+                self.core.claim_slot_retry(tick, stale_tick, now, retry_target, retry_urgent)
+            }
+            None => self.core.claim_with_skip(tick, stale_tick, now),
+        };
+        #[cfg(feature = "frame-profile")]
+        if let Some(reason) = skip {
+            crate::frame::live_log::pacing_skip(reason);
+        }
+        #[cfg(not(feature = "frame-profile"))]
+        drop(skip);
         self.sync_promotion(now);
         opportunity
     }
@@ -711,6 +743,7 @@ impl DisplayLink {
     pub(crate) fn with_focused(mut self, focused: bool) -> Self { self.core.set_focused(focused); self }
     pub(crate) fn set_focused(&mut self, focused: bool) { self.core.set_focused(focused); self.sync_promotion(crate::time::now()); }
     pub(crate) fn note_input(&mut self, at: Instant) { self.core.note_input(at); self.sync_promotion(at); }
+    pub(crate) fn note_precise_scroll(&mut self, at: Instant, active: bool) { self.core.note_precise_scroll(at, active); }
     pub(crate) fn presented(&mut self, at: Instant) { self.core.presented(at); self.sync_promotion(at); }
     pub(crate) fn note_submitted(&mut self, drawable_seq: u64, target: Instant, cpu_work: Duration) { self.sync_period(); self.core.note_submitted(drawable_seq, target, cpu_work); }
     pub(crate) fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) { self.sync_period(); self.core.note_presented(drawable_seq, presented_at); }

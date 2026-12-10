@@ -19,14 +19,15 @@ use crate::time::Instant;
 use crate::window::chrome::sync_platform_core;
 use crate::window::handle::native_window_number;
 use crate::window::state::{Cover, RestEvent, rest};
+#[cfg(not(target_os = "macos"))]
+use crate::window::surface::acquire;
 use crate::window::surface::{
-    Backoff, BackoffEffect, BackoffEvent, Missed, Presented, SurfaceRetries, Win, acquire,
-    reblend_core,
+    Backoff, BackoffEffect, BackoffEvent, Missed, Presented, SurfaceRetries, Win, reblend_core,
 };
 #[cfg(target_os = "macos")]
 use crate::window::surface::{
-    RedrawEvent, TIMER_FRAME, configure, frame_needs_drawable_copy_src,
-    sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
+    RedrawEvent, TIMER_FRAME, TIMEOUT_RETRY, TimeoutCause, acquire_with_cause, configure,
+    frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
 };
 #[cfg(target_os = "windows")]
 use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
@@ -117,9 +118,16 @@ impl Host {
     /// (`Backoff`), with its display link stopped so no tick redraws sooner. `stepped` when this
     /// frame already ran the runtime.
     pub(in crate::window) fn missed_frame(&mut self, missed: Missed, stepped: bool) {
+        self.missed_frame_with_log(missed, stepped, true);
+    }
+
+    #[cfg_attr(not(feature = "frame-profile"), allow(unused_variables))]
+    pub(super) fn missed_frame_with_log(&mut self, missed: Missed, stepped: bool, log_missed: bool) {
         if self.poll_device_for_terminal_loss() { return; }
         #[cfg(feature = "frame-profile")]
-        crate::frame::live_log::missed(match missed { Missed::Occluded => 0, Missed::Timeout => 1, Missed::Outdated => 2, Missed::Unconfigured => 3 });
+        if log_missed {
+            crate::frame::live_log::missed(match missed { Missed::Occluded => 0, Missed::Timeout => 1, Missed::Outdated => 2, Missed::Unconfigured => 3 });
+        }
         let Some(l) = self.win.as_mut() else { return };
         l.timer_frame.drawn();
         let now = crate::time::now();
@@ -157,6 +165,29 @@ impl Host {
         }
         self.meter.set_pacing(l.pacing_state(!occluded));
         if occluded { self.app.set_live_visible(false); }
+    }
+
+    /// Handles expected native Metal GPU-slot backpressure (`TimeoutCause::SlotBusy`) without
+    /// counting it as a generic missed-frame timeout or stepping `Backoff` into `StopPacing`:
+    /// leaves any active or coasting display link running, arms only a fallback `TIMEOUT_RETRY`
+    /// deadline (`BackoffEvent::At`) when unpaced, and records the generation-scoped slot-wake
+    /// retry so the frame draws as soon as the in-flight GPU slot retires.
+    #[cfg(target_os = "macos")]
+    pub(super) fn handle_macos_slot_pressure(&mut self, target: Option<Instant>, urgent: bool, stepped: bool) {
+        if self.poll_device_for_terminal_loss() { return; }
+        let Some(l) = self.win.as_mut() else { return };
+        l.timer_frame.drawn();
+        l.presented = None;
+        if !l.paced() {
+            let now = crate::time::now();
+            drop(l.backoff.step(BackoffEvent::At(now + TIMEOUT_RETRY)));
+        }
+        l.native.slot_wake.note_slot_busy(target, urgent);
+        if stepped {
+            self.clipboard.flush_core(self.app.rt_mut());
+            crate::haptics::flush_live(self.app.rt_mut(), false);
+        }
+        self.meter.set_pacing(l.pacing_state(true));
     }
 
     /// A frame for a window that's hidden, covered, asleep or minimised: while shown, what it
@@ -246,6 +277,8 @@ struct FrameState {
     transactional: bool,
     #[cfg(target_os = "macos")]
     used_copy_src: bool,
+    #[cfg(target_os = "macos")]
+    timeout_cause: Option<TimeoutCause>,
     only_loops: bool,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,

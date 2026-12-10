@@ -860,19 +860,19 @@ fn flash_wake_preserves_timer_quiet_and_loop_frame_untouched() {
     assert!(loops.only_loops());
 
     timer.asked_quiet(now);
-    note_wake_pacing(&WakeEvent::FrameSlot(0), &mut timer, &mut loops);
+    note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
     assert!(timer.take_quiet(), "FrameSlot defers quiet clearing to Slot::came_back");
     assert!(loops.only_loops());
 
     timer.asked_quiet(now);
     timer.drawn();
-    note_wake_pacing(&WakeEvent::FrameSlot(0), &mut timer, &mut loops);
+    note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
     assert!(timer.take_quiet(), "FrameSlot preserves QuietLatched until outcome resolves");
     assert!(loops.only_loops());
 
     timer.asked_quiet(now);
     timer.no_longer_quiet();
-    note_wake_pacing(&WakeEvent::FrameSlot(0), &mut timer, &mut loops);
+    note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
     assert!(!timer.take_quiet(), "FrameSlot must never promote Owed to quiet");
     assert!(loops.only_loops());
 
