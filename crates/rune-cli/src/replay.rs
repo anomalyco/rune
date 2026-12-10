@@ -6,6 +6,8 @@
 //! stream against `expectedRevisions` (`EXIT_NO_ACTUAL_REVISIONS = 5`) unless `--validate-only` is
 //! explicitly requested.
 
+use std::io::{self, BufWriter, Write};
+
 use serde_json::{Value, json};
 
 use crate::CliError;
@@ -155,6 +157,16 @@ fn parse_actual_revisions_file(raw: &[u8], label: &str) -> Result<Vec<Value>, Cl
     }
 }
 
+fn write_json_pretty_stdout(value: &Value) -> Result<(), CliError> {
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    serde_json::to_writer_pretty(&mut writer, value).map_err(|e| CliError::new(e.to_string()))?;
+    writer
+        .write_all(b"\n")
+        .and_then(|()| writer.flush())
+        .map_err(|e| CliError::new(e.to_string()))
+}
+
 /// Runs `rune replay`.
 pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
     let raw = read_file_bounded(&opts.plan, MAX_DECODE_BYTES)?;
@@ -183,13 +195,11 @@ pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
                 missing.join(", ")
             );
             if opts.json {
-                let text = serde_json::to_string_pretty(&json!({
+                write_json_pretty_stdout(&json!({
                     "status": "missing_external_effects",
                     "missing": missing,
                     "message": msg,
-                }))
-                .map_err(|e| CliError::new(e.to_string()))?;
-                println!("{text}");
+                }))?;
                 Err(CliError::with_code("", EXIT_MISSING_EFFECTS))
             } else {
                 Err(CliError::with_code(msg, EXIT_MISSING_EFFECTS))
@@ -198,13 +208,11 @@ pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
         PlanCheckOutcome::NoActualRevisions { steps } => {
             if opts.validate_only {
                 if opts.json {
-                    let text = serde_json::to_string_pretty(&json!({
+                    write_json_pretty_stdout(&json!({
                         "status": "plan_valid_not_executed",
                         "steps": steps,
                         "revisionsChecked": 0,
-                    }))
-                    .map_err(|e| CliError::new(e.to_string()))?;
-                    println!("{text}");
+                    }))?;
                 } else {
                     println!(
                         "VALID PLAN ({steps} steps; --validate-only: no semantic revisions were executed or compared)."
@@ -218,13 +226,11 @@ pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
                  or pass --validate-only to check effect declarations alone."
             );
             if opts.json {
-                let text = serde_json::to_string_pretty(&json!({
+                write_json_pretty_stdout(&json!({
                     "status": "no_actual_revisions",
                     "steps": steps,
                     "message": msg,
-                }))
-                .map_err(|e| CliError::new(e.to_string()))?;
-                println!("{text}");
+                }))?;
                 Err(CliError::with_code("", EXIT_NO_ACTUAL_REVISIONS))
             } else {
                 Err(CliError::with_code(msg, EXIT_NO_ACTUAL_REVISIONS))
@@ -232,12 +238,10 @@ pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
         }
         PlanCheckOutcome::Matched { revisions_checked } => {
             if opts.json {
-                let text = serde_json::to_string_pretty(&json!({
+                write_json_pretty_stdout(&json!({
                     "status": "matched",
                     "revisionsChecked": revisions_checked,
-                }))
-                .map_err(|e| CliError::new(e.to_string()))?;
-                println!("{text}");
+                }))?;
             } else {
                 println!(
                     "MATCHED: all {revisions_checked} semantic revision(s) matched the declared fixture baseline."
@@ -247,13 +251,11 @@ pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
         }
         PlanCheckOutcome::Diverged { step_index, diff } => {
             if opts.json {
-                let text = serde_json::to_string_pretty(&json!({
+                write_json_pretty_stdout(&json!({
                     "status": "diverged",
                     "stepIndex": step_index,
                     "divergence": diff.to_json(),
-                }))
-                .map_err(|e| CliError::new(e.to_string()))?;
-                println!("{text}");
+                }))?;
                 Err(CliError::with_code("", EXIT_DIVERGED))
             } else {
                 Err(CliError::with_code(
