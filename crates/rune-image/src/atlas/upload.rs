@@ -97,6 +97,7 @@ impl Default for ImageAtlas {
             deferred_this_frame: Vec::new(),
             deferred_prev_frame: Vec::new(),
             backing: Backing::default(),
+            layout_gen: 0,
             gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
             #[cfg(debug_assertions)]
             copies: 0,
@@ -370,15 +371,22 @@ impl ImageAtlas {
                 continue;
             }
             let width = u64::from(page.width);
-            let used_area = u64::from(page.shelves.used_rows()).saturating_mul(width);
+            let half_h = page.height / 2;
+            let used_rows = page.shelves.used_rows();
+            let used_area = u64::from(used_rows).saturating_mul(width);
+            let live_rows = page.shelves.live_rows();
             if used_area > 0 && live_area[i].saturating_mul(4) < used_area {
-                let half_h = page.height / 2;
                 let est_rows = (live_area[i].saturating_mul(2) / width)
                     .min(u64::from(half_h)) as u32;
                 let target_packed_rows = est_rows
                     .next_power_of_two()
                     .clamp(super::IMAGE_PAGE_START_ROWS, half_h);
                 cutoffs[i] = target_packed_rows;
+                any_flagged = true;
+            } else if used_rows > half_h && live_rows > 0 && live_rows <= half_h {
+                cutoffs[i] = live_rows
+                    .next_power_of_two()
+                    .clamp(super::IMAGE_PAGE_START_ROWS, half_h);
                 any_flagged = true;
             }
         }

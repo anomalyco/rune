@@ -346,7 +346,13 @@ impl RuntimeCore {
         self.commit.rest();
         self.touch_visible_glyph_cache();
         self.text.rest();
-        self.images.rest();
+        let moved = self.images.rest_with_moves();
+        if !moved.is_empty() {
+            self.remap_compacted_image_uvs(&moved);
+            self.paint.keep.cycles.bump_paint();
+            self.paint.keep.invalidate();
+            self.paint.fast.invalidate_idle();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(rewind) = self.motion.rewind() {
             rewind.rest();
@@ -358,6 +364,42 @@ impl RuntimeCore {
             run_thread_rest_hooks();
         } else {
             run_thread_trim_hooks();
+        }
+    }
+
+    /// Updates already-built `KIND_IMAGE` instance UVs in place when [`ImageAtlas::rest_with_moves`]
+    /// compacts shelf pages to a smaller height, so a wake/expose redraw before the next `build()`
+    /// samples the relocated atlas texels cleanly.
+    fn remap_compacted_image_uvs(&mut self, moved: &[crate::pixels::RelocatedSlot]) {
+        for inst in &mut self.instances {
+            if inst.params[1] != KIND_IMAGE {
+                continue;
+            }
+            let page_f = inst.params[0];
+            if !page_f.is_finite() || page_f < 0.0 || page_f.fract() != 0.0 {
+                continue;
+            }
+            let page = page_f as usize;
+            let [u0, v0, uw, vh] = inst.uv;
+            if !u0.is_finite() || !v0.is_finite() || uw <= 0.0 || vh <= 0.0 {
+                continue;
+            }
+            for mv in moved {
+                if mv.page != page {
+                    continue;
+                }
+                let [ox, oy, ow, oh] = mv.old;
+                let [nx, ny, _, _] = mv.new;
+                if u0 >= ox as f32
+                    && u0 < (ox + ow) as f32
+                    && v0 >= oy as f32
+                    && v0 < (oy + oh) as f32
+                {
+                    inst.uv[0] += nx as f32 - ox as f32;
+                    inst.uv[1] += ny as f32 - oy as f32;
+                    break;
+                }
+            }
         }
     }
 

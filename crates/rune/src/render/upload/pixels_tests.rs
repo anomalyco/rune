@@ -262,3 +262,115 @@ fn image_shelf_growth_copies_existing_rows_on_non_apple_and_omits_copy_src_on_ap
     assert_near(&out1, target_w, 80, 16, [30, 210, 60, 255], "preserved green slot after grow");
     assert_near(&out1, target_w, 160, 32, [40, 90, 230, 255], "new blue slot after grow");
 }
+
+/// Crossfading two 640x360 images puts the second on shelf 1 and doubles shelf page 0 to
+/// 1024x1024; once the fade ends and the window rests (`Runtime::rest` + `Renderer::give_back`),
+/// the atlas compacts the surviving image to shelf 0, shrinks page 0 back to 1024x512, drops the
+/// oversized 1024x1024 GPU texture, and renders valid pixels both on an immediate wake redraw
+/// (without `rt.frame`) and on subsequent frames.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() {
+    use crate::el::{El, el};
+    use crate::pixels::Pixels;
+    use crate::runtime::{Cx, Env, Runtime};
+
+    struct State {
+        img_a: Pixels,
+        img_b: Pixels,
+        show_a: bool,
+        show_b: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el().size(128.0, 64.0);
+        if s.show_a {
+            root = root.child(el().size(64.0, 64.0).pixels(&s.img_a));
+        }
+        if s.show_b {
+            root = root.child(el().size(64.0, 64.0).pixels(&s.img_b));
+        }
+        root
+    }
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 128, 64);
+    let img_a = Pixels::from_rgba(640, 360, filled(640, 360, [220, 30, 40, 255]));
+    let img_b = Pixels::from_rgba(640, 360, filled(640, 360, [30, 210, 60, 255]));
+    let mut rt = Runtime::new(
+        State { img_a, img_b, show_a: true, show_b: false },
+        view,
+        (128.0, 64.0),
+        Env::new(true, 1.0),
+    );
+
+    let draw_read = |rt: &mut Runtime<State>, renderer: &mut Renderer| -> Vec<u8> {
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (128, 64));
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        target.read(&gpu.device)
+    };
+
+    // Frame 1: A alone sits on shelf 0 of a 1024x512 (2 MiB) page.
+    let bytes_512 = 1024u64 * 512 * 4;
+    let bytes_1024 = 1024u64 * 1024 * 4;
+    rt.frame(0.0);
+    let out1 = draw_read(&mut rt, &mut renderer);
+    assert_eq!(rt.images.pages[0].height, 512);
+    assert_eq!(renderer.image_texture_bytes(), bytes_512);
+    assert_near(&out1, 128, 32, 32, [220, 30, 40, 255], "initial red A");
+
+    // Frame 2 (crossfade): A and B both draw; B lands on shelf 1 (y = 360), growing to 1024x1024.
+    rt.state.show_b = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    let out2 = draw_read(&mut rt, &mut renderer);
+    assert_eq!(rt.images.pages[0].height, 1024);
+    assert_eq!(renderer.image_texture_bytes(), bytes_1024);
+    assert_near(&out2, 128, 32, 32, [220, 30, 40, 255], "crossfade red A");
+    assert_near(&out2, 128, 96, 32, [30, 210, 60, 255], "crossfade green B");
+
+    // Frame 3 (crossfade done): only B shows, still sitting on shelf 1 (y = 360).
+    rt.state.show_a = false;
+    rt.invalidate();
+    rt.frame(0.0);
+    let out3 = draw_read(&mut rt, &mut renderer);
+    assert_near(&out3, 128, 32, 32, [30, 210, 60, 255], "settled green B before rest");
+    let uv_before = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_IMAGE)
+        .expect("image instance before rest")
+        .uv;
+    assert_eq!(uv_before[1], 360.0, "B sits on shelf 1 before rest");
+
+    // Visible idle rest compacts B -> y = 0, shrinks page 0 to 512 rows, remaps instance UVs,
+    // and prunes the oversized 1024x1024 GPU texture.
+    rt.rest();
+    assert_eq!(rt.images.pages[0].height, 512, "page 0 must shrink back to 512 rows at rest");
+    let uv_after = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_IMAGE)
+        .expect("image instance after rest")
+        .uv;
+    assert_eq!(uv_after[1], 0.0, "rest must remap existing image instance UVs to compacted shelf 0");
+    renderer.give_back(false, &mut rt.text.atlas.resident_caches, &rt.images);
+    assert_eq!(renderer.image_texture_count(), 0, "oversized 1024x1024 GPU texture pruned at rest");
+
+    // Wake without rt.frame(): recreates a 1024x512 GPU texture and draws exact green pixels.
+    let out_wake = draw_read(&mut rt, &mut renderer);
+    assert_eq!(renderer.image_texture_count(), 1);
+    assert_eq!(renderer.image_texture_bytes(), bytes_512, "wake must allocate 1024x512, not 1024x1024");
+    assert_near(&out_wake, 128, 32, 32, [30, 210, 60, 255], "wake without rt.frame draws exact green B");
+
+    // Subsequent ordinary frame keeps the 1024x512 texture, valid UVs, and exact green pixels.
+    rt.frame(0.0);
+    let out_next = draw_read(&mut rt, &mut renderer);
+    assert_eq!(rt.images.pages[0].height, 512);
+    assert_eq!(renderer.image_texture_bytes(), bytes_512);
+    assert_near(&out_next, 128, 32, 32, [30, 210, 60, 255], "next frame after rest draws exact green B");
+}
