@@ -20,14 +20,9 @@ use super::*;
 static EPOCH: AtomicU32 = AtomicU32::new(1);
 
 /// A new commit epoch for a node built from its element.
-pub(in crate::runtime) fn next_epoch() -> u32 {
-    EPOCH.fetch_add(1, Ordering::Relaxed)
-}
-
+pub(in crate::runtime) fn next_epoch() -> u32 { EPOCH.fetch_add(1, Ordering::Relaxed) }
 #[inline]
-pub(super) fn current_epoch() -> u32 {
-    EPOCH.load(Ordering::Relaxed)
-}
+pub(super) fn current_epoch() -> u32 { EPOCH.load(Ordering::Relaxed) }
 
 const NONE: u32 = u32::MAX;
 
@@ -149,6 +144,10 @@ pub(in crate::runtime) struct PaintKeep {
     /// Frames stepped, and the one the last paint ran in: a second paint in a frame paints all.
     pub(in crate::runtime) frame: u64,
     painted: u64,
+    /// `(atlas.clock, atlas.resets, text_epoch)` at `keep_begin` to catch mid-frame evictions.
+    atlas_stamp: (u64, u64, u64),
+    /// `atlas.missed()` at `keep_open` so a capacity-missed (`Unplaced`) glyph never keeps.
+    node_missed: u64,
     /// This paint's nodes: last paint's index of each, one past each subtree, whether each
     /// subtree is as it was.
     pub(in crate::runtime::paint) old: Vec<u32>,
@@ -391,13 +390,11 @@ impl RuntimeCore {
             eprintln!("rune: paint keep off: text flights {}, flying {}, rank {}", self.motion.flights().len(), self.motion.flying.len(), self.paint.paint_rank.is_some());
         }
         let is_snap = self.paint.is_snapshot();
+        let atlas_stamp = self.keep_atlas_stamp();
         let k = &mut self.paint.keep;
-        k.recording = !flying && !is_snap;
-        k.has_lifted = has_lifted;
-        k.in_lifted = false;
+        (k.recording, k.has_lifted, k.in_lifted, k.atlas_stamp) = (!flying && !is_snap, has_lifted, false, atlas_stamp);
         k.on = key.is_some() && key == k.key && !second && !std::mem::take(&mut k.off_once) && !k.prev.is_empty();
-        k.key = key;
-        k.vp = vp;
+        (k.key, k.vp) = (key, vp);
         let n = self.tree.nodes.len();
         #[cfg(debug_assertions)] {
             k.verify.clear(); k.verify_shift.clear(); k.verify_span = (0, 0);
@@ -408,8 +405,7 @@ impl RuntimeCore {
             k.prev_link_nodes = cur_links;
             return;
         }
-        k.ranged.clear();
-        k.ranged.resize(n, false);
+        k.ranged.clear(); k.ranged.resize(n, false);
         for r in sel.iter().chain(marks) {
             if let Some(at) = k.ranged.get_mut(r.0) { *at = true; }
         }
@@ -424,21 +420,16 @@ impl RuntimeCore {
             k.prev_link_nodes = cur_links;
             return;
         }
-        k.moved_at.clear();
-        k.moved_at.resize(n, false);
+        k.moved_at.clear(); k.moved_at.resize(n, false);
         for id in &k.moved {
             if let Some(&i) = self.tree.node_index.get(id) && i < n { k.moved_at[i] = true; }
         }
         scan::mark_focus_dirty(&self.tree, k, self.kbd.focus.path(), cur_focus_flags, cur_default_ring);
         scan::mark_links_dirty(&self.tree, k, cur_links);
         // One past each subtree, and whether each node is as it was.
-        k.end.clear();
-        k.end.resize(n, n as u32);
-        k.clean.clear();
-        k.clean.resize(n, false);
-        k.open.clear();
-        k.own_at.clear();
-        k.keep_at.clear();
+        k.end.clear(); k.end.resize(n, n as u32);
+        k.clean.clear(); k.clean.resize(n, false);
+        k.open.clear(); k.own_at.clear(); k.keep_at.clear();
         let scan_ctx = scan::ScanCtx::new(self);
         for i in 0..n {
             let parent = self.tree.nodes[i].parent();
@@ -495,9 +486,9 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn is_lifted_root(&self, i: usize) -> bool {
-        self.tree.nodes[i].vis_flags.raise() || self.paint.is_lifted_anchor(i)
-    }
+    fn keep_atlas_stamp(&self) -> (u64, u64, u64) { (self.text.atlas.clock(), self.text.atlas.resets(), self.text.text_epoch()) }
+    #[inline]
+    fn is_lifted_root(&self, i: usize) -> bool { self.tree.nodes[i].vis_flags.raise() || self.paint.is_lifted_anchor(i) }
 
     /// Opens node `i`'s record, before it paints anything.
     pub(in crate::runtime) fn keep_open(&mut self, i: usize, glyphs: usize) {
@@ -514,6 +505,7 @@ impl RuntimeCore {
             k.recs[i].set_fits(k.fits[i]);
             return;
         }
+        self.paint.keep.node_missed = self.text.atlas.missed();
         let (own, keep) = scan::own_and_keep(self, i);
         let (keep, capture_slot) = self.retained_keep_open_state(i, keep);
         let starts = OpenRanges {
@@ -558,7 +550,9 @@ impl RuntimeCore {
         let sr = &mut self.paint.keep.shift[i];
         sr.inh_base = inh_base;
         sr.origin = [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]];
-        let k = &self.paint.keep;
+        let atlas_stamp = self.keep_atlas_stamp();
+        let k = &mut self.paint.keep;
+        if k.on && k.atlas_stamp != atlas_stamp { k.on = false; }
         if !k.on || !k.clean[i] { return None; }
         let o = k.old[i] as usize;
         let r = k.prev[o];
@@ -666,6 +660,7 @@ impl RuntimeCore {
         if let Some(info) = shift_node {
             shift::note_painted(self, i, info);
         }
+        let missed = self.text.atlas.missed();
         let k = &mut self.paint.keep;
         let start = k.recs[i].inst[0] as usize;
         debug_assert_eq!(k.open.last().copied(), Some(i));
@@ -679,7 +674,7 @@ impl RuntimeCore {
             k.recs[i].set_own_hit(true);
         }
         let from = open_start.pages as usize;
-        let (mut ok, mut img_insts) = (painted_ok, 0usize);
+        let (mut ok, mut img_insts) = (painted_ok && missed == k.node_missed, 0usize);
         for q in &self.instances[start..] {
             let kind = q.params[1];
             if kind == KIND_IMAGE {
@@ -843,3 +838,6 @@ mod raise_tests;
 #[cfg(test)]
 #[path = "keep_trim_tests.rs"]
 mod trim_tests;
+#[cfg(test)]
+#[path = "keep_atlas_tests.rs"]
+mod atlas_tests;

@@ -141,6 +141,7 @@ pub(in crate::runtime) struct ActiveCache {
     pub(in crate::runtime) paint_hash: u64,
     pub(in crate::runtime) pass: RasterPass,
     pub(in crate::runtime) has_screen_units: bool,
+    pub(in crate::runtime) atlas_missed: u64,
 }
 
 impl NodeCache {
