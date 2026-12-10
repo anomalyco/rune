@@ -194,3 +194,42 @@ fn certified_syntax_spans_handles_weighted_heading_theme_and_reuses_streaming_fr
     assert_eq!(mid_stats.converted, 0, "mid-line streaming token with unchanged settled prefix must convert 0 spans");
     assert_eq!(second_stream, first_stream);
 }
+
+#[cfg(feature = "syntax")]
+#[test]
+fn unweighted_theme_uses_compact_color_spans_and_weighted_falls_back_to_certified_spans() {
+    use std::rc::Rc;
+
+    use crate::markdown::parser::parse_doc;
+    use crate::markdown::render::test_renderer;
+    use crate::syntax::{Syntax, SyntaxTheme};
+
+    let unweighted = SyntaxTheme::neutral(true);
+    assert!(!unweighted.has_weights());
+    let weighted = unweighted.with_weight(Syntax::Heading, 700.0);
+    assert!(weighted.has_weights());
+
+    let rust_doc = "```rust\nfn add(a: i32, b: i32) -> i32 { a + b }\n```\n";
+    let (blocks, sources, tasks, _, _, _) = parse_doc(rust_doc, true);
+    let crate::markdown::Block::Code(ref rust_code) = blocks[0] else {
+        panic!("expected code block");
+    };
+
+    // Unweighted theme emits compact 24 B ColorSpans matching certified Span ranges and colours.
+    let style_plain = MarkdownStyle::neutral(true).syntax_theme(unweighted);
+    let md_plain = Markdown::new(rust_doc);
+    let r_plain = test_renderer(&md_plain, &style_plain, Rc::new(sources.clone()), Rc::new(tasks.clone()));
+    let cspans = r_plain.color_syntax_spans(rust_code, Some(&sources[0])).expect("unweighted theme uses ColorSpan");
+    let full = r_plain.certified_syntax_spans(rust_code, Some(&sources[0]));
+    assert!(!cspans.is_empty());
+    assert_eq!(cspans.len(), full.len());
+    for (c, s) in cspans.iter().zip(full.iter()) {
+        assert_eq!(c.to_span(), *s);
+    }
+
+    // Weighted theme returns `None` for `color_syntax_spans`, falling back to `CertifiedSpans`.
+    let style_weighted = MarkdownStyle::neutral(true).syntax_theme(weighted);
+    let md_weighted = Markdown::new(rust_doc);
+    let r_weighted = test_renderer(&md_weighted, &style_weighted, Rc::new(sources.clone()), Rc::new(tasks));
+    assert!(r_weighted.color_syntax_spans(rust_code, Some(&sources[0])).is_none());
+}

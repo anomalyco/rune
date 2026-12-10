@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::ops::{Deref, Range};
 
-use super::Span;
+use super::{ColorSpan, Span};
 
 /// Per-thread counters separating highlight-to-span conversion, producer classification,
 /// layout-span scanning, and layout-span cloning from glyph shaping.
@@ -137,7 +137,7 @@ impl SpanProof {
     pub const UNCERTIFIED: Self = Self(0);
 
     /// Proof for an empty `&[]` slice (vacuously paint-only and sorted/disjoint).
-    pub(crate) const EMPTY: Self = Self(Self::PAINT_ONLY | Self::SORTED_DISJOINT);
+    pub const EMPTY: Self = Self(Self::PAINT_ONLY | Self::SORTED_DISJOINT);
 
     #[inline]
     pub(crate) const fn from_resolved(paint_only: bool, sorted_disjoint: bool) -> Self {
@@ -172,6 +172,23 @@ impl SpanProof {
     /// Inspects every [`Span`] in `spans` in one linear pass and returns its proven [`SpanProof`].
     pub fn verify(spans: &[Span]) -> Self {
         verify_with_end(spans).0
+    }
+
+    /// Inspects [`ColorSpan`] ranges in one linear pass and returns their proven [`SpanProof`].
+    ///
+    /// Every [`ColorSpan`] is paint-only by construction, so `is_paint_only()` is always `true`;
+    /// `is_sorted_disjoint()` holds iff every span has `start < end` and `prev.end <= next.start`.
+    pub fn verify_color_spans(spans: &[ColorSpan]) -> Self {
+        let mut sorted_disjoint = true;
+        let mut last_end = 0u32;
+        for s in spans {
+            if s.start >= s.end || s.start < last_end {
+                sorted_disjoint = false;
+                break;
+            }
+            last_end = s.end;
+        }
+        Self::from_resolved(true, sorted_disjoint)
     }
 
     #[inline]

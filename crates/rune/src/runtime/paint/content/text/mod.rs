@@ -229,7 +229,11 @@ impl RuntimeCore {
         let has_hl_fg = spec.cold.highlights.iter().any(|h| h.fg.is_some());
         let tabular = n.cold.get().and_then(|c| c.tabular_layout.as_deref());
         let secret = spec.redacted || n.input.as_ref().is_some_and(|inp| inp.edit.is_secure());
-        let em = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max);
+        let em = if spec.spans.proof().is_paint_only() {
+            spec.style.size.max(spec.style.line_px())
+        } else {
+            spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max)
+        };
         let settled_reveal_fade = reveal.filter(|_| {
             matches!(laid, crate::text::TextLayout::Paragraphs(_))
                 && n.input.is_none()
@@ -250,6 +254,9 @@ impl RuntimeCore {
                 && has_plain_paragraph_bytes(spec)
         });
         let packed_fade = crate::render::pack_fade(fade, clip, clip);
+        let color_spans = spec.spans.as_color_spans();
+        let color_spans_disjoint = spec.spans.proof().is_sorted_disjoint();
+        let mut piece_color_scratch: Vec<crate::text::ColorSpan> = Vec::new();
         for piece in flow.pieces_in(leaf.rows.start, leaf.rows.end) {
             let layout = piece.layout;
             let origin = [rest_origin[0] + piece.x * tk, rest_origin[1] + piece.y * tk];
@@ -304,18 +311,30 @@ impl RuntimeCore {
                 (band_key, [tk, raster, s].map(f32::to_bits)).hash(&mut h);
                 (premul(color, o, srgb).map(f32::to_bits), color.r.to_bits(), color.g.to_bits(), color.b.to_bits(), srgb, emit_key).hash(&mut h);
                 tabular.map_or(0u64, crate::text::TabularGlyphs::value_id).hash(&mut h);
-                piece.hash_span_colors(
-                    &spec.spans,
-                    &mut h,
-                    |start, end| match n.elided {
-                        Some(e) => {
-                            let (a, b) = e.mark(start as usize, end as usize, false);
-                            (a as u32, b as u32)
-                        }
-                        None => (start, end),
-                    },
-                    |c| premul(c, o, srgb).map(f32::to_bits),
-                );
+                let map_elide = |start: u32, end: u32| match n.elided {
+                    Some(e) => {
+                        let (a, b) = e.mark(start as usize, end as usize, false);
+                        (a as u32, b as u32)
+                    }
+                    None => (start, end),
+                };
+                if let Some(cspans) = color_spans {
+                    hash_piece_color_spans(
+                        &piece,
+                        cspans,
+                        color_spans_disjoint,
+                        &mut h,
+                        map_elide,
+                        |c| premul(c, o, srgb).map(f32::to_bits),
+                    );
+                } else {
+                    piece.hash_span_colors(
+                        &spec.spans,
+                        &mut h,
+                        map_elide,
+                        |c| premul(c, o, srgb).map(f32::to_bits),
+                    );
+                }
                 let key = h.finish();
                 let text_sys = &mut self.text;
                 let instances = &mut self.instances;
@@ -343,15 +362,35 @@ impl RuntimeCore {
                     }
                 }
             }
-            let use_scratch = !piece.is_whole() && !spec.spans.is_empty();
+            let use_scratch = color_spans.is_none() && !piece.is_whole() && !spec.spans.is_empty();
             if use_scratch {
                 piece.spans_into(&spec.spans, &mut self.paint.piece_spans_scratch);
             }
-            let drawn_spans = n.elided.map(|e| {
-                let src = if use_scratch { self.paint.piece_spans_scratch.as_slice() } else { spec.spans.as_slice() };
-                e.spans(src)
-            });
-            {
+            let drawn_spans = if color_spans.is_none() {
+                n.elided.map(|e| {
+                    let src = if use_scratch { self.paint.piece_spans_scratch.as_slice() } else { spec.spans.as_slice() };
+                    e.spans(src)
+                })
+            } else {
+                None
+            };
+            if let Some(cspans) = color_spans {
+                let drawn = slice_piece_color_spans(
+                    &piece,
+                    cspans,
+                    color_spans_disjoint,
+                    n.elided.is_some(),
+                    |start, end| match n.elided {
+                        Some(e) => {
+                            let (a, b) = e.mark(start as usize, end as usize, false);
+                            (a as u32, b as u32)
+                        }
+                        None => (start, end),
+                    },
+                    &mut piece_color_scratch,
+                );
+                self.text.set_glyph_color_inks(color, drawn);
+            } else {
                 let spans = drawn_spans.as_deref().unwrap_or_else(|| {
                     if use_scratch { self.paint.piece_spans_scratch.as_slice() } else { spec.spans.as_slice() }
                 });
@@ -443,9 +482,24 @@ impl RuntimeCore {
             let mut cull = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
             let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
             let inst_start = quads.map_or(0, |q| q.3);
+            let drawn_colors = color_spans.map(|cspans| {
+                if piece.is_whole() && n.elided.is_none() {
+                    cspans
+                } else {
+                    piece_color_scratch.as_slice()
+                }
+            });
             let spans = drawn_spans.as_deref().unwrap_or_else(|| {
                 if use_scratch { self.paint.piece_spans_scratch.as_slice() } else { spec.spans.as_slice() }
             });
+            let span_color = |ink: u32| -> Option<Color> {
+                let idx = (ink as usize).checked_sub(1)?;
+                if let Some(cs) = drawn_colors {
+                    cs.get(idx).map(|sp| sp.color)
+                } else {
+                    spans.get(idx).and_then(|sp| sp.color)
+                }
+            };
             for q in if lands { &[][..] } else { &self.paint.glyph_scratch[..] } {
                 let [x0, y0] = if zoom == 1.0 && origin == r_origin { [q.rect[0], q.rect[1]] } else {
                     std::array::from_fn(|k| origin[k] + (q.rect[k] - r_origin[k]) * zoom)
@@ -455,7 +509,7 @@ impl RuntimeCore {
                 self.paint.keep.cycles.glyph([x0, y0, x1, y1], !out);
                 if cacheable {
                     let mut f = base;
-                    if q.ink > 0 && let Some(c) = spans.get(q.ink as usize - 1).and_then(|sp| sp.color) {
+                    if let Some(c) = span_color(q.ink) {
                         f = premul(c, o, srgb);
                     }
                     let mut g = blend::glyph(q, f, clip, fade);
@@ -484,7 +538,7 @@ impl RuntimeCore {
                 }
                 if out { continue; }
                 let mut override_color: Option<[f32; 4]> = None;
-                if q.ink > 0 && let Some(c) = spans.get(q.ink as usize - 1).and_then(|sp| sp.color) {
+                if let Some(c) = span_color(q.ink) {
                     override_color = Some(premul(c, o, srgb));
                 }
                 let reveal_a = if bytes {
@@ -633,6 +687,92 @@ fn is_settled_reveal_piece(
         && u32::try_from(piece.end)
             .ok()
             .is_some_and(|end| fade.first_fading_byte().is_some_and(|first| end <= first))
+}
+
+#[inline]
+fn color_span_window(
+    spans: &[crate::text::ColorSpan],
+    a: usize,
+    b: usize,
+    disjoint: bool,
+) -> &[crate::text::ColorSpan] {
+    if !disjoint {
+        return spans;
+    }
+    let first = spans.partition_point(|s| (s.end as usize) <= a);
+    let rest = &spans[first..];
+    let count = rest.partition_point(|s| (s.start as usize) < b);
+    &rest[..count]
+}
+
+fn hash_piece_color_spans<H: std::hash::Hasher, C: std::hash::Hash>(
+    piece: &crate::text::Piece<'_>,
+    spans: &[crate::text::ColorSpan],
+    disjoint: bool,
+    h: &mut H,
+    mut map_range: impl FnMut(u32, u32) -> (u32, u32),
+    mut map_color: impl FnMut(Color) -> C,
+) {
+    use std::hash::Hash;
+    if piece.is_whole() || spans.is_empty() {
+        spans.len().hash(h);
+        for sp in spans {
+            let (start, end) = map_range(sp.start, sp.end);
+            (start, end, Some(map_color(sp.color))).hash(h);
+        }
+        return;
+    }
+    let (a, b) = (piece.start, piece.end);
+    let window = color_span_window(spans, a, b, disjoint);
+    let count = window.iter().filter(|s| (s.start as usize) < b && a < s.end as usize).count();
+    count.hash(h);
+    if count == 0 {
+        return;
+    }
+    for s in window {
+        if (s.start as usize) < b && a < s.end as usize {
+            let start = piece.shaped((s.start as usize).max(a)) as u32;
+            let end = piece.shaped((s.end as usize).min(b)) as u32;
+            let (start, end) = map_range(start, end);
+            (start, end, Some(map_color(s.color))).hash(h);
+        }
+    }
+}
+
+fn slice_piece_color_spans<'a>(
+    piece: &crate::text::Piece<'_>,
+    spans: &'a [crate::text::ColorSpan],
+    disjoint: bool,
+    is_elided: bool,
+    mut map_range: impl FnMut(u32, u32) -> (u32, u32),
+    scratch: &'a mut Vec<crate::text::ColorSpan>,
+) -> &'a [crate::text::ColorSpan] {
+    if spans.is_empty() {
+        scratch.clear();
+        return &[];
+    }
+    if piece.is_whole() && !is_elided {
+        return spans;
+    }
+    scratch.clear();
+    if piece.is_whole() {
+        scratch.extend(spans.iter().map(|sp| {
+            let (start, end) = map_range(sp.start, sp.end);
+            crate::text::ColorSpan::new(start, end, sp.color)
+        }));
+        return scratch.as_slice();
+    }
+    let (a, b) = (piece.start, piece.end);
+    let window = color_span_window(spans, a, b, disjoint);
+    for &s in window {
+        if (s.start as usize) < b && a < s.end as usize {
+            let start = piece.shaped((s.start as usize).max(a)) as u32;
+            let end = piece.shaped((s.end as usize).min(b)) as u32;
+            let (start, end) = map_range(start, end);
+            scratch.push(crate::text::ColorSpan::new(start, end, s.color));
+        }
+    }
+    scratch.as_slice()
 }
 
 #[cfg(test)]

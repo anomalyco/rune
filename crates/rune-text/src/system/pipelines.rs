@@ -39,6 +39,32 @@ impl TextSystem {
         glyph_emit::set_ink_spans(&mut self.ink_spans, spans);
     }
 
+    /// Like [`Self::set_glyph_inks`], taking compact 24-byte [`ColorSpan`]s directly without
+    /// materializing 92-byte [`Span`]s.
+    pub fn set_glyph_color_inks(&mut self, element: Color, spans: &[ColorSpan]) {
+        self.apple.set_color_inks(element, spans);
+        self.windows.set_color_inks(element, spans);
+        self.ink_spans.clear();
+        let mut disjoint = true;
+        let mut last_end = 0u32;
+        for (i, s) in spans.iter().enumerate() {
+            if s.start < s.end {
+                let Some(ink) = i.checked_add(1).and_then(|n| u32::try_from(n).ok()) else {
+                    break;
+                };
+                if s.start < last_end {
+                    disjoint = false;
+                }
+                last_end = last_end.max(s.end);
+                self.ink_spans.push((s.start, s.end, ink));
+            }
+        }
+        if !disjoint && self.ink_spans.len() > 1 {
+            let input = std::mem::take(&mut self.ink_spans);
+            crate::layout::span_map::flatten_into(&input, &mut self.ink_spans);
+        }
+    }
+
     /// Whether glyphs rasterise with DirectWrite: `FontSmoothing::DirectWrite` where it exists.
     #[doc(hidden)]
     pub fn direct_write(&mut self) -> bool {

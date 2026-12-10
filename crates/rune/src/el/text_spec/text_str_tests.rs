@@ -304,3 +304,203 @@ fn rich_shared_shares_rc_spans_zero_copy_and_renders_identically_to_rich() {
     assert_eq!(r_shared.rect, r_rich.rect);
     assert_eq!(r_shared.text, r_rich.text);
 }
+
+#[test]
+fn shared_spans_preserves_span_proof_and_resets_on_mutation() {
+    use crate::text::{CertifiedSpans, ColorSpan, SpanProof, reset_span_proof_stats};
+
+    assert_eq!(std::mem::size_of::<ColorSpan>(), 24);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<SharedSpans>(), 24);
+        assert_eq!(std::mem::size_of::<TextSpec>(), 112);
+        assert_eq!(std::mem::size_of::<El>(), 160);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(std::mem::size_of::<SharedSpans>(), 12);
+    }
+
+    let c1 = crate::color::hex("#c792ea").unwrap();
+    let c2 = crate::color::hex("#82aaff").unwrap();
+    let cert: CertifiedSpans = [Span::new(0, 2).color(c1), Span::new(3, 7).color(c2)]
+        .into_iter()
+        .collect();
+    assert!(cert.is_paint_only_and_disjoint());
+
+    // `from_certified` and `from_certified_shared` retain `SpanProof` across clones.
+    let owned = SharedSpans::from_certified(cert.clone());
+    assert!(owned.proof().is_paint_only_and_disjoint());
+    assert_eq!(owned.clone().proof(), owned.proof());
+
+    let shared = SharedSpans::from_certified_shared(cert.clone());
+    assert!(shared.is_shared());
+    assert!(shared.proof().is_paint_only_and_disjoint());
+    let shared_clone = shared.clone();
+    assert!(Rc::ptr_eq(shared.as_shared().unwrap(), shared_clone.as_shared().unwrap()));
+    assert!(shared_clone.proof().is_paint_only_and_disjoint());
+
+    // Any mutating method (`as_mut_slice`, `DerefMut`, `push`, `extend`) clears `SpanProof`.
+    let mut mut_owned = owned.clone();
+    let _ = mut_owned.as_mut_slice();
+    assert_eq!(mut_owned.proof(), SpanProof::UNCERTIFIED);
+
+    let mut mut_unique_shared = SharedSpans::from_certified_shared(cert.clone());
+    mut_unique_shared[0].start = 1;
+    assert_eq!(mut_unique_shared.proof(), SpanProof::UNCERTIFIED);
+
+    let mut mut_cow = shared_clone;
+    mut_cow[0].start = 1;
+    assert_eq!(mut_cow.proof(), SpanProof::UNCERTIFIED);
+    assert!(shared.proof().is_paint_only_and_disjoint(), "CoW detach must keep original proof");
+
+    let mut pushed = owned.clone();
+    pushed.push(Span::new(8, 10).color(c1));
+    assert_eq!(pushed.proof(), SpanProof::UNCERTIFIED);
+
+    let mut extended = owned.clone();
+    extended.extend([Span::new(8, 10).color(c1)]);
+    assert_eq!(extended.proof(), SpanProof::UNCERTIFIED);
+
+    // `clear` restores `SpanProof::EMPTY`.
+    extended.clear();
+    assert_eq!(extended.proof(), SpanProof::EMPTY);
+
+    // `El::rich_certified` preserves `SpanProof` and skips layout/shape span scans.
+    let el_cert = El::rich_certified("fn main() {}", cert);
+    let spec = el_cert.text.as_deref().unwrap();
+    assert!(spec.spans.proof().is_paint_only_and_disjoint());
+    assert!(spec.as_text_input(1.0, false).spans.is_empty());
+
+    reset_span_proof_stats();
+    let key_cert = spec.fresh_shape_key_for(spec.content_str(), 1.0);
+    let stats = reset_span_proof_stats();
+    assert_eq!(stats.scanned, 0, "certified paint-only spans must scan 0 spans during shape_key");
+    let plain = text("fn main() {}").wrap();
+    let key_plain = plain.text.as_deref().unwrap().fresh_shape_key_for("fn main() {}", 1.0);
+    assert_eq!(key_cert, key_plain);
+}
+
+#[test]
+fn color_span_matches_full_span_rendered_colors_and_invalidates_paint() {
+    use crate::text::{ColorSpan, SpanProof, reset_span_proof_stats};
+
+    let kw = crate::color::hex("#c792ea").unwrap();
+    let ident = crate::color::hex("#82aaff").unwrap();
+    let num = crate::color::hex("#f78c6c").unwrap();
+    let updated_kw = crate::color::hex("#4fd6be").unwrap();
+
+    let content: Rc<str> = Rc::from("fn add(x: i32) -> i32 {\n    x + 42\n}");
+    let color_spans_v1: Rc<[ColorSpan]> = Rc::from([
+        ColorSpan::new(0, 2, kw),
+        ColorSpan::new(3, 6, ident),
+        ColorSpan::new(32, 34, num),
+    ]);
+    let color_spans_v2: Rc<[ColorSpan]> = Rc::from([
+        ColorSpan::new(0, 2, updated_kw),
+        ColorSpan::new(3, 6, ident),
+        ColorSpan::new(32, 34, num),
+    ]);
+    let full_spans_v1: Vec<Span> = color_spans_v1.iter().copied().map(ColorSpan::to_span).collect();
+    let full_spans_v2: Vec<Span> = color_spans_v2.iter().copied().map(ColorSpan::to_span).collect();
+
+    // `El::color_spans_shared` keeps `TextCold` unallocated, proves paint-only+disjoint, and
+    // reports compact 24 B/span heap bytes.
+    let probe = rich(Rc::clone(&content), Vec::new()).color_spans_shared(Rc::clone(&color_spans_v1));
+    let probe_spec = probe.text.as_deref().unwrap();
+    assert!(probe_spec.cold.get().is_none(), "color_spans_shared must not allocate TextCold");
+    assert!(probe_spec.spans.is_color_shared());
+    assert_eq!(probe_spec.spans.proof(), SpanProof::EMPTY);
+    assert_eq!(probe_spec.spans.as_color_spans().unwrap().len(), 3);
+    assert_eq!(probe_spec.spans.heap_bytes(), 3 * 24 / Rc::strong_count(&color_spans_v1));
+
+    reset_span_proof_stats();
+    let _ = probe_spec.fresh_shape_key_for(probe_spec.content_str(), 1.0);
+    assert_eq!(reset_span_proof_stats().scanned, 0);
+
+    // Non-disjoint ColorSpans keep `is_paint_only() == true` while clearing `is_sorted_disjoint()`.
+    let overlapping: Rc<[ColorSpan]> = Rc::from([
+        ColorSpan::new(0, 6, kw),
+        ColorSpan::new(3, 8, ident),
+    ]);
+    let ov = SharedSpans::from_color_shared(overlapping);
+    assert!(ov.proof().is_paint_only());
+    assert!(!ov.proof().is_sorted_disjoint());
+
+    struct State {
+        use_color_spans: bool,
+        content: Rc<str>,
+        color_spans: Rc<[ColorSpan]>,
+        full_spans: Vec<Span>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0).mono().lh(20.0);
+        let body = if s.use_color_spans {
+            rich(Rc::clone(&s.content), Vec::new()).color_spans_shared(Rc::clone(&s.color_spans))
+        } else {
+            rich(Rc::clone(&s.content), s.full_spans.clone())
+        };
+        col().size(320.0, 120.0).child(body.key("code").font(style).by_line().w_full())
+    }
+
+    let glyph_sig = |rt: &Runtime<State>| -> Vec<([u32; 4], [u32; 4], [u32; 4])> {
+        rt.instances
+            .iter()
+            .map(|inst| {
+                (
+                    inst.rect.map(f32::to_bits),
+                    inst.fill.map(f32::to_bits),
+                    inst.params.map(f32::to_bits),
+                )
+            })
+            .collect()
+    };
+
+    let mut rt_full = Runtime::new(
+        State {
+            use_color_spans: false,
+            content: Rc::clone(&content),
+            color_spans: Rc::clone(&color_spans_v1),
+            full_spans: full_spans_v1,
+        },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_full.frame(0.0);
+
+    let mut rt_color = Runtime::new(
+        State {
+            use_color_spans: true,
+            content: Rc::clone(&content),
+            color_spans: Rc::clone(&color_spans_v1),
+            full_spans: Vec::new(),
+        },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_color.frame(0.0);
+
+    let sig_v1_full = glyph_sig(&rt_full);
+    let sig_v1_color = glyph_sig(&rt_color);
+    assert!(!sig_v1_color.is_empty());
+    assert_eq!(sig_v1_color, sig_v1_full, "ColorSpan must paint identical glyph quads and colours to Span");
+
+    // Updating `color_spans` on an existing retained runtime must invalidate paint cleanly.
+    rt_color.update(|s, _| {
+        s.color_spans = Rc::clone(&color_spans_v2);
+    });
+    rt_color.frame(1.0 / 60.0);
+
+    rt_full.update(|s, _| {
+        s.full_spans = full_spans_v2;
+    });
+    rt_full.frame(1.0 / 60.0);
+
+    let sig_v2_color = glyph_sig(&rt_color);
+    let sig_v2_full = glyph_sig(&rt_full);
+    assert_ne!(sig_v2_color, sig_v1_color, "updated ColorSpan colour must invalidate retained paint");
+    assert_eq!(sig_v2_color, sig_v2_full, "updated ColorSpan must match updated Span bit-for-bit");
+}

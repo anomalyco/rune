@@ -1,15 +1,25 @@
 //! Zero-copy span-slice storage ([`SharedSpans`]) for `TextSpec::spans`.
 //!
 //! Matches `Vec<Span>`'s stack size (`24` bytes on 64-bit, `12` bytes on 32-bit/`wasm32`),
-//! keeping `TextSpec` at its locked 112-byte size while allowing syntax-highlighted code and
-//! markdown blocks to share `Rc<[Span]>` zero-copy across view rebuilds and element clones.
+//! keeping `TextSpec` at its locked 112-byte size while:
+//! - embedding a 1-byte [`SpanProof`] inside the enum's existing tag padding so certified
+//!   streaming spans never drop their proof across view builds, and
+//! - storing compact 24-byte paint-only [`ColorSpan`] slices (`-73.9%` vs 92-byte [`Span`])
+//!   zero-copy without allocating `TextCold`.
 
 use std::borrow::Borrow;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
-use crate::text::Span;
+use crate::text::{CertifiedSpans, ColorSpan, Span, SpanProof};
+
+/// Internally-sealed [`SpanProof`] wrapper preventing external construction of forged certified
+/// [`SharedSpans`] variants.
+#[doc(hidden)]
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealedSpanProof(SpanProof);
 
 /// Compact span storage for `TextSpec::spans`.
 pub enum SharedSpans {
@@ -19,12 +29,24 @@ pub enum SharedSpans {
     Shared(Rc<[Span]>),
     /// Exact-fit uniquely owned span slice.
     Owned(Box<[Span]>),
+    /// Shared, reference-counted span slice carrying an internally-proven [`SpanProof`].
+    SharedCertified(Rc<[Span]>, SealedSpanProof),
+    /// Exact-fit uniquely owned span slice carrying an internally-proven [`SpanProof`].
+    OwnedCertified(Box<[Span]>, SealedSpanProof),
+    /// Shared, reference-counted 24-byte paint-only [`ColorSpan`] slice (`-73.9%` vs `Span`).
+    ColorShared(Rc<[ColorSpan]>, SealedSpanProof),
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<SharedSpans>() == 24);
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(std::mem::size_of::<SharedSpans>() == 12);
+
+#[inline]
+fn color_eq_spans(colors: &[ColorSpan], spans: &[Span]) -> bool {
+    colors.len() == spans.len()
+        && colors.iter().zip(spans).all(|(c, s)| *s == c.to_span())
+}
 
 impl SharedSpans {
     /// Empty zero-allocation span list.
@@ -42,31 +64,140 @@ impl SharedSpans {
         if spans.is_empty() { Self::Empty } else { Self::Owned(spans.into_boxed_slice()) }
     }
 
-    /// Borrows the spans as a contiguous slice.
+    /// Stores a [`CertifiedSpans`] collection while preserving its internally-proven [`SpanProof`]
+    /// in O(1) with zero extra scans (`Empty` when empty).
     #[inline]
-    pub fn as_slice(&self) -> &[Span] {
-        match self {
-            Self::Empty => &[],
-            Self::Shared(rc) => rc,
-            Self::Owned(b) => b,
+    pub fn from_certified(spans: CertifiedSpans) -> Self {
+        let proof = spans.proof();
+        let vec = spans.into_vec();
+        if vec.is_empty() {
+            Self::Empty
+        } else if proof == SpanProof::UNCERTIFIED {
+            Self::Owned(vec.into_boxed_slice())
+        } else {
+            Self::OwnedCertified(vec.into_boxed_slice(), SealedSpanProof(proof))
         }
     }
 
-    /// Mutably borrows the spans, detaching a shared `Rc<[Span]>` into an owned slice first when
-    /// another handle exists.
-    pub fn as_mut_slice(&mut self) -> &mut [Span] {
-        let needs_detach = matches!(
-            self,
-            Self::Shared(rc) if Rc::strong_count(rc) > 1 || Rc::weak_count(rc) > 0
-        );
-        if needs_detach {
-            let owned = self.as_slice().to_vec().into_boxed_slice();
-            *self = Self::Owned(owned);
+    /// Stores a [`CertifiedSpans`] collection as a shared `Rc<[Span]>` while preserving its
+    /// internally-proven [`SpanProof`] (`Empty` when empty).
+    #[inline]
+    pub fn from_certified_shared(spans: CertifiedSpans) -> Self {
+        let proof = spans.proof();
+        let vec = spans.into_vec();
+        if vec.is_empty() {
+            Self::Empty
+        } else {
+            let rc: Rc<[Span]> = vec.into();
+            if proof == SpanProof::UNCERTIFIED {
+                Self::Shared(rc)
+            } else {
+                Self::SharedCertified(rc, SealedSpanProof(proof))
+            }
         }
+    }
+
+    /// Wraps a shared 24-byte paint-only `Rc<[ColorSpan]>` zero-copy (`Empty` when empty),
+    /// establishing its [`SpanProof`] (always `is_paint_only() == true`).
+    #[inline]
+    pub fn from_color_shared(spans: Rc<[ColorSpan]>) -> Self {
+        if spans.is_empty() {
+            Self::Empty
+        } else {
+            let proof = SpanProof::verify_color_spans(&spans);
+            Self::ColorShared(spans, SealedSpanProof(proof))
+        }
+    }
+
+    /// Trusted [`SpanProof`] currently established for these spans.
+    #[inline]
+    pub const fn proof(&self) -> SpanProof {
+        match self {
+            Self::Empty => SpanProof::EMPTY,
+            Self::Shared(_) | Self::Owned(_) => SpanProof::UNCERTIFIED,
+            Self::SharedCertified(_, p)
+            | Self::OwnedCertified(_, p)
+            | Self::ColorShared(_, p) => p.0,
+        }
+    }
+
+    /// Borrows the compact [`ColorSpan`] slice when backed by [`Self::ColorShared`].
+    #[inline]
+    pub fn as_color_spans(&self) -> Option<&[ColorSpan]> {
+        match self {
+            Self::ColorShared(rc, _) => Some(rc),
+            _ => None,
+        }
+    }
+
+    /// Returns the underlying `Rc<[ColorSpan]>` when backed by [`Self::ColorShared`].
+    #[inline]
+    pub fn as_color_shared(&self) -> Option<&Rc<[ColorSpan]>> {
+        match self {
+            Self::ColorShared(rc, _) => Some(rc),
+            _ => None,
+        }
+    }
+
+    /// Whether these spans are backed by a shared 24-byte `Rc<[ColorSpan]>`.
+    #[inline]
+    pub fn is_color_shared(&self) -> bool {
+        matches!(self, Self::ColorShared(_, _))
+    }
+
+    /// Borrows the spans as a contiguous [`Span`] slice (`&[]` for `Empty` or `ColorShared`).
+    #[inline]
+    pub fn as_slice(&self) -> &[Span] {
+        match self {
+            Self::Empty | Self::ColorShared(_, _) => &[],
+            Self::Shared(rc) | Self::SharedCertified(rc, _) => rc,
+            Self::Owned(b) | Self::OwnedCertified(b, _) => b,
+        }
+    }
+
+    /// Mutably borrows the spans, detaching a shared `Rc<[Span]>` (or expanding `ColorShared`)
+    /// into an owned slice and resetting any cached [`SpanProof`] to [`SpanProof::UNCERTIFIED`].
+    pub fn as_mut_slice(&mut self) -> &mut [Span] {
+        let next = match std::mem::replace(self, Self::Empty) {
+            Self::Empty => Self::Empty,
+            Self::Owned(b) | Self::OwnedCertified(b, _) => Self::Owned(b),
+            Self::Shared(rc) | Self::SharedCertified(rc, _) => {
+                if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 {
+                    Self::Shared(rc)
+                } else {
+                    Self::Owned(rc.to_vec().into_boxed_slice())
+                }
+            }
+            Self::ColorShared(rc, _) => {
+                let owned: Box<[Span]> = rc.iter().copied().map(ColorSpan::to_span).collect();
+                Self::Owned(owned)
+            }
+        };
+        *self = next;
         match self {
             Self::Empty => &mut [],
             Self::Owned(b) => b,
             Self::Shared(rc) => Rc::get_mut(rc).expect("unique SharedSpans Rc"),
+            Self::SharedCertified(_, _)
+            | Self::OwnedCertified(_, _)
+            | Self::ColorShared(_, _) => unreachable!(),
+        }
+    }
+
+    /// Remaps every span's `(start, end)` byte offsets in place, preserving compact `ColorSpan`
+    /// storage and re-verifying its proof, or resetting regular span proofs to `UNCERTIFIED`.
+    pub(crate) fn remap_byte_ranges(&mut self, mut map_range: impl FnMut(u32, u32) -> (u32, u32)) {
+        if let Self::ColorShared(rc, _) = self {
+            let mut mapped: Vec<ColorSpan> = Vec::with_capacity(rc.len());
+            for &sp in rc.iter() {
+                let (start, end) = map_range(sp.start, sp.end);
+                mapped.push(ColorSpan::new(start, end, sp.color));
+            }
+            *self = Self::from_color_shared(mapped.into());
+            return;
+        }
+        for span in self.as_mut_slice() {
+            (span.start, span.end) = map_range(span.start, span.end);
         }
     }
 
@@ -74,7 +205,7 @@ impl SharedSpans {
     #[inline]
     pub fn clear(&mut self) { *self = Self::Empty; }
 
-    /// Appends a single span, materializing an owned slice.
+    /// Appends a single span, materializing an owned slice and clearing any prior [`SpanProof`].
     ///
     /// Note: each call converts to a `Vec<Span>` and re-boxes (`O(n)`). When building multiple
     /// spans, collect into a `Vec<Span>` and pass it to [`Self::from_vec`], or batch via
@@ -85,24 +216,27 @@ impl SharedSpans {
         *self = Self::from_vec(vec);
     }
 
-    /// Converts into an owned `Vec<Span>`, reusing the heap buffer zero-copy when [`Self::Owned`].
+    /// Converts into an owned `Vec<Span>`, reusing the heap buffer zero-copy when owned.
     #[inline]
     pub fn into_vec(self) -> Vec<Span> {
         match self {
             Self::Empty => Vec::new(),
-            Self::Owned(b) => b.into_vec(),
-            Self::Shared(rc) => rc.to_vec(),
+            Self::Owned(b) | Self::OwnedCertified(b, _) => b.into_vec(),
+            Self::Shared(rc) | Self::SharedCertified(rc, _) => rc.to_vec(),
+            Self::ColorShared(rc, _) => rc.iter().copied().map(ColorSpan::to_span).collect(),
         }
     }
 
-    /// Span capacity uniquely owned by this `SharedSpans` (`0` for `Empty` or shared `Rc<[Span]>`
-    /// with `strong_count > 1`).
+    /// Span capacity uniquely owned by this `SharedSpans` (`0` for `Empty`, `ColorShared`, or
+    /// shared `Rc<[Span]>` with `strong_count > 1`).
     #[inline]
     pub fn capacity(&self) -> usize {
         match self {
-            Self::Empty => 0,
-            Self::Owned(b) => b.len(),
-            Self::Shared(rc) => if Rc::strong_count(rc) == 1 { rc.len() } else { 0 },
+            Self::Empty | Self::ColorShared(_, _) => 0,
+            Self::Owned(b) | Self::OwnedCertified(b, _) => b.len(),
+            Self::Shared(rc) | Self::SharedCertified(rc, _) => {
+                if Rc::strong_count(rc) == 1 { rc.len() } else { 0 }
+            }
         }
     }
 
@@ -115,25 +249,41 @@ impl SharedSpans {
     pub fn heap_bytes(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Owned(b) => b.len().saturating_mul(std::mem::size_of::<Span>()),
-            Self::Shared(rc) => {
+            Self::Owned(b) | Self::OwnedCertified(b, _) => {
+                b.len().saturating_mul(std::mem::size_of::<Span>())
+            }
+            Self::Shared(rc) | Self::SharedCertified(rc, _) => {
                 rc.len().saturating_mul(std::mem::size_of::<Span>()) / Rc::strong_count(rc)
+            }
+            Self::ColorShared(rc, _) => {
+                rc.len().saturating_mul(std::mem::size_of::<ColorSpan>()) / Rc::strong_count(rc)
             }
         }
     }
 
-    /// Retained heap bytes deduplicating shared `Rc<[Span]>` allocations through `seen`.
+    /// Retained heap bytes deduplicating shared `Rc` allocations through `seen`.
     #[inline]
     pub(crate) fn retained_bytes(&self, seen: &mut crate::runtime::HashSet<usize>) -> usize {
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
         match self {
             Self::Empty => 0,
-            Self::Owned(b) => b.len().saturating_mul(std::mem::size_of::<Span>()),
-            Self::Shared(rc) => {
-                let rc_hdr = 2 * std::mem::size_of::<usize>();
+            Self::Owned(b) | Self::OwnedCertified(b, _) => {
+                b.len().saturating_mul(std::mem::size_of::<Span>())
+            }
+            Self::Shared(rc) | Self::SharedCertified(rc, _) => {
                 if Rc::strong_count(rc) == 1
                     || seen.insert((Rc::as_ptr(rc) as *const Span).addr())
                 {
                     rc_hdr.saturating_add(rc.len().saturating_mul(std::mem::size_of::<Span>()))
+                } else {
+                    0
+                }
+            }
+            Self::ColorShared(rc, _) => {
+                if Rc::strong_count(rc) == 1
+                    || seen.insert((Rc::as_ptr(rc) as *const ColorSpan).addr())
+                {
+                    rc_hdr.saturating_add(rc.len().saturating_mul(std::mem::size_of::<ColorSpan>()))
                 } else {
                     0
                 }
@@ -143,13 +293,15 @@ impl SharedSpans {
 
     /// Whether these spans are backed by a shared `Rc<[Span]>`.
     #[inline]
-    pub fn is_shared(&self) -> bool { matches!(self, Self::Shared(_)) }
+    pub fn is_shared(&self) -> bool {
+        matches!(self, Self::Shared(_) | Self::SharedCertified(_, _))
+    }
 
-    /// Returns the underlying `Rc<[Span]>` when [`Self::Shared`].
+    /// Returns the underlying `Rc<[Span]>` when backed by a shared `Rc<[Span]>`.
     #[inline]
     pub fn as_shared(&self) -> Option<&Rc<[Span]>> {
         match self {
-            Self::Shared(rc) => Some(rc),
+            Self::Shared(rc) | Self::SharedCertified(rc, _) => Some(rc),
             _ => None,
         }
     }
@@ -167,6 +319,9 @@ impl Clone for SharedSpans {
             Self::Empty => Self::Empty,
             Self::Shared(rc) => Self::Shared(Rc::clone(rc)),
             Self::Owned(b) => Self::Owned(b.clone()),
+            Self::SharedCertified(rc, p) => Self::SharedCertified(Rc::clone(rc), *p),
+            Self::OwnedCertified(b, p) => Self::OwnedCertified(b.clone(), *p),
+            Self::ColorShared(rc, p) => Self::ColorShared(Rc::clone(rc), *p),
         }
     }
 }
@@ -195,44 +350,61 @@ impl Borrow<[Span]> for SharedSpans {
 impl PartialEq for SharedSpans {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        if let (Self::Shared(a), Self::Shared(b)) = (self, other)
-            && Rc::ptr_eq(a, b)
-        {
-            return true;
+        match (self, other) {
+            (Self::ColorShared(a, _), Self::ColorShared(b, _)) => {
+                Rc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
+            }
+            (Self::ColorShared(c, _), other) => color_eq_spans(c, other.as_slice()),
+            (other, Self::ColorShared(c, _)) => color_eq_spans(c, other.as_slice()),
+            _ => {
+                if let (Some(a), Some(b)) = (self.as_shared(), other.as_shared())
+                    && Rc::ptr_eq(a, b)
+                {
+                    return true;
+                }
+                self.as_slice() == other.as_slice()
+            }
         }
-        self.as_slice() == other.as_slice()
     }
 }
 
 impl PartialEq<[Span]> for SharedSpans {
     #[inline]
-    fn eq(&self, other: &[Span]) -> bool { self.as_slice() == other }
+    fn eq(&self, other: &[Span]) -> bool {
+        match self {
+            Self::ColorShared(c, _) => color_eq_spans(c, other),
+            _ => self.as_slice() == other,
+        }
+    }
 }
 impl PartialEq<&[Span]> for SharedSpans {
     #[inline]
-    fn eq(&self, other: &&[Span]) -> bool { self.as_slice() == *other }
+    fn eq(&self, other: &&[Span]) -> bool { *self == **other }
 }
 impl PartialEq<Vec<Span>> for SharedSpans {
     #[inline]
-    fn eq(&self, other: &Vec<Span>) -> bool { self.as_slice() == other.as_slice() }
+    fn eq(&self, other: &Vec<Span>) -> bool { *self == *other.as_slice() }
 }
 impl PartialEq<SharedSpans> for [Span] {
     #[inline]
-    fn eq(&self, other: &SharedSpans) -> bool { self == other.as_slice() }
+    fn eq(&self, other: &SharedSpans) -> bool { other == self }
 }
 impl PartialEq<SharedSpans> for &[Span] {
     #[inline]
-    fn eq(&self, other: &SharedSpans) -> bool { *self == other.as_slice() }
+    fn eq(&self, other: &SharedSpans) -> bool { other == *self }
 }
 impl PartialEq<SharedSpans> for Vec<Span> {
     #[inline]
-    fn eq(&self, other: &SharedSpans) -> bool { self.as_slice() == other.as_slice() }
+    fn eq(&self, other: &SharedSpans) -> bool { other == self.as_slice() }
 }
 
 impl fmt::Debug for SharedSpans {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_slice(), f)
+        match self {
+            Self::ColorShared(rc, _) => fmt::Debug::fmt(rc.as_ref(), f),
+            _ => fmt::Debug::fmt(self.as_slice(), f),
+        }
     }
 }
 
@@ -253,6 +425,18 @@ impl From<Rc<[Span]>> for SharedSpans {
 impl From<&Rc<[Span]>> for SharedSpans {
     #[inline]
     fn from(spans: &Rc<[Span]>) -> Self { Self::from_shared(Rc::clone(spans)) }
+}
+impl From<CertifiedSpans> for SharedSpans {
+    #[inline]
+    fn from(spans: CertifiedSpans) -> Self { Self::from_certified(spans) }
+}
+impl From<Rc<[ColorSpan]>> for SharedSpans {
+    #[inline]
+    fn from(spans: Rc<[ColorSpan]>) -> Self { Self::from_color_shared(spans) }
+}
+impl From<&Rc<[ColorSpan]>> for SharedSpans {
+    #[inline]
+    fn from(spans: &Rc<[ColorSpan]>) -> Self { Self::from_color_shared(Rc::clone(spans)) }
 }
 
 impl FromIterator<Span> for SharedSpans {
@@ -288,6 +472,69 @@ impl<'a> IntoIterator for &'a mut SharedSpans {
     type IntoIter = std::slice::IterMut<'a, Span>;
     #[inline]
     fn into_iter(self) -> Self::IntoIter { self.as_mut_slice().iter_mut() }
+}
+
+impl crate::El {
+    /// Text with [`CertifiedSpans`], preserving its internally-proven [`SpanProof`] in O(1) when
+    /// already sorted and disjoint; wraps at its width.
+    #[inline]
+    pub fn rich_certified(content: impl crate::el::IntoTextStr, spans: CertifiedSpans) -> Self {
+        Self::rich_certified_inner(content.into_text_str(), spans)
+    }
+
+    fn rich_certified_inner(content: crate::el::TextStr, spans: CertifiedSpans) -> Self {
+        let mut e = crate::el::text(content);
+        if let Some(t) = &mut e.text {
+            t.spans = if spans.is_empty() {
+                SharedSpans::EMPTY
+            } else if spans.is_sorted_disjoint() || spans_already_flat(&spans) {
+                SharedSpans::from_certified(spans)
+            } else {
+                SharedSpans::from_vec(crate::text::flatten_spans(&spans))
+            };
+            t.wrap = true;
+        }
+        e
+    }
+
+    /// Like [`El::spans`](crate::El::spans), preserving a [`CertifiedSpans`] collection's
+    /// [`SpanProof`] on static text elements with no inline pills.
+    pub fn spans_certified(mut self, spans: CertifiedSpans) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.decorations = spans.into_vec();
+            self.sync_input_rich();
+        } else if let Some(t) = &mut self.text {
+            if t.cold.pills.is_empty() && (spans.is_sorted_disjoint() || spans_already_flat(&spans))
+            {
+                t.spans = SharedSpans::from_certified(spans);
+            } else {
+                t.spans =
+                    SharedSpans::from_vec(crate::el::pills::with_pill_colors(&spans, &t.cold.pills));
+            }
+            t.clear_shape();
+        }
+        self
+    }
+
+    /// Attaches compact 24-byte paint-only [`ColorSpan`]s zero-copy (`-73.9%` heap vs [`Span`])
+    /// on static text elements with no inline pills, bypassing layout/shaping span scans by
+    /// construction.
+    pub fn color_spans_shared(mut self, spans: Rc<[ColorSpan]>) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.decorations = spans.iter().copied().map(ColorSpan::to_span).collect();
+            self.sync_input_rich();
+        } else if let Some(t) = &mut self.text {
+            if t.cold.pills.is_empty() {
+                t.spans = SharedSpans::from_color_shared(spans);
+            } else {
+                let full: Vec<Span> = spans.iter().copied().map(ColorSpan::to_span).collect();
+                t.spans =
+                    SharedSpans::from_vec(crate::el::pills::with_pill_colors(&full, &t.cold.pills));
+            }
+            t.clear_shape();
+        }
+        self
+    }
 }
 
 /// Whether every span in `spans` is non-empty (`start < end`) and pairwise sorted and disjoint.

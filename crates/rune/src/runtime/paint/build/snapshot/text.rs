@@ -710,7 +710,23 @@ impl RuntimeCore {
                             if vis_lines.is_empty() {
                                 continue;
                             }
-                            let spans_here = piece.spans(&spec.spans);
+                            let spans_here: std::borrow::Cow<'_, [crate::text::Span]> = if let Some(cspans) = spec.spans.as_color_spans() {
+                                let expanded: Vec<crate::text::Span> = if piece.is_whole() {
+                                    cspans.iter().copied().map(crate::text::ColorSpan::to_span).collect()
+                                } else {
+                                    let (a, b) = (piece.start, piece.end);
+                                    cspans.iter().filter_map(|&s| {
+                                        ((s.start as usize) < b && a < s.end as usize).then(|| {
+                                            let start = piece.shaped((s.start as usize).max(a)) as u32;
+                                            let end = piece.shaped((s.end as usize).min(b)) as u32;
+                                            crate::text::ColorSpan::new(start, end, s.color).to_span()
+                                        })
+                                    }).collect()
+                                };
+                                std::borrow::Cow::Owned(expanded)
+                            } else {
+                                piece.spans(&spec.spans)
+                            };
                             let drawn_spans = elided.map(|e| e.spans(&spans_here));
                             let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
                             let display = build_piece_display(spec, spec.display_str(n.input.as_deref()), elided, &piece);
