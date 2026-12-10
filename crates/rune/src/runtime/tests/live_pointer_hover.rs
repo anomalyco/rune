@@ -448,3 +448,84 @@ fn collect_keyed_descendants_includes_leaf_in_non_preorder_tree() {
         "non-preorder single keyed leaf must be collected when branch is unkeyed",
     );
 }
+
+#[test]
+fn collect_keyed_descendants_includes_leaf_in_bfs_topological_tree() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().key("root")
+            .size(120.0, 80.0)
+            .child(
+                el().key("branch")
+                    .absolute(0.0, 0.0)
+                    .size(100.0, 60.0)
+                    .child(el().key("leaf").size(80.0, 40.0)),
+            )
+            .child(el().key("sibling").absolute(0.0, 0.0).size(100.0, 60.0))
+    }
+
+    let mut rt = Runtime::new((), view, (120.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let root = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("root"))
+        .expect("root node");
+    let branch = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("branch"))
+        .expect("branch node");
+    let leaf = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("leaf"))
+        .expect("leaf node");
+    let sibling = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("sibling"))
+        .expect("sibling node");
+    assert_eq!((root, branch, leaf, sibling), (0, 1, 2, 3));
+    let leaf_path = rt.core().tree.nodes[leaf].path.to_string();
+
+    // Rearrange into BFS topological order `[root, branch(0), sibling(0), leaf(1)]`,
+    // where `parent < index` holds everywhere yet `branch`'s child `leaf` sits after `sibling`.
+    let (sibling_idx, leaf_idx) = (leaf, sibling);
+    let core = rt.core_mut();
+    core.tree.nodes.swap(sibling_idx, leaf_idx);
+    core.tree.nodes[branch].set_parent(Some(root));
+    core.tree.nodes[sibling_idx].set_parent(Some(root));
+    core.tree.nodes[leaf_idx].set_parent(Some(branch));
+    core.paint.drawn.swap(sibling_idx, leaf_idx);
+    core.paint.inh_scratch.swap(sibling_idx, leaf_idx);
+    if core.paint.drawn_scale.len() > leaf_idx {
+        core.paint.drawn_scale.swap(sibling_idx, leaf_idx);
+    }
+
+    assert!(
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .enumerate()
+            .all(|(i, n)| n.parent().is_none_or(|p| p < i)),
+        "BFS layout must still satisfy parent < index everywhere",
+    );
+
+    let mut paths = Vec::new();
+    rt.core().collect_keyed_descendants(branch, 20.0, 20.0, &mut paths);
+    assert_eq!(
+        paths,
+        vec![leaf_path],
+        "BFS [root, branch(0), sibling(0), leaf(1)] querying branch must include leaf",
+    );
+}
