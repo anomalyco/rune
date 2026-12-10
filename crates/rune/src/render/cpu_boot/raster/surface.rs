@@ -5,7 +5,7 @@ use super::super::blend::{self, Src};
 /// The target's pixels, shared by the threads: each writes only the tile it holds, and tiles
 /// don't overlap.
 #[derive(Clone, Copy)]
-struct Surface {
+pub(super) struct Surface {
     pub(super) base: *mut u8,
     pub(super) len: usize,
     pub(super) stride: usize,
