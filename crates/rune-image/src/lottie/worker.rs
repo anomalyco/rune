@@ -168,28 +168,95 @@ impl LoadSpec {
         if !alive() {
             return None;
         }
-        Some(parsed.map(|anim| build_loaded(anim, &images, image_limits)))
+        Some(parsed.and_then(|anim| {
+            build_loaded(anim, &images, image_limits, limits.max_total_decompressed_bytes)
+        }))
     }
+}
+
+pub(super) fn preflight_decoded_image_bytes(
+    raw: &[u8],
+    image_limits: ImageLimits,
+) -> Result<usize, LottieError> {
+    let dims = if crate::decode::is_svg(raw) {
+        crate::svg::svg_preflight_dimensions(raw, image_limits)
+    } else {
+        crate::header::probe_dimensions_with_limits(raw, image_limits)
+    };
+    let (w, h) = dims.map_err(|_| LottieError::ImageAssetLimitExceeded {
+        max: usize::try_from(image_limits.max_alloc()).unwrap_or(usize::MAX),
+    })?;
+    Ok(crate::mips::mip_chain_bytes(w, h))
 }
 
 fn build_loaded(
     anim: LottieAnimation,
     images: &ImageCache,
     image_limits: ImageLimits,
-) -> Arc<LoadedLottie> {
+    max_decoded_image_bytes: usize,
+) -> Result<Arc<LoadedLottie>, LottieError> {
+    let drawable_ids: Vec<String> = anim.drawable_image_asset_ids().to_vec();
+    let drawable_refs: Vec<&str> = drawable_ids.iter().map(String::as_str).collect();
+    build_loaded_for_drawable_ids(
+        anim,
+        &drawable_refs,
+        images,
+        image_limits,
+        max_decoded_image_bytes,
+    )
+}
+
+/// Decodes only image assets referenced by drawable layers after pre-flighting every asset's
+/// decoded RGBA8 + mip-chain byte footprint against `image_limits` and `max_decoded_image_bytes`,
+/// and adds the deduplicated decoded pixel bytes to `LoadedLottie::estimated_bytes`.
+pub(super) fn build_loaded_for_drawable_ids(
+    anim: LottieAnimation,
+    drawable_ids: &[&str],
+    images: &ImageCache,
+    image_limits: ImageLimits,
+    max_decoded_image_bytes: usize,
+) -> Result<Arc<LoadedLottie>, LottieError> {
     let mut decoded_images: Vec<(String, Image)> = Vec::new();
-    for asset in anim.image_assets() {
-        if let Some(raw) = &asset.bytes {
-            let img = images.load_with_limits(Arc::clone(raw), image_limits);
-            decoded_images.push((asset.id.clone(), img));
+    let mut total_decoded_bytes: usize = 0;
+
+    if !drawable_ids.is_empty() {
+        let eff_limits = image_limits.with_first_frame_only(true);
+        let mut seen_hashes: std::collections::HashSet<[u8; 32]> =
+            std::collections::HashSet::new();
+        let mut to_decode: Vec<(String, Arc<[u8]>)> = Vec::new();
+
+        for asset in anim.image_assets() {
+            if !drawable_ids.iter().any(|id| *id == asset.id) {
+                continue;
+            }
+            let Some(raw) = &asset.bytes else {
+                continue;
+            };
+            let asset_bytes = preflight_decoded_image_bytes(raw, eff_limits)?;
+            let content_hash = *blake3::hash(raw).as_bytes();
+            if seen_hashes.insert(content_hash) {
+                total_decoded_bytes = total_decoded_bytes
+                    .checked_add(asset_bytes)
+                    .filter(|&n| n <= max_decoded_image_bytes)
+                    .ok_or(LottieError::ImageAssetLimitExceeded {
+                        max: max_decoded_image_bytes,
+                    })?;
+            }
+            to_decode.push((asset.id.clone(), Arc::clone(raw)));
+        }
+
+        for (id, raw) in to_decode {
+            let img = images.load_with_limits(raw, eff_limits);
+            decoded_images.push((id, img));
         }
     }
-    let estimated_bytes = anim.estimated_bytes();
-    Arc::new(LoadedLottie {
+
+    let estimated_bytes = anim.estimated_bytes().saturating_add(total_decoded_bytes);
+    Ok(Arc::new(LoadedLottie {
         animation: Arc::new(anim),
         images: decoded_images,
         estimated_bytes,
-    })
+    }))
 }
 
 fn finish_state(
@@ -363,7 +430,17 @@ pub(super) fn spawn_load(
                                 spec.animation_id.as_deref(),
                                 |_| None,
                             );
-                            res.map(|anim| build_loaded(anim, &spec.images, spec.image_limits))
+                            res.and_then(|anim| {
+                                build_loaded(
+                                    anim,
+                                    &spec.images,
+                                    spec.image_limits,
+                                    spec.limits.max_total_decompressed_bytes,
+                                )
+                            })
+                        }
+                        Err(e) if e.0.contains("redirects are disallowed") => {
+                            Err(LottieError::UrlRejected(e.0))
                         }
                         Err(e) => Err(LottieError::Io(e.0)),
                     }

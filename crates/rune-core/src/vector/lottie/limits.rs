@@ -391,6 +391,15 @@ impl LottieAnimation {
         self.image_assets.iter().find(|a| a.id == id)
     }
 
+    /// Asset identifiers referenced by drawable image layers in the lowered scene.
+    ///
+    /// Lowering currently skips Bodymovin image layers (`ty = 2`), so no image asset is
+    /// drawable until image-layer lowering is added.
+    #[inline]
+    pub fn drawable_image_asset_ids(&self) -> &[String] {
+        &[]
+    }
+
     /// Deterministic estimate of retained CPU memory bytes for bounded cache accounting.
     #[inline]
     pub const fn estimated_bytes(&self) -> usize {

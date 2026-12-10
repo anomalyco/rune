@@ -53,30 +53,51 @@ pub(super) struct LowerCtx<'a> {
     pub shapes_seen: usize,
     pub keys_seen: usize,
     pub vertices_seen: usize,
+    walk_steps: usize,
+    max_walk_steps: usize,
     warnings: Vec<LottieWarning>,
 }
 
 impl<'a> LowerCtx<'a> {
     pub(super) fn new(limits: &'a LottieLimits) -> Self {
+        let max_walk_steps = limits
+            .max_shapes
+            .saturating_mul(16)
+            .max(limits.max_layers.saturating_mul(16))
+            .max(4_096);
         Self {
             limits,
             layers_seen: 0,
             shapes_seen: 0,
             keys_seen: 0,
             vertices_seen: 0,
+            walk_steps: 0,
+            max_walk_steps,
             warnings: Vec::new(),
         }
     }
 
-    pub(super) fn count_layer(&mut self) -> Result<(), LottieError> {
+    pub(super) fn count_layers(&mut self, n: usize) -> Result<(), LottieError> {
         let next = self
             .layers_seen
-            .checked_add(1)
+            .checked_add(n)
             .ok_or(LottieError::LayerLimitExceeded { max: self.limits.max_layers })?;
         if next > self.limits.max_layers {
             return Err(LottieError::LayerLimitExceeded { max: self.limits.max_layers });
         }
         self.layers_seen = next;
+        Ok(())
+    }
+
+    pub(super) fn count_walk_steps(&mut self, n: usize) -> Result<(), LottieError> {
+        let next = self
+            .walk_steps
+            .checked_add(n)
+            .ok_or(LottieError::ShapeLimitExceeded { max: self.limits.max_shapes })?;
+        if next > self.max_walk_steps {
+            return Err(LottieError::ShapeLimitExceeded { max: self.limits.max_shapes });
+        }
+        self.walk_steps = next;
         Ok(())
     }
 

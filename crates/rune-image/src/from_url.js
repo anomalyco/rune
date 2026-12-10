@@ -61,6 +61,7 @@ export async function fetchBytes(
     timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
     cancelId = 0,
     signal = undefined,
+    rejectRedirects = false,
 ) {
     const cap = maxBytes == null ? DEFAULT_MAX_FETCH_BYTES : maxBytes;
     if (typeof cap !== 'number' || !Number.isFinite(cap) || cap < 0) {
@@ -126,12 +127,29 @@ export async function fetchBytes(
     }, timeout);
 
     try {
-        const init = controller ? { signal: controller.signal } : undefined;
+        let init;
+        if (controller || rejectRedirects) {
+            init = {};
+            if (controller) init.signal = controller.signal;
+            if (rejectRedirects) init.redirect = 'error';
+        }
         const fetchPromise = fetch(target, init);
         fetchPromise.then((res) => {
             if (aborted) cancelBody(res?.body);
         }, () => {});
         const response = await raceAbort(fetchPromise);
+        if (rejectRedirects) {
+            const redirected = Boolean(response.redirected)
+                || response.type === 'opaqueredirect'
+                || (response.status >= 300 && response.status < 400)
+                || (Boolean(response.url) && response.url !== target.href);
+            if (redirected) {
+                await cancelBody(response.body);
+                const err = new Error('HTTP redirects are disallowed');
+                err.runeRedirect = true;
+                throw err;
+            }
+        }
         if (!response.ok) {
             await cancelBody(response.body);
             throw new Error(`HTTP ${response.status}`);
@@ -218,6 +236,18 @@ export async function fetchBytes(
             inFlightFetches.delete(cancelId);
         }
     }
+}
+
+// Like `fetchBytes`, refusing HTTP redirects (`redirect: 'error'` plus response URL guard) so a
+// policy-validated URL cannot redirect to an unvalidated origin or private host.
+export function fetchBytesStrict(
+    url,
+    maxBytes = DEFAULT_MAX_FETCH_BYTES,
+    timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    cancelId = 0,
+    signal = undefined,
+) {
+    return fetchBytes(url, maxBytes, timeoutMs, cancelId, signal, true);
 }
 
 // Encoded image bytes decoded by the browser's own codecs, which run off the main thread:

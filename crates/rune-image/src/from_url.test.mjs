@@ -7,6 +7,7 @@ import {
     decodeAnimatedFrame,
     decodeImage,
     fetchBytes,
+    fetchBytesStrict,
     openAnimatedDecoder,
 } from './from_url.js';
 
@@ -606,5 +607,39 @@ test('fetchBytes cancels non-OK response bodies and rejects invalid cap/timeout 
         await assert.rejects(() => fetchBytes('a.png', -1, 5000), RangeError);
         await assert.rejects(() => fetchBytes('a.png', 1024, 0), RangeError);
         await assert.rejects(() => fetchBytes('a.png', 1024, Number.POSITIVE_INFINITY), RangeError);
+    });
+});
+
+test('fetchBytesStrict enforces redirect: error and rejects redirected responses', async () => {
+    const seenInits = [];
+    await withGlobals({
+        document: { baseURI: 'https://example.test/app/' },
+        fetch: async (target, init) => {
+            seenInits.push(init);
+            if (target.pathname.endsWith('/ok.json')) {
+                return makeStreamResponse({
+                    url: target.href,
+                    headers: { 'content-type': 'application/json', 'content-length': '2' },
+                    chunks: [new Uint8Array([123, 125])],
+                }).response;
+            }
+            const mock = makeStreamResponse({
+                url: 'https://169.254.169.254/latest/meta-data/',
+                headers: { 'content-type': 'application/json' },
+                chunks: [new Uint8Array([123, 125])],
+            });
+            mock.response.redirected = true;
+            return mock.response;
+        },
+    }, async () => {
+        const [, , bytes] = await fetchBytesStrict('ok.json', 1024, 5000);
+        assert.deepEqual([...bytes], [123, 125]);
+        assert.equal(seenInits[0]?.redirect, 'error');
+
+        await assert.rejects(
+            () => fetchBytesStrict('redirect.json', 1024, 5000),
+            (err) => err.runeRedirect === true && /redirects are disallowed/.test(err.message),
+        );
+        assert.equal(seenInits[1]?.redirect, 'error');
     });
 });

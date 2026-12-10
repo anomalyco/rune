@@ -3,11 +3,17 @@
 //!
 //! Enforces per-stream output byte caps mid-stream before any allocation grows past the limit.
 
+use std::sync::LazyLock;
+
 use super::dotlottie::DotLottieLimits;
 use super::limits::LottieError;
 
 pub(super) const MIN_RATIO_CHECK_BYTES: usize = 1024;
 const MAX_BITS: usize = 15;
+/// Maximum blocks permitted in a single DEFLATE stream that emit zero output bytes.
+const MAX_EMPTY_BLOCKS: usize = 64;
+/// Baseline block count cap before scaling linearly with `max_out_bytes`.
+const MAX_BLOCKS_BASE: usize = 4_096;
 const CODE_LEN_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 const LEN_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
@@ -67,19 +73,33 @@ pub fn inflate_raw_stream(
     max_out_bytes: usize,
 ) -> Result<usize, DeflateError> {
     let mut bits = BitReader { data: src, pos: start_pos, buf: 0, len: 0 };
+    let max_blocks = MAX_BLOCKS_BASE.saturating_add(max_out_bytes / 256);
+    let mut blocks = 0usize;
+    let mut empty_blocks = 0usize;
     loop {
         let bfinal = bits.read_bits(1)?;
+        let before_len = out.len();
         match bits.read_bits(2)? {
             0 => inflate_stored(&mut bits, out, max_out_bytes)?,
             1 => {
-                let (lit, dist) = fixed_tables()?;
-                inflate_huffman(&mut bits, &lit, &dist, out, max_out_bytes)?;
+                let (lit, dist) = &*FIXED_TABLES;
+                inflate_huffman(&mut bits, lit, dist, out, max_out_bytes)?;
             }
             2 => {
                 let (lit, dist) = read_dynamic_tables(&mut bits)?;
                 inflate_huffman(&mut bits, &lit, &dist, out, max_out_bytes)?;
             }
             _ => return Err(DeflateError::Malformed),
+        }
+        blocks += 1;
+        if blocks > max_blocks {
+            return Err(DeflateError::Malformed);
+        }
+        if out.len() == before_len {
+            empty_blocks += 1;
+            if empty_blocks > MAX_EMPTY_BLOCKS {
+                return Err(DeflateError::Malformed);
+            }
         }
         if bfinal != 0 {
             break;
@@ -243,14 +263,16 @@ impl Huffman {
     }
 }
 
-fn fixed_tables() -> Result<(Huffman, Huffman), DeflateError> {
+static FIXED_TABLES: LazyLock<(Huffman, Huffman)> = LazyLock::new(|| {
     let mut lit_lens = [0u8; 288];
     lit_lens[..144].fill(8);
     lit_lens[144..256].fill(9);
     lit_lens[256..280].fill(7);
     lit_lens[280..288].fill(8);
-    Ok((Huffman::build(&lit_lens, MAX_BITS)?, Huffman::build(&[5u8; 32], MAX_BITS)?))
-}
+    let lit = Huffman::build(&lit_lens, MAX_BITS).expect("RFC 1951 fixed literal table is valid");
+    let dist = Huffman::build(&[5u8; 32], MAX_BITS).expect("RFC 1951 fixed distance table is valid");
+    (lit, dist)
+});
 
 fn read_dynamic_tables(bits: &mut BitReader<'_>) -> Result<(Huffman, Huffman), DeflateError> {
     let hlit = bits.read_bits(5)? as usize + 257;
