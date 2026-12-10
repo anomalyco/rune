@@ -7,6 +7,7 @@
 use rune::machine::Effects;
 use rune::{BoolHandler, El, Tx, TxHandler};
 
+use super::popover::{apply_opt, builder_setters, floating_builder_setters};
 use crate::{FloatingPlacement, Placement, anchor_trigger, nonblank, trigger_key};
 
 /// Tolerance in seconds when comparing a tick clock against a scheduled deadline (matching
@@ -22,7 +23,6 @@ pub const DEFAULT_HOVER_CARD_OPEN_DELAY: f64 = 0.3;
 /// Default hover card close delay in seconds (200 ms) so the pointer can cross the gap into the
 /// card without dismissing it.
 pub const DEFAULT_HOVER_CARD_CLOSE_DELAY: f64 = 0.2;
-
 
 /// Standard tooltip surface sub-element key: `{key}-tooltip`.
 pub fn tooltip_key(key: &str) -> String {
@@ -114,6 +114,12 @@ impl Default for TooltipState {
     }
 }
 
+macro_rules! delay_setters {
+    ($($f:ident),+) => {
+        $( #[doc = concat!("Sets `", stringify!($f), "` in seconds (clamps to `0.0`).")] pub fn $f(mut self, secs: f64) -> Self { self.$f = sanitize_delay(secs); self } )+
+    };
+}
+
 impl TooltipState {
     /// Creates a delay machine with explicit `open_delay` and `close_delay` in seconds.
     /// Non-finite or negative delays clamp to `0.0`.
@@ -148,53 +154,25 @@ impl TooltipState {
     /// the gutter into the card, no skip delay, does not open on focus by default, interactive
     /// content hover enabled, and stays open on trigger press.
     pub fn hover_card() -> Self {
-        Self::new(DEFAULT_HOVER_CARD_OPEN_DELAY, DEFAULT_HOVER_CARD_CLOSE_DELAY)
-            .skip_delay(0.0)
-            .open_on_focus(false)
-            .interactive(true)
-            .dismiss_on_press(false)
+        Self::new(
+            DEFAULT_HOVER_CARD_OPEN_DELAY,
+            DEFAULT_HOVER_CARD_CLOSE_DELAY,
+        )
+        .skip_delay(0.0)
+        .open_on_focus(false)
+        .interactive(true)
+        .dismiss_on_press(false)
     }
 
-    /// Sets the open delay in seconds (non-finite or negative clamps to `0.0`).
-    pub fn open_delay(mut self, secs: f64) -> Self {
-        self.open_delay = sanitize_delay(secs);
-        self
-    }
-
-    /// Sets the close delay in seconds (non-finite or negative clamps to `0.0`).
-    pub fn close_delay(mut self, secs: f64) -> Self {
-        self.close_delay = sanitize_delay(secs);
-        self
-    }
-
-    /// Sets the warm-reopen skip window in seconds after a natural close (non-finite or negative
-    /// clamps to `0.0`). Re-entering the trigger within this window opens immediately.
-    pub fn skip_delay(mut self, secs: f64) -> Self {
-        self.skip_delay = sanitize_delay(secs);
-        self
-    }
-
-    /// Controls whether keyboard focus on the trigger opens the surface immediately.
-    pub fn open_on_focus(mut self, enabled: bool) -> Self {
-        self.open_on_focus = enabled;
-        self
-    }
-
-    /// Controls whether hovering the floating surface cancels closing and keeps it open.
-    pub fn interactive(mut self, enabled: bool) -> Self {
-        self.interactive = enabled;
-        self
-    }
-
-    /// Controls whether [`TooltipEvent::Press`] dismisses the surface immediately.
-    pub fn dismiss_on_press(mut self, enabled: bool) -> Self {
-        self.dismiss_on_press = enabled;
-        self
-    }
+    delay_setters!(open_delay, close_delay, skip_delay);
+    builder_setters!((set(bool): open_on_focus, interactive, dismiss_on_press));
 
     /// Returns whether the floating surface should be mounted (`Open` or `Closing`).
     pub const fn is_open(&self) -> bool {
-        matches!(self.phase, TooltipPhase::Open | TooltipPhase::Closing { .. })
+        matches!(
+            self.phase,
+            TooltipPhase::Open | TooltipPhase::Closing { .. }
+        )
     }
 
     /// Returns the current [`TooltipPhase`].
@@ -236,7 +214,9 @@ impl TooltipState {
             return true;
         }
         self.skip_delay > 0.0
-            && self.last_closed.is_some_and(|t| now >= t && now - t <= self.skip_delay)
+            && self
+                .last_closed
+                .is_some_and(|t| now >= t && now - t <= self.skip_delay)
     }
 
     fn maybe_close(&mut self, now: f64) -> Effects<TooltipEffect> {
@@ -383,187 +363,8 @@ impl TooltipState {
     }
 }
 
-/// Headless anchored tooltip builder: wraps a trigger in `{key}-trigger` and, while `open` is
-/// true, pushes the caller-supplied surface into `layer` keyed `{key}-tooltip` with
-/// `role="tooltip"`, optional accessible label, trigger description / `aria-describedby` link,
-/// floating placement, and optional hover/focus/Escape hooks.
-pub struct Tooltip {
-    key: String,
-    trigger: Option<El>,
-    content: Option<El>,
-    open: bool,
-    floating: FloatingPlacement,
-    label: Option<String>,
-    describe_trigger: bool,
-    described_by: bool,
-    trigger_hover: Option<BoolHandler>,
-    trigger_focus: Option<BoolHandler>,
-    content_hover: Option<BoolHandler>,
-    escape: Option<TxHandler>,
-}
-
-impl Tooltip {
-    /// Creates a headless tooltip keyed `key` (closed by default, `Bottom` placement, 4 pt gap,
-    /// `describe_trigger = true`, `described_by = false`).
-    pub fn new(key: impl Into<String>) -> Self {
-        Self {
-            key: key.into(),
-            trigger: None,
-            content: None,
-            open: false,
-            floating: FloatingPlacement::new(Placement::Bottom),
-            label: None,
-            describe_trigger: true,
-            described_by: false,
-            trigger_hover: None,
-            trigger_focus: None,
-            content_hover: None,
-            escape: None,
-        }
-    }
-
-    /// Sets the trigger element rendered in place.
-    pub fn trigger(mut self, trigger: El) -> Self {
-        self.trigger = Some(trigger);
-        self
-    }
-
-    /// Sets the floating tooltip surface element mounted into `layer` while open.
-    pub fn content(mut self, content: El) -> Self {
-        self.content = Some(content);
-        self
-    }
-
-    /// Sets the floating tooltip surface lazily, invoking `render` only when `open` is true.
-    pub fn content_with(mut self, render: impl FnOnce() -> El) -> Self {
-        if self.open {
-            self.content = Some(render());
-        }
-        self
-    }
-
-    /// Controls whether the floating tooltip surface is mounted.
-    pub fn open(mut self, open: bool) -> Self {
-        self.open = open;
-        self
-    }
-
-    /// Preferred placement relative to the trigger (preserves the configured gap).
-    pub fn placement(mut self, placement: Placement) -> Self {
-        let gap = self.floating.gap_points();
-        self.floating = FloatingPlacement::new(placement).gap(gap);
-        self
-    }
-
-    /// Distance in points between trigger and tooltip surface (default `4.0`).
-    pub fn gap(mut self, gap: f32) -> Self {
-        self.floating = self.floating.gap(gap);
-        self
-    }
-
-    /// Full [`FloatingPlacement`] configuration.
-    pub fn floating(mut self, floating: FloatingPlacement) -> Self {
-        self.floating = floating;
-        self
-    }
-
-    /// Accessible name (`aria-label`) on the tooltip surface; also applied as the trigger's
-    /// accessible `description` while open when [`Self::describe_trigger`] is `true`.
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = nonblank(label);
-        self
-    }
-
-    /// Whether an open tooltip's [`Self::label`] sets `aria-description` on the trigger
-    /// (`true` by default).
-    pub fn describe_trigger(mut self, enabled: bool) -> Self {
-        self.describe_trigger = enabled;
-        self
-    }
-
-    /// Whether the trigger sets `aria-describedby` pointing to `{key}-tooltip` while open
-    /// (`false` by default).
-    pub fn described_by(mut self, enabled: bool) -> Self {
-        self.described_by = enabled;
-        self
-    }
-
-    /// Attaches [`El::on_hover_change`] to the trigger anchor wrapper (for driving
-    /// [`TooltipState`]).
-    pub fn on_trigger_hover<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.on_trigger_hover_handler(BoolHandler::new(f))
-    }
-    /// Installs a pre-erased trigger hover [`BoolHandler`].
-    pub fn on_trigger_hover_handler(mut self, handler: BoolHandler) -> Self { self.trigger_hover = Some(handler); self }
-    /// Attaches [`El::on_focus_within_change`] to the trigger anchor wrapper (for driving
-    /// [`TooltipState`] on keyboard focus).
-    pub fn on_trigger_focus<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.on_trigger_focus_handler(BoolHandler::new(f))
-    }
-    /// Installs a pre-erased trigger focus-within [`BoolHandler`].
-    pub fn on_trigger_focus_handler(mut self, handler: BoolHandler) -> Self { self.trigger_focus = Some(handler); self }
-    /// Attaches [`El::on_hover_change`] to the open tooltip surface (WCAG 1.4.13 hoverable
-    /// tooltips).
-    pub fn on_content_hover<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.on_content_hover_handler(BoolHandler::new(f))
-    }
-    /// Installs a pre-erased content hover [`BoolHandler`].
-    pub fn on_content_hover_handler(mut self, handler: BoolHandler) -> Self { self.content_hover = Some(handler); self }
-    /// Attaches [`El::on_escape`] to the open tooltip surface so `Escape` dismisses it.
-    pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.on_escape_handler(TxHandler::new(f))
-    }
-    /// Installs a pre-erased `Escape` dismissal [`TxHandler`].
-    pub fn on_escape_handler(mut self, handler: TxHandler) -> Self { self.escape = Some(handler); self }
-
-    /// Returns the keyed trigger wrapper (`{key}-trigger`) and, when open, pushes the anchored
-    /// tooltip surface (`{key}-tooltip`, `role="tooltip"`) into `layer`.
-    pub fn build(self, layer: &mut Vec<El>) -> El {
-        let anchor_key = trigger_key(&self.key);
-        let tip_key = tooltip_key(&self.key);
-        let open = self.open;
-        let described = if open && self.describe_trigger { self.label.clone() } else { None };
-        let link_describedby = open && self.described_by;
-
-        let trigger = self.trigger.map(|mut t| {
-            if let Some(desc) = described {
-                t = t.description(desc);
-            }
-            if link_describedby {
-                t = t.described_by(tip_key.clone());
-            }
-            t
-        });
-        let mut anchor = anchor_trigger(anchor_key.clone(), trigger);
-        if let Some(hover) = self.trigger_hover {
-            anchor = anchor.on_hover_change_handler(hover);
-        }
-        if let Some(focus) = self.trigger_focus {
-            anchor = anchor.on_focus_within_change_handler(focus);
-        }
-        if !open {
-            return anchor;
-        }
-
-        let mut surface = self.content.unwrap_or_else(rune::el).key(tip_key).role("tooltip");
-        if let Some(label) = self.label {
-            surface = surface.label(label);
-        }
-        if let Some(hover) = self.content_hover {
-            surface = surface.on_hover_change_handler(hover);
-        }
-        if let Some(escape) = self.escape {
-            surface = surface.on_escape_handler(escape);
-        }
-        layer.push(self.floating.apply(surface, &anchor_key));
-        anchor
-    }
-}
-
-/// Headless anchored hover-card builder: pairs a trigger wrapped in `{key}-trigger` with a rich
-/// floating preview surface keyed `{key}-card` (default `"group"` role unless overridden via
-/// [`Self::role`]), floating placement, and hover / `Escape` hooks.
-pub struct HoverCard {
+#[derive(Default)]
+struct FloatingHintCore {
     key: String,
     trigger: Option<El>,
     content: Option<El>,
@@ -572,170 +373,175 @@ pub struct HoverCard {
     role: Option<&'static str>,
     label: Option<String>,
     description: Option<String>,
+    describe_trigger: bool,
     described_by: bool,
-    hover: Option<BoolHandler>,
     trigger_hover: Option<BoolHandler>,
+    trigger_focus: Option<BoolHandler>,
+    content_hover: Option<BoolHandler>,
     escape: Option<TxHandler>,
 }
 
-impl HoverCard {
-    /// Creates a headless hover card keyed `key` (closed by default, `Bottom` placement, 4 pt
-    /// gap, default `"group"` role).
-    pub fn new(key: impl Into<String>) -> Self {
+impl FloatingHintCore {
+    fn new(key: impl Into<String>, role: Option<&'static str>, describe_trigger: bool) -> Self {
         Self {
             key: key.into(),
-            trigger: None,
-            content: None,
-            open: false,
             floating: FloatingPlacement::new(Placement::Bottom),
-            role: None,
-            label: None,
-            description: None,
-            described_by: false,
-            hover: None,
-            trigger_hover: None,
-            escape: None,
+            role,
+            describe_trigger,
+            ..Self::default()
         }
     }
 
-    /// Sets the trigger element rendered in place.
-    pub fn trigger(mut self, trigger: El) -> Self {
-        self.trigger = Some(trigger);
-        self
-    }
+    fn build(self, surface_key: String, default_surface: fn() -> El, layer: &mut Vec<El>) -> El {
+        let anchor_key = trigger_key(&self.key);
+        let open = self.open;
+        let described = (open && self.describe_trigger)
+            .then(|| self.label.clone())
+            .flatten();
+        let link_describedby = open && self.described_by;
 
-    /// Sets the floating preview card element mounted into `layer` while open.
-    pub fn content(mut self, content: El) -> Self {
-        self.content = Some(content);
-        self
-    }
-
-    /// Sets the floating preview card lazily, invoking `render` only when `open` is true.
-    pub fn content_with(mut self, render: impl FnOnce() -> El) -> Self {
-        if self.open {
-            self.content = Some(render());
+        let trigger = self.trigger.map(|mut t| {
+            apply_opt!(t; described => description);
+            if link_describedby {
+                t = t.described_by(surface_key.clone());
+            }
+            t
+        });
+        let mut anchor = anchor_trigger(anchor_key.clone(), trigger);
+        apply_opt!(anchor; self.trigger_hover => on_hover_change_handler, self.trigger_focus => on_focus_within_change_handler);
+        if !open {
+            return anchor;
         }
+
+        let mut surface = self
+            .content
+            .unwrap_or_else(default_surface)
+            .key(surface_key);
+        apply_opt!(surface;
+            self.role => role,
+            self.label => label,
+            self.description => description,
+            self.content_hover => on_hover_change_handler,
+            self.escape => on_escape_handler,
+        );
+        layer.push(self.floating.apply(surface, &anchor_key));
+        anchor
+    }
+}
+
+macro_rules! impl_hint_common {
+    ($ty:ty, $role:expr, $describe:expr, $key_fn:path, $default_surface:path) => {
+        impl $ty {
+            /// Creates a headless floating hint keyed `key` (closed, `Bottom` placement, 4 pt gap).
+            pub fn new(key: impl Into<String>) -> Self { Self { core: FloatingHintCore::new(key, $role, $describe) } }
+            floating_builder_setters!(surface: core.);
+            /// Accessible name (`aria-label`) on the floating surface.
+            pub fn label(mut self, label: impl Into<String>) -> Self { self.core.label = nonblank(label); self }
+            /// Whether the trigger sets `aria-describedby` pointing to the open surface (`false` by default).
+            pub fn described_by(mut self, enabled: bool) -> Self { self.core.described_by = enabled; self }
+            /// Installs a pre-erased trigger hover [`BoolHandler`].
+            pub fn on_trigger_hover_handler(mut self, handler: BoolHandler) -> Self { self.core.trigger_hover = Some(handler); self }
+            /// Attaches [`El::on_escape`] to the open surface so `Escape` dismisses it.
+            pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.on_escape_handler(TxHandler::new(f)) }
+            /// Installs a pre-erased `Escape` dismissal [`TxHandler`].
+            pub fn on_escape_handler(mut self, handler: TxHandler) -> Self { self.core.escape = Some(handler); self }
+            /// Returns the keyed trigger wrapper (`{key}-trigger`) and, when open, pushes the anchored surface into `layer`.
+            pub fn build(self, layer: &mut Vec<El>) -> El { let key = $key_fn(&self.core.key); self.core.build(key, $default_surface, layer) }
+        }
+    };
+}
+
+macro_rules! impl_bool_handlers {
+    (tx: $( $on:ident => $on_handler:ident; )*) => {
+        $(
+            #[doc = concat!("Registers a typed `", stringify!($on), "` callback.")]
+            pub fn $on<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+                self.$on_handler(BoolHandler::new(f))
+            }
+        )*
+    };
+    (pair: $( $on:ident, $on_tx:ident => $on_handler:ident; )*) => {
+        $(
+            #[doc = concat!("Registers a typed `", stringify!($on), "` callback.")]
+            pub fn $on<S: 'static>(self, f: impl Fn(&mut S, bool) + 'static) -> Self {
+                self.$on_handler(BoolHandler::new(move |s: &mut S, over, _| f(s, over)))
+            }
+            #[doc = concat!("[`Self::", stringify!($on), "`] receiving [`Tx`].")]
+            pub fn $on_tx<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+                self.$on_handler(BoolHandler::new(f))
+            }
+        )*
+    };
+}
+
+/// Headless anchored tooltip builder: wraps a trigger in `{key}-trigger` and, while `open` is
+/// true, pushes the caller-supplied surface into `layer` keyed `{key}-tooltip` with
+/// `role="tooltip"`, optional accessible label, trigger description / `aria-describedby` link,
+/// floating placement, and optional hover/focus/Escape hooks.
+pub struct Tooltip {
+    core: FloatingHintCore,
+}
+
+impl_hint_common!(Tooltip, Some("tooltip"), true, tooltip_key, rune::el);
+
+impl Tooltip {
+    /// Whether an open tooltip's [`Self::label`] sets `aria-description` on the trigger (`true` by default).
+    pub fn describe_trigger(mut self, enabled: bool) -> Self {
+        self.core.describe_trigger = enabled;
         self
     }
 
-    /// Controls whether the floating card surface is mounted.
-    pub fn open(mut self, open: bool) -> Self {
-        self.open = open;
+    impl_bool_handlers!(tx:
+        on_trigger_hover => on_trigger_hover_handler;
+        on_trigger_focus => on_trigger_focus_handler;
+        on_content_hover => on_content_hover_handler;
+    );
+
+    /// Installs a pre-erased trigger focus-within [`BoolHandler`].
+    pub fn on_trigger_focus_handler(mut self, handler: BoolHandler) -> Self {
+        self.core.trigger_focus = Some(handler);
         self
     }
 
-    /// Preferred placement relative to the trigger (preserves the configured gap).
-    pub fn placement(mut self, placement: Placement) -> Self {
-        let gap = self.floating.gap_points();
-        self.floating = FloatingPlacement::new(placement).gap(gap);
+    /// Installs a pre-erased content hover [`BoolHandler`].
+    pub fn on_content_hover_handler(mut self, handler: BoolHandler) -> Self {
+        self.core.content_hover = Some(handler);
         self
     }
+}
 
-    /// Distance in points between trigger and card surface (default `4.0`).
-    pub fn gap(mut self, gap: f32) -> Self {
-        self.floating = self.floating.gap(gap);
-        self
-    }
+/// Headless anchored hover-card builder: pairs a trigger wrapped in `{key}-trigger` with a rich
+/// floating preview surface keyed `{key}-card` (default `"group"` role unless overridden via
+/// [`Self::role`]), floating placement, and hover / `Escape` hooks.
+pub struct HoverCard {
+    core: FloatingHintCore,
+}
 
-    /// Full [`FloatingPlacement`] configuration.
-    pub fn floating(mut self, floating: FloatingPlacement) -> Self {
-        self.floating = floating;
-        self
-    }
+impl_hint_common!(HoverCard, None, false, hover_card_key, rune::col);
 
+impl HoverCard {
     /// Accessible role for the open card surface (e.g. `"dialog"`, `"region"`, `"note"`). Blank
     /// values leave the default `"group"` role unchanged.
     pub fn role(mut self, role: &'static str) -> Self {
-        self.role = (!role.trim().is_empty()).then_some(role);
-        self
-    }
-
-    /// Accessible name (`aria-label`) for the open card surface.
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = nonblank(label);
+        self.core.role = (!role.trim().is_empty()).then_some(role);
         self
     }
 
     /// Accessible description (`aria-description`) for the open card surface.
     pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
+        self.core.description = Some(description.into());
         self
     }
 
-    /// Whether the trigger sets `aria-describedby` pointing to `{key}-card` while open (`false`
-    /// by default).
-    pub fn described_by(mut self, enabled: bool) -> Self {
-        self.described_by = enabled;
-        self
-    }
+    impl_bool_handlers!(pair:
+        on_hover, on_hover_tx => on_hover_handler;
+        on_trigger_hover, on_trigger_hover_tx => on_trigger_hover_handler;
+    );
 
-    /// Called with `true` when the pointer enters the open card surface (descendants included)
-    /// and `false` when it leaves.
-    pub fn on_hover<S: 'static>(self, f: impl Fn(&mut S, bool) + 'static) -> Self {
-        self.on_hover_handler(BoolHandler::new(move |s: &mut S, over, _| f(s, over)))
-    }
-    /// [`Self::on_hover`] receiving [`Tx`] for cancelling or scheduling close timers.
-    pub fn on_hover_tx<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.on_hover_handler(BoolHandler::new(f))
-    }
     /// Installs a pre-erased card hover [`BoolHandler`].
-    pub fn on_hover_handler(mut self, handler: BoolHandler) -> Self { self.hover = Some(handler); self }
-    /// Called with `true` when the pointer enters the trigger anchor and `false` when it leaves.
-    pub fn on_trigger_hover<S: 'static>(self, f: impl Fn(&mut S, bool) + 'static) -> Self {
-        self.on_trigger_hover_handler(BoolHandler::new(move |s: &mut S, over, _| f(s, over)))
-    }
-    /// [`Self::on_trigger_hover`] receiving [`Tx`].
-    pub fn on_trigger_hover_tx<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.on_trigger_hover_handler(BoolHandler::new(f))
-    }
-    /// Installs a pre-erased trigger hover [`BoolHandler`].
-    pub fn on_trigger_hover_handler(mut self, handler: BoolHandler) -> Self { self.trigger_hover = Some(handler); self }
-    /// Attaches [`El::on_escape`] to the open card surface.
-    pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.on_escape_handler(TxHandler::new(f))
-    }
-    /// Installs a pre-erased `Escape` dismissal [`TxHandler`].
-    pub fn on_escape_handler(mut self, handler: TxHandler) -> Self { self.escape = Some(handler); self }
-
-    /// Returns the keyed trigger wrapper (`{key}-trigger`) and, when open, pushes the anchored
-    /// card surface (`{key}-card`) into `layer`.
-    pub fn build(self, layer: &mut Vec<El>) -> El {
-        let anchor_key = trigger_key(&self.key);
-        let card_key = hover_card_key(&self.key);
-        let link_describedby = self.open && self.described_by;
-        let trigger = self.trigger.map(|t| {
-            if link_describedby {
-                t.described_by(card_key.clone())
-            } else {
-                t
-            }
-        });
-        let mut anchor = anchor_trigger(anchor_key.clone(), trigger);
-        if let Some(hover) = self.trigger_hover {
-            anchor = anchor.on_hover_change_handler(hover);
-        }
-        if !self.open {
-            return anchor;
-        }
-
-        let mut surface = self.content.unwrap_or_else(rune::col).key(card_key);
-        if let Some(role) = self.role {
-            surface = surface.role(role);
-        }
-        if let Some(label) = self.label {
-            surface = surface.label(label);
-        }
-        if let Some(description) = self.description {
-            surface = surface.description(description);
-        }
-        if let Some(hover) = self.hover {
-            surface = surface.on_hover_change_handler(hover);
-        }
-        if let Some(escape) = self.escape {
-            surface = surface.on_escape_handler(escape);
-        }
-        layer.push(self.floating.apply(surface, &anchor_key));
-        anchor
+    pub fn on_hover_handler(mut self, handler: BoolHandler) -> Self {
+        self.core.content_hover = Some(handler);
+        self
     }
 }
 
