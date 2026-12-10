@@ -625,6 +625,7 @@ fn worker_exits_after_idle_and_respawns_on_subsequent_compile_request() {
     let tid_of = |_: ElementShaderPipelineKey, _: &u64, _: &AtomicBool| Ok(std::thread::current().id());
     assert_eq!(worker.enqueue(key(1), Priority::Demand, Some(Arc::clone(&wake)), 1, tid_of), EnqueueStatus::Pending);
     wake_rx.recv_timeout(Duration::from_secs(2)).expect("first compile wakes");
+    assert!(wake.take_visible());
     worker.wait_all();
     let tid1 = worker.drain_completed()[0].outcome.as_ref().copied().expect("first compile ok");
     assert!(wait_until(Duration::from_secs(2), || !worker.has_live_thread()), "idle worker must exit");
