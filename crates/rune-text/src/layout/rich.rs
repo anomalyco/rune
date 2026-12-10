@@ -109,8 +109,14 @@ impl TextInput<'_> {
     }
 
     /// [`shape_key`] of this text in its direction.
+    #[allow(dead_code)]
     pub(crate) fn fresh_shape_key(&self, scale: f32) -> u64 {
-        let key = crate::shape_key(self.content, self.spans, self.style, scale, self.wrap_anywhere, self.pills);
+        self.fresh_shape_key_with_proof(SpanProof::UNCERTIFIED, scale)
+    }
+
+    /// Like [`Self::fresh_shape_key`], honoring a proven [`SpanProof`] for `self.spans`.
+    pub(crate) fn fresh_shape_key_with_proof(&self, proof: SpanProof, scale: f32) -> u64 {
+        let key = crate::shape_key_certified(self.content, self.spans, proof, self.style, scale, self.wrap_anywhere, self.pills);
         let key = crate::mix_span_boxes(key, self.span_boxes);
         let key = crate::mix_inline_boxes(key, self.inline_boxes);
         let key = crate::mix_line_widgets(key, self.line_widgets);

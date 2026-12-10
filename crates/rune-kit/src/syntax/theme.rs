@@ -94,16 +94,42 @@ impl SyntaxTheme {
     /// [`Span`]s for `highlights`, each range moved `offset` bytes on: where the code starts in
     /// the text the spans style. They set a colour, and a weight for kinds the theme gives one.
     pub fn spans(&self, highlights: &[Highlight], offset: usize) -> Vec<Span> {
-        highlights
-            .iter()
-            .map(|(r, p)| {
-                let mut sp = Span::new(r.start + offset, r.end + offset);
-                sp.color = Some(self.paint(*p));
-                if let Paint::Kind(k) = p {
-                    sp.weight = self.weight(*k);
-                }
-                sp
-            })
-            .collect()
+        self.certified_spans(highlights, offset).into_vec()
+    }
+
+    /// [`CertifiedSpans`](rune::text::CertifiedSpans) for `highlights`, each range moved `offset`
+    /// bytes on, classifying every emitted span as it is pushed so paint-only and sorted/disjoint
+    /// proofs reflect the actual tokens emitted under this theme.
+    pub fn certified_spans(&self, highlights: &[Highlight], offset: usize) -> rune::text::CertifiedSpans {
+        let mut out = rune::text::CertifiedSpans::with_capacity(highlights.len());
+        self.append_certified_spans(highlights, offset, &mut out);
+        out
+    }
+
+    /// Appends themed [`Span`]s for `highlights` (shifted by `offset` bytes) onto `out`,
+    /// updating `out`'s [`SpanProof`](rune::text::SpanProof) from each emitted span.
+    pub fn append_certified_spans(
+        &self,
+        highlights: &[Highlight],
+        offset: usize,
+        out: &mut rune::text::CertifiedSpans,
+    ) {
+        rune::text::record_spans_converted(highlights.len());
+        for (r, p) in highlights {
+            let Some(start) = r.start.checked_add(offset).and_then(|v| u32::try_from(v).ok()) else {
+                out.invalidate_proof();
+                break;
+            };
+            let Some(end) = r.end.checked_add(offset).and_then(|v| u32::try_from(v).ok()) else {
+                out.invalidate_proof();
+                break;
+            };
+            let mut sp = Span::new(start as usize, end as usize);
+            sp.color = Some(self.paint(*p));
+            if let Paint::Kind(k) = p {
+                sp.weight = self.weight(*k);
+            }
+            out.push(sp);
+        }
     }
 }
