@@ -15,39 +15,43 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::AtomicU64},
 };
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, NSObjectProtocol, ProtocolObject},
-    sel,
+    runtime::{AnyObject, NSObjectProtocol},
 };
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSCellImagePosition, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventType, NSFont, NSFontWeightRegular, NSImage, NSImageScaling,
-    NSMenu, NSMenuDelegate, NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem,
-    NSVariableStatusItemLength, NSView,
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuDelegate,
 };
-use objc2_foundation::{NSObject, NSString};
+use objc2_foundation::NSObject;
 
 #[path = "macos_menu.rs"]
 mod menu;
-use menu::{
-    MenuTarget, build_menu, clear_menu_targets, make_image, populate_menu, validate_icon_layout,
-};
+#[path = "macos/native_handle.rs"]
+mod native_handle;
+#[path = "macos/registry.rs"]
+mod registry;
+#[path = "macos/status_item.rs"]
+mod status_item;
+#[cfg(test)]
+use menu::make_image;
+use menu::{MenuTarget, build_menu, clear_menu_targets, populate_menu};
+pub(super) use native_handle::Native;
+pub(super) use registry::remove_all;
+#[cfg(test)]
+use registry::{remove_all_on_main, remove_item};
+use registry::{ITEMS, LiveItem, apply_menu, live_entry, reapply_highlight, refresh_rect};
+pub(super) use status_item::StatusItemHost;
 
-use super::{
-    Handler, MacClickAction, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
-    classify_mac_click, file_drop::TrayDropRegistration, macos_screen_rect_to_physical,
-    primary_click_opens_menu,
-};
+#[cfg(test)]
+use super::TrayError;
+use super::{Handler, MacClickAction, TrayEvent, TrayIcon, TrayItem, TraySpec, classify_mac_click};
 
 const DEFAULT_BAR_THICKNESS: f64 = 22.0;
 
@@ -83,176 +87,7 @@ impl Model {
     }
 }
 
-/// Thin platform seam around `NSStatusBar` / `NSStatusItem` / `NSStatusBarButton`, so headless
-/// tests can drive image construction, menu building, click routing, updates and teardown without
-/// creating a visible item in the live macOS menu bar.
-pub(super) trait StatusItemHost: 'static {
-    fn set_image(&self, image: &NSImage);
-    fn set_title(&self, title: &str);
-    fn set_tooltip(&self, tooltip: Option<&str>);
-    fn set_accessibility(&self, identifier: Option<&str>, label: Option<&str>);
-    fn set_highlighted(&self, highlighted: bool);
-    fn screen_rect(&self, mtm: MainThreadMarker) -> Option<[i32; 4]>;
-    fn set_menu(&self, menu: Option<&NSMenu>);
-    fn pop_up_menu(&self, menu: &NSMenu);
-    fn set_accept_file_drops(&self, _mtm: MainThreadMarker, _on_event: Option<Handler>) {}
-    fn on_main(&self, work: Box<dyn FnOnce() + Send>) {
-        crate::platform::main_queue::on_main(work);
-    }
-    fn remove(&self);
-}
-
-struct SystemStatusItem {
-    bar: Retained<NSStatusBar>,
-    item: Retained<NSStatusItem>,
-    button: Retained<NSStatusBarButton>,
-    drop_target: RefCell<Option<TrayDropRegistration>>,
-    removed: Cell<bool>,
-}
-
-impl SystemStatusItem {
-    fn new(
-        mtm: MainThreadMarker,
-        bar: Retained<NSStatusBar>,
-        target: &ButtonTarget,
-    ) -> Result<Self, TrayError> {
-        let item = bar.statusItemWithLength(NSVariableStatusItemLength);
-        let Some(button) = item.button(mtm) else {
-            bar.removeStatusItem(&item);
-            return Err(TrayError::Backend("NSStatusItem has no button".into()));
-        };
-        button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
-        // Monospaced digits in the menu-bar font so live counters keep steady width.
-        let bar_font_size = NSFont::menuBarFontOfSize(0.0).pointSize();
-        // SAFETY: `NSFontWeightRegular` is an immutable AppKit font-weight constant.
-        let font = NSFont::monospacedDigitSystemFontOfSize_weight(bar_font_size, unsafe { NSFontWeightRegular });
-        button.setFont(Some(&font));
-        // SAFETY: main-thread AppKit button; `target` is retained in `ITEMS` until `remove`
-        // clears both target and action.
-        unsafe {
-            button.setTarget(Some(target));
-            button.setAction(Some(sel!(runeTrayClick:)));
-        }
-        let _ = button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
-        Ok(Self { bar, item, button, drop_target: RefCell::new(None), removed: Cell::new(false) })
-    }
-}
-
-impl StatusItemHost for SystemStatusItem {
-    fn set_image(&self, image: &NSImage) {
-        self.button.setImage(Some(image));
-    }
-
-    fn set_title(&self, title: &str) {
-        if title.is_empty() {
-            self.button.setTitle(&NSString::from_str(""));
-            self.button.setImagePosition(NSCellImagePosition::ImageOnly);
-        } else {
-            self.button.setImagePosition(NSCellImagePosition::ImageLeading);
-            self.button.setTitle(&NSString::from_str(title));
-        }
-    }
-
-    fn set_tooltip(&self, tooltip: Option<&str>) {
-        let tip = tooltip.filter(|s| !s.is_empty()).map(NSString::from_str);
-        self.button.setToolTip(tip.as_deref());
-    }
-
-    fn set_accessibility(&self, identifier: Option<&str>, label: Option<&str>) {
-        if self.removed.get() {
-            return;
-        }
-        let identifier = identifier.filter(|s| !s.is_empty()).map(NSString::from_str);
-        let label = label.filter(|s| !s.is_empty()).map(NSString::from_str);
-        self.button.setAccessibilityIdentifier(identifier.as_deref());
-        self.button.setAccessibilityLabel(label.as_deref());
-        if let Some(image) = self.button.image() {
-            image.setAccessibilityDescription(label.as_deref());
-        }
-    }
-
-    fn set_highlighted(&self, highlighted: bool) {
-        if !self.removed.get() {
-            self.button.highlight(highlighted);
-        }
-    }
-
-    fn screen_rect(&self, mtm: MainThreadMarker) -> Option<[i32; 4]> {
-        if self.removed.get() {
-            return None;
-        }
-        let window = self.button.window()?;
-        let in_window = self.button.convertRect_toView(self.button.bounds(), None);
-        let rect = window.convertRectToScreen(in_window);
-        let primary_height = NSScreen::screens(mtm).iter().next()?.frame().size.height;
-        let scale = window.backingScaleFactor();
-        macos_screen_rect_to_physical(
-            rect.origin.x,
-            rect.origin.y,
-            rect.size.width,
-            rect.size.height,
-            primary_height,
-            scale,
-        )
-    }
-
-    fn set_menu(&self, menu: Option<&NSMenu>) {
-        if !self.removed.get() {
-            self.item.setMenu(menu);
-        }
-    }
-
-    fn pop_up_menu(&self, menu: &NSMenu) {
-        if self.removed.get() {
-            return;
-        }
-        self.item.setMenu(Some(menu));
-        // SAFETY: main-thread status bar button; with `item.menu` set, `performClick:` opens
-        // and tracks the status item's menu synchronously with native highlight and placement.
-        unsafe { self.button.performClick(None) };
-        self.item.setMenu(None);
-    }
-
-    fn set_accept_file_drops(&self, mtm: MainThreadMarker, on_event: Option<Handler>) {
-        let previous = self.drop_target.borrow_mut().take();
-        drop(previous);
-        if self.removed.get() {
-            return;
-        }
-        if let Some(on_event) = on_event {
-            let button_view: &NSView = &self.button;
-            *self.drop_target.borrow_mut() =
-                Some(TrayDropRegistration::install(mtm, button_view, on_event));
-        }
-    }
-
-    fn remove(&self) {
-        if self.removed.replace(true) {
-            return;
-        }
-        let previous = self.drop_target.borrow_mut().take();
-        drop(previous);
-        // SAFETY: main-thread button; clear the non-retaining target before dropping it.
-        unsafe {
-            self.button.setTarget(None);
-            self.button.setAction(None);
-        }
-        self.item.setMenu(None);
-        self.bar.removeStatusItem(&self.item);
-    }
-}
-
-struct LiveItem {
-    host: Rc<dyn StatusItemHost>,
-    target: Retained<ButtonTarget>,
-    model: Arc<Mutex<Model>>,
-}
-
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-thread_local! {
-    static ITEMS: RefCell<HashMap<u64, LiveItem>> = RefCell::new(HashMap::new());
-}
 
 struct ButtonIvars {
     id: u64,
@@ -472,281 +307,6 @@ fn install_native(
     });
     apply_menu(id, mtm);
     Native { id, model }
-}
-
-#[allow(clippy::type_complexity)]
-fn live_entry(id: u64) -> Option<(Rc<dyn StatusItemHost>, Arc<Mutex<Model>>)> {
-    ITEMS
-        .try_with(|map| map.borrow().get(&id).map(|live| (live.host.clone(), live.model.clone())))
-        .ok()
-        .flatten()
-}
-
-#[allow(clippy::type_complexity)]
-fn live_entry_with_target(
-    id: u64,
-) -> Option<(Rc<dyn StatusItemHost>, Retained<ButtonTarget>, Arc<Mutex<Model>>)> {
-    ITEMS
-        .try_with(|map| {
-            map.borrow()
-                .get(&id)
-                .map(|live| (live.host.clone(), live.target.clone(), live.model.clone()))
-        })
-        .ok()
-        .flatten()
-}
-
-fn detach_attached_menu(target: &ButtonTarget) {
-    let detached = target.ivars().attached_menu.borrow_mut().take();
-    if let Some((menu, _)) = detached {
-        menu.setDelegate(None);
-        clear_menu_targets(&menu);
-    }
-}
-
-fn apply_menu(id: u64, mtm: MainThreadMarker) {
-    let Some((host, target, model)) = live_entry_with_target(id) else { return };
-    let should_attach = {
-        let m = model.lock().unwrap_or_else(|e| e.into_inner());
-        primary_click_opens_menu(m.menu_on_primary_click, !m.menu.is_empty())
-    };
-    let ivars = target.ivars();
-    if should_attach {
-        let mut slot = ivars.attached_menu.borrow_mut();
-        if slot.is_none() {
-            let menu = NSMenu::new(mtm);
-            menu.setAutoenablesItems(false);
-            crate::native_menu::set_layout_direction(&menu);
-            menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
-            *slot = Some((menu.clone(), None));
-            drop(slot);
-            host.set_menu(Some(&menu));
-        }
-    } else if ivars.attached_menu.borrow().is_some() {
-        host.set_menu(None);
-        detach_attached_menu(&target);
-    }
-}
-
-fn apply_accessibility(id: u64) {
-    let Some((host, model)) = live_entry(id) else { return };
-    let (spec_id, label) = {
-        let m = model.lock().unwrap_or_else(|e| e.into_inner());
-        (m.id.clone(), m.accessibility_label.clone())
-    };
-    host.set_accessibility(non_empty(&spec_id), non_empty(&label));
-}
-
-fn apply_tooltip(id: u64) {
-    let Some((host, model)) = live_entry(id) else { return };
-    let tip = model.lock().unwrap_or_else(|e| e.into_inner()).tooltip.clone();
-    host.set_tooltip(non_empty(&tip));
-}
-
-fn apply_highlighted(id: u64) {
-    let Some((host, model)) = live_entry(id) else { return };
-    let highlighted = model.lock().unwrap_or_else(|e| e.into_inner()).highlighted;
-    host.set_highlighted(highlighted);
-}
-
-/// Image, title and click tracking can clear the button's highlight, so a highlight the app
-/// still holds is set again after them.
-fn reapply_highlight(id: u64) {
-    let Some((host, model)) = live_entry(id) else { return };
-    if model.lock().unwrap_or_else(|e| e.into_inner()).highlighted {
-        host.set_highlighted(true);
-    }
-}
-
-fn apply_title(id: u64, mtm: MainThreadMarker) {
-    let Some((host, model)) = live_entry(id) else { return };
-    let title = model.lock().unwrap_or_else(|e| e.into_inner()).title.clone();
-    host.set_title(&title);
-    reapply_highlight(id);
-    model.lock().unwrap_or_else(|e| e.into_inner()).rect = host.screen_rect(mtm);
-}
-
-fn apply_icon(id: u64, mtm: MainThreadMarker) -> Result<(), TrayError> {
-    let Some((host, model)) = live_entry(id) else { return Ok(()) };
-    let (icon, thickness, label) = {
-        let m = model.lock().unwrap_or_else(|e| e.into_inner());
-        (m.icon.clone(), m.thickness, m.accessibility_label.clone())
-    };
-    let image = make_image(&icon, thickness, &label)?;
-    host.set_image(&image);
-    reapply_highlight(id);
-    model.lock().unwrap_or_else(|e| e.into_inner()).rect = host.screen_rect(mtm);
-    Ok(())
-}
-
-fn refresh_rect(id: u64, mtm: MainThreadMarker) -> Option<[i32; 4]> {
-    let (host, model) = live_entry(id)?;
-    let rect = host.screen_rect(mtm);
-    model.lock().unwrap_or_else(|e| e.into_inner()).rect = rect;
-    rect
-}
-
-fn remove_item(id: u64) {
-    let Some(live) = ITEMS.try_with(|map| map.borrow_mut().remove(&id)).ok().flatten() else { return };
-    detach_attached_menu(&live.target);
-    let previous = live.target.ivars().last_menu.borrow_mut().take();
-    if let Some((menu, _)) = previous {
-        clear_menu_targets(&menu);
-    }
-    live.host.remove();
-}
-
-fn remove_all_on_main() {
-    let ids: Vec<u64> = ITEMS.try_with(|map| map.borrow().keys().copied().collect()).unwrap_or_default();
-    for id in ids {
-        remove_item(id);
-    }
-}
-
-pub(super) fn remove_all() {
-    if MainThreadMarker::new().is_some() {
-        remove_all_on_main();
-    } else {
-        crate::platform::main_queue::on_main(remove_all_on_main);
-    }
-}
-
-pub(super) struct Native {
-    id: u64,
-    model: Arc<Mutex<Model>>,
-}
-
-impl Native {
-    pub(super) fn new(spec: TraySpec, on_event: Handler) -> Result<Self, TrayError> {
-        let mtm = MainThreadMarker::new().ok_or_else(|| {
-            TrayError::Backend("macOS tray must be created on the main thread".into())
-        })?;
-        let bar = NSStatusBar::systemStatusBar();
-        let thickness = valid_thickness(bar.thickness());
-        let label = accessibility_label(&spec).to_owned();
-        let image = make_image(&spec.icon, thickness, &label)?;
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let model = Arc::new(Mutex::new(Model::from_spec(spec, thickness, label)));
-        let target = alloc_button_target(mtm, id, model.clone(), on_event);
-        let host = Rc::new(SystemStatusItem::new(mtm, bar, &target)?);
-        Ok(install_native(mtm, id, model, target, host, &image))
-    }
-
-    pub(super) fn set_menu(&self, menu: Vec<TrayItem>) {
-        let should_sync = {
-            let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
-            m.menu = menu;
-            m.menu_on_primary_click
-        };
-        if !should_sync {
-            return;
-        }
-        let id = self.id;
-        if let Some(mtm) = MainThreadMarker::new() {
-            apply_menu(id, mtm);
-        } else {
-            crate::platform::main_queue::on_main(move || {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    apply_menu(id, mtm);
-                }
-            });
-        }
-    }
-
-    pub(super) fn set_tooltip(&self, tooltip: String) {
-        self.model.lock().unwrap_or_else(|e| e.into_inner()).tooltip = tooltip;
-        let id = self.id;
-        if MainThreadMarker::new().is_some() {
-            apply_tooltip(id);
-        } else {
-            crate::platform::main_queue::on_main(move || apply_tooltip(id));
-        }
-    }
-
-    pub(super) fn set_accessibility_label(&self, label: String) {
-        self.model.lock().unwrap_or_else(|e| e.into_inner()).accessibility_label = label;
-        let id = self.id;
-        if MainThreadMarker::new().is_some() {
-            apply_accessibility(id);
-        } else {
-            crate::platform::main_queue::on_main(move || apply_accessibility(id));
-        }
-    }
-
-    pub(super) fn set_icon(&self, icon: TrayIcon) -> Result<(), TrayError> {
-        let thickness = self.model.lock().unwrap_or_else(|e| e.into_inner()).thickness;
-        validate_icon_layout(&icon, thickness)?;
-        self.model.lock().unwrap_or_else(|e| e.into_inner()).icon = icon;
-        let id = self.id;
-        if let Some(mtm) = MainThreadMarker::new() {
-            apply_icon(id, mtm)
-        } else {
-            crate::platform::main_queue::on_main(move || {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    apply_icon(id, mtm).ok();
-                }
-            });
-            Ok(())
-        }
-    }
-
-    pub(super) fn set_icon_name(&self, _name: String) {}
-
-    pub(super) fn set_title(&self, title: String) {
-        self.model.lock().unwrap_or_else(|e| e.into_inner()).title = title;
-        let id = self.id;
-        if let Some(mtm) = MainThreadMarker::new() {
-            apply_title(id, mtm);
-        } else {
-            crate::platform::main_queue::on_main(move || {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    apply_title(id, mtm);
-                }
-            });
-        }
-    }
-
-    pub(super) fn set_highlighted(&self, highlighted: bool) {
-        self.model.lock().unwrap_or_else(|e| e.into_inner()).highlighted = highlighted;
-        let id = self.id;
-        // From a tray callback this runs inside the button's click tracking, which unhighlights
-        // the button when it ends; applying the model's latest value on the next main-queue turn
-        // lands after that.
-        if MainThreadMarker::new().is_some() {
-            apply_highlighted(id);
-            if let Some((host, _)) = live_entry(id) {
-                host.on_main(Box::new(move || apply_highlighted(id)));
-            }
-        } else {
-            crate::platform::main_queue::on_main(move || apply_highlighted(id));
-        }
-    }
-
-    pub(super) fn rect(&self) -> Option<[i32; 4]> {
-        let id = self.id;
-        if let Some(mtm) = MainThreadMarker::new() {
-            refresh_rect(id, mtm)
-        } else {
-            let cached = self.model.lock().unwrap_or_else(|e| e.into_inner()).rect;
-            crate::platform::main_queue::on_main(move || {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    let _ = refresh_rect(id, mtm);
-                }
-            });
-            cached
-        }
-    }
-}
-
-impl Drop for Native {
-    fn drop(&mut self) {
-        let id = self.id;
-        if MainThreadMarker::new().is_some() {
-            remove_item(id);
-        } else {
-            crate::platform::main_queue::on_main(move || remove_item(id));
-        }
-    }
 }
 
 #[cfg(test)]
