@@ -95,7 +95,7 @@ pub(super) fn parse_dev(args: &[String]) -> Result<Command, CliError> {
     while i < args.len() {
         let raw = args[i].as_str();
         if raw == "--" {
-            opts.app_args.extend(args[i + 1..].iter().cloned());
+            opts.app_args.extend_from_slice(&args[i + 1..]);
             break;
         }
         let (flag, inline) = split_flag(raw);
@@ -115,9 +115,8 @@ pub(super) fn parse_dev(args: &[String]) -> Result<Command, CliError> {
             }
             "-F" | "--features" => {
                 let v = value_or_next(args, &mut i, "--features", inline)?;
-                for feat in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    opts.features.push(feat.to_string());
-                }
+                let feats = v.split(',').map(str::trim).filter(|s| !s.is_empty());
+                opts.features.extend(feats.map(str::to_owned));
             }
             "--patch" => {
                 let v = value_or_next(args, &mut i, "--patch", inline)?;
@@ -197,7 +196,7 @@ pub(super) fn parse_check(args: &[String]) -> Result<Command, CliError> {
     while i < args.len() {
         let raw = args[i].as_str();
         if raw == "--" {
-            opts.cargo_args.extend(args[i + 1..].iter().cloned());
+            opts.cargo_args.extend_from_slice(&args[i + 1..]);
             break;
         }
         let (flag, inline) = split_flag(raw);

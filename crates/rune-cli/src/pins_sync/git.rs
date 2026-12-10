@@ -110,7 +110,7 @@ pub(super) fn required_patches_at(manifest: &Path, rev: &str) -> Result<Vec<Stri
 pub fn peer_rune_rev(peer_manifest: &Path) -> Result<String, CliError> {
     let text = read_text(peer_manifest)?;
     let doc = parse_toml(&text, peer_manifest)?;
-    let revs: Vec<String> = collect_dep_entries(&doc)
+    let mut revs: Vec<String> = collect_dep_entries(&doc)
         .into_iter()
         .filter(|entry| {
             entry
@@ -123,12 +123,12 @@ pub fn peer_rune_rev(peer_manifest: &Path) -> Result<String, CliError> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    match revs.as_slice() {
-        [] => Err(CliError::new(format!(
+    match revs.len() {
+        0 => Err(CliError::new(format!(
             "{} has no anomalyco/rune git dependency with a `rev`; pin the peer first",
             peer_manifest.display()
         ))),
-        [rev] => Ok(rev.clone()),
+        1 => Ok(revs.swap_remove(0)),
         _ => Err(CliError::new(format!(
             "{} pins more than one Rune rev ({}); make the peer agree first",
             peer_manifest.display(),
@@ -234,7 +234,14 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, CliError> {
             tail.join("\n")
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(utf8_or_lossy(output.stdout))
+}
+
+/// Takes `bytes` as a `String` without a copy when they are valid UTF-8 (git's usual output),
+/// replacing invalid sequences only when there are some.
+fn utf8_or_lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
 /// A fresh temporary folder for one fetch, removed on drop.

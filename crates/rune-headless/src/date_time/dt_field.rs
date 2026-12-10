@@ -193,7 +193,7 @@ impl DateTimeField {
         let max_date = spec.max.map(DateTimeValue::date);
         let picker_btn = has_picker.then(|| {
             let controls = if built_in_picker {
-                Some(content_key(&format!("{prefix}-popover")))
+                Some(content_key(&[prefix.as_str(), "-popover"].concat()))
             } else {
                 self.date_picker_controls.take().filter(|s| !s.is_empty())
             };

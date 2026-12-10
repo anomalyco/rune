@@ -114,7 +114,7 @@ pub fn plan_sync_with_cargo(
             required_patches_from_manifest(&text).map_err(CliError::new)?
         }
     };
-    let required = sorted_patches(&required);
+    let required = sorted_patches(required);
 
     let peer = match (&target.peer_dir, &opts.peer_rev) {
         (Some(dir), Some(peer_rev)) => {
@@ -324,11 +324,10 @@ fn normalize_rev(rev: &str) -> Result<String, CliError> {
     Ok(rev.to_ascii_lowercase())
 }
 
-fn sorted_patches(patches: &[String]) -> Vec<String> {
-    let mut sorted = patches.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    sorted
+fn sorted_patches(mut patches: Vec<String>) -> Vec<String> {
+    patches.sort_unstable();
+    patches.dedup();
+    patches
 }
 
 fn read_text(path: &Path) -> Result<String, CliError> {

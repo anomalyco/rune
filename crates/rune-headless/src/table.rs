@@ -252,18 +252,18 @@ pub fn reorder_visible_columns(
     if from == to || from >= visible.len() || to >= visible.len() {
         return None;
     }
-    let mut vis = visible.to_vec();
-    let mut all = all_ordered.to_vec();
-    let id = vis.remove(from);
-    all.retain(|c| *c != id);
-    let at = match vis.get(to) {
+    // Reads `visible` with `from` removed in place instead of cloning every visible ID.
+    let rest = |k: usize| visible.get(k + usize::from(k >= from));
+    let id = &visible[from];
+    let mut all = Vec::with_capacity(all_ordered.len() + 1);
+    all.extend(all_ordered.iter().filter(|c| *c != id).cloned());
+    let at = match rest(to) {
         Some(next) => all.iter().position(|c| c == next),
-        None => vis
-            .last()
+        None => rest(visible.len() - 2)
             .and_then(|last| all.iter().position(|c| c == last))
             .map(|i| i + 1),
     };
-    all.insert(at.unwrap_or(all.len()), id);
+    all.insert(at.unwrap_or(all.len()), id.clone());
     Some(all)
 }
 
