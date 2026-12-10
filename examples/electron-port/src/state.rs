@@ -380,7 +380,7 @@ impl Workspace {
             Some(i) => i,
             None => {
                 let title = title_from_slug(id);
-                let body = format!("Opened via deep link {URL_SCHEME}://open/{id}.");
+                let body = ["Opened via deep link ", URL_SCHEME, "://open/", id, "."].concat();
                 self.docs.push(Document::new(id, title, &body));
                 self.docs.len() - 1
             }
@@ -391,7 +391,7 @@ impl Workspace {
             self.main_doc = idx;
             WindowSlot::Main
         };
-        self.last_deep_link = Some(format!("{URL_SCHEME}://open/{id}"));
+        self.last_deep_link = Some([URL_SCHEME, "://open/", id].concat());
         self.status = format!("Deep link -> \"{}\" ({})", self.docs[idx].title, target.label());
         target
     }

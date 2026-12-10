@@ -169,7 +169,7 @@ pub(super) fn permission_from_setting_error(hr: HRESULT) -> Permission {
 pub(super) fn register(identity: &Identity) -> Result<(), String> {
     check_id(&identity.id)?;
     let key = windows_registry::CURRENT_USER
-        .create(format!("Software\\Classes\\AppUserModelId\\{}", identity.id))
+        .create(["Software\\Classes\\AppUserModelId\\", identity.id.as_str()].concat())
         .map_err(|e| format!("AppUserModelId key: {e}"))?;
     let name = windows_format::display_name(identity);
     windows_format::write_app_id_values(
@@ -220,14 +220,14 @@ fn register_scheme(scheme: &str, name: &str) -> Result<(), String> {
     let scheme = valid_scheme(scheme)?;
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let exe = exe.to_string_lossy();
-    let classes = windows_registry::CURRENT_USER.create(format!("Software\\Classes\\{scheme}")).map_err(|e| format!("{scheme} key: {e}"))?;
-    classes.set_string("", format!("URL:{name}")).map_err(|e| format!("{scheme}: {e}"))?;
+    let classes = windows_registry::CURRENT_USER.create(["Software\\Classes\\", scheme.as_str()].concat()).map_err(|e| format!("{scheme} key: {e}"))?;
+    classes.set_string("", ["URL:", name].concat()).map_err(|e| format!("{scheme}: {e}"))?;
     classes.set_string("URL Protocol", "").map_err(|e| format!("{scheme} URL Protocol: {e}"))?;
     let set = |path: &str, value: String| {
         classes.create(path).and_then(|k| k.set_string("", value)).map_err(|e| format!("{scheme}\\{path}: {e}"))
     };
-    set("DefaultIcon", format!("\"{exe}\",0"))?;
-    set("shell\\open\\command", format!("\"{exe}\" \"%1\""))?;
+    set("DefaultIcon", ["\"", &*exe, "\",0"].concat())?;
+    set("shell\\open\\command", ["\"", &*exe, "\" \"%1\""].concat())?;
     Ok(())
 }
 
@@ -329,7 +329,7 @@ fn activator() -> Option<String> {
     static FOUND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     FOUND.get_or_init(|| {
         let app = app_id()?;
-        windows_registry::CURRENT_USER.open(format!("Software\\Classes\\AppUserModelId\\{app}")).ok()?.get_string("CustomActivator").ok().filter(|c| !c.is_empty())
+        windows_registry::CURRENT_USER.open(["Software\\Classes\\AppUserModelId\\", app.as_str()].concat()).ok()?.get_string("CustomActivator").ok().filter(|c| !c.is_empty())
     }).clone()
 }
 

@@ -319,13 +319,13 @@ impl Parser {
                 self.d.classes[idx].namespace = ns;
             }
             if let Some(g) = generic {
-                self.d.classes[idx].label = format!("{id}<{g}>");
+                self.d.classes[idx].label = [id, "<", g, ">"].concat();
             }
             return Some(idx);
         }
         self.budget()?;
         let label = match generic {
-            Some(g) => format!("{id}<{g}>"),
+            Some(g) => [id, "<", g, ">"].concat(),
             None => id.to_owned(),
         };
         self.d.classes.push(ClassNode {
