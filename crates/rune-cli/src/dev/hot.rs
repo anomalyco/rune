@@ -38,11 +38,10 @@ pub enum ChangeDecision {
     Restart { reason: String },
 }
 
-/// Quotes a single argument using POSIX shell rules compatible with `shell_words::split` (which
-/// `dx` uses to parse `--cargo-args`).
-pub fn shell_quote_arg(arg: &str) -> String {
+fn push_shell_quoted(out: &mut String, arg: &str) {
     if arg.is_empty() {
-        return "''".to_string();
+        out.push_str("''");
+        return;
     }
     let safe = arg.bytes().all(|b| {
         b.is_ascii_alphanumeric()
@@ -52,9 +51,9 @@ pub fn shell_quote_arg(arg: &str) -> String {
             )
     });
     if safe {
-        return arg.to_string();
+        out.push_str(arg);
+        return;
     }
-    let mut out = String::with_capacity(arg.len() + 2);
     out.push('\'');
     for ch in arg.chars() {
         if ch == '\'' {
@@ -64,6 +63,13 @@ pub fn shell_quote_arg(arg: &str) -> String {
         }
     }
     out.push('\'');
+}
+
+/// Quotes a single argument using POSIX shell rules compatible with `shell_words::split` (which
+/// `dx` uses to parse `--cargo-args`).
+pub fn shell_quote_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    push_shell_quoted(&mut out, arg);
     out
 }
 
@@ -76,10 +82,15 @@ pub(crate) fn dx_unsplittable_arg(args: &[String]) -> Option<&str> {
 
 /// Joins arguments with POSIX shell quoting so `shell_words::split` recovers each token verbatim.
 pub fn shell_join(args: &[String]) -> String {
-    args.iter()
-        .map(|a| shell_quote_arg(a))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let cap: usize = args.iter().map(|a| a.len() + 3).sum();
+    let mut out = String::with_capacity(cap);
+    for (idx, arg) in args.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        push_shell_quoted(&mut out, arg);
+    }
+    out
 }
 
 /// Evaluates a snapshot diff against `patch_globs` and the embedded AST guard.
@@ -97,7 +108,7 @@ pub fn classify_change(
     if !diff.added.is_empty() || !diff.removed.is_empty() {
         let mut names = diff.added;
         names.extend(diff.removed);
-        names.sort();
+        names.sort_unstable();
         return Some(ChangeDecision::Restart {
             reason: format!("files added/removed: {}", names.join(", ")),
         });
@@ -239,7 +250,8 @@ pub fn build_dx_args_with_tty(
     stdout_is_tty: bool,
 ) -> Vec<String> {
     let interactive = resolve_interactive(cfg.interactive, stdin_is_tty, stdout_is_tty);
-    let mut features = vec!["hot".to_string()];
+    let mut features = Vec::with_capacity(1 + cfg.features.len());
+    features.push("hot".to_string());
     for f in &cfg.features {
         if f != "hot" && !features.contains(f) {
             features.push(f.clone());
@@ -273,12 +285,21 @@ pub fn build_dx_args_with_tty(
     }
 
     if !cfg.meta.has_hot_profile {
-        let mut cargo_args = Vec::new();
-        for item in RUNE_HOT_PROFILE_CONFIG {
-            cargo_args.push("--config".to_string());
-            cargo_args.push((*item).to_string());
+        let cap: usize = "--cargo-args=".len()
+            + RUNE_HOT_PROFILE_CONFIG
+                .iter()
+                .map(|item| "--config ".len() + item.len() + 3)
+                .sum::<usize>();
+        let mut flag = String::with_capacity(cap);
+        flag.push_str("--cargo-args=");
+        for (idx, item) in RUNE_HOT_PROFILE_CONFIG.iter().enumerate() {
+            if idx > 0 {
+                flag.push(' ');
+            }
+            flag.push_str("--config ");
+            push_shell_quoted(&mut flag, item);
         }
-        args.push(format!("--cargo-args={}", shell_join(&cargo_args)));
+        args.push(flag);
     }
 
     // dx splits `--args` on whitespace and doesn't unquote it, so the arguments go joined by

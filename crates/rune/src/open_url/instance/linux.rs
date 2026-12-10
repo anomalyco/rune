@@ -82,12 +82,17 @@ pub(super) fn claim(id: &str) -> bool {
 /// the user's own under the temporary folder. None when neither can be had, or the path is
 /// too long for a socket.
 fn socket_path(id: &str) -> Option<PathBuf> {
-    let clean: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' }).collect();
     let dir = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()) {
         Some(dir) => dir,
         None => own_temp_dir()?,
     };
-    let path = dir.join(format!("rune-instance-{clean}.sock"));
+    let mut filename = String::with_capacity("rune-instance-.sock".len() + id.len());
+    filename.push_str("rune-instance-");
+    for c in id.chars() {
+        filename.push(if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' });
+    }
+    filename.push_str(".sock");
+    let path = dir.join(filename);
     (path.as_os_str().len() <= PATH_MAX).then_some(path)
 }
 
@@ -136,7 +141,8 @@ fn claimed(path: PathBuf, listener: UnixListener) -> bool {
         }
     });
     if let Ok(listener) = spawned {
-        *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
+        let prev = LISTENER.lock().unwrap_or_else(|e| e.into_inner()).replace(listener);
+        drop(prev);
     }
     true
 }
@@ -159,7 +165,10 @@ pub(super) fn release() {
     // An empty connection wakes the listener from `accept`; it's made before the socket goes.
     let wake = UnixStream::connect(path).ok();
     std::fs::remove_file(path).ok();
-    if let Some(listener) = LISTENER.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|_| wake.is_some()) {
+    let listener = LISTENER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if wake.is_some()
+        && let Some(listener) = listener
+    {
         listener.join().ok();
     }
 }

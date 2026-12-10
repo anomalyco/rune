@@ -72,27 +72,34 @@ pub(super) type Filter = (String, Vec<(u32, String)>);
 /// The portal rejects filters with an empty name or an empty pattern list.
 pub(super) fn filters_indexed(options: &FileDialogOptions) -> Vec<(usize, Filter)> {
     options.filters.iter().enumerate().filter_map(|(original_index, (name, extensions))| {
-        let mut patterns = Vec::new();
-        let mut labels = Vec::new();
+        let mut patterns = Vec::with_capacity(extensions.len());
+        let mut auto_label = String::new();
+        let push_label = |out: &mut String, prefix: &str, part: &str| {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(prefix);
+            out.push_str(part);
+        };
         for ext in extensions {
             let Some(parsed) = parse_filter_pattern(ext) else { continue };
             match parsed {
                 FilterPattern::Wildcard => {
                     patterns.push((0, "*".into()));
-                    if name.is_empty() { labels.push("*".into()); }
+                    if name.is_empty() { push_label(&mut auto_label, "", "*"); }
                 }
                 FilterPattern::Mime(mime) => {
-                    if name.is_empty() { labels.push(mime.clone()); }
+                    if name.is_empty() { push_label(&mut auto_label, "", &mime); }
                     patterns.push((1, mime));
                 }
                 FilterPattern::Extension(e) => {
-                    if name.is_empty() { labels.push(format!("*.{e}")); }
+                    if name.is_empty() { push_label(&mut auto_label, "*.", &e); }
                     patterns.push((0, extension_glob(&e)));
                 }
             }
         }
         if patterns.is_empty() { return None; }
-        let label = if name.is_empty() { labels.join(", ") } else { name.clone() };
+        let label = if name.is_empty() { auto_label } else { name.clone() };
         Some((original_index, (label, patterns)))
     }).collect()
 }
@@ -170,7 +177,7 @@ pub(super) fn uri_path(uri: &str) -> Result<PathBuf, FileDialogError> {
         Some(at) if rest[..at].eq_ignore_ascii_case("localhost") => &rest[at..],
         _ => return Err(invalid()),
     };
-    let bytes = path.split(['?', '#']).next().unwrap_or_default().as_bytes();
+    let bytes = path.split_once(['?', '#']).map_or(path, |(p, _)| p).as_bytes();
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

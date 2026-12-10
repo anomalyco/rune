@@ -136,10 +136,16 @@ pub(super) fn sort_in<T>(items: &mut [(String, T)], locale: &str) -> bool {
         return false;
     }
     let collator = Collator { at: collator, icu };
+    let mut a_buf = Vec::new();
+    let mut b_buf = Vec::new();
     items.sort_by(|(a, _), (b, _)| {
-        let (a, b): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
+        a_buf.clear();
+        a_buf.extend(a.encode_utf16());
+        b_buf.clear();
+        b_buf.extend(b.encode_utf16());
         // SAFETY: the collator is live, and the strings outlive the call.
-        unsafe { (icu.collate)(collator.at, a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32) }.cmp(&0)
+        unsafe { (icu.collate)(collator.at, a_buf.as_ptr(), a_buf.len() as i32, b_buf.as_ptr(), b_buf.len() as i32) }
+            .cmp(&0)
     });
     true
 }

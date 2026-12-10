@@ -55,7 +55,12 @@ pub struct Part<T: 'static> {
 pub fn collect<T: Copy>(parts: &[Part<T>]) -> Vec<T> {
     let mut parts: Vec<&Part<T>> = parts.iter().collect();
     parts.sort_by_key(|p| p.module);
-    parts.iter().flat_map(|p| p.items.iter().copied()).collect()
+    let total: usize = parts.iter().map(|p| p.items.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for part in parts {
+        out.extend_from_slice(part.items);
+    }
+    out
 }
 
 /// `own` with `more` folded in by name: an item named like one of `own` joins it, any other is new
@@ -67,7 +72,8 @@ pub fn merge<T: Copy>(
     join: impl Fn(&mut T, &T),
 ) -> Vec<T> {
     let (last, own) = own.split_last().map_or((None, own), |(l, rest)| (Some(*l), rest));
-    let mut out: Vec<T> = own.to_vec();
+    let mut out = Vec::with_capacity(own.len() + more.len() + usize::from(last.is_some()));
+    out.extend_from_slice(own);
     for m in more {
         match out.iter_mut().find(|o| name(o) == name(m)) {
             Some(o) => join(o, m),
