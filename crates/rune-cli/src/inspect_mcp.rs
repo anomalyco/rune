@@ -24,22 +24,16 @@ pub(crate) const MAX_WAIT_TIMEOUT_S: f64 = 300.0;
 
 /// Platform `sockaddr_un.sun_path` byte limit (excluding trailing NUL), mirroring
 /// `crates/rune/src/tooling/inspect_socket/transport.rs`.
-#[cfg(any(
+pub const UNIX_SUN_PATH_MAX: usize = if cfg!(any(
     target_vendor = "apple",
     target_os = "freebsd",
     target_os = "openbsd",
     target_os = "netbsd"
-))]
-pub const UNIX_SUN_PATH_MAX: usize = 103;
-/// Platform `sockaddr_un.sun_path` byte limit (excluding trailing NUL), mirroring
-/// `crates/rune/src/tooling/inspect_socket/transport.rs`.
-#[cfg(not(any(
-    target_vendor = "apple",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd"
-)))]
-pub const UNIX_SUN_PATH_MAX: usize = 107;
+)) {
+    103
+} else {
+    107
+};
 
 /// Validates a single `sockaddr_un.sun_path` byte slice against empty, NUL, and `max_len` limits.
 ///
@@ -400,18 +394,10 @@ fn split_paced_input_buckets(params: &Map<String, Value>) -> Option<Vec<Vec<Valu
 
     tagged.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut buckets: Vec<Vec<Value>> = Vec::new();
-    let mut current_bits: Option<u64> = None;
-    for (t, _, ev) in tagged {
-        let bits = t.to_bits();
-        if current_bits != Some(bits) {
-            buckets.push(Vec::new());
-            current_bits = Some(bits);
-        }
-        if let Some(bucket) = buckets.last_mut() {
-            bucket.push(ev.clone());
-        }
-    }
+    let buckets: Vec<Vec<Value>> = tagged
+        .chunk_by(|a, b| a.0.to_bits() == b.0.to_bits())
+        .map(|run| run.iter().map(|&(_, _, ev)| ev.clone()).collect())
+        .collect();
     (buckets.len() >= 2).then_some(buckets)
 }
 
@@ -422,23 +408,11 @@ pub fn forward_input_rpc(
     params: &Value,
     mut forward: impl FnMut(&Value) -> Result<Value, CliError>,
 ) -> Result<Value, CliError> {
-    let Some(obj) = params.as_object() else {
-        let rpc = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "input",
-            "params": params,
-        });
-        return forward(&rpc);
-    };
-    let Some(buckets) = split_paced_input_buckets(obj) else {
-        let rpc = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "input",
-            "params": params,
-        });
-        return forward(&rpc);
+    let paced = params
+        .as_object()
+        .and_then(|obj| Some((obj, split_paced_input_buckets(obj)?)));
+    let Some((obj, buckets)) = paced else {
+        return forward(&inspect_rpc("input", params.clone()));
     };
 
     let window = obj.get("window").cloned();
@@ -460,13 +434,7 @@ pub fn forward_input_rpc(
             let remaining = (limit - started.elapsed().as_secs_f64()).max(0.0);
             step_params.insert("timeout".into(), json!(remaining));
         }
-        let rpc = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "input",
-            "params": Value::Object(step_params),
-        });
-        let resp = forward(&rpc)?;
+        let resp = forward(&inspect_rpc("input", Value::Object(step_params)))?;
         if resp.get("error").is_some() {
             return Ok(resp);
         }
@@ -487,6 +455,21 @@ pub fn forward_input_rpc(
     Ok(final_resp)
 }
 
+/// A `rune-inspect` JSON-RPC 2.0 request envelope (`id` 1) calling `method` with `params`.
+fn inspect_rpc(method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
+}
+
+/// An MCP JSON-RPC 2.0 reply carrying `result` for request `id`.
+fn mcp_result(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+/// An MCP JSON-RPC 2.0 error reply for request `id`.
+fn mcp_error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
 fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
@@ -497,26 +480,19 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Opt
             }
             break;
         }
-        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
-            if buf.len().saturating_add(nl) > limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("line exceeds {limit}-byte limit"),
-                ));
-            }
-            buf.extend_from_slice(&chunk[..nl]);
-            reader.consume(nl + 1);
-            break;
-        }
-        if buf.len().saturating_add(chunk.len()) > limit {
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let take = newline.unwrap_or(chunk.len());
+        if buf.len().saturating_add(take) > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("line exceeds {limit}-byte limit"),
             ));
         }
-        buf.extend_from_slice(chunk);
-        let n = chunk.len();
-        reader.consume(n);
+        buf.extend_from_slice(&chunk[..take]);
+        reader.consume(take + usize::from(newline.is_some()));
+        if newline.is_some() {
+            break;
+        }
     }
     if buf.ends_with(b"\r") {
         buf.pop();
@@ -628,11 +604,8 @@ pub fn handle_mcp_request(
     mut forward: impl FnMut(&Value) -> Result<Value, CliError>,
 ) -> Option<Value> {
     if !req.is_object() {
-        return Some(json!({
-            "jsonrpc": "2.0",
-            "id": Value::Null,
-            "error": { "code": -32600, "message": "request must be a JSON object" }
-        }));
+        let message = "request must be a JSON object";
+        return Some(mcp_error(Value::Null, -32600, message));
     }
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -641,63 +614,42 @@ pub fn handle_mcp_request(
     }
     let id_val = id.unwrap_or(Value::Null);
     match method {
-        "initialize" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id_val,
-            "result": {
+        "initialize" => Some(mcp_result(
+            id_val,
+            json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
                 "serverInfo": {
                     "name": "rune-inspect-mcp",
                     "version": env!("CARGO_PKG_VERSION"),
                 }
-            }
-        })),
-        "ping" => Some(json!({ "jsonrpc": "2.0", "id": id_val, "result": {} })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id_val,
-            "result": mcp_tool_catalog(),
-        })),
+            }),
+        )),
+        "ping" => Some(mcp_result(id_val, json!({}))),
+        "tools/list" => Some(mcp_result(id_val, mcp_tool_catalog())),
         "tools/call" => {
             let params = &req["params"];
             let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id_val,
-                    "error": { "code": -32602, "message": "tools/call requires string \"name\"" }
-                }));
+                let message = "tools/call requires string \"name\"";
+                return Some(mcp_error(id_val, -32602, message));
             };
             let Some(rpc_method) = map_mcp_tool_to_method(name) else {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id_val,
-                    "error": { "code": -32602, "message": format!("unknown tool {name:?}") }
-                }));
+                return Some(mcp_error(id_val, -32602, &format!("unknown tool {name:?}")));
             };
             let args = match params.get("arguments") {
                 None | Some(Value::Null) => json!({}),
                 Some(v @ Value::Object(_)) => v.clone(),
                 Some(_) => {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id_val,
-                        "error": { "code": -32602, "message": "tools/call \"arguments\" must be a JSON object or null" }
-                    }));
+                    let message = "tools/call \"arguments\" must be a JSON object or null";
+                    return Some(mcp_error(id_val, -32602, message));
                 }
             };
             let outcome = if rpc_method == "input" {
                 forward_input_rpc(&args, &mut forward)
             } else {
-                let rpc = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": rpc_method,
-                    "params": args,
-                });
-                forward(&rpc)
+                forward(&inspect_rpc(rpc_method, args))
             };
-            match outcome {
+            let (text, is_err) = match outcome {
                 Ok(resp) => {
                     let is_err = resp.get("error").is_some();
                     let body = if is_err {
@@ -706,30 +658,18 @@ pub fn handle_mcp_request(
                         &resp["result"]
                     };
                     let text = serde_json::to_string_pretty(body).unwrap_or_else(|_| "{}".into());
-                    Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id_val,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": is_err,
-                        }
-                    }))
+                    (text, is_err)
                 }
-                Err(err) => Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id_val,
-                    "result": {
-                        "content": [{ "type": "text", "text": err.message }],
-                        "isError": true,
-                    }
-                })),
-            }
+                Err(err) => (err.message, true),
+            };
+            let content = json!([{ "type": "text", "text": text }]);
+            let result = json!({ "content": content, "isError": is_err });
+            Some(mcp_result(id_val, result))
         }
-        other => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id_val,
-            "error": { "code": -32601, "message": format!("unsupported MCP method {other:?}") }
-        })),
+        other => {
+            let message = format!("unsupported MCP method {other:?}");
+            Some(mcp_error(id_val, -32601, &message))
+        }
     }
 }
 
@@ -752,11 +692,7 @@ pub fn run(opts: &InspectMcpArgs) -> Result<(), CliError> {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(err) => {
-                let resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("parse error: {err}") }
-                });
+                let resp = mcp_error(Value::Null, -32700, &format!("parse error: {err}"));
                 write_json_line(&mut writer, &resp)
                     .map_err(|e| CliError::new(format!("MCP stdout write error: {e}")))?;
                 continue;
