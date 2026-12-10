@@ -79,7 +79,7 @@ fn cpu_atlas_starts_small_and_grows_in_power_of_two_row_steps_with_intact_pixels
 }
 
 fn key(glyph: u32) -> GlyphKey {
-    GlyphKey { font: 0, index: 0, glyph, size: 0, coords: 0, subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false }
+    GlyphKey::new(0, 0, glyph, 0, 0, 0, 0, 0, 0, 0, false)
 }
 
 fn fill() -> Fill {
@@ -96,7 +96,7 @@ fn page_evictions_bound_blank_entries() {
     assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).expect("fills page 0").page, 0);
     let kept = atlas.put(8, 8, &[2; 64], 0, 0).expect("page 1 mask");
     assert_eq!(kept.page, 1);
-    atlas.map.insert(key(u32::MAX), Residency::Uploaded(kept));
+    atlas.map.insert(key(GlyphKey::MAX_GLYPH), Residency::Uploaded(kept));
     let per_round = MAX_BLANKS / 3;
     let mut next = 0;
     for round in 0..8 {
@@ -109,7 +109,7 @@ fn page_evictions_bound_blank_entries() {
             assert_eq!(blanks(&atlas), per_round, "under the bound, an eviction keeps blanks");
         }
         assert!(blanks(&atlas) <= MAX_BLANKS, "round {round}: {} blanks", blanks(&atlas));
-        assert!(matches!(atlas.map.get(&key(u32::MAX)), Some(Residency::Uploaded(g)) if g.page == 1), "another page's mask stays");
+        assert!(matches!(atlas.map.get(&key(GlyphKey::MAX_GLYPH)), Some(Residency::Uploaded(g)) if g.page == 1), "another page's mask stays");
     }
     assert!(next as usize > 2 * MAX_BLANKS);
 }
@@ -490,10 +490,10 @@ fn summary(atlas: &Atlas) -> Summary {
             Residency::Filled(g, _) => (3, Some(g)),
             Residency::GpuMask(g) => (4, Some(g)),
         };
-        (k.glyph, tag, g.map_or([0; 3], |g| [u32::from(g.page), u32::from(g.x), u32::from(g.y)]))
+        (k.glyph(), tag, g.map_or([0; 3], |g| [u32::from(g.page), u32::from(g.x), u32::from(g.y)]))
     }).collect();
     entries.sort_unstable();
-    let fills = atlas.fills.iter().map(|q| q.iter().map(|k| k.glyph).collect()).collect();
+    let fills = atlas.fills.iter().map(|q| q.iter().map(|k| k.glyph()).collect()).collect();
     (entries, fills, atlas.upload_gen)
 }
 
@@ -930,4 +930,68 @@ fn text_system_release_hidden_frees_atlas_and_shaped_caches_and_reshapes_cleanly
     let mut rebuilt_quads = Vec::new();
     text.glyphs_in_band_cached(&rebuilt, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut rebuilt_quads);
     assert_eq!(rebuilt_quads.len(), quads.len());
+}
+
+#[test]
+fn glyph_key_is_32b_roundtrips_all_fields_and_hashes_as_four_u64s() {
+    use std::hash::{Hash, Hasher};
+    assert_eq!(size_of::<GlyphKey>(), 32);
+
+    let full = GlyphKey::new(
+        0x1122_3344_5566_7788,
+        u32::from(u16::MAX),
+        GlyphKey::MAX_GLYPH,
+        0xDEAD_BEEF,
+        0x99AA_BBCC_DDEE_FF00,
+        GlyphKey::MAX_SUBPX,
+        GlyphKey::MAX_SUBPY,
+        0xCAFE_BABE,
+        0xE7,
+        GlyphKey::MAX_SKEW,
+        true,
+    );
+    assert_eq!(full.font, 0x1122_3344_5566_7788);
+    assert_eq!(full.coords, 0x99AA_BBCC_DDEE_FF00);
+    assert_eq!(full.size, 0xDEAD_BEEF);
+    assert_eq!(full.dilation, 0xCAFE_BABE);
+    assert_eq!(full.index(), u32::from(u16::MAX));
+    assert_eq!(full.glyph(), GlyphKey::MAX_GLYPH);
+    assert_eq!(full.subpx(), GlyphKey::MAX_SUBPX);
+    assert_eq!(full.subpy(), GlyphKey::MAX_SUBPY);
+    assert_eq!(full.apple(), 0xE7);
+    assert_eq!(full.skew(), GlyphKey::MAX_SKEW);
+    assert!(full.bold());
+
+    let color = full.for_color();
+    assert_eq!(color.font, full.font);
+    assert_eq!(color.coords, full.coords);
+    assert_eq!(color.size, full.size);
+    assert_eq!(color.index(), full.index());
+    assert_eq!(color.glyph(), full.glyph());
+    assert_eq!((color.dilation, color.subpx(), color.subpy(), color.apple(), color.skew(), color.bold()), (0, 0, 0, 0, 0, false));
+
+    let changed = full.with_glyph(42);
+    assert_eq!(changed.glyph(), 42);
+    assert_eq!((changed.index(), changed.subpx(), changed.subpy(), changed.apple(), changed.skew(), changed.bold()), (full.index(), full.subpx(), full.subpy(), full.apple(), full.skew(), full.bold()));
+
+    #[derive(Default)]
+    struct CountHasher { u64s: usize, bytes: usize, acc: u64 }
+    impl Hasher for CountHasher {
+        fn write(&mut self, bytes: &[u8]) { self.bytes += bytes.len(); }
+        fn write_u64(&mut self, i: u64) { self.u64s += 1; self.acc ^= i; }
+        fn finish(&self) -> u64 { self.acc }
+    }
+    let mut h = CountHasher::default();
+    full.hash(&mut h);
+    assert_eq!((h.u64s, h.bytes), (4, 0), "GlyphKey must hash in exactly 4 write_u64 calls");
+
+    let fx = |k: GlyphKey| { let mut f = rune_motion::Fx::default(); k.hash(&mut f); f.finish() };
+    let k0 = GlyphKey::new(1, 0, 42, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
+    let k_subpx = GlyphKey::new(1, 0, 42, 16.0f32.to_bits(), 0, 15, 0, 0, 0, 0, false);
+    let k_subpy = GlyphKey::new(1, 0, 42, 16.0f32.to_bits(), 0, 0, 1, 0, 0, 0, false);
+    assert_ne!(fx(k0) & 0xFFFF, fx(k_subpx) & 0xFFFF, "subpx must diffuse into Fx low 16 bits");
+    assert_ne!(fx(k0) & 0xFFFF, fx(k_subpy) & 0xFFFF, "subpy must diffuse into Fx low 16 bits");
+
+    let (_, [subpx, subpy]) = crate::atlas::glyph_emit::place([1.0e7, 1.0e7], 16.0, [0.5, 0.5], true);
+    assert!(subpx <= GlyphKey::MAX_SUBPX && subpy <= GlyphKey::MAX_SUBPY);
 }

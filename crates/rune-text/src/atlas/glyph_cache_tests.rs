@@ -189,19 +189,19 @@ fn seed_color_glyph(
         let face = Face::of(&gr, &mut coords);
         for g in gr.glyphs() {
             if seen == glyph_idx {
-                let key = GlyphKey {
-                    font: face.font.data.id(),
-                    index: face.font.index,
-                    glyph: g.id,
-                    size: (face.size * k).to_bits(),
-                    coords: face.coords_key,
-                    subpx: 0,
-                    subpy: 0,
-                    dilation: 0,
-                    apple: 0,
-                    skew: 0,
-                    bold: false,
-                };
+                let key = GlyphKey::new(
+                    face.font.data.id(),
+                    face.font.index,
+                    g.id,
+                    (face.size * k).to_bits(),
+                    face.coords_key,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                );
                 let px = rune_image::pixels::Pixels::new();
                 px.set(w, h, rgba_fill.repeat((w * h) as usize));
                 ts.color_pixels.push(px);
@@ -299,10 +299,7 @@ fn color_glyph_replay_protects_active_and_re_resolves_after_compaction() {
     stale_px.set(1, 1, vec![1, 2, 3, 255]);
     ts.color_pixels.push(stale_px);
     ts.color_used.push(false);
-    let stale_key = GlyphKey {
-        font: u64::MAX, index: 0, glyph: 9999, size: 16.0f32.to_bits(), coords: 0,
-        subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false,
-    };
+    let stale_key = GlyphKey::new(u64::MAX, 0, 9999, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
     ts.color_glyphs.insert(stale_key, ColorGlyph { index: 1, used: false, left: 0, top: 0, w: 2048, h: 2048 });
 
     // Slot 2: active colour glyph in `layout`.
@@ -546,10 +543,7 @@ fn rest_evicts_unshown_color_pixels_and_keeps_active_working_set() {
     small_px.set(64, 64, vec![7u8; 64 * 64 * 4]);
     ts.color_pixels.push(small_px);
     ts.color_used.push(false);
-    let small_key = GlyphKey {
-        font: u64::MAX - 1, index: 0, glyph: 4242, size: 16.0f32.to_bits(), coords: 0,
-        subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false,
-    };
+    let small_key = GlyphKey::new(u64::MAX - 1, 0, 4242, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
     ts.color_glyphs.insert(small_key, ColorGlyph { index: 1, used: false, left: 0, top: 0, w: 64, h: 64 });
     ts.color_bytes = 64 * 64 * 4;
 
@@ -577,10 +571,7 @@ fn rest_evicts_unshown_color_pixels_and_keeps_active_working_set() {
     burst_px.set(1, 1, vec![9, 9, 9, 255]);
     ts.color_pixels.push(burst_px);
     ts.color_used.push(false);
-    let burst_key = GlyphKey {
-        font: u64::MAX - 2, index: 0, glyph: 4243, size: 16.0f32.to_bits(), coords: 0,
-        subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false,
-    };
+    let burst_key = GlyphKey::new(u64::MAX - 2, 0, 4243, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
     ts.color_glyphs.insert(burst_key, ColorGlyph { index: 3, used: false, left: 0, top: 0, w: 1024, h: 512 });
     ts.color_bytes = ts.color_bytes.saturating_add(1024 * 512 * 4);
     ts.sync_color_gauge();

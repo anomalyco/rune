@@ -358,19 +358,19 @@ impl TextSystem {
             let skia = self.direct_write() || self.smoothing.look().is_some();
             place(at, font_size, self.glide, skia)
         };
-        let key = GlyphKey {
-            font: font.data.id(),
-            index: font.index,
+        let key = GlyphKey::new(
+            font.data.id(),
+            font.index,
             glyph,
-            size: font_size.to_bits(),
-            coords: face.coords_key,
+            font_size.to_bits(),
+            face.coords_key,
             subpx,
             subpy,
             dilation,
-            apple: apple_tag,
+            apple_tag,
             skew,
-            bold: face.bold,
-        };
+            face.bold,
+        );
         if let Some(entry) = self.atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
                 self.atlas.touch(u16::from(a.page), a.texels());
@@ -468,22 +468,22 @@ impl TextSystem {
         } else {
             let quarters = (at[0] * 4.0).round();
             let fx = (quarters / 4.0).floor();
-            (fx, (quarters - fx * 4.0) as u8)
+            (fx, ((quarters - fx * 4.0) as u8).min(3))
         };
         let fy = at[1].round();
-        let key = GlyphKey {
-            font: face.font.data.id(),
-            index: face.font.index,
-            glyph,
-            size: size.to_bits(),
-            coords: 0,
-            subpx: phase,
-            subpy: 0,
+        let key = GlyphKey::new(
+            face.font.data.id(),
+            face.font.index,
+            glyph & GlyphKey::MAX_GLYPH,
+            size.to_bits(),
+            u64::from(glyph >> 24),
+            phase,
+            0,
             dilation,
-            apple: apple_tag,
-            skew: 0,
-            bold: false,
-        };
+            apple_tag,
+            0,
+            false,
+        );
         if let Some(entry) = self.atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
                 self.atlas.touch(u16::from(a.page), a.texels());

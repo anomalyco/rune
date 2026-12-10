@@ -172,7 +172,7 @@ impl TextSystem {
     /// coverage. Its box doesn't move with the y phase, which moves the ink down inside it. None
     /// for a glyph outlines can't draw.
     pub(crate) fn windfoil_mask(&mut self, key: GlyphKey, face: &Face, coords: &[i16], ppem: f32, ink: u32, phase: [u8; 2]) -> Option<Rasterized> {
-        let (found, hinting) = self.find_outline(face, coords, key.glyph, ppem);
+        let (found, hinting) = self.find_outline(face, coords, key.glyph(), ppem);
         let (g, tt_hinted) = match found {
             Found::Draws(g, tt_hinted) => (g, tt_hinted),
             Found::Blank => {
@@ -209,7 +209,7 @@ impl TextSystem {
         if self.atlas.outlines.has_cpu_record(fill.record, fill.hint) {
             outline::fill_mask(&self.atlas.outlines, &fill, [0, 0], raw_w, h as u32, &mut coverage);
         } else if let Some((local_store, local_fill)) =
-            rebuild_outline_for_face(face, coords, key.glyph, hinting, hint_values, &fill)
+            rebuild_outline_for_face(face, coords, key.glyph(), hinting, hint_values, &fill)
         {
             outline::fill_mask(&local_store, &local_fill, [0, 0], raw_w, h as u32, &mut coverage);
         } else {
@@ -258,10 +258,13 @@ impl TextSystem {
     /// a settled `Residency::GpuMask(g)` entry whose `OutlineStore` record was already released,
     /// using the retained font blob (`masks.fonts`) and variation coordinates (`outline_coords`).
     pub(crate) fn reconstruct_gpu_mask(&self, key: &GlyphKey, g: crate::atlas::AtlasGlyph) -> Option<Vec<u8>> {
-        let smoothing = smoothing_from_key_tag(key.apple)?;
+        let smoothing = smoothing_from_key_tag(key.apple())?;
         let look = smoothing.look()?;
         let blob = self.mask_font_blob(key.font)?;
-        let font_ref = skrifa::FontRef::from_index(blob.as_ref(), key.index).ok()?;
+        let index = key.index();
+        let glyph = key.glyph();
+        let skew = key.skew();
+        let font_ref = skrifa::FontRef::from_index(blob.as_ref(), index).ok()?;
         let kind = face_kind(&font_ref);
         if kind == FaceKind::Color {
             return None;
@@ -269,7 +272,7 @@ impl TextSystem {
         let ppem = f32::from_bits(key.size);
         let coords: &[i16] = self
             .outline_coords
-            .get(&(key.font, key.index, key.coords))
+            .get(&(key.font, index, key.coords))
             .map_or(&[], |c| c.as_ref());
         let hinting = if look.hint == coretext_match::OutlineHint::Auto {
             outline::Hinting::Auto(ppem)
@@ -285,15 +288,15 @@ impl TextSystem {
             outline::Hinting::None
         };
         let tt_hinted = matches!(hinting, outline::Hinting::TrueType(_));
-        let built = outline::extract(&font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting)?;
+        let built = outline::extract(&font_ref, key.font, index, coords, glyph as u16, skew, hinting)?;
         let (bbox, upem) = (built.bbox, built.upem);
         let mut store = outline::OutlineStore::default();
         let okey = outline::Key {
             font: key.font,
-            index: key.index,
-            glyph: key.glyph,
+            index,
+            glyph,
             coords: key.coords,
-            skew: key.skew,
+            skew,
             hinted: hinting.key(),
         };
         let record = match store.glyph(okey, || Some(built)) {
@@ -306,17 +309,17 @@ impl TextSystem {
         } else {
             dilated
         };
-        let bold = if key.bold { f64::from(synthetic_bold::stroke(ppem)) / 2.0 } else { 0.0 };
+        let bold = if key.bold() { f64::from(synthetic_bold::stroke(ppem)) / 2.0 } else { 0.0 };
         let radius = base_dilate + bold;
-        let hint_rec = if key.skew != 0 || tt_hinted || look.hint != coretext_match::OutlineHint::CoreGraphics {
+        let hint_rec = if skew != 0 || tt_hinted || look.hint != coretext_match::OutlineHint::CoreGraphics {
             0
         } else {
             self.apple
-                .hint_readonly(&font_ref, (key.font, key.index, key.coords), coords, ppem as f64, radius)
+                .hint_readonly(&font_ref, (key.font, index, key.coords), coords, ppem as f64, radius)
                 .map_or(0, |t| store.hint(t.values))
         };
-        let (phase_x, _) = pen_phase(tt_hinted || look.whole_pens, key.subpx);
-        let shift_y = key.subpy as f32 / GLIDE_PHASES as f32;
+        let (phase_x, _) = pen_phase(tt_hinted || look.whole_pens, key.subpx());
+        let shift_y = key.subpy() as f32 / GLIDE_PHASES as f32;
         let o = Outline {
             pen: [phase_x, 0.0],
             scale: ppem / upem,

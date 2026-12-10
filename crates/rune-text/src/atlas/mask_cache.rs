@@ -31,23 +31,11 @@ pub const BUDGET: usize = 1 << 20;
 const SETTLE: f64 = 3.0;
 const BETWEEN: f64 = 30.0;
 
-/// A mask's key with the font named by its identity (`font_identity`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct StableKey {
-    font: u64,
-    index: u32,
-    glyph: u32,
-    size: u32,
-    coords: u64,
-    dilation: u32,
-    subpx: u8,
-    subpy: u8,
-    apple: u8,
-    skew: u8,
-    bold: bool,
-    /// A colour glyph's RGBA image (`color_glyphs`), not an alpha or LCD mask.
-    color: bool,
-}
+/// 32-byte packed key with the font named by its identity (`font_identity`), reusing `GlyphKey`'s
+/// packed layout and `4 × u64` FxHash while keeping the 40-byte `FORMAT = 2` wire bytes identical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct StableKey(GlyphKey);
+const _: () = assert!(std::mem::size_of::<StableKey>() == 32);
 
 /// The font an icon's mask is stored under: no font's identity (`font_identity` hashes a file).
 const ICON_FONT: u64 = u64::from_le_bytes(*b"runeicon");
@@ -55,53 +43,78 @@ const KEY_BYTES: usize = 40;
 const ENTRY_BYTES: usize = KEY_BYTES + 16;
 
 impl StableKey {
-    fn of(key: &GlyphKey, font: u64) -> StableKey {
-        StableKey { font, index: key.index, glyph: key.glyph, size: key.size, coords: key.coords, dilation: key.dilation, subpx: key.subpx, subpy: key.subpy, apple: key.apple, skew: key.skew, bold: key.bold, color: false }
+    fn of(key: &GlyphKey, font: u64) -> StableKey { StableKey(key.with_font(font, false)) }
+
+    fn from_icon_id(id: u64, size: u32, stroke_scale: u16) -> StableKey {
+        StableKey(GlyphKey::from_raw(ICON_FONT, u32::from(stroke_scale), ((id >> 32) as u32) & GlyphKey::MAX_GLYPH, size, id, 0, 0, 0, 0, 0, false, false))
     }
 
-    /// An icon's drawing at `size` (the atlas's word for it: canvas, shortfall and facing) and
-    /// quantized `stroke_scale`, named by what it draws, so the same icon is the same key in every
-    /// launch of a build.
+    /// An icon's drawing at `size` (canvas, shortfall and facing) and quantized `stroke_scale`.
     fn icon(icon: &Icon, size: u32, stroke_scale: u16) -> StableKey {
         use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
         icon.body.hash(&mut h);
         icon.view.to_bits().hash(&mut h);
-        let id = h.finish();
-        StableKey { font: ICON_FONT, index: u32::from(stroke_scale), glyph: (id >> 32) as u32, size, coords: id, dilation: 0, subpx: 0, subpy: 0, apple: 0, skew: 0, bold: false, color: false }
+        Self::from_icon_id(h.finish(), size, stroke_scale)
     }
 
     /// Colour glyph `key`'s (its `color_key`).
-    fn color(key: &GlyphKey, font: u64) -> StableKey {
-        StableKey { color: true, ..StableKey::of(key, font) }
-    }
+    fn color(key: &GlyphKey, font: u64) -> StableKey { StableKey(key.with_font(font, true)) }
 
     fn put(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.font.to_le_bytes());
-        out.extend_from_slice(&self.coords.to_le_bytes());
-        for v in [self.index, self.glyph, self.size, self.dilation] { out.extend_from_slice(&v.to_le_bytes()); }
-        out.extend_from_slice(&[self.subpx, self.subpy, self.apple, self.skew, u8::from(self.bold), u8::from(self.color), 0, 0]);
+        let k = self.0;
+        let glyph = if k.font == ICON_FONT { (k.coords >> 32) as u32 } else { k.glyph() };
+        out.extend_from_slice(&k.font.to_le_bytes());
+        out.extend_from_slice(&k.coords.to_le_bytes());
+        for v in [k.index(), glyph, k.size, k.dilation] { out.extend_from_slice(&v.to_le_bytes()); }
+        out.extend_from_slice(&[k.subpx(), k.subpy(), k.apple(), k.skew(), u8::from(k.bold()), u8::from(k.color()), 0, 0]);
     }
 
-    fn read(b: &[u8]) -> StableKey {
+    fn read(b: &[u8]) -> Option<StableKey> {
         let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap_or_default());
         let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap_or_default());
-        StableKey { font: u64_at(0), coords: u64_at(8), index: u32_at(16), glyph: u32_at(20), size: u32_at(24), dilation: u32_at(28), subpx: b[32], subpy: b[33], apple: b[34], skew: b[35], bold: b[36] != 0, color: b[37] != 0 }
+        let (font, coords, index, glyph, size, dilation) = (u64_at(0), u64_at(8), u32_at(16), u32_at(20), u32_at(24), u32_at(28));
+        let (subpx, subpy, apple, skew, bold, color) = (b[32], b[33], b[34], b[35], b[36] != 0, b[37] != 0);
+        if index > u32::from(u16::MAX) || subpx > GlyphKey::MAX_SUBPX || subpy > GlyphKey::MAX_SUBPY || skew > GlyphKey::MAX_SKEW {
+            return None;
+        }
+        let packed_glyph = if font == ICON_FONT {
+            if glyph != (coords >> 32) as u32 { return None; }
+            glyph & GlyphKey::MAX_GLYPH
+        } else if glyph <= GlyphKey::MAX_GLYPH {
+            glyph
+        } else {
+            return None;
+        };
+        Some(StableKey(GlyphKey::from_raw(font, index, packed_glyph, size, coords, subpx, subpy, dilation, apple, skew, bold, color)))
     }
 }
 
-/// A stored mask: texels `w` x `h` (three a pixel when `lcd`, four RGBA bytes when `color`),
-/// its offset from the pen, and where its bytes start in the cache's data. A glyph that draws
-/// nothing is 0 x 0.
+const ENTRY_LCD: u8 = 1 << 0;
+const ENTRY_COLOR: u8 = 1 << 1;
+
+/// Packed 16-byte stored mask descriptor (`w` × `h` `<= ATLAS_SIZE`, `left`/`top` bearings,
+/// byte offset `at` in `MaskCache::data`, and `lcd`/`color` flags).
 #[derive(Clone, Copy)]
-struct Entry { w: u32, h: u32, left: i32, top: i32, lcd: bool, color: bool, at: usize }
+struct Entry { at: u32, w: u16, h: u16, left: i16, top: i16, flags: u8 }
+const _: () = assert!(std::mem::size_of::<Entry>() == 16);
 
 impl Entry {
-    /// Its bytes, saturated: a corrupt entry's `w * h` is checked against the file, never
-    /// multiplied into a panic.
-    fn len(&self) -> usize {
-        (self.w as usize).saturating_mul(self.h as usize).saturating_mul(if self.color { 4 } else { 1 })
+    #[inline]
+    const fn new(at: u32, w: u16, h: u16, left: i16, top: i16, lcd: bool, color: bool) -> Self {
+        let mut flags = 0;
+        if lcd { flags |= ENTRY_LCD; }
+        if color { flags |= ENTRY_COLOR; }
+        Self { at, w, h, left, top, flags }
     }
+    #[inline] const fn lcd(self) -> bool { self.flags & ENTRY_LCD != 0 }
+    #[inline] const fn color(self) -> bool { self.flags & ENTRY_COLOR != 0 }
+    #[inline]
+    fn len(&self) -> usize {
+        usize::from(self.w).saturating_mul(usize::from(self.h)).saturating_mul(if self.color() { 4 } else { 1 })
+    }
+    #[inline]
+    fn range(&self) -> std::ops::Range<usize> { let s = self.at as usize; s..s + self.len() }
 }
 
 /// Masks an earlier launch of this build saved, decoded.
@@ -141,24 +154,23 @@ fn decode(bytes: &[u8], stamp: Option<u64>) -> Option<MaskCache> {
     let data = rest.get(data_at..)?.to_vec();
     let mut entries = HashMap::with_capacity_and_hasher(count, Default::default());
     let table = table.as_chunks::<ENTRY_BYTES>().0;
+    // Bytes follow in the table's order.
+    let mut offset = 0usize;
     for e in table {
         let at = |i: usize| u32_at(e, KEY_BYTES + i).unwrap_or_default();
         let (wl, h, left, top) = (at(0), at(4), at(8) as i32, at(12) as i32);
         let (w, lcd, color) = (wl & 0x3fff_ffff, wl >> 31 != 0, wl >> 30 & 1 != 0);
         // A mask wider or taller than an atlas page is no cache, whatever the file claims.
         if w > crate::atlas::ATLAS_SIZE || h > crate::atlas::ATLAS_SIZE { return None; }
-        let entry = Entry { w, h, left, top, lcd, color, at: 0 };
-        entries.insert(StableKey::read(&e[..KEY_BYTES]), entry);
+        let len = (w as usize).saturating_mul(h as usize).saturating_mul(if color { 4 } else { 1 });
+        let next = offset.checked_add(len)?;
+        if let (Ok(left), Ok(top), Ok(at_u32), Some(key)) = (i16::try_from(left), i16::try_from(top), u32::try_from(offset), StableKey::read(&e[..KEY_BYTES])) {
+            entries.insert(key, Entry::new(at_u32, w as u16, h as u16, left, top, lcd, color));
+        }
+        offset = next;
     }
-    // Bytes follow in the table's order.
-    let mut at = 0usize;
-    for e in table {
-        let Some(entry) = entries.get_mut(&StableKey::read(&e[..KEY_BYTES])) else { continue };
-        entry.at = at;
-        at = at.checked_add(entry.len())?;
-    }
-    let color = entries.values().any(|e| e.color);
-    if at != data.len() {
+    let color = entries.values().any(|e| e.color());
+    if offset != data.len() {
         return None;
     }
     let mut gauge = crate::layout::cache::CacheLease::default();
@@ -424,9 +436,9 @@ impl TextSystem {
             self.atlas.map.insert(*key, Residency::Blank);
             return Some(Rasterized::Empty);
         }
-        let bytes = &cache.data[entry.at..entry.at + entry.len()];
-        let mut mask = self.atlas.put(entry.w, entry.h, bytes, entry.left, entry.top)?;
-        mask.lcd = entry.lcd;
+        let bytes = &cache.data[entry.range()];
+        let mut mask = self.atlas.put(u32::from(entry.w), u32::from(entry.h), bytes, i32::from(entry.left), i32::from(entry.top))?;
+        mask.lcd = entry.lcd();
         self.atlas.map.insert(*key, Residency::Uploaded(mask));
         Some(Rasterized::Placed(mask))
     }
@@ -443,8 +455,8 @@ impl TextSystem {
             if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
             return Some(Rasterized::Empty);
         }
-        if entry.w != px || entry.h != px || entry.color { return None; }
-        let (slot, _) = self.atlas.put_bordered(px, &cache.data[entry.at..entry.at + entry.len()])?;
+        if u32::from(entry.w) != px || u32::from(entry.h) != px || entry.color() { return None; }
+        let (slot, _) = self.atlas.put_bordered(px, &cache.data[entry.range()])?;
         if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
         Some(Rasterized::Placed(slot))
     }
@@ -458,8 +470,9 @@ impl TextSystem {
         let entry = *cache.entries.get(&StableKey::color(key, font))?;
         if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
         let pixels = rune_image::pixels::Pixels::new();
-        pixels.set(entry.w, entry.h, cache.data[entry.at..entry.at + entry.len()].to_vec());
-        Some((pixels, zeno::Placement { left: entry.left, top: entry.top, width: entry.w, height: entry.h }))
+        let (w, h) = (u32::from(entry.w), u32::from(entry.h));
+        pixels.set(w, h, cache.data[entry.range()].to_vec());
+        Some((pixels, zeno::Placement { left: i32::from(entry.left), top: i32::from(entry.top), width: w, height: h }))
     }
 
     /// Notes the font of a Windfoil mask, so a write can name it by its bytes.
@@ -545,7 +558,7 @@ impl TextSystem {
         let mut items = Vec::new();
         let mut fills = Vec::new();
         for (key, residency) in self.atlas.map.iter() {
-            if key.apple & (glyph_emit::WINDFOIL_KEY | glyph_emit::DIRECT_WRITE_KEY) != glyph_emit::WINDFOIL_KEY || !self.masks.fonts.contains_key(&key.font) { continue; }
+            if key.apple() & (glyph_emit::WINDFOIL_KEY | glyph_emit::DIRECT_WRITE_KEY) != glyph_emit::WINDFOIL_KEY || !self.masks.fonts.contains_key(&key.font) { continue; }
             match *residency {
                 Residency::Blank => items.push((*key, Item::Blank)),
                 Residency::Uploaded(g) => {
@@ -714,9 +727,9 @@ impl Snapshot {
         let mut data = Vec::new();
         let mut seen = FxHashSet::default();
         let mut add = |key: StableKey, m: Option<Mask>, bytes: &[u8], table: &mut Vec<u8>, data: &mut Vec<u8>| {
-            if table.len() + ENTRY_BYTES + data.len() + bytes.len() > BUDGET || !seen.insert(key) { return; }
-            key.put(table);
             let m = m.unwrap_or(Mask { w: 0, h: 0, left: 0, top: 0, lcd: false, color: false });
+            if i16::try_from(m.left).is_err() || i16::try_from(m.top).is_err() || table.len() + ENTRY_BYTES + data.len() + bytes.len() > BUDGET || !seen.insert(key) { return; }
+            key.put(table);
             for v in [m.w | (u32::from(m.lcd) << 31) | (u32::from(m.color) << 30), m.h, m.left as u32, m.top as u32] { table.extend_from_slice(&v.to_le_bytes()); }
             data.extend_from_slice(bytes);
         };
@@ -747,8 +760,8 @@ impl Snapshot {
         }
         if let Some(earlier) = &self.earlier {
             for (key, e) in &earlier.entries {
-                let bytes = &earlier.data[e.at..e.at + e.len()];
-                add(*key, Some(Mask { w: e.w, h: e.h, left: e.left, top: e.top, lcd: e.lcd, color: e.color }), bytes, &mut table, &mut data);
+                let bytes = &earlier.data[e.range()];
+                add(*key, Some(Mask { w: u32::from(e.w), h: u32::from(e.h), left: i32::from(e.left), top: i32::from(e.top), lcd: e.lcd(), color: e.color() }), bytes, &mut table, &mut data);
             }
         }
         let count = (table.len() / ENTRY_BYTES) as u32;

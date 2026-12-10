@@ -133,8 +133,8 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn glyph_shifts(&self) -> std::collections::HashMap<[u32; 3], f32> {
         self.atlas.map.iter()
-            .filter(|(k, _)| k.subpy != 0 && k.apple & (glyph_emit::DIRECT_WRITE_KEY | glyph_emit::WINDFOIL_KEY) != 0)
-            .filter_map(|(k, a)| a.mask().map(|a| ([f32::from(a.x).to_bits(), f32::from(a.y).to_bits(), f32::from(a.page).to_bits()], k.subpy as f32 / glyph_emit::GLIDE_PHASES as f32)))
+            .filter(|(k, _)| k.subpy() != 0 && k.apple() & (glyph_emit::DIRECT_WRITE_KEY | glyph_emit::WINDFOIL_KEY) != 0)
+            .filter_map(|(k, a)| a.mask().map(|a| ([f32::from(a.x).to_bits(), f32::from(a.y).to_bits(), f32::from(a.page).to_bits()], k.subpy() as f32 / glyph_emit::GLIDE_PHASES as f32)))
             .collect()
     }
 

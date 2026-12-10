@@ -154,21 +154,8 @@ fn a_cache_mask_bigger_than_an_atlas_page_is_no_cache() {
 fn blank_entries_count_toward_snapshot_budget() {
     let icons: Vec<(StableKey, Item)> = (0..25_000u32)
         .map(|i| {
-            let key = StableKey {
-                font: ICON_FONT,
-                index: 0,
-                glyph: i,
-                size: 16,
-                coords: u64::from(i),
-                dilation: 0,
-                subpx: 0,
-                subpy: 0,
-                apple: 0,
-                skew: 0,
-                bold: false,
-                color: false,
-            };
-            (key, Item::Blank)
+            let id = (u64::from(i) << 32) | u64::from(i);
+            (StableKey::from_icon_id(id, 16, 0), Item::Blank)
         })
         .collect();
     let snap = Snapshot {
@@ -295,10 +282,10 @@ fn mask_snapshot_rebuilds_windfoil_fills_after_gpu_outline_drop() {
     assert_eq!(gpu_cache.entries.len(), cpu_cache.entries.len());
     for (k, ce) in &cpu_cache.entries {
         let ge = gpu_cache.entries.get(k).expect("same glyph key in gpu snapshot");
-        assert_eq!((ge.w, ge.h, ge.left, ge.top, ge.lcd), (ce.w, ce.h, ce.left, ce.top, ce.lcd));
+        assert_eq!((ge.w, ge.h, ge.left, ge.top, ge.lcd()), (ce.w, ce.h, ce.left, ce.top, ce.lcd()));
         assert_eq!(
-            &gpu_cache.data[ge.at..ge.at + ge.len()],
-            &cpu_cache.data[ce.at..ce.at + ce.len()],
+            &gpu_cache.data[ge.range()],
+            &cpu_cache.data[ce.range()],
             "rebuilt mask bytes in gpu snapshot must match cpu snapshot byte-for-byte",
         );
     }
@@ -340,10 +327,10 @@ fn mask_snapshot_reconstructs_promoted_gpu_masks_after_rest() {
     assert_eq!(gpu_cache.entries.len(), cpu_cache.entries.len());
     for (k, ce) in &cpu_cache.entries {
         let ge = gpu_cache.entries.get(k).expect("same glyph key after GpuMask promotion");
-        assert_eq!((ge.w, ge.h, ge.left, ge.top, ge.lcd), (ce.w, ce.h, ce.left, ce.top, ce.lcd));
+        assert_eq!((ge.w, ge.h, ge.left, ge.top, ge.lcd()), (ce.w, ce.h, ce.left, ce.top, ce.lcd()));
         assert_eq!(
-            &gpu_cache.data[ge.at..ge.at + ge.len()],
-            &cpu_cache.data[ce.at..ce.at + ce.len()],
+            &gpu_cache.data[ge.range()],
+            &cpu_cache.data[ce.range()],
             "reconstructed GpuMask bytes must match CPU boot snapshot byte-for-byte",
         );
     }
@@ -454,4 +441,141 @@ fn trim_masks_prunes_evicted_icon_keys_and_preserves_live_ones() {
     ts.trim_masks(true);
     assert!(ts.masks.icons.is_empty());
     assert!(ts.masks.icons.capacity() <= 32, "masks.icons capacity must shrink after pruning");
+}
+
+#[test]
+fn packed_mask_cache_sizes_format_v2_wire_roundtrip_and_bounds_rejection() {
+    assert_eq!(std::mem::size_of::<StableKey>(), 32);
+    assert_eq!(std::mem::size_of::<Entry>(), 16);
+
+    // Verify FORMAT = 2 wire encoding matches legacy 40-byte key layout byte-for-byte.
+    let gkey = GlyphKey::new(0xAAAA, 513, 0x0012_3456, 16.0f32.to_bits(), 0x1122_3344_5566_7788, 59, 3, 0x3E80_0000, 0x65, 12, true);
+    let stable_mask = StableKey::of(&gkey, 0x0102_0304_0506_0708);
+    let stable_color = StableKey::color(&gkey.for_color(), 0x0102_0304_0506_0708);
+    let icon_id = 0xFEDC_BA98_7654_3210u64;
+    let stable_icon = StableKey::from_icon_id(icon_id, 24 | (1u32 << 31), 0x0180);
+
+    let mut wire_mask = Vec::new();
+    stable_mask.put(&mut wire_mask);
+    assert_eq!(wire_mask.len(), KEY_BYTES);
+    assert_eq!(&wire_mask[0..8], &0x0102_0304_0506_0708u64.to_le_bytes());
+    assert_eq!(&wire_mask[8..16], &0x1122_3344_5566_7788u64.to_le_bytes());
+    assert_eq!(&wire_mask[16..20], &513u32.to_le_bytes());
+    assert_eq!(&wire_mask[20..24], &0x0012_3456u32.to_le_bytes());
+    assert_eq!(&wire_mask[24..28], &16.0f32.to_bits().to_le_bytes());
+    assert_eq!(&wire_mask[28..32], &0x3E80_0000u32.to_le_bytes());
+    assert_eq!(&wire_mask[32..40], &[59, 3, 0x65, 12, 1, 0, 0, 0]);
+    assert_eq!(StableKey::read(&wire_mask), Some(stable_mask));
+
+    let mut wire_icon = Vec::new();
+    stable_icon.put(&mut wire_icon);
+    assert_eq!(&wire_icon[0..8], &ICON_FONT.to_le_bytes());
+    assert_eq!(&wire_icon[8..16], &icon_id.to_le_bytes());
+    assert_eq!(&wire_icon[16..20], &0x0180u32.to_le_bytes());
+    assert_eq!(&wire_icon[20..24], &((icon_id >> 32) as u32).to_le_bytes());
+    assert_eq!(StableKey::read(&wire_icon), Some(stable_icon));
+
+    // Full FORMAT = 2 decode round-trip for LCD mask, RGBA colour glyph, and icon entries.
+    let mut table = Vec::new();
+    let mut data = Vec::new();
+    let push_row = |k: StableKey, w: u32, h: u32, left: i32, top: i32, lcd: bool, color: bool, bytes: &[u8], table: &mut Vec<u8>, data: &mut Vec<u8>| {
+        k.put(table);
+        for v in [w | (u32::from(lcd) << 31) | (u32::from(color) << 30), h, left as u32, top as u32] {
+            table.extend_from_slice(&v.to_le_bytes());
+        }
+        data.extend_from_slice(bytes);
+    };
+    push_row(stable_mask, 6, 2, -3, 11, true, false, &[11u8; 12], &mut table, &mut data);
+    push_row(stable_color, 2, 2, -1, 14, false, true, &[22u8; 16], &mut table, &mut data);
+    push_row(stable_icon, 3, 3, 0, 0, false, false, &[33u8; 9], &mut table, &mut data);
+
+    let decoded = decode(&cache_bytes(42, 3, &table, &data), Some(42)).expect("valid FORMAT=2 cache");
+    assert_eq!(decoded.len(), 3);
+    assert!(decoded.color);
+    let em = decoded.entries[&stable_mask];
+    assert_eq!((em.w, em.h, em.left, em.top, em.lcd(), em.color()), (6, 2, -3, 11, true, false));
+    assert_eq!(&decoded.data[em.range()], &[11u8; 12]);
+    let ec = decoded.entries[&stable_color];
+    assert_eq!((ec.w, ec.h, ec.left, ec.top, ec.lcd(), ec.color()), (2, 2, -1, 14, false, true));
+    assert_eq!(&decoded.data[ec.range()], &[22u8; 16]);
+    let ei = decoded.entries[&stable_icon];
+    assert_eq!((ei.w, ei.h, ei.left, ei.top, ei.lcd(), ei.color()), (3, 3, 0, 0, false, false));
+    assert_eq!(&decoded.data[ei.range()], &[33u8; 9]);
+
+    // A single wide bearing outside i16 skips only that entry (advancing offset cleanly) and keeps sibling entries intact.
+    let mut mixed_table = Vec::new();
+    let mut mixed_data = Vec::new();
+    push_row(stable_color, 2, 2, i32::from(i16::MAX) + 1, 14, false, true, &[77u8; 16], &mut mixed_table, &mut mixed_data);
+    push_row(stable_mask, 6, 2, -3, 11, true, false, &[11u8; 12], &mut mixed_table, &mut mixed_data);
+    let partial = decode(&cache_bytes(42, 2, &mixed_table, &mixed_data), Some(42)).expect("wide bearing must not discard sibling entries");
+    assert_eq!(partial.len(), 1);
+    assert!(!partial.entries.contains_key(&stable_color));
+    assert_eq!(&partial.data[partial.entries[&stable_mask].range()], &[11u8; 12]);
+
+    // Snapshot::encode also omits wide-bearing entries while preserving valid siblings.
+    let snap = Snapshot {
+        stamp: 43,
+        items: Vec::new(),
+        icons: vec![
+            (stable_color, Item::Bytes(Mask { w: 2, h: 2, left: i32::from(i16::MAX) + 1, top: 0, lcd: false, color: true }, vec![77u8; 16])),
+            (stable_icon, Item::Bytes(Mask { w: 3, h: 3, left: 0, top: 0, lcd: false, color: false }, vec![33u8; 9])),
+        ],
+        fills: Vec::new(),
+        store: None,
+        rebuild: None,
+        fonts: FxHashMap::default(),
+        earlier: None,
+    };
+    let encoded = decode(&snap.encode(), Some(43)).expect("encoded snapshot decodes");
+    assert_eq!(encoded.len(), 1);
+    assert!(encoded.entries.contains_key(&stable_icon));
+
+    // Out-of-range key fields are rejected by StableKey::read rather than silently aliased.
+    let mut bad_subpx = [0u8; KEY_BYTES];
+    bad_subpx[32] = GlyphKey::MAX_SUBPX + 1;
+    assert!(StableKey::read(&bad_subpx).is_none());
+
+    let mut bad_glyph = [0u8; KEY_BYTES];
+    bad_glyph[20..24].copy_from_slice(&(GlyphKey::MAX_GLYPH + 1).to_le_bytes());
+    assert!(StableKey::read(&bad_glyph).is_none());
+}
+
+#[test]
+fn rest_evicts_unshown_color_glyph_and_retires_its_font_blob_in_same_pass() {
+    use parley::fontique::Blob;
+
+    let mut ts = TextSystem::default();
+    let stale_blob = Blob::new(Arc::new(vec![1u8; 64]));
+    let active_blob = Blob::new(Arc::new(vec![2u8; 64]));
+    let stale_id = stale_blob.id();
+    let active_id = active_blob.id();
+    ts.masks.fonts.insert(stale_id, (stale_blob.clone(), Some(10)));
+    ts.masks.fonts.insert(active_id, (active_blob.clone(), Some(20)));
+
+    let stale_px = rune_image::pixels::Pixels::new();
+    stale_px.set(1, 1, vec![3, 4, 5, 255]);
+    let active_px = rune_image::pixels::Pixels::new();
+    active_px.set(2, 2, vec![9; 16]);
+    ts.color_pixels = vec![stale_px, active_px];
+    ts.color_used = vec![false, true];
+    let stale_key = GlyphKey::new(stale_id, 0, 100, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
+    let active_key = GlyphKey::new(active_id, 0, 101, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
+    ts.color_glyphs.insert(stale_key, ColorGlyph { index: 1, used: false, left: 0, top: 0, w: 1024, h: 512 });
+    ts.color_glyphs.insert(active_key, ColorGlyph { index: 2, used: false, left: 0, top: 0, w: 2, h: 2 });
+    ts.color_bytes = 1024 * 512 * 4 + 16;
+
+    // Active trim_unused() preserves live colour slots without renumbering.
+    ts.trim_unused();
+    assert_eq!(ts.color_pixels.len(), 2);
+    assert!(ts.mask_font_blob(stale_id).is_some());
+
+    // Single idle rest() pass evicts the unshown burst AND retires its font blob before blobs::trim_idle().
+    ts.rest();
+    assert!(!ts.color_glyphs.contains_key(&stale_key));
+    assert!(ts.color_glyphs.contains_key(&active_key));
+    assert_eq!(ts.color_bytes, 16);
+    assert!(ts.mask_font_blob(stale_id).is_none(), "evicted colour glyph font blob must retire on same rest()");
+    assert_eq!(stale_blob.strong_count(), 1);
+    assert!(ts.mask_font_blob(active_id).is_some(), "active colour glyph font blob must stay resident");
+    assert_eq!(active_blob.strong_count(), 2);
 }
