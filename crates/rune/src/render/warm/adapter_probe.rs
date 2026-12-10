@@ -387,4 +387,110 @@ mod tests {
         assert_eq!(slot.take(), Some(77), "parked device must remain intact for other windows");
         assert_eq!(slot.shutdown(Duration::from_secs(10)), ShutdownOutcome::Drained);
     }
+
+    #[test]
+    fn warm_gpu_with_waits_for_concurrent_hardware_only_build_and_runs_prepare() {
+        let linger = Duration::from_secs(30);
+        let slot = Arc::new(WarmSlot::<u32, _>::new(Arc::new(FakeClock::new(crate::time::now()))));
+
+        // 1. An idle hardware_only build is in flight when an explicit warm_gpu_with caller
+        //    (`start_warm_checked` with a `prepare` callback) arrives. Once the hardware_only
+        //    probe finishes with NoHardwareAdapter, warm_gpu_with retries its own build with
+        //    its `prepare` callback intact and parks the device cleanly.
+        let gate = Gate::new();
+        let sig_hw = Signal::new();
+        let (g_hw, s_hw) = (Arc::clone(&gate), Arc::clone(&sig_hw));
+        WarmSlot::warm_then_checked(
+            Arc::clone(&slot),
+            linger,
+            true,
+            move || {
+                g_hw.enter_and_wait();
+                BuildOutcome::NoHardwareAdapter
+            },
+            Some,
+            move |outcome| s_hw.fire(outcome),
+        )
+        .expect("spawn hardware_only build");
+        gate.wait_entered();
+
+        let builds = Arc::new(AtomicUsize::new(0));
+        let prepared_value = Arc::new(AtomicUsize::new(0));
+        let prep_sig = Signal::new();
+        let (b_bg, pv_bg, ps_bg) = (
+            Arc::clone(&builds),
+            Arc::clone(&prepared_value),
+            Arc::clone(&prep_sig),
+        );
+        WarmSlot::start_warm_checked(
+            Arc::clone(&slot),
+            linger,
+            move || {
+                b_bg.fetch_add(1, Ordering::SeqCst);
+                Some(99u32)
+            },
+            Some(Box::new(move |val: &u32| {
+                pv_bg.store(*val as usize, Ordering::SeqCst);
+                ps_bg.fire(WarmOutcome::Ready);
+                true
+            })),
+        );
+
+        gate.release();
+        assert_eq!(prep_sig.wait(), WarmOutcome::Ready);
+        let hw_outcome = sig_hw.wait();
+        assert!(
+            matches!(hw_outcome, WarmOutcome::NoHardwareAdapter | WarmOutcome::Ready),
+            "hardware_only caller must finish cleanly, got {hw_outcome:?}"
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "warm_gpu_with must retry and build once");
+        assert_eq!(
+            prepared_value.load(Ordering::SeqCst),
+            99,
+            "warm_gpu_with must invoke its prepare callback intact on the built value"
+        );
+        assert_eq!(slot.take(), Some(99), "warm_gpu_with's built device must be parked in the slot");
+        assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
+
+        // 2. Cancelling while warm_gpu_with is waiting on a hardware_only build skips make and
+        //    prepare and drains with zero live workers.
+        let cancel_gate = Gate::new();
+        let cg = Arc::clone(&cancel_gate);
+        WarmSlot::warm_then_checked(
+            Arc::clone(&slot),
+            linger,
+            true,
+            move || {
+                cg.enter_and_wait();
+                BuildOutcome::NoHardwareAdapter
+            },
+            Some,
+            |_| {},
+        )
+        .expect("spawn hardware_only build for cancel");
+        cancel_gate.wait_entered();
+
+        let cancelled_builds = Arc::new(AtomicUsize::new(0));
+        let cancelled_prep = Arc::new(AtomicUsize::new(0));
+        let (cb, cp) = (Arc::clone(&cancelled_builds), Arc::clone(&cancelled_prep));
+        WarmSlot::start_warm_checked(
+            Arc::clone(&slot),
+            linger,
+            move || {
+                cb.fetch_add(1, Ordering::SeqCst);
+                Some(123u32)
+            },
+            Some(Box::new(move |_: &u32| {
+                cp.fetch_add(1, Ordering::SeqCst);
+                true
+            })),
+        );
+
+        slot.cancel();
+        cancel_gate.release();
+        assert_eq!(slot.shutdown(Duration::from_secs(10)), ShutdownOutcome::Drained);
+        assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
+        assert_eq!(cancelled_builds.load(Ordering::SeqCst), 0);
+        assert_eq!(cancelled_prep.load(Ordering::SeqCst), 0);
+    }
 }

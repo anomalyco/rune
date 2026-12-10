@@ -34,7 +34,7 @@ impl Gpu {
         )
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in crate::render) fn try_picked_with_fallback(
         instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
@@ -98,15 +98,25 @@ impl Gpu {
         hardware_only: bool,
     ) -> Result<Gpu, DisplayDeviceError> {
         let mut pending = Vec::new();
-        let result = Self::try_picked_once_locked(
-            instance,
-            surface,
-            wanted,
-            translucent,
-            presented,
-            hardware_only,
-            &mut pending,
-        );
+        let mut report_pick_failure = false;
+        let result = {
+            let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+            Self::try_picked_once_locked(
+                instance,
+                surface,
+                wanted,
+                translucent,
+                presented,
+                hardware_only,
+                &mut pending,
+                &mut report_pick_failure,
+            )
+        };
+        if report_pick_failure
+            && let Err(DisplayDeviceError::Failed(error)) = &result
+        {
+            crate::gpu::pick::report_failure(error);
+        }
         emit_device_fallbacks(pending);
         result
     }
@@ -121,21 +131,19 @@ impl Gpu {
         presented: bool,
         hardware_only: bool,
         pending: &mut Vec<(rune_core::diagnostic::DiagnosticCode, String)>,
+        report_pick_failure: &mut bool,
     ) -> Result<Gpu, DisplayDeviceError> {
         use crate::gpu::fallback::{self, Candidate, Effect, Event, Failure, Policy, State};
-        let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         // D3D12 keeps one device per adapter in a process: while a removed one is still held, a
         // new device on that adapter is the removed one again.
         crate::native_surface::release_removed_device();
         let pick = match Self::pick_quiet_with_linux_gl_locked(&mut instance, surface, presented, hardware_only) {
             Ok(pick) => pick,
             Err(crate::gpu::pick::PickError::NoHardwareAdapter(msg)) => {
-                drop(_serial);
                 return Err(DisplayDeviceError::NoHardwareAdapter(msg));
             }
             Err(crate::gpu::pick::PickError::Unavailable(error)) => {
-                drop(_serial);
-                crate::gpu::pick::report_failure(&error);
+                *report_pick_failure = true;
                 return Err(DisplayDeviceError::Failed(error));
             }
         };
@@ -148,7 +156,6 @@ impl Gpu {
         };
         let first_info = adapter.get_info();
         if effective_hardware_only && crate::gpu::pick::is_software_info(&first_info) {
-            drop(_serial);
             return Err(DisplayDeviceError::NoHardwareAdapter(format!(
                 "only software GPU adapter available ({})",
                 first_info.name

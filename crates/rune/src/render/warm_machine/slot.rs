@@ -13,9 +13,23 @@ struct Inner<T> {
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-enum StartWarm<F> {
+type PrepareBox<T> = Box<dyn FnOnce(&T) -> bool + Send>;
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitReason {
+    Discarded,
+    HardwareOnly,
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+enum StartWarm<T, F> {
     Joined(Option<u64>),
-    WaitAndRetry(F),
+    WaitAndRetry {
+        reason: WaitReason,
+        make: F,
+        prepare: Option<PrepareBox<T>>,
+    },
 }
 
 struct Settle<T> {
@@ -238,6 +252,10 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
 
     /// Like [`Self::start_warm`], except `prepare` returns whether the built payload is still
     /// healthy to park: returning `false` drops the payload immediately instead of parking it.
+    ///
+    /// When a stricter `hardware_only` build is currently in flight, waits on a tracked background
+    /// worker for it to finish and retries with `make` and `prepare` intact (leaving discarded
+    /// builds untouched so speculative warm-up never revives an explicit `discard()`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn start_warm_checked<H: SlotHandle<T, C>>(
         handle: H,
@@ -249,17 +267,54 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             Some(value) => BuildOutcome::Ready(value),
             None => BuildOutcome::Failed,
         };
-        if let StartWarm::WaitAndRetry(unused_make) =
-            Self::try_start_warm_outcome(handle, linger, false, make, prepare)
+        if let StartWarm::WaitAndRetry {
+            reason: WaitReason::HardwareOnly,
+            make,
+            prepare,
+        } = Self::try_start_warm_outcome(handle.clone(), linger, false, make, prepare)
         {
-            drop(unused_make);
+            let worker_handle = handle.clone();
+            Self::spawn_attached(handle, "rune-gpu-warm", move || {
+                let slot = worker_handle.slot();
+                let mut pending = Some((make, prepare));
+                while let Some((build, prep)) = pending.take() {
+                    {
+                        let mut inner = slot.lock();
+                        while matches!(inner.state, State::Running { discarded: false, .. })
+                            && inner.running_hardware_only
+                        {
+                            inner = slot.changed.wait(inner).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if inner.state.is_stopped() {
+                            return;
+                        }
+                    }
+                    match Self::try_start_warm_outcome(
+                        worker_handle.clone(),
+                        linger,
+                        false,
+                        build,
+                        prep,
+                    ) {
+                        StartWarm::Joined(_)
+                        | StartWarm::WaitAndRetry { reason: WaitReason::Discarded, .. } => return,
+                        StartWarm::WaitAndRetry {
+                            reason: WaitReason::HardwareOnly,
+                            make,
+                            prepare,
+                        } => {
+                            pending = Some((make, prepare));
+                        }
+                    }
+                }
+            })
+            .ok();
         }
     }
 
     /// Starts a warm-up build if the slot is idle, joins a compatible in-flight build, or returns
-    /// `StartWarm::WaitAndRetry(make)` without consuming `make` when a discarded build or a
+    /// `StartWarm::WaitAndRetry` without consuming `make` or `prepare` when a discarded build or a
     /// stricter `hardware_only` build is draining while this caller permits software GPUs.
-    #[allow(clippy::type_complexity)]
     fn try_start_warm_outcome<
         H: SlotHandle<T, C>,
         F: FnOnce() -> BuildOutcome<T> + Send + 'static,
@@ -268,20 +323,28 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         linger: Duration,
         hardware_only: bool,
         make: F,
-        prepare: Option<Box<dyn FnOnce(&T) -> bool + Send>>,
-    ) -> StartWarm<F> {
+        prepare: Option<PrepareBox<T>>,
+    ) -> StartWarm<T, F> {
         let (spawn, seq) = {
             let slot = handle.slot();
             let now = slot.clock.now();
             let mut inner = slot.lock();
             if matches!(inner.state, State::Running { discarded: true, .. }) {
-                return StartWarm::WaitAndRetry(make);
+                return StartWarm::WaitAndRetry {
+                    reason: WaitReason::Discarded,
+                    make,
+                    prepare,
+                };
             }
             if matches!(inner.state, State::Running { discarded: false, .. })
                 && inner.running_hardware_only
                 && !hardware_only
             {
-                return StartWarm::WaitAndRetry(make);
+                return StartWarm::WaitAndRetry {
+                    reason: WaitReason::HardwareOnly,
+                    make,
+                    prepare,
+                };
             }
             let spawn = step(&mut inner.state, Event::Start { linger, now })
                 .into_iter()
@@ -413,7 +476,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
                         build,
                         None,
                     ) {
-                        StartWarm::WaitAndRetry(build) => {
+                        StartWarm::WaitAndRetry { make: build, .. } => {
                             make = Some(build);
                             let mut inner = slot.lock();
                             while matches!(inner.state, State::Running { discarded: true, .. })
