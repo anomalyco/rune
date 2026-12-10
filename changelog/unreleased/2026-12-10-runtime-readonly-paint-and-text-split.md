@@ -1,0 +1,1 @@
+- Added read-only paint getters (`Runtime::instances`, `Runtime::marks`, and `Runtime::surfaces`), frame status getters (`Runtime::animating` and `Runtime::settled`), and `Runtime::split_state_and_text_mut` so read-only compositor adapters and embedders lending `TextSystem` alongside `&mut S` do not need direct field access across `Runtime<S>`'s `#[repr(C)]` prefix.

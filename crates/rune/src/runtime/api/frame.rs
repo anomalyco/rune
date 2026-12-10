@@ -177,6 +177,16 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn clock(&self) -> f64 { self.core().clock }
 
+    /// Whether any animation, scroll momentum, reveal, or loop is still active after the last
+    /// [`Self::frame`] (`Runtime::animating`).
+    #[inline(always)]
+    pub fn animating(&self) -> bool { self.core().animating }
+
+    /// Whether the last frame's commit landed every track via [`Tx::settle`](crate::Tx::settle)
+    /// (`Runtime::settled`).
+    #[inline(always)]
+    pub fn settled(&self) -> bool { self.core().settled }
+
     /// Time from [`Self::clock`] until the next wake `poll` or motion asked for, rounded to
     /// nanoseconds but at least one nanosecond while a finite deadline is still ahead, and zero
     /// once it is due; `None` while nothing asked (or when the deadline is non-finite). A headless

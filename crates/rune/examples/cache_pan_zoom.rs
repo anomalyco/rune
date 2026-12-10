@@ -161,7 +161,10 @@ fn run_sample(
 
     // Frame 0: initial build and rasterize.
     rt.frame(0.0);
-    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (out.width, out.height));
+    {
+        let paint = rt.paint_buffers_mut();
+        renderer.prepare(&gpu.device, &gpu.queue, paint.atlas, paint.instances, (out.width, out.height));
+    }
     {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &out.view, rt.clear_color());
@@ -174,7 +177,10 @@ fn run_sample(
             break;
         }
     }
-    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (out.width, out.height));
+    {
+        let paint = rt.paint_buffers_mut();
+        renderer.prepare(&gpu.device, &gpu.queue, paint.atlas, paint.instances, (out.width, out.height));
+    }
     {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &out.view, rt.clear_color());
@@ -209,7 +215,10 @@ fn run_sample(
         let paint = phases[rune::PHASES + 4];
 
         let enc0 = rune::time::now();
-        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (out.width, out.height));
+        {
+            let paint = rt.paint_buffers_mut();
+            renderer.prepare(&gpu.device, &gpu.queue, paint.atlas, paint.instances, (out.width, out.height));
+        }
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &out.view, rt.clear_color());
         renderer.submit(&gpu.queue, enc);
@@ -220,7 +229,7 @@ fn run_sample(
         total_cpu += cpu;
         total_paint += paint;
         total_encode += encode;
-        total_instances += rt.instances.len() as f64;
+        total_instances += rt.instances().len() as f64;
         total_extra_passes += stats.extra_passes as f64;
         total_allocs += allocs;
     }
