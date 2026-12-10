@@ -432,6 +432,7 @@ fn packed_atlas_glyph_and_glyph_cache_roundtrip() {
     assert_eq!(size_of::<Option<AtlasGlyph>>(), 14);
     assert_eq!(size_of::<PackedMask>(), 12);
     assert_eq!(size_of::<Glyph>(), 32);
+    assert_eq!(MAX_FACE_IDX, 16_383);
 
     // AtlasGlyph::new preserves atlas coordinates and clamps extreme bearings cleanly.
     let g = AtlasGlyph::new(7, 2040, 2044, 1024, 512, -120, 340, true);
@@ -441,24 +442,28 @@ fn packed_atlas_glyph_and_glyph_cache_roundtrip() {
     let clamped = AtlasGlyph::new(0, 1, 1, 2, 2, i32::MIN, i32::MAX, false);
     assert_eq!((clamped.left, clamped.top), (i16::MIN, i16::MAX));
 
-    // PackedMask roundtrips boundary atlas coords/pages/lcd/negative bearings and subpixel phases.
-    for lcd in [false, true] {
-        let edge = AtlasGlyph::new(127, 2047, 2047, 2047, 2047, i32::from(i16::MIN), i32::from(i16::MAX), lcd);
-        let packed = PackedMask::pack_atlas(edge, [59, 3]).expect("boundary atlas glyph packs");
+    // PackedMask roundtrips distinct non-equal boundary coordinates, pages, lcd, bearings, bucket, and sub.
+    for (lcd, left, top) in [(false, -1234, 5678), (true, i32::from(i16::MIN), i32::from(i16::MAX))] {
+        let edge = AtlasGlyph::new(15, 2046, 2047, 2045, 2048, left, top, lcd);
+        let packed = PackedMask::pack_atlas(edge, [59, 3], MAX_BUCKET).expect("boundary atlas glyph packs");
         let got = packed.unpack_atlas();
         assert_eq!(
             (got.page, got.x, got.y, got.w, got.h, got.left, got.top, got.lcd),
-            (127, 2047, 2047, 2047, 2047, i16::MIN, i16::MAX, lcd)
+            (15, 2046, 2047, 2045, 2048, left as i16, top as i16, lcd)
         );
         assert_eq!(unpack_sub((packed.b >> 24) as u8), [59, 3]);
+        assert_eq!((packed.a >> BUCKET_SHIFT) as u8, MAX_BUCKET);
     }
-    // Out-of-range page/coords/subpixel phases decline packing cleanly instead of truncating.
-    let bad_page = AtlasGlyph::new(128, 1, 1, 2, 2, 0, 0, false);
-    assert!(PackedMask::pack_atlas(bad_page, [0, 0]).is_none());
-    assert!(PackedMask::pack_atlas(g, [64, 0]).is_none());
-    assert!(PackedMask::pack_atlas(g, [0, 4]).is_none());
-    assert!(PackedMask::pack_empty([64, 0]).is_none());
-    assert!(PackedMask::pack_empty([0, 4]).is_none());
+    // Out-of-range x/y/page/bucket/subpixel phases decline packing cleanly instead of truncating.
+    assert!(PackedMask::pack_atlas(AtlasGlyph::new(0, 2048, 1, 2, 2, 0, 0, false), [0, 0], 0).is_none());
+    assert!(PackedMask::pack_atlas(AtlasGlyph::new(0, 1, 2048, 2, 2, 0, 0, false), [0, 0], 0).is_none());
+    assert!(PackedMask::pack_atlas(AtlasGlyph::new(16, 1, 1, 2, 2, 0, 0, false), [0, 0], 0).is_none());
+    assert!(PackedMask::pack_atlas(g, [0, 0], 16).is_none());
+    assert!(PackedMask::pack_atlas(g, [64, 0], 0).is_none());
+    assert!(PackedMask::pack_atlas(g, [0, 4], 0).is_none());
+    assert!(PackedMask::pack_empty([0, 0], 16).is_none());
+    assert!(PackedMask::pack_empty([64, 0], 0).is_none());
+    assert!(PackedMask::pack_empty([0, 4], 0).is_none());
 
     // Full 32-bit ColorGlyph::index roundtrips cleanly in color_as_mask / mask_as_color.
     for idx in [0x0003_0005u32, u32::MAX] {
@@ -470,33 +475,61 @@ fn packed_atlas_glyph_and_glyph_cache_roundtrip() {
             (idx, -18, 42, u32::from(u16::MAX), 64)
         );
     }
+    assert!(color_as_mask(ColorGlyph { index: 1, used: true, left: 0, top: 0, w: u32::from(u16::MAX) + 1, h: 16 }).is_none());
 
-    // Out-of-range ColorGlyph dimensions decline packing rather than truncating.
-    let huge = ColorGlyph { index: 1, used: true, left: 0, top: 0, w: u32::from(u16::MAX) + 1, h: 16 };
-    assert!(color_as_mask(huge).is_none());
+    // Glyph packs 14-bit face (0..=16_383), bucket, sub, state, and exact f32 positions;
+    // Entry::large_ids stores glyph IDs >= u16::MAX with zero heap bytes for normal IDs.
+    let mut entry = Entry::default();
+    entry.push_glyph(65_534, 12.75, -0.25, 3.5, 42, MAX_FACE_IDX);
+    assert!(entry.large_ids.is_empty(), "IDs < 65_535 allocate zero large_ids bytes");
+    entry.push_glyph(65_535, 1.0, 0.0, 0.0, 43, MAX_FACE_IDX);
+    entry.push_glyph(65_536, 2.0, 0.0, 0.0, 44, 0);
+    entry.push_glyph(u32::MAX, 3.0, 0.0, 0.0, 45, 1);
+    assert_eq!((entry.glyph_id(0), entry.glyph_id(1), entry.glyph_id(2), entry.glyph_id(3)), (65_534, 65_535, 65_536, u32::MAX));
 
-    // Glyph pack/unpack roundtrips boundary id, face, bucket, sub, state, and exact f32 positions,
-    // while declining g.id > u16::MAX or face > MAX_FACE_IDX so flatten() falls back directly.
-    let mut glyph = Glyph::try_new(u32::from(u16::MAX), 12.75, -0.25, 3.5, 42, usize::from(MAX_FACE_IDX))
-        .expect("max u16 id and max 10-bit face pack");
-    assert_eq!((glyph.id, glyph.face(), glyph.bucket(), glyph.state()), (u16::MAX, MAX_FACE_IDX, 0, UNKNOWN));
+    let glyph = &mut entry.glyphs[0];
+    assert_eq!((glyph.face(), glyph.bucket(), glyph.state()), (MAX_FACE_IDX, 0, UNKNOWN));
     assert_eq!((glyph.rel.to_bits(), glyph.x.to_bits(), glyph.y.to_bits(), glyph.byte), (12.75f32.to_bits(), (-0.25f32).to_bits(), 3.5f32.to_bits(), 42));
-
-    let pm = PackedMask::pack_atlas(g, [59, 3]).unwrap();
-    glyph.set_state(PLACED, MAX_BUCKET, pm);
+    glyph.set_state(PLACED, PackedMask::pack_atlas(g, [59, 3], MAX_BUCKET).unwrap());
     assert_eq!((glyph.face(), glyph.bucket(), glyph.state(), unpack_sub(glyph.sub_packed())), (MAX_FACE_IDX, MAX_BUCKET, PLACED, [59, 3]));
     assert_eq!(glyph.mask.unpack_atlas().page, 7);
-
-    let em = PackedMask::pack_empty([45, 2]).unwrap();
-    glyph.set_state(EMPTY, 7, em);
+    glyph.set_state(EMPTY, PackedMask::pack_empty([45, 2], 7).unwrap());
     assert_eq!((glyph.face(), glyph.bucket(), glyph.state(), unpack_sub(glyph.sub_packed())), (MAX_FACE_IDX, 7, EMPTY, [45, 2]));
-
     glyph.set_unknown();
     assert_eq!((glyph.face(), glyph.bucket(), glyph.state()), (MAX_FACE_IDX, 0, UNKNOWN));
+    entry.clear(0);
+    assert!(entry.large_ids.is_empty());
+}
 
-    assert!(Glyph::try_new(u32::from(u16::MAX) + 1, 0.0, 0.0, 0.0, 0, 0).is_none(), "g.id > u16::MAX falls back");
-    assert!(Glyph::try_new(u32::MAX, 0.0, 0.0, 0.0, 0, 0).is_none(), "u32::MAX glyph id falls back");
-    assert!(Glyph::try_new(0, 0.0, 0.0, 0.0, 0, usize::from(MAX_FACE_IDX) + 1).is_none(), "face > 1023 falls back");
+#[test]
+fn glyph_cache_clears_and_reflattens_across_16384_face_boundary() {
+    let mut ts = TextSystem::default();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let layout = ts.layout_rich(&"a\n".repeat(16_386), &[], TextStyle::new(14.0, 400.0), 1.0, None);
+    assert!(layout.len() >= 16_386);
+
+    // Fill all 16,384 face slots (indices 0..=16_383); 16,384 * 32 B = 512 KiB < ENTRY_BYTES.
+    let mut first_cached = Vec::new();
+    ts.glyphs_in_lines_cached(&layout, 0..16_384, [0.0, 0.0], 1.0, false, &mut first_cached);
+    let entry = ts.glyph_cache.entries.values().next().expect("entry cached");
+    assert_eq!(entry.faces.len(), usize::from(MAX_FACE_IDX) + 1);
+
+    // Scrolling to lines 16_384..16_386 saturates faces -> clears once and re-flattens the band
+    // instead of permanently falling back to direct emission.
+    let mut band_direct = Vec::new();
+    ts.glyphs_in_lines(&layout, 16_384..16_386, [0.0, 0.0], 1.0, false, &mut band_direct);
+    let mut band_cached = Vec::new();
+    ts.glyphs_in_lines_cached(&layout, 16_384..16_386, [0.0, 0.0], 1.0, false, &mut band_cached);
+    assert_eq!(bits(&band_cached), bits(&band_direct));
+    let entry = ts.glyph_cache.entries.values().next().expect("entry stays cached after reset");
+    assert_eq!(entry.faces.len(), 2, "entry reset and re-flattened only the visible band");
+
+    // Replaying the scrolled band hits cache with zero additional flattening.
+    let flat_before = ts.glyph_cache.flattened;
+    let mut band_replay = Vec::new();
+    ts.glyphs_in_lines_cached(&layout, 16_384..16_386, [0.0, 0.0], 1.0, false, &mut band_replay);
+    assert_eq!(bits(&band_replay), bits(&band_direct));
+    assert_eq!(ts.glyph_cache.flattened, flat_before, "scrolled band replays without re-flattening");
 }
 
 /// `TextSystem::rest()` keeps small emoji sets (`<= COLOR_GLYPH_IDLE_BUDGET`) intact without

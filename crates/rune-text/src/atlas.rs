@@ -76,6 +76,7 @@ pub(super) struct AtlasGlyph {
 // 14 B and `Residency` stays 44 B; `GlyphCache` packs masks into 12 B inside 32 B `Glyph`s.
 const _: () = assert!(size_of::<AtlasGlyph>() == 14);
 const _: () = assert!(size_of::<Option<AtlasGlyph>>() == 14);
+const _: () = assert!(size_of::<Residency>() == 44);
 
 impl AtlasGlyph {
     #[inline]
