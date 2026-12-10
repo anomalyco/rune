@@ -17,6 +17,7 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::ffi::{CStr, c_void};
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use super::fallback;
@@ -179,8 +180,11 @@ fn try_dlopen_icu(soname: &CStr, suffix: Option<u32>) -> Option<Icu> {
 fn icu() -> Option<&'static Icu> {
     static ICU: OnceLock<Option<Icu>> = OnceLock::new();
     ICU.get_or_init(|| {
+        // One buffer for every versioned soname probe.
+        let mut soname = String::with_capacity(24);
         for ver in (ICU_MAJOR_MIN..=ICU_MAJOR_MAX).rev() {
-            let soname = format!("libicui18n.so.{ver}\0");
+            soname.clear();
+            write!(soname, "libicui18n.so.{ver}\0").ok();
             if let Ok(cstr) = CStr::from_bytes_with_nul(soname.as_bytes())
                 && let Some(found) = try_dlopen_icu(cstr, Some(ver))
             {

@@ -204,7 +204,7 @@ pub(super) fn unpack_video_frame(
         return Err("decoded video frame has zero dimensions".into());
     }
     if caps.width > MAX_VIDEO_DIM || caps.height > MAX_VIDEO_DIM {
-        return Err(format!("decoded video frame {}x{} exceeds limit", caps.width, caps.height));
+        return Err(frame_too_large(caps.width, caps.height));
     }
     let w = caps.width as usize;
     let h = caps.height as usize;
@@ -295,10 +295,7 @@ fn check_plane_bounds(
         return Ok(());
     }
     if plane.stride < row_bytes {
-        return Err(format!(
-            "video plane stride ({}) is smaller than row width ({row_bytes})",
-            plane.stride
-        ));
+        return Err(stride_too_small(plane.stride, row_bytes));
     }
     let last_row = (rows - 1)
         .checked_mul(plane.stride)
@@ -306,11 +303,29 @@ fn check_plane_bounds(
         .and_then(|s| s.checked_add(plane.offset))
         .ok_or_else(|| "video plane bounds overflow".to_owned())?;
     if last_row > buf_len {
-        return Err(format!(
-            "video buffer too small: need {last_row} bytes, mapped {buf_len} bytes"
-        ));
+        return Err(buffer_too_small(last_row, buf_len));
     }
     Ok(())
+}
+
+// Per-frame error messages, formatted out of line so the unpack and bounds checks stay small.
+
+#[cold]
+#[inline(never)]
+fn frame_too_large(width: u32, height: u32) -> String {
+    format!("decoded video frame {width}x{height} exceeds limit")
+}
+
+#[cold]
+#[inline(never)]
+fn stride_too_small(stride: usize, row_bytes: usize) -> String {
+    format!("video plane stride ({stride}) is smaller than row width ({row_bytes})")
+}
+
+#[cold]
+#[inline(never)]
+fn buffer_too_small(need: usize, mapped: usize) -> String {
+    format!("video buffer too small: need {need} bytes, mapped {mapped} bytes")
 }
 
 fn copy_plane_rows(

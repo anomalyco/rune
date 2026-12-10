@@ -183,7 +183,7 @@ impl KeyCommands {
     /// Translates macOS `doCommandBySelector:` selector names (in invocation order) into a
     /// [`KeyCommands`] bundle, ignoring empty strings and `"noop:"`.
     pub fn from_macos_selectors<S: AsRef<str>>(selectors: &[S]) -> Self {
-        let mut cmds = Vec::new();
+        let mut cmds = Vec::with_capacity(selectors.len());
         let mut from_selector = false;
         for selector in selectors {
             let s = selector.as_ref();
