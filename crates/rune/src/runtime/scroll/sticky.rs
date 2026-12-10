@@ -475,9 +475,11 @@ impl RuntimeCore {
             && let Some(row_idx) = v.index_of(key)
             && let Some(sec_end) = v.section_end(row_idx)
         {
-            let base = f64::from(self.scroll.sticky_frame[p][2] - v.taffy_before());
-            frame[2] = (base + (v.prefix(row_idx) - v.before_f64)) as f32;
-            frame[3] = (base + (sec_end - v.before_f64)) as f32;
+            // The list's drawn content top carries `virtual_growth_origin(p)` and its Taffy spacer.
+            let origin = self.virtual_growth_origin(p);
+            let base = f64::from(self.scroll.sticky_frame[p][2]) - f64::from(v.taffy_before());
+            frame[2] = (base + (v.prefix(row_idx) - origin)) as f32;
+            frame[3] = (base + (sec_end - origin)) as f32;
         }
         let mut ancestor = n.parent();
         let mut viewport = None;

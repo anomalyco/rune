@@ -29,6 +29,14 @@ use places::Places;
 /// `f64` scroll origins before casting paint/hit coordinates to `f32`.
 pub(crate) const VIRTUAL_REBASE_THRESHOLD: f64 = 131_072.0;
 
+/// Logical span (points, `2^12`) between steps of [`VirtualList::scene_origin`].
+///
+/// A power of two so the origin lands on whole device pixels at any dyadic scale, and small
+/// enough that a row's inherited `scene_origin - scroll_offset` stays under
+/// `paint::shift::plan`'s `8,192` pt non-power-of-two magnitude limit even with default
+/// overscan above the viewport.
+pub(crate) const SCENE_ORIGIN_SPAN: f64 = 4_096.0;
+
 #[derive(Debug, Default)]
 pub(crate) struct VirtualList {
     /// Row keys in order; replace them with [`VirtualList::set_keys`].

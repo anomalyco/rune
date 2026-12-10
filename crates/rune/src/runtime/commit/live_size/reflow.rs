@@ -390,7 +390,7 @@ pub(super) fn snap_reflow_chain(
             && let Some(v) = virtuals.get(nodes[p].path.as_str())
             && v.uses_growth_rows()
         {
-            r.y -= v.taffy_before();
+            r.y = v.scene_y(r.y);
         }
         scene.land_frame(n.id, r);
     };

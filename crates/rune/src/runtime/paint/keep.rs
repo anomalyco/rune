@@ -428,17 +428,35 @@ impl RuntimeCore {
             k.clean[i] = fit && o != NONE && !k.moved_at[i] && {
                 let r = &k.prev[o as usize];
                 let up = parent.map_or(0, |p| (i - p) as u32);
-                r.epoch == self.tree.nodes[i].epoch && r.up == up && r.own == own
-                    && parent.is_none_or(|p| k.old[p] != NONE && k.old[p] + up == o)
+                r.epoch == self.tree.nodes[i].epoch && r.own == own
+                    && parent.map_or(r.up == 0, |p| {
+                        let po = k.old[p];
+                        po != NONE
+                            && r.up > 0
+                            && o >= r.up
+                            && o - r.up == po
+                            && (r.up == up || self.tree.nodes[p].looping.is_none())
+                    })
             };
         }
         let k = &mut self.paint.keep;
         k.open.clear();
         for i in (0..n).rev() {
-            if k.clean[i] && { let o = k.old[i]; k.prev[o as usize].end - o != k.end[i] - i as u32 } {
+            let o = k.old[i];
+            if k.clean[i] && k.prev[o as usize].end - o != k.end[i] - i as u32 {
                 k.clean[i] = false;
             }
-            if !k.clean[i] && let Some(p) = self.tree.nodes[i].parent() { k.clean[p] = false; }
+            if let Some(p) = self.tree.nodes[i].parent() {
+                let up = (i - p) as u32;
+                let same_slot = o != NONE
+                    && k.prev[o as usize].up == up
+                    && k.old[p] != NONE
+                    && o >= up
+                    && o - up == k.old[p];
+                if !k.clean[i] || !same_slot {
+                    k.clean[p] = false;
+                }
+            }
         }
     }
 
@@ -602,11 +620,17 @@ impl RuntimeCore {
                         self.paint.inh_scratch[p].cold
                     } else {
                         let val = k.inh_cold[old as usize - 1];
-                        let next_idx = self.paint.inh_cold.len() as u32 + 1;
-                        self.paint.inh_cold.push(val);
+                        let parent_cold = self.tree.nodes[i + d].parent().map_or(0, |p| self.paint.inh_scratch[p].cold);
+                        let mapped = if parent_cold != 0 && self.paint.inh_cold.get(parent_cold as usize - 1) == Some(&val) {
+                            parent_cold
+                        } else {
+                            let next_idx = self.paint.inh_cold.len() as u32 + 1;
+                            self.paint.inh_cold.push(val);
+                            next_idx
+                        };
                         last_old = old;
-                        last_new = next_idx;
-                        next_idx
+                        last_new = mapped;
+                        mapped
                     };
                     self.paint.inh_scratch[i + d].cold = mapped;
                 }
@@ -619,9 +643,11 @@ impl RuntimeCore {
         let shift = |a: [u32; 2], from: u32, to: usize| a.map(|v| v - from + to as u32);
         let glyphs = *glyph_count as u32 - (r.glyphs[1] - r.glyphs[0]);
         k.shift[i..end].copy_from_slice(&k.prev_shift[o..o + len]);
+        let root_up = self.tree.nodes[i].parent().map_or(0, |pr| (i - pr) as u32);
         for d in 0..len {
             let p = k.prev[o + d];
             k.recs[i + d] = PaintRec {
+                up: if d == 0 { root_up } else { p.up },
                 end: p.end - o as u32 + i as u32,
                 inst: shift(p.inst, r.inst[0], at[0]),
                 hits: shift(p.hits, r.hits[0], at[1]),

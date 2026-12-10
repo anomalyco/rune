@@ -17,7 +17,7 @@ pub(super) fn sync_transition_motion(scene: &mut rune_motion::Scene, id: NodeId,
 struct FlexCollapse {
     horizontal: bool,
     reverse: bool,
-    virtual_before: f32,
+    virtual_before: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -237,7 +237,9 @@ fn collapse_container(
     let virtual_before = if virtuals.is_empty() {
         0.0
     } else {
-        virtuals.get(parent.path.as_str()).map_or(0.0, crate::el::virtual_list::VirtualList::taffy_before)
+        virtuals.get(parent.path.as_str()).map_or(0.0, |v| {
+            if v.uses_growth_rows() { v.scene_before() } else { f64::from(v.taffy_before()) }
+        })
     };
     Some(FlexCollapse { horizontal, reverse, virtual_before })
 }
@@ -377,7 +379,7 @@ fn plan_hold_layout_collapses(
         };
         let mut scene_rect = local;
         if flex.virtual_before != 0.0 {
-            scene_rect.y -= flex.virtual_before;
+            scene_rect.y = (f64::from(scene_rect.y) - flex.virtual_before) as f32;
         }
         let prev_target = scene.store().target(old.id, prop::FRAME).or_else(|| scene.get(old.id, prop::FRAME));
         let retarget = !is_exiting || prev_target != Some(scene_rect);

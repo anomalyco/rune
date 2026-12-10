@@ -247,7 +247,7 @@ impl CommitState {
             && let Some(v) = self.virtuals.get(nodes[i - 1].path.as_str())
             && v.uses_growth_rows()
         {
-            sr.y -= v.taffy_before();
+            sr.y = v.scene_y(sr.y);
         }
         scene.get(n.id, prop::FRAME) != Some(sr)
     }
@@ -309,13 +309,13 @@ impl CommitState {
             let span_has_matched_or_loop = summary.is_none_or(|s| s.has_any_in_matched_or_loop(span.new_start, span_end));
             let span_has_reveal_text = summary.is_none_or(|s| s.has_any_in_reveal_text(span.new_start, span_end));
             let mut scene_rect = r_new.local;
-            if !self.virtuals.is_empty() && let Some(v) = r_new.parent().and_then(|p| self.virtuals.get(nodes[p].path.as_str())) && v.uses_growth_rows() { scene_rect.y -= v.taffy_before(); }
+            if !self.virtuals.is_empty() && let Some(v) = r_new.parent().and_then(|p| self.virtuals.get(nodes[p].path.as_str())) && v.uses_growth_rows() { scene_rect.y = v.scene_y(scene_rect.y); }
             let parent_top_clean = r_new.in_row() != RowLayout::Snaps
                 || r_new.parent().is_none_or(|p| {
                     nodes.get(p + 1).is_none_or(|first_sib| {
                         first_sib.has_live_rect() || {
                             let mut sr = first_sib.local;
-                            if !self.virtuals.is_empty() && let Some(v) = self.virtuals.get(nodes[p].path.as_str()) && v.uses_growth_rows() { sr.y -= v.taffy_before(); }
+                            if !self.virtuals.is_empty() && let Some(v) = self.virtuals.get(nodes[p].path.as_str()) && v.uses_growth_rows() { sr.y = v.scene_y(sr.y); }
                             scene.get(first_sib.id, prop::FRAME) == Some(sr)
                         }
                     })

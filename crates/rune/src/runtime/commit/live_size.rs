@@ -251,16 +251,16 @@ impl RuntimeCore {
         let has_virtual_items = !self.commit.virtual_items.is_empty();
         // Record previous `v.before` per growth-row virtual list by `NodeId` (inline up to 8 lists:
         // zero `String` clones and zero heap allocations on steady live-resize frames).
-        let mut prev_before_inline = [(NodeId(0), 0.0f32); 8];
+        let mut prev_before_inline = [(NodeId(0), 0.0f64); 8];
         let mut prev_before_len = 0usize;
-        let mut prev_before_extra: Vec<(NodeId, f32)> = Vec::new();
+        let mut prev_before_extra: Vec<(NodeId, f64)> = Vec::new();
         if has_virtual_lists {
             for (p, v) in &self.commit.virtuals {
                 if !v.uses_growth_rows() {
                     continue;
                 }
                 let Some(&lid) = self.tree.path_ids.get(p.as_str()) else { continue };
-                let tb = v.taffy_before();
+                let tb = v.scene_before();
                 if prev_before_len < prev_before_inline.len() {
                     prev_before_inline[prev_before_len] = (lid, tb);
                     prev_before_len += 1;
@@ -583,8 +583,8 @@ impl RuntimeCore {
                 && let Some(v) = self.commit.virtuals.get(all_nodes[p].path.as_str())
                 && v.uses_growth_rows()
             {
-                let tb = v.taffy_before();
-                scene_rect.y -= tb;
+                let tb = v.scene_before();
+                scene_rect.y = v.scene_y(scene_rect.y);
                 let pid = all_nodes[p].id;
                 let prev_b = prev_before_inline[..prev_before_len]
                     .iter()
