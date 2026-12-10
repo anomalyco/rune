@@ -14,25 +14,26 @@ fn traffic_light_zone(lights: &[[f32; 4]; 3]) -> [f32; 4] {
     [left - m, top - m, right + m, bottom + m]
 }
 
-/// Antialiased discs where macOS draws close, minimise and zoom, plus a hairline box 4 pt
-/// around them (the clearance an app should keep).
-pub(in crate::tooling) fn paint_traffic_lights(px: &mut [u8], w: u32, h: u32, scale: f32, lights: &[[f32; 4]; 3]) {
+fn paint_traffic_lights_with(
+    w: u32,
+    h: u32,
+    scale: f32,
+    lights: &[[f32; 4]; 3],
+    mut blend: impl FnMut(u32, u32, [f32; 3], f32),
+) {
     const COLORS: [[f32; 3]; 3] = [[255.0, 95.0, 87.0], [254.0, 188.0, 46.0], [40.0, 200.0, 64.0]];
-    let mut blend = |x: i64, y: i64, c: [f32; 3], a: f32| {
+    let mut put = |x: i64, y: i64, c: [f32; 3], a: f32| {
         if x < 0 || y < 0 || x >= i64::from(w) || y >= i64::from(h) || a <= 0.0 {
             return;
         }
-        let i = ((y as u32 * w + x as u32) * 4) as usize;
-        for k in 0..3 {
-            px[i + k] = (f32::from(px[i + k]) * (1.0 - a) + c[k] * a).round() as u8;
-        }
+        blend(x as u32, y as u32, c, a);
     };
     for (r, c) in lights.iter().zip(COLORS) {
         let (cx, cy, rad) = ((r[0] + r[2] / 2.0) * scale, (r[1] + r[3] / 2.0) * scale, r[2] / 2.0 * scale);
         for y in (cy - rad - 1.0) as i64..=(cy + rad + 1.0) as i64 {
             for x in (cx - rad - 1.0) as i64..=(cx + rad + 1.0) as i64 {
                 let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
-                blend(x, y, c, (rad - d + 0.5).clamp(0.0, 1.0));
+                put(x, y, c, (rad - d + 0.5).clamp(0.0, 1.0));
             }
         }
     }
@@ -41,13 +42,39 @@ pub(in crate::tooling) fn paint_traffic_lights(px: &mut [u8], w: u32, h: u32, sc
     let (x1, y1) = (zone[2] * scale, zone[3] * scale);
     let cyan = [0.0, 200.0, 255.0];
     for x in x0 as i64..=x1 as i64 {
-        blend(x, y0 as i64, cyan, 0.8);
-        blend(x, y1 as i64, cyan, 0.8);
+        put(x, y0 as i64, cyan, 0.8);
+        put(x, y1 as i64, cyan, 0.8);
     }
     for y in y0 as i64..=y1 as i64 {
-        blend(x0 as i64, y, cyan, 0.8);
-        blend(x1 as i64, y, cyan, 0.8);
+        put(x0 as i64, y, cyan, 0.8);
+        put(x1 as i64, y, cyan, 0.8);
     }
+}
+
+/// Antialiased discs where macOS draws close, minimise and zoom, plus a hairline box 4 pt
+/// around them (the clearance an app should keep).
+pub(in crate::tooling) fn paint_traffic_lights(px: &mut [u8], w: u32, h: u32, scale: f32, lights: &[[f32; 4]; 3]) {
+    paint_traffic_lights_with(w, h, scale, lights, |x, y, c, a| {
+        let i = ((y * w + x) * 4) as usize;
+        for k in 0..3 {
+            px[i + k] = (f32::from(px[i + k]) * (1.0 - a) + c[k] * a).round() as u8;
+        }
+    });
+}
+
+/// Same as [`paint_traffic_lights`] for tightly packed 16-bit LE `rgba64le` buffers.
+pub(super) fn paint_traffic_lights_rgba64le(px: &mut [u8], w: u32, h: u32, scale: f32, lights: &[[f32; 4]; 3]) {
+    paint_traffic_lights_with(w, h, scale, lights, |x, y, c, a| {
+        let i = ((y * w + x) * 8) as usize;
+        for k in 0..3 {
+            let off = i + k * 2;
+            let cur = f32::from(u16::from_le_bytes([px[off], px[off + 1]]));
+            let next = (cur * (1.0 - a) + c[k] * 257.0 * a).round().clamp(0.0, 65_535.0) as u16;
+            let [lo, hi] = next.to_le_bytes();
+            px[off] = lo;
+            px[off + 1] = hi;
+        }
+    });
 }
 
 /// Visible text, icons and controls whose drawn rect comes within 4 pt of a traffic light.

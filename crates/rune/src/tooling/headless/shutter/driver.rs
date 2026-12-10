@@ -458,34 +458,29 @@ fn run_shuttered_frame(
     }
 
     if state.error.is_none() {
-        if let Some(rb) = state.readback.as_mut() {
-            match rb.try_finish(&state.gpu.device) {
-                Ok(done) => {
-                    for (prev_shot, prev_px) in done {
-                        if let Err(err) = sink.deliver(prev_shot, prev_px) {
-                            state.error.get_or_insert(err);
-                            break;
-                        }
-                    }
-                }
-                Err(err) => { state.error.get_or_insert(err); }
-            }
+        if let Err(err) = state.finish_readbacks(sink) {
+            state.error.get_or_insert(err);
         }
         if state.error.is_none() && ctx.want_pixels {
             let resolve_start = crate::time::now();
-            let px = state.shutter_accum.resolve_srgb_rgba8();
+            let (need_rgba8, need_rgba16) = state.frame_pixel_needs(shot);
+            let encode = state.gpu_encode();
+            let rgba16le = need_rgba16.then(|| state.shutter_accum.resolve_rgba64le(encode));
+            let rgba8 = need_rgba8.then(|| state.shutter_accum.resolve_srgb_rgba8());
+            let color = encode.color_info(state.target_format, state.renderer.srgb_blend());
+            let frame = crate::tooling::record::DecodedFrame { rgba8, rgba16le, color };
             if ctx.first_pixels {
                 let marker = json!({
                     "headless_ms": state.launched.elapsed().as_secs_f64() * 1000.0,
                     "state_ms": state.state_ms, "runtime_ms": state.runtime_ms, "gpu_init_ms": state.init_ms,
                     "frame_cpu_ms": ms, "readback_ms": resolve_start.elapsed().as_secs_f64() * 1000.0,
-                    "pixel_bytes": px.len(),
+                    "pixel_bytes": frame.byte_len(),
                 });
                 println!("rune-first-pixels {marker}");
                 std::io::stdout().flush().ok();
             }
             let frame_shot = FrameShot { shot, chrome, size: state.size, wp: state.wp, hp: state.hp, time_s: ctx.real_t };
-            if let Err(err) = sink.deliver(frame_shot, px) {
+            if let Err(err) = sink.deliver_frame(frame_shot, frame) {
                 state.record_error(err);
             }
         }

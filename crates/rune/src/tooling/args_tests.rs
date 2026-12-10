@@ -205,6 +205,10 @@ fn flags_and_parser_stay_synchronized() {
             "--stage-only" => (vec!["--playground", "--video", "out.mp4"], None),
             "--out" => (vec![], Some("frames")),
             "--video" => (vec![], Some("out.mp4")),
+            "--codec" => (vec!["--video", "out.mp4"], Some("hevc")),
+            "--prores" => (vec!["--video", "out.mov"], Some("4444xq")),
+            "--crf" => (vec!["--video", "out.mp4"], Some("14")),
+            "--bitrate" => (vec!["--video", "out.mp4"], Some("20M")),
             "--duration" => (vec![], Some("auto")),
             "--keys" => (vec![], Some("top-right")),
             "--keys-theme" => (vec![], Some("light")),
@@ -632,6 +636,53 @@ fn plan_flag_parsing_validation_and_gating() {
         &["--plan", "p.json", "--inspect-socket", "rune.sock"][..],
     ] {
         assert!(Args::try_parse_from(vec_s(bad)).is_err(), "expected {bad:?} to fail validation");
+    }
+}
+
+#[test]
+fn video_encoding_flags_parse_validate_and_gate() {
+    use super::record::{ProResProfile, VideoCodec};
+
+    let (parsed, extra) = Args::try_parse_from(vec_s(&[
+        "--video", "out.mp4", "--codec", "hevc", "--crf", "14",
+    ])).unwrap();
+    assert!(extra.is_empty());
+    assert_eq!(parsed.video_codec, Some(VideoCodec::Hevc));
+    assert_eq!(parsed.crf, Some(14));
+    assert_eq!(parsed.bitrate, None);
+    assert_eq!(parsed.prores, None);
+
+    let (with_rate, _) = Args::try_parse_from(vec_s(&[
+        "--video", "out.mp4", "--codec", "h264", "--bitrate", "20m",
+    ])).unwrap();
+    assert_eq!(with_rate.video_codec, Some(VideoCodec::H264));
+    assert_eq!(with_rate.bitrate.as_deref(), Some("20M"));
+
+    let (with_prores, _) = Args::try_parse_from(vec_s(&[
+        "--video", "out.mov", "--prores", "422hq",
+    ])).unwrap();
+    assert_eq!(with_prores.prores, Some(ProResProfile::Hq422));
+
+    // Release builds without tooling ignore the new flags.
+    let raw = vec_s(&["--video", "out.mp4", "--codec", "hevc", "--crf", "14"]);
+    let (off, extra_off) = Args::parse_process_argv(raw.clone(), false);
+    assert_eq!(off.video_codec, None);
+    assert_eq!(off.crf, None);
+    assert_eq!(extra_off, raw);
+
+    for bad in [
+        &["--codec", "hevc"][..],
+        &["--prores", "4444xq"][..],
+        &["--crf", "14"][..],
+        &["--bitrate", "20M"][..],
+        &["--video", "out.mp4", "--crf", "14", "--bitrate", "20M"][..],
+        &["--video", "out.mov", "--codec", "hevc", "--prores", "4444"][..],
+        &["--video", "out.mp4", "--codec", "invalid"][..],
+        &["--video", "out.mov", "--prores", "invalid"][..],
+        &["--video", "out.mp4", "--crf", "-1"][..],
+        &["--video", "out.mp4", "--bitrate", "10M;rm"][..],
+    ] {
+        assert!(Args::try_parse_from(vec_s(bad)).is_err(), "expected {bad:?} to fail");
     }
 }
 

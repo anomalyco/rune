@@ -326,16 +326,12 @@ impl HdrEncodePass {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
 const HLG_A: f32 = 0.178_832_77;
-#[cfg(all(test, not(target_arch = "wasm32")))]
 const HLG_B: f32 = 0.284_668_92;
-#[cfg(all(test, not(target_arch = "wasm32")))]
 const HLG_C: f32 = 0.559_910_73;
 
 /// CPU reference ARIB STD-B67 / ITU-R BT.2100 Table 5 HLG OETF: scene-referred linear light
 /// `[0, 1]` → non-linear HLG signal `[0, 1]`.
-#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) fn hlg_oetf(e: f32) -> f32 {
     if e <= 0.0 || e.is_nan() {
         return 0.0;
@@ -348,7 +344,6 @@ pub(super) fn hlg_oetf(e: f32) -> f32 {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
 fn sanitize_finite_cpu(rgb: [f32; 3]) -> [f32; 3] {
     rgb.map(|v| {
         if v.is_nan() {
@@ -360,8 +355,7 @@ fn sanitize_finite_cpu(rgb: [f32; 3]) -> [f32; 3] {
 }
 
 /// CPU reference mirror of [`WGSL`] `encode_pq` on extended linear sRGB input.
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(super) fn encode_pq_bt2020_cpu(
+pub(in crate::tooling) fn encode_pq_bt2020_cpu(
     rgb_linear_srgb: [f32; 3],
     sdr_white_nits: f32,
     peak_nits: f32,
@@ -374,8 +368,7 @@ pub(super) fn encode_pq_bt2020_cpu(
 }
 
 /// CPU reference mirror of [`WGSL`] `encode_hlg` on extended linear sRGB input.
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(super) fn encode_hlg_bt2020_cpu(rgb_linear_srgb: [f32; 3]) -> [f32; 3] {
+pub(in crate::tooling) fn encode_hlg_bt2020_cpu(rgb_linear_srgb: [f32; 3]) -> [f32; 3] {
     let bt2020 = crate::color::linear_srgb_to_bt2020(sanitize_finite_cpu(rgb_linear_srgb));
     let d = bt2020.map(|c| (c / HLG_PEAK_SCALE).clamp(0.0, 1.0));
     let yd = 0.2627 * d[0] + 0.6780 * d[1] + 0.0593 * d[2];
@@ -387,8 +380,7 @@ pub(super) fn encode_hlg_bt2020_cpu(rgb_linear_srgb: [f32; 3]) -> [f32; 3] {
 }
 
 /// CPU reference mirror of [`WGSL`] for any [`CaptureEncode`] HDR mode.
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(super) fn encode_hdr_bt2020_cpu(rgb_linear_srgb: [f32; 3], encode: CaptureEncode) -> [f32; 3] {
+pub(in crate::tooling) fn encode_hdr_bt2020_cpu(rgb_linear_srgb: [f32; 3], encode: CaptureEncode) -> [f32; 3] {
     match encode {
         CaptureEncode::Pq { sdr_white_nits, peak_nits } => {
             encode_pq_bt2020_cpu(rgb_linear_srgb, sdr_white_nits, peak_nits)
