@@ -464,7 +464,12 @@ impl Renderer {
                         prev_len,
                     )
                 };
-                self.uploads.baseline = Baseline::shadow(instances.to_vec(), next_paint);
+                // Stay in compact `Baseline::Hashes` on identical no-op wake redraws (e.g. OS
+                // expose/WM_PAINT) instead of re-allocating a full `Vec<Instance>` shadow; restore
+                // `Baseline::Shadow` as soon as any instance mutates or length changes.
+                if res.uploaded_instances > 0 || prev_len != instances.len() {
+                    self.uploads.baseline = Baseline::shadow(instances.to_vec(), next_paint);
+                }
                 (res, 0)
             }
             (baseline, false) => {

@@ -47,6 +47,12 @@ impl PrewarmEffects {
 
     /// Whether no effect is in this set.
     pub const fn is_empty(self) -> bool { self.0 == 0 }
+
+    /// Whether any planned effect compiles pipelines from the uber `ShaderModule`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn needs_uber_shader(self) -> bool {
+        self.contains(Self::ISOLATION) || self.contains(Self::PLUS_LIGHTER)
+    }
 }
 
 impl From<bool> for PrewarmEffects {

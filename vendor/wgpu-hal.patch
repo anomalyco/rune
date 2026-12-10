@@ -2529,8 +2529,14 @@ index 63fb313..37114d6 100644
  impl super::Device {
      #[allow(clippy::too_many_arguments)]
      pub(super) fn new(
-@@ -118,59 +134,18 @@ impl super::Device {
+@@ -118,59 +134,24 @@ impl super::Device {
          // maximum number of CBV/SRV/UAV descriptors in heap for Tier 1
++        // Rune: D3D12 cannot grow a shader-visible CBV/SRV/UAV heap after creation, so Rune sizes
++        // it from `limits.max_non_sampler_bindings` (defaulting to `MAX_VIEWS = 4_096`, -75% heap
++        // commit vs 16,384: 6 descriptors per Windfoil bind group * 2 bind groups per layer target
++        // = 12/target -> 341-target ceiling, covering MAX_RETAINED_TARGETS (256) +
++        // MAX_SPARE_TARGETS (64) = 3,840 descriptors with headroom and >16x typical 4-window UI
++        // usage <256, while still honoring explicit `set_gpu_limits` raises).
          let capacity_views = limits.max_non_sampler_bindings as u64;
  
 -        let draw_mesh = if features
@@ -2598,7 +2604,7 @@ index 63fb313..37114d6 100644
              },
              heap_views: descriptor::GeneralHeap::new(
                  &raw,
-@@ -179,6 +154,7 @@ impl super::Device {
+@@ -179,6 +160,7 @@ impl super::Device {
              )?,
              sampler_heap: super::sampler::SamplerHeap::new(&raw, &private_caps)?,
              private_caps,
@@ -2606,7 +2612,7 @@ index 63fb313..37114d6 100644
          };
  
          let mut rtv_pool =
-@@ -227,11 +203,163 @@ impl super::Device {
+@@ -227,11 +209,163 @@ impl super::Device {
              mem_allocator,
              compiler_container,
              shader_cache: Default::default(),
@@ -2770,7 +2776,7 @@ index 63fb313..37114d6 100644
      fn create_command_signature(
          raw: &Direct3D12::ID3D12Device,
          root_signature: Option<&Direct3D12::ID3D12RootSignature>,
-@@ -256,23 +384,71 @@ impl super::Device {
+@@ -256,23 +390,71 @@ impl super::Device {
          signature.ok_or(crate::DeviceError::Unexpected)
      }
  
@@ -2848,7 +2854,7 @@ index 63fb313..37114d6 100644
          Ok(())
      }
  
-@@ -454,6 +630,20 @@ impl super::Device {
+@@ -454,6 +636,20 @@ impl super::Device {
          Ok(compiled_shader)
      }
 -
@@ -2870,7 +2876,7 @@ index 63fb313..37114d6 100644
      pub fn raw_device(&self) -> &Direct3D12::ID3D12Device {
          &self.raw
      }
-@@ -825,8 +1015,13 @@ impl crate::Device for super::Device {
+@@ -825,8 +1021,13 @@ impl crate::Device for super::Device {
              temp_rtv_handles: Vec::new(),
              intermediate_copy_bufs: Vec::new(),
              null_rtv_handle: self.null_rtv_handle,
@@ -2885,7 +2891,7 @@ index 63fb313..37114d6 100644
              pass: super::PassState::new(),
              temp: super::Temp::default(),
              end_of_pass_timer_query: None,
-@@ -1760,41 +1955,7 @@ impl crate::Device for super::Device {
+@@ -1760,41 +1961,7 @@ impl crate::Device for super::Device {
          }
  
          let sampler_index_buffer = if !sampler_indexes.is_empty() {
@@ -2928,7 +2934,7 @@ index 63fb313..37114d6 100644
  
              let srv_desc = Direct3D12::D3D12_SHADER_RESOURCE_VIEW_DESC {
                  Format: Dxgi::Common::DXGI_FORMAT_UNKNOWN,
-@@ -1816,27 +1977,35 @@ impl crate::Device for super::Device {
+@@ -1816,27 +1983,35 @@ impl crate::Device for super::Device {
  
              unsafe {
                  self.raw
@@ -2969,7 +2975,7 @@ index 63fb313..37114d6 100644
              }
              None => None,
          };
-@@ -1856,8 +2025,7 @@ impl crate::Device for super::Device {
+@@ -1856,8 +2031,7 @@ impl crate::Device for super::Device {
          }
  
          if let Some(sampler_buffer) = group.sampler_index_buffer {
@@ -2979,7 +2985,7 @@ index 63fb313..37114d6 100644
          }
  
          self.counters.bind_groups.sub(1);
-@@ -2163,7 +2331,11 @@ impl crate::Device for super::Device {
+@@ -2163,7 +2337,11 @@ impl crate::Device for super::Device {
                  let mut stream = stream_desc.to_stream();
                  unsafe {
                      profiling::scope!("ID3D12Device2::CreatePipelineState");
@@ -2992,7 +2998,7 @@ index 63fb313..37114d6 100644
                          crate::PipelineError::Linkage(shader_stages, err.to_string())
                      })?
                  }
-@@ -2171,7 +2343,11 @@ impl crate::Device for super::Device {
+@@ -2171,7 +2349,11 @@ impl crate::Device for super::Device {
                  unsafe {
                      // Safety: `stream_desc` entirely outlives the `desc`.
                      let desc = stream_desc.to_graphics_pipeline_descriptor();
@@ -3005,7 +3011,7 @@ index 63fb313..37114d6 100644
                          crate::PipelineError::Linkage(shader_stages, err.to_string())
                      })?
                  }
-@@ -2208,6 +2384,7 @@ impl crate::Device for super::Device {
+@@ -2208,6 +2390,7 @@ impl crate::Device for super::Device {
  
          let pair = {
              profiling::scope!("ID3D12Device::CreateComputePipelineState");
@@ -3013,7 +3019,7 @@ index 63fb313..37114d6 100644
              unsafe {
                  self.raw.CreateComputePipelineState(
                      &Direct3D12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
-@@ -2346,7 +2523,7 @@ impl crate::Device for super::Device {
+@@ -2346,7 +2529,7 @@ impl crate::Device for super::Device {
  
          self.counters.fences.add(1);
  
@@ -3022,7 +3028,7 @@ index 63fb313..37114d6 100644
      }
      unsafe fn destroy_fence(&self, _fence: super::Fence) {
          self.counters.fences.sub(1);
-@@ -2356,7 +2533,7 @@ impl crate::Device for super::Device {
+@@ -2356,7 +2539,7 @@ impl crate::Device for super::Device {
          &self,
          fence: &super::Fence,
      ) -> Result<crate::FenceValue, crate::DeviceError> {
@@ -3031,7 +3037,7 @@ index 63fb313..37114d6 100644
      }
      unsafe fn wait(
          &self,
-@@ -2367,7 +2544,8 @@ impl crate::Device for super::Device {
+@@ -2367,7 +2550,8 @@ impl crate::Device for super::Device {
          let timeout = timeout.unwrap_or(Duration::MAX);
  
          // We first check if the fence has already reached the value we're waiting for.
@@ -3041,7 +3047,7 @@ index 63fb313..37114d6 100644
          if fence_value >= value {
              return Ok(true);
          }
-@@ -2408,17 +2586,23 @@ impl crate::Device for super::Device {
+@@ -2408,17 +2592,23 @@ impl crate::Device for super::Device {
  
              log::trace!("Waiting for fence value {value} for {remaining_wait_duration:?}");
  
@@ -3069,7 +3075,7 @@ index 63fb313..37114d6 100644
                  Foundation::WAIT_TIMEOUT => {
                      log::trace!("Wait timed out!");
                      break Ok(false);
-@@ -2429,7 +2613,10 @@ impl crate::Device for super::Device {
+@@ -2429,7 +2619,10 @@ impl crate::Device for super::Device {
                  }
              };
  
@@ -3081,7 +3087,7 @@ index 63fb313..37114d6 100644
              log::trace!("Wait complete! Fence actual value: {fence_value}");
  
              if fence_value >= value {
-@@ -2689,3 +2876,110 @@ impl crate::Device for super::Device {
+@@ -2689,3 +2882,110 @@ impl crate::Device for super::Device {
          Ok(())
      }
  }
@@ -3348,7 +3354,7 @@ index 285d635..a95e221 100644
      /// Returns the waitable handle associated with this swap chain, if any.
      /// Handle is only valid while the swap chain is alive.
      pub unsafe fn waitable_handle(&self) -> Option<Foundation::HANDLE> {
-@@ -741,6 +777,277 @@ struct Idler {
+@@ -741,6 +777,283 @@ struct Idler {
      fence: Direct3D12::ID3D12Fence,
  }
  
@@ -3363,7 +3369,13 @@ index 285d635..a95e221 100644
 +/// submit reads/locks); on hardware a real TDR/unplug aborts the queue so markers would never
 +/// land anyway. Skipping `ExecuteCommandLists`, skipping `allocator.Reset()`, and sliced fence
 +/// waits still run on every adapter.
-+const DRAIN_MARKER_SLOTS: usize = 16_384;
++///
++/// Rune: 4,096 slots (power of two; 16 KiB readback buffer + 16 KiB CPU `latest_tag`, -75% vs
++/// 16,384). Completed markers pop continuously in `track_submitted_markers` and wraps retire
++/// earlier slots via `latest_tag[slot]`; even 4 windows * 3 frames in flight * ~4 lists (~48
++/// concurrent lists) leave >80x headroom.
++const DRAIN_MARKER_SLOTS: usize = 4_096;
++const _: () = assert!(DRAIN_MARKER_SLOTS.is_power_of_two());
 +const DRAIN_STALL_TIMEOUT: core::time::Duration = core::time::Duration::from_millis(250);
 +const DRAIN_TOTAL_TIMEOUT: core::time::Duration = core::time::Duration::from_millis(1_000);
 +
@@ -3626,7 +3638,7 @@ index 285d635..a95e221 100644
  #[derive(Debug, Clone)]
  struct CommandSignatures {
      draw: Direct3D12::ID3D12CommandSignature,
-@@ -749,13 +1056,35 @@ struct CommandSignatures {
+@@ -749,13 +1062,35 @@ struct CommandSignatures {
      dispatch: Direct3D12::ID3D12CommandSignature,
  }
  
@@ -3663,7 +3675,7 @@ index 285d635..a95e221 100644
  }
  
  unsafe impl Send for DeviceShared {}
-@@ -781,6 +1110,10 @@ pub struct Device {
+@@ -781,6 +1116,10 @@ pub struct Device {
      mem_allocator: Allocator,
      compiler_container: Arc<shader_compilation::CompilerContainer>,
      shader_cache: Mutex<ShaderCache>,
@@ -3674,7 +3686,7 @@ index 285d635..a95e221 100644
      counters: Arc<wgt::HalCounters>,
      limits: wgt::Limits,
  }
-@@ -802,14 +1135,223 @@ impl Drop for Device {
+@@ -802,14 +1141,223 @@ impl Drop for Device {
  unsafe impl Send for Device {}
  unsafe impl Sync for Device {}
  
@@ -3898,7 +3910,7 @@ index 285d635..a95e221 100644
  }
  
  impl Queue {
-@@ -861,12 +1403,15 @@ unsafe impl Sync for Queue {}
+@@ -861,12 +1409,15 @@ unsafe impl Sync for Queue {}
  struct Temp {
      marker: Vec<u16>,
      barriers: Vec<Direct3D12::D3D12_RESOURCE_BARRIER>,
@@ -3914,7 +3926,7 @@ index 285d635..a95e221 100644
      }
  }
  
-@@ -991,8 +1536,25 @@ pub struct CommandEncoder {
+@@ -991,8 +1542,25 @@ pub struct CommandEncoder {
      intermediate_copy_bufs: Vec<Buffer>,
  
      null_rtv_handle: descriptor::Handle,
@@ -3942,7 +3954,7 @@ index 285d635..a95e221 100644
      pass: PassState,
      temp: Temp,
  
-@@ -1015,9 +1577,26 @@ impl fmt::Debug for CommandEncoder {
+@@ -1015,9 +1583,26 @@ impl fmt::Debug for CommandEncoder {
      }
  }
  
@@ -3970,7 +3982,7 @@ index 285d635..a95e221 100644
  }
  
  impl crate::DynCommandBuffer for CommandBuffer {}
-@@ -1209,6 +1788,8 @@ unsafe impl Sync for QuerySet {}
+@@ -1209,6 +1794,8 @@ unsafe impl Sync for QuerySet {}
  #[derive(Debug)]
  pub struct Fence {
      raw: Direct3D12::ID3D12Fence,
@@ -3979,7 +3991,7 @@ index 285d635..a95e221 100644
  }
  
  impl crate::DynFence for Fence {}
-@@ -1240,6 +1821,7 @@ enum DynamicBuffer {
+@@ -1240,6 +1827,7 @@ enum DynamicBuffer {
  
  #[derive(Debug)]
  struct SamplerIndexBuffer {
@@ -3987,7 +3999,7 @@ index 285d635..a95e221 100644
      buffer: Direct3D12::ID3D12Resource,
      allocation: suballocation::Allocation,
  }
-@@ -1247,7 +1829,7 @@ struct SamplerIndexBuffer {
+@@ -1247,7 +1835,7 @@ struct SamplerIndexBuffer {
  #[derive(Debug)]
  pub struct BindGroup {
      handle_views: Option<descriptor::DualHandle>,
@@ -3996,7 +4008,7 @@ index 285d635..a95e221 100644
      dynamic_buffers: Vec<DynamicBuffer>,
  }
  
-@@ -1466,6 +2048,47 @@ fn map_surface_color_space(
+@@ -1466,6 +2054,47 @@ fn map_surface_color_space(
      }
  }
  
@@ -4044,7 +4056,7 @@ index 285d635..a95e221 100644
  impl crate::Surface for Surface {
      type A = Api;
  
-@@ -1474,16 +2097,9 @@ impl crate::Surface for Surface {
+@@ -1474,16 +2103,9 @@ impl crate::Surface for Surface {
          device: &Device,
          config: &crate::SurfaceConfiguration,
      ) -> Result<(), crate::SurfaceError> {
@@ -4064,7 +4076,7 @@ index 285d635..a95e221 100644
  
          // While `configure`s contract ensures that no work on the GPU's main queues
          // are in flight, we still need to wait for the present queue to be idle.
-@@ -1500,7 +2116,17 @@ impl crate::Surface for Surface {
+@@ -1500,7 +2122,17 @@ impl crate::Surface for Surface {
          // For high latency extra buffers seems excessive, so go with a minimum of 3 and beyond that add 1.
          let swap_chain_buffer = (config.maximum_frame_latency + 1).min(16);
  
@@ -4083,7 +4095,7 @@ index 285d635..a95e221 100644
              //Note: this path doesn't properly re-initialize all of the things
              Some(sc) => {
                  let raw = unsafe { sc.release_resources() };
-@@ -1535,13 +2161,23 @@ impl crate::Surface for Surface {
+@@ -1535,13 +2167,23 @@ impl crate::Surface for Surface {
                      BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
                      BufferCount: swap_chain_buffer,
                      Scaling: Dxgi::DXGI_SCALING_STRETCH,
@@ -4108,7 +4120,7 @@ index 285d635..a95e221 100644
                          profiling::scope!("IDXGIFactory2::CreateSwapChainForComposition");
                          unsafe {
                              self.factory.CreateSwapChainForComposition(
-@@ -1555,19 +2191,24 @@ impl crate::Surface for Surface {
+@@ -1555,19 +2197,24 @@ impl crate::Surface for Surface {
                          profiling::scope!(
                              "IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle"
                          );
@@ -4142,7 +4154,7 @@ index 285d635..a95e221 100644
                          profiling::scope!("IDXGIFactory2::CreateSwapChainForHwnd");
                          unsafe {
                              self.factory.CreateSwapChainForHwnd(
-@@ -1700,8 +2341,10 @@ impl crate::Surface for Surface {
+@@ -1700,8 +2347,10 @@ impl crate::Surface for Surface {
              waitable,
              acquired_count: 0,
              present_mode: config.present_mode,
@@ -4153,7 +4165,7 @@ index 285d635..a95e221 100644
          });
  
          Ok(())
-@@ -1768,6 +2411,34 @@ impl crate::Surface for Surface {
+@@ -1768,6 +2417,34 @@ impl crate::Surface for Surface {
      }
  }
  
@@ -4188,7 +4200,7 @@ index 285d635..a95e221 100644
  impl crate::Queue for Queue {
      type A = Api;
  
-@@ -1777,12 +2448,20 @@ impl crate::Queue for Queue {
+@@ -1777,12 +2454,20 @@ impl crate::Queue for Queue {
          _surface_textures: &[&Texture],
          (signal_fence, signal_value): (&Fence, crate::FenceValue),
      ) -> Result<(), crate::DeviceError> {
@@ -4213,7 +4225,7 @@ index 285d635..a95e221 100644
          // Drain caller-staged waits before ExecuteCommandLists so the
          // GPU queue blocks on each foreign signal before running our
          // command lists. D3D12 queue commands are FIFO - Wait calls
-@@ -1790,25 +2469,198 @@ impl crate::Queue for Queue {
+@@ -1790,25 +2475,198 @@ impl crate::Queue for Queue {
          {
              let mut waits = self.pending_waits.lock();
              for (fence, value) in waits.drain(..) {
@@ -4418,7 +4430,7 @@ index 285d635..a95e221 100644
              }
          }
  
-@@ -1838,9 +2690,24 @@ impl crate::Queue for Queue {
+@@ -1838,9 +2696,24 @@ impl crate::Queue for Queue {
          };
  
          profiling::scope!("IDXGISwapchain3::Present");
@@ -4446,7 +4458,7 @@ index 285d635..a95e221 100644
  
          Ok(())
      }
-@@ -1851,18 +2718,52 @@ impl crate::Queue for Queue {
+@@ -1851,18 +2724,52 @@ impl crate::Queue for Queue {
      }
  
      unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {

@@ -652,10 +652,8 @@ impl Renderer {
             cache.drop_shader_modules();
         }
         #[cfg(target_os = "windows")]
-        if let Some(hooks) = &self.host_hooks {
-            hooks.with_live_device_for_trim(&mut |device| {
-                Self::clear_dx12_shader_cache(device);
-            });
+        if let Some(device) = self.live_device_for_trim() {
+            Self::clear_dx12_shader_cache(&device);
         }
     }
 

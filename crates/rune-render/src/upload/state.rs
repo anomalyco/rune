@@ -228,9 +228,9 @@ impl Uploads {
         self.shrink_hashes_and_scratch();
     }
     /// Active soft-trim shadow maintenance (`Renderer::trim_unused`): demotes `Shadow` -> `Hashes`
-    /// after `SHADOW_QUIET_AFTER` without a UI upload, shrinks oversized active shadow capacity
-    /// (2x hysteresis), releases transient promotion/rect scratch unconditionally, and syncs
-    /// `rune.render.uploads`. Returns `true` when the shadow was demoted.
+    /// after `SHADOW_QUIET_AFTER` without a UI upload, trims active shadow slack down to 25% warm
+    /// headroom (or frees empty capacity), releases transient promotion/rect scratch
+    /// unconditionally, and syncs `rune.render.uploads`. Returns `true` when demoted.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn trim_unused_shadow(&mut self, now: rune_core::time::Instant) -> bool {
         let demoted = self.baseline.demote_if_quiet(now);
@@ -358,3 +358,7 @@ impl Uploads {
             .unwrap_or_default()
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "shadow_trim_tests.rs"]
+mod shadow_trim_tests;

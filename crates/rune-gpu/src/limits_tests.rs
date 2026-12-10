@@ -37,7 +37,7 @@ fn desktop_adapter() -> wgpu::Limits {
 
 fn runes_baseline(adapter: &wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits {
-        max_non_sampler_bindings: 16_384u32.min(adapter.max_non_sampler_bindings),
+        max_non_sampler_bindings: 4_096u32.min(adapter.max_non_sampler_bindings),
         max_buffer_size: adapter.max_buffer_size,
         max_storage_buffer_binding_size: adapter.max_storage_buffer_binding_size,
         ..wgpu::Limits::default()
@@ -57,8 +57,8 @@ fn raises_requested_fields_up_to_adapter_without_disturbing_unrelated_limits() {
     assert_eq!(resolved.max_texture_array_layers, 2048);
     assert_eq!(resolved.max_bind_groups, 8, "u32::MAX clamps to adapter's cap");
     assert_eq!(
-        resolved.max_non_sampler_bindings, 16_384,
-        "raising unrelated limits must preserve Rune's 16,384 descriptor-heap cap",
+        resolved.max_non_sampler_bindings, 4_096,
+        "raising unrelated limits must preserve Rune's 4,096 descriptor-heap cap",
     );
     assert!(resolved.check_limits(&adapter));
 }

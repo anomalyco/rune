@@ -540,3 +540,7 @@ impl EffectWarm {
 
     pub fn shader_changed(&mut self) {}
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "effect_warm/startup_drop_tests.rs"]
+mod startup_drop_tests;

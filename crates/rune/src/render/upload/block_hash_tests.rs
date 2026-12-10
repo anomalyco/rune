@@ -145,6 +145,14 @@ fn trim_unused_shadow_keeps_recent_shadow_and_demotes_after_quiet_threshold() {
     assert_eq!(renderer.uploads.hash_block_count(), 4);
     assert!(!renderer.uploads.trim_unused_shadow(after_second + SHADOW_QUIET_AFTER * 2), "already demoted");
 
+    // Identical no-op UI frame stays in compact Hashes with zero GPU uploads and 0 B shadow.
+    let before_noop = renderer.uploads.stats();
+    renderer.prepare_ui(device, queue, &mut atlas, &instances, SIZE);
+    let after_noop = renderer.uploads.stats();
+    assert_eq!(after_noop.writes - before_noop.writes, 0, "identical wake frame writes 0 blocks");
+    assert_eq!(renderer.uploads.shadow_capacity(), 0, "identical wake frame must not re-allocate Shadow");
+    assert_eq!(renderer.uploads.hash_block_count(), 4);
+
     // Next UI update with 1 changed instance uploads only that block with zero rebatch.
     instances[BLOCK + 3].rect[0] += 2.0;
     let before = renderer.uploads.stats();

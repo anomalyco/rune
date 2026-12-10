@@ -251,11 +251,14 @@ fn run_worker(job: WarmJob) {
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
             ));
         } else if effect == PrewarmEffects::LAYER_BLUR {
+            // Release cloned uber ShaderModule refcount before compiling standalone blur passes.
+            shader = None;
             part.layer_blur = Some(build_layer_blur(
                 &device, layer_format,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
             ));
         } else {
+            shader = None;
             part.backdrop_blur = build_backdrop_blur(&device, &bind_layout, uber_key, format, layer_format, &cancelled);
         }
         // Handed over at once: a frame that waits for this effect waits no longer than its build.
@@ -291,6 +294,8 @@ impl Renderer {
         let plan = wanted.without(self.built_effects());
         let effects = step(&mut self.effect_warm.state, Event::FirstFrameFinished { has_work: !plan.is_empty() });
         if !self.effect_warm.apply_effects(effects) {
+            self.take_pinned();
+            self.maybe_drop_startup_shader_modules(device);
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -300,7 +305,7 @@ impl Renderer {
             device: device.clone(),
             layout: self.layout.clone(),
             bind_layout: self.bind_layout.clone(),
-            shader: self.shader.clone(),
+            shader: plan.needs_uber_shader().then(|| self.shader.clone()).flatten(),
             uber_key: self.uber_key,
             format: self.format,
             layer_format: self.layer_format(),
@@ -334,6 +339,9 @@ impl Renderer {
         self.effect_warm.apply_effects(effects);
         if matches!(self.effect_warm.state, State::Warming { .. }) {
             self.effect_warm.link = Some(link);
+        } else {
+            self.take_pinned();
+            self.maybe_drop_startup_shader_modules(device);
         }
     }
 
@@ -389,7 +397,7 @@ impl Renderer {
         {
             self.drop_shader_modules();
             #[cfg(target_os = "windows")]
-            if self.host_hooks.is_none() && !self.is_host_lost_or_terminal_failed() {
+            if self.live_device_for_trim().is_none() && !self.is_host_lost_or_terminal_failed() {
                 Self::clear_dx12_shader_cache(device);
             }
             #[cfg(not(target_os = "windows"))]
