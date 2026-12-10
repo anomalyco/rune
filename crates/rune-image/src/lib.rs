@@ -33,6 +33,7 @@ mod lottie;
 #[cfg(test)]
 mod mip_tests;
 mod mips;
+mod pdf;
 #[doc(hidden)]
 pub mod pixels;
 #[doc(hidden)]
@@ -67,12 +68,9 @@ pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, Lotti
 pub use mips::downsample_rgba_to as downsample_rgba;
 #[doc(hidden)]
 pub use mips::scaled_dimensions;
+pub use pdf::{PageImage, PdfPreview, PdfPreviewError};
 pub use pixels::Pixels;
-pub use place::Align;
-pub use place::ImageFilter;
-pub use place::PixelsWrap;
-pub use place::SurfaceFit;
-pub use place::SurfacePlace;
+pub use place::{Align, ImageFilter, PixelsWrap, SurfaceFit, SurfacePlace};
 #[doc(hidden)]
 pub use readback::CopyPixels;
 pub use readback::FrameRgba;
