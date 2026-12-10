@@ -277,7 +277,7 @@ pub fn prune_workspace_manifest(ws_toml: &str, staged_dirs: &[String]) -> Result
             .filter(|d| !excluded.contains(*d) && patterns.iter().any(|pat| glob::matches(d, pat)))
             .cloned()
             .collect();
-        kept.sort();
+        kept.sort_unstable();
         kept.dedup();
 
         let mut new_arr = Array::new();
@@ -466,7 +466,7 @@ pub fn resolve_bin_entry_keys(
             .filter(|(name, _)| name.as_deref() == Some(target_name))
             .map(|(_, key)| key.clone())
             .collect();
-        matched.sort();
+        matched.sort_unstable();
         matched.dedup();
         if !matched.is_empty() {
             return matched;
@@ -475,7 +475,7 @@ pub fn resolve_bin_entry_keys(
 
     if !candidates.is_empty() {
         let mut all: Vec<String> = candidates.into_iter().map(|(_, key)| key).collect();
-        all.sort();
+        all.sort_unstable();
         all.dedup();
         return all;
     }

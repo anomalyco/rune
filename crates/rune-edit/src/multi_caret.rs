@@ -80,6 +80,7 @@ impl SecondaryCaret {
 }
 
 struct Entry {
+    order: usize,
     primary: bool,
     anchor: usize,
     focus: usize,
@@ -401,6 +402,7 @@ impl TextEdit {
         }
         let mut entries = Vec::with_capacity(1 + self.secondary.len());
         entries.push(Entry {
+            order: 0,
             primary: true,
             anchor: self.anchor,
             focus: self.focus,
@@ -408,12 +410,13 @@ impl TextEdit {
             affinity: self.affinity,
         });
         let prev_secondary = std::mem::take(&mut self.secondary);
-        for mut c in prev_secondary {
+        for (idx, mut c) in prev_secondary.into_iter().enumerate() {
             c.anchor = Self::clamp_char_boundary(&self.text, c.anchor);
             c.focus = Self::clamp_char_boundary(&self.text, c.focus);
             let (a, f) = self.snap_pair_to_pills(c.anchor, c.focus);
             let (a, f) = self.snap_pair_to_display_transforms(a, f);
             entries.push(Entry {
+                order: idx + 1,
                 primary: false,
                 anchor: a,
                 focus: f,
@@ -421,9 +424,9 @@ impl TextEdit {
                 affinity: c.affinity,
             });
         }
-        entries.sort_by_key(|e| {
+        entries.sort_unstable_by_key(|e| {
             let (s, end) = e.range();
-            (s, end, !e.primary)
+            (s, end, !e.primary, e.order)
         });
         let mut merged: Vec<Entry> = Vec::with_capacity(entries.len());
         for cur in entries {
@@ -486,7 +489,7 @@ impl TextEdit {
     /// `edits` must be sorted by ascending range start; overlapping deletion ranges are merged.
     pub(super) fn apply_multi_replace(
         &mut self,
-        mut edits: Vec<(bool, (usize, usize), String)>,
+        mut edits: Vec<(usize, bool, (usize, usize), String)>,
         kind: EditKind,
         new_line_block: Option<Block>,
         soft: bool,
@@ -496,7 +499,7 @@ impl TextEdit {
         // Cover pills and merge any ranges that now overlap (e.g., adjacent carets deleting).
         // The carets these ranges came from may predate the app replacing `text`, so clamp them
         // to its boundaries again after syncing.
-        for (_, r, _) in &mut edits {
+        for (_, _, r, _) in &mut edits {
             let (a, b) = *r;
             *r = (
                 Self::clamp_char_boundary(&self.text, a.min(b)),
@@ -504,9 +507,9 @@ impl TextEdit {
             );
             *r = self.cover_pills(r.0, r.1);
         }
-        edits.sort_by_key(|&(p, (a, b), _)| (a, b, !p));
+        edits.sort_unstable_by_key(|&(i, p, (a, b), _)| (a, b, !p, i));
         let mut merged: Vec<(bool, (usize, usize), String)> = Vec::with_capacity(edits.len());
-        for (p, (a, b), s) in edits {
+        for (_, p, (a, b), s) in edits {
             if let Some(prev) = merged.last_mut() {
                 let (pa, pb) = prev.1;
                 if ranges_overlap((pa, pb), (a, b)) {
@@ -582,7 +585,7 @@ impl TextEdit {
     /// Inserts `s` at every active caret as one undo step.
     pub(super) fn multi_insert(&mut self, s: &str, kind: EditKind, origin: EditOrigin) {
         let carets = self.sorted_caret_ranges();
-        let edits = carets.into_iter().map(|(p, r)| (p, r, s.to_owned())).collect();
+        let edits = carets.into_iter().enumerate().map(|(i, (p, r))| (i, p, r, s.to_owned())).collect();
         self.apply_multi_replace(edits, kind, None, false, origin);
     }
 
@@ -596,10 +599,11 @@ impl TextEdit {
             carets
                 .into_iter()
                 .zip(lines)
-                .map(|((p, r), line)| (p, r, line.to_owned()))
+                .enumerate()
+                .map(|(i, ((p, r), line))| (i, p, r, line.to_owned()))
                 .collect()
         } else {
-            carets.into_iter().map(|(p, r)| (p, r, s.to_owned())).collect()
+            carets.into_iter().enumerate().map(|(i, (p, r))| (i, p, r, s.to_owned())).collect()
         };
         self.apply_multi_replace(edits, EditKind::Other, None, false, EditOrigin::User);
     }
@@ -672,12 +676,12 @@ impl TextEdit {
         let carets = self.sorted_caret_ranges();
         let mut edits = Vec::with_capacity(carets.len());
         let mut any_delete = false;
-        for (p, (a, b)) in carets {
+        for (i, (p, (a, b))) in carets.into_iter().enumerate() {
             let range = if a != b { (a, b) } else { collapsed(self, a) };
             if range.0 < range.1 {
                 any_delete = true;
             }
-            edits.push((p, range, String::new()));
+            edits.push((i, p, range, String::new()));
         }
         if !any_delete {
             return;
