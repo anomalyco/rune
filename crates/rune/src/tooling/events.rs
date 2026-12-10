@@ -777,7 +777,7 @@ pub(crate) fn try_read_script(args: &Args) -> Result<Option<Value>, String> {
 
 #[cfg(test)]
 pub(crate) fn load_script(script: &Value) -> Vec<Ev> {
-    try_load_script(script).unwrap_or_else(|e| die(&e))
+    try_load_script(script).unwrap_or_else(|e| panic!("invalid test script: {e}"))
 }
 
 pub(crate) fn try_load_script(script: &Value) -> Result<Vec<Ev>, String> {
