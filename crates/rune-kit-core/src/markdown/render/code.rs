@@ -41,10 +41,107 @@ impl OverflowCache {
     }
 }
 
+const STREAM_OVERFLOW_SLOTS: usize = 4;
+const OVERFLOW_SENTINEL_LEN: usize = 16;
+
+/// Incremental chunk-independent 128-bit prefix hash (8 B/step) for [`StreamOverflowSlot`].
+#[derive(Clone, Copy)]
+struct StreamPrefixHash { a: u64, b: u64, rem: [u8; 8], rem_len: u8 }
+
+impl Default for StreamPrefixHash {
+    fn default() -> Self { Self { a: 0x9e37_79b9_7f4a_7c15, b: 0xc2b2_ae3d_27d4_eb4f, rem: [0; 8], rem_len: 0 } }
+}
+
+impl StreamPrefixHash {
+    fn mix(&mut self, w: u64) {
+        self.a = (self.a.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.b = (self.b.rotate_right(11) ^ w.wrapping_mul(0x517c_c1b7_2722_0a95)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    fn update(&mut self, mut bytes: &[u8]) {
+        if self.rem_len > 0 {
+            let have = self.rem_len as usize;
+            let take = (8 - have).min(bytes.len());
+            self.rem[have..have + take].copy_from_slice(&bytes[..take]);
+            self.rem_len += take as u8;
+            bytes = &bytes[take..];
+            if self.rem_len == 8 { self.mix(u64::from_le_bytes(self.rem)); self.rem = [0; 8]; self.rem_len = 0; }
+        }
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for &c in chunks { self.mix(u64::from_le_bytes(c)); }
+        if !tail.is_empty() { self.rem[..tail.len()].copy_from_slice(tail); self.rem_len = tail.len() as u8; }
+    }
+    fn finish(&self) -> (u64, u64) {
+        let mut h = *self;
+        if h.rem_len > 0 { h.mix(u64::from_le_bytes(h.rem) ^ (h.rem_len as u64).rotate_left(32)); }
+        let a = (h.a ^ (h.a >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        let b = (h.b ^ (h.b >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        (a ^ (a >> 33), b ^ (b >> 27))
+    }
+    fn digest(bytes: &[u8]) -> (u64, u64) { let mut h = Self::default(); h.update(bytes); h.finish() }
+}
+
+#[derive(Clone, Copy, Default)]
+struct StreamOverflowSlot {
+    ctx: (u64, u32, u64),
+    settled_nl_len: usize,
+    last_len: usize,
+    hash: StreamPrefixHash,
+    head: [u8; OVERFLOW_SENTINEL_LEN],
+    tail: [u8; OVERFLOW_SENTINEL_LEN],
+    prefix_overflows: bool,
+}
+
+impl StreamOverflowSlot {
+    fn matches(&self, code: &[u8], ctx: (u64, u32, u64)) -> bool {
+        if self.ctx != ctx || code.len() < self.settled_nl_len { return false; }
+        let prefix = &code[..self.settled_nl_len];
+        let n = self.settled_nl_len.min(OVERFLOW_SENTINEL_LEN);
+        prefix[..n] == self.head[..n]
+            && prefix[self.settled_nl_len - n..] == self.tail[..n]
+            && StreamPrefixHash::digest(prefix) == self.hash.finish()
+    }
+    fn extend_to(&mut self, code: &[u8], new_settled: usize, overflows: bool) {
+        if new_settled > self.settled_nl_len {
+            self.hash.update(&code[self.settled_nl_len..new_settled]);
+            let n = new_settled.min(OVERFLOW_SENTINEL_LEN);
+            if self.settled_nl_len < OVERFLOW_SENTINEL_LEN { self.head[..n].copy_from_slice(&code[..n]); }
+            self.tail[..n].copy_from_slice(&code[new_settled - n..new_settled]);
+            self.settled_nl_len = new_settled;
+        }
+        self.prefix_overflows |= overflows;
+        self.last_len = code.len();
+    }
+}
+
+#[derive(Default)]
+struct StreamOverflowMemo { slots: [StreamOverflowSlot; STREAM_OVERFLOW_SLOTS], len: u8 }
+
+impl StreamOverflowMemo {
+    fn clear(&mut self) { self.len = 0; }
+    fn find_and_promote(&mut self, code: &[u8], ctx: (u64, u32, u64)) -> Option<StreamOverflowSlot> {
+        let n = self.len as usize;
+        let idx = self.slots[..n].iter().enumerate()
+            .filter(|(_, s)| s.matches(code, ctx))
+            .max_by_key(|(_, s)| (s.prefix_overflows, s.settled_nl_len))
+            .map(|(i, _)| i)?;
+        if idx + 1 != n { self.slots[idx..n].rotate_left(1); }
+        Some(self.slots[n - 1])
+    }
+    fn upsert(&mut self, slot: StreamOverflowSlot, replace_mru: bool) {
+        let n = self.len as usize;
+        if replace_mru && n > 0 { self.slots[n - 1] = slot; return; }
+        if n < STREAM_OVERFLOW_SLOTS { self.slots[n] = slot; self.len += 1; } else {
+            self.slots.rotate_left(1);
+            self.slots[STREAM_OVERFLOW_SLOTS - 1] = slot;
+        }
+    }
+}
+
 #[derive(Default)]
 struct CodeMetricCaches {
     ascii: HashMap<u64, AsciiMetrics, BuildHasherDefault<rune_motion::Fx>>,
     overflow: OverflowCache,
+    stream_overflow: StreamOverflowMemo,
 }
 
 fn rest_code_caches(c: &mut CodeMetricCaches, _commit_gen: u64) {
@@ -54,6 +151,7 @@ fn rest_code_caches(c: &mut CodeMetricCaches, _commit_gen: u64) {
     c.overflow.order.clear();
     if c.overflow.map.capacity() > 32 { c.overflow.map.shrink_to(0); }
     if c.overflow.order.capacity() > 32 { c.overflow.order.shrink_to(0); }
+    c.stream_overflow.clear();
 }
 
 fn code_caches_slot() -> Rc<RefCell<CodeMetricCaches>> {
@@ -191,6 +289,26 @@ fn line_overflows(
     measure_code_line(line, font, mono_family) > avail
 }
 
+/// Scans `slice` line by line, returning `(first_overflow_nl_end, overflows)` (`Some(nl_end)` is
+/// the byte offset after the `\n` of the first overflowing complete line).
+fn scan_overflow_slice(slice: &str, font: TextStyle, avail: f32, epoch: u64) -> (Option<usize>, bool) {
+    let ascii = ascii_metrics_cached(font, epoch);
+    let mono = matches!(font.family, Family::Mono | Family::SystemMono);
+    let non_ascii_ub = ascii.map_or(font.size, |(_, widest, _)| widest.max(font.size)) * 2.5;
+    let (bytes, mut off) = (slice.as_bytes(), 0usize);
+    while off < bytes.len() {
+        let rel_nl = bytes[off..].iter().position(|&b| b == b'\n');
+        let line_end = rel_nl.map_or(bytes.len(), |r| off + r);
+        let trimmed = slice[off..line_end].strip_suffix('\r').unwrap_or(&slice[off..line_end]);
+        if trimmed.split('\r').any(|l| !l.is_empty() && line_overflows(l, font, avail, ascii.as_ref(), mono, non_ascii_ub)) {
+            return (rel_nl.map(|_| line_end + 1), true);
+        }
+        if rel_nl.is_none() { break; }
+        off = line_end + 1;
+    }
+    (None, false)
+}
+
 /// Lazily checks whether any unwrapped line of `code` exceeds the code card's inner width at
 /// device `scale`, matching `border_layout()`'s pixel-snapped 0.5 pt border (`device::border`).
 pub(in crate::markdown) fn code_overflows_at(
@@ -203,44 +321,65 @@ pub(in crate::markdown) fn code_overflows_at(
     scale: f32,
 ) -> bool {
     let Some(text_w) = text_width else { return false };
-    if code.is_empty() {
-        return false;
-    }
+    if code.is_empty() { return false; }
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     // Match `rune::runtime::commit::device::border` + `pixel_snap::line_width` for `.border(0.5, ..)`.
     let border_side = (0.5 * s + 1.0 / 64.0).floor().max(1.0) / s;
     let avail = text_w - inset - 2.0 * pad_x - 2.0 * border_side;
-    if avail <= 0.0 {
-        return code.bytes().any(|b| b != b'\n' && b != b'\r');
-    }
-    let epoch = rune::text::font_epoch();
-    let digest = digest.unwrap_or_else(|| {
+    if avail <= 0.0 { return code.bytes().any(|b| b != b'\n' && b != b'\r'); }
+    let ctx = (hash_of(font), avail.to_bits(), rune::text::font_epoch());
+    let key_for = |d| OverflowKey { digest: d, len: code.len(), font: ctx.0, avail: ctx.1, epoch: ctx.2 };
+    let make_key = || key_for(digest.unwrap_or_else(|| {
         let mut h = memo::PairHasher::new();
         code.hash(&mut h);
         h.finish128()
-    });
-    let key = OverflowKey { digest, len: code.len(), font: hash_of(font), avail: avail.to_bits(), epoch };
+    }));
     let caches = code_caches_slot();
-    let cached = caches.borrow().overflow.get(&key);
-    if let Some(hit) = cached {
-        return hit;
-    }
-    let ascii = ascii_metrics_cached(font, epoch);
-    let mono_family = matches!(font.family, Family::Mono | Family::SystemMono);
-    let non_ascii_ub = ascii.map_or(font.size, |(_, widest, _)| widest.max(font.size)) * 2.5;
-    let mut overflows = false;
-    'lines: for raw in code.split('\n') {
-        let trimmed = raw.strip_suffix('\r').unwrap_or(raw);
-        for line in trimmed.split('\r') {
-            if !line.is_empty() && line_overflows(line, font, avail, ascii.as_ref(), mono_family, non_ascii_ub) {
-                overflows = true;
-                break 'lines;
-            }
+    let cached_hit = |k: &OverflowKey| caches.borrow().overflow.get(k);
+    if let Some(d) = digest && let Some(v) = cached_hit(&key_for(d)) { return v; }
+    let bytes = code.as_bytes();
+    let matched = caches.borrow_mut().stream_overflow.find_and_promote(bytes, ctx);
+    if let Some(mut slot) = matched {
+        let growing = code.len() > slot.last_len;
+        if slot.prefix_overflows {
+            slot.last_len = code.len();
+            let mut g = caches.borrow_mut();
+            g.stream_overflow.upsert(slot, true);
+            if !growing && let Some(d) = digest { g.overflow.insert(key_for(d), true); }
+            return true;
         }
+        if !growing && digest.is_none() && let Some(v) = cached_hit(&make_key()) { return v; }
+        let delta = &code[slot.settled_nl_len..];
+        let (hit_nl, overflows) = scan_overflow_slice(delta, font, avail, ctx.2);
+        let rel = hit_nl.unwrap_or_else(|| delta.rfind('\n').map_or(0, |i| i + 1));
+        slot.extend_to(bytes, slot.settled_nl_len + rel, hit_nl.is_some());
+        let mut g = caches.borrow_mut();
+        g.stream_overflow.upsert(slot, true);
+        if !growing { g.overflow.insert(make_key(), overflows); }
+        return overflows;
     }
-    caches.borrow_mut().overflow.insert(key, overflows);
+    let key = make_key();
+    if digest.is_none() && let Some(v) = cached_hit(&key) { return v; }
+    let (hit_nl, overflows) = scan_overflow_slice(code, font, avail, ctx.2);
+    let settled_nl = hit_nl.unwrap_or_else(|| code.rfind('\n').map_or(0, |i| i + 1));
+    let mut g = caches.borrow_mut();
+    if settled_nl > 0 {
+        let mut slot = StreamOverflowSlot { ctx, ..StreamOverflowSlot::default() };
+        slot.extend_to(bytes, settled_nl, hit_nl.is_some());
+        g.stream_overflow.upsert(slot, false);
+    }
+    g.overflow.insert(key, overflows);
     overflows
 }
+
+#[cfg(test)]
+fn test_overflow_cache_counts() -> (usize, usize) {
+    let c = code_caches_slot();
+    let g = c.borrow();
+    (g.overflow.map.len(), g.stream_overflow.len as usize)
+}
+#[cfg(test)]
+fn test_rest_code_caches() { rest_code_caches(&mut code_caches_slot().borrow_mut(), 0); }
 
 /// Shell languages, which [`MarkdownStyle::shell_code`] styles apart (`markdown.tsx`'s list).
 const SHELLS: [&str; 7] = ["bash", "sh", "shell", "zsh", "fish", "console", "terminal"];
