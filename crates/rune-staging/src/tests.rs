@@ -15,7 +15,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+pub(crate) fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = match block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
         Ok(adapter) => adapter,
@@ -32,7 +32,7 @@ fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
     Some(block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("a wgpu device"))
 }
 
-fn texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+pub(crate) fn texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("staging test texture"),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -45,7 +45,7 @@ fn texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
     })
 }
 
-fn flush_and_wait(device: &wgpu::Device, queue: &wgpu::Queue, staging: &Staging) {
+pub(crate) fn flush_and_wait(device: &wgpu::Device, queue: &wgpu::Queue, staging: &Staging) {
     let mut encoder = device.create_command_encoder(&Default::default());
     staging.flush(&mut encoder);
     queue.submit([encoder.finish()]);
@@ -202,7 +202,7 @@ fn mixed_size_return_displaces_smaller_free_chunk_for_steady_1mib_reuse() {
     assert_eq!(st2.stats().chunks, before, "recurring 2 MiB uploads allocate 0 new chunks after displacement");
 }
 
-fn kept_normal_bytes(staging: &Staging) -> u64 {
+pub(crate) fn kept_normal_bytes(staging: &Staging) -> u64 {
     let mut s = staging.lock();
     s.receive(&staging.counters);
     s.free.iter().map(|c| c.buffer.size()).sum()

@@ -1,0 +1,1 @@
+- Tightened normal `rune-staging` retention from 2 MiB to 1 MiB after 12 consecutive small (`<= 128 KiB` staged) flushes, and deferred `rune-spell` worker/COM initialization until a checkable word (`>= 2` letters) is queried.
