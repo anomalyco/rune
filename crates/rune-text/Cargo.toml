@@ -25,6 +25,7 @@ png = ["rune-image/png"]
 svg = ["rune-image/svg"]
 
 [dependencies]
+brotli-decompressor = { workspace = true }
 bytemuck = { workspace = true }
 # Bidi classes for `Direction::Auto` (Parley already builds it, with its data).
 icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }

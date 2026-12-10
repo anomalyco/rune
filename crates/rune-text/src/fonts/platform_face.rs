@@ -1,28 +1,31 @@
 //! In a browser, a face of last resort that the platform draws. A page can't read the system's
-//! fonts, and the web build carries only the app's (Latin, Greek, Cyrillic), so Japanese,
-//! Chinese, Korean, Arabic, Hebrew, Hindi, Thai and emoji would draw as empty boxes. Every
-//! family stack ends in "Rune Platform", a font with no outlines whose character map covers
-//! everything; the run Parley gives it isn't shaped by HarfRust but by the browser
-//! (`parley_engine::platform`): each unit a line can't break inside (a word, an ideograph, an
-//! emoji) is measured on an offscreen 2D canvas at the run's size, weight and style, its
-//! graphemes' advances from measuring its prefixes. It's drawn there grapheme by grapheme, or
-//! whole where its letters join (Arabic, Indic scripts), its first glyph in visual order
-//! carrying the word's image. An image is an atlas mask like any glyph's (text) or an
-//! RGBA image like an emoji's (colour), so the CPU and GPU renderers draw it as they draw any.
-//! The system's fonts, shaping and colour emoji, at zero bytes.
+//! fonts, and web builds without embedded faces (or before late WOFF2 fonts arrive, or for
+//! scripts like CJK/Arabic/Hindi/Thai and colour emoji) delegate to the browser. Every family
+//! stack ends in "Rune Platform", a font with no outlines whose character map covers everything;
+//! the run Parley gives it isn't shaped by HarfRust but by the browser (`parley_engine::platform`):
+//! each unit a line can't break inside (a word, an ideograph, an emoji) is measured on an
+//! offscreen 2D canvas using the run's resolved CSS family stack (preserving monospace, serif,
+//! system UI, and host-page `@font-face` families), size, weight and style, its graphemes'
+//! advances from measuring its prefixes. It's drawn there grapheme by grapheme, or whole where
+//! its letters join (Arabic, Indic scripts), its first glyph in visual order carrying the word's
+//! image. An image is an atlas mask like any glyph's (text) or an RGBA image like an emoji's
+//! (colour), so the CPU and GPU renderers draw it as they draw any.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parley::fontique::{Blob, Collection};
 use parley_engine::platform::{PlatformGlyph, PlatformText};
 use wasm_bindgen::prelude::*;
 
+use super::web_fallback::{
+    DEFAULT_WEB_SANS, PLATFORM_FAMILY_NAME, PlatformFamilyScope, format_canvas_font,
+};
+
 /// The family every stack ends in.
-pub(crate) const FAMILY: &[&str] = &["Rune Platform"];
-/// The family the browser draws with: its UI font, and its own fallback for every script.
-const CSS_FAMILY: &str = "system-ui, sans-serif";
+pub(crate) const FAMILY: &[&str] = &[PLATFORM_FAMILY_NAME];
 /// The glyph that draws nothing: a unit's graphemes after the one carrying its image, a space.
 const BLANK: u32 = 1;
 
@@ -34,6 +37,20 @@ extern "C" {
 }
 
 static BLOB: OnceLock<Blob<u8>> = OnceLock::new();
+/// Incremented whenever the host page's `document.fonts` finishes loading external CSS faces so
+/// every `TextSystem` drops shaped caches and platform glyphs re-rasterize with the loaded faces.
+static GENERATION: AtomicU32 = AtomicU32::new(0);
+
+/// Advances the browser platform font generation after external `document.fonts` faces load.
+#[doc(hidden)]
+pub fn bump_generation() {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Current browser platform font generation, read lock-free.
+pub(crate) fn generation() -> u32 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 fn blob() -> Blob<u8> {
     BLOB.get_or_init(|| Blob::new(Arc::new(font()))).clone()
@@ -51,14 +68,16 @@ pub(crate) fn is(font: &parley::FontData) -> bool {
     BLOB.get().is_some_and(|b| b.id() == font.data.id())
 }
 
-/// What a glyph id draws: a unit of text in a style.
+/// What a glyph id draws: a unit of text in a style and browser CSS family stack.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Unit {
     text: String,
+    family: String,
     weight: u16,
     italic: bool,
     rtl: bool,
     lang: String,
+    generation: u32,
 }
 
 #[derive(Default)]
@@ -69,6 +88,26 @@ struct Units {
 
 thread_local! {
     static UNITS: RefCell<Units> = RefCell::default();
+    static FAMILY_SCOPE: RefCell<Option<PlatformFamilyScope>> = const { RefCell::new(None) };
+}
+
+struct ScopeGuard(Option<PlatformFamilyScope>);
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        FAMILY_SCOPE.with_borrow_mut(|slot| {
+            *slot = prev;
+        });
+    }
+}
+
+/// Installs `scope` on this thread while `f` shapes a layout so `platform_face::shape` inherits
+/// the exact CSS family stack (sans, mono, or named host/system families) for each byte range.
+pub(crate) fn with_family_scope<R>(scope: PlatformFamilyScope, f: impl FnOnce() -> R) -> R {
+    let prev = FAMILY_SCOPE.with_borrow_mut(|slot| slot.replace(scope));
+    let _guard = ScopeGuard(prev);
+    f()
 }
 
 fn id_of(unit: Unit) -> u32 {
@@ -81,16 +120,19 @@ fn id_of(unit: Unit) -> u32 {
     })
 }
 
-fn css(size: f32, weight: u16, italic: bool) -> String {
-    format!("{}{weight} {size}px {CSS_FAMILY}", if italic { "italic " } else { "" })
-}
-
 /// Parley's shaper for the face: one glyph per grapheme. Each unit's trailing white space is
 /// blank glyphs of their own, so a space a line hangs past its end never moves the image.
 fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     let weight = run.weight.round().clamp(1.0, 1000.0) as u16;
     let lang = run.language.unwrap_or("");
-    let font = css(run.size, weight, run.italic);
+    let family = FAMILY_SCOPE.with_borrow(|scope| {
+        scope
+            .as_ref()
+            .map_or(DEFAULT_WEB_SANS, |s| s.resolve(run.text))
+            .to_owned()
+    });
+    let current_gen = generation();
+    let font = format_canvas_font(run.size, weight, run.italic, &family);
     let end_of = |i: usize, ends: &[u32]| ends.get(i).map_or(run.text.len(), |&e| e as usize);
     for (u, &start) in run.units.iter().enumerate() {
         let (start, end) = (start as usize, end_of(u + 1, run.units));
@@ -112,7 +154,17 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
             ends.push(utf16);
         }
         let widths = if word.is_empty() { Vec::new() } else { measure_prefixes(&font, word, run.rtl, lang, &ends) };
-        let unit = |text: &str| id_of(Unit { text: text.to_owned(), weight, italic: run.italic, rtl: run.rtl, lang: lang.to_owned() });
+        let unit = |text: &str| {
+            id_of(Unit {
+                text: text.to_owned(),
+                family: family.clone(),
+                weight,
+                italic: run.italic,
+                rtl: run.rtl,
+                lang: lang.to_owned(),
+                generation: current_gen,
+            })
+        };
         // A word whose letters join or stack across graphemes is drawn whole, its image on its
         // first glyph in visual order; any other draws grapheme by grapheme where the word's
         // prefixes put each, so a selection or a colour can start inside it.
@@ -152,7 +204,8 @@ fn joins(c: char) -> bool {
 /// one that draws nothing. Text is a coverage mask; colour (emoji) premultiplied RGBA.
 pub(crate) fn image(glyph: u32, size: f32, phase: f32) -> Option<Image> {
     let unit = UNITS.with_borrow(|u| u.units.get((glyph.checked_sub(BLANK + 1)?) as usize).cloned())?;
-    let bytes = rasterize(&css(size, unit.weight, unit.italic), &unit.text, unit.rtl, &unit.lang, f64::from(phase));
+    let font = format_canvas_font(size, unit.weight, unit.italic, &unit.family);
+    let bytes = rasterize(&font, &unit.text, unit.rtl, &unit.lang, f64::from(phase));
     let head = |i: usize| bytes.get(i * 4..i * 4 + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let (w, h, left, top, color) = (head(0)?, head(1)?, head(2)?, head(3)?, head(4)? == 1);
     Some(Image { w: w as u32, h: h as u32, left, top, color, data: bytes[20..].to_vec() })
@@ -235,7 +288,7 @@ fn font() -> Vec<u8> {
     be32(&mut maxp, 0x0000_5000);
     be16(&mut maxp, GLYPHS);
 
-    let names: [(u16, &str); 5] = [(1, "Rune Platform"), (2, "Regular"), (4, "Rune Platform"), (6, "RunePlatform"), (256, "Weight")];
+    let names: [(u16, &str); 5] = [(1, PLATFORM_FAMILY_NAME), (2, "Regular"), (4, PLATFORM_FAMILY_NAME), (6, "RunePlatform"), (256, "Weight")];
     let mut name = Vec::new();
     let mut strings = Vec::new();
     for x in [0u16, names.len() as u16, 6 + 12 * names.len() as u16] { be16(&mut name, x); }

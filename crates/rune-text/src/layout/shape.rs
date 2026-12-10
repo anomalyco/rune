@@ -683,7 +683,7 @@ impl TextSystem {
                     vertical_align,
                 });
             }
-            parley_engine::with_byte_order_ltr(byte_order, || parley_engine::with_no_wrap_analysis(no_wrap_analysis, || b.build_into(layout, text)));
+            crate::fonts::web_fallback::build_layout_into(b, layout, text, byte_order, no_wrap_analysis, sans, mono, mono_style, spans, &resolved_styles.families);
             break_lines(layout);
         };
         // Reuse one `Layout<Ink>` across the initial pass and up-to-3 retry passes so Parley's

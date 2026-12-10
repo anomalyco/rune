@@ -50,9 +50,9 @@ impl Registry {
 
     #[cfg(test)]
     fn add_with_limit(&mut self, bytes: Arc<[u8]>, max_bytes: usize) -> (Vec<String>, bool) {
-        if bytes.is_empty() || bytes.len() > max_bytes {
+        let Some(bytes) = super::woff2::decode_if_woff2(bytes, max_bytes) else {
             return (Vec::new(), false);
-        }
+        };
         let hash = content_hash(&bytes);
         if let Some(existing) = self.find(hash, &bytes) {
             return (existing.to_vec(), false);
@@ -138,7 +138,7 @@ pub(crate) fn count() -> usize {
 /// Registers font bytes into the process-wide font collection at runtime, returning the
 /// registered family names in registration order.
 ///
-/// Accepts raw font file bytes (TTF, OTF, TTC, or variable fonts) as `Vec<u8>`, `&[u8]`,
+/// Accepts raw font file bytes (TTF, OTF, TTC, WOFF2, or variable fonts) as `Vec<u8>`, `&[u8]`,
 /// `Box<[u8]>`, or `Arc<[u8]>`. Read font files off the UI thread and pass their bytes here;
 /// this function performs no file I/O.
 ///
@@ -164,9 +164,9 @@ pub fn add_font(bytes: impl Into<Arc<[u8]>>) -> Vec<String> {
 /// rejected or already present).
 #[doc(hidden)]
 pub fn add_font_checked(bytes: Arc<[u8]>) -> (Vec<String>, bool) {
-    if bytes.is_empty() || bytes.len() > MAX_FONT_BYTES {
+    let Some(bytes) = super::woff2::decode_if_woff2(bytes, MAX_FONT_BYTES) else {
         return (Vec::new(), false);
-    }
+    };
     let hash = content_hash(&bytes);
     if let Ok(arrived) = ARRIVED.lock()
         && let Some(existing) = arrived.find(hash, &bytes)
@@ -193,11 +193,11 @@ pub fn arrive(faces: Vec<Vec<u8>>) -> Vec<String> {
     let mut prepared: Vec<(u64, Blob<u8>, Vec<String>)> = Vec::with_capacity(faces.len());
     let mut names: Vec<String> = Vec::new();
     for raw in faces {
-        if raw.is_empty() || raw.len() > MAX_FONT_BYTES {
+        let Some(raw) = super::woff2::decode_if_woff2(Arc::from(raw), MAX_FONT_BYTES) else {
             continue;
-        }
+        };
         let hash = content_hash(&raw);
-        if let Some((_, _, existing)) = prepared.iter().find(|(h, b, _)| *h == hash && b.data() == raw.as_slice()) {
+        if let Some((_, _, existing)) = prepared.iter().find(|(h, b, _)| *h == hash && b.data() == raw.as_ref()) {
             for name in existing {
                 if !names.contains(name) {
                     names.push(name.clone());
@@ -215,7 +215,7 @@ pub fn arrive(faces: Vec<Vec<u8>>) -> Vec<String> {
             }
             continue;
         }
-        let blob = Blob::new(Arc::new(Arc::<[u8]>::from(raw)));
+        let blob = Blob::new(Arc::new(raw));
         let families = extract_families(&blob);
         if families.is_empty() {
             continue;
@@ -243,16 +243,38 @@ pub fn arrive(faces: Vec<Vec<u8>>) -> Vec<String> {
 }
 
 impl TextSystem {
-    /// Whether runtime-added faces arrived since this text system last followed them.
+    /// Whether runtime-added faces (or browser `document.fonts` updates on `wasm32`) arrived
+    /// since this text system last followed them.
     #[doc(hidden)]
     pub fn full_faces_behind(&self) -> bool {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if super::platform_face::generation() != self.platform_font_gen {
+            return true;
+        }
         !self.isolated && COUNT.load(Ordering::Acquire) > self.faces_taken
     }
 
     /// Takes up the faces that arrived since it last looked; true when any did.
     #[doc(hidden)]
     pub fn follow_full_faces(&mut self) -> bool {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let platform_changed = {
+            let current = super::platform_face::generation();
+            if current != self.platform_font_gen {
+                self.platform_font_gen = current;
+                true
+            } else {
+                false
+            }
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let platform_changed = false;
+
         if self.isolated || COUNT.load(Ordering::Acquire) <= self.faces_taken {
+            if platform_changed {
+                self.drop_shaped();
+                return true;
+            }
             return false;
         }
         if let Some(shared) = self.shared_fonts.clone() {
@@ -274,6 +296,10 @@ impl TextSystem {
             }
             drop(applied);
             if total <= self.faces_taken {
+                if platform_changed {
+                    self.drop_shaped();
+                    return true;
+                }
                 return false;
             }
             self.faces_taken = total;

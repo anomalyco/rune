@@ -85,7 +85,16 @@ fn load(urls: Vec<String>, all_or_none: bool, share: bool, wake: impl FnOnce() +
         let mut faces = Vec::new();
         for (url, bytes) in files {
             match wasm_bindgen_futures::JsFuture::from(bytes).await {
-                Ok(bytes) => faces.push(js_sys::Uint8Array::new(&bytes).to_vec()),
+                Ok(bytes) => {
+                    match super::page_fonts::decode_fetched_font(
+                        &url,
+                        js_sys::Uint8Array::new(&bytes).to_vec(),
+                    ) {
+                        Some(decoded) => faces.push(decoded),
+                        None if all_or_none => return,
+                        None => {}
+                    }
+                }
                 Err(e) if all_or_none => {
                     let note = format!("rune: {url} did not load, so text outside Latin, Greek and Cyrillic draws in fallback fonts:");
                     web_sys::console::warn_2(&note.into(), &e);

@@ -1865,3 +1865,91 @@ test('fetchBytes enforces Content-Length preflight, streaming byte cap, timeout,
         else delete globalThis.document;
     }
 });
+
+test('watchDocumentFonts notifies on external CSS font loads, ignores Rune addFontFace, and disposes cleanly', async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const origFontFaceDesc = Object.getOwnPropertyDescriptor(globalThis, 'FontFace');
+    try {
+        const listeners = new Map();
+        const added = [];
+        let resolveReady;
+        const ready = new Promise((r) => { resolveReady = r; });
+
+        class MockFontFace {
+            constructor(family, source, descriptors) {
+                this.family = family;
+                this.source = source;
+                this.descriptors = descriptors;
+            }
+            load() { return Promise.resolve(this); }
+        }
+
+        const mockFonts = {
+            status: 'loading',
+            ready,
+            add(face) { added.push(face); },
+            addEventListener(type, fn) {
+                const set = listeners.get(type) ?? new Set();
+                set.add(fn);
+                listeners.set(type, set);
+            },
+            removeEventListener(type, fn) {
+                listeners.get(type)?.delete(fn);
+            },
+            emit(type, event) {
+                for (const fn of listeners.get(type) ?? []) fn(event);
+            },
+        };
+
+        Object.defineProperty(globalThis, 'FontFace', {
+            value: MockFontFace,
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'document', {
+            value: { fonts: mockFonts },
+            configurable: true,
+            writable: true,
+        });
+
+        let changes = 0;
+        const dispose = platform.watchDocumentFonts(() => { changes += 1; });
+
+        // Rune's own addFontFace is tracked and must not cause a redraw loop.
+        platform.addFontFace('Geist', new Uint8Array([0x77, 0x4f, 0x46, 0x32]), '400', 'normal');
+        assert.equal(added.length, 1);
+        mockFonts.emit('loadingdone', { fontfaces: [added[0]] });
+        assert.equal(changes, 0);
+
+        // External host-page CSS @font-face completion notifies Rune.
+        const hostFace = new MockFontFace('SiteBrand', new Uint8Array(4), { weight: '400', style: 'normal' });
+        mockFonts.emit('loadingdone', { fontfaces: [hostFace] });
+        assert.equal(changes, 1);
+
+        // Initial in-flight document.fonts.ready completion notifies once.
+        resolveReady();
+        await ready;
+        assert.equal(changes, 2);
+
+        // Dispose detaches the listener cleanly.
+        dispose();
+        mockFonts.emit('loadingdone', { fontfaces: [hostFace] });
+        assert.equal(changes, 2);
+
+        // Missing document.fonts returns a safe no-op disposer.
+        Object.defineProperty(globalThis, 'document', {
+            value: {},
+            configurable: true,
+            writable: true,
+        });
+        const noop = platform.watchDocumentFonts(() => { changes += 1; });
+        assert.equal(typeof noop, 'function');
+        noop();
+        assert.equal(changes, 2);
+    } finally {
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+        if (origFontFaceDesc) Object.defineProperty(globalThis, 'FontFace', origFontFaceDesc);
+        else delete globalThis.FontFace;
+    }
+});

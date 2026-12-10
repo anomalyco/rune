@@ -118,6 +118,11 @@ pub use fonts::system_fonts::installed_families;
 pub use fonts::system_fonts::prewarm_system_fonts;
 pub use fonts::system_fonts::set_system_fonts;
 pub use fonts::system_fonts::system_fonts_enabled;
+pub use fonts::woff2::MAX_WOFF2_DECOMPRESSED_BYTES;
+pub use fonts::woff2::Woff2Error;
+pub use fonts::woff2::decode_woff2;
+pub use fonts::woff2::decode_woff2_with_limit;
+pub use fonts::woff2::is_woff2;
 pub use icon::DynamicIconCache;
 pub use icon::DynamicIconError;
 pub use icon::DynamicIconId;
@@ -403,12 +408,12 @@ use fonts::hidden_axes::hidden_axes;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use fonts::platform_face;
 #[cfg(test)]
-use fonts::fallback::Route;
+use fonts::fallback::{self, Route};
 #[cfg(test)]
 use fonts::system_fonts::{CJK_FONT_FILES, system_font_files};
 use fonts::system_fonts::{LoadedFiles, family_list, named_list, named_list_uses_system_mono, names_system_mono};
 use fonts::trak::{Trak, Traks, font_trak};
-use fonts::{fallback, families, system_fonts, system_weight};
+use fonts::{families, system_fonts, system_weight};
 use icon::anim::AnimatedIcons;
 use icon::color::ColorIcons;
 use icon::rasterize_icon;
@@ -471,6 +476,9 @@ pub struct TextSystem {
     language_epoch: u64,
     /// How many of the faces a web app adds after its first frame it registered (`full_faces`).
     faces_taken: usize,
+    /// Browser `document.fonts` generation last observed on `wasm32` (`platform_face`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    platform_font_gen: u32,
     pub sans: String,
     pub mono: String,
     symbol_families: Vec<&'static str>,
