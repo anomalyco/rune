@@ -355,7 +355,11 @@ impl Sources {
         }
         let eager = eager_mode.is_some();
         let (mut modules, mut json_files) = (BTreeMap::new(), BTreeMap::new());
-        let mut pending: Vec<PendingModule<'_>> = Vec::new();
+        let mut pending: Vec<PendingModule<'_>> = if eager && previous.is_none() {
+            Vec::with_capacity(self.files.len().max(self.psbc.len()))
+        } else {
+            Vec::new()
+        };
         let (mut pending_source_bytes, mut pending_psbc_bytes) = (0usize, 0usize);
 
         for path in self.paths() {
@@ -574,7 +578,7 @@ fn compile_batch_parallel(
 
     // Longest-processing-time-first dispatch keeps large entry files from tail-stalling.
     let mut order: Vec<usize> = (0..pending.len()).collect();
-    order.sort_by(|&a, &b| {
+    order.sort_unstable_by(|&a, &b| {
         pending[b]
             .schedule_weight()
             .cmp(&pending[a].schedule_weight())
@@ -585,7 +589,7 @@ fn compile_batch_parallel(
 
     type WorkerItem = (usize, Result<Arc<ModuleSlot>, ScriptError>);
     let run_worker = || -> Vec<WorkerItem> {
-        let mut local = Vec::new();
+        let mut local = Vec::with_capacity(pending.len().div_ceil(workers));
         loop {
             let slot = next_ref.fetch_add(1, Ordering::Relaxed);
             if slot >= order_ref.len() {

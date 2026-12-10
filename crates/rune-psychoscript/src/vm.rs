@@ -3,6 +3,7 @@
 //! `@rune/signal`, host bindings, and the loaded entry module.
 
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -112,11 +113,21 @@ fn prelude_runtime(
         slice_ms: Some(slice_ms),
         ..Default::default()
     });
-    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= 64 {
-        map.clear();
-    }
-    Ok(map.entry((max_heap_bytes, slice_ms)).or_insert(rt).clone())
+    let (cached, evicted, unused_rt) = {
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let evicted = (map.len() >= 64).then(|| std::mem::take(&mut *map));
+        match map.entry((max_heap_bytes, slice_ms)) {
+            Entry::Occupied(entry) => (entry.get().clone(), evicted, Some(rt)),
+            Entry::Vacant(entry) => {
+                let cloned = rt.clone();
+                entry.insert(rt);
+                (cloned, evicted, None)
+            }
+        }
+    };
+    drop(evicted);
+    drop(unused_rt);
+    Ok(cached)
 }
 
 pub(crate) struct Vm {

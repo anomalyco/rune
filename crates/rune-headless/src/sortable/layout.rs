@@ -122,7 +122,7 @@ pub fn resolve_sortable_target(
     };
 
     // First check if pointer falls directly inside any non-dragged item's span.
-    let mut best_group: Option<Option<String>> = None;
+    let mut best_group: Option<&Option<String>> = None;
     let mut best_cross_dist = f32::INFINITY;
     let p_cross = axis.cross(pointer);
 
@@ -140,13 +140,13 @@ pub fn resolve_sortable_target(
         };
         if c_dist < best_cross_dist {
             best_cross_dist = c_dist;
-            best_group = Some(it.group.clone());
+            best_group = Some(&it.group);
         }
     }
 
     let target_group = best_group?;
     let mut group_items: Vec<&SortableItemBounds> =
-        items.iter().filter(|it| it.group == target_group).collect();
+        items.iter().filter(|it| &it.group == target_group).collect();
     group_items.sort_by_key(|it| it.index);
 
     let mut remaining_seen = 0usize;
@@ -160,7 +160,7 @@ pub fn resolve_sortable_target(
             let band_hi = end - len * edge_frac;
             if p >= band_lo && p <= band_hi {
                 return Some(SortableTarget {
-                    group: target_group,
+                    group: target_group.clone(),
                     index: post_removal_before(&it.group, it.index),
                     drop_onto: Some(it.id.clone()),
                 });
@@ -170,7 +170,7 @@ pub fn resolve_sortable_target(
         let mid = start + len * 0.5;
         if p < mid {
             return Some(SortableTarget {
-                group: target_group,
+                group: target_group.clone(),
                 index: remaining_seen,
                 drop_onto: None,
             });
@@ -180,7 +180,7 @@ pub fn resolve_sortable_target(
         }
     }
 
-    Some(SortableTarget { group: target_group, index: remaining_seen, drop_onto: None })
+    Some(SortableTarget { group: target_group.clone(), index: remaining_seen, drop_onto: None })
 }
 
 /// Applies a single-item move from `from` to post-removal index `to`.
@@ -195,8 +195,11 @@ pub fn apply_single_move<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool 
     if from == dst {
         return false;
     }
-    let item = items.remove(from);
-    items.insert(dst, item);
+    if from < dst {
+        items[from..=dst].rotate_left(1);
+    } else {
+        items[dst..=from].rotate_right(1);
+    }
     true
 }
 
@@ -217,27 +220,33 @@ where
     if moved_ids.is_empty() || items.len() <= 1 {
         return false;
     }
-    let before_positions: Vec<usize> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, it)| moved_ids.iter().any(|m| m == id_of(it)).then_some(i))
-        .collect();
-    if before_positions.is_empty() {
-        return false;
+    let mut first = None;
+    let mut prev = 0;
+    let mut moved_count = 0;
+    let mut contiguous = true;
+    for (i, it) in items.iter().enumerate() {
+        if moved_ids.iter().any(|m| m == id_of(it)) {
+            if first.is_none() {
+                first = Some(i);
+            } else if i != prev + 1 {
+                contiguous = false;
+            }
+            prev = i;
+            moved_count += 1;
+        }
     }
-    let remaining_len = items.len() - before_positions.len();
+    let Some(first) = first else {
+        return false;
+    };
+    let remaining_len = items.len() - moved_count;
     let dst = to_index.min(remaining_len);
 
     // Check if the moved block is already contiguous at `dst`.
-    let already_there = before_positions.first() == Some(&dst)
-        && before_positions
-            .windows(2)
-            .all(|w| w[1] == w[0] + 1);
-    if already_there {
+    if contiguous && first == dst {
         return false;
     }
 
-    let mut moved = Vec::with_capacity(before_positions.len());
+    let mut moved = Vec::with_capacity(moved_count);
     let mut kept = Vec::with_capacity(remaining_len);
     for item in items.drain(..) {
         if moved_ids.iter().any(|m| m == id_of(&item)) {
@@ -246,10 +255,10 @@ where
             kept.push(item);
         }
     }
-    let head = kept.drain(..dst).collect::<Vec<_>>();
-    items.extend(head);
+    let mut kept_iter = kept.into_iter();
+    items.extend(kept_iter.by_ref().take(dst));
     items.extend(moved);
-    items.extend(kept);
+    items.extend(kept_iter);
     true
 }
 
@@ -259,15 +268,25 @@ pub fn is_multi_move_noop(all_ids: &[&str], moved_ids: &[String], to_index: usiz
     if moved_ids.is_empty() || all_ids.is_empty() {
         return true;
     }
-    let positions: Vec<usize> = all_ids
-        .iter()
-        .enumerate()
-        .filter_map(|(i, id)| moved_ids.iter().any(|m| m == id).then_some(i))
-        .collect();
-    if positions.is_empty() {
-        return true;
+    let mut first = None;
+    let mut prev = 0;
+    let mut count = 0;
+    let mut contiguous = true;
+    for (i, id) in all_ids.iter().enumerate() {
+        if moved_ids.iter().any(|m| m == id) {
+            if first.is_none() {
+                first = Some(i);
+            } else if i != prev + 1 {
+                contiguous = false;
+            }
+            prev = i;
+            count += 1;
+        }
     }
-    let remaining = all_ids.len() - positions.len();
+    let Some(first) = first else {
+        return true;
+    };
+    let remaining = all_ids.len() - count;
     let dst = to_index.min(remaining);
-    positions.first() == Some(&dst) && positions.windows(2).all(|w| w[1] == w[0] + 1)
+    contiguous && first == dst
 }

@@ -5,6 +5,7 @@
 //! directly to the author's `.ts` / `.tsx` / `.jsx` / `.js` source lines.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -383,7 +384,7 @@ impl<'s> Collector<'s> {
                 Some(t) => esm_member(t, &local),
                 None => local.into_owned(),
             };
-            out.push_str(&format!(" exports{} = {rhs};", prop_access(&exported)));
+            write!(out, " exports{} = {rhs};", prop_access(&exported)).ok();
         }
         self.replace_span(span, out);
     }
@@ -608,7 +609,7 @@ impl<'a> Visit<'a> for Collector<'_> {
         let Some(specs) = it.specifiers.as_deref().filter(|s| !s.is_empty()) else {
             return self.replace_span(it.span, format!("require({lit});"));
         };
-        let (mut def, mut ns, mut named) = (None, None, Vec::new());
+        let (mut def, mut ns, mut named) = (None, None, Vec::with_capacity(specs.len()));
         for s in specs {
             match s {
                 ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
@@ -637,13 +638,13 @@ impl<'a> Visit<'a> for Collector<'_> {
             let tmp = self.fresh_mod();
             let mut out = format!("const {tmp} = require({lit})");
             if let Some(d) = def {
-                out.push_str(&format!(", {d} = {}", esm_member(&tmp, "default")));
+                write!(out, ", {d} = {}", esm_member(&tmp, "default")).ok();
             }
             if let Some(n) = ns {
-                out.push_str(&format!(", {n} = {tmp}"));
+                write!(out, ", {n} = {tmp}").ok();
             }
             for (imp, loc) in named {
-                out.push_str(&format!(", {loc} = {}", esm_member(&tmp, &imp)));
+                write!(out, ", {loc} = {}", esm_member(&tmp, &imp)).ok();
             }
             out.push(';');
             out
@@ -660,14 +661,14 @@ impl<'a> Visit<'a> for Collector<'_> {
         match &it.declaration {
             Declaration::VariableDeclaration(var) => {
                 self.visit_variable_declaration(var);
-                let mut names = Vec::new();
+                let mut names = Vec::with_capacity(var.declarations.len());
                 var.declarations
                     .iter()
                     .for_each(|d| collect_binding_names(&d.id, &mut names));
                 if !names.is_empty() {
                     let mut suffix = String::from("; exports.__esModule = true;");
                     for n in names {
-                        suffix.push_str(&format!(" exports.{n} = {n};"));
+                        write!(suffix, " exports.{n} = {n};").ok();
                     }
                     self.insert(it.span.end as usize, suffix);
                 }

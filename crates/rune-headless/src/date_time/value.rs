@@ -134,27 +134,32 @@ impl DateOrder {
             return DateOrder::Ymd;
         }
         let mut parts = trimmed.split(['-', '_']).filter(|p| !p.is_empty());
-        let lang = parts.next().unwrap_or("").to_ascii_lowercase();
-        let region = parts
-            .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()))
-            .map(|p| p.to_ascii_uppercase());
+        let lang = parts.next().unwrap_or("");
+        let region = parts.find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()));
 
-        if let Some(reg) = region.as_deref() {
-            return match reg {
-                "US" | "PH" | "FM" | "MH" | "PW" => DateOrder::Mdy,
-                "CN" | "JP" | "KR" | "TW" | "HK" | "SE" | "HU" | "LT" | "CA" => DateOrder::Ymd,
+        if let Some(reg) = region {
+            let b = reg.as_bytes();
+            return match &[b[0].to_ascii_uppercase(), b[1].to_ascii_uppercase()] {
+                b"US" | b"PH" | b"FM" | b"MH" | b"PW" => DateOrder::Mdy,
+                b"CN" | b"JP" | b"KR" | b"TW" | b"HK" | b"SE" | b"HU" | b"LT" | b"CA" => {
+                    DateOrder::Ymd
+                }
                 _ => DateOrder::Dmy,
             };
         }
 
-        match lang.as_str() {
-            "en" => DateOrder::Mdy,
-            "ja" | "zh" | "ko" | "hu" | "lt" | "eu" | "mn" | "sv" | "iso" => DateOrder::Ymd,
-            "fr" | "de" | "es" | "it" | "pt" | "nl" | "pl" | "ru" | "uk" | "da" | "nb" | "no"
-            | "fi" | "tr" | "cs" | "sk" | "ro" | "el" | "he" | "ar" | "id" | "vi" | "th" => {
-                DateOrder::Dmy
+        let b = lang.as_bytes();
+        if b.len() == 2 {
+            match &[b[0].to_ascii_lowercase(), b[1].to_ascii_lowercase()] {
+                b"en" => DateOrder::Mdy,
+                b"ja" | b"zh" | b"ko" | b"hu" | b"lt" | b"eu" | b"mn" | b"sv" => DateOrder::Ymd,
+                b"fr" | b"de" | b"es" | b"it" | b"pt" | b"nl" | b"pl" | b"ru" | b"uk" | b"da"
+                | b"nb" | b"no" | b"fi" | b"tr" | b"cs" | b"sk" | b"ro" | b"el" | b"he" | b"ar"
+                | b"id" | b"vi" | b"th" => DateOrder::Dmy,
+                _ => DateOrder::Ymd,
             }
-            _ => DateOrder::Ymd,
+        } else {
+            DateOrder::Ymd
         }
     }
 

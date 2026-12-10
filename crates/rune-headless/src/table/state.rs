@@ -183,10 +183,9 @@ impl TableState {
     /// Indices into `declared_ids` for every currently visible column, ordered by
     /// [`Self::column_order`].
     pub fn visible_column_indices(&self, declared_ids: &[&str]) -> Vec<usize> {
-        ordered_column_indices(declared_ids, &self.order)
-            .into_iter()
-            .filter(|&idx| !self.hidden.contains(declared_ids[idx]))
-            .collect()
+        let mut indices = ordered_column_indices(declared_ids, &self.order);
+        indices.retain(|&idx| !self.hidden.contains(declared_ids[idx]));
+        indices
     }
 
     /// Reorders visible column `from_visible` to `to_visible` while preserving hidden columns next
