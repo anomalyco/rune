@@ -325,23 +325,26 @@ impl Renderer<'_> {
         } else {
             (base.bg, base.fg, base.ring)
         };
-        let bg = hl.bg.unwrap_or(def_bg);
-        let fg = hl.fg.or(def_fg);
-        let ring = hl.ring.or(def_ring);
-        let key = hl.key.clone().unwrap_or_else(|| Markdown::highlight_key(idx));
+        let custom = hl.custom();
+        let bg = custom.and_then(|c| c.bg).unwrap_or(def_bg);
+        let fg = custom.and_then(|c| c.fg).or(def_fg);
+        let ring = custom.and_then(|c| c.ring).or(def_ring);
+        let key = custom.and_then(|c| c.key.clone()).unwrap_or_else(|| Markdown::highlight_key(idx));
         let mut th = crate::tokens::find_highlight::apply_highlight_paint(
             TextHighlight::new(0..0, bg).key(key),
             fg,
             ring,
         );
-        if let Some(pad) = hl.pad {
-            th = th.pad(pad);
-        }
-        if let Some(radius) = hl.radius {
-            th = th.radius(radius);
-        }
-        if let Some(vpad) = hl.vpad {
-            th = th.vpad(vpad);
+        if let Some(c) = custom {
+            if let Some(pad) = c.pad {
+                th = th.pad(pad);
+            }
+            if let Some(radius) = c.radius {
+                th = th.radius(radius);
+            }
+            if let Some(vpad) = c.vpad {
+                th = th.vpad(vpad);
+            }
         }
         th
     }
@@ -352,7 +355,13 @@ impl Renderer<'_> {
         for (idx, (src_ranges, hl)) in self.highlights.iter().enumerate() {
             let mapped = map.map_ranges(src_ranges, text);
             let Some((last, prefix)) = mapped.split_last() else { continue };
-            let rank = if hl.current { 3 } else if hl.key.is_some() { 2 } else if hl.ring.is_some() { 1 } else { 0 };
+            let rank = if hl.current {
+                3
+            } else if let Some(c) = hl.custom() {
+                if c.key.is_some() { 2 } else if c.ring.is_some() { 1 } else { 0 }
+            } else {
+                0
+            };
             let base = self.text_highlight_template(idx, hl);
             out.reserve(mapped.len());
             for r in prefix {

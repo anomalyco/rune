@@ -101,6 +101,18 @@ pub(super) struct VerifiedSlot {
     commit: u64,
 }
 
+impl VerifiedSlot {
+    fn trim_slack(&mut self) {
+        self.entry.parsed.trim_slack();
+        if let Some(backing) = &self.entry.backing
+            && let Ok(mut b) = backing.try_borrow_mut()
+        {
+            b.trim_slack();
+        }
+        self.bytes = bytes::verified_entry_heap_bytes(&self.entry);
+    }
+}
+
 /// Count- and byte-bounded cache of hot verified streaming documents with active TTL/LRU eviction,
 /// idle `rest()` eviction, and exact `procwatch` gauge accounting.
 pub(super) struct VerifiedCache {
@@ -283,22 +295,37 @@ impl VerifiedCache {
         }
     }
 
-    /// Sweeps stale entries older than `STALE_COMMITS` and shrinks sparse capacity with hysteresis.
+    /// Sweeps stale entries older than `STALE_COMMITS`, trims excess buffer slack on quiet
+    /// entries, and shrinks sparse hash-table capacity with hysteresis.
     pub(super) fn trim_unused(&mut self) {
         let now = rune::commit_generation();
         if now > 0 {
             self.sweep_stale(now);
+            let mut total = 0usize;
+            for s in self.map.values_mut() {
+                if s.commit > 0 && now.saturating_sub(s.commit) >= SWEEP_INTERVAL {
+                    s.trim_slack();
+                }
+                total += s.bytes;
+            }
+            self.bytes = total;
         }
         self.shrink_sparse();
         self.sync_gauge();
     }
 
-    /// Drops entries not used in any live runtime's last commit and shrinks sparse capacity.
+    /// Drops entries not used in any live runtime's last commit, trims excess spare capacity on
+    /// surviving buffers, and shrinks sparse hash-table capacity.
     pub(super) fn rest(&mut self) {
         let now = rune::commit_generation();
         self.last_sweep = now;
         self.map.retain(|_, s| rune::is_live_commit(s.commit));
-        self.bytes = self.map.values().map(|s| s.bytes).sum();
+        let mut total = 0usize;
+        for s in self.map.values_mut() {
+            s.trim_slack();
+            total += s.bytes;
+        }
+        self.bytes = total;
         if self.map.is_empty() {
             if self.map.capacity() > 0 {
                 self.map.shrink_to_fit();
@@ -315,6 +342,11 @@ impl VerifiedCache {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.map.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.map.capacity()
     }
 
     #[cfg(test)]

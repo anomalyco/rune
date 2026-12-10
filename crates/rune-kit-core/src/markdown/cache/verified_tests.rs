@@ -65,7 +65,7 @@ fn assert_doc_matches_whole(
         assert_eq!(meta[i].digest, fresh.digest, "PreBlock digest mismatch at block {i}");
         assert_eq!(meta[i].flags, fresh.flags, "PreBlock flags mismatch at block {i}");
         assert_eq!(meta[i].dir, fresh.dir, "PreBlock dir mismatch at block {i}");
-        assert_eq!(meta[i].links, fresh.links, "PreBlock links mismatch at block {i}");
+        assert_eq!(meta[i].links(), fresh.links(), "PreBlock links mismatch at block {i}");
     }
     if let Some(sk) = slot_key {
         let (ast_bytes, meta_bytes, cuts_match) = STREAMS.with_borrow(|c| {
@@ -704,4 +704,59 @@ fn verified_cache_bounds_active_rest_eviction_and_exact_gauge_accounting() {
     assert_eq!(single.len(), 0);
     assert_eq!(single.bytes(), 0);
     assert_eq!(single.gauge_bytes(), 0);
+}
+
+#[test]
+fn verified_cache_rest_and_trim_shrink_buffer_slack_while_keeping_active_entries() {
+    use std::rc::Rc;
+
+    use super::super::source::{CopySourceOwner, CopySourceSnap, EpochBacking};
+
+    let mut rt = Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), Env::default());
+    let mut commit = || {
+        rt.invalidate();
+        rt.frame(0.01);
+    };
+    commit();
+
+    let dialect = Dialect::default();
+    let mut cache = VerifiedCache::new(MAX_VERIFIED_ENTRIES, 4 << 20);
+
+    // Seed 12 cold streams to expand the hash table.
+    for i in 0..12u64 {
+        let s = format!("# Cold {i}\n\nParagraph {i}.");
+        let parsed =
+            super::super::parse_full(&s, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+        let sk = VerifiedSlotKey { source_id: 1000 + i, dialect, transform_id: None };
+        cache.insert(sk, VerifiedEntry { epoch: 1, len: s.len(), parsed, backing: None });
+    }
+    let cap_before = cache.capacity();
+
+    // Advance commit so the 12 cold streams are no longer live, then insert 1 live stream with
+    // deliberate spare Vec + EpochBacking capacity (simulating geometric streaming growth).
+    commit();
+    let live_src = "# Active Stream\n\nStill visible at rest.";
+    let mut parsed =
+        super::super::parse_full(live_src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+    Rc::get_mut(&mut parsed.doc.0).unwrap().reserve(512);
+    Rc::get_mut(&mut parsed.meta).unwrap().reserve(512);
+    let backing = EpochBacking::from_str(live_src);
+    backing.borrow_mut().buf.reserve(4096);
+    let snap = CopySourceSnap::new(&backing, live_src.len());
+    let live_sk = VerifiedSlotKey { source_id: 2000, dialect, transform_id: None };
+    cache.insert(live_sk, VerifiedEntry { epoch: 1, len: live_src.len(), parsed, backing: Some(backing) });
+    let bytes_before = cache.bytes();
+    assert_eq!(bytes_before, cache.gauge_bytes());
+
+    // `rest()` drops the 12 cold streams, shrinks the map and live entry's buffer slack, keeps
+    // the live stream warm, preserves `CopySourceSnap`, and keeps byte + gauge accounting exact.
+    cache.rest();
+    assert_eq!(cache.len(), 1, "active entry must stay warm on rest()");
+    assert!(cache.peek(&live_sk).is_some());
+    assert!(cache.capacity() < cap_before, "sparse map must shrink on rest(): {} < {cap_before}", cache.capacity());
+    assert!(cache.bytes() < bytes_before, "buffer slack must shrink on rest(): {} < {bytes_before}", cache.bytes());
+    let live_entry = cache.peek(&live_sk).expect("active entry present");
+    assert_eq!(cache.bytes(), bytes::verified_entry_heap_bytes(live_entry));
+    assert_eq!(cache.bytes(), cache.gauge_bytes());
+    assert_eq!(CopySourceOwner::Epoch(snap).with_str(ToOwned::to_owned), live_src);
 }

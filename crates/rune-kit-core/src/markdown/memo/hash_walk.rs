@@ -249,8 +249,8 @@ impl Renderer<'_> {
     ) -> Option<(u64, u64)> {
         self.settled_common_digest(
             |h| (1u8, self.base_hash(), key, top.to_bits(), dir, cap_prose).hash(h),
-            |h| match pre.filter(|p| self.can_use_pre(p.flags, &p.links)) {
-                Some(p) => self.hash_pre_content(p.digest, p.flags, &p.links, h),
+            |h| match pre.filter(|p| self.can_use_pre(p.flags, p.links())) {
+                Some(p) => self.hash_pre_content(p.digest, p.flags, p.links(), h),
                 None => self.hash_block_direct(b, Some(map), h),
             },
             |h| if !self.highlights.is_empty() { hash_block_map(map, h); },
@@ -265,8 +265,8 @@ impl Renderer<'_> {
     ) -> Option<(u64, u64)> {
         self.settled_common_digest(
             |h| (2u8, self.base_hash()).hash(h),
-            |h| match pre.filter(|p| self.can_use_pre(p.flags, &p.links)) {
-                Some(p) => self.hash_pre_content(p.digest, p.flags, &p.links, h),
+            |h| match pre.filter(|p| self.can_use_pre(p.flags, p.links())) {
+                Some(p) => self.hash_pre_content(p.digest, p.flags, p.links(), h),
                 None => {
                     item.len().hash(h);
                     item.iter().enumerate().all(|(j, b)| self.hash_block_direct(b, imap.get(j), h))

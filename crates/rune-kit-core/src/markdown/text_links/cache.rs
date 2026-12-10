@@ -77,17 +77,31 @@ enum CachedRow {
     Changed { cells: Rc<[Inline]>, pre: PreRow, edits: Box<[Edits]> },
 }
 
+enum DocResult {
+    /// `text_links` made no changes: avoid holding strong `Rc`s back to `orig_*` so evicted
+    /// parses drop immediately and streaming extensions keep `strong_count == 1` for zero-clone
+    /// in-place mutation.
+    Unchanged,
+    Changed {
+        blocks: Rc<Vec<Block>>,
+        maps: Rc<Vec<BlockMap>>,
+        meta: Meta,
+    },
+}
+
 struct DocEntry {
     orig_blocks: Weak<Vec<Block>>,
     orig_maps: Weak<Vec<BlockMap>>,
     orig_meta: Weak<Vec<Rc<PreBlock>>>,
     wire_id: (u64, u64),
-    blocks: Rc<Vec<Block>>,
-    maps: Rc<Vec<BlockMap>>,
-    meta: Meta,
+    result: DocResult,
 }
 
 impl DocEntry {
+    fn is_alive(&self) -> bool {
+        self.orig_blocks.strong_count() > 0 && self.orig_maps.strong_count() > 0 && self.orig_meta.strong_count() > 0
+    }
+
     fn matches(&self, blocks: &Rc<Vec<Block>>, maps: &Rc<Vec<BlockMap>>, meta: &Meta, wire_id: (u64, u64)) -> bool {
         self.wire_id == wire_id
             && self.orig_blocks.upgrade().is_some_and(|b| Rc::ptr_eq(&b, blocks))
@@ -125,13 +139,13 @@ impl TextLinksCache {
     fn trim_unused(&mut self) {
         self.blocks.trim_unused();
         self.rows.trim_unused();
-        self.docs.retain(|d| {
-            d.orig_blocks.strong_count() > 0
-                && d.orig_maps.strong_count() > 0
-                && d.orig_meta.strong_count() > 0
-        });
-        if self.docs.is_empty() && self.docs.capacity() > 0 {
-            self.docs.shrink_to_fit();
+        self.docs.retain(DocEntry::is_alive);
+        if self.docs.is_empty() {
+            if self.docs.capacity() > 0 {
+                self.docs.shrink_to_fit();
+            }
+        } else if self.docs.capacity() > RECENT_DOCS {
+            self.docs.shrink_to(RECENT_DOCS);
         }
     }
 }
@@ -175,7 +189,10 @@ pub(super) fn get_doc(
     CACHE.with_borrow_mut(|c| {
         let pos = c.docs.iter().position(|d| d.matches(blocks, maps, meta, wire_id))?;
         let entry = c.docs.remove(pos)?;
-        let out = (entry.blocks.clone(), entry.maps.clone(), entry.meta.clone());
+        let out = match &entry.result {
+            DocResult::Unchanged => (blocks.clone(), maps.clone(), meta.clone()),
+            DocResult::Changed { blocks, maps, meta } => (blocks.clone(), maps.clone(), meta.clone()),
+        };
         c.docs.push_front(entry);
         Some(out)
     })
@@ -186,18 +203,23 @@ pub(super) fn remember_doc(
     wire_id: (u64, u64),
     (blocks, maps, meta): LinkedDoc,
 ) {
+    let result = if Rc::ptr_eq(&blocks, orig_blocks) && Rc::ptr_eq(&maps, orig_maps) && Rc::ptr_eq(&meta, orig_meta) {
+        DocResult::Unchanged
+    } else {
+        DocResult::Changed { blocks, maps, meta }
+    };
     CACHE.with_borrow_mut(|c| {
-        c.docs.retain(|d| d.orig_blocks.strong_count() > 0 && !d.matches(orig_blocks, orig_maps, orig_meta, wire_id));
+        c.docs.retain(|d| d.is_alive() && !d.matches(orig_blocks, orig_maps, orig_meta, wire_id));
+        while c.docs.len() >= RECENT_DOCS {
+            c.docs.pop_back();
+        }
         c.docs.push_front(DocEntry {
             orig_blocks: Rc::downgrade(orig_blocks),
             orig_maps: Rc::downgrade(orig_maps),
             orig_meta: Rc::downgrade(orig_meta),
             wire_id,
-            blocks,
-            maps,
-            meta,
+            result,
         });
-        c.docs.truncate(RECENT_DOCS);
     });
 }
 
@@ -239,6 +261,7 @@ pub(super) fn store_row(key: (u64, u64), res: Option<RowRes>) -> Option<RowRes> 
         Some((cells, pre, edits)) => {
             let cells_rc: Rc<[Inline]> = Rc::from(cells.as_slice());
             let bytes = cells_rc.iter().map(inline_bytes).sum::<usize>()
+                + pre.heap_bytes()
                 + edits.iter().map(|e| e.len() * size_of::<Edit>()).sum::<usize>()
                 + 96;
             (CachedRow::Changed { cells: cells_rc, pre: pre.clone(), edits: edits.clone() }, bytes)
@@ -282,4 +305,65 @@ fn block_bytes(root: &Block) -> usize {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_doc_entry_does_not_self_pin_and_trims_capacity() {
+        rest_cache();
+
+        let blocks = Rc::new(vec![Block::Rule]);
+        let maps = Rc::new(vec![BlockMap::None]);
+        let meta: Meta = Rc::new(Vec::new());
+        let wire_id = (11, 22);
+
+        // Recording an unchanged result must not keep strong `Rc`s back to `orig_*`.
+        remember_doc((&blocks, &maps, &meta), wire_id, (blocks.clone(), maps.clone(), meta.clone()));
+        assert_eq!(Rc::strong_count(&blocks), 1, "Unchanged DocEntry must not self-pin orig_blocks");
+        assert_eq!(Rc::strong_count(&maps), 1, "Unchanged DocEntry must not self-pin orig_maps");
+        assert_eq!(Rc::strong_count(&meta), 1, "Unchanged DocEntry must not self-pin orig_meta");
+
+        let hit = get_doc(&blocks, &maps, &meta, wire_id).expect("unchanged doc must hit cache");
+        assert!(Rc::ptr_eq(&hit.0, &blocks));
+        assert!(Rc::ptr_eq(&hit.1, &maps));
+        assert!(Rc::ptr_eq(&hit.2, &meta));
+        drop(hit);
+
+        // Dropping the original parse lets `trim_unused()` sweep the dead entry and free capacity.
+        drop((blocks, maps, meta));
+        CACHE.with_borrow_mut(|c| c.docs.reserve(64));
+        trim_unused();
+        CACHE.with_borrow(|c| {
+            assert!(c.docs.is_empty(), "evicted unchanged doc must be swept by trim_unused()");
+            assert_eq!(c.docs.capacity(), 0, "empty docs ring must shrink to 0 capacity");
+        });
+
+        // Bounded growth + non-empty slack shrink on `trim_unused()` + full release on `rest()`.
+        let live: Vec<_> = (0..6)
+            .map(|i| {
+                let b = Rc::new(vec![Block::Rule]);
+                let m = Rc::new(vec![BlockMap::None]);
+                let p: Meta = Rc::new(Vec::new());
+                remember_doc((&b, &m, &p), (i, i), (b.clone(), m.clone(), p.clone()));
+                (b, m, p)
+            })
+            .collect();
+        CACHE.with_borrow_mut(|c| c.docs.reserve(64));
+        let cap_before = CACHE.with_borrow(|c| c.docs.capacity());
+        trim_unused();
+        CACHE.with_borrow(|c| {
+            assert_eq!(c.docs.len(), RECENT_DOCS, "recent docs ring must stay capped at RECENT_DOCS");
+            assert!(c.docs.capacity() < cap_before, "trim_unused must shrink oversized docs ring");
+        });
+        assert!(get_doc(&live[5].0, &live[5].1, &live[5].2, (5, 5)).is_some(), "newest live doc stays warm");
+
+        rest_cache();
+        CACHE.with_borrow(|c| {
+            assert!(c.docs.is_empty());
+            assert_eq!(c.docs.capacity(), 0);
+        });
+    }
 }
