@@ -33,6 +33,8 @@
 //! text (shaping). `shaped` counts layouts shaped that frame and `glyphs` glyph quads painted.
 //! `--gpu` adds `encode_ms`: renderer prepare, draw and submit on a headless GPU.
 
+use std::fmt::Write as _;
+
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::text::TextSystem;
 use rune::{Color, Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, ScrollSpec, TextEdit, TextStyle, col, text_input};
@@ -88,40 +90,51 @@ fn note(bytes: usize) -> String {
     let words = |next: &mut dyn FnMut(usize) -> usize, n: usize| {
         (0..n).map(|_| WORDS[next(WORDS.len())]).collect::<Vec<_>>().join(" ")
     };
-    let mut out = String::new();
+    const INDENTS: [&str; 3] = ["", "    ", "        "];
+    let mut out = String::with_capacity(bytes + 1024);
     let mut section = 0;
     while out.len() < bytes {
         section += 1;
-        out += &format!("# Section {section}: {}\n\n", words(&mut next, 3));
+        write!(out, "# Section {section}: {}\n\n", words(&mut next, 3)).ok();
         for sub in 0..3 {
-            out += &format!("## {} {sub}\n\n", words(&mut next, 2));
+            write!(out, "## {} {sub}\n\n", words(&mut next, 2)).ok();
             for _ in 0..2 {
                 let n = 25 + next(60);
-                out += &words(&mut next, n);
-                out += ".\n\n";
+                out.push_str(&words(&mut next, n));
+                out.push_str(".\n\n");
             }
             for i in 0..4 + next(5) {
                 let n = 4 + next(10);
-                if sub % 2 == 0 { out += &format!("- {}\n", words(&mut next, n)); } else { out += &format!("{}. {}\n", i + 1, words(&mut next, n)); }
-                if next(4) == 0 { let n = 3 + next(5); out += &format!("  - {}\n", words(&mut next, n)); }
+                if sub % 2 == 0 {
+                    writeln!(out, "- {}", words(&mut next, n)).ok();
+                } else {
+                    writeln!(out, "{}. {}", i + 1, words(&mut next, n)).ok();
+                }
+                if next(4) == 0 {
+                    let n = 3 + next(5);
+                    writeln!(out, "  - {}", words(&mut next, n)).ok();
+                }
             }
-            out += "\n";
+            out.push('\n');
             match next(3) {
                 0 => {
-                    out += "```rust\n";
+                    out.push_str("```rust\n");
                     for i in 0..5 + next(6) {
-                        let (indent, name, call) = ("    ".repeat(next(3)), WORDS[next(WORDS.len())], WORDS[next(WORDS.len())]);
-                        out += &format!("{indent}let {name}_{i} = {call}(\"{}\");\n", words(&mut next, 2));
+                        let (indent, name, call) = (INDENTS[next(3)], WORDS[next(WORDS.len())], WORDS[next(WORDS.len())]);
+                        writeln!(out, "{indent}let {name}_{i} = {call}(\"{}\");", words(&mut next, 2)).ok();
                     }
-                    out += "```\n\n";
+                    out.push_str("```\n\n");
                 }
                 1 => {
                     let n = 12 + next(20);
-                    out += &format!("> {}\n\n", words(&mut next, n));
+                    write!(out, "> {}\n\n", words(&mut next, n)).ok();
                 }
                 _ => {
-                    for _ in 0..3 { let n = 3 + next(6); out += &format!("- [ ] {}\n", words(&mut next, n)); }
-                    out += "\n";
+                    for _ in 0..3 {
+                        let n = 3 + next(6);
+                        writeln!(out, "- [ ] {}", words(&mut next, n)).ok();
+                    }
+                    out.push('\n');
                 }
             }
         }
@@ -244,7 +257,7 @@ fn report(size: usize, case: &str, rows: &[Vec<f64>]) {
     if rows.is_empty() { return; }
     for (m, name) in METRICS.iter().enumerate() {
         let mut v: Vec<f64> = rows.iter().map(|r| r[m]).collect();
-        v.sort_by(f64::total_cmp);
+        v.sort_unstable_by(f64::total_cmp);
         let p95 = v[((v.len() - 1) as f64 * 0.95).round() as usize];
         println!("METRIC size={size}k case={case} metric={name} median={:.4} p95={p95:.4} max={:.4} n={}",
             v[v.len() / 2], v[v.len() - 1], v.len());

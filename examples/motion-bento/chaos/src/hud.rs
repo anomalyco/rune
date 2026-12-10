@@ -75,7 +75,7 @@ fn pct(v: &mut [f32], p: f32) -> f32 {
     if v.is_empty() {
         return 0.0;
     }
-    v.sort_by(f32::total_cmp);
+    v.sort_unstable_by(f32::total_cmp);
     v[((v.len() - 1) as f32 * p).round() as usize]
 }
 

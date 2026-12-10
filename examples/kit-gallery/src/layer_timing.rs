@@ -140,7 +140,7 @@ fn disabled_controls_gpu_cost() {
             assert!(z >= a && z != 0);
             (z - a) as f64 * f64::from(gpu.queue.get_timestamp_period()) / 1e6
         }).collect();
-        ms.sort_by(f64::total_cmp);
+        ms.sort_unstable_by(f64::total_cmp);
         eprintln!("disabled-controls {name}: n={N} median={:.6}ms p95={:.6}ms {:?}",
             ms[N as usize / 2], ms[N as usize * 95 / 100 - 1], renderers[mode].layer_stats());
     }

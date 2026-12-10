@@ -411,10 +411,13 @@ fn popup_list_composer(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
         ("search", "/search", "Search workspace files", k.glyph.search, "⌘P", false),
         ("share", "/share", "Create a read-only link", k.glyph.lock, "", true),
     ];
-    let q = s.edits[7].text.trim_start_matches('/').to_lowercase();
-    let filtered: Vec<_> = entries.into_iter().filter(|(_, label, desc, ..)| {
-        q.is_empty() || label.to_lowercase().contains(&q) || desc.to_lowercase().contains(&q)
-    }).collect();
+    let q = s.edits[7].text.trim_start_matches('/');
+    let filtered: Vec<_> = entries
+        .into_iter()
+        .filter(|(_, label, desc, ..)| {
+            contains_ignore_case(label, q) || contains_ignore_case(desc, q)
+        })
+        .collect();
     let count = filtered.len();
     let active = s.pick.get("popup-list").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(count.saturating_sub(1));
     let items = filtered.into_iter().map(|(id, label, desc, glyph, hint, disabled)| {
@@ -528,15 +531,32 @@ fn flex(gap: f32) -> El {
     row().gap(gap).center_y().flex_wrap()
 }
 
+pub(crate) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        return haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
 /// CSS `text-transform: capitalize`: the first letter of every word (hyphens split words).
 fn title_case(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     let mut start = true;
     for ch in s.chars() {
         if start {
-            out.extend(ch.to_uppercase())
+            if ch.is_ascii() {
+                out.push(ch.to_ascii_uppercase());
+            } else {
+                out.extend(ch.to_uppercase());
+            }
         } else {
-            out.push(ch)
+            out.push(ch);
         }
         start = !ch.is_alphanumeric();
     }
@@ -546,7 +566,17 @@ fn title_case(s: &str) -> String {
 /// The stories' own `toTitleCase`: only the first letter.
 fn cap_first(s: &str) -> String {
     let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    let Some(f) = c.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(s.len());
+    if f.is_ascii() {
+        out.push(f.to_ascii_uppercase());
+    } else {
+        out.extend(f.to_uppercase());
+    }
+    out.push_str(c.as_str());
+    out
 }
 
 const STATES: [(&str, State); 5] = [

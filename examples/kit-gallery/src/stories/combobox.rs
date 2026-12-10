@@ -38,10 +38,10 @@ pub(super) fn key_preview(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
     const OPTIONS: [&str; 4] = ["Claude Sonnet", "GPT-5", "Gemini Pro", "Llama 4"];
     let tip_open = s.is("kp-tip");
     let list_open = s.is("kp-list");
-    let query = s.key_preview_edit.text.trim().to_lowercase();
+    let query = s.key_preview_edit.text.trim();
     let matches: Vec<&str> = OPTIONS
         .into_iter()
-        .filter(|o| query.is_empty() || o.to_lowercase().contains(&query))
+        .filter(|o| super::contains_ignore_case(o, query))
         .collect();
     let last_event = s.picked("kp-log", "Focus input and press Escape twice");
 

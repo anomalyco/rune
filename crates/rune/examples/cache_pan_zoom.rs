@@ -267,7 +267,7 @@ fn main() {
                 .collect();
             for (m, name) in METRICS.iter().enumerate() {
                 let mut v: Vec<f64> = rows.iter().map(|r| r[m]).collect();
-                v.sort_by(f64::total_cmp);
+                v.sort_unstable_by(f64::total_cmp);
                 let p95 = v[((v.len() - 1) as f64 * 0.95).round() as usize];
                 println!(
                     "METRIC mode={mode} case={case} metric={name} median={:.4} p95={p95:.4} n={}",

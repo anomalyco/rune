@@ -26,7 +26,7 @@ fn live_heap_bytes() -> i64 {
 }
 
 fn stats(mut v: Vec<f64>) -> (f64, f64) {
-    v.sort_by(f64::total_cmp);
+    v.sort_unstable_by(f64::total_cmp);
     let p50 = v[v.len() / 2];
     let p95 = v[((v.len() - 1) as f64 * 0.95).round() as usize];
     (p50, p95)

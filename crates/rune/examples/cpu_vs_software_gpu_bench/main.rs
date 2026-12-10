@@ -46,7 +46,7 @@ fn painter_threads() -> usize {
 fn stats(values: &[f64]) -> (f64, f64, f64) {
     assert!(!values.is_empty());
     let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
+    sorted.sort_unstable_by(f64::total_cmp);
     (sorted[sorted.len() / 2], sorted[0], sorted[sorted.len() - 1])
 }
 

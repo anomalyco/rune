@@ -46,6 +46,7 @@ mod probe;
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::fmt::Write as _;
 
 use rune::text::TextSystem;
 use rune::{Color, Cx, El, Env, GrowthSpec, Ime, Runtime, ScrollSpec, TextEdit, TextStyle, col, row, text, text_input};
@@ -95,37 +96,47 @@ fn note(bytes: usize) -> String {
             }
         }).collect::<Vec<_>>().join(" ")
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(bytes + 1024);
     let mut section = 0;
     while out.len() < bytes {
         section += 1;
-        out += &format!("# Section {section}: {}\n\n", r.words(3));
+        write!(out, "# Section {section}: {}\n\n", r.words(3)).ok();
         for sub in 0..3 {
-            out += &format!("## {} {sub}\n\n", r.words(2));
+            write!(out, "## {} {sub}\n\n", r.words(2)).ok();
             for _ in 0..2 {
                 let n = 25 + r.next(60);
-                out += &rich(&mut r, n);
-                out += ".\n\n";
+                out.push_str(&rich(&mut r, n));
+                out.push_str(".\n\n");
             }
             for i in 0..4 + r.next(5) {
                 let n = 4 + r.next(10);
                 let item = rich(&mut r, n);
-                if sub % 2 == 0 { out += &format!("- {item}\n"); } else { out += &format!("{}. {item}\n", i + 1); }
+                if sub % 2 == 0 {
+                    writeln!(out, "- {item}").ok();
+                } else {
+                    writeln!(out, "{}. {item}", i + 1).ok();
+                }
             }
-            out += "\n";
+            out.push('\n');
             match r.next(3) {
                 0 => {
-                    out += "```rust\n";
+                    out.push_str("```rust\n");
                     for i in 0..5 + r.next(6) {
                         let (name, call) = (WORDS[r.next(WORDS.len())], WORDS[r.next(WORDS.len())]);
-                        out += &format!("    let {name}_{i} = {call}(\"{}\");\n", r.words(2));
+                        writeln!(out, "    let {name}_{i} = {call}(\"{}\");", r.words(2)).ok();
                     }
-                    out += "```\n\n";
+                    out.push_str("```\n\n");
                 }
-                1 => { let n = 12 + r.next(20); out += &format!("> {}\n\n", rich(&mut r, n)); }
+                1 => {
+                    let n = 12 + r.next(20);
+                    write!(out, "> {}\n\n", rich(&mut r, n)).ok();
+                }
                 _ => {
-                    for _ in 0..3 { let n = 3 + r.next(6); out += &format!("- [ ] {}\n", rich(&mut r, n)); }
-                    out += "\n";
+                    for _ in 0..3 {
+                        let n = 3 + r.next(6);
+                        writeln!(out, "- [ ] {}", rich(&mut r, n)).ok();
+                    }
+                    out.push('\n');
                 }
             }
         }
@@ -461,7 +472,7 @@ fn report(case: &str, rows: &[Vec<f64>]) {
 fn summarize(case: &str, rows: &[Vec<f64>]) {
     for (m, name) in METRICS.iter().enumerate() {
         let mut v: Vec<f64> = rows.iter().map(|r| r[m]).collect();
-        v.sort_by(f64::total_cmp);
+        v.sort_unstable_by(f64::total_cmp);
         let p95 = v[((v.len() - 1) as f64 * 0.95).round() as usize];
         let mean = v.iter().sum::<f64>() / v.len() as f64;
         println!("METRIC case={case} metric={name} median={:.4} p95={p95:.4} mean={mean:.4} n={}", v[v.len() / 2], v.len());

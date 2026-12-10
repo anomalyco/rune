@@ -106,7 +106,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 }
 
 fn percentile(v: &mut [f64], p: f64) -> f64 {
-    v.sort_by(f64::total_cmp);
+    v.sort_unstable_by(f64::total_cmp);
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 

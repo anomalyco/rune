@@ -364,10 +364,11 @@ impl State {
 
     fn pointer_move(&mut self, p: [f32; 2]) {
         self.cursor = p;
-        if let Some(down) = self.press
-            && ((p[0] - down[0]).powi(2) + (p[1] - down[1]).powi(2)).sqrt() > 4.0
-        {
-            self.dragging = true;
+        if let Some(down) = self.press {
+            let (dx, dy) = (p[0] - down[0], p[1] - down[1]);
+            if dx * dx + dy * dy > 16.0 {
+                self.dragging = true;
+            }
         }
         if self.active == Some(SLIDER) && self.dragging
             && let Some(v) = self.slider_value(p)

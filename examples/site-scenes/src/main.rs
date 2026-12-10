@@ -69,7 +69,10 @@ impl Paint {
     /// An elliptical pool of colour that falls smoothly to nothing at (rx, ry).
     fn pool(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, c: Color) {
         const N: usize = 16;
-        let f = |t: f32| (1.0 - t * t).max(0.0).powi(3);
+        let f = |t: f32| {
+            let v = (1.0 - t * t).max(0.0);
+            v * v * v
+        };
         let rect = px([cx - rx, cy - ry, 2.0 * rx, 2.0 * ry]);
         for k in 0..N {
             let (t0, t1) = (k as f32 / N as f32, (k + 1) as f32 / N as f32);
