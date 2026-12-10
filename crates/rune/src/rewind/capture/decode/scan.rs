@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 
 /// Maximum JSON container (`{}` / `[]`) nesting depth accepted while decoding or skipping values.
-pub(super) const MAX_JSON_DEPTH: usize = 64;
+pub(in super::super) const MAX_JSON_DEPTH: usize = 64;
 
 /// Maximum decoded byte length buffered for an escaped object key; longer escaped keys are still
 /// syntax-checked and treated as unknown keys without allocating unbounded memory.
