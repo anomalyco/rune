@@ -35,13 +35,8 @@ impl DiffState {
         let mut s = Self {
             files,
             mode: DiffMode::Unified,
-            collapsed_files: BTreeSet::new(),
-            expanded_gaps: BTreeMap::new(),
-            cursor: None,
             preferred_side: Side::New,
-            selection: None,
-            highlights: Vec::new(),
-            rows: Vec::new(),
+            ..Self::default()
         };
         s.rebuild_rows();
         s
@@ -399,38 +394,21 @@ impl DiffState {
                 hunk,
                 old,
                 new,
-            } => match preferred {
-                Side::Old => old
-                    .map(|l| DiffLineRef {
+            } => {
+                let at = |line: Option<usize>, side| {
+                    line.map(|line| DiffLineRef {
                         file,
                         hunk,
-                        line: l,
-                        side: Side::Old,
+                        line,
+                        side,
                     })
-                    .or_else(|| {
-                        new.map(|l| DiffLineRef {
-                            file,
-                            hunk,
-                            line: l,
-                            side: Side::New,
-                        })
-                    }),
-                Side::New => new
-                    .map(|l| DiffLineRef {
-                        file,
-                        hunk,
-                        line: l,
-                        side: Side::New,
-                    })
-                    .or_else(|| {
-                        old.map(|l| DiffLineRef {
-                            file,
-                            hunk,
-                            line: l,
-                            side: Side::Old,
-                        })
-                    }),
-            },
+                };
+                let (old, new) = (at(old, Side::Old), at(new, Side::New));
+                match preferred {
+                    Side::Old => old.or(new),
+                    Side::New => new.or(old),
+                }
+            }
             _ => None,
         }
     }
@@ -658,48 +636,17 @@ impl DiffState {
                     DiffKeyAction::Ignored
                 }
             }
-            Key::Up if plain || extend => {
-                self.step_line(-1, extend);
-                if extend {
-                    DiffKeyAction::SelectionChanged(self.selection)
-                } else {
-                    DiffKeyAction::Handled
-                }
-            }
-            Key::Down if plain || extend => {
-                self.step_line(1, extend);
-                if extend {
-                    DiffKeyAction::SelectionChanged(self.selection)
-                } else {
-                    DiffKeyAction::Handled
-                }
-            }
-            Key::PageUp if plain || extend => {
-                self.step_line(-page, extend);
-                if extend {
-                    DiffKeyAction::SelectionChanged(self.selection)
-                } else {
-                    DiffKeyAction::Handled
-                }
-            }
-            Key::PageDown if plain || extend => {
-                self.step_line(page, extend);
-                if extend {
-                    DiffKeyAction::SelectionChanged(self.selection)
-                } else {
-                    DiffKeyAction::Handled
-                }
-            }
-            Key::Home if plain || extend => {
-                self.move_cursor_to_nav_pos(0, extend);
-                if extend {
-                    DiffKeyAction::SelectionChanged(self.selection)
-                } else {
-                    DiffKeyAction::Handled
-                }
-            }
-            Key::End if plain || extend => {
-                self.move_cursor_to_nav_pos(usize::MAX, extend);
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End
+                if plain || extend =>
+            {
+                match ev.key {
+                    Key::Up => self.step_line(-1, extend),
+                    Key::Down => self.step_line(1, extend),
+                    Key::PageUp => self.step_line(-page, extend),
+                    Key::PageDown => self.step_line(page, extend),
+                    Key::Home => self.move_cursor_to_nav_pos(0, extend),
+                    _ => self.move_cursor_to_nav_pos(usize::MAX, extend),
+                };
                 if extend {
                     DiffKeyAction::SelectionChanged(self.selection)
                 } else {
