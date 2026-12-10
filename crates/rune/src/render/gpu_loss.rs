@@ -765,3 +765,7 @@ fn should_log_uncaptured() -> bool {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "gpu_loss_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "gpu_loss_tap_tests.rs"]
+mod gpu_loss_tap_tests;
