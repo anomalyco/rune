@@ -7,6 +7,26 @@ use ash::vk;
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use wgpu::hal::api::Vulkan;
 
+/// Destroys staged binary `VkSemaphore`s when dropped after the waiting direct-sample submission
+/// completes on the GPU.
+pub(crate) struct WaitSemGuard {
+    device: wgpu::Device,
+    semaphores: Vec<vk::Semaphore>,
+}
+
+impl WaitSemGuard {
+    pub(super) fn new(device: wgpu::Device, semaphores: Vec<vk::Semaphore>) -> Self {
+        Self { device, semaphores }
+    }
+}
+
+impl Drop for WaitSemGuard {
+    fn drop(&mut self) {
+        let sems = std::mem::take(&mut self.semaphores);
+        destroy_semaphores(&self.device, sems);
+    }
+}
+
 /// Imports a dup'd `sync_file` fd into a temporary binary `VkSemaphore`.
 ///
 /// Per the Vulkan `VK_KHR_external_semaphore_fd` spec for `SYNC_FD`, ownership of the descriptor

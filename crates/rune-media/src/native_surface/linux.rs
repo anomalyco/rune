@@ -3,29 +3,37 @@
 //! The producer renders frames into dmabufs on the GPU at [`import_target`]'s render node using
 //! one of the `(fourcc, modifier)` pairs returned by [`import_formats`] (always an **explicit**
 //! DRM modifier; [`DRM_FORMAT_MOD_INVALID`] is forbidden under
-//! `VK_EXT_image_drm_format_modifier`), and finishes writing a frame before it pushes it. Rune
-//! imports each buffer once and copies a pushed frame into an owned texture the first time it
-//! draws it, then draws that copy as often as it needs in every window on the same device. Once
-//! the GPU has finished the copy, a thread of the importer calls the frame's
-//! [`on_read`](Dmabuf::on_read) with `Ok` (no later frame or redraw is needed for that), and the
+//! `VK_EXT_image_drm_format_modifier`), and finishes writing a frame before it pushes it (or
+//! attaches a `sync_file` [`acquire_fence`](Dmabuf::acquire_fence)).
+//!
+//! Rune selects the lowest-cost legal Vulkan import path per `(fourcc, modifier)`:
+//! - **Direct-sampled zero-copy:** single-plane RGB/f16 formats (`ARGB8888`, `ABGR8888`,
+//!   `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`, `ABGR16161616F`, `XBGR16161616F`) whose
+//!   explicit modifier supports linear-filterable `SAMPLED_IMAGE` are wrapped directly as
+//!   `wgpu::TextureUses::RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) with zero per-frame GPU copy
+//!   (opaque `XRGB`/`XBGR` formats force alpha to `1.0` via `VkImageView` component swizzle) and
+//!   cached in a bounded LRU ring keyed by [`DmabufBuffer`] identity. Every sampling submission is
+//!   bracketed by `FOREIGN`/`EXTERNAL` <-> graphics-queue acquire and release barriers.
+//! - **Copy fallback:** biplanar YCbCr (`NV12`, `P010`), `ARGB2101010`/`XRGB2101010` (10-bit R<->B
+//!   swizzle), and `TRANSFER_SRC`-only modifiers copy into a 3-slot pooled texture.
+//!
+//! Once Rune's GPU has finished reading the frame (and, for direct-sampled frames, once the frame
+//! is no longer retained by the surface), [`on_read`](Dmabuf::on_read) runs with `Ok`, and the
 //! producer may write the buffer again. When the frame can't be shown the callback gets the error
 //! instead. A frame replaced before it was drawn is never read and its callback is dropped
 //! without running: the next frame's covers it.
 
 mod acquire;
+mod importer;
 mod post;
 mod vulkan;
 
 use super::*;
-use dmabuf_barrier::{AccessMask, BarrierSpec, ExternalQueueFamily, ImageLayout, PipelineStage, TransferPhase};
+use dmabuf_barrier::{ExternalQueueFamily, ReadTarget, TransferPhase};
 use dmabuf_format::{BarrierAspects, DmabufFormatSpec, PlaneMeta};
-use pipeline::completion::{OnRead, ReadWorker};
-use post::PostProcess;
+pub(crate) use importer::Importer;
+use pipeline::completion::OnRead;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::Weak;
-use std::time::Duration;
-use vulkan::DeviceModifiers;
-use wgpu::hal::api::Vulkan;
 
 pub use dmabuf_format::{
     DRM_FORMAT_ABGR16161616F, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR8888,
@@ -38,43 +46,6 @@ const _: () = {
     assert!(dmabuf_barrier::VK_QUEUE_FAMILY_EXTERNAL == ash::vk::QUEUE_FAMILY_EXTERNAL);
     assert!(dmabuf_barrier::VK_QUEUE_FAMILY_FOREIGN_EXT == ash::vk::QUEUE_FAMILY_FOREIGN_EXT);
 };
-
-fn vk_layout(layout: ImageLayout) -> ash::vk::ImageLayout {
-    match layout {
-        ImageLayout::General => ash::vk::ImageLayout::GENERAL,
-        ImageLayout::TransferSrcOptimal => ash::vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-    }
-}
-
-fn vk_stage(stage: PipelineStage) -> ash::vk::PipelineStageFlags {
-    match stage {
-        PipelineStage::TopOfPipe => ash::vk::PipelineStageFlags::TOP_OF_PIPE,
-        PipelineStage::Transfer => ash::vk::PipelineStageFlags::TRANSFER,
-        PipelineStage::BottomOfPipe => ash::vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-        PipelineStage::AllCommands => ash::vk::PipelineStageFlags::ALL_COMMANDS,
-    }
-}
-
-fn vk_access(access: AccessMask) -> ash::vk::AccessFlags {
-    match access {
-        AccessMask::None => ash::vk::AccessFlags::empty(),
-        AccessMask::TransferRead => ash::vk::AccessFlags::TRANSFER_READ,
-        AccessMask::MemoryWrite => ash::vk::AccessFlags::MEMORY_WRITE,
-        AccessMask::MemoryReadWrite => {
-            ash::vk::AccessFlags::MEMORY_READ | ash::vk::AccessFlags::MEMORY_WRITE
-        }
-    }
-}
-
-/// How many imported buffers an importer keeps, and how many of their bytes: a producer cycles a
-/// few buffers per stream.
-const OPENED: usize = 16;
-const OPENED_BYTES: u64 = 512 << 20;
-/// Owned copy targets kept per active surface: enough to avoid stalling against in-flight
-/// swapchain frames while capping VRAM well below `KEPT_BINDS`.
-const COPY_SLOTS: usize = 3;
-/// How long the importer waits for its copy to finish before it gives the frame up.
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Where one memory plane of a dmabuf lies in its file, in bytes.
 #[derive(Debug)]
@@ -183,9 +154,34 @@ enum Release {
 
 type CopyEntry = (wgpu::Device, [wgpu::Texture; 2], Option<Arc<()>>);
 
+/// Live direct-sampled Vulkan dmabuf binding attached to a [`DmabufState`].
+///
+/// Dropped before `on_read` fires so the cached `DmabufSlotRing` lease releases first and any
+/// unsubmitted binary `wait_sem` is destroyed cleanly.
+struct DirectSampleState {
+    device: wgpu::Device,
+    textures: [wgpu::Texture; 2],
+    raw_image: ash::vk::Image,
+    aspects: BarrierAspects,
+    external_queue_family: ExternalQueueFamily,
+    queue_family_index: u32,
+    lease: Option<Arc<()>>,
+    wait_sem: Option<ash::vk::Semaphore>,
+    sampled: bool,
+}
+
+impl Drop for DirectSampleState {
+    fn drop(&mut self) {
+        if let Some(sem) = self.wait_sem.take() {
+            acquire::destroy_semaphores(&self.device, vec![sem]);
+        }
+    }
+}
+
 struct DmabufState {
-    release: Mutex<Release>,
     copies: Mutex<Vec<CopyEntry>>,
+    direct: Mutex<Option<DirectSampleState>>,
+    release: Mutex<Release>,
 }
 
 impl DmabufState {
@@ -198,6 +194,28 @@ impl DmabufState {
 
     fn told(&self) -> bool {
         matches!(*crate::lock::lock(&self.release), Release::Told)
+    }
+}
+
+impl Drop for DmabufState {
+    fn drop(&mut self) {
+        // Strict release ordering:
+        // 1. Drop `direct` first (releasing direct-sampled textures, cache slot lease, and any
+        //    unsubmitted wait semaphore) so the producer's immediate reuse hits an idle slot.
+        // 2. Drop `copies` next (releasing any pooled copy slots).
+        // 3. Strictly after leases are released, notify `on_read(Ok(()))` once iff a direct-sample
+        //    submission actually read this frame. Never-drawn frames drop `Release::Waiting`
+        //    without running `on_read` (while letting `GpuFrame::on_release` fire on drop).
+        let direct = self.direct.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        let was_sampled = direct.as_ref().is_some_and(|ds| ds.sampled);
+        drop(direct);
+        let copies = std::mem::take(self.copies.get_mut().unwrap_or_else(|e| e.into_inner()));
+        drop(copies);
+        if was_sampled
+            && let Some(f) = self.tell()
+        {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(Ok(())))).ok();
+        }
     }
 }
 
@@ -227,8 +245,9 @@ impl Dmabuf {
         Self {
             buffer,
             state: Arc::new(DmabufState {
-                release: Mutex::new(Release::Unasked),
                 copies: Mutex::new(Vec::new()),
+                direct: Mutex::new(None),
+                release: Mutex::new(Release::Unasked),
             }),
             acquire: None,
             color,
@@ -237,7 +256,7 @@ impl Dmabuf {
         }
     }
 
-    /// Waits on a Linux `sync_file` fd before copying this dmabuf (GPU wait when
+    /// Waits on a Linux `sync_file` fd before sampling or copying this dmabuf (GPU wait when
     /// `VK_KHR_external_semaphore_fd` is enabled; off-UI-thread `poll` fallback otherwise).
     pub fn acquire_fence(mut self, fd: OwnedFd) -> Self {
         self.acquire = Some(super::fence::SyncFileFence::new(fd));
@@ -274,23 +293,35 @@ impl Dmabuf {
         self.hdr_peak_nits = Some(hdr::sanitize_peak_nits(peak_nits));
         self
     }
+
     /// Configured sanitized HDR content peak luminance in `cd/m²` (nits), if set.
-    pub fn hdr_peak_nits(&self) -> Option<f32> { self.hdr_peak_nits }
+    pub fn hdr_peak_nits(&self) -> Option<f32> {
+        self.hdr_peak_nits
+    }
 
     /// Runs `f` once Rune's GPU has finished reading the frame (`Ok`), or with why it couldn't
-    /// (`Err`). It runs on a thread of Rune's.
+    /// (`Err`).
     pub fn on_read(self, f: impl FnOnce(Result<(), String>) + Send + 'static) -> Self {
         let wrapped: OnRead = Box::new(move |result| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(result))).ok();
         });
-        let old = std::mem::replace(&mut *crate::lock::lock(&self.state.release), Release::Waiting(wrapped));
+        let old = std::mem::replace(
+            &mut *crate::lock::lock(&self.state.release),
+            Release::Waiting(wrapped),
+        );
         drop(old);
         self
     }
 
-    pub(crate) fn size(&self) -> [u32; 2] { self.buffer.size }
-    pub(crate) fn format(&self) -> Format { self.buffer.spec.surface_format(self.full_range) }
-    pub(crate) fn color(&self) -> ColorInfo { self.color }
+    pub(crate) fn size(&self) -> [u32; 2] {
+        self.buffer.size
+    }
+    pub(crate) fn format(&self) -> Format {
+        self.buffer.spec.surface_format(self.full_range)
+    }
+    pub(crate) fn color(&self) -> ColorInfo {
+        self.color
+    }
 
     fn tell(&self) -> Option<OnRead> {
         self.state.tell()
@@ -350,7 +381,8 @@ pub(crate) fn note_device(device: &wgpu::Device) {
 }
 
 /// `frame`'s picture on `device`, through the importer in `slot`. Tells the producer about every
-/// failure. When `batch` is true, copies accumulate in one encoder until `Importer::flush_batch`.
+/// failure (unless another device already owns a live direct-sampled import). When `batch` is
+/// true, copy-fallback frames accumulate in one encoder until `Importer::flush_batch`.
 pub(crate) fn import(
     slot: &mut Option<Importer>,
     device: &wgpu::Device,
@@ -370,6 +402,7 @@ pub(crate) fn import(
         .and_then(|importer| importer.import(queue, surface, frame, batch))
     };
     if let Err(e) = &result
+        && crate::lock::lock(&frame.state.direct).is_none()
         && let Some(f) = frame.tell()
     {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(Err(e.clone())))).ok();
@@ -377,422 +410,86 @@ pub(crate) fn import(
     result
 }
 
-struct CopySlot {
-    textures: [wgpu::Texture; 2],
-    in_use: Weak<()>,
+/// Acquire/release barrier command buffers bracketing a `SurfaceRenderer::submit` or
+/// `SurfaceImporter::submit` that samples one or more direct-imported Linux dmabufs.
+pub(crate) struct DirectBarriers {
+    acquire: Option<wgpu::CommandBuffer>,
+    release: Option<wgpu::CommandBuffer>,
 }
 
-struct CopyPool {
-    surface: usize,
-    size: [u32; 2],
-    formats: [wgpu::TextureFormat; 2],
-    needs_render_target: bool,
-    slots: Vec<CopySlot>,
+/// Stages any pending `sync_file` wait semaphores on `queue` and records matching
+/// `FOREIGN/EXTERNAL <-> graphics_qfi` acquire and release barriers for all direct-sampled
+/// Linux dmabuf frames in `dmabufs`.
+pub(crate) fn prepare_direct_submit<'a>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    dmabufs: impl IntoIterator<Item = &'a Dmabuf>,
+) -> (Option<DirectBarriers>, Option<acquire::WaitSemGuard>) {
+    let mut raw_images: Vec<(ash::vk::Image, BarrierAspects)> = Vec::new();
+    let mut wait_sems: Vec<ash::vk::Semaphore> = Vec::new();
+    let mut barrier_params: Option<(ExternalQueueFamily, u32)> = None;
+
+    for dmabuf in dmabufs {
+        let mut guard = crate::lock::lock(&dmabuf.state.direct);
+        let Some(ds) = guard.as_mut() else {
+            continue;
+        };
+        if ds.device != *device {
+            continue;
+        }
+        ds.sampled = true;
+        barrier_params.get_or_insert((ds.external_queue_family, ds.queue_family_index));
+        raw_images.push((ds.raw_image, ds.aspects));
+        if let Some(sem) = ds.wait_sem.take() {
+            wait_sems.push(sem);
+        }
+    }
+    let Some((external, qfi)) = barrier_params else {
+        return (None, None);
+    };
+    let mut unique_images = Vec::with_capacity(raw_images.len());
+    dmabuf_barrier::dedup_handles_into(&raw_images, &mut unique_images);
+    let acquire = vulkan::encode_barrier_cb(
+        device,
+        TransferPhase::Acquire,
+        ReadTarget::DirectSample,
+        external,
+        qfi,
+        &unique_images,
+    );
+    let release = vulkan::encode_barrier_cb(
+        device,
+        TransferPhase::Release,
+        ReadTarget::DirectSample,
+        external,
+        qfi,
+        &unique_images,
+    );
+    acquire::stage_wait_semaphores(queue, &wait_sems);
+    let sem_guard =
+        (!wait_sems.is_empty()).then(|| acquire::WaitSemGuard::new(device.clone(), wait_sems));
+    (Some(DirectBarriers { acquire, release }), sem_guard)
 }
 
-struct PendingCopy {
-    surface: usize,
-    state: Arc<DmabufState>,
-    textures: [wgpu::Texture; 2],
-    lease: Option<Arc<()>>,
-}
-
-pub(crate) struct Importer {
-    reads: ReadWorker<(wgpu::SubmissionIndex, OnRead)>,
-    device: wgpu::Device,
-    queue_family_index: u32,
-    external_queue_family: ExternalQueueFamily,
-    has_external_semaphore_fd: bool,
-    modifiers: DeviceModifiers,
-    opened: Vec<(Weak<DmabufBuffer>, wgpu::Texture, BarrierAspects)>,
-    copies: Vec<CopyPool>,
-    post: PostProcess,
-    pending_copy: Option<wgpu::CommandEncoder>,
-    pending_sources: Vec<(wgpu::Texture, BarrierAspects)>,
-    pending_batch: Vec<PendingCopy>,
-    pending_wait_sems: Vec<ash::vk::Semaphore>,
-    raw_images: Vec<(ash::vk::Image, BarrierAspects)>,
-    unique_images: Vec<(ash::vk::Image, BarrierAspects)>,
-    image_barriers: Vec<ash::vk::ImageMemoryBarrier<'static>>,
-}
-
-impl Drop for Importer {
-    fn drop(&mut self) {
-        self.pending_copy = None;
-        self.pending_sources.clear();
-        self.pending_batch.clear();
-        acquire::destroy_semaphores(&self.device, std::mem::take(&mut self.pending_wait_sems));
-        self.stop();
-    }
-}
-
-impl Importer {
-    #[allow(unsafe_code)]
-    fn new(device: &wgpu::Device) -> Result<Self, String> {
-        if !device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF) {
-            return Err("this GPU device doesn't import dmabufs".into());
-        }
-        let (queue_family_index, external_queue_family, has_external_semaphore_fd) = {
-            // SAFETY: only queries immutable Vulkan queue-family and enabled-extension metadata.
-            let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("dmabufs need wgpu's Vulkan backend")?;
-            let exts = hal.enabled_device_extensions();
-            let has_foreign = exts.contains(&ash::ext::queue_family_foreign::NAME);
-            let has_sem_fd = exts.contains(&ash::khr::external_semaphore_fd::NAME);
-            (hal.queue_family_index(), ExternalQueueFamily::from_extension_support(has_foreign), has_sem_fd)
-        };
-        let modifiers = vulkan::query_device_modifiers(device);
-        let reads = ReadWorker::spawn_device("rune-dmabuf-read", device.clone(), READ_TIMEOUT)
-            .map_err(|e| format!("start the dmabuf read thread: {e}"))?;
-        Ok(Self {
-            reads,
-            device: device.clone(),
-            queue_family_index,
-            external_queue_family,
-            has_external_semaphore_fd,
-            modifiers,
-            opened: Vec::new(),
-            copies: Vec::new(),
-            post: PostProcess::default(),
-            pending_copy: None,
-            pending_sources: Vec::new(),
-            pending_batch: Vec::new(),
-            pending_wait_sems: Vec::new(),
-            raw_images: Vec::new(),
-            unique_images: Vec::new(),
-            image_barriers: Vec::new(),
-        })
-    }
-
-    pub(crate) fn stop(&mut self) {
-        self.reads.stop();
-    }
-
-    #[allow(unsafe_code)]
-    fn encode_barrier(&mut self, phase: TransferPhase) -> Option<wgpu::CommandBuffer> {
-        use ash::vk;
-        if self.unique_images.is_empty() {
-            return None;
-        }
-        let spec = BarrierSpec::plan(phase, self.external_queue_family, self.queue_family_index);
-        let make = |image: vk::Image, aspect_mask: vk::ImageAspectFlags| {
-            vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk_access(spec.src_access))
-                .dst_access_mask(vk_access(spec.dst_access))
-                .old_layout(vk_layout(spec.old_layout))
-                .new_layout(vk_layout(spec.new_layout))
-                .src_queue_family_index(spec.src_queue_family)
-                .dst_queue_family_index(spec.dst_queue_family)
-                .image(image)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-        };
-        self.image_barriers.clear();
-        for &(image, aspects) in &self.unique_images {
-            match aspects {
-                BarrierAspects::Color => {
-                    self.image_barriers.push(make(image, vk::ImageAspectFlags::COLOR));
-                }
-                BarrierAspects::Biplanar => {
-                    self.image_barriers.push(make(image, vk::ImageAspectFlags::PLANE_0));
-                    self.image_barriers.push(make(image, vk::ImageAspectFlags::PLANE_1));
-                }
+/// Submits `encoder` on `queue`, bracketing it with `barriers` when direct-sampled Linux dmabufs
+/// were sampled by `encoder`.
+pub(crate) fn submit_with_barriers(
+    queue: &wgpu::Queue,
+    encoder: wgpu::CommandEncoder,
+    barriers: Option<DirectBarriers>,
+) -> wgpu::SubmissionIndex {
+    match barriers {
+        Some(DirectBarriers { acquire, release }) => {
+            let mut cbs = Vec::with_capacity(3);
+            if let Some(acq) = acquire {
+                cbs.push(acq);
             }
-        }
-        let memory_barrier = spec.memory_barrier.map(|m| {
-            vk::MemoryBarrier::default()
-                .src_access_mask(vk_access(m.src_access))
-                .dst_access_mask(vk_access(m.dst_access))
-        });
-        let memory_barriers: &[vk::MemoryBarrier<'_>] =
-            memory_barrier.as_ref().map_or(&[], std::slice::from_ref);
-        let label = match phase {
-            TransferPhase::Acquire => "dmabuf acquire barrier",
-            TransferPhase::Release => "dmabuf release barrier",
-        };
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-        // SAFETY: borrows the raw Vulkan device only to record `vkCmdPipelineBarrier`.
-        let hal_device = unsafe { self.device.as_hal::<Vulkan>() }?;
-        let image_barriers = &self.image_barriers;
-        let mut recorded = false;
-        // SAFETY: `encoder` is fresh and used exclusively via `as_hal_mut`; we neither end nor
-        // destroy its `VkCommandBuffer`. Every image in `image_barriers` is a live `VkImage` on
-        // `hal_device` with `TRANSFER_SRC` usage, single mip/layer, and spec-valid aspect mask(s).
-        unsafe {
-            encoder.as_hal_mut::<Vulkan, _, _>(|hal_enc| {
-                if let Some(hal_enc) = hal_enc {
-                    hal_device.raw_device().cmd_pipeline_barrier(
-                        hal_enc.raw_handle(),
-                        vk_stage(spec.src_stage),
-                        vk_stage(spec.dst_stage),
-                        vk::DependencyFlags::empty(),
-                        memory_barriers,
-                        &[],
-                        image_barriers,
-                    );
-                    recorded = true;
-                }
-            });
-        }
-        drop(hal_device);
-        recorded.then(|| encoder.finish())
-    }
-
-    #[allow(unsafe_code)]
-    pub(crate) fn flush_batch(&mut self, queue: &wgpu::Queue) {
-        let wait_sems = std::mem::take(&mut self.pending_wait_sems);
-        let Some(encoder) = self.pending_copy.take() else {
-            acquire::destroy_semaphores(&self.device, wait_sems);
-            self.pending_sources.clear();
-            self.pending_batch.clear();
-            return;
-        };
-        self.raw_images.clear();
-        self.raw_images.extend(self.pending_sources.iter().filter_map(|(tex, aspects)| {
-            // SAFETY: reads only the raw `VkImage` handle without mutating or destroying it.
-            let hal = unsafe { tex.as_hal::<Vulkan>() }?;
-            // SAFETY: `hal` is a live Vulkan texture owned by `self.device`.
-            Some((unsafe { hal.raw_handle() }, *aspects))
-        }));
-        dmabuf_barrier::dedup_handles_into(&self.raw_images, &mut self.unique_images);
-        let acquire_cb = self.encode_barrier(TransferPhase::Acquire);
-        let copy = encoder.finish();
-        let release_cb = self.encode_barrier(TransferPhase::Release);
-        acquire::stage_wait_semaphores(queue, &wait_sems);
-        let submission = queue.submit([acquire_cb, Some(copy), release_cb].into_iter().flatten());
-        self.pending_sources.clear();
-        let mut callbacks = Vec::new();
-        for item in self.pending_batch.drain(..) {
-            crate::lock::lock(&item.state.copies).push((self.device.clone(), item.textures, item.lease));
-            if let Some(f) = item.state.tell() { callbacks.push(f); }
-        }
-        acquire::finish_wait_semaphores(&self.reads, &self.device, READ_TIMEOUT, submission, wait_sems, callbacks);
-    }
-
-    fn import(&mut self, queue: &wgpu::Queue, surface: usize, frame: &Dmabuf, batch: bool) -> Result<fence::ImportStep<([wgpu::Texture; 2], bool)>, String> {
-        if let Some((_, copy, lease)) = crate::lock::lock(&frame.state.copies).iter().find(|(d, _, _)| *d == self.device) {
-            let reusable = lease.is_some() && self.copies.iter().any(|p| p.surface == surface && p.slots.iter().any(|s| s.textures == *copy));
-            return Ok(fence::ImportStep::Ready((copy.clone(), reusable)));
-        }
-        if let Some(pending) = self.pending_batch.iter().find(|p| Arc::ptr_eq(&p.state, &frame.state)) {
-            let reusable = pending.lease.is_some() && pending.surface == surface;
-            return Ok(fence::ImportStep::Ready((pending.textures.clone(), reusable)));
-        }
-        if frame.told() {
-            return Err("the producer may be writing this dmabuf again; another GPU device read it first".into());
-        }
-        let mut wait_sem = None;
-        if let Some(acq) = &frame.acquire {
-            let ready = acq.poll_ready()?;
-            match fence::resolve_wait_strategy(true, ready, acq.wait_mode(), self.has_external_semaphore_fd) {
-                fence::WaitStrategy::ReadyNow => {}
-                fence::WaitStrategy::DeferOffThread => return Ok(fence::ImportStep::Deferred(acquire::make_wait_step(acq.dup_fd()?))),
-                fence::WaitStrategy::GpuWait => wait_sem = Some(acquire::import_sync_file_semaphore(&self.device, acq.dup_fd()?)?),
+            cbs.push(encoder.finish());
+            if let Some(rel) = release {
+                cbs.push(rel);
             }
+            queue.submit(cbs)
         }
-        let (textures, lease) = match self.encode_copy(surface, &frame.buffer) {
-            Ok(ok) => ok,
-            Err(e) => {
-                if let Some(sem) = wait_sem { acquire::destroy_semaphores(&self.device, vec![sem]); }
-                return Err(e);
-            }
-        };
-        if let Some(sem) = wait_sem { self.pending_wait_sems.push(sem); }
-        let reusable = lease.is_some();
-        self.pending_batch.push(PendingCopy { surface, state: frame.state.clone(), textures: textures.clone(), lease });
-        if !batch { self.flush_batch(queue); }
-        Ok(fence::ImportStep::Ready((textures, reusable)))
-    }
-
-    pub(crate) fn forget_gone(&mut self, mut is_live_dmabuf: impl FnMut(usize) -> bool) -> bool {
-        let before = self.opened.len() + self.copies.len();
-        self.opened.retain(|(live, _, _)| live.strong_count() > 0);
-        self.copies.retain(|p| is_live_dmabuf(p.surface));
-        self.opened.len() + self.copies.len() < before
-    }
-
-    fn acquire_copy(
-        &mut self,
-        surface: usize,
-        size: [u32; 2],
-        spec: &DmabufFormatSpec,
-    ) -> ([wgpu::Texture; 2], Option<Arc<()>>) {
-        let formats = spec.copy_formats;
-        let needs_render_target = spec.needs_render_target();
-        let i = match self.copies.iter().position(|p| p.surface == surface) {
-            Some(i) => i,
-            None => {
-                self.copies.push(CopyPool {
-                    surface,
-                    size,
-                    formats,
-                    needs_render_target,
-                    slots: Vec::new(),
-                });
-                self.copies.len() - 1
-            }
-        };
-        let pool = &mut self.copies[i];
-        if pool.size != size
-            || pool.formats != formats
-            || (needs_render_target && !pool.needs_render_target)
-        {
-            pool.size = size;
-            pool.formats = formats;
-            pool.needs_render_target = needs_render_target;
-            pool.slots.clear();
-        }
-        if let Some(idx) = pool.slots.iter().position(|s| s.in_use.strong_count() == 0) {
-            let mut slot = pool.slots.remove(idx);
-            let lease = Arc::new(());
-            slot.in_use = Arc::downgrade(&lease);
-            let textures = slot.textures.clone();
-            pool.slots.push(slot);
-            return (textures, Some(lease));
-        }
-        let extra = if needs_render_target {
-            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT
-        } else {
-            wgpu::TextureUsages::COPY_DST
-        };
-        let mut d0 = pipeline::descriptor(size[0], size[1], formats[0]);
-        d0.usage |= extra;
-        let t0 = self.device.create_texture(&d0);
-        let textures = if spec.logical_planes == 2 {
-            let [cw, ch] = spec.plane_copy_extent(size, 1);
-            let mut d1 = pipeline::descriptor(cw, ch, formats[1]);
-            d1.usage |= wgpu::TextureUsages::COPY_DST;
-            [t0, self.device.create_texture(&d1)]
-        } else {
-            [t0.clone(), t0]
-        };
-        if pool.slots.len() < COPY_SLOTS {
-            let lease = Arc::new(());
-            pool.slots.push(CopySlot { textures: textures.clone(), in_use: Arc::downgrade(&lease) });
-            (textures, Some(lease))
-        } else {
-            (textures, None)
-        }
-    }
-
-    fn encode_copy(
-        &mut self,
-        surface: usize,
-        buffer: &Arc<DmabufBuffer>,
-    ) -> Result<([wgpu::Texture; 2], Option<Arc<()>>), String> {
-        let spec = buffer.spec;
-        let (source, aspects) = self.source(buffer)?;
-        let (targets, lease) = self.acquire_copy(surface, buffer.size, spec);
-        let mut encoder = self.pending_copy.take().unwrap_or_else(|| {
-            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dmabuf copy") })
-        });
-        let full = wgpu::Extent3d { width: buffer.size[0], height: buffer.size[1], depth_or_array_layers: 1 };
-        if spec.logical_planes == 2 {
-            let [cw, ch] = spec.plane_copy_extent(buffer.size, 1);
-            let chroma = wgpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 };
-            encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &source,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::Plane0,
-                },
-                targets[0].as_image_copy(),
-                full,
-            );
-            encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &source,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::Plane1,
-                },
-                targets[1].as_image_copy(),
-                chroma,
-            );
-        } else if spec.swap_rb {
-            self.post.copy_swap_rb_10bit(
-                &self.device,
-                &mut encoder,
-                &source,
-                &targets[0],
-                buffer.size,
-                spec.opaque_alpha,
-            );
-        } else {
-            encoder.copy_texture_to_texture(source.as_image_copy(), targets[0].as_image_copy(), full);
-            if spec.opaque_alpha {
-                self.post.fill_alpha_one(&self.device, &mut encoder, &targets[0], spec.copy_formats[0]);
-            }
-        }
-        self.pending_copy = Some(encoder);
-        self.pending_sources.push((source, aspects));
-        Ok((targets, lease))
-    }
-
-    #[allow(unsafe_code)]
-    fn source(&mut self, buffer: &Arc<DmabufBuffer>) -> Result<(wgpu::Texture, BarrierAspects), String> {
-        self.opened.retain(|(live, _, _)| live.strong_count() > 0);
-        if let Some((_, texture, aspects)) =
-            self.opened.iter().find(|(live, _, _)| std::ptr::eq(live.as_ptr(), Arc::as_ptr(buffer)))
-        {
-            return Ok((texture.clone(), *aspects));
-        }
-        let spec = buffer.spec;
-        let binding = dmabuf_format::plan_import_binding(
-            spec,
-            buffer.modifier,
-            buffer.planes.len(),
-            buffer.same_backing,
-            self.modifiers.for_tag(spec.vk_format),
-            self.device.features(),
-        )?;
-        let aspects = dmabuf_format::barrier_aspects(spec, binding);
-        let [width, height] = buffer.size;
-        let mut desc = pipeline::descriptor(width, height, spec.hal_format);
-        desc.usage = wgpu::TextureUsages::COPY_SRC;
-        let hal_desc = wgpu::hal::TextureDescriptor {
-            label: Some("dmabuf"),
-            size: desc.size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: desc.dimension,
-            format: desc.format,
-            usage: wgpu::TextureUses::COPY_SRC,
-            memory_flags: wgpu::hal::MemoryFlags::empty(),
-            view_formats: Vec::new(),
-        };
-        // SAFETY: only the raw device is borrowed, for creating and wrapping the external VkImage.
-        let hal = unsafe { self.device.as_hal::<Vulkan>() }.ok_or("dmabufs need wgpu's Vulkan backend")?;
-        let raw = vulkan::import_vk_image(&hal, buffer, binding, &hal_desc)?;
-        drop(hal);
-        // Register as `COPY_SRC` (`VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL`) so wgpu's tracker emits
-        // no `UNDEFINED -> TRANSFER_SRC_OPTIMAL` barrier of its own: `flush_batch` brackets every
-        // copy batch with explicit `GENERAL <-> TRANSFER_SRC_OPTIMAL` foreign/external
-        // queue-family acquire and release barriers that invalidate non-coherent GPU caches.
-        // SAFETY: `raw` was created on `self.device` matching `hal_desc`/`desc`, its required wgpu
-        // format features passed `plan_import_binding`, and `flush_batch` acquires it before copy.
-        let texture = unsafe {
-            self.device.create_texture_from_hal::<Vulkan>(raw, &desc, wgpu::TextureUses::COPY_SRC)
-        };
-        self.opened.push((Arc::downgrade(buffer), texture.clone(), aspects));
-        let bytes = |opened: &[(Weak<DmabufBuffer>, wgpu::Texture, BarrierAspects)]| {
-            opened.iter().filter_map(|(b, _, _)| b.upgrade()).map(|b| b.bytes()).sum::<u64>()
-        };
-        while self.opened.len() > OPENED || (self.opened.len() > 1 && bytes(&self.opened) > OPENED_BYTES) {
-            self.opened.remove(0);
-        }
-        Ok((texture, aspects))
-    }
-
-    pub(super) fn idle_pool_residency(&self) -> (u64, u32) {
-        self.copies.iter().flat_map(|p| &p.slots).filter(|s| s.in_use.strong_count() == 0)
-            .fold((0u64, 0u32), |(b, n), s| { let (sb, sn) = pipeline::copy_slot_bytes(&s.textures); (b.saturating_add(sb), n.saturating_add(sn)) })
+        None => queue.submit([encoder.finish()]),
     }
 }

@@ -448,23 +448,17 @@ impl SurfaceImporter {
             .collect();
         #[cfg(target_os = "macos")]
         stage_wgpu_waits(queue, in_flight.iter());
-        #[cfg(target_os = "android")]
-        let (android_barriers, android_sems) = android::prepare_direct_submit(
-            &self.device,
-            queue,
-            in_flight.iter().filter_map(|imp| match &imp.frame.source {
-                Source::HardwareBuffer(b) => Some(b),
-                _ => None,
-            }),
-        );
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let (direct_barriers, direct_sems) =
+            super::imported::prepare_direct_submit(&self.device, queue, in_flight.iter());
         encoder.on_submitted_work_done(move || {
-            #[cfg(target_os = "android")]
-            drop(android_sems);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            drop(direct_sems);
             drop(in_flight);
         });
-        #[cfg(target_os = "android")]
-        let index = android::submit_with_barriers(queue, encoder, android_barriers);
-        #[cfg(not(target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let index = super::imported::submit_with_direct_barriers(queue, encoder, direct_barriers);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let index = queue.submit([encoder.finish()]);
         #[cfg(target_os = "windows")]
         for (planes, value) in decoded {

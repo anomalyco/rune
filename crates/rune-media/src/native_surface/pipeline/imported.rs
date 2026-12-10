@@ -271,3 +271,71 @@ pub(super) fn stage_wgpu_waits<'a>(
         }
     }
 }
+
+/// Platform-specific Vulkan direct-sample barrier command buffers bracketing a render or
+/// standalone compositor submission (Linux dmabuf and Android `AHardwareBuffer`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) struct DirectSubmitBarriers {
+    #[cfg(target_os = "linux")]
+    inner: Option<linux::DirectBarriers>,
+    #[cfg(target_os = "android")]
+    inner: Option<android::DirectBarriers>,
+}
+
+/// Keeps staged binary `sync_file` wait semaphores alive until the GPU submission completes.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) struct DirectSubmitSems(#[allow(dead_code)] Option<Box<dyn Send + 'static>>);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn prepare_direct_submit<'a>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    frames: impl IntoIterator<Item = &'a Arc<Imported>>,
+) -> (DirectSubmitBarriers, DirectSubmitSems) {
+    #[cfg(target_os = "linux")]
+    {
+        let (inner, sems) = linux::prepare_direct_submit(
+            device,
+            queue,
+            frames.into_iter().filter_map(|imp| match &imp.frame.source {
+                Source::Dmabuf(d) => Some(d),
+                _ => None,
+            }),
+        );
+        (
+            DirectSubmitBarriers { inner },
+            DirectSubmitSems(sems.map(|g| Box::new(g) as Box<dyn Send + 'static>)),
+        )
+    }
+    #[cfg(target_os = "android")]
+    {
+        let (inner, sems) = android::prepare_direct_submit(
+            device,
+            queue,
+            frames.into_iter().filter_map(|imp| match &imp.frame.source {
+                Source::HardwareBuffer(b) => Some(b),
+                _ => None,
+            }),
+        );
+        (
+            DirectSubmitBarriers { inner },
+            DirectSubmitSems(sems.map(|g| Box::new(g) as Box<dyn Send + 'static>)),
+        )
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn submit_with_direct_barriers(
+    queue: &wgpu::Queue,
+    encoder: wgpu::CommandEncoder,
+    barriers: DirectSubmitBarriers,
+) -> wgpu::SubmissionIndex {
+    #[cfg(target_os = "linux")]
+    {
+        linux::submit_with_barriers(queue, encoder, barriers.inner)
+    }
+    #[cfg(target_os = "android")]
+    {
+        android::submit_with_barriers(queue, encoder, barriers.inner)
+    }
+}
