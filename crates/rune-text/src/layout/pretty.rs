@@ -6,7 +6,6 @@
 //! one, so a text's height never moves. Pages that set it, as OpenCode's Desktop does on every
 //! element, move a lone last word down with the one before it.
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::OnceLock;
 #[cfg(test)]
@@ -16,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use icu_segmenter::options::LineBreakOptions;
 use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
 use parley::{BreakReason, Layout, Line, PositionedLayoutItem};
+use rustc_hash::FxHashMap;
 
 use crate::Ink;
 
@@ -108,10 +108,10 @@ struct Candidate {
 pub(super) fn caps(layout: &Layout<Ink>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Vec<((usize, usize), f32)> {
     let lines: Vec<Line<'_, Ink>> = layout.lines().collect();
     // Inline boxes (a pill's chip, a link's icon) take room in a line: each one's byte, by id.
-    let boxes: HashMap<u64, usize> = if layout.inline_boxes().next().is_none() {
-        HashMap::new()
+    let boxes: FxHashMap<u64, usize> = if layout.inline_boxes().next().is_none() {
+        FxHashMap::default()
     } else {
-        let mut map = HashMap::new();
+        let mut map = FxHashMap::default();
         for b in layout.inline_boxes() {
             map.entry(b.id).or_insert(b.index);
         }
@@ -140,7 +140,7 @@ fn trimmed(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 /// The line breaks one paragraph's lines take instead, as (line in the paragraph, room).
-fn paragraph(lines: &[Line<'_, Ink>], boxes: &HashMap<u64, usize>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Option<Vec<(usize, f32)>> {
+fn paragraph(lines: &[Line<'_, Ink>], boxes: &FxHashMap<u64, usize>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Option<Vec<(usize, f32)>> {
     let n = lines.len();
     // A line that holds no text (only an inline box) reports an empty range at `usize::MAX`:
     // nothing here can slice such a line, so keep the greedy breaks.
