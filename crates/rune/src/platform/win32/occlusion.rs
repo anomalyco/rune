@@ -61,31 +61,50 @@ enum Desktop {
     Other,
 }
 
+struct DesktopName {
+    buf: [u16; 256],
+    len: usize,
+}
+
+impl DesktopName {
+    fn as_slice(&self) -> &[u16] {
+        &self.buf[..self.len]
+    }
+}
+
 fn desktop() -> Desktop {
     // SAFETY: desktop handles this function opens it closes; the thread's own isn't closed.
     unsafe {
         let ours = desktop_name(GetThreadDesktop(GetCurrentThreadId()));
+        let ours_slice = ours.as_ref().map(DesktopName::as_slice);
         let input = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
         if input.is_null() {
-            return if ours.as_deref() == Some(DEFAULT) { Desktop::Locked } else { Desktop::Other };
+            return if ours_slice == Some(DEFAULT) { Desktop::Locked } else { Desktop::Other };
         }
-        let same = desktop_name(input).is_some_and(|name| ours == Some(name));
+        let same = desktop_name(input).is_some_and(|name| ours_slice == Some(name.as_slice()));
         CloseDesktop(input);
-        if same { Desktop::Shown } else if ours.as_deref() == Some(DEFAULT) { Desktop::Locked } else { Desktop::Other }
+        if same { Desktop::Shown } else if ours_slice == Some(DEFAULT) { Desktop::Locked } else { Desktop::Other }
     }
 }
 
 /// The interactive desktop's name ("Default").
 const DEFAULT: &[u16] = &[0x44, 0x65, 0x66, 0x61, 0x75, 0x6C, 0x74];
 
-fn desktop_name(desktop: HDESK) -> Option<Vec<u16>> {
+/// The Windows taskbar window class ("Shell_TrayWnd").
+const SHELL_TRAY_WND: &[u16] = &[
+    b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'_' as u16,
+    b'T' as u16, b'r' as u16, b'a' as u16, b'y' as u16, b'W' as u16, b'n' as u16, b'd' as u16,
+];
+
+fn desktop_name(desktop: HDESK) -> Option<DesktopName> {
     if desktop.is_null() { return None; }
     let mut name = [0u16; 256];
     let mut needed = 0u32;
     // SAFETY: `name` holds 512 bytes, as passed.
     let ok = unsafe { GetUserObjectInformationW(desktop, UOI_NAME, name.as_mut_ptr().cast(), std::mem::size_of_val(&name) as u32, &mut needed) };
     if ok == 0 { return None; }
-    Some(name.iter().copied().take_while(|&c| c != 0).collect())
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    Some(DesktopName { buf: name, len })
 }
 
 /// One walk down the z-order to `target`.
@@ -197,5 +216,5 @@ fn taskbar(hwnd: HWND) -> bool {
     let mut class = [0u16; 32];
     // SAFETY: `class` holds 32 characters, as passed.
     let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
-    n > 0 && String::from_utf16_lossy(&class[..n as usize]) == "Shell_TrayWnd"
+    n > 0 && &class[..n as usize] == SHELL_TRAY_WND
 }

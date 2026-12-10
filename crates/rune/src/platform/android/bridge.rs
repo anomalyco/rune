@@ -329,7 +329,34 @@ unsafe fn jni_delete_local_ref(env: *mut JNIEnv, obj: jobject) {
 /// Encodes a Rust UTF-8 string into a Java `String` via UTF-16 (`NewString`), avoiding
 /// Modified UTF-8 aborts on supplementary-plane emoji and embedded NULs.
 pub(super) unsafe fn to_jstring(env: *mut JNIEnv, s: &str) -> Option<jstring> {
-    let utf16: Vec<u16> = s.encode_utf16().collect();
+    const STACK_CAP: usize = 256;
+    let mut stack = [0u16; STACK_CAP];
+    let heap: Vec<u16>;
+    // Every UTF-8 byte produces at most 1 UTF-16 code unit, so `s.len() <= STACK_CAP` always fits.
+    let utf16: &[u16] = if s.len() <= STACK_CAP {
+        if s.is_ascii() {
+            for (dst, &b) in stack[..s.len()].iter_mut().zip(s.as_bytes()) {
+                *dst = u16::from(b);
+            }
+            &stack[..s.len()]
+        } else {
+            let mut n = 0usize;
+            for (dst, unit) in stack.iter_mut().zip(s.encode_utf16()) {
+                *dst = unit;
+                n += 1;
+            }
+            &stack[..n]
+        }
+    } else {
+        let mut v = Vec::with_capacity(s.len());
+        if s.is_ascii() {
+            v.extend(s.bytes().map(u16::from));
+        } else {
+            v.extend(s.encode_utf16());
+        }
+        heap = v;
+        &heap
+    };
     let len = jsize::try_from(utf16.len()).ok()?;
     // SAFETY: `env` is valid; `NewString` reads `len` UTF-16 code units without dereferencing when 0.
     unsafe {

@@ -132,30 +132,19 @@ pub(super) fn query_monitor_work_area(
     }
 }
 
-fn wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 #[allow(unsafe_code)]
 fn ensure_popup_class(with_drop_shadow: bool) -> Option<*const u16> {
-    static PLAIN: OnceLock<Option<Vec<u16>>> = OnceLock::new();
-    static SHADOW: OnceLock<Option<Vec<u16>>> = OnceLock::new();
-    let slot = if with_drop_shadow { &SHADOW } else { &PLAIN };
-    let name = if with_drop_shadow {
-        "RunePopupSurfaceShadow"
+    static PLAIN: OnceLock<bool> = OnceLock::new();
+    static SHADOW: OnceLock<bool> = OnceLock::new();
+    let (slot, class_name, style) = if with_drop_shadow {
+        (&SHADOW, windows_sys::core::w!("RunePopupSurfaceShadow"), CS_DBLCLKS | CS_DROPSHADOW)
     } else {
-        "RunePopupSurface"
+        (&PLAIN, windows_sys::core::w!("RunePopupSurface"), CS_DBLCLKS)
     };
-    let style = if with_drop_shadow {
-        CS_DBLCLKS | CS_DROPSHADOW
-    } else {
-        CS_DBLCLKS
-    };
-    slot.get_or_init(|| {
-        let wide = wide_null(name);
+    let registered = *slot.get_or_init(|| {
         // SAFETY: `WNDCLASSEXW` is zero-initialized with `cbSize` set and uses static
         // `popup_wnd_proc`; `GetModuleHandleW(null)` returns this process's `HINSTANCE`.
-        let ok = unsafe {
+        unsafe {
             let hinstance = GetModuleHandleW(std::ptr::null());
             let mut wc: WNDCLASSEXW = std::mem::zeroed();
             wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
@@ -163,13 +152,11 @@ fn ensure_popup_class(with_drop_shadow: bool) -> Option<*const u16> {
             wc.lpfnWndProc = Some(popup_wnd_proc);
             wc.hInstance = hinstance;
             wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
-            wc.lpszClassName = wide.as_ptr();
+            wc.lpszClassName = class_name;
             RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS
-        };
-        ok.then_some(wide)
-    })
-    .as_ref()
-    .map(|v| v.as_ptr())
+        }
+    });
+    registered.then_some(class_name)
 }
 
 /// Creates a hidden, non-activating, owned Win32 `WS_POPUP` window at `rect` and applies its

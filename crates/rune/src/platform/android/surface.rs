@@ -445,7 +445,7 @@ impl AndroidSurface {
     /// `encoder.finish() + queue.submit()` duration in nanoseconds for ADPF reporting.
     pub(crate) fn take_frame_timing_nanos(&mut self) -> (u64, u64) {
         (
-            std::mem::replace(&mut self.last_wait_present_nanos, 0),
+            std::mem::take(&mut self.last_wait_present_nanos),
             self.last_submit_nanos.load(Ordering::Acquire),
         )
     }

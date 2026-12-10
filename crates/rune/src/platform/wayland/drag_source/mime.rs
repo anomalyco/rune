@@ -159,23 +159,46 @@ pub(crate) fn assemble_offers<'a>(
         offers.push(OfferedMime::eager(MIME_PNG.to_owned(), Arc::from(png_bytes)));
     }
 
-    let fallback_text: Option<String> = if plain_text.is_none() && !paths.is_empty() {
-        let joined: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        Some(joined.join("\n"))
-    } else {
-        None
-    };
-    if let Some(text) = plain_text.or(fallback_text.as_deref()) {
-        let shared: Arc<[u8]> = Arc::from(text.as_bytes());
-        if !has(&offers, MIME_TEXT_UTF8) {
-            offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), shared.clone()));
-        }
-        if !has(&offers, MIME_TEXT_PLAIN) {
-            offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
+    let needs_utf8 = !has(&offers, MIME_TEXT_UTF8);
+    let needs_plain = !has(&offers, MIME_TEXT_PLAIN);
+    if needs_utf8 || needs_plain {
+        let fallback_text = if plain_text.is_none() && !paths.is_empty() {
+            Some(join_paths_newline(paths))
+        } else {
+            None
+        };
+        if let Some(text) = plain_text.or(fallback_text.as_deref()) {
+            let shared: Arc<[u8]> = Arc::from(text.as_bytes());
+            match (needs_utf8, needs_plain) {
+                (true, true) => {
+                    offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), Arc::clone(&shared)));
+                    offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
+                }
+                (true, false) => {
+                    offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), shared));
+                }
+                (false, true) => {
+                    offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
+                }
+                (false, false) => {}
+            }
         }
     }
 
     offers
+}
+
+fn join_paths_newline(paths: &[PathBuf]) -> String {
+    let cap = paths.iter().map(|p| p.as_os_str().len()).sum::<usize>()
+        + paths.len().saturating_sub(1);
+    let mut out = String::with_capacity(cap);
+    for (i, path) in paths.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&path.to_string_lossy());
+    }
+    out
 }
 
 /// Assembles offered Wayland MIME entries from a `DragItem`.
@@ -209,13 +232,23 @@ pub(crate) fn offers_from_item(item: &crate::drag_out::DragItem) -> Vec<OfferedM
         offers.insert(insert_at, OfferedMime::lazy(MIME_URI_LIST.to_owned(), lazy));
     }
     if item.plain_text().is_none() && !item.paths().is_empty() {
-        let joined: Vec<String> = item.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        let shared: Arc<[u8]> = Arc::from(joined.join("\n").as_bytes());
-        if !offers.iter().any(|o| o.mime == MIME_TEXT_UTF8) {
-            offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), shared.clone()));
-        }
-        if !offers.iter().any(|o| o.mime == MIME_TEXT_PLAIN) {
-            offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
+        let needs_utf8 = !offers.iter().any(|o| o.mime == MIME_TEXT_UTF8);
+        let needs_plain = !offers.iter().any(|o| o.mime == MIME_TEXT_PLAIN);
+        if needs_utf8 || needs_plain {
+            let shared: Arc<[u8]> = Arc::from(join_paths_newline(item.paths()).into_bytes());
+            match (needs_utf8, needs_plain) {
+                (true, true) => {
+                    offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), Arc::clone(&shared)));
+                    offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
+                }
+                (true, false) => {
+                    offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), shared));
+                }
+                (false, true) => {
+                    offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
+                }
+                (false, false) => {}
+            }
         }
     }
     offers
