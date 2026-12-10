@@ -184,7 +184,7 @@ impl RuntimeCore {
                 let (root_dy, target_y) = (self.root_y_offset(), self.tree.nodes[i].target[1]);
                 let dest = self.motion.flight_inh(
                     &self.tree.nodes, &self.paint, &self.scene, self.commit.commit_gen(), node_id,
-                    node_parent, !is_sub_root && !flight_in_place, presented_y, target_y, root_dy, s, false, &mut pinh, &mut pc,
+                    node_parent, !is_sub_root && !flight_in_place, presented_y, target_y, root_dy, s, mode.target_scale(s), self.viewport, false, &mut pinh, &mut pc,
                 );
                 pcold_buf = Some(pc);
                 dest

@@ -667,7 +667,7 @@ impl RuntimeCore {
 
         if !arrivals.is_empty() || self.motion.has_matched() {
             let old_root_dy = if self.host.page.is_some() { -self.page_offset() } else { old_fit_offset };
-            self.motion.match_elements(&self.tree, &self.paint, &mut self.scene, &mut self.commit, &nodes, &arrivals, tx, instant, self.reduced_motion, old_root_dy);
+            self.motion.match_elements(&self.tree, &self.paint, &mut self.scene, &mut self.commit, &nodes, &arrivals, tx, instant, self.reduced_motion, old_root_dy, self.env.scale);
         }
         arrivals.clear();
         if self.motion.launches().pending() {

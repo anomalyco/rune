@@ -391,7 +391,7 @@ impl RuntimeCore {
                     }
                     clip
                 } else {
-                    flight.map_or_else(|| { let c = self.screen_clip_of_parent(n.parent()); if self.paint.has_active_retained_layers() { self.presented_clip_for(i, c.map(|v| v / s), false).map(|v| v * s) } else { c } }, |f| f.clip.map(|v| v * s))
+                    flight.map_or_else(|| self.motion.flight_clips().drawn_px(n.id, s).unwrap_or_else(|| { let c = self.screen_clip_of_parent(n.parent()); if self.paint.has_active_retained_layers() { self.presented_clip_for(i, c.map(|v| v / s), false).map(|v| v * s) } else { c } }), |f| f.clip.map(|v| v * s))
                 };
                 let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
                 let (x1, y1) = ((rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s));

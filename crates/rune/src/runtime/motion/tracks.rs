@@ -53,6 +53,8 @@ pub(crate) struct MotionState {
     image_wake: Option<(f64, f64)>,
     /// `Tx::launch` flights, waiting for their commit or in the air.
     pub(super) launches: flights::Launches,
+    /// Source-to-destination clip transitions for lifted `El::matched` flights.
+    pub(super) flight_clips: flight_clip::FlightClips,
     pub(in crate::runtime) grows: HashMap<NodeId, GrowTrack>,
     pub(in crate::runtime) stacks: HashMap<NodeId, Stack>,
     /// The header each lifted fold shuts under, by the fold's id, which draws where it's laid out.
@@ -102,6 +104,7 @@ impl MotionState {
             loop_wake: None,
             image_wake: None,
             launches: Default::default(),
+            flight_clips: Default::default(),
             grows: HashMap::default(),
             stacks: HashMap::default(),
             fold_headers: HashMap::default(),
@@ -128,6 +131,7 @@ impl MotionState {
         shrink_vec(&mut self.flights, 16);
         shrink_map(&mut self.loops, 16);
         self.launches.rest();
+        self.flight_clips.rest();
         shrink_map(&mut self.grows, 32);
         for stack in self.stacks.values_mut() {
             shrink_vec(&mut stack.order, 16);
@@ -171,6 +175,7 @@ impl MotionState {
             .saturating_add(mb(&self.loops))
             .saturating_add(vb(&self.launches.launches))
             .saturating_add(vb(&self.launches.recent_sources))
+            .saturating_add(self.flight_clips.retained_bytes())
             .saturating_add(mb(&self.grows))
             .saturating_add(mb(&self.stacks))
             .saturating_add(mb(&self.fold_headers))
@@ -313,6 +318,16 @@ impl MotionState {
         &mut self.launches
     }
 
+    #[inline]
+    pub(in crate::runtime) fn flight_clips(&self) -> &flight_clip::FlightClips {
+        &self.flight_clips
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn flight_clips_mut(&mut self) -> &mut flight_clip::FlightClips {
+        &mut self.flight_clips
+    }
+
     pub(crate) fn take_launch_trace_events(&mut self) -> Vec<flights::LaunchTraceEvent> {
         self.launches.take_trace_events()
     }
@@ -397,6 +412,7 @@ impl MotionState {
         });
         if self.flying.len() != before {
             let flipped = self.launches.keep(&self.flying, tracing);
+            self.flight_clips.keep(&self.flying);
             (true, flipped)
         } else {
             (false, false)
@@ -436,6 +452,7 @@ impl MotionState {
         // A flight that left the tree stays lifted and covered while it exits, so it doesn't pop.
         self.flying.retain(|(id, _)| node_index.contains_key(id));
         self.launches.keep(&self.flying, tracing);
+        self.flight_clips.keep(&self.flying);
     }
 }
 
