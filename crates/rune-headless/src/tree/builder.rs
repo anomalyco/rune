@@ -44,6 +44,7 @@ pub struct TreeDropTarget {
 /// `Into` (for branches only), or `After`.
 ///
 /// `edge_fraction` is clamped to `0.0..=0.5`. Leaf nodes always split evenly at the midpoint.
+#[inline]
 pub fn resolve_tree_drop(
     target_id: impl Into<String>,
     target_depth: u32,
@@ -53,7 +54,26 @@ pub fn resolve_tree_drop(
     row_height: f32,
     edge_fraction: f32,
 ) -> TreeDropTarget {
-    let id = target_id.into();
+    resolve_tree_drop_inner(
+        target_id.into(),
+        target_depth,
+        is_branch,
+        pointer_y,
+        row_top,
+        row_height,
+        edge_fraction,
+    )
+}
+
+fn resolve_tree_drop_inner(
+    id: String,
+    target_depth: u32,
+    is_branch: bool,
+    pointer_y: f32,
+    row_top: f32,
+    row_height: f32,
+    edge_fraction: f32,
+) -> TreeDropTarget {
     let h = if row_height.is_finite() { row_height.max(0.0) } else { 0.0 };
     if h <= 0.0 || !pointer_y.is_finite() || !row_top.is_finite() {
         return TreeDropTarget {

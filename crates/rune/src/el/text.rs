@@ -43,12 +43,17 @@ impl El {
     /// Replaces the string of a [`text`] element, keeping its style, colour and every other
     /// setting: a styled text cloned as a template takes each use's words. Spans and other byte
     /// ranges of the old string are dropped. Does nothing to other elements or to a text input.
+    #[inline]
     pub fn set_content(&mut self, content: impl Into<String>) -> &mut Self {
-        if self.cold.input.is_none()
-            && let Some(t) = &mut self.text
-        {
+        if self.cold.input.is_none() && self.text.is_some() {
+            self.set_content_inner(content.into());
+        }
+        self
+    }
+
+    fn set_content_inner(&mut self, content: String) {
+        if let Some(t) = &mut self.text {
             let redacted = t.redacted;
-            let content = content.into();
             if redacted {
                 t.replace_content(content);
                 if let Some(mut src) = t.take_source() {
@@ -64,7 +69,6 @@ impl El {
                 cold.clear_content_ranges(redacted);
             }
         }
-        self
     }
 
     el_setter_pairs! {

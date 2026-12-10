@@ -71,8 +71,12 @@ pub struct LottiePlayer {
 impl LottiePlayer {
     /// Creates a player starting in the playing state (`AnimLoop::Once`, `1.0x` speed,
     /// [`AnimRate::DISPLAY_RATE`], reduced-motion static frame at `animation.in_frame()`).
+    #[inline]
     pub fn new(animation: impl Into<Arc<LottieAnimation>>) -> Self {
-        let animation = animation.into();
+        Self::new_inner(animation.into())
+    }
+
+    fn new_inner(animation: Arc<LottieAnimation>) -> Self {
         let in_frame = animation.in_frame();
         Self {
             animation,
