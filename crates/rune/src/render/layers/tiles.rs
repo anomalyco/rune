@@ -437,8 +437,7 @@ impl TiledLayers {
         while i < self.retained.len() {
             if self.retained[i].target.cached_images.contains(&page) {
                 let mut rt = self.retained.swap_remove(i);
-                rt.target.cache = None;
-                rt.target.clear_page_bindings();
+                rt.target.recycle();
                 spare.push(rt.target);
             } else {
                 i += 1;
@@ -449,8 +448,7 @@ impl TiledLayers {
             while j < al.tiles.len() {
                 if al.tiles[j].target.cached_images.contains(&page) {
                     let mut tile = al.tiles.swap_remove(j);
-                    tile.target.cache = None;
-                    tile.target.clear_page_bindings();
+                    tile.target.recycle();
                     spare.push(tile.target);
                 } else {
                     j += 1;

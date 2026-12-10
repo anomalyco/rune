@@ -6,6 +6,7 @@ use bytemuck::Zeroable;
 
 pub(crate) mod affine;
 mod bindings;
+mod descriptor;
 mod encode;
 pub(crate) mod mask;
 pub(crate) mod motion_blur;
@@ -17,6 +18,7 @@ mod slab;
 mod tiles;
 use scan::PlanGuard;
 use bindings::PageBindings;
+use descriptor::DescriptorCommit;
 pub(crate) use tiles::{can_tile_cache_bounds, tiled_cache_resident};
 pub(super) use plan::is_scissor_clip;
 #[cfg(any(target_os = "windows", test))]
@@ -180,6 +182,7 @@ pub(super) struct Layers {
     top_scopes: Vec<(u32, u32)>,
     /// Snapshot of renderer/stream inputs `plan` was built against (`None` if empty or unclosed).
     plan_guard: Option<PlanGuard>,
+    pub(in crate::render) descriptor_commit: DescriptorCommit,
     /// Test-only: the most bytes of live targets and their blur scratches a frame has held at once.
     #[cfg(test)]
     peak: u64,
@@ -207,16 +210,6 @@ impl Layers {
     #[inline]
     pub(super) fn has_any_targets(&self) -> bool {
         self.has_targets() || !self.spare.is_empty()
-    }
-
-    #[inline]
-    pub(in crate::render) fn mark_slabs_dirty(&mut self) {
-        self.slabs.mark_all_dirty();
-    }
-
-    #[inline]
-    pub(in crate::render) fn flush_slabs(&mut self, staging: &rune_staging::Staging) {
-        self.slabs.flush(staging);
     }
 
     #[inline]
@@ -329,6 +322,7 @@ impl Default for Layers {
             hazards: super::damaged::LayerHazards::default(),
             top_scopes: Vec::new(),
             plan_guard: None,
+            descriptor_commit: DescriptorCommit::default(),
             #[cfg(test)]
             peak: 0,
             #[cfg(test)]
@@ -515,16 +509,17 @@ impl Renderer {
                 self.max_texture_dim,
             );
             self.commit(device);
-            self.update_layer_render_reuse(instances);
+            self.update_layer_render_reuse(instances, &staging);
             self.paint_layers(device, &staging);
             self.upload_layer_masks(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
             self.prepare_scroll_fade_blurs(device, &staging, instances);
-            self.commit_tiled_layers(device, instances, tiled_plan, spare_cap);
+            self.commit_tiled_layers(device, &staging, instances, tiled_plan, spare_cap);
             self.layers.drop_tiled_for_monolithic(spare_cap);
             self.layers.trim_combined_retained();
             self.rebind_stale_slab_targets(device);
-            self.layers.slabs.flush(&staging);
+            let ctx = self.descriptor_ctx(&staging);
+            self.layers.slabs.flush_cached(&staging, ctx, &mut self.layers.descriptor_commit);
         }
         for t in &mut self.layers.retained {
             t.clear_page_bindings();
@@ -598,9 +593,8 @@ impl Renderer {
                 Move::Park(slot) => {
                     // The plan's `Drop`s trim the spares; nothing trims here.
                     if let Some(mut t) = self.layers.targets[slot].take() {
-                        t.cache = None;
-                        t.invalidate_render_reuse();
-                        t.clear_page_bindings();
+                        self.layers.slabs.reset_slot(t.slab_slot.index());
+                        t.recycle();
                         self.layers.spare.push(t);
                     }
                 }
@@ -609,7 +603,11 @@ impl Renderer {
                 Move::Set { slot, from } => {
                     let mut t = match from {
                         Kept::Retained(at) => self.layers.retained.swap_remove(at),
-                        Kept::Spare(at) => self.layers.spare.swap_remove(at),
+                        Kept::Spare(at) => {
+                            let s = self.layers.spare.swap_remove(at);
+                            self.layers.slabs.reset_slot(s.slab_slot.index());
+                            s
+                        }
                     };
                     t.invalidate_render_reuse();
                     // A target parked before the atlas or outline texture changed binds it now,
@@ -667,6 +665,7 @@ impl Renderer {
     /// that composites it.
     fn paint_layers(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging) {
         let stamp = self.layers.frame_stamp;
+        let ctx = self.descriptor_ctx(staging);
         for index in 0..self.layers.plan.len() {
             let l = self.layers.plan[index];
             match self.layers.planner.dispositions[index] {
@@ -675,15 +674,7 @@ impl Renderer {
                     let t = self.layers.targets[index].as_mut().expect("a claimed cache has its target");
                     t.cache = cache;
                     if cache.is_some() { t.last_used = stamp; }
-                    let mut quad = Instance::begin_layer(rect, l.clip, LayerSpec {
-                        opacity: l.opacity, blend: l.blend, ..Default::default() });
-                    quad.fade = l.fade;
-                    if (t.content_size[0] - rect[2]).abs() > 0.5 || (t.content_size[1] - rect[3]).abs() > 0.5 {
-                        quad.uv = [0.0, 0.0, t.content_size[0], t.content_size[1]];
-                    }
-                    if let Some(lt) = l.turn { quad = quad.with_layer_transform(lt); }
-                    let slot = t.slab_slot.index();
-                    self.layers.slabs.write_quad(slot, &quad);
+                    self.write_layer_quad(index, rect, true, ctx);
                 }
                 Disposition::Render { rect, cache } => {
                     let t = self.layers.targets[index].as_mut().expect("a rendering layer has its target");
@@ -714,14 +705,9 @@ impl Renderer {
                                 device, pipeline, staging, [rect[2], rect[3]], l.blur, l.blend == Blend::PlusLighter,
                             ));
                         }
-                        self.layers.slabs.write_projection(slot, rect);
+                        self.layers.slabs.write_projection_cached(slot, rect, ctx, &mut self.layers.descriptor_commit);
                     }
-                    let mut quad = Instance::begin_layer(rect, l.clip, LayerSpec {
-                        opacity: l.opacity, blend: l.blend, ..Default::default() });
-                    if let Some(lt) = l.turn { quad = quad.with_layer_transform(lt); }
-                    quad.fade = l.fade;
-                    quad.radii = l.hole;
-                    self.layers.slabs.write_quad(slot, &quad);
+                    self.write_layer_quad(index, rect, false, ctx);
                 }
             }
             #[cfg(test)]

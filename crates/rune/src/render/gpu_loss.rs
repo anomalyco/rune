@@ -7,7 +7,7 @@
 //! `Device::destroy` through `set_device_lost_callback`, setting `is_lost`.
 
 use super::{Gpu, Renderer};
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
 
 /// The distinct messages `Gpu::made` has printed, bounded: an error inside the frame would
 /// otherwise print on every frame.
@@ -115,6 +115,7 @@ fn fire_recover_wakes(recover: &RecoverHooks) {
 #[derive(Clone)]
 pub(crate) struct GpuCallbacks {
     lost: Arc<AtomicBool>,
+    error_gen: Arc<AtomicU64>,
     uncaptured_logged: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     pipelines: super::pipelines::cache::WeakCache,
@@ -145,11 +146,11 @@ pub(crate) struct GpuHost {
     lease: std::sync::Weak<crate::compose::Lease>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl GpuHost {
-    pub(crate) fn is_lost_or_terminal_failed(&self) -> bool {
-        self.callbacks.is_lost() || self.callbacks.any_terminal_failed()
-    }
+    pub(crate) fn is_lost(&self) -> bool { self.callbacks.is_lost() }
+    pub(crate) fn error_gen(&self) -> u64 { self.callbacks.error_gen.load(Ordering::Acquire) }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_lost_or_terminal_failed(&self) -> bool { self.callbacks.is_lost() || self.callbacks.any_terminal_failed() }
 }
 
 impl GpuCallbacks {
@@ -182,6 +183,7 @@ impl GpuCallbacks {
         install_lost_callback_web(device, &lost, pipeline_id);
         let callbacks = Self {
             lost,
+            error_gen: Arc::default(),
             uncaptured_logged: Arc::new(AtomicBool::new(false)),
             #[cfg(not(target_arch = "wasm32"))]
             pipelines,
@@ -228,11 +230,7 @@ impl GpuCallbacks {
             Arc::clone(&self.clean_drop),
             Arc::clone(&self.recover),
         );
-        install_uncaptured_terminal(
-            device,
-            Arc::clone(&self.printed),
-            Arc::clone(&self.terminal),
-        );
+        install_uncaptured_terminal(device, Arc::clone(&self.printed), Arc::clone(&self.terminal), Arc::clone(&self.error_gen));
     }
 
     /// Removes one registration of `latch` from this GPU's terminal-latch list so a clean release
@@ -249,11 +247,7 @@ impl GpuCallbacks {
     /// True if any `Terminal` latch still attached to this device has tripped.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn any_terminal_failed(&self) -> bool {
-        self.terminal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|l| l.is_failed())
+        self.terminal.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.is_failed())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -305,7 +299,7 @@ impl GpuCallbacks {
         // where `eprintln!` is silent).
         #[cfg(not(target_arch = "wasm32"))]
         if should_log_uncaptured() {
-            log_uncaptured(device, Arc::clone(&self.printed));
+            log_uncaptured(device, Arc::clone(&self.printed), Arc::clone(&self.error_gen));
         }
         #[cfg(target_arch = "wasm32")]
         let _ = device;
@@ -343,13 +337,9 @@ impl GpuCallbacks {
             );
             let has_terminal = !self.terminal.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             if has_terminal {
-                install_uncaptured_terminal(
-                    device,
-                    Arc::clone(&self.printed),
-                    Arc::clone(&self.terminal),
-                );
+                install_uncaptured_terminal(device, Arc::clone(&self.printed), Arc::clone(&self.terminal), Arc::clone(&self.error_gen));
             } else if self.uncaptured_logged.load(Ordering::Acquire) && should_log_uncaptured() {
-                log_uncaptured(device, Arc::clone(&self.printed));
+                log_uncaptured(device, Arc::clone(&self.printed), Arc::clone(&self.error_gen));
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -593,9 +583,9 @@ impl Gpu {
 
     /// Marks this GPU lost so shared overlays and sibling windows stop using it.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn mark_lost(&self) {
-        self.callbacks.mark_lost();
-    }
+    pub(crate) fn mark_lost(&self) { self.callbacks.mark_lost(); }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn bump_error_gen(&self) { self.callbacks.error_gen.fetch_add(1, Ordering::Release); }
 
     /// Removes one registration of `latch` from this GPU's shared callbacks.
     #[cfg(not(target_arch = "wasm32"))]
@@ -760,8 +750,10 @@ fn install_uncaptured_terminal(
     device: &wgpu::Device,
     printed: Arc<Mutex<Printed>>,
     terminal: TerminalLatches,
+    error_gen: Arc<AtomicU64>,
 ) {
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        error_gen.fetch_add(1, Ordering::Release);
         let message = error.to_string();
         // Only real DeviceLost/DeviceRemoved sets `callbacks.lost = true`. On an uncaptured
         // error, trip and detach only the attached `Terminal` latches so a sibling `Recover`
@@ -781,8 +773,9 @@ fn install_uncaptured_terminal(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn log_uncaptured(device: &wgpu::Device, printed: Arc<Mutex<Printed>>) {
+fn log_uncaptured(device: &wgpu::Device, printed: Arc<Mutex<Printed>>, error_gen: Arc<AtomicU64>) {
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        error_gen.fetch_add(1, Ordering::Release);
         print_once(&printed, error.to_string());
     }));
 }

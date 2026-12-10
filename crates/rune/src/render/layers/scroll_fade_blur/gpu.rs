@@ -4,6 +4,7 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::super::descriptor::{DescriptorSlot, QUAD_BYTES, SCROLL_FADE_BLUR_UNIFORM_BYTES};
 use super::super::plan::{Disposition, Planned, bucket_of};
 use super::super::{Target, slab};
 use super::{
@@ -43,6 +44,9 @@ pub(in crate::render::layers) struct StripTarget {
     composite_parent: Option<u64>,
     composite_slab_gen: u64,
     pub(super) quad: wgpu::Buffer,
+    pass1_cache: DescriptorSlot<SCROLL_FADE_BLUR_UNIFORM_BYTES>,
+    pass2_cache: DescriptorSlot<SCROLL_FADE_BLUR_UNIFORM_BYTES>,
+    quad_cache: DescriptorSlot<QUAD_BYTES>,
     pub(super) geom: StripGeometry,
     /// Cached composite bind groups for isolated child layers overlapping this strip (`src` slab slot).
     pub(super) child_composites: Vec<(usize, u64, wgpu::BindGroup)>,
@@ -57,6 +61,12 @@ impl StripTarget {
         self.rendered_sig = None;
         self.skip_render = false;
         self.encoded.store(false, Ordering::Release);
+    }
+
+    fn forget_descriptors(&mut self) {
+        self.pass1_cache.invalidate();
+        self.pass2_cache.invalidate();
+        self.quad_cache.invalidate();
     }
 
     fn src_bytes(&self) -> u64 {
@@ -111,6 +121,14 @@ impl ScrollFadeBlurState {
         for a in &mut self.active {
             for st in a.strips.iter_mut().flatten() {
                 st.invalidate_render_reuse();
+            }
+        }
+    }
+
+    pub(in crate::render::layers) fn forget_descriptors(&mut self) {
+        for a in &mut self.active {
+            for st in a.strips.iter_mut().flatten() {
+                st.forget_descriptors();
             }
         }
     }
@@ -373,6 +391,9 @@ impl Renderer {
             composite_parent: None,
             composite_slab_gen: src_slab_gen,
             quad,
+            pass1_cache: DescriptorSlot::new(),
+            pass2_cache: DescriptorSlot::new(),
+            quad_cache: DescriptorSlot::new(),
             geom,
             child_composites: Vec::new(),
             child_composites_slab_gen: src_slab_gen,
@@ -484,6 +505,7 @@ impl Renderer {
         }
         let layer_fmt = self.layer_format();
         let max_dim = self.max_texture_dim;
+        let ctx = self.descriptor_ctx(staging);
         let mut next_active = Vec::new();
         for index in 0..self.layers.plan.len() {
             if !matches!(self.layers.planner.dispositions.get(index), Some(Disposition::ScrollFadeBlur { .. })) {
@@ -526,6 +548,9 @@ impl Renderer {
                     Some(pos) => {
                         let mut st = old_strips.swap_remove(pos);
                         st.geom = geom;
+                        if st.src.binding != self.layers.bindings {
+                            st.forget_descriptors();
+                        }
                         self.rebind_if_stale(device, &mut st.src);
                         st
                     }
@@ -541,6 +566,8 @@ impl Renderer {
                 if let Some(sig) = sig
                     && st.rendered_sig == Some(sig)
                     && st.encoded.load(Ordering::Acquire)
+                    && self.layers.slabs.projection_is_confirmed(st.src.slab_slot.index(), ctx)
+                    && st.pass1_cache.is_confirmed_for(ctx)
                 {
                     st.skip_render = true;
                 } else {
@@ -548,12 +575,12 @@ impl Renderer {
                     st.rendered_sig = sig;
                     st.encoded.store(false, Ordering::Release);
                     let proj = [geom.cap_rect[0], geom.cap_rect[1], cap_wh[0], cap_wh[1]];
-                    self.layers.slabs.write_projection(st.src.slab_slot.index(), proj);
+                    self.layers.slabs.write_projection_cached(st.src.slab_slot.index(), proj, ctx, &mut self.layers.descriptor_commit);
                     let p1 = geom.pass1_uniforms(draw.clip_rect);
-                    staging.write_buffer(&st.pass1_uniform, 0, bytemuck::bytes_of(&p1));
+                    self.layers.descriptor_commit.write_pod(&mut st.pass1_cache, staging, &st.pass1_uniform, &p1, ctx);
                 }
                 let p2 = geom.pass2_uniforms(draw.clip_rect);
-                staging.write_buffer(&st.pass2_uniform, 0, bytemuck::bytes_of(&p2));
+                self.layers.descriptor_commit.write_pod(&mut st.pass2_cache, staging, &st.pass2_uniform, &p2, ctx);
                 let vis_rect = [
                     geom.vis_rect[0],
                     geom.vis_rect[1],
@@ -566,7 +593,7 @@ impl Renderer {
                     LayerSpec { opacity: l.opacity, blend: l.blend, ..Default::default() },
                 );
                 quad.fade = l.fade;
-                staging.write_buffer(&st.quad, 0, bytemuck::bytes_of(&quad));
+                self.layers.descriptor_commit.write_pod(&mut st.quad_cache, staging, &st.quad, &quad, ctx);
 
                 // Prepare projection-rebound composites for any direct materialized child layers
                 // overlapping this strip's capture rect.
