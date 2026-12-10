@@ -544,10 +544,13 @@ pub(crate) const ARENA_POOL_MAX_SLOTS: usize = 1024;
 
 pub(crate) fn clear_arena_pool() {
     POOL.try_with(|p| {
-        if let Ok(mut pool) = p.try_borrow_mut() {
-            pool.clear();
-            pool.shrink_to_fit();
-        }
+        let drained = {
+            let Ok(mut pool) = p.try_borrow_mut() else {
+                return;
+            };
+            std::mem::take(&mut *pool)
+        };
+        drop(drained);
     })
     .ok();
 }
@@ -713,7 +716,8 @@ impl Env {
 
     #[inline]
     fn note(&self, name: &str, c: Color) {
-        if let Some(r) = self.recording.borrow_mut().as_mut() {
+        let mut rec = self.recording.borrow_mut();
+        if let Some(r) = rec.as_mut() {
             r.push((name.into(), c));
         }
     }
@@ -735,8 +739,11 @@ impl Env {
     }
 
     pub(crate) fn text_color(&self) -> Color {
-        if let Some(c) = self.text_color.get() && self.recording.borrow().is_none() {
-            return c;
+        if let Some(c) = self.text_color.get() {
+            let not_recording = self.recording.borrow().is_none();
+            if not_recording {
+                return c;
+            }
         }
         let c = self.color("text").unwrap_or(if self.dark { Color::WHITE } else { Color::BLACK });
         self.text_color.set(Some(c));
@@ -744,9 +751,8 @@ impl Env {
     }
 
     pub(crate) fn warn_once(&self, message: String) {
-        if self.warned.borrow_mut().insert(message.clone())
-            && let Some(script) = self.script.upgrade()
-        {
+        let inserted = self.warned.borrow_mut().insert(message.clone());
+        if inserted && let Some(script) = self.script.upgrade() {
             script.log(crate::LogLevel::Warn, &message);
         }
     }

@@ -449,8 +449,9 @@ impl Inner {
     }
 
     fn check_render_fn_ready(&self, f: &JsFn) -> Result<Rc<Vm>, ScriptError> {
-        if let Some(err) = self.failed.borrow().as_ref() {
-            return Err(err.clone());
+        let failed = self.failed.borrow().clone();
+        if let Some(err) = failed {
+            return Err(err);
         }
         let Some(vm) = self.vm() else {
             return Err(ScriptError::new(
@@ -707,7 +708,8 @@ impl Inner {
     }
 
     pub(crate) fn render<S: 'static>(&self, name: &str, dark: bool, reduced_motion: bool) -> El {
-        if let Some(err) = self.failed.borrow().as_ref() {
+        let failed = self.failed.borrow().clone();
+        if let Some(err) = failed {
             return self.error_el::<S>(&err.message, dark);
         }
         let Some(vm) = self.vm() else {

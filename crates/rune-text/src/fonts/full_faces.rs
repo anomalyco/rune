@@ -168,10 +168,12 @@ pub fn add_font_checked(bytes: Arc<[u8]>) -> (Vec<String>, bool) {
         return (Vec::new(), false);
     };
     let hash = content_hash(&bytes);
-    if let Ok(arrived) = ARRIVED.lock()
-        && let Some(existing) = arrived.find(hash, &bytes)
-    {
-        return (existing.to_vec(), false);
+    let existing = {
+        let guard = ARRIVED.lock();
+        guard.ok().and_then(|arrived| arrived.find(hash, &bytes).map(<[String]>::to_vec))
+    };
+    if let Some(existing) = existing {
+        return (existing, false);
     }
     let blob = Blob::new(Arc::new(bytes));
     let families = extract_families(&blob);
@@ -205,12 +207,14 @@ pub fn arrive(faces: Vec<Vec<u8>>) -> Vec<String> {
             }
             continue;
         }
-        if let Ok(arrived) = ARRIVED.lock()
-            && let Some(existing) = arrived.find(hash, &raw)
-        {
+        let existing = {
+            let guard = ARRIVED.lock();
+            guard.ok().and_then(|arrived| arrived.find(hash, &raw).map(<[String]>::to_vec))
+        };
+        if let Some(existing) = existing {
             for name in existing {
-                if !names.contains(name) {
-                    names.push(name.clone());
+                if !names.contains(&name) {
+                    names.push(name);
                 }
             }
             continue;
