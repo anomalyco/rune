@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use super::*;
 
 fn assert_valid_pairing(hunks: &[Hunk]) {
@@ -378,7 +380,7 @@ fn fold_repairs_stale_pairing_from_deserialized_file_diff() {
         if i == 8 {
             patch.push_str("-old_token\n+new_token\n");
         } else {
-            patch.push_str(&format!(" ctx_{i}\n"));
+            writeln!(patch, " ctx_{i}").ok();
         }
     }
     let mut value = serde_json::to_value(parse(&patch).pop().unwrap()).unwrap();
@@ -404,35 +406,37 @@ fn fold_and_parse_folded_large_200_hunks_10k_lines() {
     for i in 0..TOTAL {
         if i % STRIDE == 0 {
             let sec = i / STRIDE;
-            body.push_str(&format!(" fn section_{sec}() {{\n"));
+            writeln!(body, " fn section_{sec}() {{").ok();
             old_total += 1;
             new_total += 1;
         } else if i % STRIDE == 25 {
             match (i / STRIDE) % 4 {
                 0 => {
-                    body.push_str(&format!("-    let v = {i};\n+    let v = {};\n", i + 1));
+                    writeln!(body, "-    let v = {i};\n+    let v = {};", i + 1).ok();
                     old_total += 1;
                     new_total += 1;
                 }
                 1 => {
-                    body.push_str(&format!("+    let added = {i};\n"));
+                    writeln!(body, "+    let added = {i};").ok();
                     new_total += 1;
                 }
                 2 => {
-                    body.push_str(&format!("-    let removed = {i};\n"));
+                    writeln!(body, "-    let removed = {i};").ok();
                     old_total += 1;
                 }
                 _ => {
-                    body.push_str(&format!(
-                        "-    let aligned_value = {i};\n+    // lead {i}\n+    let aligned_value = {};\n+    // trail {i}\n",
+                    writeln!(
+                        body,
+                        "-    let aligned_value = {i};\n+    // lead {i}\n+    let aligned_value = {};\n+    // trail {i}",
                         i + 7
-                    ));
+                    )
+                    .ok();
                     old_total += 1;
                     new_total += 3;
                 }
             }
         } else {
-            body.push_str(&format!("     let ctx_{i} = {i};\n"));
+            writeln!(body, "     let ctx_{i} = {i};").ok();
             old_total += 1;
             new_total += 1;
         }

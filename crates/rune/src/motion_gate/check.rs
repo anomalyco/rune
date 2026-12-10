@@ -10,7 +10,7 @@
 //! [`super::Run`] drives a runtime and records it; [`super::gate`] runs and reports the cells.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use crate::ElementInfo;
@@ -510,7 +510,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
             let handoff = left.get(&k).and_then(|l| l.iter().find(|(j, _)| tr[*j].text.is_some() && tr[*j].text == t.text || last_seg(&tr[*j].path) == last_seg(&t.path)));
             let mut detail = format!("mounted at opacity {:.2}, {:.0}×{:.0} at ({:.0},{:.0}) with no transition", first.op, first.rect[2], first.rect[3], first.rect[0], first.rect[1]);
             if let Some((j, s)) = handoff {
-                detail += &format!("; replaces {} which vanished from ({:.0},{:.0}) this frame (identity lost)", short(&tr[*j].path), s.rect[0], s.rect[1]);
+                write!(detail, "; replaces {} which vanished from ({:.0},{:.0}) this frame (identity lost)", short(&tr[*j].path), s.rect[0], s.rect[1]).ok();
             }
             if moved >= rule("appear-then-jump") {
                 out.push(Finding { kind: "appear-then-jump", element: short(&t.path), frame: k, detail: format!("{detail}, then moved {moved:.0} pt") });

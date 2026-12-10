@@ -37,7 +37,7 @@ mod lazy {
         let presented = wait(Duration::from_secs(5), || overlay.surface_stats().totals.presents > presents);
         assert!(wait(Duration::from_secs(5), || overlay.surface_description().is_some()).is_some(), "{name} made no surface: {:?}", overlay.failure());
         let ms = presented.map(|d| d.as_secs_f64() * 1000.0);
-        println!("{name}: first present {}", ms.map_or("none".into(), |ms| format!("{ms:.1} ms")));
+        println!("{name}: first present {}", ms.map_or_else(|| "none".into(), |ms| format!("{ms:.1} ms")));
         results.push((name.to_owned(), ms));
     }
 
@@ -138,7 +138,7 @@ mod lazy {
                 println!("private memory: hidden at startup {idle:.0} MB, full screen shown {shown:.0} MB, hidden again {released:.0} MB");
                 println!("| show | first present |");
                 println!("| --- | --- |");
-                for (name, ms) in r { println!("| {name} | {} |", ms.map_or("none".into(), |ms| format!("{ms:.0} ms"))); }
+                for (name, ms) in r { println!("| {name} | {} |", ms.map_or_else(|| "none".into(), |ms| format!("{ms:.0} ms"))); }
             });
             *out.lock().unwrap() = Some(run.is_ok());
             handle.quit();

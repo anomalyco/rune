@@ -95,7 +95,7 @@ impl Math {
                 _ => false,
             };
             if inline {
-                found.run = Some(found.run.map_or(r.clone(), |run| run.start.min(r.start)..run.end.max(r.end)));
+                found.run = Some(found.run.map_or_else(|| r.clone(), |run| run.start.min(r.start)..run.end.max(r.end)));
                 if let Some(events) = &mut found.para {
                     events.push((matches!(ev, Event::SoftBreak | Event::HardBreak), r));
                 }

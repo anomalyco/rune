@@ -264,8 +264,8 @@ pub fn value(p: &Paint, channel: &str) -> String {
         "blur" => format!("{:.1}", p.sizes[S_BLUR]),
         "backdrop-blur" => format!("{:.1}", p.sizes[S_BACKDROP]),
         "shadow-blur" => format!("{:.1}", p.sizes[S_SHADOW]),
-        "effect" => p.effect.map_or("none".into(), |d| format!("[{:.2} {:.2} {:.2} {:.2}]", d[0], d[1], d[2], d[3])),
-        "image" => p.image.map_or("none".into(), |(id, g)| format!("#{id}.{g}")),
+        "effect" => p.effect.map_or_else(|| "none".into(), |d| format!("[{:.2} {:.2} {:.2} {:.2}]", d[0], d[1], d[2], d[3])),
+        "image" => p.image.map_or_else(|| "none".into(), |(id, g)| format!("#{id}.{g}")),
         "z-order" => p.rank.to_string(),
         _ => String::new(),
     }
