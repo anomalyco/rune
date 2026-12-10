@@ -334,6 +334,7 @@ fn header_seam_matches_laid_out_boundary_across_emoji_bidi_link_icons_and_scales
 #[cfg(all(feature = "math", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn header_seam_matches_laid_out_boundary_before_and_after_resolved_math() {
+    let _font_guard = crate::math::font_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let k = crate::Kit::neutral(true);
     let raw_tall = "$$\\frac{\\sum_{i=1}^{n} x_i}{1 + \\frac{a}{b}}$$";
     let raw_wide = "$x_1 + x_2 + x_3 + x_4 + x_5 + x_6$";
@@ -396,6 +397,7 @@ fn header_seam_matches_laid_out_boundary_before_and_after_resolved_math() {
             );
         }
     }
+    crate::math::hibernate_worker_for_test();
 }
 
 #[test]

@@ -149,13 +149,17 @@ impl Client {
     pub fn rest(&self) {
         self.0.resting.store(true, Ordering::Relaxed);
         let all_rest = CLIENTS.lock().is_ok_and(|list| list.iter().filter_map(std::sync::Weak::upgrade).all(|c| c.resting.load(Ordering::Relaxed)));
-        if all_rest
-            && let Some(c) = CACHE.get()
-            && let Ok(mut guard) = c.lock()
-        {
-            guard.clear_bitmaps();
-            let kept: std::collections::HashSet<Arc<str>> = guard.entries.keys().map(|k| k.src.clone()).collect();
-            guard.finished.retain(|src| kept.contains(src));
+        if all_rest {
+            if let Some(c) = CACHE.get()
+                && let Ok(mut guard) = c.lock()
+            {
+                guard.clear_bitmaps();
+                let kept: std::collections::HashSet<Arc<str>> = guard.entries.keys().map(|k| k.src.clone()).collect();
+                guard.finished.retain(|src| kept.contains(src));
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            sandbox::request_rest();
+            raster::clear_font_store();
         }
     }
 }
@@ -441,6 +445,19 @@ pub(crate) fn view(
         .w_full()
         .py(DISPLAY_PAD_Y)
         .child(scroller.child(img))
+}
+
+/// Serializes tests that inspect process-wide math `FONTS` / `WORKER` state.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn font_test_lock() -> &'static Mutex<()> {
+    &raster::FONT_TEST_LOCK
+}
+
+/// Drains and hibernates the global math worker and clears `FONTS` before releasing `font_test_lock`.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn hibernate_worker_for_test() {
+    sandbox::hibernate_for_test();
+    raster::clear_font_store();
 }
 
 /// Synchronously populates [`poll_inline`]'s cache entry for deterministic unit tests.

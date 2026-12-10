@@ -130,6 +130,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 
 - **Markdown link memo keys (`rune-kit`):** Pass explicit `*_key` memo keys (`on_link_key`, `on_link_secondary_key`, `on_link_hover_key`, `link_help_key`, `link_favicon_key`) whenever attaching capturing Markdown link callbacks.
 - **Syntax & budget caches (`rune-kit`):** Route open streaming code fences through `Highlighter::highlight_streaming` so live prefixes never evict settled `syntax::CACHE`, and preserve `Budget::evict`'s `evict_exhausted_commit` same-commit overflow guard.
+- **Math worker idle hibernation (`rune-kit`):** The native `rune-math` `wasmi` worker drops guest linear memory (`sandbox.slot`, up to 8 MiB) after `2 s` quiet while keeping `Engine`/`Module` warm, then drops `Sandbox`, clears the inflated KaTeX `FontStore` (`pack.shrink_to_fit()`), and exits the worker thread after `30 s` quiet (or immediately on `Client::rest()` once all clients rest), while keeping `MathCache` bitmaps warm across idle timeouts and reporting live `Sandbox` + `FontStore` + bitmap bytes in `procwatch::Gauge::heap("rune.kit.math")`.
 - **`rune-psychoscript`:**
   - Boot `prelude.js` via the shared `BootImage` and drop `.psbc` `CompiledModule`s immediately after `eval_compiled`.
   - Bound worker binary completions with `AtomicBudget` + `ChargeGuard` (releasing before `.then`), and close queues in `Drop for Script`.

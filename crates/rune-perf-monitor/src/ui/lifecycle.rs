@@ -15,8 +15,10 @@ use crate::{Activity, Capture, ProcessHistory};
 /// Faster initial publication ceiling (`4 Hz`) while awaiting the first frame or memory sample.
 pub const WARMUP_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Steady-state scalar publication ceiling (`1 Hz`). Live GPU bar charts still repaint inside
-/// `El::shape_with_rev` on every real `Drawn` frame via the passive `drawn_gen` cell.
+/// Steady-state scalar publication ceiling (`1 Hz`). Live GPU bar charts repaint inside
+/// `El::shape_with_rev` via the passive `drawn_gen` cell, paced to ~`30 Hz`
+/// (`LIVE_CHART_PACE`, `33 ms`) during continuous high-refresh drawing while updating immediately
+/// on the first frame, ceiling step-up, clear/resume, freeze, and publish flush.
 pub const PUBLISH_INTERVAL: Duration = Duration::from_millis(1_000);
 
 const WARMUP_TRAILING_SECS: f64 = 0.25;

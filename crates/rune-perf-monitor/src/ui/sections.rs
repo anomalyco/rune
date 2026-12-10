@@ -5,13 +5,23 @@ use rune::{Direction, El, col, el, row, text};
 
 use crate::Capture;
 use crate::ui::charts::{ChartOpts, PerfChartKind};
-use crate::ui::format::{format_1, format_activity, format_alloc_mean, format_bin_short};
+use crate::ui::format::{
+    format_1, format_1_key, format_activity, format_alloc_mean, format_alloc_mean_key,
+    format_bin_short,
+};
 use crate::ui::ring::DEFAULT_BUDGET_MS;
-use crate::ui::snapshot::VerdictKind;
+use crate::ui::snapshot::{BinMetrics, VerdictKind};
 use crate::ui::theme::typo;
 use crate::ui::{
     PanelViewCtx, capture_controls, chart_el, chart_tray, f32_canon_bits, led_dot, sep_dot,
 };
+
+#[inline]
+fn bin_key(bin: Option<BinMetrics>) -> Option<(u64, bool)> {
+    let b = bin.filter(|b| b.lower_ms.is_finite())?;
+    let lower = if b.lower_ms == 0.0 { 0.0 } else { b.lower_ms };
+    Some((lower.to_bits(), b.upper_exclusive_ms.is_none()))
+}
 
 pub(crate) fn right_cell(w: f32, child: El) -> El {
     row()
@@ -147,107 +157,123 @@ pub(crate) fn render_frame_section<S: 'static>(
         .child(hdr_left)
         .child(hdr_right);
 
-    let mut kpi = row()
-        .key(format!("{key_prefix}-kpi"))
-        .w_full()
-        .h(18.0)
-        .gap(5.0)
-        .items_center()
-        .shrink_by(0.0)
-        .clip_soft(0.0)
-        .child(
-            text(format!("{} ms", format_bin_short(l.p995, budget)))
-                .font(typo::KPI_HERO)
-                .color(theme.text_chrome)
-                .nowrap()
-                .dir(Direction::Ltr),
-        )
-        .child(
-            text("p99.5")
-                .font(typo::MICRO)
-                .color(theme.text_faint)
-                .nowrap()
-                .dir(Direction::Ltr),
-        );
-
-    if show_p50_p95 {
-        kpi = kpi
-            .child(sep_dot(&format!("{key_prefix}-ks1"), theme))
-            .child(
-                text("p50")
-                    .font(typo::MICRO)
-                    .color(theme.text_faint)
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            )
-            .child(
-                text(format_bin_short(l.p50, budget))
-                    .font(typo::META_MED)
-                    .color(theme.text_chrome)
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            )
-            .child(sep_dot(&format!("{key_prefix}-ks2"), theme))
-            .child(
-                text("p95")
-                    .font(typo::MICRO)
-                    .color(theme.text_faint)
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            )
-            .child(
-                text(format_bin_short(l.p95, budget))
-                    .font(typo::META_MED)
-                    .color(theme.text_chrome)
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            );
-    }
-    if show_p99 {
-        kpi = kpi
-            .child(sep_dot(&format!("{key_prefix}-ks3"), theme))
-            .child(
-                text("p99")
-                    .font(typo::MICRO)
-                    .color(theme.text_faint)
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            )
-            .child(
-                text(format_bin_short(l.p99, budget))
-                    .font(typo::META_MED)
-                    .color(theme.text_chrome)
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            );
-    }
-    if show_input && let Some(in_ms) = w.latest_input_ms.filter(|v| v.is_finite()) {
-        kpi = kpi
-            .child(sep_dot(&format!("{key_prefix}-ks4"), theme))
-            .child(
-                text("Input")
-                    .font(typo::MICRO)
-                    .color(theme.text_faint)
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            )
-            .child(
-                text(format!("{} ms", format_1(Some(in_ms))))
-                    .font(typo::META)
-                    .color(theme.text_muted)
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            );
-    }
-
-    let top_label = format!("{}", ceil.round() as i64);
     let budget_f = budget as f32;
-    let budget_label = if budget_f.fract().abs() < 1e-3 {
-        format!("{}", budget_f.round() as i64)
-    } else {
-        format!("{budget_f:.1}")
-    };
-    let axis_w = if budget_label.len() >= 3 {
+    let kpi_ver = (
+        bin_key(l.p995),
+        budget.to_bits(),
+        show_p50_p95,
+        show_p50_p95.then(|| bin_key(l.p50)),
+        show_p50_p95.then(|| bin_key(l.p95)),
+        show_p99,
+        show_p99.then(|| bin_key(l.p99)),
+        show_input
+            .then(|| {
+                w.latest_input_ms
+                    .filter(|v| v.is_finite())
+                    .map(|v| format_1_key(Some(v)))
+            })
+            .flatten(),
+        *theme,
+    );
+    let kpi = rune::memo(format!("{key_prefix}-kpi"), kpi_ver, || {
+        let mut kpi = row()
+            .key(format!("{key_prefix}-kpi"))
+            .w_full()
+            .h(18.0)
+            .gap(5.0)
+            .items_center()
+            .shrink_by(0.0)
+            .clip_soft(0.0)
+            .child(
+                text(format!("{} ms", format_bin_short(l.p995, budget)))
+                    .font(typo::KPI_HERO)
+                    .color(theme.text_chrome)
+                    .nowrap()
+                    .dir(Direction::Ltr),
+            )
+            .child(
+                text("p99.5")
+                    .font(typo::MICRO)
+                    .color(theme.text_faint)
+                    .nowrap()
+                    .dir(Direction::Ltr),
+            );
+
+        if show_p50_p95 {
+            kpi = kpi
+                .child(sep_dot(&format!("{key_prefix}-ks1"), theme))
+                .child(
+                    text("p50")
+                        .font(typo::MICRO)
+                        .color(theme.text_faint)
+                        .nowrap()
+                        .dir(Direction::Ltr),
+                )
+                .child(
+                    text(format_bin_short(l.p50, budget))
+                        .font(typo::META_MED)
+                        .color(theme.text_chrome)
+                        .nowrap()
+                        .dir(Direction::Ltr),
+                )
+                .child(sep_dot(&format!("{key_prefix}-ks2"), theme))
+                .child(
+                    text("p95")
+                        .font(typo::MICRO)
+                        .color(theme.text_faint)
+                        .nowrap()
+                        .dir(Direction::Ltr),
+                )
+                .child(
+                    text(format_bin_short(l.p95, budget))
+                        .font(typo::META_MED)
+                        .color(theme.text_chrome)
+                        .nowrap()
+                        .dir(Direction::Ltr),
+                );
+        }
+        if show_p99 {
+            kpi = kpi
+                .child(sep_dot(&format!("{key_prefix}-ks3"), theme))
+                .child(
+                    text("p99")
+                        .font(typo::MICRO)
+                        .color(theme.text_faint)
+                        .nowrap()
+                        .dir(Direction::Ltr),
+                )
+                .child(
+                    text(format_bin_short(l.p99, budget))
+                        .font(typo::META_MED)
+                        .color(theme.text_chrome)
+                        .nowrap()
+                        .dir(Direction::Ltr),
+                );
+        }
+        if show_input && let Some(in_ms) = w.latest_input_ms.filter(|v| v.is_finite()) {
+            kpi = kpi
+                .child(sep_dot(&format!("{key_prefix}-ks4"), theme))
+                .child(
+                    text("Input")
+                        .font(typo::MICRO)
+                        .color(theme.text_faint)
+                        .nowrap()
+                        .dir(Direction::Ltr),
+                )
+                .child(
+                    text(format!("{} ms", format_1(Some(in_ms))))
+                        .font(typo::META)
+                        .color(theme.text_muted)
+                        .nowrap()
+                        .dir(Direction::Ltr),
+                );
+        }
+        kpi
+    });
+
+    let budget_has_frac = budget_f.fract().abs() >= 1e-3;
+    let budget_int = budget_f.round() as i64;
+    let axis_w = if budget_has_frac || budget_int >= 100 || budget_int <= -10 {
         21.0
     } else if ceil >= 10.0 {
         17.0
@@ -259,109 +285,142 @@ pub(crate) fn render_frame_section<S: 'static>(
     let budget_top = 6.0 + inner_plot_h * (1.0 - budget_f / ceil) - 5.5;
     let show_budget_tick = (14.0..=tray_h - 23.0).contains(&budget_top);
 
-    let charts_ver = (
+    // Live bar charts update passively via `El::shape_with_rev`; keep `(pub_rev, w.revision)`
+    // strictly for static frozen/seeded snapshots so 1 Hz ticks never rebuild stable chart chrome.
+    let static_rev = if ctx.live_bars {
+        (0, 0)
+    } else {
+        (ctx.pub_rev, w.revision)
+    };
+    let hist_ver = (
         ctx.observer.identity(),
-        ctx.pub_rev,
-        w.revision,
         ctx.live_bars,
+        static_rev,
         f32_canon_bits(ceil),
-        f32_canon_bits(budget_f),
+        budget.to_bits(),
+        f32_canon_bits(ctx.budget_ms),
         exact_plot_h as i32,
+        *theme,
+    );
+    let alloc_ver = (
+        ctx.observer.identity(),
+        ctx.live_bars,
+        static_rev,
         ah as i32,
         *theme,
     );
+    let alloc_mean_ver = (format_alloc_mean_key(w.mean_alloc_bytes), *theme);
+    let charts_ver = (hist_ver, alloc_ver, alloc_mean_ver, f32_canon_bits(axis_w));
     let hist_and_alloc = rune::memo(format!("{key_prefix}-fplots"), charts_ver, || {
-        let mut axis = el()
-            .key(format!("{key_prefix}-axis"))
-            .w(axis_w)
-            .h(tray_h)
-            .shrink_by(0.0)
-            .child(
-                el().pin(None, Some(3.0), Some(0.0), None).child(right_cell(
-                    axis_w,
-                    text(top_label)
-                        .font(typo::AXIS)
-                        .color(theme.text_faint)
-                        .nowrap()
-                        .dir(Direction::Ltr),
-                )),
-            );
-        if show_budget_tick {
+        let hist_row = rune::memo(format!("{key_prefix}-hist-row"), hist_ver, || {
+            let top_label = format!("{}", ceil.round() as i64);
+            let budget_label = if !budget_has_frac {
+                format!("{budget_int}")
+            } else {
+                format!("{budget_f:.1}")
+            };
+            let mut axis = el()
+                .key(format!("{key_prefix}-axis"))
+                .w(axis_w)
+                .h(tray_h)
+                .shrink_by(0.0)
+                .child(
+                    el().pin(None, Some(3.0), Some(0.0), None).child(right_cell(
+                        axis_w,
+                        text(top_label)
+                            .font(typo::AXIS)
+                            .color(theme.text_faint)
+                            .nowrap()
+                            .dir(Direction::Ltr),
+                    )),
+                );
+            if show_budget_tick {
+                axis = axis.child(
+                    el().pin(None, Some(budget_top), Some(0.0), None)
+                        .child(right_cell(
+                            axis_w,
+                            text(budget_label)
+                                .font(typo::AXIS)
+                                .color(theme.text_muted)
+                                .nowrap()
+                                .dir(Direction::Ltr),
+                        )),
+                );
+            }
             axis = axis.child(
-                el().pin(None, Some(budget_top), Some(0.0), None)
+                el().pin(None, Some((tray_h - 11.0).max(14.0)), Some(0.0), None)
                     .child(right_cell(
                         axis_w,
-                        text(budget_label)
+                        text("0")
                             .font(typo::AXIS)
-                            .color(theme.text_muted)
+                            .color(theme.text_faint)
                             .nowrap()
                             .dir(Direction::Ltr),
                     )),
             );
-        }
-        axis = axis.child(
-            el().pin(None, Some((tray_h - 11.0).max(14.0)), Some(0.0), None)
-                .child(right_cell(
-                    axis_w,
-                    text("0")
-                        .font(typo::AXIS)
-                        .color(theme.text_faint)
-                        .nowrap()
-                        .dir(Direction::Ltr),
-                )),
-        );
-        let hist_opts = ChartOpts {
-            ceil_ms: Some(ceil),
-            ..ChartOpts::default()
-        };
-        let hist_tray = chart_tray(
-            &format!("{key_prefix}-hist-tray"),
-            theme,
-            6.0,
-            3.0,
-            chart_el(
-                &format!("{key_prefix}-hist"),
-                ctx,
-                PerfChartKind::Histogram,
-                hist_opts,
-            ),
-        )
-        .grow(1.0)
-        .shrink()
-        .min_w(40.0)
-        .h(tray_h)
-        .help(format!(
-            "Frame work time vs {} ms budget (bars strictly above budget highlighted)",
-            format_1(Some(budget))
-        ));
-
-        let hist_row = row()
-            .key(format!("{key_prefix}-hist-row"))
-            .w_full()
+            let hist_opts = ChartOpts {
+                ceil_ms: Some(ceil),
+                ..ChartOpts::default()
+            };
+            let hist_tray = chart_tray(
+                &format!("{key_prefix}-hist-tray"),
+                theme,
+                6.0,
+                3.0,
+                chart_el(
+                    &format!("{key_prefix}-hist"),
+                    ctx,
+                    PerfChartKind::Histogram,
+                    hist_opts,
+                ),
+            )
+            .grow(1.0)
+            .shrink()
+            .min_w(40.0)
             .h(tray_h)
-            .gap(5.0)
-            .items_stretch()
-            .shrink_by(0.0)
-            .child(axis)
-            .child(hist_tray);
+            .help(format!(
+                "Frame work time vs {} ms budget (bars strictly above budget highlighted)",
+                format_1(Some(budget))
+            ));
 
-        let alloc_tray = chart_tray(
-            &format!("{key_prefix}-alloc-tray"),
-            theme,
-            4.0,
-            2.0,
-            chart_el(
-                &format!("{key_prefix}-alloc"),
-                ctx,
-                PerfChartKind::Alloc,
-                ChartOpts::default(),
-            ),
-        )
-        .grow(1.0)
-        .shrink()
-        .min_w(40.0)
-        .h(ah + 4.0)
-        .help("Per-frame UI thread allocations");
+            row()
+                .key(format!("{key_prefix}-hist-row"))
+                .w_full()
+                .h(tray_h)
+                .gap(5.0)
+                .items_stretch()
+                .shrink_by(0.0)
+                .child(axis)
+                .child(hist_tray)
+        });
+
+        let alloc_tray = rune::memo(format!("{key_prefix}-atray"), alloc_ver, || {
+            chart_tray(
+                &format!("{key_prefix}-alloc-tray"),
+                theme,
+                4.0,
+                2.0,
+                chart_el(
+                    &format!("{key_prefix}-alloc"),
+                    ctx,
+                    PerfChartKind::Alloc,
+                    ChartOpts::default(),
+                ),
+            )
+            .grow(1.0)
+            .shrink()
+            .min_w(40.0)
+            .h(ah + 4.0)
+            .help("Per-frame UI thread allocations")
+        });
+
+        let alloc_mean = rune::memo(format!("{key_prefix}-amean"), alloc_mean_ver, || {
+            text(format_alloc_mean(w.mean_alloc_bytes))
+                .font(typo::AXIS)
+                .color(theme.text_faint)
+                .nowrap()
+                .dir(Direction::Ltr)
+        });
 
         let alloc_row = row()
             .key(format!("{key_prefix}-alloc-row"))
@@ -372,13 +431,7 @@ pub(crate) fn render_frame_section<S: 'static>(
             .shrink_by(0.0)
             .child(el().size(axis_w, 1.0).shrink_by(0.0))
             .child(alloc_tray)
-            .child(
-                text(format_alloc_mean(w.mean_alloc_bytes))
-                    .font(typo::AXIS)
-                    .color(theme.text_faint)
-                    .nowrap()
-                    .dir(Direction::Ltr),
-            );
+            .child(alloc_mean);
 
         col()
             .key(format!("{key_prefix}-fplots"))

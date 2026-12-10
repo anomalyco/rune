@@ -10,6 +10,8 @@ use rune::Color;
 
 use super::{MathKey, RenderedMath};
 
+/// Rust-heap breakdown gauge for math rendering: cached RGBA bitmaps, live native `wasmi`
+/// sandbox bytes (compiled module + guest linear memory), and the inflated KaTeX font pack.
 pub(super) static MATH_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.kit.math");
 
 /// Cached entries (ready + failed) kept for rows that aren't showing them; what the last two commits
