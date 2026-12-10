@@ -560,9 +560,9 @@ impl RuntimeCore {
         let Some(handler) = self.tree.nodes[i].handlers.get().and_then(|h| h.on_pressing_change.clone()) else {
             return;
         };
-        let id = self.pointer.next_pressing_id();
         let path = held.path.clone();
         let activation = held.activation;
+        let id = self.pointer.next_pressing_id();
         self.pointer.pressing_observer = Some(Box::new(capture::PressingObserver {
             id,
             path: path.clone(),
