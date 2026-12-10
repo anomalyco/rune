@@ -328,7 +328,6 @@ pub(super) fn shadow_row(i: &Instance, py: f32) -> ShadowRow {
     ShadowRow { y, py, samples, step, half, sigma, corner, k, mid }
 }
 
-
 /// `KIND_SHADOW`'s colour at `px` given its blur `cov` there: cut by its hole, if it has one.
 pub(super) fn shadow_cov(i: &Instance, row: &ShadowRow, px: f32, mut cov: f32) -> [f32; 4] {
     if i.uv[2] > 0.0 {
@@ -662,10 +661,8 @@ pub(super) fn linear_row_outside(i: &Instance, py: f32, x0: f32, x1: f32) -> boo
     (t0_raw >= thr && ta < t0_raw - off && tb < t0_raw - off) || (t1_raw >= thr && ta >= t1_raw - off && tb >= t1_raw - off)
 }
 
-/// `image_texel` in an sRGB-blending frame: one texel of an `Rgba8UnormSrgb` image page,
-/// premultiplied in sRGB encoding. The page holds straight alpha unless `premultiplied`. When
-/// `display_p3` is set, converts linear Display P3 to linear sRGB and clamps to `[0, 1]` before
-/// sRGB encoding, matching `shader.wgsl`'s `g.flags.x > 0.5` path.
+/// One `Rgba8UnormSrgb` texel premultiplied in sRGB encoding (`shader.wgsl` `g.flags.x > 0.5`).
+/// Straight alpha unless `premultiplied`; `display_p3` converts linear P3 to clamped sRGB first.
 pub(super) fn image_texel(page: &super::Image<'_>, t: [i32; 2], premultiplied: bool, display_p3: bool) -> [f32; 4] {
     if t[0] < 0 || t[1] < 0 || t[0] as u32 >= page.width { return [0.0; 4]; }
     let Some(at) = (t[1] as usize)
@@ -721,8 +718,7 @@ fn wrap_texel(k: i32, n: i32, mode: u32) -> i32 {
     k.clamp(0, n - 1)
 }
 
-/// `KIND_IMAGE` at pixel centre `p`: bilinear or nearest-neighbour, optionally alpha-tinted,
-/// clamped to the image's own texels or wrapped (`Extend`, `Repeat`, `Mirror`) against `i.border`.
+/// `KIND_IMAGE` at `p`: bilinear/nearest, optional alpha tint, clamped or wrapped against `i.border`.
 pub(super) fn image(i: &Instance, page: &super::Image<'_>, p: [f32; 2]) -> [f32; 4] {
     if !(i.rect[2] > 0.0 && i.rect[3] > 0.0 && i.uv[2] > 0.0 && i.uv[3] > 0.0)
         || !i.rect[2].is_finite() || !i.rect[3].is_finite()
@@ -734,8 +730,7 @@ pub(super) fn image(i: &Instance, page: &super::Image<'_>, p: [f32; 2]) -> [f32;
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
     let d = sd_rounded([p[0] - i.rect[0] - half[0], p[1] - i.rect[1] - half[1]], half, i.radii);
     let lo = [i.uv[0] as i32, i.uv[1] as i32];
-    // A sub-texel crop (0 < uv < 1) spans less than one texel and samples `lo` without bleeding
-    // into neighbouring atlas slots.
+    // Sub-texel crops (0 < uv < 1) span <1 texel and sample `lo` without bleeding neighbouring slots.
     let hi = [
         lo[0].saturating_add((i.uv[2] as i32).saturating_sub(1).max(0)),
         lo[1].saturating_add((i.uv[3] as i32).saturating_sub(1).max(0)),
