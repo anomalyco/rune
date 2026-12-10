@@ -306,11 +306,17 @@ fn sub_half_point_width_straddling_word_break_never_shares_stale_bucket() {
         assert_eq!(caches.wrap_width(7), Some(lo));
         assert!(!caches.update_wrap_width(7, lo), "repeated narrow width must not dirty");
 
-        // A mounted CodeEditor resized by < 0.5 pt across the word-break threshold must update its
-        // gutter row count instead of keeping stale pre-resize rows.
+        // A mounted CodeEditor with fixed .rows(4) resized by <= 0.5 pt across the word-break
+        // threshold must update its gutter row count even when editor height and position stay fixed.
         let lo_mount = (lo - 0.1).max(1.0);
         let hi_mount = hi + 0.1;
         assert!(hi_mount - lo_mount < 0.5, "mounted straddle must stay within 0.5 pt");
+        let expected_narrow_rows = visual_rows_per_logical_line(&doc, 2, style, lo_mount, false, None);
+        let expected_narrow_visual_rows: usize = expected_narrow_rows.iter().sum();
+        assert!(
+            expected_narrow_rows[0] >= 2 && expected_narrow_visual_rows <= 4,
+            "two-line doc must wrap within 4 fixed rows at {lo_mount}, got {expected_narrow_rows:?}",
+        );
 
         struct ResizeApp {
             code: TextEdit,
@@ -322,7 +328,7 @@ fn sub_half_point_width_straddling_word_break_never_shares_stale_bucket() {
                 CodeEditor::new(&s.code)
                     .plain()
                     .wrap(true)
-                    .rows(1)
+                    .rows(4)
                     .on_edit(|s: &mut ResizeApp| &mut s.code)
                     .build(&k),
             )
@@ -360,7 +366,7 @@ fn sub_half_point_width_straddling_word_break_never_shares_stale_bucket() {
         let gutter_wide = els_wide.iter().find(|e| e.key.as_deref() == Some("gutter-numbers")).expect("gutter-numbers");
         let input_wide = els_wide.iter().find(|e| e.key.as_deref() == Some("input")).expect("input");
         assert_eq!(gutter_wide.text.as_deref(), Some("1\n2"));
-        assert!((gutter_wide.rect[3] - input_wide.rect[3]).abs() <= 2.0);
+        assert_eq!(gutter_wide.text.as_deref().unwrap_or("").split('\n').count(), 2);
 
         rt.update(|s, tx| {
             s.container_w = chrome_w + lo_mount;
@@ -371,18 +377,42 @@ fn sub_half_point_width_straddling_word_break_never_shares_stale_bucket() {
         let gutter_narrow =
             els_narrow.iter().find(|e| e.key.as_deref() == Some("gutter-numbers")).expect("gutter-numbers");
         let input_narrow = els_narrow.iter().find(|e| e.key.as_deref() == Some("input")).expect("input");
+        let width_delta = (input_wide.rect[2] - input_narrow.rect[2]).abs();
         assert!(
-            (input_wide.rect[2] - input_narrow.rect[2]).abs() < 0.5,
-            "mounted resize must be sub-0.5 pt: {} -> {}",
+            width_delta > 0.0 && width_delta <= 0.5,
+            "mounted resize must be sub-0.5 pt: {} -> {} (delta={width_delta})",
             input_wide.rect[2],
             input_narrow.rect[2],
+        );
+        assert!(
+            (input_narrow.rect[3] - input_wide.rect[3]).abs() < 1e-3,
+            "fixed .rows(4) editor height must stay unchanged: {} -> {}",
+            input_wide.rect[3],
+            input_narrow.rect[3],
+        );
+        assert!(
+            (input_narrow.rect[0] - input_wide.rect[0]).abs() < 1e-3
+                && (input_narrow.rect[1] - input_wide.rect[1]).abs() < 1e-3,
+            "editor position must stay unchanged: {:?} -> {:?}",
+            &input_wide.rect[..2],
+            &input_narrow.rect[..2],
         );
         let narrow_text = gutter_narrow.text.as_deref().unwrap_or("");
         assert!(
             narrow_text.starts_with("1\n\n") && narrow_text.ends_with("\n2"),
             "sub-0.5 pt narrow resize must update gutter continuation rows, got {narrow_text:?}",
         );
-        assert!((gutter_narrow.rect[3] - input_narrow.rect[3]).abs() <= 2.0);
+        assert_eq!(
+            narrow_text.split('\n').count(),
+            expected_narrow_visual_rows,
+            "gutter visual row count must match wrapped line count",
+        );
+        assert!(
+            gutter_narrow.rect[3] > gutter_wide.rect[3],
+            "gutter-numbers height must grow for continuation row: {} -> {}",
+            gutter_wide.rect[3],
+            gutter_narrow.rect[3],
+        );
 
         rt.update(|s, tx| {
             s.container_w = chrome_w + hi_mount;
@@ -392,6 +422,13 @@ fn sub_half_point_width_straddling_word_break_never_shares_stale_bucket() {
         let els_wide_again = rt.elements();
         let gutter_wide_again =
             els_wide_again.iter().find(|e| e.key.as_deref() == Some("gutter-numbers")).expect("gutter-numbers");
+        let input_wide_again = els_wide_again.iter().find(|e| e.key.as_deref() == Some("input")).expect("input");
+        assert!(
+            (input_wide_again.rect[3] - input_wide.rect[3]).abs() < 1e-3,
+            "fixed .rows(4) editor height must remain unchanged after widening back: {} -> {}",
+            input_wide.rect[3],
+            input_wide_again.rect[3],
+        );
         assert_eq!(gutter_wide_again.text.as_deref(), Some("1\n2"));
     })
     .join()

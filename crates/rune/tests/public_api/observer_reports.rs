@@ -276,3 +276,71 @@ fn headless_coarse_step_with_multiple_timers_keeps_layout_reports_monotonic() {
     assert_eq!(laid_out, 180.0);
     assert_eq!(rt.state.reports, [300.0, 240.0, 180.0]);
 }
+
+#[test]
+fn on_layout_any_exact_reports_sub_half_point_width_changes_with_fixed_height() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use rune::{Cx, El};
+
+    struct State {
+        width: f32,
+        coarse: Rc<RefCell<Vec<[f32; 4]>>>,
+        exact: Rc<RefCell<Vec<[f32; 4]>>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let coarse = Rc::clone(&s.coarse);
+        let exact = Rc::clone(&s.exact);
+        col()
+            .w_full()
+            .h_full()
+            .instant_changes()
+            .child(el().key("coarse").size(s.width, 80.0).on_layout_any(move |r, tx| {
+                coarse.borrow_mut().push(r);
+                tx.live_only();
+            }))
+            .child(el().key("exact").size(s.width, 80.0).on_layout_any_exact(move |r, tx| {
+                exact.borrow_mut().push(r);
+                tx.live_only();
+            }))
+    }
+
+    let coarse = Rc::new(RefCell::new(Vec::new()));
+    let exact = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(
+        State { width: 100.0, coarse: Rc::clone(&coarse), exact: Rc::clone(&exact) },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(coarse.borrow().len(), 1);
+    assert_eq!(exact.borrow().len(), 1);
+    assert_eq!(exact.borrow()[0], [0.0, 80.0, 100.0, 80.0]);
+
+    // Sub-half-point width resize with fixed height and position:
+    // on_layout_any keeps its half-point deadband, while on_layout_any_exact fires immediately.
+    rt.update(|s, _| s.width = 100.25);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(coarse.borrow().len(), 1, "on_layout_any preserves >0.5 pt threshold");
+    assert_eq!(exact.borrow().len(), 2, "on_layout_any_exact reports <=0.5 pt width change");
+    assert_eq!(exact.borrow()[1], [0.0, 80.0, 100.25, 80.0]);
+
+    // Idle frames after exact report settle cleanly with zero extra reports or commits.
+    let commits = rt.stats.commits;
+    assert!(!rt.frame(1.0 / 60.0));
+    assert_eq!(exact.borrow().len(), 2);
+    assert_eq!(rt.stats.commits, commits);
+
+    // Resizing back by 0.25 pt also fires once and settles.
+    rt.update(|s, _| s.width = 100.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(coarse.borrow().len(), 1);
+    assert_eq!(exact.borrow().len(), 3);
+    assert_eq!(exact.borrow()[2], [0.0, 80.0, 100.0, 80.0]);
+}

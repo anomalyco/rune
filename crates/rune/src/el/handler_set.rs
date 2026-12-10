@@ -133,6 +133,8 @@ pub(crate) struct Handlers {
     pub on_far_from_bottom: Option<(f32, FarFromBottomBasis, AtBottomFn)>,
     pub on_visible_rows: Option<VisibleRowsFn>,
     pub on_layout: Option<LayoutTxFn>,
+    /// `El::on_layout_any_exact`: report any laid-out rect change without the half-point deadband.
+    pub on_layout_exact: bool,
     pub on_screen_layout: Option<LayoutTxFn>,
     pub on_drawn_layout: Option<LayoutTxFn>,
     /// `El::on_visible`: the element came on screen (`true`) or left it.
@@ -329,6 +331,7 @@ impl Empty for Handlers {
         on_far_from_bottom: None,
         on_visible_rows: None,
         on_layout: None,
+        on_layout_exact: false,
         on_screen_layout: None,
         on_drawn_layout: None,
         on_visible: None,

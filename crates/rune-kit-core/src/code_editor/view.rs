@@ -315,7 +315,7 @@ pub(super) fn attach_layout_observer(
     layout_handle: Option<CodeLayoutHandle>,
 ) -> El {
     if wrap && let Some(slot) = gutter_slot {
-        el.on_layout_any(move |rect, tx| {
+        el.on_layout_any_exact(move |rect, tx| {
             let changed = slot.borrow_mut().update_wrap_width(site_key, rect[2]);
             if let Some(handle) = &layout_handle {
                 handle.record_text_rect(rect, !changed);
