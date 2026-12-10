@@ -181,7 +181,7 @@ impl El {
             return self;
         }
         if let Some(t) = &mut self.text {
-            let t: &mut TextSpec = &mut **t;
+            let t: &mut TextSpec = t;
             let cold = &mut t.cold;
             if for_each_valid_no_wrap_range(&t.content, ranges, |r| cold.no_wrap_ranges.push(r)) {
                 merge_no_wrap_ranges(&mut cold.no_wrap_ranges);

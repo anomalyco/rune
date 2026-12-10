@@ -457,18 +457,21 @@ impl Renderer {
     }
 
     #[cfg(target_os = "windows")]
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn clear_dx12_shader_cache(device: &wgpu::Device) -> usize {
         rune_render::RendererCore::clear_dx12_shader_cache(device)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn drop_shader_modules(&mut self) {
         self.core.drop_shader_modules();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn release_pipeline_cache(&mut self) {
         self.core.release_pipeline_cache();

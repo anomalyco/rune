@@ -739,6 +739,7 @@ pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::
 include!("tooling/parser_tests.rs");
 
 pub(crate) mod headless_run;
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 pub(crate) mod inspect_socket;
 pub(crate) mod interaction;
 pub(crate) mod perf_warn;
