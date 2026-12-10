@@ -12,7 +12,7 @@ pub enum Priority {
     Prewarm,
 }
 
-/// Immediate outcome of submitting a compile request to [`CompileWorker`].
+/// Immediate outcome of submitting a compile request to [`super::CompileWorker`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnqueueStatus {
     /// Result is already sitting in the completed queue; poll immediately.

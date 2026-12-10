@@ -4,7 +4,7 @@ use rav1d::include::dav1d::headers::{DAV1D_MC_IDENTITY, DAV1D_MC_UNKNOWN, Dav1dM
 use rav1d::include::dav1d::picture::Dav1dPicture;
 use yuv::{YuvPlanarImage, YuvRange};
 
-use super::super::checked_rgba_bytes_with;
+use super::checked_rgba_bytes_with;
 use super::super::limits::too_large;
 use super::picture::{
     Chroma, Matrix, picture_chroma, picture_matrix, picture_range, plane_u8, plane_u16, seq_hdr,
@@ -16,7 +16,7 @@ pub(super) fn picture_to_rgba(pic: &Dav1dPicture, limits: ImageLimits) -> Result
     let (Ok(w), Ok(h)) = (usize::try_from(pic.p.w), usize::try_from(pic.p.h)) else {
         return Err(too_large());
     };
-    let (w32, h32, byte_len) = super::checked_rgba_bytes_with(w, h, limits)?;
+    let (w32, h32, byte_len) = checked_rgba_bytes_with(w, h, limits)?;
     let chroma = picture_chroma(pic.p.layout)?;
     let bpc = match pic.p.bpc {
         8 | 10 | 12 | 16 => pic.p.bpc as u32,

@@ -2,7 +2,7 @@ use super::super::display::DisplayGeometry;
 use crate::clock::{FrameIndex, RationalTime};
 use crate::native_surface::{Format, Orient};
 
-/// Backing storage class of a [`VideoFrame`].
+/// Backing storage class of a [`super::VideoFrame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrameStorageKind {
     /// CPU memory (`ByteFrame` plane buffers).
@@ -12,7 +12,7 @@ pub enum FrameStorageKind {
     Gpu,
 }
 
-/// Resident CPU and GPU byte footprint attributed to a [`VideoFrame`] or cache pool.
+/// Resident CPU and GPU byte footprint attributed to a [`super::VideoFrame`] or cache pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FrameMemory {
     /// Resident CPU memory bytes (for example packed plane buffers).
@@ -74,7 +74,7 @@ impl FrameMemory {
     }
 }
 
-/// Internal per-frame metadata carried on [`Frame`].
+/// Internal per-frame metadata carried on [`super::Frame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FrameMeta {
     pub(crate) display: DisplayGeometry,

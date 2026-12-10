@@ -125,4 +125,3 @@ pub(super) fn plane_u16(pic: &Dav1dPicture, plane: usize, w: usize, h: usize, ch
         Ok((Cow::Owned(owned), stride))
     }
 }
-

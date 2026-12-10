@@ -19,12 +19,12 @@ pub(crate) use meta::FrameMeta;
 /// Deterministic, reference-counted handle to a decoded video frame (CPU or GPU backed).
 ///
 /// Cloning is O(1) (`Arc` increment) and safe to hand across decoder worker threads, scrubbing
-/// caches ([`super::FrameRingCache`]), and multiple [`NativeSurface`] viewports without copying
+/// caches ([`super::FrameRingCache`]), and multiple [`crate::native_surface::NativeSurface`] viewports without copying
 /// pixel planes or duplicating GPU handles.
 ///
 /// Any release / pool-return callback installed via [`VideoFrameBuilder::on_release`] (or on the
 /// wrapped [`GpuFrame`]) runs **strictly once** when the **last** strong reference — across all
-/// `VideoFrame` clones, [`NativeSurface`] mailboxes, and in-flight GPU submissions — drops,
+/// `VideoFrame` clones, [`crate::native_surface::NativeSurface`] mailboxes, and in-flight GPU submissions — drops,
 /// strictly after the backing CPU buffers or OS GPU handles have been released.
 #[derive(Clone)]
 pub struct VideoFrame {
@@ -289,7 +289,7 @@ impl VideoFrame {
         self.frame.meta.memory.total_bytes()
     }
 
-    /// Current strong reference count across all clones, [`NativeSurface`] slots, and in-flight
+    /// Current strong reference count across all clones, [`crate::native_surface::NativeSurface`] slots, and in-flight
     /// GPU submissions.
     #[must_use]
     pub fn ref_count(&self) -> usize {
