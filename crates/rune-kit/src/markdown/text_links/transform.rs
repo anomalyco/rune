@@ -14,7 +14,7 @@ const EMPTY_MAP: &BlockMap = &BlockMap::None;
 
 /// Applies `wire` to a parsed document's blocks, maps and precomputed metadata, reusing cached
 /// per-block and per-row results under `(digest, wire.id)`.
-pub(super) fn apply(
+pub(in crate::markdown) fn apply(
     blocks: &Rc<Vec<Block>>,
     maps: &Rc<Vec<BlockMap>>,
     meta: &Meta,
