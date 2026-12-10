@@ -113,10 +113,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn rebound_press_path(&self, nodes: &[Node]) -> Option<String> {
         let (old_path, long_press_drag, is_drag, button) = if let Some(held) = self.pointer.press.held() {
             (held.path.as_str(), false, held.drag_handler.is_some(), held.button)
-        } else if let Some(path) = self.pointer.long_press.active_drag_path() {
-            (path, true, false, crate::PointerButton::Primary)
         } else {
-            return None;
+            (self.pointer.long_press.active_drag_path()?, true, false, crate::PointerButton::Primary)
         };
         if nodes.iter().any(|n| n.path == old_path) { return None; }
         let matches = |n: &Node| {

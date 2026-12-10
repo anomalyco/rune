@@ -357,6 +357,7 @@ impl TreeState {
     ///   `virtual_rows` inside a memo) with zero `HashSet` insertions;
     /// - `strong_count() > 1` is skipped while `memo_active` (already accounted in
     ///   `rune.runtime.memo.{live,cold}`), and deduplicated once via `seen` when `!memo_active`.
+    ///
     /// `hover_within` (not accounted by `MemoCache`) is always counted once via `seen`.
     pub(in crate::runtime) fn retained_bytes(&self, memo_active: bool) -> usize {
         #[inline]

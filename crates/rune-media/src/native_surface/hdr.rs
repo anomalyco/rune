@@ -31,7 +31,7 @@ const PQ_C3: f32 = (2392.0 / 4096.0) * 32.0;
 // ITU-R BT.2100-2 Table 5 HLG constants.
 const HLG_A: f32 = 0.178_832_77;
 const HLG_B: f32 = 0.284_668_92;
-const HLG_C: f32 = 0.559_910_73;
+const HLG_C: f32 = 0.559_910_7;
 
 /// SMPTE ST 2084 (PQ) EOTF: non-linear signal `e ∈ [0, 1]` → normalized luminance `[0, 1]` where
 /// `1.0` equals [`PQ_PEAK_NITS`] (`10_000 cd/m²`).

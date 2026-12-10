@@ -627,7 +627,7 @@ fn headless_drain_requests_propagates_wake_and_urgent_for_visible_and_hidden() {
 
     let mut pool = WindowPool::new(vec![w_vis, w_hid], &args, &desktop, 1.0, true, wake).unwrap();
     let now = crate::time::now();
-    let mut clocks = vec![FrameClock::new(now), FrameClock::new(now)];
+    let mut clocks = [FrameClock::new(now), FrameClock::new(now)];
     assert!(pool.windows[0].visible());
     assert!(!pool.windows[1].visible());
     assert!(pool.windows[0].is_inspect_idle());

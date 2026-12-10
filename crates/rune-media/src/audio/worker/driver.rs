@@ -353,13 +353,13 @@ impl DriverState {
                             if !pull_mode {
                                 g.buffer.commit_read(accepted);
                             }
-                            drop(apply_event(
+                            let _ = apply_event(
                                 &mut g,
                                 sample_rate,
                                 Event::WroteWhilePaused {
                                     frames: accepted as u64,
                                 },
-                            ));
+                            );
                         }
                         if pull_mode
                             && g.phase.pending_device().is_none()
@@ -582,15 +582,15 @@ fn record_accepted_before_rebind(
     now: Instant,
     pull_mode: bool,
 ) {
-    drop(apply_event(
+    let _ = apply_event(
         &mut *g,
         sample_rate,
         Event::WroteWhilePaused {
             frames: accepted as u64,
         },
-    ));
+    );
     let prev_latency = g.phase.latency_at(now, sample_rate);
-    drop(apply_event(
+    let _ = apply_event(
         &mut *g,
         sample_rate,
         Event::Wrote {
@@ -598,7 +598,7 @@ fn record_accepted_before_rebind(
             latency: prev_latency.saturating_add(accepted as u64),
             now,
         },
-    ));
+    );
     if pull_mode {
         g.render.commit(accepted);
     }

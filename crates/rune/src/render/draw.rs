@@ -448,7 +448,7 @@ impl Renderer {
 
     /// Whether `submit` is `queue.submit` after `before_submit` and nothing more: no native video
     /// surface waits on the frame's submission, so another thread may make it.
-    #[cfg(any(target_os = "macos", target_os = "android", test))]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     pub(crate) fn submits_plainly(&self) -> bool {
         self.surfaces.as_ref().is_none_or(|s| s.draws_nothing())
             && self.surface_importer.as_ref().is_none_or(|i| !i.has_pending_submit())
@@ -456,7 +456,7 @@ impl Renderer {
 
     /// Advances native-surface importer frame generation and records first-frame submission when
     /// a plain worker-thread submission bypasses [`Self::submit`].
-    #[cfg(any(target_os = "macos", target_os = "android", test))]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     pub(crate) fn note_plain_submit(&self) {
         if let Some(s) = &self.surfaces {
             s.note_frame_submitted();

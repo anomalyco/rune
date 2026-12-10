@@ -399,7 +399,7 @@ fn cached_and_deferred_reads_use_inline_fast_path_and_cutoff() {
     assert!(cache.entries["deferred-sel"].reads.hold());
     let pulls_before = cache.dep_pull_validations;
     let guard = scope(cache);
-    region("deferred-sel", || col());
+    region("deferred-sel", col);
     cache = guard.finish().0;
     assert_eq!(
         cache.dep_pull_validations, pulls_before,

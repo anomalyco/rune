@@ -203,14 +203,15 @@ fn shared_slab_renders_pre_growth_post_growth_and_nested_layers_accurately() {
     // Layer 0 (pre-growth) has a red background and a nested pure-blue child on its right half;
     // layer 17 (post-growth) is green.
     let (w, h) = (192u32, 32u32);
-    let mut insts = Vec::new();
     // Layer 0 (outer, at x=0..16, y=0..16) with nested isolated child at x=8..16, y=0..16.
-    insts.push(Instance::begin_layer([0.0, 0.0, 16.0, 16.0], NO_CLIP, LayerSpec { opacity: 0.99, ..Default::default() }));
-    insts.push(solid([0.0, 0.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0]));
-    insts.push(Instance::begin_layer([8.0, 0.0, 8.0, 16.0], NO_CLIP, LayerSpec { opacity: 0.99, ..Default::default() }));
-    insts.push(solid([8.0, 0.0, 8.0, 16.0], [0.0, 0.0, 1.0, 1.0]));
-    insts.push(Instance::end_layer());
-    insts.push(Instance::end_layer());
+    let mut insts = vec![
+        Instance::begin_layer([0.0, 0.0, 16.0, 16.0], NO_CLIP, LayerSpec { opacity: 0.99, ..Default::default() }),
+        solid([0.0, 0.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0]),
+        Instance::begin_layer([8.0, 0.0, 8.0, 16.0], NO_CLIP, LayerSpec { opacity: 0.99, ..Default::default() }),
+        solid([8.0, 0.0, 8.0, 16.0], [0.0, 0.0, 1.0, 1.0]),
+        Instance::end_layer(),
+        Instance::end_layer(),
+    ];
 
     // 16 more sibling layers (total 18 targets, forcing slab growth 16 -> 32 mid-commit).
     for i in 1..17usize {

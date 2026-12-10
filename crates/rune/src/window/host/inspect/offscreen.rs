@@ -201,7 +201,7 @@ pub(super) fn render_inspect_offscreen_frame(
         None
     };
 
-    drop(renderer.submit(&gpu.queue, encoder));
+    let _ = renderer.submit(&gpu.queue, encoder);
     if let Some(batch) = capture_batch {
         batch.spawn_native(Arc::clone(gpu), host.frame_capture.sink());
     }

@@ -69,6 +69,7 @@ fn display_id_from_raw_is_distinct_ordered_and_safe_in_displays() {
     assert_eq!(DisplayTarget::Id(PRIMARY.clone()), DisplayTarget::Id(DisplayId::from_raw(1)));
     assert_ne!(DisplayTarget::Id(PRIMARY.clone()), DisplayTarget::Id(SECONDARY.clone()));
 
+    #[allow(clippy::mutable_key_type)]
     let mut routes = BTreeMap::new();
     routes.insert(PRIMARY.clone(), "left");
     routes.insert(SECONDARY.clone(), "right");

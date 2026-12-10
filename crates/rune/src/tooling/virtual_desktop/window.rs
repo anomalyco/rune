@@ -212,7 +212,7 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
         if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
     }
     fn run_on_clipboard_change(&mut self) {
-        if let Some(f) = self.on_clipboard_change { self.rt.update(|s, tx| f(s, tx)); }
+        if let Some(f) = self.on_clipboard_change { self.rt.update(f); }
     }
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests {
         let reqs = self.shared.drain(|f| {

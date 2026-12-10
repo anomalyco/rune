@@ -94,7 +94,7 @@ impl DmabufBuffer {
             let dev_ino = if unsafe { libc::fstat(raw_fd, stat.as_mut_ptr()) } == 0 {
                 // SAFETY: `fstat` succeeded and initialized `stat`.
                 let st = unsafe { stat.assume_init() };
-                Some((st.st_dev as u64, st.st_ino as u64))
+                Some((st.st_dev, st.st_ino))
             } else {
                 None
             };

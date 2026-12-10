@@ -140,7 +140,7 @@ fn disk_spill_rejects_tampered_size_and_non_regular_files() {
     std::fs::write(&spilled_path, vec![7u8; 128]).unwrap();
     assert!(cache.get(0).is_none());
     assert_eq!(cache.stats().disk_chunks, 0);
-    if std::fs::remove_file(&spilled_path).is_err() {}
+    let _ignored = std::fs::remove_file(&spilled_path);
 
     // Re-spill chunk 1, then replace with a symlink on Unix and verify symlink_metadata rejects it.
     #[cfg(unix)]
@@ -162,12 +162,12 @@ fn disk_spill_rejects_tampered_size_and_non_regular_files() {
         symlink(&target, &chunk1_path).unwrap();
         assert!(cache.get(1).is_none());
         assert_eq!(cache.stats().disk_chunks, 0);
-        if std::fs::remove_file(&chunk1_path).is_err() {}
-        if std::fs::remove_file(&target).is_err() {}
+        let _ignored = std::fs::remove_file(&chunk1_path);
+        let _ignored = std::fs::remove_file(&target);
     }
 
     drop(cache);
-    if std::fs::remove_dir(&dir).is_err() {}
+    let _ignored = std::fs::remove_dir(&dir);
 }
 
 #[test]

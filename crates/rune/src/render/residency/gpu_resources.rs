@@ -347,10 +347,8 @@ impl Renderer {
 
         let images = out.kind_mut(GpuResourceKind::ImageAtlas);
         images.add(texture_logical_bytes(&self.stand_in), 1);
-        for slot in &self.images {
-            if let Some((tex, _)) = slot {
-                images.add(texture_logical_bytes(tex), 1);
-            }
+        for (tex, _) in self.images.iter().flatten() {
+            images.add(texture_logical_bytes(tex), 1);
         }
 
         let native = out.kind_mut(GpuResourceKind::NativeSurfaces);

@@ -641,8 +641,8 @@ fn pinned_image_fast_and_pinned_image_match_uber_shader_pixels() {
     for y in 0..16u8 {
         for x in 0..16u8 {
             let a = if y < 12 { 255u8 } else { 140u8 };
-            let r = x.saturating_mul(16).min(255);
-            let g = y.saturating_mul(16).min(255);
+            let r = x.saturating_mul(16);
+            let g = y.saturating_mul(16);
             let b = 255u8.saturating_sub(x.saturating_mul(12));
             rgba.extend_from_slice(&[r, g, b, a]);
         }
@@ -842,7 +842,7 @@ fn dense_settings_sheet_over_image_grid_preserves_pinned_and_image_fast_via_hybr
     }
 
     let len = kinds.len() as u32;
-    assert!(pipeline_runs(&kinds, 0..len, all_pinned.unwrap(), false).count() > MAX_IMAGE_SPAN_RUNS);
+    assert!(pipeline_runs(&kinds, 0..len, MASK_VULKAN, false).count() > MAX_IMAGE_SPAN_RUNS);
     let (split, draws) = collect_draws(&kinds, 0..len, all_pinned, false, false);
     assert!(split, "grid + settings sheet span must not fall back to monolithic uber shader");
     assert!(draws.len() <= MAX_IMAGE_SPAN_RUNS, "hybrid draws must stay bounded: {}", draws.len());

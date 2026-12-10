@@ -458,7 +458,6 @@ impl RuntimeCore {
             let h = hit(&inp.edit, flow, tx, ty, s, inp.single_line);
             let glyph = n
                 .text()
-                .as_deref()
                 .and_then(|spec| input_glyph_offset(&inp.edit, spec.display_str(Some(inp)), flow, h, tx, ty, s));
             (Some(h.caret), glyph)
         } else {

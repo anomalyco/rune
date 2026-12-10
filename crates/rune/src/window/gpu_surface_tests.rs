@@ -501,10 +501,8 @@ fn direct_surface_configure_calls(rel: &str, src: &str) -> Vec<String> {
     src.split('\n')
         .zip(stripped.split('\n'))
         .enumerate()
-        .filter_map(|(idx, (orig, code))| {
-            code.contains("surface.configure(")
-                .then(|| format!("{rel}:{}: {}", idx + 1, orig.trim()))
-        })
+        .filter(|(_, (_, code))| code.contains("surface.configure("))
+        .map(|(idx, (orig, _))| format!("{rel}:{}: {}", idx + 1, orig.trim()))
         .collect()
 }
 

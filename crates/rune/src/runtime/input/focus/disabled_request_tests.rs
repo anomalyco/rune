@@ -54,7 +54,7 @@ fn culled_feed_view(s: &CulledFeed, _: &mut Cx<CulledFeed>) -> El {
             .disabled(s.disabled)
             .child(
                 col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(40.0)
-                    .children((0..s.edits.len()).map(|i| field(i))),
+                    .children((0..s.edits.len()).map(field)),
             ),
     )
 }

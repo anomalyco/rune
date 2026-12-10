@@ -50,7 +50,7 @@ impl DecodeGate {
 
     fn signal_and_wait(&self) {
         if let Some(tx) = self.entered_tx.lock().unwrap().take() {
-            drop(tx.send(()));
+            let _ignored = tx.send(());
         }
         let (lock, cv) = &*self.release;
         let mut released = lock.lock().unwrap();
@@ -589,7 +589,7 @@ fn shot_change_global_generation_and_shutdown_cancel_cleanly_with_bounded_memory
     // Clearing cache and dropping handles deterministically releases decoded frames.
     drop(running);
     drop(queued);
-    drop(pool.cache().clear());
+    let _ = pool.cache().clear();
     assert!(released.load(Ordering::Acquire) >= 1);
 }
 
@@ -775,7 +775,7 @@ fn shutdown_and_checkin_decoder_race_drops_in_flight_session_without_leak() {
             _cancel: &StripCancelToken,
             _on_frame: &mut dyn FnMut(DecodedThumbnail),
         ) -> Result<(), ThumbnailStripError> {
-            drop(self.barrier.wait());
+            self.barrier.wait();
             Ok(())
         }
     }
@@ -808,7 +808,7 @@ fn shutdown_and_checkin_decoder_race_drops_in_flight_session_without_leak() {
                 .at_secs(0.5)
                 .max_size(160),
         );
-        drop(barrier.wait());
+        barrier.wait();
         race_pool.shutdown();
         batch.wait();
 

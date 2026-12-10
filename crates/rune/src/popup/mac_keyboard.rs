@@ -464,6 +464,7 @@ impl MacPopupKeyFocus {
     }
 
     /// Resets all tracked panels and focus state (parent window closing or host shutdown).
+    #[cfg(target_os = "macos")]
     pub(crate) fn clear_all(&mut self) {
         self.panels.clear();
         self.focused = None;

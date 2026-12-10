@@ -229,7 +229,7 @@ fn shared_window_compositor_renders_effect_slots_and_reports_frame_window_key() 
                 ui: r,
             },
         );
-        drop(r.submit(&gpu.queue, enc));
+        let _ = r.submit(&gpu.queue, enc);
     };
     render_solo(&mut solo_comp, &mut solo_rt, &mut solo_renderer);
     solo_rt.set_window_key(Some("solo"));
@@ -279,7 +279,7 @@ fn shared_window_compositor_renders_effect_slots_and_reports_frame_window_key() 
             update_ms: 0.0,
             ui: r,
         });
-        drop(r.submit(&gpu.queue, enc));
+        let _ = r.submit(&gpu.queue, enc);
     };
 
     draw_win(&mut primary, &mut prim_renderer, &prim_target);

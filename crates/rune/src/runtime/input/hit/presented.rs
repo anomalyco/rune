@@ -324,7 +324,7 @@ impl RuntimeCore {
     /// without allocating temporary `Vec`s.
     pub(in crate::runtime::input) fn retain_live_hit_nodes(&self, nodes: &mut Vec<usize>) {
         if nodes.is_empty() { return; }
-        let bridge = self.paint.has_active_retained_layers().then(|| self.paint.present.as_deref()).flatten();
+        let bridge = self.paint.has_active_retained_layers().then_some(self.paint.present.as_deref()).flatten();
         let Some(bridge) = bridge else {
             nodes.retain(|&i| self.has_base_hit_id(self.tree.nodes[i].id));
             return;

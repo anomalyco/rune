@@ -41,8 +41,8 @@ pub(super) fn node_heap_bytes(node: &AkNode) -> usize {
         .saturating_add(node.description().map_or(0, str::len))
         .saturating_add(node.placeholder().map_or(0, str::len))
         .saturating_add(node.character_lengths().len())
-        .saturating_add(node.character_positions().map_or(0, |s| s.len() * std::mem::size_of::<f32>()))
-        .saturating_add(node.character_widths().map_or(0, |s| s.len() * std::mem::size_of::<f32>()))
+        .saturating_add(node.character_positions().map_or(0, std::mem::size_of_val))
+        .saturating_add(node.character_widths().map_or(0, std::mem::size_of_val))
 }
 use rune_motion::NodeId;
 use rustc_hash::{FxHashMap, FxHasher};
