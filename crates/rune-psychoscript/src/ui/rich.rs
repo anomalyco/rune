@@ -115,6 +115,13 @@ fn segment_type_error(i: usize, rule: &str, got: Value<'_>) -> String {
     format!("ui.rich: segment {i} {rule}, got {}", name(got))
 }
 
+/// `ui.rich: segment <i> <detail>`, built off the per-segment hot path.
+#[cold]
+#[inline(never)]
+fn segment_err(i: usize, detail: &str) -> String {
+    format!("ui.rich: segment {i} {detail}")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_segment(
     ctx: &HostCtx<'_>,
@@ -176,7 +183,7 @@ fn read_segment(
                 Value::Nil => Ok(()),
                 other => parse_weight(env.weights, other)
                     .map(|w| weight = Some(w))
-                    .map_err(|e| format!("ui.rich: segment {i} {e}")),
+                    .map_err(|e| segment_err(i, &e)),
             },
             "italic" => match v {
                 Value::Bool(b) => {
@@ -198,7 +205,7 @@ fn read_segment(
                 Value::Nil => Ok(()),
                 other => positive("size", other)
                     .map(|n| size = Some(n))
-                    .map_err(|e| format!("ui.rich: segment {i} {e}")),
+                    .map_err(|e| segment_err(i, &e)),
             },
             "underline" => match v {
                 Value::Bool(true) => {
@@ -228,9 +235,7 @@ fn read_segment(
                     href = Some(s.to_owned());
                     Ok(())
                 }
-                Value::Str(_) => Err(format!(
-                    "ui.rich: segment {i} href must be a non-empty string"
-                )),
+                Value::Str(_) => Err(segment_err(i, "href must be a non-empty string")),
                 other => Err(segment_type_error(i, "href must be a string", other)),
             },
             unknown => super::unknown_prop(env, Some("rich"), unknown),
@@ -244,7 +249,7 @@ fn read_segment(
         return Err(e);
     }
 
-    let seg_text = text.ok_or_else(|| format!("ui.rich: segment {i} needs a text string"))?;
+    let seg_text = text.ok_or_else(|| segment_err(i, "needs a text string"))?;
     let start = content.len();
     content.push_str(&seg_text);
     let end = content.len();

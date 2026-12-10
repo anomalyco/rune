@@ -27,8 +27,19 @@ pub const DEFAULT_NUDGE_STEP: f32 = 16.0;
 pub const COARSE_NUDGE_MULTIPLIER: f32 = 4.0;
 
 /// Stable identifier for a node in a [`NodeGraphState`](super::NodeGraphState).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GraphNodeId(String);
+
+impl Clone for GraphNodeId {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+
+    /// Reuses `self`'s string buffer, which a derived `Clone` would drop.
+    fn clone_from(&mut self, source: &Self) {
+        self.0.clone_from(&source.0);
+    }
+}
 
 impl GraphNodeId {
     /// Creates a new node identifier.

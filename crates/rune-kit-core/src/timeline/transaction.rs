@@ -417,7 +417,7 @@ pub(crate) fn apply_diffs(clips: &mut [TimelineClip], diffs: &[ClipDiff]) {
         [diff] => {
             for clip in clips.iter_mut() {
                 if clip.id == diff.clip_id {
-                    clip.track_id = diff.after_track_id.clone();
+                    clip.track_id.clone_from(&diff.after_track_id);
                     clip.start = diff.after_start;
                     clip.duration = diff.after_duration;
                     clip.source_in = diff.after_source_in;
@@ -428,7 +428,7 @@ pub(crate) fn apply_diffs(clips: &mut [TimelineClip], diffs: &[ClipDiff]) {
             let lookup: BTreeMap<&ClipId, &ClipDiff> = diffs.iter().map(|d| (&d.clip_id, d)).collect();
             for clip in clips.iter_mut() {
                 if let Some(diff) = lookup.get(&clip.id) {
-                    clip.track_id = diff.after_track_id.clone();
+                    clip.track_id.clone_from(&diff.after_track_id);
                     clip.start = diff.after_start;
                     clip.duration = diff.after_duration;
                     clip.source_in = diff.after_source_in;

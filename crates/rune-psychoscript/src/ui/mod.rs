@@ -602,6 +602,13 @@ pub(crate) const fn wrap_handle(handle: u64) -> Val {
     Val::ui_handle(handle)
 }
 
+/// `<name> is not a #rrggbb or #rrggbbaa colour`, built off [`Env::resolve`]'s cached path.
+#[cold]
+#[inline(never)]
+fn bad_hex_err(name: &str) -> String {
+    format!("{name} is not a #rrggbb or #rrggbbaa colour")
+}
+
 /// Extracts the 47-bit arena handle from an internal UI [`Val::Token`], ignoring host tokens.
 #[inline]
 pub(crate) const fn unwrap_handle(v: Val) -> Option<u64> {
@@ -615,8 +622,7 @@ impl Env {
             return Ok(c);
         }
         let c = if name.starts_with('#') {
-            rune::color::hex(name)
-                .ok_or_else(|| format!("{name} is not a #rrggbb or #rrggbbaa colour"))?
+            rune::color::hex(name).ok_or_else(|| bad_hex_err(name))?
         } else if let Some(c) = (self.palette)(name, self.dark) {
             c
         } else {
@@ -667,7 +673,11 @@ impl Env {
     }
 
     pub(crate) fn warn_once(&self, message: String) {
-        let inserted = self.warned.borrow_mut().insert(message.clone());
+        // A repeated warning (the common case on re-renders) costs one lookup, not a clone.
+        let inserted = {
+            let mut warned = self.warned.borrow_mut();
+            !warned.contains(&message) && warned.insert(message.clone())
+        };
         if inserted && let Some(script) = self.script.upgrade() {
             script.log(crate::LogLevel::Warn, &message);
         }

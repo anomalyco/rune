@@ -367,14 +367,23 @@ pub fn generate_lockfile_with(cargo_bin: &OsStr, manifest_path: &Path) -> Result
     if let Some(dir) = manifest_path.parent() {
         cmd.current_dir(dir);
     }
-    let status = cmd
-        .status()
-        .map_err(|err| format!("failed to invoke cargo: {err}"))?;
+    let status = cmd.status().map_err(|err| cargo_invoke_err(&err))?;
     if status.success() {
         return Ok(());
     }
-    let code = status.code().unwrap_or(1);
-    Err(format!("cargo generate-lockfile exited with status {code}"))
+    Err(lockfile_status_err(status.code().unwrap_or(1)))
+}
+
+#[cold]
+#[inline(never)]
+fn cargo_invoke_err(err: &std::io::Error) -> String {
+    format!("failed to invoke cargo: {err}")
+}
+
+#[cold]
+#[inline(never)]
+fn lockfile_status_err(code: i32) -> String {
+    format!("cargo generate-lockfile exited with status {code}")
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), CliError> {

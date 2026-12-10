@@ -439,7 +439,7 @@ impl NodeGraphState {
                     child.position[0] + removed.position[0],
                     child.position[1] + removed.position[1],
                 ];
-                child.parent = removed.parent.clone();
+                child.parent.clone_from(&removed.parent);
             }
         }
         self.sync_live_shapes();

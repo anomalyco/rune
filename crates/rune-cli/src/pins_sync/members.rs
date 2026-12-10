@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -49,7 +50,7 @@ fn cargo_metadata_members(cargo: &OsStr, ws_manifest: &Path) -> Result<Vec<PathB
         .arg(ws_manifest)
         .stdin(Stdio::null())
         .output()
-        .map_err(|err| format!("could not run cargo metadata: {err}"))?;
+        .map_err(|err| metadata_err("could not run cargo metadata", &err))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let reason = stderr
@@ -63,10 +64,17 @@ fn cargo_metadata_members(cargo: &OsStr, ws_manifest: &Path) -> Result<Vec<PathB
     parse_metadata_members(&output.stdout)
 }
 
+/// `<what>: <err>`, built off the `cargo metadata` success path.
+#[cold]
+#[inline(never)]
+fn metadata_err(what: &str, err: &dyn fmt::Display) -> String {
+    format!("{what}: {err}")
+}
+
 /// Picks the workspace members' manifest paths out of `cargo metadata` JSON.
 pub(super) fn parse_metadata_members(stdout: &[u8]) -> Result<Vec<PathBuf>, String> {
     let value: JsonValue = serde_json::from_slice(stdout)
-        .map_err(|err| format!("cargo metadata printed invalid JSON: {err}"))?;
+        .map_err(|err| metadata_err("cargo metadata printed invalid JSON", &err))?;
     let members: BTreeSet<&str> = value
         .get("workspace_members")
         .and_then(JsonValue::as_array)
