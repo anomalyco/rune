@@ -170,6 +170,12 @@ impl MotionState {
 
     #[cfg(test)]
     #[inline]
+    pub(in crate::runtime) fn set_reveal_for_test(&mut self, id: NodeId, phase: RevealPhase) {
+        self.reveals.insert(id, phase);
+    }
+
+    #[cfg(test)]
+    #[inline]
     pub(in crate::runtime) fn clear_reveals_for_test(&mut self) {
         self.reveals.clear();
         self.reveal_chain = RevealChain::default();
