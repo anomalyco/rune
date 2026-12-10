@@ -462,28 +462,34 @@ pub(crate) fn render_memory_section<S: 'static>(
             None
         };
         let rows_ver = (
-            pm.kind,
-            pm.secondary_label,
-            bytes_mb_bucket(pm.bytes),
-            bytes_mb_bucket(pm.peak_bytes),
-            bytes_mb_bucket(pm.rss_bytes),
-            bytes_mb_bucket(pm.shared_bytes),
-            bytes_mb_bucket(pm.commit_bytes),
-            bytes_mb_bucket(pm.secondary_bytes),
-            bytes_mb_bucket(heap_u64),
-            is_heap_exceeding_primary(&pm),
-            bd.map(|b| {
-                (
-                    b.heap_pct,
-                    b.overhead_pct,
-                    bytes_mb_bucket(Some(b.non_heap_bytes)),
-                )
-            }),
-            row_budget_tier,
-            show_hero_peak,
-            has_gauges,
-            compact_stack,
-            *theme,
+            (
+                pm.kind,
+                pm.secondary_label,
+                bytes_mb_bucket(pm.bytes),
+                bytes_mb_bucket(pm.peak_bytes),
+                bytes_mb_bucket(pm.rss_bytes),
+                bytes_mb_bucket(pm.shared_bytes),
+            ),
+            (
+                bytes_mb_bucket(pm.commit_bytes),
+                bytes_mb_bucket(pm.secondary_bytes),
+                bytes_mb_bucket(heap_u64),
+                is_heap_exceeding_primary(&pm),
+                bd.map(|b| {
+                    (
+                        b.heap_pct,
+                        b.overhead_pct,
+                        bytes_mb_bucket(Some(b.non_heap_bytes)),
+                    )
+                }),
+            ),
+            (
+                row_budget_tier,
+                show_hero_peak,
+                has_gauges,
+                compact_stack,
+                *theme,
+            ),
         );
         let mem_body_ver = (hero_ver, spark_ver, split_ver, rows_ver, gauges_ver);
         rune::memo(format!("{key_prefix}-mbody"), mem_body_ver, || {

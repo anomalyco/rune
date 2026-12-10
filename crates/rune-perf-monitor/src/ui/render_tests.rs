@@ -895,7 +895,8 @@ fn steady_1hz_ticks_keep_memos_valid_and_chart_trays_layer_free() {
                 col()
                     .w(240.0)
                     .h(140.0)
-                    .p(12.0)
+                    .px(12.0)
+                    .py(12.0)
                     .radius(CARD_CORNER_RADIUS)
                     .clip_rounded(CARD_CORNER_RADIUS)
                     .child(
