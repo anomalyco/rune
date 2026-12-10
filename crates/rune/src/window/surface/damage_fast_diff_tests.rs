@@ -218,8 +218,8 @@ fn plan_with_images_combines_same_len_fast_diff_with_dirty_image_rects() {
     }];
 
     let mut dmg = Damage::default();
-    assert!(matches!(dmg.plan_with_images_and_whole(None, &prev, size, clear, 1, atlas, true, false, &[]).plan, Plan::All(_)));
-    let planned = dmg.plan_with_images_and_whole(Some(&prev), &next, size, clear, 1, atlas, true, false, &dirty);
+    assert!(matches!(dmg.plan_with_images_and_whole(None, &prev, size, clear, 1, atlas, [0.0; 2], true, false, &[]).plan, Plan::All(_)));
+    let planned = dmg.plan_with_images_and_whole(Some(&prev), &next, size, clear, 1, atlas, [0.0; 2], true, false, &dirty);
     assert_eq!(planned.first_dirty_image, Some(1));
     let Plan::Part { draw, .. } = planned.plan else { panic!("expected partial plan with dirty image") };
     assert_eq!(draw.len(), 3, "expected top-left edit + dirty image sub-rect + bottom-right edit: {draw:?}");

@@ -787,7 +787,7 @@ pub(super) fn bounds(i: &Instance, size: (u32, u32)) -> Option<[u32; 4]> {
 }
 
 /// Like [`bounds`], returning `None` when the clip or quad contains `NaN`.
-fn checked_bounds(i: &Instance, size: (u32, u32)) -> Option<Option<[u32; 4]>> {
+pub(super) fn checked_bounds(i: &Instance, size: (u32, u32)) -> Option<Option<[u32; 4]>> {
     if i.clip.iter().any(|v| v.is_nan()) { return None; }
     let Some((x0, y0, x1, y1)) = i.damage_quad_bounds() else { return Some(None); };
     if [x0, y0, x1, y1].iter().any(|v| v.is_nan()) { return None; }

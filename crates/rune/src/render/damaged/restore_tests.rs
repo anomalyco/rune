@@ -442,11 +442,11 @@ fn arm_loop_and_give_back_respect_restore_via_copy_on_copy_dst_target() {
             let atlas = GlyphAtlas::of(&rt.text.atlas);
             let mut used_loop = false;
             if let Some(p) = looped.as_deref()
-                && damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, clear, 1, atlas).is_ok()
+                && damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, clear, 1, atlas, rt.fade_stops()).is_ok()
                 && renderer.arm_loop(&gpu.device, &gpu.queue, rt.core().paint_count(), &rt.instances, p, clear, size, OFFSCREEN_FORMAT, arm_copy_dst).is_ok()
             {
                 used_loop = true;
-            } else if let Plan::Part { draw, .. } = damage.plan(renderer.last_instances(), &rt.instances, size, clear, 1, atlas, true) {
+            } else if let Plan::Part { draw, .. } = damage.plan(renderer.last_instances(), &rt.instances, size, clear, 1, atlas, rt.fade_stops(), true) {
                 renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, clear, size, OFFSCREEN_FORMAT, arm_copy_dst);
             }
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
