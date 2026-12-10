@@ -33,27 +33,27 @@ impl DeviceId {
         #[cfg(target_os = "windows")]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
         #[cfg(target_vendor = "apple")]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
         #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
         #[cfg(any(target_os = "android", target_os = "linux", all(target_arch = "wasm32", feature = "webgl")))]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Gles>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
         #[cfg(feature = "test-gpu-noop")]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Noop>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
         #[cfg(target_arch = "wasm32")]
         if device.as_webgpu().is_some() {
