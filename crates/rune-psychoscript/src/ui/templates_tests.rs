@@ -1,15 +1,15 @@
 //! Unit tests for lazy [`Template`] storage/upgrades, retained-byte accounting, and O(1)
 //! atom-indexed `@rune/ui` prop decoding parity.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use rune::{Cx, Env as RuneEnv, Runtime};
+use rune::{Color, Cx, Env as RuneEnv, Runtime};
 
 use super::super::atoms::{Atom, NAMES, PropName, atom};
 use super::{TemplateBody, Templates, UnderTemplate};
-use crate::{HostNode, LogLevel, Script, ScriptOptions, Sources};
+use crate::{Data, HostNode, LogLevel, Script, ScriptOptions, Sources};
 
 type CacheSlot = Rc<RefCell<Option<Rc<RefCell<Templates>>>>>;
 
@@ -261,5 +261,210 @@ module.exports = {
             .any(|(lvl, msg)| *lvl == LogLevel::Error && msg.contains("unknown prop `bogusProp`")),
         "expected strict error for bogusProp, got {:?}",
         strict_logs.borrow()
+    );
+}
+
+#[test]
+fn optional_palette_tokens_preserve_fill_and_invalidate_after_upgrade() {
+    let card = rune::color::hex("#224466").expect("card hex");
+    let sel_color = rune::color::hex("#3388ff").expect("sel hex");
+    let sep1 = rune::color::hex("#aa5522").expect("sep1 hex");
+    let sep2 = rune::color::hex("#22aa88").expect("sep2 hex");
+
+    let selected = Rc::new(Cell::new(None::<Color>));
+    let separator = Rc::new(Cell::new(sep1));
+    let logged: Rc<RefCell<Vec<(LogLevel, String)>>> = Rc::default();
+
+    let sel_p = Rc::clone(&selected);
+    let sep_p = Rc::clone(&separator);
+    let palette = Rc::new(move |name: &str, _dark: bool| match name {
+        "card" => Some(card),
+        "selected" => sel_p.get(),
+        "separator" => Some(sep_p.get()),
+        "text" => Some(Color::WHITE),
+        _ => None,
+    });
+    let log_sink = Rc::clone(&logged);
+
+    let src = r#"
+const ui = require("@rune/ui");
+const CARD_SELECTED = Object.freeze({ w: 80, h: 24, fill: "card", selected: true });
+const BORDER_ONLY = Object.freeze({ w: 80, h: 24, borderWidth: 1 });
+let mode = 0;
+module.exports = {
+    setMode(m) { mode = m; },
+    render() {
+        if (mode === 0) {
+            return ui.col({ w: 200, h: 200 }, [
+                ui.box(CARD_SELECTED),
+                ui.box(BORDER_ONLY, { key: "border-layered" }),
+            ]);
+        }
+        return ui.col({ w: 200, h: 200 }, [
+            ui.box(CARD_SELECTED),
+            ui.box(BORDER_ONLY),
+        ]);
+    },
+};
+"#;
+
+    let script = Script::with_options(
+        "optional_palette_tokens",
+        Sources::single(src),
+        ScriptOptions::new()
+            .palette(palette)
+            .on_log(move |level, msg| log_sink.borrow_mut().push((level, msg.to_owned()))),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    struct State {
+        script: Script,
+        tick: u32,
+    }
+    let mut rt = Runtime::new(
+        State { script, tick: 0 },
+        |s: &State, _cx: &mut Cx<State>| {
+            let _ = s.tick;
+            s.script.render_uncached::<State>("render", false)
+        },
+        (200.0, 200.0),
+        RuneEnv::new(true, 1.0),
+    );
+    let find_at_y = |rt: &Runtime<State>, y: f32| {
+        rt.elements()
+            .into_iter()
+            .find(|e| (e.rect[2] - 80.0).abs() < 0.5 && (e.rect[1] - y).abs() < 0.5)
+            .unwrap_or_else(|| panic!("missing 80pt box at y={y}"))
+    };
+
+    // Frame 1: `"selected"` absent -> explicit `fill: "card"` preserved, zero warnings.
+    rt.frame(0.0);
+    assert_eq!(find_at_y(&rt, 0.0).fill, card);
+    assert_eq!(find_at_y(&rt, 24.0).border_color, Some(sep1));
+    assert!(logged.borrow().is_empty(), "logs: {:?}", logged.borrow());
+
+    // Frame 2: cache hit with `"selected"` still absent -> never warns or caches TRANSPARENT.
+    rt.update(|s, tx| {
+        s.tick += 1;
+        tx.instant();
+    });
+    rt.frame(0.016);
+    assert_eq!(find_at_y(&rt, 0.0).fill, card);
+    assert!(logged.borrow().is_empty(), "logs: {:?}", logged.borrow());
+
+    // Frame 3: `"selected"` appears in palette (same `dark`) AND BORDER_ONLY upgrades Under -> Both.
+    selected.set(Some(sel_color));
+    rt.state
+        .script
+        .query("setMode", [Data::Integer(1)])
+        .expect("setMode(1)");
+    rt.update(|s, tx| {
+        s.tick += 1;
+        tx.instant();
+    });
+    rt.frame(0.032);
+    assert_eq!(find_at_y(&rt, 0.0).fill, sel_color);
+    assert_eq!(find_at_y(&rt, 24.0).border_color, Some(sep1));
+    assert!(logged.borrow().is_empty(), "logs: {:?}", logged.borrow());
+
+    // Frame 4: `"selected"` removed again AND `"separator"` mutated after Under -> Both upgrade.
+    // Explicit `fill: "card"` must be restored without warning or TRANSPARENT poisoning, and
+    // BORDER_ONLY must invalidate via its merged `"separator"` colour dependency.
+    selected.set(None);
+    separator.set(sep2);
+    rt.update(|s, tx| {
+        s.tick += 1;
+        tx.instant();
+    });
+    rt.frame(0.048);
+    assert_eq!(find_at_y(&rt, 0.0).fill, card);
+    assert_eq!(find_at_y(&rt, 24.0).border_color, Some(sep2));
+    assert!(logged.borrow().is_empty(), "logs: {:?}", logged.borrow());
+}
+
+#[test]
+fn shallow_frozen_mutation_keeps_whole_and_layered_coherent_after_upgrade() {
+    let src = r#"
+const ui = require("@rune/ui");
+const corners = [4, 4, 4, 4];
+const STYLE = Object.freeze({ w: 80, h: 30, fill: "card", corners });
+let mode = 0;
+module.exports = {
+    mutate() { corners[0] = 20; },
+    setMode(m) { mode = m; },
+    render() {
+        if (mode === 0) {
+            return ui.col({ w: 200, h: 200 }, [ui.box(STYLE)]);
+        }
+        if (mode === 1) {
+            return ui.col({ w: 200, h: 200 }, [ui.box(STYLE, { key: "layered" })]);
+        }
+        return ui.col({ w: 200, h: 200 }, [
+            ui.box(STYLE),
+            ui.box(STYLE, { key: "layered" }),
+        ]);
+    },
+};
+"#;
+    let script = Script::with_options(
+        "shallow_freeze_coherence",
+        Sources::single(src),
+        ScriptOptions::new(),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    struct State {
+        script: Script,
+        tick: u32,
+    }
+    let mut rt = Runtime::new(
+        State { script, tick: 0 },
+        |s: &State, _cx: &mut Cx<State>| {
+            let _ = s.tick;
+            s.script.render_uncached::<State>("render", false)
+        },
+        (200.0, 200.0),
+        RuneEnv::new(true, 1.0),
+    );
+    let find_at_y = |rt: &Runtime<State>, y: f32| {
+        rt.elements()
+            .into_iter()
+            .find(|e| (e.rect[2] - 80.0).abs() < 0.5 && (e.rect[1] - y).abs() < 0.5)
+            .unwrap_or_else(|| panic!("missing 80pt box at y={y}"))
+    };
+
+    // Frame 1: `ui.box(STYLE)` caches `Whole` with corners[0] == 4.
+    rt.frame(0.0);
+    assert!((find_at_y(&rt, 0.0).radius - 4.0).abs() < 0.01);
+
+    // Mutate nested array inside the shallow-frozen style, then render layered (`Whole -> Both`).
+    rt.state.script.query("mutate", []).expect("mutate");
+    rt.state
+        .script
+        .query("setMode", [Data::Integer(1)])
+        .expect("setMode(1)");
+    rt.update(|s, tx| {
+        s.tick += 1;
+        tx.instant();
+    });
+    rt.frame(0.016);
+    assert!((find_at_y(&rt, 0.0).radius - 20.0).abs() < 0.01);
+
+    // Render both `ui.box(STYLE)` and `ui.box(STYLE, { key: "layered" })`: `Whole` must match
+    // `Under` (20pt), never returning the stale pre-mutation 4pt `Whole` snapshot.
+    rt.state
+        .script
+        .query("setMode", [Data::Integer(2)])
+        .expect("setMode(2)");
+    rt.update(|s, tx| {
+        s.tick += 1;
+        tx.instant();
+    });
+    rt.frame(0.032);
+    let whole_r = find_at_y(&rt, 0.0).radius;
+    let layered_r = find_at_y(&rt, 30.0).radius;
+    assert!(
+        (whole_r - 20.0).abs() < 0.01 && (layered_r - 20.0).abs() < 0.01,
+        "ui.box(STYLE) ({whole_r}) and ui.box(STYLE, {{}}) ({layered_r}) must stay coherent"
     );
 }

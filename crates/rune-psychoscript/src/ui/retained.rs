@@ -3,11 +3,10 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use rune::Color;
-
 use crate::Data;
 use crate::handle::PinGuard;
 
+use super::RecordedColor;
 use super::host::{CachedEntry, HostTemplate, HostTemplates, Prop};
 use super::templates::{Template, Templates};
 
@@ -108,7 +107,7 @@ impl Templates {
                 .saturating_add(
                     t.colors
                         .len()
-                        .saturating_mul(std::mem::size_of::<(Box<str>, Color)>()),
+                        .saturating_mul(std::mem::size_of::<(Box<str>, RecordedColor)>()),
                 )
                 .saturating_add(t.colors.iter().map(|(n, _)| n.len()).sum::<usize>());
             if seen_shared.insert(Rc::as_ptr(&t._pinned).addr()) {

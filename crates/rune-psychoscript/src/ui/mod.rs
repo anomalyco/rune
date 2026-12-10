@@ -89,7 +89,19 @@ pub(crate) fn unknown_prop(env: &Env, node: Option<&str>, name: &str) -> Result<
     Ok(())
 }
 
-pub(crate) type Resolved = Vec<(Box<str>, Color)>;
+/// One colour lookup observed while building a cached frozen template.
+///
+/// Distinguishes required colour props (`Env::resolve`, which warn and fall back to
+/// `Color::TRANSPARENT` on missing tokens) from optional theme tokens (`Env::color`, such as
+/// `"selected"`, `"separator"`, and `"text"`), so cache validation never warns or poisons
+/// `ColorCache` with `Color::TRANSPARENT` when an optional token is absent from the palette.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RecordedColor {
+    Resolved(Color),
+    Optional(Option<Color>),
+}
+
+pub(crate) type Resolved = Vec<(Box<str>, RecordedColor)>;
 
 /// Per-render environment shared across all `ui.*` calls in one render pass.
 pub(crate) struct Env {
@@ -599,7 +611,7 @@ pub(crate) const fn unwrap_handle(v: Val) -> Option<u64> {
 impl Env {
     pub(crate) fn resolve(&self, name: &str) -> Result<Color, String> {
         if let Some(c) = self.cached(name) {
-            self.note(name, c);
+            self.note(name, RecordedColor::Resolved(c));
             return Ok(c);
         }
         let c = if name.starts_with('#') {
@@ -612,12 +624,12 @@ impl Env {
             Color::TRANSPARENT
         };
         self.colors.borrow_mut().insert(name, self.render, c);
-        self.note(name, c);
+        self.note(name, RecordedColor::Resolved(c));
         Ok(c)
     }
 
     #[inline]
-    fn note(&self, name: &str, c: Color) {
+    fn note(&self, name: &str, c: RecordedColor) {
         let mut rec = self.recording.borrow_mut();
         if let Some(r) = rec.as_mut() {
             r.push((name.into(), c));
@@ -631,13 +643,15 @@ impl Env {
 
     pub(crate) fn color(&self, name: &str) -> Option<Color> {
         if let Some(c) = self.cached(name) {
-            self.note(name, c);
+            self.note(name, RecordedColor::Optional(Some(c)));
             return Some(c);
         }
-        let c = (self.palette)(name, self.dark)?;
-        self.colors.borrow_mut().insert(name, self.render, c);
-        self.note(name, c);
-        Some(c)
+        let c = (self.palette)(name, self.dark);
+        if let Some(c) = c {
+            self.colors.borrow_mut().insert(name, self.render, c);
+        }
+        self.note(name, RecordedColor::Optional(c));
+        c
     }
 
     pub(crate) fn text_color(&self) -> Color {

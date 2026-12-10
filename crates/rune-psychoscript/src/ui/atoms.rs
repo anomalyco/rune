@@ -209,6 +209,20 @@ const fn max_atom_len() -> usize {
     max
 }
 
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 const fn build_atom_table() -> [Option<Atom>; TABLE_LEN] {
     assert!(
         NAMES.len() < TABLE_LEN / 2,
@@ -221,7 +235,11 @@ const fn build_atom_table() -> [Option<Atom>; TABLE_LEN] {
         let bytes = name.as_bytes();
         assert!(!bytes.is_empty(), "Atom name must not be empty");
         let mut idx = prop_slot(bytes);
-        while table[idx].is_some() {
+        while let Some(existing) = table[idx] {
+            assert!(
+                !bytes_eq(existing.as_str().as_bytes(), bytes),
+                "duplicate Atom prop name"
+            );
             idx = (idx + 1) & TABLE_MASK;
         }
         table[idx] = Some(atom);
@@ -231,7 +249,7 @@ const fn build_atom_table() -> [Option<Atom>; TABLE_LEN] {
 }
 
 const MAX_ATOM_LEN: usize = max_atom_len();
-const ATOM_TABLE: [Option<Atom>; TABLE_LEN] = build_atom_table();
+static ATOM_TABLE: [Option<Atom>; TABLE_LEN] = build_atom_table();
 
 /// Maps a JS prop name to its [`Atom`] via a 512-byte compile-time direct-index LUT
 /// (zero global lock, zero heap allocation, O(1) 5-byte signature + linear probe).

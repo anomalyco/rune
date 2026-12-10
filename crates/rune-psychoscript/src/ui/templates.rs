@@ -6,10 +6,10 @@ use std::rc::Rc;
 
 use crate::bridge::{HostCtx, Val};
 use crate::handle::PinGuard;
-use rune::{Color, El};
+use rune::El;
 use rustc_hash::FxHashMap;
 
-use super::{Attach, Env, host, props};
+use super::{Attach, Env, RecordedColor, host, props};
 
 pub(crate) const TEMPLATES_CAP: usize = 1024;
 
@@ -42,16 +42,6 @@ impl TemplateBody {
         };
     }
 
-    fn insert_under(&mut self, under: Box<UnderTemplate>) {
-        let prev = std::mem::replace(self, TemplateBody::Whole(rune::el()));
-        *self = match prev {
-            TemplateBody::Whole(whole) | TemplateBody::Both { whole, .. } => {
-                TemplateBody::Both { whole, under }
-            }
-            TemplateBody::Under(_) => TemplateBody::Under(under),
-        };
-    }
-
     /// Owned Rust-heap bytes beneath `self` (excluding `size_of::<TemplateBody>()`).
     pub(super) fn retained_bytes(&self) -> usize {
         match self {
@@ -67,7 +57,7 @@ pub(crate) struct Template {
     pub(super) body: TemplateBody,
     dark: bool,
     reduced_motion: bool,
-    pub(super) colors: Box<[(Box<str>, Color)]>,
+    pub(super) colors: Box<[(Box<str>, RecordedColor)]>,
     checked: Cell<u64>,
     pub(super) _pinned: Rc<PinGuard>,
 }
@@ -76,14 +66,19 @@ pub(crate) struct Template {
 const _: () = assert!(std::mem::size_of::<Template>() <= std::mem::size_of::<El>() + 64);
 
 impl Template {
-    fn merge_colors(&mut self, extra: Vec<(Box<str>, Color)>) {
+    fn merge_colors(&mut self, extra: Vec<(Box<str>, RecordedColor)>) {
         if extra.is_empty() {
             return;
         }
-        let mut combined: Vec<(Box<str>, Color)> = Vec::new();
+        let mut combined: Vec<(Box<str>, RecordedColor)> = Vec::new();
         for (name, color) in extra {
-            let exists = self.colors.iter().any(|(n, _)| n.as_ref() == name.as_ref())
-                || combined.iter().any(|(n, _)| n.as_ref() == name.as_ref());
+            let exists = self
+                .colors
+                .iter()
+                .any(|(n, c)| n.as_ref() == name.as_ref() && *c == color)
+                || combined
+                    .iter()
+                    .any(|(n, c)| n.as_ref() == name.as_ref() && *c == color);
             if !exists {
                 if combined.is_empty() {
                     combined.reserve(self.colors.len() + 1);
@@ -98,15 +93,15 @@ impl Template {
     }
 }
 
-fn dedup_colors(colors: &mut Vec<(Box<str>, Color)>) {
+fn dedup_colors(colors: &mut Vec<(Box<str>, RecordedColor)>) {
     if colors.len() <= 1 {
         return;
     }
     let mut write = 0usize;
     for read in 0..colors.len() {
-        let dup = colors[..write]
-            .iter()
-            .any(|(name, _)| name.as_ref() == colors[read].0.as_ref());
+        let dup = colors[..write].iter().any(|(name, color)| {
+            name.as_ref() == colors[read].0.as_ref() && *color == colors[read].1
+        });
         if !dup {
             if write != read {
                 colors.swap(write, read);
@@ -166,9 +161,10 @@ impl Templates {
         }
         let holds = t.dark == env.dark
             && t.reduced_motion == env.reduced_motion
-            && t.colors
-                .iter()
-                .all(|(n, c)| env.resolve(n).ok() == Some(*c));
+            && t.colors.iter().all(|(n, expected)| match *expected {
+                RecordedColor::Resolved(c) => env.resolve(n).ok() == Some(c),
+                RecordedColor::Optional(opt) => env.color(n) == opt,
+            });
         if holds {
             t.checked.set(env.render);
         }
@@ -203,10 +199,12 @@ impl Templates {
         };
         *env.recording.borrow_mut() = Some(Vec::new());
         props.finish(&mut whole, env, is_text, None, attach);
-        let finish_colors = env.recording.take().unwrap_or_default();
+        let finish_colors = env.recording.take();
         let ret = whole.clone();
         t.body.insert_whole(whole);
-        t.merge_colors(finish_colors);
+        if let Some(finish_colors) = finish_colors {
+            t.merge_colors(finish_colors);
+        }
         Some(Reuse::Whole(ret))
     }
 
@@ -217,16 +215,17 @@ impl Templates {
         key: (u64, u8),
         env: &Env,
         whole: El,
-        mut colors: Vec<(Box<str>, Color)>,
+        mut colors: Vec<(Box<str>, RecordedColor)>,
     ) {
+        dedup_colors(&mut colors);
         if let Some(existing) = self.nodes.get_mut(&key)
             && Self::is_valid(existing, env)
         {
-            existing.body.insert_whole(whole);
-            existing.merge_colors(colors);
+            existing.body = TemplateBody::Whole(whole);
+            existing.colors = colors.into_boxed_slice();
+            existing.checked.set(env.render);
             return;
         }
-        dedup_colors(&mut colors);
         self.insert_fresh(ctx, style_val, key, env, TemplateBody::Whole(whole), colors);
     }
 
@@ -239,14 +238,28 @@ impl Templates {
         env: &Env,
         under: El,
         props: props::Props,
-        mut colors: Vec<(Box<str>, Color)>,
+        mut colors: Vec<(Box<str>, RecordedColor)>,
+        is_text: bool,
+        attach: &'static Attach,
     ) {
         let under = Box::new(UnderTemplate { el: under, props });
         if let Some(existing) = self.nodes.get_mut(&key)
             && Self::is_valid(existing, env)
         {
-            existing.body.insert_under(under);
-            existing.merge_colors(colors);
+            // Derive `whole` from the fresh `(under, props)` snapshot rather than keeping an older
+            // `Whole` entry so shallow-frozen objects with mutated nested arrays/objects stay
+            // coherent between `ui.box(STYLE)` and `ui.box(STYLE, {})`.
+            let mut whole = under.el.clone();
+            let finish_props = under.props.clone();
+            *env.recording.borrow_mut() = Some(Vec::new());
+            finish_props.finish(&mut whole, env, is_text, None, attach);
+            if let Some(finish_colors) = env.recording.take() {
+                colors.extend(finish_colors);
+            }
+            dedup_colors(&mut colors);
+            existing.body = TemplateBody::Both { whole, under };
+            existing.colors = colors.into_boxed_slice();
+            existing.checked.set(env.render);
             return;
         }
         dedup_colors(&mut colors);
@@ -260,7 +273,7 @@ impl Templates {
         key: (u64, u8),
         env: &Env,
         body: TemplateBody,
-        colors: Vec<(Box<str>, Color)>,
+        colors: Vec<(Box<str>, RecordedColor)>,
     ) {
         if self.nodes.len() >= TEMPLATES_CAP && !self.nodes.contains_key(&key) {
             self.nodes.clear();

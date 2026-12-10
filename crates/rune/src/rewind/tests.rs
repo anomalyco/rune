@@ -529,13 +529,68 @@ fn default_rewind_budget_is_8_mib_and_bounds_words_capacity() {
     for step in 1..=8u32 {
         assert!(t.record_unchanged(1, 0.1 + step as f64 * 0.016, (400.0, 300.0)));
     }
+    let cap_ceiling = budget / std::mem::size_of::<u32>();
+    let target_cap = cap_ceiling + cap_ceiling / 4;
     assert!(
-        t.words.capacity() <= budget / std::mem::size_of::<u32>(),
-        "transient words spike should shrink back to budget ceiling, got cap {}",
+        t.words.capacity() <= target_cap,
+        "transient words spike should shrink back to budget target ({target_cap}), got cap {}",
         t.words.capacity()
     );
     assert_eq!(t.name_heap_bytes(), 0);
     if procwatch::gauges_enabled() {
         assert_eq!(t.gauge_bytes(), t.heap_bytes());
+    }
+}
+
+#[test]
+fn steady_full_ring_does_not_oscillate_words_capacity() {
+    let budget = 8192usize;
+    let cap_ceiling = budget / std::mem::size_of::<u32>();
+    let target_cap = cap_ceiling + cap_ceiling / 4;
+    let mut t = tape::Tape::new(60.0, budget);
+    // Simulate a prior transient spike so eviction shrinks `words` to `target_cap`, then push
+    // many consecutive steady frames at the full ring budget and verify `words.capacity()` stays
+    // completely flat (zero per-frame realloc/shrink oscillation).
+    t.words.reserve(cap_ceiling * 2);
+    for frame in 0..80u32 {
+        t.begin(frame as f64 * (1.0 / 60.0), (400.0, 300.0));
+        for i in 0..16u64 {
+            let x = (frame as f32) + (i as f32) * 10.0;
+            t.sample_tagged(
+                i + 1,
+                tape::quantize([x, x * 0.5, 20.0 + (frame % 7) as f32, 16.0], 0.5 + (frame % 5) as f32 * 0.1),
+                false,
+                Some("steady_cell"),
+                || unreachable!(),
+            );
+        }
+        t.end_for(1);
+        if frame == 20 {
+            assert!(t.frames.len() > 1);
+            assert!(t.bytes() <= budget, "bytes {} > budget {budget}", t.bytes());
+            assert!(t.words.capacity() <= target_cap);
+        }
+    }
+    let settled_cap = t.words.capacity();
+    assert!(settled_cap <= target_cap, "settled cap {settled_cap} > {target_cap}");
+    for frame in 80..160u32 {
+        t.begin(frame as f64 * (1.0 / 60.0), (400.0, 300.0));
+        for i in 0..16u64 {
+            let x = (frame as f32) + (i as f32) * 10.0;
+            t.sample_tagged(
+                i + 1,
+                tape::quantize([x, x * 0.5, 20.0 + (frame % 7) as f32, 16.0], 0.5 + (frame % 5) as f32 * 0.1),
+                false,
+                Some("steady_cell"),
+                || unreachable!(),
+            );
+        }
+        t.end_for(1);
+        assert!(t.bytes() <= budget, "bytes {} > budget {budget}", t.bytes());
+        assert_eq!(
+            t.words.capacity(),
+            settled_cap,
+            "steady full-ring frame {frame} must not oscillate words.capacity()"
+        );
     }
 }

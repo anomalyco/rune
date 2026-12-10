@@ -29,15 +29,22 @@ pub(crate) enum TapeName {
     Dyn(Box<str>),
 }
 
-const _: () = assert!(std::mem::size_of::<TapeName>() == std::mem::size_of::<String>());
+const _: () = assert!(std::mem::size_of::<TapeName>() <= std::mem::size_of::<String>());
 
 impl TapeName {
     pub(crate) const EMPTY: Self = Self::Static("");
 
     #[inline]
-    pub(crate) fn from_dyn(s: String) -> Self {
+    pub(crate) fn from_dyn(mut s: String) -> Self {
         if s.is_empty() {
+            if s.capacity() > 0 {
+                s.zeroize();
+            }
             Self::EMPTY
+        } else if s.capacity() != s.len() {
+            let boxed: Box<str> = Box::from(s.as_str());
+            s.zeroize();
+            Self::Dyn(boxed)
         } else {
             Self::Dyn(s.into_boxed_str())
         }
@@ -202,8 +209,12 @@ pub(crate) struct Tape {
     pub names: Vec<TapeName>,
     /// Parallel to `names`: true when the name came from a static `El::trace_name`.
     pub static_names: Vec<bool>,
-    name_bytes: usize,
-    /// Sum of `TapeName::heap_bytes()` across `names` (for O(1) `heap_bytes()`).
+    /// Logical UTF-8 byte length sum across `names` (including borrowed static labels), used by
+    /// `Tape::bytes()` for retention accounting. Stored as `u64` so repeated references to large
+    /// `'static` labels cannot overflow on 32-bit (`wasm32`) targets.
+    name_bytes: u64,
+    /// Exact Rust-heap bytes owned by `names` (`0` for `TapeName::Static`, `len` for
+    /// `TapeName::Dyn`), used by `Tape::heap_bytes()` and `REWIND_GAUGE`.
     name_heap_bytes: usize,
     /// Total frames dropped from the ring by window age or byte-budget eviction.
     pub evicted_frames: u64,
@@ -315,7 +326,7 @@ impl Tape {
             self.name_heap_bytes = self.name_heap_bytes.saturating_sub(old_heap);
         }
         if old_len > 0 {
-            self.name_bytes = self.name_bytes.saturating_sub(old_len);
+            self.name_bytes = self.name_bytes.saturating_sub(old_len as u64);
             slot.zeroize_and_clear();
             self.omitted_dynamic_names = self.omitted_dynamic_names.saturating_add(1);
         } else {
@@ -325,8 +336,8 @@ impl Tape {
 
     fn intern(&mut self, node: u64, name: TapeName, is_static: bool) -> u32 {
         let id = self.names.len() as u32;
-        self.name_bytes += name.len();
-        self.name_heap_bytes += name.heap_bytes();
+        self.name_bytes = self.name_bytes.saturating_add(name.len() as u64);
+        self.name_heap_bytes = self.name_heap_bytes.saturating_add(name.heap_bytes());
         self.node_ids.push(node);
         self.names.push(name);
         self.static_names.push(is_static);
@@ -499,7 +510,7 @@ impl Tape {
         retain_by_mask(&mut self.node_ids, &keep);
         retain_by_mask(&mut self.names, &keep);
         retain_by_mask(&mut self.static_names, &keep);
-        self.name_bytes = self.names.iter().map(|n| n.len()).sum();
+        self.name_bytes = self.names.iter().fold(0u64, |acc, n| acc.saturating_add(n.len() as u64));
         self.name_heap_bytes = self.names.iter().map(TapeName::heap_bytes).sum();
         retain_by_mask(&mut self.last, &keep);
         retain_by_mask(&mut self.seen, &keep);
@@ -534,21 +545,31 @@ impl Tape {
             }
             self.words.drain(..mark.len as usize);
         }
-        // Prevent a single oversized frame from permanently pinning a 2× `words` allocation above
-        // the tape's byte budget once eviction has brought `words.len()` back under `max_bytes`.
+        // Prevent a single oversized frame from permanently pinning a 2×+ `words` allocation above
+        // the tape's byte budget once eviction has brought `words.len()` back under `max_bytes`,
+        // while keeping 25% incoming-frame headroom above `cap_ceiling` so steady full-ring frames
+        // never oscillate between doubling and shrinking.
         let cap_ceiling = self.max_bytes / std::mem::size_of::<u32>();
-        let slack_trigger = cap_ceiling.saturating_add(cap_ceiling / 4).max(256);
+        let target_cap = cap_ceiling.saturating_add(cap_ceiling / 4).max(256);
+        let slack_trigger = cap_ceiling.saturating_add(cap_ceiling / 2).max(256);
         if self.words.capacity() > slack_trigger && self.words.len() <= cap_ceiling {
-            self.words.shrink_to(cap_ceiling.max(256));
+            self.words.shrink_to(target_cap);
         }
     }
 
     /// What the recording holds, roughly: deltas, frame marks, names and per-element state.
     pub(crate) fn bytes(&self) -> usize {
-        self.words.len() * 4 + self.frames.len() * std::mem::size_of::<Mark>() + self.name_bytes
-            + self.node_ids.len() * std::mem::size_of::<u64>()
-            + self.static_names.len()
-            + self.names.len() * (std::mem::size_of::<TapeName>() + 2 * std::mem::size_of::<Q>() + 16)
+        let name_bytes = usize::try_from(self.name_bytes).unwrap_or(usize::MAX);
+        self.words.len().saturating_mul(4)
+            .saturating_add(self.frames.len().saturating_mul(std::mem::size_of::<Mark>()))
+            .saturating_add(name_bytes)
+            .saturating_add(self.node_ids.len().saturating_mul(std::mem::size_of::<u64>()))
+            .saturating_add(self.static_names.len())
+            .saturating_add(
+                self.names
+                    .len()
+                    .saturating_mul(std::mem::size_of::<TapeName>() + 2 * std::mem::size_of::<Q>() + 16),
+            )
     }
 
     /// Estimated retained Rust-heap capacity of this tape in bytes (O(1), for `procwatch::Gauge::heap`).

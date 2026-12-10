@@ -362,20 +362,23 @@ fn build(
                 let can_cache = press.is_none() && has_cb.is_none() && !p.uncacheable;
                 if can_cache && let (Some(key), Some(style_val)) = (template, layers.style) {
                     if layered {
-                        let colors = env.recording.take().unwrap_or_default();
-                        let mut under = arena.get_mut(slot).clone();
-                        if is_text {
-                            under.set_content("");
+                        if let Some(colors) = env.recording.take() {
+                            let mut under = arena.get_mut(slot).clone();
+                            if is_text {
+                                under.set_content("");
+                            }
+                            env.templates.borrow_mut().put_under(
+                                ctx,
+                                style_val,
+                                key,
+                                env,
+                                under,
+                                p.clone(),
+                                colors,
+                                is_text,
+                                attach,
+                            );
                         }
-                        env.templates.borrow_mut().put_under(
-                            ctx,
-                            style_val,
-                            key,
-                            env,
-                            under,
-                            p.clone(),
-                            colors,
-                        );
                         if let Some(own) = decode_props(
                             ctx,
                             layers.props,
@@ -391,14 +394,15 @@ fn build(
                         // Unlayered hit: finish once onto the live element and cache only `Whole`,
                         // avoiding eager `under` + `Props` clones and a second `finish` pass.
                         p.finish(arena.get_mut(slot), env, is_text, None, attach);
-                        let colors = env.recording.take().unwrap_or_default();
-                        let mut whole = arena.get_mut(slot).clone();
-                        if is_text {
-                            whole.set_content("");
+                        if let Some(colors) = env.recording.take() {
+                            let mut whole = arena.get_mut(slot).clone();
+                            if is_text {
+                                whole.set_content("");
+                            }
+                            env.templates
+                                .borrow_mut()
+                                .put_whole(ctx, style_val, key, env, whole, colors);
                         }
-                        env.templates
-                            .borrow_mut()
-                            .put_whole(ctx, style_val, key, env, whole, colors);
                         (slot, None)
                     }
                 } else {
