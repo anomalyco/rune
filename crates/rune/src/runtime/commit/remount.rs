@@ -8,11 +8,17 @@
 
 use super::*;
 
+mod boundary;
+#[cfg(test)]
+mod boundary_fallback_tests;
+#[cfg(test)]
+mod boundary_parity_tests;
 pub(super) mod eligibility;
 mod emit;
 #[cfg(test)]
 mod tests;
 
+pub(in crate::runtime) use boundary::RemountBoundaryEnv;
 use emit::{EmitCtx, ListPlan, Plan};
 
 #[allow(clippy::large_enum_variant, reason = "built, matched and dropped in one call; boxing would only add an allocation")]
@@ -41,7 +47,11 @@ fn build_indexed_row(
 }
 
 impl Measurement<'_> {
-    pub(in crate::runtime) fn remount_virtuals(mut self, text: &mut TextSystem) -> RemountOutcome {
+    pub(in crate::runtime) fn remount_virtuals(
+        mut self,
+        text: &mut TextSystem,
+        boundary_env: RemountBoundaryEnv,
+    ) -> RemountOutcome {
         self.virtual_culled.clear();
         self.key_diagnostics.begin_commit();
 
@@ -519,6 +529,20 @@ impl Measurement<'_> {
             }
         }
 
+        text.sync_external_fonts();
+        let start_text_epoch = text.text_epoch();
+        let (emit_boundary, mut pre_blocker) = match self.admit_pre_emit(
+            &plans,
+            &skipped_virtuals,
+            &skipped_items,
+            &skipped_indices,
+            start_text_epoch,
+            boundary_env,
+        ) {
+            Ok(candidate) => (Some(boundary::EmitBoundary::new(candidate)), None),
+            Err(blocker) => (None, blocker),
+        };
+
         let scale = self.env.scale;
         let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
         taffy.begin_commit();
@@ -556,9 +580,19 @@ impl Measurement<'_> {
             reused,
             path_buf,
             old_to_new,
+            boundary: emit_boundary,
         };
         emit.emit_range(0..old_len, None);
-        let EmitCtx { mut taffy, nodes, mut pending, mut reused, mut path_buf, mut old_to_new, .. } = emit;
+        let EmitCtx {
+            mut taffy,
+            mut nodes,
+            mut pending,
+            mut reused,
+            mut path_buf,
+            mut old_to_new,
+            boundary: emit_boundary,
+            ..
+        } = emit;
 
         on_spine.clear();
         self.memo.remount_spine = on_spine;
@@ -568,9 +602,49 @@ impl Measurement<'_> {
         self.memo.path_scratch = path_buf;
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
-        let (layout, mut nodes, above_fit_styles) = self.solve(text, taffy, root_id, nodes, &reused);
+        let mut solved_boundary_idx: Option<usize> = None;
+        let (mut layout, mut nodes, above_fit_styles) = if let Some(eb) = emit_boundary {
+            match self.try_solve_remount_boundary(
+                text,
+                &mut taffy,
+                &mut nodes,
+                &reused,
+                eb,
+                boundary_env,
+            ) {
+                Ok(b_idx) => {
+                    solved_boundary_idx = Some(b_idx);
+                    (taffy, nodes, Vec::new())
+                }
+                Err((blocker, b_idx_opt)) => {
+                    pre_blocker = Some(blocker);
+                    if let Some(b_idx) = b_idx_opt {
+                        boundary::dirty_boundary_ancestors_to_root(&mut taffy, &nodes, b_idx);
+                    }
+                    if text.text_epoch() != start_text_epoch {
+                        for n in nodes.iter().filter(|n| n.text().is_some()) {
+                            taffy.mark_dirty_and_ancestors(
+                                n.taffy,
+                                std::iter::successors(n.parent(), |&p| nodes[p].parent())
+                                    .map(|p| nodes[p].taffy),
+                            );
+                        }
+                    }
+                    self.solve(text, taffy, root_id, nodes, &reused)
+                }
+            }
+        } else {
+            self.solve(text, taffy, root_id, nodes, &reused)
+        };
         if self.measure_virtuals(&nodes, false, None) {
+            if let Some(b_idx) = solved_boundary_idx {
+                boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
+            }
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            self.node_index.rebuild(self.nodes.len());
+            for (i, n) in self.nodes.iter().enumerate() {
+                self.node_index.insert(n.id, i);
+            }
             nodes.clear();
             *self.spare_nodes = nodes;
             pending.clear();
@@ -580,6 +654,17 @@ impl Measurement<'_> {
             self.virtual_items.clear_staged();
             *self.layout = layout;
             return RemountOutcome::Retry;
+        }
+        if self.committing {
+            if solved_boundary_idx.is_some() {
+                self.stats.bounded_remounts += 1;
+                self.stats.layout_commit_kind = Some("remount_bounded");
+            } else {
+                if let Some(blocker) = pre_blocker {
+                    blocker.record(self.stats);
+                }
+                self.stats.layout_commit_kind = Some("remount_full");
+            }
         }
         RemountOutcome::Measured(Measured {
             kind: relayout::CommitKind::Remount,
@@ -615,6 +700,9 @@ impl<S: 'static> Runtime<S> {
     pub(in crate::runtime) fn remount_falls_back(&mut self) -> bool {
         let (core, app) = self.split_mut();
         let (m, text) = core.measurement(&app, true);
-        matches!(m.remount_virtuals(text), RemountOutcome::Fallback)
+        matches!(
+            m.remount_virtuals(text, RemountBoundaryEnv::default()),
+            RemountOutcome::Fallback
+        )
     }
 }

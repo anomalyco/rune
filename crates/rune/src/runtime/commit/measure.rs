@@ -429,6 +429,9 @@ impl Measurement<'_> {
             self.memo.reused_scratch = vm.reused;
             *self.layout = vm.layout;
         };
+        if self.committing {
+            self.stats.layout_commit_kind = Some("rebuild");
+        }
         // Exiting virtual subtrees still use their origin and measured extent while
         // fading. Runtime prunes this metadata with the retained scene nodes.
         Measured {
