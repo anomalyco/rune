@@ -65,6 +65,9 @@ pub(in crate::runtime) struct LeafBox {
     pub rot_in_layer: bool,
     /// Eligible to record a `LoopKind::Rotation` leaf slot for `Runtime::loop_step`.
     pub rot_eligible: bool,
+    /// True during live window painting when the node is visible (`false` in `paint_at_scale` and
+    /// `drag_preview` so off-window passes never mutate live `CyclePaint` slots).
+    pub loop_vis: bool,
     pub caret: Option<[f32; 4]>,
     /// The rows of the screen, in pixels, where what it draws can show: its clip's, cut to the
     /// window's unless it draws into a layer turned or cached first. A long text draws its

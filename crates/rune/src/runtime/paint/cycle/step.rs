@@ -26,13 +26,14 @@ impl CyclePaint {
     }
 
     #[inline]
-    fn retained_slot_counts(&self) -> [usize; 5] {
+    fn retained_slot_counts(&self) -> [usize; 6] {
         [
             self.drawn_loops.len(),
             self.dot_cycle_count,
             self.icons.len(),
             self.track_slots.len(),
             self.slides.len(),
+            usize::from(self.caret_pulse.is_some()),
         ]
     }
 
@@ -103,6 +104,11 @@ impl CyclePaint {
                         map(&mut it.at);
                     }
                 }
+            }
+        }
+        if let Some(cp) = self.caret_pulse.as_mut() {
+            for (at, _) in &mut cp.rects {
+                map(at);
             }
         }
         for sl in &mut self.slides {
@@ -180,7 +186,7 @@ impl RuntimeCore {
             || !self.live_visible() || !self.rests_except_loop() || self.tracing()
             || self.scene.store().running()
             || !self.motion.rewind_can_record_unchanged(self.viewport)
-            || self.motion.rewind().is_some_and(|r| !r.is_paused() && keep.has_keyed_cycle)
+            || self.motion.rewind().is_some_and(|r| !r.is_paused() && keep.has_inexact_rewind_cycle)
             || self.poll_wake_deadline().is_some_and(|d| d <= wall)
         { return false; }
         if self.ambient.is_none() || !self.slots_hold() { return false; }
@@ -193,7 +199,7 @@ impl RuntimeCore {
         self.paint.fast.invalidate_upload_prefix();
         let mut patched = Vec::new();
         self.sample_cycle_slots(&mut patched);
-        self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+        self.record_cycle_rewind();
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
         }
@@ -224,7 +230,7 @@ impl RuntimeCore {
     }
 
     #[cfg(test)]
-    pub(in crate::runtime) fn set_loop_check_clock(&mut self, clock: f64) {
+    pub(crate) fn set_loop_check_clock(&mut self, clock: f64) {
         self.paint.keep.cycles.check_clock = Some(clock);
     }
 
@@ -254,11 +260,14 @@ impl RuntimeCore {
         let has_track_slots = !keep.track_slots.is_empty();
         let has_live_slots = self.has_live_opacity_slots();
         let has_scroll_slots = !keep.scrolls.is_empty();
+        let has_caret_pulse_slot = keep.caret_pulse.is_some();
         let has_tracks = (self.motion.anim_sources & AnimSource::TRACKS) != 0 || self.scene.store().running();
         let external_live_wake = self.frame.live.waker().visible_pending();
         let live_src = (self.motion.anim_sources & AnimSource::LIVE) != 0;
         let has_live = !external_live_wake && self.frame.live.dirty() && live_src;
         let has_scroll = (self.motion.anim_sources & AnimSource::SCROLL) != 0;
+        let has_caret_pulse = (self.motion.anim_sources & AnimSource::CARET_PULSE) != 0;
+        let has_dirty_shapes = self.has_dirty_shape_for_mode();
         if has_scroll && self.paint.has_active_retained_layers() {
             return Err("retained present");
         }
@@ -273,7 +282,7 @@ impl RuntimeCore {
         };
         debug_assert!(keep.generation != self.commit.commits || (loops <= drawn_loops && keep.dot_cycles.len() <= keep.dot_cycle_count));
         let why = if keep.generation != self.commit.commits { "other motion or a commit" }
-            else if !has_loops && !has_dot_cycles && !has_icons && !has_tracks && !live_src && !has_scroll { "no loop" }
+            else if !has_loops && !has_dot_cycles && !has_icons && !has_tracks && !live_src && !has_scroll && !has_caret_pulse { "no loop" }
             else if drawn_loops > 0 && loops != drawn_loops { self.loop_refusal() }
             else if has_dot_cycles && keep.dot_cycles.len() != keep.dot_cycle_count { "a dot cycle it can't step" }
             else if keep.mixed { "other motion or a commit" }
@@ -281,17 +290,17 @@ impl RuntimeCore {
             else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
-            else if self.has_dirty_shape_for_mode() { "versioned shape changed" }
             else { waiting.unwrap_or_default() };
         if !why.is_empty() { return Err(why); }
-        // Running, only loops / icons / recorded opacity tracks / linear live opacity tweens / rigid scrolls move;
-        // resting, a stepped cycle's or animated icon's wake is due.
+        // Running, only loops / icons / recorded opacity tracks / linear live opacity tweens /
+        // rigid scrolls / pulsing carets move; resting, a stepped cycle's or animated icon's wake is due.
         let due = self.motion.loop_wake().is_some_and(|(due, _)| self.loop_wake_due(due, wall));
         let mut allowed = AnimSource::LOOP;
         if has_icons { allowed |= AnimSource::ICON_ANIM; }
         if has_track_slots { allowed |= AnimSource::TRACKS; }
         if has_live_slots && has_live { allowed |= AnimSource::LIVE; }
         if has_scroll_slots { allowed |= AnimSource::SCROLL; }
+        if has_caret_pulse_slot { allowed |= AnimSource::CARET_PULSE; }
         let disallowed = self.motion.anim_sources & !allowed;
         if self.animating && disallowed != 0 {
             let other = [(AnimSource::TRACKS, "motion: a track"), (AnimSource::GROWTH, "motion: growth"), (AnimSource::SCROLL, "motion: a scroll"),
@@ -302,31 +311,35 @@ impl RuntimeCore {
             return Err(other.iter().find(|(bit, _)| disallowed & bit != 0).map_or("motion: unknown", |o| o.1));
         }
         if !self.animating && !due { return Err("no loop due"); }
-        if !self.slots_hold() || (due && !has_icons && !has_tracks && !has_live && !has_scroll && self.ambient.is_none()) { return Err("a slot moved"); }
+        if !self.slots_hold() || (due && !has_icons && !has_tracks && !has_live && !has_scroll && !has_caret_pulse && self.ambient.is_none()) { return Err("a slot moved"); }
         if has_icons && !self.icon_slots_ready() { return Err("an animated icon needs an atlas slot"); }
-        if let Some(rewind) = self.motion.rewind() {
+        let rewind_active = if let Some(rewind) = self.motion.rewind() {
             if !rewind.can_record_unchanged(self.motion.rewind_writer_id(), self.viewport) {
                 return Err("rewind: needs sync");
             }
-            // Marquee `apply_slides` translates instances without updating `paint.drawn`;
-            // refuse even while paused so a concurrent/subsequent resume never reads stale rects.
-            if !self.paint.keep.cycles.slides.is_empty() {
+            if self.paint.keep.cycles.slides.iter().any(|sl| !sl.can_update_drawn()) {
                 return Err("rewind: slide");
             }
-            if !rewind.is_paused() && self.paint.keep.cycles.has_keyed_cycle {
+            let active = !rewind.is_paused();
+            if active && self.paint.keep.cycles.has_inexact_rewind_cycle {
                 return Err("rewind: keyed cycle");
             }
-        }
+            active
+        } else {
+            false
+        };
         let mut t = self.t + dt * f64::from(self.time_scale);
         if !self.animating && let Some((deadline, animation_time)) = self.motion.loop_wake() {
             let elapsed = animation_time - (deadline - wall).max(0.0) * f64::from(self.time_scale);
             t = t.max(elapsed);
         }
         let step_dt = (t - self.t) as f32;
-        self.paint.slide_poses(&self.tree.nodes, &self.motion, &self.scene, &self.instances, self.t, self.reduced_motion, t)?;
+        self.paint.slide_poses(&self.tree.nodes, &self.motion, &self.scene, &self.instances, self.t, self.reduced_motion, rewind_active, t)?;
         let turns = self.rotation_turns(wall, t)?;
         let opacity_plan = self.plan_opacity_slots(wall, t, has_live)?;
         let scroll_steps = self.plan_scroll_slots(step_dt)?;
+        let caret_plan = self.plan_caret_pulse(wall, has_caret_pulse)?;
+        let shape_plan = if has_dirty_shapes { Some(self.plan_loop_shape_splices()?) } else { None };
         if check {
             // What the step would draw, for the ordinary frame that runs instead (`loop_checked`).
             let mut predicted = self.instances.clone();
@@ -345,6 +358,14 @@ impl RuntimeCore {
             }
             self.predict_opacity_plan(&opacity_plan, &mut predicted);
             self.predict_scroll_steps(&scroll_steps, &mut predicted);
+            if let Some(cp) = caret_plan
+                && let Some(slot) = &self.paint.keep.cycles.caret_pulse
+            {
+                slot.apply_fill(cp.fill, &mut predicted);
+            }
+            if let Some(sp) = shape_plan {
+                self.predict_loop_shape_splices(sp, &mut predicted);
+            }
             self.paint.keep.cycles.check = Some(predicted);
             self.paint.keep.cycles.check_clock = Some(wall);
             self.paint.keep.cycles.check_t = Some(t);
@@ -358,14 +379,22 @@ impl RuntimeCore {
         let mut patched = Vec::new();
         self.sample_cycle_slots(&mut patched);
         self.apply_rotations(&turns, &mut patched);
-        self.paint.apply_slides(&mut self.instances, &mut patched);
+        self.paint.apply_slides(&self.tree.nodes, &self.scene, &mut self.instances, &mut patched);
         let icon_wake = if has_icons { self.sample_icon_slots(&mut patched) } else { None };
         self.apply_opacity_plan(&opacity_plan, wall, &mut patched);
         if !scroll_steps.is_empty() {
             self.apply_scroll_steps(&scroll_steps, &mut patched);
         }
+        if let Some(cp) = caret_plan {
+            self.apply_caret_pulse(cp, wall, &mut patched);
+        }
+        if let Some(sp) = shape_plan {
+            self.apply_loop_shape_splices(sp, &mut patched);
+        }
         self.rearm_loop_wake(icon_wake);
-        self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+        if rewind_active {
+            self.record_loop_rewind(&opacity_plan);
+        }
         patched.sort_unstable();
         patched.dedup();
         if !patched.is_empty() {
@@ -462,6 +491,7 @@ impl RuntimeCore {
             && c.icons.iter().all(|s| self.instances.get(s.at).is_some_and(|q| q.rect == s.rect && q.params[1] == KIND_GLYPH))
             && c.track_slots.iter().all(|s| s.holds(&self.instances))
             && c.scrolls.iter().all(|s| s.holds(&self.instances))
+            && c.caret_pulse.as_ref().is_none_or(|cp| cp.holds(&self.instances))
     }
 
     /// The angle (radians) each recorded rotation slot takes at animation time `t`, or why a step
@@ -619,5 +649,121 @@ impl RuntimeCore {
             s.push_indices(patched);
         }
     }
+
+    fn plan_caret_pulse(&self, wall: f64, has_caret_pulse: bool) -> Result<Option<CaretPulsePlan>, &'static str> {
+        let Some(cp) = &self.paint.keep.cycles.caret_pulse else {
+            return if has_caret_pulse { Err("motion: a pulsing caret") } else { Ok(None) };
+        };
+        if !has_caret_pulse || !self.caret_blink_eligible() || self.host.system_caret_blink.is_none() {
+            return Err("motion: a pulsing caret (ineligible)");
+        }
+        if self.paint.keep.cycles.scrolls.iter().any(|sl| cp.rects.iter().any(|&(at, _)| sl.inst.contains(&at))) {
+            return Err("motion: a pulsing caret (scroll overlap)");
+        }
+        let Some(n) = self.tree.nodes.get(cp.node).filter(|n| n.id == cp.node_id) else {
+            return Err("motion: a pulsing caret (changed)");
+        };
+        match &n.input {
+            Some(inp) => {
+                if !inp.edit.focused || !inp.caret_blink || inp.edit.is_composing() || inp.edit.anchor != inp.edit.focus
+                    || crate::runtime::selection::blink::CaretFingerprint::for_input(n.id, &inp.edit) != cp.target
+                {
+                    return Err("motion: a pulsing caret (changed)");
+                }
+            }
+            None => {
+                let Some((byte, aff)) = self.caret_browse_collapsed_on(cp.node) else {
+                    return Err("motion: a pulsing caret (changed)");
+                };
+                if n.text().is_none_or(|sp| sp.flags.has(crate::el::TextFlags::NO_CARET_BLINK))
+                    || crate::runtime::selection::blink::CaretFingerprint::for_browse(n.id, byte, aff) != cp.target
+                {
+                    return Err("motion: a pulsing caret (changed)");
+                }
+            }
+        }
+        let Some(alpha) = self.edit.caret_blink.peek_pulse_alpha(cp.target, cp.started, cp.period, wall) else {
+            return Err("motion: a pulsing caret (idle)");
+        };
+        Ok(Some(CaretPulsePlan { fill: cp.fill_for(alpha) }))
+    }
+
+    fn apply_caret_pulse(&mut self, plan: CaretPulsePlan, wall: f64, patched: &mut Vec<u32>) {
+        let (target, period, node, need_inval) = {
+            let Some(cp) = self.paint.keep.cycles.caret_pulse.as_mut() else { return };
+            cp.apply_fill(plan.fill, &mut self.instances);
+            cp.push_indices(patched);
+            let inval = !cp.invalidated_keep;
+            cp.invalidated_keep = true;
+            (cp.target, cp.period, cp.node, inval)
+        };
+        let effects = self.edit.caret_blink.step(crate::runtime::selection::blink::BlinkEvent::Observe {
+            target,
+            mode: crate::runtime::selection::blink::BlinkMode::Pulse { period },
+            now: wall,
+        });
+        debug_assert!(effects.is_empty(), "BlinkMode::Pulse must not emit WakeAt effects");
+        if need_inval {
+            fast::invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.recs, node, node + 1);
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn record_cycle_rewind(&mut self) {
+        if self.motion.rewind().is_none_or(crate::rewind::Rewind::is_paused) {
+            return;
+        }
+        if !self.paint.keep.cycles.has_keyed_cycle {
+            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            return;
+        }
+        let mut changed = std::mem::take(&mut self.paint.keep.cycles.rewind_changed);
+        let mut deltas = std::mem::take(&mut self.paint.keep.cycles.rewind_deltas);
+        changed.clear();
+        for s in &self.paint.keep.cycles.slots {
+            s.push_rewind_nodes(&self.tree.nodes, &mut changed);
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        self.motion.record_rewind_slot_deltas(self.clock, self.viewport, &self.tree.nodes, &self.paint, &changed, &mut deltas);
+        self.paint.keep.cycles.rewind_changed = changed;
+        self.paint.keep.cycles.rewind_deltas = deltas;
+    }
+
+    fn record_loop_rewind(&mut self, opacity_plan: &fast::OpacityPlan) {
+        let c = &self.paint.keep.cycles;
+        let any_slide = c.slides.iter().any(|sl| sl.has_rewind_target);
+        let any_track = opacity_plan.track_updates.iter().chain(&opacity_plan.live_updates)
+            .any(|&(idx, _)| c.track_slots[idx].has_rewind_target);
+        if !c.has_keyed_cycle && !any_slide && !any_track {
+            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            return;
+        }
+        let mut changed = std::mem::take(&mut self.paint.keep.cycles.rewind_changed);
+        let mut deltas = std::mem::take(&mut self.paint.keep.cycles.rewind_deltas);
+        changed.clear();
+        let c = &self.paint.keep.cycles;
+        if c.has_keyed_cycle {
+            for s in &c.slots { s.push_rewind_nodes(&self.tree.nodes, &mut changed); }
+        }
+        if any_slide {
+            for sl in &c.slides { sl.push_rewind_nodes(&self.tree.nodes, &mut changed); }
+        }
+        if any_track {
+            for &(idx, _) in opacity_plan.track_updates.iter().chain(&opacity_plan.live_updates) {
+                c.track_slots[idx].push_rewind_nodes(&self.tree.nodes, &mut changed);
+            }
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        self.motion.record_rewind_slot_deltas(self.clock, self.viewport, &self.tree.nodes, &self.paint, &changed, &mut deltas);
+        self.paint.keep.cycles.rewind_changed = changed;
+        self.paint.keep.cycles.rewind_deltas = deltas;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CaretPulsePlan {
+    fill: [f32; 4],
 }
 

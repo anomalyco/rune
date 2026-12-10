@@ -358,11 +358,12 @@ impl RuntimeCore {
     }
 
     pub(super) fn paint_text_carets(&mut self, leaf: &TextLeaf) {
-        let &TextLeaf { i, s, tk, o, srgb, color, clip, fade, caret, .. } = leaf;
+        let &TextLeaf { i, s, tk, o, srgb, color, clip, fade, loop_vis, caret, .. } = leaf;
         let Some((c, blink_alpha, style)) = self.resolve_caret_paint(i, color, clip, caret) else {
             return;
         };
         let cc = premul(c, o * blink_alpha, srgb);
+        let emitted_start = self.instances.len();
         let push = |instances: &mut Vec<Instance>, rect: [f32; 4]| {
             if Self::caret_rect_in_clip(rect, clip) {
                 let radius = helpers::caret_radius_px(rect, tk, s, style);
@@ -376,6 +377,83 @@ impl RuntimeCore {
             push(&mut self.instances, self.paint.extra_carets_scratch[idx]);
         }
         self.paint.extra_carets_scratch.clear();
+        let emitted_end = self.instances.len();
+        if loop_vis
+            && emitted_end > emitted_start
+            && let Some((target, started, period)) = self.edit.caret_blink.pulsing_state()
+        {
+            self.maybe_record_caret_pulse_slot(
+                i,
+                emitted_start..emitted_end,
+                target,
+                started,
+                period,
+                c,
+                o,
+                srgb,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_record_caret_pulse_slot(
+        &mut self,
+        i: usize,
+        inst_range: std::ops::Range<usize>,
+        target: crate::runtime::selection::blink::CaretFingerprint,
+        started: f64,
+        period: f64,
+        ink: Color,
+        opacity: f32,
+        srgb: bool,
+    ) {
+        if self.paint.is_snapshot()
+            || self.paint.is_capturing_retained()
+            || self.paint.keep.cycles.open.is_some()
+            || self.paint.keep.cycles.has_open_cycle()
+            || !opacity.is_finite()
+            || opacity <= 0.0
+        {
+            return;
+        }
+        let n = &self.tree.nodes[i];
+        if n.id != target.node {
+            return;
+        }
+        let in_cache = (self.tree.has_cache
+            && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(true))
+            || n.vis_flags.cache()
+            || n.parent().is_some_and(|p| self.paint.inh_scratch[p].in_cache());
+        if in_cache
+            || n.looping.is_some()
+            || !n.live.is_empty()
+            || self.scene.store().is_animating(n.id, rune_motion::prop::OPACITY)
+        {
+            return;
+        }
+        if let Some(inp) = &n.input
+            && (inp.edit.is_composing() || inp.edit.anchor != inp.edit.focus)
+        {
+            return;
+        }
+        if self.paint.keep.cycles.caret_pulse.is_some() {
+            self.paint.keep.cycles.caret_pulse = None;
+            return;
+        }
+        let rects = inst_range.map(|at| (at, self.instances[at].rect)).collect();
+        self.paint.keep.cycles.caret_pulse = Some(crate::runtime::paint::keep::cycle::CaretPulseSlot {
+            node: i,
+            node_id: n.id,
+            target,
+            started,
+            period,
+            ink,
+            opacity,
+            srgb,
+            fold_scale: 1.0,
+            rects,
+            invalidated_keep: false,
+        });
     }
 }
 

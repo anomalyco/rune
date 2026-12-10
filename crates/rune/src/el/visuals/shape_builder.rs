@@ -325,4 +325,52 @@ impl ShapeBuilder {
         }
         out
     }
+
+    /// Resolves `(size, scale, mode)` into a staged candidate without mutating `cached`,
+    /// `resolved_rev`, or `last_painted_rev` so a declined speculative splice leaves `Hold` cache
+    /// entries completely untouched.
+    pub(crate) fn resolve_staged(
+        &self,
+        size: [f32; 2],
+        scale: f32,
+        mode: PassiveShapeMode,
+    ) -> (u64, Option<Rc<Shape>>) {
+        let is_live_shape = matches!(self.source, ShapeSource::LiveShape(_));
+        let geom_key = if is_live_shape { [0; 3] } else { [size[0].to_bits(), size[1].to_bits(), scale.to_bits()] };
+        let rev = self.effective_rev(mode);
+        let key = (geom_key, rev);
+        if let Some((k, sh)) = self.cached.borrow().as_ref()
+            && *k == key
+        {
+            return (rev, (!sh.is_empty()).then(|| Rc::clone(sh)));
+        }
+        let (actual_rev, built) = match &self.source {
+            ShapeSource::Static(build)
+            | ShapeSource::PassiveRev { build, .. }
+            | ShapeSource::LiveRev { build, .. } => (rev, build(size, scale, Shape::new())),
+            ShapeSource::LiveShape(live) => {
+                let mut s = Shape::new();
+                let r = live.read_into(&mut s);
+                (r, s)
+            }
+        };
+        let out = (!built.is_empty()).then(|| Rc::new(built));
+        (actual_rev, out)
+    }
+
+    /// Publishes an accepted staged candidate from [`Self::resolve_staged`] into `cached` and
+    /// advances `last_painted_rev` to `rev`.
+    pub(crate) fn commit_staged(
+        &self,
+        size: [f32; 2],
+        scale: f32,
+        rev: u64,
+        shape: Option<Rc<Shape>>,
+    ) {
+        let is_live_shape = matches!(self.source, ShapeSource::LiveShape(_));
+        let geom_key = if is_live_shape { [0; 3] } else { [size[0].to_bits(), size[1].to_bits(), scale.to_bits()] };
+        let rc = shape.unwrap_or_else(|| Rc::new(Shape::new()));
+        *self.cached.borrow_mut() = Some(((geom_key, rev), rc));
+        self.mark_live_painted_at(rev);
+    }
 }

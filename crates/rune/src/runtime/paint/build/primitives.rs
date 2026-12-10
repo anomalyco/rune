@@ -634,6 +634,7 @@ impl RuntimeCore {
                 pos_gliding,
                 rot_in_layer,
                 rot_eligible,
+                loop_vis,
                 caret,
                 shown: if !turned && !in_cache { [content_clip[1].max(vp[1] - m), content_clip[3].min(vp[3] + m)] } else { [content_clip[1], content_clip[3]] },
                 shown_x: if !turned && !in_cache { [content_clip[0].max(vp[0] - m), content_clip[2].min(vp[2] + m)] } else { [content_clip[0], content_clip[2]] },

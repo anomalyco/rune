@@ -29,12 +29,18 @@ pub(in crate::runtime) struct CyclePaint {
     pub(in crate::runtime::paint) icons: Vec<IconSlot>,
     track_slots: Vec<fast::OpacityTrackSlot>,
     scrolls: Vec<scroll::ScrollSlot>,
+    pub(in crate::runtime::paint) caret_pulse: Option<CaretPulseSlot>,
     /// Precomputed at slot record time: true if any recorded `El::cycle` slot (or its descendants)
     /// carries a `key` or `trace_name`, so `loop_step` avoids per-step tree scans with `Rewind`.
     pub(super) has_keyed_cycle: bool,
+    /// True if any keyed `El::cycle` slot (or keyed descendant) has a non-unit opacity factor
+    /// (`opacity_scale != 1.0`), so active `Rewind` falls back to avoid 1-ULP quantization drift.
+    pub(super) has_inexact_rewind_cycle: bool,
+    pub(super) rewind_changed: Vec<usize>,
+    pub(super) rewind_deltas: Vec<(u64, crate::rewind::Q, bool)>,
     mixed: bool,
     pub(super) retained_conflict: bool,
-    pub(super) retained_capture_counts: [usize; 5],
+    pub(super) retained_capture_counts: [usize; 6],
     /// The node paint last reached, and how many instances it had drawn by then.
     pub(super) opened: (usize, usize),
     /// The sliding window whose subtree paints now.
@@ -169,6 +175,7 @@ struct Slot {
     /// cycle (`paint_opacity` stays untouched inside the cycle's isolated layer).
     descendants: Vec<(usize, f32, f32)>,
     has_rewind_target: bool,
+    rewind_exact: bool,
 }
 
 enum SlotKind {
@@ -301,6 +308,66 @@ impl Slot {
             SlotKind::Instances(items) => items.iter().any(|it| it.at == target),
         }
     }
+
+    fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+        if !self.has_rewind_target {
+            return;
+        }
+        let n = &nodes[self.node];
+        if n.key.is_some() || n.trace_name.is_some() {
+            out.push(self.node);
+        }
+        for &(child, _, _) in &self.descendants {
+            let m = &nodes[child];
+            if m.key.is_some() || m.trace_name.is_some() {
+                out.push(child);
+            }
+        }
+    }
+}
+
+/// Recorded smooth-pulsing caret slot (`CaretStyle::pulse`, `AnimSource::CARET_PULSE`) so
+/// `loop_step` patches only the emitted caret `KIND_RECT` instance(s) in place.
+pub(in crate::runtime::paint) struct CaretPulseSlot {
+    pub(in crate::runtime::paint) node: usize,
+    pub(in crate::runtime::paint) node_id: NodeId,
+    pub(in crate::runtime::paint) target: crate::runtime::selection::blink::CaretFingerprint,
+    pub(in crate::runtime::paint) started: f64,
+    pub(in crate::runtime::paint) period: f64,
+    pub(in crate::runtime::paint) ink: Color,
+    pub(in crate::runtime::paint) opacity: f32,
+    pub(in crate::runtime::paint) srgb: bool,
+    pub(in crate::runtime::paint) fold_scale: f32,
+    pub(in crate::runtime::paint) rects: Vec<(usize, [f32; 4])>,
+    pub(in crate::runtime::paint) invalidated_keep: bool,
+}
+
+impl CaretPulseSlot {
+    #[inline]
+    pub(super) fn holds(&self, instances: &[Instance]) -> bool {
+        !self.rects.is_empty()
+            && self.rects.iter().all(|&(at, rect)| {
+                instances.get(at).is_some_and(|q| q.rect == rect && q.params[1] == KIND_RECT)
+            })
+    }
+
+    #[inline]
+    pub(super) fn fill_for(&self, alpha: f32) -> [f32; 4] {
+        let cc = blend::premul(self.ink, self.opacity * alpha, self.srgb);
+        if self.fold_scale == 1.0 { cc } else { cc.map(|c| c * self.fold_scale) }
+    }
+
+    #[inline]
+    pub(super) fn apply_fill(&self, fill: [f32; 4], instances: &mut [Instance]) {
+        for &(at, _) in &self.rects {
+            instances[at].fill = fill;
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_indices(&self, out: &mut Vec<u32>) {
+        out.extend(self.rects.iter().map(|&(at, _)| at as u32));
+    }
 }
 
 struct RotationSlot {
@@ -349,6 +416,9 @@ impl CyclePaint {
         shrink_vec(&mut self.icons, 16);
         shrink_vec(&mut self.track_slots, 16);
         shrink_vec(&mut self.scrolls, 8);
+        if let Some(cp) = self.caret_pulse.as_mut() { shrink_vec(&mut cp.rects, 2); }
+        shrink_vec(&mut self.rewind_changed, 16);
+        shrink_vec(&mut self.rewind_deltas, 16);
         shrink_vec(&mut self.anchors, 16);
         shrink_vec(&mut self.next_anchors, 16);
         if let Some(check) = self.check.as_mut() { shrink_vec(check, 64); }
@@ -369,15 +439,19 @@ impl CyclePaint {
         self.icons.clear();
         self.track_slots.clear();
         self.scrolls.clear();
+        self.caret_pulse = None;
         self.open = None;
         self.open_cycle = None;
         self.open_track = None;
         self.missed = None;
         self.opened = (usize::MAX, 0);
         self.has_keyed_cycle = false;
+        self.has_inexact_rewind_cycle = false;
+        self.rewind_changed.clear();
+        self.rewind_deltas.clear();
         self.mixed = false;
         self.retained_conflict = false;
-        self.retained_capture_counts = [0; 5];
+        self.retained_capture_counts = [0; 6];
         std::mem::swap(&mut self.anchors, &mut self.next_anchors);
         self.next_anchors.clear();
         self.anchor = None;
@@ -394,7 +468,9 @@ impl CyclePaint {
         rect: [f32; 4],
         has_rewind_target: bool,
     ) {
+        let rewind_exact = !has_rewind_target || opacity_scale == 1.0;
         self.has_keyed_cycle |= has_rewind_target;
+        self.has_inexact_rewind_cycle |= !rewind_exact;
         self.slots.push(Slot {
             node,
             curve,
@@ -405,6 +481,7 @@ impl CyclePaint {
             kind: SlotKind::Rect { at, ink, rect },
             descendants: Vec::new(),
             has_rewind_target,
+            rewind_exact,
         });
     }
 
@@ -436,9 +513,11 @@ impl CyclePaint {
             && self.slots.pop().is_some_and(|s| s.has_rewind_target)
         {
             self.has_keyed_cycle = self.slots.iter().any(|s| s.has_rewind_target);
+            self.has_inexact_rewind_cycle = self.slots.iter().any(|s| !s.rewind_exact);
         }
         if self.dot_cycles.last().is_some_and(|s| s.node == node) { self.dot_cycles.pop(); }
         if self.track_slots.last().is_some_and(|s| s.node == node) { self.track_slots.pop(); }
+        if self.caret_pulse.as_ref().is_some_and(|cp| cp.node == node) { self.caret_pulse = None; }
     }
 
     /// Updates the just-recorded leaf slot's `hit_scale` when `hit_opacity` differs from
@@ -493,6 +572,20 @@ impl CyclePaint {
         if let Some(slot) = self.icons.last_mut() && slot.at == start + 1 {
             slot.at = start;
         }
+        if let Some(cp) = self.caret_pulse.as_mut() {
+            if cp.rects.len() == 1 && cp.rects[0].0 == start + 1 {
+                if cp.fold_scale == 1.0 || opacity == 1.0 {
+                    cp.rects[0].0 = start;
+                    cp.fold_scale *= opacity;
+                } else {
+                    // Decline a second non-trivial opacity fold so `(fill * o1) * o2` never
+                    // drifts by 1 ULP from `render::end_layer`.
+                    self.caret_pulse = None;
+                }
+            } else if cp.rects.iter().any(|&(at, _)| at == start + 1) {
+                self.caret_pulse = None;
+            }
+        }
         for (k, sl) in self.slides.iter_mut().enumerate() {
             if sl.instances.start > start {
                 sl.instances.start -= 1;
@@ -505,6 +598,24 @@ impl CyclePaint {
         debug_assert!(self.track_slots.iter().all(|s| !s.has_index(start + 1)));
         debug_assert!(self.rotations.iter().all(|s| s.at != start + 1));
         debug_assert!(self.icons.iter().all(|s| s.at != start + 1));
+        debug_assert!(self.caret_pulse.as_ref().is_none_or(|cp| cp.rects.iter().all(|&(at, _)| at != start + 1)));
+    }
+
+    /// Whether node `i` or its composited instance span `abs_start..abs_end` overlaps any recorded
+    /// `loop_step` slot so an in-place versioned shape splice stays strictly disjoint.
+    #[inline]
+    pub(in crate::runtime::paint) fn shape_conflicts_with_step_slots(
+        &self,
+        i: usize,
+        abs_start: usize,
+        abs_end: usize,
+    ) -> bool {
+        self.slots.iter().any(|s| s.node == i)
+            || self.dot_cycles.iter().any(|s| s.node == i)
+            || self.caret_pulse.as_ref().is_some_and(|cp| cp.node == i)
+            || self.slides.iter().any(|sl| (i >= sl.window && i < sl.end) || (sl.instances.start < abs_end && abs_start < sl.instances.end))
+            || self.track_slots.iter().any(|ts| i >= ts.node && i < ts.end)
+            || self.scrolls.iter().any(|sl| sl.inst.start < abs_end && abs_start < sl.inst.end)
     }
 
     pub(in crate::runtime) fn note_missed(&mut self, why: &'static str) {
@@ -558,3 +669,6 @@ mod fast_tests;
 #[cfg(test)]
 #[path = "cycle/dot_cycle_tests.rs"]
 mod dot_cycle_tests;
+#[cfg(test)]
+#[path = "cycle/caret_shape_tests.rs"]
+mod caret_shape_tests;
