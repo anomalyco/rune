@@ -235,45 +235,88 @@ impl RuntimeCore {
         seq.saturating_add(before)
     }
 
+    /// Active `PresentedFrame` `(delta, root_translation, outer_clip, root_idx)` in logical points
+    /// for node `i` inside an eligible retained layer (single null check when unused).
+    #[inline]
+    fn presented_pose_for(&self, i: usize) -> Option<(Vec2, Vec2, [f32; 4], Option<usize>)> {
+        let bridge = self.paint.present.as_deref()?;
+        if !bridge.has_active_layers() { return None; }
+        let target_node = self.tree.nodes.get(i)?;
+        let mut cur = Some(i);
+        let (content, root_idx) = loop {
+            let Some(idx) = cur else { break (bridge.content_for_node(target_node.id)?, None); };
+            let id = self.tree.nodes[idx].id;
+            if let Some(c) = bridge.contents.iter().find(|c| c.root_node == id) { break (c, Some(idx)); }
+            cur = self.tree.nodes[idx].parent();
+        };
+        let (content_delta, root_translation, clip) = bridge.presented_content_pose(content, self.present_event_time_s())?;
+        let delta = if root_idx == Some(i) && (target_node.scroll.is_some() || content.painted_coverage.fixed_viewport_box) { root_translation } else { content_delta };
+        Some((delta, root_translation, clip, root_idx))
+    }
+
     /// Shifts base node edges `[x0, y0, x1, y1]` by the active `PresentedFrame` offset when node
     /// `i` lives inside an eligible retained layer (single null check when unused).
     #[inline]
     pub(in crate::runtime) fn offset_rect_for_presented(&self, i: usize, r: [f32; 4]) -> [f32; 4] {
-        let Some(bridge) = self.paint.present.as_deref() else {
-            return r;
-        };
-        if !bridge.has_active_layers() {
-            return r;
-        }
-        let Some(delta) =
-            bridge.presented_node_offset(self.tree.nodes[i].id, self.present_event_time_s())
-        else {
-            return r;
-        };
-        [
-            r[0] + delta.x,
-            r[1] + delta.y,
-            r[2] + delta.x,
-            r[3] + delta.y,
-        ]
+        let Some((d, _, _, _)) = self.presented_pose_for(i) else { return r; };
+        [r[0] + d.x, r[1] + d.y, r[2] + d.x, r[3] + d.y]
+    }
+
+    /// Shifts base node rect `[x, y, w, h]` by the active `PresentedFrame` offset when node `i`
+    /// lives inside an eligible retained layer (single null check when unused).
+    #[inline]
+    pub(in crate::runtime) fn offset_xywh_for_presented(&self, i: usize, r: [f32; 4]) -> [f32; 4] {
+        let Some((d, _, _, _)) = self.presented_pose_for(i) else { return r; };
+        [r[0] + d.x, r[1] + d.y, r[2], r[3]]
     }
 
     /// Shifts base node origin `(x0, y0)` by the active `PresentedFrame` offset when node `i`
     /// lives inside an eligible retained layer (single null check when unused).
     #[inline]
     pub(in crate::runtime) fn presented_origin_for(&self, i: usize, x0: f32, y0: f32) -> [f32; 2] {
-        let Some(bridge) = self.paint.present.as_deref() else {
-            return [x0, y0];
+        let Some((d, _, _, _)) = self.presented_pose_for(i) else { return [x0, y0]; };
+        [x0 + d.x, y0 + d.y]
+    }
+
+    /// Adjusts logical-point clip `clip_pt` for node `i` inside an active retained layer: keeps
+    /// the layer's live `outer` clip (and any root clip at `root_translation`, never shifted by
+    /// scroll delta), shifting only clips introduced strictly below the layer root by `d`.
+    #[inline]
+    pub(in crate::runtime) fn presented_clip_for(&self, i: usize, clip_pt: [f32; 4], include_self: bool) -> [f32; 4] {
+        let Some((d, root_t, outer, root_idx)) = self.presented_pose_for(i) else { return clip_pt; };
+        if root_idx == Some(i) && !include_self { return outer; }
+        let open = 9e5 / self.env.scale.max(1.0);
+        let shift = |r: [f32; 4], o: Vec2| {
+            let s = |v: f32, d: f32| if v.abs() >= open { v } else { v + d };
+            [s(r[0], o.x), s(r[1], o.y), s(r[2], o.x), s(r[3], o.y)]
         };
-        if !bridge.has_active_layers() {
-            return [x0, y0];
+        if root_idx == Some(i) { return crate::runtime::intersect(shift(clip_pt, root_t), outer); }
+        let Some(root) = root_idx else { return crate::runtime::intersect(shift(clip_pt, d), outer); };
+        let root_clip = self.paint.inh_scratch.get(root).map_or(crate::render::NO_CLIP, |h| h.clip).map(|v| v / self.env.scale);
+        let mut res = crate::runtime::intersect(shift(root_clip, root_t), outer);
+        if root_clip.iter().all(|v| v.abs() >= open) { return crate::runtime::intersect(shift(clip_pt, d), res); }
+        let mut cur = if include_self { Some(i) } else { self.tree.nodes[i].parent() };
+        if cur == Some(root) { return res; }
+        if clip_pt != root_clip {
+            if clip_pt[0] > root_clip[0] && clip_pt[0].abs() < open { res[0] = res[0].max(clip_pt[0] + d.x); }
+            if clip_pt[1] > root_clip[1] && clip_pt[1].abs() < open { res[1] = res[1].max(clip_pt[1] + d.y); }
+            if clip_pt[2] < root_clip[2] && clip_pt[2].abs() < open { res[2] = res[2].min(clip_pt[2] + d.x); }
+            if clip_pt[3] < root_clip[3] && clip_pt[3].abs() < open { res[3] = res[3].min(clip_pt[3] + d.y); }
         }
-        let Some(delta) =
-            bridge.presented_node_offset(self.tree.nodes[i].id, self.present_event_time_s())
-        else {
-            return [x0, y0];
-        };
-        [x0 + delta.x, y0 + delta.y]
+        while let Some(a) = cur {
+            if a == root { break; }
+            let n = &self.tree.nodes[a];
+            if (n.vis.clip.is_some() || n.scroll.is_some() || n.collapsing()) && let Some(&b) = self.paint.drawn.get(a) {
+                let edges = [b[0], b[1], b[0] + b[2], b[1] + b[3]];
+                let own = if n.vis.clip.is_some() || n.scroll.is_some() { n.child_clip_axes().intersect(crate::render::NO_CLIP, edges) } else { edges };
+                res = crate::runtime::intersect(shift(own, d), res);
+            }
+            if self.paint.row_mask.get(a).copied().unwrap_or(-1.0) >= 0.0 && let Some(&b) = self.paint.drawn.get(a) {
+                res[3] = res[3].min(b[1] + b[3] + d.y);
+            }
+            cur = n.parent();
+        }
+        res
     }
 
     /// Retains only node indices in `nodes` whose `NodeId` is a live hit target (present in base
@@ -399,11 +442,7 @@ impl RuntimeCore {
         let slice = &self.hit.hits;
         let base_len = slice.len();
         let Some(bridge) = self.paint.present.as_deref() else {
-            return slice
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(k, &(id, r))| f(k, id, r));
+            return slice.iter().enumerate().rev().find_map(|(k, &(id, r))| f(k, id, r));
         };
         let point = Vec2::new(x, y);
         let query = HitQuery::hover(point, self.present_event_time_s());
@@ -427,11 +466,7 @@ impl RuntimeCore {
                         continue;
                     }
                     let entries = &frame.hit_order[run.start..run.end];
-                    if let Some(first) = entries.first()
-                        && reg
-                            .check_layer(first.layer, first.layer_generation)
-                            .is_err()
-                    {
+                    if entries.first().is_some_and(|e| reg.check_layer(e.layer, e.layer_generation).is_err()) {
                         continue;
                     }
                     let mut local_cursor = content.targets.len();
@@ -439,23 +474,14 @@ impl RuntimeCore {
                         let local_idx = content.targets[..local_cursor]
                             .iter()
                             .rposition(|t| t.target == entry.target)
-                            .map_or(0, |idx| {
-                                local_cursor = idx;
-                                idx
-                            });
+                            .map_or(0, |idx| { local_cursor = idx; idx });
                         if !entry.clipped_rect.contains(point)
-                            || reg
-                                .check_target(entry.target, entry.target_generation)
-                                .is_err()
+                            || reg.check_target(entry.target, entry.target_generation).is_err()
                         {
                             continue;
                         }
                         let unified_k = run.hit_slot + run.prefix_targets + local_idx;
-                        if let Some(out) = f(
-                            unified_k,
-                            NodeId(entry.target.0),
-                            entry.clipped_rect.edges(),
-                        ) {
+                        if let Some(out) = f(unified_k, NodeId(entry.target.0), entry.clipped_rect.edges()) {
                             return Some(out);
                         }
                     }
@@ -673,31 +699,16 @@ impl RuntimeCore {
     /// in exact reverse (front-to-back) global painter order in `O(B + D + H)` time for
     /// `collect_hits_at(true, true)`.
     pub(in crate::runtime::input::hit) fn collect_hits_both_with_presented(
-        &self,
-        x: f32,
-        y: f32,
-        mut resolve: impl FnMut(NodeId) -> Option<usize>,
-        out: &mut Vec<usize>,
+        &self, x: f32, y: f32, mut resolve: impl FnMut(NodeId) -> Option<usize>, out: &mut Vec<usize>,
     ) {
         let mut seen = HashSet::default();
         let mut push = |id: NodeId, r: [f32; 4]| {
-            if self.hit_contains(id, r, x, y)
-                && let Some(i) = resolve(id)
-                && seen.insert(i)
-            {
-                out.push(i);
-            }
+            if self.hit_contains(id, r, x, y) && let Some(i) = resolve(id) && seen.insert(i) { out.push(i); }
         };
-        let hits = &self.hit.hits;
-        let drops = &self.hit.drop_hits;
-        let base_len = hits.len();
-        let mut di = drops.len();
-        let point = Vec2::new(x, y);
+        let (hits, drops) = (&self.hit.hits, &self.hit.drop_hits);
+        let (base_len, mut di, point) = (hits.len(), drops.len(), Vec2::new(x, y));
         let bridge = self.paint.present.as_deref();
-        let selected = bridge.and_then(|b| {
-            b.select_frame_for_query(&HitQuery::hover(point, self.present_event_time_s()))
-                .ok()
-        });
+        let selected = bridge.and_then(|b| b.select_frame_for_query(&HitQuery::hover(point, self.present_event_time_s())).ok());
         let runs = match (bridge, selected.as_ref()) {
             (Some(b), Some((frame, _, _))) => build_hit_runs(b, frame, base_len).0,
             _ => Vec::new(),
@@ -717,23 +728,12 @@ impl RuntimeCore {
                 while ri < runs.len() && runs[ri].hit_slot == base_idx {
                     let run = runs[ri];
                     ri += 1;
-                    let content = &bridge.contents[run.content_idx];
-                    if content.is_occluded_at(point) {
-                        continue;
-                    }
+                    if bridge.contents[run.content_idx].is_occluded_at(point) { continue; }
                     let entries = &frame.hit_order[run.start..run.end];
-                    if let Some(first) = entries.first()
-                        && reg
-                            .check_layer(first.layer, first.layer_generation)
-                            .is_err()
-                    {
-                        continue;
-                    }
+                    if entries.first().is_some_and(|e| reg.check_layer(e.layer, e.layer_generation).is_err()) { continue; }
                     for entry in entries {
                         if entry.clipped_rect.contains(point)
-                            && reg
-                                .check_target(entry.target, entry.target_generation)
-                                .is_ok()
+                            && reg.check_target(entry.target, entry.target_generation).is_ok()
                         {
                             push(NodeId(entry.target.0), entry.clipped_rect.edges());
                         }
@@ -760,36 +760,19 @@ impl RuntimeCore {
     /// Checks whether a retained layer target `id` is currently hit at `(x, y)` in the presented
     /// frame (returning `Some(true)` if hit and unoccluded, `Some(false)` if owned by a live
     /// retained layer but missed/occluded, or `None` if `id` is not a retained target).
-    pub(in crate::runtime::input::hit) fn has_retained_node_hit_at(
-        &self,
-        id: NodeId,
-        x: f32,
-        y: f32,
-    ) -> Option<bool> {
+    pub(in crate::runtime::input::hit) fn has_retained_node_hit_at(&self, id: NodeId, x: f32, y: f32) -> Option<bool> {
         let bridge = self.paint.present.as_deref()?;
-        let content = bridge
-            .contents
-            .iter()
-            .find(|c| c.targets.iter().any(|t| t.node_id == id))?;
+        let content = bridge.contents.iter().find(|c| c.targets.iter().any(|t| t.node_id == id))?;
         let point = Vec2::new(x, y);
-        if content.is_occluded_at(point) {
-            return Some(false);
-        }
+        if content.is_occluded_at(point) { return Some(false); }
         let query = HitQuery::release(point, self.present_event_time_s());
-        let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) else {
-            return Some(false);
-        };
+        let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) else { return Some(false); };
         let reg = targets.as_ref();
-        let hit = frame.hit_order.iter().any(|entry| {
-            entry.target.0 == id.0
-                && entry.layer == content.layer_id
-                && entry.clipped_rect.contains(point)
-                && reg.check_layer(entry.layer, entry.layer_generation).is_ok()
-                && reg
-                    .check_target(entry.target, entry.target_generation)
-                    .is_ok()
-        });
-        Some(hit)
+        Some(frame.hit_order.iter().any(|e| {
+            e.target.0 == id.0 && e.layer == content.layer_id && e.clipped_rect.contains(point)
+                && reg.check_layer(e.layer, e.layer_generation).is_ok()
+                && reg.check_target(e.target, e.target_generation).is_ok()
+        }))
     }
 
     #[cfg(test)]

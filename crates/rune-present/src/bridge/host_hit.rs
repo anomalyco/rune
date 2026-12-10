@@ -449,15 +449,26 @@ impl PresentBridge {
         self.contents.iter().find(|c| c.layer_id == id)
     }
 
-    /// Returns the `(dx, dy)` logical-point offset currently presented for `node_id` at
-    /// `event_time_s`, if `node_id` belongs to a live retained layer.
-    pub fn presented_node_offset(&self, node_id: NodeId, event_time_s: f64) -> Option<Vec2> {
-        let content = self.contents.iter().find(|c| {
+    /// Returns the captured [`RetainedLayerContent`] directly referencing `node_id`, if any.
+    #[inline]
+    pub fn content_for_node(&self, node_id: NodeId) -> Option<&RetainedLayerContent> {
+        self.contents.iter().find(|c| {
             c.root_node == node_id
                 || c.targets.iter().any(|t| t.node_id == node_id)
                 || c.wheel_targets.iter().any(|(nid, _)| *nid == node_id)
                 || c.help_targets.iter().any(|(nid, _, _, _)| *nid == node_id)
-        })?;
+        })
+    }
+
+    /// Returns `(content_delta, root_translation, outer_clip)` in logical points for `content` at
+    /// `event_time_s`, where `content_delta` includes presenter translation minus scroll delta,
+    /// `root_translation` is presenter translation alone, and `outer_clip` is the layer's live
+    /// screen clip (`[0.0; 4]` when invisible or clipped outside the viewport).
+    pub fn presented_content_pose(
+        &self,
+        content: &RetainedLayerContent,
+        event_time_s: f64,
+    ) -> Option<(Vec2, Vec2, [f32; 4])> {
         let query = HitQuery::hover(Vec2::ZERO, event_time_s);
         let frame = self
             .select_frame_for_query(&query)
@@ -465,15 +476,37 @@ impl PresentBridge {
             .ok()
             .or_else(|| self.latest_frame())?;
         let sample = frame.layer(content.layer_id)?;
-        if content.root_node == node_id && content.painted_coverage.fixed_viewport_box {
-            return Some(sample.snapped_translation);
-        }
-        Some(Vec2::new(
+        let content_delta = Vec2::new(
             sample.snapped_translation.x
                 - (sample.snapped_scroll_offset.x - content.base_scroll_offset.x),
             sample.snapped_translation.y
                 - (sample.snapped_scroll_offset.y - content.base_scroll_offset.y),
-        ))
+        );
+        let clip = if !sample.is_visible() {
+            [0.0; 4]
+        } else {
+            let base = if sample.populated_scroll.is_some() {
+                sample.visible_bounds
+            } else {
+                sample.visible_bounds.map(|_| sample.clip_rect)
+            };
+            base.and_then(|r| r.intersect(frame.viewport))
+                .map_or([0.0; 4], crate::geom::PresentRect::edges)
+        };
+        Some((content_delta, sample.snapped_translation, clip))
+    }
+
+    /// Returns the `(dx, dy)` logical-point offset currently presented for `node_id` at
+    /// `event_time_s`, if `node_id` belongs to a live retained layer.
+    pub fn presented_node_offset(&self, node_id: NodeId, event_time_s: f64) -> Option<Vec2> {
+        let content = self.content_for_node(node_id)?;
+        let (content_delta, root_translation, _) =
+            self.presented_content_pose(content, event_time_s)?;
+        if content.root_node == node_id && content.painted_coverage.fixed_viewport_box {
+            Some(root_translation)
+        } else {
+            Some(content_delta)
+        }
     }
 
     #[inline]

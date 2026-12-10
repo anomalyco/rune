@@ -359,7 +359,7 @@ impl RuntimeCore {
     }
 
     fn picked(&self, i: usize, x: f32, y: f32) -> Picked {
-        let rect = self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i));
+        let rect = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i)));
         Picked {
             path: self.tree.nodes[i].path.to_string(),
             key: self.tree.nodes[i].key.as_deref().map(str::to_owned),

@@ -104,8 +104,8 @@ impl RuntimeCore {
         grab_offset: [f32; 2],
     ) -> DualDragOut {
         let n = &self.tree.nodes[node_idx];
-        let bounds = self.paint.drawn.get(node_idx).copied().unwrap_or_else(|| self.target_rect_in_window(node_idx));
-        let clip = self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale);
+        let bounds = self.offset_xywh_for_presented(node_idx, self.paint.drawn.get(node_idx).copied().unwrap_or_else(|| self.target_rect_in_window(node_idx)));
+        let clip = self.presented_clip_for(node_idx, self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale), false);
         let (x0, y0) = (bounds[0].max(clip[0]), bounds[1].max(clip[1]));
         let rect = [
             x0,
@@ -208,8 +208,8 @@ impl RuntimeCore {
         let (rect, orig_bounds, grab_offset, on_start, on_end) = match live {
             Some(i) => {
                 let n = &self.tree.nodes[i];
-                let bounds = self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i));
-                let clip = self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale);
+                let bounds = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i)));
+                let clip = self.presented_clip_for(i, self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale), false);
                 let (x0, y0) = (bounds[0].max(clip[0]), bounds[1].max(clip[1]));
                 let rect = [
                     x0,

@@ -87,7 +87,7 @@ impl RuntimeCore {
     /// reads them.
     pub fn find(&self, key: &str) -> Option<(f32, f32)> {
         let Some(i) = self.live_named(None, key) else { return self.find_link(key).or_else(|| self.find_highlight(key)) };
-        let r = self.paint.drawn.get(i).copied()?;
+        let r = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied()?);
         Some((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5))
     }
     /// Where a script event aimed at `key` lands, in points: the centre of the part of the element
@@ -101,12 +101,12 @@ impl RuntimeCore {
         let Some(i) = self.live_named(None, key) else {
             return self.find_link(key).or_else(|| self.find_highlight(key)).ok_or_else(|| format!("no element with key {key:?}"));
         };
-        let Some(r) = self.paint.drawn.get(i).copied() else { return Err(format!("no element with key {key:?}")) };
+        let Some(r) = self.paint.drawn.get(i).copied().map(|d| self.offset_xywh_for_presented(i, d)) else { return Err(format!("no element with key {key:?}")) };
         if self.paint.inh_scratch.get(i).is_some_and(|h| h.turn != 0) {
             return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
         }
         let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        let clip = self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale);
+        let clip = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale), false);
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         let shown = intersect(intersect(edges, clip), window);
         // An element with no width or height of its own (an anchor) is shown when its line is.
@@ -131,7 +131,7 @@ impl RuntimeCore {
             return Err(ClickError::NotFound { key: String::new() });
         }
         if let Some(i) = self.live_named(None, key) {
-            let Some(r) = self.paint.drawn.get(i).copied() else {
+            let Some(r) = self.paint.drawn.get(i).copied().map(|d| self.offset_xywh_for_presented(i, d)) else {
                 return Err(ClickError::NotFound { key: key.to_owned() });
             };
             return self.click_point_in_node(key, i, r);
@@ -155,7 +155,7 @@ impl RuntimeCore {
             return Err(ClickError::ZeroSize { key: key.to_owned(), rect: r });
         }
         let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        let clip = self.screen_clip_of_parent(self.tree.nodes[i].parent()).map(|v| v / self.env.scale);
+        let clip = self.presented_clip_for(i, self.screen_clip_of_parent(self.tree.nodes[i].parent()).map(|v| v / self.env.scale), false);
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         let within = intersect(clip, window);
         let shown = intersect(edges, within);
@@ -198,7 +198,7 @@ impl RuntimeCore {
     /// frame.
     pub fn presented(&self, key: &str) -> Option<([f32; 4], f32)> {
         let i = self.presented_index(key)?;
-        Some((*self.paint.drawn.get(i)?, self.paint.inh_scratch.get(i)?.opacity))
+        Some((self.offset_xywh_for_presented(i, *self.paint.drawn.get(i)?), self.paint.inh_scratch.get(i)?.opacity))
     }
 
     /// Authored key of the non-exiting presented focused element, or the focused inline link's

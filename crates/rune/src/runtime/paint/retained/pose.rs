@@ -486,6 +486,7 @@ impl RuntimeCore {
                 if bridge.shifts.fingerprint() != prev_fp {
                     self.paint.keep.cycles.mark_retained_conflict();
                 }
+                self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
                 self.paint.present = Some(bridge);
                 return true;
             }
