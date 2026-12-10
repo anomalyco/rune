@@ -198,6 +198,9 @@ const EAGER_EDGE: f32 = 0.5;
 /// Rows past it mount over the next frames, so a jump or a prepended page doesn't shape it all
 /// in one frame.
 const INDEXED_BUDGET: f32 = 0.5;
+/// Initial offscreen overscan guard above the viewport (in viewports) on a freshly mounted or
+/// restored bottom-pinned indexed list; remaining overscan fills on subsequent frames.
+const PINNED_FIRST_GUARD: f32 = 0.05;
 /// The fewest rows a list pinned to its end keeps mounted above the end when `El::virtual_overscan` is unset.
 const PINNED_ROWS: usize = 32;
 
@@ -620,16 +623,23 @@ impl VirtualList {
         let offset = if pinned { max } else { offset.min(max) };
         let cols = self.grid_cols.max(1);
         let (pad, gap, vp, est) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.viewport), f64::from(self.estimate));
-        let (start, end) = self.overscan(offset);
-        let (mut start, mut end) = if let Some(shown) = budget.filter(|_| !pinned) {
+        let (mut start, end) = self.overscan(offset);
+        if pinned {
+            let floor = self.pinned_rows();
+            if floor > 0 { start = start.min(end.saturating_sub(floor)); }
+        }
+        let (mut start, mut end) = if let Some(shown) = budget {
             let row_mounted = |r: usize| {
                 let first_k = r * cols;
                 first_k < self.keys.len() && shown.contains(&self.keys[first_k])
             };
             // The viewport's own rows always mount; the overscan takes new rows up to a budget.
+            // A freshly mounted/restored pinned list mounts visible rows plus a tight guard above
+            // and lets `virtual_fill` mount the remaining offscreen overscan on the next frame.
             let first = self.extents.first_ending_after_with_pad(pad, offset).max(start);
             let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
-            let budget = vp * f64::from(INDEXED_BUDGET.min(self.overscan_vp()));
+            let budget_vp = if pinned && (shown.is_empty() || !(first..last).any(&row_mounted)) { PINNED_FIRST_GUARD } else { INDEXED_BUDGET };
+            let budget = vp * f64::from(budget_vp.min(self.overscan_vp()));
             let mut spent = 0.0_f64;
             let mut from = first;
             while from > start {
@@ -669,10 +679,6 @@ impl VirtualList {
         let disable = pinned || self.passed || self.no_anchor;
         self.anchor_offset = (!disable).then_some(offset);
         self.anchor = if disable { None } else { self.anchor_at(offset) };
-        if pinned {
-            let floor = self.pinned_rows();
-            if floor > 0 { start = start.min(end.saturating_sub(floor)); }
-        }
         end = end.max(start);
         self.place(start..end);
     }
@@ -750,10 +756,12 @@ impl VirtualList {
         let rows = self.row_count();
         if rows == 0 { return false; }
         let cur = self.mounted_row_range();
-        if pinned { return cur.end != rows; }
         let (pad, vp) = (f64::from(self.pad_start()), f64::from(self.viewport));
         let edge = vp * f64::from(self.edge_vp());
         let top = pad + self.row_end(cur.start.min(rows));
+        if pinned {
+            return cur.end != rows || (cur.start > 0 && self.max_offset() < top + edge);
+        }
         (cur.start > 0 && offset < top + edge)
             || (cur.end < rows && offset + vp > pad + self.prefix(cur.end) - edge)
     }
@@ -795,37 +803,26 @@ impl VirtualList {
 
 #[cfg(test)]
 mod anchor_tests;
-
 #[cfg(test)]
 mod axis_tests;
-
 #[cfg(test)]
 mod extent_index_tests;
-
 #[cfg(test)]
 mod heights_tests;
-
 #[cfg(test)]
 mod lazy_resize_edge_tests;
-
 #[cfg(test)]
 mod lazy_resize_tests;
-
-#[cfg(test)]
-mod overscan_tests;
-
-#[cfg(test)]
-mod rebase_tests;
-
-#[cfg(test)]
-mod rekey_tests;
-
 #[cfg(test)]
 mod mounted_tests;
-
+#[cfg(test)]
+mod overscan_tests;
 #[cfg(test)]
 mod precision_tests;
-
+#[cfg(test)]
+mod rebase_tests;
+#[cfg(test)]
+mod rekey_tests;
 #[cfg(test)]
 mod sticky_tests;
 

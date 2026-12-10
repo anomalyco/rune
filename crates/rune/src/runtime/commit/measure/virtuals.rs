@@ -485,8 +485,9 @@ impl Measurement<'_> {
             }
             false
         };
-        let budget = v.indexed && self.pass.spreads_rows() && !tx.commit.lands() && !rescaled;
         let shown = std::mem::take(&mut v.shown);
+        let pinned_fresh_settle = pinned && tx.commit.lands() && self.committing && !force_all && (shown.is_empty() || restored || v.replaced_view());
+        let budget = v.indexed && self.pass.spreads_rows() && !rescaled && (pinned_fresh_settle || (!pinned && !tx.commit.lands()));
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
