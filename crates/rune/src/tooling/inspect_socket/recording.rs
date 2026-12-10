@@ -119,42 +119,42 @@ pub(crate) fn ffmpeg_args_for_recording(
             let mut replaced = false;
             for arg in &mut args {
                 if arg == "-y" {
-                    *arg = "-n".to_owned();
+                    arg.clear();
+                    arg.push_str("-n");
                     replaced = true;
                 }
             }
             if !replaced {
-                args.insert(0, "-n".to_owned());
+                let mut prefixed = Vec::with_capacity(args.len() + 1);
+                prefixed.push("-n".to_owned());
+                prefixed.extend(args);
+                args = prefixed;
             }
             Ok(args)
         }
-        RecordFormat::Gif => {
-            let mut args: Vec<String> = [
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-n",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "-s",
-                &format!("{}x{}", size.0, size.1),
-                "-r",
-                &fps.to_string(),
-                "-i",
-                "-",
-                "-vf",
-                "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer",
-                "-loop",
-                "0",
-            ]
-            .map(String::from)
-            .into();
-            args.push(ffmpeg_local_output_arg(path));
-            Ok(args)
-        }
+        RecordFormat::Gif => Ok(vec![
+            "-hide_banner".to_owned(),
+            "-loglevel".to_owned(),
+            "error".to_owned(),
+            "-nostdin".to_owned(),
+            "-n".to_owned(),
+            "-f".to_owned(),
+            "rawvideo".to_owned(),
+            "-pix_fmt".to_owned(),
+            "rgba".to_owned(),
+            "-s".to_owned(),
+            format!("{}x{}", size.0, size.1),
+            "-r".to_owned(),
+            fps.to_string(),
+            "-i".to_owned(),
+            "-".to_owned(),
+            "-vf".to_owned(),
+            "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer"
+                .to_owned(),
+            "-loop".to_owned(),
+            "0".to_owned(),
+            ffmpeg_local_output_arg(path),
+        ]),
     }
 }
 
