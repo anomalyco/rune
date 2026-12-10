@@ -88,17 +88,11 @@ use crate::runtime::paint::content::clip::{rounded_contains, trim_round_mask};
 impl paint_state::PaintState {
     // Phases of `build`'s single paint loop; keep them inlined into it.
     #[inline(always)]
-    pub(super) fn needs_tree_order(&self, tree: &types::TreeState, scene: &Scene, flying: bool) -> bool {
-        // Exiting descendants are appended to storage. Bring them back into their subtree
-        // only when isolation requires it; the ordinary painter stream stays byte-identical.
-        // Matched flights paint last (see `update_layer_paint_order`).
-        ((flying || tree.has_sticky || tree.has_raise || tree.has_paint_order || tree.has_retained_layer || !self.lifted_anchors.is_empty()) && !self.layer_paint_order.is_empty()) || self.layer_paint_order.windows(2).any(|pair| {
-            let n = &tree.nodes[pair[0]];
-            tree.nodes[pair[1]].parent() == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.group_opacity.is_some() || n.scroll_edges.fade_style.has_blur() || n.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.affine.is_some() || vc.mask.is_some() || vc.rotate_y != 0.0) || n.group_fade() || n.collapsing()
-                || n.vis.layer_opacity < 1.0 || fades(n.looping.as_deref().copied())
-                || presented_rotate_y(scene, n) != 0.0
-                || scene.presented(n.id).is_some_and(|p| (p.opacity > 0.0 && p.opacity < 1.0) || p.blur > 0.0 || p.transform.rotate.abs() > 1e-6))
-        })
+    pub(super) fn needs_tree_order(&self) -> bool {
+        // Non-empty only when paint order differs from storage order `0..n` (exiting nodes
+        // placed in their subtree/sibling slot, sticky/paint_order siblings, raised/flying or
+        // lifted-anchor passes). Steady-state trees keep `layer_paint_order` empty.
+        !self.layer_paint_order.is_empty()
     }
 
     #[inline]

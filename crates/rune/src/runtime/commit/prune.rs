@@ -66,6 +66,11 @@ pub(in crate::runtime) struct FlagSummary {
 }
 
 impl FlagSummary {
+    #[inline]
+    pub(super) fn has_sticky(&self) -> bool {
+        (self.flag_bits & F_STICKY) != 0
+    }
+
     pub(super) fn clear(&mut self) {
         self.flag_nodes.clear();
         self.flag_bits = 0;
@@ -626,8 +631,9 @@ impl RuntimeCore {
         self.commit.memo.on_prune(&remap);
         remap.clear();
         self.commit.apply_scratch.remap = remap;
+        self.tree.prune_exit_slots();
         self.prune_detached_tables(false);
-        if !self.paint.layer_paint_order().is_empty() || !self.motion.flying.is_empty() || self.tree.has_sticky || self.tree.has_raise || self.tree.has_paint_order || self.tree.has_above || self.tree.has_portal { self.update_layer_paint_order(); }
+        if !self.paint.layer_paint_order().is_empty() || !self.tree.exit_slots.is_empty() || !self.motion.flying.is_empty() || self.tree.has_sticky || self.tree.has_raise || self.tree.has_paint_order || self.tree.has_above || self.tree.has_portal { self.update_layer_paint_order(); }
         self.refresh_modal_index();
         // A removed element's live sources (a `Pixels` stream) stop waking this window.
         if self.frame.has_live_subscriptions() {
