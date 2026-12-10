@@ -164,6 +164,8 @@ pub(crate) struct CommitState {
     pub(crate) commits: u64,
     /// Commits whose cause was not purely `CommitWhy::VIRTUAL` (the initial commit counts).
     pub(crate) non_virtual_commits: u64,
+    /// Committing measure passes that ran the app's root `view()`.
+    view_commits: u64,
     commit_gen: u64,
     /// The [`crate::text::TextSystem::text_epoch`] that laid out the committed tree.
     pub(in crate::runtime) text_epoch: u64,
@@ -234,6 +236,7 @@ impl CommitState {
             apply_scratch: Default::default(),
             commits: 0,
             non_virtual_commits: 0,
+            view_commits: 0,
             commit_gen: 0,
             text_epoch: 0,
             dirty: true,

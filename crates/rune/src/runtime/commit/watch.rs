@@ -17,17 +17,15 @@ impl CommitState {
 
     /// A committing measure pass ran the app's view (as opposed to a pure relayout or
     /// virtual-row remount).
-    #[cfg(debug_assertions)]
     #[inline]
     pub(super) fn note_view_commit(&mut self) {
-        self.watch.meter.view_commit();
+        self.view_commits = self.view_commits.saturating_add(1);
     }
 
     /// View-running commits completed so far.
-    #[cfg(debug_assertions)]
     #[inline]
     pub(in crate::runtime) fn view_commits(&self) -> u64 {
-        self.watch.meter.view_commits()
+        self.view_commits
     }
 
     /// After a frame's commits, scroll requests and same-frame visible-rows handlers: whether the
@@ -35,6 +33,6 @@ impl CommitState {
     /// instant scroll it asked for moves.
     #[cfg(debug_assertions)]
     pub(in crate::runtime) fn watch_frame(&mut self, view_commits0: u64, scrolling: bool, instant: Option<&str>) {
-        self.watch.meter.frame_ends(scrolling, self.watch.meter.view_commits() != view_commits0, instant);
+        self.watch.meter.frame_ends(scrolling, self.view_commits != view_commits0, instant);
     }
 }
