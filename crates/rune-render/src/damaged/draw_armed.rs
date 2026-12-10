@@ -1,0 +1,227 @@
+//! Drawing the armed rectangles into the kept frame and copying or blitting it to the target.
+
+use super::*;
+
+impl Renderer {
+    /// `draw`'s part, when armed: redraws the armed rectangles into the kept frame (all of it
+    /// when it's behind) and copies or blits it to `dst_view`. False when `draw` should draw whole.
+    pub fn draw_armed(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView) -> bool {
+        self.draw_armed_with(encoder, dst_view, None)
+    }
+
+    /// `draw_armed` for `draw_with` (`hook`, cleared to `clear`): an opted-in compositor's
+    /// effect slots that paint what they painted in the last frame are drawn by `hook` where they
+    /// reach an armed rectangle, and left as kept elsewhere. The damage state isn't locked while
+    /// anything is drawn: `hook` may use the renderer.
+    pub fn draw_armed_with(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView, hook: Option<(&mut EffectBackdropHook<'_>, [f32; 4])>) -> bool {
+        let (hook, asked) = match hook { Some((hook, clear)) => (Some(hook), Some(clear)), None => (None, None) };
+        let mut none = |_: EffectPhase<'_, '_>, _: &EffectSite<'_>| {};
+        let slots = hook.is_some();
+        let hook: &mut EffectBackdropHook<'_> = match hook { Some(hook) => hook, None => &mut none };
+        let dst = dst_view.texture();
+        let mut guard = lock(&self.damage);
+        let d = &mut *guard;
+        #[cfg(not(target_arch = "wasm32"))]
+        let looped = std::mem::take(&mut d.looped);
+        if d.armed.is_empty() { return false; }
+        if !supports_clear(d.clear) {
+            d.armed.clear(); d.loop_armed = false;
+            d.drawn = Some(Err("clear"));
+            return false;
+        }
+        // A clear other than the armed one: the kept frame was drawn on another ground.
+        if asked.is_some_and(|c| c != d.clear) {
+            d.drawn = Some(Err("clear"));
+            return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if slots && d.retained.target_size() == Some((dst.width(), dst.height())) {
+            d.present_baseline.mark_hooked();
+        }
+        if let Err(why) = self.check_armed_in_place(d, slots && d.slots == Slots::Unchanged, dst) {
+            d.drawn = Some(Err(why));
+            return false;
+        }
+        let rect_count = d.armed.len().min(MAX_RECTS);
+        let mut rects_buf = [[0u32; 4]; MAX_RECTS];
+        rects_buf[..rect_count].copy_from_slice(&d.armed[..rect_count]);
+        d.armed.clear(); d.loop_armed = false;
+        let rects = &rects_buf[..rect_count];
+        let runs = d.runs.take();
+        let layers_reached = d.layers_reached;
+        let clear = d.clear;
+        // First eligible partial-damage frame draws whole directly to `dst_view` without
+        // allocating `"last frame"`, avoiding full-viewport VRAM on sparse boot/whole bursts.
+        if let Some(spec) = d.retained.priming_spec() {
+            if (dst.width(), dst.height()) != spec.size {
+                d.scratch.stash_runs(runs);
+                d.drawn = Some(Err("size"));
+                return false;
+            }
+            drop(guard);
+            if slots {
+                self.encode_layers_with_backdrop(encoder, hook);
+                let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+                self.draw_target_range_with(encoder, dst_view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
+            } else {
+                self.draw_timed(encoder, dst_view, clear, None);
+            }
+            let mut d = lock(&self.damage);
+            d.retained.step(RetainedEvent::FinishDraw { partial: false });
+            d.scratch.stash_runs(runs);
+            d.drawn = Some(Ok(KeptDraw::Whole));
+            return true;
+        }
+        let partial = d.retained.is_current();
+        let clear_transparent = clear == [0.0; 4];
+        let clear_pipeline = if partial && clear_transparent {
+            let Some(clear) = d.clear_transparent.as_ref().filter(|c| c.format == self.format) else {
+                d.scratch.stash_runs(runs);
+                d.drawn = Some(Err("clear"));
+                return false;
+            };
+            Some(clear.pipeline.clone())
+        } else {
+            None
+        };
+        let can_copy = d.use_copy && dst.usage().contains(wgpu::TextureUsages::COPY_DST)
+            && d.retained.as_allocated().is_some_and(|k| k.texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
+        let can_blit = !can_copy
+            && d.blit.as_ref().is_some_and(|b| b.format == self.format)
+            && d.retained.as_allocated().is_some_and(|k| k.blit_bind.is_some());
+        if !can_copy && !can_blit {
+            d.scratch.stash_runs(runs);
+            d.drawn = Some(Err("no copy or blit"));
+            return false;
+        }
+        let blit_pipeline = can_blit.then(|| d.blit.as_ref().expect("checked").pipeline.clone());
+        let quads = if !partial || clear_transparent {
+            None
+        } else {
+            let Some(quads) = self.clear_quad.get() else { d.scratch.stash_runs(runs); return false };
+            Some(quads)
+        };
+        let Some(kept) = d.retained.as_allocated() else { d.scratch.stash_runs(runs); return false };
+        if (dst.width(), dst.height()) != (kept.texture.width(), kept.texture.height()) {
+            d.scratch.stash_runs(runs);
+            d.drawn = Some(Err("size"));
+            return false;
+        }
+        let (kept_texture, kept_view, blit_bind) = (kept.texture.clone(), kept.view.clone(), kept.blit_bind.clone());
+        let cached_blur_epoch = if partial { kept.hazards.pyramid_epoch } else { None };
+        let blur_epoch_before = (!partial).then(|| self.backdrop_blur_pyramid_epoch());
+        // Behind until it's drawn: a frame that panics drawing leaves the next to draw whole.
+        d.retained.step(RetainedEvent::BeginDraw);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut pixel = if looped && partial { d.pixel.take() } else { None };
+        drop(guard);
+        if partial {
+            // No layer reaches the rectangles: their targets aren't drawn from, nor made again.
+            // The uploads go into this encoder ahead of the pass either way (`encode_layers_timed`
+            // flushes them too), not in a submission of their own: a submit costs the CPU about as
+            // much as the rest of a loop-only frame.
+            if runs.as_ref().is_none_or(|r| r.is_empty()) || layers_reached || self.layers.has_pending_cache_renders() {
+                self.encode_layers_timed(encoder, None, hook);
+            } else {
+                self.flush_uploads(encoder);
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("frame (damage)"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &kept_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let size = [dst.width(), dst.height()];
+            // frame-profile, `RUNE_LOOP_CHECK_SPOIL=1`: a loop-only frame skips its redraw, so the kept
+            // picture goes stale and `RUNE_LOOP_CHECK=2` must find it (its failing row).
+            #[cfg(all(not(target_arch = "wasm32"), feature = "frame-profile"))]
+            let spoil = looped && crate::pixel_check::spoiled();
+            #[cfg(not(all(not(target_arch = "wasm32"), feature = "frame-profile")))]
+            let spoil = false;
+            let opaque = clear[3] == 1.0 && !(slots && self.effects.iter().any(|(_, i)| i.kind() != Some(Kind::BackdropBlur)));
+            for (n, &rect) in rects.iter().enumerate().filter(|_| !spoil) {
+                let [x, y, w, h] = rect;
+                pass.set_scissor_rect(x, y, w, h);
+                if let Some(clear_pipeline) = &clear_pipeline {
+                    pass.set_pipeline(clear_pipeline);
+                    pass.draw(0..3, 0..1);
+                } else {
+                    pass.set_pipeline(self.draw_pipeline(self.format, None));
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.set_vertex_buffer(0, quads.expect("checked").slice(..));
+                    pass.draw(0..4, n as u32..n as u32 + 1);
+                }
+                let mut active = ActivePass::borrowed_within(&mut pass, rect)
+                    .with_opaque(opaque)
+                    .with_cached_blur_epoch(cached_blur_epoch);
+                active.set_scissor(None, size);
+                match runs.as_deref().and_then(|r| r.get(n)) {
+                    // Only what reaches the rectangle (`arm_cycle`): none of the rest draws there.
+                    Some(runs) => for run in runs { self.draw_layer_range(&mut active, self.format, run.clone(), None, hook); },
+                    None => self.draw_layer_range(&mut active, self.format, 0..self.count, None, hook),
+                }
+            }
+        } else {
+            // Behind: this frame draws whole, into the kept frame (a compositor's as its `draw_with` would).
+            if slots {
+                self.encode_layers_with_backdrop(encoder, hook);
+                let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+                self.draw_target_range_with(encoder, &kept_view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
+            } else {
+                self.draw_timed(encoder, &kept_view, clear, None);
+            }
+        }
+        // `RUNE_LOOP_CHECK=2`: this loop-only frame's picture, and the whole frame's beside it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(c) = pixel.as_mut() { self.pixel_check_encode(encoder, c, &kept_texture, clear, rects, slots.then_some(&mut *hook)); }
+        if can_copy {
+            let whole = wgpu::Extent3d { width: dst.width(), height: dst.height(), depth_or_array_layers: 1 };
+            encoder.copy_texture_to_texture(kept_texture.as_image_copy(), dst.as_image_copy(), whole);
+        } else {
+            let pipeline = blit_pipeline.as_ref().expect("checked");
+            let bind = blit_bind.as_ref().expect("checked");
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("damage blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let mut d = lock(&self.damage);
+        d.retained.step(RetainedEvent::FinishDraw { partial });
+        if let Some(before) = blur_epoch_before
+            && let Some((k, true)) = d.retained.as_allocated_mut()
+        {
+            let after = self.backdrop_blur_pyramid_epoch();
+            k.hazards.pyramid_epoch = if after != before { after } else { None };
+            k.hazards.pyramid_dirty_from = usize::MAX;
+        }
+        d.scratch.stash_runs(runs);
+        d.sync_gauge();
+        #[cfg(not(target_arch = "wasm32"))]
+        if pixel.is_some() { d.pixel = pixel; }
+        d.last_restore.record(can_copy);
+        d.drawn = Some(Ok(if partial { KeptDraw::Partial } else { KeptDraw::Whole }));
+        true
+    }
+}
