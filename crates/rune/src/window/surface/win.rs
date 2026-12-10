@@ -41,6 +41,9 @@ pub(in crate::window) struct Win {
     /// device: no drawable can be taken from it (`acquire`), and its next frame replaces the
     /// surface and the device it drew with (`Host::reattach`).
     pub(in crate::window) surface_ok: bool,
+    /// Monotonic swap-chain configuration generation (`0` when no GPU surface is attached).
+    /// Stored directly on `Win` so moving `wgpu::Surface` into `Win` preserves its generation.
+    pub(in crate::window) swap_generation: u64,
     /// How many times in a row a frame tried to replace that surface and device, and the wait
     /// between tries (`SurfaceRetries`).
     pub(in crate::window) surface_retries: SurfaceRetries,
@@ -72,6 +75,15 @@ pub(in crate::window) struct Win {
     pub(in crate::window) redraw: std::cell::Cell<Redraw>,
 }
 
+#[cfg(target_os = "macos")]
+impl Drop for Win {
+    fn drop(&mut self) {
+        // Cancel any pending off-thread Metal completion wake and invalidate the surface
+        // generation before native views/observers and the surface drop.
+        self.native.slot_wake.detach_surface(self.surface.as_ref());
+    }
+}
+
 #[cfg(target_os = "windows")]
 impl Drop for Win {
     fn drop(&mut self) {
@@ -99,6 +111,20 @@ pub(in crate::window) const fn user_attention_for_flash(
 }
 
 impl Win {
+    /// Current swap-chain configuration generation (`0` when no GPU surface is attached).
+    #[inline]
+    pub(in crate::window) fn swap_generation(&self) -> u64 {
+        if self.surface.is_some() { self.swap_generation } else { 0 }
+    }
+
+    /// Advances `swap_generation` after a GPU surface is attached or reconfigured.
+    #[inline]
+    pub(in crate::window) fn bump_swap_generation(&mut self) -> u64 {
+        let next = super::configure::next_generation();
+        self.swap_generation = next;
+        next
+    }
+
     /// Windows: its next frame waits for room in the swap chain, and comes when there is (`slot`).
     pub(in crate::window) fn waits_for_slot(&self) -> bool {
         #[cfg(target_os = "windows")]
@@ -164,6 +190,7 @@ impl Win {
             eprintln!("rune: a window's surface refused its new size: {error}");
             self.surface_ok = false;
         } else {
+            self.bump_swap_generation();
             meter.configured();
             if let Some(alpha) = &mut self.alpha { alpha.resize(&gpu.device, (width, height)); }
             #[cfg(target_os = "macos")]
@@ -271,6 +298,7 @@ impl Win {
                 && let Some(surface) = &self.surface
             {
                 crate::platform::macos::set_drawable_size(surface, 1, 1);
+                self.swap_generation = super::configure::next_generation();
                 self.damage.reset();
             }
         }
@@ -283,6 +311,7 @@ impl Win {
                 && let Some(surface) = &self.surface
             {
                 crate::platform::macos::set_drawable_size(surface, self.config.width, self.config.height);
+                self.swap_generation = super::configure::next_generation();
                 self.damage.reset();
             }
         }
@@ -290,7 +319,10 @@ impl Win {
 
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn note_surface_configured(&mut self) {
-        let _ = self.native.hidden_drawable.step(super::HiddenDrawableEvent::Configured);
+        drop(self.native.hidden_drawable.step(super::HiddenDrawableEvent::Configured));
+        if let Some(surface) = self.surface.as_ref() {
+            self.native.slot_wake.reconfigure_surface(surface);
+        }
     }
 
     pub(in crate::window) fn show(&mut self, focus: bool) {
@@ -503,6 +535,8 @@ impl Win {
     pub(in crate::window) fn stop_pacing(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(pacing) = &mut self.native.pacing { pacing.stop(); }
+        #[cfg(target_os = "macos")]
+        self.native.slot_wake.clear_retry();
         #[cfg(target_os = "macos")]
         self.present_with_transaction(false);
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]

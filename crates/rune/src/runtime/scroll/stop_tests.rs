@@ -48,6 +48,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     }
     if let Some(ref vrows) = s.virtual_rows {
         let len = vrows.len();
+        if !s.growth {
+            stack = stack.growth(GrowthSpec::default()).instant_changes();
+        }
         stack = stack.virtual_rows(
             len,
             s.virtual_estimate,

@@ -36,3 +36,37 @@ fn headless_place_resolves_against_scripted_displays() {
     HANDLE.set(app.handle()).ok().unwrap();
     assert_eq!(placed(app, "poll"), serde_json::json!({"t": 0.0, "display": 1, "frame": [0.0, 0.0, 1512.0, 982.0]}));
 }
+
+#[test]
+fn display_id_from_raw_is_constructible_from_external_tests() {
+    use std::collections::BTreeMap;
+
+    let a = DisplayId::from_raw(1);
+    let b = DisplayId::from_raw(2);
+    assert_ne!(a, b);
+    assert_eq!(a, DisplayId::from_raw(1));
+    assert_eq!(a.raw(), Some(1));
+    assert_eq!(b.raw(), Some(2));
+    assert_eq!(a.native_id(), None);
+    assert_ne!(DisplayTarget::Id(a.clone()), DisplayTarget::Id(b.clone()));
+
+    #[allow(clippy::mutable_key_type)]
+    let mut overlays = BTreeMap::new();
+    overlays.insert(a.clone(), "primary-overlay");
+    overlays.insert(b.clone(), "secondary-overlay");
+    assert_eq!(overlays.get(&DisplayId::from_raw(1)), Some(&"primary-overlay"));
+    assert_eq!(overlays.get(&DisplayId::from_raw(2)), Some(&"secondary-overlay"));
+
+    let display = Display {
+        id: Some(b),
+        name: Some("External".into()),
+        position: (1920, 0),
+        size: (2560, 1440),
+        scale: 2.0,
+        primary: false,
+    };
+    assert_eq!(display.id.as_ref().and_then(DisplayId::raw), Some(2));
+    assert_eq!(display.native_id(), None);
+    assert_eq!(display.work_area(), ((1920, 0), (2560, 1440)));
+    assert!(!display.wide_color());
+}

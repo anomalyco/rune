@@ -323,3 +323,49 @@ fn acquire_checked_counts_native_metal_occluded_as_skipped_not_failed() {
     assert_eq!(meter.totals().skipped, 1);
     assert_eq!(meter.totals().timeouts, 1);
 }
+
+#[test]
+fn acquire_slot_busy_counts_as_skipped_while_next_drawable_nil_counts_as_timeout() {
+    use std::sync::Arc;
+    use super::{Missed, TimeoutCause, acquire_checked_with_timeout_cause};
+    use crate::frame::surface_stats::SurfaceMeter;
+
+    let valid = surface_config_sized(640, 480);
+    let mut meter = SurfaceMeter::new("slot-busy", Arc::default());
+    let mut cause = None;
+
+    let res: Result<(), Missed> = acquire_checked_with_timeout_cause(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        true,
+        Some(&mut cause),
+        || Err(Missed::Timeout),
+        || TimeoutCause::SlotBusy,
+        || Ok(()),
+    );
+    assert_eq!(res, Err(Missed::Timeout));
+    assert_eq!(cause, Some(TimeoutCause::SlotBusy));
+    assert_eq!(meter.totals().skipped, 1, "expected GPU-slot pressure counts as skipped");
+    assert_eq!(meter.totals().timeouts, 0, "expected GPU-slot pressure must not count as timeout");
+
+    let res: Result<(), Missed> = acquire_checked_with_timeout_cause(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        true,
+        Some(&mut cause),
+        || Err(Missed::Timeout),
+        || TimeoutCause::NextDrawableNil,
+        || Ok(()),
+    );
+    assert_eq!(res, Err(Missed::Timeout));
+    assert_eq!(cause, Some(TimeoutCause::NextDrawableNil));
+    assert_eq!(meter.totals().timeouts, 1, "nextDrawable nil counts as a real timeout");
+}

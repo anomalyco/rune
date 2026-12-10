@@ -22,7 +22,7 @@ use super::web_math::in_canvas::{
     InCanvasManager, PendingWebOverlay, WebOverlayDefaults,
     compose::{build_window_instances, composite_bgra_over, padded_shadow_bounds_px},
 };
-use super::{Running, Wake, after, input};
+use super::{Running, Wake, after, input, web_math};
 
 thread_local! {
     static OPENED_WAKE: RefCell<Option<EventLoopProxy<Wake>>> = const { RefCell::new(None) };
@@ -237,6 +237,7 @@ impl WebWindows {
             slot_gpu.renderer.set_element_shaders(rt.element_shaders());
             slot_gpu.renderer.set_layer_masks(rt.layer_masks());
             slot_gpu.renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
+            slot_gpu.renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);
         });
@@ -426,11 +427,12 @@ impl Running {
                         self.sync_input(true);
                     } else if let Some(act) = out.action {
                         let req = crate::input::host_events::web_mouse_activate(act);
+                        let phf = self.input.preserve_host_focus;
                         let should = self
                             .in_canvas
                             .manager
                             .focused_rt()
-                            .is_some_and(|(rt, _)| crate::runtime::web_runtime::should_activate_web(req, rt));
+                            .is_some_and(|(rt, _)| web_math::focus_policy::should_activate_web_for_policy(req, rt, phf));
                         self.sync_input(should);
                     }
                     return Some(out.redraw || drained);
@@ -546,6 +548,16 @@ impl Running {
                     return Some(false);
                 }
             }
+            "canvas_blur" => {
+                let changed = self
+                    .in_canvas
+                    .manager
+                    .focused_rt_mut()
+                    .is_some_and(|(rt, _)| rt.web_canvas_blur());
+                if !changed {
+                    return Some(false);
+                }
+            }
             _ => return None,
         }
         if is_key && let Some((rt, _)) = self.in_canvas.manager.focused_rt_mut() {
@@ -566,6 +578,7 @@ impl Running {
         let Some((rt, content)) = self.in_canvas.manager.focused_rt_mut() else {
             return false;
         };
+        let rune_focused = web_math::focus_policy::has_rune_focus(rt);
         let (reset, caret) = crate::input::host_events::ime_sync_state(rt);
         if reset {
             input::cancel_ime(&self.input.handle);
@@ -577,6 +590,7 @@ impl Running {
                 input::sync_caret(&self.input.handle, x, y, w, h);
             }
         }
+        self.input.sync_rune_focus_state(rune_focused);
         if rt.web_context(&mut self.input.mirror) || reset {
             self.input.sync_mirror();
         }

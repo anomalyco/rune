@@ -736,7 +736,7 @@ impl ArenaMember for PinchRotateRecognizer {
         match resolution {
             ArenaResolution::Accepted => {
                 self.arena_won = true;
-                out.extend(self.pending_out.drain(..));
+                out.append(&mut self.pending_out);
             }
             ArenaResolution::Rejected => {
                 self.pending_out.clear();

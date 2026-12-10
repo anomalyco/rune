@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// Clears any latched quiet timer or resting app wake when an unrequested platform/OS expose
+/// arrives (`Redraw::Idle`), so OS expose always draws and presents. On X11, an `Expose`
+/// arriving while `Redraw::Asked` coalesces into the same `RedrawRequested` event, so
+/// `QuietOrigin::App` is additionally disallowed on X11 (`allows_quiet_app_platform`).
+#[inline]
+pub(in crate::window) fn clear_quiet_on_expose(
+    redraw: crate::window::surface::Redraw,
+    timer_frame: &mut crate::window::surface::TimerFrame,
+) {
+    if redraw == crate::window::surface::Redraw::Idle {
+        timer_frame.no_longer_quiet();
+    }
+}
+
 impl Host {
     #[cfg(target_os = "macos")]
     pub(super) fn sync_macos_full_screen_if_changed(&mut self) {
@@ -18,8 +32,12 @@ impl Host {
     /// The system's paint (`RedrawRequested`), or one the loop runs for a window whose paint
     /// the system keeps putting off (`Redraw`).
     pub(in crate::window) fn paint(&mut self, event_loop: &ActiveEventLoop) {
-        // The frame a due timer asked for drew, or ran covered in `draw`.
-        if let Some(l) = &mut self.win { l.timer_frame.drawn(); }
+        // An unrequested platform/OS expose arrives while `redraw` is `Idle`: clear any latched
+        // quiet flag so OS expose always draws and presents.
+        if let Some(l) = &mut self.win {
+            clear_quiet_on_expose(l.redraw.get(), &mut l.timer_frame);
+            l.timer_frame.drawn();
+        }
         // AppKit paints off its own display link; elsewhere a paint holds what it asks for.
         #[cfg(not(target_os = "macos"))]
         if let Some(l) = &self.win { l.redraw_step(RedrawEvent::Paint); }

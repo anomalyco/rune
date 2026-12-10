@@ -71,7 +71,7 @@ index 9e90e26..80be650 100644
 +/// Consecutive cooled-down resets required before releasing and recreating a
 +/// bloated `ID3D12CommandAllocator`. Prevents recreation churn on alternating
 +/// busy/quiet frames while reclaiming peak driver slabs after transient bursts.
-+const COOLDOWN_RESETS: u32 = 32;
++const COOLDOWN_RESETS: u32 = 16;
 +/// Scratch-buffer capacities retained across allocator recreation without churn.
 +const TEMP_BARRIER_RETAIN_CAPACITY: usize = 64;
 +const INTERMEDIATE_BUF_RETAIN_CAPACITY: usize = 4;
@@ -4681,7 +4681,7 @@ index 89c7dc4..f50410e 100644
 +    }
 +}
 diff --git a/src/gles/adapter.rs b/src/gles/adapter.rs
-index 47b8115..2f1e0e8 100644
+index 47b8115..eb04cdd 100644
 --- a/src/gles/adapter.rs
 +++ b/src/gles/adapter.rs
 @@ -1,5 +1,5 @@
@@ -4713,6 +4713,22 @@ index 47b8115..2f1e0e8 100644
                      es: es_ver.is_some(),
                      max_msaa_samples: max_samples,
                  }),
+@@ -1373,7 +1381,14 @@ impl crate::Adapter for super::Adapter {
+                 } else {
+                     vec![wgt::PresentMode::Fifo] //TODO
+                 },
+-                composite_alpha_modes: vec![wgt::CompositeAlphaMode::Opaque], //TODO
++                composite_alpha_modes: if cfg!(webgl) {
++                    vec![
++                        wgt::CompositeAlphaMode::Opaque,
++                        wgt::CompositeAlphaMode::PreMultiplied,
++                    ]
++                } else {
++                    vec![wgt::CompositeAlphaMode::Opaque] //TODO
++                },
+                 maximum_frame_latency: 2..=2, //TODO, unused currently
+                 current_extent: None,
+                 usage: wgt::TextureUses::COLOR_TARGET,
 diff --git a/src/gles/command.rs b/src/gles/command.rs
 index 427551c..5cb4b7c 100644
 --- a/src/gles/command.rs
@@ -5379,6 +5395,43 @@ index 24e26c6..54f5498 100644
      cmd_buffer: CommandBuffer,
      state: command::State,
      private_caps: PrivateCapabilities,
+diff --git a/src/gles/web.rs b/src/gles/web.rs
+index 326b4f3..218eeb2 100644
+--- a/src/gles/web.rs
++++ b/src/gles/web.rs
+@@ -103,6 +103,14 @@ impl Instance {
+         let context_options = js_sys::Object::new();
+         js_sys::Reflect::set(&context_options, &"antialias".into(), &JsValue::FALSE)
+             .expect("Cannot create context options");
++        js_sys::Reflect::set(&context_options, &"alpha".into(), &JsValue::TRUE)
++            .expect("Cannot create context options");
++        js_sys::Reflect::set(
++            &context_options,
++            &"premultipliedAlpha".into(),
++            &JsValue::TRUE,
++        )
++        .expect("Cannot create context options");
+         context_options
+     }
+ }
+@@ -271,6 +279,9 @@ impl Surface {
+             "need to configure surface before presenting",
+         ))?;
+
++        unsafe { gl.disable(glow::SCISSOR_TEST) };
++        unsafe { gl.color_mask(true, true, true, true) };
++
+         if swapchain.format.is_srgb() {
+             // Important to set the viewport since we don't know in what state the user left it.
+             unsafe {
+@@ -288,7 +299,6 @@ impl Surface {
+             unsafe { gl.use_program(*self.srgb_present_program.lock()) };
+             unsafe { gl.disable(glow::DEPTH_TEST) };
+             unsafe { gl.disable(glow::STENCIL_TEST) };
+-            unsafe { gl.disable(glow::SCISSOR_TEST) };
+             unsafe { gl.disable(glow::BLEND) };
+             unsafe { gl.disable(glow::CULL_FACE) };
+             unsafe { gl.draw_buffers(&[glow::BACK]) };
 diff --git a/src/gles/wgl.rs b/src/gles/wgl.rs
 index 09ee3e9..4edbf3b 100644
 --- a/src/gles/wgl.rs
@@ -7405,10 +7458,52 @@ index 3ea853e..c962022 100644
 +    }
 +}
 diff --git a/src/vulkan/device.rs b/src/vulkan/device.rs
-index 948f77a..94cbbb5 100644
+index 948f77a..6bb3dbf 100644
 --- a/src/vulkan/device.rs
 +++ b/src/vulkan/device.rs
-@@ -1029,32 +1029,85 @@ impl crate::Device for super::Device {
+@@ -299,6 +299,33 @@ impl super::Device {
+         desc: &crate::TextureDescriptor,
+         drop_callback: Option<crate::DropCallback>,
+         memory: super::TextureMemory,
++    ) -> super::Texture {
++        unsafe {
++            self.texture_from_raw_with_components(
++                vk_image,
++                desc,
++                drop_callback,
++                memory,
++                vk::ComponentMapping::default(),
++            )
++        }
++    }
++
++    /// Rune: like [`Self::texture_from_raw`], attaching a `vk::ComponentMapping` applied to every
++    /// `VkImageView` created from the returned texture (for example, forcing alpha to `ONE` on
++    /// direct-sampled `SAMPLED`-only `R8G8B8X8_UNORM` Android `AHardwareBuffer`s).
++    ///
++    /// # Safety
++    /// Same preconditions as [`Self::texture_from_raw`], plus `view_components` must be legal
++    /// for every view usage allowed by `desc.usage` (non-identity swizzles require sampled-only
++    /// views, never `STORAGE_BINDING` or `RENDER_ATTACHMENT`).
++    pub unsafe fn texture_from_raw_with_components(
++        &self,
++        vk_image: vk::Image,
++        desc: &crate::TextureDescriptor,
++        drop_callback: Option<crate::DropCallback>,
++        memory: super::TextureMemory,
++        view_components: vk::ComponentMapping,
+     ) -> super::Texture {
+         let identity = self.shared.texture_identity_factory.next();
+         let drop_guard = crate::DropGuard::from_option(drop_callback);
+@@ -314,6 +341,7 @@ impl super::Device {
+             format: desc.format,
+             copy_size: desc.copy_extent(),
+             identity,
++            view_components,
+         }
+     }
+ 
+@@ -1029,32 +1057,85 @@ impl crate::Device for super::Device {
                  .max(self.shared.private_caps.scratch_buffer_alignment as u64);
          }
  
@@ -7514,7 +7609,7 @@ index 948f77a..94cbbb5 100644
  
          if let Some(label) = desc.label {
              unsafe { self.shared.set_object_name(raw, label) };
-@@ -1066,7 +1119,10 @@ impl crate::Device for super::Device {
+@@ -1066,7 +1147,10 @@ impl crate::Device for super::Device {
          Ok(super::Buffer {
              raw,
              ownership: super::BufferOwnership::Managed(Mutex::new(
@@ -7526,7 +7621,7 @@ index 948f77a..94cbbb5 100644
              )),
          })
      }
-@@ -1077,11 +1133,17 @@ impl crate::Device for super::Device {
+@@ -1077,11 +1161,17 @@ impl crate::Device for super::Device {
                  let allocation = allocation.into_inner();
                  self.counters.buffer_memory.sub(allocation.size() as isize);
                  match allocation {
@@ -7545,7 +7640,7 @@ index 948f77a..94cbbb5 100644
                      }
                      super::BufferMemoryBacking::VulkanMemory { memory, .. } => unsafe {
                          self.shared.raw.free_memory(memory, None);
-@@ -1113,7 +1175,10 @@ impl crate::Device for super::Device {
+@@ -1113,7 +1203,10 @@ impl crate::Device for super::Device {
              crate::hal_usage_error("tried to map external buffer")
          };
          let mut allocation = allocation.lock();
@@ -7557,7 +7652,15 @@ index 948f77a..94cbbb5 100644
              crate::hal_usage_error("tried to map externally created buffer")
          };
          let is_coherent = allocation
-@@ -1394,6 +1459,8 @@ impl crate::Device for super::Device {
+@@ -1267,6 +1360,7 @@ impl crate::Device for super::Device {
+             .image(texture.raw)
+             .view_type(conv::map_view_dimension(desc.dimension))
+             .format(raw_format)
++            .components(texture.view_components)
+             .subresource_range(subresource_range);
+         let layers =
+             NonZeroU32::new(subresource_range.layer_count).expect("Unexpected zero layer count");
+@@ -1394,6 +1488,8 @@ impl crate::Device for super::Device {
              temp: super::Temp::default(),
              free: Vec::new(),
              discarded: Vec::new(),
@@ -7566,7 +7669,7 @@ index 948f77a..94cbbb5 100644
              rpass_debug_marker_active: false,
              end_of_pass_timer_query: None,
              framebuffers: Default::default(),
-@@ -3110,7 +3177,214 @@ impl super::DeviceShared {
+@@ -3110,7 +3206,214 @@ impl super::DeviceShared {
      }
  }
  
@@ -8145,7 +8248,7 @@ index 1775875..0ca614f 100644
 +    }
 +}
 diff --git a/src/vulkan/mod.rs b/src/vulkan/mod.rs
-index 51e7414..e968efe 100644
+index 51e7414..2ba3068 100644
 --- a/src/vulkan/mod.rs
 +++ b/src/vulkan/mod.rs
 @@ -167,6 +167,13 @@ pub struct InstanceShared {
@@ -8270,7 +8373,17 @@ index 51e7414..e968efe 100644
              Self::VulkanMemory { size, .. } => *size,
          }
      }
-@@ -1072,6 +1120,13 @@ pub struct CommandEncoder {
+@@ -820,6 +868,9 @@ pub struct Texture {
+     format: wgt::TextureFormat,
+     copy_size: crate::CopyExtent,
+     identity: ResourceIdentity<vk::Image>,
++    /// Rune: component swizzle applied when creating `VkImageView`s for this texture
++    /// (default `IDENTITY`; used to force alpha = `ONE` for direct-sampled Android `RGBX8` AHBs).
++    view_components: vk::ComponentMapping,
+ 
+     // The `drop_guard` field must be the last field of this struct so it is dropped last.
+     // Do not add new fields after it.
+@@ -1072,6 +1123,13 @@ pub struct CommandEncoder {
      /// These could be in any Vulkan state except "pending".
      discarded: Vec<vk::CommandBuffer>,
  
@@ -8285,7 +8398,7 @@ index 51e7414..e968efe 100644
      /// and needs to be disabled on renderpass close.
      rpass_debug_marker_active: bool,
 diff --git a/src/vulkan/swapchain/native.rs b/src/vulkan/swapchain/native.rs
-index 218b9ef..f527d5c 100644
+index 218b9ef..8e5d4b5 100644
 --- a/src/vulkan/swapchain/native.rs
 +++ b/src/vulkan/swapchain/native.rs
 @@ -285,9 +285,21 @@ impl Surface for NativeSurface {
@@ -8371,7 +8484,15 @@ index 218b9ef..f527d5c 100644
          let mut timeout_ns = match timeout {
              Some(duration) => duration.as_nanos() as u64,
              None => u64::MAX,
-@@ -556,7 +564,7 @@ impl Swapchain for NativeSwapchain {
+@@ -540,6 +548,7 @@ impl Swapchain for NativeSwapchain {
+                     depth: 1,
+                 },
+                 identity,
++                view_components: vk::ComponentMapping::default(),
+             },
+             metadata: Box::new(NativeSurfaceTextureMetadata {
+                 acquire_semaphores: acquire_semaphore_arc,
+@@ -556,7 +565,7 @@ impl Swapchain for NativeSwapchain {
          &mut self,
          _texture: crate::vulkan::SurfaceTexture,
      ) -> Result<(), crate::SurfaceError> {
@@ -8380,7 +8501,7 @@ index 218b9ef..f527d5c 100644
          Ok(())
      }
  
-@@ -588,14 +596,14 @@ impl Swapchain for NativeSwapchain {
+@@ -588,14 +597,14 @@ impl Swapchain for NativeSwapchain {
  
          let swapchains = [self.raw];
          let image_indices = [texture.index];
@@ -8397,7 +8518,7 @@ index 218b9ef..f527d5c 100644
              debug_assert!(
                  self.device
                      .features
-@@ -605,23 +613,33 @@ impl Swapchain for NativeSwapchain {
+@@ -605,23 +614,33 @@ impl Swapchain for NativeSwapchain {
              present_times = [present_time];
              display_timing = vk::PresentTimesInfoGOOGLE::default().times(&present_times);
              // SAFETY: We know that VK_GOOGLE_display_timing is present because of the safety contract on `next_present_time`.
@@ -8445,7 +8566,7 @@ index 218b9ef..f527d5c 100644
          if suboptimal {
              // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
              // On Android 10+, libvulkan's `vkQueuePresentKHR` implementation returns `VK_SUBOPTIMAL_KHR` if not doing pre-rotation
-@@ -647,6 +665,14 @@ impl NativeSwapchain {
+@@ -647,6 +666,14 @@ impl NativeSwapchain {
          self.raw
      }
  
@@ -8460,7 +8581,7 @@ index 218b9ef..f527d5c 100644
      pub fn set_next_present_time(&mut self, present_timing: vk::PresentTimeGOOGLE) {
          let features = wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING;
          if self.device.features.contains(features) {
-@@ -681,8 +707,8 @@ impl NativeSwapchain {
+@@ -681,8 +708,8 @@ impl NativeSwapchain {
  }
  
  /// Semaphore used to acquire a swapchain image.
@@ -8470,7 +8591,7 @@ index 218b9ef..f527d5c 100644
      /// A semaphore that is signaled when this image is safe for us to modify.
      ///
      /// When [`vkAcquireNextImageKHR`] returns the index of the next swapchain
-@@ -730,8 +756,9 @@ struct SwapchainAcquireSemaphore {
+@@ -730,8 +757,9 @@ struct SwapchainAcquireSemaphore {
  }
  
  impl SwapchainAcquireSemaphore {
@@ -8481,7 +8602,7 @@ index 218b9ef..f527d5c 100644
              acquire: device
                  .new_binary_semaphore(&format!("SwapchainImageSemaphore: Index {index} acquire"))?,
              should_wait_for_acquire: true,
-@@ -766,15 +793,28 @@ impl SwapchainAcquireSemaphore {
+@@ -766,15 +794,28 @@ impl SwapchainAcquireSemaphore {
          self.should_wait_for_acquire = true;
      }
  
@@ -8513,7 +8634,7 @@ index 218b9ef..f527d5c 100644
      /// A pool of semaphores for ordering presentation after drawing.
      ///
      /// The first [`present_index`] semaphores in this vector are:
-@@ -821,8 +861,9 @@ struct SwapchainPresentSemaphores {
+@@ -821,8 +862,9 @@ struct SwapchainPresentSemaphores {
  }
  
  impl SwapchainPresentSemaphores {
@@ -8524,7 +8645,7 @@ index 218b9ef..f527d5c 100644
              present: Vec::new(),
              present_index: 0,
              frame_index,
-@@ -876,10 +917,23 @@ impl SwapchainPresentSemaphores {
+@@ -876,10 +918,23 @@ impl SwapchainPresentSemaphores {
          self.present[0..self.present_index].to_vec()
      }
  
@@ -8550,7 +8671,7 @@ index 218b9ef..f527d5c 100644
              }
          }
      }
-@@ -935,3 +989,176 @@ impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphor
+@@ -935,3 +990,176 @@ impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphor
              .map(SemaphoreType::Binary)
      }
  }

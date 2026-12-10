@@ -240,7 +240,7 @@ impl RuntimeCore {
         let key = self.tree.nodes[i].cold.get()?.help_anchor.as_deref()?;
         let j = self.help_anchor_node(i, key)?;
         let d = self.paint.drawn.get(j).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0)?;
-        Some([d[0], d[1], d[0] + d[2], d[1] + d[3]])
+        Some(self.offset_rect_for_presented(j, [d[0], d[1], d[0] + d[2], d[1] + d[3]]))
     }
 
     /// During `build`: the line boxes of node `i`'s links that have help, for border box
@@ -620,7 +620,7 @@ impl RuntimeCore {
         let srgb = self.paint.srgb_blend;
         let radii = [look.radius * s * k; 4];
         let cast = super::shadow_paint::Caster {
-            rect: r, radii, shape: radii, k_px: s, scale: s, opacity: alpha, srgb, clip: NO_CLIP, fade: [0.0; 4], hole: None,
+            rect: r, radii, shape: radii, k_px: s, opacity: alpha, srgb, clip: NO_CLIP, fade: [0.0; 4], hole: None,
             opaque: look.fill.a >= 1.0,
         };
         for sh in look.shadows.iter().flatten().filter(|sh| sh.color.a > 0.0) {

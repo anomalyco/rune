@@ -68,7 +68,7 @@ impl Measurement<'_> {
             }
             let sticky = !v.horizontal && scroll_spec.stick_bottom;
             let kept = self.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
-            let held = !v.horizontal && sticky && (pin_bottom || (!kept && self.scrolls.get(&scroll.id).map_or(true, |s| s.pinned())));
+            let held = !v.horizontal && sticky && (pin_bottom || (!kept && self.scrolls.get(&scroll.id).is_none_or(|s| s.pinned())));
             let owned = self.scroll_requests.owns(&v.scroll_path);
             retry |= resize_proportion::finish_measured(
                 self.resize_proportions, self.scrolls, self.touch_scroll, self.pass.forced(), v,
@@ -106,8 +106,12 @@ impl Measurement<'_> {
         if keep_windows && !parent_sx && self.keeps_windows(el, &path, scroll, tx, force_all, bounds_xy, group, parent_flow) {
             return;
         }
-        let memo_region = el.memo.as_ref().map(|b| b.region);
-        let had_memo = memo_region.is_some();
+        let memo_region = el
+            .memo
+            .as_ref()
+            .or_else(|| el.cold.get().and_then(|c| c.expanded_memo.as_ref()))
+            .map(|b| b.region);
+        let had_memo = el.memo.is_some();
         let root_matches = el.memo_built().is_some_and(|b| memo_reuse::same_root_el(el, b, false));
         el.expand_memo();
         // Caller-applied modifiers on a memo root (e.g. `.opacity(..)` or `.py(..)` on a region
@@ -235,7 +239,7 @@ impl Measurement<'_> {
         let pinned = if horizontal {
             false
         } else {
-            sticky && (tx.commit.pins_bottom() || (!kept && old_scroll.map_or(true, |s| s.pinned())))
+            sticky && (tx.commit.pins_bottom() || (!kept && old_scroll.is_none_or(|s| s.pinned())))
         };
         let has_old_scroll = old_scroll.is_some();
         let mut offset = if horizontal {
@@ -485,15 +489,15 @@ impl Measurement<'_> {
             }
             false
         };
-        let budget = v.indexed && self.pass.spreads_rows() && !tx.commit.lands() && !rescaled;
         let shown = std::mem::take(&mut v.shown);
+        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, self.pass.spreads_rows(), rescaled, pinned, tx.commit.lands(), self.committing, force_all, shown.is_empty() || restored || v.replaced_view(), v.has_deferred_pinned_fill(), &shown);
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
         if self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
             v.hold(offset, pinned);
         } else {
-            v.select(offset, pinned, budget.then_some(&shown));
+            v.select_with(offset, pinned, budget, self.committing);
         }
         if force_all { v.range = 0..v.keys.len(); v.before = 0.0; v.after = 0.0; v.before_f64 = 0.0; v.after_f64 = 0.0; v.layout_origin = 0.0; v.tail_omitted = 0.0; v.pinned_header = None; }
         // Keys are unique, so a key is mounted when its row's index is in the window or pinned header.

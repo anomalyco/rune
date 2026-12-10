@@ -274,7 +274,10 @@ fn padded_bordered_and_align_y_leaf_updates_invalidate_baseline_cache() {
     let mut rt = Runtime::new(Align::Start, view, (400.0, 120.0), Env::new(true, 2.0));
     let mut title_ys = Vec::new();
     for align in [Align::Start, Align::Center, Align::End] {
-        rt.update(|s, _| *s = align);
+        rt.update(|s, tx| {
+            *s = align;
+            tx.instant();
+        });
         rt.frame(1.0 / 60.0);
         let bt = painted_first_baseline(&rt, "title");
         let bp = painted_first_baseline(&rt, "padded");
@@ -481,6 +484,7 @@ fn system_text_scale_and_mixed_scripts_stay_baseline_aligned_and_secure_omits_tr
     let mut rt = Runtime::new(secret, view, (560.0, 200.0), Env::new(true, 1.0));
     for ts in [1.0f32, 1.3, 1.6] {
         rt.set_system_text_scale(ts);
+        rt.settle_all();
         rt.frame(1.0 / 60.0);
         let bl = painted_first_baseline(&rt, "latin");
         let bc = painted_first_baseline(&rt, "cjk");

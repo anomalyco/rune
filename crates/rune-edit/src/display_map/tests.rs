@@ -949,7 +949,7 @@ fn concealed_offsets_map_through_the_display_map_like_pills_do() {
 #[test]
 fn a_warm_display_map_does_not_change_equality() {
     let cold = TextEdit::new("one two").with_replacements([(0..3, "1")]);
-    let mut warm = cold.clone();
+    let warm = cold.clone();
     let _ = warm.display_map_plain();
     assert!(!warm.display_map_plain().is_identity(), "the pill's map is warm");
     assert_eq!(cold, warm, "the cached map is derived state, not part of the field's value");

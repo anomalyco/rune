@@ -621,7 +621,9 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
                         publish_status(BackendStatus::Unavailable);
                     }
                     OwnerChange::Acquired | OwnerChange::Replaced => {
-                        active = ActiveBackend::None;
+                        {
+                            let _prev = std::mem::replace(&mut active, ActiveBackend::None);
+                        }
                         let (next_active, next_status) = probe_fdo(&conn).await;
                         active = next_active;
                         publish_status(next_status);
@@ -638,7 +640,9 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
                     OwnerChange::Ignored => {}
                     OwnerChange::Lost => {
                         if matches!(active, ActiveBackend::Portal { .. }) {
-                            active = ActiveBackend::None;
+                            {
+                                let _prev = std::mem::replace(&mut active, ActiveBackend::None);
+                            }
                             let (next_active, next_status) = probe_fdo(&conn).await;
                             active = next_active;
                             publish_status(next_status);

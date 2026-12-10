@@ -505,7 +505,7 @@ fn diffs_tint_whole_lines_and_dim_hunk_headers() {
     assert_eq!((fill("l2"), fill("l3")), (remove, add));
     assert_ne!(fill("l1"), add);
     let block = by_key(&rt, "b0");
-    let border = 1.0 / rt.env.scale; // The hairline takes one device pixel per side.
+    let border = 1.0 / rt.env().scale; // The hairline takes one device pixel per side.
     for key in ["l2", "l3"] {
         let tint = by_key(&rt, key).rect;
         assert_eq!((tint[0], tint[2]), (block.rect[0] + border, block.rect[2] - 2.0 * border), "{key} fills the width inside the border");

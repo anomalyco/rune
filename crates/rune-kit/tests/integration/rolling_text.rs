@@ -167,7 +167,7 @@ fn a_shrinking_number_fades_its_leading_digit_in_place() {
 #[test]
 fn a_burst_retargets_from_where_the_wheel_is_with_its_velocity() {
     let mut rt = runtime("1");
-    let ones = |rt: &Runtime<S>| columns(rt, "n").into_iter().filter(|c| !c.exiting).last().unwrap();
+    let ones = |rt: &Runtime<S>| columns(rt, "n").into_iter().rfind(|c| !c.exiting).unwrap();
     let start = roll(&rt, &ones(&rt));
     let mut ys = Vec::new();
     for (i, v) in ["2", "3", "4", "5", "14", "8"].iter().enumerate() {
@@ -201,7 +201,7 @@ fn reduced_motion_lands_wheels_at_once() {
 #[test]
 fn a_trailing_label_grows_to_the_left_and_its_unit_holds_still() {
     let mut rt = with("9s", false, true);
-    let s_x = |rt: &Runtime<S>| columns(rt, "n").into_iter().filter(|c| !c.exiting).last().unwrap().rect[0];
+    let s_x = |rt: &Runtime<S>| columns(rt, "n").into_iter().rfind(|c| !c.exiting).unwrap().rect[0];
     let x0 = s_x(&rt);
     retext(&mut rt, "10s");
     let mut drift = 0.0f32;
@@ -215,6 +215,32 @@ fn a_trailing_label_grows_to_the_left_and_its_unit_holds_still() {
     retext(&mut rt, "100s");
     settle(&mut rt);
     assert_eq!(shown(&rt, "n"), "100s");
+}
+
+/// "Copy password" → "Copied, clears in 0:30": "Cop" stays where it was, and no letter of
+/// "password" glides across to "clears" (its "a" and "s" sit as far from the end of the prose
+/// before the number as they did in "password").
+#[test]
+fn a_new_phrase_keeps_its_shared_prefix_still_and_glides_no_stray_letter() {
+    let mut rt = runtime("Copy password");
+    let before: Vec<(Option<String>, String, f32)> = columns(&rt, "n").iter().map(|c| (c.key.clone(), face(&rt, c), c.rect[0])).collect();
+    let old = |c: &ElementInfo| before.iter().find(|b| b.0 == c.key).cloned();
+    retext(&mut rt, "Copied, clears in 0:30");
+    rt.frame(1.0 / 120.0);
+    let kept: String = columns(&rt, "n").iter().filter(|c| !c.exiting).filter_map(|c| old(c).map(|b| b.1)).collect();
+    assert_eq!(kept, "Cop");
+    let mut drift = 0.0f32;
+    for _ in 0..90 {
+        rt.frame(1.0 / 120.0);
+        for c in columns(&rt, "n") {
+            if let Some(b) = old(&c) {
+                drift = drift.max((c.rect[0] - b.2).abs());
+            }
+        }
+    }
+    assert!(drift < 0.5, "what stays holds still and what leaves fades where it stood: {drift}");
+    settle(&mut rt);
+    assert_eq!(shown(&rt, "n"), "Copied, clears in 0:30");
 }
 
 #[test]

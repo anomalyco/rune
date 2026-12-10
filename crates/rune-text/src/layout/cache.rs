@@ -144,11 +144,17 @@ impl<T> Cache<T> {
 #[cfg(test)]
 thread_local! {
     static SHAPES_RETAINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAYOUT_CX_RESETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(super) fn take_shapes_retains() -> usize {
     SHAPES_RETAINS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+pub(super) fn take_layout_cx_resets() -> usize {
+    LAYOUT_CX_RESETS.with(|c| c.replace(0))
 }
 
 #[inline]
@@ -188,7 +194,10 @@ pub(crate) struct Entry<T> {
     pub(crate) cost: u32,
     /// The [`shape_key`](super::shape_key) it lays out, or 0 for a run.
     shape: u64,
-    /// The `Tx::prepare_text` pass that made it, numbered from 1; 0 when a view made it.
+    /// Low 30 bits: the `Tx::prepare_text` pass that made it, numbered from 1 (0 when a view
+    /// made it). Bit 31 (`UNCONSTRAINED_BIT`): broken with `max_width == None` and not yet used
+    /// to satisfy a definite-width single-line hit. Bit 30 (`REPEAT_PROBE_BIT`): unconstrained
+    /// entry recreated by re-breaking an existing layout, kept cached across future commits.
     prepared: u32,
     /// For plain, start-aligned, LTR, single-line layouts with no hard breaks or indents:
     /// the line's full advance in device px; `NaN` when not reusable across wider `max_width`s.
@@ -196,13 +205,28 @@ pub(crate) struct Entry<T> {
     single_line_adv: f32,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Entry<Rc<Layout<Ink>>>>() == 32);
+
+/// Bit 31 of `Entry::prepared`: marks an unconstrained (`max_width == None`) layout entry.
+const UNCONSTRAINED_BIT: u32 = 1 << 31;
+/// Bit 30 of `Entry::prepared`: marks a repeat unconstrained probe kept alongside definite widths.
+const REPEAT_PROBE_BIT: u32 = 1 << 30;
+/// Flag bits preserved across `keep_prepared` pass updates.
+const ENTRY_FLAGS_MASK: u32 = UNCONSTRAINED_BIT | REPEAT_PROBE_BIT;
+/// Low 30 bits of `Entry::prepared`: the `Tx::prepare_text` pass counter (`1..=PREPARED_MASK`).
+const PREPARED_MASK: u32 = !ENTRY_FLAGS_MASK;
+
 /// Safety margin (device px) above a single line's full advance before reusing across widths,
 /// so boundary widths within 1/64 px still run Parley's exact line breaker.
 const SINGLE_LINE_MARGIN: f32 = 1.0 / 64.0;
 
 impl<T> Entry<T> {
     pub(crate) fn new(value: T, used: u32, text_len: usize, shape: u64) -> Self {
-        let cost = (text_len * LAYOUT_PER_BYTE + LAYOUT_BASE).min(u32::MAX as usize) as u32;
+        let cost = text_len
+            .saturating_mul(LAYOUT_PER_BYTE)
+            .saturating_add(LAYOUT_BASE)
+            .min(u32::MAX as usize) as u32;
         Entry { value, used, cost, shape, prepared: 0, single_line_adv: f32::NAN }
     }
 
@@ -212,12 +236,96 @@ impl<T> Entry<T> {
         self
     }
 
+    #[inline]
+    pub(crate) fn with_unconstrained(mut self, unconstrained: bool) -> Self {
+        if unconstrained {
+            self.prepared |= UNCONSTRAINED_BIT;
+        } else {
+            self.prepared &= !UNCONSTRAINED_BIT;
+        }
+        self
+    }
+
+    #[inline]
+    pub(crate) fn clear_unconstrained(&mut self) {
+        self.prepared &= !UNCONSTRAINED_BIT;
+    }
+
+    #[inline]
+    pub(crate) fn is_unconstrained(&self) -> bool {
+        (self.prepared & UNCONSTRAINED_BIT) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_repeat_probe(&self) -> bool {
+        (self.prepared & REPEAT_PROBE_BIT) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_repeat_probe(&mut self) {
+        self.prepared |= REPEAT_PROBE_BIT;
+    }
+
+    #[inline]
+    pub(crate) fn prepared_pass(&self) -> u32 {
+        self.prepared & PREPARED_MASK
+    }
+
+    #[inline]
+    pub(crate) fn set_prepared_pass(&mut self, pass: u32) {
+        self.prepared = (self.prepared & ENTRY_FLAGS_MASK) | (pass & PREPARED_MASK);
+    }
+
     /// True when this entry is an unwrapped plain start-aligned LTR single line that still fits
     /// without wrapping at `max_width`, so its layout, `LayoutId` and glyph cache stay valid.
     #[inline]
     pub(crate) fn fits_single_line(&self, max_width: Option<f32>) -> bool {
         self.single_line_adv.is_finite()
             && max_width.is_none_or(|mw| mw >= self.single_line_adv + SINGLE_LINE_MARGIN)
+    }
+}
+
+impl Entry<Rc<Layout<Ink>>> {
+    /// True when this cached layout can be removed and re-broken in place for commit `g` at
+    /// `max_width`: never if another caller holds a clone or if it is a retained repeat probe;
+    /// in the same commit only when an unconstrained probe transitions to a definite width;
+    /// across commits whenever the new request is definite (or the old entry was unconstrained),
+    /// keeping a prior-commit definite layout intact when a repeat `MaxContent` probe arrives.
+    #[inline]
+    pub(crate) fn can_rebreak_in_place(&self, g: u32, max_width: Option<f32>) -> bool {
+        if Rc::strong_count(&self.value) != 1 || self.is_repeat_probe() {
+            return false;
+        }
+        if self.used == g {
+            self.is_unconstrained() && max_width.is_some()
+        } else {
+            max_width.is_some() || self.is_unconstrained()
+        }
+    }
+
+    /// Builds the replacement cache entry after re-breaking, preserving `moved_prepared` when
+    /// moved in place and marking recreated unconstrained probes with `REPEAT_PROBE_BIT`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn rebroken(
+        value: Rc<Layout<Ink>>,
+        used: u32,
+        text_len: usize,
+        shape: u64,
+        adv: f32,
+        max_width: Option<f32>,
+        moved_prepared: u32,
+    ) -> Self {
+        let mut entry = Entry::new(value, used, text_len, shape)
+            .with_single_line_adv(adv)
+            .with_unconstrained(max_width.is_none());
+        if moved_prepared != 0 {
+            entry.set_prepared_pass(moved_prepared);
+        }
+        if max_width.is_none() {
+            entry.set_repeat_probe();
+        }
+        entry
     }
 }
 
@@ -242,20 +350,82 @@ pub(crate) fn single_line_advance(layout: &Layout<Ink>, text: &str, eligible: bo
 const LAYOUT_PER_BYTE: usize = 64;
 const LAYOUT_BASE: usize = 2048;
 
-/// Heap bytes of `layouts` kept after the commits that used them, so a view shown again after a
-/// while (an inactive tab or a list returned to from a grid someone browsed) doesn't reshape:
-/// a single dense active tab can hold ~4.5 MiB of shaped layouts, which exceeded the previous
-/// 4 MiB cap and triggered full reshape thrash on tab switches. 8 MiB (12 MiB combined across all
-/// four active stale caches) keeps recent views warm while active; live entries used in the
-/// current and previous commits are never evicted regardless of budget, and `TextSystem::rest`
-/// still evicts every stale entry to 0 when the window idles.
-pub(crate) const STALE_BYTES: usize = 8 << 20;
+/// Text byte length above which shaping in the shared `parley::LayoutContext` can leave
+/// multi-MiB scratch vectors behind.
+pub(crate) const LAYOUT_CX_RESET_TEXT_BYTES: usize = 16 << 10;
+
+/// Consecutive quiet commits without an oversized shape before resetting `parley::LayoutContext`,
+/// so consecutive streaming deltas on a >16 KiB paragraph keep Parley's shaper LRU warm.
+const LAYOUT_CX_QUIET_COMMITS: u8 = 4;
+
+/// Explicit state machine tracking whether `TextSystem::layout_cx` grew for an oversized shape
+/// and has stayed quiet long enough to drop its scratch vectors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LayoutCxScratch {
+    #[default]
+    Normal,
+    Oversized {
+        touched_this_commit: bool,
+        quiet_commits: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayoutCxScratchEvent {
+    OversizedShape,
+    EndCommit,
+    Cleared,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayoutCxScratchEffect {
+    None,
+    ResetLayoutCx,
+}
+
+impl LayoutCxScratch {
+    pub(crate) fn step(&mut self, event: LayoutCxScratchEvent) -> LayoutCxScratchEffect {
+        match (*self, event) {
+            (_, LayoutCxScratchEvent::Cleared) => {
+                *self = Self::Normal;
+                LayoutCxScratchEffect::None
+            }
+            (_, LayoutCxScratchEvent::OversizedShape) => {
+                *self = Self::Oversized { touched_this_commit: true, quiet_commits: 0 };
+                LayoutCxScratchEffect::None
+            }
+            (Self::Normal, LayoutCxScratchEvent::EndCommit) => LayoutCxScratchEffect::None,
+            (Self::Oversized { touched_this_commit: true, .. }, LayoutCxScratchEvent::EndCommit) => {
+                *self = Self::Oversized { touched_this_commit: false, quiet_commits: 0 };
+                LayoutCxScratchEffect::None
+            }
+            (Self::Oversized { touched_this_commit: false, quiet_commits }, LayoutCxScratchEvent::EndCommit) => {
+                let next = quiet_commits.saturating_add(1);
+                if next >= LAYOUT_CX_QUIET_COMMITS {
+                    *self = Self::Normal;
+                    LayoutCxScratchEffect::ResetLayoutCx
+                } else {
+                    *self = Self::Oversized { touched_this_commit: false, quiet_commits: next };
+                    LayoutCxScratchEffect::None
+                }
+            }
+        }
+    }
+}
+
+/// Heap bytes of `layouts` kept after the commits that used them, so a dense inactive tab
+/// (~4.5 MiB of shaped layouts) stays warm on back-and-forth return without hoarding many
+/// inactive tabs while active. 5 MiB (`7 MiB` combined across all four active stale caches) caps
+/// multi-tab spikes while preserving dense-tab reuse; live entries used in the current and
+/// previous commits (or still held by mounted nodes via `touch_kept_layouts`) are never evicted
+/// regardless of budget, and `TextSystem::rest` still evicts every stale entry to 0 on idle.
+pub(crate) const STALE_BYTES: usize = 5 << 20;
 /// Stale byte budget for by-paragraph editor layouts (`TextSystem::paragraphs`).
-pub(crate) const STALE_PARAGRAPH_BYTES: usize = 2 << 20;
+pub(crate) const STALE_PARAGRAPH_BYTES: usize = 1 << 20;
 /// Stale byte budget for middle/tail-elided single-line labels (`TextSystem::elisions`).
-pub(crate) const STALE_ELISION_BYTES: usize = 1 << 20;
+pub(crate) const STALE_ELISION_BYTES: usize = 512 << 10;
 /// Stale byte budget for inline `RunLayout` entries (`TextSystem::runs`).
-pub(crate) const STALE_RUN_BYTES: usize = 1 << 20;
+pub(crate) const STALE_RUN_BYTES: usize = 512 << 10;
 
 /// Drops what `cache` hasn't used in the last two commits once it outgrows `budget` bytes,
 /// least recently used first. A view's layouts all share the commit it was last shown in, so
@@ -331,6 +501,11 @@ impl TextSystem {
         }
         evict_to(&mut self.elisions, g, STALE_ELISION_BYTES);
         evict_to(&mut self.runs, g, STALE_RUN_BYTES);
+        if self.layout_cx_scratch.step(LayoutCxScratchEvent::EndCommit) == LayoutCxScratchEffect::ResetLayoutCx {
+            #[cfg(test)]
+            LAYOUT_CX_RESETS.with(|c| c.set(c.get() + 1));
+            self.layout_cx = parley::LayoutContext::new();
+        }
         self.generation = g.wrapping_add(1);
     }
 
@@ -419,6 +594,7 @@ impl TextSystem {
             self.superseded.shrink_to(0);
         }
         self.layout_cx = parley::LayoutContext::new();
+        self.layout_cx_scratch.step(LayoutCxScratchEvent::Cleared);
         self.cluster_scratch.clear();
         self.ink_spans.clear();
         self.coords_scratch.clear();
@@ -465,13 +641,13 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn keep_prepared(&mut self, before: &std::collections::HashSet<u64>, budget: usize) -> usize {
         thread_local! { static PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
-        let pass = PASS.with(|p| { p.set(p.get().wrapping_add(1).max(1)); p.get() });
+        let pass = PASS.with(|p| { let next = (p.get().wrapping_add(1) & PREPARED_MASK).max(1); p.set(next); next });
         let mut added = 0;
         for (k, e) in self.layouts.iter_mut() {
-            if !before.contains(k) { e.prepared = pass; added += 1; }
+            if !before.contains(k) { e.set_prepared_pass(pass); added += 1; }
         }
         let held = |e: &Entry<Rc<Layout<Ink>>>| Rc::strong_count(&e.value) > 1;
-        let mut loose: Vec<(u32, u64, usize)> = self.layouts.iter().filter(|(_, e)| e.prepared != 0 && !held(e)).map(|(k, e)| (pass.wrapping_sub(e.prepared), *k, e.cost as usize)).collect();
+        let mut loose: Vec<(u32, u64, usize)> = self.layouts.iter().filter(|(_, e)| e.prepared_pass() != 0 && !held(e)).map(|(k, e)| (pass.wrapping_sub(e.prepared_pass()) & PREPARED_MASK, *k, e.cost as usize)).collect();
         let mut total: usize = loose.iter().map(|l| l.2).sum();
         // Oldest pass first: the largest age.
         loose.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2)));
@@ -540,6 +716,11 @@ impl TextSystem {
         }
         for (_, e) in self.elisions.iter_mut() {
             if Rc::strong_count(&e.value.layout) > 1 {
+                e.used = g;
+            }
+        }
+        for (_, e) in self.runs.iter_mut() {
+            if Rc::strong_count(&e.value) > 1 {
                 e.used = g;
             }
         }

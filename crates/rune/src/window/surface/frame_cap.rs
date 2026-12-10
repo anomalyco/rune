@@ -11,6 +11,16 @@
 ))]
 use crate::time::Instant;
 
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+))]
 pub(crate) use rune_present::pacing::frame_cap::*;
 
 /// Applies `Redraw::step` and defers newly requested frames when `cap` holds the window back.

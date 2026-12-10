@@ -98,8 +98,8 @@ fn commit_flattened_rebases_reordered_shifted_path_rebased_nested_and_drops_unco
         ReusedSpan { new_start: 1, old_start: 1, len: 3, same_path: true, moved: true },
     ];
     let pending = vec![
-        PendingFlat { built_id: 20, is_list: false, start: 18, len: 2, inherited: test_inherited(), hover_within: None },
-        PendingFlat { built_id: 21, is_list: true, start: 20, len: 3, inherited: test_inherited(), hover_within: None },
+        PendingFlat { target: FlatTarget::Memo(20), start: 18, len: 2, inherited: test_inherited(), hover_within: None },
+        PendingFlat { target: FlatTarget::List(21), start: 20, len: 3, inherited: test_inherited(), hover_within: None },
     ];
 
     cache.commit_flattened(&new_nodes, new_nodes.len(), Some(pending), reused);
@@ -139,7 +139,7 @@ fn commit_flattened_rebases_reordered_shifted_path_rebased_nested_and_drops_unco
     assert_eq!(cache.flattened_lists[&21].last_id, NodeId(222));
 
     // Empty reused clears all existing flattened entries while keeping pending.
-    let pending2 = vec![PendingFlat { built_id: 30, is_list: false, start: 0, len: 1, inherited: test_inherited(), hover_within: None }];
+    let pending2 = vec![PendingFlat { target: FlatTarget::Memo(30), start: 0, len: 1, inherited: test_inherited(), hover_within: None }];
     cache.commit_flattened(&new_nodes, new_nodes.len(), Some(pending2), Vec::new());
     assert_eq!(cache.flattened.len(), 1);
     assert!(cache.flattened.contains_key(&30));
@@ -167,8 +167,7 @@ fn commit_flattened_scales_near_linearly_for_large_span_counts() {
             reused.push(ReusedSpan { new_start: start, old_start: start, len: 2, same_path: true, moved: true });
         }
         let pending = vec![PendingFlat {
-            built_id: (n + 10) as u64,
-            is_list: false,
+            target: FlatTarget::Memo((n + 10) as u64),
             start: 1 + changed * 2,
             len: 2,
             inherited: test_inherited(),

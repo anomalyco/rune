@@ -87,8 +87,8 @@ impl RuntimeCore {
         Some(TextLine {
             rect: [x, y + y0, text_width(flow.full_width()) / s, (y1 - y0).max(0.0)],
             start: model(start),
-            prev: prev.map(|d| model(d)),
-            next: next.map(|d| model(d)),
+            prev: prev.map(model),
+            next: next.map(model),
         })
     }
 

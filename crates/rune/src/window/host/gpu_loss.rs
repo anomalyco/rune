@@ -29,10 +29,48 @@ pub(in crate::window) fn clear_gpu_residency_fields(
 ) {
     let wid = rt.residency_window_id();
     rt.set_gpu_residency(None);
-    handle.set_residency(None);
+    rt.set_gpu_resource_usage(None);
+    handle.sync_gpu_snapshots(None, None);
     crate::render::residency::remove_window_residency(wid);
     if let Some(epoch) = lost_epoch {
         crate::render::residency::purge_lost_device_epoch(epoch);
+    }
+}
+
+/// Publishes both [`crate::render::WindowResidency`] and [`crate::render::GpuResourceUsage`]
+/// snapshots into `rt`, `handle`, and the process-wide residency ledger.
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+pub(in crate::window) fn publish_gpu_snapshots(
+    renderer: &crate::render::Renderer,
+    rt: &crate::runtime::RuntimeCore,
+    handle: &crate::window::handle::WindowHandle,
+) {
+    let wid = rt.residency_window_id();
+    let snap = renderer.residency_snapshot(wid, Some(&rt.text.atlas), Some(&rt.images));
+    let usage = renderer.gpu_resource_usage_for(wid);
+    rt.set_gpu_residency(Some(snap));
+    rt.set_gpu_resource_usage(Some(usage));
+    handle.sync_gpu_snapshots(Some(snap), Some(usage));
+    crate::render::residency::publish_window_residency(snap);
+}
+
+/// Publishes per-frame residency and GPU resource snapshots when opt-in tracking is enabled.
+pub(in crate::window) fn publish_frame_gpu_snapshots_if_enabled(
+    renderer: &crate::render::Renderer,
+    rt: &crate::runtime::RuntimeCore,
+    handle: &crate::window::handle::WindowHandle,
+) {
+    let wid = rt.residency_window_id();
+    if let Some(snap) = crate::render::residency::publish_frame_residency_if_enabled(
+        renderer,
+        wid,
+        &rt.text.atlas,
+        &rt.images,
+    ) {
+        let usage = renderer.gpu_resource_usage_for(wid);
+        rt.set_gpu_residency(Some(snap));
+        rt.set_gpu_resource_usage(Some(usage));
+        handle.sync_gpu_snapshots(Some(snap), Some(usage));
     }
 }
 
@@ -223,7 +261,7 @@ impl Host {
             w.damage.reset();
             w.surface_ok = false;
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); w.reset_launch_display(); }
+            { w.native.prime.stop(); w.reset_launch_display(); w.native.slot_wake.detach_surface(w.surface.as_ref()); }
             #[cfg(target_os = "windows")]
             {
                 #[cfg(feature = "windows-system-material")]
@@ -292,6 +330,29 @@ impl Host {
         clear_gpu_residency_fields(self.app.rt(), &self.native_handle, lost_epoch);
     }
 
+    /// Applies queued [`crate::Tx::release_damage_copy`] requests and fulfills on-demand
+    /// [`crate::Tx::read_gpu_resources`] callbacks against this host's live renderer.
+    pub(in crate::window) fn apply_gpu_resource_requests(&mut self) {
+        if self.app.rt_mut().take_release_damage_copy()
+            && let Some((_, renderer)) = &mut self.gpu
+        {
+            renderer.release_damage_copy();
+        }
+        if !self.app.rt().has_pending_gpu_resource_reads() {
+            return;
+        }
+        let usage = self.gpu.as_ref().map(|(_, renderer)| {
+            renderer.gpu_resource_usage_for(self.app.rt().residency_window_id())
+        });
+        self.app.rt().set_gpu_resource_usage(usage);
+        self.native_handle.set_gpu_resource_usage(usage);
+        if self.app.driver(|rt, app| rt.deliver_gpu_resource_reads(app, usage))
+            && let Some(w) = self.shown_win()
+        {
+            w.request_redraw();
+        }
+    }
+
     /// Drains updates, runs one `AppSpec::poll` (`poll_hidden`, no view rebuild/layout/draw) when
     /// woken, and applies non-GPU shell requests (`Tx::set_title`, `close_window`, `quit`,
     /// `set_color_scheme`, clipboard) while latched—never requesting a redraw or creating a GPU.
@@ -306,6 +367,7 @@ impl Host {
         if self.app.rt().has_pending_after_presented() || !self.after_presented.is_empty() {
             self.cancel_window_after_presented();
         }
+        self.apply_gpu_resource_requests();
         let _ = self.app.rt_mut().take_hold_frame();
         self.reset_frame_hold();
         self.clipboard.flush_core(self.app.rt_mut());
@@ -396,6 +458,8 @@ impl Host {
         {
             w.native.slot.reset();
         }
+        #[cfg(target_os = "macos")]
+        w.native.slot_wake.detach_surface(w.surface.as_ref());
         drop(w.surface.take());
         #[cfg(target_os = "windows")]
         let visual = w.native.mode.visual();
@@ -488,6 +552,7 @@ impl Host {
         #[cfg(x11)]
         w.clear_pending_surface_resize();
         w.surface_ok = true;
+        w.bump_swap_generation();
         w.alpha = alpha;
         w.backoff_step(BackoffEvent::Lapsed);
         w.damage.reset();

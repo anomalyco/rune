@@ -15,7 +15,9 @@
 //! shared interactive playback, live progress scrubbing, sampling frequency caps, reduced-motion
 //! semantics, visibility gating, and flat-hold idle sleep.
 
+mod clip;
 mod item;
+pub mod lottie;
 mod morph;
 mod player;
 mod scene;
@@ -25,13 +27,20 @@ mod track;
 mod transform;
 
 pub use item::{VectorGeometry, VectorShape};
+pub use lottie::{
+    DotLottieAnimationInfo, DotLottieArchive, DotLottieLimits, DotLottieManifest,
+    DotLottieVersion, LottieAnimation, LottieControl, LottieError, LottieImageAsset, LottieLimits,
+    LottieMarker, LottiePlayer, LottieStep, LottieWarning, LottieWarningKind, is_dotlottie_bytes,
+};
 pub use morph::{
     MorphPath, circle_path, ellipse_path, morph_paths, regular_polygon_path, rounded_rect_path,
     star_path, transform_path, trim_path,
 };
 pub use player::{VectorPlayer, VectorStep};
-pub use scene::{MAX_GROUP_DEPTH, VectorFit, VectorGroup, VectorNode, VectorScene};
-pub use sink::{ResolvedPaint, ShapeSink, VectorSink};
+pub use scene::{
+    MAX_GROUP_DEPTH, VectorClip, VectorFit, VectorGroup, VectorMatte, VectorNode, VectorScene,
+};
+pub use sink::{ResolvedPaint, ShapeSink, VectorMatteMode, VectorSink};
 pub use style::{VectorFill, VectorPaint, VectorStroke};
 pub use track::{Track, TrackActivity, TrackEasing, TrackKey, VectorLerp};
 pub use transform::{Affine2, Transform2D};

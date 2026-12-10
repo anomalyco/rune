@@ -32,3 +32,70 @@ fn stamp_delta_is_none_when_either_stamp_has_no_cpu_mark() {
     assert_eq!(cpu_delta(present, missing), None);
     assert_eq!(cpu_delta(missing, missing), None);
 }
+
+#[test]
+fn pacing_skips_and_acquire_pressure_log_distinct_buckets_and_reset_per_frame() {
+    use rune_present::pacing::display_link::PacingSkip;
+
+    let stamp = Stamp { wall: 100, cpu: None };
+    let empty_frame = || Frame {
+        entry: stamp,
+        start: stamp,
+        acquired: stamp,
+        built: stamp,
+        uploaded: stamp,
+        encoded: stamp,
+        submitted: stamp,
+        presented: stamp,
+        phases: [0.0; 2 * PHASES],
+        nodes: 0,
+        shaped: 0,
+        instances: 0,
+        animating: false,
+        why: 0,
+        next: 0,
+        poll_due: None,
+        loop_due: None,
+        loops: Vec::new(),
+        damage: None,
+        whole: None,
+        change: None,
+        looped: None,
+        loop_why: None,
+        loop_check: None,
+    };
+
+    let ((), lines) = capture_frames(|| {
+        pacing_skip(PacingSkip::Stale);
+        pacing_skip(PacingSkip::SubmitGap);
+        pacing_skip(PacingSkip::SubmitGap);
+        pacing_skip(PacingSkip::TargetGap);
+        pacing_skip(PacingSkip::Drain);
+        slot_busy();
+        slot_busy();
+        next_drawable_nil();
+        frame(empty_frame());
+        // Second frame with no skips/pressure omits both diagnostic objects.
+        frame(empty_frame());
+    });
+
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        lines[0]["pacing_skip"],
+        serde_json::json!({ "stale": 1, "submit_gap": 2, "target_gap": 1, "drain": 1 })
+    );
+    assert_eq!(
+        lines[0]["missed"],
+        serde_json::json!({
+            "occluded": 0,
+            "timeout": 0,
+            "outdated": 0,
+            "unconfigured": 0,
+            "reconfigured": 0,
+            "slot_busy": 2,
+            "next_drawable_nil": 1,
+        })
+    );
+    assert!(lines[1].get("pacing_skip").is_none());
+    assert!(lines[1].get("missed").is_none());
+}

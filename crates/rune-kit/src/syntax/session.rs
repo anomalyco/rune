@@ -301,9 +301,24 @@ impl SyntaxSession {
         theme: &SyntaxTheme,
         base_offset: usize,
     ) -> Option<(LineStatus, Vec<Span>)> {
+        self.line_certified_spans(line, theme, base_offset).map(|(status, spans)| (status, spans.into_vec()))
+    }
+
+    /// Returns themed [`CertifiedSpans`](rune::text::CertifiedSpans) for `line`, shifted by
+    /// `base_offset`, paired with its status.
+    pub fn line_certified_spans(
+        &mut self,
+        line: usize,
+        theme: &SyntaxTheme,
+        base_offset: usize,
+    ) -> Option<(LineStatus, rune::text::CertifiedSpans)> {
         let mut highlights = Vec::new();
         let status = self.line_highlights_into(line, &mut highlights)?;
-        let spans = if highlights.is_empty() { Vec::new() } else { theme.spans(&highlights, base_offset) };
+        let spans = if highlights.is_empty() {
+            rune::text::CertifiedSpans::new()
+        } else {
+            theme.certified_spans(&highlights, base_offset)
+        };
         Some((status, spans))
     }
 

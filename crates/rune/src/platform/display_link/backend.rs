@@ -1,0 +1,302 @@
+#![allow(deprecated)] // CVDisplayLink fallback supports macOS 12–13 alongside winit.
+#![allow(unsafe_code)]
+
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::{
+    CVDisplayLink, CVGetCurrentHostTime, CVGetHostClockFrequency, CVOptionFlags, CVReturn,
+    CVTimeStamp, CVTimeStampFlags,
+};
+use winit::window::Window;
+
+use super::callback::Callback;
+use super::timing::{cv_period_ns, nominal_period_ns, target_time};
+use crate::platform::display_link_machine::ThermalState;
+use crate::platform::promotion::{
+    CaDisplayLink, FrameRateRange, PromotionHint, ca_period_ns, current_media_time,
+    media_target_time, media_tick_age, resolve_ca_target_secs,
+};
+use crate::time::Instant;
+
+pub(super) enum NativeBackend {
+    /// macOS 14+: single main-run-loop `NSView` `CADisplayLink` driving frame pacing and
+    /// `CAFrameRateRange` ProMotion votes without a `CVDisplayLink` thread.
+    Ca(CaDisplayLink),
+    /// macOS 12–13 (or headless views without `NSView`): background-thread `CVDisplayLink`
+    /// fallback paired with `PromotionHint`.
+    Cv {
+        link: CFRetained<CVDisplayLink>,
+        promotion: PromotionHint,
+    },
+}
+
+impl NativeBackend {
+    pub(super) fn is_ca(&self) -> bool {
+        matches!(self, Self::Ca(_))
+    }
+
+    pub(super) fn unpause_ca(&mut self) {
+        if let Self::Ca(ca) = self {
+            ca.set_paused(false);
+        }
+    }
+
+    pub(super) fn start_cv(&self) -> Option<i32> {
+        match self {
+            Self::Cv { link, .. } => Some(link.start()),
+            Self::Ca(_) => None,
+        }
+    }
+
+    pub(super) fn sync_promotion(&mut self, running: bool, desired: Option<FrameRateRange>) {
+        match self {
+            Self::Ca(ca) if running => ca.set_desired_range(desired),
+            Self::Cv { promotion, .. } => promotion.sync(desired),
+            Self::Ca(_) => {}
+        }
+    }
+
+    pub(super) fn stop(&mut self) {
+        match self {
+            Self::Ca(ca) => ca.set_paused(true),
+            Self::Cv { link, promotion } => {
+                link.stop();
+                promotion.sync(None);
+            }
+        }
+    }
+
+    pub(super) fn detach(self) {
+        match self {
+            Self::Ca(mut ca) => ca.invalidate(),
+            Self::Cv {
+                link,
+                mut promotion,
+            } => {
+                detach_cv_link(&link);
+                drop(link);
+                promotion.invalidate();
+            }
+        }
+    }
+
+    pub(super) fn clear_cv_promotion(&mut self) {
+        if let Self::Cv { promotion, .. } = self {
+            promotion.sync(None);
+        }
+    }
+
+    pub(super) fn ca_view_mismatch(&self, window: &Window) -> bool {
+        matches!(self, Self::Ca(ca) if !ca.matches_view(window))
+    }
+
+    pub(super) fn apply_cv_display(
+        &mut self,
+        window: &Window,
+        display: Option<u32>,
+        changed: bool,
+        hardware_running: bool,
+    ) -> Option<u64> {
+        match self {
+            Self::Cv { link, promotion } => {
+                promotion.set_view(window);
+                if changed && let Some(display) = display {
+                    link.set_current_cg_display(display);
+                }
+                (changed || !hardware_running)
+                    .then(|| nominal_period_ns(link.nominal_output_video_refresh_period()))
+                    .flatten()
+            }
+            Self::Ca(_) => None,
+        }
+    }
+}
+
+pub(super) fn host_clock_frequency() -> f64 {
+    CVGetHostClockFrequency()
+}
+
+pub(super) fn create_cv_link(
+    callback: &Callback,
+) -> Result<CFRetained<CVDisplayLink>, (&'static str, i32)> {
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: valid out pointer; the Create Rule transfers one retained reference on status == 0.
+    let status = unsafe { CVDisplayLink::create_with_active_cg_displays(NonNull::from(&mut raw)) };
+    if status != 0 {
+        return Err(("creation", status));
+    }
+    let Some(raw) = NonNull::new(raw) else {
+        return Err(("creation", -1));
+    };
+    // SAFETY: `create_with_active_cg_displays` succeeded (`status == 0`), so non-null `raw` is a
+    // +1 retained `CVDisplayLink` per the Create Rule.
+    let link = unsafe { CFRetained::from_raw(raw) };
+    // SAFETY: `tick` matches `CVDisplayLinkOutputCallback`, and `callback` stays at a stable heap
+    // address (accessed only through interior-mutable atomics) until `detach_cv_link` stops
+    // `link`, clears its output callback, and releases `link`.
+    let status = unsafe {
+        link.set_output_callback(Some(tick), std::ptr::from_ref(callback).cast_mut().cast())
+    };
+    if status != 0 {
+        return Err(("callback", status));
+    }
+    Ok(link)
+}
+
+pub(super) fn detach_cv_link(link: &CVDisplayLink) {
+    // Unconditionally stop even when `DisplayLinkCore` believes the link is already `Stopped` so
+    // CoreVideo joins any active callback thread before we detach `tick` and free `Box<Callback>`.
+    link.stop();
+    // SAFETY: passing `None` and null user info detaches the output callback so CoreVideo cannot
+    // invoke `tick` with a dangling `Callback` pointer while releasing `CFRetained<CVDisplayLink>`.
+    unsafe {
+        link.set_output_callback(None, std::ptr::null_mut());
+    }
+}
+
+/// Reads macOS Low Power Mode and thermal pressure (`NSProcessInfo`), applying to both
+/// built-in and external displays.
+pub(super) fn power_state() -> (bool, ThermalState) {
+    use objc2_foundation::{NSObjectProtocol, NSProcessInfo, NSProcessInfoThermalState};
+    let info = NSProcessInfo::processInfo();
+    let low_power =
+        info.respondsToSelector(objc2::sel!(isLowPowerModeEnabled)) && info.isLowPowerModeEnabled();
+    let thermal = if info.respondsToSelector(objc2::sel!(thermalState)) {
+        match info.thermalState() {
+            NSProcessInfoThermalState::Fair => ThermalState::Fair,
+            NSProcessInfoThermalState::Serious => ThermalState::Serious,
+            NSProcessInfoThermalState::Critical => ThermalState::Critical,
+            _ => ThermalState::Nominal,
+        }
+    } else {
+        ThermalState::Nominal
+    };
+    (low_power, thermal)
+}
+
+unsafe extern "C-unwind" fn tick(
+    _: NonNull<CVDisplayLink>,
+    _: NonNull<CVTimeStamp>,
+    output: NonNull<CVTimeStamp>,
+    _: CVOptionFlags,
+    _: NonNull<CVOptionFlags>,
+    context: *mut c_void,
+) -> CVReturn {
+    // SAFETY: CoreVideo borrows the boxed context until DisplayLink::drop stops the link.
+    let callback = unsafe { &*context.cast::<Callback>() };
+    // SAFETY: CoreVideo provides a valid timestamp for this callback invocation.
+    let output = unsafe { output.as_ref() };
+    if let Some(ns) = cv_period_ns(output.videoRefreshPeriod, output.videoTimeScale) {
+        callback.period_ns.store(ns, Ordering::Relaxed);
+    }
+    let host_now = CVGetCurrentHostTime();
+    let target = if output.flags & CVTimeStampFlags::HostTimeValid.0 != 0 {
+        output.hostTime
+    } else {
+        host_now
+            + (callback.period_ns.load(Ordering::Relaxed) as f64 * 1e-9 * callback.host_frequency)
+                as u64
+    };
+    // Coalesce a backed-up event loop; missed refreshes never become a catch-up burst.
+    // Never call Window::request_redraw here: winit synchronously waits on the main
+    // thread on macOS, which can itself be waiting in CVDisplayLinkStop.
+    if callback.on_tick(target, host_now) {
+        (callback.wake)();
+    }
+    0
+}
+
+pub(super) fn on_ca_tick(
+    callback: &Callback,
+    timestamp: f64,
+    target_timestamp: f64,
+    duration: f64,
+) {
+    if let Some(ns) = ca_period_ns(timestamp, target_timestamp, duration) {
+        callback.period_ns.store(ns, Ordering::Relaxed);
+    }
+    let media_now = current_media_time();
+    let fallback_ns = callback.period_ns.load(Ordering::Relaxed);
+    let target_secs = resolve_ca_target_secs(
+        target_timestamp,
+        timestamp,
+        duration,
+        media_now,
+        fallback_ns,
+    );
+    let target_bits = if target_secs.is_finite() && target_secs > 0.0 {
+        target_secs.to_bits()
+    } else {
+        0
+    };
+    let fired_bits = if media_now.is_finite() && media_now > 0.0 {
+        media_now.to_bits()
+    } else {
+        0
+    };
+    if callback.on_tick(target_bits, fired_bits) {
+        (callback.wake)();
+    }
+}
+
+pub(super) fn create_backend(
+    window: &Window,
+    callback: &Arc<Callback>,
+) -> Result<NativeBackend, (&'static str, i32)> {
+    let cb = Arc::clone(callback);
+    if let Some(ca) = CaDisplayLink::new(window, move |ts, target_ts, dur| {
+        on_ca_tick(&cb, ts, target_ts, dur)
+    }) {
+        return Ok(NativeBackend::Ca(ca));
+    }
+    Ok(NativeBackend::Cv {
+        link: create_cv_link(callback)?,
+        promotion: PromotionHint::new(window),
+    })
+}
+
+pub(super) fn resolve_tick(
+    backend: Option<&NativeBackend>,
+    now: Instant,
+    raw_target: u64,
+    raw_fired: u64,
+    host_frequency: f64,
+    is_fresh: impl FnOnce(Duration, Duration) -> bool,
+) -> (Option<Instant>, bool) {
+    if raw_target == 0 {
+        return (None, false);
+    }
+    match backend {
+        Some(NativeBackend::Ca(_)) => {
+            let media_now = current_media_time();
+            let age = media_tick_age(media_now, f64::from_bits(raw_fired));
+            let target = media_target_time(now, media_now, f64::from_bits(raw_target));
+            let lead = target.saturating_duration_since(now);
+            if is_fresh(age, lead) {
+                (Some(target), false)
+            } else {
+                (None, true)
+            }
+        }
+        Some(NativeBackend::Cv { .. }) | None => {
+            let host_now = CVGetCurrentHostTime();
+            let age = if raw_fired != 0 && host_now >= raw_fired {
+                Duration::from_secs_f64((host_now - raw_fired) as f64 / host_frequency)
+            } else {
+                Duration::ZERO
+            };
+            let target = target_time(now, host_now, raw_target, host_frequency);
+            let lead = target.saturating_duration_since(now);
+            if is_fresh(age, lead) {
+                (Some(target), false)
+            } else {
+                (None, true)
+            }
+        }
+    }
+}

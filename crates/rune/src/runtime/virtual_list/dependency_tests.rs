@@ -39,13 +39,11 @@ fn virtual_list_transient_selection_builds_do_not_pollute_pinned_reads() {
     // There is no real selection in this fixture: synchronizing clears this temporary pin.
     core.sync_selection_pins();
     assert_eq!(source.deps.as_ref().unwrap().len(), before, "unpin evicts reads immediately");
-    drop(app);
     Tracked::touch(&rt.state.values[100]);
     assert!(rt.commit.virtuals[path].row_reads.hold());
 
     let (core, app) = rt.split_mut();
     core.pin_offscreen_row(&app, path, 100);
-    drop(app);
     Tracked::touch(&rt.state.values[100]);
     assert!(!rt.commit.virtuals[path].row_reads.hold(), "a still-pinned row remains reactive");
 }

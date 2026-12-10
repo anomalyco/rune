@@ -332,3 +332,231 @@ fn memo_reuse_updates_when_modal_secondary_repost_changes() {
         assert!(!rt.state.open && rt.state.closes == 4 && rt.state.bg_hits == 2);
     }
 }
+
+#[test]
+fn pressing_selectable_text_in_modal_that_closes_modal_and_focuses_outside_field_does_not_panic() {
+    use std::borrow::Cow;
+    use crate::{GrowthSpec, ScrollSpec, TextEdit, TextStyle, Tx, text, text_input};
+
+    struct S {
+        open: bool,
+        field: TextEdit,
+        presses: usize,
+    }
+
+    fn view(s: &S, _cx: &mut Cx<S>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                20,
+                24.0,
+                |_: &S, i| Cow::Owned(format!("r{i}")),
+                |_: &S, i| text(format!("Row {i}")).h(24.0),
+            );
+        let base = col()
+            .key("base")
+            .w_full()
+            .h_full()
+            .padding(20.0)
+            .gap(8.0)
+            .child(
+                el().key("open")
+                    .role("button")
+                    .label("Open")
+                    .w(120.0)
+                    .h(40.0)
+                    .center()
+                    .on_press(|s: &mut S| s.open = true)
+                    .child(text("Open")),
+            )
+            .child(
+                text_input(&s.field, TextStyle::new(16.0, 400.0))
+                    .key("field")
+                    .label("Field")
+                    .w_full()
+                    .h(36.0)
+                    .on_edit(|s: &mut S| &mut s.field),
+            )
+            .child(
+                col()
+                    .key("pane")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(rows),
+            );
+        if !s.open {
+            return base;
+        }
+        let words = text("Tap this selectable text to close the modal and focus the field.")
+            .key("words")
+            .font(TextStyle::new(14.0, 400.0))
+            .w_full()
+            .h(32.0)
+            .selectable(true);
+        let row = col()
+            .key("row")
+            .role("button")
+            .label("Row")
+            .w_full()
+            .padding(12.0)
+            .on_press(|s: &mut S, tx: &mut Tx| {
+                s.presses += 1;
+                s.open = false;
+                tx.focus("field", false);
+            })
+            .child(words);
+        let sheet = col()
+            .key("sheet")
+            .role("dialog")
+            .label("Sheet")
+            .w(300.0)
+            .padding(16.0)
+            .modal(true, |s: &mut S| s.open = false)
+            .child(row);
+        el().key("root")
+            .w_full()
+            .h_full()
+            .child(base)
+            .child(
+                col()
+                    .key("layer")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .center()
+                    .child(sheet),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S { open: false, field: TextEdit::new(""), presses: 0 },
+        view,
+        (480.0, 360.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let base_len = rt.core().tree.nodes.len();
+
+    let (ox, oy) = rt.find("open").expect("open button should be mounted");
+    rt.pointer_move(ox, oy);
+    rt.frame(0.016);
+    rt.pointer_down(ox, oy);
+    rt.frame(0.016);
+    rt.pointer_up(ox, oy);
+    for _ in 0..10 {
+        rt.frame(0.016);
+    }
+    assert!(rt.state.open, "modal should open");
+    let modal_idx = rt.core().active_modal().expect("sheet modal should be active");
+    assert!(
+        modal_idx >= base_len,
+        "modal index {modal_idx} should exceed base tree len {base_len}",
+    );
+
+    let (wx, wy) = rt.find("words").expect("selectable text in modal should be mounted");
+    rt.pointer_move(wx, wy);
+    rt.frame(0.016);
+    rt.pointer_down(wx, wy);
+    rt.frame(0.016);
+    assert!(rt.text_selection().is_some(), "pressing selectable text should arm a caret selection");
+    rt.pointer_up(wx, wy);
+    for _ in 0..10 {
+        rt.frame(0.016);
+    }
+
+    assert_eq!(rt.state.presses, 1, "row press handler should run");
+    assert!(!rt.state.open, "modal should close on row press");
+    assert!(rt.core().active_modal().is_none(), "no modal should remain active");
+    assert!(
+        !rt.elements().iter().any(|e| e.key.as_deref() == Some("sheet") && !e.exiting),
+        "sheet should be unmounted",
+    );
+    let focused = rt.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key);
+    assert_eq!(focused.as_deref(), Some("field"), "focus should move to the outside text field");
+    assert!(rt.state.field.focused, "text field model should reflect focus");
+    assert!(rt.text_selection().is_none(), "unmounted modal text selection should be pruned");
+}
+
+#[test]
+fn stale_oob_modal_scope_indices_do_not_panic_in_modal_or_selection_queries() {
+    struct S;
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().key("root").size(300.0, 200.0);
+        for idx in 0..16 {
+            root = root.child(el().key(format!("pad-{idx}")).size(10.0, 4.0));
+        }
+        root.child(
+            col()
+                .key("overlay")
+                .role("menu")
+                .size(120.0, 80.0)
+                .modal(true, |_: &mut S| {}),
+        )
+    }
+
+    let mut rt = Runtime::new(S, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let stale_modal = rt.core().active_modal().expect("modal should be active");
+    assert!(stale_modal >= 4);
+
+    // Shrink `tree.nodes` without refreshing `modal_scope` to exercise stale out-of-bounds
+    // layer indices across every modal, hit, and selection query.
+    rt.core_mut().tree.nodes.truncate(2);
+    rt.core_mut().tree.nodes_replaced();
+
+    assert!(!rt.core().is_menu_modal(stale_modal));
+    assert!(!rt.core().is_menu_modal(usize::MAX));
+    assert!(!rt.core().is_menu_or_listbox_modal(stale_modal));
+    assert!(!rt.core().is_menu_or_listbox_modal(usize::MAX));
+    assert!(!rt.core().blocked_only_by_menu_modal(0));
+    assert!(!rt.core().blocked_only_by_menu_modal(stale_modal));
+    assert!(!rt.core().selection_allowed(stale_modal));
+    assert_eq!(rt.core().modal_blocking_point(10.0, 10.0), None);
+    assert_eq!(rt.core().modal_at_point(10.0, 10.0), None);
+    assert!(!rt.core().node_holds(0, stale_modal));
+    assert!(!rt.core().node_disabled(stale_modal));
+    assert_eq!(rt.core().focus_group(stale_modal), None);
+}
+
+#[test]
+fn cyclic_and_oob_parent_links_terminate_cleanly_in_input_ancestor_walks() {
+    struct S;
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col()
+            .key("root")
+            .size(200.0, 100.0)
+            .child(
+                col()
+                    .key("branch")
+                    .size(100.0, 60.0)
+                    .child(el().key("leaf").size(60.0, 30.0).focusable(true)),
+            )
+    }
+
+    let mut rt = Runtime::new(S, view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let len = rt.core().tree.nodes.len();
+    let leaf = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("leaf")).expect("leaf node");
+    let branch = rt.core().tree.nodes[leaf].parent().expect("leaf should have parent");
+
+    // 1. Out-of-bounds parent link terminates without panicking.
+    rt.core_mut().tree.nodes[leaf].set_parent(Some(len + 10));
+    assert!(rt.core().node_holds(leaf, leaf));
+    assert!(!rt.core().node_holds(branch, leaf));
+    assert!(!rt.core().node_disabled(leaf));
+    assert_eq!(rt.core().focus_group(leaf), None);
+    assert_eq!(rt.core().highlight_row(leaf), None);
+    assert!(!rt.core().focus_ring_owner_focused(leaf));
+
+    // 2. Cyclic parent links terminate without looping.
+    rt.core_mut().tree.nodes[leaf].set_parent(Some(branch));
+    rt.core_mut().tree.nodes[branch].set_parent(Some(leaf));
+    assert!(rt.core().node_holds(branch, leaf));
+    assert!(!rt.core().node_holds(0, leaf));
+    assert!(!rt.core().node_disabled(leaf));
+    assert_eq!(rt.core().focus_group(leaf), None);
+    assert_eq!(rt.core().highlight_row(leaf), None);
+    assert!(!rt.core().focus_ring_owner_focused(leaf));
+}

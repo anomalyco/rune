@@ -154,22 +154,16 @@ mod surface_wire_tests;
 ))]
 mod shutdown_wire_tests {
     use std::os::unix::net::UnixStream;
-    use std::ptr::NonNull;
     use std::sync::Arc;
-
-    use wayland_client::globals::registry_queue_init;
-    use wayland_client::protocol::wl_compositor::WlCompositor;
-    use wayland_client::{Connection, Proxy};
-    use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
     use super::super::positioner::ParentGeometry;
     use super::super::wire::{
         RawOpenParams, WireGrabRequest, WirePopupKey, commit_configured, drain_events,
-        open_raw_with_surface, register_display_thread, shutdown,
+        open_raw_with_surface, shutdown,
     };
     use super::surface_mock::{
-        HostState, ServerCmd, TimelineEvent, WireOp, display_handle, sample_rt, spawn_compositor,
-        spy_factory, wait_for,
+        ServerCmd, TestHost, TimelineEvent, WireOp, sample_rt, spawn_compositor, spy_factory,
+        wait_for,
     };
     use crate::platform::wayland::wire_test_support::host_read_once;
     use crate::popup::{PopupAnchorRect, PopupFallbackReason, PopupId, PopupPlacement};
@@ -181,22 +175,9 @@ mod shutdown_wire_tests {
         shutdown();
         let (client, server) = UnixStream::pair()?;
         let comp = spawn_compositor(server, false, false);
-        let host = Connection::from_socket(client).expect("socket");
-        let ptr = host.display().id().as_ptr() as usize;
-        register_display_thread(ptr);
-
-        let (globals, hq) = registry_queue_init::<HostState>(&host).expect("globals");
-        let qh = hq.handle();
-        let wl_comp = globals
-            .bind::<WlCompositor, _, _>(&qh, 1..=6, ())
-            .expect("compositor");
-        let wm_base = globals
-            .bind::<XdgWmBase, _, _>(&qh, 1..=5, ())
-            .expect("wm_base");
-        let parent_wl = wl_comp.create_surface(&qh, ());
-        let parent_xdg = wm_base.get_xdg_surface(&parent_wl, &qh, ());
-        let parent_ptr = NonNull::new(parent_xdg.id().as_ptr().cast()).expect("parent xdg ptr");
-        host.flush().ok();
+        let host = TestHost::new(client);
+        let ptr = host.display_ptr;
+        let parent_ptr = host.parent_ptr;
 
         let csd = ParentGeometry::from_raw_with_content(-1, -35, 802, 636, 800, 600);
         let placement = PopupPlacement::below(
@@ -214,7 +195,7 @@ mod shutdown_wire_tests {
         // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
         let fail_res = unsafe {
             open_raw_with_surface(
-                display_handle(&host),
+                host.display_handle(),
                 RawOpenParams {
                     key: fail_key,
                     parent_xdg_surface: Some(parent_ptr),
@@ -227,6 +208,7 @@ mod shutdown_wire_tests {
                         serial: 1,
                         required: true,
                     }),
+                    passive: false,
                 },
                 Box::new(|_, _, _| Err(PopupFallbackReason::SurfaceCreationFailed)),
             )
@@ -246,7 +228,7 @@ mod shutdown_wire_tests {
         // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
         let root_open = unsafe {
             open_raw_with_surface(
-                display_handle(&host),
+                host.display_handle(),
                 RawOpenParams {
                     key: root_key,
                     parent_xdg_surface: Some(parent_ptr),
@@ -259,6 +241,7 @@ mod shutdown_wire_tests {
                         serial: 10,
                         required: true,
                     }),
+                    passive: false,
                 },
                 spy_factory(Arc::clone(&comp.timeline), None),
             )
@@ -286,19 +269,17 @@ mod shutdown_wire_tests {
 
         // Configure arrives, but BEFORE commit_configured the wire phase is Configured (not Mapped),
         // so opening a nested child MUST fail with ParentPopupNotMapped!
-        comp.cmd_tx
-            .send(ServerCmd::ConfigurePopup {
-                popup: root_popup,
-                xdg_surface: root_xdg,
-                x: 20,
-                y: 80,
-                w: 180,
-                h: 120,
-                serial: 41,
-            })
-            .ok();
+        comp.send(ServerCmd::ConfigurePopup {
+            popup: root_popup,
+            xdg_surface: root_xdg,
+            x: 20,
+            y: 80,
+            w: 180,
+            h: 120,
+            serial: 41,
+        });
         for _ in 0..8 {
-            host_read_once(&host);
+            host_read_once(&host.conn);
             if !drain_events(ptr, 1).is_empty() {
                 break;
             }
@@ -310,7 +291,7 @@ mod shutdown_wire_tests {
         // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
         let pre_commit_child = unsafe {
             open_raw_with_surface(
-                display_handle(&host),
+                host.display_handle(),
                 RawOpenParams {
                     key: child_key,
                     parent_xdg_surface: None,
@@ -319,6 +300,7 @@ mod shutdown_wire_tests {
                     placement: &placement,
                     scale_factor: 2.0,
                     grab: None,
+                    passive: false,
                 },
                 spy_factory(Arc::clone(&comp.timeline), None),
             )
@@ -350,7 +332,7 @@ mod shutdown_wire_tests {
         // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
         let child_open = unsafe {
             open_raw_with_surface(
-                display_handle(&host),
+                host.display_handle(),
                 RawOpenParams {
                     key: child_key,
                     parent_xdg_surface: None,
@@ -359,6 +341,7 @@ mod shutdown_wire_tests {
                     placement: &placement,
                     scale_factor: 2.0,
                     grab: None,
+                    passive: false,
                 },
                 spy_factory(Arc::clone(&comp.timeline), None),
             )
@@ -431,7 +414,7 @@ mod shutdown_wire_tests {
         );
 
         drop(host);
-        comp.thread.join().ok();
+        comp.finish();
         Ok(())
     }
 }

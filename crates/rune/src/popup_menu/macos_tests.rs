@@ -202,7 +202,7 @@ fn normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main(mtm: Mai
     let menu_ref = owned.menu.clone();
     let session = Session::default();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        drop(run_menu(owned, &session, None, |_, _, _| panic!("boom")));
+        let _ = run_menu(owned, &session, None, |_, _, _| panic!("boom"));
     }));
     assert!(res.is_err());
     assert!(all_items_cleared(&menu_ref), "targets must clear on unwind too");

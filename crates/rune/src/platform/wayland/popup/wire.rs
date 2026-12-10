@@ -22,6 +22,7 @@ mod input;
 #[cfg(test)]
 mod input_wire_tests;
 mod keymap;
+mod present;
 mod types;
 
 use controller::DisplayPopups;
@@ -73,14 +74,14 @@ fn verify_display_thread(
 thread_local! {
     /// One cached `xdg_wm_base` + `wl_compositor` popup controller per `wl_display` pointer on
     /// the UI thread, torn down in [`shutdown`] strictly before winit closes the display.
-    pub(super) static CONTROLLERS: RefCell<HashMap<usize, DisplaySlot>> =
+    static CONTROLLERS: RefCell<HashMap<usize, DisplaySlot>> =
         RefCell::new(HashMap::new());
     /// Wakers registered before a display's controller has been lazily created.
-    pub(super) static PENDING_WAKERS: RefCell<HashMap<(usize, u64), Rc<dyn Fn()>>> =
+    static PENDING_WAKERS: RefCell<HashMap<(usize, u64), Rc<dyn Fn()>>> =
         RefCell::new(HashMap::new());
 }
 
-pub(super) enum DisplaySlot {
+enum DisplaySlot {
     Unsupported,
     Live(Box<DisplayPopups>),
 }
@@ -94,12 +95,47 @@ pub(crate) struct RawOpenParams<'a> {
     pub placement: &'a PopupPlacement,
     pub scale_factor: f32,
     pub grab: Option<WireGrabRequest>,
+    pub passive: bool,
 }
 
 fn invoke_wakers(wakers: Vec<Rc<dyn Fn()>>) {
     for wake in wakers {
         wake();
     }
+}
+
+fn try_with_live_controller<R>(
+    display_ptr: usize,
+    f: impl FnOnce(&mut DisplayPopups) -> R,
+) -> Option<R> {
+    CONTROLLERS
+        .try_with(|cell| {
+            let mut map = cell.try_borrow_mut().ok()?;
+            let DisplaySlot::Live(controller) = map.get_mut(&display_ptr)? else {
+                return None;
+            };
+            Some(f(controller))
+        })
+        .ok()
+        .flatten()
+}
+
+fn with_live_controller<T>(
+    display_ptr: usize,
+    missing: Result<T, PopupFallbackReason>,
+    f: impl FnOnce(&mut DisplayPopups) -> Result<T, PopupFallbackReason>,
+) -> Result<T, PopupFallbackReason> {
+    CONTROLLERS
+        .try_with(|cell| {
+            let Ok(mut map) = cell.try_borrow_mut() else {
+                return Err(PopupFallbackReason::BackendError);
+            };
+            match map.get_mut(&display_ptr) {
+                Some(DisplaySlot::Live(controller)) => f(controller),
+                _ => missing,
+            }
+        })
+        .unwrap_or(Err(PopupFallbackReason::BackendError))
 }
 
 /// Returns `(display_ptr, surface_id)` when `window` is a Wayland window.
@@ -256,6 +292,7 @@ pub(crate) fn open_for_window(
     placement: &PopupPlacement,
     scale_factor: f32,
     grab: Option<WireGrabRequest>,
+    passive: bool,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     let _display_ptr = check_wayland_window(window)?;
     if !surface::has_live_gpu() {
@@ -287,6 +324,7 @@ pub(crate) fn open_for_window(
                 placement,
                 scale_factor,
                 grab,
+                passive,
             },
             SurfaceMode::Wgpu,
         )
@@ -366,17 +404,9 @@ pub(crate) fn commit_configured(
     scale_factor: f32,
     rt: &mut RuntimeCore,
 ) -> Result<PresentOutcome, PopupFallbackReason> {
-    CONTROLLERS
-        .try_with(|cell| {
-            let Ok(mut map) = cell.try_borrow_mut() else {
-                return Err(PopupFallbackReason::BackendError);
-            };
-            let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr) else {
-                return Err(PopupFallbackReason::BackendError);
-            };
-            controller.commit_configured(key, serial, width, height, scale_factor, rt)
-        })
-        .unwrap_or(Err(PopupFallbackReason::BackendError))
+    with_live_controller(display_ptr, Err(PopupFallbackReason::BackendError), |c| {
+        c.commit_configured(key, serial, width, height, scale_factor, rt)
+    })
 }
 
 pub(crate) fn present_frame(
@@ -387,17 +417,9 @@ pub(crate) fn present_frame(
     scale_factor: f32,
     rt: &mut RuntimeCore,
 ) -> Result<PresentOutcome, PopupFallbackReason> {
-    CONTROLLERS
-        .try_with(|cell| {
-            let Ok(mut map) = cell.try_borrow_mut() else {
-                return Err(PopupFallbackReason::BackendError);
-            };
-            let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr) else {
-                return Err(PopupFallbackReason::BackendError);
-            };
-            controller.present_frame(key, width, height, scale_factor, rt)
-        })
-        .unwrap_or(Err(PopupFallbackReason::BackendError))
+    with_live_controller(display_ptr, Err(PopupFallbackReason::BackendError), |c| {
+        c.present_frame(key, width, height, scale_factor, rt)
+    })
 }
 
 #[cfg(test)]
@@ -408,15 +430,9 @@ pub(crate) fn ack_configure(
     width: f32,
     height: f32,
 ) {
-    CONTROLLERS
-        .try_with(|cell| {
-            if let Ok(mut map) = cell.try_borrow_mut()
-                && let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr)
-            {
-                controller.ack_configure(key, serial, width, height);
-            }
-        })
-        .ok();
+    try_with_live_controller(display_ptr, |c| {
+        c.ack_configure(key, serial, width, height);
+    });
 }
 
 pub(crate) fn reposition(
@@ -427,15 +443,9 @@ pub(crate) fn reposition(
     token: u32,
     root_window_geometry: Option<ParentGeometry>,
 ) -> Result<(), PopupFallbackReason> {
-    CONTROLLERS
-        .try_with(|cell| {
-            let mut map = cell.borrow_mut();
-            let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr) else {
-                return Err(PopupFallbackReason::BackendError);
-            };
-            controller.reposition(key, placement, scale_factor, token, root_window_geometry)
-        })
-        .unwrap_or(Err(PopupFallbackReason::BackendError))
+    with_live_controller(display_ptr, Err(PopupFallbackReason::BackendError), |c| {
+        c.reposition(key, placement, scale_factor, token, root_window_geometry)
+    })
 }
 
 pub(crate) fn set_buffer_scale(
@@ -443,47 +453,21 @@ pub(crate) fn set_buffer_scale(
     key: WirePopupKey,
     scale_factor: f32,
 ) -> Result<(), PopupFallbackReason> {
-    CONTROLLERS
-        .try_with(|cell| {
-            let Ok(mut map) = cell.try_borrow_mut() else {
-                return Err(PopupFallbackReason::BackendError);
-            };
-            let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr) else {
-                return Ok(());
-            };
-            controller.set_buffer_scale(key, scale_factor)
-        })
-        .unwrap_or(Err(PopupFallbackReason::BackendError))
+    with_live_controller(display_ptr, Ok(()), |c| {
+        c.set_buffer_scale(key, scale_factor)
+    })
 }
 
 pub(crate) fn destroy_popup(display_ptr: usize, key: WirePopupKey) {
-    let (dropped_watch, wakers) = CONTROLLERS
-        .try_with(|cell| {
-            let mut map = cell.try_borrow_mut().ok()?;
-            let DisplaySlot::Live(controller) = map.get_mut(&display_ptr)? else {
-                return None;
-            };
-            Some(controller.destroy_popup(key))
-        })
-        .ok()
-        .flatten()
-        .unwrap_or((None, Vec::new()));
+    let (dropped_watch, wakers) =
+        try_with_live_controller(display_ptr, |c| c.destroy_popup(key)).unwrap_or_default();
     drop(dropped_watch);
     invoke_wakers(wakers);
 }
 
 pub(crate) fn drain_events(display_ptr: usize, host_id: u64) -> Vec<WirePopupEvent> {
-    let (events, wakers) = CONTROLLERS
-        .try_with(|cell| {
-            let Ok(mut map) = cell.try_borrow_mut() else {
-                return (Vec::new(), Vec::new());
-            };
-            let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr) else {
-                return (Vec::new(), Vec::new());
-            };
-            controller.drain_for_host(host_id)
-        })
-        .unwrap_or_default();
+    let (events, wakers) =
+        try_with_live_controller(display_ptr, |c| c.drain_for_host(host_id)).unwrap_or_default();
     invoke_wakers(wakers);
     events
 }
@@ -495,33 +479,18 @@ pub(crate) fn forget_host(display_ptr: usize, host_id: u64) {
             map.borrow_mut().remove(&(display_ptr, host_id));
         })
         .ok();
-    CONTROLLERS
-        .try_with(|cell| {
-            if let Ok(mut map) = cell.try_borrow_mut()
-                && let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr)
-            {
-                controller.state.events_by_host.remove(&host_id);
-                controller.state.active_hosts.remove(&host_id);
-                controller.state.wakers_by_host.remove(&host_id);
-            }
-        })
-        .ok();
+    try_with_live_controller(display_ptr, |controller| {
+        controller.state.events_by_host.remove(&host_id);
+        controller.state.active_hosts.remove(&host_id);
+        controller.state.wakers_by_host.remove(&host_id);
+    });
 }
 
 /// Marks the popup controller for `display_ptr` dead and immediately abandons every live popup's
 /// GPU surface so neither `PopupSurface` nor `DisplayPopups::drop` touches a freed `wl_display`.
 pub(crate) fn mark_display_dead(display_ptr: usize) {
     unregister_display_thread(display_ptr);
-    let dropped_watch = CONTROLLERS
-        .try_with(|cell| {
-            let mut map = cell.try_borrow_mut().ok()?;
-            let DisplaySlot::Live(controller) = map.get_mut(&display_ptr)? else {
-                return None;
-            };
-            controller.mark_dead()
-        })
-        .ok()
-        .flatten();
+    let dropped_watch = try_with_live_controller(display_ptr, DisplayPopups::mark_dead).flatten();
     drop(dropped_watch);
 }
 

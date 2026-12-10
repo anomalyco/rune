@@ -584,3 +584,115 @@ fn drain_host_gpus_for_drop_defers_in_flight_work_on_busy_shared_gpu_via_retire_
         );
     }
 }
+
+#[test]
+fn retire_set_poll_due_prunes_dropped_and_completed_entries_before_deadline() {
+    let Some(gpu_a) = Gpu::test_headless_or_noop().map(Arc::new) else { return };
+    let Some(gpu_b) = Gpu::test_headless_or_noop().map(Arc::new) else { return };
+    let Some(gpu_c) = Gpu::test_headless_or_noop().map(Arc::new) else { return };
+    let start = crate::time::now();
+    let done_a = Arc::new(AtomicBool::new(false));
+    let done_b = Arc::new(AtomicBool::new(false));
+    let done_c = Arc::new(AtomicBool::new(false));
+
+    let mut set = RetireSet::default();
+    let mut r_a = Retire::default();
+    r_a.step(RetireEvent::Busy { gpu: Arc::downgrade(&gpu_a), done: Arc::clone(&done_a), now: start });
+    let mut r_b = Retire::default();
+    r_b.step(RetireEvent::Busy {
+        gpu: Arc::downgrade(&gpu_b),
+        done: Arc::clone(&done_b),
+        now: start + Duration::from_millis(4),
+    });
+    let mut r_c = Retire::default();
+    r_c.step(RetireEvent::Busy {
+        gpu: Arc::downgrade(&gpu_c),
+        done: Arc::clone(&done_c),
+        now: start + Duration::from_millis(8),
+    });
+    set.entries.push(r_a);
+    set.entries.push(r_b);
+    set.entries.push(r_c);
+
+    let mut standalone = Retire::default();
+    standalone.step(RetireEvent::Busy {
+        gpu: Arc::downgrade(&gpu_a),
+        done: Arc::clone(&done_a),
+        now: start,
+    });
+
+    assert_eq!(set.entries.len(), 3);
+    assert_eq!(set.deadline(), Some(start + INITIAL_RETRY));
+    assert_eq!(Arc::strong_count(&done_a), 3);
+
+    // Drop `gpu_a` and externally complete `gpu_b` strictly before any retry is due.
+    drop(gpu_a);
+    done_b.store(true, Ordering::Release);
+    assert_eq!(set.deadline(), Some(start + Duration::from_millis(8) + INITIAL_RETRY));
+
+    // Poll strictly before every entry's due time: dead and completed entries drop immediately
+    // while live `gpu_c` retains its untouched retry deadline.
+    set.poll_due(start);
+    assert_eq!(set.entries.len(), 1, "poll_due must prune dropped and completed entries before due");
+    assert_eq!(set.deadline(), Some(start + Duration::from_millis(8) + INITIAL_RETRY));
+    assert_eq!(Arc::strong_count(&done_b), 1, "completed entry must release its done flag");
+
+    assert!(standalone.poll_due(start), "standalone Retire::poll_due must clear dropped device before due");
+    assert!(matches!(standalone, Retire::Idle));
+    assert_eq!(Arc::strong_count(&done_a), 1, "dropped device entries must release their done flag");
+
+    // Dropping the last live device and polling before due leaves `is_empty()` and `deadline()`
+    // in agreement with zero retained entries.
+    drop(gpu_c);
+    assert_eq!(set.deadline(), None);
+    set.poll_due(start);
+    assert!(set.is_empty(), "poll_due must clear the last dropped device before due");
+    assert_eq!(set.deadline(), None);
+    assert_eq!(Arc::strong_count(&done_c), 1);
+    drop(gpu_b);
+}
+
+#[test]
+fn retire_set_poll_due_prunes_dropped_busy_gpu_before_deadline() {
+    let Some(mut busy) = BusyGpu::try_new() else { return };
+    let adapter_name = busy.gpu.adapter.get_info().name;
+    let async_window = busy.async_window;
+    let attempts = busy.attempts();
+    let mut retired_set = RetireSet::default();
+    for &planned in attempts {
+        busy.drain();
+        let started = crate::time::now();
+        let (chunks, done) = busy.submit_busy(planned);
+        let retire_at = crate::time::now();
+        retired_set.retire_now(&busy.gpu, retire_at);
+        assert!(!busy.gpu.is_lost());
+        if !done.load(Ordering::Acquire) {
+            assert!(!retired_set.is_empty());
+            assert_eq!(retired_set.deadline(), Some(retire_at + INITIAL_RETRY));
+            assert_eq!(Arc::weak_count(&busy.gpu), 1, "RetireSet holds one Weak<Gpu>");
+            let weak = Arc::downgrade(&busy.gpu);
+            drop(busy);
+            assert_eq!(weak.strong_count(), 0, "all strong Arc<Gpu> handles dropped");
+            assert_eq!(retired_set.deadline(), None);
+            // Poll strictly before `retire_at + INITIAL_RETRY`.
+            retired_set.poll_due(retire_at);
+            assert!(
+                retired_set.is_empty(),
+                "poll_due must remove a dropped device entry before its retry deadline",
+            );
+            assert_eq!(retired_set.deadline(), None);
+            return;
+        }
+        if !async_window {
+            busy.drain();
+            assert!(retired_set.is_empty());
+            assert_eq!(retired_set.deadline(), None);
+            return;
+        }
+        busy.per_chunk = busy.per_chunk.min(started.elapsed() / chunks.max(1));
+    }
+    assert!(!async_window, "retire_now must defer in-flight work on busy GPU");
+    eprintln!(
+        "note: software adapter ({adapter_name}) could not keep queued work in flight; skipping dropped-busy-gpu prune assertion",
+    );
+}

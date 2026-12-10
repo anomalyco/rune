@@ -7,6 +7,32 @@ use crate::el::{ElementsReadFn, FrameDamageReadFn, PickRead};
 use crate::states::StateAccess;
 use crate::{ElementInfo, FrameDamage, Tx};
 
+/// Deferred callback for [`Tx::read_gpu_resources`] and [`Tx::read_gpu_resources_erased`].
+pub(crate) type GpuResourcesReadFn =
+    Box<dyn FnOnce(crate::states::States<'_>, Option<crate::render::GpuResourceUsage>, &mut Tx)>;
+
+/// Cloneable handle wrapping a one-shot [`GpuResourcesReadFn`] stored in [`TxCold`].
+#[derive(Clone)]
+pub(crate) struct GpuResourcesRead {
+    f: Rc<Cell<Option<GpuResourcesReadFn>>>,
+}
+
+impl GpuResourcesRead {
+    pub(crate) fn new(f: GpuResourcesReadFn) -> Self {
+        Self { f: Rc::new(Cell::new(Some(f))) }
+    }
+
+    pub(crate) fn take(&self) -> Option<GpuResourcesReadFn> {
+        self.f.take()
+    }
+}
+
+impl std::fmt::Debug for GpuResourcesRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GpuResourcesRead")
+    }
+}
+
 impl Tx {
     /// Read every element of the last presented frame, as
     /// [`Runtime::elements`](crate::Runtime::elements) lists them. Runs `f` after this handler,
@@ -97,5 +123,42 @@ impl Tx {
     ) {
         let f: FrameDamageReadFn = Box::new(move |s, damage, tx| f(StateAccess::new(s), damage, tx));
         self.cold_mut().pick_reads.push(PickRead::FrameDamage { f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    /// Read the renderer's current GPU texture and buffer byte totals broken down by
+    /// [`GpuResourceKind`](crate::render::GpuResourceKind).
+    ///
+    /// On a live native GPU window, the host samples the renderer on demand right after this
+    /// handler finishes and delivers `Some(usage)` without enabling per-frame residency tracking
+    /// (`set_residency_tracking(true)`) or rebuilding the renderer. When no GPU renderer is
+    /// attached (headless, CPU-first, `wasm32`, or after GPU loss), delivers the last cached
+    /// snapshot if any, or `None`. Costs nothing on frames that do not call it.
+    pub fn read_gpu_resources<S: 'static>(
+        &mut self,
+        f: impl FnOnce(&mut S, Option<crate::render::GpuResourceUsage>, &mut Tx) + 'static,
+    ) {
+        let f: GpuResourcesReadFn = Box::new(move |s, usage, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, usage, tx); }
+        });
+        self.cold_mut().gpu_resource_reads.push(GpuResourcesRead::new(f));
+    }
+
+    /// [`Self::read_gpu_resources`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can inspect GPU texture and buffer bytes without naming `S`.
+    pub fn read_gpu_resources_erased(
+        &mut self,
+        f: impl FnOnce(StateAccess<'_>, Option<crate::render::GpuResourceUsage>, &mut Tx) + 'static,
+    ) {
+        let f: GpuResourcesReadFn = Box::new(move |s, usage, tx| f(StateAccess::new(s), usage, tx));
+        self.cold_mut().gpu_resource_reads.push(GpuResourcesRead::new(f));
+    }
+
+    /// Releases the renderer's retained full-window partial-damage `"last frame"` texture without
+    /// rebuilding the renderer or its pipelines.
+    ///
+    /// Useful when an app wants to reclaim the window-sized damage texture on demand (for example
+    /// while occluded or idle). The next eligible partial-damage sequence recreates it lazily.
+    pub fn release_damage_copy(&mut self) {
+        self.cold_mut().release_damage_copy = true;
     }
 }

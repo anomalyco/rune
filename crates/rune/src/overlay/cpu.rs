@@ -106,7 +106,6 @@ pub(crate) const fn select_overlay_backend(
     cpu_layered_failed: bool,
 ) -> OverlayBackendChoice {
     match requested {
-        RendererKind::Gpu => OverlayBackendChoice::Gpu,
         RendererKind::Cpu => {
             if !matches!(target, OverlayTarget::Windows) {
                 OverlayBackendChoice::GpuPlatformUnsupported
@@ -118,6 +117,8 @@ pub(crate) const fn select_overlay_backend(
                 OverlayBackendChoice::WindowsCpuLayered
             }
         }
+        RendererKind::Gpu => OverlayBackendChoice::Gpu,
+        _ => OverlayBackendChoice::Gpu,
     }
 }
 
@@ -168,6 +169,7 @@ const fn needs_gpu_bit(reason: NeedsGpu) -> u16 {
         NeedsGpu::ElementShader => 1 << 10,
         NeedsGpu::LayerMask => 1 << 11,
         NeedsGpu::LayerMotionBlur => 1 << 12,
+        NeedsGpu::ScrollFadeBlur => 1 << 13,
         NeedsGpu::TurnedLayer => 1 << 4,
         NeedsGpu::BackdropBlur => 1 << 5,
         NeedsGpu::Effect => 1 << 6,

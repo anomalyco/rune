@@ -822,7 +822,7 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
     let tint = crate::color::Color { r: 0.2, g: 0.75, b: 0.95, a: 0.9 }.premul_srgb(1.0);
     let instances = [
         // Fractional origin and extent (mirroring 188.33 pt @ 3x waterfall tile geometry):
-        // hits hardware single-tap textureSampleLevel without integer alignment.
+        // sRGB-encoded bilinear clamped to the slot's own texels without integer alignment.
         Instance {
             rect: [4.25, 4.75, 23.75, 23.5],
             radii: [3.0; 4],
@@ -834,7 +834,7 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
             fade: [0; 4],
         },
         // Tinted straight-alpha mask at fractional origin/extent: hits hardware textureSampleLevel
-        // and skips image_encode entirely.
+        // for linear alpha interpolation without sRGB encoding.
         Instance {
             rect: [34.5, 6.25, 24.25, 22.75],
             radii: [0.0; 4],
@@ -845,7 +845,7 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
             clip: NO_CLIP,
             fade: [0; 4],
         },
-        // Premultiplied Extend wrap mode: hits hardware textureSampleLevel clamped to slot edges.
+        // Premultiplied Extend wrap mode: sRGB-encoded bilinear clamped to slot edges.
         Instance {
             rect: [64.0, 6.0, 26.0, 26.0],
             radii: [0.0; 4],

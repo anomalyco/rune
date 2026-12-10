@@ -135,6 +135,7 @@ pub(crate) struct KeyDiagnostics {
 impl KeyDiagnostics {
     /// Throwaway non-strict state for speculative non-committing passes (such as text warmup).
     #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn non_strict() -> Self {
         Self { warnings: None, duplicate_keys: Vec::new(), strict: Some(false) }
     }
@@ -434,7 +435,7 @@ mod tests {
             let mut root = el().key(key);
             let duplicate_keys = memo_children_have_duplicates(&root, &children);
             let children = std::rc::Rc::new(crate::memo::Shared { children, focused_input: false, duplicate_keys, has_virtual: false, has_portal: false, has_overlay_target: false, reusable: false, has_path_bind: false, has_pixels: false, has_surface: false, has_retained: false });
-            root.memo = Some(std::rc::Rc::new(crate::memo::Built { id: 0, identity: None, reusable: false, has_path_bind: false, has_pixels: false, has_surface: false, has_portal: false, has_overlay_target: false, has_retained: false, region: false, own_bytes: 0, max_subtree_bytes: 0, root: el(), children }));
+            root.memo = Some(std::rc::Rc::new(crate::memo::Built { id: 0, identity: None, reusable: false, has_path_bind: false, has_pixels: false, has_surface: false, has_portal: false, has_overlay_target: false, has_retained: false, retained_siblings: None, region: false, own_bytes: 0, max_subtree_bytes: 0, root: el(), children }));
             root
         }
         let clean_memo = || memo("a", vec![el().key("x"), el().key("y").child(el().key("z"))]);

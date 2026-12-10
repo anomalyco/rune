@@ -75,20 +75,20 @@ impl RuntimeCore {
     /// Whether node `i` or any of its ancestors is marked disabled (`El::disabled` or
     /// `El::aria_disabled`).
     pub(crate) fn node_disabled(&self, i: usize) -> bool {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+        focus::ancestor_indices(&self.tree.nodes, Some(i))
             .any(|k| self.tree.nodes[k].a11y.disabled)
     }
 
     /// Whether node `i` is an enabled editable text field eligible for its own field menu.
     fn editable_field_menu(&self, i: usize) -> bool {
-        self.tree.nodes[i].input.as_ref().is_some_and(|spec| spec.access.is_some())
+        self.tree.nodes.get(i).and_then(|n| n.input.as_ref()).is_some_and(|spec| spec.access.is_some())
             && !self.node_disabled(i)
     }
 
     /// The single reachable editor inside a `role("textbox")` container that handles secondary
     /// presses (its own `on_secondary_press`, or its editable `field_menu`).
     fn textbox_secondary_input(&self, i: usize) -> Option<usize> {
-        if self.tree.nodes[i].role() != "textbox" { return None; }
+        if self.tree.nodes.get(i).is_none_or(|n| n.role() != "textbox") { return None; }
         let matches = |j: usize| {
             let n = &self.tree.nodes[j];
             n.input.is_some()
@@ -96,7 +96,7 @@ impl RuntimeCore {
                     || n.input.as_ref().is_some_and(|spec| spec.access.is_some()))
                 && self.reachable(j)
                 && !self.node_disabled(j)
-                && std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == i)
+                && focus::ancestor_indices(&self.tree.nodes, n.parent()).any(|p| p == i)
         };
         if let Some(indices) = self.tree.fresh_input_indices() {
             let start = if indices.preorder { indices.inputs.partition_point(|&j| j <= i) } else { 0 };
@@ -114,10 +114,10 @@ impl RuntimeCore {
     /// wins over its text's.
     pub(in crate::runtime) fn secondary_target(&self, x: f32, y: f32) -> Option<&str> {
         let id = self.top_hit_id_at(x, y)?;
-        let mut index = *self.tree.node_index.get(&id)?;
+        let start = *self.tree.node_index.get(&id)?;
         let mut text = None;
         let mut first = true;
-        loop {
+        for index in focus::ancestor_indices(&self.tree.nodes, Some(start)) {
             let n = &self.tree.nodes[index];
             if self.subtree_exiting(index) || !self.allowed(index) { break; }
             let disabled_input = n.input.is_some() && self.node_disabled(index);
@@ -136,8 +136,6 @@ impl RuntimeCore {
             if text.is_none() && (self.default_link_at(index, x, y).is_some() || self.is_selectable(index)) {
                 text = Some(n.path.as_str());
             }
-            let Some(p) = n.parent() else { break };
-            index = p;
         }
         text
     }
@@ -145,8 +143,8 @@ impl RuntimeCore {
     /// Whether active modal `i` is a menu modal (`role == "menu"` on itself or a direct child),
     /// excluding dialogs (`"dialog"`) and select listboxes (`"listbox"`).
     pub(in crate::runtime) fn is_menu_modal(&self, i: usize) -> bool {
-        let menu = |j: usize| self.tree.nodes[j].role() == "menu";
-        menu(i) || (i + 1..self.tree.nodes.len())
+        let menu = |j: usize| self.tree.nodes.get(j).is_some_and(|n| n.role() == "menu");
+        menu(i) || (i.saturating_add(1)..self.tree.nodes.len())
             .take_while(|&j| self.tree.nodes[j].parent().is_some_and(|p| p >= i))
             .any(|j| self.tree.nodes[j].parent() == Some(i) && menu(j))
     }
@@ -170,7 +168,7 @@ impl RuntimeCore {
     /// does, so focus is back on it when its menu closes.
     fn secondary_focus_control(&self, i: usize) -> Option<String> {
         if !self.commit.defaults.web_focus { return None; }
-        let c = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
+        let c = focus::ancestor_indices(&self.tree.nodes, Some(i))
             .find(|&j| self.can_focus(j) && (self.tree.nodes[j].input.is_some() || self.allows_press_focus(&self.tree.nodes[j])))?;
         self.tree.nodes[c].input.is_none().then(|| self.tree.nodes[c].path.to_string())
     }
@@ -262,7 +260,7 @@ impl RuntimeCore {
         }
         let hit = self.top_hit_id_at(x, y)
             .and_then(|id| self.tree.node_index.get(&id).copied());
-        let Some(di) = std::iter::successors(hit, |&i| self.tree.nodes[i].parent())
+        let Some(di) = focus::ancestor_indices(&self.tree.nodes, hit)
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
             .find(|&i| self.drags_with(i, crate::PointerButton::Secondary))
         else {
@@ -528,7 +526,7 @@ impl RuntimeCore {
         if self.focused_link_menu(app, focused, tx) || self.focused_link_default_menu(app, focused) { return true; }
         let [fx0, fy0, fx1, fy1] = self.drawn_box(focused);
         if let Some(active) = self.a11y_active_descendant(focused) {
-            let inside = std::iter::successors(self.tree.nodes[active].parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == focused);
+            let inside = focus::ancestor_indices(&self.tree.nodes, self.tree.nodes.get(active).and_then(|n| n.parent())).any(|p| p == focused);
             let disabled_input = self.tree.nodes[focused].input.is_some() && self.node_disabled(focused);
             if !disabled_input
                 && (inside || self.tree.nodes[focused].input.is_some())
@@ -558,9 +556,10 @@ impl RuntimeCore {
             let path = self.tree.nodes[focused].path.clone();
             return self.field_menu(app, path.to_string(), (x, y), None, tx);
         }
+        let len = self.tree.nodes.len();
         let mut index = focused;
-        loop {
-            let n = &self.tree.nodes[index];
+        for _ in 0..len {
+            let Some(n) = self.tree.nodes.get(index) else { return false };
             if !self.allowed(index) { return false; }
             let disabled_input = n.input.is_some() && self.node_disabled(index);
             if !disabled_input && let Some(f) = n.handlers.on_secondary_press.clone() {
@@ -577,6 +576,7 @@ impl RuntimeCore {
             let Some(p) = n.parent() else { return false };
             index = p;
         }
+        false
     }
 }
 

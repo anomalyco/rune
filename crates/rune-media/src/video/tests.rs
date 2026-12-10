@@ -99,8 +99,8 @@ fn extensions_come_from_the_last_path_segment() {
     assert_eq!(ext("sounds/clip."), None);
 }
 
-/// Windows reads WebM and Ogg when the system has their extensions, so it finds out on open.
-#[cfg(not(target_os = "windows"))]
+/// Windows and Linux read WebM and Ogg when codecs are installed, so they find out on open.
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 #[test]
 fn webm_video_fails_at_once() {
     let a = Player::url("https://example.com/clips/tap.webm?v=2");
@@ -175,7 +175,7 @@ fn the_waker_hears_each_state_change_once() {
 
 /// An unsupported format fails inside the constructor, before any waker can be set: setting
 /// one afterwards still delivers that failure, once.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 #[test]
 fn a_waker_set_after_a_failure_hears_it_once() {
     let a = Player::url("tap.ogv");
@@ -248,7 +248,7 @@ fn seek_fast_records_keyframe_seek_clamps_inputs_and_preserves_state() {
 
 /// On platforms without a video backend, `seek_fast`, `seek`, and `step` do not panic, keep
 /// the clip in `PlayerState::Failed`, and never report a pending seek or presented frame.
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux")))]
 #[test]
 fn unsupported_backend_handles_seek_fast_and_step_without_panicking() {
     let v = Video::file("missing.mp4");

@@ -40,6 +40,17 @@ impl Shelves {
         self.used_rows < IMAGE_ATLAS_SIZE || self.bands.iter().any(|b| b.live == 0 || !b.free.is_empty())
     }
 
+    /// Whether `(w, h)` can fit in an existing active or empty band strictly above `max_y`
+    /// (`b.y < max_y`) without appending new rows below `used_rows`.
+    pub(crate) fn can_fit_below(&self, w: u32, h: u32, max_y: u32) -> bool {
+        if w == 0 || h == 0 || w > IMAGE_ATLAS_SIZE || h > IMAGE_ATLAS_SIZE || max_y == 0 {
+            return false;
+        }
+        self.bands.iter().take_while(|b| b.y < max_y).any(|b| {
+            b.h >= h && (b.live == 0 || b.free.iter().any(|&(a, c)| c - a >= w))
+        })
+    }
+
     pub(crate) fn reset(&mut self) {
         self.bands.clear();
         self.used_rows = 0;
@@ -74,23 +85,7 @@ impl Shelves {
             .min_by_key(|(_, b)| b.h)
             .map(|(i, _)| i)
         {
-            let y = self.bands[bi].y;
-            let rem = self.bands[bi].h - h;
-            self.bands[bi].h = h;
-            self.bands[bi].live = 1;
-            self.bands[bi].free.clear();
-            if w < IMAGE_ATLAS_SIZE {
-                self.bands[bi].free.push((w, IMAGE_ATLAS_SIZE));
-            }
-            if rem > 0 {
-                self.bands.insert(bi + 1, Band {
-                    y: y + h,
-                    h: rem,
-                    free: vec![(0, IMAGE_ATLAS_SIZE)],
-                    live: 0,
-                });
-            }
-            return Some((0, y));
+            return Some(self.split_empty_band(bi, w, h));
         }
         // 3. Append a new band below `used_rows` if it fits inside `IMAGE_ATLAS_SIZE`.
         if self.used_rows.saturating_add(h) <= IMAGE_ATLAS_SIZE {
@@ -150,8 +145,52 @@ impl Shelves {
         }
     }
 
+    fn split_empty_band(&mut self, bi: usize, w: u32, h: u32) -> (u32, u32) {
+        let y = self.bands[bi].y;
+        let rem = self.bands[bi].h - h;
+        self.bands[bi].h = h;
+        self.bands[bi].live = 1;
+        self.bands[bi].free.clear();
+        if w < IMAGE_ATLAS_SIZE {
+            self.bands[bi].free.push((w, IMAGE_ATLAS_SIZE));
+        }
+        if rem > 0 {
+            self.bands.insert(bi + 1, Band {
+                y: y + h,
+                h: rem,
+                free: vec![(0, IMAGE_ATLAS_SIZE)],
+                live: 0,
+            });
+        }
+        (0, y)
+    }
+
+    /// Allocates `(w, h)` strictly above `max_y` (`y < max_y`) without appending new rows below
+    /// `used_rows`, packing relocated high-`y` slots down into lower active or empty bands.
+    fn alloc_shelf_below(&mut self, w: u32, h: u32, max_y: u32) -> Option<(u32, u32)> {
+        if w == 0 || h == 0 || w > IMAGE_ATLAS_SIZE || h > IMAGE_ATLAS_SIZE || max_y == 0 {
+            return None;
+        }
+        let max_tight = h.saturating_mul(2).max(h.saturating_add(32));
+        if let Some((bi, fi)) = self.find_active_band_below(w, h, max_tight, max_y) {
+            return Some(self.take_from_band(bi, fi, w));
+        }
+        if let Some(bi) = self.bands.iter().take_while(|b| b.y < max_y).position(|b| b.live == 0 && b.h >= h) {
+            return Some(self.split_empty_band(bi, w, h));
+        }
+        if let Some((bi, fi)) = self.find_active_band_below(w, h, IMAGE_ATLAS_SIZE, max_y) {
+            return Some(self.take_from_band(bi, fi, w));
+        }
+        None
+    }
+
     fn find_active_band(&self, w: u32, h: u32, max_h: u32) -> Option<(usize, usize)> {
+        self.find_active_band_below(w, h, max_h, u32::MAX)
+    }
+
+    fn find_active_band_below(&self, w: u32, h: u32, max_h: u32, max_y: u32) -> Option<(usize, usize)> {
         self.bands.iter().enumerate()
+            .take_while(|(_, b)| b.y < max_y)
             .filter(|(_, b)| b.live > 0 && b.h >= h && b.h <= max_h)
             .filter_map(|(bi, b)| {
                 let fi = b.free.iter().position(|&(a, c)| c - a >= w)?;
@@ -252,8 +291,12 @@ pub struct ImagePage {
     /// Whether this page currently owns an allocated shelf or standalone surface (true even when
     /// `data` has been released in GPU-backed mode).
     active: bool,
-    /// Whether the entire page needs re-upload from live slots on the next GPU upload.
+    /// Whether the entire page needs re-upload from live slots on the next GPU upload
+    /// (new page, `invalidate`, CPU->GPU switch with dirty rows, or row shrink).
     pub(crate) full_upload: bool,
+    /// Whether this shelf page grew in height since the last GPU upload while previously uploaded
+    /// rows remain intact on the old GPU texture (allowing GPU-to-GPU row copy on non-Apple).
+    pub(crate) resized: bool,
     /// Dirty slot writes queued since the last GPU upload in GPU-backed mode.
     pub(crate) pending: Vec<PendingWrite>,
     /// Bounded list of `(dirty_rect, owning_slot)` atlas-texel rectangles written since the last
@@ -340,6 +383,7 @@ impl ImagePage {
             shelves: Shelves::default(),
             active: true,
             full_upload: true,
+            resized: false,
             pending: Vec::new(),
             dirty_rects: Vec::new(),
             dirty_overflow: false,
@@ -365,7 +409,7 @@ impl ImagePage {
             self.dirty_rects.clear();
             self.dirty_overflow = false;
         }
-        if self.full_upload || self.dirty_overflow || rect[2] == 0 || rect[3] == 0 {
+        if self.full_upload || self.resized || self.dirty_overflow || rect[2] == 0 || rect[3] == 0 {
             return;
         }
         if self.dirty_rects.iter().any(|&(r, s)| s == slot && crate::pixels::rect_contains(r, rect)) {
@@ -437,15 +481,20 @@ impl ImagePage {
         self.active = false;
         self.dirty = None;
         self.full_upload = false;
+        self.resized = false;
         self.pending = Vec::new();
         self.dirty_rects = Vec::new();
         self.dirty_overflow = false;
         self.data = Vec::new();
     }
 
+    pub(crate) fn target_rows(&self) -> u32 {
+        self.shelves.used_rows().next_power_of_two().clamp(IMAGE_PAGE_START_ROWS, IMAGE_ATLAS_SIZE)
+    }
+
     pub(crate) fn shrink_to_fit_rows(&mut self) {
         if !self.active || !self.is_shelf() { return; }
-        let target_h = self.shelves.used_rows().next_power_of_two().clamp(IMAGE_PAGE_START_ROWS, IMAGE_ATLAS_SIZE);
+        let target_h = self.target_rows();
         if target_h < self.height {
             self.height = target_h;
             if !self.data.is_empty() {
@@ -453,8 +502,28 @@ impl ImagePage {
                 self.data.shrink_to_fit();
             }
             self.full_upload = true;
+            self.resized = false;
             self.dirty = Some((0, self.height));
+            self.dirty_rects.clear();
+            self.dirty_overflow = false;
         }
+    }
+
+    /// Shrinks an active shelf page during sustained drawing when its allocated height is at least
+    /// 4x its rounded power-of-two target height (hysteresis prevents thrashing on oscillating load).
+    pub(crate) fn shrink_if_oversized(&mut self) -> bool {
+        if !self.active || !self.is_shelf() || self.shelves.used_rows() == 0 { return false; }
+        let target_h = self.target_rows();
+        if self.height >= target_h.saturating_mul(4) {
+            self.shrink_to_fit_rows();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn allocate_below(&mut self, w: u32, h: u32, max_y: u32) -> Option<(u32, u32)> {
+        if !self.active || !self.is_shelf() { return None; }
+        self.shelves.alloc_shelf_below(w, h, max_y)
     }
 
     pub(crate) fn allocate(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
@@ -468,8 +537,10 @@ impl ImagePage {
             if !self.data.is_empty() {
                 self.data.resize(self.width as usize * self.height as usize * 4, 0);
             }
-            self.full_upload = true;
+            self.resized = true;
             self.dirty = Some((0, self.height));
+            self.dirty_rects.clear();
+            self.dirty_overflow = false;
         }
         Some(at)
     }

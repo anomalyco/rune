@@ -7,15 +7,22 @@ use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
 use rustc_hash::FxHashSet;
 
-use super::{Executor, MAX_PENDING_HOST_FRAMES, PendingHostFrame, PresentBridge, SelectedTargets};
-use crate::composite::{composite_presented_instances_with_captures, splice_presented_overlay_hits};
+use super::{
+    Executor, FallbackPose, MAX_PENDING_HOST_FRAMES, PendingHostFrame, PresentBridge,
+    SelectedTargets,
+};
+use crate::composite::{
+    composite_presented_instances_with_captures, splice_presented_overlay_hits,
+};
 use crate::content::RetainedLayerContent;
+use crate::content::RetainedLayerSpec;
 use crate::feedback::PresenterFeedback;
 use crate::frame::{FrameStatus, FrameTiming, PresentCadenceStats, PresentedFrame};
 use crate::query::{
     HitOutcome, HitQuery, HitRejectReason, HitResult, HitStalenessPolicy, HitTimestampTrust,
     PointerQueryKind,
 };
+use crate::types::CompositingMode;
 use crate::types::{FrameId, ResourceFence, RetainedLayerId, TargetGeneration, TargetId};
 
 /// Maximum retired (non-live) layer IDs retained in `PresentBridge::layer_gens` before pruning.
@@ -25,6 +32,45 @@ const MAX_RETIRED_TARGET_GENS: usize = 4_096;
 use rune_core::time::{Instant, now};
 
 impl PresentBridge {
+    /// Computes the live pose to preserve when `spec.id` falls back to standard paint.
+    pub fn fallback_pose_for(&self, spec: &RetainedLayerSpec) -> FallbackPose {
+        let base_scroll = self
+            .contents
+            .iter()
+            .find(|c| c.layer_id == spec.id)
+            .or_else(|| self.prev_contents.get(&spec.id))
+            .map(|c| c.base_scroll_offset)
+            .unwrap_or_else(|| spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset));
+        if let Some(frame) = self.latest_frame()
+            && let Some(sample) = frame.layer(spec.id)
+        {
+            return FallbackPose {
+                translation: sample.snapped_translation,
+                opacity: sample.opacity,
+                scroll_delta: Vec2::new(
+                    sample.snapped_scroll_offset.x - base_scroll.x,
+                    sample.snapped_scroll_offset.y - base_scroll.y,
+                ),
+                force_isolated: spec.force_isolated
+                    || matches!(sample.compositing, CompositingMode::IsolatedGroup { .. }),
+            };
+        }
+        if let Some(prev) = self.last_fallback_poses.get(&spec.id).copied() {
+            return FallbackPose {
+                translation: spec.translation,
+                opacity: spec.opacity,
+                scroll_delta: prev.scroll_delta,
+                force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
+            };
+        }
+        FallbackPose {
+            translation: spec.translation,
+            opacity: spec.opacity,
+            scroll_delta: Vec2::ZERO,
+            force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
+        }
+    }
+
     /// Saves the non-retained base streams and composites `frame` into `instances` (+ `marks` +
     /// live `.hit()` `overlay_hits`).
     #[allow(clippy::too_many_arguments)]
@@ -66,6 +112,8 @@ impl PresentBridge {
             Some(&mut self.spliced_captures),
         );
         splice_presented_overlay_hits(&self.base_overlay_hits, frame, &self.contents, overlay_hits);
+        self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
+        self.note_rearm_commit_advanced();
         self.last_composited_frame_id = Some(frame.frame_id);
         self.update_gauge();
     }
@@ -82,6 +130,16 @@ impl PresentBridge {
     ) -> bool {
         if !self.has_base_stream {
             return false;
+        }
+        for content in &self.contents {
+            if content.painted_coverage.fixed_viewport_box
+                && let Some(sample) = frame.layer(content.layer_id)
+                && (sample.snapped_translation.x != 0.0
+                    || sample.snapped_translation.y != 0.0
+                    || sample.compositing != CompositingMode::Direct)
+            {
+                return false;
+            }
         }
         composite_presented_instances_with_captures(
             &self.base_instances,
@@ -115,6 +173,19 @@ impl PresentBridge {
         let Some(present_frame_id) = self.last_composited_frame_id else {
             return;
         };
+        self.note_host_frame_encoded_for_id(present_frame_id, frame_seq, drawable_seq, presents_at);
+    }
+
+    /// Records predicted scanout target and `(frame_seq, drawable_seq)` correlation for the
+    /// exact `present_frame_id` latched when this frame was prepared (never re-querying latest).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn note_host_frame_encoded_for_id(
+        &mut self,
+        present_frame_id: FrameId,
+        frame_seq: Option<u64>,
+        drawable_seq: Option<u64>,
+        presents_at: Option<Instant>,
+    ) {
         // Stamp predicted scanout deadline at most once per FrameId so re-presenting an unchanged
         // settled frame does not push its display deadline forward to a future vsync.
         if let Some(target) = presents_at
@@ -379,15 +450,26 @@ impl PresentBridge {
         self.contents.iter().find(|c| c.layer_id == id)
     }
 
-    /// Returns the `(dx, dy)` logical-point offset currently presented for `node_id` at
-    /// `event_time_s`, if `node_id` belongs to a live retained layer.
-    pub fn presented_node_offset(&self, node_id: NodeId, event_time_s: f64) -> Option<Vec2> {
-        let content = self.contents.iter().find(|c| {
+    /// Returns the captured [`RetainedLayerContent`] directly referencing `node_id`, if any.
+    #[inline]
+    pub fn content_for_node(&self, node_id: NodeId) -> Option<&RetainedLayerContent> {
+        self.contents.iter().find(|c| {
             c.root_node == node_id
                 || c.targets.iter().any(|t| t.node_id == node_id)
                 || c.wheel_targets.iter().any(|(nid, _)| *nid == node_id)
                 || c.help_targets.iter().any(|(nid, _, _, _)| *nid == node_id)
-        })?;
+        })
+    }
+
+    /// Returns `(content_delta, root_translation, outer_clip)` in logical points for `content` at
+    /// `event_time_s`, where `content_delta` includes presenter translation minus scroll delta,
+    /// `root_translation` is presenter translation alone, and `outer_clip` is the layer's live
+    /// screen clip (`[0.0; 4]` when invisible or clipped outside the viewport).
+    pub fn presented_content_pose(
+        &self,
+        content: &RetainedLayerContent,
+        event_time_s: f64,
+    ) -> Option<(Vec2, Vec2, [f32; 4])> {
         let query = HitQuery::hover(Vec2::ZERO, event_time_s);
         let frame = self
             .select_frame_for_query(&query)
@@ -395,12 +477,37 @@ impl PresentBridge {
             .ok()
             .or_else(|| self.latest_frame())?;
         let sample = frame.layer(content.layer_id)?;
-        Some(Vec2::new(
+        let content_delta = Vec2::new(
             sample.snapped_translation.x
                 - (sample.snapped_scroll_offset.x - content.base_scroll_offset.x),
             sample.snapped_translation.y
                 - (sample.snapped_scroll_offset.y - content.base_scroll_offset.y),
-        ))
+        );
+        let clip = if !sample.is_visible() {
+            [0.0; 4]
+        } else {
+            let base = if sample.populated_scroll.is_some() {
+                sample.visible_bounds
+            } else {
+                sample.visible_bounds.map(|_| sample.clip_rect)
+            };
+            base.and_then(|r| r.intersect(frame.viewport))
+                .map_or([0.0; 4], crate::geom::PresentRect::edges)
+        };
+        Some((content_delta, sample.snapped_translation, clip))
+    }
+
+    /// Returns the `(dx, dy)` logical-point offset currently presented for `node_id` at
+    /// `event_time_s`, if `node_id` belongs to a live retained layer.
+    pub fn presented_node_offset(&self, node_id: NodeId, event_time_s: f64) -> Option<Vec2> {
+        let content = self.content_for_node(node_id)?;
+        let (content_delta, root_translation, _) =
+            self.presented_content_pose(content, event_time_s)?;
+        if content.root_node == node_id && content.painted_coverage.fixed_viewport_box {
+            Some(root_translation)
+        } else {
+            Some(content_delta)
+        }
     }
 
     #[inline]
@@ -481,6 +588,8 @@ impl PresentBridge {
     /// holds zero retained layers, pending confirmations, or undrained feedback/fences so
     /// `PaintState::present` can drop back to `None` (joining any background thread cleanly).
     pub fn rest(&mut self, idle_rest: bool) -> bool {
+        self.clear_lazy_pose_arm();
+        self.reset_pose_to_full_quiet();
         self.prev_contents.clear();
         if self.prev_contents.capacity() > 16 {
             self.prev_contents.shrink_to(0);
@@ -548,6 +657,8 @@ impl PresentBridge {
         self.committed.clear();
         self.committed_order.clear();
         self.prune_retired_generations(true);
+        self.clear_lazy_pose_arm();
+        self.reset_pose_to_full_quiet();
         self.has_base_stream = false;
         self.last_composited_frame_id = None;
         self.last_target_stamped_frame_id = None;
@@ -648,7 +759,8 @@ impl PresentBridge {
         let aux = self.base_surface_offsets.capacity() * 4
             + self.base_shader_offsets.capacity() * 4
             + self.base_mask_offsets.capacity() * 4
-            + self.spliced_captures.capacity() * core::mem::size_of::<(usize, usize, usize, usize)>()
+            + self.spliced_captures.capacity()
+                * core::mem::size_of::<(usize, usize, usize, usize)>()
             + self.pending_present.capacity() * core::mem::size_of::<PendingHostFrame>()
             + self.layer_gens.capacity()
                 * core::mem::size_of::<(RetainedLayerId, TargetGeneration)>()

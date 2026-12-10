@@ -51,7 +51,10 @@ pub(crate) fn register(
     data: &'static [u8],
 ) -> Vec<FamilyId> {
     let faces = DECLARED.lock().map_or(&[][..], |d| *d);
-    register_blob_with(collection, aliases, Blob::new(Arc::new(data)), data, faces)
+    let Some(blob) = super::woff2::normalize_static_font(data) else {
+        return Vec::new();
+    };
+    register_blob_with(collection, aliases, blob, faces)
 }
 
 pub(crate) fn register_blob(
@@ -61,18 +64,28 @@ pub(crate) fn register_blob(
     data: &[u8],
 ) -> Vec<FamilyId> {
     let faces = DECLARED.lock().map_or(&[][..], |d| *d);
-    register_blob_with(collection, aliases, blob, data, faces)
+    let blob = if super::woff2::is_woff2(data) {
+        let Some(decoded) = super::woff2::decode_woff2_for_registration(
+            data,
+            super::woff2::MAX_WOFF2_DECOMPRESSED_BYTES,
+        ) else {
+            return Vec::new();
+        };
+        Blob::new(Arc::new(Arc::<[u8]>::from(decoded)))
+    } else {
+        blob
+    };
+    register_blob_with(collection, aliases, blob, faces)
 }
 
 fn register_blob_with(
     collection: &mut Collection,
     aliases: &mut super::aliases::FamilyAliases,
     blob: Blob<u8>,
-    data: &[u8],
     faces: &[FaceWeights],
 ) -> Vec<FamilyId> {
     let added = collection.register_fonts(blob.clone(), None);
-    aliases.record_faces(collection, data, &added);
+    aliases.record_faces(collection, blob.as_ref(), &added);
     // An override applies to every face of the file, so a collection file stays as it is.
     if let [(id, fonts)] = added.as_slice()
         && let [font] = fonts.as_slice()

@@ -390,7 +390,7 @@ pub(super) fn snap_reflow_chain(
             && let Some(v) = virtuals.get(nodes[p].path.as_str())
             && v.uses_growth_rows()
         {
-            r.y -= v.taffy_before();
+            r.y = v.scene_y(r.y);
         }
         scene.land_frame(n.id, r);
     };
@@ -531,12 +531,8 @@ impl RuntimeCore {
         sub_end: usize,
         reflows: &[LiveTextReflow],
     ) -> Option<super::LiveSizeResult> {
-        let mut prev = std::mem::take(&mut self.frame.live_size_prev);
-        prev.clear();
-        prev.reserve(sub_end - subroot);
-        for n in &self.tree.nodes[subroot..sub_end] {
-            prev.push((n.local, n.inset));
-        }
+        let mut scratch = std::mem::take(&mut self.frame.live_size_scratch);
+        scratch.snapshot_subtree(&self.tree.nodes[subroot..sub_end], subroot, self.commit.commit_gen());
         let mut taffy = std::mem::replace(&mut self.commit.layout, LayoutEngine::with_capacity(0));
         let mut all_nodes = std::mem::take(&mut self.tree.nodes);
         let scale = self.env.scale;
@@ -560,10 +556,21 @@ impl RuntimeCore {
             }
             mark_dirty_up_to(&mut taffy, &all_nodes[..present_len], idx, subroot);
         }
-        for i in subroot..sub_end {
-            let n = &all_nodes[i];
-            if n.text().is_some_and(|t| t.redacted || (n.text_layout().is_some() && n.text_epoch() != text_epoch)) {
-                mark_dirty_up_to(&mut taffy, &all_nodes[..present_len], i, subroot);
+        let use_indices =
+            scratch.can_use_subtree_indices(&all_nodes[subroot..sub_end], subroot, self.commit.commit_gen());
+        if use_indices {
+            for &i in &scratch.text_nodes {
+                let n = &all_nodes[i];
+                if n.text().is_some_and(|t| t.redacted || (n.text_layout().is_some() && n.text_epoch() != text_epoch)) {
+                    mark_dirty_up_to(&mut taffy, &all_nodes[..present_len], i, subroot);
+                }
+            }
+        } else {
+            for i in subroot..sub_end {
+                let n = &all_nodes[i];
+                if n.text().is_some_and(|t| t.redacted || (n.text_layout().is_some() && n.text_epoch() != text_epoch)) {
+                    mark_dirty_up_to(&mut taffy, &all_nodes[..present_len], i, subroot);
+                }
             }
         }
         let sub_id = all_nodes[subroot].taffy;
@@ -572,11 +579,15 @@ impl RuntimeCore {
             width: AvailableSpace::Definite(sub_bl.w),
             height: AvailableSpace::Definite(sub_bl.h),
         };
-        let has_trailing = all_nodes[subroot..sub_end]
-            .iter()
-            .any(|n| n.text().is_some_and(|t| t.cold.trailing_last_line.is_some()));
+        let has_trailing = if use_indices {
+            scratch.has_trailing
+        } else {
+            all_nodes[subroot..sub_end]
+                .iter()
+                .any(|n| n.text().is_some_and(|t| t.cold.trailing_last_line.is_some()))
+        };
         let trailing_sizes = if has_trailing {
-            inline::measure_trailing_children(&mut taffy, &mut all_nodes[..present_len], &mut self.text, scale)
+            inline::measure_trailing_children(&mut taffy, &all_nodes[..present_len], &mut self.text, scale)
         } else {
             Vec::new()
         };
@@ -598,34 +609,50 @@ impl RuntimeCore {
             // Restore and fall back to full-root relayout on font fallback or unexpected size shift.
             self.tree.nodes = all_nodes;
             self.commit.layout = taffy;
-            prev.clear();
-            self.frame.live_size_prev = prev;
+            scratch.clear();
+            self.frame.live_size_scratch = scratch;
             return None;
         }
         self.stats.layout_nodes = taffy.last_computed_nodes();
         place_subtree(&taffy, &mut all_nodes[..present_len], subroot, sub_end);
-        for i in subroot..sub_end {
-            let (old_local, old_inset) = prev[i - subroot];
-            relayout_text_node(
-                &mut taffy,
-                &mut self.text,
-                &mut all_nodes[..present_len],
-                i,
-                old_local,
-                old_inset,
-                text_epoch,
-                scale,
-            );
+        if use_indices {
+            for &i in &scratch.text_nodes {
+                let (old_local, old_inset) = scratch.prev[i - subroot];
+                relayout_text_node(
+                    &mut taffy,
+                    &mut self.text,
+                    &mut all_nodes[..present_len],
+                    i,
+                    old_local,
+                    old_inset,
+                    text_epoch,
+                    scale,
+                );
+            }
+        } else {
+            for i in subroot..sub_end {
+                let (old_local, old_inset) = scratch.prev[i - subroot];
+                relayout_text_node(
+                    &mut taffy,
+                    &mut self.text,
+                    &mut all_nodes[..present_len],
+                    i,
+                    old_local,
+                    old_inset,
+                    text_epoch,
+                    scale,
+                );
+            }
         }
         if self.text.text_epoch() != text_epoch {
             for i in subroot..sub_end {
-                all_nodes[i].local = prev[i - subroot].0;
-                all_nodes[i].inset = prev[i - subroot].1;
+                all_nodes[i].local = scratch.prev[i - subroot].0;
+                all_nodes[i].inset = scratch.prev[i - subroot].1;
             }
             self.tree.nodes = all_nodes;
             self.commit.layout = taffy;
-            prev.clear();
-            self.frame.live_size_prev = prev;
+            scratch.clear();
+            self.frame.live_size_scratch = scratch;
             return None;
         }
         let animate_reflow =
@@ -636,7 +663,7 @@ impl RuntimeCore {
             if n.has_live_rect() {
                 continue;
             }
-            if n.local != prev[i - subroot].0 {
+            if n.local != scratch.prev[i - subroot].0 {
                 any_rect_changed = true;
                 if animate_reflow {
                     let anim = reflow_frame_anim(
@@ -669,10 +696,10 @@ impl RuntimeCore {
                 if all_nodes[i].scroll.is_none() {
                     continue;
                 }
-                let moved = all_nodes[i].local != prev[i - subroot].0
+                let moved = all_nodes[i].local != scratch.prev[i - subroot].0
                     || (i + 1..sub_end)
                         .take_while(|&j| all_nodes[j].parent().is_some_and(|p| p >= i))
-                        .any(|j| all_nodes[j].parent() == Some(i) && all_nodes[j].local != prev[j - subroot].0);
+                        .any(|j| all_nodes[j].parent() == Some(i) && all_nodes[j].local != scratch.prev[j - subroot].0);
                 if moved && let Some(st) = self.scroll.scrolls.get_mut(&all_nodes[i].id) {
                     st.slack = scroll_bottom::Slack::landed(viewport);
                 }
@@ -680,8 +707,8 @@ impl RuntimeCore {
         }
         self.tree.nodes = all_nodes;
         self.commit.layout = taffy;
-        prev.clear();
-        self.frame.live_size_prev = prev;
+        scratch.clear();
+        self.frame.live_size_scratch = scratch;
         self.text.end_commit();
         self.commit.text_epoch = self.text.text_epoch();
         self.frame.live_text_gen = self.frame.live_text_gen.wrapping_add(1);

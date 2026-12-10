@@ -1,6 +1,6 @@
 //! Edge chevrons over a sideways scroll viewport ([`rune::El::scroll_x`]).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;

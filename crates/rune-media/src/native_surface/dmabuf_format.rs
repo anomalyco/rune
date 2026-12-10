@@ -101,6 +101,18 @@ impl VkFormatTag {
     pub(crate) const fn index(self) -> usize {
         self as usize
     }
+
+    /// Whether DRM formats backed by this Vulkan format can be direct-sampled as a single-plane
+    /// `wgpu::Texture` without a copy or channel-swap pass.
+    pub(crate) const fn can_direct_sample(self) -> bool {
+        matches!(
+            self,
+            Self::B8G8R8A8Unorm
+                | Self::R8G8B8A8Unorm
+                | Self::A2B10G10R10UnormPack32
+                | Self::R16G16B16A16Sfloat
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +154,13 @@ impl DmabufFormatSpec {
 
     pub(crate) const fn needs_render_target(&self) -> bool {
         self.opaque_alpha || self.swap_rb
+    }
+
+    /// Whether this DRM format can be direct-sampled in place as `wgpu::TextureUses::RESOURCE`
+    /// when the device supports linear-filterable `SAMPLED_IMAGE` for its explicit modifier
+    /// (opaque `XRGB`/`XBGR` formats force alpha to `1.0` via `VkImageView` swizzle).
+    pub(crate) const fn can_direct_sample(&self) -> bool {
+        self.logical_planes == 1 && !self.swap_rb
     }
 
     /// Extra `wgpu::Features` (beyond `VULKAN_EXTERNAL_MEMORY_DMA_BUF`) required to wrap and copy
@@ -376,6 +395,9 @@ pub(crate) struct RawModifierCandidate {
     pub(crate) has_transfer_src: bool,
     pub(crate) importable_non_disjoint: bool,
     pub(crate) importable_disjoint: bool,
+    pub(crate) has_sampled_linear: bool,
+    pub(crate) sampled_non_disjoint: bool,
+    pub(crate) sampled_disjoint: bool,
 }
 
 /// Validated, importable explicit DRM format modifier reported by a Vulkan physical device.
@@ -385,19 +407,40 @@ pub(crate) struct ModifierProps {
     pub(crate) plane_count: u32,
     pub(crate) supports_non_disjoint: bool,
     pub(crate) supports_disjoint: bool,
+    pub(crate) supports_sampled_non_disjoint: bool,
+    pub(crate) supports_sampled_disjoint: bool,
+}
+
+impl ModifierProps {
+    /// Whether this modifier can import `spec` via either direct sampling or copy fallback.
+    pub(crate) const fn is_usable_for(&self, spec: &DmabufFormatSpec) -> bool {
+        let copy_ok = self.supports_non_disjoint || self.supports_disjoint;
+        let sampled_ok = spec.can_direct_sample()
+            && (self.supports_sampled_non_disjoint || self.supports_sampled_disjoint);
+        copy_ok || sampled_ok
+    }
 }
 
 /// Filters and deduplicates driver-reported DRM modifiers, preserving first-seen order and
-/// unconditionally stripping `DRM_FORMAT_MOD_INVALID`, out-of-range plane counts, modifiers
-/// lacking `TRANSFER_SRC`, and modifiers that are not `DMA_BUF_EXT`-importable.
+/// unconditionally stripping `DRM_FORMAT_MOD_INVALID`, out-of-range plane counts, and modifiers
+/// that are not `DMA_BUF_EXT`-importable for either linear-filterable `SAMPLED` or `TRANSFER_SRC`.
 pub(crate) fn filter_supported_modifiers(raw: &[RawModifierCandidate]) -> Vec<ModifierProps> {
     let mut out = Vec::with_capacity(raw.len());
     for c in raw {
         if !is_explicit_modifier(c.modifier)
             || c.plane_count == 0
             || c.plane_count as usize > MAX_DMABUF_PLANES
-            || !c.has_transfer_src
-            || (!c.importable_non_disjoint && !c.importable_disjoint)
+        {
+            continue;
+        }
+        let supports_non_disjoint = c.has_transfer_src && c.importable_non_disjoint;
+        let supports_disjoint = c.has_transfer_src && c.importable_disjoint;
+        let supports_sampled_non_disjoint = c.has_sampled_linear && c.sampled_non_disjoint;
+        let supports_sampled_disjoint = c.has_sampled_linear && c.sampled_disjoint;
+        if !supports_non_disjoint
+            && !supports_disjoint
+            && !supports_sampled_non_disjoint
+            && !supports_sampled_disjoint
         {
             continue;
         }
@@ -407,8 +450,10 @@ pub(crate) fn filter_supported_modifiers(raw: &[RawModifierCandidate]) -> Vec<Mo
         out.push(ModifierProps {
             modifier: c.modifier,
             plane_count: c.plane_count,
-            supports_non_disjoint: c.importable_non_disjoint,
-            supports_disjoint: c.importable_disjoint,
+            supports_non_disjoint,
+            supports_disjoint,
+            supports_sampled_non_disjoint,
+            supports_sampled_disjoint,
         });
     }
     out
@@ -446,7 +491,10 @@ pub(crate) fn build_import_formats<'a>(
             continue;
         }
         for props in mods_for_vk(spec.vk_format) {
-            if is_explicit_modifier(props.modifier) && !out.contains(&(spec.fourcc, props.modifier)) {
+            if is_explicit_modifier(props.modifier)
+                && props.is_usable_for(spec)
+                && !out.contains(&(spec.fourcc, props.modifier))
+            {
                 out.push((spec.fourcc, props.modifier));
             }
         }
@@ -589,16 +637,56 @@ pub(crate) enum BindingPlan {
     DisjointMultiPlane,
 }
 
-/// Selects the Vulkan memory-binding strategy after validating device features, explicit modifier
-/// support, and exact `drmFormatModifierPlaneCount` match.
-pub(crate) fn plan_import_binding(
+/// Selected Vulkan import mode for a validated Linux dmabuf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImportMode {
+    /// Sample the imported `VkImage` directly in `SHADER_READ_ONLY_OPTIMAL`
+    /// (`wgpu::TextureUses::RESOURCE`) with zero intermediate GPU copy. Opaque `XRGB`/`XBGR`
+    /// formats force alpha to `1.0` via `VkImageView` component swizzle.
+    DirectSample { opaque_alpha: bool },
+    /// Fallback: copy from a `TRANSFER_SRC`-only imported `VkImage` into a 3-slot pooled
+    /// `wgpu::Texture` (used for `NV12`/`P010`, `AR30`/`XR30` R<->B swizzle, or modifiers lacking
+    /// linear-filterable `SAMPLED_IMAGE` importability).
+    Copy,
+}
+
+/// Combined Vulkan memory-binding and import-mode plan for a validated Linux dmabuf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImportPlan {
+    pub(crate) binding: BindingPlan,
+    pub(crate) mode: ImportMode,
+}
+
+const fn select_binding(
+    plane_count: usize,
+    same_backing: bool,
+    supports_non_disjoint: bool,
+    supports_disjoint: bool,
+) -> Option<BindingPlan> {
+    if plane_count == 1 {
+        if supports_non_disjoint { Some(BindingPlan::SinglePlane) } else { None }
+    } else if same_backing && supports_non_disjoint {
+        Some(BindingPlan::NonDisjointMultiPlane)
+    } else if supports_disjoint {
+        Some(BindingPlan::DisjointMultiPlane)
+    } else {
+        None
+    }
+}
+
+/// Selects the lowest-cost legal Vulkan import mode and memory-binding strategy after validating
+/// device features, explicit modifier support, and exact `drmFormatModifierPlaneCount` match:
+/// 1. [`ImportMode::DirectSample`] when `spec.can_direct_sample()` and the modifier supports
+///    linear-filterable `SAMPLED_IMAGE` importability for the buffer's backing layout.
+/// 2. [`ImportMode::Copy`] when the modifier supports `TRANSFER_SRC` importability.
+pub(crate) fn plan_import(
     spec: &DmabufFormatSpec,
     modifier: u64,
     plane_count: usize,
     same_backing: bool,
     supported_modifiers: &[ModifierProps],
     device_features: wgpu::Features,
-) -> Result<BindingPlan, String> {
+) -> Result<ImportPlan, String> {
     check_format_features(spec, device_features)?;
     if !is_explicit_modifier(modifier) {
         return Err(format!(
@@ -621,25 +709,52 @@ pub(crate) fn plan_import_binding(
             spec.name, props.plane_count
         ));
     }
+    if spec.can_direct_sample()
+        && let Some(binding) = select_binding(
+            plane_count,
+            same_backing,
+            props.supports_sampled_non_disjoint,
+            props.supports_sampled_disjoint,
+        )
+    {
+        return Ok(ImportPlan {
+            binding,
+            mode: ImportMode::DirectSample { opaque_alpha: spec.opaque_alpha },
+        });
+    }
+    if let Some(binding) = select_binding(
+        plane_count,
+        same_backing,
+        props.supports_non_disjoint,
+        props.supports_disjoint,
+    ) {
+        return Ok(ImportPlan { binding, mode: ImportMode::Copy });
+    }
     if plane_count == 1 {
-        if props.supports_non_disjoint {
-            Ok(BindingPlan::SinglePlane)
-        } else {
-            Err(format!(
-                "dmabuf format {} with modifier {modifier:#x} isn't importable as a single plane",
-                spec.name
-            ))
-        }
-    } else if same_backing && props.supports_non_disjoint {
-        Ok(BindingPlan::NonDisjointMultiPlane)
-    } else if props.supports_disjoint {
-        Ok(BindingPlan::DisjointMultiPlane)
+        Err(format!(
+            "dmabuf format {} with modifier {modifier:#x} isn't importable as a single plane",
+            spec.name
+        ))
     } else {
         Err(format!(
             "dmabuf format {} with modifier {modifier:#x} requires a shared backing fd (device doesn't support VK_IMAGE_CREATE_DISJOINT_BIT for this modifier)",
             spec.name
         ))
     }
+}
+
+/// Selects the Vulkan memory-binding strategy for a validated dmabuf.
+#[cfg(test)]
+pub(crate) fn plan_import_binding(
+    spec: &DmabufFormatSpec,
+    modifier: u64,
+    plane_count: usize,
+    same_backing: bool,
+    supported_modifiers: &[ModifierProps],
+    device_features: wgpu::Features,
+) -> Result<BindingPlan, String> {
+    plan_import(spec, modifier, plane_count, same_backing, supported_modifiers, device_features)
+        .map(|plan| plan.binding)
 }
 
 /// `VkImageAspectFlags` emitted in external acquire/release `VkImageMemoryBarrier`s.

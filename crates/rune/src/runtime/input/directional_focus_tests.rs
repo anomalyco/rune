@@ -568,22 +568,26 @@ fn unfocused_arrow_without_directional_focus_stays_unfocused() {
 
 #[test]
 fn unfocused_arrow_respects_active_modal_trap() {
-    struct State { modal_directional: bool }
+    struct State { modal_directional: bool, scoped: bool }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut modal = col().key("modal").absolute(0.0, 80.0).size(260.0, 120.0).gap(8.0)
             .modal(true, |_: &mut State| {})
             .child(btn::<State>("m-first"))
             .child(btn::<State>("m-last"));
+        if s.scoped {
+            modal = modal.modal_scope("host");
+        }
         if s.modal_directional {
             modal = modal.directional_focus();
         }
-        col().size(320.0, 240.0).gap(12.0).directional_focus()
+        col().key("host").size(320.0, 240.0).gap(12.0).directional_focus()
             .child(btn::<State>("bg-btn"))
             .child(modal)
     }
 
-    // Non-directional modal blurred: arrows must NOT escape into background directional_focus.
-    let mut rt = Runtime::new(State { modal_directional: false }, view, (360.0, 280.0), Env::new(true, 1.0));
+    // Scoped non-directional modal blurred: arrows must NOT escape into blocked host directional_focus
+    // or inherit the host's directional_focus across the modal boundary.
+    let mut rt = Runtime::new(State { modal_directional: false, scoped: true }, view, (360.0, 280.0), Env::new(true, 1.0));
     rt.frame(0.016);
     rt.update(|_, tx| tx.blur());
     rt.frame(0.016);
@@ -591,14 +595,24 @@ fn unfocused_arrow_respects_active_modal_trap() {
     press(&mut rt, Key::Down);
     assert_eq!(focused_key(&rt), None, "must not enter background directional_focus while modal is open");
 
-    // Directional modal blurred: arrows enter inside the modal only.
+    // Scoped directional modal blurred: arrows enter inside the modal only.
     rt.update(|s, tx| {
         s.modal_directional = true;
         tx.blur();
     });
     rt.frame(0.016);
+    assert_eq!(focused_key(&rt), None);
     press(&mut rt, Key::Up);
     assert_eq!(focused_key(&rt).as_deref(), Some("m-last"));
+
+    // Window-wide (non-scoped) modal traps focus on blur and keeps arrows inside the modal.
+    let mut rt_win = Runtime::new(State { modal_directional: false, scoped: false }, view, (360.0, 280.0), Env::new(true, 1.0));
+    rt_win.frame(0.016);
+    rt_win.update(|_, tx| tx.blur());
+    rt_win.frame(0.016);
+    assert_eq!(focused_key(&rt_win).as_deref(), Some("m-first"));
+    press(&mut rt_win, Key::Down);
+    assert_eq!(focused_key(&rt_win).as_deref(), Some("m-first"), "non-directional window modal must not escape to background");
 }
 
 #[test]

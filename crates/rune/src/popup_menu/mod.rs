@@ -743,6 +743,7 @@ impl Presenter {
 
     /// Stops any active native menu tracking session after the runtime's pending pop-up has
     /// already been resolved synthetically (for example via `--inspect-socket`).
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
     pub(crate) fn dismiss(&mut self) {
         self.stop();
     }

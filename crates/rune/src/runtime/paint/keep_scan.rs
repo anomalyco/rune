@@ -466,7 +466,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
             && vc.effect.is_none()
             && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none()
             && vc.web_image.is_none()
-    });
+    }) && !n.scroll_edges.fade_style.has_blur();
     let text_cold_ok = n.text().and_then(|t| t.cold.get()).is_none_or(|tc| {
         tc.advance_in.is_none()
             && !tc.pills.iter().any(crate::text::PillChip::has_image)
@@ -598,13 +598,19 @@ impl PaintKeep {
         self.cycles.rest();
     }
 
-    /// O(1) retained heap bytes of `PaintKeep`'s primary instance, mark, record, and shift swap arenas.
+    /// O(1) retained heap bytes of `PaintKeep`'s swap arenas, hit/geometry buffers, and scan tables.
     #[inline]
     pub(in crate::runtime) fn retained_bytes(&self) -> usize {
-        self.instances.capacity() * size_of::<Instance>()
-            + self.marks.capacity() * size_of::<u32>()
-            + (self.recs.capacity() + self.prev.capacity()) * size_of::<PaintRec>()
-            + (self.shift.capacity() + self.prev_shift.capacity()) * size_of::<shift::ShiftRec>()
+        #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(size_of::<T>()) }
+        #[cfg(debug_assertions)] let dbg = vb(&self.verify) + vb(&self.verify_shift);
+        #[cfg(not(debug_assertions))] let dbg = 0;
+        vb(&self.instances) + vb(&self.marks) + vb(&self.recs) + vb(&self.prev) + vb(&self.shift) + vb(&self.prev_shift)
+            + vb(&self.hits) + vb(&self.wheel) + vb(&self.overlay) + vb(&self.help) + vb(&self.drop)
+            + vb(&self.drawn) + vb(&self.drawn_scale) + vb(&self.seen) + vb(&self.inh) + vb(&self.inh_cold) + vb(&self.sticky_frame)
+            + vb(&self.pages) + vb(&self.prev_pages) + vb(&self.images) + vb(&self.prev_images) + vb(&self.dot_cycles) + vb(&self.prev_dot_cycles)
+            + vb(&self.moved) + vb(&self.moved_at) + self.prev_focus.as_ref().map_or(0, String::capacity)
+            + vb(&self.old) + vb(&self.end) + vb(&self.clean) + vb(&self.fits) + vb(&self.ranged) + vb(&self.own_at) + vb(&self.keep_at) + vb(&self.lifted_excl) + vb(&self.open)
+            + self.by_id.capacity().saturating_mul(size_of::<(NodeId, u32)>() + 1) + dbg
     }
 }
 
@@ -733,7 +739,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     use crate::runtime::rest::{shrink_clear, shrink_map, shrink_set, shrink_vec};
     let nf = (live_nodes.saturating_mul(2)).max(64);
     shrink_vec(&mut ps.inh_scratch, nf); shrink_vec(&mut ps.inh_cold, 32); shrink_vec(&mut ps.drawn, nf);
-    shrink_vec(&mut ps.element_shaders, 16); shrink_vec(&mut ps.layer_masks, 16); shrink_vec(&mut ps.layer_motion_blurs, 16);
+    shrink_vec(&mut ps.element_shaders, 16); shrink_vec(&mut ps.layer_masks, 16); shrink_vec(&mut ps.layer_motion_blurs, 16); shrink_vec(&mut ps.layer_scroll_fade_blurs, 16); shrink_vec(&mut ps.open_sfb_exempt, 8);
     for v in [&mut ps.row_dy, &mut ps.row_h, &mut ps.row_mask, &mut ps.drawn_scale] { shrink_vec(v, nf); }
     ps.edge_top.retain(|id, _| tree.node_index.contains_key(id));
     shrink_map(&mut ps.edge_top, 32);
@@ -750,7 +756,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     for v in [&mut ps.cache_live_scratch, &mut ps.cache_check_scratch, &mut ps.cache_inside_scratch] { shrink_vec(v, 32); }
     shrink_vec(&mut ps.cache_paint_scratch, 32);
     shrink_vec(&mut ps.materials, 16); shrink_vec(&mut ps.web_images, 16); shrink_vec(&mut ps.native_views, 16); shrink_vec(&mut ps.ca_dot_candidates, 16); shrink_vec(&mut ps.host_dot_cycles, 16);
-    shrink_vec(&mut ps.wayland_material_blurs, 16); shrink_vec(&mut ps.material_fallbacks, 16); shrink_vec(&mut ps.icon_aprons, 16);
+    shrink_vec(&mut ps.wayland_material_blurs, 16); shrink_vec(&mut ps.material_fallbacks, 16); shrink_vec(&mut ps.icon_aprons, 16); shrink_vec(&mut ps.pixel_probes, 16);
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     shrink_vec(&mut ps.windows_material_draws, 16);
     if let Some(rank) = ps.paint_rank.as_mut() { shrink_vec(rank, nf); }

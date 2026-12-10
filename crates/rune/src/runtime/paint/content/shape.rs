@@ -27,32 +27,70 @@ impl RuntimeCore {
         f(guard.host)
     }
 
+    /// Returns the last painted revision recorded for `(node_id, node_epoch)` in this window's
+    /// O(1) `painted_revs` table, or `None` when absent or stale. Never falls back to the shared
+    /// `ShapeBuilder` revision so two windows sharing an `Rc<ShapeBuilder>` remain isolated even
+    /// when a window's splice slot is absent after a non-recording or hidden pass.
+    #[inline]
+    pub(in crate::runtime) fn shape_painted_rev(
+        &self,
+        node_id: NodeId,
+        node_epoch: u32,
+    ) -> Option<u64> {
+        self.paint.fast.painted_rev(node_id, node_epoch)
+    }
+
     /// Whether any mounted versioned shape (`El::shape_with_rev`, `El::shape_with_live`,
-    /// `El::live_shape`) has a revision newer than its last painted pass. O(1) when absent.
+    /// `El::live_shape`) has a revision newer than this window's last painted pass. O(1) when absent.
     #[inline]
     pub(crate) fn has_dirty_versioned_shape(&self) -> bool {
         self.tree.versioned_shape_nodes.iter().any(|&i| {
-            self.tree
-                .nodes
-                .get(i)
-                .and_then(|n| n.vis.cold.get())
-                .and_then(|vc| vc.shape_builder.as_ref())
-                .is_some_and(|sb| sb.is_dirty())
+            self.tree.nodes.get(i).is_some_and(|n| {
+                n.vis
+                    .cold
+                    .get()
+                    .and_then(|vc| vc.shape_builder.as_ref())
+                    .is_some_and(|sb| {
+                        sb.is_versioned() && self.shape_painted_rev(n.id, n.epoch) != Some(sb.current_rev())
+                    })
+            })
         })
     }
 
     /// Whether any mounted **active** live shape (`El::live_shape` / `El::shape_with_live`) has a
-    /// revision newer than its last painted pass. Passive `El::shape_with_rev` nodes are excluded
-    /// so quiet/speculative idle skips hold passive bumps unchanged.
+    /// revision newer than this window's last painted pass. Passive `El::shape_with_rev` nodes are
+    /// excluded so quiet/speculative idle skips hold passive bumps unchanged.
     #[inline]
     pub(crate) fn has_dirty_active_shape(&self) -> bool {
         self.tree.versioned_shape_nodes.iter().any(|&i| {
-            self.tree
-                .nodes
-                .get(i)
-                .and_then(|n| n.vis.cold.get())
-                .and_then(|vc| vc.shape_builder.as_ref())
-                .is_some_and(|sb| sb.is_dirty_active())
+            self.tree.nodes.get(i).is_some_and(|n| {
+                n.vis
+                    .cold
+                    .get()
+                    .and_then(|vc| vc.shape_builder.as_ref())
+                    .is_some_and(|sb| {
+                        sb.is_active() && self.shape_painted_rev(n.id, n.epoch) != Some(sb.current_rev())
+                    })
+            })
+        })
+    }
+
+    /// Whether any mounted passive versioned shape (`El::shape_with_rev`) has a revision newer
+    /// than this window's last painted pass. O(1) when absent.
+    #[inline]
+    pub(crate) fn has_dirty_passive_shape(&self) -> bool {
+        self.tree.versioned_shape_nodes.iter().any(|&i| {
+            self.tree.nodes.get(i).is_some_and(|n| {
+                n.vis
+                    .cold
+                    .get()
+                    .and_then(|vc| vc.shape_builder.as_ref())
+                    .is_some_and(|sb| {
+                        sb.is_versioned()
+                            && !sb.is_active()
+                            && self.shape_painted_rev(n.id, n.epoch) != Some(sb.current_rev())
+                    })
+            })
         })
     }
 
@@ -67,31 +105,90 @@ impl RuntimeCore {
         }
     }
 
-    /// Snapshots active shape revisions once before `prepare_cache_layers` and `keep_begin` so a
-    /// concurrent background-thread update cannot skew keys within a single `build()` pass.
+    /// Snapshots versioned shape revisions once before `prepare_cache_layers` and `keep_begin` so
+    /// concurrent updates or mid-paint bumps cannot skew keys within a single `build()` pass.
     #[inline]
     pub(in crate::runtime::paint) fn begin_versioned_shape_frame(&self) {
-        if !self.tree.has_versioned_shapes() {
-            return;
-        }
-        for &i in &self.tree.versioned_shape_nodes {
-            if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
-                sb.begin_paint_frame();
-            }
-        }
-    }
-
-    /// Advances `last_painted_rev` for versioned shapes observed during this paint pass (`Live`
-    /// for passive shapes, `Live` or `Hold` for active `LiveShape` / `LiveRev`).
-    #[inline]
-    pub(in crate::runtime::paint) fn finish_versioned_shape_frame(&self) {
         if !self.tree.has_versioned_shapes() {
             return;
         }
         let mode = self.paint.passive_shape_mode;
         for &i in &self.tree.versioned_shape_nodes {
             if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
-                sb.mark_live_painted_in_frame(mode);
+                sb.begin_paint_frame(mode);
+            }
+        }
+    }
+
+    /// Clears any snapshotted per-pass revision cells on mounted versioned shapes.
+    #[inline]
+    pub(in crate::runtime::paint) fn clear_versioned_shape_frame_revs(&self) {
+        if !self.tree.has_versioned_shapes() {
+            return;
+        }
+        for &i in &self.tree.versioned_shape_nodes {
+            if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
+                sb.clear_frame_rev();
+            }
+        }
+    }
+
+    /// Advances per-window `painted_revs` and `ShapeBuilder::last_painted_rev` for versioned
+    /// shapes observed during this paint pass (`Live` for passive shapes, `Live` or `Hold` for
+    /// active `LiveShape` / `LiveRev`). Runs in two passes so cloned nodes sharing one
+    /// `Rc<ShapeBuilder>` in one window all record their exact frame/resolved revision before any
+    /// builder's per-frame snapshot is consumed, and leaves missing/stale passive entries
+    /// unrecorded during `Hold` rather than reading shared `last_painted_rev`.
+    #[inline]
+    pub(in crate::runtime::paint) fn finish_versioned_shape_frame(&mut self) {
+        if !self.tree.has_versioned_shapes() {
+            return;
+        }
+        let mode = self.paint.passive_shape_mode;
+        let record_window = !self.paint.is_snapshot();
+        // Pass 1: record per-window `painted_revs` from non-consuming per-frame snapshots across
+        // every mounted node before any shared `Rc<ShapeBuilder>` snapshot is cleared.
+        if record_window {
+            for &i in &self.tree.versioned_shape_nodes {
+                let Some(n) = self.tree.nodes.get(i) else { continue };
+                let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else { continue };
+                if !sb.is_versioned() {
+                    continue;
+                }
+                let rev = if sb.is_active() {
+                    if matches!(mode, crate::el::PassiveShapeMode::Live | crate::el::PassiveShapeMode::Hold) {
+                        sb.frame_rev().or_else(|| sb.resolved_rev())
+                    } else {
+                        None
+                    }
+                } else if mode == crate::el::PassiveShapeMode::Live {
+                    sb.resolved_rev().or_else(|| sb.frame_rev())
+                } else {
+                    // Never populate a missing or stale local passive entry during `Hold`/`Peek`
+                    // from shared `ShapeBuilder::last_painted_rev`; keep any existing same-epoch
+                    // entry or leave absent so this window stays dirty until it paints in `Live`.
+                    None
+                };
+                if let Some(rev) = rev {
+                    self.paint.fast.record_painted_rev(n.id, n.epoch, rev);
+                }
+            }
+        }
+        // Pass 2: update shared `ShapeBuilder::last_painted_rev` and clear per-frame snapshots
+        // only after every node in this window has recorded its painted revision.
+        for &i in &self.tree.versioned_shape_nodes {
+            if let Some(sb) = self
+                .tree
+                .nodes
+                .get(i)
+                .and_then(|n| n.vis.cold.get())
+                .and_then(|vc| vc.shape_builder.as_ref())
+            {
+                if record_window {
+                    sb.mark_live_painted_in_frame(mode);
+                } else {
+                    sb.clear_frame_rev();
+                }
             }
         }
     }
@@ -153,6 +250,217 @@ impl RuntimeCore {
         true
     }
 
+    /// Fail-closed in-place splice for active-shape-only (`LiveShape` / `LiveRev`) repaints on a
+    /// clean resting frame. Snapshots active revisions once per pass, restricts to fixed-length
+    /// independent leaf slices outside captured/transformed/retained/cached layers, validates all
+    /// dirty leaves before mutating any state, and triggers a race re-wake if a concurrent bump
+    /// lands between snapshot, resolve, and publish.
+    pub(in crate::runtime) fn try_splice_active_shapes(&mut self) -> bool {
+        struct ActivePatch {
+            node_idx: usize,
+            node_id: NodeId,
+            node_epoch: u32,
+            rev: u64,
+            painted: bool,
+            new_overlaps: bool,
+            abs_start: usize,
+            abs_end: usize,
+            scratch_start: usize,
+            scratch_end: usize,
+            mark: u32,
+        }
+
+        let mode = self.paint.passive_shape_mode;
+        if !self.tree.has_versioned_shapes()
+            || !matches!(mode, crate::el::PassiveShapeMode::Live | crate::el::PassiveShapeMode::Hold)
+            || !self.splice_frame_preconditions()
+            || self.paint.has_active_retained_layers()
+            || !self.images.all_shown_current()
+        {
+            return false;
+        }
+        let (_paint_time, _blend) = (
+            crate::frame::profile::Scope::new(crate::frame::profile::Phase::Paint),
+            crate::theme::scope(self.paint.srgb_blend),
+        );
+        self.begin_versioned_shape_frame();
+        let s = self.env.scale;
+        let scale_bits = s.to_bits();
+        let srgb = self.paint.srgb_blend;
+        let inst_len = self.instances.len();
+        let mut scratch = std::mem::take(&mut self.paint.fast.splice_scratch);
+        scratch.clear();
+        let mut patches: Vec<ActivePatch> = Vec::with_capacity(self.tree.versioned_shape_nodes.len());
+        let mut ok = true;
+
+        for &i in &self.tree.versioned_shape_nodes {
+            let Some(n) = self.tree.nodes.get(i) else { ok = false; break };
+            let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else {
+                ok = false; break;
+            };
+            if !sb.is_active() {
+                if mode == crate::el::PassiveShapeMode::Live
+                    && self.shape_painted_rev(n.id, n.epoch) != Some(sb.current_rev())
+                {
+                    ok = false; break;
+                }
+                continue;
+            }
+            let snapped_rev = sb.frame_rev().unwrap_or_else(|| sb.current_rev());
+            if self.shape_painted_rev(n.id, n.epoch) == Some(snapped_rev) {
+                continue;
+            }
+            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.leaf_splice_info(i) else {
+                ok = false; break;
+            };
+            let Some(&slot) = self.paint.fast.shape_slots.get(&n.id) else { ok = false; break };
+            let Some(inh) = self.paint.inh_scratch.get(i).copied() else { ok = false; break };
+            let in_cached_subtree = self.tree.has_cache
+                && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(true);
+            if rec_id != n.id
+                || rec_end as usize != i + 1
+                || slot.epoch != n.epoch
+                || slot.inh != rec_inh
+                || slot.scale_bits != scale_bits
+                || slot.srgb != srgb
+                || slot.in_open_layer
+                || slot.in_open_cycle
+                || slot.in_retained_capture
+                || slot.isolate_sensitive
+                || slot.emit.direct_turn.is_some()
+                || !slot.emit.cover_is_none
+                || inh.turn != 0
+                || inh.in_cache()
+                || inh.skip_paint()
+                || inh.anchor_hidden()
+                || self.paint.inh_cold_of(&inh).blur != 0.0
+                || in_cached_subtree
+                || !self.scene.presented(n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
+                || self.scene.get(n.id, P_TRIM) != slot.emit.trim
+            {
+                ok = false; break;
+            }
+            if !slot.painted {
+                if rec_inst[0] != rec_inst[1] || self.paint.seen.get(i).copied() != Some(false) {
+                    ok = false; break;
+                }
+                patches.push(ActivePatch {
+                    node_idx: i,
+                    node_id: n.id,
+                    node_epoch: n.epoch,
+                    rev: snapped_rev,
+                    painted: false,
+                    new_overlaps: false,
+                    abs_start: 0,
+                    abs_end: 0,
+                    scratch_start: 0,
+                    scratch_end: 0,
+                    mark: 0,
+                });
+                continue;
+            }
+            let (Some(abs_start), Some(abs_end)) = (
+                rec_inst[0].checked_add(slot.rel_inst[0]).map(|v| v as usize),
+                rec_inst[0].checked_add(slot.rel_inst[1]).map(|v| v as usize),
+            ) else {
+                ok = false; break;
+            };
+            if !rec_keep
+                || abs_start > abs_end
+                || abs_end > rec_inst[1] as usize
+                || rec_inst[1] as usize > inst_len
+            {
+                ok = false; break;
+            }
+            let wrapped_in_layer = abs_start > 0
+                && self.instances.get(abs_start - 1).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER)
+                && self.instances.get(abs_end).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END);
+            if wrapped_in_layer {
+                ok = false; break;
+            }
+            let new_shape = sb.resolve(slot.emit.shape_size, s, mode);
+            if new_shape.as_deref().is_some_and(shape_patch::shape_uses_outlines) {
+                ok = false; break;
+            }
+            let spliced_rev = sb.resolved_rev().unwrap_or(snapped_rev);
+            let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
+            let scratch_start = scratch.len();
+            if let Some(shape) = new_shape.as_deref() {
+                shape_patch::emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None);
+            }
+            let scratch_end = scratch.len();
+            let has_outline_glyph = scratch[scratch_start..scratch_end]
+                .iter()
+                .any(|q| q.params[1] == crate::render::KIND_GLYPH && q.radii[3] > 0.0);
+            if has_outline_glyph || scratch_end - scratch_start != abs_end - abs_start {
+                ok = false; break;
+            }
+            shape_patch::apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
+            patches.push(ActivePatch {
+                node_idx: i,
+                node_id: n.id,
+                node_epoch: n.epoch,
+                rev: spliced_rev,
+                painted: true,
+                new_overlaps,
+                abs_start,
+                abs_end,
+                scratch_start,
+                scratch_end,
+                mark: slot.post.mark,
+            });
+        }
+
+        if !ok || patches.is_empty() || !self.images.all_shown_current() {
+            self.clear_versioned_shape_frame_revs();
+            scratch.clear();
+            self.paint.fast.splice_scratch = scratch;
+            return false;
+        }
+
+        for p in &patches {
+            if p.painted {
+                let new_slice = &scratch[p.scratch_start..p.scratch_end];
+                self.instances[p.abs_start..p.abs_end].copy_from_slice(new_slice);
+                if self.track_marks {
+                    self.marks[p.abs_start..p.abs_end].fill(p.mark);
+                    if p.mark != 0 && !new_slice.is_empty() {
+                        self.paint.has_compositor_markers = true;
+                    }
+                }
+                if let Some(slot) = self.paint.fast.shape_slots.get_mut(&p.node_id) {
+                    slot.had_overlaps = p.new_overlaps;
+                }
+                self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
+                self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev);
+            } else {
+                self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
+                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev);
+            }
+            if let Some(sb) = self.tree.nodes.get(p.node_idx)
+                .and_then(|n| n.vis.cold.get())
+                .and_then(|vc| vc.shape_builder.as_ref())
+            {
+                sb.mark_live_painted_at(p.rev);
+            }
+        }
+        self.clear_versioned_shape_frame_revs();
+        self.paint.keep.cycles.begin(self.commit.commits);
+        let total = self.tree.nodes.len();
+        let misses = patches.len().min(total);
+        self.paint.keep.frame_hits = (total - misses).min(u32::MAX as usize) as u32;
+        self.paint.keep.frame_misses = misses.min(u32::MAX as usize) as u32;
+        scratch.clear();
+        self.paint.fast.splice_scratch = scratch;
+        if self.has_dirty_active_shape() {
+            self.frame.live.waker().notify();
+            if !self.frame.live.visible() {
+                self.frame.live.set();
+            }
+        }
+        true
+    }
+
     pub(super) fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend;
@@ -200,7 +508,7 @@ impl RuntimeCore {
                 rigid,
                 snaps,
                 sc,
-                non_scaling_strokes: b.non_scaling_strokes,
+                stroke_sc: b.stroke_sc,
                 o,
                 draw,
                 clip,
@@ -298,6 +606,12 @@ impl RuntimeCore {
                 });
             } else {
                 self.paint.node_image = paint_keep::NodeImage::Unkeepable;
+                if self.paint.is_capturing_retained() && rect[2] > 0.0 && rect[3] > 0.0 {
+                    self.paint.note_unpainted_retained_capture_px(
+                        [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]],
+                        clip,
+                    );
+                }
             }
         }
     }

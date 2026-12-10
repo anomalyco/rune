@@ -1,11 +1,30 @@
 use super::*;
 
+/// Whether wheel modifiers qualify for synthetic `pinch_wheel` magnification (`Ctrl` without
+/// `Alt`/`Option`). Preserves `Ctrl+Option+wheel` chords as ordinary wheel scroll/pan while
+/// leaving plain `Ctrl+wheel` and native trackpad `PinchGesture` events unaffected.
+#[inline]
+fn is_pinch_wheel_mods(mods: crate::Mods) -> bool {
+    mods.ctrl && !mods.alt
+}
+
+/// Whether native host wheel deltas should attempt synthetic `Ctrl+wheel` `pinch_wheel`
+/// magnification before scrolling. On macOS, trackpad pinches arrive as native `PinchGesture`
+/// events, while `Control+scroll` / `Control+Option+scroll` belong to Accessibility Zoom,
+/// global hotkeys, or ordinary scrolling.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) const fn delta_pinch_enabled(is_macos: bool) -> bool {
+    !is_macos
+}
+
 /// Translates a host-neutral wheel input (window points) into runtime pinch-wheel, `WheelEvent`,
 /// or pointer-less phase begin/end notifications, scaled into view points.
 pub(crate) fn wheel_core(rt: &mut RuntimeCore, input: WheelInput) -> WheelOutcome {
     match rt.pointer() {
-        // Off macOS a trackpad pinch is a Ctrl + wheel.
-        Some((x, y)) if input.pinch && input.mods.ctrl && rt.pinch_wheel(x, y, input.dy, input.ticks) => WheelOutcome::Pinched,
+        // Off macOS a trackpad pinch is a Ctrl + wheel; exclude Alt/Option so Ctrl+Option+wheel
+        // stays an ordinary scroll/pan.
+        Some((x, y)) if input.pinch && is_pinch_wheel_mods(input.mods) && rt.pinch_wheel(x, y, input.dy, input.ticks) => WheelOutcome::Pinched,
         Some((x, y)) => {
             let zoom = rt.zoom();
             rt.wheel_event(
@@ -199,9 +218,9 @@ pub(crate) fn web_wheel(
     fit_height: bool,
 ) -> (bool, Option<bool>) {
     let Some((x, y)) = rt.pointer() else { return (false, None) };
-    // A page's pinch is the browser's zoom; elsewhere unclaimed Ctrl+wheel stays with browser
-    // zoom instead of falling through to scroll.
-    if input.mods.ctrl {
+    // A page's pinch is the browser's zoom; elsewhere unclaimed Ctrl+wheel (without Alt/Option)
+    // stays with browser zoom instead of falling through to scroll.
+    if is_pinch_wheel_mods(input.mods) {
         let used = !document && rt.pinch_wheel(x, y, input.dy, input.ticks);
         return (used, Some(used));
     }
@@ -287,25 +306,15 @@ pub(crate) fn wheel_from_delta_with_cancel(
                 target_os = "windows",
                 all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
             )),
-            // On macOS, native trackpad pinch arrives via `magnifyWithEvent:` (`PinchGesture`),
-            // never `Ctrl + scrollWheel:`. Keep both `PixelDelta` and `LineDelta` as normal scrolls
-            // when `Ctrl` (or `Ctrl+Opt`) is held on macOS; off macOS both line and pixel deltas pinch.
-            pinch: ctrl_wheel_pinches(cfg!(target_os = "macos")),
+            // Off macOS, trackpad pinches arrive as Ctrl + wheel; on macOS, real trackpad pinches
+            // arrive as native PinchGesture events while Control + scroll / Control + Option +
+            // scroll must scroll normally instead of being swallowed by an ancestor on_magnify.
+            pinch: delta_pinch_enabled(cfg!(target_os = "macos")),
         },
     );
     wheel_core(rt, input)
 }
 
-/// Whether `Ctrl + wheel` translates into `pinch_wheel` on this platform.
-///
-/// On macOS, native trackpad pinch arrives via `magnifyWithEvent:` (`PinchGesture`), so both
-/// trackpad (`PixelDelta`) and mouse-wheel (`LineDelta`) scroll events stay normal scrolls even
-/// while `Ctrl` is held.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-#[inline]
-pub(crate) const fn ctrl_wheel_pinches(is_macos: bool) -> bool {
-    !is_macos
-}
 
 #[cfg(test)]
 pub(crate) fn windows_wheel_from_delta_with_count(
@@ -391,7 +400,7 @@ pub(crate) fn wheel_precise_step(
         return WheelOutcome::Ignored;
     }
     match rt.pointer() {
-        Some((x, y)) if mods.ctrl && !momentum && rt.pinch_wheel(x, y, dy, None) => WheelOutcome::Pinched,
+        Some((x, y)) if is_pinch_wheel_mods(mods) && !momentum && rt.pinch_wheel(x, y, dy, None) => WheelOutcome::Pinched,
         Some((x, y)) => {
             let zoom = rt.zoom();
             if !zoom.is_finite() || zoom <= 0.0 {

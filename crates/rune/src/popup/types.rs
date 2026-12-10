@@ -477,6 +477,7 @@ pub struct PopupSpec {
     dismiss_on_outside_click: bool,
     dismiss_on_escape: bool,
     dismiss_on_parent_deactivate: bool,
+    passive: bool,
     usable_area: Option<PopupAnchorRect>,
 }
 
@@ -492,6 +493,7 @@ impl PopupSpec {
             dismiss_on_outside_click: true,
             dismiss_on_escape: true,
             dismiss_on_parent_deactivate: true,
+            passive: false,
             usable_area: None,
         }
     }
@@ -544,6 +546,17 @@ impl PopupSpec {
         self
     }
 
+    /// Marks this popup as a passive tooltip or hover card whose native surface ignores pointer
+    /// events (click-through) instead of capturing clicks or hover (default `false`).
+    ///
+    /// Supported across all three native desktop backends: Wayland (empty `wl_region` input
+    /// region), macOS (`NSPanel::setIgnoresMouseEvents(true)`), and Windows (`WS_EX_TRANSPARENT`
+    /// + `WM_NCHITTEST => HTTRANSPARENT`).
+    pub const fn passive(mut self, passive: bool) -> Self {
+        self.passive = passive;
+        self
+    }
+
     /// Supplies an optional usable work-area hint (in parent-surface logical points) for in-window
     /// fallback positioning or host clamping.
     pub const fn usable_area(mut self, area: PopupAnchorRect) -> Self {
@@ -574,6 +587,9 @@ impl PopupSpec {
     }
     pub const fn dismisses_on_parent_deactivate(&self) -> bool {
         self.dismiss_on_parent_deactivate
+    }
+    pub const fn is_passive(&self) -> bool {
+        self.passive
     }
     pub const fn get_usable_area(&self) -> Option<PopupAnchorRect> {
         self.usable_area

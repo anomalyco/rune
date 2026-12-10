@@ -29,7 +29,8 @@ impl RuntimeCore {
     /// Whether the focused element (including a scrolled-out virtual input) is `layer` or inside it.
     pub(in crate::runtime) fn focus_inside_layer(&self, layer: usize) -> bool {
         let Some(p) = self.kbd.focus.path() else { return false };
-        let root = self.tree.nodes[layer].path.as_str();
+        let Some(node) = self.tree.nodes.get(layer) else { return false };
+        let root = node.path.as_str();
         p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
     }
 
@@ -55,10 +56,13 @@ impl RuntimeCore {
         };
         // Step through a portal root's logical owner so `on_key_preview` aligns with `key_layer`
         // and `focus_within`, stopping at modal (`allowed`), exiting, or `layer_scope` boundaries.
-        let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| {
-            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent())
+        let len = self.tree.nodes.len();
+        let mut handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
+            crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
+                .or_else(|| self.tree.nodes.get(j)?.parent())
+                .filter(|&p| p < len)
         })
-            .take(self.tree.nodes.len())
+            .take(len)
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| Some((j, self.tree.nodes[j].focus.key_preview.clone()?)))
             .collect();
@@ -85,10 +89,13 @@ impl RuntimeCore {
     pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let Some(i) = self.focused_index() else { return false };
         if !self.can_focus(i) || self.focused_input().is_some() { return false; }
-        let handlers: Vec<_> = std::iter::successors(Some(i), |&j| {
-            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent())
+        let len = self.tree.nodes.len();
+        let handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
+            crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
+                .or_else(|| self.tree.nodes.get(j)?.parent())
+                .filter(|&p| p < len)
         })
-            .take(self.tree.nodes.len())
+            .take(len)
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| Some((j, self.tree.nodes[j].focus.key.clone()?)))
             .collect();

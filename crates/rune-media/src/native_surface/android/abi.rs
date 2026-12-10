@@ -1,7 +1,14 @@
 //! Android `AHardwareBuffer` ABI constants, descriptor validation, memory-type selection, and
 //! Vulkan barrier/filter planning shared by `native_surface::android` and cross-platform tests.
 
+#[cfg(test)]
+pub(crate) use crate::native_surface::dmabuf_barrier::{AccessMask, ImageLayout, PipelineStage};
+pub(crate) use crate::native_surface::dmabuf_barrier::{
+    BarrierSpec as AhbBarrierSpec, CacheLookup, ExternalQueueFamily, ExternalSlotRing, ReadTarget,
+    TransferPhase, VK_QUEUE_FAMILY_EXTERNAL, VK_QUEUE_FAMILY_FOREIGN_EXT,
+};
 use crate::native_surface::{Format, Transfer};
+use std::sync::Arc;
 
 /// Maximum width or height (in pixels) accepted for an imported `AHardwareBuffer`.
 pub(crate) const MAX_AHB_DIM: u32 = 16384;
@@ -36,11 +43,6 @@ pub const AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER: u64 = 1 << 9;
 /// `AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT` (`1 << 14`): DRM-protected buffer (unsupported on
 /// non-protected Vulkan queues).
 pub const AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT: u64 = 1 << 14;
-
-/// Matches `VK_QUEUE_FAMILY_EXTERNAL` (`~1u32` = `0xFFFF_FFFE`).
-pub(crate) const VK_QUEUE_FAMILY_EXTERNAL: u32 = !1;
-/// Matches `VK_QUEUE_FAMILY_FOREIGN_EXT` (`~2u32` = `0xFFFF_FFFD`).
-pub(crate) const VK_QUEUE_FAMILY_FOREIGN_EXT: u32 = !2;
 
 /// Inline WGSL fullscreen triangle forcing alpha to `1.0` for `R8G8B8X8_UNORM` direct copies
 /// (paired with `wgpu::ColorWrites::ALPHA` so copied RGB texels stay untouched).
@@ -102,6 +104,12 @@ pub struct ImportCapabilities {
 impl ImportCapabilities {
     /// True when the device can import `AHardwareBuffer` frames via Vulkan.
     pub const fn can_import(self) -> bool {
+        self.external_memory_ahb
+    }
+
+    /// True when the device can directly sample standard `SAMPLED_IMAGE` RGB `AHardwareBuffer`s
+    /// without an intermediate copy or blit.
+    pub const fn can_direct_sample(self) -> bool {
         self.external_memory_ahb
     }
 
@@ -252,160 +260,135 @@ pub(crate) const fn select_ycbcr_linear_filter(
     has_sampled_image_filter_linear && has_ycbcr_linear_filter
 }
 
-/// Which external queue family owns an imported `AHardwareBuffer` outside Rune's copy/blit.
+/// Selected Vulkan import strategy for an `AHardwareBuffer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExternalQueueFamily {
-    Foreign,
-    ExternalFallback,
+pub(crate) enum ImportMode {
+    /// Sample the imported `VkImage` directly in `SHADER_READ_ONLY_OPTIMAL`
+    /// (`wgpu::TextureUses::RESOURCE`) with zero intermediate copy or blit.
+    DirectSample {
+        wgpu_format: wgpu::TextureFormat,
+        opaque_alpha: bool,
+    },
+    /// Fallback for `TRANSFER_SRC`-only standard RGB formats lacking linear-filterable
+    /// `SAMPLED_IMAGE`: copy into a 3-slot pooled `wgpu::Texture`.
+    DirectCopy {
+        wgpu_format: wgpu::TextureFormat,
+        opaque_alpha: bool,
+    },
+    /// External (`VK_FORMAT_UNDEFINED` + `VkExternalFormatANDROID`), YCbCr, or non-wgpu RGB
+    /// format: fullscreen Vulkan blit into a 3-slot pooled `BlitTarget`.
+    YcbcrBlit {
+        needs_ycbcr: bool,
+        opaque_alpha: bool,
+    },
 }
 
-impl ExternalQueueFamily {
-    pub(crate) const fn from_extension_support(has_queue_family_foreign: bool) -> Self {
-        if has_queue_family_foreign {
-            Self::Foreign
-        } else {
-            Self::ExternalFallback
+/// Vulkan format properties queried from `vkGetAndroidHardwareBufferPropertiesANDROID` used to
+/// select an [`ImportMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VulkanAhbFormatInfo {
+    pub(crate) is_external: bool,
+    pub(crate) external_format: u64,
+    pub(crate) direct_wgpu_format: Option<wgpu::TextureFormat>,
+    pub(crate) is_ycbcr_format: bool,
+    pub(crate) has_sampled_image: bool,
+    pub(crate) has_sampled_filter_linear: bool,
+    pub(crate) has_transfer_src: bool,
+}
+
+/// Chooses the lowest-cost legal Vulkan import path for an `AHardwareBuffer`:
+/// 1. [`ImportMode::DirectSample`] when a standard `wgpu::TextureFormat` supports both
+///    `SAMPLED_IMAGE` and `SAMPLED_IMAGE_FILTER_LINEAR` (zero copy, zero blit; `R8G8B8X8_UNORM`
+///    forces alpha to `1.0` via `VkImageView` component swizzle).
+/// 2. [`ImportMode::DirectCopy`] when a standard format supports `TRANSFER_SRC` without
+///    linear-filterable `SAMPLED_IMAGE`.
+/// 3. [`ImportMode::YcbcrBlit`] for external/vendor YUV, YCbCr, or non-wgpu RGB formats.
+pub(crate) fn plan_import_mode(
+    validated: ValidatedAhbDesc,
+    vk: VulkanAhbFormatInfo,
+    caps: ImportCapabilities,
+) -> Result<ImportMode, String> {
+    if !vk.is_external
+        && let Some(wgpu_format) = vk.direct_wgpu_format
+    {
+        if vk.has_sampled_image && vk.has_sampled_filter_linear {
+            return Ok(ImportMode::DirectSample {
+                wgpu_format,
+                opaque_alpha: validated.opaque_alpha,
+            });
+        }
+        if vk.has_transfer_src {
+            return Ok(ImportMode::DirectCopy {
+                wgpu_format,
+                opaque_alpha: validated.opaque_alpha,
+            });
         }
     }
-
-    pub(crate) const fn raw(self) -> u32 {
-        match self {
-            Self::Foreign => VK_QUEUE_FAMILY_FOREIGN_EXT,
-            Self::ExternalFallback => VK_QUEUE_FAMILY_EXTERNAL,
-        }
+    if !vk.has_sampled_image {
+        return Err("AHardwareBuffer format does not support Vulkan SAMPLED_IMAGE".into());
     }
+    if vk.is_external && vk.external_format == 0 {
+        return Err("AHardwareBuffer reported VK_FORMAT_UNDEFINED with externalFormat == 0".into());
+    }
+    let needs_ycbcr = vk.is_external || vk.is_ycbcr_format;
+    if needs_ycbcr && !caps.sampler_ycbcr_conversion {
+        return Err(
+            "Vulkan samplerYcbcrConversion feature is required to import external/YCbCr AHardwareBuffer"
+                .into(),
+        );
+    }
+    Ok(ImportMode::YcbcrBlit {
+        needs_ycbcr,
+        opaque_alpha: validated.opaque_alpha || needs_ycbcr,
+    })
 }
 
-/// Direction of an AHB queue-family ownership transfer around Rune's GPU copy or YCbCr blit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TransferPhase {
-    Acquire,
-    Release,
+/// Allocation identity key for caching imported Vulkan `VkImage` / `VkDeviceMemory` handles across
+/// `ImageReader` / `AImageReader` buffer ring cycles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AhbCacheKey {
+    /// System-wide unique buffer ID from `AHardwareBuffer_getId` (API 31+), if available.
+    pub(crate) buffer_id: Option<u64>,
+    /// Raw `AHardwareBuffer*` pointer value (cannot ABA-alias while cached `VkDeviceMemory`
+    /// holds Vulkan's internal `AHardwareBuffer` reference).
+    pub(crate) raw_ptr: usize,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) ahb_format: u32,
+    pub(crate) usage: u64,
 }
 
-/// Layout/stage target for an imported AHB image during Rune's read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadTarget {
-    /// Direct `vkCmdCopyImage` source (`VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL`).
-    TransferSrc,
-    /// `VkSamplerYcbcrConversion` fragment blit source (`VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`).
-    ShaderRead,
-}
+/// Maximum cached AHB Vulkan imports kept per active surface (covers typical 3–6 buffer
+/// `ImageReader` / `AImageReader` / `SurfaceTexture` rings with headroom).
+pub(crate) const MAX_CACHED_AHBS: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ImageLayout {
-    General,
-    TransferSrcOptimal,
-    ShaderReadOnlyOptimal,
-}
+/// Bounded per-surface LRU ring of cached AHB Vulkan imports keyed by [`AhbCacheKey`].
+///
+/// Each entry tracks active GPU/frame usage with a `Weak<()>` lease so an in-flight buffer is
+/// never concurrently reused or evicted from under an active submission.
+pub(crate) type AhbSlotRing<T> = ExternalSlotRing<AhbCacheKey, T>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PipelineStage {
-    TopOfPipe,
-    Transfer,
-    FragmentShader,
-    BottomOfPipe,
-    AllCommands,
-}
+impl<T: Clone> ExternalSlotRing<AhbCacheKey, T> {
+    pub(crate) fn new() -> Self {
+        Self::with_budget(MAX_CACHED_AHBS, u64::MAX)
+    }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AccessMask {
-    None,
-    TransferRead,
-    ShaderRead,
-    MemoryWrite,
-    MemoryReadWrite,
-}
+    /// Looks up `key` matching `predicate`. Promotes an idle hit to MRU and returns a fresh lease.
+    /// If `key` exists with a mismatched `predicate` and is idle (for example, color override
+    /// changed), evicts the stale entry and returns [`CacheLookup::Miss`]; if `key` is still
+    /// leased, returns [`CacheLookup::InUse`].
+    pub(crate) fn lookup<P: Fn(&T) -> bool>(
+        &mut self,
+        key: AhbCacheKey,
+        predicate: P,
+    ) -> CacheLookup<T> {
+        self.lookup_by(|k| *k == key, predicate)
+    }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct MemoryBarrierSpec {
-    pub(crate) src_access: AccessMask,
-    pub(crate) dst_access: AccessMask,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AhbBarrierSpec {
-    pub(crate) src_stage: PipelineStage,
-    pub(crate) dst_stage: PipelineStage,
-    pub(crate) src_access: AccessMask,
-    pub(crate) dst_access: AccessMask,
-    pub(crate) old_layout: ImageLayout,
-    pub(crate) new_layout: ImageLayout,
-    pub(crate) src_queue_family: u32,
-    pub(crate) dst_queue_family: u32,
-    pub(crate) memory_barrier: Option<MemoryBarrierSpec>,
-}
-
-impl AhbBarrierSpec {
-    /// Plans the acquire or release `vkCmdPipelineBarrier` for an imported `AHardwareBuffer`.
-    pub(crate) const fn plan(
-        phase: TransferPhase,
-        target: ReadTarget,
-        external: ExternalQueueFamily,
-        queue_family_index: u32,
-    ) -> Self {
-        let external_raw = external.raw();
-        let (read_layout, read_stage, read_access) = match target {
-            ReadTarget::TransferSrc => {
-                (ImageLayout::TransferSrcOptimal, PipelineStage::Transfer, AccessMask::TransferRead)
-            }
-            ReadTarget::ShaderRead => (
-                ImageLayout::ShaderReadOnlyOptimal,
-                PipelineStage::FragmentShader,
-                AccessMask::ShaderRead,
-            ),
-        };
-        match (phase, external) {
-            (TransferPhase::Acquire, ExternalQueueFamily::Foreign) => Self {
-                src_stage: PipelineStage::TopOfPipe,
-                dst_stage: read_stage,
-                src_access: AccessMask::None,
-                dst_access: read_access,
-                old_layout: ImageLayout::General,
-                new_layout: read_layout,
-                src_queue_family: external_raw,
-                dst_queue_family: queue_family_index,
-                memory_barrier: None,
-            },
-            (TransferPhase::Release, ExternalQueueFamily::Foreign) => Self {
-                src_stage: read_stage,
-                dst_stage: PipelineStage::BottomOfPipe,
-                src_access: read_access,
-                dst_access: AccessMask::None,
-                old_layout: read_layout,
-                new_layout: ImageLayout::General,
-                src_queue_family: queue_family_index,
-                dst_queue_family: external_raw,
-                memory_barrier: None,
-            },
-            (TransferPhase::Acquire, ExternalQueueFamily::ExternalFallback) => Self {
-                src_stage: PipelineStage::AllCommands,
-                dst_stage: read_stage,
-                src_access: AccessMask::None,
-                dst_access: read_access,
-                old_layout: ImageLayout::General,
-                new_layout: read_layout,
-                src_queue_family: external_raw,
-                dst_queue_family: queue_family_index,
-                memory_barrier: Some(MemoryBarrierSpec {
-                    src_access: AccessMask::MemoryWrite,
-                    dst_access: read_access,
-                }),
-            },
-            (TransferPhase::Release, ExternalQueueFamily::ExternalFallback) => Self {
-                src_stage: read_stage,
-                dst_stage: PipelineStage::AllCommands,
-                src_access: read_access,
-                dst_access: AccessMask::None,
-                old_layout: read_layout,
-                new_layout: ImageLayout::General,
-                src_queue_family: queue_family_index,
-                dst_queue_family: external_raw,
-                memory_barrier: Some(MemoryBarrierSpec {
-                    src_access: read_access,
-                    dst_access: AccessMask::MemoryReadWrite,
-                }),
-            },
-        }
+    /// Inserts `(key, value)` as MRU and returns its lease, evicting the oldest idle entry when
+    /// at [`MAX_CACHED_AHBS`]. Returns `None` without inserting if all slots are currently leased
+    /// (caller treats the import as one-shot without exceeding the bound).
+    pub(crate) fn insert(&mut self, key: AhbCacheKey, value: T) -> Option<Arc<()>> {
+        self.insert_with_bytes(key, 0, value)
     }
 }

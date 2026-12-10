@@ -1,0 +1,237 @@
+//! Core state initialization, availability reporting, and outside-press delivery for
+//! [`OverlayCore`].
+
+use super::*;
+
+impl OverlayCore {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::overlay) fn new(
+        rt: &mut RuntimeCore,
+        shared: Arc<SharedCore>,
+        name: &'static str,
+        at: Placement,
+        interactive: bool,
+        options: OverlayOptions,
+        on_created: Option<Box<dyn FnMut(crate::OverlayCreated)>>,
+        macos_level: Option<isize>,
+        macos_color_space: crate::MacColorSpace,
+        window_backdrop: crate::WindowBackdrop,
+        animate_reveal: bool,
+        release_after: Option<Duration>,
+    ) -> Self {
+        {
+            let q = crate::sync::lock_unpoisoned(&shared.requests);
+            if q.inhibit_idle.is_none() {
+                shared
+                    .inhibit_idle
+                    .store(options.inhibit_idle, Ordering::Release);
+            }
+            if q.inhibit_shortcuts.is_none() {
+                shared
+                    .inhibit_shortcuts
+                    .store(options.inhibit_shortcuts, Ordering::Release);
+            }
+        }
+        let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
+        crate::input::host_events::refresh_accessibility_preferences(rt);
+        crate::platform::accent::watch();
+        rt.set_system_accent(crate::system_accent());
+        crate::platform::scroll_bars::watch();
+        rt.set_system_scroll_bars_state(crate::platform::scroll_bars::current());
+        rt.wall_start = Some(crate::time::now());
+        rt.host.native_overlay = true;
+        rt.set_subtree_capture_hosted(true);
+        rt.host.nonactivating_overlay = !options.keys.takes_keys();
+        rt.set_os_drag(crate::drag_out::supported_overlay());
+        rt.set_pointer_lock_supported(false);
+        rt.host.surface_stats = Some(meter.shared());
+        OverlayCore {
+            on_created,
+            pending_input: None,
+            presence: Presence::default(),
+            animate_reveal,
+            options,
+            canvas_size: at.size,
+            name,
+            at,
+            origin: None,
+            interactive,
+            macos_level,
+            macos_color_space,
+            window_backdrop,
+            #[cfg(target_os = "windows")]
+            backdrop_tracker: Default::default(),
+            shared,
+            clipboard: Default::default(),
+            frame_capture: Default::default(),
+            subtree_readbacks: Default::default(),
+            popup: Default::default(),
+            surface: Default::default(),
+            release: Release::new(release_after),
+            cursor: None,
+            #[cfg(target_os = "macos")]
+            panel: None,
+            #[cfg(target_os = "windows")]
+            native: None,
+            #[cfg(x11)]
+            x11: None,
+            #[cfg(x11)]
+            x11_drag_window: None,
+            files: Default::default(),
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
+            wayland_globals: None,
+            mods: Default::default(),
+            control_click: false,
+            ime: Default::default(),
+            renderer: None,
+            gpu: None,
+            gpu_pool: Rc::default(),
+            rest: Default::default(),
+            retire: Default::default(),
+            dark: true,
+            dirty: true,
+            idle: true,
+            runtime_idle: false,
+            quiet: Default::default(),
+            turn_frame: Default::default(),
+            clock: FrameClock::new(crate::time::now()),
+            #[cfg(target_os = "macos")]
+            occlusion_read: false,
+            #[cfg(target_os = "macos")]
+            prime: crate::window::Prime::Steady,
+            backoff: Default::default(),
+            hidden_pace: Default::default(),
+            app_woken: None,
+            #[cfg(target_os = "macos")]
+            frame_wake: None,
+            #[cfg(target_os = "windows")]
+            slot_wake: None,
+            meter,
+            refollow_away: None,
+            position_owner: input::PositionOwner::Managed,
+            pointer_owner: pointer_inject::PointerOwnership::Idle,
+            prewarm_effects: crate::PrewarmEffects::NONE,
+            terminal_loss: crate::render::loss_latch::TerminalLoss::new(
+                crate::GpuLossPolicy::Recover,
+                None,
+            )
+            .lost_reason("its GPU device was lost"),
+            frame_latency: None,
+            wide_color: false,
+            wide_color_blend: crate::WideColorBlend::Linear,
+            vsync: true,
+            keyboard_dispatch: crate::KeyboardDispatch::Batched,
+            pointer_dispatch: crate::PointerDispatch::Batched,
+            frame_hold: Default::default(),
+            on_materials: None,
+            requested_renderer: crate::RendererKind::Gpu,
+            #[cfg(target_os = "windows")]
+            cpu_layered_failed: false,
+            compositor_override_logged: false,
+            #[cfg(target_os = "windows")]
+            cpu: None,
+            last_work_area: None,
+            pending_layer: layer_configure::PendingLayer::default(),
+            wayland_resize: sizing::WaylandResize::Ready,
+            sizing: sizing::SizingConfig::default(),
+            wayland_layer: wayland_layer::WaylandLayerConfig::default(),
+            key_hold: keys::KeyHold::default(),
+            after_hidden: after_hidden::AfterHiddenState::default(),
+            after_presented: crate::frame::after_presented::AfterPresentedTracker::default(),
+            activation_tokens: requests::ActivationTokens::default(),
+            outside_namespace: None,
+            outside_all_outputs: false,
+            outside_layer: None,
+            outside_hole_frame: crate::OutsideHoleFrame::Catcher,
+            wayland_surface: crate::WaylandSurface::Layer,
+            outside_area: None,
+            closed: false,
+            #[cfg(test)]
+            layer_frame_pending: false,
+            #[cfg(test)]
+            test_window_backing: false,
+            #[cfg(test)]
+            test_window_drags: 0,
+            #[cfg(test)]
+            test_activation_source: None,
+        }
+    }
+
+    pub(in crate::overlay) fn availability_code(a: Availability) -> u8 {
+        match a {
+            Availability::Unknown => 0,
+            Availability::Available => 1,
+            Availability::Unavailable => 2,
+        }
+    }
+
+    /// Silent availability store (used on `Drop` so dropping never invokes user callbacks).
+    pub(in crate::overlay) fn set_availability(&self, a: Availability) {
+        self.shared
+            .availability
+            .store(Self::availability_code(a), Ordering::Release);
+    }
+
+    /// Synchronizes `self.outside_area` to the live or pending Wayland layer surface while shown.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    pub(in crate::overlay) fn sync_layer_outside(&mut self) {
+        if self.outside_namespace.is_none() {
+            return;
+        }
+        let area = self
+            .presence
+            .shown()
+            .then(|| self.outside_area.clone())
+            .flatten();
+        if let Some(layer) = self.active_layer_mut() {
+            layer.set_outside(area);
+            let supported = layer.supports_outside();
+            crate::sync::lock_unpoisoned(&self.shared.native).1.outside = if supported {
+                OverlaySupport::Supported
+            } else {
+                OverlaySupport::Unsupported
+            };
+        }
+    }
+
+    /// Delivers a caught outside press to `OverlaySpec::outside`'s callback.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            )
+        )),
+        allow(dead_code)
+    )]
+    pub(in crate::overlay) fn deliver_outside_press(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        button: crate::PointerButton,
+    ) {
+        if !app.notify_outside_press(button) {
+            return;
+        }
+        let close = matches!(
+            app.rt_mut().shell_request.take(),
+            Some(crate::el::Shell::Close)
+        );
+        self.clipboard.flush_core(app.rt_mut());
+        self.open_popup(app);
+        app.rt_mut().schedule_pending_wakes();
+        self.take_window_requests(app.rt_mut());
+        if close {
+            self.hide(app);
+            return;
+        }
+        self.dirty = true;
+        self.release_frame_hold();
+    }
+}

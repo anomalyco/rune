@@ -1,0 +1,145 @@
+//! Pure X11 popup geometry, multi-monitor RandR / `_NET_WORKAREA` clamping, anchor
+//! flip/slide/resize placement, and HiDPI coordinate conversion.
+//!
+//! Kept free of `x11rb` imports so unit tests execute across every host OS.
+
+#![forbid(unsafe_code)]
+
+use crate::popup::PopupPlacement;
+pub(crate) use crate::popup::desktop_geometry::{
+    DesktopPhysicalRect as X11Rect, DesktopWorkArea as X11WorkArea,
+    ResolvedDesktopPopup as ResolvedX11Popup, anchor_probe_point as anchor_probe_root_point,
+    physical_to_logical,
+};
+use crate::popup::desktop_geometry::{rescale_desktop_popup_rect, resolve_desktop_popup_geometry};
+
+/// Maximum X11 protocol window width/height (`u16::MAX`).
+pub(crate) const MAX_X11_WINDOW_DIM: u32 = u16::MAX as u32;
+
+impl X11Rect {
+    /// True when root-window pixel `(px, py)` lies inside `[x, x+width) x [y, y+height)`.
+    pub(crate) const fn contains_point(self, px: i32, py: i32) -> bool {
+        let px = px as i64;
+        let py = py as i64;
+        px >= self.x as i64 && px < self.right() && py >= self.y as i64 && py < self.bottom()
+    }
+
+    /// Clamps coordinates and dimensions into X11 wire-protocol `CreateWindow` / `ConfigureWindow`
+    /// (`i16` position, non-zero `u16` extent) ranges.
+    #[cfg_attr(not(any(test, x11)), allow(dead_code))]
+    pub(crate) fn to_x11_coords(self) -> (i16, i16, u16, u16) {
+        let x = self.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let y = self.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let w = self.width.clamp(1, MAX_X11_WINDOW_DIM) as u16;
+        let h = self.height.clamp(1, MAX_X11_WINDOW_DIM) as u16;
+        (x, y, w, h)
+    }
+}
+
+impl X11WorkArea {
+    pub(crate) fn from_xywh(x: i32, y: i32, width: u32, height: u32) -> Self {
+        let right = (x as i64 + width as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let bottom = (y as i64 + height as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        Self {
+            left: x,
+            top: y,
+            right,
+            bottom,
+        }
+    }
+
+    pub(crate) const fn contains_point(self, px: i32, py: i32) -> bool {
+        self.is_non_empty()
+            && px >= self.left
+            && px < self.right
+            && py >= self.top
+            && py < self.bottom
+    }
+
+    fn center_dist_sq(self, px: i32, py: i32) -> i128 {
+        let cx = i128::from(self.left) + i128::from(self.right);
+        let cy = i128::from(self.top) + i128::from(self.bottom);
+        let dx = i128::from(px) * 2 - cx;
+        let dy = i128::from(py) * 2 - cy;
+        dx * dx + dy * dy
+    }
+}
+
+/// Selects the RandR monitor containing `probe`, falling back to the valid monitor whose center is
+/// closest to `probe`.
+pub(crate) fn pick_x11_monitor(probe: (i32, i32), monitors: &[X11WorkArea]) -> Option<X11WorkArea> {
+    if let Some(&containing) = monitors.iter().find(|m| m.contains_point(probe.0, probe.1)) {
+        return Some(containing);
+    }
+    monitors
+        .iter()
+        .copied()
+        .filter(|m| m.is_non_empty())
+        .min_by_key(|m| m.center_dist_sq(probe.0, probe.1))
+}
+
+/// Intersects a RandR monitor's bounds with `_NET_WORKAREA` when the intersection is non-empty,
+/// respecting panels/docks without collapsing secondary monitors outside `_NET_WORKAREA`.
+pub(crate) fn intersect_net_workarea(
+    monitor: X11WorkArea,
+    net_workarea: Option<X11WorkArea>,
+) -> X11WorkArea {
+    let Some(wa) = net_workarea.filter(|w| w.is_non_empty()) else {
+        return monitor;
+    };
+    let clipped = X11WorkArea::new(
+        monitor.left.max(wa.left),
+        monitor.top.max(wa.top),
+        monitor.right.min(wa.right),
+        monitor.bottom.min(wa.bottom),
+    );
+    if clipped.is_non_empty() {
+        clipped
+    } else {
+        monitor
+    }
+}
+
+/// Solves `placement` (expressed in immediate-parent client-local logical coordinates) against
+/// `work_area` (physical X11 root pixels) with Wayland/Win32-equivalent precedence
+/// (**1) Flip, 2) Slide, 3) Resize**), capping dimensions to `min(max_texture_dim, u16::MAX)`.
+pub(crate) fn resolve_x11_popup_geometry(
+    placement: &PopupPlacement,
+    parent_root_origin: (i32, i32),
+    work_area: X11WorkArea,
+    scale_factor: f32,
+    max_texture_dim: u32,
+) -> Option<ResolvedX11Popup> {
+    if !placement.is_valid() || max_texture_dim == 0 {
+        return None;
+    }
+    Some(resolve_desktop_popup_geometry(
+        placement,
+        parent_root_origin,
+        work_area,
+        scale_factor,
+        max_texture_dim.clamp(1, MAX_X11_WINDOW_DIM),
+    ))
+}
+
+/// Recomputes a popup's physical pixel dimensions at `new_scale` preserving its top-left origin.
+pub(crate) fn rescale_x11_popup_rect(
+    current: X11Rect,
+    logical_size: (f32, f32),
+    new_scale: f32,
+    max_texture_dim: u32,
+) -> X11Rect {
+    rescale_desktop_popup_rect(
+        (current.x, current.y),
+        (0, 0),
+        logical_size,
+        X11WorkArea::new(0, 0, 0, 0),
+        new_scale,
+        max_texture_dim.clamp(1, MAX_X11_WINDOW_DIM),
+    )
+    .0
+}
+
+#[cfg(test)]
+#[path = "geometry_tests.rs"]
+mod tests;

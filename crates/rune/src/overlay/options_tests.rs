@@ -46,3 +46,47 @@ fn overlay_options_default_enables_stall_release_and_allows_opt_out() {
     };
     assert!(!opted_out.release_keys_on_stall);
 }
+
+#[test]
+fn display_id_from_raw_is_distinct_ordered_and_safe_in_displays() {
+    use std::collections::BTreeMap;
+
+    const PRIMARY: DisplayId = DisplayId::from_raw(1);
+    const SECONDARY: DisplayId = DisplayId::from_raw(7);
+
+    assert_eq!(PRIMARY, DisplayId::from_raw(1));
+    assert_ne!(PRIMARY, SECONDARY);
+    assert!(PRIMARY < SECONDARY);
+    assert_eq!(DisplayId::from_raw(0).raw(), Some(0));
+    assert_eq!(SECONDARY.raw(), Some(7));
+    assert_eq!(DisplayId::from_raw(u64::MAX).raw(), Some(u64::MAX));
+    assert_eq!(PRIMARY.native_id(), None);
+    assert!(PRIMARY.monitor().is_none());
+    assert_eq!(PRIMARY.synthetic_id(), Some(1));
+    assert_eq!(DisplayId::from_raw(7).virtual_id(), Some(7));
+    assert_eq!(DisplayId::from_raw(u64::MAX).virtual_id(), None);
+
+    assert_eq!(DisplayTarget::Id(PRIMARY.clone()), DisplayTarget::Id(DisplayId::from_raw(1)));
+    assert_ne!(DisplayTarget::Id(PRIMARY.clone()), DisplayTarget::Id(SECONDARY.clone()));
+
+    #[allow(clippy::mutable_key_type)]
+    let mut routes = BTreeMap::new();
+    routes.insert(PRIMARY.clone(), "left");
+    routes.insert(SECONDARY.clone(), "right");
+    assert_eq!(routes.get(&DisplayId::from_raw(1)), Some(&"left"));
+    assert_eq!(routes.get(&DisplayId::from_raw(7)), Some(&"right"));
+    assert_eq!(routes.get(&DisplayId::from_raw(99)), None);
+
+    let synthetic_display = crate::Display {
+        id: Some(SECONDARY),
+        name: Some("DP-2".into()),
+        position: (1512, -100),
+        size: (3840, 2160),
+        scale: 2.0,
+        primary: false,
+    };
+    assert_eq!(synthetic_display.native_id(), None);
+    assert_eq!(synthetic_display.work_area(), ((1512, -100), (3840, 2160)));
+    assert!(!synthetic_display.wide_color());
+    assert_eq!(synthetic_display.native_bounds(), [1512.0, -100.0, 3840.0, 2160.0]);
+}

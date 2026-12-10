@@ -169,3 +169,96 @@ fn pixels_update_rects_uploads_only_dirty_subrects_on_gpu() {
     assert_near(&out3, target_w, 16, 16, [180, 90, 220, 255], "resized full fallback");
     assert_near(&out3, target_w, 200, 200, [180, 90, 220, 255], "resized far corner");
 }
+
+/// Image shelf textures include `COPY_SRC` only on non-Apple targets (keeping Apple Silicon native
+/// Metal in `MTLStorageMode::Shared` without blit encoders), and growing an existing shelf page
+/// preserves previously uploaded slots pixel-exact while staging only the new slot on non-Apple.
+#[test]
+fn image_shelf_growth_copies_existing_rows_on_non_apple_and_omits_copy_src_on_apple() {
+    use crate::pixels::{Backing, ImageAtlas, Pixels};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let sample_tex = Renderer::image_texture(device, 64, 64);
+    assert_eq!(
+        sample_tex.usage().contains(wgpu::TextureUsages::COPY_SRC),
+        !cfg!(target_vendor = "apple"),
+        "image_texture COPY_SRC must be enabled only on non-Apple targets",
+    );
+
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::Atlas::new();
+    let mut images = ImageAtlas::default();
+    images.set_backing(Backing::Gpu);
+
+    let red = Pixels::from_rgba(64, 64, filled(64, 64, [220, 30, 40, 255]));
+    let green = Pixels::from_rgba(64, 64, filled(64, 64, [30, 210, 60, 255]));
+    let blue = Pixels::from_rgba(256, 256, filled(256, 256, [40, 90, 230, 255]));
+
+    let p_red = images.place(&red, [64.0, 64.0]).unwrap();
+    let p_green = images.place(&green, [64.0, 64.0]).unwrap();
+    images.end_frame();
+    assert_eq!(images.pages[0].height, crate::pixels::IMAGE_PAGE_START_ROWS);
+
+    let (target_w, target_h) = (256u32, 128u32);
+    let target = Offscreen::new(device, target_w, target_h);
+    let make_inst = |p: crate::pixels::Placed, rect: [f32; 4]| Instance {
+        rect,
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [p.page as f32, KIND_IMAGE, 0.0, 1.0],
+        uv: p.rect.map(|v| v as f32),
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    };
+    let draw = |renderer: &mut Renderer, images: &mut ImageAtlas, atlas: &mut crate::text::Atlas, insts: &[Instance]| {
+        renderer.upload_images(device, queue, images);
+        renderer.prepare(device, queue, atlas, insts, (target_w, target_h));
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut enc);
+        renderer.submit(queue, enc);
+        target.read(device)
+    };
+
+    let insts0 = [
+        make_inst(p_red, [0.0, 0.0, 64.0, 64.0]),
+        make_inst(p_green, [64.0, 0.0, 64.0, 64.0]),
+    ];
+    let out0 = draw(&mut renderer, &mut images, &mut atlas, &insts0);
+    assert_near(&out0, target_w, 16, 16, [220, 30, 40, 255], "initial red slot");
+    assert_near(&out0, target_w, 80, 16, [30, 210, 60, 255], "initial green slot");
+
+    // Frame 2: placing a 256x256 image grows shelf page 0 from 64 -> 512 rows.
+    assert_eq!(images.place(&red, [64.0, 64.0]), Some(p_red));
+    assert_eq!(images.place(&green, [64.0, 64.0]), Some(p_green));
+    let p_blue = images.place(&blue, [256.0, 256.0]).unwrap();
+    images.end_frame();
+    assert_eq!(p_blue.page, 0);
+    assert_eq!(images.pages[0].height, 512);
+
+    let before = renderer.uploads.stats();
+    renderer.upload_images(device, queue, &mut images);
+    let after = renderer.uploads.stats();
+    if !cfg!(target_vendor = "apple") {
+        assert_eq!(
+            after.writes - before.writes,
+            1,
+            "non-Apple shelf growth must copy prior rows GPU-to-GPU and upload only the new slot",
+        );
+    }
+
+    let insts1 = [
+        make_inst(p_red, [0.0, 0.0, 64.0, 64.0]),
+        make_inst(p_green, [64.0, 0.0, 64.0, 64.0]),
+        make_inst(p_blue, [128.0, 0.0, 128.0, 128.0]),
+    ];
+    renderer.prepare(device, queue, &mut atlas, &insts1, (target_w, target_h));
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    target.copy(&mut enc);
+    renderer.submit(queue, enc);
+    let out1 = target.read(device);
+    assert_near(&out1, target_w, 16, 16, [220, 30, 40, 255], "preserved red slot after grow");
+    assert_near(&out1, target_w, 80, 16, [30, 210, 60, 255], "preserved green slot after grow");
+    assert_near(&out1, target_w, 160, 32, [40, 90, 230, 255], "new blue slot after grow");
+}

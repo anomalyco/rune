@@ -32,7 +32,7 @@ pub(super) struct NativeWindow {
     pub(super) skip_taskbar: AtomicBool,
     /// What the host's meter last published.
     pub(super) stats: Arc<Mutex<SurfaceStats>>,
-    pub(super) residency: Mutex<Option<crate::render::WindowResidency>>,
+    pub(super) residency: Mutex<(Option<crate::render::WindowResidency>, Option<crate::render::GpuResourceUsage>)>,
     pub(super) route: Mutex<Route>,
     /// True once the window's host permanently finishes or fails to open; further requests drop.
     pub(super) closed: AtomicBool,
@@ -263,11 +263,11 @@ impl WindowHandle {
         window.ok_or_else(|| "window is closed".into())
     }
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(crate) fn native_window(&self) -> Option<Arc<Window>> {
         self.window().ok()
     }
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     pub(crate) fn wake_app(&self) {
         self.send(WakeEvent::App);
     }

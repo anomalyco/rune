@@ -202,7 +202,13 @@ define_flags! {
         name: "--inspect-socket",
         value: FlagValue::Required("PATH"),
         experimental: true,
-        description: "listen on a local JSON-RPC 2.0 socket to inspect and drive a window (or headless with --realtime)",
+        description: "listen on a local JSON-RPC 2.0 socket (or stdin) to inspect and drive a window (or headless with --realtime)",
+    },
+    InspectBackground => {
+        name: "--inspect-background",
+        value: FlagValue::None,
+        experimental: true,
+        description: "keep driven windows non-activating in the background while using --inspect-socket",
     },
     ListScenes => {
         name: "--list-scenes",
@@ -294,6 +300,11 @@ define_flags! {
         value: FlagValue::Required("N"),
         description: "frame rate for dumped frames and video (default 60)",
     },
+    Shutter => {
+        name: "--shutter",
+        value: FlagValue::Required("N[:ANGLE]"),
+        description: "render N subframes per captured frame and average in linear light (default angle 180)",
+    },
     Out => {
         name: "--out",
         value: FlagValue::Required("DIR"),
@@ -303,6 +314,26 @@ define_flags! {
         name: "--video",
         value: FlagValue::Required("OUT.mp4"),
         description: "stream frames into ffmpeg (.mp4, .mov, .webm)",
+    },
+    Codec => {
+        name: "--codec",
+        value: FlagValue::Required("CODEC"),
+        description: "video codec override for --video: h264 or hevc (Main 10 for >8-bit)",
+    },
+    Prores => {
+        name: "--prores",
+        value: FlagValue::Required("PROFILE"),
+        description: "ProRes profile override for .mov --video: 4444, 4444xq, or 422hq",
+    },
+    Crf => {
+        name: "--crf",
+        value: FlagValue::Required("N"),
+        description: "constant rate factor override for --video (0-51 H.264/HEVC, 0-63 VP9)",
+    },
+    Bitrate => {
+        name: "--bitrate",
+        value: FlagValue::Required("RATE"),
+        description: "target video bitrate override for --video (for example 20M or 8000k)",
     },
     Duration => {
         name: "--duration",

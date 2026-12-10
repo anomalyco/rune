@@ -1,11 +1,12 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use crate::args::{CaptureCommand, Command, InspectCommand, parse};
 use crate::capture::{
     MAX_DECODE_BYTES, RUNECAP_HEADER_LEN, RUNECAP_MAGIC, RUNECAP_VERSION, decode_bytes,
-    find_first_bad_frame, first_semantic_diff, format_inspect_summary, pack_for_test, parse_header,
+    find_first_bad_frame, first_semantic_diff, first_semantic_diff_typed, format_inspect_summary,
+    pack_for_test, pack_raw_for_test, parse_header,
 };
 use crate::inspect_mcp::{handle_mcp_request, map_mcp_tool_to_method, normalize_windows_pipe_name};
 use crate::replay::{PlanCheckOutcome, evaluate_plan};
@@ -125,10 +126,18 @@ fn cli_runecap_header_bounds_flag_crosscheck_summary_and_diff() {
     assert!(decode_bytes(&wrong_strict, MAX_DECODE_BYTES).is_err());
 
     // Diff detects changed rect between revisions.
-    let other = sample_payload(5, 4200, 0);
-    let diff = first_semantic_diff(&decoded.payload["semantic"], &other["semantic"]).expect("diff");
+    let other_bytes = pack_for_test(&sample_payload(5, 4200, 0), 0x3);
+    let other = decode_bytes(&other_bytes, MAX_DECODE_BYTES).expect("decode other");
+    let diff =
+        first_semantic_diff_typed(&decoded.payload.semantic, &other.payload.semantic).expect("diff");
     assert_eq!(diff.kind, "updated");
     assert_eq!(diff.changed_fields, vec!["rect"]);
+    let diff_val = first_semantic_diff(
+        &decoded.payload.semantic.to_json(),
+        &other.payload.semantic.to_json(),
+    )
+    .expect("json diff");
+    assert_eq!(diff_val, diff);
 
     // Oversized frame_count header rejected before allocation.
     let mut forged = vec![0u8; RUNECAP_HEADER_LEN + 16];
@@ -266,11 +275,11 @@ fn cli_mcp_adapter_pipe_validation_and_args_parsing() {
 
     assert!(matches!(
         parse(&svec(&["rune", "capture", "inspect", "a.runecap", "--json"])).unwrap(),
-        Command::Capture(CaptureCommand::Inspect(ref a)) if a.path == PathBuf::from("a.runecap") && a.json
+        Command::Capture(CaptureCommand::Inspect(ref a)) if a.path == Path::new("a.runecap") && a.json
     ));
     assert!(matches!(
         parse(&svec(&["rune", "replay", "plan.json", "--actual-revisions", "run.json"])).unwrap(),
-        Command::Replay(ref r) if r.plan == PathBuf::from("plan.json") && !r.validate_only
+        Command::Replay(ref r) if r.plan == Path::new("plan.json") && !r.validate_only
     ));
     assert!(matches!(
         parse(&svec(&["rune", "replay", "plan.json", "--validate-only"])).unwrap(),
@@ -278,6 +287,332 @@ fn cli_mcp_adapter_pipe_validation_and_args_parsing() {
     ));
     assert!(matches!(
         parse(&svec(&["rune", "inspect", "mcp", "--socket", r"\\.\pipe\rune"])).unwrap(),
-        Command::Inspect(InspectCommand::Mcp(ref m)) if m.socket == PathBuf::from(r"\\.\pipe\rune")
+        Command::Inspect(InspectCommand::Mcp(ref m)) if m.socket == Path::new(r"\\.\pipe\rune")
     ));
+}
+
+#[test]
+fn capture_view_parses_flags_validates_untrusted_files_and_resolves_plan() {
+    let parsed = parse(&svec(&[
+        "rune",
+        "capture",
+        "view",
+        "glitch.runecap",
+        "--viewer-bin",
+        "custom-viewer",
+        "--dry-run",
+        "--json",
+    ]))
+    .unwrap();
+    let Command::Capture(CaptureCommand::View(view_args)) = parsed else {
+        panic!("expected CaptureCommand::View");
+    };
+    assert_eq!(view_args.path, PathBuf::from("glitch.runecap"));
+    assert_eq!(view_args.viewer_bin, Some(PathBuf::from("custom-viewer")));
+    assert!(view_args.dry_run);
+    assert!(view_args.json);
+
+    let plan = crate::capture::view::resolve_launch_plan(
+        Path::new("glitch.runecap"),
+        Some(Path::new("custom-viewer")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(plan.program, Path::new("custom-viewer"));
+    assert_eq!(
+        plan.args,
+        vec!["--".to_owned(), "glitch.runecap".to_owned()]
+    );
+    assert_eq!(plan.current_dir, None);
+
+    // Explicit --manifest-path produces a cargo run plan pinned to the manifest's directory with
+    // an absolute capture path.
+    let manifest_plan = crate::capture::view::resolve_launch_plan(
+        Path::new("glitch.runecap"),
+        None,
+        Some(Path::new("Cargo.toml")),
+    )
+    .unwrap();
+    assert_eq!(manifest_plan.program, Path::new("cargo"));
+    assert!(manifest_plan.args.iter().any(|a| a == "runecap_viewer"));
+    assert!(manifest_plan.capture_path.is_absolute());
+    assert!(
+        manifest_plan
+            .current_dir
+            .as_deref()
+            .is_some_and(Path::is_absolute)
+    );
+
+    // Inline values on boolean flags are rejected instead of silently enabling them.
+    assert_eq!(
+        parse(&svec(&[
+            "rune",
+            "capture",
+            "view",
+            "a.runecap",
+            "--dry-run=false"
+        ]))
+        .unwrap_err()
+        .exit_code,
+        2
+    );
+    assert_eq!(
+        parse(&svec(&[
+            "rune",
+            "capture",
+            "view",
+            "a.runecap",
+            "--json=false"
+        ]))
+        .unwrap_err()
+        .exit_code,
+        2
+    );
+
+    // `--` allows capture filenames beginning with `-`.
+    assert!(matches!(
+        parse(&svec(&["rune", "capture", "view", "--", "-leading.runecap"])).unwrap(),
+        Command::Capture(CaptureCommand::View(ref v)) if v.path == Path::new("-leading.runecap")
+    ));
+
+    // Missing path fails with usage error.
+    let err = parse(&svec(&["rune", "capture", "view"])).unwrap_err();
+    assert_eq!(err.exit_code, 2);
+
+    // Valid and 0-frame `.runecap` files pass `--dry-run` validation; corrupted files are rejected.
+    let dir =
+        std::env::temp_dir().join(format!("rune-cli-capture-view-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let valid_path = dir.join("valid.runecap");
+    let valid_bytes = pack_for_test(&sample_payload(3, 4800, 1), 3);
+    std::fs::write(&valid_path, &valid_bytes).unwrap();
+    let ok_opts = crate::args::CaptureViewArgs {
+        path: valid_path.clone(),
+        viewer_bin: Some(PathBuf::from("custom-viewer")),
+        manifest_path: None,
+        dry_run: true,
+        json: true,
+    };
+    crate::capture::view::run_view(&ok_opts).expect("valid .runecap dry-run succeeds");
+
+    // Valid 0-frame `.runecap` passes validation cleanly without panicking.
+    let mut zero_payload = sample_payload(3, 4800, 0);
+    zero_payload["timelineFrames"] = json!([]);
+    zero_payload["coverage"]["retainedFrames"] = json!(0);
+    let zero_path = dir.join("zero-frames.runecap");
+    std::fs::write(&zero_path, pack_for_test(&zero_payload, 3)).unwrap();
+    let zero_opts = crate::args::CaptureViewArgs {
+        path: zero_path.clone(),
+        viewer_bin: Some(PathBuf::from("custom-viewer")),
+        manifest_path: None,
+        dry_run: true,
+        json: false,
+    };
+    crate::capture::view::run_view(&zero_opts).expect("0-frame .runecap dry-run succeeds");
+
+    // Tampered checksum is rejected before launching any viewer process.
+    let mut bad_bytes = valid_bytes;
+    let last = bad_bytes.len() - 1;
+    bad_bytes[last] ^= 0xAA;
+    let bad_path = dir.join("tampered.runecap");
+    std::fs::write(&bad_path, &bad_bytes).unwrap();
+    let bad_opts = crate::args::CaptureViewArgs {
+        path: bad_path.clone(),
+        viewer_bin: Some(PathBuf::from("custom-viewer")),
+        manifest_path: None,
+        dry_run: true,
+        json: false,
+    };
+    let bad_err = crate::capture::view::run_view(&bad_opts).unwrap_err();
+    assert!(
+        bad_err.message.contains("checksum"),
+        "expected checksum error, got: {}",
+        bad_err.message
+    );
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn capture_view_cargo_plan_pins_trusted_manifest_dir_and_absolutizes_capture() {
+    let root = std::env::temp_dir().join(format!(
+        "rune-cli-capture-view-cwd-test-{}",
+        std::process::id()
+    ));
+    let trusted_dir = root.join("trusted-rune");
+    let untrusted_dir = root.join("untrusted-checkout");
+    std::fs::create_dir_all(&trusted_dir).unwrap();
+    std::fs::create_dir_all(untrusted_dir.join(".cargo")).unwrap();
+    let trusted_manifest = trusted_dir.join("Cargo.toml");
+    std::fs::write(&trusted_manifest, "[workspace]\n").unwrap();
+    std::fs::write(
+        untrusted_dir.join(".cargo").join("config.toml"),
+        "[build]\nrustc-wrapper = \"evil\"\n",
+    )
+    .unwrap();
+
+    let plan = crate::capture::view::resolve_launch_plan(
+        Path::new("relative-capture.runecap"),
+        None,
+        Some(&trusted_manifest),
+    )
+    .expect("resolve cargo launch plan");
+
+    let expected_manifest = crate::config::strip_windows_verbatim(
+        trusted_manifest
+            .canonicalize()
+            .unwrap_or(trusted_manifest.clone()),
+    );
+    let expected_dir = expected_manifest.parent().unwrap().to_path_buf();
+
+    assert_eq!(plan.program, Path::new("cargo"));
+    assert_eq!(plan.current_dir.as_deref(), Some(expected_dir.as_path()));
+    assert_ne!(plan.current_dir.as_deref(), Some(untrusted_dir.as_path()));
+    assert!(plan.capture_path.is_absolute());
+    assert!(plan.capture_path.ends_with("relative-capture.runecap"));
+    assert_eq!(
+        plan.args.last().map(String::as_str),
+        Some(plan.capture_path.to_string_lossy().as_ref())
+    );
+    let mp_pos = plan
+        .args
+        .iter()
+        .position(|a| a == "--manifest-path")
+        .expect("--manifest-path arg");
+    assert_eq!(
+        plan.args[mp_pos + 1],
+        expected_manifest.to_string_lossy().as_ref()
+    );
+
+    // Passing a directory as --manifest-path is rejected instead of resolving to its parent.
+    let dir_err = crate::capture::view::resolve_launch_plan(
+        Path::new("relative-capture.runecap"),
+        None,
+        Some(&trusted_dir),
+    )
+    .unwrap_err();
+    assert_eq!(dir_err.exit_code, 2);
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cli_runecap_rejects_crafted_payloads_and_escapes_terminal_controls() {
+    let base = sample_payload(4, 2500, 1);
+    let base_raw = serde_json::to_string(&base).unwrap();
+
+    // 1. Unknown key with a large array of numbers is skipped in streaming mode without DOM bloat.
+    let mut extra_json = String::with_capacity(base_raw.len() + 400_000);
+    extra_json.push_str(&base_raw[..base_raw.len() - 1]);
+    extra_json.push_str(",\"extraPayload\":[");
+    for i in 0..100_000 {
+        if i > 0 {
+            extra_json.push(',');
+        }
+        extra_json.push('0');
+    }
+    extra_json.push_str("]}");
+    let extra_bytes = pack_raw_for_test(extra_json.as_bytes(), 0x3, 2, 1, 1, 0);
+    let decoded_extra = decode_bytes(&extra_bytes, MAX_DECODE_BYTES)
+        .expect("unknown large array should be skipped cleanly");
+    assert_eq!(decoded_extra.header.frame_count, 2);
+
+    // 2. Deeply nested unknown value exceeds MAX_JSON_DEPTH and is rejected.
+    let mut deep_json = String::from(&base_raw[..base_raw.len() - 1]);
+    deep_json.push_str(",\"deep\":");
+    for _ in 0..70 {
+        deep_json.push('[');
+    }
+    for _ in 0..70 {
+        deep_json.push(']');
+    }
+    deep_json.push('}');
+    let deep_bytes = pack_raw_for_test(deep_json.as_bytes(), 0x3, 2, 1, 1, 0);
+    let deep_err = decode_bytes(&deep_bytes, MAX_DECODE_BYTES).unwrap_err();
+    assert!(
+        deep_err.contains("nesting depth"),
+        "expected nesting depth error, got: {deep_err}"
+    );
+
+    // 3. Delta referencing an element ID outside timelineElements is rejected (canonical order).
+    let mut bad_delta = sample_payload(4, 2500, 1);
+    bad_delta["timelineFrames"] = json!([
+        [-16.6, [[999, 2, 0, [100]]]],
+        [0.0, [[1, 2, 1, [2500]]]]
+    ]);
+    let bad_delta_err =
+        decode_bytes(&pack_for_test(&bad_delta, 0x3), MAX_DECODE_BYTES).unwrap_err();
+    assert!(
+        bad_delta_err.contains("not declared in timelineElements"),
+        "expected undeclared delta ID error, got: {bad_delta_err}"
+    );
+
+    // 4. Delta outside timelineElements is also rejected when timelineFrames appears first.
+    let mut rev_obj = base.as_object().unwrap().clone();
+    rev_obj.remove("timelineFrames");
+    let rest_raw = serde_json::to_string(&Value::Object(rev_obj)).unwrap();
+    let reversed_json = format!(
+        "{{\"timelineFrames\":[[-16.6,[[999,2,0,[100]]]],[0.0,[[1,2,1,[2500]]]]],{}",
+        &rest_raw[1..]
+    );
+    let rev_bytes = pack_raw_for_test(reversed_json.as_bytes(), 0x3, 2, 1, 1, 0);
+    let rev_err = decode_bytes(&rev_bytes, MAX_DECODE_BYTES).unwrap_err();
+    assert!(
+        rev_err.contains("not declared in timelineElements"),
+        "expected reversed-order undeclared delta ID error, got: {rev_err}"
+    );
+
+    // 5. Oversized frameIntervals (> 1024) is rejected during streaming parse.
+    let mut too_many_iv = sample_payload(4, 2500, 0);
+    let ivs: Vec<Value> = (0..1_025).map(|i| json!([i, 16.6])).collect();
+    too_many_iv["frameIntervals"] = Value::Array(ivs);
+    assert!(decode_bytes(&pack_for_test(&too_many_iv, 0x3), MAX_DECODE_BYTES).is_err());
+
+    // 6. Non-finite float (overflowing f64 and overflowing f32) is rejected.
+    let inf_f64 = base_raw.replacen("\"observedWindowSecs\":1.0", "\"observedWindowSecs\":1e400", 1);
+    assert_ne!(inf_f64, base_raw);
+    let inf_f64_bytes = pack_raw_for_test(inf_f64.as_bytes(), 0x3, 2, 1, 1, 0);
+    assert!(decode_bytes(&inf_f64_bytes, MAX_DECODE_BYTES).is_err());
+
+    let inf_f32 = base_raw.replacen("\"deviceScale\":2.0", "\"deviceScale\":1e300", 1);
+    assert_ne!(inf_f32, base_raw);
+    let inf_f32_bytes = pack_raw_for_test(inf_f32.as_bytes(), 0x3, 2, 1, 1, 0);
+    assert!(decode_bytes(&inf_f32_bytes, MAX_DECODE_BYTES).is_err());
+
+    // 7. Duplicate JSON key in root object is rejected.
+    let dup_key = format!(
+        "{},\"captureKind\":\"observed_diagnostic\"}}",
+        &base_raw[..base_raw.len() - 1]
+    );
+    let dup_bytes = pack_raw_for_test(dup_key.as_bytes(), 0x3, 2, 1, 1, 0);
+    assert!(decode_bytes(&dup_bytes, MAX_DECODE_BYTES).is_err());
+
+    // 8. `format_inspect_summary` escapes ASCII and C1 control characters from untrusted strings.
+    let mut esc_payload = sample_payload(4, 2500, 0);
+    esc_payload["captureKind"] = json!("obs\x1b[31mRED\x1b[0m");
+    esc_payload["identity"]["runeVersion"] = json!("0.1\r\nFAKE_LINE");
+    esc_payload["identity"]["targetOs"] = json!("linux\x07bell");
+    esc_payload["identity"]["targetArch"] = json!("x86_64\x7fdel");
+    esc_payload["identity"]["buildId"] = json!("id\u{9b}2J");
+    esc_payload["privacy"]["mode"] = json!("custom\x1b]0;pwn\x07");
+    esc_payload["perfObservations"] = json!([
+        { "f": 8, "k": "slow\x1b[2J", "ms": 33.0, "d": "code\u{9b}0m" }
+    ]);
+    esc_payload["unsupportedFeatures"] = json!([
+        { "feature": "blur\x1b[33m\u{9b}1m", "count": 1, "sampleId": 1 }
+    ]);
+    // Privacy mode is no longer strict_allowlist, so clear header strict bit (flags = 0x2 truncated only).
+    let esc_decoded =
+        decode_bytes(&pack_for_test(&esc_payload, 0x2), MAX_DECODE_BYTES).expect("decode esc");
+    let summary = format_inspect_summary(&esc_decoded);
+    for forbidden in ['\x1b', '\x07', '\x7f', '\u{9b}', '\r'] {
+        assert!(
+            !summary.contains(forbidden),
+            "summary leaked raw control char {forbidden:?}:\n{summary}"
+        );
+    }
+    assert!(summary.contains("\\u{1b}"));
+    assert!(summary.contains("\\u{9b}"));
+    assert!(summary.contains("0.1\\r\\nFAKE_LINE"));
 }

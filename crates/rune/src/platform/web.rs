@@ -166,7 +166,7 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
     page::occupy(quitting(&shared), None);
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
     proxy.send_event(Wake::Islands).ok();
-    event_loop.spawn_app(Browser { app: None, shared, app_woken, proxy, resize_redraw, window: None, embedded: true, document: false, transparent: false, owns_canvas: false,
+    event_loop.spawn_app(Browser { app: None, shared, app_woken, proxy, resize_redraw, window: None, embedded: true, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: false,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running: Rc::default(),
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
@@ -220,7 +220,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     islands.install_page_host(&proxy);
     page::occupy(quitting(&shared), app.same_tab_router.take());
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
-    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, owns_canvas: true,
+    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: true,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running: Rc::default(),
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
@@ -250,6 +250,10 @@ struct Browser {
     document: bool,
     /// `WindowOptions::transparent`: transparent canvas composited over the page.
     transparent: bool,
+    /// `App::click_through_empty`: pass pointer events over empty canvas regions through to host DOM.
+    click_through_empty: bool,
+    /// `App::preserve_host_focus`: keep host DOM keyboard focus until explicit focus entry into Rune.
+    preserve_host_focus: bool,
     /// Rune made the canvas (no `App::canvas_id`), so it removes it when the app ends.
     owns_canvas: bool,
     borrowed: page::Borrowed,
@@ -333,6 +337,7 @@ struct Running {
     cursor: crate::cursor::os::OsCursor,
     #[cfg(debug_assertions)]
     _dev_state: Option<dev_state::Guard>,
+    _font_watch: page_fonts::FontWatch,
     _menus: crate::native_menu::MenuGuard,
     shortcuts: crate::shortcuts::Guard,
     input: input::Bridge,
@@ -614,10 +619,12 @@ impl Browser {
         let cursor = crate::cursor::os::OsCursor::new();
         input::configure_runtime_policies(app.rt_mut());
         let input = input::Bridge::new(&window.canvas().unwrap(), Rc::downgrade(&self.running), window.clone(),
-            input::Mode { embedded: self.embedded, fit_height, document, test_id_attr: app.rt().test_id_attribute(), automation: app.rt().host.web_automation });
+            input::Mode { embedded: self.embedded, fit_height, document, test_id_attr: app.rt().test_id_attribute(), automation: app.rt().host.web_automation, click_through_empty: self.click_through_empty, preserve_host_focus: self.preserve_host_focus });
         if keep_awake { input::sync_keep_awake(&input.handle, true); }
         #[cfg(debug_assertions)]
         let _dev_state = dev_state_key.map(|key| dev_state::install(key, Rc::downgrade(&self.running)));
+        let font_proxy = self.proxy.clone();
+        let _font_watch = page_fonts::FontWatch::start(move || { font_proxy.send_event(Wake::App).ok(); });
         let in_canvas = windows::WebWindows::new(
             "main",
             (physical.0 as f32 / scale, physical.1 as f32 / scale),
@@ -633,7 +640,7 @@ impl Browser {
         *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), clipboard, frame_capture, in_canvas,
             clock: crate::frame::clock::FrameClock::new(now), suspended: false, full_redraw: true, embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability,
-            late_fonts, fonts: page_fonts, cursor, #[cfg(debug_assertions)] _dev_state, _menus: menus, shortcuts });
+            late_fonts, fonts: page_fonts, cursor, #[cfg(debug_assertions)] _dev_state, _font_watch, _menus: menus, shortcuts });
         if !queued_shared.is_empty() {
             for island in queued_shared {
                 if let Err(err) = self.islands.enqueue(island) {

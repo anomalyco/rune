@@ -27,7 +27,7 @@ pub(in crate::runtime::paint) struct ShapeEmitArgs {
     pub(super) rigid: [f32; 2],
     pub(super) snaps: bool,
     pub(super) sc: f32,
-    pub(super) non_scaling_strokes: bool,
+    pub(super) stroke_sc: f32,
     pub(super) o: f32,
     pub(super) draw: f32,
     pub(super) clip: [f32; 4],
@@ -50,26 +50,26 @@ pub(in crate::runtime::paint) struct ShapePostArgs {
     pub(super) fade_origin: [f32; 4],
     pub(super) clip: [f32; 4],
     pub(super) rounded: Option<[f32; 4]>,
+    pub(super) layer_round: Option<([f32; 4], [f32; 4])>,
     pub(super) mark: u32,
 }
 
-/// Cached emission descriptor for one mounted `El::shape_with_rev` node, keyed by `node_id`.
+/// Cached emission descriptor for one mounted versioned shape node, keyed by `NodeId`.
 #[derive(Clone, Copy)]
 pub(super) struct VersionedShapeSlot {
-    node_id: NodeId,
-    epoch: u32,
-    inh: u64,
-    scale_bits: u32,
-    srgb: bool,
-    painted: bool,
-    rel_inst: [u32; 2],
-    had_overlaps: bool,
-    isolate_sensitive: bool,
-    in_open_layer: bool,
-    in_open_cycle: bool,
-    in_retained_capture: bool,
-    emit: ShapeEmitArgs,
-    post: ShapePostArgs,
+    pub(super) epoch: u32,
+    pub(super) inh: u64,
+    pub(super) scale_bits: u32,
+    pub(super) srgb: bool,
+    pub(super) painted: bool,
+    pub(super) rel_inst: [u32; 2],
+    pub(super) had_overlaps: bool,
+    pub(super) isolate_sensitive: bool,
+    pub(super) in_open_layer: bool,
+    pub(super) in_open_cycle: bool,
+    pub(super) in_retained_capture: bool,
+    pub(super) emit: ShapeEmitArgs,
+    pub(super) post: ShapePostArgs,
 }
 
 /// In-flight capture recorded by `paint_box_shape_and_pixels` and finalized by `finish_node_paint`.
@@ -82,12 +82,17 @@ pub(in crate::runtime::paint) struct PendingShapeSlot {
     pub(super) emit: ShapeEmitArgs,
 }
 
-/// Per-runtime retained state for in-place `El::shape_with_rev` splicing and idle-paint skipping.
+/// Per-runtime retained state for in-place versioned-shape splicing and idle-paint skipping.
 #[derive(Default)]
 pub(in crate::runtime) struct PaintFastState {
-    shape_slots: Vec<VersionedShapeSlot>,
+    pub(super) shape_slots: HashMap<NodeId, VersionedShapeSlot>,
+    /// Dedicated O(1) per-window revision table for every mounted versioned shape, keyed by
+    /// `NodeId` -> `(node_epoch, painted_rev)`. Maintained independently of `shape_slots` and
+    /// `PaintKeep` recording so two windows sharing one `Rc<ShapeBuilder>` remain isolated even
+    /// after non-recording or non-spliceable passes.
+    pub(super) painted_revs: HashMap<NodeId, (u32, u64)>,
     pub(in crate::runtime::paint) pending_shape_slot: Option<PendingShapeSlot>,
-    splice_scratch: Vec<Instance>,
+    pub(super) splice_scratch: Vec<Instance>,
     pub(in crate::runtime) had_any_surface: bool,
     pub(in crate::runtime) had_unkeepable_image: bool,
     pub(in crate::runtime) had_painted_loop: bool,
@@ -102,6 +107,8 @@ pub(in crate::runtime) struct PaintFastState {
     /// Like `frame_quiet`, allowing a live wake that did not mutate any `Live` / `LiveText`
     /// binding (such as a `Pixels` content update) to take the in-place refresh fast path.
     pub(in crate::runtime) frame_pixels_candidate: bool,
+    /// Strict no-commit/no-input/no-non-shape-live guard permitting active-shape-only splicing.
+    pub(in crate::runtime) frame_active_shape_candidate: bool,
     /// Set when window-level animated image playback resumes (`true -> false`) so the host paints
     /// once without rebuilding the view, re-anchoring clocks and re-arming image frame deadlines.
     pub(in crate::runtime) image_resume_pending: bool,
@@ -116,6 +123,8 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) idle_build_skips: u64,
     #[cfg(test)]
     pub(in crate::runtime) pixels_build_skips: u64,
+    #[cfg(test)]
+    pub(in crate::runtime) active_shape_splices: u64,
 }
 
 impl PaintFastState {
@@ -147,28 +156,44 @@ impl PaintFastState {
     pub(in crate::runtime) fn rest(&mut self, tree: &types::TreeState) {
         self.idle_stamp = None;
         self.pending_shape_slot = None;
-        self.shape_slots.retain(|slot| tree.node_index.contains_key(&slot.node_id));
+        self.shape_slots.retain(|id, _| tree.node_index.contains_key(id));
+        self.painted_revs.retain(|id, _| tree.node_index.contains_key(id));
         crate::runtime::rest::shrink_clear(&mut self.splice_scratch, 32);
     }
 
     pub(in crate::runtime) fn release_hidden(&mut self) {
         self.idle_stamp = None;
         self.pending_shape_slot = None;
-        self.shape_slots = Vec::new();
+        self.shape_slots = HashMap::default();
+        self.painted_revs = HashMap::default();
         self.splice_scratch = Vec::new();
     }
 
-    fn upsert_slot(&mut self, slot: VersionedShapeSlot) {
-        if let Some(existing) = self.shape_slots.iter_mut().find(|s| s.node_id == slot.node_id) {
-            *existing = slot;
-        } else {
-            self.shape_slots.push(slot);
-        }
+    #[inline]
+    pub(super) fn painted_rev(&self, id: NodeId, epoch: u32) -> Option<u64> {
+        self.painted_revs
+            .get(&id)
+            .and_then(|&(stored_epoch, rev)| (stored_epoch == epoch).then_some(rev))
     }
 
-    fn slot_index(&self, id: NodeId) -> Option<usize> {
-        self.shape_slots.iter().position(|s| s.node_id == id)
+    #[inline]
+    pub(super) fn record_painted_rev(&mut self, id: NodeId, epoch: u32, rev: u64) {
+        self.painted_revs.insert(id, (epoch, rev));
     }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn has_shape_slot(&self, id: NodeId) -> bool {
+        self.shape_slots.contains_key(&id)
+    }
+}
+
+/// Whether `shape` contains any operation that writes to or reads from `OutlineStore`
+/// (currently `Op::FillDiagram`). Speculative splice validation rejects these before emitting so
+/// a fallback to full `build()` never mutates the live outline store or consumes texel budget.
+#[inline]
+pub(super) fn shape_uses_outlines(shape: &crate::Shape) -> bool {
+    shape.ops.iter().any(|op| matches!(op, crate::shape::Op::FillDiagram { .. }))
 }
 
 /// Emits GPU instances for a resolved `Shape` using the exact snapping, view-box, trim, and draw
@@ -186,7 +211,7 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     let (w, h) = ((a.r[2] - a.r[0]).max(0.0), (a.r[3] - a.r[1]).max(0.0));
     let (w_exact, h_exact) = ((a.r_exact[2] - a.r_exact[0]).max(0.0), (a.r_exact[3] - a.r_exact[1]).max(0.0));
     let k_px = a.sc * s;
-    let stroke_k_px = if a.non_scaling_strokes && a.sc > 1e-6 { s } else { k_px };
+    let stroke_k_px = a.stroke_sc * s;
     let still = a.cover_is_none && a.scale_motion == ScaleMotion::Still && !a.gliding && (a.sc - 1.0).abs() < 1e-5;
     let settled_snap = still || (a.cover_is_none && a.moving_to_one && !a.pos_gliding && (a.sc - 1.0).abs() <= 1e-5);
     let at = if a.snaps && still {
@@ -246,7 +271,7 @@ impl Default for ShapeEmitArgs {
             rigid: [0.0; 2],
             snaps: false,
             sc: 1.0,
-            non_scaling_strokes: false,
+            stroke_sc: 1.0,
             o: 1.0,
             draw: 1.0,
             clip: [0.0; 4],
@@ -264,7 +289,8 @@ impl Default for ShapeEmitArgs {
 
 struct PreparedSplice {
     node_idx: usize,
-    slot_idx: usize,
+    node_id: NodeId,
+    node_epoch: u32,
     rev: u64,
     active: bool,
     painted: bool,
@@ -278,8 +304,42 @@ struct PreparedSplice {
     mark: u32,
 }
 
+impl PreparedSplice {
+    #[inline]
+    fn unpainted(node_idx: usize, node_id: NodeId, node_epoch: u32, rev: u64, active: bool) -> Self {
+        Self {
+            node_idx, node_id, node_epoch, rev, active, painted: false, new_overlaps: false,
+            base_start: 0, base_end: 0, abs_start: 0, abs_end: 0, scratch_start: 0, scratch_end: 0, mark: 0,
+        }
+    }
+}
+
 fn shift_u32(v: u32, delta: isize) -> u32 {
     (v as isize + delta) as u32
+}
+
+pub(super) fn apply_shape_post(slice: &mut [Instance], post: &ShapePostArgs, srgb: bool) {
+    if (post.eff_brightness - 1.0).abs() > 1e-6 {
+        blend::apply_instances_brightness(slice, post.eff_brightness, srgb);
+    }
+    if let Some(matrix) = post.eff_color_matrix {
+        blend::apply_instances_color_matrix(slice, matrix, srgb);
+    }
+    let packed_fade = crate::render::pack_fade(post.fade, post.fade_origin, post.clip);
+    for inst in slice.iter_mut() {
+        inst.fade = if inst.clip == post.clip {
+            packed_fade
+        } else {
+            crate::render::pack_fade(post.fade, post.fade_origin, inst.clip)
+        };
+    }
+    if let Some(radii) = post.rounded {
+        for inst in slice.iter_mut() {
+            super::clip::apply_rounded_clip_to_instance(inst, radii);
+        }
+    } else if let Some(lr) = post.layer_round {
+        super::clip::strip_layer_round_radii(slice, &mut [], lr);
+    }
 }
 
 impl RuntimeCore {
@@ -295,6 +355,7 @@ impl RuntimeCore {
         fade_origin: [f32; 4],
         clip: [f32; 4],
         rounded: Option<[f32; 4]>,
+        layer_round: Option<([f32; 4], [f32; 4])>,
         mark: u32,
         isolate: bool,
         own_faded: bool,
@@ -311,16 +372,18 @@ impl RuntimeCore {
         if !is_versioned {
             return;
         }
+        let node_id = n.id;
+        let node_epoch = n.epoch;
         let Some((rec_inst0, rec_inh)) = self.paint.keep.recording_header(i) else {
+            self.paint.fast.shape_slots.remove(&node_id);
             return;
         };
         let in_open_cycle = self.paint.keep.cycles.has_open_cycle();
         let in_retained_capture = self.paint.is_capturing_retained();
         let isolate_sensitive = isolate || own_faded || n.vis.layer_opacity < 1.0 || n.looping.is_some();
-        let slot = match pending.filter(|p| p.node_idx == i && p.node_id == n.id) {
+        let slot = match pending.filter(|p| p.node_idx == i && p.node_id == node_id) {
             Some(p) if p.abs_inst[0] >= rec_inst0 && p.abs_inst[1] >= p.abs_inst[0] => VersionedShapeSlot {
-                node_id: n.id,
-                epoch: n.epoch,
+                epoch: node_epoch,
                 inh: rec_inh,
                 scale_bits: self.env.scale.to_bits(),
                 srgb: self.paint.srgb_blend,
@@ -332,11 +395,10 @@ impl RuntimeCore {
                 in_open_cycle,
                 in_retained_capture,
                 emit: p.emit,
-                post: ShapePostArgs { eff_brightness, eff_color_matrix, fade, fade_origin, clip, rounded, mark },
+                post: ShapePostArgs { eff_brightness, eff_color_matrix, fade, fade_origin, clip, rounded, layer_round, mark },
             },
             _ => VersionedShapeSlot {
-                node_id: n.id,
-                epoch: n.epoch,
+                epoch: node_epoch,
                 inh: rec_inh,
                 scale_bits: self.env.scale.to_bits(),
                 srgb: self.paint.srgb_blend,
@@ -351,29 +413,57 @@ impl RuntimeCore {
                 post: ShapePostArgs::default(),
             },
         };
-        self.paint.fast.upsert_slot(slot);
+        self.paint.fast.shape_slots.insert(node_id, slot);
     }
 
-    /// Drops cached slots for unmounted `El::shape_with_rev` nodes at end of paint.
+    /// Drops cached slots and per-window painted revisions for unmounted or non-versioned nodes at
+    /// end of paint in O(N) time.
     #[inline]
     pub(in crate::runtime::paint) fn prune_versioned_shape_slots(&mut self) {
-        if self.paint.fast.shape_slots.is_empty() {
+        if self.paint.fast.shape_slots.is_empty() && self.paint.fast.painted_revs.is_empty() {
             return;
         }
         if !self.tree.has_versioned_shapes() {
             self.paint.fast.shape_slots.clear();
+            self.paint.fast.painted_revs.clear();
             return;
         }
         let nodes = &self.tree.nodes;
-        let versioned = &self.tree.versioned_shape_nodes;
-        self.paint.fast.shape_slots.retain(|slot| {
-            versioned.iter().any(|&i| nodes.get(i).is_some_and(|n| n.id == slot.node_id))
-        });
+        let node_index = &self.tree.node_index;
+        let is_mounted_versioned = |id: &NodeId| {
+            node_index
+                .get(id)
+                .and_then(|&i| nodes.get(i))
+                .and_then(|n| n.vis.cold.get())
+                .and_then(|vc| vc.shape_builder.as_ref())
+                .is_some_and(|sb| sb.is_versioned())
+        };
+        self.paint.fast.shape_slots.retain(|id, _| is_mounted_versioned(id));
+        self.paint.fast.painted_revs.retain(|id, _| is_mounted_versioned(id));
     }
 
     #[cfg(test)]
     pub(crate) fn last_repaint_spliced(&self) -> bool {
         self.paint.fast.last_repaint_spliced
+    }
+
+    pub(super) fn splice_frame_preconditions(&self) -> bool {
+        self.tree.built
+            && self.tree.built_matches()
+            && self.paint.keep.is_recording()
+            && !self.paint.fast.last_build_tree_order
+            && self.paint.fast.can_reuse_keep_same_frame()
+            && !self.paint.fast.had_painted_loop
+            && !self.paint.animated_icons_shown()
+            && self.motion.flights().is_empty()
+            && self.motion.flying.is_empty()
+            && !self.tree.has_raise
+            && !self.paint.has_lifted_anchors()
+            && self.paint.paint_rank.is_none()
+            && !self.paint.has_busy_retained_layers()
+            && crate::app_drag::peek_global().is_none()
+            && self.paint.keep.recs_len() == self.tree.nodes.len()
+            && (!self.track_marks || self.marks.len() == self.instances.len())
     }
 
     /// Attempts to splice every dirty `El::shape_with_rev` leaf node directly into
@@ -382,23 +472,7 @@ impl RuntimeCore {
     /// `self.build()` starts cleanly.
     pub(super) fn try_splice_dirty_versioned_shapes(&mut self) -> bool {
         let retained_active = self.paint.has_active_retained_layers();
-        if !self.tree.built
-            || !self.tree.built_matches()
-            || !self.paint.keep.is_recording()
-            || self.paint.fast.last_build_tree_order
-            || !self.paint.fast.can_reuse_keep_same_frame()
-            || self.paint.fast.had_painted_loop
-            || self.paint.animated_icons_shown()
-            || !self.motion.flights().is_empty()
-            || !self.motion.flying.is_empty()
-            || self.tree.has_raise
-            || self.paint.has_lifted_anchors()
-            || self.paint.paint_rank.is_some()
-            || self.paint.has_busy_retained_layers()
-            || crate::app_drag::peek_global().is_some()
-            || self.paint.keep.recs_len() != self.tree.nodes.len()
-            || (self.track_marks && self.marks.len() != self.instances.len())
-        {
+        if !self.splice_frame_preconditions() {
             return false;
         }
         let base_len = if retained_active {
@@ -431,18 +505,17 @@ impl RuntimeCore {
                 ok = false;
                 break;
             };
-            if !sb.is_dirty() {
+            if self.shape_painted_rev(n.id, n.epoch) == Some(sb.current_rev()) {
                 continue;
             }
             let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.leaf_splice_info(i) else {
                 ok = false;
                 break;
             };
-            let Some(slot_idx) = self.paint.fast.slot_index(n.id) else {
+            let Some(&slot) = self.paint.fast.shape_slots.get(&n.id) else {
                 ok = false;
                 break;
             };
-            let slot = self.paint.fast.shape_slots[slot_idx];
             if rec_id != n.id
                 || rec_end as usize != i + 1
                 || slot.epoch != n.epoch
@@ -465,21 +538,7 @@ impl RuntimeCore {
                     ok = false;
                     break;
                 }
-                patches.push(PreparedSplice {
-                    node_idx: i,
-                    slot_idx,
-                    rev: sb.current_rev(),
-                    active: sb.is_active(),
-                    painted: false,
-                    new_overlaps: false,
-                    base_start: 0,
-                    base_end: 0,
-                    abs_start: 0,
-                    abs_end: 0,
-                    scratch_start: 0,
-                    scratch_end: 0,
-                    mark: 0,
-                });
+                patches.push(PreparedSplice::unpainted(i, n.id, n.epoch, sb.current_rev(), sb.is_active()));
                 continue;
             }
             if !rec_keep {
@@ -525,9 +584,13 @@ impl RuntimeCore {
                 ok = false;
                 break;
             }
+            if new_shape.as_deref().is_some_and(shape_uses_outlines) {
+                ok = false;
+                break;
+            }
             let scratch_start = scratch.len();
             if let Some(shape) = new_shape.as_deref() {
-                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, Some(&mut self.text.atlas.outlines));
+                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None);
             }
             let scratch_end = scratch.len();
             if scratch[scratch_start..scratch_end]
@@ -549,40 +612,22 @@ impl RuntimeCore {
                     self.instances.as_slice()
                 };
                 let wrapped_in_layer = base_start > 0
-                    && base_insts[base_start - 1].params[1] == KIND_LAYER
+                    && base_insts.get(base_start - 1).is_some_and(|q| q.params[1] == KIND_LAYER)
                     && base_insts.get(base_end).is_some_and(|q| q.params[1] == KIND_LAYER_END);
                 if wrapped_in_layer && (old_len <= 1 || new_len <= 1) {
                     ok = false;
                     break;
                 }
-                if old_len == 0 && (retained_active || !self.surfaces.is_empty() || !self.paint.element_shaders.is_empty() || !self.paint.layer_masks.is_empty() || !self.paint.layer_motion_blurs.is_empty()) {
+                if old_len == 0 && (retained_active || !self.surfaces.is_empty() || !self.paint.element_shaders.is_empty() || !self.paint.layer_masks.is_empty() || !self.paint.layer_motion_blurs.is_empty() || !self.paint.layer_scroll_fade_blurs.is_empty()) {
                     ok = false;
                     break;
                 }
             }
-            let slice = &mut scratch[scratch_start..scratch_end];
-            if (slot.post.eff_brightness - 1.0).abs() > 1e-6 {
-                blend::apply_instances_brightness(slice, slot.post.eff_brightness, srgb);
-            }
-            if let Some(matrix) = slot.post.eff_color_matrix {
-                blend::apply_instances_color_matrix(slice, matrix, srgb);
-            }
-            let packed_fade = crate::render::pack_fade(slot.post.fade, slot.post.fade_origin, slot.post.clip);
-            for inst in slice.iter_mut() {
-                inst.fade = if inst.clip == slot.post.clip {
-                    packed_fade
-                } else {
-                    crate::render::pack_fade(slot.post.fade, slot.post.fade_origin, inst.clip)
-                };
-            }
-            if let Some(radii) = slot.post.rounded {
-                for inst in slice.iter_mut() {
-                    inst.round_clip_corners(radii);
-                }
-            }
+            apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
             patches.push(PreparedSplice {
                 node_idx: i,
-                slot_idx,
+                node_id: n.id,
+                node_epoch: n.epoch,
                 rev: spliced_rev,
                 active: sb.is_active(),
                 painted: true,
@@ -605,7 +650,7 @@ impl RuntimeCore {
 
         self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
         // Apply highest preorder index first so earlier `abs_start..abs_end` indices remain valid.
-        patches.sort_unstable_by(|a, b| b.node_idx.cmp(&a.node_idx));
+        patches.sort_unstable_by_key(|p| std::cmp::Reverse(p.node_idx));
         let mut any_active = false;
         for p in &patches {
             any_active |= p.active;
@@ -641,8 +686,18 @@ impl RuntimeCore {
                             draw.layer_instance = shift_u32(draw.layer_instance, delta);
                         }
                     }
-                    let rel_end = &mut self.paint.fast.shape_slots[p.slot_idx].rel_inst[1];
-                    *rel_end = shift_u32(*rel_end, delta);
+                    for draw in &mut self.paint.layer_scroll_fade_blurs {
+                        if draw.layer_instance as usize >= p.abs_end {
+                            draw.layer_instance = shift_u32(draw.layer_instance, delta);
+                        }
+                        for ex in &mut draw.exempt_ranges {
+                            if ex.start as usize >= p.abs_end { ex.start = shift_u32(ex.start, delta); }
+                            if ex.end as usize >= p.abs_end { ex.end = shift_u32(ex.end, delta); }
+                        }
+                    }
+                    if let Some(slot) = self.paint.fast.shape_slots.get_mut(&p.node_id) {
+                        slot.rel_inst[1] = shift_u32(slot.rel_inst[1], delta);
+                    }
                 }
                 if retained_active && let Some(bridge) = self.paint.present.as_deref_mut() {
                     bridge.splice_base_instances(
@@ -652,12 +707,16 @@ impl RuntimeCore {
                         self.track_marks.then_some(p.mark),
                     );
                 }
-                self.paint.fast.shape_slots[p.slot_idx].had_overlaps = p.new_overlaps;
+                if let Some(slot) = self.paint.fast.shape_slots.get_mut(&p.node_id) {
+                    slot.had_overlaps = p.new_overlaps;
+                }
+                self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
                 if self.track_marks && p.mark != 0 && new_len > 0 {
                     self.paint.has_compositor_markers = true;
                 }
                 self.apply_keep_leaf_splice(p.node_idx, delta, new_slice, p.rev);
             } else {
+                self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
                 self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev);
             }
             if let Some(sb) = self

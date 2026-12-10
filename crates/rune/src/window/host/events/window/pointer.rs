@@ -18,6 +18,13 @@ impl Host {
 
     pub(super) fn on_wheel(&mut self, delta: winit::event::MouseScrollDelta, phase: winit::event::TouchPhase) {
         let Some(l) = self.win.as_mut() else { return };
+        #[cfg(target_os = "macos")]
+        if matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_))
+            && let Some(pacing) = &mut l.native.pacing
+        {
+            let active = matches!(phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved);
+            pacing.note_precise_scroll(crate::time::now(), active);
+        }
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
         let (phase, cancelled) = gesture_step(phase);
@@ -105,7 +112,7 @@ impl Host {
     /// scroll/inertia or pinch steps. Returns `true` while another frame-paced poll is needed.
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn flush_direct_manipulation(&mut self) -> bool {
-        if self.window_script.is_some() || self.poll_gpu_loss() {
+        if self.has_window_script() || self.poll_gpu_loss() {
             return false;
         }
         let (steps, scale, keep_polling) = {
@@ -121,7 +128,11 @@ impl Host {
             self.sighted();
             if let Some(l) = self.win.as_mut() {
                 l.timer_frame.no_longer_quiet();
-                l.loop_frame.touched();
+                if steps.iter().all(|s| matches!(s, crate::platform::win32::direct_manipulation::GestureStep::Wheel { .. })) {
+                    l.loop_frame.touched_wheel();
+                } else {
+                    l.loop_frame.touched();
+                }
             }
             if self.dispatch_dm_steps(steps, scale) {
                 self.reset_frame_hold();
@@ -133,7 +144,7 @@ impl Host {
     /// Requests a redraw on `about_to_wait` when `DM_POINTERHITTEST` claimed a touchpad contact.
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn wake_direct_manipulation_if_pending(&mut self) {
-        if self.window_script.is_some() || self.poll_gpu_loss() {
+        if self.has_window_script() || self.poll_gpu_loss() {
             return;
         }
         if let Some(l) = self.win.as_ref()

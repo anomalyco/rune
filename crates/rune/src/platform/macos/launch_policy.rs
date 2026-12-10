@@ -90,6 +90,9 @@ pub(crate) struct LaunchActivation {
     /// `RunOptions { accessory: true }`; `App::open_inactive()` and `RUNE_OPEN_INACTIVE`
     /// preserve the regular Dock icon and default menu bar.
     pub(crate) accessory_policy: bool,
+    /// Whether to configure `ActivationPolicy::Prohibited` (`--inspect-background`) so neither
+    /// launch nor in-app window focus calls can activate the app or steal foreground focus.
+    pub(crate) prohibited_policy: bool,
 }
 
 impl LaunchActivation {
@@ -103,6 +106,21 @@ impl LaunchActivation {
         Self {
             inactive: accessory || open_inactive || open_inactive_env,
             accessory_policy: accessory,
+            prohibited_policy: false,
+        }
+    }
+
+    /// Applies opt-in `--inspect-background` activation lock (`ActivationPolicy::Prohibited`).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const fn with_inspect_background(self, background: bool) -> Self {
+        if background {
+            Self {
+                inactive: true,
+                accessory_policy: false,
+                prohibited_policy: true,
+            }
+        } else {
+            self
         }
     }
 

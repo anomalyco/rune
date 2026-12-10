@@ -71,7 +71,7 @@ index 7b406f0..a0eb287 100644
  
  /// The state of the particular modifiers key.
 diff --git a/src/platform/macos.rs b/src/platform/macos.rs
-index 30623b0..75c9f80 100644
+index 30623b0..89e32d7 100644
 --- a/src/platform/macos.rs
 +++ b/src/platform/macos.rs
 @@ -170,6 +170,11 @@ pub trait WindowExtMacOS {
@@ -130,7 +130,7 @@ index 30623b0..75c9f80 100644
      #[inline]
      fn with_activation_policy(&mut self, activation_policy: ActivationPolicy) -> &mut Self {
          self.platform_specific.activation_policy = Some(activation_policy);
-@@ -529,3 +554,41 @@ pub enum OptionAsAlt {
+@@ -529,3 +554,60 @@ pub enum OptionAsAlt {
      #[default]
      None,
  }
@@ -166,11 +166,30 @@ index 30623b0..75c9f80 100644
 +    crate::platform_impl::ime_text::REPLACEMENT.with_borrow_mut(|r| r.take())
 +}
 +
++/// Rune: non-`noop:` AppKit `doCommandBySelector:` selector names (in invocation order) recorded
++/// during the current `keyDown:`'s `interpretKeyEvents:` pass for `window_id`, once.
++pub fn take_key_commands(window_id: crate::window::WindowId) -> Vec<String> {
++    crate::platform_impl::ime_text::KEY_COMMANDS.with_borrow_mut(|slot| {
++        if slot.as_ref().is_some_and(|(id, _)| *id == window_id.0) {
++            slot.take().map_or_else(Vec::new, |(_, cmds)| cmds)
++        } else {
++            Vec::new()
++        }
++    })
++}
++
 +/// Rune: whether AppKit's current `NSEvent` is the mouse-down event it just asked
 +/// `WinitView::acceptsFirstMouse:` about (i.e. a click that brought an inactive window forward).
 +/// Returns `false` off the main thread or for any other event.
 +pub fn current_event_is_first_mouse() -> bool {
 +    crate::platform_impl::current_event_is_first_mouse()
++}
++
++/// Rune: logical top-down view point `(x, y)` from a pending macOS `WinitView::quickLookWithEvent:`
++/// (three-finger tap, force click, or `Ctrl+Cmd+D`) for `window_id`, consumed once. Returns `None`
++/// off the main thread or when no Look Up event is pending for `window_id`.
++pub fn take_quick_look(window_id: crate::window::WindowId) -> Option<(f64, f64)> {
++    crate::platform_impl::take_quick_look(window_id.0)
 +}
 diff --git a/src/platform/wayland.rs b/src/platform/wayland.rs
 index 9c1a8e4..c7627f0 100644
@@ -5209,10 +5228,10 @@ index 0000000..64a7e76
 +}
 diff --git a/src/platform_impl/macos/ime_text.rs b/src/platform_impl/macos/ime_text.rs
 new file mode 100644
-index 0000000..8725e96
+index 0000000..28cfaf2
 --- /dev/null
 +++ b/src/platform_impl/macos/ime_text.rs
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,34 @@
 +//! Rune: what `Ime::Preedit` can't carry, beside it. The app's text around its selection, for
 +//! `selectedRange` and `attributedSubstringForProposedRange:` (reconversion), a composition's
 +//! clauses from `setMarkedText:`'s attributes, and the range a reconversion replaces.
@@ -5227,6 +5246,10 @@ index 0000000..8725e96
 +    pub(crate) static CLAUSES: RefCell<Option<(String, Vec<(Range<usize>, bool)>)>> = const { RefCell::new(None) };
 +    /// The range of `TEXT` a reconversion's marked text replaces, UTF-8 bytes.
 +    pub(crate) static REPLACEMENT: RefCell<Option<Range<usize>>> = const { RefCell::new(None) };
++    /// Non-`noop:` AppKit `doCommandBySelector:` selector names recorded during the current
++    /// `keyDown:`'s `interpretKeyEvents:` pass, scoped to the emitting window.
++    pub(crate) static KEY_COMMANDS: RefCell<Option<(super::WindowId, Vec<String>)>> =
++        const { RefCell::new(None) };
 +}
 +
 +/// `utf16` UTF-16 units into `text` as a UTF-8 byte offset, clamped to its end.
@@ -5244,7 +5267,7 @@ index 0000000..8725e96
 +    text[..byte.min(text.len())].encode_utf16().count()
 +}
 diff --git a/src/platform_impl/macos/mod.rs b/src/platform_impl/macos/mod.rs
-index 1b427a8..1f987ad 100644
+index 1b427a8..3b92334 100644
 --- a/src/platform_impl/macos/mod.rs
 +++ b/src/platform_impl/macos/mod.rs
 @@ -8,9 +8,12 @@ mod event;
@@ -5265,7 +5288,7 @@ index 1b427a8..1f987ad 100644
      PlatformSpecificEventLoopAttributes,
  };
  pub(crate) use self::monitor::{MonitorHandle, VideoModeHandle};
-+pub(crate) use self::view::current_event_is_first_mouse;
++pub(crate) use self::view::{current_event_is_first_mouse, take_quick_look};
  pub(crate) use self::window::WindowId;
  pub(crate) use self::window_delegate::PlatformSpecificWindowAttributes;
  use crate::event::DeviceId as RootDeviceId;
@@ -5395,7 +5418,7 @@ index 0000000..dcb6330
 +    }
 +}
 diff --git a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
-index c7ca5bc..3a4b822 100644
+index c7ca5bc..95471a7 100644
 --- a/src/platform_impl/macos/view.rs
 +++ b/src/platform_impl/macos/view.rs
 @@ -7,8 +7,9 @@ use objc2::rc::{Retained, WeakId};
@@ -5443,7 +5466,7 @@ index c7ca5bc..3a4b822 100644
  bitflags::bitflags! {
      #[derive(Debug, Clone, Copy, PartialEq)]
      struct ModLocationMask: u8 {
-@@ -119,17 +105,14 @@ pub struct ViewState {
+@@ -119,19 +105,19 @@ pub struct ViewState {
      modifiers: Cell<Modifiers>,
      phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
      tracking_rect: Cell<Option<NSTrackingRectTag>>,
@@ -5462,8 +5485,13 @@ index c7ca5bc..3a4b822 100644
 +    input_context: Cell<LazyInputContext>,
  
      marked_text: RefCell<Retained<NSMutableAttributedString>>,
++    /// Rune: non-`noop:` selector names AppKit sent to `doCommandBySelector:` during the
++    /// active `keyDown:`'s `interpretKeyEvents:` pass.
++    key_commands: RefCell<Vec<String>>,
      accepts_first_mouse: bool,
-@@ -217,6 +200,25 @@ declare_class!(
+ 
+     // Weak reference because the window keeps a strong reference to the view
+@@ -217,6 +203,25 @@ declare_class!(
              true
          }
  
@@ -5489,7 +5517,7 @@ index c7ca5bc..3a4b822 100644
          // This is necessary to prevent a beefy terminal error on MacBook Pros:
          // IMKInputSession [0x7fc573576ff0 presentFunctionRowItemTextInputViewWithEndpoint:completionHandler:] : [self textInputContext]=0x7fc573558e10 *NO* NSRemoteViewController to client, NSError=Error Domain=NSCocoaErrorDomain Code=4099 "The connection from pid 0 was invalidated from this process." UserInfo={NSDebugDescription=The connection from pid 0 was invalidated from this process.}, com.apple.inputmethod.EmojiFunctionRowItem
          // TODO: Add an API extension for using `NSTouchBar`
-@@ -231,11 +233,32 @@ declare_class!(
+@@ -231,11 +236,32 @@ declare_class!(
              trace_scope!("resetCursorRects");
              let bounds = self.bounds();
              let cursor_state = self.ivars().cursor_state.borrow();
@@ -5526,7 +5554,7 @@ index c7ca5bc..3a4b822 100644
              }
          }
      }
-@@ -262,6 +285,16 @@ declare_class!(
+@@ -262,6 +288,16 @@ declare_class!(
          #[method(selectedRange)]
          fn selected_range(&self) -> NSRange {
              trace_scope!("selectedRange");
@@ -5543,7 +5571,7 @@ index c7ca5bc..3a4b822 100644
              // Documented to return `{NSNotFound, 0}` if there is no selection.
              NSRange::new(NSNotFound as NSUInteger, 0)
          }
-@@ -271,16 +304,27 @@ declare_class!(
+@@ -271,16 +307,27 @@ declare_class!(
              &self,
              string: &NSObject,
              selected_range: NSRange,
@@ -5573,7 +5601,7 @@ index c7ca5bc..3a4b822 100644
                  (
                      NSMutableAttributedString::from_attributed_nsstring(string),
                      string.string(),
-@@ -298,19 +342,13 @@ declare_class!(
+@@ -298,19 +345,13 @@ declare_class!(
              // Update marked text.
              *self.ivars().marked_text.borrow_mut() = marked_text;
  
@@ -5595,7 +5623,7 @@ index c7ca5bc..3a4b822 100644
              let cursor_range = if string.is_empty() {
                  // An empty string basically means that there's no preedit, so indicate that by
                  // sending a `None` cursor range.
-@@ -339,14 +377,12 @@ declare_class!(
+@@ -339,14 +380,12 @@ declare_class!(
              trace_scope!("unmarkText");
              *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
  
@@ -5614,7 +5642,7 @@ index c7ca5bc..3a4b822 100644
                  tracing::warn!("Expected to have IME enabled when receiving unmarkText");
              }
          }
-@@ -354,17 +390,30 @@ declare_class!(
+@@ -354,17 +393,30 @@ declare_class!(
          #[method_id(validAttributesForMarkedText)]
          fn valid_attributes_for_marked_text(&self) -> Retained<NSArray<NSAttributedStringKey>> {
              trace_scope!("validAttributesForMarkedText");
@@ -5649,7 +5677,7 @@ index c7ca5bc..3a4b822 100644
          }
  
          #[method(characterIndexForPoint:)]
-@@ -390,8 +439,7 @@ declare_class!(
+@@ -390,8 +442,7 @@ declare_class!(
          }
  
          #[method(insertText:replacementRange:)]
@@ -5659,7 +5687,7 @@ index c7ca5bc..3a4b822 100644
              trace_scope!("insertText:replacementRange:");
  
              // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
-@@ -405,35 +453,45 @@ declare_class!(
+@@ -405,34 +456,46 @@ declare_class!(
                  unsafe { &*string }.to_string()
              };
  
@@ -5721,13 +5749,13 @@ index c7ca5bc..3a4b822 100644
 -            {
 -                // Leave preedit so that we also report the key-up for this key.
 -                self.ivars().ime_state.set(ImeState::Ground);
--            }
 +            let has_marked_text = unsafe { self.hasMarkedText() };
-+            self.with_ime(|ime| ime.do_command_by_selector(has_marked_text, command == sel!(noop:)));
++            if self.with_ime(|ime| ime.do_command_by_selector(has_marked_text, command == sel!(noop:))) {
++                self.ivars().key_commands.borrow_mut().push(command.name().to_owned());
+             }
          }
      }
- 
-@@ -441,20 +499,23 @@ declare_class!(
+@@ -441,20 +504,25 @@ declare_class!(
          #[method(keyDown:)]
          fn key_down(&self, event: &NSEvent) {
              trace_scope!("keyDown:");
@@ -5756,10 +5784,12 @@ index c7ca5bc..3a4b822 100644
 -            let old_ime_state = self.ivars().ime_state.get();
 -            self.ivars().forward_key_to_app.set(false);
 +            let old_ime_state = self.with_ime(MacosIme::begin_key_down);
++            self.ivars().key_commands.borrow_mut().clear();
++            super::ime_text::KEY_COMMANDS.with_borrow_mut(|slot| *slot = None);
              let event = replace_event(event, self.option_as_alt());
  
              // The `interpretKeyEvents` function might call
-@@ -468,7 +529,7 @@ declare_class!(
+@@ -468,7 +536,7 @@ declare_class!(
                  unsafe { self.interpretKeyEvents(&events_for_nsview) };
  
                  // If the text was committed we must treat the next keyboard event as IME related.
@@ -5768,7 +5798,7 @@ index c7ca5bc..3a4b822 100644
                      // Remove any marked text, so normal input can continue.
                      *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
                  }
-@@ -476,18 +537,7 @@ declare_class!(
+@@ -476,18 +544,13 @@ declare_class!(
  
              self.update_modifiers(&event, false);
  
@@ -5777,18 +5807,23 @@ index c7ca5bc..3a4b822 100644
 -                    // Allow normal input after the commit.
 -                    self.ivars().ime_state.set(ImeState::Ground);
 -                    true
--                }
++            let key_commands = std::mem::take(&mut *self.ivars().key_commands.borrow_mut());
++            if self.with_ime(|ime| ime.finish_key_down(old_ime_state)) {
++                if !key_commands.is_empty() {
++                    let id = self.window().id();
++                    super::ime_text::KEY_COMMANDS
++                        .with_borrow_mut(|slot| *slot = Some((id, key_commands)));
+                 }
 -                ImeState::Preedit => true,
 -                // `key_down` could result in preedit clear, so compare old and current state.
 -                _ => old_ime_state != self.ivars().ime_state.get(),
 -            };
 -
 -            if !had_ime_input || self.ivars().forward_key_to_app.get() {
-+            if self.with_ime(|ime| ime.finish_key_down(old_ime_state)) {
                  let key_event = create_key_event(&event, true, unsafe { event.isARepeat() });
                  self.queue_event(WindowEvent::KeyboardInput {
                      device_id: DEVICE_ID,
-@@ -505,10 +555,7 @@ declare_class!(
+@@ -505,10 +568,7 @@ declare_class!(
              self.update_modifiers(&event, false);
  
              // We want to send keyboard input when we are currently in the ground state.
@@ -5800,7 +5835,15 @@ index c7ca5bc..3a4b822 100644
                  self.queue_event(WindowEvent::KeyboardInput {
                      device_id: DEVICE_ID,
                      event: create_key_event(&event, false, false),
-@@ -581,6 +628,7 @@ declare_class!(
+@@ -521,6 +581,7 @@ declare_class!(
+         fn flags_changed(&self, event: &NSEvent) {
+             trace_scope!("flagsChanged:");
+ 
++            super::ime_text::KEY_COMMANDS.with_borrow_mut(|slot| *slot = None);
+             self.update_modifiers(event, true);
+         }
+ 
+@@ -581,6 +642,7 @@ declare_class!(
          #[method(mouseDown:)]
          fn mouse_down(&self, event: &NSEvent) {
              trace_scope!("mouseDown:");
@@ -5808,7 +5851,7 @@ index c7ca5bc..3a4b822 100644
              self.mouse_motion(event);
              self.mouse_click(event, ElementState::Pressed);
          }
-@@ -595,6 +643,7 @@ declare_class!(
+@@ -595,6 +657,7 @@ declare_class!(
          #[method(rightMouseDown:)]
          fn right_mouse_down(&self, event: &NSEvent) {
              trace_scope!("rightMouseDown:");
@@ -5816,7 +5859,7 @@ index c7ca5bc..3a4b822 100644
              self.mouse_motion(event);
              self.mouse_click(event, ElementState::Pressed);
          }
-@@ -609,6 +658,7 @@ declare_class!(
+@@ -609,6 +672,7 @@ declare_class!(
          #[method(otherMouseDown:)]
          fn other_mouse_down(&self, event: &NSEvent) {
              trace_scope!("otherMouseDown:");
@@ -5824,7 +5867,7 @@ index c7ca5bc..3a4b822 100644
              self.mouse_motion(event);
              self.mouse_click(event, ElementState::Pressed);
          }
-@@ -677,18 +727,13 @@ declare_class!(
+@@ -677,18 +741,13 @@ declare_class!(
  
              // The "momentum phase," if any, has higher priority than touch phase (the two should
              // be mutually exclusive anyhow, which is why the API is rather incoherent). If no momentum
@@ -5850,7 +5893,7 @@ index c7ca5bc..3a4b822 100644
  
              self.update_modifiers(event, false);
  
-@@ -755,6 +800,45 @@ declare_class!(
+@@ -755,6 +814,45 @@ declare_class!(
              });
          }
  
@@ -5896,7 +5939,7 @@ index c7ca5bc..3a4b822 100644
          #[method(pressureChangeWithEvent:)]
          fn pressure_change_with_event(&self, event: &NSEvent) {
              trace_scope!("pressureChangeWithEvent:");
-@@ -776,13 +860,48 @@ declare_class!(
+@@ -776,13 +874,103 @@ declare_class!(
          }
  
          #[method(acceptsFirstMouse:)]
@@ -5907,6 +5950,45 @@ index c7ca5bc..3a4b822 100644
 +            let accepts = self.ivars().accepts_first_mouse;
 +            FIRST_MOUSE.set(if accepts { event.and_then(first_mouse_key) } else { None });
 +            accepts
++        }
++
++        #[method(quickLookWithEvent:)]
++        fn quick_look_with_event(&self, event: &NSEvent) {
++            trace_scope!("quickLookWithEvent:");
++
++            // Rune: three-finger tap, force click, and AppKit-routed `Ctrl+Cmd+D` invoke
++            // `quickLookWithEvent:` on `WinitView`. Record the top-down logical view point and
++            // emit `CursorMoved` so the host presents `showDefinitionForAttributedString:atPoint:`
++            // synchronously while this `NSEvent` is current.
++            // SAFETY: `event` is a live `NSEvent` on the main thread; for key-triggered Look Up,
++            // `locationInWindow` can be `(0, 0)`, so query the hosting `NSWindow`'s live pointer.
++            let window_point: NSPoint = if unsafe { event.r#type() } == NSEventType::KeyDown {
++                NSView::window(self)
++                    .map(|w| unsafe { objc2::msg_send![&*w, mouseLocationOutsideOfEventStream] })
++                    .unwrap_or_else(|| unsafe { event.locationInWindow() })
++            } else {
++                unsafe { event.locationInWindow() }
++            };
++            let view_point = self.convertPoint_fromView(window_point, None);
++            let bounds = self.bounds();
++            if !view_point.x.is_finite()
++                || !view_point.y.is_finite()
++                || view_point.x < bounds.origin.x
++                || view_point.y < bounds.origin.y
++                || view_point.x > bounds.origin.x + bounds.size.width
++                || view_point.y > bounds.origin.y + bounds.size.height
++            {
++                return;
++            }
++
++            let id = self.window().id();
++            QUICK_LOOK.set(Some((id, view_point.x as f64, view_point.y as f64)));
++            let logical = LogicalPosition::new(view_point.x as f64, view_point.y as f64);
++            self.update_modifiers(event, false);
++            self.queue_event(WindowEvent::CursorMoved {
++                device_id: DEVICE_ID,
++                position: logical.to_physical(self.scale_factor()),
++            });
          }
      }
  );
@@ -5916,6 +5998,9 @@ index c7ca5bc..3a4b822 100644
 +    /// accepted, so `winit::platform::macos::current_event_is_first_mouse` can distinguish a click
 +    /// that brought an inactive window forward from an ordinary click after Cmd+Tab.
 +    static FIRST_MOUSE: Cell<Option<(NSEventType, isize, u64)>> = const { Cell::new(None) };
++    /// Rune: pending macOS `quickLookWithEvent:` request `(window_id, x_pt, y_pt)` in `WinitView`
++    /// top-down logical points, consumed once by `winit::platform::macos::take_quick_look`.
++    static QUICK_LOOK: Cell<Option<(super::WindowId, f64, f64)>> = const { Cell::new(None) };
 +}
 +
 +fn first_mouse_key(event: &NSEvent) -> Option<(NSEventType, isize, u64)> {
@@ -5944,10 +6029,23 @@ index c7ca5bc..3a4b822 100644
 +    FIRST_MOUSE.get() == Some(key)
 +}
 +
++pub(crate) fn take_quick_look(window_id: super::WindowId) -> Option<(f64, f64)> {
++    if MainThreadMarker::new().is_none() {
++        return None;
++    }
++    match QUICK_LOOK.get() {
++        Some((id, x, y)) if id == window_id => {
++            QUICK_LOOK.set(None);
++            Some((x, y))
++        },
++        _ => None,
++    }
++}
++
  impl WinitView {
      pub(super) fn new(
          app_delegate: &ApplicationDelegate,
-@@ -799,10 +918,10 @@ impl WinitView {
+@@ -799,11 +987,12 @@ impl WinitView {
              modifiers: Default::default(),
              phys_modifiers: Default::default(),
              tracking_rect: Default::default(),
@@ -5958,9 +6056,11 @@ index c7ca5bc..3a4b822 100644
 -            forward_key_to_app: Default::default(),
 +            input_context: Default::default(),
              marked_text: Default::default(),
++            key_commands: Default::default(),
              accepts_first_mouse,
              _ns_window: WeakId::new(&window.retain()),
-@@ -821,7 +940,10 @@ impl WinitView {
+             option_as_alt: Cell::new(option_as_alt),
+@@ -821,7 +1010,10 @@ impl WinitView {
              )
          }
  
@@ -5972,7 +6072,7 @@ index c7ca5bc..3a4b822 100644
  
          this
      }
-@@ -843,14 +965,53 @@ impl WinitView {
+@@ -843,14 +1035,53 @@ impl WinitView {
          self.window().backingScaleFactor() as f64
      }
  
@@ -6029,7 +6129,7 @@ index c7ca5bc..3a4b822 100644
              .map(|input_source| input_source.to_string())
              .unwrap_or_default()
      }
-@@ -882,24 +1043,49 @@ impl WinitView {
+@@ -882,24 +1113,49 @@ impl WinitView {
              return;
          }
          self.ivars().ime_allowed.set(ime_allowed);
@@ -6084,7 +6184,7 @@ index c7ca5bc..3a4b822 100644
      }
  
      /// Reset modifiers and emit a synthetic ModifiersChanged event if deemed necessary.
-@@ -1046,6 +1232,49 @@ impl WinitView {
+@@ -1046,6 +1302,49 @@ impl WinitView {
          self.queue_event(WindowEvent::ModifiersChanged(self.ivars().modifiers.get()));
      }
  
@@ -6134,7 +6234,7 @@ index c7ca5bc..3a4b822 100644
      fn mouse_click(&self, event: &NSEvent, button_state: ElementState) {
          let button = mouse_button(event);
  
-@@ -1140,3 +1369,216 @@ fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEven
+@@ -1140,3 +1439,216 @@ fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEven
          event.copy()
      }
  }
@@ -6568,10 +6668,10 @@ index e293505..b0e6de0 100644
  const DEFAULT_STANDARD_FRAME: NSRect =
 diff --git a/src/platform_impl/macos_ime.rs b/src/platform_impl/macos_ime.rs
 new file mode 100644
-index 0000000..8c6bd89
+index 0000000..ea5d724
 --- /dev/null
 +++ b/src/platform_impl/macos_ime.rs
-@@ -0,0 +1,1021 @@
+@@ -0,0 +1,1068 @@
 +//! Rune: pure-Rust state machine for macOS `NSTextInputClient` / `keyDown:` IME transitions,
 +//! used by `platform_impl::macos::view::WinitView` and unit-tested on all platforms.
 +
@@ -6851,11 +6951,14 @@ index 0000000..8c6bd89
 +    }
 +
 +    /// Called from `doCommandBySelector:`.
-+    pub(crate) fn do_command_by_selector(&mut self, has_marked_text: bool, is_noop: bool) {
++    /// Returns `true` when a non-`noop:` selector arrived during an active `keyDown:` pass and
++    /// should be recorded alongside the forwarded `KeyboardInput` event.
++    pub(crate) fn do_command_by_selector(&mut self, has_marked_text: bool, is_noop: bool) -> bool {
 +        if self.key_down_phase == KeyDownPhase::Committed && is_noop {
-+            return;
++            return false;
 +        }
 +
++        let record = !is_noop && self.key_down_phase != KeyDownPhase::Idle;
 +        if self.key_down_phase != KeyDownPhase::Idle {
 +            self.forward_key_to_app = true;
 +        }
@@ -6864,6 +6967,7 @@ index 0000000..8c6bd89
 +            // Leave preedit so that we also report the key-up for this key.
 +            self.state = ImeState::Ground;
 +        }
++        record
 +    }
 +
 +    /// Called at the end of `keyDown:` after `interpretKeyEvents:`.
@@ -7003,7 +7107,12 @@ index 0000000..8c6bd89
 +        }
 +
 +        fn do_command(&mut self, is_noop: bool) {
-+            self.ime.do_command_by_selector(self.has_marked(), is_noop);
++            let recorded = self.ime.do_command_by_selector(self.has_marked(), is_noop);
++            assert_eq!(recorded, !is_noop);
++        }
++
++        fn do_command_recorded(&mut self, is_noop: bool) -> bool {
++            self.ime.do_command_by_selector(self.has_marked(), is_noop)
 +        }
 +
 +        fn key_down(&mut self, label: &str, interpret: impl FnOnce(&mut Self)) {
@@ -7591,6 +7700,44 @@ index 0000000..8c6bd89
 +        assert!(h.ime.disable());
 +        assert_eq!(h.ime.finish_mouse_down(false, "か"), MouseDownAction::None);
 +        assert_eq!(h.ime.state(), ImeState::Disabled);
++    }
++
++    #[test]
++    fn do_command_by_selector_records_only_non_noop_selectors_inside_key_down() {
++        let mut h = Harness::default();
++
++        // Outside keyDown: (Idle) must not record selectors.
++        assert!(!h.do_command_recorded(false));
++        assert!(!h.do_command_recorded(true));
++
++        // Inside keyDown:, non-noop DefaultKeyBinding.dict selectors record and forward the key,
++        // including multi-selector arrays, while noop: is ignored.
++        h.key_down("Opt+F", |h| {
++            assert!(h.do_command_recorded(false));
++            assert!(h.do_command_recorded(false));
++            assert!(!h.do_command_recorded(true));
++        });
++        assert_eq!(h.events, vec!["key_down:Opt+F"]);
++
++        // After a marked-text commit in the same keyDown:, noop: does not record or forward,
++        // while a real selector (e.g. insertNewline:) records and forwards.
++        h.events.clear();
++        h.key_down("o", |h| h.set_marked_text("ni"));
++        h.events.clear();
++        h.key_down("Space", |h| {
++            h.insert_text("你");
++            assert!(!h.do_command_recorded(true));
++        });
++        assert_eq!(h.events, vec!["preedit:", "commit:你"]);
++
++        h.events.clear();
++        h.key_down("j", |h| h.set_marked_text("việt"));
++        h.events.clear();
++        h.key_down("Return", |h| {
++            h.insert_text("việt");
++            assert!(h.do_command_recorded(false));
++        });
++        assert_eq!(h.events, vec!["preedit:", "commit:việt", "key_down:Return"]);
 +    }
 +}
 diff --git a/src/platform_impl/mod.rs b/src/platform_impl/mod.rs
@@ -10037,7 +10184,6 @@ index 228c6f0..68e7893 100644
 +        }
 +    }
 +}
-warning: in the working copy of 'new/src/platform_impl/windows/window_state.rs', LF will be replaced by CRLF the next time Git touches it
 diff --git a/src/platform_impl/windows/window_state.rs b/src/platform_impl/windows/window_state.rs
 index 8e24a4f..868f22e 100644
 --- a/src/platform_impl/windows/window_state.rs

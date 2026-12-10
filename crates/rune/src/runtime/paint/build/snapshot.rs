@@ -9,6 +9,8 @@ mod node;
 mod text;
 
 #[cfg(test)]
+mod custom_text_tests;
+#[cfg(test)]
 mod tests;
 
 use super::*;

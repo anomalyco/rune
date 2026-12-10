@@ -85,6 +85,7 @@ pub(crate) struct RowExtentIndex {
     default_extent: f64,
     gap: f64,
     generation: u32,
+    mutation_gen: u64,
     root: Root,
 }
 
@@ -104,6 +105,7 @@ impl RowExtentIndex {
             default_extent: normalize_extent(default_extent),
             gap: normalize_extent(gap),
             generation: 0,
+            mutation_gen: 0,
             root,
         }
     }
@@ -129,6 +131,7 @@ impl RowExtentIndex {
             default_extent: normalize_extent(default_extent),
             gap: normalize_extent(gap),
             generation: 0,
+            mutation_gen: 0,
             root: root_from_coalesced(runs, 0),
         }
     }
@@ -154,6 +157,16 @@ impl RowExtentIndex {
     #[inline]
     pub(crate) fn generation(&self) -> u32 { self.generation }
 
+    /// Monotonic counter bumped on every extent, gap, default-extent, splice, or generation update.
+    #[inline]
+    pub(crate) fn extents_gen(&self) -> u64 { self.mutation_gen }
+
+    /// Carries monotonic [`Self::extents_gen`] forward across a full `RowExtentIndex` rebuild.
+    #[inline]
+    pub(crate) fn advance_extents_gen_from(&mut self, prev: u64) {
+        self.mutation_gen = prev.wrapping_add(1);
+    }
+
     /// Whether any row in the index belongs to an older generation than [`Self::generation`] (`O(1)`).
     #[inline]
     pub(crate) fn has_stale(&self) -> bool {
@@ -176,6 +189,7 @@ impl RowExtentIndex {
         } else {
             self.generation += 1;
         }
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         self.generation
     }
 
@@ -213,6 +227,7 @@ impl RowExtentIndex {
     #[cfg(test)]
     pub(crate) fn set_generation_for_test(&mut self, generation: u32) {
         self.generation = generation;
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
     }
 
     /// Returns the last contiguous stale run range intersecting `range`, in `O(log N)` (`O(1)` when
@@ -264,6 +279,7 @@ impl RowExtentIndex {
             return false;
         }
         self.default_extent = next;
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         self.default_count() > 0
     }
 
@@ -281,13 +297,10 @@ impl RowExtentIndex {
             return false;
         }
         self.gap = next;
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         self.len() > 1
     }
 
-    /// Removes all rows and releases heap allocations in `O(1)`.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn clear(&mut self) { self.root = Root::Empty; }
 
     /// Reverts all rows to inherit [`Self::default_extent`] in `O(1)`, keeping [`Self::len`] and
     /// releasing all tree heap allocations.
@@ -299,6 +312,7 @@ impl RowExtentIndex {
         } else {
             Root::Single(Run::default_run(len), self.generation)
         };
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
     }
 
     /// Total content extent of all rows including inter-row gaps (no trailing gap), in `O(1)`.
@@ -329,12 +343,16 @@ impl RowExtentIndex {
     }
 
     /// Approximate heap bytes retained by B-tree nodes and run buffers (`0` while empty or uniform).
-    #[cfg(test)]
-    pub(crate) fn heap_bytes(&self) -> usize {
+    pub(crate) fn estimated_bytes(&self) -> usize {
         match &self.root {
             Root::Empty | Root::Single(..) => 0,
-            Root::Tree(n) => std::mem::size_of::<Node>() + n.heap_bytes(),
+            Root::Tree(n) => std::mem::size_of::<Node>().saturating_add(n.heap_bytes()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.estimated_bytes()
     }
 
     fn raw_extent_and_gen_of(&self, index: usize) -> Option<(f64, u32)> {
@@ -427,6 +445,7 @@ impl RowExtentIndex {
                 old_raw
             }
         };
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         let old_resolved = if old_raw < 0.0 { self.default_extent } else { old_raw };
         old_resolved.to_bits() != target_resolved.to_bits()
     }
@@ -501,6 +520,7 @@ impl RowExtentIndex {
         );
         let (start, end) = (range.start, range.end);
         if start == end && new_runs.is_empty() { return; }
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         let inserted = new_runs.iter().fold(0usize, |acc, r| checked_count_add(acc, r.count));
         let _ = checked_count_add(len - (end - start), inserted);
         if start == 0 && end == len {
@@ -731,12 +751,6 @@ impl RowExtentIndex {
         let start = self.first_ending_after(camera_origin);
         let end = self.first_starting_at_or_after(camera_origin + viewport_extent.max(0.0)).max(start);
         start..end
-    }
-
-    #[inline]
-    #[cfg(test)]
-    pub(crate) fn local_offset(&self, index: usize, camera_origin: f64) -> f32 {
-        (self.offset_of(index) - camera_origin) as f32
     }
 
     #[inline]

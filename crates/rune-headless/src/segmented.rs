@@ -3,17 +3,16 @@
 //! tab-bar segments ([`SegmentedMode::Tabs`], delegating to [`Tabs::build_tablist`]), and
 //! toggle-button groups ([`SegmentedMode::Toggle`], delegating to [`Toggle`] and [`crate::RovingFocus`]).
 
-use std::rc::Rc;
-
-use rune::{El, Orientation, Tx, TxHandler, col, el, row};
+use rune::{El, Orientation, el};
 
 use super::controls::Toggle;
 use super::radio::{
-    NavMeta, RadioGroup, RadioItem, RadioSelection, RovingGroupConfig, make_roving_handler,
+    ChoiceGroupMeta, ChoiceItemMeta, RadioGroup, impl_choice_group_setters,
+    impl_choice_item_setters,
 };
 use super::roving::RovingAxis;
 use super::tabs::{TabActivation, TabItem, Tabs};
-use crate::{Acts, ItemHandler, format_shortcut, nonblank};
+use crate::nonblank;
 
 type RenderSegment = Box<dyn Fn(SegmentedItemState<'_>) -> El>;
 
@@ -51,154 +50,25 @@ pub struct SegmentedItemState<'a> {
     pub disabled: bool,
 }
 
+impl<'a> SegmentedItemState<'a> {
+    fn from_meta(index: usize, item: &'a ChoiceItemMeta, selected: bool, disabled: bool) -> Self {
+        Self {
+            index,
+            id: &item.id,
+            label: &item.label,
+            description: item.description.as_deref(),
+            selected,
+            disabled,
+        }
+    }
+}
+
 /// One segment inside a headless [`Segmented`] control.
 pub struct SegmentedItem {
-    id: String,
-    label: String,
-    description: Option<String>,
-    controls: Option<String>,
-    shortcut: Option<String>,
-    selected: bool,
-    disabled: bool,
-    return_activates: bool,
-    visual: Option<El>,
-    acts: Acts,
+    meta: ChoiceItemMeta,
 }
 
-impl SegmentedItem {
-    /// Creates a segment with stable `id` and accessible `label`.
-    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            description: None,
-            controls: None,
-            shortcut: None,
-            selected: false,
-            disabled: false,
-            return_activates: true,
-            visual: None,
-            acts: Acts::default(),
-        }
-    }
-
-    /// Optional accessible description (`aria-description`). Preserves `""` so callers can
-    /// suppress [`El::help`] description fallback.
-    pub fn description(mut self, desc: impl Into<String>) -> Self {
-        self.description = Some(desc.into());
-        self
-    }
-
-    /// Sets `aria-controls` to the key of the element controlled by this segment.
-    pub fn controls(mut self, key: impl Into<String>) -> Self {
-        self.controls = Some(key.into());
-        self
-    }
-
-    /// Shortcut hint exposed to assistive technology (accepts display text or accelerator syntax).
-    pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self {
-        self.shortcut = nonblank(shortcut);
-        self
-    }
-
-    /// Marks this segment selected / checked / pressed when no group-level selection setter is
-    /// called (enables multi-toggle in [`SegmentedMode::Toggle`]).
-    pub fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    /// Disables the segment: removes it from focus/roving order and drops press handlers.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// Whether `Enter` activates this segment while focused in addition to `Space`
-    /// (default `true`). Ignored in [`SegmentedMode::Tabs`], where tabs always accept `Enter`.
-    pub fn press_on_return(mut self, enabled: bool) -> Self {
-        self.return_activates = enabled;
-        self
-    }
-
-    /// Custom visual [`El`] for this segment (used when [`Segmented::render_item`] is unset). An
-    /// explicit [`El::key`] already set on `visual` is preserved.
-    pub fn visual(mut self, visual: El) -> Self {
-        self.visual = Some(visual);
-        self
-    }
-
-    /// Per-segment activation handler invoked when enabled.
-    pub fn on_select<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
-        self
-    }
-
-    /// [`Self::on_select`] receiving [`Tx`].
-    pub fn on_select_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.press_tx(f);
-        self
-    }
-
-    /// State-independent activation handler receiving [`Tx`].
-    pub fn on_select_tx_any(mut self, f: impl Fn(&mut Tx) + 'static) -> Self {
-        self.acts.press_tx_any(f);
-        self
-    }
-
-    /// Installs a pre-erased [`TxHandler`] activation handler (dropped when disabled).
-    pub fn on_select_handler(mut self, handler: TxHandler) -> Self {
-        self.acts.press_handler(handler);
-        self
-    }
-
-    /// Replaces any queued activation handlers with those collected in `acts`.
-    pub fn with_acts(mut self, acts: Acts) -> Self {
-        self.acts = acts;
-        self
-    }
-
-    /// Returns this segment's stable identifier.
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// Returns this segment's accessible label.
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-
-    /// Returns whether this segment is marked selected.
-    pub fn is_selected(&self) -> bool {
-        self.selected
-    }
-
-    /// Returns whether this segment is marked disabled.
-    pub fn is_disabled(&self) -> bool {
-        self.disabled
-    }
-
-    fn into_radio_item(self) -> RadioItem {
-        let mut item = RadioItem::new(self.id, self.label)
-            .checked(self.selected)
-            .disabled(self.disabled)
-            .press_on_return(self.return_activates)
-            .with_acts(self.acts);
-        if let Some(desc) = self.description {
-            item = item.description(desc);
-        }
-        if let Some(ctrl) = self.controls {
-            item = item.controls(ctrl);
-        }
-        if let Some(sc) = self.shortcut {
-            item = item.shortcut(sc);
-        }
-        if let Some(visual) = self.visual {
-            item = item.visual(visual);
-        }
-        item
-    }
-}
+impl_choice_item_setters!(SegmentedItem, selected, is_selected, "segment");
 
 /// Composable headless segmented-control builder with zero default visual chrome.
 ///
@@ -211,42 +81,22 @@ impl SegmentedItem {
 ///   (`aria-pressed`) where arrows move focus without toggling and `Space` / `Enter` / click
 ///   toggles the segment.
 pub struct Segmented {
-    key: String,
+    group: ChoiceGroupMeta,
     mode: SegmentedMode,
     activation: TabActivation,
-    label: Option<String>,
-    description: Option<String>,
-    orientation: Option<Orientation>,
-    axis: Option<RovingAxis>,
-    selection: RadioSelection,
-    wrap: bool,
-    disabled: bool,
-    return_activates: bool,
-    items: Vec<SegmentedItem>,
-    container: Option<El>,
     render_item: Option<RenderSegment>,
-    on_select: Option<ItemHandler>,
 }
+
+impl_choice_group_setters!(Segmented, SegmentedItem, SegmentedItemState);
 
 impl Segmented {
     /// Creates a horizontal headless segmented control keyed `key` in [`SegmentedMode::Radio`].
     pub fn new(key: impl Into<String>) -> Self {
         Self {
-            key: key.into(),
+            group: ChoiceGroupMeta::new(key),
             mode: SegmentedMode::Radio,
             activation: TabActivation::Automatic,
-            label: None,
-            description: None,
-            orientation: None,
-            axis: None,
-            selection: RadioSelection::FromItems,
-            wrap: true,
-            disabled: false,
-            return_activates: true,
-            items: Vec::new(),
-            container: None,
             render_item: None,
-            on_select: None,
         }
     }
 
@@ -287,119 +137,6 @@ impl Segmented {
         self
     }
 
-    /// Accessible name (`aria-label`) for the segment container.
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = nonblank(label);
-        self
-    }
-
-    /// Accessible description (`aria-description`) for the segment container.
-    pub fn description(mut self, desc: impl Into<String>) -> Self {
-        self.description = Some(desc.into());
-        self
-    }
-
-    /// Explicit `aria-orientation` (omitted in `Radio` and `Toggle` modes unless set; defaults to
-    /// [`Orientation::Horizontal`] in `Tabs` mode).
-    pub fn orientation(mut self, orientation: Orientation) -> Self {
-        self.orientation = Some(orientation);
-        self
-    }
-
-    /// Overrides the arrow-key navigation axis in [`SegmentedMode::Radio`] and
-    /// [`SegmentedMode::Toggle`] (defaults to [`RovingAxis::Horizontal`], or
-    /// [`RovingAxis::Vertical`] when [`Self::orientation`] is vertical).
-    pub fn axis(mut self, axis: RovingAxis) -> Self {
-        self.axis = Some(axis);
-        self
-    }
-
-    /// Selects the segment at zero-based `index` when in bounds.
-    pub fn selected(mut self, index: usize) -> Self {
-        self.selection = RadioSelection::Index(index);
-        self
-    }
-
-    /// Optional zero-based index of the selected segment (`None` leaves all segments unselected).
-    pub fn selected_opt(mut self, index: Option<usize>) -> Self {
-        self.selection = RadioSelection::Exact(index);
-        self
-    }
-
-    /// Selects the first segment whose `id` matches `id` (`None` leaves all segments unselected).
-    pub fn selected_id(mut self, id: Option<&str>) -> Self {
-        self.selection = RadioSelection::Id(id.map(str::to_owned));
-        self
-    }
-
-    /// Whether arrow navigation wraps around the ends (default `true`).
-    pub fn wrap(mut self, wrap: bool) -> Self {
-        self.wrap = wrap;
-        self
-    }
-
-    /// Disables the entire control and every segment inside it, suppressing focus and activation.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// Whether `Enter` activates the focused segment in addition to `Space` (default `true`) in
-    /// [`SegmentedMode::Radio`] and [`SegmentedMode::Toggle`].
-    pub fn press_on_return(mut self, enabled: bool) -> Self {
-        self.return_activates = enabled;
-        self
-    }
-
-    /// Appends one [`SegmentedItem`].
-    pub fn item(mut self, item: SegmentedItem) -> Self {
-        self.items.push(item);
-        self
-    }
-
-    /// Appends multiple [`SegmentedItem`]s.
-    pub fn items(mut self, items: impl IntoIterator<Item = SegmentedItem>) -> Self {
-        self.items.extend(items);
-        self
-    }
-
-    /// Supplies a custom container [`El`]. An explicit [`El::key`] already set on `container` is
-    /// preserved; otherwise `key` is assigned when non-empty.
-    pub fn container(mut self, container: El) -> Self {
-        self.container = Some(container);
-        self
-    }
-
-    /// Render-prop slot invoked for every segment with its [`SegmentedItemState`].
-    pub fn render_item(mut self, render: impl Fn(SegmentedItemState<'_>) -> El + 'static) -> Self {
-        self.render_item = Some(Box::new(render));
-        self
-    }
-
-    /// Called when the user activates an enabled segment.
-    pub fn on_select<S: 'static>(self, f: impl Fn(&mut S, usize, &str) + 'static) -> Self {
-        self.on_select_tx(move |s: &mut S, i, id, _: &mut Tx| f(s, i, id))
-    }
-
-    /// [`Self::on_select`] receiving [`Tx`].
-    pub fn on_select_tx<S: 'static>(
-        self,
-        f: impl Fn(&mut S, usize, &str, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_select_handler(Rc::new(move |s, i, id, tx| {
-            if let Some(s) = s.cast::<S>() {
-                f(s, i, id, tx);
-            }
-        }))
-    }
-
-    /// Installs a pre-erased [`ItemHandler`] for segment activation, chaining after any
-    /// per-segment press handler across all [`SegmentedMode`] variants.
-    pub fn on_select_handler(mut self, handler: ItemHandler) -> Self {
-        self.on_select = Some(handler);
-        self
-    }
-
     /// Builds the decorated segmented-control [`El`].
     pub fn build(self) -> El {
         match self.mode {
@@ -410,39 +147,21 @@ impl Segmented {
     }
 
     fn effective_axis(&self) -> RovingAxis {
-        self.axis.unwrap_or_else(|| match self.orientation {
+        self.group.axis.unwrap_or(match self.group.orientation {
             Some(Orientation::Vertical) => RovingAxis::Vertical,
             Some(Orientation::Horizontal) | None => RovingAxis::Horizontal,
         })
     }
 
-    fn default_container(orientation: Option<Orientation>) -> El {
-        match orientation {
-            Some(Orientation::Vertical) => col(),
-            Some(Orientation::Horizontal) | None => row(),
+    fn build_radio(mut self) -> El {
+        self.group.axis = Some(self.effective_axis());
+        if self.group.container.is_none() {
+            self.group.container = Some(ChoiceGroupMeta::default_container(
+                self.group.orientation,
+                true,
+            ));
         }
-    }
-
-    fn build_radio(self) -> El {
-        let axis = self.effective_axis();
-        let container = self.container.unwrap_or_else(|| Self::default_container(self.orientation));
-        let mut rg = RadioGroup::new(self.key)
-            .axis(axis)
-            .with_selection(self.selection)
-            .wrap(self.wrap)
-            .disabled(self.disabled)
-            .press_on_return(self.return_activates)
-            .container(container)
-            .items(self.items.into_iter().map(SegmentedItem::into_radio_item));
-        if let Some(orientation) = self.orientation {
-            rg = rg.orientation(orientation);
-        }
-        if let Some(label) = self.label {
-            rg = rg.label(label);
-        }
-        if let Some(desc) = self.description {
-            rg = rg.description(desc);
-        }
+        let mut rg = RadioGroup::from_group(self.group);
         if let Some(render) = self.render_item {
             rg = rg.render_item(move |st| {
                 render(SegmentedItemState {
@@ -455,202 +174,133 @@ impl Segmented {
                 })
             });
         }
-        if let Some(on_select) = self.on_select {
-            rg = rg.on_select_handler(on_select);
-        }
         rg.build()
     }
 
     fn build_tabs(self) -> El {
-        let orientation = self.orientation.unwrap_or(Orientation::Horizontal);
-        let count = self.items.len();
-        let selected = self
-            .selection
-            .resolve_by(count, |i| self.items[i].id.as_str(), |i| self.items[i].selected);
+        let orientation = self.group.orientation.unwrap_or(Orientation::Horizontal);
+        let selected = self.group.resolve_selection();
 
-        let mut container =
-            self.container.unwrap_or_else(|| Self::default_container(Some(orientation)));
-        if container.key_ref().is_none() && !self.key.is_empty() {
-            container = container.key(self.key.clone());
+        let mut container = self
+            .group
+            .container
+            .unwrap_or_else(|| ChoiceGroupMeta::default_container(Some(orientation), true));
+        if container.key_ref().is_none() && !self.group.key.is_empty() {
+            container = container.key(self.group.key.clone());
         }
-        if let Some(desc) = self.description {
+        if let Some(desc) = self.group.description {
             container = container.description(desc);
         }
 
-        let mut tab_items = Vec::with_capacity(count);
-        for (i, mut item) in self.items.into_iter().enumerate() {
-            let is_disabled = self.disabled || item.disabled;
-            let is_selected = selected == Some(i);
-            let mut visual = if let Some(render) = &self.render_item {
-                render(SegmentedItemState {
-                    index: i,
-                    id: &item.id,
-                    label: &item.label,
-                    description: item.description.as_deref(),
-                    selected: is_selected,
-                    disabled: is_disabled,
-                })
-            } else {
-                item.visual.take().unwrap_or_else(el)
-            };
-            if visual.key_ref().is_none() && !self.key.is_empty() {
-                visual = visual.key(format!("{}-item-{i}", self.key));
-            }
-            if let Some(desc) = item.description {
-                visual = visual.description(desc);
-            }
-            if let Some(sc) =
-                item.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty())
-            {
-                visual = visual.shortcut_hint(sc);
-            }
-            visual = item.acts.apply(visual, !is_disabled);
-            let label = nonblank(item.label).unwrap_or_default();
-            let mut tab = TabItem::new(item.id, label).disabled(is_disabled).trigger(visual);
-            if let Some(ctrl) = item.controls {
-                tab = tab.controls(ctrl);
-            }
-            tab_items.push(tab);
-        }
+        let tab_items: Vec<TabItem> = self
+            .group
+            .items
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut item)| {
+                let is_disabled = self.group.disabled || item.disabled;
+                let mut visual = self
+                    .render_item
+                    .as_ref()
+                    .map(|r| {
+                        r(SegmentedItemState::from_meta(
+                            i,
+                            &item,
+                            selected == Some(i),
+                            is_disabled,
+                        ))
+                    })
+                    .unwrap_or_else(|| item.visual.take().unwrap_or_else(el));
+                if visual.key_ref().is_none() && !self.group.key.is_empty() {
+                    visual = visual.key(format!("{}-item-{i}", self.group.key));
+                }
+                if let Some(desc) = item.description {
+                    visual = visual.description(desc);
+                }
+                visual = ChoiceItemMeta::apply_shortcut(visual, item.shortcut.as_deref());
+                visual = item.acts.apply(visual, !is_disabled);
+                let label = nonblank(item.label).unwrap_or_default();
+                let mut tab = TabItem::new(item.id, label)
+                    .disabled(is_disabled)
+                    .trigger(visual);
+                if let Some(ctrl) = item.controls {
+                    tab = tab.controls(ctrl);
+                }
+                tab
+            })
+            .collect();
 
-        let mut tabs = Tabs::new(self.key)
+        let mut tabs = Tabs::new(self.group.key)
             .orientation(orientation)
             .activation(self.activation)
             .selected_opt(selected)
-            .wrap(self.wrap)
+            .wrap(self.group.wrap)
             .tablist(container)
             .tabs(tab_items);
-        if let Some(label) = self.label {
+        if let Some(label) = self.group.label {
             tabs = tabs.label(label);
         }
-        if !self.disabled
-            && let Some(on_select) = self.on_select
+        if !self.group.disabled
+            && let Some(on_select) = self.group.on_select
         {
             tabs = tabs.on_select_handler(on_select);
         }
         let mut built = tabs.build_tablist();
-        if self.disabled {
+        if self.group.disabled {
             built = built.disabled(true);
         }
         built
     }
 
-    fn build_toggle(self) -> El {
+    fn build_toggle(mut self) -> El {
         let axis = self.effective_axis();
-        let count = self.items.len();
-        let resolved_sel = self
-            .selection
-            .resolve_by(count, |i| self.items[i].id.as_str(), |i| self.items[i].selected);
-
-        let mut root = self.container.unwrap_or_else(|| Self::default_container(self.orientation));
-        if root.key_ref().is_none() && !self.key.is_empty() {
-            root = root.key(self.key.clone());
-        }
-        root = root.role("group").focus_group().disabled(self.disabled);
-        if let Some(orientation) = self.orientation {
-            root = root.orientation(orientation);
-        }
-        if let Some(label) = self.label {
-            root = root.label(label);
-        }
-        if let Some(desc) = self.description {
-            root = root.description(desc);
-        }
-
-        let has_key_handler =
-            !self.disabled && (self.on_select.is_some() || (!self.items.is_empty() && !self.key.is_empty()));
-        let mut resolved = Vec::with_capacity(count);
-        for (i, mut item) in self.items.into_iter().enumerate() {
-            let is_disabled = self.disabled || item.disabled;
-            let is_selected = self.selection.is_selected(i, item.selected, resolved_sel);
-            let visual = if let Some(render) = &self.render_item {
-                render(SegmentedItemState {
-                    index: i,
-                    id: &item.id,
-                    label: &item.label,
-                    description: item.description.as_deref(),
-                    selected: is_selected,
-                    disabled: is_disabled,
-                })
-            } else {
-                item.visual.take().unwrap_or_else(el)
-            };
-            let (item_key, has_explicit_key) = match visual.key_ref() {
-                Some(k) => (k.to_owned(), true),
-                None if !self.key.is_empty() => (format!("{}-item-{i}", self.key), false),
-                None => (format!("item-{i}"), false),
-            };
-            let assign_key = !has_explicit_key && (!self.key.is_empty() || has_key_handler);
-            resolved.push((item, visual, item_key, assign_key, is_selected, is_disabled));
-        }
+        let resolved_sel = self.group.resolve_selection();
+        let mut root = self.group.build_roving_root("group", true);
+        let has_key_handler = !self.group.disabled
+            && (self.group.on_select.is_some()
+                || (!self.group.items.is_empty() && !self.group.key.is_empty()));
+        let render_item = self.render_item;
+        let resolved = self.group.resolve_items(
+            resolved_sel,
+            has_key_handler,
+            |i, item, selected, disabled| {
+                render_item
+                    .as_ref()
+                    .map(|r| r(SegmentedItemState::from_meta(i, item, selected, disabled)))
+            },
+        );
 
         let active_stop = resolved
             .iter()
-            .position(|(_, _, _, _, sel, dis)| *sel && !*dis)
-            .or_else(|| resolved.iter().position(|(_, _, _, _, _, dis)| !*dis));
-
+            .position(|r| r.selected && !r.disabled)
+            .or_else(|| resolved.iter().position(|r| !r.disabled));
         if has_key_handler {
-            let meta: Rc<[NavMeta]> = resolved
-                .iter()
-                .map(|(item, _, key, _, _, is_disabled)| NavMeta {
-                    id: item.id.clone(),
-                    key: key.clone(),
-                    label: item.label.clone(),
-                    disabled: *is_disabled,
-                })
-                .collect();
-            let handler = make_roving_handler(
-                meta,
-                RovingGroupConfig {
-                    axis,
-                    wrap: self.wrap,
-                    return_activates: self.return_activates,
-                    select_on_move: false,
-                    fallback_active: active_stop,
-                },
-                self.on_select.clone(),
-            );
-            root = root.on_key_handler(handler);
+            root = self
+                .group
+                .attach_roving_handler(root, &resolved, axis, false, active_stop);
         }
 
-        let mut built_items = Vec::with_capacity(count);
-        for (i, (item, mut visual, item_key, assign_key, is_selected, is_disabled)) in
-            resolved.into_iter().enumerate()
-        {
-            if assign_key {
-                visual = visual.key(item_key);
-            }
-            let id = item.id;
-            let mut toggle = Toggle::new(is_selected, visual)
-                .disabled(is_disabled)
-                .press_on_return(self.return_activates && item.return_activates)
-                .with_acts(item.acts);
-            if !item.label.trim().is_empty() {
-                toggle = toggle.label(item.label);
-            }
-            if let Some(desc) = item.description {
-                toggle = toggle.description(desc);
-            }
-            let mut node =
-                toggle.build().focus_selected(active_stop == Some(i)).position_in_set(i + 1, count);
-            if let Some(sc) =
-                item.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty())
-            {
-                node = node.shortcut_hint(sc);
-            }
-            if let Some(ctrl) = item.controls.and_then(nonblank) {
-                node = node.controls(ctrl);
-            }
-            if !is_disabled
-                && let Some(on_select) = &self.on_select
-            {
-                let cb = on_select.clone();
-                node = node.chain_on_press(TxHandler::from_erased(move |s, tx| {
-                    cb(s, i, &id, tx);
-                }));
-            }
-            built_items.push(node);
-        }
+        let count = resolved.len();
+        let built_items: Vec<El> = resolved
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut r)| {
+                let visual = if r.assign_key {
+                    r.visual.key(r.item_key)
+                } else {
+                    r.visual
+                };
+                let id = std::mem::take(&mut r.meta.id);
+                let node = Toggle::new(r.selected, visual)
+                    .disabled(r.disabled)
+                    .press_on_return(self.group.return_activates && r.meta.return_activates)
+                    .build()
+                    .focus_selected(active_stop == Some(i))
+                    .position_in_set(i + 1, count);
+                let node = r.meta.apply_chrome(node, !r.disabled);
+                self.group.chain_select(node, i, id, r.disabled)
+            })
+            .collect();
 
         root.children(built_items)
     }

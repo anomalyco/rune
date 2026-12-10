@@ -442,7 +442,13 @@ fn media_target_time_and_tick_age_conversion() {
 #[test]
 fn unified_ca_display_link_source_guards() {
     let promo_src = include_str!("promotion.rs");
-    let link_src = include_str!("display_link.rs");
+    let link_src = concat!(
+        include_str!("display_link/mod.rs"),
+        include_str!("display_link/backend.rs"),
+        include_str!("display_link/callback.rs"),
+        include_str!("display_link/slots.rs"),
+        include_str!("display_link/timing.rs"),
+    );
     for required in [
         "fn CACurrentMediaTime() -> f64;",
         "msg_send![&*link, timestamp]",

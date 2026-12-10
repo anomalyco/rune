@@ -29,12 +29,16 @@ mod layer;
 mod machine;
 mod motion;
 mod patch;
+#[doc(hidden)]
+pub mod pose;
 mod query;
 mod registry;
 mod scene;
 #[cfg(not(target_arch = "wasm32"))]
 mod threaded;
 mod types;
+#[doc(hidden)]
+pub mod virtual_window;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
 
@@ -48,13 +52,18 @@ mod executor_tests;
 #[cfg(test)]
 mod hit_tests;
 #[cfg(test)]
+mod pose_tests;
+#[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
 mod review_fixes_tests;
 #[cfg(test)]
 mod scene_tests;
+#[cfg(test)]
+mod virtual_window_tests;
 
 pub use composite::append_sampled_layer_instances;
+pub use composite::normalize_outer_clip_checked;
 pub use composite::sample_translation_px;
 pub use content::LayerContentKey;
 pub use content::RetainedLayerContent;
@@ -93,6 +102,28 @@ pub use patch::ScrollCommitMode;
 pub use patch::ScrollReport;
 pub use patch::SnapshotReason;
 pub use patch::StructuralOp;
+pub use pose::ArmedPoseLayer;
+pub use pose::ClipProvenance;
+pub use pose::POSE_AXIS_X;
+pub use pose::POSE_AXIS_Y;
+pub use pose::POSE_MAX_ARMED_LAYERS;
+pub use pose::POSE_MAX_CAPTURE_OVERSCAN_VP;
+pub use pose::POSE_MAX_RETAINED_INSTANCES;
+pub use pose::POSE_MIN_CAPTURE_OVERSCAN_PT;
+pub use pose::POSE_PROJECTION_UNIFORM_BYTES;
+pub use pose::PaintedCoverage;
+pub use pose::PoseFastPathEffect;
+pub use pose::PoseFastPathEvent;
+pub use pose::PoseFastPathState;
+pub use pose::PoseFrameInput;
+pub use pose::PosePlan;
+pub use pose::PoseRejectReason;
+pub use pose::PoseTelemetry;
+pub use pose::compute_pose_projection;
+pub use pose::compute_pose_projection_from_base;
+pub use pose::outer_clip_to_integer_scissor;
+pub use pose::slice_has_layers_or_effects;
+pub use pose::step_pose_fast_path;
 pub use query::CapturedGesture;
 pub use query::HitOutcome;
 pub use query::HitQuery;
@@ -143,3 +174,6 @@ pub use types::SurfaceGeneration;
 pub use types::TargetGeneration;
 pub use types::TargetId;
 pub use types::composite_isolated_premul;
+pub use virtual_window::POSE_MAX_REARM_COMMITS;
+pub use virtual_window::POSE_VIRTUAL_REBASE_LIMIT_PT;
+pub use virtual_window::VirtualWindowCertificate;

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use crate::tooling::{Args, Kind, ScriptEvent, headless_run, parse_script};
+use crate::tooling::{Args, Kind, ScriptEvent, parse_script};
 use crate::{App, AppSpec, Color, Cx, El, Key, KeyEvent, RunOptions, WindowHandle, WindowOptions, WindowSpec, col, el, open_window};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };

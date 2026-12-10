@@ -23,7 +23,7 @@ impl RuntimeCore {
             paint_state_hash, flying, tree_order, default_ring, mut active_cache,
         } = self.begin_paint_frame(s);
         // One past the subtree the last one copied from the last paint.
-        let mut skip_to = 0;
+        let (mut skip_to, mut slide_outer) = (0, None::<(usize, [f32; 4], [f32; 4])>);
         for paint_index in 0..n_nodes {
             if paint_index < skip_to { continue; }
             let i = if tree_order { self.paint.layer_paint_order[paint_index] } else { paint_index };
@@ -44,7 +44,7 @@ impl RuntimeCore {
                 self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
             }
             self.keep_close(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
-            self.close_layers(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
+            self.close_layers_for_node(i, node_parent, &mut layers, &mut active_cache, &mut glyph_count);
             self.keep_open(i, glyph_count);
             let mut pinh = node_parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
             if self.tree.nodes[i].hidden {
@@ -122,7 +122,7 @@ impl RuntimeCore {
                 }
             }
             let kids_fade = if self.tree.has_sticky {
-                self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pcold_buf)
+                self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pcold_buf, &layers)
             } else {
                 1.0
             };
@@ -355,13 +355,16 @@ impl RuntimeCore {
             } else { None };
             let mut r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
             let own_rotate_y = presented_rotate_y(&self.scene, n);
-            let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine()
-                && !(paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
-                    && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
+            let base_can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine();
+            let counter_slide_parent = paint_state::PaintState::slide_counter_parent(&self.tree.nodes, &self.motion, i);
+            let can_snap = base_can_snap && !(counter_slide_parent.is_some()
+                && paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
+                && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
+            let snap_vp = self.paint.retained_capture_cull_px().unwrap_or(vp);
             let snaps = can_snap && (pinh.in_cache() || n.vis_flags.cache() || {
                 let m = filter_margin + 2.0;
-                r_exact[2].max(r_exact[0]) >= clip[0].max(vp[0]) - m && r_exact[0] <= clip[2].min(vp[2]) + m
-                    && r_exact[3].max(r_exact[1]) >= clip[1].max(vp[1]) - m && r_exact[1] <= clip[3].min(vp[3]) + m
+                r_exact[2].max(r_exact[0]) >= clip[0].max(snap_vp[0]) - m && r_exact[0] <= clip[2].min(snap_vp[2]) + m
+                    && r_exact[3].max(r_exact[1]) >= clip[1].max(snap_vp[1]) - m && r_exact[1] <= clip[3].min(snap_vp[3]) + m
             });
             let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
             let animating = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
@@ -377,12 +380,12 @@ impl RuntimeCore {
             } else {
                 node_parent.map_or(([0.0; 2], [0.0; 2]), |p| self.paint.self_origin_delta[p])
             };
-            let mut off_d_rest = if snap_disabled || !can_snap || is_flight || n.above.is_some() {
+            let mut off_d_rest = if !base_can_snap || is_flight || n.above.is_some() {
                 [0.0; 2]
             } else {
                 pcold.snap_offset
             };
-            let mut off_d_now = if snap_disabled || !can_snap || is_flight || n.above.is_some() {
+            let mut off_d_now = if !base_can_snap || is_flight || n.above.is_some() {
                 [0.0; 2]
             } else if self.paint.offset_snap_now.is_empty() {
                 off_d_rest
@@ -418,10 +421,10 @@ impl RuntimeCore {
                     self_contained = true;
                 }
             }
+            let no_off_snap = n.vis.cold.get().is_some_and(|c| c.no_offset_snap)
+                && can_snap && !is_flight && unscaled && pcold.snap_layer == 0 && (pinh.scale - 1.0).abs() <= 1e-5 && pcold.anchor == pcold.anchor_to;
             let marquee_snap = n.looping.is_some() && paint_state::PaintState::marquee_snaps(&self.tree.nodes, &self.motion, self.reduced_motion, i);
-            if !self_contained
-                && can_snap
-                && !is_flight
+            if !self_contained && !no_off_snap && can_snap && !is_flight
                 && unscaled
                 && pcold.snap_layer == 0
                 && (pinh.scale - 1.0).abs() <= 1e-5
@@ -620,7 +623,7 @@ impl RuntimeCore {
             }
             let m = filter_margin + 2.0;
             let vis_r = paint_content::clip::expand_text_line_layout_x(n, screen_r, sc, s);
-            let eff_vp = self.paint.retained_capture_cull_px().unwrap_or(vp);
+            let eff_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
             let mut visible = match node_turn {
                 None => {
                     let vis_clip = if pinh.in_cache() { intersect(pinh.clip, clip) } else { clip };
@@ -644,36 +647,18 @@ impl RuntimeCore {
             };
             self.paint.seen[i] = visible;
 
-            // A slide may sweep wholly outside its clip; judge visibility at its resting place.
-            let home = match n.looping.as_ref().map(|l| l.kind) {
-                Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
-                    let o = self.scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-                    [r[0] - o.x * s, r[1] - o.y * s, r[2] - o.x * s, r[3] - o.y * s]
-                }
-                _ => r,
+            if paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i) { slide_outer = Some((i, clip, pinh.clip)); }
+            let (loop_clip, loop_pinh_clip) = match (counter_slide_parent, slide_outer) {
+                (Some(pr), Some((sp, oc, op))) if sp == pr => (oc, op),
+                _ => (clip, pinh.clip),
             };
             // A loop at its brightest under one 8-bit step can't be seen: let it sleep.
-            let loop_vis = match node_turn {
-                None => clip[2] > clip[0] && clip[3] > clip[1]
-                    && home[2] > clip[0].max(vp[0] - filter_margin) && home[0] < clip[2].min(vp[2] + filter_margin)
-                    && home[3] > clip[1].max(vp[1] - filter_margin) && home[1] < clip[3].min(vp[3] + filter_margin),
-                Some(t) if !t.is_singular() => {
-                    let lc = if direct_shape_turn.is_some() { NO_CLIP } else { intersect(pinh.clip, clip) };
-                    let sh = t.bbox(home);
-                    let oc = t.outer_clip;
-                    lc[2] > lc[0] && lc[3] > lc[1] && oc[2] > oc[0] && oc[3] > oc[1]
-                        && home[2] > lc[0] - filter_margin && home[0] < lc[2] + filter_margin
-                        && home[3] > lc[1] - filter_margin && home[1] < lc[3] + filter_margin
-                        && sh[2] > oc[0].max(vp[0] - filter_margin) && sh[0] < oc[2].min(vp[2] + filter_margin)
-                        && sh[3] > oc[1].max(vp[1] - filter_margin) && sh[1] < oc[3].min(vp[3] + filter_margin)
-                }
-                Some(_) => false,
-            };
+            let loop_vis = pose::loop_visible(&self.tree.nodes, &self.scene, i, counter_slide_parent, r, loop_clip, loop_pinh_clip, vp, filter_margin, s, node_turn, direct_shape_turn.is_some());
             if self.frame.live.visible() && base_opacity >= 1.0 / 255.0 && !self.reduced_motion && loop_vis {
                 self.motion.schedule_loop_wake(&mut self.paint, &self.scene, self.clock, self.time_scale, node_id, lnow, now, &mut ambient);
             }
 
-            if self.tree.has_retained_layer { self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, layer_depth: layers.len() }, &mut clip, &mut pinh.clip, &mut visible); }
+            if self.tree.has_retained_layer { self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, isolate, layer_depth: layers.len() }, &mut clip, &mut pinh.clip, &mut visible); }
             let layers::LayerScope {
                 o,
                 skip_paint,
@@ -687,6 +672,7 @@ impl RuntimeCore {
                 hit_origin,
                 primitive_start,
                 surface_start,
+                layer_round,
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
@@ -743,7 +729,7 @@ impl RuntimeCore {
             if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = crate::video::fold_unpulled(video_signature, surface); }
             self.paint.node_animated_icon = false;
             self.paint.node_image = paint_keep::NodeImage::None;
-            let un_snapped_offset = n.vis.offset != [0.0; 2] && !own_offset_snapped;
+            let un_snapped_offset = n.vis.offset != [0.0; 2] && !own_offset_snapped && !no_off_snap;
             let shape_origin = if off_d_rest == [0.0; 2] {
                 [rect_pt[0], rect_pt[1]]
             } else {
@@ -755,14 +741,15 @@ impl RuntimeCore {
                 self.paint.note_marquee(&self.tree.nodes, (self.tree.has_above, key_ix), &self.motion, &self.scene, self.instances.len(), s, self.viewport, &pinh, &pcold, i, mq_ok, [clip, fade, fade_origin]);
             }
             let (faded_slot, text_start) = if painted {
+                let leaf_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
                 self.paint_or_snapshot_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact: r_paint_exact, raw_edges,
                     shape: (snaps, shape_origin, shape_size),
-                    radii, w, h, sc,
+                    radii, w, h, sc, scale_ratio: 1.0,
                     o: o * hairline_alpha,
                     base_own, hairline_alpha, effective_opacity, base_opacity,
                     draw: p.draw,
-                    m, clip, hit_clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
+                    m, clip, hit_clip, fade, fade_origin, vp: leaf_vp, pressed, press_to, loop_value, blur_hole,
                     effect_emitted, cover, scale_motion, scale_lands_at_one,
                     snap_rest: snap_rest.as_ref(),
                     next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer: !layers.is_empty(),
@@ -784,15 +771,16 @@ impl RuntimeCore {
                 primitive_start, surface_start, faded_slot, text_start, glyphs_clear, r, r_exact,
                 r_paint_exact, rect_pt, screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled,
                 can_snap, gliding, steps, snap_disabled, opens_snap_layer, snap_layer, snap_rest,
-                off_d_rest, un_snapped_offset, direct_shape_turn, clip, fade, fade_origin, rounded,
+                off_d_rest, un_snapped_offset, direct_shape_turn, clip, fade, fade_origin, rounded, layer_round,
                 hit_clip, hit_fade, hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
                 group, hover_owner, group_hidden, pressed, press_to, press_k: if screen_text { 1.0 } else { press_k }, press_anchor,
                 hit_press_off, press_off_by, anchor, anchor_to,
                 exact_anchor: sp.has_exact_anchor.then_some([sp.exact_anchor_y, sp.exact_anchor_to_y]), blur, m, visible, isolate,
                 in_cache, open_cache, skip_paint, is_flight, raised, own_scale_moving,
                 scale_motion, cover, own_turn, node_turn, turn_index, growth_bottom,
-                in_open_layer: !layers.is_empty(), own_faded: paint_own < 1.0 || cycle_iso, loop_drawn,
+                in_open_layer: !layers.is_empty(), own_faded: paint_own < 1.0 || cycle_iso, loop_drawn, layers: &mut layers,
             });
+            if self.tree.has_retained_layer { self.activate_retained_viewport_children(i, layers.len()); }
         }
         self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient)
     }

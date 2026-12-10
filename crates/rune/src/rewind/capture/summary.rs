@@ -7,10 +7,29 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use crate::runtime::HashSet;
+
 use super::{
-    BadFrameFinding, BadFrameReason, CaptureSummary, IDLE_GAP_THRESHOLD_MS, Runecap, SemanticDelta,
-    SemanticDivergence, SemanticNode, SemanticNodeUpdate, SemanticSnapshot,
+    BadFrameFinding, BadFrameReason, CaptureSummary, IDLE_GAP_THRESHOLD_MS, MAX_CAPTURE_ELEMENTS,
+    Runecap, SemanticDelta, SemanticDivergence, SemanticNode, SemanticNodeUpdate, SemanticSnapshot,
 };
+
+fn escape_control_chars(s: &str) -> String {
+    if !s.chars().any(char::is_control) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
 
 /// Computes the exact incremental semantic delta transforming `base` into `next`.
 pub fn diff_semantic_snapshots(base: &SemanticSnapshot, next: &SemanticSnapshot) -> SemanticDelta {
@@ -200,11 +219,15 @@ impl Runecap {
             .collect();
         for (idx, frame) in self.timeline_frames.iter().enumerate() {
             let mut jump_ids = Vec::new();
+            let mut jump_seen: HashSet<u32> = HashSet::default();
             let mut max_jump = 0.0f32;
             for d in &frame.deltas {
                 let before = state.get(&d.id).copied();
                 if d.mask == 0 {
                     state.remove(&d.id);
+                    continue;
+                }
+                if before.is_none() && state.len() >= MAX_CAPTURE_ELEMENTS as usize {
                     continue;
                 }
                 let mut next = before.unwrap_or([0; 5]);
@@ -215,7 +238,9 @@ impl Runecap {
                 }
                 state.insert(d.id, next);
                 if d.jump {
-                    jump_ids.push(d.id);
+                    if jump_seen.insert(d.id) {
+                        jump_ids.push(d.id);
+                    }
                     if let Some(prev) = before {
                         max_jump = max_jump.max(edge_distance_pt(prev, next));
                     }
@@ -314,16 +339,17 @@ impl Runecap {
         writeln!(
             out,
             "- Kind: `{}` (exact arbitrary-process replay: `{}`)",
-            self.capture_kind, self.exact_replay_supported
+            escape_control_chars(&self.capture_kind),
+            self.exact_replay_supported
         )
         .ok();
         writeln!(
             out,
             "- Build: rune {} on {}/{} (build_id: {})",
-            self.identity.rune_version,
-            self.identity.target_os,
-            self.identity.target_arch,
-            self.identity.build_id.as_deref().unwrap_or("none")
+            escape_control_chars(&self.identity.rune_version),
+            escape_control_chars(&self.identity.target_os),
+            escape_control_chars(&self.identity.target_arch),
+            escape_control_chars(self.identity.build_id.as_deref().unwrap_or("none"))
         )
         .ok();
         writeln!(
@@ -339,7 +365,7 @@ impl Runecap {
         writeln!(
             out,
             "- Privacy: `{}` (raw text excluded: {}, dynamic keys excluded: {}, secure input excluded: {}, IME/key events excluded: {}, external effects excluded: {})",
-            self.privacy.mode,
+            escape_control_chars(&self.privacy.mode),
             self.privacy.raw_text_excluded,
             self.privacy.dynamic_keys_excluded,
             self.privacy.secure_input_excluded,
@@ -416,14 +442,15 @@ impl Runecap {
         if !self.unsupported_features.is_empty() {
             writeln!(out, "- Unsupported/GPU-specific features observed:").ok();
             for u in &self.unsupported_features {
+                let feat = escape_control_chars(&u.feature);
                 match u.sample_capture_id {
                     Some(id) => writeln!(
                         out,
-                        "  - `{}` (count: {}, sample node #{id})",
-                        u.feature, u.count
+                        "  - `{feat}` (count: {}, sample node #{id})",
+                        u.count
                     )
                     .ok(),
-                    None => writeln!(out, "  - `{}` (count: {})", u.feature, u.count).ok(),
+                    None => writeln!(out, "  - `{feat}` (count: {})", u.count).ok(),
                 };
             }
         }

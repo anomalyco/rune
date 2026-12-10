@@ -133,9 +133,14 @@ impl Retire<Weak<Gpu>> {
     }
 
     /// Runs a due non-blocking poll, clearing once the tracked submission has retired or backing
-    /// off while it is still in flight. Returns `true` when a pending retirement finishes.
+    /// off while it is still in flight. Also clears immediately if the tracked device has already
+    /// dropped. Returns `true` when a pending retirement finishes.
     pub(crate) fn poll_due(&mut self, now: Instant) -> bool {
         let was_pending = matches!(self, Retire::Pending { .. });
+        if matches!(self, Retire::Pending { gpu, .. } if gpu.strong_count() == 0) {
+            self.clear();
+            return true;
+        }
         for effect in self.step(RetireEvent::Due { now }) {
             match effect {
                 RetireEffect::PollNow => {
@@ -147,11 +152,15 @@ impl Retire<Weak<Gpu>> {
                         self.clear();
                         return true;
                     };
-                    match rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll) {
-                        Ok(wgpu::PollStatus::Poll) if !done.load(Ordering::Acquire) => {
-                            self.step(RetireEvent::StillBusy { now });
-                        }
-                        _ => self.clear(),
+                    let still_busy = matches!(
+                        rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll),
+                        Ok(wgpu::PollStatus::Poll)
+                    ) && !done.load(Ordering::Acquire);
+                    drop(gpu);
+                    if still_busy && self.is_active() {
+                        self.step(RetireEvent::StillBusy { now });
+                    } else {
+                        self.clear();
                     }
                 }
             }
@@ -178,8 +187,10 @@ impl Retire<Weak<Gpu>> {
             self.retire_now(gpu, now);
             renderer.trim_uploads();
         }
-        let snap = renderer.residency_snapshot(rt.residency_window_id(), Some(&rt.text.atlas), Some(&rt.images));
+        let wid = rt.residency_window_id();
+        let snap = renderer.residency_snapshot(wid, Some(&rt.text.atlas), Some(&rt.images));
         rt.set_gpu_residency(Some(snap));
+        rt.set_gpu_resource_usage(Some(renderer.gpu_resource_usage_for(wid)));
         crate::render::residency::publish_window_residency(snap);
     }
 
@@ -193,8 +204,10 @@ impl Retire<Weak<Gpu>> {
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
         }
         renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
-        let snap = renderer.residency_snapshot(rt.residency_window_id(), Some(&rt.text.atlas), Some(&rt.images));
+        let wid = rt.residency_window_id();
+        let snap = renderer.residency_snapshot(wid, Some(&rt.text.atlas), Some(&rt.images));
         rt.set_gpu_residency(Some(snap));
+        rt.set_gpu_resource_usage(Some(renderer.gpu_resource_usage_for(wid)));
         crate::render::residency::publish_window_residency(snap);
     }
 
@@ -208,6 +221,25 @@ impl Retire<Weak<Gpu>> {
 }
 
 impl<T> Retire<Weak<T>> {
+    fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Retire::Pending { gpu, done, .. }
+                if gpu.strong_count() > 0 && !done.load(Ordering::Acquire)
+        )
+    }
+
+    fn live_deadline(&self) -> Option<Instant> {
+        match self {
+            Retire::Pending { gpu, done, due, .. }
+                if gpu.strong_count() > 0 && !done.load(Ordering::Acquire) =>
+            {
+                Some(*due)
+            }
+            _ => None,
+        }
+    }
+
     fn tracks(&self, target: &Arc<T>) -> bool {
         match self {
             Retire::Idle => false,
@@ -319,22 +351,12 @@ impl<T> RetireSet<T> {
     /// Earliest retry deadline across still-pending live entries (`None` when empty, completed,
     /// or every tracked device has already dropped).
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.entries
-            .iter()
-            .filter_map(|entry| match entry {
-                Retire::Pending { gpu, .. } if gpu.strong_count() == 0 => None,
-                other => other.deadline(),
-            })
-            .min()
+        self.entries.iter().filter_map(Retire::live_deadline).min()
     }
 
     /// Drops completed, idle, or already-deallocated device entries without polling.
-    fn prune_inactive(&mut self) {
-        self.entries.retain(|entry| matches!(
-            entry,
-            Retire::Pending { gpu, done, .. }
-                if gpu.strong_count() > 0 && !done.load(Ordering::Acquire)
-        ));
+    pub(crate) fn prune_inactive(&mut self) {
+        self.entries.retain(Retire::is_active);
     }
 
     pub(crate) fn clear(&mut self) {
@@ -349,14 +371,14 @@ impl RetireSet<Gpu> {
         self.prune_inactive();
         if let Some(idx) = self.entries.iter().position(|entry| entry.tracks(gpu)) {
             self.entries[idx].retire_now(gpu, now);
-            if matches!(self.entries[idx], Retire::Idle) {
+            if !self.entries[idx].is_active() {
                 self.entries.swap_remove(idx);
             }
             return;
         }
         let mut entry = Retire::default();
         entry.retire_now(gpu, now);
-        if matches!(entry, Retire::Pending { .. }) {
+        if entry.is_active() {
             self.entries.push(entry);
         }
     }
@@ -364,9 +386,10 @@ impl RetireSet<Gpu> {
     /// Polls every entry whose retry deadline has arrived and removes completed, lost, or dropped
     /// entries.
     pub(crate) fn poll_due(&mut self, now: Instant) {
+        self.prune_inactive();
         self.entries.retain_mut(|entry| {
             entry.poll_due(now);
-            matches!(entry, Retire::Pending { .. })
+            entry.is_active()
         });
     }
 }

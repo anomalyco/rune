@@ -173,7 +173,7 @@ pub fn gauges() -> Vec<(&'static str, i64)> {
         .map(|p| unsafe { &*p })
         .map(|g| (g.name, g.get()))
         .collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.sort_by_key(|b| std::cmp::Reverse(b.1));
     out
 }
 
@@ -189,7 +189,7 @@ pub fn external_gauges() -> Vec<(&'static str, i64)> {
         .filter(|g| g.kind == GaugeKind::External)
         .map(|g| (g.name, g.get()))
         .collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.sort_by_key(|b| std::cmp::Reverse(b.1));
     out
 }
 

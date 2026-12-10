@@ -6,35 +6,24 @@
 //! 3. X11 `XFixesSelectSelectionInput` on `CLIPBOARD` (`#[cfg(x11)]`) on a private `poll(2)`
 //!    thread (zero idle polling).
 
-#![allow(unsafe_code)]
-
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child};
-use wayland_protocols::ext::data_control::v1::client::{
-    ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
-    ext_data_control_manager_v1::ExtDataControlManagerV1,
-    ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
-};
-use wayland_protocols_wlr::data_control::v1::client::{
-    zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
-    zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
-    zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
-};
+use wayland_client::globals::{GlobalList, registry_queue_init};
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::{Connection, EventQueue, QueueHandle};
 
 use super::{EmitFn, LinuxRevisionGuard, SelectionTracker};
 use crate::clipboard::lock;
-use crate::pipe::drain_queue;
-use crate::pipe::unix::{
-    DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded,
+use crate::clipboard::offer::SelectionKind;
+use crate::clipboard::wayland::protocol::{
+    DataControlDevice, DataControlHandler, DataControlManager, DataControlOffer, bind_seats,
+    impl_data_control_dispatch, poll_queue,
 };
+use crate::pipe::drain_queue;
+use crate::pipe::unix::{DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded};
 
 struct FocusedState {
     emit: EmitFn,
@@ -157,66 +146,10 @@ enum WaylandAttempt {
     NotRunning,
 }
 
-enum Manager {
-    Ext(ExtDataControlManagerV1),
-    Zwlr(ZwlrDataControlManagerV1),
-}
-
-impl Manager {
-    fn get_device(&self, seat: &WlSeat, qh: &QueueHandle<WlWatchState>, seat_id: u32) -> Device {
-        match self {
-            Self::Ext(m) => Device::Ext(m.get_data_device(seat, qh, seat_id)),
-            Self::Zwlr(m) => Device::Zwlr(m.get_data_device(seat, qh, seat_id)),
-        }
-    }
-
-    fn destroy(&self) {
-        match self {
-            Self::Ext(m) => m.destroy(),
-            Self::Zwlr(m) => m.destroy(),
-        }
-    }
-}
-
-enum Device {
-    Ext(ExtDataControlDeviceV1),
-    Zwlr(ZwlrDataControlDeviceV1),
-}
-
-impl Device {
-    fn destroy(&self) {
-        match self {
-            Self::Ext(d) => d.destroy(),
-            Self::Zwlr(d) => d.destroy(),
-        }
-    }
-}
-
-enum Offer {
-    Ext(ExtDataControlOfferV1),
-    Zwlr(ZwlrDataControlOfferV1),
-}
-
-impl Offer {
-    fn id(&self) -> u32 {
-        match self {
-            Self::Ext(o) => o.id().protocol_id(),
-            Self::Zwlr(o) => o.id().protocol_id(),
-        }
-    }
-
-    fn destroy(&self) {
-        match self {
-            Self::Ext(o) => o.destroy(),
-            Self::Zwlr(o) => o.destroy(),
-        }
-    }
-}
-
 struct WlWatchState {
-    manager: Manager,
-    seats: HashMap<u32, (WlSeat, Device)>,
-    pending_offers: HashMap<u32, Offer>,
+    manager: DataControlManager,
+    seats: HashMap<u32, (WlSeat, DataControlDevice)>,
+    pending_offers: HashMap<u32, DataControlOffer>,
     tracker: SelectionTracker,
     ready: bool,
     emit: EmitFn,
@@ -224,37 +157,17 @@ struct WlWatchState {
 }
 
 impl WlWatchState {
-    fn add_seat(&mut self, seat_id: u32, seat: WlSeat, qh: &QueueHandle<Self>) {
-        let device = self.manager.get_device(&seat, qh, seat_id);
-        if let Some((old_seat, old_dev)) = self.seats.insert(seat_id, (seat, device)) {
-            old_dev.destroy();
-            old_seat.release();
-        }
-    }
-
-    fn remove_seat(&mut self, seat_id: u32) {
-        self.tracker.remove_seat(seat_id);
-        if let Some((seat, dev)) = self.seats.remove(&seat_id) {
-            dev.destroy();
-            seat.release();
-        }
-    }
-
-    fn register_offer(&mut self, offer: Offer) {
-        self.pending_offers.insert(offer.id(), offer);
-    }
-
-    fn consume_offer(&mut self, offer: Option<Offer>) -> bool {
+    fn consume_offer(&mut self, offer: Option<DataControlOffer>) -> bool {
         let Some(offer) = offer else {
             return false;
         };
-        let pid = offer.id();
+        let pid = offer.protocol_id();
         self.pending_offers.remove(&pid);
         offer.destroy();
         true
     }
 
-    fn on_clipboard_selection(&mut self, seat_id: u32, offer: Option<Offer>) {
+    fn on_clipboard_selection(&mut self, seat_id: u32, offer: Option<DataControlOffer>) {
         let has_offer = self.consume_offer(offer);
         let changed = self.tracker.step(seat_id, has_offer);
         if self.ready
@@ -266,7 +179,7 @@ impl WlWatchState {
         }
     }
 
-    fn on_primary_selection(&mut self, offer: Option<Offer>) {
+    fn on_primary_selection(&mut self, offer: Option<DataControlOffer>) {
         let _ = self.consume_offer(offer);
     }
 
@@ -283,135 +196,40 @@ impl WlWatchState {
     }
 }
 
-impl Dispatch<WlRegistry, GlobalListContents> for WlWatchState {
-    fn event(
-        state: &mut Self,
-        registry: &WlRegistry,
-        event: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_registry::Event::Global { name, interface, version }
-                if interface == WlSeat::interface().name =>
-            {
-                let seat = registry.bind::<WlSeat, _, _>(name, version.min(5), qh, name);
-                state.add_seat(name, seat, qh);
-            }
-            wl_registry::Event::GlobalRemove { name } if state.seats.contains_key(&name) => {
-                state.remove_seat(name);
-            }
-            _ => {}
+impl DataControlHandler for WlWatchState {
+    fn add_seat(&mut self, seat_id: u32, seat: WlSeat, qh: &QueueHandle<Self>) {
+        let device = self.manager.get_device(&seat, qh, seat_id);
+        if let Some((old_seat, old_dev)) = self.seats.insert(seat_id, (seat, device)) {
+            old_dev.destroy();
+            old_seat.release();
+        }
+    }
+
+    fn has_seat(&self, seat_id: u32) -> bool {
+        self.seats.contains_key(&seat_id)
+    }
+
+    fn remove_seat(&mut self, seat_id: u32) {
+        self.tracker.remove_seat(seat_id);
+        if let Some((seat, dev)) = self.seats.remove(&seat_id) {
+            dev.destroy();
+            seat.release();
+        }
+    }
+
+    fn on_data_offer(&mut self, offer: DataControlOffer) {
+        self.pending_offers.insert(offer.protocol_id(), offer);
+    }
+
+    fn on_selection(&mut self, seat_id: u32, kind: SelectionKind, offer: Option<DataControlOffer>) {
+        match kind {
+            SelectionKind::Clipboard => self.on_clipboard_selection(seat_id, offer),
+            SelectionKind::Primary => self.on_primary_selection(offer),
         }
     }
 }
 
-impl Dispatch<WlSeat, u32> for WlWatchState {
-    fn event(_: &mut Self, _: &WlSeat, _: wl_seat::Event, _: &u32, _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<ExtDataControlManagerV1, ()> for WlWatchState {
-    fn event(
-        _: &mut Self,
-        _: &ExtDataControlManagerV1,
-        _: <ExtDataControlManagerV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {}
-}
-
-impl Dispatch<ZwlrDataControlManagerV1, ()> for WlWatchState {
-    fn event(
-        _: &mut Self,
-        _: &ZwlrDataControlManagerV1,
-        _: <ZwlrDataControlManagerV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {}
-}
-
-impl Dispatch<ExtDataControlDeviceV1, u32> for WlWatchState {
-    fn event(
-        state: &mut Self,
-        _: &ExtDataControlDeviceV1,
-        event: ext_data_control_device_v1::Event,
-        seat_id: &u32,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            ext_data_control_device_v1::Event::DataOffer { id } => {
-                state.register_offer(Offer::Ext(id));
-            }
-            ext_data_control_device_v1::Event::Selection { id } => {
-                state.on_clipboard_selection(*seat_id, id.map(Offer::Ext));
-            }
-            ext_data_control_device_v1::Event::PrimarySelection { id } => {
-                state.on_primary_selection(id.map(Offer::Ext));
-            }
-            ext_data_control_device_v1::Event::Finished => state.remove_seat(*seat_id),
-            _ => {}
-        }
-    }
-
-    event_created_child!(WlWatchState, ExtDataControlDeviceV1, [
-        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
-    ]);
-}
-
-impl Dispatch<ZwlrDataControlDeviceV1, u32> for WlWatchState {
-    fn event(
-        state: &mut Self,
-        _: &ZwlrDataControlDeviceV1,
-        event: zwlr_data_control_device_v1::Event,
-        seat_id: &u32,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            zwlr_data_control_device_v1::Event::DataOffer { id } => {
-                state.register_offer(Offer::Zwlr(id));
-            }
-            zwlr_data_control_device_v1::Event::Selection { id } => {
-                state.on_clipboard_selection(*seat_id, id.map(Offer::Zwlr));
-            }
-            zwlr_data_control_device_v1::Event::PrimarySelection { id } => {
-                state.on_primary_selection(id.map(Offer::Zwlr));
-            }
-            zwlr_data_control_device_v1::Event::Finished => state.remove_seat(*seat_id),
-            _ => {}
-        }
-    }
-
-    event_created_child!(WlWatchState, ZwlrDataControlDeviceV1, [
-        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
-    ]);
-}
-
-impl Dispatch<ExtDataControlOfferV1, ()> for WlWatchState {
-    fn event(
-        _: &mut Self,
-        _: &ExtDataControlOfferV1,
-        _: ext_data_control_offer_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {}
-}
-
-impl Dispatch<ZwlrDataControlOfferV1, ()> for WlWatchState {
-    fn event(
-        _: &mut Self,
-        _: &ZwlrDataControlOfferV1,
-        _: zwlr_data_control_offer_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {}
-}
+impl_data_control_dispatch!(WlWatchState);
 
 enum WlReady {
     DataControl(LinuxRevisionGuard, u64),
@@ -441,15 +259,7 @@ fn start_wayland(emit: EmitFn) -> WaylandAttempt {
                 return;
             };
             let qh = queue.handle();
-            let Ok(manager) = globals
-                .bind::<ExtDataControlManagerV1, _, _>(&qh, 1..=1, ())
-                .map(Manager::Ext)
-                .or_else(|_| {
-                    globals
-                        .bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ())
-                        .map(Manager::Zwlr)
-                })
-            else {
+            let Some(manager) = DataControlManager::bind(&globals, &qh) else {
                 ready_tx.send(WlReady::FocusedOnly).ok();
                 return;
             };
@@ -462,16 +272,7 @@ fn start_wayland(emit: EmitFn) -> WaylandAttempt {
                 emit,
                 revision: None,
             };
-            let seats: Vec<(u32, u32)> = globals.contents().with_list(|list| {
-                list.iter()
-                    .filter(|g| g.interface == WlSeat::interface().name)
-                    .map(|g| (g.name, g.version))
-                    .collect()
-            });
-            for (name, version) in seats {
-                let seat = globals.registry().bind::<WlSeat, _, _>(name, version.min(5), &qh, name);
-                state.add_seat(name, seat, &qh);
-            }
+            bind_seats(&globals, &mut state, &qh);
             if queue.roundtrip(&mut state).is_err() {
                 state.teardown();
                 ready_tx.send(WlReady::NotRunning).ok();
@@ -490,7 +291,13 @@ fn start_wayland(emit: EmitFn) -> WaylandAttempt {
     };
     match ready_rx.recv_timeout(Duration::from_secs(2)) {
         Ok(WlReady::DataControl(revision, initial)) => WaylandAttempt::DataControl(
-            ThreadWatch { stop, wake, done: done_wait, revision, thread: Some(thread) },
+            ThreadWatch {
+                stop,
+                wake,
+                done: done_wait,
+                revision,
+                thread: Some(thread),
+            },
             initial,
         ),
         Ok(WlReady::FocusedOnly) => {
@@ -514,49 +321,11 @@ fn run_wayland_loop(
     stop: &AtomicBool,
     wake: &StopSignal,
 ) {
-    let wfd = wake.poll_fd();
     while !stop.load(Ordering::Acquire) {
         if !drain_queue(queue, state) {
             break;
         }
-        if stop.load(Ordering::Acquire) || queue.flush().is_err() {
-            break;
-        }
-        let Some(guard) = queue.prepare_read() else {
-            continue;
-        };
-        let wl_fd = guard.connection_fd().as_raw_fd();
-        let mut pfds = [
-            libc::pollfd { fd: wl_fd, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: wfd, events: libc::POLLIN, revents: 0 },
-        ];
-        // SAFETY: `wl_fd` is guarded by `guard` and `wfd` is owned by `wake`.
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-        if ret < 0 {
-            drop(guard);
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if pfds[1].revents != 0 {
-            wake.drain();
-        }
-        if pfds[0].revents & libc::POLLIN != 0 {
-            if let Err(err) = guard.read() {
-                let would_block = matches!(
-                    &err,
-                    wayland_client::backend::WaylandError::Io(io_err)
-                        if io_err.kind() == std::io::ErrorKind::WouldBlock
-                );
-                if !would_block {
-                    break;
-                }
-            }
-        } else {
-            drop(guard);
-        }
-        if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        if stop.load(Ordering::Acquire) || queue.flush().is_err() || !poll_queue(queue, wake) {
             break;
         }
     }
@@ -567,7 +336,10 @@ fn run_wayland_loop(
 // ---------------------------------------------------------------------------
 
 #[cfg(x11)]
+#[allow(unsafe_code)]
 fn start_x11(emit: EmitFn) -> Option<(ThreadWatch, u64)> {
+    use std::os::fd::AsRawFd;
+
     use x11rb::connection::Connection as _;
     use x11rb::protocol::Event as XEvent;
     use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
@@ -606,7 +378,12 @@ fn start_x11(emit: EmitFn) -> Option<(ThreadWatch, u64)> {
                     &CreateWindowAux::new(),
                 )
                 .ok()?;
-                let clipboard = conn.intern_atom(false, b"CLIPBOARD").ok()?.reply().ok()?.atom;
+                let clipboard = conn
+                    .intern_atom(false, b"CLIPBOARD")
+                    .ok()?
+                    .reply()
+                    .ok()?
+                    .atom;
                 let had_owner = conn
                     .get_selection_owner(clipboard)
                     .ok()?
@@ -616,7 +393,12 @@ fn start_x11(emit: EmitFn) -> Option<(ThreadWatch, u64)> {
                 let mask = SelectionEventMask::SET_SELECTION_OWNER
                     | SelectionEventMask::SELECTION_WINDOW_DESTROY
                     | SelectionEventMask::SELECTION_CLIENT_CLOSE;
-                if conn.xfixes_select_selection_input(window, clipboard, mask).ok()?.check().is_err() {
+                if conn
+                    .xfixes_select_selection_input(window, clipboard, mask)
+                    .ok()?
+                    .check()
+                    .is_err()
+                {
                     conn.destroy_window(window).ok();
                     conn.flush().ok();
                     return None;
@@ -661,8 +443,16 @@ fn start_x11(emit: EmitFn) -> Option<(ThreadWatch, u64)> {
                     break;
                 }
                 let mut pfds = [
-                    libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
-                    libc::pollfd { fd: wfd, events: libc::POLLIN, revents: 0 },
+                    libc::pollfd {
+                        fd: xfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
                 ];
                 // SAFETY: both descriptors remain open for the lifetime of this loop.
                 let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
@@ -684,11 +474,21 @@ fn start_x11(emit: EmitFn) -> Option<(ThreadWatch, u64)> {
             conn.flush().ok();
         })
         .ok()?;
-    let Some((revision, initial)) = ready_rx.recv_timeout(Duration::from_secs(2)).ok().flatten() else {
+    let Some((revision, initial)) = ready_rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+    else {
         stop.store(true, Ordering::Release);
         wake.signal();
         let _ = join_bounded(thread, &done_wait, THREAD_JOIN_BOUND);
         return None;
     };
-    Some((ThreadWatch { stop, wake, done: done_wait, revision, thread: Some(thread) }, initial))
+    Some((
+        ThreadWatch {
+            stop,
+            wake,
+            done: done_wait,
+            revision,
+            thread: Some(thread),
+        },
+        initial,
+    ))
 }

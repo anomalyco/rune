@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use rune_highlights::{Lang, LineBytePos, LineEnding, LineStatus, SessionConfig, SessionEdit, Token};
 
-use super::{Highlight, MAX_TOKENS, Paint, SYNTAX_GAUGE, SyntaxSession, kind, rest_syntax_cache};
+use super::{Highlight, MAX_TOKENS, Paint, SYNTAX_GAUGE, SyntaxSession, SyntaxTheme, kind, rest_syntax_cache};
 
 pub(super) const MAX_STREAMS: usize = 4;
 pub(super) const MAX_LAST: usize = 4;
@@ -63,6 +63,12 @@ pub(super) fn push_highlights(out: &mut Vec<Highlight>, capped: &mut bool, runs:
     MAPPED_TOKENS.with(|c| c.set(c.get() + mapped));
 }
 
+struct ThemedStreamSpans {
+    theme: SyntaxTheme,
+    offset: usize,
+    spans: rune::text::CertifiedSpans,
+}
+
 /// One active streaming [`SyntaxSession`] paired with its already-mapped settled [`Highlight`]s,
 /// so each appended chunk tokenizes and maps only newly settled lines and the unfinished tail.
 pub(super) struct CachedStream {
@@ -81,6 +87,8 @@ pub(super) struct CachedStream {
     capped: bool,
     /// Cached `Rc<[Highlight]>` for the current `highlights`, reused when nothing changed.
     rc: Option<Rc<[Highlight]>>,
+    /// Incrementally converted themed [`rune::text::CertifiedSpans`] up to the certified frontier.
+    themed: Option<ThemedStreamSpans>,
     /// The `rune::commit_generation()` when this stream was last used.
     commit: u64,
 }
@@ -102,6 +110,7 @@ impl CachedStream {
             settled: 0,
             capped: false,
             rc: None,
+            themed: None,
             commit: rune::commit_generation(),
         };
         cs.flush_and_collect(code);
@@ -114,6 +123,9 @@ impl CachedStream {
         self.settled_bytes = 0;
         self.settled = 0;
         self.capped = false;
+        if let Some(t) = &mut self.themed {
+            t.spans.clear();
+        }
     }
 
     fn continues(&mut self, code: &str) -> bool {
@@ -184,6 +196,9 @@ impl CachedStream {
         match self.session.apply_edit(edit) {
             Ok(report) if !report.next_pending_line.is_some_and(|n| n < self.settled_lines) => {
                 self.highlights.truncate(self.settled);
+                if let Some(t) = &mut self.themed {
+                    t.spans.truncate(self.settled);
+                }
             }
             Ok(_) => self.clear_settled(),
             Err(_) => {
@@ -270,10 +285,37 @@ impl CachedStream {
     fn shrink_scratch(&mut self) {
         self.session.shrink_scratch();
         self.line_scratch = Vec::new();
+        self.themed = None;
     }
 
     fn rc(&mut self) -> Rc<[Highlight]> {
         self.rc.get_or_insert_with(|| Rc::from(self.highlights.as_slice())).clone()
+    }
+
+    fn certified_spans(&mut self, theme: &SyntaxTheme, offset: usize) -> rune::text::CertifiedSpans {
+        let slot = match &mut self.themed {
+            Some(t) if t.theme == *theme && t.offset == offset => {
+                if t.spans.len() > self.highlights.len() {
+                    t.spans.clear();
+                }
+                t
+            }
+            slot => slot.insert(ThemedStreamSpans {
+                theme: *theme,
+                offset,
+                spans: rune::text::CertifiedSpans::with_capacity(self.highlights.len()),
+            }),
+        };
+        let from = slot.spans.len();
+        if from < self.highlights.len() {
+            theme.append_certified_spans(&self.highlights[from..], offset, &mut slot.spans);
+        }
+        let used = slot.spans.len();
+        let cap = slot.spans.capacity();
+        if cap > LINE_SCRATCH_SHRINK_THRESHOLD && used.saturating_mul(4) < cap {
+            slot.spans.shrink_to(used.saturating_mul(2).max(LINE_SCRATCH_SHRINK_THRESHOLD));
+        }
+        slot.spans.clone()
     }
 
     #[cfg(test)]
@@ -284,7 +326,8 @@ impl CachedStream {
     /// Disjoint wrapper heap bytes not already leased by `self.session` on [`SYNTAX_GAUGE`].
     pub(super) fn extra_bytes(&self) -> usize {
         let rc_bytes = self.rc.as_ref().map_or(0, |r| size_of_val(r.as_ref()));
-        (self.highlights.capacity() + self.line_scratch.capacity()) * size_of::<Highlight>() + rc_bytes
+        let themed_bytes = self.themed.as_ref().map_or(0, |t| t.spans.capacity() * size_of::<rune::Span>());
+        (self.highlights.capacity() + self.line_scratch.capacity()) * size_of::<Highlight>() + rc_bytes + themed_bytes
     }
 
     fn bytes(&self) -> usize {
@@ -387,9 +430,7 @@ impl Lexers {
     }
 
     pub(super) fn single_line_bytes(&self) -> usize {
-        self.single_line
-            .as_ref()
-            .map_or(0, |(_, s, r)| s.capacity() + size_of_val(r.as_ref()))
+        self.single_line.as_ref().map_or(0, |(_, s, r)| s.capacity() + size_of_val(r.as_ref()))
     }
 
     fn sync_gauge(&mut self) {
@@ -399,12 +440,7 @@ impl Lexers {
         let whole = self.whole.heap_bytes();
         let extra: usize = self.streams.iter().map(CachedStream::extra_bytes).sum();
         let last: usize = self.last.iter().map(|(_, s)| s.capacity()).sum();
-        self.gauge.set(
-            whole
-                .saturating_add(extra)
-                .saturating_add(last)
-                .saturating_add(self.single_line_bytes()),
-        );
+        self.gauge.set(whole.saturating_add(extra).saturating_add(last).saturating_add(self.single_line_bytes()));
     }
 
     fn evict_streams(&mut self) {
@@ -466,15 +502,10 @@ impl Lexers {
             if self.single_line.as_ref().is_some_and(|(l, prev, _)| *l == lang && code.starts_with(prev.as_str())) {
                 self.single_line = None;
             }
-            let out = if let Some(i) = self
-                .streams
-                .iter()
-                .position(|s| s.session.inner().lang() == lang)
-                .filter(|&i| {
-                    self.streams.len() >= MAX_STREAMS
-                        || self.stream_bytes().saturating_add(self.streams[i].bytes()) > STREAM_CACHE_BYTES
-                })
-            {
+            let out = if let Some(i) = self.streams.iter().position(|s| s.session.inner().lang() == lang).filter(|&i| {
+                self.streams.len() >= MAX_STREAMS
+                    || self.stream_bytes().saturating_add(self.streams[i].bytes()) > STREAM_CACHE_BYTES
+            }) {
                 let back = self.streams.len() - 1;
                 if i != back {
                     self.streams[i..].rotate_left(1);
@@ -517,6 +548,50 @@ impl Lexers {
         }
         self.sync_gauge();
         out
+    }
+
+    /// Converts a live, still-growing code prefix into themed [`rune::text::CertifiedSpans`],
+    /// reusing settled spans up to the session's certified stable frontier without inserting
+    /// superseded prefixes into [`super::CACHE`].
+    pub(super) fn certified_spans_streaming(
+        &mut self,
+        lang: Lang,
+        code: &str,
+        theme: &SyntaxTheme,
+        offset: usize,
+    ) -> rune::text::CertifiedSpans {
+        if let Some(i) = self.find_stream(lang, code) {
+            self.streams[i].update_continuing(code);
+            let out = self.streams[i].certified_spans(theme, offset);
+            self.evict_streams();
+            return out;
+        }
+        if code.contains('\n') {
+            self.last.retain(|(l, prev)| !(*l == lang && code.starts_with(prev.as_str())));
+            if self.single_line.as_ref().is_some_and(|(l, prev, _)| *l == lang && code.starts_with(prev.as_str())) {
+                self.single_line = None;
+            }
+            let out = if let Some(i) = self.streams.iter().position(|s| s.session.inner().lang() == lang).filter(|&i| {
+                self.streams.len() >= MAX_STREAMS
+                    || self.stream_bytes().saturating_add(self.streams[i].bytes()) > STREAM_CACHE_BYTES
+            }) {
+                let back = self.streams.len() - 1;
+                if i != back {
+                    self.streams[i..].rotate_left(1);
+                }
+                self.streams[back].reset(code);
+                self.streams[back].certified_spans(theme, offset)
+            } else {
+                let mut cs = CachedStream::from_code(lang, code);
+                let out = cs.certified_spans(theme, offset);
+                self.streams.push(cs);
+                out
+            };
+            self.evict_streams();
+            return out;
+        }
+        let hl = self.highlights_streaming_rc(lang, code);
+        theme.certified_spans(&hl, offset)
     }
 
     pub(super) fn rest(&mut self) {

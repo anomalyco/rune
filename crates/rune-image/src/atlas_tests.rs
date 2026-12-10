@@ -709,8 +709,8 @@ fn trim_unused_evicts_unshown_keeps_dropped_shown_deferred_and_row_height() {
     assert!(atlas.has_slot(&resizer, 0));
     assert_eq!(atlas.slots.len(), 2, "unshown live slots evicted");
     assert!(!atlas.deferred_prev_frame.is_empty(), "deferred_prev_frame preserved across active trim");
-    assert_eq!(atlas.pages[0].height, height_before, "active trim skips shrink_to_fit_rows");
-    assert_eq!(atlas.pages[0].dirty, None, "active trim triggers no full re-upload");
+    assert_eq!(atlas.pages[0].height, height_before, "active trim preserves shelf height while deferred rects hold page");
+    assert_eq!(atlas.pages[0].dirty, None, "non-shrunk page triggers no full re-upload");
     assert!(atlas.slots.capacity() < peak_cap, "sparse slot table shrinks");
     drop(unshown);
 }

@@ -636,6 +636,31 @@ impl TextEdit {
         });
     }
 
+    /// Multi-caret kill to end of visual line (`!paragraph`) or hard paragraph (`paragraph`)
+    /// as one atomic undo step.
+    pub(super) fn multi_delete_to_end(&mut self, layout: Option<TextFlow<'_>>, paragraph: bool) {
+        self.multi_erase(EditKind::DeleteRun, |this, a| {
+            if a >= this.text.len() {
+                return (a, a);
+            }
+            let end = if paragraph {
+                this.paragraph_end(a)
+            } else if let Some(l) = layout {
+                this.model_index(l.line_edge(this.display_index(a), true))
+            } else {
+                this.paragraph_end(a)
+            };
+            let to = if end > a {
+                end
+            } else if paragraph || this.text.as_bytes()[a] == b'\n' {
+                next_char(&this.text, a)
+            } else {
+                a
+            };
+            (a, to)
+        });
+    }
+
     /// Deletes each active caret's selection (or the range returned by `collapsed` for a
     /// collapsed caret) as one atomic undo step.
     fn multi_erase(&mut self, kind: EditKind, collapsed: impl Fn(&Self, usize) -> (usize, usize)) {

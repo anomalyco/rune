@@ -561,7 +561,8 @@ impl<Id: PartialEq> DockLayout<Id> {
     /// Returns the root-to-leaf [`DockPath`] for `id`, if present.
     pub fn find_pane(&self, id: &Id) -> Option<DockPath> {
         let mut branches = Vec::new();
-        self.root.as_ref()?.find_path(id, &mut branches).then(|| DockPath(branches))
+        let found = self.root.as_ref()?.find_path(id, &mut branches);
+        found.then_some(DockPath(branches))
     }
     /// Returns `true` when `id` is currently maximized.
     pub fn is_maximized(&self, id: &Id) -> bool { self.maximized.as_ref().is_some_and(|m| m == id) }

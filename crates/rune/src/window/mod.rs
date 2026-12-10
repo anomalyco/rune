@@ -129,7 +129,7 @@ pub(crate) use event_loop::finish_run;
 pub(crate) use event_loop::run_windows;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use file_drop::{DROP_SAMPLE, FileDrop, FileStep};
-#[cfg(any(test, target_arch = "wasm32", all(unix, not(target_os = "macos"))))]
+#[cfg(any(test, target_arch = "wasm32", unix))]
 pub(crate) use keys::consumed_from;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) use keys::pick_typed_text;
@@ -164,7 +164,7 @@ pub(crate) use surface::{wide_color_space_of, window_frame_latency_if_known};
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android"), allow(unused_imports))]
 pub(crate) use surface::{pacing_for_present_mode, poll_pace};
-#[cfg(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) use surface::frame_cap;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use surface::present_mode;

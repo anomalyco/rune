@@ -124,11 +124,11 @@ mod wire_tests {
     use std::time::Duration;
 
     use raw_window_handle::{AppKitDisplayHandle, RawDisplayHandle, WaylandDisplayHandle};
-    use wayland_client::globals::{GlobalListContents, registry_queue_init};
+    use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
     use wayland_client::protocol::wl_compositor::WlCompositor;
     use wayland_client::protocol::wl_registry::{self, WlRegistry};
     use wayland_client::protocol::wl_surface::WlSurface;
-    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+    use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
     use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
     use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
@@ -198,16 +198,119 @@ mod wire_tests {
         PreferredScale { surface: u32, factor: i32 },
     }
 
-    fn spawn_server(
-        mut server: UnixStream,
-        wm_base_version: Option<u32>,
-    ) -> (mpsc::Receiver<Op>, mpsc::Sender<ServerCmd>, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    struct MockServer {
+        op_rx: mpsc::Receiver<Op>,
+        cmd_tx: Option<mpsc::Sender<ServerCmd>>,
+        violations: Arc<Mutex<Vec<String>>>,
+        thread: Option<std::thread::JoinHandle<bool>>,
+    }
+
+    impl MockServer {
+        fn send(&self, cmd: ServerCmd) {
+            if let Some(tx) = self.cmd_tx.as_ref() {
+                tx.send(cmd).ok();
+            }
+        }
+
+        fn finish(mut self) {
+            drop(self.cmd_tx.take());
+            if let Some(thread) = self.thread.take() {
+                let saw_eof = thread.join().expect("mock server thread panicked");
+                assert!(saw_eof, "mock server exited via channel close while client socket was still open");
+            }
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            drop(self.cmd_tx.take());
+            if let Some(thread) = self.thread.take() {
+                thread.join().ok();
+            }
+        }
+    }
+
+    /// Owns the client-side Wayland `Connection`, `EventQueue`, `GlobalList`, and parent proxies
+    /// so `shutdown()` runs before `Connection` drops and every connection clone drops before
+    /// `MockServer` joins (including while unwinding from a panic).
+    struct HostGuard {
+        _parent_xdg: Option<XdgSurface>,
+        _parent_wl: Option<WlSurface>,
+        _wm_base: Option<XdgWmBase>,
+        _compositor: Option<WlCompositor>,
+        _qh: Option<QueueHandle<HostState>>,
+        _globals: Option<GlobalList>,
+        _host_queue: Option<EventQueue<HostState>>,
+        conn: Connection,
+    }
+
+    impl HostGuard {
+        fn bare(client: UnixStream) -> Self {
+            let conn = Connection::from_socket(client).expect("socket");
+            Self {
+                _parent_xdg: None,
+                _parent_wl: None,
+                _wm_base: None,
+                _compositor: None,
+                _qh: None,
+                _globals: None,
+                _host_queue: None,
+                conn,
+            }
+        }
+
+        fn with_parent(
+            client: UnixStream,
+            wm_base_max_ver: u32,
+        ) -> (Self, NonNull<std::ffi::c_void>, u32) {
+            let conn = Connection::from_socket(client).expect("socket");
+            let (globals, host_queue) = registry_queue_init::<HostState>(&conn).expect("globals");
+            let qh = host_queue.handle();
+            let compositor = globals.bind::<WlCompositor, _, _>(&qh, 1..=6, ()).expect("compositor");
+            let wm_base = globals
+                .bind::<XdgWmBase, _, _>(&qh, 1..=wm_base_max_ver, ())
+                .expect("wm_base");
+            let parent_wl = compositor.create_surface(&qh, ());
+            let parent_xdg = wm_base.get_xdg_surface(&parent_wl, &qh, ());
+            let parent_xdg_ptr =
+                NonNull::new(parent_xdg.id().as_ptr().cast()).expect("parent xdg ptr");
+            let parent_xdg_id = parent_xdg.id().protocol_id();
+            conn.flush().ok();
+            let guard = Self {
+                _parent_xdg: Some(parent_xdg),
+                _parent_wl: Some(parent_wl),
+                _wm_base: Some(wm_base),
+                _compositor: Some(compositor),
+                _qh: Some(qh),
+                _globals: Some(globals),
+                _host_queue: Some(host_queue),
+                conn,
+            };
+            (guard, parent_xdg_ptr, parent_xdg_id)
+        }
+
+        fn display_ptr(&self) -> usize {
+            self.conn.display().id().as_ptr() as usize
+        }
+
+        fn display_handle(&self) -> RawDisplayHandle {
+            display_handle(&self.conn)
+        }
+    }
+
+    impl Drop for HostGuard {
+        fn drop(&mut self) {
+            shutdown();
+        }
+    }
+
+    fn spawn_server(mut server: UnixStream, wm_base_version: Option<u32>) -> MockServer {
         let (op_tx, op_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel::<ServerCmd>();
         let violations = Arc::new(Mutex::new(Vec::<String>::new()));
         let viol_thread = Arc::clone(&violations);
         server.set_read_timeout(Some(Duration::from_millis(20))).ok();
-        let thread = std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || -> bool {
             let mut registries = Vec::<u32>::new();
             let mut compositors = Vec::<u32>::new();
             let mut wm_bases = Vec::<u32>::new();
@@ -221,55 +324,68 @@ mod wire_tests {
             let mut header = [0u8; 8];
 
             loop {
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    match cmd {
-                        ServerCmd::Ping(serial) => {
-                            if let Some(&wb) = wm_bases.last() {
-                                let mut p = Vec::new();
-                                push_u32(&mut p, serial);
-                                send_msg(&mut server, wb, 0, &p).ok();
+                let mut cmd_closed = false;
+                loop {
+                    match cmd_rx.try_recv() {
+                        Ok(cmd) => match cmd {
+                            ServerCmd::Ping(serial) => {
+                                if let Some(&wb) = wm_bases.last() {
+                                    let mut p = Vec::new();
+                                    push_u32(&mut p, serial);
+                                    send_msg(&mut server, wb, 0, &p).ok();
+                                }
                             }
-                        }
-                        ServerCmd::ConfigurePopup { popup, xdg_surface, x, y, w, h, serial } => {
-                            let mut p = Vec::new();
-                            push_i32(&mut p, x);
-                            push_i32(&mut p, y);
-                            push_i32(&mut p, w);
-                            push_i32(&mut p, h);
-                            send_msg(&mut server, popup, 0, &p).ok();
-                            let mut s = Vec::new();
-                            push_u32(&mut s, serial);
-                            send_msg(&mut server, xdg_surface, 0, &s).ok();
-                        }
-                        ServerCmd::Repositioned { popup, token } => {
-                            let mut p = Vec::new();
-                            push_u32(&mut p, token);
-                            send_msg(&mut server, popup, 2, &p).ok();
-                        }
-                        ServerCmd::PopupDone { popup } => {
-                            send_msg(&mut server, popup, 1, &[]).ok();
-                        }
-                        ServerCmd::PreferredScale { surface, factor } => {
-                            let mut p = Vec::new();
-                            push_i32(&mut p, factor);
-                            send_msg(&mut server, surface, 2, &p).ok();
+                            ServerCmd::ConfigurePopup { popup, xdg_surface, x, y, w, h, serial } => {
+                                let mut p = Vec::new();
+                                push_i32(&mut p, x);
+                                push_i32(&mut p, y);
+                                push_i32(&mut p, w);
+                                push_i32(&mut p, h);
+                                send_msg(&mut server, popup, 0, &p).ok();
+                                let mut s = Vec::new();
+                                push_u32(&mut s, serial);
+                                send_msg(&mut server, xdg_surface, 0, &s).ok();
+                            }
+                            ServerCmd::Repositioned { popup, token } => {
+                                let mut p = Vec::new();
+                                push_u32(&mut p, token);
+                                send_msg(&mut server, popup, 2, &p).ok();
+                            }
+                            ServerCmd::PopupDone { popup } => {
+                                send_msg(&mut server, popup, 1, &[]).ok();
+                            }
+                            ServerCmd::PreferredScale { surface, factor } => {
+                                let mut p = Vec::new();
+                                push_i32(&mut p, factor);
+                                send_msg(&mut server, surface, 2, &p).ok();
+                            }
+                        },
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            cmd_closed = true;
+                            break;
                         }
                     }
                 }
                 match server.read_exact(&mut header) {
                     Ok(()) => {}
-                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
-                    Err(_) => break,
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                        if cmd_closed {
+                            return false;
+                        }
+                        continue;
+                    }
+                    Err(_) => return true,
                 }
                 let sender = u32_at(&header, 0);
                 let word1 = u32_at(&header, 4);
                 let (size, opcode) = ((word1 >> 16) as usize, (word1 & 0xffff) as u16);
                 if size < 8 {
-                    break;
+                    return false;
                 }
                 let mut payload = vec![0u8; size - 8];
                 if server.read_exact(&mut payload).is_err() {
-                    break;
+                    return true;
                 }
                 if sender == 1 && opcode == 1 && payload.len() >= 4 {
                     let reg = u32_at(&payload, 0);
@@ -402,7 +518,7 @@ mod wire_tests {
                 }
             }
         });
-        (op_rx, cmd_tx, violations, thread)
+        MockServer { op_rx, cmd_tx: Some(cmd_tx), violations, thread: Some(thread) }
     }
 
     fn display_handle(host: &Connection) -> RawDisplayHandle {
@@ -442,15 +558,16 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 1.0,
                     grab: None,
+                    passive: false,
                 },
             )
         };
         assert_eq!(non_wl, Err(PopupFallbackReason::UnsupportedBackend));
 
         let (client, server) = UnixStream::pair()?;
-        let (_rx, _tx, _viol, thread) = spawn_server(server, None);
-        let host = Connection::from_socket(client).expect("socket");
-        let ptr = host.display().id().as_ptr() as usize;
+        let mock = spawn_server(server, None);
+        let host = HostGuard::bare(client);
+        let ptr = host.display_ptr();
         register_display_thread(ptr);
 
         // Off-UI-thread call fails with OffUiThread BEFORE wrapping the foreign wl_display!
@@ -470,6 +587,7 @@ mod wire_tests {
                         placement: &placement,
                         scale_factor: 1.0,
                         grab: None,
+                        passive: false,
                     },
                 )
             }
@@ -481,7 +599,7 @@ mod wire_tests {
         // SAFETY: `host` is live on this owning thread and `shutdown()` runs before `drop(host)`.
         let missing = unsafe {
             open_raw(
-                display_handle(&host),
+                host.display_handle(),
                 RawOpenParams {
                     key,
                     parent_xdg_surface: None,
@@ -490,6 +608,7 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 1.0,
                     grab: None,
+                    passive: false,
                 },
             )
         };
@@ -497,7 +616,7 @@ mod wire_tests {
 
         shutdown();
         drop(host);
-        thread.join().ok();
+        mock.finish();
         Ok(())
     }
 
@@ -506,26 +625,15 @@ mod wire_tests {
     fn wire_seat_before_grab_csd_wake_topmost_stack_and_mailbox_priority() -> std::io::Result<()> {
         shutdown();
         let (client, server) = UnixStream::pair()?;
-        let (op_rx, cmd_tx, violations, thread) = spawn_server(server, Some(5));
-
-        let host = Connection::from_socket(client).expect("socket");
-        let ptr = host.display().id().as_ptr() as usize;
+        let mock = spawn_server(server, Some(5));
+        let (host, parent_xdg_ptr, parent_xdg_id) = HostGuard::with_parent(client, 5);
+        let ptr = host.display_ptr();
         register_display_thread(ptr);
 
         let wakes = Rc::new(Cell::new(0u32));
         let wakes_cb = Rc::clone(&wakes);
         let waker: Rc<dyn Fn()> = Rc::new(move || wakes_cb.set(wakes_cb.get() + 1));
         set_host_waker(ptr, 10, Some(waker));
-
-        let (globals, host_queue) = registry_queue_init::<HostState>(&host).expect("globals");
-        let qh = host_queue.handle();
-        let compositor = globals.bind::<WlCompositor, _, _>(&qh, 1..=6, ()).expect("compositor");
-        let wm_base = globals.bind::<XdgWmBase, _, _>(&qh, 1..=5, ()).expect("wm_base");
-        let parent_wl = compositor.create_surface(&qh, ());
-        let parent_xdg = wm_base.get_xdg_surface(&parent_wl, &qh, ());
-        let parent_xdg_ptr = NonNull::new(parent_xdg.id().as_ptr().cast()).expect("parent xdg ptr");
-        let parent_xdg_id = parent_xdg.id().protocol_id();
-        host.flush().ok();
 
         let root_key = WirePopupKey { host_id: 10, popup_id: PopupId::from_raw(1) };
         let csd = ParentGeometry::from_raw(0, -35, 600, 435);
@@ -539,7 +647,7 @@ mod wire_tests {
         // SAFETY: `host` and `parent_xdg` are live on this owning thread; `shutdown()` runs before drop.
         let opened = unsafe {
             open_raw(
-                display_handle(&host),
+                host.display_handle(),
                 RawOpenParams {
                     key: root_key,
                     parent_xdg_surface: Some(parent_xdg_ptr),
@@ -548,13 +656,14 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 2.0,
                     grab: Some(WireGrabRequest { seat: 3, serial: 555, required: true }),
+                    passive: false,
                 },
             )
         }
         .expect("open root xdg_popup");
         assert!(opened.grab_attached && opened.protocol_version == 5);
 
-        let ops = collect_until(&op_rx, |op| matches!(op, Op::SurfaceCommit(_)));
+        let ops = collect_until(&mock.op_rx, |op| matches!(op, Op::SurfaceCommit(_)));
         let (root_xdg_id, root_popup_id, pos_id) = ops
             .iter()
             .find_map(|op| match *op {
@@ -582,7 +691,7 @@ mod wire_tests {
         // SAFETY: `host` is live on this owning thread.
         let early_child = unsafe {
             open_raw(
-                display_handle(&host),
+                host.display_handle(),
                 RawOpenParams {
                     key: child_key,
                     parent_xdg_surface: None,
@@ -591,6 +700,7 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 2.0,
                     grab: None,
+                    passive: false,
                 },
             )
         };
@@ -601,7 +711,7 @@ mod wire_tests {
         // SAFETY: `host` and `parent_xdg` are live on this owning thread.
         let conflict = unsafe {
             open_raw(
-                display_handle(&host),
+                host.display_handle(),
                 RawOpenParams {
                     key: other_host_key,
                     parent_xdg_surface: Some(parent_xdg_ptr),
@@ -610,14 +720,15 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 2.0,
                     grab: Some(WireGrabRequest { seat: 3, serial: 556, required: true }),
+                    passive: false,
                 },
             )
         };
         assert_eq!(conflict, Err(PopupFallbackReason::GrabNotTopmost));
 
         // Ping -> pong + configure -> wake callback fires & translates CSD origin back (-35).
-        cmd_tx.send(ServerCmd::Ping(909)).ok();
-        cmd_tx.send(ServerCmd::ConfigurePopup {
+        mock.send(ServerCmd::Ping(909));
+        mock.send(ServerCmd::ConfigurePopup {
             popup: root_popup_id,
             xdg_surface: root_xdg_id,
             x: 20,
@@ -625,9 +736,9 @@ mod wire_tests {
             w: 180,
             h: 120,
             serial: 77,
-        }).ok();
+        });
         for _ in 0..5 {
-            host_read_once(&host);
+            host_read_once(&host.conn);
             drain_pending_and_wake(ptr);
             if wakes.get() > 0 {
                 break;
@@ -644,19 +755,19 @@ mod wire_tests {
             height: 120,
         }));
         assert!(drain_events(ptr, 99).is_empty());
-        let _ = collect_until(&op_rx, |op| *op == Op::Pong(909));
+        let _ = collect_until(&mock.op_rx, |op| *op == Op::Pong(909));
 
         ack_configure(ptr, root_key, 77, 180.0, 120.0);
-        let ack_ops = collect_until(&op_rx, |op| matches!(op, Op::WindowGeometry { .. }));
+        let ack_ops = collect_until(&mock.op_rx, |op| matches!(op, Op::WindowGeometry { .. }));
         assert!(ack_ops.contains(&Op::AckConfigure { xdg_surface: root_xdg_id, serial: 77 }));
 
         // Reposition v5.
         reposition(ptr, root_key, &placement, 2.0, 123, Some(csd)).expect("reposition");
-        let _ = collect_until(&op_rx, |op| *op == Op::Reposition { popup: root_popup_id, token: 123 });
-        cmd_tx.send(ServerCmd::Repositioned { popup: root_popup_id, token: 123 }).ok();
+        let _ = collect_until(&mock.op_rx, |op| *op == Op::Reposition { popup: root_popup_id, token: 123 });
+        mock.send(ServerCmd::Repositioned { popup: root_popup_id, token: 123 });
         let mut repo_ev = Vec::new();
         for _ in 0..5 {
-            host_read_once(&host);
+            host_read_once(&host.conn);
             repo_ev.extend(drain_events(ptr, 10));
             if repo_ev.contains(&WirePopupEvent::Repositioned { id: root_key.popup_id, token: 123 }) {
                 break;
@@ -669,7 +780,7 @@ mod wire_tests {
         // SAFETY: `host` is live on this owning thread.
         let child = unsafe {
             open_raw(
-                display_handle(&host),
+                host.display_handle(),
                 RawOpenParams {
                     key: child_key,
                     parent_xdg_surface: None,
@@ -678,12 +789,13 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 2.0,
                     grab: Some(WireGrabRequest { seat: 3, serial: 557, required: true }),
+                    passive: false,
                 },
             )
         }
         .expect("open nested grabbed child");
         assert!(child.grab_attached);
-        let child_ops = collect_until(&op_rx, |op| matches!(op, Op::SurfaceCommit(_)));
+        let child_ops = collect_until(&mock.op_rx, |op| matches!(op, Op::SurfaceCommit(_)));
         let child_popup_id = child_ops
             .iter()
             .find_map(|op| match *op {
@@ -701,15 +813,15 @@ mod wire_tests {
 
         // Mailbox priority: accumulate > MAX_PENDING_EVENTS_PER_HOST before draining host 10,
         // fenced by Ping(777) -> Pong(777) so all events land in the same bounded VecDeque.
-        cmd_tx.send(ServerCmd::PopupDone { popup: child_popup_id }).ok();
+        mock.send(ServerCmd::PopupDone { popup: child_popup_id });
         for _ in 0..(MAX_PENDING_EVENTS_PER_HOST + 20) {
-            cmd_tx.send(ServerCmd::PreferredScale { surface: child_surf_id, factor: 2 }).ok();
+            mock.send(ServerCmd::PreferredScale { surface: child_surf_id, factor: 2 });
         }
-        cmd_tx.send(ServerCmd::Ping(777)).ok();
+        mock.send(ServerCmd::Ping(777));
         for _ in 0..16 {
-            host_read_once(&host);
+            host_read_once(&host.conn);
             drain_pending_and_wake(ptr);
-            if op_rx.try_iter().any(|op| op == Op::Pong(777)) {
+            if mock.op_rx.try_iter().any(|op| op == Op::Pong(777)) {
                 break;
             }
         }
@@ -720,7 +832,7 @@ mod wire_tests {
         // Destroying root while grabbed child is above it unwinds grab_stack topmost-first and
         // preserves strict xdg_popup -> xdg_surface -> wl_surface order per popup.
         destroy_popup(ptr, root_key);
-        let teardown = collect_until(&op_rx, |op| matches!(op, Op::DestroyWlSurface(s) if *s != child_surf_id));
+        let teardown = collect_until(&mock.op_rx, |op| matches!(op, Op::DestroyWlSurface(s) if *s != child_surf_id));
         let c_p = teardown.iter().position(|op| *op == Op::DestroyPopup(child_popup_id)).expect("child popup");
         let c_x = teardown.iter().position(|op| matches!(op, Op::DestroyXdgSurface(x) if *x != root_xdg_id)).expect("child xdg");
         let c_w = teardown.iter().position(|op| *op == Op::DestroyWlSurface(child_surf_id)).expect("child wl");
@@ -729,11 +841,11 @@ mod wire_tests {
         assert!(c_p < c_x && c_x < c_w && c_w < r_p && r_p < r_x);
 
         shutdown();
-        let _ = collect_until(&op_rx, |op| matches!(op, Op::DestroyWmBase(_)));
-        assert!(violations.lock().unwrap().is_empty(), "protocol violations: {:?}", *violations.lock().unwrap());
+        let _ = collect_until(&mock.op_rx, |op| matches!(op, Op::DestroyWmBase(_)));
+        assert!(mock.violations.lock().unwrap().is_empty(), "protocol violations: {:?}", *mock.violations.lock().unwrap());
 
         drop(host);
-        thread.join().ok();
+        mock.finish();
         Ok(())
     }
 
@@ -742,23 +854,15 @@ mod wire_tests {
     fn xdg_shell_v2_reports_reposition_unsupported() -> std::io::Result<()> {
         shutdown();
         let (client, server) = UnixStream::pair()?;
-        let (op_rx, _cmd_tx, violations, thread) = spawn_server(server, Some(2));
-        let host = Connection::from_socket(client).expect("socket");
-        let (globals, host_queue) = registry_queue_init::<HostState>(&host).expect("globals");
-        let qh = host_queue.handle();
-        let compositor = globals.bind::<WlCompositor, _, _>(&qh, 1..=6, ()).expect("compositor");
-        let wm_base = globals.bind::<XdgWmBase, _, _>(&qh, 1..=2, ()).expect("wm_base");
-        let parent_wl = compositor.create_surface(&qh, ());
-        let parent_xdg = wm_base.get_xdg_surface(&parent_wl, &qh, ());
-        let parent_ptr = NonNull::new(parent_xdg.id().as_ptr().cast()).expect("parent ptr");
-        host.flush().ok();
+        let mock = spawn_server(server, Some(2));
+        let (host, parent_ptr, _) = HostGuard::with_parent(client, 2);
 
         let key = WirePopupKey { host_id: 20, popup_id: PopupId::from_raw(1) };
         let placement = PopupPlacement::at_point(10.0, 10.0, (120.0, 60.0)).reactive(true);
         // SAFETY: `host` and `parent_xdg` are live on this thread; `shutdown()` runs before drop.
         let opened = unsafe {
             open_raw(
-                display_handle(&host),
+                host.display_handle(),
                 RawOpenParams {
                     key,
                     parent_xdg_surface: Some(parent_ptr),
@@ -767,18 +871,19 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 1.0,
                     grab: None,
+                    passive: false,
                 },
             )
         }
         .expect("open v2");
-        let ops = collect_until(&op_rx, |op| matches!(op, Op::SurfaceCommit(_)));
+        let ops = collect_until(&mock.op_rx, |op| matches!(op, Op::SurfaceCommit(_)));
         assert!(!ops.contains(&Op::PositionerReactive));
         assert_eq!(reposition(opened.display_ptr, key, &placement, 1.0, 1, None), Err(PopupFallbackReason::RepositionUnsupported));
 
         shutdown();
-        assert!(violations.lock().unwrap().is_empty());
+        assert!(mock.violations.lock().unwrap().is_empty());
         drop(host);
-        thread.join().ok();
+        mock.finish();
         Ok(())
     }
 }

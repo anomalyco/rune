@@ -1,9 +1,59 @@
 //! What each node paints this frame, for `rune::motion_gate`: its presented colours, corners,
 //! blurs, shadow, effect payload, image and place in the paint order.
 use super::*;
-use crate::motion_gate::check::paint::{C_BORDER, C_FILL, C_GRADIENT, C_OUTLINE, C_SHADOW, C_TEXT, Paint, S_BACKDROP, S_BLUR, S_BORDER, S_RADIUS, S_SHADOW};
+use crate::motion_gate::check::paint::{C_BORDER, C_FILL, C_GRADIENT, C_OUTLINE, C_SHADOW, C_TEXT, GlyphProbe, Paint, S_BACKDROP, S_BLUR, S_BORDER, S_RADIUS, S_SHADOW};
+
+/// Per-node device-pixel geometry captured while `paint_rank` is active (`motion_gate`).
+#[derive(Clone, Debug)]
+pub(in crate::runtime) struct PixelProbe {
+    pub(in crate::runtime) exact_px: [f32; 4],
+    pub(in crate::runtime) box_px: [f32; 4],
+    pub(in crate::runtime) glyph_px: Option<GlyphProbe>,
+}
 
 impl RuntimeCore {
+    /// Captures node `i`'s unsnapped exact rect, snapped box rect, and emitted `KIND_GLYPH`
+    /// device-pixel bounds + per-glyph origins when `motion_gate` recording (`paint_rank`) is
+    /// enabled.
+    pub(in crate::runtime) fn record_pixel_probe(
+        &mut self,
+        i: usize,
+        exact_px: [f32; 4],
+        box_px: [f32; 4],
+        content_start: usize,
+    ) {
+        let mut g_bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        let mut g_origins = Vec::new();
+        let is_icon = self.tree.nodes[i].vis.icon.is_some();
+        for inst in &self.instances[content_start..] {
+            if inst.params[1] == crate::render::KIND_GLYPH {
+                // Skip icons with an active 1-texel filtering apron (rotating/scaling icons drop
+                // their transparent apron at rest, which shifts quad bounds without moving ink).
+                if is_icon && !self.paint.icon_aprons().is_empty() && inst.uv[2] > 0.0 {
+                    let key = [inst.uv[0].to_bits(), inst.uv[1].to_bits(), inst.params[2].to_bits()];
+                    if self.paint.icon_aprons().contains(&key) {
+                        continue;
+                    }
+                }
+                let [x, y, w, h_px] = inst.rect;
+                g_bounds[0] = g_bounds[0].min(x);
+                g_bounds[1] = g_bounds[1].min(y);
+                g_bounds[2] = g_bounds[2].max(x + w);
+                g_bounds[3] = g_bounds[3].max(y + h_px);
+                g_origins.push([x, y]);
+            }
+        }
+        let glyph_px = (!g_origins.is_empty()).then(|| GlyphProbe {
+            bounds: g_bounds,
+            origins: std::sync::Arc::from(g_origins),
+        });
+        let n_nodes = self.tree.nodes.len();
+        if self.paint.pixel_probes.len() < n_nodes {
+            self.paint.pixel_probes.resize(n_nodes, None);
+        }
+        self.paint.pixel_probes[i] = Some(PixelProbe { exact_px, box_px, glyph_px });
+    }
+
     /// Every presented node's paint, keyed by its path and whether it's leaving. Paint ranks come
     /// from the last frame built once [`Runtime::paint_rank`] is on.
     pub(crate) fn paints(&self) -> HashMap<(String, bool), Paint> {
@@ -99,6 +149,7 @@ impl RuntimeCore {
                 gradient_end = gradient_end.brightness(eff_b);
             }
             let intent = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent()).fold(0u16, |bits, j| bits | self.tree.nodes[j].vis.motion_intent.bits());
+            let probe = self.paint.pixel_probes.get(i).and_then(Option::as_ref);
             let paint = Paint {
                 colors,
                 sizes,
@@ -111,6 +162,9 @@ impl RuntimeCore {
                 instant: n.instant_changes(),
                 at_once: crate::motion_gate::check::paint::at_once(v.instant_motion, v.blur_motion.as_deref().map(|a| a.curve == rune_motion::Curve::Instant)),
                 pointer,
+                exact_px: probe.map(|p| p.exact_px),
+                box_px: probe.map(|p| p.box_px),
+                glyph_px: probe.and_then(|p| p.glyph_px.clone()),
             };
             out.entry((n.path.to_string(), self.subtree_exiting(i))).or_insert(paint);
         }

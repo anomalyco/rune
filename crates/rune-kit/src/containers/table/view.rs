@@ -5,10 +5,12 @@ use std::rc::Rc;
 use rune::{Anim, Color, Drag, El, GrowthSpec, KeyEvent, PointerEvent, PointerPress, ScrollSpec, Tx, col};
 
 use super::render::{HeaderCellFn, RowHeightFn, build_row_el, header_row, resolve_header_fn, resolve_row_height};
+use super::state::KeyOutcome;
 use super::tree::{self, DEFAULT_TREE_INDENT, NestingFn, RowTreeBind, ToggleFn, TreeKeyCtx, TreeVisuals};
 use super::window::{self, BandParams, ColumnPlan};
-use super::{Cell, KeyOutcome, SortDir, TableColumn, TableState, TableStyle, Width};
-use crate::{Kit, ScrollBarStyle};
+use super::{Cell, SortDir, TableColumn, TableState, TableStyle, ViewportScrollBar, Width, scroll_bar_setters};
+use crate::Kit;
+use crate::overlays::combobox::builder_setters;
 
 type CellFn<S> = Rc<dyn Fn(&S, usize, &str) -> Cell>;
 type RowFn<S> = Rc<dyn Fn(&S, usize, El) -> El>;
@@ -267,15 +269,6 @@ impl<S: 'static> TableBind for TableHandlers<S> {
     }
 }
 
-// `Copy` per-view builder value; boxing would heap-allocate on every view build.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Copy)]
-enum TableScrollBar {
-    None,
-    Kit,
-    Styled(ScrollBarStyle),
-}
-
 pub(super) struct TableCore {
     columns: Vec<TableColumn>,
     pub(super) header_els: HashMap<String, El>,
@@ -283,7 +276,7 @@ pub(super) struct TableCore {
     stick_bottom: bool,
     cursor_outline: bool,
     scroll_wide: bool,
-    scroll_bar: TableScrollBar,
+    scroll_bar: ViewportScrollBar,
     selectable_cells: bool,
     virtual_columns: bool,
     frozen_columns: usize,
@@ -326,11 +319,7 @@ impl TableCore {
             auto_row_height, tree_column, tree_indent, style, name,
         } = self;
         let style = style.unwrap_or_else(|| TableStyle::from_kit(k));
-        let bar_style = match scroll_bar {
-            TableScrollBar::None => None,
-            TableScrollBar::Kit => Some(ScrollBarStyle::from_kit(k)),
-            TableScrollBar::Styled(s) => Some(s),
-        };
+        let bar_style = scroll_bar.resolve(k);
         let viewport_path = if bar_style.is_some() { &state.viewport_bar_key } else { &state.viewport_key };
         let layout = Layout::new(columns, state);
         let view_w = if scroll_wide {
@@ -459,7 +448,13 @@ impl<S: 'static> Table<S> {
         row_id: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
     ) -> Self {
         Table {
-            core: TableCore { columns: Vec::new(), header_els: HashMap::new(), zebra: false, stick_bottom: false, cursor_outline: true, scroll_wide: false, scroll_bar: TableScrollBar::None, selectable_cells: false, virtual_columns: false, frozen_columns: 0, virtual_overscan: None, auto_row_height: false, tree_column: None, tree_indent: DEFAULT_TREE_INDENT, style: None, name: None },
+            core: TableCore {
+                columns: Vec::new(), header_els: HashMap::new(), zebra: false, stick_bottom: false,
+                cursor_outline: true, scroll_wide: false, scroll_bar: ViewportScrollBar::None,
+                selectable_cells: false, virtual_columns: false, frozen_columns: 0,
+                virtual_overscan: None, auto_row_height: false, tree_column: None,
+                tree_indent: DEFAULT_TREE_INDENT, style: None, name: None,
+            },
             handlers: TableHandlers {
                 get: Rc::new(get), get_mut: Rc::new(get_mut), len: Rc::new(len), row_id: Rc::new(row_id),
                 cell: None, header_cell: None, row: None, row_heights: None, row_heights_version: None, row_nesting: None,
@@ -468,225 +463,224 @@ impl<S: 'static> Table<S> {
             },
         }
     }
-    pub fn column(mut self, c: TableColumn) -> Self { self.core.columns.push(c); self }
-    /// What row `i` shows in column `col` (the column's id).
-    pub fn cell(mut self, f: impl Fn(&S, usize, &str) -> Cell + 'static) -> Self { self.handlers.cell = Some(Rc::new(f)); self }
-    /// Customise each mounted row element after the table has added its striping, selection,
-    /// hover, cursor outline, and click/double-click handlers.
-    ///
-    /// Runs only for rows currently mounted by `virtual_rows`, so large tables keep their
-    /// virtualisation cost. Use it to attach per-row handlers such as
-    /// [`El::on_secondary_press`] (context menus), [`El::on_drag`], or row decorations without
-    /// wrapping every cell in [`Cell::el`] (which would drop [`Cell::text`]'s truncation tooltip).
-    /// Attaching `on_press` / `on_double_press` replaces the table's own handler on that row.
-    ///
-    /// When opening a context menu from `on_secondary_press`, select the clicked row only if it is
-    /// not already selected so multi-selections stay intact on already-selected rows:
-    ///
-    /// ```
-    /// use std::borrow::Cow;
-    /// use rune::PointerPress;
-    /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
-    ///
-    /// struct App { rows: Vec<String>, table: TableState, menu: Option<(String, PointerPress)> }
-    /// let app = App { rows: vec!["alpha".into()], table: TableState::new(), menu: None };
-    /// let k = Kit::neutral(true);
-    /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
-    ///     .column(TableColumn::new("name", "Name"))
-    ///     .cell(|s: &App, i, _| Cell::text(&s.rows[i]))
-    ///     .row(|s: &App, i, row| {
-    ///         let id = s.rows[i].clone();
-    ///         row.on_secondary_press(move |s: &mut App, p, _| {
-    ///             if !s.table.is_selected(&id) { s.table.select(id.clone()); }
-    ///             s.menu = Some((id.clone(), p));
-    ///         })
-    ///     })
-    ///     .build(&app, &k);
-    /// ```
-    pub fn row(mut self, f: impl Fn(&S, usize, El) -> El + 'static) -> Self { self.handlers.row = Some(Rc::new(f)); self }
-    /// A sortable column's header was clicked: the table already shows the new sort; reorder
-    /// the rows to match.
-    pub fn on_sort(mut self, f: impl Fn(&mut S, &str, SortDir, &mut Tx) + 'static) -> Self { self.handlers.on_sort = Some(Rc::new(f)); self }
-    /// The cursor moved to row `id`, by click or key.
-    pub fn on_select(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self { self.handlers.on_select = Some(Rc::new(f)); self }
-    /// A row was double-clicked, or Return pressed on it.
-    pub fn on_open(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self { self.handlers.on_open = Some(Rc::new(f)); self }
-    /// A column header received a secondary press (right-click, macOS control-click, or the
-    /// Menu / Shift+F10 key): delivers the column id and window point for a context menu
-    /// (for example to toggle column visibility via [`TableState::hide_column`] or fit widths).
-    ///
-    /// ```
-    /// use std::borrow::Cow;
-    /// use rune::PointerPress;
-    /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
-    ///
-    /// struct App { rows: Vec<String>, table: TableState, header_menu: Option<(String, PointerPress)> }
-    /// let app = App { rows: vec!["alpha".into()], table: TableState::new(), header_menu: None };
-    /// let k = Kit::neutral(true);
-    /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
-    ///     .column(TableColumn::new("name", "Name"))
-    ///     .cell(|s: &App, i, _| Cell::text(&s.rows[i]))
-    ///     .on_header_secondary_press(|s: &mut App, col, press, _| {
-    ///         s.header_menu = Some((col.to_owned(), press));
-    ///     })
-    ///     .build(&app, &k);
-    /// ```
-    pub fn on_header_secondary_press(mut self, f: impl Fn(&mut S, &str, PointerPress, &mut Tx) + 'static) -> Self {
-        self.handlers.on_header_secondary_press = Some(Rc::new(f));
-        self
+    scroll_bar_setters!(core.scroll_bar);
+    builder_setters! {
+        [push] column(c: TableColumn) => core.columns;
+        /// What row `i` shows in column `col` (the column's id).
+        [rc] cell(f: impl Fn(&S, usize, &str) -> Cell + 'static) => handlers.cell;
+        /// Customise each mounted row element after the table has added its striping, selection,
+        /// hover, cursor outline, and click/double-click handlers.
+        ///
+        /// Runs only for rows currently mounted by `virtual_rows`, so large tables keep their
+        /// virtualisation cost. Use it to attach per-row handlers such as
+        /// [`El::on_secondary_press`] (context menus), [`El::on_drag`], or row decorations without
+        /// wrapping every cell in [`Cell::el`] (which would drop [`Cell::text`]'s truncation tooltip).
+        /// Attaching `on_press` / `on_double_press` replaces the table's own handler on that row.
+        ///
+        /// When opening a context menu from `on_secondary_press`, select the clicked row only if it is
+        /// not already selected so multi-selections stay intact on already-selected rows:
+        ///
+        /// ```
+        /// use std::borrow::Cow;
+        /// use rune::PointerPress;
+        /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+        ///
+        /// struct App { rows: Vec<String>, table: TableState, menu: Option<(String, PointerPress)> }
+        /// let app = App { rows: vec!["alpha".into()], table: TableState::new(), menu: None };
+        /// let k = Kit::neutral(true);
+        /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
+        ///     .column(TableColumn::new("name", "Name"))
+        ///     .cell(|s: &App, i, _| Cell::text(&s.rows[i]))
+        ///     .row(|s: &App, i, row| {
+        ///         let id = s.rows[i].clone();
+        ///         row.on_secondary_press(move |s: &mut App, p, _| {
+        ///             if !s.table.is_selected(&id) { s.table.select(id.clone()); }
+        ///             s.menu = Some((id.clone(), p));
+        ///         })
+        ///     })
+        ///     .build(&app, &k);
+        /// ```
+        [rc] row(f: impl Fn(&S, usize, El) -> El + 'static) => handlers.row;
+        /// A sortable column's header was clicked: the table already shows the new sort; reorder
+        /// the rows to match.
+        [rc] on_sort(f: impl Fn(&mut S, &str, SortDir, &mut Tx) + 'static) => handlers.on_sort;
+        /// The cursor moved to row `id`, by click or key.
+        [rc] on_select(f: impl Fn(&mut S, &str, &mut Tx) + 'static) => handlers.on_select;
+        /// A row was double-clicked, or Return pressed on it.
+        [rc] on_open(f: impl Fn(&mut S, &str, &mut Tx) + 'static) => handlers.on_open;
+        /// A column header received a secondary press (right-click, macOS control-click, or the
+        /// Menu / Shift+F10 key): delivers the column id and window point for a context menu
+        /// (for example to toggle column visibility via [`TableState::hide_column`] or fit widths).
+        ///
+        /// ```
+        /// use std::borrow::Cow;
+        /// use rune::PointerPress;
+        /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+        ///
+        /// struct App { rows: Vec<String>, table: TableState, header_menu: Option<(String, PointerPress)> }
+        /// let app = App { rows: vec!["alpha".into()], table: TableState::new(), header_menu: None };
+        /// let k = Kit::neutral(true);
+        /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
+        ///     .column(TableColumn::new("name", "Name"))
+        ///     .cell(|s: &App, i, _| Cell::text(&s.rows[i]))
+        ///     .on_header_secondary_press(|s: &mut App, col, press, _| {
+        ///         s.header_menu = Some((col.to_owned(), press));
+        ///     })
+        ///     .build(&app, &k);
+        /// ```
+        [rc] on_header_secondary_press(f: impl Fn(&mut S, &str, PointerPress, &mut Tx) + 'static) => handlers.on_header_secondary_press;
+        /// A resizable column header's right edge was double-clicked: delivers the column id so the
+        /// app can fit the column to its content via [`TableState::set_column_width`]. When unset,
+        /// double-clicking resets the column to its declared width ([`TableState::reset_column_width`]).
+        ///
+        /// ```
+        /// use std::borrow::Cow;
+        /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+        ///
+        /// struct App { rows: Vec<String>, table: TableState }
+        /// let app = App { rows: vec!["alpha".into()], table: TableState::new() };
+        /// let k = Kit::neutral(true);
+        /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
+        ///     .column(TableColumn::new("name", "Name"))
+        ///     .cell(|s: &App, i, _| Cell::text(&s.rows[i]))
+        ///     .on_column_fit(|s: &mut App, col, _| s.table.set_column_width(col, 180.0))
+        ///     .build(&app, &k);
+        /// ```
+        [rc] on_column_fit(f: impl Fn(&mut S, &str, &mut Tx) + 'static) => handlers.on_column_fit;
+        /// Fill every other row.
+        [set] zebra(on: bool) => core.zebra;
+        /// Keep the bottom of the table in view as rows are appended while scrolled to the end
+        /// (`ScrollSpec { stick_bottom: on }`, off by default). Scrolling up detaches and preserves
+        /// the scroll position until the user returns to the bottom.
+        ///
+        /// ```
+        /// use std::borrow::Cow;
+        /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+        ///
+        /// struct App { logs: Vec<String>, table: TableState }
+        /// let app = App { logs: vec!["ready".into()], table: TableState::new() };
+        /// let k = Kit::neutral(true);
+        /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.logs.len(), |s: &App, i| Cow::Borrowed(s.logs[i].as_str()))
+        ///     .column(TableColumn::new("msg", "Message"))
+        ///     .cell(|s: &App, i, _| Cell::text(&s.logs[i]))
+        ///     .stick_bottom(true)
+        ///     .build(&app, &k);
+        /// ```
+        [set] stick_bottom(on: bool) => core.stick_bottom;
+        /// Draw the 1 pt inset focus outline around the cursor row in multi-select mode (on by
+        /// default). Pass `false` when rows draw their own selection or cursor mark; keyboard
+        /// navigation and accessibility (`active_descendant`) are unchanged.
+        ///
+        /// ```
+        /// use std::borrow::Cow;
+        /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+        ///
+        /// struct App { rows: Vec<String>, table: TableState }
+        /// let app = App { rows: vec!["a".into()], table: TableState::new().multi_select(true) };
+        /// let k = Kit::neutral(true);
+        /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
+        ///     .column(TableColumn::new("name", "Name"))
+        ///     .cell(|s: &App, i, _| Cell::text(&s.rows[i]))
+        ///     .cursor_outline(false)
+        ///     .build(&app, &k);
+        /// ```
+        [set] cursor_outline(on: bool) => core.cursor_outline;
+        /// Scroll the header and rows sideways together when the visible columns' minimum or resized
+        /// widths exceed the viewport width (off by default, matching `Markdown::scroll_wide`).
+        ///
+        /// When the columns fit inside the viewport, flex columns still expand to fill the available
+        /// width. While scrolling vertically, the header stays sticky at the top with an opaque
+        /// `k.c.bg_base` fill.
+        ///
+        /// ```
+        /// use std::borrow::Cow;
+        /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+        ///
+        /// struct App { rows: Vec<String>, table: TableState }
+        /// let app = App { rows: vec!["r0".into()], table: TableState::new() };
+        /// let k = Kit::neutral(true);
+        /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
+        ///     .column(TableColumn::new("c0", "Column 0").flex(1.0).min(120.0))
+        ///     .column(TableColumn::new("c1", "Column 1").flex(1.0).min(120.0))
+        ///     .cell(|s: &App, i, col| Cell::text(format!("{}:{col}", s.rows[i])))
+        ///     .scroll_wide(true)
+        ///     .build(&app, &k);
+        /// ```
+        [set] scroll_wide(on: bool) => core.scroll_wide;
+        /// Makes [`Cell::text`] cells selectable inside one [`El::selection_group`] (off by default):
+        /// dragging selects part of a cell or across cells and `Cmd/Ctrl+C` copies it, while plain
+        /// clicks still select rows.
+        [set] selectable_cells(on: bool) => core.selectable_cells;
+        /// Window non-frozen columns horizontally inside [`Self::scroll_wide`]`(true)` so wide tables
+        /// build only frozen columns plus the columns near the horizontal viewport (default `false`).
+        ///
+        /// Leading and trailing fixed-width spacers keep total scrollable width and every column's
+        /// x-position exact. Columns actively being resized, reordered, or holding keyboard focus
+        /// (including caret browsing) stay mounted while scrolled out of view. Reports ARIA grid
+        /// counts and 1-based row/column indices on the table, rows, headers, and cells.
+        ///
+        /// ```
+        /// use std::borrow::Cow;
+        /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+        ///
+        /// struct App { rows: Vec<String>, table: TableState }
+        /// let app = App { rows: vec!["r0".into()], table: TableState::new() };
+        /// let k = Kit::neutral(true);
+        /// let mut t = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
+        ///     .scroll_wide(true)
+        ///     .virtual_columns(true);
+        /// for c in 0..20 {
+        ///     t = t.column(TableColumn::new(format!("c{c}"), format!("Col {c}")).width(100.0));
+        /// }
+        /// let _el = t.cell(|s: &App, i, col| Cell::text(format!("{}:{col}", s.rows[i]))).build(&app, &k);
+        /// ```
+        [set] virtual_columns(on: bool) => core.virtual_columns;
+        /// Keep the first `count` visible columns pinned to the left edge with [`El::sticky_left`]
+        /// while scrolling sideways inside [`Self::scroll_wide`]`(true)` (default `0`).
+        ///
+        /// Frozen header cells compose with the sticky top header so the top-left corner stays fixed
+        /// in both directions, and frozen cells paint an opaque fill over scrolled columns. Clamped
+        /// to the number of visible columns; has no effect when `scroll_wide` is `false`.
+        ///
+        /// ```
+        /// use std::borrow::Cow;
+        /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+        ///
+        /// struct App { rows: Vec<String>, table: TableState }
+        /// let app = App { rows: vec!["r0".into()], table: TableState::new() };
+        /// let k = Kit::neutral(true);
+        /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
+        ///     .scroll_wide(true)
+        ///     .frozen_columns(1)
+        ///     .column(TableColumn::new("id", "ID").width(80.0))
+        ///     .column(TableColumn::new("val", "Value").width(200.0))
+        ///     .cell(|s: &App, i, col| Cell::text(format!("{}:{col}", s.rows[i])))
+        ///     .build(&app, &k);
+        /// ```
+        [set] frozen_columns(count: usize) => core.frozen_columns;
+        [some] style(s: TableStyle) => core.style;
+        /// The table's accessibility label.
+        [some_into] name(n: impl Into<String>) => core.name;
+        /// Dragging a header sideways moves its column: the table has already moved it in
+        /// [`TableState::column_order`] when `f` hears the column's place before the move and after
+        /// it, both among the visible columns. A press that doesn't move still sorts.
+        ///
+        /// ```
+        /// use std::borrow::Cow;
+        /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+        ///
+        /// struct App { rows: Vec<String>, table: TableState, saved_order: Vec<String> }
+        /// let app = App { rows: vec!["alpha".into()], table: TableState::new(), saved_order: Vec::new() };
+        /// let k = Kit::neutral(true);
+        /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
+        ///     .column(TableColumn::new("name", "Name"))
+        ///     .column(TableColumn::new("kind", "Kind"))
+        ///     .cell(|s: &App, i, _| Cell::text(&s.rows[i]))
+        ///     .on_reorder(|s: &mut App, _from, _to, _| s.saved_order = s.table.column_order().to_vec())
+        ///     .build(&app, &k);
+        /// ```
+        [rc] on_reorder(f: impl Fn(&mut S, usize, usize, &mut Tx) + 'static) => handlers.on_reorder;
     }
-    /// A resizable column header's right edge was double-clicked: delivers the column id so the
-    /// app can fit the column to its content via [`TableState::set_column_width`]. When unset,
-    /// double-clicking resets the column to its declared width ([`TableState::reset_column_width`]).
-    ///
-    /// ```
-    /// use std::borrow::Cow;
-    /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
-    ///
-    /// struct App { rows: Vec<String>, table: TableState }
-    /// let app = App { rows: vec!["alpha".into()], table: TableState::new() };
-    /// let k = Kit::neutral(true);
-    /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
-    ///     .column(TableColumn::new("name", "Name"))
-    ///     .cell(|s: &App, i, _| Cell::text(&s.rows[i]))
-    ///     .on_column_fit(|s: &mut App, col, _| s.table.set_column_width(col, 180.0))
-    ///     .build(&app, &k);
-    /// ```
-    pub fn on_column_fit(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        self.handlers.on_column_fit = Some(Rc::new(f));
-        self
-    }
-    /// Fill every other row.
-    pub fn zebra(mut self, on: bool) -> Self { self.core.zebra = on; self }
-    /// Keep the bottom of the table in view as rows are appended while scrolled to the end
-    /// (`ScrollSpec { stick_bottom: on }`, off by default). Scrolling up detaches and preserves
-    /// the scroll position until the user returns to the bottom.
-    ///
-    /// ```
-    /// use std::borrow::Cow;
-    /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
-    ///
-    /// struct App { logs: Vec<String>, table: TableState }
-    /// let app = App { logs: vec!["ready".into()], table: TableState::new() };
-    /// let k = Kit::neutral(true);
-    /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.logs.len(), |s: &App, i| Cow::Borrowed(s.logs[i].as_str()))
-    ///     .column(TableColumn::new("msg", "Message"))
-    ///     .cell(|s: &App, i, _| Cell::text(&s.logs[i]))
-    ///     .stick_bottom(true)
-    ///     .build(&app, &k);
-    /// ```
-    pub fn stick_bottom(mut self, on: bool) -> Self { self.core.stick_bottom = on; self }
-    /// Draw the 1 pt inset focus outline around the cursor row in multi-select mode (on by
-    /// default). Pass `false` when rows draw their own selection or cursor mark; keyboard
-    /// navigation and accessibility (`active_descendant`) are unchanged.
-    ///
-    /// ```
-    /// use std::borrow::Cow;
-    /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
-    ///
-    /// struct App { rows: Vec<String>, table: TableState }
-    /// let app = App { rows: vec!["a".into()], table: TableState::new().multi_select(true) };
-    /// let k = Kit::neutral(true);
-    /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
-    ///     .column(TableColumn::new("name", "Name"))
-    ///     .cell(|s: &App, i, _| Cell::text(&s.rows[i]))
-    ///     .cursor_outline(false)
-    ///     .build(&app, &k);
-    /// ```
-    pub fn cursor_outline(mut self, on: bool) -> Self { self.core.cursor_outline = on; self }
-    /// Scroll the header and rows sideways together when the visible columns' minimum or resized
-    /// widths exceed the viewport width (off by default, matching `Markdown::scroll_wide`).
-    ///
-    /// When the columns fit inside the viewport, flex columns still expand to fill the available
-    /// width. While scrolling vertically, the header stays sticky at the top with an opaque
-    /// `k.c.bg_base` fill.
-    ///
-    /// ```
-    /// use std::borrow::Cow;
-    /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
-    ///
-    /// struct App { rows: Vec<String>, table: TableState }
-    /// let app = App { rows: vec!["r0".into()], table: TableState::new() };
-    /// let k = Kit::neutral(true);
-    /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
-    ///     .column(TableColumn::new("c0", "Column 0").flex(1.0).min(120.0))
-    ///     .column(TableColumn::new("c1", "Column 1").flex(1.0).min(120.0))
-    ///     .cell(|s: &App, i, col| Cell::text(format!("{}:{col}", s.rows[i])))
-    ///     .scroll_wide(true)
-    ///     .build(&app, &k);
-    /// ```
-    pub fn scroll_wide(mut self, on: bool) -> Self { self.core.scroll_wide = on; self }
-    /// Draws kit scroll bars on the table's internal viewport using [`ScrollBarStyle::from_kit`]
-    /// when `on` is true, following [`rune::system_scroll_bars`]. With [`Self::scroll_wide`]`(true)`,
-    /// attaches both vertical (offset below the sticky header) and horizontal bars; otherwise
-    /// attaches a vertical bar only. Off by default (matching `Tree::scroll_bar` and
-    /// `DiffView::scroll_bar`).
-    pub fn scroll_bar(mut self, on: bool) -> Self {
-        self.core.scroll_bar = if on { TableScrollBar::Kit } else { TableScrollBar::None };
-        self
-    }
-    /// Draws scroll bars on the table's internal viewport in `style`, following
-    /// [`rune::system_scroll_bars`]. With [`Self::scroll_wide`]`(true)`, the vertical bar uses
-    /// `style` (offset below the sticky header when `top_offset` is 0) and the horizontal bar
-    /// uses `style.horizontal()`.
-    pub fn scroll_bar_styled(mut self, style: ScrollBarStyle) -> Self {
-        self.core.scroll_bar = TableScrollBar::Styled(style);
-        self
-    }
-    /// Makes [`Cell::text`] cells selectable inside one [`El::selection_group`] (off by default):
-    /// dragging selects part of a cell or across cells and `Cmd/Ctrl+C` copies it, while plain
-    /// clicks still select rows.
-    pub fn selectable_cells(mut self, on: bool) -> Self {
-        self.core.selectable_cells = on;
-        self
-    }
-    /// Window non-frozen columns horizontally inside [`Self::scroll_wide`]`(true)` so wide tables
-    /// build only frozen columns plus the columns near the horizontal viewport (default `false`).
-    ///
-    /// Leading and trailing fixed-width spacers keep total scrollable width and every column's
-    /// x-position exact. Columns actively being resized, reordered, or holding keyboard focus
-    /// (including caret browsing) stay mounted while scrolled out of view. Reports ARIA grid
-    /// counts and 1-based row/column indices on the table, rows, headers, and cells.
-    ///
-    /// ```
-    /// use std::borrow::Cow;
-    /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
-    ///
-    /// struct App { rows: Vec<String>, table: TableState }
-    /// let app = App { rows: vec!["r0".into()], table: TableState::new() };
-    /// let k = Kit::neutral(true);
-    /// let mut t = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
-    ///     .scroll_wide(true)
-    ///     .virtual_columns(true);
-    /// for c in 0..20 {
-    ///     t = t.column(TableColumn::new(format!("c{c}"), format!("Col {c}")).width(100.0));
-    /// }
-    /// let _el = t.cell(|s: &App, i, col| Cell::text(format!("{}:{col}", s.rows[i]))).build(&app, &k);
-    /// ```
-    pub fn virtual_columns(mut self, on: bool) -> Self { self.core.virtual_columns = on; self }
-    /// Keep the first `count` visible columns pinned to the left edge with [`El::sticky_left`]
-    /// while scrolling sideways inside [`Self::scroll_wide`]`(true)` (default `0`).
-    ///
-    /// Frozen header cells compose with the sticky top header so the top-left corner stays fixed
-    /// in both directions, and frozen cells paint an opaque fill over scrolled columns. Clamped
-    /// to the number of visible columns; has no effect when `scroll_wide` is `false`.
-    ///
-    /// ```
-    /// use std::borrow::Cow;
-    /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
-    ///
-    /// struct App { rows: Vec<String>, table: TableState }
-    /// let app = App { rows: vec!["r0".into()], table: TableState::new() };
-    /// let k = Kit::neutral(true);
-    /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
-    ///     .scroll_wide(true)
-    ///     .frozen_columns(1)
-    ///     .column(TableColumn::new("id", "ID").width(80.0))
-    ///     .column(TableColumn::new("val", "Value").width(200.0))
-    ///     .cell(|s: &App, i, col| Cell::text(format!("{}:{col}", s.rows[i])))
-    ///     .build(&app, &k);
-    /// ```
-    pub fn frozen_columns(mut self, count: usize) -> Self { self.core.frozen_columns = count; self }
     /// Forwards [`El::virtual_overscan`] to the table's internal `virtual_rows` list, setting
     /// how many viewports of rows stay mounted on each side (`overscan`, default `2.0`) and how
     /// close the viewport may come to the mounted edge before a commit moves the window (`edge`,
@@ -714,32 +708,6 @@ impl<S: 'static> Table<S> {
         if overscan.is_finite() && edge.is_finite() {
             self.core.virtual_overscan = Some((overscan, edge));
         }
-        self
-    }
-    pub fn style(mut self, s: TableStyle) -> Self { self.core.style = Some(s); self }
-    /// The table's accessibility label.
-    pub fn name(mut self, n: impl Into<String>) -> Self { self.core.name = Some(n.into()); self }
-
-    /// Dragging a header sideways moves its column: the table has already moved it in
-    /// [`TableState::column_order`] when `f` hears the column's place before the move and after
-    /// it, both among the visible columns. A press that doesn't move still sorts.
-    ///
-    /// ```
-    /// use std::borrow::Cow;
-    /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
-    ///
-    /// struct App { rows: Vec<String>, table: TableState, saved_order: Vec<String> }
-    /// let app = App { rows: vec!["alpha".into()], table: TableState::new(), saved_order: Vec::new() };
-    /// let k = Kit::neutral(true);
-    /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
-    ///     .column(TableColumn::new("name", "Name"))
-    ///     .column(TableColumn::new("kind", "Kind"))
-    ///     .cell(|s: &App, i, _| Cell::text(&s.rows[i]))
-    ///     .on_reorder(|s: &mut App, _from, _to, _| s.saved_order = s.table.column_order().to_vec())
-    ///     .build(&app, &k);
-    /// ```
-    pub fn on_reorder(mut self, f: impl Fn(&mut S, usize, usize, &mut Tx) + 'static) -> Self {
-        self.handlers.on_reorder = Some(Rc::new(f));
         self
     }
 
@@ -795,4 +763,3 @@ impl<S: 'static> Table<S> {
         self.core.build(state, count, k, &self.handlers, self.handlers.row_nesting.is_some(), &mut custom)
     }
 }
-

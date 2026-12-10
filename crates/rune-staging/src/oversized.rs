@@ -15,8 +15,8 @@ pub(crate) const OVERSIZED_KEEP_CHUNKS: usize = 2;
 /// host-visible upload buffers).
 pub(crate) const OVERSIZED_KEEP_BYTES: u64 = 20 << 20;
 /// Consecutive flushes without an oversized write before evicting the oversized pool
-/// (0.5 s at 60 Hz, 0.25 s at 120 Hz).
-pub(crate) const OVERSIZED_IDLE_FLUSHES: u32 = 30;
+/// (100 ms at 120 Hz, 200 ms at 60 Hz).
+pub(crate) const OVERSIZED_IDLE_FLUSHES: u32 = 12;
 
 /// Lifecycle state of the oversized staging pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

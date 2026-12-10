@@ -748,3 +748,205 @@ fn host_reposition_during_mapped_pending_commit_emits_send_reposition_and_comple
     }));
     assert!(!host.has_pending_frames());
 }
+
+#[test]
+fn backend_parent_move_deactivate_and_close_dismiss_with_exact_reasons() {
+    // 1. ParentMoved dismisses nested chains topmost-first with ParentMoved.
+    let (mut host, shared) = host_with_mock();
+    let root = host
+        .open(&PopupSpec::new(sample_placement()))
+        .into_handle()
+        .expect("root");
+    map_popup(
+        &mut host,
+        &shared,
+        root.id(),
+        PopupAnchorRect::new(0.0, 0.0, 120.0, 80.0),
+        1,
+    );
+    let child = host
+        .open(&PopupSpec::nested(root.id(), sample_placement()))
+        .into_handle()
+        .expect("child");
+    map_popup(
+        &mut host,
+        &shared,
+        child.id(),
+        PopupAnchorRect::new(120.0, 0.0, 100.0, 60.0),
+        2,
+    );
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::ParentMoved);
+    let notes = host.poll_events();
+    assert!(!host.has_live_popups());
+    let child_idx = notes
+        .iter()
+        .position(|n| {
+            matches!(
+                n,
+                PopupNotification::Dismissed {
+                    id,
+                    reason: PopupDismissReason::ParentMoved
+                } if *id == child.id()
+            )
+        })
+        .expect("child dismissed on ParentMoved");
+    let root_idx = notes
+        .iter()
+        .position(|n| {
+            matches!(
+                n,
+                PopupNotification::Dismissed {
+                    id,
+                    reason: PopupDismissReason::ParentMoved
+                } if *id == root.id()
+            )
+        })
+        .expect("root dismissed on ParentMoved");
+    assert!(
+        child_idx < root_idx,
+        "nested popup must dismiss before parent"
+    );
+
+    // 2. ParentDeactivated clears popup keyboard focus, invalidates serials, and respects
+    // dismiss_on_parent_deactivate without falsely restoring parent focus.
+    let s1 = host.record_input_serial(1, 50, PopupInputKind::Pointer);
+    let dismissible = host
+        .open(
+            &PopupSpec::new(sample_placement())
+                .grab(PopupGrabPolicy::RequireGrab)
+                .trigger_serial(s1),
+        )
+        .into_handle()
+        .expect("dismissible");
+    let sticky = host
+        .open(&PopupSpec::new(sample_placement()).dismiss_on_parent_deactivate(false))
+        .into_handle()
+        .expect("sticky");
+    map_popup(
+        &mut host,
+        &shared,
+        dismissible.id(),
+        PopupAnchorRect::new(0.0, 0.0, 120.0, 80.0),
+        3,
+    );
+    map_popup(
+        &mut host,
+        &shared,
+        sticky.id(),
+        PopupAnchorRect::new(0.0, 0.0, 120.0, 80.0),
+        4,
+    );
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::KeyboardFocus {
+            id: dismissible.id(),
+            focused: true,
+        });
+    let _ = host.poll_events();
+    assert!(host.owns_keyboard_focus());
+
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::ParentDeactivated);
+    let notes = host.poll_events();
+    assert!(!host.owns_keyboard_focus());
+    assert!(notes.contains(&PopupNotification::Dismissed {
+        id: dismissible.id(),
+        reason: PopupDismissReason::ParentDeactivated,
+    }));
+    assert!(
+        !notes.contains(&PopupNotification::RestoreParentFocus),
+        "deactivation must not restore parent focus"
+    );
+    assert!(
+        host.state(sticky.id()).is_some(),
+        "popup opting out of parent deactivate stays open"
+    );
+
+    // 3. ParentMinimized dismisses even sticky popups WITHOUT releasing serial_guard so restoring
+    // the parent window keeps grab serials working.
+    let releases_before_min = shared.borrow().serial_guard_releases;
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::ParentMinimized);
+    let notes = host.poll_events();
+    assert!(!host.has_live_popups());
+    assert!(notes.contains(&PopupNotification::Dismissed {
+        id: sticky.id(),
+        reason: PopupDismissReason::ParentClosed,
+    }));
+    assert_eq!(
+        shared.borrow().serial_guard_releases,
+        releases_before_min,
+        "minimize must keep parent serial/subclass guard attached for post-restore grabs"
+    );
+
+    // 4. ParentClosed dismisses open popups AND releases serial guard immediately.
+    let reopened = host
+        .open(&PopupSpec::new(sample_placement()).dismiss_on_parent_deactivate(false))
+        .into_handle()
+        .expect("reopened");
+    map_popup(
+        &mut host,
+        &shared,
+        reopened.id(),
+        PopupAnchorRect::new(0.0, 0.0, 120.0, 80.0),
+        5,
+    );
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::ParentClosed);
+    let notes = host.poll_events();
+    assert!(!host.has_live_popups());
+    assert!(notes.contains(&PopupNotification::Dismissed {
+        id: reopened.id(),
+        reason: PopupDismissReason::ParentClosed,
+    }));
+    assert_eq!(
+        shared.borrow().serial_guard_releases,
+        releases_before_min + 1
+    );
+}
+
+#[test]
+fn passive_popup_forwards_passive_flag_to_backend_open_request() {
+    let (mut host, shared) = host_with_mock();
+
+    let passive = host
+        .open(&PopupSpec::new(sample_placement()).passive(true))
+        .into_handle()
+        .expect("passive popup");
+    let interactive = host
+        .open(&PopupSpec::new(sample_placement()))
+        .into_handle()
+        .expect("interactive popup");
+
+    let ops = shared.borrow().ops.clone();
+    assert!(ops.iter().any(|op| {
+        matches!(
+            op,
+            MockOp::Open {
+                id,
+                passive: true,
+                ..
+            } if *id == passive.id()
+        )
+    }));
+    assert!(ops.iter().any(|op| {
+        matches!(
+            op,
+            MockOp::Open {
+                id,
+                passive: false,
+                ..
+            } if *id == interactive.id()
+        )
+    }));
+}

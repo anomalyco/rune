@@ -366,6 +366,146 @@ fn a_failed_first_window_ends_the_loop_with_its_error_unless_another_window_stay
     assert_eq!(startup_error, None);
 }
 
+fn is_rust_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
+}
+
+fn raw_string_start(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && is_rust_ident_byte(b[i - 1]) {
+        return None;
+    }
+    let r_pos = if b[i] == b'r' {
+        i
+    } else if matches!(b[i], b'b' | b'c') && b.get(i + 1) == Some(&b'r') {
+        i + 1
+    } else {
+        return None;
+    };
+    let mut j = r_pos + 1;
+    while b.get(j) == Some(&b'#') {
+        j += 1;
+    }
+    (b.get(j) == Some(&b'"')).then_some((j + 1, j - (r_pos + 1)))
+}
+
+fn char_literal_end(src: &str, i: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    if b.get(i) != Some(&b'\'') {
+        return None;
+    }
+    if b.get(i + 1) == Some(&b'\\') {
+        if b.get(i + 2).is_some_and(|&c| c != b'\n') {
+            let mut j = i + 3;
+            while j < b.len() && b[j] != b'\n' {
+                if b[j] == b'\'' {
+                    return Some(j + 1);
+                }
+                j += 1;
+            }
+        }
+        return None;
+    }
+    let ch = src[i + 1..].chars().next()?;
+    if matches!(ch, '\'' | '\n' | '\r') {
+        return None;
+    }
+    let close = i + 1 + ch.len_utf8();
+    (b.get(close) == Some(&b'\'')).then_some(close + 1)
+}
+
+/// Strips Rust line (`//`, `///`, `//!`) and nested block (`/* ... */`, `/** ... */`,
+/// `/*! ... */`) comments while preserving newlines (so 1-based line numbers stay intact)
+/// and respecting string, raw string, and char literals so `//` or `/*` inside literals
+/// cannot open a comment.
+fn strip_rust_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+
+    while i < n {
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if b[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if let Some((prefix_end, hashes)) = raw_string_start(b, i) {
+            out.extend_from_slice(&b[i..prefix_end]);
+            i = prefix_end;
+            while i < n {
+                out.push(b[i]);
+                if b[i] == b'"'
+                    && i + 1 + hashes <= n
+                    && b[i + 1..i + 1 + hashes].iter().all(|&c| c == b'#')
+                {
+                    out.extend_from_slice(&b[i + 1..i + 1 + hashes]);
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'"' {
+            out.push(b[i]);
+            i += 1;
+            while i < n {
+                out.push(b[i]);
+                if b[i] == b'\\' && i + 1 < n {
+                    out.push(b[i + 1]);
+                    i += 2;
+                } else if b[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if let Some(end) = char_literal_end(src, i) {
+            out.extend_from_slice(&b[i..end]);
+            i = end;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+
+    String::from_utf8(out).expect("comment stripping preserves valid UTF-8")
+}
+
+fn direct_surface_configure_calls(rel: &str, src: &str) -> Vec<String> {
+    let stripped = strip_rust_comments(src);
+    src.split('\n')
+        .zip(stripped.split('\n'))
+        .enumerate()
+        .filter(|(_, (_, code))| code.contains("surface.configure("))
+        .map(|(idx, (orig, _))| format!("{rel}:{}: {}", idx + 1, orig.trim()))
+        .collect()
+}
+
 #[test]
 fn no_direct_surface_configure_outside_helper() {
     fn walk(dir: &std::path::Path, bad: &mut Vec<String>) {
@@ -381,17 +521,64 @@ fn no_direct_surface_configure_outside_helper() {
             let rel = path.to_string_lossy().replace('\\', "/");
             if rel.ends_with("window/surface/configure.rs") { continue; }
             let src = std::fs::read_to_string(&path).unwrap();
-            for (idx, line) in src.lines().enumerate() {
-                if line.contains("surface.configure(") {
-                    bad.push(format!("{rel}:{}: {}", idx + 1, line.trim()));
-                }
-            }
+            bad.extend(direct_surface_configure_calls(&rel, &src));
         }
     }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut bad = Vec::new();
     walk(&root, &mut bad);
     assert!(bad.is_empty(), "direct surface.configure calls bypass window::configure:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn direct_surface_configure_guard_ignores_comments_and_flags_code() {
+    let comments_only = r#"
+//! Module doc mentioning `surface.configure(&gpu.device, config)`.
+/// Acknowledges `xdg_surface.configure(serial)`, applies geometry — Wayland.
+// surface.configure(&gpu.device, config);
+/* surface.configure(&gpu.device, config); */
+/**
+ * surface.configure(&gpu.device, config);
+ */
+/*! surface.configure(&gpu.device, config); */
+/* outer /* inner */ surface.configure(&gpu.device, config); */
+fn f<'a>(_s: &'a str) -> char {
+    let _quote = '"'; // surface.configure(&gpu.device, config);
+    let _slash = '/'; // xdg_surface.configure(serial)
+    '\''
+}
+"#;
+    assert_eq!(
+        direct_surface_configure_calls("sample.rs", comments_only),
+        Vec::<String>::new(),
+        "line, doc, and nested block comments must not be flagged",
+    );
+
+    let real_calls = r###"
+fn bypass() {
+    surface.configure(&gpu.device, config);
+    self.surface.configure(&gpu.device, config); // inline comment
+    /* leading block comment */ gpu_surface.configure(&gpu.device, config);
+    surface/* split */.configure(&gpu.device, config);
+    let _url = "https://example.com"; surface.configure(&gpu.device, config);
+    let _open = "/*";
+    surface.configure(&gpu.device, config);
+    let _raw = r##"/*"##;
+    surface.configure(&gpu.device, config);
+}
+"###;
+    assert_eq!(
+        direct_surface_configure_calls("bypass.rs", real_calls),
+        vec![
+            "bypass.rs:3: surface.configure(&gpu.device, config);",
+            "bypass.rs:4: self.surface.configure(&gpu.device, config); // inline comment",
+            "bypass.rs:5: /* leading block comment */ gpu_surface.configure(&gpu.device, config);",
+            "bypass.rs:6: surface/* split */.configure(&gpu.device, config);",
+            "bypass.rs:7: let _url = \"https://example.com\"; surface.configure(&gpu.device, config);",
+            "bypass.rs:9: surface.configure(&gpu.device, config);",
+            "bypass.rs:11: surface.configure(&gpu.device, config);",
+        ],
+    );
 }
 
 /// A failed Windows hand-over drops a renderer whose hand-over frame took the atlases' dirty rows.

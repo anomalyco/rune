@@ -87,7 +87,7 @@ fn decode_readback_handles_bgra_rgb10a2_linear_and_rgba16float() {
 
     // Rgb10a2Unorm linear -> sRGB RGBA8.
     let g_10 = (0.25f32 * 1023.0).round() as u32;
-    let packed = 1023u32 | (g_10 << 10) | (0u32 << 20) | (3u32 << 30);
+    let packed = 1023u32 | (g_10 << 10) | (3u32 << 30);
     let out10 = record::decode_readback_to_srgb_rgba8(
         packed.to_le_bytes().to_vec(),
         wgpu::TextureFormat::Rgb10a2Unorm,
@@ -116,6 +116,7 @@ fn decode_readback_handles_bgra_rgb10a2_linear_and_rgba16float() {
 
 // --- End-to-end headless GPU tests ---
 
+#[derive(Default)]
 struct PoolLog {
     requests: Vec<GpuFrameRequest>,
     before_submits: Vec<usize>,
@@ -127,23 +128,6 @@ struct PoolLog {
     reused_textures: usize,
     finish_calls: usize,
     dropped: bool,
-}
-
-impl Default for PoolLog {
-    fn default() -> Self {
-        Self {
-            requests: Vec::new(),
-            before_submits: Vec::new(),
-            completed_indices: Vec::new(),
-            completed_colors: Vec::new(),
-            completed_formats: Vec::new(),
-            completed_times: Vec::new(),
-            allocated_textures: 0,
-            reused_textures: 0,
-            finish_calls: 0,
-            dropped: false,
-        }
-    }
 }
 
 struct PooledGpuSink {

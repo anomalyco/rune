@@ -7,26 +7,27 @@ use crate::time::Instant;
 
 use super::*;
 
-#[path = "headless/app.rs"]
-mod app;
-#[path = "headless/capture.rs"]
-mod capture;
-#[path = "headless/clip.rs"]
-mod clip;
-#[path = "headless/chrome.rs"]
-mod chrome;
-#[path = "headless/frame.rs"]
-mod frame;
+#[path = "headless/app.rs"] mod app;
+#[path = "headless/capture.rs"] mod capture;
+#[path = "headless/clip.rs"] mod clip;
+#[path = "headless/chrome.rs"] mod chrome;
+#[path = "headless/frame.rs"] mod frame;
 #[path = "headless/gpu_sink.rs"] mod gpu_sink;
+#[path = "headless/hdr_encode.rs"] pub(super) mod hdr_encode;
 #[cfg(not(target_arch = "wasm32"))] #[path = "headless/inspect.rs"] mod inspect;
 #[cfg(not(target_arch = "wasm32"))] #[path = "headless/overlay.rs"] mod overlay;
 #[path = "headless/plan.rs"] mod plan;
-#[path = "headless/shared.rs"]
-mod shared;
-#[path = "headless/timeline.rs"]
-mod timeline;
-#[path = "headless/windows.rs"]
-mod windows;
+#[path = "headless/rgba.rs"] mod rgba;
+#[path = "headless/shared.rs"] mod shared;
+#[path = "headless/shutter.rs"] mod shutter;
+#[path = "headless/stepper.rs"] mod stepper;
+#[path = "headless/timeline.rs"] mod timeline;
+#[path = "headless/timings.rs"] mod timings;
+#[path = "headless/windows.rs"] mod windows;
+pub use rgba::{HeadlessPixelFormat, HeadlessStepperConfig, LinearRgbaFrame, RgbaFrame};
+pub use shutter::{DEFAULT_SHUTTER_ANGLE, MAX_SHUTTER_SAMPLES, Shutter};
+pub use stepper::HeadlessStepper;
+pub use timings::{PassTimings, RenderPassTiming};
 #[cfg(test)]
 use app::HeadlessApp;
 use capture::{OutputSink, rebind_capture_target, report_run_summary, resize_capture_target};
@@ -36,7 +37,7 @@ pub(super) use chrome::traffic_light_overlaps;
 use chrome::report_traffic_light_overlaps;
 use frame::{HeadlessFrame, HeadlessLoop};
 pub(crate) use timeline::Timeline;
-#[cfg(not(target_arch = "wasm32"))] pub(crate) use overlay::headless_overlay_standalone;
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))] pub(crate) use overlay::headless_overlay_standalone;
 pub(crate) use windows::{HostedWindow, OpenedGuard};
 use windows::{WindowPool, await_key_in_pool, fire_in_pool};
 
@@ -290,7 +291,10 @@ fn run_headless_pool(
     let timeline = Timeline::of(&args, &script).map_err(StartError::Headless)?;
     let dark = args.theme.as_deref() != Some("light");
     if let Some(path) = &args.video {
-        crate::tooling::record::Container::of(path).map_err(StartError::Headless)?;
+        let container = crate::tooling::record::Container::of(path).map_err(StartError::Headless)?;
+        crate::tooling::record::VideoConfig::from_args(&args, false, Default::default())
+            .validate_for(container)
+            .map_err(StartError::Headless)?;
     }
     publish_run(&args, &script, &timeline, scale, fallback_size);
 
@@ -316,10 +320,8 @@ fn run_headless_pool(
         .transpose().map_err(StartError::Headless)?;
     let cap_win = pool.capture.map(|i| &pool.windows[i]);
     let transparent = cap_win.is_some_and(|w| w.transparent);
-    let (target_format, srgb_blend) = gpu_sink::resolve_capture_format(
-        gpu_sink.as_ref().and_then(gpu_sink::GpuSinkDriver::requested_format),
-        cap_win.is_none_or(|w| w.app.rt().srgb_blend()),
-    );
+    let plan = gpu_sink::resolve_driver_plan(gpu_sink.as_ref(), cap_win.is_none_or(|w| w.app.rt().srgb_blend()));
+    let (target_format, srgb_blend) = (plan.render_format, plan.srgb_blend);
     let (gpu, mut renderer) = match pool.take_initial_gpu() {
         Some(gpu) => {
             if gpu.is_lost() {
@@ -343,9 +345,7 @@ fn run_headless_pool(
         rt.set_srgb_blend(srgb_blend);
         renderer.attach_text(&mut rt.text.atlas);
     }
-    let wants_snap = args.snap.is_some();
-    let copy_dst = wants_snap && args.until_idle.is_some() && args.at.is_none() && args.at_mark.is_none();
-    let target = gpu_sink::make_headless_target(&gpu.device, wp, hp, target_format, copy_dst, wants_snap);
+    let target = gpu_sink::make_initial_target(&gpu.device, wp, hp, plan, &args);
     let alpha = transparent.then(|| crate::render::surface_alpha::AlphaSurface::new(&gpu.device, target_format, (wp, hp)));
     let overlay = if args.keys.is_some() || args.pointer {
         let mut ov = crate::input::keycaps::Overlay::try_new(size, scale, args.keys, args.keys_theme, args.pointer)
@@ -434,7 +434,7 @@ fn run_headless_pool(
         frames,
         snap_frame,
         tree_frames: tree_frames.clone(),
-        dt,
+        dt, virtual_clock_s: 0.0, shutter_accum: shutter::ShutterAccumulator::new(),
         desktop: &desktop,
         gpu: &gpu,
         target_format,
@@ -633,38 +633,27 @@ fn run_headless_pool(
                 crate::frame::profile::take();
                 (procwatch::alloc::thread_allocations(), win.app.rt().stats.commits, crate::frame::profile::thread_cpu_mark())
             };
-            let frame_scope = win.observability.enter_frame(&mut state.reports);
-            let saved_attempt = frame_scope.saved_attempt();
-            let first_frame = k == 0 || win.opened_on_frame == Some(k);
-            let mut deliver = |shot, px| sink.deliver(shot, px);
-            let mut host = HeadlessFrame {
-                state: &mut state,
-                app: win.app.as_mut(),
-                shared_core: &win.shared_core,
-                shortcuts: &win.shortcuts,
-                menus: &mut win.menus,
-                deliver: &mut deliver,
-                k,
-                first_frame,
-                real_t,
-                frame_start,
-                script_had_events: next_ev != script_before,
-                requested_place,
-                want_pixels: false,
-                first_pixels: false,
-                encoded_stamp: None,
-                frame_scope,
-                #[cfg(feature = "frame-profile")]
-                fp_alloc0: alloc0,
-                #[cfg(feature = "frame-profile")]
-                fp_commits0: commits0,
-                #[cfg(feature = "frame-profile")]
-                fp_cpu0: cpu0,
-                #[cfg(feature = "frame-profile")]
-                fp_events: next_ev - events0,
-            };
-            crate::frame::host_step::run(&mut host);
-            state.reports.end_attempt(saved_attempt);
+            if !shutter::try_run_shuttered_frame(
+                &mut state, win, &mut sink, k, real_t, fps, frame_start, next_ev != script_before, &mut requested_place,
+                #[cfg(feature = "frame-profile")] (alloc0, commits0, cpu0, next_ev - events0),
+            ) {
+                let frame_scope = win.observability.enter_frame(&mut state.reports);
+                let saved_attempt = frame_scope.saved_attempt();
+                let first_frame = k == 0 || win.opened_on_frame == Some(k);
+                let mut deliver = |shot, frame| sink.deliver_frame(shot, frame);
+                let mut host = HeadlessFrame {
+                    state: &mut state, app: win.app.as_mut(), shared_core: &win.shared_core,
+                    shortcuts: &win.shortcuts, menus: &mut win.menus, deliver: &mut deliver,
+                    k, first_frame, real_t, frame_start, script_had_events: next_ev != script_before,
+                    requested_place, want_pixels: false, first_pixels: false, encoded_stamp: None, frame_scope,
+                    #[cfg(feature = "frame-profile")] fp_alloc0: alloc0,
+                    #[cfg(feature = "frame-profile")] fp_commits0: commits0,
+                    #[cfg(feature = "frame-profile")] fp_cpu0: cpu0,
+                    #[cfg(feature = "frame-profile")] fp_events: next_ev - events0,
+                };
+                crate::frame::host_step::run(&mut host);
+                state.reports.end_attempt(saved_attempt);
+            }
             if let Some(err) = state.error.take() { return Err(StartError::Headless(err)); }
             win.limits = state.limits;
             win.frame_anim = state.frame_anim;
@@ -721,11 +710,7 @@ fn run_headless_pool(
     }
 
     clip::finish_snapshot(&mut state, &mut pool, last_rendered).map_err(StartError::Headless)?;
-    if let Some(rb) = state.readback.as_mut() {
-        for (shot, px) in rb.try_finish(&gpu.device).map_err(StartError::Headless)? {
-            sink.deliver(shot, px).map_err(StartError::Headless)?;
-        }
-    }
+    state.finish_readbacks(&mut sink).map_err(StartError::Headless)?;
     if let Some(driver) = state.gpu_sink.take() {
         driver.finish_all(&gpu.device).map_err(StartError::Headless)?;
     }
@@ -839,5 +824,9 @@ mod scene_window_tests;
 #[path = "headless/gpu_sink_tests.rs"]
 mod gpu_sink_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "headless/hdr_encode_tests.rs"]
+mod hdr_encode_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "headless/overlay_tests.rs"]
 mod overlay_tests;
+#[cfg(test)] #[path = "headless/stepper_tests.rs"] mod stepper_tests;

@@ -362,7 +362,7 @@ impl RuntimeCore {
                 let exiting = self.subtree_exiting(i);
                 let flight = self.motion.flights().iter().find(|f| f.lands(&n.path, n.key.as_deref()));
                 let mut moving = flight.is_some() || animating(n.id) || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
-                let drawn = self.paint.drawn.get(i).copied().unwrap_or_else(|| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]);
+                let drawn = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]));
                 // A flight carries the destination's laid-out text, which can be narrower than
                 // its box. Report the box carried along with it, so the element lands on its own
                 // frame instead of jumping out to it when the flight ends.
@@ -391,7 +391,7 @@ impl RuntimeCore {
                     }
                     clip
                 } else {
-                    flight.map_or_else(|| self.screen_clip_of_parent(n.parent()), |f| f.clip.map(|v| v * s))
+                    flight.map_or_else(|| { let c = self.screen_clip_of_parent(n.parent()); if self.paint.has_active_retained_layers() { self.presented_clip_for(i, c.map(|v| v / s), false).map(|v| v * s) } else { c } }, |f| f.clip.map(|v| v * s))
                 };
                 let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
                 let (x1, y1) = ((rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s));
@@ -626,59 +626,58 @@ impl RuntimeCore {
         let mut ran_shared = false;
         for read in tx.take_cold(|cold| &mut cold.pick_reads) {
             // Run on the caller's `tx` so callbacks can inspect or replace it (e.g. discarding an
-            // earlier `Tx::minimize`), while scoping `live_only`/`local_only` to this callback so
-            // an outer `local_only` does not suppress peer wakes for a shared pick callback (and a
-            // local pick callback does not suppress peer wakes for an outer shared update).
-            let outer_live = std::mem::replace(&mut tx.live_only, false);
-            let outer_local = std::mem::replace(&mut tx.local_only, false);
+            // earlier `Tx::minimize`), while scoping `live_only`/`local_only` (and restoring commit
+            // motion on `live_only`) so neither suppresses outer peer wakes or alters outer motion.
+            let outer = (tx.live_only, tx.local_only, tx.commit, tx.asked_motion, tx.motion, tx.follow_edge, tx.color_motion);
+            tx.live_only = false;
+            tx.local_only = false;
+            let mut ran_cb = false;
             let ok = self.run_guarded_handler(app, tx, |this, app, out| match read {
-                crate::el::PickRead::Element { within, x, y, pick, f } => {
-                    let picked = this.element_at_within(within.as_deref(), x, y, pick);
-                    if let Some(f) = f.take() { f(app.states(), picked, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Stack { within, x, y, pick, f } => {
-                    if let Some(f) = f.take() { let picked = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), picked, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::TextOffset { key, x, y, f } => {
+                crate::el::PickRead::Element { within, x, y, pick, f } => if let Some(f) = f.take() {
+                    ran_cb = true; let picked = this.element_at_within(within.as_deref(), x, y, pick); f(app.states(), picked, out);
+                },
+                crate::el::PickRead::Stack { within, x, y, pick, f } => if let Some(f) = f.take() {
+                    ran_cb = true; let picked = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), picked, out);
+                },
+                crate::el::PickRead::TextOffset { key, x, y, f } => if let Some(f) = f.take() {
+                    ran_cb = true;
                     if !this.paint.text_rows.is_empty() { this.fill_text_near(); }
                     let offset = this.text_offset_at(&key, x, y);
-                    if let Some(f) = f.take() { f(app.states(), offset, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::TextLine { key, byte, f } => {
-                    let line = this.text_line(&key, byte);
-                    if let Some(f) = f.take() { f(app.states(), line, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Elements { f } => {
-                    if let Some(f) = f.take() { let list = elements.get_or_insert_with(|| this.elements()); f(app.states(), list, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::FrameDamage { f } => {
-                    if let Some(f) = f.take() { let dmg = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), dmg, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Layout { key, f } => {
-                    if let Some(f) = f.take() { let rect = this.window_layout_now(&key); f(app.states(), rect, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Presented { key, f } => {
-                    if let Some(f) = f.take() { let drawn = this.presented(&key); f(app.states(), drawn, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::RevealCaret { key, f } => {
-                    if let Some(f) = f.take() { let rect = this.reveal_caret(&key); f(app.states(), rect, out); this.commit.dirty = true; }
-                }
-                crate::el::PickRead::Anchor { key, f } => {
-                    if let Some(f) = f.take() { let anchor = this.virtual_anchor(&key); f(app.states(), anchor, out); this.commit.dirty = true; }
-                }
+                    f(app.states(), offset, out);
+                },
+                crate::el::PickRead::TextLine { key, byte, f } => if let Some(f) = f.take() {
+                    ran_cb = true; let line = this.text_line(&key, byte); f(app.states(), line, out);
+                },
+                crate::el::PickRead::Elements { f } => if let Some(f) = f.take() {
+                    ran_cb = true; let list = elements.get_or_insert_with(|| this.elements()); f(app.states(), list, out);
+                },
+                crate::el::PickRead::FrameDamage { f } => if let Some(f) = f.take() {
+                    ran_cb = true; let dmg = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), dmg, out);
+                },
+                crate::el::PickRead::Layout { key, f } => if let Some(f) = f.take() {
+                    ran_cb = true; let rect = this.window_layout_now(&key); f(app.states(), rect, out);
+                },
+                crate::el::PickRead::Presented { key, f } => if let Some(f) = f.take() {
+                    ran_cb = true; let drawn = this.presented(&key); f(app.states(), drawn, out);
+                },
+                crate::el::PickRead::RevealCaret { key, f } => if let Some(f) = f.take() {
+                    ran_cb = true; let rect = this.reveal_caret(&key); f(app.states(), rect, out);
+                },
+                crate::el::PickRead::Anchor { key, f } => if let Some(f) = f.take() {
+                    ran_cb = true; let anchor = this.virtual_anchor(&key); f(app.states(), anchor, out);
+                },
             });
-            let stayed_local = tx.stays_local();
-            tx.live_only = outer_live;
-            tx.local_only = outer_local;
-            if !ok {
-                ran_shared = true;
-                break;
+            let (cb_live, stayed_local) = (tx.live_only, tx.stays_local());
+            (tx.live_only, tx.local_only) = (outer.0, outer.1);
+            if !ok { ran_shared = true; break; }
+            if ran_cb {
+                if cb_live { (tx.commit, tx.asked_motion, tx.motion, tx.follow_edge, tx.color_motion) = (outer.2, outer.3, outer.4, outer.5, outer.6); }
+                else { self.commit.dirty = true; }
+                if !stayed_local { ran_shared = true; }
             }
-            if !stayed_local { ran_shared = true; }
         }
-        if ran_shared {
-            app.notify_state_changed();
-        }
+        self.run_headless_gpu_resource_reads(app, tx, &mut ran_shared);
+        if ran_shared { app.notify_state_changed(); }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
         self.capture_highlight_read_anchors(tx);
         let again = tx.take_cold(|cold| &mut cold.pick_reads);

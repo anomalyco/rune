@@ -86,6 +86,22 @@ fn assert_instances_identical(actual: &[Instance], expected: &[Instance], label:
     );
 }
 
+fn normalize_glyph_atlas_origin(instances: &[Instance]) -> Vec<Instance> {
+    instances
+        .iter()
+        .copied()
+        .map(|mut inst| {
+            // Atlas shelf allocation origin (`uv[0..2]`) depends on prior rasterization history
+            // across different zoom scales; keep mask size (`uv[2..4]`) and every other field exact.
+            if inst.params[1] == KIND_GLYPH && inst.radii[3] == 0.0 {
+                inst.uv[0] = 0.0;
+                inst.uv[1] = 0.0;
+            }
+            inst
+        })
+        .collect()
+}
+
 #[test]
 fn struct_sizes_override_tristate_and_memo_same_visual() {
     assert_eq!(size_of::<El>(), 192);
@@ -618,10 +634,20 @@ fn screen_text_origin_own_chip_parent_scaling_and_hit_testing() {
     );
 
     // Click at (130, 36): inside 1x tl_chip [50..150, 20..52], well outside shrunk 0.25x [50..75, 20..28].
+    assert!(rt.contains("tl_chip", 130.0, 36.0), "1x screen_text chip must contain (130, 36)");
+    assert!(!rt.contains("tl_chip", 160.0, 36.0), "point past 1x screen_text chip must miss");
     rt.pointer_move(130.0, 36.0);
     rt.pointer_down(130.0, 36.0);
     rt.pointer_up(130.0, 36.0);
+    rt.frame(0.0);
     assert_eq!(rt.state.clicks, 1, "hit testing must match the 1x screen_text chip rect");
+
+    // Click just outside 1x tl_chip [50..150, 20..52]: must not trigger on_press.
+    rt.pointer_move(160.0, 36.0);
+    rt.pointer_down(160.0, 36.0);
+    rt.pointer_up(160.0, 36.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.clicks, 1, "click outside 1x screen_text chip must not fire");
 }
 
 #[test]
@@ -796,8 +822,8 @@ fn paint_keep_inh_key_and_toggle_match_fresh_runtime() {
         fresh.frame(0.0);
         fresh.frame(0.25);
         assert_instances_identical(
-            &rt.core().instances,
-            &fresh.core().instances,
+            &normalize_glyph_atlas_origin(&rt.core().instances),
+            &normalize_glyph_atlas_origin(&fresh.core().instances),
             &format!("toggled mode={mode:?} vs fresh runtime"),
         );
     }

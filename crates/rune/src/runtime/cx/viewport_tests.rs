@@ -244,28 +244,39 @@ fn memo_and_region_selectively_invalidate_and_replay_reads_across_unrelated_fram
         seen_unocc: Cell<(f32, f32)>,
         seen_mode: Cell<bool>,
     }
+    fn count_real_build(counter: &Cell<u32>) {
+        if !crate::memo::is_verifying() {
+            counter.set(counter.get() + 1);
+        }
+    }
     fn view(s: &S, cx: &mut Cx<S>) -> El {
         let vis_el = region("vis-region", || {
-            s.vis_builds.set(s.vis_builds.get() + 1);
+            count_real_build(&s.vis_builds);
             let r = cx.visible_viewport();
-            s.seen_vis.set(r);
-            el().key(format!("v-{}", r[3] as i32)).size(10.0, 10.0)
+            if !crate::memo::is_verifying() {
+                s.seen_vis.set(r);
+            }
+            col().child(el().key(format!("v-{}", r[3] as i32)).size(10.0, 10.0))
         });
         let unocc_el = memo("unocc-memo", 0u32, || {
-            s.unocc_builds.set(s.unocc_builds.get() + 1);
+            count_real_build(&s.unocc_builds);
             let u = cx.unoccluded_viewport_size();
-            s.seen_unocc.set(u);
-            el().key(format!("u-{}", u.1 as i32)).size(10.0, 10.0)
+            if !crate::memo::is_verifying() {
+                s.seen_unocc.set(u);
+            }
+            col().child(el().key(format!("u-{}", u.1 as i32)).size(10.0, 10.0))
         });
         let mode_el = region("mode-region", || {
-            s.mode_builds.set(s.mode_builds.get() + 1);
+            count_real_build(&s.mode_builds);
             let m = cx.keyboard_resizes_viewport();
-            s.seen_mode.set(m);
-            el().key(if m { "resize" } else { "overlay" }).size(10.0, 10.0)
+            if !crate::memo::is_verifying() {
+                s.seen_mode.set(m);
+            }
+            col().child(el().key(if m { "resize" } else { "overlay" }).size(10.0, 10.0))
         });
         let static_el = region("static-region", || {
-            s.static_builds.set(s.static_builds.get() + 1);
-            el().key("static").size(10.0, 10.0)
+            count_real_build(&s.static_builds);
+            col().child(el().key("static").size(10.0, 10.0))
         });
         col()
             .key(format!("root-{}", s.tick))

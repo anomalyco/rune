@@ -287,9 +287,7 @@ impl RuntimeCore {
             let layer = scope.layers.iter().find(|l| {
                 self.tree.nodes.get(l.index).is_some_and(|n| n.path == pm.path)
             });
-            let in_subtree = |root: usize| {
-                std::iter::successors(Some(i), |&k| self.tree.nodes[k].parent()).any(|k| k == root)
-            };
+            let in_subtree = |root: usize| self.node_holds(root, i);
             if pm.confined {
                 if let Some(l) = layer {
                     l.own.get(i).copied().unwrap_or(false)
@@ -359,25 +357,17 @@ impl RuntimeCore {
         let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
         if let Some(l) = active_layer && layer_scope.is_none() && self.take_key_layer_up(app, l, ev, tx, secure) { return true; }
         let mut chain = Vec::new();
-        if let Some(start) = pressed {
-            let mut at = Some(start);
-            while let Some(i) = at {
-                let allowed = match press_modals.as_deref() {
-                    Some(modals) => self.allowed_at_press(i, modals),
-                    None => self.allowed(i),
-                };
-                if !allowed || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) { break; }
-                if !chain.contains(&i) { chain.push(i); }
-                at = self.tree.nodes[i].parent();
-            }
+        for i in focus::ancestor_indices(&self.tree.nodes, pressed) {
+            let allowed = match press_modals.as_deref() {
+                Some(modals) => self.allowed_at_press(i, modals),
+                None => self.allowed(i),
+            };
+            if !allowed || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) { break; }
+            if !chain.contains(&i) { chain.push(i); }
         }
-        if let Some(start) = focused {
-            let mut at = Some(start);
-            while let Some(i) = at {
-                if !self.allowed(i) || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) { break; }
-                if !chain.contains(&i) { chain.push(i); }
-                at = self.tree.nodes[i].parent();
-            }
+        for i in focus::ancestor_indices(&self.tree.nodes, focused) {
+            if !self.allowed(i) || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) { break; }
+            if !chain.contains(&i) { chain.push(i); }
         }
         // Nothing is focused, or focus rests on the open modal itself (where it lands on open):
         // every element that hears releases is offered this one, the deepest first, confined to
@@ -397,12 +387,7 @@ impl RuntimeCore {
             chain.extend(rest);
         } else if pressed.is_some() && focused.is_some() && pressed != focused {
             // Keep shared ancestors (such as the root) after both focused elements.
-            let mut shared = Vec::new();
-            let mut at = focused;
-            while let Some(i) = at {
-                shared.push(i);
-                at = self.tree.nodes[i].parent();
-            }
+            let shared: Vec<usize> = focus::ancestor_indices(&self.tree.nodes, focused).collect();
             chain.sort_by_key(|i| shared.iter().position(|s| s == i).map_or(0, |p| p + 1));
         }
         // An unfocused key pressed before a modal opened falls back to outer pre-modal handlers

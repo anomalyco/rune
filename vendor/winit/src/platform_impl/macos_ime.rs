@@ -277,11 +277,14 @@ impl MacosIme {
     }
 
     /// Called from `doCommandBySelector:`.
-    pub(crate) fn do_command_by_selector(&mut self, has_marked_text: bool, is_noop: bool) {
+    /// Returns `true` when a non-`noop:` selector arrived during an active `keyDown:` pass and
+    /// should be recorded alongside the forwarded `KeyboardInput` event.
+    pub(crate) fn do_command_by_selector(&mut self, has_marked_text: bool, is_noop: bool) -> bool {
         if self.key_down_phase == KeyDownPhase::Committed && is_noop {
-            return;
+            return false;
         }
 
+        let record = !is_noop && self.key_down_phase != KeyDownPhase::Idle;
         if self.key_down_phase != KeyDownPhase::Idle {
             self.forward_key_to_app = true;
         }
@@ -290,6 +293,7 @@ impl MacosIme {
             // Leave preedit so that we also report the key-up for this key.
             self.state = ImeState::Ground;
         }
+        record
     }
 
     /// Called at the end of `keyDown:` after `interpretKeyEvents:`.
@@ -429,7 +433,12 @@ mod tests {
         }
 
         fn do_command(&mut self, is_noop: bool) {
-            self.ime.do_command_by_selector(self.has_marked(), is_noop);
+            let recorded = self.ime.do_command_by_selector(self.has_marked(), is_noop);
+            assert_eq!(recorded, !is_noop);
+        }
+
+        fn do_command_recorded(&mut self, is_noop: bool) -> bool {
+            self.ime.do_command_by_selector(self.has_marked(), is_noop)
         }
 
         fn key_down(&mut self, label: &str, interpret: impl FnOnce(&mut Self)) {
@@ -1017,5 +1026,43 @@ mod tests {
         assert!(h.ime.disable());
         assert_eq!(h.ime.finish_mouse_down(false, "か"), MouseDownAction::None);
         assert_eq!(h.ime.state(), ImeState::Disabled);
+    }
+
+    #[test]
+    fn do_command_by_selector_records_only_non_noop_selectors_inside_key_down() {
+        let mut h = Harness::default();
+
+        // Outside keyDown: (Idle) must not record selectors.
+        assert!(!h.do_command_recorded(false));
+        assert!(!h.do_command_recorded(true));
+
+        // Inside keyDown:, non-noop DefaultKeyBinding.dict selectors record and forward the key,
+        // including multi-selector arrays, while noop: is ignored.
+        h.key_down("Opt+F", |h| {
+            assert!(h.do_command_recorded(false));
+            assert!(h.do_command_recorded(false));
+            assert!(!h.do_command_recorded(true));
+        });
+        assert_eq!(h.events, vec!["key_down:Opt+F"]);
+
+        // After a marked-text commit in the same keyDown:, noop: does not record or forward,
+        // while a real selector (e.g. insertNewline:) records and forwards.
+        h.events.clear();
+        h.key_down("o", |h| h.set_marked_text("ni"));
+        h.events.clear();
+        h.key_down("Space", |h| {
+            h.insert_text("你");
+            assert!(!h.do_command_recorded(true));
+        });
+        assert_eq!(h.events, vec!["preedit:", "commit:你"]);
+
+        h.events.clear();
+        h.key_down("j", |h| h.set_marked_text("việt"));
+        h.events.clear();
+        h.key_down("Return", |h| {
+            h.insert_text("việt");
+            assert!(h.do_command_recorded(false));
+        });
+        assert_eq!(h.events, vec!["preedit:", "commit:việt", "key_down:Return"]);
     }
 }

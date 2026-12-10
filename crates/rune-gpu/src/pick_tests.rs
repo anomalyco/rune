@@ -482,7 +482,7 @@ fn log_failure_emits_gpu_no_adapter_diagnostic() {
         }
     });
 
-    super::log_failure(r#"no GPU adapter matches WGPU_ADAPTER_NAME="Missing""#);
+    super::report_failure(r#"no GPU adapter matches WGPU_ADAPTER_NAME="Missing""#);
 
     let list = seen.lock().unwrap();
     assert_eq!(list.len(), 1);
@@ -491,6 +491,109 @@ fn log_failure_emits_gpu_no_adapter_diagnostic() {
     assert_eq!(list[0].code(), DiagnosticCode::GpuNoAdapter);
     assert_eq!(list[0].window(), None);
     assert!(list[0].message().contains("no GPU: no GPU adapter matches"));
+}
+
+#[test]
+fn pick_and_pick_software_emit_gpu_no_adapter_on_ordinary_request_adapter_failure() {
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+    use std::sync::{Arc, Mutex};
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::empty();
+    let instance = wgpu::Instance::new(desc);
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push(diag.clone());
+        }
+    });
+
+    assert!(super::pick(&instance, None, false).is_err());
+    assert!(super::pick_software(&instance, None).is_err());
+
+    let list = seen.lock().unwrap();
+    assert_eq!(list.len(), 2, "hardware and software pick failures must each emit GpuNoAdapter");
+    for diag in list.iter() {
+        assert_eq!(diag.subsystem(), DiagnosticSubsystem::Gpu);
+        assert_eq!(diag.severity(), DiagnosticSeverity::Error);
+        assert_eq!(diag.code(), DiagnosticCode::GpuNoAdapter);
+        assert_eq!(diag.window(), None);
+    }
+    if rune_core::env::var("WGPU_ADAPTER_NAME").is_none() {
+        assert!(list[0].message().contains("no GPU: no GPU adapter:"), "got {:?}", list[0].message());
+        assert!(list[1].message().contains("no GPU: no software GPU adapter:"), "got {:?}", list[1].message());
+    }
+}
+
+#[test]
+fn pick_quiet_defers_diagnostic_and_pick_with_propagates_ordinary_request_errors() {
+    use rune_core::diagnostic::tap_diagnostics;
+    use std::sync::{Arc, Mutex};
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::empty();
+    let instance = wgpu::Instance::new(desc);
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push(diag.clone());
+        }
+    });
+
+    assert!(super::pick_quiet(&instance, None, false).is_err());
+    assert!(super::pick_software_quiet(&instance, None).is_err());
+    assert!(
+        super::pick_with::<&str, _, _, _>(
+            Some("Missing"),
+            None,
+            None,
+            None,
+            Vec::new,
+            false,
+            false,
+            || (Vec::new(), Vec::new()),
+            |_| Err("unexpected".into()),
+        )
+        .is_err()
+    );
+    assert!(
+        super::pick_with::<&str, _, _, _>(
+            None,
+            Some(wgpu::PowerPreference::HighPerformance),
+            None,
+            None,
+            Vec::new,
+            false,
+            false,
+            || (Vec::new(), Vec::new()),
+            |_| Err("no GPU adapter: none".into()),
+        )
+        .is_err()
+    );
+    assert!(
+        super::pick_with::<&str, _, _, _>(
+            None,
+            None,
+            None,
+            None,
+            Vec::new,
+            false,
+            false,
+            || (Vec::new(), Vec::new()),
+            |_| Err("no GPU adapter: none".into()),
+        )
+        .is_err()
+    );
+    assert!(super::check_software_device_type(wgpu::DeviceType::DiscreteGpu).is_err());
+    assert!(super::check_software_device_type(wgpu::DeviceType::Cpu).is_ok());
+
+    assert!(seen.lock().unwrap().is_empty(), "quiet helpers must not invoke diagnostic hooks");
 }
 
 #[cfg(target_os = "windows")]

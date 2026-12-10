@@ -234,7 +234,7 @@ impl OverlayCore {
         );
         let output = match super::lifetime::resolve_wayland_output(
             &self.options.display,
-            |id| monitors.contains(&id.0).then(|| id.0.native_id()),
+            |id| id.monitor().filter(|m| monitors.contains(*m)).map(|m| m.native_id()),
             |id| output_ids.contains(&id),
             under_pointer,
         ) {

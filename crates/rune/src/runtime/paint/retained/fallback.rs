@@ -4,6 +4,7 @@
 use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
 
 use super::RetainedOpenArgs;
+use super::virtual_window::has_non_visible_rows_observer;
 use crate::present::{
     CapturedLayer, FallbackReason, LayerTraits, MAX_OVERLAY_OCCLUDERS, OpenRetainedCapture,
     PresentRect, intersect_instance_clip,
@@ -11,13 +12,16 @@ use crate::present::{
 use crate::runtime::RuntimeCore;
 
 impl RuntimeCore {
-    /// Scans the subtree rooted at `root_idx` for static/runtime Phase 1 exclusion traits.
+    /// Scans the subtree rooted at `root_idx` in a single pass for static/runtime Phase 1
+    /// exclusion traits and pose-only-blocking descendants (observers, focused text inputs/carets,
+    /// and external anchored overlays/popovers targeting a node inside this subtree).
     pub(super) fn detect_subtree_traits(
         &self,
         root_idx: usize,
         args: RetainedOpenArgs,
-    ) -> LayerTraits {
+    ) -> (LayerTraits, bool) {
         let mut traits = LayerTraits::SUPPORTED_2D;
+        let mut pose_blocked = self.has_anchored_overlay_in_subtree(root_idx);
         if args.blur > 0.0 {
             traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
         }
@@ -30,6 +34,15 @@ impl RuntimeCore {
         if args.in_cache || args.lifted {
             traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
         }
+        let allowed_vlist_idx = match self.eligible_virtual_list_for_viewport(root_idx) {
+            Ok(Some((idx, _))) => Some(idx),
+            Ok(None) => None,
+            Err(()) => {
+                pose_blocked = true;
+                None
+            }
+        };
+        let mut seen_vlists = 0usize;
         let app_ime = self.edit.app_ime_composing();
         let n_nodes = self.tree.nodes.len();
         for j in root_idx..n_nodes {
@@ -46,14 +59,45 @@ impl RuntimeCore {
             if node.vis.clip_radius.is_some()
                 || node.vis.clip_corners.is_some()
                 || !node.vis.cutouts.is_empty()
+                || node.scroll_edges.fade != 0.0
+                || node.vis.clip.is_some_and(|f| f != [0.0; 4])
+                || self
+                    .scene
+                    .presented(node.id)
+                    .is_some_and(|p| !p.mask.is_none() && p.mask.feather.0 != [0.0; 4])
             {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
             }
-            if j > root_idx && node.vis_flags.raise() {
+            if (j > root_idx && node.vis_flags.raise()) || (j == root_idx && node.vis_flags.cache())
+            {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
+            }
+            if node.virtual_list() {
+                seen_vlists += 1;
+                if j == root_idx || allowed_vlist_idx != Some(j) || seen_vlists > 1 {
+                    pose_blocked = true;
+                }
+            }
+            if node.virtual_items() || node.vis_flags.cache() {
+                pose_blocked = true;
+            }
+            if allowed_vlist_idx.is_some()
+                && j > root_idx
+                && (node.scroll.is_some() || self.is_exiting(node.id))
+            {
+                pose_blocked = true;
             }
             if node.ime_cursor() && app_ime {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
+            }
+            if node.ime_cursor() && self.kbd.focus.is(&node.path) {
+                pose_blocked = true;
+            }
+            if let Some(h) = node.handlers.get()
+                && (has_non_visible_rows_observer(h)
+                    || (allowed_vlist_idx != Some(j) && h.on_visible_rows.is_some()))
+            {
+                pose_blocked = true;
             }
             if let Some(vc) = node.vis.cold.get() {
                 if vc.backdrop_blur > 0.0 {
@@ -82,15 +126,67 @@ impl RuntimeCore {
                 {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
                 }
-                if c.input
-                    .as_deref()
-                    .is_some_and(|inp| inp.edit.preedit().is_some())
-                {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
+                if let Some(inp) = c.input.as_deref() {
+                    if inp.edit.preedit().is_some() {
+                        traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
+                    }
+                    if inp.edit.focused {
+                        pose_blocked = true;
+                    }
                 }
             }
         }
-        traits
+        if allowed_vlist_idx.is_some() && seen_vlists != 1 {
+            pose_blocked = true;
+        }
+        (traits, pose_blocked)
+    }
+
+    /// Returns `true` when any external `El::above` / `El::anchored` overlay or backdrop tracked
+    /// in `last_anchor_targets` depends on an anchor target or boundary inside `root_idx`'s subtree.
+    fn has_anchored_overlay_in_subtree(&self, root_idx: usize) -> bool {
+        if self.paint.last_anchor_targets.is_empty() && !self.tree.has_above {
+            return false;
+        }
+        let nodes = &self.tree.nodes;
+        let key_index = self.tree.key_index_for(nodes, self.commit.commit_gen());
+        let exiting = |idx: usize| self.subtree_exiting(idx);
+        let in_subtree = |idx: usize| idx == root_idx || self.is_descendant_of(idx, root_idx);
+        let overlay_hits = |ov: usize| -> bool {
+            let Some(a) = nodes[ov].above.as_ref() else {
+                return false;
+            };
+            if !a.backdrop
+                && let Some(j) =
+                    crate::runtime::anchor::anchor_index_live_in(nodes, key_index, ov, a, &exiting)
+                && in_subtree(j)
+            {
+                return true;
+            }
+            if nodes[ov].above_boundary.is_some()
+                && let Some(b) =
+                    crate::runtime::anchor::boundary_index_live(nodes, key_index, ov, &exiting)
+                && in_subtree(b)
+            {
+                return true;
+            }
+            false
+        };
+        for id in self.paint.last_anchor_targets.keys() {
+            if let Some(&ov) = self.tree.node_index.get(id)
+                && overlay_hits(ov)
+            {
+                return true;
+            }
+        }
+        if let Some(indices) = self.tree.fresh_input_indices() {
+            for &ov in &indices.above_overlays {
+                if overlay_hits(ov) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Applies the layer's live fallback translation, scroll offset, outer rectangular clip, and
@@ -263,7 +359,13 @@ impl RuntimeCore {
             retain_shifted_rects(&mut self.hit.overlay_hits, cap.overlay_start, shift_clip);
             if dx_pt_snapped != 0.0 || dy_pt_snapped != 0.0 {
                 let n_nodes = self.tree.nodes.len();
-                for j in cap.node_index..n_nodes {
+                let start_j =
+                    if cap.fixed_viewport_box && pose.translation == rune_motion::Vec2::ZERO {
+                        cap.node_index + 1
+                    } else {
+                        cap.node_index
+                    };
+                for j in start_j..n_nodes {
                     if j > cap.node_index && !self.is_descendant_of(j, cap.node_index) {
                         break;
                     }
@@ -437,4 +539,28 @@ fn retain_shifted_rects(
         }
     }
     vec.truncate(write);
+}
+
+/// Applies deterministic `z_slot` splice offsets from `bridge.base_*_offsets` so repeated
+/// presenter-only re-composites never double-add shifts and videos emitted immediately before a
+/// retained layer (`surface_idx < surface_slot`) stay behind it.
+pub(super) fn apply_composite_shifts(
+    bridge: &crate::present::PresentBridge,
+    surfaces: &mut [crate::native_surface::SurfaceDraw],
+    shaders: &mut [crate::render::ElementShaderDraw],
+    masks: &mut [crate::render::LayerMaskDraw],
+) {
+    for (idx, (surface, &base)) in surfaces
+        .iter_mut()
+        .zip(&bridge.base_surface_offsets)
+        .enumerate()
+    {
+        surface.before_instance = bridge.shifts.surface_offset_for(idx, base);
+    }
+    for (shader, &base) in shaders.iter_mut().zip(&bridge.base_shader_offsets) {
+        shader.layer_instance = bridge.shifts.offset_for(base);
+    }
+    for (mask, &base) in masks.iter_mut().zip(&bridge.base_mask_offsets) {
+        mask.layer_instance = bridge.shifts.offset_for(base);
+    }
 }

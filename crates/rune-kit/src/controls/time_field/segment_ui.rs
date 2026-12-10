@@ -102,7 +102,7 @@ pub(crate) fn field_colors_and_height(
     let disabled = visual_state == State::Disabled;
     let red = show_invalid && !disabled && (k.invalid_text || plain);
     let ink = if red { c.danger.fg } else { c.text_base };
-    let hint = if red { c.danger.fg } else { c.text_faint };
+    let hint = if red { c.danger.fg } else { k.field_placeholder_color() };
     let style = style.unwrap_or(k.ty.ui_compact);
     let m = k.field_metrics();
     let base = if large { m.large_height } else { m.height };

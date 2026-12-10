@@ -542,7 +542,7 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     let commits_before = rt.stats.commits;
     let page0_height = rt.core().images.pages[0].height;
     let memo_before = rt.core().commit.memo_len();
-    assert!(memo_before >= 400, "cold memos stay warm within COLD_GRACE_COMMITS before trim");
+    assert!((200..=256).contains(&memo_before), "cold memos stay warm up to COLD_MAX_ENTRIES within COLD_GRACE_COMMITS before trim: {memo_before}");
     rt.core_mut().images.clear_page_uploads(0);
 
     rt.core_mut().trim_unused();
@@ -553,10 +553,19 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     assert!(rt.core().text.cached_layout_count() <= 4, "stale text layouts dropped: {}", rt.core().text.cached_layout_count());
     assert!(rt.core().tree.path_ids.len() < 32, "exited paths pruned: {}", rt.core().tree.path_ids.len());
     assert_eq!(rt.core().images.pages.len(), 1, "only pinned image's page stays live");
-    assert_eq!(rt.core().images.pages[0].height, page0_height, "active trim skips shrink_to_fit_rows");
+    assert!(page0_height >= crate::pixels::IMAGE_PAGE_START_ROWS * 4);
+    assert_eq!(
+        rt.core().images.pages[0].height,
+        crate::pixels::IMAGE_PAGE_START_ROWS,
+        "active trim shrinks 4x oversized shelf page back to its used row bucket",
+    );
     assert!(rt.core().images.has_slot(&pinned_check, 0), "shown image slot stays pinned");
     assert!(!rt.core().images.has_slot(&stale_check, 0), "unshown image slots evicted");
-    assert_eq!(rt.core().images.pages[0].dirty, None, "active trim triggers no full re-upload");
+    assert_eq!(
+        rt.core().images.pages[0].dirty,
+        Some((0, crate::pixels::IMAGE_PAGE_START_ROWS)),
+        "shrunk shelf page marks compacted rows for re-upload",
+    );
     assert_eq!(rt.core().images.cpu_bytes(), 0, "Backing::Gpu retains zero CPU page bytes");
 
     // Continuous 120 Hz loop animation continues smoothly with no rebuild or stall.

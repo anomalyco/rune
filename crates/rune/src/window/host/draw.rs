@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 
 use super::Host;
 use super::render::{
-    FrameProfile, PreparedWindowFrame, open_trace_if_needed, prepare_window_render,
-    record_trace_frame, render_window_frame, submit_and_present_window,
+    FrameProfile, PreparedWindowFrame, prepare_window_render, render_window_frame,
+    submit_and_present_window,
 };
 use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
@@ -19,14 +19,15 @@ use crate::time::Instant;
 use crate::window::chrome::sync_platform_core;
 use crate::window::handle::native_window_number;
 use crate::window::state::{Cover, RestEvent, rest};
+#[cfg(not(target_os = "macos"))]
+use crate::window::surface::acquire;
 use crate::window::surface::{
-    Backoff, BackoffEffect, BackoffEvent, Missed, Presented, SurfaceRetries, Win, acquire,
-    reblend_core,
+    Backoff, BackoffEffect, BackoffEvent, Missed, Presented, SurfaceRetries, Win, reblend_core,
 };
 #[cfg(target_os = "macos")]
 use crate::window::surface::{
-    RedrawEvent, TIMER_FRAME, configure, frame_needs_drawable_copy_src,
-    sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
+    RedrawEvent, TIMER_FRAME, TIMEOUT_RETRY, TimeoutCause, acquire_with_cause, configure,
+    frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
 };
 #[cfg(target_os = "windows")]
 use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
@@ -35,6 +36,12 @@ use crate::window::WakeEvent;
 
 mod frame;
 mod quiet;
+mod quiet_app;
+#[cfg(test)]
+use quiet_app::{
+    allows_quiet_app_platform, latch_post_acquire_live_core, note_post_acquire_ready,
+    quiet_frame_unchanged_with,
+};
 
 /// The first frame's marks (`crate::marks`), for the first window to draw.
 static FIRST_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -118,10 +125,18 @@ impl Host {
     /// (`Backoff`), with its display link stopped so no tick redraws sooner. `stepped` when this
     /// frame already ran the runtime.
     pub(in crate::window) fn missed_frame(&mut self, missed: Missed, stepped: bool) {
+        self.missed_frame_with_log(missed, stepped, true);
+    }
+
+    #[cfg_attr(not(feature = "frame-profile"), allow(unused_variables))]
+    pub(super) fn missed_frame_with_log(&mut self, missed: Missed, stepped: bool, log_missed: bool) {
         if self.poll_device_for_terminal_loss() { return; }
         #[cfg(feature = "frame-profile")]
-        crate::frame::live_log::missed(match missed { Missed::Occluded => 0, Missed::Timeout => 1, Missed::Outdated => 2, Missed::Unconfigured => 3 });
+        if log_missed {
+            crate::frame::live_log::missed(match missed { Missed::Occluded => 0, Missed::Timeout => 1, Missed::Outdated => 2, Missed::Unconfigured => 3 });
+        }
         let Some(l) = self.win.as_mut() else { return };
+        l.timer_frame.no_longer_quiet();
         l.timer_frame.drawn();
         let now = crate::time::now();
         let occluded = missed == Missed::Occluded;
@@ -160,12 +175,37 @@ impl Host {
         if occluded { self.app.set_live_visible(false); }
     }
 
+    /// Handles expected native Metal GPU-slot backpressure (`TimeoutCause::SlotBusy`) without
+    /// counting it as a generic missed-frame timeout or stepping `Backoff` into `StopPacing`:
+    /// leaves any active or coasting display link running, arms only a fallback `TIMEOUT_RETRY`
+    /// deadline (`BackoffEvent::At`) when unpaced, and records the generation-scoped slot-wake
+    /// retry so the frame draws as soon as the in-flight GPU slot retires.
+    #[cfg(target_os = "macos")]
+    pub(super) fn handle_macos_slot_pressure(&mut self, target: Option<Instant>, urgent: bool, stepped: bool) {
+        if self.poll_device_for_terminal_loss() { return; }
+        let Some(l) = self.win.as_mut() else { return };
+        l.timer_frame.no_longer_quiet();
+        l.timer_frame.drawn();
+        l.presented = None;
+        if !l.paced() {
+            let now = crate::time::now();
+            drop(l.backoff.step(BackoffEvent::At(now + TIMEOUT_RETRY)));
+        }
+        l.native.slot_wake.note_slot_busy(target, urgent);
+        if stepped {
+            self.clipboard.flush_core(self.app.rt_mut());
+            crate::haptics::flush_live(self.app.rt_mut(), false);
+        }
+        self.meter.set_pacing(l.pacing_state(true));
+    }
+
     /// A frame for a window that's hidden, covered, asleep or minimised: while shown, what it
     /// would have run runs without drawing (`covered_step`). It isn't live: a minimize X11
     /// reports with no event lands here first, and the frame that next draws settles.
     pub(in crate::window) fn covered_frame(&mut self) {
         self.reset_frame_hold();
         let Some(l) = self.win.as_mut() else { return };
+        l.timer_frame.no_longer_quiet();
         l.timer_frame.drawn();
         l.presented = None;
         l.stop_pacing();
@@ -256,7 +296,11 @@ struct FrameState {
     transactional: bool,
     #[cfg(target_os = "macos")]
     used_copy_src: bool,
-    only_loops: bool,
+    #[cfg(target_os = "macos")]
+    timeout_cause: Option<TimeoutCause>,
+    frame_decision: crate::window::surface::FrameDecision,
+    pose_plan: Option<crate::present::PosePlan>,
+    encoded_present_frame_id: Option<crate::present::FrameId>,
     quiet_tick: bool,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
@@ -269,6 +313,8 @@ struct FrameState {
     frame_scope: FrameStageScope,
     present_returned: Option<Instant>,
     urgent_admitted: bool,
+    quiet_origin: Option<crate::window::surface::QuietOrigin>,
+    post_acquire_live_checked: bool,
 }
 
 struct WindowFrame<'a> {
@@ -337,6 +383,7 @@ impl WindowFrame<'_> {
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_mut()) else { return false };
         let Some(surface) = l.surface.as_ref() else { return false };
         let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.host.app.rt_mut(), Some(&mut self.host.meter));
+        if ok { l.bump_swap_generation(); }
         if ok && crate::window::is_wide_color_config(&l.config) {
             self.host.wide_color_blend = if self.host.app.rt().srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear };
         }
@@ -359,7 +406,7 @@ impl WindowFrame<'_> {
 
     #[cfg(target_os = "macos")]
     fn ensure_dot_cycles_for_capture(&mut self, info: &mut StepInfo) {
-        let tracing = self.host.trace.is_some() || self.host.args.trace.is_some();
+        let tracing = self.host.is_tracing();
         if !Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing)
             && !self.host.app.rt().paint.host_dot_cycles().is_empty()
         {
@@ -430,6 +477,7 @@ impl WindowFrame<'_> {
             Some(&mut self.host.meter),
         ) {
             Ok(true) => {
+                l.bump_swap_generation();
                 l.damage.reset();
                 l.note_surface_configured();
                 true
@@ -459,6 +507,7 @@ impl WindowFrame<'_> {
         let Some(surface) = l.surface.as_ref() else { return false };
         match upgrade_metal_copy_src(surface, gpu, &mut l.config, &mut l.native.copy_src, Some(&mut self.host.meter)) {
             Ok(true) => {
+                l.bump_swap_generation();
                 l.damage.reset();
                 l.note_surface_configured();
                 true
@@ -528,6 +577,7 @@ impl Host {
         let (Some(surface), Some((gpu, _))) = (l.surface.as_ref(), self.gpu.as_ref()) else { return };
         match configure(surface, gpu, &l.config) {
             Ok(()) => {
+                l.bump_swap_generation();
                 l.note_surface_configured();
                 self.meter.configured();
             }
@@ -622,6 +672,34 @@ pub(in crate::window) fn display_hz(l: &Win) -> Option<f64> {
     l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|hz| hz as f64 / 1000.0)
 }
 
+/// Post-step `WindowFrame::is_unchanged` predicate: a quiet timer or resting producer-only app
+/// invalidation step can skip acquisition and presentation only when neither loop patching,
+/// compositor animation/custom drawing, uncomposited retained layers, nor a blend change occurred
+/// and the built frame still matches `presented` on the same swap-chain generation and surface.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(super) fn quiet_frame_unchanged(
+    app: &dyn super::WindowApp,
+    presented: Option<&Presented>,
+    config: &wgpu::SurfaceConfiguration,
+    renderer_srgb: bool,
+    looped: bool,
+    animating: bool,
+    next_tick: Option<Instant>,
+) -> bool {
+    quiet_app::quiet_frame_unchanged_with(
+        app,
+        presented,
+        config,
+        crate::window::surface::PresentedSurface::default(),
+        renderer_srgb,
+        looped,
+        animating,
+        next_tick,
+        crate::window::surface::QuietOrigin::Timer,
+    )
+}
+
 /// Whether macOS native window presentation state currently blocks `only_loops` and
 /// `Gate::QuietTimer` (`PresumeShown` launch priming or unsettled/transactional native materials).
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
@@ -643,5 +721,41 @@ mod material_gate_tests;
 mod trackpad_pacing_tests;
 
 #[cfg(test)]
+#[path = "draw/quiet_compositor_tests.rs"]
+mod quiet_compositor_tests;
+
+#[cfg(test)]
 #[path = "draw/skip_tests.rs"]
 mod skip_tests;
+
+/// Polls any in-flight non-blocking GPU subtree captures and requests a redraw once any complete.
+pub(in crate::window) fn poll_subtree_captures(host: &mut Host) -> bool {
+    if host.subtree_readbacks.is_empty() {
+        return false;
+    }
+    let device = host.gpu.as_ref().map(|(g, _)| &g.device);
+    let lost = host.gpu.as_ref().is_none_or(|(g, _)| g.is_lost());
+    let completed = host.subtree_readbacks.poll(device, lost);
+    let done = host.app.rt_mut().resolve_subtree_captures(completed);
+    if done && let Some(w) = host.win.as_ref() {
+        w.request_redraw();
+    }
+    done
+}
+
+/// Submits any pending `Tx::capture_subtree` requests against the live GPU device/renderer without
+/// blocking the UI thread, waking the host via `WakeEvent::App` when readback completes.
+pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
+    let _ = poll_subtree_captures(host);
+    if !host.app.rt().has_pending_subtree_captures() {
+        return;
+    }
+    let Some((gpu, renderer)) = host.gpu.as_mut() else { return };
+    let handle = host.native_handle.clone();
+    let resolved_now = host.app.rt_mut().submit_gpu_subtree_captures(
+        &mut host.subtree_readbacks, gpu, renderer, move || { handle.send(crate::window::WakeEvent::App); },
+    );
+    if resolved_now && let Some(w) = host.win.as_ref() {
+        w.request_redraw();
+    }
+}

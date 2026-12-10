@@ -16,16 +16,15 @@ impl capture::PointerState {
     /// Telemetry snapshot for the pointer event currently being dispatched.
     ///
     /// Returns the host-scoped [`PointerTelemetry`] when present; otherwise falls back to the
-    /// active finger's touch ID (with `PointerKind::Touch`, `metrics: None`) while processing
-    /// touch input, or default [`PointerKind::Mouse`] telemetry.
+    /// active touch callback's or tracked finger's touch ID (with `PointerKind::Touch`,
+    /// `metrics: None`) while processing touch input, or default [`PointerKind::Mouse`] telemetry.
     #[inline]
     pub(in crate::runtime) fn current_telemetry(&self) -> PointerTelemetry {
         if let Some(telemetry) = self.telemetry.active {
             return telemetry;
         }
         if self.is_touch_input() {
-            let state = self.touch.state();
-            let id = state.single().map_or(0, |f| f.id);
+            let id = self.touch.event_id.or_else(|| self.touch.state().single().map(|f| f.id)).unwrap_or(0);
             return PointerTelemetry::touch(id, None);
         }
         PointerTelemetry::mouse()
@@ -98,7 +97,7 @@ impl RuntimeCore {
 
     /// Replaces the scoped telemetry slot directly, returning the prior value.
     #[inline]
-    #[cfg_attr(not(any(test, target_os = "windows", target_arch = "wasm32")), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_arch = "wasm32")), allow(dead_code))]
     pub(crate) fn replace_pointer_telemetry(
         &mut self,
         next: Option<PointerTelemetry>,
@@ -190,7 +189,7 @@ impl RuntimeCore {
 
     /// Routes a platform hover move (e.g. Android `onHoverEvent` for stylus or mouse) through
     /// hover observation while preserving pointer kind, ID, and metrics.
-    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn dispatch_platform_hover(
         &mut self,
         app: &dyn ViewDriver,

@@ -4,17 +4,36 @@
 use std::rc::Rc;
 
 use rune::{
-    Drag, DragHandler, El, Haptic, Key, KeyEvent, KeyHandler, Phase, StateAccess, StepHandler, Tx,
-    ValueHandler, WheelEvent, WheelHandler,
+    Drag, DragHandler, El, Haptic, Key, KeyEvent, KeyHandler, Phase, StateAccess, StepHandler, Tx, ValueHandler,
+    WheelEvent, WheelHandler,
 };
 
 use super::math::{edge_enabled_index, snap_nearest_index, step_enabled_index};
 use super::{WheelOption, WheelPhase, WheelPickerState, WheelRole, is_unmodified_text};
 
-pub(crate) type StateLens =
-    Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut WheelPickerState>>;
+pub(crate) type StateLens = Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut WheelPickerState>>;
 pub(crate) type ValueCallback<T> = Rc<dyn Fn(StateAccess<'_>, T, &mut Tx)>;
 pub(crate) type HorizontalKeyFn = Rc<dyn Fn(i32, &mut Tx) -> bool>;
+
+/// Returns a horizontal-key handler that moves keyboard focus to the previous (`dir < 0`) or next
+/// (`dir > 0`) sibling column in `keys`.
+pub(crate) fn wire_adjacent_column_focus(keys: &[String], col_idx: usize) -> HorizontalKeyFn {
+    let prev_key = col_idx.checked_sub(1).and_then(|i| keys.get(i)).cloned();
+    let next_key = keys.get(col_idx + 1).cloned();
+    Rc::new(move |dir, tx| {
+        let target = match dir.cmp(&0) {
+            std::cmp::Ordering::Less => prev_key.as_ref(),
+            std::cmp::Ordering::Greater => next_key.as_ref(),
+            std::cmp::Ordering::Equal => None,
+        };
+        if let Some(k_str) = target {
+            tx.focus(k_str.clone(), true);
+            true
+        } else {
+            false
+        }
+    })
+}
 
 #[derive(Clone)]
 pub(crate) struct SharedItems<T> {
@@ -40,7 +59,6 @@ impl<T: Clone> SharedItems<T> {
         self.disabled.get(idx).copied().unwrap_or(true)
     }
 }
-
 
 pub(crate) struct HandlerSpec<T> {
     pub(crate) shared: Rc<SharedItems<T>>,
@@ -92,9 +110,7 @@ fn commit_index<T: Clone>(
     if changed && haptics {
         tx.haptic(Haptic::Selection);
     }
-    if changed
-        && let Some(cb) = on_change
-    {
+    if changed && let Some(cb) = on_change {
         cb(s, shared.values[idx].clone(), tx);
     }
 }
@@ -149,15 +165,10 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
 
     // Vertical drag & momentum release.
     {
-        let (sh, ln, oc, ol, fk) = (
-            Rc::clone(&shared),
-            lens.clone(),
-            on_change.clone(),
-            on_live_change.clone(),
-            focus_key.clone(),
-        );
-        root = root.on_drag_handler(DragHandler::from_erased(
-            move |mut s: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
+        let (sh, ln, oc, ol, fk) =
+            (Rc::clone(&shared), lens.clone(), on_change.clone(), on_live_change.clone(), focus_key.clone());
+        root =
+            root.on_drag_handler(DragHandler::from_erased(move |mut s: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
                 let len = sh.len();
                 match d.phase {
                     Phase::Down => {
@@ -170,11 +181,8 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
                             let out_of_sync = st.phase() == WheelPhase::Idle
                                 && controlled_idx.is_some_and(|c| c < len && st.selected_index() != Some(c))
                                 && (st.offset() - st.offset().round()).abs() <= 1e-4;
-                            let cur_off = if !st.is_initialized() || out_of_sync {
-                                initial_offset
-                            } else {
-                                st.offset()
-                            };
+                            let cur_off =
+                                if !st.is_initialized() || out_of_sync { initial_offset } else { st.offset() };
                             let cur_sel = if out_of_sync {
                                 controlled_idx
                             } else {
@@ -216,24 +224,17 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
                         {
                             let start = st.drag_start_selected();
                             let now = d.time();
-                            let (land, tick) = st.finish_drag(
-                                d.velocity()[1],
-                                item_h,
-                                len,
-                                looping,
-                                animate_poll,
-                                now,
-                                |i| sh.is_disabled(i),
-                            );
+                            let (land, tick) =
+                                st.finish_drag(d.velocity()[1], item_h, len, looping, animate_poll, now, |i| {
+                                    sh.is_disabled(i)
+                                });
                             (start, land, tick, st.is_settling())
                         } else {
-                            let projected =
-                                super::math::project_landing_offset(
-                                    initial_offset - f64::from(d.dy) / f64::from(item_h),
-                                    -f64::from(d.velocity()[1]) / f64::from(item_h),
-                                );
-                            let land =
-                                snap_nearest_index(projected, len, looping, |i| sh.is_disabled(i));
+                            let projected = super::math::project_landing_offset(
+                                initial_offset - f64::from(d.dy) / f64::from(item_h),
+                                -f64::from(d.velocity()[1]) / f64::from(item_h),
+                            );
+                            let land = snap_nearest_index(projected, len, looping, |i| sh.is_disabled(i));
                             (initial_idx, land, land != initial_idx, false)
                         };
                         if crossed && haptics {
@@ -249,14 +250,12 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
                         }
                     }
                 }
-            },
-        ));
+            }));
     }
 
     // Mouse wheel notches & precise trackpad scrolling.
     {
-        let (sh, ln, oc, ol) =
-            (Rc::clone(&shared), lens.clone(), on_change.clone(), on_live_change.clone());
+        let (sh, ln, oc, ol) = (Rc::clone(&shared), lens.clone(), on_change.clone(), on_live_change.clone());
         root = root.on_wheel_handler(WheelHandler::from_erased(
             move |mut s: StateAccess<'_>, ev: WheelEvent, tx: &mut Tx| {
                 let len = sh.len();
@@ -266,14 +265,10 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
                     && let Some(st) = l(s.reborrow())
                 {
                     st.sync_context(len, looping, haptics);
-                    st.apply_wheel(ev, item_h, len, looping, animate_poll, now, cur, |i| {
-                        sh.is_disabled(i)
-                    })
+                    st.apply_wheel(ev, item_h, len, looping, animate_poll, now, cur, |i| sh.is_disabled(i))
                 } else {
                     let mut tmp = WheelPickerState::at(cur.unwrap_or(0));
-                    tmp.apply_wheel(ev, item_h, len, looping, false, now, cur, |i| {
-                        sh.is_disabled(i)
-                    })
+                    tmp.apply_wheel(ev, item_h, len, looping, false, now, cur, |i| sh.is_disabled(i))
                 };
                 if !outcome.consumed {
                     return false;
@@ -303,10 +298,9 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
 
     // Keyboard stepping + prefix typeahead.
     {
-        let (sh, ln, oc, oh) =
-            (Rc::clone(&shared), lens.clone(), on_change.clone(), on_horizontal_key);
-        root = root.on_key_handler(KeyHandler::from_erased(
-            move |mut s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx| {
+        let (sh, ln, oc, oh) = (Rc::clone(&shared), lens.clone(), on_change.clone(), on_horizontal_key);
+        root =
+            root.on_key_handler(KeyHandler::from_erased(move |mut s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx| {
                 if !is_unmodified_text(ev.mods) {
                     return false;
                 }
@@ -315,12 +309,8 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
                 let target = match &ev.key {
                     Key::Up => step_enabled_index(cur, -1, len, looping, |i| sh.is_disabled(i)),
                     Key::Down => step_enabled_index(cur, 1, len, looping, |i| sh.is_disabled(i)),
-                    Key::PageUp => {
-                        step_enabled_index(cur, -page_step, len, looping, |i| sh.is_disabled(i))
-                    }
-                    Key::PageDown => {
-                        step_enabled_index(cur, page_step, len, looping, |i| sh.is_disabled(i))
-                    }
+                    Key::PageUp => step_enabled_index(cur, -page_step, len, looping, |i| sh.is_disabled(i)),
+                    Key::PageDown => step_enabled_index(cur, page_step, len, looping, |i| sh.is_disabled(i)),
                     Key::Home => edge_enabled_index(false, len, |i| sh.is_disabled(i)),
                     Key::End => edge_enabled_index(true, len, |i| sh.is_disabled(i)),
                     Key::Left => {
@@ -340,9 +330,7 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
                             tmp.apply_typeahead(fragment, now, &sh.labels, &sh.disabled)
                         };
                         if let Some(idx) = found {
-                            commit_index(
-                                s, tx, idx, cur, &sh, &ln, &oc, looping, haptics, animate_poll,
-                            );
+                            commit_index(s, tx, idx, cur, &sh, &ln, &oc, looping, haptics, animate_poll);
                             return true;
                         }
                         return false;
@@ -353,31 +341,25 @@ pub(crate) fn attach_handlers<T: Clone + 'static>(mut root: El, spec: HandlerSpe
                     commit_index(s, tx, idx, cur, &sh, &ln, &oc, looping, haptics, animate_poll);
                 }
                 true
-            },
-        ));
+            }));
     }
 
     // AccessKit spinbutton adjustable actions (Increment / Decrement / SetValue).
     if role == WheelRole::SpinButton {
         let (sh, ln, oc) = (Rc::clone(&shared), lens.clone(), on_change.clone());
-        root = root.on_step_handler(StepHandler::from_erased(
-            move |mut s: StateAccess<'_>, delta: i32, tx: &mut Tx| {
+        root =
+            root.on_step_handler(StepHandler::from_erased(move |mut s: StateAccess<'_>, delta: i32, tx: &mut Tx| {
                 let cur = current_index(&mut s, &ln, initial_idx, controlled_idx, sh.len());
-                if let Some(idx) =
-                    step_enabled_index(cur, delta, sh.len(), looping, |i| sh.is_disabled(i))
-                {
+                if let Some(idx) = step_enabled_index(cur, delta, sh.len(), looping, |i| sh.is_disabled(i)) {
                     commit_index(s, tx, idx, cur, &sh, &ln, &oc, looping, haptics, animate_poll);
                 }
-            },
-        ));
+            }));
 
         let (sh, ln, oc) = (shared, lens, on_change);
         root = root.on_set_value_handler(ValueHandler::from_erased(
             move |mut s: StateAccess<'_>, val: f64, tx: &mut Tx| {
                 let cur = current_index(&mut s, &ln, initial_idx, controlled_idx, sh.len());
-                if let Some(idx) =
-                    snap_nearest_index(val, sh.len(), looping, |i| sh.is_disabled(i))
-                {
+                if let Some(idx) = snap_nearest_index(val, sh.len(), looping, |i| sh.is_disabled(i)) {
                     commit_index(s, tx, idx, cur, &sh, &ln, &oc, looping, haptics, animate_poll);
                 }
             },

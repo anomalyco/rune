@@ -407,10 +407,14 @@ mod trace;
 pub use args::{Args, is_headless};
 pub use args::{RELAUNCH_DROPS, without_relaunch_drops};
 pub use flags::{FlagSpec, FlagValue, flags};
-pub use frame_sink::{CapturedFrame, CapturedGpuFrame, FnFrameSink, FrameSink, GpuFrameRequest, GpuFrameSink, capture_color_info, frame_sink_fn};
+pub use frame_sink::{CaptureEncode, CapturedFrame, CapturedGpuFrame, FnFrameSink, FrameSink, GpuFrameRequest, GpuFrameSink, capture_color_info, frame_sink_fn};
 pub(crate) use args::*;
 pub(crate) use events::*;
-pub use headless::headless;
+pub use headless::{
+    DEFAULT_SHUTTER_ANGLE, HeadlessPixelFormat, HeadlessStepper, HeadlessStepperConfig,
+    LinearRgbaFrame, MAX_SHUTTER_SAMPLES, PassTimings, RenderPassTiming, RgbaFrame, Shutter,
+    headless,
+};
 pub use perf_warn::launch::process_age;
 pub(crate) use headless::*;
 pub(crate) use key_names::{key_named, script_key_base, script_mods};

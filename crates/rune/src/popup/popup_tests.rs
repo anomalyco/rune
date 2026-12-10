@@ -22,6 +22,7 @@ enum MockOp {
         parent_popup: Option<PopupId>,
         scale: f32,
         grab: Option<(u32, u32)>,
+        passive: bool,
     },
     CommitConfigured {
         id: PopupId,
@@ -89,7 +90,7 @@ struct MockBackend {
 }
 
 impl MockBackend {
-    fn new() -> (Box<dyn PopupBackend>, Rc<RefCell<MockShared>>) {
+    fn create() -> (Box<dyn PopupBackend>, Rc<RefCell<MockShared>>) {
         let shared = Rc::new(RefCell::new(MockShared {
             supported: true,
             ..Default::default()
@@ -148,6 +149,7 @@ impl PopupBackend for MockBackend {
             parent_popup: req.parent_popup,
             scale: req.scale_factor,
             grab: req.grab,
+            passive: req.passive,
         });
         if let Some(err) = s.force_open_error {
             return Err(err);
@@ -295,7 +297,7 @@ fn sample_placement() -> PopupPlacement {
 }
 
 fn host_with_mock() -> (PopupHost, Rc<RefCell<MockShared>>) {
-    let (backend, shared) = MockBackend::new();
+    let (backend, shared) = MockBackend::create();
     (PopupHost::with_mock_backend(backend), shared)
 }
 
@@ -960,21 +962,17 @@ fn host_notifications_bounded_limits_focus_bubbling_and_default_fallback() {
     let mut default_host = PopupHost::new();
     assert!(!default_host.is_native_supported());
     let outcome = default_host.open(&PopupSpec::new(sample_placement()));
-    #[cfg(all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
+    #[cfg(any(
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android"))
     ))]
     assert_eq!(
         outcome,
         PopupOutcome::FallbackInWindow(PopupFallbackReason::ParentNotAvailable)
     );
-    #[cfg(not(all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
+    #[cfg(not(any(
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android"))
     )))]
     assert_eq!(
         outcome,

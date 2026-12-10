@@ -1,0 +1,229 @@
+//! Frame descriptors, pixel/color metadata, backing source variants, and sampling orientation.
+
+#[cfg(target_os = "android")]
+use super::android;
+#[cfg(target_os = "linux")]
+use super::linux;
+#[cfg(target_os = "macos")]
+use super::macos;
+#[cfg(target_os = "windows")]
+use super::windows;
+use super::{ColorGamut, release};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matrix {
+    Bt601,
+    Bt709,
+    /// ITU-R BT.2020 non-constant luminance (`Kr = 0.2627`, `Kb = 0.0593`).
+    Bt2020,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transfer {
+    Srgb,
+    Bt709,
+    Linear,
+    /// SMPTE ST 2084 / ITU-R BT.2100 Perceptual Quantizer (H.273 code 16).
+    /// Decodes to display-referred linear EDR normalized so `1.0 == 203 cd/m²` (BT.2408).
+    Pq,
+    /// ARIB STD-B67 / ITU-R BT.2100 Hybrid Log-Gamma (H.273 code 18).
+    /// Decodes via the BT.2100 inverse OETF and 1000 `cd/m²` nominal OOTF (`γ = 1.2`),
+    /// normalized so 75% HLG equals `1.0`.
+    Hlg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Bgra,
+    Rgba16Float,
+    Nv12Video,
+    Nv12Full,
+    /// 10-bit 4:2:0 biplanar video range (CoreVideo `'x420'`, P010 left-aligned in `u16` high 10 bits).
+    P010Video,
+    /// 10-bit 4:2:0 biplanar full range (CoreVideo `'xf20'`, P010 left-aligned in `u16` high 10 bits).
+    P010Full,
+}
+
+impl Format {
+    pub(crate) const fn packed_bpp(self) -> Option<usize> {
+        match self {
+            Self::Bgra => Some(4),
+            Self::Rgba16Float => Some(8),
+            Self::Nv12Video | Self::Nv12Full | Self::P010Video | Self::P010Full => None,
+        }
+    }
+
+    /// Bytes per sample component for 4:2:0 biplanar formats (`1` for NV12, `2` for P010), or
+    /// `None` for single-plane packed formats.
+    pub(crate) const fn biplanar_bpc(self) -> Option<usize> {
+        match self {
+            Self::Bgra | Self::Rgba16Float => None,
+            Self::Nv12Video | Self::Nv12Full => Some(1),
+            Self::P010Video | Self::P010Full => Some(2),
+        }
+    }
+
+    /// Expected packed byte lengths `[plane0, plane1]` for a `width x height` frame (even dims for 4:2:0).
+    pub(crate) const fn plane_byte_sizes(self, width: usize, height: usize) -> [usize; 2] {
+        let n = width * height;
+        if let Some(bpp) = self.packed_bpp() {
+            [n * bpp, 0]
+        } else if let Some(bpc) = self.biplanar_bpc() {
+            [n * bpc, (n / 2) * bpc]
+        } else {
+            [0, 0]
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorInfo {
+    pub matrix: Matrix,
+    pub transfer: Transfer,
+    pub gamut: ColorGamut,
+}
+
+impl Default for ColorInfo {
+    fn default() -> Self {
+        Self {
+            matrix: Matrix::Bt709,
+            transfer: Transfer::Srgb,
+            gamut: ColorGamut::Srgb,
+        }
+    }
+}
+
+/// Immutable packed planes. Biplanar 4:2:0 (NV12/P010) plane 0 is Y, plane 1 is interleaved CbCr.
+pub struct ByteFrame {
+    pub width: u32,
+    pub height: u32,
+    pub format: Format,
+    pub color: ColorInfo,
+    pub planes: [Vec<u8>; 2],
+}
+
+/// A browser `<video>` element whose current decoded frame is copied into a pooled `Rgba8Unorm`
+/// texture by `SurfaceImporter` on `wasm32` when `web-video` is enabled.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+pub(crate) struct WebVideoFrame(pub(super) web_sys::HtmlVideoElement);
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+impl WebVideoFrame {
+    pub(crate) fn video(&self) -> &web_sys::HtmlVideoElement {
+        &self.0
+    }
+}
+
+pub(crate) enum Source {
+    Bytes(ByteFrame),
+    #[cfg(target_os = "macos")]
+    PixelBuffer(macos::PixelBuffer),
+    #[cfg(target_os = "windows")]
+    Shared(windows::SharedTexture),
+    /// A video decoder's NV12 picture and the fence value that marks it written.
+    #[cfg(target_os = "windows")]
+    Decoded(Arc<windows::DecodedPlanes>, u64),
+    #[cfg(target_os = "linux")]
+    Dmabuf(linux::Dmabuf),
+    #[cfg(target_os = "android")]
+    HardwareBuffer(android::HardwareBuffer),
+    /// A browser `<video>` frame copied via `Queue::copy_external_image_to_texture`.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    WebVideo(WebVideoFrame),
+}
+
+#[doc(hidden)]
+pub struct Frame {
+    pub id: u64,
+    /// Drops before `release` so backing handles release before pool callbacks run.
+    pub(crate) source: Source,
+    pub size: [u32; 2],
+    pub format: Format,
+    pub color: ColorInfo,
+    pub(crate) hdr_peak_nits: Option<f32>,
+    pub orient: Orient,
+    pub(crate) meta: crate::frame::FrameMeta,
+    pub(crate) release: Option<Arc<release::ReleaseGuard>>,
+}
+
+/// How a frame's buffer turns into its upright picture: a quarter-turn rotation and/or flip,
+/// applied while sampling without rotating the element's layout or hit-testing box. The matrix
+/// maps centred upright screen coordinates (`y` down) to centred buffer coordinates:
+/// `buffer = [m0 m1; m2 m3] * upright`.
+///
+/// Only the eight signed 2×2 permutation matrices (`is_valid`) are accepted by oriented push
+/// methods. When [`Self::swaps`] is true, width and height trade places: placement (`SurfaceFit`,
+/// `SurfacePlace`, and unscaled 1:1 sampling) fits `orient.upright([buf_w, buf_h])` inside the
+/// element rectangle, so size the element to the upright dimensions (divided by display scale)
+/// to avoid letterboxing or cropping. [`NativeSurface::set_mirrored`](super::NativeSurface::set_mirrored)
+/// flips horizontally in upright (post-`orient`) image space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Orient(pub [i8; 4]);
+
+impl Default for Orient {
+    fn default() -> Self {
+        Self::UP
+    }
+}
+
+impl Orient {
+    /// Upright identity (`buffer = upright`).
+    pub const UP: Self = Self([1, 0, 0, 1]);
+    /// Buffer turned 90° clockwise to stand upright (buffer top-left -> upright top-right).
+    pub const ROTATE_90_CW: Self = Self([0, 1, -1, 0]);
+    /// Buffer turned 180° to stand upright (buffer top-left -> upright bottom-right).
+    pub const ROTATE_180: Self = Self([-1, 0, 0, -1]);
+    /// Buffer turned 270° clockwise / 90° counter-clockwise (buffer top-left -> upright bottom-left).
+    pub const ROTATE_270_CW: Self = Self([0, -1, 1, 0]);
+    /// Horizontal mirror (buffer top-left -> upright top-right).
+    pub const FLIP_H: Self = Self([-1, 0, 0, 1]);
+    /// Vertical flip (buffer top-left -> upright bottom-left).
+    pub const FLIP_V: Self = Self([1, 0, 0, -1]);
+    /// Reflection across the main diagonal (`buffer = (y, x)`).
+    pub const TRANSPOSE: Self = Self([0, 1, 1, 0]);
+    /// Reflection across the anti-diagonal (`buffer = (w - 1 - y, h - 1 - x)`).
+    pub const TRANSVERSE: Self = Self([0, -1, -1, 0]);
+
+    /// From an affine transform taking buffer to upright coordinates (`x' = a x + c y`,
+    /// `y' = b x + d y`), such as AVFoundation's `preferredTransform`. Anything but a quarter
+    /// turn or flip is drawn upright as is.
+    pub fn from_transform(a: f64, b: f64, c: f64, d: f64) -> Self {
+        let m = [a, b, c, d].map(|v| v.round());
+        let unit = m.iter().all(|v| v.abs() <= 1.0)
+            && m.iter()
+                .zip([a, b, c, d])
+                .all(|(r, v)| (r - v).abs() < 1e-3);
+        let quarter = (m[0] != 0.0 && m[3] != 0.0 && m[1] == 0.0 && m[2] == 0.0)
+            || (m[0] == 0.0 && m[3] == 0.0 && m[1] != 0.0 && m[2] != 0.0);
+        // Orthogonal, so the inverse is the transpose: [a b; c d].
+        if unit && quarter {
+            Self(m.map(|v| v as i8))
+        } else {
+            Self::UP
+        }
+    }
+
+    /// Whether this matrix is one of the eight quarter-turn rotations and/or flips.
+    pub const fn is_valid(self) -> bool {
+        matches!(self.0, [1 | -1, 0, 0, 1 | -1] | [0, 1 | -1, 1 | -1, 0])
+    }
+
+    /// Whether width and height trade places.
+    pub const fn swaps(self) -> bool {
+        self.0[0] == 0
+    }
+
+    /// The upright size of a buffer of `size`.
+    pub const fn upright(self, [w, h]: [u32; 2]) -> [u32; 2] {
+        if self.swaps() { [h, w] } else { [w, h] }
+    }
+}
+
+pub(crate) fn validate_orient(orient: Orient) -> Result<(), String> {
+    if orient.is_valid() {
+        Ok(())
+    } else {
+        Err("video orientation must be a quarter-turn rotation or flip".into())
+    }
+}

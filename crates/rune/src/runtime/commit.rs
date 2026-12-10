@@ -164,6 +164,8 @@ pub(crate) struct CommitState {
     pub(crate) commits: u64,
     /// Commits whose cause was not purely `CommitWhy::VIRTUAL` (the initial commit counts).
     pub(crate) non_virtual_commits: u64,
+    /// Committing measure passes that ran the app's root `view()`.
+    view_commits: u64,
     commit_gen: u64,
     /// The [`crate::text::TextSystem::text_epoch`] that laid out the committed tree.
     pub(in crate::runtime) text_epoch: u64,
@@ -178,7 +180,7 @@ pub(crate) struct CommitState {
     pub(crate) defaults: cx::ViewDefaults,
     reuse: relayout::Reuse,
     pub(in crate::runtime) layout: LayoutEngine,
-    layout_gauge: procwatch::Lease,
+    gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
@@ -226,15 +228,15 @@ impl CommitState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
-        static LAYOUT_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.layout");
         Self {
             layout: LayoutEngine::new(),
-            layout_gauge: procwatch::Lease::empty(&LAYOUT_GAUGE),
+            gauges: parked_virtuals::CommitGauges::new(),
             memo: Default::default(),
             memo_since: 0,
             apply_scratch: Default::default(),
             commits: 0,
             non_virtual_commits: 0,
+            view_commits: 0,
             commit_gen: 0,
             text_epoch: 0,
             dirty: true,
@@ -370,11 +372,32 @@ impl CommitState {
         self.sync_layout_gauge();
     }
 
-    /// Syncs `rune.runtime.layout` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
+    /// Syncs `rune.runtime.layout` and `rune.runtime.virtuals` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
     #[inline]
     pub(in crate::runtime) fn sync_layout_gauge(&mut self) {
-        if procwatch::gauges_enabled() { self.layout_gauge.set(self.layout.storage_stats().total_retained_bytes + self.apply_scratch.estimated_bytes()); }
+        if procwatch::gauges_enabled() { self.gauges.set_layout(self.layout.storage_stats().total_retained_bytes.saturating_add(self.apply_scratch.estimated_bytes())); }
+        self.sync_virtuals_gauge();
     }
+
+    /// Syncs `rune.runtime.virtuals` across mounted and parked virtual-list tables.
+    #[inline]
+    pub(in crate::runtime) fn sync_virtuals_gauge(&mut self) {
+        if procwatch::gauges_enabled() { self.gauges.set_virtuals(parked_virtuals::virtuals_estimated_bytes(&self.virtuals, &self.recent_virtuals, &self.virtual_culled, &self.virtual_inputs)); }
+    }
+
+    /// Syncs `rune.runtime.scene` from `rune_motion::Scene::estimated_bytes`.
+    #[inline]
+    pub(in crate::runtime) fn sync_scene_gauge(&mut self, scene: &Scene) {
+        if procwatch::gauges_enabled() { self.gauges.set_scene(scene.estimated_bytes()); }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn virtuals_gauge_bytes(&self) -> usize { self.gauges.virtuals_bytes() }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn scene_gauge_bytes(&self) -> usize { self.gauges.scene_bytes() }
 
     fn shrink_tables(&mut self) {
         use crate::runtime::rest::{shrink_map, shrink_set};
@@ -431,7 +454,7 @@ impl CommitState {
         self.reuse.scale = scale;
     }
 
-    #[inline] pub(crate) fn clear_memo(&mut self) { self.memo.clear(); self.recent_virtuals.clear(); for v in self.virtuals.values_mut() { v.clear_heights_stamp(); } }
+    #[inline] pub(crate) fn clear_memo(&mut self) { self.memo.clear(); self.recent_virtuals.clear(); for v in self.virtuals.values_mut() { v.clear_heights_stamp(); } self.sync_virtuals_gauge(); }
     #[inline] pub(crate) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
     #[inline] pub(crate) fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() }
     #[inline] pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) { self.memo.evict_prefix(prefix); }
@@ -772,7 +795,7 @@ impl RuntimeCore {
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
         self.commit.memo.keep_since(self.commit.memo_since);
-        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); }
+        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
         self.track_focused_rows();
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }

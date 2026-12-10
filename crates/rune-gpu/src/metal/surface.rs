@@ -4,28 +4,27 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+mod edr;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use objc2::runtime::NSObject;
-use objc2::runtime::{AnyClass, NSObjectProtocol};
+use objc2::runtime::{NSObject, NSObjectProtocol};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2::sel;
-use objc2_core_foundation::{CFRetained, CFString, CGSize};
+use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::CGColorSpace;
-use objc2_foundation::NSData;
-use objc2_quartz_core::{CAEDRMetadata, CALayer, CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 use raw_window_metal::Layer;
 use wgpu::custom::*;
 
 use crate::surface_hdr::{
-    CgColorSpaceKey, ColorSpaceAction, ColorSpaceSupport, EdrMetadata, SURFACE_FORMATS,
-    format_color_spaces, validate_color_space,
+    ColorSpaceAction, SURFACE_FORMATS, format_color_spaces, validate_color_space,
 };
 
 use super::format::try_pixel_format;
@@ -33,8 +32,14 @@ use super::resource::{MetalTexture, TextureRaw};
 use super::submit::{IN_FLIGHT, PaceWake};
 use super::{MetalDevice, Obj, Shared, send_sync};
 
+pub(super) use self::edr::{edr_metadata_available, set_edr_metadata};
+
 /// Monotonic surface identifier for per-surface in-flight pacing and completion wakes.
 static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
+
+const TIMEOUT_NONE: u8 = 0;
+const TIMEOUT_SLOT_BUSY: u8 = 1;
+const TIMEOUT_NEXT_DRAWABLE_NIL: u8 = 2;
 
 struct ConfiguredSurface {
     shared: Arc<Shared>,
@@ -65,10 +70,15 @@ pub(crate) struct MetalSurface {
     layer: Retained<CAMetalLayer>,
     configured: Mutex<Option<ConfiguredSurface>>,
     pace_wake: Mutex<Option<PaceWake>>,
+    last_timeout: AtomicU8,
+    wake_armed: AtomicBool,
 }
 
 impl Drop for MetalSurface {
     fn drop(&mut self) {
+        *self.pace_wake.get_mut() = None;
+        self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
+        self.wake_armed.store(false, Ordering::Relaxed);
         if let Some(cfg) = self.configured.get_mut().take() {
             cfg.shared.cancel_pace_wake(self.id);
         }
@@ -86,258 +96,9 @@ pub(crate) struct MetalOutput {
 
 send_sync!(MetalSurface, MetalOutput);
 
-/// CoreGraphics `kCGColorSpace*` globals resolved dynamically to avoid hard-linking newer symbols
-/// on older macOS/iOS deployment targets.
-struct DynamicColorSpaces {
-    extended_display_p3: Option<&'static CFString>,
-    itur_2100_pq: Option<&'static CFString>,
-    itur_2100_hlg: Option<&'static CFString>,
-}
-
-// SAFETY: CoreGraphics `kCGColorSpace*` globals are immutable process-lifetime `CFString` constants.
-unsafe impl Send for DynamicColorSpaces {}
-// SAFETY: CoreGraphics `kCGColorSpace*` globals are immutable process-lifetime `CFString` constants.
-unsafe impl Sync for DynamicColorSpaces {}
-
-fn lookup_cg_color_space_symbol(handle: *mut c_void, name: &'static CStr) -> Option<&'static CFString> {
-    // SAFETY: `handle` is `libc::RTLD_DEFAULT` or a retained CoreGraphics `dlopen` handle, and
-    // `name` is a static NUL-terminated CoreGraphics color space constant name.
-    let sym = unsafe { libc::dlsym(handle, name.as_ptr()) };
-    if sym.is_null() {
-        return None;
-    }
-    // SAFETY: `sym` points to a static `const CFStringRef` (`*const CFString`) global inside
-    // CoreGraphics; reading the pointer is sound and non-mutating.
-    let cf_ptr = unsafe { *sym.cast::<*const CFString>() };
-    // SAFETY: a non-null `kCGColorSpace*` constant stays alive for the entire process lifetime
-    // because CoreGraphics is linked and any `dlopen` handle is kept open until process exit.
-    unsafe { cf_ptr.as_ref() }
-}
-
-static DYNAMIC_COLOR_SPACES: LazyLock<DynamicColorSpaces> = LazyLock::new(|| {
-    let mut extended_display_p3 =
-        lookup_cg_color_space_symbol(libc::RTLD_DEFAULT, c"kCGColorSpaceExtendedDisplayP3");
-    let mut itur_2100_pq =
-        lookup_cg_color_space_symbol(libc::RTLD_DEFAULT, c"kCGColorSpaceITUR_2100_PQ");
-    let mut itur_2100_hlg =
-        lookup_cg_color_space_symbol(libc::RTLD_DEFAULT, c"kCGColorSpaceITUR_2100_HLG");
-
-    if extended_display_p3.is_none() || itur_2100_pq.is_none() || itur_2100_hlg.is_none() {
-        // SAFETY: static NUL-terminated Apple system framework path; `RTLD_LAZY | RTLD_LOCAL`
-        // keeps the framework loaded for the process lifetime if not already in the default scope.
-        let handle = unsafe {
-            libc::dlopen(
-                c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics".as_ptr(),
-                libc::RTLD_LAZY | libc::RTLD_LOCAL,
-            )
-        };
-        if !handle.is_null() {
-            if extended_display_p3.is_none() {
-                extended_display_p3 =
-                    lookup_cg_color_space_symbol(handle, c"kCGColorSpaceExtendedDisplayP3");
-            }
-            if itur_2100_pq.is_none() {
-                itur_2100_pq = lookup_cg_color_space_symbol(handle, c"kCGColorSpaceITUR_2100_PQ");
-            }
-            if itur_2100_hlg.is_none() {
-                itur_2100_hlg = lookup_cg_color_space_symbol(handle, c"kCGColorSpaceITUR_2100_HLG");
-            }
-        }
-    }
-
-    DynamicColorSpaces {
-        extended_display_p3,
-        itur_2100_pq,
-        itur_2100_hlg,
-    }
-});
-
-fn color_space_support() -> ColorSpaceSupport {
-    let dyn_cs = &*DYNAMIC_COLOR_SPACES;
-    let bt2100_os = objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0);
-    ColorSpaceSupport {
-        bt2100: bt2100_os && dyn_cs.itur_2100_pq.is_some() && dyn_cs.itur_2100_hlg.is_some(),
-        extended_display_p3: dyn_cs.extended_display_p3.is_some(),
-    }
-}
-
-fn resolve_cg_color_space(key: CgColorSpaceKey) -> Option<CFRetained<CGColorSpace>> {
-    let name: &'static CFString = match key {
-        CgColorSpaceKey::Srgb => {
-            // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics static constant.
-            unsafe { objc2_core_graphics::kCGColorSpaceSRGB }
-        }
-        CgColorSpaceKey::DisplayP3 => {
-            // SAFETY: `kCGColorSpaceDisplayP3` is an immutable CoreGraphics static constant.
-            unsafe { objc2_core_graphics::kCGColorSpaceDisplayP3 }
-        }
-        CgColorSpaceKey::ExtendedSrgbLinear => {
-            // SAFETY: `kCGColorSpaceExtendedLinearSRGB` is an immutable CoreGraphics static constant.
-            unsafe { objc2_core_graphics::kCGColorSpaceExtendedLinearSRGB }
-        }
-        CgColorSpaceKey::ExtendedSrgb => {
-            // SAFETY: `kCGColorSpaceExtendedSRGB` is an immutable CoreGraphics static constant.
-            unsafe { objc2_core_graphics::kCGColorSpaceExtendedSRGB }
-        }
-        CgColorSpaceKey::ExtendedDisplayP3 => DYNAMIC_COLOR_SPACES.extended_display_p3?,
-        CgColorSpaceKey::Bt2100Pq => DYNAMIC_COLOR_SPACES.itur_2100_pq?,
-        CgColorSpaceKey::Bt2100Hlg => DYNAMIC_COLOR_SPACES.itur_2100_hlg?,
-    };
-    CGColorSpace::with_name(Some(name))
-}
-
 enum ResolvedColorSpace {
     Preserve(Option<Retained<CGColorSpace>>),
     Tagged(CFRetained<CGColorSpace>),
-}
-
-fn set_wants_edr(layer: &CAMetalLayer, wants_edr: bool) {
-    if objc2::available!(macos = 10.11, ios = 16.0, tvos = 16.0, visionos = 1.0)
-        && layer.respondsToSelector(sel!(wantsExtendedDynamicRangeContent))
-        && layer.respondsToSelector(sel!(setWantsExtendedDynamicRangeContent:))
-        && layer.wantsExtendedDynamicRangeContent() != wants_edr
-    {
-        layer.setWantsExtendedDynamicRangeContent(wants_edr);
-    }
-}
-
-fn clear_edr_metadata_if_present(layer: &CAMetalLayer) {
-    if !objc2::available!(macos = 10.15, ios = 16.0, tvos = 16.0, visionos = 1.0) {
-        return;
-    }
-    if layer.respondsToSelector(sel!(EDRMetadata))
-        && layer.respondsToSelector(sel!(setEDRMetadata:))
-    {
-        autoreleasepool(|_| {
-            if layer.EDRMetadata().is_some() {
-                layer.setEDRMetadata(None);
-            }
-        });
-    }
-}
-
-/// Returns the live `CAEDRMetadata` class when the OS version, runtime class table, and
-/// `CAEDRMetadata.isAvailable` all report support.
-///
-/// Gating on `available!` and `AnyClass::get` before calling typed `CAEDRMetadata::*` methods
-/// avoids panicking inside `objc2`'s dynamic class lookup on older deployment targets (for
-/// example iOS 15, below `CAEDRMetadata`'s iOS 16.0 introduction).
-fn available_ca_edr_metadata_class() -> Option<&'static AnyClass> {
-    if !objc2::available!(macos = 10.15, ios = 16.0, tvos = 16.0, visionos = 1.0) {
-        return None;
-    }
-    let cls = AnyClass::get(c"CAEDRMetadata")?;
-    (cls.metaclass().responds_to(sel!(isAvailable)) && CAEDRMetadata::isAvailable()).then_some(cls)
-}
-
-/// Whether Core Animation reports `CAEDRMetadata.isAvailable == true` on this OS and device.
-pub(super) fn edr_metadata_available() -> bool {
-    available_ca_edr_metadata_class().is_some()
-}
-
-fn build_ca_edr_metadata(metadata: &EdrMetadata) -> Option<Retained<CAEDRMetadata>> {
-    if !metadata.is_valid() {
-        return None;
-    }
-    let metaclass = available_ca_edr_metadata_class()?.metaclass();
-    match metadata {
-        EdrMetadata::Hdr10 {
-            min_nits,
-            max_nits,
-            optical_output_scale,
-        } => {
-            let selector = sel!(HDR10MetadataWithMinLuminance:maxLuminance:opticalOutputScale:);
-            if !metaclass.responds_to(selector) {
-                return None;
-            }
-            Some(
-                CAEDRMetadata::HDR10MetadataWithMinLuminance_maxLuminance_opticalOutputScale(
-                    *min_nits,
-                    *max_nits,
-                    *optical_output_scale,
-                ),
-            )
-        }
-        EdrMetadata::Hdr10Raw {
-            display_info,
-            content_info,
-            optical_output_scale,
-        } => {
-            let selector = sel!(HDR10MetadataWithDisplayInfo:contentInfo:opticalOutputScale:);
-            if !metaclass.responds_to(selector) {
-                return None;
-            }
-            let display_data = display_info.as_deref().map(NSData::with_bytes);
-            let content_data = content_info.as_deref().map(NSData::with_bytes);
-            Some(
-                CAEDRMetadata::HDR10MetadataWithDisplayInfo_contentInfo_opticalOutputScale(
-                    display_data.as_deref(),
-                    content_data.as_deref(),
-                    *optical_output_scale,
-                ),
-            )
-        }
-        EdrMetadata::Hlg => {
-            if !metaclass.responds_to(sel!(HLGMetadata)) {
-                return None;
-            }
-            Some(CAEDRMetadata::HLGMetadata())
-        }
-        EdrMetadata::HlgWithAmbientViewingEnvironment(bytes) => {
-            let selector = sel!(HLGMetadataWithAmbientViewingEnvironment:);
-            if !objc2::available!(macos = 14.0, ios = 17.0, tvos = 17.0, visionos = 1.0)
-                || !metaclass.responds_to(selector)
-            {
-                return None;
-            }
-            let data = NSData::with_bytes(bytes);
-            Some(CAEDRMetadata::HLGMetadataWithAmbientViewingEnvironment(
-                &data,
-            ))
-        }
-    }
-}
-
-fn apply_edr_metadata_to_layer(layer: &CAMetalLayer, metadata: Option<&EdrMetadata>) -> bool {
-    if !objc2::available!(macos = 10.15, ios = 16.0, tvos = 16.0, visionos = 1.0) {
-        return false;
-    }
-    if !layer.respondsToSelector(sel!(setEDRMetadata:)) {
-        return false;
-    }
-    autoreleasepool(|_| match metadata {
-        None => {
-            layer.setEDRMetadata(None);
-            true
-        }
-        Some(meta) => {
-            let Some(ca_meta) = build_ca_edr_metadata(meta) else {
-                return false;
-            };
-            layer.setEDRMetadata(Some(&ca_meta));
-            true
-        }
-    })
-}
-
-/// Attaches or clears `CAMetalLayer.EDRMetadata` on `surface` (works on both Rune's native Metal
-/// backend and wgpu's Metal backend).
-pub(super) fn set_edr_metadata(surface: &wgpu::Surface<'_>, metadata: Option<&EdrMetadata>) -> bool {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        crate::with_layer(surface, |layer| {
-            layer
-                .downcast_ref::<CAMetalLayer>()
-                .is_some_and(|metal_layer| apply_edr_metadata_to_layer(metal_layer, metadata))
-        })
-        .unwrap_or(false)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    {
-        surface
-            .as_custom::<MetalSurface>()
-            .is_some_and(|s| apply_edr_metadata_to_layer(s.layer(), metadata))
-    }
 }
 
 /// A surface on a CAMetalLayer as given, or on one filling an AppKit or UIKit view (on the main thread).
@@ -365,6 +126,8 @@ pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurfac
         layer,
         configured: Mutex::new(None),
         pace_wake: Mutex::new(None),
+        last_timeout: AtomicU8::new(TIMEOUT_NONE),
+        wake_armed: AtomicBool::new(false),
     })
 }
 
@@ -373,6 +136,25 @@ impl MetalSurface {
 
     pub(super) fn set_pace_wake(&self, wake: Option<PaceWake>) {
         *self.pace_wake.lock() = wake;
+        let shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
+        self.wake_armed.store(false, Ordering::Release);
+        if let Some(shared) = shared {
+            shared.cancel_pace_wake(self.id);
+        }
+    }
+
+    pub(super) fn take_last_timeout_reason(&self) -> Option<crate::MetalTimeoutReason> {
+        match self.last_timeout.swap(TIMEOUT_NONE, Ordering::AcqRel) {
+            TIMEOUT_SLOT_BUSY => Some(crate::MetalTimeoutReason::SlotBusy),
+            TIMEOUT_NEXT_DRAWABLE_NIL => Some(crate::MetalTimeoutReason::NextDrawableNil),
+            _ => None,
+        }
+    }
+
+    fn arm_pace_wake(&self, shared: &Arc<Shared>, target: u64) {
+        let wake = self.pace_wake.lock().as_ref().map(PaceWake::arm);
+        self.wake_armed.store(true, Ordering::Release);
+        shared.arm_pace_wake(self.id, target, wake);
     }
 }
 
@@ -397,6 +179,26 @@ pub(super) fn hosting_window(layer: &CALayer) -> Option<Retained<NSObject>> {
         }
         current = layer.superlayer();
     }
+    None
+}
+
+/// Returns `MainThreadMarker` on the main thread, or logs once via `warn_once` and returns `None`
+/// when called off the main thread.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn require_main_thread(
+    warn_once: &std::sync::Once,
+    method: &str,
+    effect: &str,
+) -> Option<objc2::MainThreadMarker> {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        return Some(mtm);
+    }
+    warn_once.call_once(|| {
+        eprintln!(
+            "rune: MetalSurface::{method}() was called off the main thread ({:?}); {effect}.",
+            std::thread::current().id(),
+        );
+    });
     None
 }
 
@@ -459,16 +261,12 @@ pub(super) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<wgpu::Display
 #[cfg(target_os = "macos")]
 fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
     // `NSWindow` and `NSScreen` are main-thread-only; off-thread access is UB.
-    let Some(mtm) = objc2::MainThreadMarker::new() else {
-        static WARN_ONCE: std::sync::Once = std::sync::Once::new();
-        WARN_ONCE.call_once(|| {
-            eprintln!(
-                "rune: MetalSurface::display_hdr_info() was called off the main thread ({:?}); returning empty DisplayHdrInfo.",
-                std::thread::current().id(),
-            );
-        });
-        return None;
-    };
+    static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+    let mtm = require_main_thread(
+        &WARN_ONCE,
+        "display_hdr_info",
+        "returning empty DisplayHdrInfo",
+    )?;
     let screen: Retained<NSObject> = autoreleasepool(|_| {
         let window = hosting_window_on_main(layer, mtm)?;
         if !window.respondsToSelector(sel!(screen)) {
@@ -485,16 +283,12 @@ fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
 fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
     use objc2_core_foundation::CGFloat;
     // `UIView`, `UIWindow`, `UIWindowScene`, and `UIScreen` are main-thread-only.
-    let Some(mtm) = objc2::MainThreadMarker::new() else {
-        static WARN_ONCE: std::sync::Once = std::sync::Once::new();
-        WARN_ONCE.call_once(|| {
-            eprintln!(
-                "rune: MetalSurface::display_hdr_info() was called off the main thread ({:?}); returning empty DisplayHdrInfo.",
-                std::thread::current().id(),
-            );
-        });
-        return None;
-    };
+    static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+    let mtm = require_main_thread(
+        &WARN_ONCE,
+        "display_hdr_info",
+        "returning empty DisplayHdrInfo",
+    )?;
     // `UIScreen.currentEDRHeadroom` and `potentialEDRHeadroom` were introduced in iOS 16.0.
     if !objc2::available!(ios = 16.0) {
         return None;
@@ -508,7 +302,8 @@ fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
                 && scene.respondsToSelector(sel!(screen))
             {
                 // SAFETY: main-thread gated above; `scene` responds to `screen`.
-                let scene_screen: Option<Retained<NSObject>> = unsafe { msg_send![&*scene, screen] };
+                let scene_screen: Option<Retained<NSObject>> =
+                    unsafe { msg_send![&*scene, screen] };
                 if scene_screen.is_some() {
                     return scene_screen;
                 }
@@ -577,14 +372,12 @@ pub(super) fn read_ns_window_occluded(window: &NSObject) -> bool {
 #[cfg(target_os = "macos")]
 pub(super) fn occluded(layer: &CALayer) -> bool {
     // `NSView` and `NSWindow` are main-thread-only; off-thread access is UB.
-    let Some(mtm) = objc2::MainThreadMarker::new() else {
-        static WARN_ONCE: std::sync::Once = std::sync::Once::new();
-        WARN_ONCE.call_once(|| {
-            eprintln!(
-                "rune: MetalSurface::get_current_texture() was called off the main thread ({:?}); skipping AppKit occlusion check.",
-                std::thread::current().id(),
-            );
-        });
+    static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+    let Some(mtm) = require_main_thread(
+        &WARN_ONCE,
+        "get_current_texture",
+        "skipping AppKit occlusion check",
+    ) else {
         return false;
     };
     autoreleasepool(|_| {
@@ -600,7 +393,7 @@ fn occluded(_: &CALayer) -> bool { false }
 
 impl SurfaceInterface for MetalSurface {
     fn get_capabilities(&self, _: &DispatchAdapter) -> wgpu::SurfaceCapabilities {
-        let support = color_space_support();
+        let support = edr::color_space_support();
         let formats = SURFACE_FORMATS.to_vec();
         wgpu::SurfaceCapabilities {
             format_capabilities: formats
@@ -637,7 +430,7 @@ impl SurfaceInterface for MetalSurface {
             );
             return;
         };
-        let action = match validate_color_space(config.format, config.color_space, color_space_support()) {
+        let action = match validate_color_space(config.format, config.color_space, edr::color_space_support()) {
             Ok(action) => action,
             Err(message) => {
                 device.shared.report(wgpu::ErrorFilter::Validation, message);
@@ -646,7 +439,7 @@ impl SurfaceInterface for MetalSurface {
         };
         let resolved_tagged = match action {
             ColorSpaceAction::PreserveAuto => None,
-            ColorSpaceAction::Tag(key) => match resolve_cg_color_space(key) {
+            ColorSpaceAction::Tag(key) => match edr::resolve_cg_color_space(key) {
                 Some(space) => Some(space),
                 None => {
                     device.shared.report(
@@ -670,7 +463,7 @@ impl SurfaceInterface for MetalSurface {
         // the pre-override `colorspace` so returning to `Auto` restores it cleanly.
         let max_in_flight = config.desired_maximum_frame_latency.clamp(1, 2) as usize;
         let current_colorspace = layer.colorspace();
-        let (target_space, wants_edr, replaced_shared) = {
+        let (target_space, wants_edr, prev_shared) = {
             let mut guard = self.configured.lock();
             let prev_shared = guard.as_ref().map(|c| c.shared.clone());
             let prev_override = guard.as_mut().and_then(|c| c.overridden_auto_colorspace.take());
@@ -691,18 +484,19 @@ impl SurfaceInterface for MetalSurface {
                 max_in_flight,
                 overridden_auto_colorspace: saved,
             });
-            let replaced = prev_shared.filter(|prev| !Arc::ptr_eq(prev, &device.shared));
-            (target, action.wants_edr(), replaced)
+            (target, action.wants_edr(), prev_shared)
         };
-        if let Some(prev) = replaced_shared {
+        self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
+        self.wake_armed.store(false, Ordering::Release);
+        if let Some(prev) = prev_shared {
             prev.cancel_pace_wake(self.id);
         }
 
         layer.setDevice(Some(&device.shared.device));
         layer.setPixelFormat(mtl_format);
-        set_wants_edr(layer, wants_edr);
+        edr::set_wants_edr(layer, wants_edr);
         if !wants_edr {
-            clear_edr_metadata_if_present(layer);
+            edr::clear_edr_metadata_if_present(layer);
         }
         match target_space {
             ResolvedColorSpace::Preserve(saved) => layer.setColorspace(saved.as_deref()),
@@ -726,6 +520,7 @@ impl SurfaceInterface for MetalSurface {
     }
 
     fn get_current_texture(&self) -> (Option<DispatchTexture>, wgpu::SurfaceStatus, DispatchSurfaceOutputDetail) {
+        self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
         let (shared, format, usage, max_in_flight) = match self.configured.lock().as_ref() {
             Some(cfg) => (Some(cfg.shared.clone()), cfg.format, cfg.usage, cfg.max_in_flight),
             None => (None, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT, IN_FLIGHT),
@@ -747,8 +542,8 @@ impl SurfaceInterface for MetalSurface {
             } else if let Err(target) = shared.try_pace_surface(surface_id, max_in_flight) {
                 // Non-transactional frame: yield immediately as `Timeout` instead of stalling the
                 // AppKit main thread, while retiring the oldest in-flight frame and waking off-thread.
-                let wake = self.pace_wake.lock().clone();
-                shared.arm_pace_wake(surface_id, target, wake);
+                self.last_timeout.store(TIMEOUT_SLOT_BUSY, Ordering::Release);
+                self.arm_pace_wake(shared, target);
                 return none(wgpu::SurfaceStatus::Timeout, Some(shared.clone()));
             }
         }
@@ -757,15 +552,20 @@ impl SurfaceInterface for MetalSurface {
             let texture = drawable.texture();
             Some((drawable, texture))
         }) else {
+            self.last_timeout.store(TIMEOUT_NEXT_DRAWABLE_NIL, Ordering::Release);
             if !transaction
                 && let Some(shared) = &shared
                 && let Some(target) = shared.oldest_in_flight_surface(surface_id)
             {
-                let wake = self.pace_wake.lock().clone();
-                shared.arm_pace_wake(surface_id, target, wake);
+                self.arm_pace_wake(shared, target);
             }
             return none(wgpu::SurfaceStatus::Timeout, shared);
         };
+        if self.wake_armed.swap(false, Ordering::AcqRel)
+            && let Some(shared) = &shared
+        {
+            shared.cancel_pace_wake(surface_id);
+        }
         let texture = MetalTexture { raw: Arc::new(TextureRaw::drawable(raw_texture, format, usage)), shared: None };
         let output = MetalOutput { drawable: Some(drawable), transaction: self.layer.presentsWithTransaction(), surface_id, shared };
         (Some(DispatchTexture::custom(texture)), wgpu::SurfaceStatus::Good, DispatchSurfaceOutputDetail::custom(output))

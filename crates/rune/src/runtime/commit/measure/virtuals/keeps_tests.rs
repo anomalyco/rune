@@ -21,7 +21,7 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
     }
 }
 
-fn find_virtual_ending<'a, S: 'static>(rt: &'a Runtime<S>, suffix: &str) -> String {
+fn find_virtual_ending<S: 'static>(rt: &Runtime<S>, suffix: &str) -> String {
     rt.commit
         .virtuals
         .keys()
@@ -884,4 +884,116 @@ fn shared_scroll_cross_axis_bound_change_invalidates_nested_known_heights_same_f
     rt.update(|s, _| *s.vp_w = 280.0);
     rt.frame(1.0 / 60.0);
     assert!(rt.state.height_calls.get() > 0, "shared outer scroll cross-axis bound change must re-sync virtual_row_heights on frame N");
+}
+
+#[test]
+fn nested_independent_pinned_virtual_rows_keeps_deferred_fill_across_outer_keep_check() {
+    struct State {
+        counter: Tracked<u32>,
+        tab: Tracked<usize>,
+        outer_builds: Rc<Cell<usize>>,
+        inner_builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().w_full().h_full().children([
+            region("hdr", || text(format!("c={}", *s.counter)).h(20.0).font(TextStyle::new(12.0, 400.0))),
+            region("pane", || {
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("outer")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                10,
+                                320.0,
+                                |_: &State, i| Cow::Owned(format!("o-{i}")),
+                                |s: &State, i| {
+                                    s.outer_builds.set(s.outer_builds.get() + 1);
+                                    if i == 0 {
+                                        let tab = *s.tab;
+                                        return col()
+                                            .key(format!("inner-scroll-{tab}"))
+                                            .w_full()
+                                            .h(300.0)
+                                            .scroll(ScrollSpec { stick_bottom: true })
+                                            .child(
+                                                col()
+                                                    .key(format!("inner-{tab}"))
+                                                    .w_full()
+                                                    .growth(GrowthSpec::default())
+                                                    .virtual_rows(
+                                                        100,
+                                                        30.0,
+                                                        move |_: &State, j| Cow::Owned(format!("t{tab}-r{j}")),
+                                                        move |s: &State, j| {
+                                                            s.inner_builds.set(s.inner_builds.get() + 1);
+                                                            text(format!("T{tab} R{j}")).h(30.0).font(TextStyle::new(11.0, 400.0))
+                                                        },
+                                                    ),
+                                            );
+                                    }
+                                    text(format!("Outer {i}")).h(32.0).font(TextStyle::new(11.0, 400.0))
+                                },
+                            ),
+                    )
+            }),
+        ])
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            counter: Tracked::new(0),
+            tab: Tracked::new(0),
+            outer_builds: Rc::new(Cell::new(0)),
+            inner_builds: Rc::new(Cell::new(0)),
+        },
+        view,
+        (480.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // Switch nested pinned tab with tx.settle(): Frame 1 mounts visible (90..100) + guard (89).
+    rt.update(|s, tx| {
+        *s.tab = 1;
+        tx.settle();
+    });
+    assert!(rt.frame(1.0 / 120.0), "nested pinned list schedules incremental fill");
+    let inner_path = find_virtual_ending(&rt, "/inner-1");
+    assert_eq!(rt.commit.virtuals[&inner_path].range, 89..100);
+    assert!(rt.commit.virtuals[&inner_path].has_deferred_pinned_fill());
+
+    // Non-committing content_height probe must not consume nested PinnedFill::Deferred.
+    assert!(rt.content_height() > 0.0);
+    assert!(rt.commit.virtuals[&inner_path].has_deferred_pinned_fill());
+
+    // Unrelated commit exercises keeps_windows -> precheck_nested / verify_nested_lists:
+    // outer must not swallow the nested list's deferred fill, and inner advances by 0.5 vp (5 rows).
+    rt.update(|s, _| *s.counter += 1);
+    let anim_mid = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.virtuals[&inner_path].range, 84..100, "nested pinned list advances incrementally across keep check");
+    assert!(rt.commit.virtuals[&inner_path].has_deferred_pinned_fill());
+    assert!(anim_mid, "nested pinned fill continues after unrelated commit");
+
+    // Drive remaining frames to settle at the full 32-row floor (68..100).
+    for _ in 0..10 {
+        if !rt.frame(1.0 / 120.0) { break; }
+    }
+    assert_eq!(rt.commit.virtuals[&inner_path].range, 68..100);
+    assert!(!rt.commit.virtuals[&inner_path].has_deferred_pinned_fill());
+    assert_eq!(rt.commit.virtuals[&inner_path].unfilled(0.0, true), 0);
+
+    // Once settled, unrelated commits keep both outer and nested pinned lists with 0 rebuilds.
+    rt.state.outer_builds.set(0);
+    rt.state.inner_builds.set(0);
+    rt.update(|s, _| *s.counter += 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.outer_builds.get(), 0, "settled outer list stays kept");
+    assert_eq!(rt.state.inner_builds.get(), 0, "settled nested pinned list stays kept");
 }

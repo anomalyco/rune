@@ -83,9 +83,17 @@ pub enum ScrubEvent {
     /// Primary press went down on a scrub target at `point` (window points).
     Down { point: [f32; 2] },
     /// Drag moved to `point` (window points) with current Shift / Alt modifier state.
-    Move { point: [f32; 2], shift: bool, alt: bool },
+    Move {
+        point: [f32; 2],
+        shift: bool,
+        alt: bool,
+    },
     /// Drag released or cancelled at `point` (window points).
-    Up { point: [f32; 2], cancelled: bool, escaped: bool },
+    Up {
+        point: [f32; 2],
+        cancelled: bool,
+        escaped: bool,
+    },
     /// Passive pointer motion observed over the field (`Grip` lost-release check).
     PointerMoved { point: [f32; 2] },
 }
@@ -113,159 +121,6 @@ pub enum ScrubEffect {
     },
     /// Press released within the dead zone without scrubbing: focus the inner editor.
     FocusInput,
-}
-
-/// Sanitizes `rate`, falling back to [`DEFAULT_SCRUB_RATE`] for non-positive or non-finite values.
-pub fn normalize_scrub_rate(rate: f32) -> f32 {
-    if rate.is_finite() && rate > 0.0 { rate } else { DEFAULT_SCRUB_RATE }
-}
-
-fn modifier_scale(shift: bool, alt: bool) -> f64 {
-    match (shift, alt) {
-        (true, false) => 10.0,
-        (false, true) => 0.1,
-        _ => 1.0,
-    }
-}
-
-/// Advances [`ScrubState`] on `event` and returns the ordered [`ScrubEffect`]s to perform.
-pub fn step(
-    state: &mut ScrubState,
-    event: ScrubEvent,
-    ctx: ScrubContext<'_>,
-) -> Effects<ScrubEffect> {
-    let rate = normalize_scrub_rate(ctx.rate);
-    match event {
-        ScrubEvent::Down { point } => {
-            let mut effects = Effects::none();
-            if let ScrubState::Active { current, .. } = std::mem::take(state) {
-                effects.push(ScrubEffect::Ended(current));
-            }
-            let mut grip = Grip::Idle;
-            let _ = grip.press((), Some(point));
-            *state = ScrubState::Pending { press: point, grip };
-            effects
-        }
-        ScrubEvent::Move { point, shift, alt } => match state {
-            ScrubState::Idle => Effects::none(),
-            ScrubState::Pending { press, grip } => {
-                let _ = grip.moved(point);
-                let dx = point[0] - press[0];
-                if !dx.is_finite() || dx.abs() <= SCRUB_DEAD_ZONE {
-                    return Effects::none();
-                }
-                let start_numeric = ctx
-                    .spec
-                    .effective_number_raw(ctx.current_text, ctx.current_value)
-                    .unwrap_or_else(|| ctx.spec.clamp(0.0));
-                let restore_value = ctx.current_value;
-                let restore_text = ctx.current_text.to_owned();
-                let scale = modifier_scale(shift, alt);
-                let eff_step = ctx.spec.step * scale;
-                let precision = ctx.spec.decimals.unwrap_or_else(|| {
-                    step_precision(ctx.spec.step, start_numeric).max(decimal_places(eff_step))
-                });
-                let delta_steps = f64::from(dx) / f64::from(rate);
-                let candidate = start_numeric + delta_steps * eff_step;
-                let raw = if candidate.is_finite() {
-                    ctx.spec.clamp(candidate)
-                } else {
-                    ctx.spec.clamp(start_numeric)
-                };
-                let next = ctx.spec.clamp(round_to_decimals(raw, precision));
-                let grip = *grip;
-                *state = ScrubState::Active {
-                    last_x: point[0],
-                    start_numeric,
-                    restore_value,
-                    restore_text,
-                    raw,
-                    current: next,
-                    precision,
-                    grip,
-                };
-                if next != start_numeric {
-                    Effects::two(ScrubEffect::Began(start_numeric), ScrubEffect::Changed(next))
-                } else {
-                    Effects::one(ScrubEffect::Began(start_numeric))
-                }
-            }
-            ScrubState::Active { last_x, raw, current, precision, grip, .. } => {
-                let _ = grip.moved(point);
-                let dx = point[0] - *last_x;
-                *last_x = point[0];
-                if dx == 0.0 || !dx.is_finite() {
-                    return Effects::none();
-                }
-                let scale = modifier_scale(shift, alt);
-                let eff_step = ctx.spec.step * scale;
-                *precision =
-                    ctx.spec.decimals.unwrap_or_else(|| (*precision).max(decimal_places(eff_step)));
-                let delta_steps = f64::from(dx) / f64::from(rate);
-                let candidate = *raw + delta_steps * eff_step;
-                if candidate.is_finite() {
-                    *raw = ctx.spec.clamp(candidate);
-                }
-                let next = ctx.spec.clamp(round_to_decimals(*raw, *precision));
-                if next != *current {
-                    *current = next;
-                    Effects::one(ScrubEffect::Changed(next))
-                } else {
-                    Effects::none()
-                }
-            }
-        },
-        ScrubEvent::Up { point, cancelled, escaped } => match std::mem::take(state) {
-            ScrubState::Idle => Effects::none(),
-            ScrubState::Pending { press, .. } => {
-                if !cancelled
-                    && (point[0] - press[0]).hypot(point[1] - press[1]) <= SCRUB_DEAD_ZONE
-                {
-                    Effects::one(ScrubEffect::FocusInput)
-                } else {
-                    Effects::none()
-                }
-            }
-            ScrubState::Active { start_numeric, restore_value, restore_text, current, .. } => {
-                if escaped {
-                    let changed = restore_value != Some(current);
-                    Effects::one(ScrubEffect::Cancelled {
-                        start_numeric,
-                        restore_value,
-                        restore_text,
-                        changed,
-                    })
-                } else {
-                    Effects::one(ScrubEffect::Ended(current))
-                }
-            }
-        },
-        ScrubEvent::PointerMoved { point } => match state {
-            ScrubState::Idle => Effects::none(),
-            ScrubState::Pending { grip, .. } => {
-                if grip.pointer(point).is_some() {
-                    *state = ScrubState::Idle;
-                }
-                Effects::none()
-            }
-            ScrubState::Active { current, grip, .. } => {
-                if grip.pointer(point).is_some() {
-                    let final_value = *current;
-                    *state = ScrubState::Idle;
-                    Effects::one(ScrubEffect::Ended(final_value))
-                } else {
-                    Effects::none()
-                }
-            }
-        },
-    }
-}
-
-impl ScrubState {
-    /// Advances this scrub state machine on `event`.
-    pub fn step(&mut self, event: ScrubEvent, ctx: ScrubContext<'_>) -> Effects<ScrubEffect> {
-        step(self, event, ctx)
-    }
 }
 
 /// Explicit state of a codec-backed discrete pointer-scrub gesture on [`super::NumberField`].
@@ -342,6 +197,46 @@ pub enum CodecScrubEffect {
     FocusInput,
 }
 
+/// Sanitizes `rate`, falling back to [`DEFAULT_SCRUB_RATE`] for non-positive or non-finite values.
+pub fn normalize_scrub_rate(rate: f32) -> f32 {
+    if rate.is_finite() && rate > 0.0 {
+        rate
+    } else {
+        DEFAULT_SCRUB_RATE
+    }
+}
+
+fn modifier_scale(shift: bool, alt: bool) -> f64 {
+    match (shift, alt) {
+        (true, false) => 10.0,
+        (false, true) => 0.1,
+        _ => 1.0,
+    }
+}
+
+fn advance_numeric_scrub(
+    spec: NumberFieldSpec,
+    raw: f64,
+    precision: u8,
+    dx: f32,
+    rate: f32,
+    shift: bool,
+    alt: bool,
+) -> (f64, u8, f64) {
+    let eff_step = spec.step * modifier_scale(shift, alt);
+    let next_prec = spec
+        .decimals
+        .unwrap_or_else(|| precision.max(decimal_places(eff_step)));
+    let candidate = raw + (f64::from(dx) / f64::from(rate)) * eff_step;
+    let next_raw = spec.clamp(if candidate.is_finite() {
+        candidate
+    } else {
+        raw
+    });
+    let next = spec.clamp(round_to_decimals(next_raw, next_prec));
+    (next_raw, next_prec, next)
+}
+
 fn advance_discrete_scrub(
     codec: &dyn super::codec::NumberFieldCodec,
     current: Option<&str>,
@@ -400,6 +295,150 @@ fn advance_discrete_scrub(
     }
 }
 
+macro_rules! step_scrub_machine {
+    (
+        $state:expr, $event:expr, $rate:expr,
+        state: $State:ident, effect: $Effect:ident,
+        activate: |$x:ident, $dx:ident, $shift:ident, $alt:ident, $rate_a:ident, $grip:ident| $activate:expr,
+        move_active: { $($mfield:ident),+ } |$mdx:ident, $mshift:ident, $malt:ident, $rate_m:ident| $move_active:expr,
+        cancel: { $cur:ident, $($cfield:ident),+ } => $cancel:expr $(,)?
+    ) => {{
+        let rate = normalize_scrub_rate($rate);
+        match $event {
+            ScrubEvent::Down { point } => {
+                let mut effects = Effects::none();
+                if let $State::Active { current, .. } = std::mem::take($state) {
+                    effects.push($Effect::Ended(current));
+                }
+                let mut grip = Grip::Idle;
+                let _ = grip.press((), Some(point));
+                *$state = $State::Pending { press: point, grip };
+                effects
+            }
+            ScrubEvent::Move { point, shift, alt } => match $state {
+                $State::Idle => Effects::none(),
+                $State::Pending { press, grip } => {
+                    let _ = grip.moved(point);
+                    let $dx = point[0] - press[0];
+                    if !$dx.is_finite() || $dx.abs() <= SCRUB_DEAD_ZONE {
+                        return Effects::none();
+                    }
+                    let ($x, $shift, $alt, $rate_a, $grip) = (point[0], shift, alt, rate, *grip);
+                    let (next_state, effects) = $activate;
+                    *$state = next_state;
+                    effects
+                }
+                $State::Active { last_x, grip, $($mfield),+, .. } => {
+                    let _ = grip.moved(point);
+                    let $mdx = point[0] - *last_x;
+                    *last_x = point[0];
+                    let ($mshift, $malt, $rate_m) = (shift, alt, rate);
+                    $move_active
+                }
+            },
+            ScrubEvent::Up { point, cancelled, escaped } => match std::mem::take($state) {
+                $State::Idle => Effects::none(),
+                $State::Pending { press, .. } => {
+                    if !cancelled
+                        && (point[0] - press[0]).hypot(point[1] - press[1]) <= SCRUB_DEAD_ZONE
+                    {
+                        Effects::one($Effect::FocusInput)
+                    } else {
+                        Effects::none()
+                    }
+                }
+                $State::Active { current: $cur, $($cfield),+, .. } => {
+                    if escaped { Effects::one($cancel) } else { Effects::one($Effect::Ended($cur)) }
+                }
+            },
+            ScrubEvent::PointerMoved { point } => match $state {
+                $State::Idle => Effects::none(),
+                $State::Pending { grip, .. } => {
+                    if grip.pointer(point).is_some() {
+                        *$state = $State::Idle;
+                    }
+                    Effects::none()
+                }
+                $State::Active { grip, .. } => {
+                    if grip.pointer(point).is_none() {
+                        return Effects::none();
+                    }
+                    match std::mem::take($state) {
+                        $State::Active { current, .. } => Effects::one($Effect::Ended(current)),
+                        _ => Effects::none(),
+                    }
+                }
+            },
+        }
+    }};
+}
+
+/// Advances [`ScrubState`] on `event` and returns the ordered [`ScrubEffect`]s to perform.
+pub fn step(
+    state: &mut ScrubState,
+    event: ScrubEvent,
+    ctx: ScrubContext<'_>,
+) -> Effects<ScrubEffect> {
+    step_scrub_machine!(
+        state, event, ctx.rate,
+        state: ScrubState, effect: ScrubEffect,
+        activate: |x, dx, shift, alt, rate, grip| {
+            let start_numeric = ctx
+                .spec
+                .effective_number_raw(ctx.current_text, ctx.current_value)
+                .unwrap_or_else(|| ctx.spec.clamp(0.0));
+            let (raw, precision, next) = advance_numeric_scrub(
+                ctx.spec,
+                start_numeric,
+                step_precision(ctx.spec.step, start_numeric),
+                dx, rate, shift, alt,
+            );
+            let next_state = ScrubState::Active {
+                last_x: x,
+                start_numeric,
+                restore_value: ctx.current_value,
+                restore_text: ctx.current_text.to_owned(),
+                raw,
+                current: next,
+                precision,
+                grip,
+            };
+            let effects = if next != start_numeric {
+                Effects::two(ScrubEffect::Began(start_numeric), ScrubEffect::Changed(next))
+            } else {
+                Effects::one(ScrubEffect::Began(start_numeric))
+            };
+            (next_state, effects)
+        },
+        move_active: { raw, current, precision } |dx, shift, alt, rate| {
+            if dx == 0.0 || !dx.is_finite() {
+                return Effects::none();
+            }
+            let (next_raw, next_prec, next) =
+                advance_numeric_scrub(ctx.spec, *raw, *precision, dx, rate, shift, alt);
+            *raw = next_raw;
+            *precision = next_prec;
+            if next != *current {
+                *current = next;
+                Effects::one(ScrubEffect::Changed(next))
+            } else {
+                Effects::none()
+            }
+        },
+        cancel: { current, start_numeric, restore_value, restore_text } => {
+            let changed = restore_value != Some(current);
+            ScrubEffect::Cancelled { start_numeric, restore_value, restore_text, changed }
+        },
+    )
+}
+
+impl ScrubState {
+    /// Advances this scrub state machine on `event`.
+    pub fn step(&mut self, event: ScrubEvent, ctx: ScrubContext<'_>) -> Effects<ScrubEffect> {
+        step(self, event, ctx)
+    }
+}
+
 /// Advances [`CodecScrubState`] on `event` and returns the ordered [`CodecScrubEffect`]s to
 /// perform.
 pub fn step_codec(
@@ -407,124 +446,48 @@ pub fn step_codec(
     event: ScrubEvent,
     ctx: CodecScrubContext<'_>,
 ) -> Effects<CodecScrubEffect> {
-    let rate = normalize_scrub_rate(ctx.rate);
-    match event {
-        ScrubEvent::Down { point } => {
-            let mut effects = Effects::none();
-            if let CodecScrubState::Active { current, .. } = std::mem::take(state) {
-                effects.push(CodecScrubEffect::Ended(current));
-            }
-            let mut grip = Grip::Idle;
-            grip.press((), Some(point));
-            *state = CodecScrubState::Pending { press: point, grip };
-            effects
-        }
-        ScrubEvent::Move { point, shift, alt } => match state {
-            CodecScrubState::Idle => Effects::none(),
-            CodecScrubState::Pending { press, grip } => {
-                grip.moved(point);
-                let dx = point[0] - press[0];
-                if !dx.is_finite() || dx.abs() <= SCRUB_DEAD_ZONE {
-                    return Effects::none();
-                }
-                let start_text = super::codec::effective_codec_text_raw(
-                    ctx.codec,
-                    ctx.current_text,
-                    ctx.committed_text,
-                );
-                let restore_committed = ctx.committed_text.map(str::to_owned);
-                let restore_value = ctx.current_value;
-                let (next, remainder_tenths, changed) = advance_discrete_scrub(
-                    ctx.codec,
-                    start_text.as_deref(),
-                    0.0,
-                    dx,
-                    rate,
-                    shift,
-                    alt,
-                );
-                let grip = *grip;
-                let emitted = next.clone();
-                *state = CodecScrubState::Active {
-                    last_x: point[0],
-                    restore_committed,
-                    restore_value,
-                    remainder_tenths,
-                    current: next,
-                    grip,
-                };
-                let began = start_text;
-                if changed {
-                    Effects::two(CodecScrubEffect::Began(began), CodecScrubEffect::Changed(emitted))
-                } else {
-                    Effects::one(CodecScrubEffect::Began(began))
-                }
-            }
-            CodecScrubState::Active { last_x, remainder_tenths, current, grip, .. } => {
-                grip.moved(point);
-                let dx = point[0] - *last_x;
-                *last_x = point[0];
-                let (next, next_rem, changed) = advance_discrete_scrub(
-                    ctx.codec,
-                    current.as_deref(),
-                    *remainder_tenths,
-                    dx,
-                    rate,
-                    shift,
-                    alt,
-                );
-                *remainder_tenths = next_rem;
-                if changed {
-                    *current = next.clone();
-                    Effects::one(CodecScrubEffect::Changed(next))
-                } else {
-                    Effects::none()
-                }
-            }
+    step_scrub_machine!(
+        state, event, ctx.rate,
+        state: CodecScrubState, effect: CodecScrubEffect,
+        activate: |x, dx, shift, alt, rate, grip| {
+            let start_text = super::codec::effective_codec_text_raw(
+                ctx.codec, ctx.current_text, ctx.committed_text,
+            );
+            let (next, remainder_tenths, changed) =
+                advance_discrete_scrub(ctx.codec, start_text.as_deref(), 0.0, dx, rate, shift, alt);
+            let emitted = next.clone();
+            let next_state = CodecScrubState::Active {
+                last_x: x,
+                restore_committed: ctx.committed_text.map(str::to_owned),
+                restore_value: ctx.current_value,
+                remainder_tenths,
+                current: next,
+                grip,
+            };
+            let effects = if changed {
+                Effects::two(CodecScrubEffect::Began(start_text), CodecScrubEffect::Changed(emitted))
+            } else {
+                Effects::one(CodecScrubEffect::Began(start_text))
+            };
+            (next_state, effects)
         },
-        ScrubEvent::Up { point, cancelled, escaped } => match std::mem::take(state) {
-            CodecScrubState::Idle => Effects::none(),
-            CodecScrubState::Pending { press, .. } => {
-                if !cancelled
-                    && (point[0] - press[0]).hypot(point[1] - press[1]) <= SCRUB_DEAD_ZONE
-                {
-                    Effects::one(CodecScrubEffect::FocusInput)
-                } else {
-                    Effects::none()
-                }
-            }
-            CodecScrubState::Active { restore_committed, restore_value, current, .. } => {
-                if escaped {
-                    let changed = restore_committed != current;
-                    Effects::one(CodecScrubEffect::Cancelled {
-                        restore_committed,
-                        restore_value,
-                        changed,
-                    })
-                } else {
-                    Effects::one(CodecScrubEffect::Ended(current))
-                }
-            }
-        },
-        ScrubEvent::PointerMoved { point } => match state {
-            CodecScrubState::Idle => Effects::none(),
-            CodecScrubState::Pending { grip, .. } => {
-                if grip.pointer(point).is_some() {
-                    *state = CodecScrubState::Idle;
-                }
+        move_active: { remainder_tenths, current } |dx, shift, alt, rate| {
+            let (next, next_rem, changed) = advance_discrete_scrub(
+                ctx.codec, current.as_deref(), *remainder_tenths, dx, rate, shift, alt,
+            );
+            *remainder_tenths = next_rem;
+            if changed {
+                *current = next.clone();
+                Effects::one(CodecScrubEffect::Changed(next))
+            } else {
                 Effects::none()
             }
-            CodecScrubState::Active { current, grip, .. } => {
-                if grip.pointer(point).is_some() {
-                    let final_text = current.clone();
-                    *state = CodecScrubState::Idle;
-                    Effects::one(CodecScrubEffect::Ended(final_text))
-                } else {
-                    Effects::none()
-                }
-            }
         },
-    }
+        cancel: { current, restore_committed, restore_value } => {
+            let changed = restore_committed != current;
+            CodecScrubEffect::Cancelled { restore_committed, restore_value, changed }
+        },
+    )
 }
 
 impl CodecScrubState {

@@ -117,7 +117,7 @@ impl Activator {
         if !drain_queue(&mut self.queue, &mut self.state) {
             self.dead = true;
         }
-        let answered = self.state.completed_flash_syncs.iter().any(|&a| a == expected);
+        let answered = self.state.completed_flash_syncs.contains(&expected);
         if let Some((_, cb)) = self.pending_flash_sync.take()
             && !answered
             && cb.is_alive()

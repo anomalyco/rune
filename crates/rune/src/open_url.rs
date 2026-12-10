@@ -12,7 +12,11 @@
 //! [`crate::Runtime::take_url_requests`].
 //!
 //! [`Tx::open_url_then`](crate::Tx::open_url_then) also hands the app what came of the open, on
-//! a later frame, for an inline error or a link to copy instead.
+//! a later frame, for an inline error or a link to copy instead. Failure logs redact userinfo,
+//! non-root paths, query strings, fragments, and `mailto:` recipients by default; use
+//! [`Tx::open_url_redacted`](crate::Tx::open_url_redacted) or
+//! [`Tx::open_url_redacted_then`](crate::Tx::open_url_redacted_then) (and the `same_tab`
+//! variants) to omit the URL completely from failure logs and debug output.
 
 pub(crate) mod incoming;
 pub(crate) mod instance;
@@ -47,13 +51,30 @@ impl std::fmt::Display for OpenUrlError {
 impl std::error::Error for OpenUrlError {}
 
 /// A link a handler asked to open, already checked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Link {
     pub url: String,
     /// `Tx::open_url_same_tab`: replace the page on web rather than open a tab.
     pub same_tab: bool,
+    /// `Tx::open_url_redacted*`: omit the URL completely from failure logs and debug output.
+    pub redact_logs: bool,
     /// `Tx::open_url_then`: what runs with the open's result.
     pub opened: Option<Opened>,
+}
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut ds = f.debug_struct("Link");
+        if self.redact_logs {
+            ds.field("url", &"<redacted>");
+        } else {
+            ds.field("url", &self.url);
+        }
+        ds.field("same_tab", &self.same_tab)
+            .field("redact_logs", &self.redact_logs)
+            .field("opened", &self.opened)
+            .finish()
+    }
 }
 
 /// What `Tx::open_url_then` runs with the open's result.
@@ -101,7 +122,45 @@ impl crate::Tx {
     /// ```
     pub fn open_url_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
         let url = check(url)?;
-        self.cold_mut().open_urls.push(Link { url, same_tab: false, opened: Some(opened(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, redact_logs: false, opened: Some(opened(on_result)) });
+        Ok(())
+    }
+
+    /// [`Tx::open_url`](crate::Tx::open_url) for sensitive URLs (such as OAuth sign-in flows or
+    /// magic links): omits the URL completely (including scheme and host) from failure logs and
+    /// debug output. Headless runs and tests still record the validated URL in
+    /// [`crate::Runtime::take_url_requests`].
+    pub fn open_url_redacted(&mut self, url: &str) -> Result<(), OpenUrlError> {
+        let url = check(url)?;
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, redact_logs: true, opened: None });
+        Ok(())
+    }
+
+    /// [`Tx::open_url_then`](crate::Tx::open_url_then) for sensitive URLs (such as OAuth sign-in
+    /// flows or magic links): omits the URL completely (including scheme and host) from failure
+    /// logs and debug output while still reporting `Result<(), OpenUrlError>` to `on_result` on
+    /// a later frame. Headless runs and tests still record the validated URL in
+    /// [`crate::Runtime::take_url_requests`].
+    ///
+    /// ```
+    /// # use rune::{Tx, el};
+    /// # struct App { link_error: Option<String> }
+    /// # let _el = el()
+    /// .on_press(|app: &mut App, tx: &mut Tx| {
+    ///     if let Err(err) = tx.open_url_redacted_then(
+    ///         "https://auth.example.com/authorize?state=token",
+    ///         |s: &mut App, result, _| {
+    ///             s.link_error = result.err().map(|e| e.to_string());
+    ///         },
+    ///     ) {
+    ///         app.link_error = Some(err.to_string());
+    ///     }
+    /// })
+    /// # ;
+    /// ```
+    pub fn open_url_redacted_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
+        let url = check(url)?;
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, redact_logs: true, opened: Some(opened(on_result)) });
         Ok(())
     }
 
@@ -110,7 +169,26 @@ impl crate::Tx {
     /// `same_tab_router` handles, or one the browser loads, reports `Ok(())`.
     pub fn open_url_same_tab_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
         let url = check_same_tab(url)?;
-        self.cold_mut().open_urls.push(Link { url, same_tab: true, opened: Some(opened(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: false, opened: Some(opened(on_result)) });
+        Ok(())
+    }
+
+    /// [`Tx::open_url_same_tab`](crate::Tx::open_url_same_tab) for sensitive URLs: omits the URL
+    /// completely from failure logs and debug output. Headless runs and tests still record the
+    /// validated URL in [`crate::Runtime::take_url_requests`].
+    pub fn open_url_same_tab_redacted(&mut self, url: &str) -> Result<(), OpenUrlError> {
+        let url = check_same_tab(url)?;
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: true, opened: None });
+        Ok(())
+    }
+
+    /// [`Tx::open_url_same_tab_then`](crate::Tx::open_url_same_tab_then) for sensitive URLs:
+    /// omits the URL completely from failure logs and debug output while still reporting
+    /// `Result<(), OpenUrlError>` to `on_result` on a later frame. Headless runs and tests
+    /// still record the validated URL in [`crate::Runtime::take_url_requests`].
+    pub fn open_url_same_tab_redacted_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
+        let url = check_same_tab(url)?;
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: true, opened: Some(opened(on_result)) });
         Ok(())
     }
 }
@@ -236,13 +314,77 @@ fn valid_authority(authority: &str) -> bool {
     port.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok())
 }
 
+/// Returns a log-safe form of `url` that strips credentials, non-root paths, query strings,
+/// fragments, and `mailto:` recipients.
+///
+/// - `http:` and `https:` keep only `scheme://host[:port]` (or `scheme://host[:port]/` for a
+///   bare root URL without userinfo), replacing any userinfo, non-root path, query, or fragment
+///   with `/<redacted>`.
+/// - `mailto:` becomes `mailto:<redacted>`.
+/// - Relative or unrecognized URLs become `<redacted>`.
+pub(crate) fn redact_url_for_log(url: &str) -> String {
+    let url = url.trim();
+    if let Some((scheme, rest)) = url.split_once(':') {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        match scheme_lower.as_str() {
+            "http" | "https" => {
+                if let Some(after) = rest.strip_prefix("//") {
+                    let tail_start = after.find(['/', '?', '#']).unwrap_or(after.len());
+                    let (authority, tail) = after.split_at(tail_start);
+                    let (has_userinfo, host_port) = match authority.rsplit_once('@') {
+                        Some((_, hp)) => (true, hp),
+                        None => (false, authority),
+                    };
+                    if !host_port.is_empty()
+                        && !host_port.chars().any(|c| c.is_whitespace() || c.is_control())
+                    {
+                        let has_sensitive_tail = !tail.is_empty() && tail != "/";
+                        if has_userinfo || has_sensitive_tail {
+                            return format!("{scheme_lower}://{host_port}/<redacted>");
+                        }
+                        return format!("{scheme_lower}://{host_port}{tail}");
+                    }
+                }
+            }
+            "mailto" => return "mailto:<redacted>".to_owned(),
+            _ => {}
+        }
+    }
+    "<redacted>".to_owned()
+}
+
+/// Formats the `stderr` failure line for an outgoing URL launch without leaking sensitive URL data.
+///
+/// When `redact_logs` is `true`, the URL is omitted completely (`<redacted>`). Otherwise,
+/// [`redact_url_for_log`] keeps at most `scheme://host[:port]` and redacts userinfo, non-root
+/// paths, query strings, fragments, and `mailto:` recipients.
+pub(crate) fn format_failure_log(
+    url: &str,
+    redact_logs: bool,
+    error: &dyn std::fmt::Display,
+) -> String {
+    if redact_logs {
+        format!("rune: open_url(<redacted>): {error}")
+    } else {
+        format!("rune: open_url({}): {error}", redact_url_for_log(url))
+    }
+}
+
 /// Opens `link` through the platform handler (or browser on web) and logs failures.
 pub(crate) fn open_system(link: &Link) -> Result<(), OpenUrlError> {
     #[cfg(target_arch = "wasm32")]
-    let opened = if link.same_tab { crate::platform::web::open_url_same_tab(&link.url).map_err(OpenUrlError::Failed) } else { open(&link.url) };
-    #[cfg(not(target_arch = "wasm32"))]
+    let opened = if link.same_tab {
+        crate::platform::web::open_url_same_tab(&link.url).map_err(OpenUrlError::Failed)
+    } else {
+        open(&link.url)
+    };
+    #[cfg(target_os = "ios")]
+    let opened = crate::platform::ios::links::open_url(&link.url, link.redact_logs);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     let opened = open(&link.url);
-    if let Err(e) = &opened { eprintln!("rune: open_url({}): {e}", link.url); }
+    if let Err(e) = &opened {
+        eprintln!("{}", format_failure_log(&link.url, link.redact_logs, e));
+    }
     opened
 }
 
@@ -250,7 +392,9 @@ pub(crate) fn open_system(link: &Link) -> Result<(), OpenUrlError> {
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 pub(crate) fn open_system_with_token(link: &Link, token: Option<&str>) -> Result<(), OpenUrlError> {
     let opened = wayland::open_xdg(&link.url, token);
-    if let Err(e) = &opened { eprintln!("rune: open_url({}): {e}", link.url); }
+    if let Err(e) = &opened {
+        eprintln!("{}", format_failure_log(&link.url, link.redact_logs, e));
+    }
     opened
 }
 
@@ -324,11 +468,6 @@ fn open(url: &str) -> Result<(), OpenUrlError> {
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 fn open(url: &str) -> Result<(), OpenUrlError> {
     wayland::open_xdg(url, None)
-}
-
-#[cfg(target_os = "ios")]
-fn open(url: &str) -> Result<(), OpenUrlError> {
-    crate::platform::ios::links::open_url(url)
 }
 
 #[cfg(target_os = "android")]

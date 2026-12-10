@@ -162,9 +162,7 @@ where
         let found = by_name(name, infos);
         enumerated = Some(infos.len());
         let Some(index) = found else {
-            let error = format!("no GPU adapter matches WGPU_ADAPTER_NAME={name:?}");
-            log_failure(&error);
-            return Err(error);
+            return Err(format!("no GPU adapter matches WGPU_ADAPTER_NAME={name:?}"));
         };
         return Ok((adapters.swap_remove(index), Reason::EnvName, enumerated));
     }
@@ -193,13 +191,15 @@ where
     Ok((adapter, Reason::LowPower, enumerated))
 }
 
-/// The adapter for `surface` (or for offscreen work without one, unless it's for a surface not
-/// made yet: `presented`), by the order in the module docs.
-pub fn pick(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, presented: bool) -> Result<Pick, String> {
+/// Like [`pick`], without printing or emitting a `GpuNoAdapter` diagnostic on failure.
+/// Callers holding an internal lock (such as `GPU_INIT`) call this under the lock and pass any
+/// `Err` to [`report_failure`] after releasing the lock.
+#[doc(hidden)]
+pub fn pick_quiet(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, presented: bool) -> Result<Pick, String> {
     // DX12: the same order through DXGI's adapter list, and only the chosen adapter goes to wgpu.
     #[cfg(target_os = "windows")]
     if let Some(picked) = dxgi::pick(instance, surface, presented) {
-        let (pick, adapters) = picked.inspect_err(|error| log_failure(error))?;
+        let (pick, adapters) = picked?;
         return Ok(log(pick, Some(adapters)));
     }
     let usable = |adapter: &wgpu::Adapter| surface.is_none_or(|s| adapter.is_surface_supported(s));
@@ -223,19 +223,21 @@ pub fn pick(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, pres
     Ok(log(Pick { adapter, reason, compositor }, enumerated))
 }
 
-/// Picks a software GPU adapter (`DeviceType::Cpu`: DX12 WARP on Windows, `force_fallback_adapter`
-/// elsewhere) for repeated device-loss fallback. Refuses when `WGPU_ADAPTER_NAME` pins an adapter,
-/// and never returns a hardware adapter.
-pub fn pick_software(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Pick, String> {
+/// The adapter for `surface` (or for offscreen work without one, unless it's for a surface not
+/// made yet: `presented`), by the order in the module docs.
+pub fn pick(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, presented: bool) -> Result<Pick, String> {
+    pick_quiet(instance, surface, presented).inspect_err(|error| report_failure(error))
+}
+
+/// Like [`pick_software`], without printing or emitting a `GpuNoAdapter` diagnostic on failure.
+#[doc(hidden)]
+pub fn pick_software_quiet(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Pick, String> {
     if env_policy() == crate::fallback::Policy::Pinned {
-        let error = "software fallback is disabled while WGPU_ADAPTER_NAME is set".to_owned();
-        log_failure(&error);
-        return Err(error);
+        return Err("software fallback is disabled while WGPU_ADAPTER_NAME is set".to_owned());
     }
     #[cfg(target_os = "windows")]
     if let Some(picked) = dxgi::pick_software(instance, surface) {
-        let pick = picked.inspect_err(|error| log_failure(error))?;
-        return Ok(log(pick, None));
+        return Ok(log(picked?, None));
     }
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
@@ -244,13 +246,22 @@ pub fn pick_software(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'
         apply_limit_buckets: false,
     }))
     .map_err(|error| format!("no software GPU adapter: {error}"))?;
-    if adapter.get_info().device_type != wgpu::DeviceType::Cpu {
-        return Err(format!(
-            "no software GPU adapter is available (fallback request returned {:?})",
-            adapter.get_info().device_type
-        ));
-    }
+    check_software_device_type(adapter.get_info().device_type)?;
     Ok(log(Pick { adapter, reason: Reason::SoftwareFallback, compositor: None }, None))
+}
+
+/// Picks a software GPU adapter (`DeviceType::Cpu`: DX12 WARP on Windows, `force_fallback_adapter`
+/// elsewhere) for repeated device-loss fallback. Refuses when `WGPU_ADAPTER_NAME` pins an adapter,
+/// and never returns a hardware adapter.
+pub fn pick_software(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Pick, String> {
+    pick_software_quiet(instance, surface).inspect_err(|error| report_failure(error))
+}
+
+fn check_software_device_type(device_type: wgpu::DeviceType) -> Result<(), String> {
+    if device_type != wgpu::DeviceType::Cpu {
+        return Err(format!("no software GPU adapter is available (fallback request returned {device_type:?})"));
+    }
+    Ok(())
 }
 
 fn request(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, power_preference: wgpu::PowerPreference) -> Result<wgpu::Adapter, String> {
@@ -601,8 +612,10 @@ fn log(pick: Pick, adapters: Option<usize>) -> Pick {
     pick
 }
 
-/// A pick that found no adapter, said always: the device it was for won't be made.
-fn log_failure(error: &str) {
+/// Logs and emits a `GpuNoAdapter` diagnostic for a pick that found no adapter. Callers holding
+/// an internal lock (such as `GPU_INIT`) must release it before calling this.
+#[doc(hidden)]
+pub fn report_failure(error: &str) {
     let msg = format!("no GPU: {error}");
     eprintln!("rune: {msg}");
     rune_core::diagnostic::emit(

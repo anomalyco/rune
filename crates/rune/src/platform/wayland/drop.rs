@@ -20,7 +20,7 @@ mod wire;
 pub(crate) use app_drag::AppDragStep;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) use wire::{
-    ClipboardCmd, ClipboardHold, DropTarget, begin_app_drag, begin_drag,
+    ClipboardHold, DropTarget, begin_app_drag, begin_drag,
     dispatch_pending_clipboard, ensure_clipboard_for_event_loop, ensure_clipboard_for_window,
     finish_drop, has_active_drag, has_clipboard, has_pending_clipboard_events, hold_clipboard,
     install, mark_display_dead, needs_clipboard_wake, owns_clipboard, pump_clipboard,

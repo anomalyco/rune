@@ -536,16 +536,20 @@ fn push_stroke_segments(
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
-    if !hw.is_finite() || hw <= 0.0 {
+    if !hw.is_finite() || hw <= 0.0 || points.is_empty() {
+        return;
+    }
+    let n = points.len();
+    let count = if closed { n } else { n - 1 };
+    if count == 0 {
         return;
     }
     let raw_pad = hw.max(0.5) + 1.0;
     let pad = if quantize && raw_pad < 131_072.0 { (raw_pad * 64.0).ceil() / 64.0 } else { raw_pad };
-    let n = points.len();
-    let count = if closed { n } else { n - 1 };
     let cap_flag = if round { 1.0 } else { 0.0 };
-    for i in 0..count {
-        let (a, b) = (at(points[i]), at(points[(i + 1) % n]));
+    let packed_fade = crate::render::pack_fade(fade, clip, clip);
+    out.reserve(count);
+    let mut push = |a: [f32; 2], b: [f32; 2]| {
         let (x0, y0) = (a[0].min(b[0]) - pad, a[1].min(b[1]) - pad);
         out.push(Instance {
             rect: [x0, y0, a[0].max(b[0]) + pad - x0, a[1].max(b[1]) + pad - y0],
@@ -555,8 +559,18 @@ fn push_stroke_segments(
             params: [hw, KIND_SEGMENT, cap_flag, 1.0],
             uv: [0.0; 4],
             clip,
-            fade: crate::render::pack_fade(fade, clip, clip),
+            fade: packed_fade,
         });
+    };
+    let first = at(points[0]);
+    let mut prev = first;
+    for &point in &points[1..] {
+        let next = at(point);
+        push(prev, next);
+        prev = next;
+    }
+    if closed {
+        push(prev, first);
     }
 }
 
@@ -632,6 +646,12 @@ mod rev_tests;
 #[cfg(test)]
 #[path = "shape_live_tests.rs"]
 mod live_tests;
+#[cfg(test)]
+#[path = "shape_active_splice_tests.rs"]
+mod active_splice_tests;
+#[cfg(test)]
+#[path = "shape_active_splice_isolation_tests.rs"]
+mod active_splice_isolation_tests;
 #[cfg(test)]
 #[path = "shape/diagram_tests.rs"]
 mod diagram_tests;

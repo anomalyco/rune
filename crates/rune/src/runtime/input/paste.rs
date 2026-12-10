@@ -66,7 +66,7 @@ fn is_paste_key_action(action: &Action) -> bool {
     match action {
         Action::Key { ev, .. } => ev.edit_command() == Some('v'),
         Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, Some(fb), _) => {
-            fb.key().edit_command() == Some('v')
+            fb.key().is_some_and(|k| k.edit_command() == Some('v'))
         }
         _ => false,
     }
@@ -203,6 +203,7 @@ impl PasteQueue {
                 Action::Key { .. }
                     | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, ..)
                     | Action::Ime(_)
+                    | Action::EditCommands(_)
                     | Action::FinishIme { .. }
                     | Action::KeyboardEdit { .. }
                     | Action::KeyboardClosed(_)
@@ -215,6 +216,7 @@ impl PasteQueue {
                     | Action::KeyUp(_)
                     | Action::Keymap(_)
                     | Action::Ime(_)
+                    | Action::EditCommands(_)
                     | Action::FinishIme { .. }
                     | Action::KeyboardEdit { .. }
                     | Action::KeyboardClosed(_)
@@ -346,13 +348,13 @@ impl RuntimeCore {
     /// ordering barrier on the runtime logical clock (`self.now_clock()`).
     pub(in crate::runtime) fn queue_paste_request(&mut self, target: Option<String>) {
         let now = self.now_clock();
-        drop(self.edit.paste_queue.enqueue(target, now));
+        let _ = self.edit.paste_queue.enqueue(target, now);
     }
 
     /// Cancels all pending/outbound paste reads and discards stale buffered keystrokes waiting
     /// behind them (called on focus change, window blur/hide, and close).
     pub(crate) fn cancel_pending_pastes(&mut self) {
-        drop(self.edit.paste_queue.cancel_all());
+        let _ = self.edit.paste_queue.cancel_all();
     }
 
     /// Resolves a queued interactive paste read (`Purpose::PasteQueued`) by id. Delivers any

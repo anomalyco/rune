@@ -212,36 +212,153 @@ pub(crate) unsafe fn write_wasapi_f32_buffer(
     unsafe { write_wasapi_bytes(dst, frames, usize::from(format.block_align), src_bytes) }
 }
 
-/// Releases an acquired `IAudioRenderClient::GetBuffer` span with zero frames written if dropped
-/// early (for example, on validation failure or unwind) before [`Self::release`] commits it.
+/// Shared Windows COM, Win32 event, and WASAPI buffer RAII guards used by both audio output
+/// (`audio::windows`) and audio input (`audio::input::windows`).
 #[cfg(target_os = "windows")]
-pub(crate) struct RenderBufferGuard<'a> {
-    render: &'a ::windows::Win32::Media::Audio::IAudioRenderClient,
-    released: bool,
-}
+mod win {
+    use ::windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
+    use ::windows::Win32::Media::Audio::{
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioRenderClient,
+        WAVEFORMATEX,
+    };
+    use ::windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
-#[cfg(target_os = "windows")]
-impl<'a> RenderBufferGuard<'a> {
-    pub(crate) fn new(render: &'a ::windows::Win32::Media::Audio::IAudioRenderClient) -> Self {
-        Self { render, released: false }
+    /// Shared-mode WASAPI stream flags for event-driven auto-converted PCM streams.
+    pub(crate) const SHARED_STREAM_FLAGS: u32 = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+    /// Builds a `WAVEFORMATEX` header for interleaved PCM / extensible WASAPI streams.
+    pub(crate) const fn wave_format_ex(
+        format_tag: u16,
+        channels: u16,
+        sample_rate: u32,
+        avg_bytes_per_sec: u32,
+        block_align: u16,
+        bits_per_sample: u16,
+        cb_size: u16,
+    ) -> WAVEFORMATEX {
+        WAVEFORMATEX {
+            wFormatTag: format_tag,
+            nChannels: channels,
+            nSamplesPerSec: sample_rate,
+            nAvgBytesPerSec: avg_bytes_per_sec,
+            nBlockAlign: block_align,
+            wBitsPerSample: bits_per_sample,
+            cbSize: cb_size,
+        }
     }
 
-    pub(crate) fn release(mut self, frames: u32, flags: u32) -> ::windows::core::Result<()> {
-        self.released = true;
-        // SAFETY: Pairs with the `IAudioRenderClient::GetBuffer` call that created this guard.
-        unsafe { self.render.ReleaseBuffer(frames, flags) }
+    /// Per-thread COM MTA lifetime guard held by dedicated WASAPI worker threads.
+    pub(crate) struct ComGuard {
+        should_uninit: bool,
     }
-}
 
-#[cfg(target_os = "windows")]
-impl Drop for RenderBufferGuard<'_> {
-    fn drop(&mut self) {
-        if !self.released {
-            // SAFETY: Abandons the acquired buffer with zero frames committed so uninitialized
-            // device memory is never marked playable on early exit or unwind.
-            unsafe {
-                self.render.ReleaseBuffer(0, 0).ok();
+    impl ComGuard {
+        pub(crate) fn init() -> Result<Self, String> {
+            // SAFETY: Initializes COM for this thread; balanced in `Drop` only when this call
+            // succeeded (not when already initialized in another apartment mode).
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            if hr.is_ok() {
+                Ok(Self { should_uninit: true })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self { should_uninit: false })
+            } else {
+                Err(format!("COM initialization failed: {}", hr.message()))
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                // SAFETY: Matches the successful `CoInitializeEx` in `ComGuard::init`.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    /// RAII wrapper around a Win32 event `HANDLE` created by `CreateEventW`.
+    pub(crate) struct OwnedEvent(pub(crate) HANDLE);
+
+    // SAFETY: Win32 event `HANDLE`s are kernel handles safe to signal or close from another thread.
+    unsafe impl Send for OwnedEvent {}
+    // SAFETY: Signaling an event via `SetEvent` is thread-safe in Win32.
+    unsafe impl Sync for OwnedEvent {}
+
+    impl Drop for OwnedEvent {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was created by `CreateEventW` and is closed exactly once here.
+            unsafe { CloseHandle(self.0).ok() };
+        }
+    }
+
+    /// Releases an acquired `IAudioRenderClient::GetBuffer` span with zero frames written if
+    /// dropped early (for example, on validation failure or unwind) before [`Self::release`]
+    /// commits it.
+    pub(crate) struct RenderBufferGuard<'a> {
+        render: &'a IAudioRenderClient,
+        released: bool,
+    }
+
+    impl<'a> RenderBufferGuard<'a> {
+        pub(crate) fn new(render: &'a IAudioRenderClient) -> Self {
+            Self { render, released: false }
+        }
+
+        pub(crate) fn release(mut self, frames: u32, flags: u32) -> ::windows::core::Result<()> {
+            self.released = true;
+            // SAFETY: Pairs with the `IAudioRenderClient::GetBuffer` call that created this guard.
+            unsafe { self.render.ReleaseBuffer(frames, flags) }
+        }
+    }
+
+    impl Drop for RenderBufferGuard<'_> {
+        fn drop(&mut self) {
+            if !self.released {
+                // SAFETY: Abandons the acquired buffer with zero frames committed so uninitialized
+                // device memory is never marked playable on early exit or unwind.
+                unsafe {
+                    self.render.ReleaseBuffer(0, 0).ok();
+                }
+            }
+        }
+    }
+
+    /// Releases an acquired `IAudioCaptureClient::GetBuffer` packet if dropped early or on unwind.
+    pub(crate) struct CaptureBufferGuard<'a> {
+        capture: &'a IAudioCaptureClient,
+        frames: u32,
+        released: bool,
+    }
+
+    impl<'a> CaptureBufferGuard<'a> {
+        pub(crate) fn new(capture: &'a IAudioCaptureClient, frames: u32) -> Self {
+            Self { capture, frames, released: false }
+        }
+
+        pub(crate) fn release(mut self) -> ::windows::core::Result<()> {
+            self.released = true;
+            // SAFETY: Pairs with the `IAudioCaptureClient::GetBuffer` call that created this guard.
+            unsafe { self.capture.ReleaseBuffer(self.frames) }
+        }
+    }
+
+    impl Drop for CaptureBufferGuard<'_> {
+        fn drop(&mut self) {
+            if !self.released {
+                // SAFETY: Releases the acquired capture packet on early exit or unwind.
+                unsafe {
+                    self.capture.ReleaseBuffer(self.frames).ok();
+                }
             }
         }
     }
 }
+
+#[cfg(target_os = "windows")]
+pub(crate) use win::{
+    CaptureBufferGuard, ComGuard, OwnedEvent, RenderBufferGuard, SHARED_STREAM_FLAGS,
+    wave_format_ex,
+};

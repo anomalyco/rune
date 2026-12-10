@@ -4,21 +4,30 @@ use super::*;
 
 /// Updates pending frame pacing flags before dispatching a `WakeEvent`.
 ///
-/// `DisplayTick` draws the timer's own frame, `FrameSlot` signals swap-chain readiness for an
-/// already-scheduled frame, and `Flash` only updates OS user-attention hints without mutating
-/// app state or requesting a redraw.
+/// `DisplayTick` draws the timer's own frame, `FrameSlot` defers its quiet-timer decision until
+/// `Slot::came_back` resolves the wait outcome, and `Flash` only updates OS user-attention hints
+/// without mutating app state or requesting a redraw.
 pub(in crate::window) fn note_wake_pacing(
     event: &WakeEvent,
     timer_frame: &mut crate::window::surface::TimerFrame,
     loop_frame: &mut crate::window::surface::LoopFrame,
 ) {
-    if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::Flash(_, _)) {
+    if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_, _) | WakeEvent::Flash(_, _)) {
         timer_frame.no_longer_quiet();
     }
     // App wakes decide after draining/polling whether they changed anything.
-    if !matches!(event, WakeEvent::App(_) | WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_) | WakeEvent::Flash(_, _)) {
+    if !matches!(event, WakeEvent::App(_) | WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_, _) | WakeEvent::Flash(_, _)) {
         loop_frame.touched();
     }
+}
+
+/// Marks a validated macOS `FrameSlot` retry non-quiet before redraw while keeping `LoopFrame`
+/// untouched. Stale macOS `FrameSlot` wakes return before touching pacing flags.
+#[cfg(any(target_os = "macos", test))]
+pub(in crate::window) fn note_validated_macos_slot_wake(
+    timer_frame: &mut crate::window::surface::TimerFrame,
+) {
+    timer_frame.no_longer_quiet();
 }
 
 impl Host {
@@ -62,6 +71,31 @@ impl Host {
                 },
                 crate::window::host::gpu_loss::LatchedWakeAction::Drop => {}
             }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let WakeEvent::FrameSlot(_, ticket) = event {
+            // An off-thread Metal completion wake fired once a contended in-flight frame retired
+            // its drawable. Validate the monotonic ticket BEFORE touching `timer_frame` or
+            // `loop_frame` so stale wakes are pure no-ops.
+            let Some(retry) = self.win.as_mut().and_then(|w| w.native.slot_wake.take_wake(ticket)) else {
+                return;
+            };
+            if self.life.finished() || event_loop.exiting() || !self.life.uncovered() {
+                return;
+            }
+            if let Some(w) = self.win.as_mut() {
+                note_validated_macos_slot_wake(&mut w.timer_frame);
+                if !w.paced() && w.backoff.deadline().is_some() {
+                    w.backoff_step(crate::window::surface::BackoffEvent::Lapsed);
+                }
+                w.native.slot_wake.stage_active_retry(retry);
+            }
+            self.redraw();
+            if let Some(w) = self.win.as_mut() {
+                w.native.slot_wake.clear_active_retry();
+            }
+            self.shell(event_loop);
             return;
         }
         if let Some(w) = &mut self.win {
@@ -148,14 +182,18 @@ impl Host {
             }
             WakeEvent::A11y(_) => self.a11y_receive(event_loop),
             #[cfg(target_os = "windows")]
-            WakeEvent::FrameSlot(_) => {
+            WakeEvent::FrameSlot(_, _) => {
                 // The frame that waited for room in the swap chain draws when signalled, or
                 // re-checks swap-chain and GPU liveness after a timeout (keeping backpressure
                 // while still full). When a wait times out while user input is still queued (such
                 // as Escape closing a modal menu behind a slow WARP or saturated-GPU frame), drain
                 // the input with a zero-draw step so app state, focus, and UI Automation update in
                 // this turn without queueing extra GPU frames.
-                let Some(outcome) = self.win.as_mut().map(|w| w.native.slot.came_back()) else {
+                let Some(outcome) = self.win.as_mut().map(|w| {
+                    let outcome = w.native.slot.came_back();
+                    outcome.apply_quiet_timer(&mut w.timer_frame);
+                    outcome
+                }) else {
                     return;
                 };
                 if outcome.should_drain_input() && self.run_immediate_dispatch(event_loop) {
@@ -171,7 +209,7 @@ impl Host {
                 }
             }
             #[cfg(not(target_os = "windows"))]
-            WakeEvent::FrameSlot(_) => {}
+            WakeEvent::FrameSlot(_, _) => {}
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             WakeEvent::GpuReady(_) => {
                 self.gpu_ready();
@@ -191,7 +229,9 @@ impl Host {
             WakeEvent::MaterialPolicyChanged => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
-            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::QuitCleanup | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) | WakeEvent::ClipboardChange | WakeEvent::InspectSocket => {}
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            WakeEvent::InspectSocket => {}
+            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::QuitCleanup | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) | WakeEvent::ClipboardChange => {}
         }
     }
 

@@ -477,7 +477,11 @@ impl DotCycleLayers {
             unsafe {
                 let host = new_layer(scale)?;
                 let bounds: CGRect = msg_send![&*root, bounds];
-                let _: () = msg_send![&*host, setGeometryFlipped: Bool::YES];
+                // `CALayer.geometryFlipped` flips relative to its superlayer: `WinitView.layer`
+                // already has `contentsAreFlipped == YES`, so only flip `host` when `root` is
+                // unflipped (`contentsAreFlipped == NO`) to keep `host.contentsAreFlipped == YES`.
+                let root_flipped: Bool = msg_send![&*root, contentsAreFlipped];
+                let _: () = msg_send![&*host, setGeometryFlipped: Bool::new(!root_flipped.as_bool())];
                 let _: () = msg_send![&*host, setMasksToBounds: Bool::NO];
                 let _: () = msg_send![&*host, setFrame: bounds];
                 let _: () = msg_send![&*host, setZPosition: HOST_Z_POSITION];
@@ -488,8 +492,19 @@ impl DotCycleLayers {
             }
         }
         let host = self.host_layer.clone()?;
-        // SAFETY: main thread; keep host bounds, scale, and zPosition synchronized with `root`.
+        // SAFETY: main thread; keep host orientation, attachment, bounds, scale, and zPosition
+        // synchronized with `root`.
         unsafe {
+            let root_flipped: Bool = msg_send![&*root, contentsAreFlipped];
+            let want_flipped = !root_flipped.as_bool();
+            let cur_flipped: Bool = msg_send![&*host, isGeometryFlipped];
+            if cur_flipped.as_bool() != want_flipped {
+                let _: () = msg_send![&*host, setGeometryFlipped: Bool::new(want_flipped)];
+            }
+            let host_super: *mut AnyObject = msg_send![&*host, superlayer];
+            if host_super.cast_const() != Retained::as_ptr(&root) {
+                let _: () = msg_send![&*root, addSublayer: &*host];
+            }
             let bounds: CGRect = msg_send![&*root, bounds];
             let frame: CGRect = msg_send![&*host, frame];
             if !cg_rect_eq(frame, bounds) {

@@ -71,7 +71,6 @@ fn no_keymap_preserves_existing_on_key_and_avoids_tx_cold_allocation() {
             el().key("box")
                 .size(100.0, 40.0)
                 .focusable(true)
-                .autofocus()
                 .on_key(|s: &mut S, ev, tx| {
                     s.cold_was_none = tx.cold().is_none();
                     s.keys.push(format!("{:?}", ev.key));
@@ -81,6 +80,7 @@ fn no_keymap_preserves_existing_on_key_and_avoids_tx_cold_allocation() {
     }
     let mut rt = Runtime::new(S::default(), view, (200.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
+    click(&mut rt, "box");
     assert!(rt.keymap().is_none());
     assert!(rt.pending_key_sequence().is_none());
     assert_eq!(rt.wake_deadline(), None);
@@ -181,7 +181,6 @@ fn pending_chord_timeout_replays_when_scope_unchanged_and_virtual_clock_advances
                 el().key("leaf")
                     .size(100.0, 40.0)
                     .focusable(true)
-                    .autofocus()
                     .on_key(|s: &mut S, ev, _| {
                         s.raw_keys.push(ev.key.clone());
                         true
@@ -194,6 +193,7 @@ fn pending_chord_timeout_replays_when_scope_unchanged_and_virtual_clock_advances
         .chord_timeout(Duration::from_millis(600));
     let mut rt = Runtime::new(S::default(), view, (200.0, 100.0), Env::new(true, 1.0)).with_keymap(km);
     rt.frame(0.0);
+    click(&mut rt, "leaf");
 
     rt.key(ctrl('k'));
     rt.frame(0.0);
@@ -304,7 +304,6 @@ fn unmatched_second_key_replays_prefix_and_routes_second_key_fresh() {
         el().key("ed")
             .size(100.0, 40.0)
             .focusable(true)
-            .autofocus()
             .key_context("Editor")
             .on_action_id("save", |s: &mut S, _| {
                 s.log.push("action:save".into());
@@ -325,6 +324,7 @@ fn unmatched_second_key_replays_prefix_and_routes_second_key_fresh() {
         .bind_when("ctrl+f", "Editor", "find");
     let mut rt = Runtime::new(S::default(), view, (200.0, 100.0), Env::new(true, 1.0)).with_keymap(km);
     rt.frame(0.0);
+    click(&mut rt, "ed");
 
     // Unmatched plain key: replays ctrl+k (skipping keymap) then delivers 'x' to on_key.
     rt.key(ctrl('k'));
@@ -561,7 +561,6 @@ fn context_shadowing_action_bubbling_disabled_nodes_and_erased_handlers() {
                         el().key("leaf")
                             .size(100.0, 40.0)
                             .focusable(true)
-                            .autofocus()
                             .disabled(s.child_disabled)
                             .on_action_id("cmd.run", |s: &mut S, _| {
                                 s.log.push("leaf");
@@ -584,6 +583,7 @@ fn context_shadowing_action_bubbling_disabled_nodes_and_erased_handlers() {
     let mut rt = Runtime::new(S { child_consumes: true, ..Default::default() }, view, (300.0, 200.0), Env::new(true, 1.0))
         .with_keymap(km);
     rt.frame(0.0);
+    click(&mut rt, "leaf");
 
     let ctx = rt.active_key_context();
     assert!(ctx.has_tag("Workspace"));
@@ -663,7 +663,8 @@ fn tracked_cx_invalidation_rebuilds_only_views_that_query_keymap_state() {
         .platform(KeyPlatform::Windows)
         .bind_action_when::<SaveDoc>("ctrl+k ctrl+s", "Editor");
 
-    // Case 1: View queries NOTHING -> focus moves and pending chords do NOT rebuild view!
+    // Case 1: View queries NOTHING -> focus move commits once (no extra keymap rebuild) and
+    // pending chords / chord cancels do NOT rebuild the view.
     let builds = Rc::new(Cell::new(0));
     let mut rt = Runtime::new(
         S {
@@ -683,13 +684,14 @@ fn tracked_cx_invalidation_rebuilds_only_views_that_query_keymap_state() {
     let after_mount = builds.get();
 
     click(&mut rt, "editor");
-    assert_eq!(builds.get(), after_mount, "unsubscribed view must not rebuild on focus move");
+    assert_eq!(builds.get(), after_mount + 1, "focus move commits once without extra keymap invalidation");
+    let after_focus = builds.get();
     rt.key(ctrl('k'));
     rt.frame(0.0);
-    assert_eq!(builds.get(), after_mount, "unsubscribed view must not rebuild on pending chord");
+    assert_eq!(builds.get(), after_focus, "unsubscribed view must not rebuild on pending chord");
     rt.key(esc());
     rt.frame(0.0);
-    assert_eq!(builds.get(), after_mount, "unsubscribed view must not rebuild on chord cancel");
+    assert_eq!(builds.get(), after_focus, "unsubscribed view must not rebuild on chord cancel");
 
     // Case 2: View queries action availability & pending sequence -> rebuilds automatically!
     let builds2 = Rc::new(Cell::new(0));
@@ -911,7 +913,6 @@ fn priority_override_and_explicit_unbind_in_runtime_dispatch() {
                 el().key("ed")
                     .size(100.0, 40.0)
                     .focusable(true)
-                    .autofocus()
                     .key_context("Editor")
                     .on_key(|s: &mut S, ev, _| {
                         s.raw.push(ev.key.clone());
@@ -927,6 +928,7 @@ fn priority_override_and_explicit_unbind_in_runtime_dispatch() {
         .with_binding(KeyBinding::unbind(KeySequence::new("ctrl+u")).priority(10));
     let mut rt = Runtime::new(S::default(), view, (200.0, 100.0), Env::new(true, 1.0)).with_keymap(km);
     rt.frame(0.0);
+    click(&mut rt, "ed");
 
     // Deeper Editor context beats Workspace even though Workspace was added later.
     rt.key(ctrl('s'));

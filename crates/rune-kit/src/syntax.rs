@@ -210,6 +210,29 @@ fn builtin_streaming_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
     }
 }
 
+fn builtin_streaming_certified_spans(
+    lang: Option<&str>,
+    code: &str,
+    theme: &SyntaxTheme,
+    offset: usize,
+) -> rune::text::CertifiedSpans {
+    #[cfg(feature = "syntax")]
+    {
+        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else {
+            return rune::text::CertifiedSpans::new();
+        };
+        if code.is_empty() {
+            return rune::text::CertifiedSpans::new();
+        }
+        LEXERS.with_borrow_mut(|l| l.certified_spans_streaming(lang, code, theme, offset))
+    }
+    #[cfg(not(feature = "syntax"))]
+    {
+        let _ = (lang, code, theme, offset);
+        rune::text::CertifiedSpans::new()
+    }
+}
+
 /// The kind Desktop's highlight theme (`highlight-theme.tsx`) colours a lexer token as: its
 /// capture name's, or failing that its nearest parent's (`keyword.control` is `keyword`).
 /// `None` for text drawn in the code's own colour (embedded code, emphasis, JSX text).
@@ -369,6 +392,40 @@ impl Highlighter {
         builtin_streaming_rc(lang, code)
     }
 
+    /// Themed [`CertifiedSpans`](rune::text::CertifiedSpans) for `code`'s first 128 KiB (cut at a
+    /// line end), shifted by `offset` bytes and carrying a [`SpanProof`](rune::text::SpanProof)
+    /// proven over every emitted span.
+    pub fn certified_spans(
+        &self,
+        lang: Option<&str>,
+        code: &str,
+        theme: &SyntaxTheme,
+        offset: usize,
+    ) -> rune::text::CertifiedSpans {
+        let highlights = self.highlight(lang, code);
+        theme.certified_spans(&highlights, offset)
+    }
+
+    /// Themed [`CertifiedSpans`](rune::text::CertifiedSpans) for a still-growing streaming code
+    /// prefix, reusing [`Highlighter::builtin`]'s incremental settled-line frontier when unchanged
+    /// without inserting superseded prefixes into the settled highlight cache.
+    pub fn certified_spans_streaming(
+        &self,
+        lang: Option<&str>,
+        code: &str,
+        theme: &SyntaxTheme,
+        offset: usize,
+    ) -> rune::text::CertifiedSpans {
+        if self.f.is_some() {
+            return self.certified_spans(lang, code, theme, offset);
+        }
+        let code = &code[..coloured_len(code)];
+        if code.is_empty() {
+            return rune::text::CertifiedSpans::new();
+        }
+        builtin_streaming_certified_spans(lang, code, theme, offset)
+    }
+
     /// Whether this is [`Highlighter::builtin`], which leaves languages [`known`] doesn't list plain.
     pub fn is_builtin(&self) -> bool {
         self.f.is_none()
@@ -459,5 +516,7 @@ pub(crate) fn cache_contains(lang: Option<&str>, code: &str) -> bool {
     })
 }
 
+#[cfg(test)]
+mod certified_tests;
 #[cfg(test)]
 mod tests;

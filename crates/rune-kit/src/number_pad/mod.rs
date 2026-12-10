@@ -36,31 +36,28 @@ use std::rc::Rc;
 
 use rune::{El, Haptic, HapticOutcome, Icon, ImpactStrength, StateAccess, Tx, TxHandler};
 use rune_headless::{
-    DateFieldState, DateTimeFieldState, DateTimeValue, DateValue, HourCycle, TimeFieldState,
-    TimeValue,
+    DateFieldState, DateTimeFieldState, DateTimeValue, DateValue, HourCycle, TimeFieldState, TimeValue,
 };
 
 use crate::{ButtonVariant, ControlSize, Kit, State, nonblank};
 
 pub use date::DatePadBuffer;
 pub use entry::{
-    NumericEntryConfig, PadEntryOutcome, PadKey, StringEditOutcome, apply_pad_key_to_string,
-    key_event_to_pad_key, pad_key_to_key_event,
+    NumericEntryConfig, PadEntryOutcome, PadKey, StringEditOutcome, apply_pad_key_to_string, key_event_to_pad_key,
+    pad_key_to_key_event,
 };
 pub use segments::{date_disabled_digits, date_time_disabled_digits, time_disabled_digits};
 pub use state::{
-    BackspaceHold, DEFAULT_CLEAR_DELAY, DEFAULT_REPEAT_DELAY, DEFAULT_REPEAT_INTERVAL,
-    NumberPadEffect, NumberPadEvent, NumberPadHoldConfig, NumberPadPhase, NumberPadState,
+    BackspaceHold, DEFAULT_CLEAR_DELAY, DEFAULT_REPEAT_DELAY, DEFAULT_REPEAT_INTERVAL, NumberPadEffect, NumberPadEvent,
+    NumberPadHoldConfig, NumberPadPhase, NumberPadState,
 };
 pub use time::{DateTimePadBuffer, TimePadBuffer};
 
 use dispatch::{
-    Binding, DateLens, DateTimeLens, DispatchConfig, KeyCallback, StringCallback, StringLens,
-    TimeLens, TypedChangeCallback, TypedCompleteCallback, make_dispatcher,
+    Binding, DateLens, DateTimeLens, DispatchConfig, KeyCallback, StringCallback, StringLens, TimeLens,
+    TypedChangeCallback, TypedCompleteCallback, make_dispatcher,
 };
-use render::{
-    ActionSpec, DEFAULT_GAP, DEFAULT_PRESS_SCALE, HoldLens, KeyLabels, RenderSpec, build_pad,
-};
+use render::{ActionSpec, DEFAULT_GAP, DEFAULT_PRESS_SCALE, HoldLens, KeyLabels, RenderSpec, build_pad};
 
 /// Visual surface style for [`NumberPad`] keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -117,6 +114,69 @@ impl NumberPadHaptics {
     pub const fn none() -> Self {
         Self { key: None, clear: None, complete: None }
     }
+}
+
+macro_rules! pad_setters {
+    ($( $(#[$doc:meta])* $name:ident($arg:ident: $ty:ty) => $($field:ident).+; )*) => {
+        $(
+            $(#[$doc])*
+            pub fn $name(mut self, $arg: $ty) -> Self {
+                self.$($field).+ = $arg;
+                self
+            }
+        )*
+    };
+    (@nonblank_opt $( $(#[$doc:meta])* $name:ident => $($field:ident).+; )*) => {
+        $(
+            $(#[$doc])*
+            pub fn $name(mut self, label: impl Into<String>) -> Self {
+                self.$($field).+ = nonblank(label);
+                self
+            }
+        )*
+    };
+    (@nonblank $( $(#[$doc:meta])* $name:ident($arg:ident) => $field:ident; )*) => {
+        $(
+            $(#[$doc])*
+            pub fn $name(mut self, $arg: impl Into<String>) -> Self {
+                if let Some(v) = nonblank($arg) {
+                    self.$field = v;
+                }
+                self
+            }
+        )*
+    };
+    (@callbacks $( $(#[$doc:meta])* $name:ident($arg:ty); )*) => {
+        $(
+            $(#[$doc])*
+            pub fn $name<S: 'static>(
+                mut self,
+                f: impl Fn(&mut S, $arg, &mut Tx) + 'static,
+            ) -> Self {
+                self.$name = Some(Rc::new(move |state: StateAccess<'_>, val, tx| {
+                    if let Some(s) = state.cast::<S>() {
+                        f(s, val, tx);
+                    }
+                }));
+                self
+            }
+        )*
+    };
+    (@bind_buffers $( $(#[$doc:meta])* $name:ident($buf_ty:ty, $lens_ty:ty, $variant:ident); )*) => {
+        $(
+            $(#[$doc])*
+            pub fn $name<S: 'static>(
+                buf: &$buf_ty,
+                access: impl for<'a> Fn(&'a mut S) -> &'a mut $buf_ty + 'static,
+            ) -> Self {
+                let lens: $lens_ty =
+                    Rc::new(move |s: StateAccess<'_>| s.cast::<S>().map(&access));
+                let mut pad = Self::new().disabled_digits(buf.disabled_digits());
+                pad.binding = Some(Binding::$variant(lens));
+                pad
+            }
+        )*
+    };
 }
 
 /// In-app themed numeric keypad widget (`3×4` digit grid with optional utility and action keys).
@@ -229,59 +289,28 @@ impl NumberPad {
     }
 
     /// Creates a keypad bound directly to a `String` draft (PIN, code, or decimal amount).
-    pub fn bind<S: 'static>(
-        _value: &str,
-        access: impl for<'a> Fn(&'a mut S) -> &'a mut String + 'static,
-    ) -> Self {
+    pub fn bind<S: 'static>(_value: &str, access: impl for<'a> Fn(&'a mut S) -> &'a mut String + 'static) -> Self {
         let lens: StringLens = Rc::new(move |s: StateAccess<'_>| s.cast::<S>().map(&access));
         let mut pad = Self::new();
         pad.binding = Some(Binding::String(lens));
         pad
     }
 
-    /// Creates a keypad bound directly to a [`DatePadBuffer`], automatically disabling impossible
-    /// next digits for the current slot, leap years, and configured bounds.
-    pub fn bind_date<S: 'static>(
-        buf: &DatePadBuffer,
-        access: impl for<'a> Fn(&'a mut S) -> &'a mut DatePadBuffer + 'static,
-    ) -> Self {
-        let lens: DateLens = Rc::new(move |s: StateAccess<'_>| s.cast::<S>().map(&access));
-        let mut pad = Self::new().disabled_digits(buf.disabled_digits());
-        pad.binding = Some(Binding::Date(lens));
-        pad
-    }
-
-    /// Creates a keypad bound directly to a [`TimePadBuffer`], automatically disabling impossible
-    /// next digits for the configured [`HourCycle`] and bounds.
-    pub fn bind_time<S: 'static>(
-        buf: &TimePadBuffer,
-        access: impl for<'a> Fn(&'a mut S) -> &'a mut TimePadBuffer + 'static,
-    ) -> Self {
-        let lens: TimeLens = Rc::new(move |s: StateAccess<'_>| s.cast::<S>().map(&access));
-        let mut pad = Self::new().disabled_digits(buf.disabled_digits());
-        pad.binding = Some(Binding::Time(lens));
-        pad
-    }
-
-    /// Creates a keypad bound directly to a [`DateTimePadBuffer`], flowing digits from date into
-    /// time and stepping Backspace backwards across segments automatically.
-    pub fn bind_date_time<S: 'static>(
-        buf: &DateTimePadBuffer,
-        access: impl for<'a> Fn(&'a mut S) -> &'a mut DateTimePadBuffer + 'static,
-    ) -> Self {
-        let lens: DateTimeLens = Rc::new(move |s: StateAccess<'_>| s.cast::<S>().map(&access));
-        let mut pad = Self::new().disabled_digits(buf.disabled_digits());
-        pad.binding = Some(Binding::DateTime(lens));
-        pad
-    }
+    pad_setters!(@bind_buffers
+        /// Creates a keypad bound directly to a [`DatePadBuffer`], automatically disabling
+        /// impossible next digits for the current slot, leap years, and configured bounds.
+        bind_date(DatePadBuffer, DateLens, Date);
+        /// Creates a keypad bound directly to a [`TimePadBuffer`], automatically disabling
+        /// impossible next digits for the configured [`HourCycle`] and bounds.
+        bind_time(TimePadBuffer, TimeLens, Time);
+        /// Creates a keypad bound directly to a [`DateTimePadBuffer`], flowing digits from date
+        /// into time and stepping Backspace backwards across segments automatically.
+        bind_date_time(DateTimePadBuffer, DateTimeLens, DateTime);
+    );
 
     /// Creates a focus-routed keypad whose disabled digits follow `state`'s active date segment
     /// and optional inclusive `min`/`max` bounds.
-    pub fn for_date_field(
-        state: &DateFieldState,
-        min: Option<DateValue>,
-        max: Option<DateValue>,
-    ) -> Self {
+    pub fn for_date_field(state: &DateFieldState, min: Option<DateValue>, max: Option<DateValue>) -> Self {
         Self::focus_routed().disabled_digits(date_disabled_digits(state, min, max))
     }
 
@@ -307,31 +336,61 @@ impl NumberPad {
         Self::focus_routed().disabled_digits(date_time_disabled_digits(state, cycle, min, max))
     }
 
-    /// Sets the element key prefix (default `"number-pad"`).
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        if let Some(k) = nonblank(key) {
-            self.key = k;
-        }
-        self
-    }
+    pad_setters!(@nonblank
+        /// Sets the element key prefix (default `"number-pad"`).
+        key(key) => key;
+        /// Sets the locale decimal separator string (`"."` by default; blank values are ignored).
+        decimal_separator(sep) => decimal_separator;
+    );
 
-    /// Sets the accessible group label (default `"Number pad"`).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = nonblank(label);
-        self
-    }
+    pad_setters!(@nonblank_opt
+        /// Sets the accessible group label (default `"Number pad"`).
+        label => label;
+        /// Overrides the AccessKit label for the Backspace key (default `"Delete"`).
+        backspace_label => labels.backspace;
+        /// Overrides the AccessKit label for the Clear key (default `"Clear"`).
+        clear_label => labels.clear;
+        /// Overrides the AccessKit label for the Decimal key.
+        decimal_label => labels.decimal;
+        /// Overrides the AccessKit label for the negative sign key (default `"Negative sign"`).
+        sign_label => labels.sign;
+    );
 
-    /// Sets the visual surface style ([`PadAppearance::Plain`] by default).
-    pub fn appearance(mut self, appearance: PadAppearance) -> Self {
-        self.appearance = appearance;
-        self
-    }
-
-    /// Sets the key height and typography preset ([`ControlSize::Large`] by default).
-    pub fn size(mut self, size: ControlSize) -> Self {
-        self.size = size;
-        self
-    }
+    pad_setters!(
+        /// Sets the visual surface style ([`PadAppearance::Plain`] by default).
+        appearance(appearance: PadAppearance) => appearance;
+        /// Sets the key height and typography preset ([`ControlSize::Large`] by default).
+        size(size: ControlSize) => size;
+        /// Shows or hides telephone letter subtitles (`"ABC"`..`"WXYZ"`) under `2..=9`.
+        letters(show: bool) => show_letters;
+        /// Shows or hides the decimal separator key (`false` by default).
+        decimal(show: bool) => show_decimal;
+        /// In string-bound mode, prepends `"0"` when [`PadKey::Decimal`] is pressed on `""` or
+        /// `"-"`.
+        leading_zero_on_decimal(on: bool) => leading_zero_on_decimal;
+        /// Shows or hides the leading negative sign toggle key (`false` by default).
+        negative(show: bool) => show_negative;
+        /// Shows or hides a dedicated Clear (`"C"`) key (`false` by default).
+        clear_key(show: bool) => show_clear;
+        /// Shows or hides the Backspace (`⌫`) key (`true` by default).
+        backspace(show: bool) => show_backspace;
+        /// Forwards key presses to the currently focused control via [`Tx::send_key`].
+        route_to_focus(on: bool) => route_to_focus;
+        /// Controls whether individual keys enter the keyboard Tab focus order (`false` by
+        /// default).
+        focusable_keys(on: bool) => focusable_keys;
+        /// Sets the tactile scale-down factor while a key is pressed (default `0.97`; `1.0`
+        /// disables).
+        press_scale(scale: f32) => press_scale;
+        /// Sets custom haptic tokens for taps, clear, and completion.
+        haptics_config(haptics: NumberPadHaptics) => haptics;
+        /// Selects the Backspace hold mode ([`BackspaceHold::Clear`] by default).
+        backspace_hold(mode: BackspaceHold) => hold_config.mode;
+        /// Sets full Backspace hold timing configuration.
+        hold_config(config: NumberPadHoldConfig) => hold_config;
+        /// Forces a visual [`State`] across the keypad (for galleries and headless snapshots).
+        state(state: State) => state;
+    );
 
     /// Overrides the key height in logical points (ignores non-finite or non-positive values).
     pub fn key_height(mut self, height: f32) -> Self {
@@ -353,56 +412,11 @@ impl NumberPad {
         self
     }
 
-    /// Shows or hides telephone letter subtitles (`"ABC"`..`"WXYZ"`) under `2..=9`.
-    pub fn letters(mut self, show: bool) -> Self {
-        self.show_letters = show;
-        self
-    }
-
-    /// Shows or hides the decimal separator key (`false` by default).
-    pub fn decimal(mut self, show: bool) -> Self {
-        self.show_decimal = show;
-        self
-    }
-
-    /// Sets the locale decimal separator string (`"."` by default; blank values are ignored).
-    pub fn decimal_separator(mut self, sep: impl Into<String>) -> Self {
-        if let Some(s) = nonblank(sep) {
-            self.decimal_separator = s;
-        }
-        self
-    }
-
-    /// In string-bound mode, prepends `"0"` when [`PadKey::Decimal`] is pressed on `""` or `"-"`.
-    pub fn leading_zero_on_decimal(mut self, on: bool) -> Self {
-        self.leading_zero_on_decimal = on;
-        self
-    }
-
-    /// Shows or hides the leading negative sign toggle key (`false` by default).
-    pub fn negative(mut self, show: bool) -> Self {
-        self.show_negative = show;
-        self
-    }
-
-    /// Shows or hides a dedicated Clear (`"C"`) key (`false` by default).
-    pub fn clear_key(mut self, show: bool) -> Self {
-        self.show_clear = show;
-        self
-    }
-
-    /// Shows or hides the Backspace (`⌫`) key (`true` by default).
-    pub fn backspace(mut self, show: bool) -> Self {
-        self.show_backspace = show;
-        self
-    }
-
     /// Adds an optional confirm / submit action key with an optional icon and label.
     pub fn action(mut self, icon: Option<&'static Icon>, label: impl Into<String>) -> Self {
         let label = label.into();
         let prev_variant = self.action.as_ref().and_then(|a| a.variant);
-        let prev_placement =
-            self.action.as_ref().map_or(PadActionPlacement::Auto, |a| a.placement);
+        let prev_placement = self.action.as_ref().map_or(PadActionPlacement::Auto, |a| a.placement);
         self.action = Some(ActionSpec {
             icon,
             label: if label.trim().is_empty() { "Done".to_owned() } else { label },
@@ -434,45 +448,9 @@ impl NumberPad {
         self
     }
 
-    /// Forwards key presses to the currently focused control via [`Tx::send_key`].
-    pub fn route_to_focus(mut self, on: bool) -> Self {
-        self.route_to_focus = on;
-        self
-    }
-
-    /// Controls whether individual keys enter the keyboard Tab focus order (`false` by default).
-    pub fn focusable_keys(mut self, on: bool) -> Self {
-        self.focusable_keys = on;
-        self
-    }
-
-    /// Sets the tactile scale-down factor while a key is pressed (default `0.97`; `1.0` disables).
-    pub fn press_scale(mut self, scale: f32) -> Self {
-        self.press_scale = scale;
-        self
-    }
-
     /// Enables or disables default haptic feedback on key presses (`true` by default).
     pub fn haptics(mut self, enabled: bool) -> Self {
         self.haptics = if enabled { NumberPadHaptics::default() } else { NumberPadHaptics::none() };
-        self
-    }
-
-    /// Sets custom haptic tokens for taps, clear, and completion.
-    pub fn haptics_config(mut self, haptics: NumberPadHaptics) -> Self {
-        self.haptics = haptics;
-        self
-    }
-
-    /// Selects the Backspace hold mode ([`BackspaceHold::Clear`] by default).
-    pub fn backspace_hold(mut self, mode: BackspaceHold) -> Self {
-        self.hold_config.mode = mode;
-        self
-    }
-
-    /// Sets full Backspace hold timing configuration.
-    pub fn hold_config(mut self, config: NumberPadHoldConfig) -> Self {
-        self.hold_config = config;
         self
     }
 
@@ -496,12 +474,6 @@ impl NumberPad {
         self
     }
 
-    /// Forces a visual [`State`] across the keypad (for galleries and headless snapshots).
-    pub fn state(mut self, state: State) -> Self {
-        self.state = state;
-        self
-    }
-
     /// Forces a visual [`State`] on one specific [`PadKey`] (for headless snapshots).
     pub fn key_state(mut self, key: PadKey, state: State) -> Self {
         self.key_states.push((key, state));
@@ -522,40 +494,6 @@ impl NumberPad {
         self
     }
 
-    /// Overrides the AccessKit label for the Backspace key (default `"Delete"`).
-    pub fn backspace_label(mut self, label: impl Into<String>) -> Self {
-        self.labels.backspace = nonblank(label);
-        self
-    }
-
-    /// Overrides the AccessKit label for the Clear key (default `"Clear"`).
-    pub fn clear_label(mut self, label: impl Into<String>) -> Self {
-        self.labels.clear = nonblank(label);
-        self
-    }
-
-    /// Overrides the AccessKit label for the Decimal key.
-    pub fn decimal_label(mut self, label: impl Into<String>) -> Self {
-        self.labels.decimal = nonblank(label);
-        self
-    }
-
-    /// Overrides the AccessKit label for the negative sign key (default `"Negative sign"`).
-    pub fn sign_label(mut self, label: impl Into<String>) -> Self {
-        self.labels.sign = nonblank(label);
-        self
-    }
-
-    /// Registers a callback invoked whenever an enabled key is activated.
-    pub fn on_key<S: 'static>(mut self, f: impl Fn(&mut S, PadKey, &mut Tx) + 'static) -> Self {
-        self.on_key = Some(Rc::new(move |state: StateAccess<'_>, key, tx| {
-            if let Some(s) = state.cast::<S>() {
-                f(s, key, tx);
-            }
-        }));
-        self
-    }
-
     /// State-independent variant of [`Self::on_key`].
     pub fn on_key_any(mut self, f: impl Fn(PadKey, &mut Tx) + 'static) -> Self {
         self.on_key = Some(Rc::new(move |_, key, tx| f(key, tx)));
@@ -568,112 +506,32 @@ impl NumberPad {
         self
     }
 
-    /// Registers a callback invoked when a [`Self::bind`] string draft changes or clears.
-    pub fn on_change<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        self.on_change = Some(Rc::new(move |state: StateAccess<'_>, val, tx| {
-            if let Some(s) = state.cast::<S>() {
-                f(s, val, tx);
-            }
-        }));
-        self
-    }
-
-    /// Registers a callback invoked when a [`Self::bind`] string draft reaches [`Self::max_len`].
-    pub fn on_complete<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        self.on_complete = Some(Rc::new(move |state: StateAccess<'_>, val, tx| {
-            if let Some(s) = state.cast::<S>() {
-                f(s, val, tx);
-            }
-        }));
-        self
-    }
-
-    /// Registers a callback invoked when a [`Self::bind_date`] buffer changes or clears.
-    pub fn on_date_change<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, Option<DateValue>, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_date_change = Some(Rc::new(move |state: StateAccess<'_>, val, tx| {
-            if let Some(s) = state.cast::<S>() {
-                f(s, val, tx);
-            }
-        }));
-        self
-    }
-
-    /// Registers a callback invoked when a [`Self::bind_date`] buffer completes a valid date.
-    pub fn on_date_complete<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, DateValue, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_date_complete = Some(Rc::new(move |state: StateAccess<'_>, val, tx| {
-            if let Some(s) = state.cast::<S>() {
-                f(s, val, tx);
-            }
-        }));
-        self
-    }
-
-    /// Registers a callback invoked when a [`Self::bind_time`] buffer changes or clears.
-    pub fn on_time_change<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, Option<TimeValue>, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_time_change = Some(Rc::new(move |state: StateAccess<'_>, val, tx| {
-            if let Some(s) = state.cast::<S>() {
-                f(s, val, tx);
-            }
-        }));
-        self
-    }
-
-    /// Registers a callback invoked when a [`Self::bind_time`] buffer completes a valid time.
-    pub fn on_time_complete<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, TimeValue, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_time_complete = Some(Rc::new(move |state: StateAccess<'_>, val, tx| {
-            if let Some(s) = state.cast::<S>() {
-                f(s, val, tx);
-            }
-        }));
-        self
-    }
-
-    /// Registers a callback invoked when a [`Self::bind_date_time`] buffer changes or clears.
-    pub fn on_date_time_change<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, Option<DateTimeValue>, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_date_time_change = Some(Rc::new(move |state: StateAccess<'_>, val, tx| {
-            if let Some(s) = state.cast::<S>() {
-                f(s, val, tx);
-            }
-        }));
-        self
-    }
-
-    /// Registers a callback invoked when a [`Self::bind_date_time`] buffer completes a valid
-    /// date-time.
-    pub fn on_date_time_complete<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, DateTimeValue, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_date_time_complete = Some(Rc::new(move |state: StateAccess<'_>, val, tx| {
-            if let Some(s) = state.cast::<S>() {
-                f(s, val, tx);
-            }
-        }));
-        self
-    }
+    pad_setters!(@callbacks
+        /// Registers a callback invoked whenever an enabled key is activated.
+        on_key(PadKey);
+        /// Registers a callback invoked when a [`Self::bind`] string draft changes or clears.
+        on_change(&str);
+        /// Registers a callback invoked when a [`Self::bind`] string draft reaches
+        /// [`Self::max_len`].
+        on_complete(&str);
+        /// Registers a callback invoked when a [`Self::bind_date`] buffer changes or clears.
+        on_date_change(Option<DateValue>);
+        /// Registers a callback invoked when a [`Self::bind_date`] buffer completes a valid date.
+        on_date_complete(DateValue);
+        /// Registers a callback invoked when a [`Self::bind_time`] buffer changes or clears.
+        on_time_change(Option<TimeValue>);
+        /// Registers a callback invoked when a [`Self::bind_time`] buffer completes a valid time.
+        on_time_complete(TimeValue);
+        /// Registers a callback invoked when a [`Self::bind_date_time`] buffer changes or clears.
+        on_date_time_change(Option<DateTimeValue>);
+        /// Registers a callback invoked when a [`Self::bind_date_time`] buffer completes a valid
+        /// date-time.
+        on_date_time_complete(DateTimeValue);
+    );
 
     /// Builds the keypad [`El`] using `k`'s semantic tokens and text scale.
     pub fn build(self, k: &Kit) -> El {
-        let sep = if self.decimal_separator.is_empty() {
-            ".".to_owned()
-        } else {
-            self.decimal_separator
-        };
+        let sep = if self.decimal_separator.is_empty() { ".".to_owned() } else { self.decimal_separator };
         let entry_cfg = NumericEntryConfig {
             max_len: self.max_len,
             allow_decimal: self.show_decimal,

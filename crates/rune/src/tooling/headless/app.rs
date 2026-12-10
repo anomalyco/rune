@@ -162,7 +162,7 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
         if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
     }
     fn run_clipboard_change(&mut self) {
-        if let Some(f) = self.on_clipboard_change { self.rt.update(|s, tx| f(s, tx)); }
+        if let Some(f) = self.on_clipboard_change { self.rt.update(f); }
     }
     fn run_close_request(&mut self) -> crate::CloseResponse {
         let decision = match self.on_close_request {

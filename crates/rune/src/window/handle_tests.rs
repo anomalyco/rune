@@ -852,19 +852,68 @@ fn flash_wake_preserves_timer_quiet_and_loop_frame_untouched() {
     assert!(timer.take_quiet(), "WakeEvent::Flash must preserve QuietLatched timer status");
     assert!(loops.only_loops(), "WakeEvent::Flash must leave LoopFrame untouched after drawn()");
 
-    // Contrast: DisplayTick preserves both; FrameSlot clears quiet only; Focus clears both.
+    // Contrast: DisplayTick preserves both; FrameSlot defers quiet clearing until Slot::came_back
+    // resolves the wait outcome (never promoting Owed/Idle); Focus and Live clear both.
     timer.asked_quiet(now);
     note_wake_pacing(&WakeEvent::DisplayTick(0), &mut timer, &mut loops);
     assert!(timer.take_quiet());
     assert!(loops.only_loops());
 
     timer.asked_quiet(now);
-    note_wake_pacing(&WakeEvent::FrameSlot(0), &mut timer, &mut loops);
-    assert!(!timer.take_quiet());
+    note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
+    assert!(timer.take_quiet(), "FrameSlot defers quiet clearing to Slot::came_back");
     assert!(loops.only_loops());
 
     timer.asked_quiet(now);
+    timer.drawn();
+    note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
+    assert!(timer.take_quiet(), "FrameSlot preserves QuietLatched until outcome resolves");
+    assert!(loops.only_loops());
+
+    timer.asked_quiet(now);
+    timer.no_longer_quiet();
+    note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
+    assert!(!timer.take_quiet(), "FrameSlot must never promote Owed to quiet");
+    assert!(loops.only_loops());
+
+    #[cfg(target_os = "windows")]
+    {
+        use crate::window::slot::CameBack;
+
+        for outcome in [CameBack::Ready, CameBack::Stale] {
+            timer.asked_quiet(now);
+            outcome.apply_quiet_timer(&mut timer);
+            assert!(timer.take_quiet(), "{outcome:?} must preserve QuietPending");
+            timer.asked_quiet(now);
+            timer.drawn();
+            outcome.apply_quiet_timer(&mut timer);
+            assert!(timer.take_quiet(), "{outcome:?} must preserve QuietLatched");
+            timer.asked_quiet(now);
+            timer.no_longer_quiet();
+            outcome.apply_quiet_timer(&mut timer);
+            assert!(!timer.take_quiet(), "{outcome:?} must never promote Owed");
+            timer.drawn();
+            outcome.apply_quiet_timer(&mut timer);
+            assert!(!timer.take_quiet(), "{outcome:?} must never promote Idle");
+        }
+        for outcome in [CameBack::TimedOut, CameBack::Probe, CameBack::Failed] {
+            timer.asked_quiet(now);
+            outcome.apply_quiet_timer(&mut timer);
+            assert!(!timer.take_quiet(), "{outcome:?} must clear QuietPending");
+            timer.asked_quiet(now);
+            timer.drawn();
+            outcome.apply_quiet_timer(&mut timer);
+            assert!(!timer.take_quiet(), "{outcome:?} must clear QuietLatched");
+        }
+    }
+
+    timer.asked_quiet(now);
     note_wake_pacing(&WakeEvent::Focus(0), &mut timer, &mut loops);
+    assert!(!timer.take_quiet());
+    assert!(!loops.only_loops());
+
+    timer.asked_quiet(now);
+    note_wake_pacing(&WakeEvent::Live(0), &mut timer, &mut loops);
     assert!(!timer.take_quiet());
     assert!(!loops.only_loops());
 }

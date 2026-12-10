@@ -12,11 +12,11 @@ static TEST_SQUARE_ICON: Icon = Icon::svg(
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" fill="currentColor"/></svg>"#,
 );
 
-fn font_px(size: f32) -> TextStyle {
+pub(super) fn font_px(size: f32) -> TextStyle {
     TextStyle::new(size, 400.0)
 }
 
-fn instance_bytes(list: &[Instance]) -> Vec<u8> {
+pub(super) fn instance_bytes(list: &[Instance]) -> Vec<u8> {
     bytemuck::cast_slice::<Instance, u8>(list).to_vec()
 }
 
@@ -25,7 +25,7 @@ fn instance_bytes(list: &[Instance]) -> Vec<u8> {
 /// In Rune's glyph encoding (`blend::glyph`), 1:1 rasterized atlas glyphs encode
 /// `uv = [atlas_x, atlas_y, 0.0, 0.0]` (`span == 0` = direct unscaled texel load matching
 /// `rect[2] x rect[3]`), while stretched/zoomed glyphs carry a non-zero `uv[2..4]`.
-fn glyphs_of(list: &[Instance]) -> Vec<&Instance> {
+pub(super) fn glyphs_of(list: &[Instance]) -> Vec<&Instance> {
     list.iter()
         .filter(|i| i.kind() == Some(Kind::Glyph) && i.rect[2] > 0.0 && i.rect[3] > 0.0)
         .collect()
@@ -33,7 +33,7 @@ fn glyphs_of(list: &[Instance]) -> Vec<&Instance> {
 
 /// Asserts that `g` is a grayscale, 1:1 rasterized glyph (not LCD subpixel and not magnified from
 /// a smaller atlas mask).
-fn assert_crisp_grayscale_glyph(g: &Instance, ctx: &str) {
+pub(super) fn assert_crisp_grayscale_glyph(g: &Instance, ctx: &str) {
     let is_outline = g.radii[3] > 0.0;
     if !is_outline {
         assert_eq!(g.radii[0], 0.0, "{ctx}: glyph must use grayscale mask (radii={:?})", g.radii);

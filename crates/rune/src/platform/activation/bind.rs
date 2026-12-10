@@ -185,7 +185,7 @@ pub(super) enum BindPoll {
 
 /// In-flight non-blocking `wl_display.get_registry` + `wl_display.sync` discovery for a window's
 /// first bounded `flash(true)` request.
-pub(super) struct PendingBind {
+pub(crate) struct PendingBind {
     inner: Option<PendingBindInner>,
 }
 

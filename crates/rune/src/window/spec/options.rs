@@ -1,6 +1,7 @@
 //! Portable and platform-specific window creation options.
 
 use super::Display;
+use super::shared::spec_setters;
 
 /// A window's minimum content size when neither `WindowOptions` nor `AppSpec` sets one.
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,6 +13,7 @@ pub(crate) struct WindowOptionsExtra {
     pub(crate) windows: Option<WindowsWindowOptions>,
     pub(crate) resize_edges: Option<super::ResizeEdges>,
     pub(crate) transient: super::TransientSpec,
+    pub(crate) inspect_deny_input: bool,
 }
 
 #[non_exhaustive]
@@ -77,16 +79,24 @@ impl Default for WindowOptions {
 }
 
 impl WindowOptions {
-    pub fn transparent(mut self, enabled: bool) -> Self { self.transparent = enabled; self }
-    pub fn borderless(mut self, enabled: bool) -> Self { self.borderless = enabled; self }
-    pub fn click_through(mut self, enabled: bool) -> Self { self.click_through = enabled; self }
-    pub fn always_on_top(mut self, enabled: bool) -> Self { self.always_on_top = enabled; self }
-    pub fn visible(mut self, visible: bool) -> Self { self.visible = visible; self }
-    pub fn position(mut self, position: (i32, i32)) -> Self { self.position = Some(position); self }
-    pub fn physical_size(mut self, size: (u32, u32)) -> Self { self.physical_size = Some(size); self }
-    pub fn min_size(mut self, size: (f32, f32)) -> Self { self.min_size = Some(size); self }
-    pub fn max_size(mut self, size: (f32, f32)) -> Self { self.max_size = Some(size); self }
-    pub fn resizable(mut self, enabled: bool) -> Self { self.resizable = enabled; self }
+    spec_setters! { @bool transparent, borderless, click_through, always_on_top, visible, resizable }
+    spec_setters! { @opt_plain position: (i32, i32), physical_size: (u32, u32), min_size: (f32, f32), max_size: (f32, f32) }
+    spec_setters! { @amend
+        /// Amends AppKit settings in place, preserving preset or prior `.macos(...)` calls. Ignored elsewhere.
+        macos(MacWindowOptions) => native;
+        /// Amends Win32 settings in place, preserving preset or prior `.windows(...)` calls. Ignored elsewhere.
+        ///
+        /// ```no_run
+        /// use rune::WindowOptions;
+        ///
+        /// let opts = WindowOptions::default()
+        ///     .borderless(true)
+        ///     .macos(|m| m.shadow(true))
+        ///     .windows(|w| w.undecorated_shadow(true).tool_window(true));
+        /// let _ = opts;
+        /// ```
+        windows(WindowsWindowOptions) => windows;
+    }
 
     /// A hidden, retained launcher. On macOS, prepares its first frame at alpha zero;
     /// show/open takes keys without activating the app and moves the panel onto the active
@@ -98,30 +108,6 @@ impl WindowOptions {
             .visible(false).borderless(true).transparent(true).resizable(false).min_size((0.0, 0.0))
             .macos(|native| { let mut n = native.nonactivating_panel(true); n.launcher = true; n })
     }
-    /// Amends AppKit settings in place, preserving preset or prior `.macos(...)` calls. Ignored elsewhere.
-    pub fn macos(mut self, amend: impl FnOnce(MacWindowOptions) -> MacWindowOptions) -> Self {
-        let extra = self.extra_mut();
-        let native = extra.native.take().unwrap_or_default();
-        extra.native = Some(amend(native));
-        self
-    }
-    /// Amends Win32 settings in place, preserving preset or prior `.windows(...)` calls. Ignored elsewhere.
-    ///
-    /// ```no_run
-    /// use rune::WindowOptions;
-    ///
-    /// let opts = WindowOptions::default()
-    ///     .borderless(true)
-    ///     .macos(|m| m.shadow(true))
-    ///     .windows(|w| w.undecorated_shadow(true).tool_window(true));
-    /// let _ = opts;
-    /// ```
-    pub fn windows(mut self, amend: impl FnOnce(WindowsWindowOptions) -> WindowsWindowOptions) -> Self {
-        let extra = self.extra_mut();
-        let windows = extra.windows.take().unwrap_or_default();
-        extra.windows = Some(amend(windows));
-        self
-    }
     /// One transparent, borderless, topmost, click-through overlay covering this display.
     pub fn overlay(display: &Display) -> Self {
         Self {
@@ -130,6 +116,11 @@ impl WindowOptions {
             min_size: Some((0.0, 0.0)), max_size: None, resizable: true, extra: None,
         }
     }
+    /// Refuses synthetic `--inspect-socket` `input` and `action` calls for this window while
+    /// keeping read-only inspection (`tree`, `tree.diff`, `find`, `snap`) available.
+    pub fn inspect_deny_input(mut self, deny: bool) -> Self { self.extra_mut().inspect_deny_input = deny; self }
+    /// Whether `--inspect-socket` synthetic input and semantic actions are refused for this window.
+    pub fn is_inspect_input_denied(&self) -> bool { self.extra.as_ref().is_some_and(|e| e.inspect_deny_input) }
     pub(crate) fn extra_mut(&mut self) -> &mut WindowOptionsExtra { self.extra.get_or_insert_with(Default::default) }
     pub(crate) fn apply_to(
         mut self, target: &mut WindowOptions, mac: &mut MacWindowOptions,
@@ -144,11 +135,12 @@ impl WindowOptions {
         &mut self, mac: &mut MacWindowOptions, win: &mut WindowsWindowOptions,
         edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
     ) {
-        let Some(extra) = self.extra.take() else { return };
-        if let Some(n) = extra.native { *mac = n; }
-        if let Some(w) = extra.windows { *win = w; }
-        if let Some(e) = extra.resize_edges { *edges = e; }
-        tr.merge_from(extra.transient);
+        let Some(extra) = self.extra.as_mut() else { return };
+        if let Some(n) = extra.native.take() { *mac = n; }
+        if let Some(w) = extra.windows.take() { *win = w; }
+        if let Some(e) = extra.resize_edges.take() { *edges = e; }
+        tr.merge_from(std::mem::take(&mut extra.transient));
+        if !extra.inspect_deny_input { self.extra = None; }
     }
 
     /// The window's minimum and maximum content sizes, with `AppSpec::min_size` as the
@@ -169,12 +161,8 @@ impl WindowOptions {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn attributes_with_theme(
-        &self,
-        title: &str,
-        size: (f32, f32),
-        app_min: Option<(f32, f32)>,
-        visible: bool,
-        theme: Option<winit::window::Theme>,
+        &self, title: &str, size: (f32, f32), app_min: Option<(f32, f32)>,
+        visible: bool, theme: Option<winit::window::Theme>,
     ) -> winit::window::WindowAttributes {
         self.attributes(title, size, app_min, visible).with_theme(theme)
     }
@@ -213,10 +201,7 @@ impl WindowOptions {
 /// Whether a Windows window should set `WS_EX_NOREDIRECTIONBITMAP`: only when the window is
 /// transparent and DirectComposition (`DxgiFromVisual`) is active.
 #[cfg(any(target_os = "windows", test))]
-pub(crate) const fn needs_no_redirection_bitmap(
-    transparent: bool,
-    swapchain: wgpu::Dx12SwapchainKind,
-) -> bool {
+pub(crate) const fn needs_no_redirection_bitmap(transparent: bool, swapchain: wgpu::Dx12SwapchainKind) -> bool {
     transparent && matches!(swapchain, wgpu::Dx12SwapchainKind::DxgiFromVisual)
 }
 
@@ -280,22 +265,12 @@ impl MacTabbingMode {
     /// Raw `NSWindowTabbingMode` (`NSInteger`) representation verified at compile time on macOS.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) const fn to_raw(self) -> isize {
-        match self {
-            Self::Automatic => 0,
-            Self::Preferred => 1,
-            Self::Disallowed => 2,
-        }
+        match self { Self::Automatic => 0, Self::Preferred => 1, Self::Disallowed => 2 }
     }
-
     /// Converts a raw `NSWindowTabbingMode` (`NSInteger`) value back to [`MacTabbingMode`].
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) const fn from_raw(raw: isize) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Automatic),
-            1 => Some(Self::Preferred),
-            2 => Some(Self::Disallowed),
-            _ => None,
-        }
+        match raw { 0 => Some(Self::Automatic), 1 => Some(Self::Preferred), 2 => Some(Self::Disallowed), _ => None }
     }
 }
 
@@ -320,19 +295,13 @@ impl TabbingEligibility {
 
 /// Whether `other` may be added as a native macOS tab next to `host`.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub(crate) const fn can_add_tabbed_window(
-    same_window: bool,
-    host: TabbingEligibility,
-    other: TabbingEligibility,
-) -> bool {
+pub(crate) const fn can_add_tabbed_window(same_window: bool, host: TabbingEligibility, other: TabbingEligibility) -> bool {
     !same_window && host.allows_action() && other.allows_action()
 }
 
 /// Normalizes a macOS window `tabbingIdentifier`: trims surrounding whitespace and turns blank
 /// strings into `None` so AppKit retains its default identifier.
-pub(crate) fn normalize_tabbing_identifier(id: Option<&str>) -> Option<String> {
-    id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
-}
+pub(crate) fn normalize_tabbing_identifier(id: Option<&str>) -> Option<String> { normalize_app_id(id) }
 
 /// AppKit properties for an ordinary window, reapplied on native recreation.
 /// Omitted properties keep winit's defaults.
@@ -364,192 +333,170 @@ impl MacWindowOptions {
         if !enabled { self.launcher = false; }
         self
     }
-    pub fn shadow(mut self, enabled: bool) -> Self { self.shadow = Some(enabled); self }
-    /// AppKit NSWindow.Level value (normal 0, floating 3, status 25).
-    pub fn level(mut self, level: isize) -> Self { self.level = Some(level); self }
-    /// AppKit NSWindow.CollectionBehavior bit mask. Replaces the existing mask.
-    ///
-    /// AppKit raises an `NSInvalidArgumentException` when the mutually exclusive
-    /// `CanJoinAllSpaces` (`1 << 0`) and `MoveToActiveSpace` (`1 << 1`) bits are both set;
-    /// if both are present, Rune clears `CanJoinAllSpaces` so `MoveToActiveSpace` wins.
-    pub fn collection_behavior(mut self, bits: usize) -> Self { self.collection_behavior = Some(bits); self }
-    /// Requests NSWindowSharingNone; capture clients should also filter window_number().
-    /// false restores NSWindowSharingReadOnly. This is not a capture guarantee. A nonactivating
-    /// panel applies it only while shown (see `OverlayOptions::exclude_from_capture`).
-    pub fn exclude_from_capture(mut self, exclude: bool) -> Self { self.exclude_from_capture = Some(exclude); self }
-    /// Rounds a transparent, borderless window or panel to `radius` points with a continuous
-    /// (squircle) curve. The window's root layer clips everything it shows, Rune's drawing and
-    /// native material views alike, so the root view needn't clip itself to the radius. A
-    /// border drawn inside the edge is still the app's. The system shadow, when on, follows
-    /// the rounded shape. Ignored for opaque or bordered windows, where AppKit owns the frame,
-    /// and on other platforms.
-    pub fn corner_radius(mut self, radius: f32) -> Self { self.corner_radius = Some(radius.max(0.0)); self }
-    /// Use a circular corner arc instead of the continuous curve for `corner_radius`.
-    pub fn corner_curve_circular(mut self) -> Self { self.corner_curve_circular = true; self }
-    /// Sets `NSView.acceptsFirstMouse(for:)` through winit's `with_accepts_first_mouse` for all
-    /// macOS windows (bordered, full-size-content, borderless, and non-activating panels).
-    /// Pass `false` so clicking an inactive window activates it without delivering that click to
-    /// the view. Omitted keeps winit's default (`true`). Retained across native recreation and
-    /// ignored on other platforms.
-    ///
-    /// ```no_run
-    /// use rune::{App, AppSpec, MacWindowOptions, el};
-    ///
-    /// App::new(AppSpec::new("Review", (640.0, 420.0), || (), |_, _| el()))
-    ///     .macos_window(MacWindowOptions::default().accepts_first_mouse(false))
-    ///     .run();
-    /// ```
-    pub fn accepts_first_mouse(mut self, enabled: bool) -> Self {
-        self.accepts_first_mouse = Some(enabled);
-        self
+
+    spec_setters! { @opt
+        shadow(enabled: bool) => shadow;
+        /// AppKit NSWindow.Level value (normal 0, floating 3, status 25).
+        level(level: isize) => level;
+        /// AppKit NSWindow.CollectionBehavior bit mask. Replaces the existing mask.
+        ///
+        /// AppKit raises an `NSInvalidArgumentException` when the mutually exclusive
+        /// `CanJoinAllSpaces` (`1 << 0`) and `MoveToActiveSpace` (`1 << 1`) bits are both set;
+        /// if both are present, Rune clears `CanJoinAllSpaces` so `MoveToActiveSpace` wins.
+        collection_behavior(bits: usize) => collection_behavior;
+        /// Requests NSWindowSharingNone; capture clients should also filter window_number().
+        /// false restores NSWindowSharingReadOnly. This is not a capture guarantee. A nonactivating
+        /// panel applies it only while shown (see `OverlayOptions::exclude_from_capture`).
+        exclude_from_capture(exclude: bool) => exclude_from_capture;
+        /// Sets `NSView.acceptsFirstMouse(for:)` through winit's `with_accepts_first_mouse` for all
+        /// macOS windows (bordered, full-size-content, borderless, and non-activating panels).
+        /// Pass `false` so clicking an inactive window activates it without delivering that click to
+        /// the view. Omitted keeps winit's default (`true`). Retained across native recreation and
+        /// ignored on other platforms.
+        ///
+        /// ```no_run
+        /// use rune::{App, AppSpec, MacWindowOptions, el};
+        ///
+        /// App::new(AppSpec::new("Review", (640.0, 420.0), || (), |_, _| el()))
+        ///     .macos_window(MacWindowOptions::default().accepts_first_mouse(false))
+        ///     .run();
+        /// ```
+        accepts_first_mouse(enabled: bool) => accepts_first_mouse;
+        /// Sets AppKit's native window tabbing policy (`NSWindow.tabbingMode`).
+        ///
+        /// Omitted leaves AppKit's default (`NSWindowTabbingModeAutomatic`). Applied before first
+        /// order-in and reapplied on native recreation; ignored for non-activating panels and on other
+        /// platforms.
+        tabbing_mode(mode: MacTabbingMode) => tabbing_mode;
     }
-    /// Sets the document path associated with this window (`NSWindow.representedURL`), showing
-    /// AppKit's titlebar proxy icon and path menu when the native title is visible. Constructed
-    /// from the path string with no filesystem `stat`. An empty path clears it. Update at
-    /// runtime with [`Tx::set_represented_file`](crate::Tx::set_represented_file). Retained across
-    /// native recreation and ignored on other platforms.
-    ///
-    /// ```no_run
-    /// use rune::{App, AppSpec, MacWindowOptions, el};
-    ///
-    /// App::new(AppSpec::new("Notes", (640.0, 420.0), || (), |_, _| el()))
-    ///     .macos_window(
-    ///         MacWindowOptions::default()
-    ///             .represented_file("/tmp/notes.md")
-    ///             .show_title(true),
-    ///     )
-    ///     .run();
-    /// ```
-    pub fn represented_file(mut self, path: impl Into<std::path::PathBuf>) -> Self {
-        self.represented_file = normalize_represented_file(Some(path.into()));
-        self
+
+    spec_setters! { @set
+        /// When `true`, derives the macOS window title from the represented file's final path
+        /// component on creation and on each [`Tx::set_represented_file`](crate::Tx::set_represented_file)
+        /// update (restoring the window's configured title when cleared). Default `false` leaves the
+        /// window title untouched. Ignored on other platforms.
+        ///
+        /// ```no_run
+        /// use rune::MacWindowOptions;
+        ///
+        /// let opts = MacWindowOptions::default()
+        ///     .represented_file("/tmp/notes.md")
+        ///     .title_from_file(true);
+        /// let _ = opts;
+        /// ```
+        title_from_file(enabled: bool) => title_from_file;
+        /// Sets the window's initial unsaved-changes state (`NSWindow.documentEdited`), showing the
+        /// dot inside the macOS close button. Default `false`. Update at runtime with
+        /// [`Tx::set_document_edited`](crate::Tx::set_document_edited). Retained across native
+        /// recreation and ignored on other platforms.
+        ///
+        /// Following AppKit's default, marking a document as edited disables dragging its proxy icon
+        /// until `document_edited` is cleared.
+        ///
+        /// ```no_run
+        /// use rune::MacWindowOptions;
+        ///
+        /// let opts = MacWindowOptions::default()
+        ///     .represented_file("/tmp/notes.md")
+        ///     .document_edited(true);
+        /// let _ = opts;
+        /// ```
+        document_edited(edited: bool) => document_edited;
+        /// Keeps the native macOS window title (and therefore AppKit's document proxy icon) visible
+        /// when `Chrome::full_size_content` is enabled. Default `false` hides the title under a
+        /// transparent full-size-content titlebar, preserving existing behavior. Ignored for
+        /// borderless windows and on other platforms.
+        ///
+        /// ```no_run
+        /// use rune::MacWindowOptions;
+        ///
+        /// let opts = MacWindowOptions::default()
+        ///     .represented_file("/tmp/notes.md")
+        ///     .show_title(true);
+        /// let _ = opts;
+        /// ```
+        show_title(show: bool) => show_title;
+        /// Sets how macOS colour-manages this window (`NSWindow.colorSpace` and its
+        /// `CAMetalLayer.colorspace`).
+        ///
+        /// Defaults to [`MacColorSpace::Srgb`], matching AppKit windows, browsers, and Rune's
+        /// native Metal backend on wide-gamut displays across both the Metal and wgpu backends.
+        /// Pass [`MacColorSpace::Unmanaged`] to leave `NSWindow.colorSpace` unset (`nil`) and
+        /// clear `CAMetalLayer.colorspace` so framebuffer values reach the display unmodified.
+        /// Retained across native recreation and GPU surface reattach; ignored on other platforms.
+        ///
+        /// ```no_run
+        /// use rune::{MacColorSpace, MacWindowOptions};
+        ///
+        /// let opts = MacWindowOptions::default().color_space(MacColorSpace::Unmanaged);
+        /// let _ = opts;
+        /// ```
+        color_space(color_space: MacColorSpace) => color_space;
     }
-    /// When `true`, derives the macOS window title from the represented file's final path
-    /// component on creation and on each [`Tx::set_represented_file`](crate::Tx::set_represented_file)
-    /// update (restoring the window's configured title when cleared). Default `false` leaves the
-    /// window title untouched. Ignored on other platforms.
-    ///
-    /// ```no_run
-    /// use rune::MacWindowOptions;
-    ///
-    /// let opts = MacWindowOptions::default()
-    ///     .represented_file("/tmp/notes.md")
-    ///     .title_from_file(true);
-    /// let _ = opts;
-    /// ```
-    pub fn title_from_file(mut self, enabled: bool) -> Self {
-        self.title_from_file = enabled;
-        self
+
+    spec_setters! { @flag
+        /// Use a circular corner arc instead of the continuous curve for `corner_radius`.
+        corner_curve_circular => corner_curve_circular;
     }
-    /// Sets the window's initial unsaved-changes state (`NSWindow.documentEdited`), showing the
-    /// dot inside the macOS close button. Default `false`. Update at runtime with
-    /// [`Tx::set_document_edited`](crate::Tx::set_document_edited). Retained across native
-    /// recreation and ignored on other platforms.
-    ///
-    /// Following AppKit's default, marking a document as edited disables dragging its proxy icon
-    /// until `document_edited` is cleared.
-    ///
-    /// ```no_run
-    /// use rune::MacWindowOptions;
-    ///
-    /// let opts = MacWindowOptions::default()
-    ///     .represented_file("/tmp/notes.md")
-    ///     .document_edited(true);
-    /// let _ = opts;
-    /// ```
-    pub fn document_edited(mut self, edited: bool) -> Self {
-        self.document_edited = edited;
-        self
+
+    spec_setters! { @map
+        /// Rounds a transparent, borderless window or panel to `radius` points with a continuous
+        /// (squircle) curve. The window's root layer clips everything it shows, Rune's drawing and
+        /// native material views alike, so the root view needn't clip itself to the radius. A
+        /// border drawn inside the edge is still the app's. The system shadow, when on, follows
+        /// the rounded shape. Ignored for opaque or bordered windows, where AppKit owns the frame,
+        /// and on other platforms.
+        corner_radius(radius: f32) => corner_radius = Some(radius.max(0.0));
+        /// Sets the document path associated with this window (`NSWindow.representedURL`), showing
+        /// AppKit's titlebar proxy icon and path menu when the native title is visible. Constructed
+        /// from the path string with no filesystem `stat`. An empty path clears it. Update at
+        /// runtime with [`Tx::set_represented_file`](crate::Tx::set_represented_file). Retained across
+        /// native recreation and ignored on other platforms.
+        ///
+        /// ```no_run
+        /// use rune::{App, AppSpec, MacWindowOptions, el};
+        ///
+        /// App::new(AppSpec::new("Notes", (640.0, 420.0), || (), |_, _| el()))
+        ///     .macos_window(
+        ///         MacWindowOptions::default()
+        ///             .represented_file("/tmp/notes.md")
+        ///             .show_title(true),
+        ///     )
+        ///     .run();
+        /// ```
+        represented_file(path: impl Into<std::path::PathBuf>) => represented_file = normalize_represented_file(Some(path.into()));
+        /// Restores opaque AppKit state captured by
+        /// [`WindowHandle::restorable_state`](crate::WindowHandle::restorable_state) before first
+        /// order-in so the window reopens on its saved macOS Space when it still exists. Explicit
+        /// bounds (`WindowOptions`, `App::logical_position`, `App::window_placement`, and
+        /// `on_window` adjustments) are re-applied afterward and win over archived geometry. Applied
+        /// once on initial creation; empty or invalid bytes and other platforms ignore it.
+        restorable_state(bytes: Vec<u8>) => restorable_state = (!bytes.is_empty()).then_some(bytes);
+        /// Sets AppKit's native window tabbing group identifier (`NSWindow.tabbingIdentifier`).
+        ///
+        /// Windows sharing the same non-blank identifier can merge into one native `NSWindowTabGroup`
+        /// automatically on open (per [`Self::tabbing_mode`] and System Settings) or via
+        /// `Window -> Merge All Windows` / [`WindowHandle::merge_all_windows`](crate::WindowHandle::merge_all_windows).
+        /// Unlike winit's `with_tabbing_identifier`, setting an identifier alone does **not** force
+        /// [`MacTabbingMode::Preferred`]; pair with [`Self::tabbing_mode`] to choose the mode.
+        /// Surrounding whitespace is trimmed, and an empty/blank string clears the override back to
+        /// AppKit's default. Applied before first order-in and reapplied on native recreation; ignored
+        /// for non-activating panels and on other platforms.
+        tabbing_identifier(identifier: impl Into<String>) => tabbing_identifier = normalize_tabbing_identifier(Some(Into::<String>::into(identifier).as_str()));
     }
-    /// Keeps the native macOS window title (and therefore AppKit's document proxy icon) visible
-    /// when `Chrome::full_size_content` is enabled. Default `false` hides the title under a
-    /// transparent full-size-content titlebar, preserving existing behavior. Ignored for
-    /// borderless windows and on other platforms.
-    ///
-    /// ```no_run
-    /// use rune::MacWindowOptions;
-    ///
-    /// let opts = MacWindowOptions::default()
-    ///     .represented_file("/tmp/notes.md")
-    ///     .show_title(true);
-    /// let _ = opts;
-    /// ```
-    pub fn show_title(mut self, show: bool) -> Self {
-        self.show_title = show;
-        self
-    }
-    /// Sets how macOS colour-manages this window (`NSWindow.colorSpace` and its
-    /// `CAMetalLayer.colorspace`).
-    ///
-    /// Defaults to [`MacColorSpace::Srgb`], matching AppKit windows, browsers, and Rune's
-    /// native Metal backend on wide-gamut displays across both the Metal and wgpu backends.
-    /// Pass [`MacColorSpace::Unmanaged`] to leave `NSWindow.colorSpace` unset (`nil`) and
-    /// clear `CAMetalLayer.colorspace` so framebuffer values reach the display unmodified.
-    /// Retained across native recreation and GPU surface reattach; ignored on other platforms.
-    ///
-    /// ```no_run
-    /// use rune::{MacColorSpace, MacWindowOptions};
-    ///
-    /// let opts = MacWindowOptions::default().color_space(MacColorSpace::Unmanaged);
-    /// let _ = opts;
-    /// ```
-    pub fn color_space(mut self, color_space: MacColorSpace) -> Self {
-        self.color_space = color_space;
-        self
-    }
-    /// Restores opaque AppKit state captured by
-    /// [`WindowHandle::restorable_state`](crate::WindowHandle::restorable_state) before first
-    /// order-in so the window reopens on its saved macOS Space when it still exists. Explicit
-    /// bounds (`WindowOptions`, `App::logical_position`, `App::window_placement`, and
-    /// `on_window` adjustments) are re-applied afterward and win over archived geometry. Applied
-    /// once on initial creation; empty or invalid bytes and other platforms ignore it.
-    pub fn restorable_state(mut self, bytes: Vec<u8>) -> Self {
-        self.restorable_state = (!bytes.is_empty()).then_some(bytes);
-        self
-    }
+
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn has_restorable_state(&self) -> bool { self.restorable_state.as_ref().is_some_and(|b| !b.is_empty()) }
-
-    /// Sets AppKit's native window tabbing group identifier (`NSWindow.tabbingIdentifier`).
-    ///
-    /// Windows sharing the same non-blank identifier can merge into one native `NSWindowTabGroup`
-    /// automatically on open (per [`Self::tabbing_mode`] and System Settings) or via
-    /// `Window -> Merge All Windows` / [`WindowHandle::merge_all_windows`](crate::WindowHandle::merge_all_windows).
-    /// Unlike winit's `with_tabbing_identifier`, setting an identifier alone does **not** force
-    /// [`MacTabbingMode::Preferred`]; pair with [`Self::tabbing_mode`] to choose the mode.
-    /// Surrounding whitespace is trimmed, and an empty/blank string clears the override back to
-    /// AppKit's default. Applied before first order-in and reapplied on native recreation; ignored
-    /// for non-activating panels and on other platforms.
-    pub fn tabbing_identifier(mut self, identifier: impl Into<String>) -> Self {
-        let raw = identifier.into();
-        self.tabbing_identifier = normalize_tabbing_identifier(Some(&raw));
-        self
-    }
-
-    /// Sets AppKit's native window tabbing policy (`NSWindow.tabbingMode`).
-    ///
-    /// Omitted leaves AppKit's default (`NSWindowTabbingModeAutomatic`). Applied before first
-    /// order-in and reapplied on native recreation; ignored for non-activating panels and on other
-    /// platforms.
-    pub fn tabbing_mode(mut self, mode: MacTabbingMode) -> Self {
-        self.tabbing_mode = Some(mode);
-        self
-    }
-
     /// Whether explicit macOS tabbing properties must be applied before first order-in.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    pub(crate) fn has_tabbing_config(&self) -> bool {
-        self.tabbing_identifier.is_some() || self.tabbing_mode.is_some()
-    }
+    pub(crate) fn has_tabbing_config(&self) -> bool { self.tabbing_identifier.is_some() || self.tabbing_mode.is_some() }
 
     /// Returns a copy with portable `exclude_from_capture` taking precedence when set, falling
     /// back to `self.exclude_from_capture` when unset.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn with_portable_exclude(&self, portable: Option<bool>) -> Self {
         let mut next = self.clone();
-        if let Some(exclude) = portable {
-            next.exclude_from_capture = Some(exclude);
-        }
+        if let Some(exclude) = portable { next.exclude_from_capture = Some(exclude); }
         next
     }
 
@@ -563,12 +510,8 @@ impl MacWindowOptions {
         document_edited: Option<&bool>,
     ) -> Self {
         let mut next = self.clone();
-        if let Some(path) = represented_file {
-            next.represented_file = normalize_represented_file(path.clone());
-        }
-        if let Some(&edited) = document_edited {
-            next.document_edited = edited;
-        }
+        if let Some(path) = represented_file { next.represented_file = normalize_represented_file(path.clone()); }
+        if let Some(&edited) = document_edited { next.document_edited = edited; }
         next
     }
 
@@ -601,15 +544,10 @@ impl MacWindowOptions {
     /// full-size-content titlebar visibility) without changing defaults when unset.
     #[cfg(target_os = "macos")]
     pub(crate) fn apply_attributes(
-        &self,
-        mut attrs: winit::window::WindowAttributes,
-        borderless: bool,
-        full_size_content: bool,
+        &self, mut attrs: winit::window::WindowAttributes, borderless: bool, full_size_content: bool,
     ) -> winit::window::WindowAttributes {
         use winit::platform::macos::WindowAttributesExtMacOS;
-        if let Some(accept) = self.accepts_first_mouse {
-            attrs = attrs.with_accepts_first_mouse(accept);
-        }
+        if let Some(accept) = self.accepts_first_mouse { attrs = attrs.with_accepts_first_mouse(accept); }
         if !borderless && full_size_content {
             attrs = attrs
                 .with_titlebar_transparent(true)
@@ -620,44 +558,37 @@ impl MacWindowOptions {
     }
 }
 
-/// AppKit `NSWindowCollectionBehaviorCanJoinAllSpaces` (`1 << 0`).
+/// AppKit `NSWindowCollectionBehavior` flags (`CanJoinAllSpaces`, `MoveToActiveSpace`,
+/// `Stationary`, `IgnoresCycle`, `FullScreenAuxiliary`, `CanJoinAllApplications` macOS 13+).
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const MAC_COLLECTION_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
-/// AppKit `NSWindowCollectionBehaviorMoveToActiveSpace` (`1 << 1`).
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE: usize = 1 << 1;
-/// AppKit `NSWindowCollectionBehaviorStationary` (`1 << 4`).
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const MAC_COLLECTION_STATIONARY: usize = 1 << 4;
-/// AppKit `NSWindowCollectionBehaviorIgnoresCycle` (`1 << 6`).
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const MAC_COLLECTION_IGNORES_CYCLE: usize = 1 << 6;
-/// AppKit `NSWindowCollectionBehaviorFullScreenAuxiliary` (`1 << 8`).
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const MAC_COLLECTION_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
-/// AppKit `NSWindowCollectionBehaviorCanJoinAllApplications` (`1 << 18`; macOS 13+, ignored earlier).
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS: usize = 1 << 18;
+
+#[cfg(any(target_os = "macos", test))]
+const PANEL_COLLECTION_COMMON: usize = MAC_COLLECTION_STATIONARY
+    | MAC_COLLECTION_IGNORES_CYCLE
+    | MAC_COLLECTION_FULL_SCREEN_AUXILIARY
+    | MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS;
 
 /// Default `NSWindow.CollectionBehavior` for overlays and non-launcher floating panels: stays
 /// visible across every Space, including other apps' full-screen Spaces.
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const OVERLAY_PANEL_COLLECTION_BEHAVIOR: usize = MAC_COLLECTION_CAN_JOIN_ALL_SPACES
-    | MAC_COLLECTION_STATIONARY
-    | MAC_COLLECTION_IGNORES_CYCLE
-    | MAC_COLLECTION_FULL_SCREEN_AUXILIARY
-    | MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS;
+pub(crate) const OVERLAY_PANEL_COLLECTION_BEHAVIOR: usize = MAC_COLLECTION_CAN_JOIN_ALL_SPACES | PANEL_COLLECTION_COMMON;
 
 /// Default `NSWindow.CollectionBehavior` for launcher panels (`WindowOptions::launcher_panel()`):
 /// moves onto whichever Space is active (including other apps' full-screen Spaces) when summoned,
-/// strictly excluding `CanJoinAllSpaces` (which is mutually exclusive with `MoveToActiveSpace` and
-/// can lose pre-existing Space memberships in WindowServer after exiting a full-screen Space).
+/// strictly excluding `CanJoinAllSpaces`.
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const LAUNCHER_PANEL_COLLECTION_BEHAVIOR: usize = MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE
-    | MAC_COLLECTION_STATIONARY
-    | MAC_COLLECTION_IGNORES_CYCLE
-    | MAC_COLLECTION_FULL_SCREEN_AUXILIARY
-    | MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS;
+pub(crate) const LAUNCHER_PANEL_COLLECTION_BEHAVIOR: usize = MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE | PANEL_COLLECTION_COMMON;
 
 #[cfg(any(target_os = "macos", test))]
 const _: () = {
@@ -668,14 +599,10 @@ const _: () = {
 };
 
 /// Clears mutually exclusive AppKit `NSWindow.CollectionBehavior` space flags before passing a
-/// mask to `setCollectionBehavior:`. Combining `CanJoinAllSpaces` and `MoveToActiveSpace` raises
-/// an Objective-C `NSInvalidArgumentException` (fatal foreign exception in Rust); when both are
-/// set, `MoveToActiveSpace` wins and all other bits pass through unchanged.
+/// mask to `setCollectionBehavior:` so `MoveToActiveSpace` wins over `CanJoinAllSpaces`.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const fn sanitize_collection_behavior(bits: usize) -> usize {
-    if (bits & MAC_COLLECTION_CAN_JOIN_ALL_SPACES != 0)
-        && (bits & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE != 0)
-    {
+    if (bits & MAC_COLLECTION_CAN_JOIN_ALL_SPACES != 0) && (bits & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE != 0) {
         bits & !MAC_COLLECTION_CAN_JOIN_ALL_SPACES
     } else {
         bits
@@ -686,30 +613,17 @@ pub(crate) const fn sanitize_collection_behavior(bits: usize) -> usize {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RejoinAction {
-    /// No preparation needed before `OrderIn`.
     None,
-    /// Order out a `MoveToActiveSpace` panel still shown on another Space so `OrderIn` moves it
-    /// onto the active Space.
     OrderOut,
-    /// Toggle `collectionBehavior` through `Default` so WindowServer reapplies `CanJoinAllSpaces`,
-    /// ordering out first when the panel is currently shown on another Space.
     ResetAllSpaces { order_out: bool },
 }
 
 /// Decides what Space-rejoin work `presentation::rejoin_spaces` should run before `OrderIn`.
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const fn rejoin_spaces_action(
-    behavior: usize,
-    visible: bool,
-    on_active_space: bool,
-) -> RejoinAction {
+pub(crate) const fn rejoin_spaces_action(behavior: usize, visible: bool, on_active_space: bool) -> RejoinAction {
     let behavior = sanitize_collection_behavior(behavior);
     if behavior & MAC_COLLECTION_CAN_JOIN_ALL_SPACES != 0 {
-        if visible && on_active_space {
-            RejoinAction::None
-        } else {
-            RejoinAction::ResetAllSpaces { order_out: visible }
-        }
+        if visible && on_active_space { RejoinAction::None } else { RejoinAction::ResetAllSpaces { order_out: visible } }
     } else if behavior & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE != 0 && visible && !on_active_space {
         RejoinAction::OrderOut
     } else {
@@ -720,16 +634,12 @@ pub(crate) const fn rejoin_spaces_action(
 /// Normalizes a requested window content aspect ratio `(width, height)`, clearing any
 /// constraint whose width or height is non-positive or non-finite.
 pub(crate) fn sanitize_aspect_ratio(ratio: Option<(f32, f32)>) -> Option<(f32, f32)> {
-    ratio.filter(|&(w, h)| {
-        w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && (f64::from(w) / f64::from(h)).is_finite()
-    })
+    ratio.filter(|&(w, h)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && (f64::from(w) / f64::from(h)).is_finite())
 }
 
 /// Normalizes a represented-file path so empty paths clear the represented file, matching AppKit's
 /// `NSWindow.representedFilename = ""` semantics.
-pub(crate) fn normalize_represented_file(
-    path: Option<std::path::PathBuf>,
-) -> Option<std::path::PathBuf> {
+pub(crate) fn normalize_represented_file(path: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
     path.filter(|p| !p.as_os_str().is_empty())
 }
 
@@ -742,23 +652,13 @@ pub(crate) fn normalize_app_id(id: Option<&str>) -> Option<String> {
 /// Resolves the desktop application id for a window: an explicit non-blank per-window override
 /// (`App::app_id` / `WindowSpec::app_id`) takes precedence over the process-wide `rune::set_app_id`.
 #[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
-pub(crate) fn effective_app_id<'a>(
-    window: Option<&'a str>,
-    process: Option<&'a str>,
-) -> Option<&'a str> {
-    window
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .or(process)
+pub(crate) fn effective_app_id<'a>(window: Option<&'a str>, process: Option<&'a str>) -> Option<&'a str> {
+    window.map(str::trim).filter(|id| !id.is_empty()).or(process)
 }
 
 /// Applies the resolved Wayland `app_id` and X11 `WM_CLASS` to winit window creation attributes.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) fn apply_unix_app_id(
-    mut attrs: winit::window::WindowAttributes,
-    window: Option<&str>,
-    process: Option<&str>,
-) -> winit::window::WindowAttributes {
+pub(crate) fn apply_unix_app_id(mut attrs: winit::window::WindowAttributes, window: Option<&str>, process: Option<&str>) -> winit::window::WindowAttributes {
     if let Some(id) = effective_app_id(window, process) {
         attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id);
         #[cfg(x11)]
@@ -772,22 +672,14 @@ pub(crate) fn apply_unix_app_id(
 /// root/dot paths, or `None` when empty.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn represented_file_title(path: &std::path::Path) -> Option<String> {
-    if path.as_os_str().is_empty() {
-        return None;
-    }
-    Some(
-        path.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string_lossy().into_owned()),
-    )
+    if path.as_os_str().is_empty() { return None; }
+    Some(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned()))
 }
 
 /// Whether `path` explicitly indicates a directory via a trailing slash, avoiding filesystem
 /// `stat` calls when constructing `NSURL::fileURLWithPath_isDirectory`.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub(crate) fn represented_path_is_dir(path: &std::path::Path) -> bool {
-    path.to_string_lossy().ends_with('/')
-}
+pub(crate) fn represented_path_is_dir(path: &std::path::Path) -> bool { path.to_string_lossy().ends_with('/') }
 
 mod windows;
 pub use windows::WindowsWindowOptions;

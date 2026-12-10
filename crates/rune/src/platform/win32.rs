@@ -30,6 +30,7 @@ pub(crate) mod layered;
 pub(crate) mod occlusion;
 pub(crate) mod opacity;
 mod placement;
+pub(crate) mod popup;
 pub(crate) mod press_point;
 mod pointer;
 #[cfg(not(feature = "segmenter-dictionaries"))]

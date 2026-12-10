@@ -36,6 +36,8 @@ impl Host {
         let Some(w) = self.win.as_mut() else { return Err(ReattachError::other("there is no window to draw into")) };
         #[cfg(target_os = "windows")]
         w.native.dxgi_present.reset();
+        #[cfg(target_os = "macos")]
+        w.native.slot_wake.detach_surface(w.surface.as_ref());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(wp) = w.native.wayland_present.as_mut() {
             wp.reset();
@@ -163,6 +165,7 @@ impl Host {
         #[cfg(x11)]
         w.clear_pending_surface_resize();
         w.surface_ok = true;
+        w.bump_swap_generation();
         w.alpha = alpha;
         w.damage.reset();
         #[cfg(target_os = "windows")]
@@ -232,6 +235,7 @@ impl Host {
         w.surface = Some(surface);
         w.config = config;
         w.surface_ok = true;
+        w.bump_swap_generation();
         w.presented = None;
         w.damage.reset();
         w.native.slot.reset();
@@ -430,6 +434,9 @@ pub(in crate::window) fn install_gpu(
 ) {
     terminal_loss.attach_gpu(&gpu);
     recover_wake.bind(active, terminal_loss, &gpu);
+    if !gpu.is_lost() {
+        rune_core::diagnostic::reset_code(rune_core::diagnostic::DiagnosticCode::GpuDeviceLost);
+    }
     *slot = Some((gpu, renderer));
 }
 
@@ -511,5 +518,55 @@ mod diagnostic_tests {
         assert_eq!(list[2].code(), crate::DiagnosticCode::GpuSurfaceGiveUp);
         assert_eq!(list[2].window(), Some("main"));
         assert!(list[2].message().contains("giving up"));
+    }
+
+    #[test]
+    fn install_gpu_resets_device_loss_diagnostic_budget_for_repeated_losses() {
+        let Some(gpu) = Gpu::test_headless_or_noop() else {
+            return;
+        };
+        let gpu = Arc::new(gpu);
+        let renderer = Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
+        let shared = Arc::new(crate::app::SharedCore::default());
+        let tl = TerminalLoss::new(crate::GpuLossPolicy::Recover, None);
+        let mut recover_wake = crate::window::host::gpu_loss::RecoverLossWake::new(&shared);
+        let mut slot = None;
+
+        let tid = std::thread::current().id();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let _guard = crate::tap_diagnostics(move |diag| {
+            if std::thread::current().id() == tid {
+                sink.lock().unwrap().push(diag.clone());
+            }
+        });
+
+        for _ in 0..=rune_core::diagnostic::MAX_DISTINCT_PER_CODE {
+            rune_core::diagnostic::emit(
+                crate::DiagnosticSubsystem::Gpu,
+                crate::DiagnosticSeverity::Error,
+                crate::DiagnosticCode::GpuDeviceLost,
+                None,
+                "the GPU device was lost (Unknown): DXGI_ERROR_DEVICE_REMOVED",
+            );
+        }
+        assert_eq!(
+            seen.lock().unwrap().last().expect("mute notice").code(),
+            crate::DiagnosticCode::DiagnosticsMuted,
+        );
+
+        install_gpu(&mut slot, &tl, &mut recover_wake, true, Arc::clone(&gpu), renderer);
+
+        rune_core::diagnostic::emit(
+            crate::DiagnosticSubsystem::Gpu,
+            crate::DiagnosticSeverity::Error,
+            crate::DiagnosticCode::GpuDeviceLost,
+            None,
+            "the GPU device was lost (Unknown): DXGI_ERROR_DEVICE_REMOVED",
+        );
+
+        let list = seen.lock().unwrap();
+        assert_eq!(list.len(), rune_core::diagnostic::MAX_DISTINCT_PER_CODE + 2);
+        assert_eq!(list.last().expect("post-recovery loss").code(), crate::DiagnosticCode::GpuDeviceLost);
     }
 }

@@ -48,6 +48,8 @@ pub(crate) struct State {
     pub(crate) accent: Option<crate::SystemAccent>,
     /// System reduced-transparency preference (`!WindowManager.isCrossWindowBlurEnabled`).
     pub(crate) reduced_transparency: bool,
+    /// System font scale factor from `Configuration.fontScale` (default `1.0`).
+    pub(crate) text_scale: f32,
     /// Currently active `EditorInfo` configuration advertised by `RuneView` (`None` when disabled).
     pub(crate) ime_editor: Option<EditorConfig>,
     pub(crate) destroyed: bool,
@@ -68,6 +70,7 @@ impl Default for State {
             long_press_secs: None,
             accent: None,
             reduced_transparency: false,
+            text_scale: DEFAULT_TEXT_SCALE,
             ime_editor: None,
             destroyed: false,
         }
@@ -133,6 +136,8 @@ pub(crate) enum Event {
     DarkModeChanged(bool),
     AccentChanged(crate::SystemAccent),
     ReducedTransparencyChanged(bool),
+    /// System font scale changed (`Configuration.fontScale`).
+    TextScaleChanged(f32),
     /// System Back button or gesture pressed.
     BackPressed,
     /// Outcome of [`Effect::DispatchBack`]: whether Rune consumed `Key::Escape`.
@@ -175,6 +180,7 @@ pub(crate) enum Effect {
     SetDark(bool),
     SetAccent(crate::SystemAccent),
     SetReducedTransparency(bool),
+    SetTextScale(f32),
     /// Synchronize top-page visibility (`App::on_visibility` and live wake latch).
     SetVisible(bool),
     /// Synchronize top-page window focus (`App::on_focus` and `El::on_window_focus`).
@@ -215,6 +221,17 @@ pub(crate) enum Effect {
     ScheduleWakeAfter(f64),
     DrawFrame,
     Shutdown,
+}
+
+/// Default Android system text-size scale (`Configuration.fontScale == 1.0`).
+pub(crate) const DEFAULT_TEXT_SCALE: f32 = crate::platform::text_scale::DEFAULT;
+
+/// Sanitizes an Android `Configuration.fontScale` factor into Rune's safe finite bounds
+/// (`text_scale::MIN..=text_scale::MAX`, honoring `200%` / `2.0` scaling cleanly), falling back
+/// to `1.0` for non-finite, zero, or negative inputs.
+#[inline]
+pub(crate) fn sanitize_text_scale(scale: f32) -> f32 {
+    crate::platform::text_scale::sanitize(scale).unwrap_or(DEFAULT_TEXT_SCALE)
 }
 
 #[inline]
@@ -373,6 +390,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
             if state.reduced_transparency {
                 effects.push(Effect::SetReducedTransparency(true));
+            }
+            if state.text_scale.to_bits() != DEFAULT_TEXT_SCALE.to_bits() {
+                effects.push(Effect::SetTextScale(state.text_scale));
             }
             request_frame(state, &mut effects);
         }
@@ -568,6 +588,14 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 request_frame(state, &mut effects);
             }
         }
+        Event::TextScaleChanged(raw) => {
+            let scale = sanitize_text_scale(raw);
+            if state.text_scale.to_bits() != scale.to_bits() {
+                state.text_scale = scale;
+                effects.push(Effect::SetTextScale(scale));
+                request_frame(state, &mut effects);
+            }
+        }
         Event::BackPressed => {
             effects.push(Effect::DispatchBack);
         }
@@ -679,3 +707,7 @@ pub(crate) fn dispatch_back_escape<S: 'static>(rt: &mut crate::Runtime<S>) -> bo
     let (core, mut app) = rt.split_mut();
     dispatch_back_escape_core(core, &mut app)
 }
+
+#[cfg(test)]
+#[path = "text_scale_tests.rs"]
+mod text_scale_tests;

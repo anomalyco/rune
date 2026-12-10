@@ -72,10 +72,17 @@ pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPoo
     let Some(cap) = pool.capture else { return Ok(()) };
     let rt = pool.windows[cap].app.rt();
     if let Some(path) = &state.args.snap {
-        let mut encoder = state.gpu.device.create_command_encoder(&Default::default());
-        state.target.copy(&mut encoder);
-        state.gpu.queue.submit([encoder.finish()]);
-        let mut px = crate::tooling::record::decode_readback_to_srgb_rgba8(state.target.read(&state.gpu.device), state.target_format, state.alpha.is_none());
+        let mut px = if state.active_shutter().is_some()
+            && state.shutter_accum.sample_count() > 0
+            && state.shutter_accum.size() == (state.wp, state.hp)
+        {
+            state.shutter_accum.resolve_srgb_rgba8()
+        } else {
+            let mut encoder = state.gpu.device.create_command_encoder(&Default::default());
+            state.target.copy(&mut encoder);
+            state.gpu.queue.submit([encoder.finish()]);
+            crate::tooling::record::decode_readback_to_srgb_rgba8(state.target.read(&state.gpu.device), state.target_format, state.alpha.is_none())
+        };
         if state.args.chrome_overlay
             && let Some(lights) = rt.headless_chrome_current().traffic_light_rects_in(state.size.0, crate::labels::rtl())
         {

@@ -291,7 +291,7 @@ impl Renderer<'_> {
                             }
                         }
                         let abs_i = *base_idx + i;
-                        let (mt, mb) = collapsed(b, &self.s, abs_i, *in_item);
+                        let (mt, mb) = collapsed(b, self.s, abs_i, *in_item);
                         let top = match b {
                             _ if abs_i == 0 => 0.0,
                             Block::Heading(..) | Block::Rule | Block::Image { .. } => mt.max(*prev_mb),
@@ -425,7 +425,7 @@ impl Renderer<'_> {
                 }
                 RenderFrame::List { start, items, pre_items, item_maps, saved_flow, indent, space, open_tail, allow_memo, idx, col: list_col, pending_item, .. } => {
                     let n = items.len();
-                    let real_n = list_real_count(n, *item_maps);
+                    let real_n = list_real_count(n, item_maps);
                     if let Some(item_body) = ret.take() {
                         let (k, gap_mt, task, is_deep_tail) = pending_item.take().unwrap();
                         if is_deep_tail {
@@ -457,7 +457,7 @@ impl Renderer<'_> {
                         let is_deep_tail = matches!(imap, [BlockMap::DeepTail { .. }]);
                         let item_open_tail = *open_tail && k + 1 == n;
                         let am = *allow_memo;
-                        let gap_mt = list_item_gap(&self.s, items_slice, k);
+                        let gap_mt = list_item_gap(self.s, items_slice, k);
                         let task_idx = self.next_task.get();
                         self.next_task.set(task_idx + 1);
                         let sf = *saved_flow;
@@ -623,9 +623,10 @@ impl Renderer<'_> {
             _ => None,
         };
         match b {
-            Block::Para(inl) => self.para(inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, inl_map)),
+            Block::Para(inl) => self.para(InlineBlockKind::Paragraph, inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, inl_map)),
             Block::Heading(l, inl) => self
                 .para(
+                    InlineBlockKind::Heading(*l),
                     inl,
                     inl_map,
                     s.headings[(*l as usize).clamp(1, 4) - 1],

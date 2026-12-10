@@ -31,6 +31,8 @@ impl ApplicationHandler<Wake> for Browser {
         self.document = app.document;
         self.embedded = app.embedded;
         self.transparent = app.transparent;
+        self.click_through_empty = web_math::click_through::resolve_click_through_empty(app.click_through_empty, self.document);
+        self.preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, self.document);
         self.gpu_loss_policy = app.gpu_loss_policy;
         let existing = match &app.canvas_id {
             Some(id) => {
@@ -85,9 +87,13 @@ impl ApplicationHandler<Wake> for Browser {
             }
         } else if self.embedded {
             platform::style_inline_canvas(&canvas, app.size.1, app.fit_height);
+        } else if self.click_through_empty {
+            // Full-viewport click-through overlay: sit fixed over the host page without locking
+            // document.body scrolling or overwriting document.title.
+            canvas.style().set_css_text("position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:pinch-zoom;outline:none;user-select:none;-webkit-user-select:none;pointer-events:none");
         } else {
             // No border/padding: winit's physical input and resize coordinates must match pixels.
-            canvas.style().set_css_text("position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;user-select:none;-webkit-user-select:none");
+            canvas.style().set_css_text("position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:pinch-zoom;outline:none;user-select:none;-webkit-user-select:none");
             if let Some(document) = web_sys::window().and_then(|w| w.document()) {
                 self.borrowed.viewport(&document);
                 document.set_title(app.title);
@@ -119,7 +125,7 @@ impl ApplicationHandler<Wake> for Browser {
             let mut loaded = Vec::new();
             for (url, font) in fonts {
                 match wasm_bindgen_futures::JsFuture::from(font).await {
-                    Ok(bytes) => loaded.push(js_sys::Uint8Array::new(&bytes).to_vec()),
+                    Ok(bytes) => loaded.extend(super::page_fonts::decode_fetched_font(&url, js_sys::Uint8Array::new(&bytes).to_vec())),
                     Err(e) => web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e),
                 }
             }

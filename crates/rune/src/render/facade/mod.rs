@@ -1,0 +1,498 @@
+//! Public and crate-internal method delegation on Rune's [`Renderer`] facade.
+
+mod damage_pose;
+
+use super::*;
+
+struct AttachedHostHooks {
+    callbacks: super::gpu_loss::GpuCallbacks,
+    #[cfg(not(target_arch = "wasm32"))]
+    handle: crate::compose::GpuHandle,
+}
+
+impl rune_render::HostDeviceHooks for AttachedHostHooks {
+    #[inline]
+    fn is_lost(&self) -> bool {
+        self.callbacks.is_lost()
+    }
+
+    #[inline]
+    fn error_gen(&self) -> u64 {
+        self.callbacks.error_gen()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_lost_or_terminal_failed(&self) -> bool {
+        self.callbacks.is_lost() || self.callbacks.any_terminal_failed()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_live_device_for_trim(&self, f: &mut dyn FnMut(&wgpu::Device)) {
+        self.handle.with(|device, _| f(device));
+    }
+}
+
+impl Renderer {
+    /// Attaches the owning [`Gpu`]'s instance, adapter, and callback state once at renderer setup
+    /// so custom compositors can borrow them through [`crate::compose::Frame`].
+    pub(crate) fn attach_gpu(&mut self, gpu: &Gpu) {
+        let key = gpu.device_key();
+        self.core.set_device_key(key);
+        self.core
+            .set_prefer_backdrop_blit(rune_render::should_prefer_backdrop_blit(Some(&gpu.adapter)));
+        self.core
+            .set_host_hooks(Some(std::sync::Arc::new(AttachedHostHooks {
+                callbacks: gpu.callbacks.clone(),
+                #[cfg(not(target_arch = "wasm32"))]
+                handle: gpu.handle(key),
+            })));
+        self.gpu_host = Some(gpu.host());
+    }
+
+    pub(crate) fn gpu_instance(&self) -> Option<&wgpu::Instance> {
+        self.gpu_host.as_ref().map(|host| &host.instance)
+    }
+
+    pub(crate) fn gpu_adapter(&self) -> Option<&wgpu::Adapter> {
+        self.gpu_host.as_ref().map(|host| &host.adapter)
+    }
+
+    pub(crate) fn gpu_handle(&self) -> Option<crate::compose::GpuHandle> {
+        let host = self.gpu_host.as_ref()?;
+        Some(crate::compose::GpuHandle::new(
+            host.lease.clone(),
+            host.callbacks.lost_flag(),
+            self.device_key(),
+        ))
+    }
+
+    pub(crate) fn restore_device_callbacks(&self, device: &wgpu::Device) {
+        if let Some(host) = &self.gpu_host {
+            host.callbacks.restore(device);
+        }
+    }
+}
+
+impl Renderer {
+    #[inline]
+    pub fn device_key(&self) -> crate::compose::DeviceKey {
+        self.core.device_key()
+    }
+
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
+        Self::try_new(device, format).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    pub fn try_new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Renderer, String> {
+        Self::try_new_classified(device, format).map_err(Into::into)
+    }
+
+    pub(crate) fn try_new_classified(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> Result<Renderer, ShaderError> {
+        ensure_host_services();
+        Ok(Renderer {
+            core: rune_render::RendererCore::try_new_classified(device, format)?,
+            gpu_host: None,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn try_new_warm(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> Result<warmup::WarmRenderer, ShaderError> {
+        ensure_host_services();
+        rune_render::RendererCore::try_new_warm(device, format)
+    }
+
+    #[doc(hidden)]
+    pub fn new_classic(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
+        Self::try_new_classic(device, format).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[doc(hidden)]
+    pub fn try_new_classic(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> Result<Renderer, String> {
+        ensure_host_services();
+        Ok(Renderer {
+            core: rune_render::RendererCore::try_new_classic(device, format)?,
+            gpu_host: None,
+        })
+    }
+
+    #[inline]
+    pub fn set_srgb_blend(&mut self, enabled: bool) {
+        self.core.set_srgb_blend(enabled);
+    }
+
+    #[inline]
+    pub fn layer_format(&self) -> wgpu::TextureFormat {
+        self.core.layer_format()
+    }
+
+    #[inline]
+    pub fn set_fade_stops(&mut self, stops: [f32; 2]) {
+        self.core.set_fade_stops(stops);
+    }
+
+    #[inline]
+    pub fn fade_stops(&self) -> [f32; 2] {
+        self.core.fade_stops()
+    }
+
+    #[inline]
+    pub(crate) fn set_element_shaders(&mut self, shaders: &[ElementShaderDraw]) {
+        self.core.set_element_shaders(shaders);
+    }
+
+    #[inline]
+    pub(crate) fn set_layer_masks(&mut self, masks: &[LayerMaskDraw]) {
+        self.core.set_layer_masks(masks);
+    }
+
+    #[inline]
+    pub(crate) fn set_layer_motion_blurs(&mut self, blurs: &[LayerMotionBlurDraw]) {
+        self.core.set_layer_motion_blurs(blurs);
+    }
+
+    #[inline]
+    pub(crate) fn set_layer_scroll_fade_blurs(&mut self, blurs: &[LayerScrollFadeBlurDraw]) {
+        self.core.set_layer_scroll_fade_blurs(blurs);
+    }
+
+    #[inline]
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.core.format()
+    }
+
+    #[inline]
+    pub fn srgb_blend(&self) -> bool {
+        self.core.srgb_blend()
+    }
+
+    #[inline]
+    pub fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        self.core.add_format(device, format);
+    }
+
+    #[inline]
+    pub fn set_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        self.core.set_format(device, format);
+    }
+
+    #[inline]
+    pub(crate) fn try_set_format(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> Result<(), ShaderError> {
+        self.core.try_set_format(device, format)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    pub(crate) fn is_windfoil(&self) -> bool {
+        self.core.is_windfoil()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    pub(crate) fn set_uber_check_wake(&self, wake: crate::Waker) {
+        self.core.set_uber_check_wake(wake);
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn poll_uber_check(&mut self) -> Option<String> {
+        self.core.poll_uber_check()
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn checking_gpu(&self) -> bool {
+        self.core.checking_gpu()
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn poll_breaker_checks(&mut self, device: &wgpu::Device) -> bool {
+        self.core.poll_breaker_checks(device)
+    }
+
+    #[inline]
+    pub fn draw_range(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        range: std::ops::Range<u32>,
+    ) {
+        self.core.draw_range(pass, format, range);
+    }
+
+    #[inline]
+    pub fn draw_range_with(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        range: std::ops::Range<u32>,
+        hook: &mut EffectHook<'_>,
+    ) {
+        self.core.draw_range_with(pass, format, range, hook);
+    }
+
+    #[inline]
+    pub fn draw_with(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        clear: [f32; 4],
+        hook: &mut EffectHook<'_>,
+    ) {
+        self.core.draw_with(encoder, view, clear, hook);
+    }
+
+    #[inline]
+    pub fn draw_with_backdrop(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        clear: [f32; 4],
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        self.core.draw_with_backdrop(encoder, view, clear, hook);
+    }
+
+    #[inline]
+    pub fn draw_target_range_with(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        load: wgpu::LoadOp<wgpu::Color>,
+        range: std::ops::Range<u32>,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        self.core
+            .draw_target_range_with(encoder, view, format, load, range, hook);
+    }
+
+    #[inline]
+    pub fn prepare_scaled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        images: &mut ImageAtlas,
+        atlas: &mut Atlas,
+        scaled: &crate::runtime::ScaledPaint,
+    ) {
+        self.core
+            .prepare_scaled(device, queue, images, atlas, scaled);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn draw_scaled_target_range_with(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        images: &mut ImageAtlas,
+        atlas: &mut Atlas,
+        scaled: &crate::runtime::ScaledPaint,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        load: wgpu::LoadOp<wgpu::Color>,
+        range: std::ops::Range<u32>,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        self.core.draw_scaled_target_range_with(
+            device, queue, encoder, images, atlas, scaled, view, format, load, range, hook,
+        );
+    }
+
+    #[inline]
+    pub fn set_glyph_pack_telemetry(&self, enabled: bool) {
+        self.core.set_glyph_pack_telemetry(enabled);
+    }
+
+    #[inline]
+    pub fn glyph_pack_telemetry_enabled(&self) -> bool {
+        self.core.glyph_pack_telemetry_enabled()
+    }
+
+    #[inline]
+    pub fn glyph_pack_stats(&self) -> GlyphPackStats {
+        self.core.glyph_pack_stats()
+    }
+
+    #[inline]
+    pub fn take_glyph_pack_stats(&self) -> GlyphPackStats {
+        self.core.take_glyph_pack_stats()
+    }
+
+    #[inline]
+    pub fn reset_glyph_pack_stats(&self) {
+        self.core.reset_glyph_pack_stats();
+    }
+
+    #[inline]
+    pub fn submit(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: wgpu::CommandEncoder,
+    ) -> wgpu::SubmissionIndex {
+        self.core.submit(queue, encoder)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    #[inline]
+    pub(crate) fn submits_plainly(&self) -> bool {
+        self.core.submits_plainly()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    #[inline]
+    pub(crate) fn note_plain_submit(&self) {
+        self.core.note_plain_submit();
+    }
+
+    #[inline]
+    pub fn draw(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        clear: [f32; 4],
+    ) {
+        self.core.draw(encoder, view, clear);
+    }
+
+    #[inline]
+    pub(crate) fn draw_over(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        self.core.draw_over(encoder, view);
+    }
+
+    #[inline]
+    pub fn draw_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        clear: [f32; 4],
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        self.core.draw_timed(encoder, view, clear, timestamps);
+    }
+
+    #[inline]
+    pub fn encode_layers(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.core.encode_layers(encoder);
+    }
+
+    #[inline]
+    pub fn encode_layers_with(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        hook: &mut EffectHook<'_>,
+    ) {
+        self.core.encode_layers_with(encoder, hook);
+    }
+
+    #[inline]
+    pub fn encode_layers_with_backdrop(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        self.core.encode_layers_with_backdrop(encoder, hook);
+    }
+
+    #[inline]
+    pub fn effect_sites(&self) -> Vec<EffectSite<'_>> {
+        self.core.effect_sites()
+    }
+
+    #[inline]
+    pub fn set_cache_budget(&mut self, bytes: u64) {
+        self.core.set_cache_budget(bytes);
+    }
+
+    #[inline]
+    pub fn cache_budget(&self) -> u64 {
+        self.core.cache_budget()
+    }
+
+    #[inline]
+    pub fn layer_stats(&self) -> LayerStats {
+        self.core.layer_stats()
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[inline]
+    pub(crate) fn precheck_layer_features(
+        &mut self,
+        device: &wgpu::Device,
+        instances: &[Instance],
+    ) {
+        self.core.precheck_layer_features(device, instances);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    #[inline]
+    pub(crate) fn clear_layer_cache_tags(&mut self) {
+        self.core.clear_layer_cache_tags();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn give_back(
+        &mut self,
+        all: bool,
+        resident: &mut std::collections::HashMap<u64, u64>,
+        images: &ImageAtlas,
+    ) {
+        self.core.give_back(all, resident, images);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(crate) fn clear_dx12_shader_cache(device: &wgpu::Device) -> usize {
+        rune_render::RendererCore::clear_dx12_shader_cache(device)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn drop_shader_modules(&mut self) {
+        self.core.drop_shader_modules();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn release_pipeline_cache(&mut self) {
+        self.core.release_pipeline_cache();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn trim_unused(
+        &mut self,
+        resident: &mut std::collections::HashMap<u64, u64>,
+        images: &ImageAtlas,
+    ) {
+        self.core.trim_unused(resident, images);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn trim_uploads(&self) {
+        self.core.trim_uploads();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn has_oversized_uploads_in_flight(&self) -> bool {
+        self.core.has_oversized_uploads_in_flight()
+    }
+}

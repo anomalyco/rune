@@ -50,6 +50,7 @@ fn handle_clone_identity_equality_hash_and_support() {
     assert_ne!(a, b);
     assert_ne!(a.id(), b.id());
 
+    #[allow(clippy::mutable_key_type)]
     let mut set = HashSet::new();
     assert!(set.insert(a.clone()));
     assert!(!set.insert(a_clone));

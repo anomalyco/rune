@@ -506,70 +506,106 @@ fn hidden_overlay_releases_glyph_masks_on_hide_and_restores_them_on_show() {
             .child(text("Launcher item one").color(Color::WHITE))
     }
 
-    let app = AppSpec::new("overlay-masks", (240.0, 64.0), || (), label_view);
-    let spec = OverlaySpec::new("overlay-masks", app.size, label_view)
-        .options(Default::default())
-        .release_gpu_when_hidden();
-    let (mut overlay, _) = Overlay::new(spec, (), &app);
-    overlay.presence = Presence::Shown { occluded: false };
+    fn run_case(gpu: Option<Arc<Gpu>>) {
+        let app = AppSpec::new("overlay-masks", (240.0, 64.0), || (), label_view);
+        let spec = OverlaySpec::new("overlay-masks", app.size, label_view)
+            .options(Default::default())
+            .release_gpu_when_hidden();
+        let (mut overlay, _) = Overlay::new(spec, (), &app);
+        overlay.presence = Presence::Shown { occluded: false };
 
-    // Attach a headless GPU renderer (when available) before the first frame, matching
-    // `rebuild_renderer_core`, so before-hide and after-show use the same rasterizer pipeline.
-    let gpu = Gpu::test_headless().map(Arc::new);
-    let target = gpu.as_ref().map(|g| Offscreen::new(&g.device, 240, 64));
-    if let Some(gpu) = &gpu {
-        let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        renderer.attach_text(&mut overlay.rt.text.atlas);
-        overlay.core.gpu = Some(gpu.clone());
-        overlay.core.renderer = Some(renderer);
+        // Attach a headless GPU renderer (when provided) before the first frame, matching
+        // `rebuild_renderer_core`, so before-hide and after-show use the same rasterizer pipeline.
+        let target = gpu.as_ref().map(|g| Offscreen::new(&g.device, 240, 64));
+        if let Some(gpu) = &gpu {
+            let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            renderer.attach_text(&mut overlay.rt.text.atlas);
+            overlay.core.gpu = Some(gpu.clone());
+            overlay.core.renderer = Some(renderer);
+        }
+
+        // Initial visible frame populates glyph entries, shelf rows, glyph cache and text quads.
+        // CPU-backed atlases hold a flat CPU page; GPU-backed Windfoil glyphs reserve atlas slots
+        // without allocating flat CPU pages, and GPU upload drops any flat CPU page shadow.
+        overlay.rt.frame(0.0);
+        assert!(overlay.rt.text.has_masks(), "shown frame populates glyph masks");
+        assert!(overlay.rt.text.atlas.page_rows(0) > 0, "shown frame allocates atlas shelf rows");
+        assert!(overlay.rt.text.atlas.glyph_entries() > 0);
+        assert!(overlay.rt.text.glyph_cache.len() > 0);
+        assert!(overlay.rt.paint.text_quad_count() > 0);
+        if gpu.is_none() {
+            assert_eq!(overlay.rt.text.atlas.backing(), crate::text::AtlasBacking::Cpu);
+            assert!(!overlay.rt.text.atlas.data.is_empty(), "CPU-backed shown frame allocates glyph mask page");
+            assert!(overlay.rt.text.atlas.cpu_bytes() > 0);
+        }
+
+        let before_hide = if let (Some(gpu), Some(target)) = (&gpu, &target) {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            overlay.render_offscreen(gpu, &mut enc, &target.view, OFFSCREEN_FORMAT, (240, 64), 0.0);
+            target.copy(&mut enc);
+            overlay.core.renderer.as_mut().unwrap().submit(&gpu.queue, enc);
+            let atlas = &overlay.rt.text.atlas;
+            assert_eq!(atlas.backing(), crate::text::AtlasBacking::Gpu);
+            assert!(atlas.data.is_empty() && atlas.data.capacity() == 0, "GPU upload drops flat CPU shadow");
+            assert!(overlay.rt.text.has_masks() && atlas.page_rows(0) > 0 && atlas.glyph_entries() > 0);
+            Some(target.read(&gpu.device))
+        } else {
+            None
+        };
+
+        // Hide: ReleaseGpu drops GPU surface AND releases glyph/outline/sparse masks, glyph cache and text quads.
+        let resets_before_hide = overlay.rt.text.atlas.resets();
+        overlay.hide();
+        assert!(overlay.core.renderer.is_none() && overlay.core.gpu.is_none(), "hide releases GPU renderer");
+        let atlas = &overlay.rt.text.atlas;
+        assert!(!overlay.rt.text.has_masks(), "hide releases all glyph masks and outline records");
+        assert!(atlas.data.is_empty() && atlas.data.capacity() == 0, "hide releases atlas page bytes");
+        assert_eq!(atlas.cpu_bytes(), 0, "hide frees all CPU and sparse atlas bytes");
+        assert_eq!(atlas.backing(), crate::text::AtlasBacking::Cpu);
+        assert_eq!(atlas.page_count(), 1);
+        assert_eq!(atlas.page_rows(0), 0, "hide clears atlas shelf allocations");
+        assert_eq!(atlas.glyph_entries(), 0);
+        assert!(!atlas.has_pending_fills() && !atlas.has_sparse_masks(0) && !atlas.outlines.has_records());
+        assert!(atlas.resets() > resets_before_hide, "hide resets atlas generation");
+        assert_eq!(overlay.rt.text.glyph_cache.len(), 0);
+        assert_eq!(overlay.rt.paint.text_quad_count(), 0);
+
+        // Next show re-attaches a fresh renderer, re-places masks cleanly and draws identically.
+        overlay.mark_shown_for_test();
+        if let Some(gpu) = &gpu {
+            let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            renderer.attach_text(&mut overlay.rt.text.atlas);
+            overlay.core.gpu = Some(gpu.clone());
+            overlay.core.renderer = Some(renderer);
+            overlay.rt.text.atlas.invalidate();
+        }
+        overlay.rt.frame(0.0);
+        assert!(overlay.rt.text.has_masks(), "show places glyph masks again");
+        assert!(overlay.rt.text.atlas.page_rows(0) > 0, "show allocates atlas shelf rows again");
+        assert!(overlay.rt.text.atlas.glyph_entries() > 0);
+        assert!(overlay.rt.text.glyph_cache.len() > 0);
+        assert!(overlay.rt.paint.text_quad_count() > 0);
+        if gpu.is_none() {
+            assert!(!overlay.rt.text.atlas.data.is_empty(), "CPU-backed show allocates glyph mask page again");
+            assert!(overlay.rt.text.atlas.cpu_bytes() > 0);
+        }
+
+        if let (Some(gpu), Some(target), Some(before_hide)) = (&gpu, &target, before_hide) {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            overlay.render_offscreen(gpu, &mut enc, &target.view, OFFSCREEN_FORMAT, (240, 64), 0.0);
+            target.copy(&mut enc);
+            overlay.core.renderer.as_mut().unwrap().submit(&gpu.queue, enc);
+            let atlas = &overlay.rt.text.atlas;
+            assert_eq!(atlas.backing(), crate::text::AtlasBacking::Gpu);
+            assert!(atlas.data.is_empty() && atlas.data.capacity() == 0, "re-shown GPU upload keeps flat shadow dropped");
+            let after_show = target.read(&gpu.device);
+            assert_eq!(after_show, before_hide, "re-shown overlay renders glyphs identically");
+        }
     }
 
-    // Initial visible frame populates atlas masks, glyph cache and text quads.
-    overlay.rt.frame(0.0);
-    assert!(!overlay.rt.text.atlas.data.is_empty(), "shown frame allocates glyph mask page");
-    assert!(overlay.rt.text.atlas.glyph_entries() > 0);
-    assert!(overlay.rt.text.glyph_cache.len() > 0);
-    assert!(overlay.rt.paint.text_quad_count() > 0);
-
-    let before_hide = if let (Some(gpu), Some(target)) = (&gpu, &target) {
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        overlay.render_offscreen(gpu, &mut enc, &target.view, OFFSCREEN_FORMAT, (240, 64), 0.0);
-        target.copy(&mut enc);
-        overlay.core.renderer.as_mut().unwrap().submit(&gpu.queue, enc);
-        Some(target.read(&gpu.device))
-    } else {
-        None
-    };
-
-    // Hide: ReleaseGpu drops GPU surface AND releases CPU glyph masks, glyph cache and text quads.
-    overlay.hide();
-    assert!(overlay.rt.text.atlas.data.is_empty(), "hide releases atlas page bytes");
-    assert_eq!(overlay.rt.text.atlas.page_count(), 1);
-    assert_eq!(overlay.rt.text.atlas.glyph_entries(), 0);
-    assert_eq!(overlay.rt.text.glyph_cache.len(), 0);
-    assert_eq!(overlay.rt.paint.text_quad_count(), 0);
-
-    // Next show re-attaches a fresh renderer, re-rasterizes masks cleanly and draws identically.
-    overlay.mark_shown_for_test();
-    if let Some(gpu) = &gpu {
-        let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        renderer.attach_text(&mut overlay.rt.text.atlas);
-        overlay.core.gpu = Some(gpu.clone());
-        overlay.core.renderer = Some(renderer);
-        overlay.rt.text.atlas.invalidate();
-    }
-    overlay.rt.frame(0.0);
-    assert!(!overlay.rt.text.atlas.data.is_empty(), "show places glyph masks again");
-    assert!(overlay.rt.text.atlas.glyph_entries() > 0);
-    assert!(overlay.rt.paint.text_quad_count() > 0);
-
-    if let (Some(gpu), Some(target), Some(before_hide)) = (&gpu, &target, before_hide) {
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        overlay.render_offscreen(gpu, &mut enc, &target.view, OFFSCREEN_FORMAT, (240, 64), 0.0);
-        target.copy(&mut enc);
-        overlay.core.renderer.as_mut().unwrap().submit(&gpu.queue, enc);
-        let after_show = target.read(&gpu.device);
-        assert_eq!(after_show, before_hide, "re-shown overlay renders glyphs identically");
+    run_case(None);
+    if let Some(gpu) = Gpu::test_headless().map(Arc::new) {
+        run_case(Some(gpu));
     }
 }
 

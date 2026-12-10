@@ -12,6 +12,7 @@ members = [
     "crates/rune-paint",
     "crates/rune-present",
     "crates/rune-preview",
+    "crates/rune-render",
     "crates/rune-spell",
     "crates/rune-text",
     "crates/rune-transfer",
@@ -45,6 +46,7 @@ members = [
     "examples/web-hello",
     "examples/web-showcase",
     "examples/fetch",
+    "examples/react-port",
     "www/app",
     "examples/todo",
     "examples/settings",
@@ -65,6 +67,7 @@ members = [
     "examples/drag-out",
     "examples/sketch",
     "examples/drop-files",
+    "examples/electron-port",
     "examples/rich-clipboard",
     "examples/matched",
     "examples/launcher",
@@ -93,6 +96,7 @@ default-members = [
     "crates/rune-paint",
     "crates/rune-present",
     "crates/rune-preview",
+    "crates/rune-render",
     "crates/rune-spell",
     "crates/rune-text",
     "crates/rune-transfer",
@@ -126,7 +130,7 @@ exclude = ["tools/rune-dev-guard", "tools/ratex-math-wasm", "tools/ratex-math-wa
 # adapters (`DXGI_ADAPTER_FLAG_SOFTWARE`, WARP) so releasing a removed WARP device or unconfiguring
 # its surface waits until queued command lists finish executing instead of freeing resources under
 # its worker threads (`DrainTracker`; hardware adapters pay zero marker cost, while skipping
-# `ExecuteCommandLists` and `allocator.Reset()` once removed on every adapter), Linux `vulkan::Instance::with_direct_drivers` (`VK_LUNARG_direct_driver_loading` exclusive mode), optional Vulkan 1.1+ `VK_EXT_queue_family_foreign` device extension for dmabuf ownership transfers, DX12 `ID3D12CommandAllocator` spike-cooldown recreation in `CommandEncoder::reset_all` (recreating the allocator after 32 consecutive cooled-down resets once every spiked dimension drops below threshold so drivers release peak slabs, falling back to `Reset()` on transient error and preserving removed-device safety), DX12 `Queue::submit` immediate `temp_lists` clearing right after `ExecuteCommandLists` (with 64-slot 4x/2x hysteresis shrink so cloned `ID3D12CommandList` COM refs do not pin recreated allocators across idle pauses), Vulkan command pool trimming in `CommandEncoder::reset_all` (allocating one command buffer at a time and destroying/recreating the `TRANSIENT` pool when a submission uses fewer buffers or discards any so drivers like NVIDIA release peak host memory, falling back to freeing unused buffers and `vkTrimCommandPool` via `VK_KHR_maintenance1` or core Vulkan 1.1, gfx-rs/wgpu#10880), Metal MSL version capping to 3.1 on non-`Metal3` GPUs with monotonic runtime downgrade down to 2.3 in `load_shader` on compiler version rejection, and GLES lazy shader compile-status checks (querying `COMPILE_STATUS`/logs only on link failure) plus opt-in `KHR_parallel_shader_compile` deferred program linking (`gles::Device::{supports_parallel_shader_compile,set_defer_program_links,pending_deferred_links,poll_deferred_links}`). Re-made by
+# `ExecuteCommandLists` and `allocator.Reset()` once removed on every adapter), Linux `vulkan::Instance::with_direct_drivers` (`VK_LUNARG_direct_driver_loading` exclusive mode), optional Vulkan 1.1+ `VK_EXT_queue_family_foreign` device extension for dmabuf ownership transfers, DX12 `ID3D12CommandAllocator` spike-cooldown recreation in `CommandEncoder::reset_all` (recreating the allocator after 16 consecutive cooled-down resets once every spiked dimension drops below threshold so drivers release peak slabs, falling back to `Reset()` on transient error and preserving removed-device safety), DX12 `Queue::submit` immediate `temp_lists` clearing right after `ExecuteCommandLists` (with 64-slot 4x/2x hysteresis shrink so cloned `ID3D12CommandList` COM refs do not pin recreated allocators across idle pauses), Vulkan command pool trimming in `CommandEncoder::reset_all` (allocating one command buffer at a time and destroying/recreating the `TRANSIENT` pool when a submission uses fewer buffers or discards any so drivers like NVIDIA release peak host memory, falling back to freeing unused buffers and `vkTrimCommandPool` via `VK_KHR_maintenance1` or core Vulkan 1.1, gfx-rs/wgpu#10880), Metal MSL version capping to 3.1 on non-`Metal3` GPUs with monotonic runtime downgrade down to 2.3 in `load_shader` on compiler version rejection, GLES lazy shader compile-status checks (querying `COMPILE_STATUS`/logs only on link failure) plus opt-in `KHR_parallel_shader_compile` deferred program linking (`gles::Device::{supports_parallel_shader_compile,set_defer_program_links,pending_deferred_links,poll_deferred_links}`), and WebGL2 transparent canvas support (explicit `{ alpha: true, premultipliedAlpha: true }` context options, `PreMultiplied` composite alpha capability on `webgl`, and `SCISSOR_TEST`/`color_mask` reset before present). Re-made by
 # `scripts/vendor-wgpu-hal.sh <version>` when wgpu is bumped. An app that builds Rune patches it too:
 # a dependency's `[patch]` doesn't apply to the workspace that depends on it.
 [patch.crates-io]
@@ -169,55 +173,6 @@ sctk-adwaita = { path = "vendor/sctk-adwaita" }
 # a text's shaping, layouts identical). Re-made by `scripts/vendor-parley-engine.sh <version>` when parley is bumped; apps that build
 # Rune patch it too.
 parley_engine = { path = "vendor/parley_engine" }
-# accesskit_windows as published plus `vendor/accesskit_windows.patch`: headings and landmarks reach
-# UI Automation (HeadingLevel, LandmarkType, LocalizedLandmarkType), which Narrator's and NVDA's
-# heading and landmark navigation read; a field past Rune's 64 KiB text-run limit keeps its text
-# pattern, its lines answered from its value when a reader asks (`src/long_text.rs`); item roles
-# read their own `size_of_set` before falling back to `size_of_set_from_container`, so levelled
-# items in a flat tree report their own level's set size without leaking container sizes onto
-# containers; `State::Placeholder` caches its `unspecified_root` COM provider in `Context`, and
-# `Adapter::drop` detaches the HWND (`UiaReturnRawElementProvider(hwnd, 0, 0, None)`) and
-# disconnects all cached UIA COM providers on window teardown; and table cells and tables have
-# UIA's GridItem and Grid patterns (a merged cell's span). Re-made by
-# `scripts/vendor-accesskit-windows.sh <version>` when AccessKit is bumped; apps that build Rune
-# patch it too.
-accesskit_windows = { path = "vendor/accesskit_windows" }
-# accesskit_atspi_common as published plus `vendor/accesskit_atspi_common.patch`: item roles read
-# their own `size_of_set` before falling back to `size_of_set_from_container`, so levelled items in
-# a flat tree report their own level's `setsize` to AT-SPI without leaking container sizes onto
-# containers; `aria_current` maps to the AT-SPI2 `current` object attribute (W3C Core-AAM 1.2);
-# and custom accessibility actions (`Action::CustomAction`) are exposed on AT-SPI's `Action`
-# interface; and a table cell with its row and column has the TableCell interface's place, span
-# and table (`accesskit_unix` serves it). Re-made by `scripts/vendor-accesskit-atspi-common.sh <version>` when AccessKit is
-# bumped; apps that build Rune patch it too.
-accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
-# accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and column
-# reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged cell; the
-# published adapter registers none. Re-made by `scripts/vendor-accesskit-unix.sh <version>` when
-# AccessKit is bumped; apps that build Rune patch it with accesskit_atspi_common (that one lists the
-# TableCell interface this one serves: without it, Linux readers are told of an interface nobody answers).
-accesskit_unix = { path = "vendor/accesskit_unix" }
-# accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility as
-# AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none VoiceOver
-# knows), so VoiceOver's rotor and VO-Command-H find them and say their level; scroll views reach
-# NSAccessibility as AppKit's `AXScrollArea` (`NSAccessibilityScrollAreaRole`, matching WebKit and
-# Chromium) instead of `AXUnknown`; `aria_current` reaches VoiceOver as WebKit/Chromium's
-# `AXARIACurrent` attribute; custom accessibility actions reach VoiceOver's Actions rotor as
-# `NSAccessibilityCustomAction` via `accessibilityCustomActions`; and the accessibility
-# children, focused element and hit test leave the adapter alone off the main thread, which AppKit
-# calls them on while the process queries itself, so they answer from the superclass instead of
-# racing or panicking on the main thread's borrow; on the main thread those three methods also
-# include native AppKit subviews (merging `[super accessibilityChildren]`, delegating
-# `accessibilityHitTest:` to visible native subviews before AccessKit, and forwarding
-# `accessibilityFocusedUIElement` to a focused descendant native `NSView`) so embedded native
-# views such as `WKWebView` remain reachable by VoiceOver; and a field past Rune's 64 KiB text-run
-# limit keeps its line, string and selection ranges, answered from its value when a reader asks;
-# a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`) for
-# a merged cell; and outline/table rows expose `AXIndex`, 0-based `AXDisclosureLevel`,
-# `AXDisclosing`, `AXExpanded`, `AXVisibleRows`, and row expand/collapse notifications.
-# Re-made by
-# `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped; apps that build Rune patch it too.
-accesskit_macos = { path = "vendor/accesskit_macos" }
 
 [workspace.package]
 edition = "2024"
@@ -249,6 +204,7 @@ rune-perf = { path = "crates/rune-perf" }
 rune-present = { path = "crates/rune-present" }
 rune-perf-monitor = { path = "crates/rune-perf-monitor" }
 rune-preview = { path = "crates/rune-preview" }
+rune-render = { path = "crates/rune-render", default-features = false }
 rune-ref = { path = "crates/rune-ref" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-staging = { path = "crates/rune-staging" }
@@ -260,6 +216,7 @@ rune-theme-opencode = { path = "themes/opencode" }
 # Shared external crates.
 blake3 = "1"
 block2 = "0.6"
+brotli-decompressor = { version = "5", default-features = false, features = ["std"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 half = "2"
 image = { version = "0.25", default-features = false }
@@ -319,6 +276,17 @@ opt-level = 2
 [profile.test.package."*"]
 opt-level = 2
 
+# Rapid targeted test loop: inherits test (dependencies stay at opt-level 2 so layout/text/png
+# remain fast), while compiling `rune` itself at opt-level 0 with debug = 0 to avoid multi-minute
+# -O2 codegen when filtering a few tests.
+[profile.test-quick]
+inherits = "test"
+debug = 0
+strip = "debuginfo"
+
+[profile.test-quick.package.rune]
+opt-level = 0
+
 [profile.release]
 codegen-units = 16
 incremental = true
@@ -376,9 +344,28 @@ await_holding_refcell_ref = "deny"
 dbg_macro = "deny"
 disallowed_methods = "deny"
 disallowed_types = "deny"
-expect_used = "warn"
+expect_used = "allow" # explicit .expect(...) documents checked invariants across examples, benches, and helpers
 let_underscore_must_use = "deny"
 todo = "warn"
 undocumented_unsafe_blocks = "deny"
-unwrap_used = "warn"
+unwrap_used = "allow" # noisy restriction lint across examples, benches, test helpers, and validated internal invariants
 # shared-lints end
+assertions_on_constants = "allow" # tests use compile-time invariant checks and `assert!(false, ...)`
+chunks_exact_to_as_chunks = "allow" # pixel and buffer loops use `chunks_exact(N)` consistently for fixed and runtime strides
+cloned_ref_to_slice_refs = "allow" # single-element `&[v.clone()]` slice literals read more directly in tests
+collapsible_if = "allow" # nested `if` / `if let` blocks are often split intentionally for readability
+collapsible_match = "allow" # explicit `if` inside `match` arms avoids overly dense match guards
+enum_variant_names = "allow" # shared prefixes/postfixes clarify domain enum variants
+field_reassign_with_default = "allow" # mutating selected fields on `Default::default()` is clearer in builders and tests
+large_enum_variant = "allow" # scene, command, and CLI enums intentionally keep variants unboxed for locality
+len_zero = "allow" # explicit `len() > 0` / `len() >= 1` is clearer in numeric assertions and tests
+manual_is_multiple_of = "allow" # `x % n == 0` is idiomatic and immediately clear
+manual_range_contains = "allow" # explicit `lo <= x && x <= hi` bounds read more directly in math and layout code
+needless_borrows_for_generic_args = "allow" # `&expr` for `impl Into` / `AsRef` generic args is benign style noise
+needless_range_loop = "allow" # parallel-index loops over geometry and frame buffers are clearer by index
+ptr_arg = "allow" # internal helpers sometimes take `&mut Vec<T>` or `&String` directly
+result_large_err = "allow" # pairs with `large_enum_variant` for rich internal error payloads
+single_range_in_vec_init = "allow" # intentional single-range `[a..b]` / `vec![a..b]` fixtures in text and diff tests
+too_many_arguments = "allow" # graphics, shader, and layout helpers pass many geometric and style parameters
+type_complexity = "allow" # UI callbacks, animation tracks, and Lottie parsers use nested generic types
+wrong_self_convention = "allow" # internal `to_*` / `from_*` / `into_*` helpers intentionally borrow `self`

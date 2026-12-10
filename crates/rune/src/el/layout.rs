@@ -9,76 +9,362 @@ mod spacing;
 
 pub use place::{AlignContent, GridAutoFlow, JustifyItems, JustifySelf};
 
+macro_rules! el_setter_pairs {
+    (@fn [$(#[$meta:meta])*] [] $name:ident / $set_name:ident ($($arg:ident : $ty:ty),*) $e:ident $body:expr) => {
+        $(#[$meta])*
+        #[inline]
+        pub fn $name(mut self, $($arg: $ty),*) -> Self {
+            self.$set_name($($arg),*);
+            self
+        }
+        #[doc = concat!("[`El::", stringify!($name), "`] in place.")]
+        #[inline]
+        pub fn $set_name(&mut self, $($arg: $ty),*) -> &mut Self {
+            let $e = self;
+            $body;
+            $e
+        }
+    };
+    (@fn [$(#[$meta:meta])*] [$(#[$set_meta:meta])+] $name:ident / $set_name:ident ($($arg:ident : $ty:ty),*) $e:ident $body:expr) => {
+        $(#[$meta])*
+        #[inline]
+        pub fn $name(mut self, $($arg: $ty),*) -> Self {
+            self.$set_name($($arg),*);
+            self
+        }
+        $(#[$set_meta])+
+        #[inline]
+        pub fn $set_name(&mut self, $($arg: $ty),*) -> &mut Self {
+            let $e = self;
+            $body;
+            $e
+        }
+    };
+    (@one [$(#[$meta:meta])*] [$(#[$set_meta:meta])*] [style($call:ident)] $name:ident / $set_name:ident ($($arg:ident : $ty:ty),*) $(=> $($val:expr),+)?) => {
+        $crate::el::layout::el_setter_pairs!(
+            @fn [$(#[$meta])*] [$(#[$set_meta])*] $name / $set_name ($($arg : $ty),*) e {
+                e.style.$call($($($val),+)?);
+            }
+        );
+    };
+    (@one [$(#[$meta:meta])*] [$(#[$set_meta:meta])*] [fn($e:ident)] $name:ident / $set_name:ident ($($arg:ident : $ty:ty),*) => $body:expr) => {
+        $crate::el::layout::el_setter_pairs!(
+            @fn [$(#[$meta])*] [$(#[$set_meta])*] $name / $set_name ($($arg : $ty),*) $e $body
+        );
+    };
+    ($(
+        $(#[$meta:meta])*
+        [$($spec:tt)+] $name:ident / $(#[$set_meta:meta])* $set_name:ident ($($arg:ident : $ty:ty),* $(,)?) $(=> $($val:expr),+)?;
+    )*) => {
+        $(
+            $crate::el::layout::el_setter_pairs!(
+                @one [$(#[$meta])*] [$(#[$set_meta])*] [$($spec)+] $name / $set_name ($($arg : $ty),*) $(=> $($val),+)?
+            );
+        )*
+    };
+}
+
+macro_rules! el_cold_setters {
+    (@one $(#[$m:meta])* [style($call:ident)] $f:ident ($($a:ident : $T:ty),*) $(=> $val:expr)?) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $($a: $T),*) -> Self { self.style.$call($($val)?); self }
+    };
+    (@one $(#[$m:meta])* [vis_flag($flag:ident)] $f:ident ()) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self) -> Self { self.vis_flags.set($crate::el::VisualFlags::$flag, true); self }
+    };
+    (@one $(#[$m:meta])* [el_flag($flag:ident)] $f:ident ()) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self) -> Self { self.flags.set($crate::el::ElFlags::$flag, true); self }
+    };
+    (@one $(#[$m:meta])* [vis_cold($field:ident)] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $($a: $T),*) -> Self { self.vis.cold_mut().$field = $val; self }
+    };
+    (@one $(#[$m:meta])* [vis_cold_default($field:ident, $default:expr)] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $($a: $T),*) -> Self {
+            let v = $val;
+            if v != $default || !self.vis.cold.is_empty() { self.vis.cold_mut().$field = v; }
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [vis_cold_opt($field:ident)] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $($a: $T),*) -> Self {
+            let v = $val;
+            if v.is_some() || !self.vis.cold.is_empty() { self.vis.cold_mut().$field = v; }
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [shape_builder] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
+        $(#[$m])*
+        pub fn $f(mut self, $($a: $T),*) -> Self {
+            let cold = self.vis.cold_mut();
+            cold.shape = None;
+            cold.shape_builder = Some(std::rc::Rc::new($val));
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [cold($field:ident)] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $($a: $T),*) -> Self { self.cold_mut().$field = $val; self }
+    };
+    (@one $(#[$m:meta])* [live($Prop:ident)] $f:ident ($a:ident : $T:ty)) => {
+        $(#[$m])*
+        pub fn $f(mut self, $a: $T) -> Self {
+            self.bind_live($crate::live::Bound::new($a, $crate::live::Property::$Prop));
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [a11y($field:ident)] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $($a: $T),*) -> Self { self.cold_mut().a11y.$field = $val; self }
+    };
+    (@one $(#[$m:meta])* [a11y_more($field:ident)] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $($a: $T),*) -> Self { self.cold_mut().a11y.more().$field = $val; self }
+    };
+    (@one $(#[$m:meta])* [a11y_more_bool($field:ident)] $f:ident ($a:ident : $T:ty)) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $a: $T) -> Self {
+            if $a || self.cold.a11y.more.is_some() { self.cold_mut().a11y.more().$field = $a; }
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [a11y_more_str($field:ident)] $f:ident ($a:ident : $T:ty)) => {
+        $(#[$m])*
+        pub fn $f(mut self, $a: $T) -> Self {
+            let s: String = $a.into();
+            if s.is_empty() {
+                if let Some(more) = self.cold.a11y.more.as_ref() && more.$field.is_some() {
+                    self.cold_mut().a11y.more().$field = None;
+                }
+                return self;
+            }
+            self.cold_mut().a11y.more().$field = Some(s);
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [focus($($field:ident).+)] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $($a: $T),*) -> Self { self.cold_mut().focus.$($field).+ = $val; self }
+    };
+    (@one $(#[$m:meta])* [focus_bool($($field:ident).+)] $f:ident ($a:ident : $T:ty)) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $a: $T) -> Self {
+            if $a || !self.cold.focus.is_empty() { self.cold_mut().focus.$($field).+ = $a; }
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [focus_default($($field:ident).+, $default:expr)] $f:ident ($a:ident : $T:ty)) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $a: $T) -> Self {
+            if $a != $default || !self.cold.focus.is_empty() { self.cold_mut().focus.$($field).+ = $a; }
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [focus_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
+        $(#[$m])*
+        pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            self.cold_mut().focus.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
+                $cb($crate::states::downcast::<$S>(s), a, tx)
+            }));
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [handlers_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
+        $(#[$m])*
+        pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            self.handlers.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
+                $cb($crate::states::downcast::<$S>(s), a, tx)
+            }));
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [handlers_any1($slot:ident)] $f:ident ($cb:ident : $CbTy:ty)) => {
+        $(#[$m])*
+        pub fn $f(mut self, $cb: $CbTy) -> Self {
+            self.handlers.$slot = Some(std::rc::Rc::new(move |_, a, tx| $cb(a, tx)));
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [input($inp:ident)] $f:ident ($($a:ident : $T:ty),*) => $body:expr) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $($a: $T),*) -> Self {
+            if let Some($inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+                $body;
+            }
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [input_cb0($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
+        $(#[$m])*
+        pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+                input.$slot = Some(std::rc::Rc::new(move |s, tx| {
+                    $cb($crate::states::downcast::<$S>(s), tx)
+                }));
+            }
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [input_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
+        $(#[$m])*
+        pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+                input.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
+                    $cb($crate::states::downcast::<$S>(s), a, tx)
+                }));
+            }
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [text($t:ident)] $f:ident ($($a:ident : $T:ty),*) => $body:expr) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $($a: $T),*) -> Self {
+            if let Some($t) = &mut self.text {
+                $body;
+            }
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [el($e:ident)] $f:ident ($($a:ident : $T:ty),*) => $body:expr) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $($a: $T),*) -> Self {
+            let $e = &mut self;
+            $body;
+            self
+        }
+    };
+    ($(
+        $(#[$meta:meta])*
+        [$($spec:tt)+] $method:ident $(<$S:ident>)? ($($arg:ident : $ty:ty),* $(,)?) $(=> $rhs:expr)?;
+    )*) => {
+        $(
+            $crate::el::layout::el_cold_setters!(
+                @one $(#[$meta])* [$($spec)+] $method $(<$S>)? ($($arg : $ty),*) $(=> $rhs)?
+            );
+        )*
+    };
+}
+
+pub(in crate::el) use {el_cold_setters, el_setter_pairs};
+
 impl El {
-    #[inline]
-    pub fn w(mut self, w: f32) -> Self {
-        self.set_w(w);
-        self
+    el_setter_pairs! {
+        [style(set_width)] w / set_w(w: f32) => length(w);
+        [style(set_height)] h / set_h(h: f32) => length(h);
+        [fn(e)] size / set_size(w: f32, h: f32) => { e.set_w(w); e.set_h(h); };
+        /// Width over height, as CSS `aspect-ratio`: with one side set (or stretched by the parent)
+        /// the other follows; a box with both sides set ignores it. A picture that sets only one
+        /// side already takes its image's ratio ([`pixels`](Self::pixels)); use this for video or
+        /// any other box. Anything not positive removes it.
+        [style(set_aspect_ratio)] aspect_ratio / set_aspect_ratio(ratio: f32) =>
+            (ratio.is_finite() && ratio > 0.0).then_some(ratio);
+        [style(set_width)] w_full / set_w_full() => percent(1.0);
+        /// Width as a fraction of the parent's (CSS `width: 40%` is `.w_frac(0.4)`).
+        [style(set_width)] w_frac / set_w_frac(f: f32) => percent(f);
+        /// Fit width to content without stretching across a column (CSS `width: fit-content`).
+        ///
+        /// Keeps `align-self` at `auto`, so a control hugs its content inside a stretching `col()`
+        /// while still deferring to a parent's cross-axis alignment (such as `col().items_center()`
+        /// or `row().center_y()`).
+        ///
+        /// ```
+        /// # use rune::{row, text};
+        /// # let _ =
+        /// row().w_fit().px(12.0).child(text("Badge"))
+        /// # ;
+        /// ```
+        [style(set_width)] w_fit /
+        /// [`El::w_fit`] in place.
+        ///
+        /// ```
+        /// # use rune::row;
+        /// let mut e = row();
+        /// e.set_w_fit();
+        /// ```
+        set_w_fit() => Dimension::fit_content();
+        [style(set_height)] h_full / set_h_full() => percent(1.0);
+        /// Height as a fraction of the parent's (CSS `height: 40%` is `.h_frac(0.4)`).
+        ///
+        /// ```
+        /// # use rune::{col, el};
+        /// # let _ =
+        /// col().h(200.0).child(el().h_frac(0.4))
+        /// # ;
+        /// ```
+        [style(set_height)] h_frac /
+        /// [`El::h_frac`] in place.
+        ///
+        /// ```
+        /// # use rune::el;
+        /// let mut e = el();
+        /// e.set_h_frac(0.4);
+        /// ```
+        set_h_frac(f: f32) => percent(f);
+        /// Fit height to content without stretching across a row (CSS `height: fit-content`).
+        ///
+        /// Keeps `align-self` at `auto`, so a child hugs its content height inside a stretching
+        /// `row()` while still deferring to a parent's cross-axis alignment (such as `row().center_y()`).
+        ///
+        /// ```
+        /// # use rune::{col, text};
+        /// # let _ =
+        /// col().h_fit().py(6.0).child(text("Badge"))
+        /// # ;
+        /// ```
+        [style(set_height)] h_fit /
+        /// [`El::h_fit`] in place.
+        ///
+        /// ```
+        /// # use rune::col;
+        /// let mut e = col();
+        /// e.set_h_fit();
+        /// ```
+        set_h_fit() => Dimension::fit_content();
+        /// Hides this element and its entire subtree without unmounting it (like CSS `display: none`
+        /// with retained state).
+        ///
+        /// When `hidden` is `true`:
+        /// - **Layout:** takes zero space (`0×0`) and is excluded from parent flex/grid flow and gaps.
+        /// - **State retention:** keeps the element and its descendants mounted so scroll offsets,
+        ///   [`memo`](crate::memo) caches, virtual list row measurements, and text-field state survive
+        ///   `hidden(true) -> hidden(false)` without cold rebuilds.
+        /// - **Paint, input, focus, and accessibility:** emits zero paint instances, pauses running
+        ///   loops and native views, blocks pointer hit-testing and text selection, removes the subtree
+        ///   from Tab order (blurring any focus currently inside it), and omits it from AccessKit, the
+        ///   web accessibility mirror, and static HTML export.
+        /// - **Reveal:** setting `hidden(false)` snaps the subtree directly to its restored rect
+        ///   instead of springing in from `0×0`, while visible siblings still reflow with their own
+        ///   [`El::motion`].
+        ///
+        /// Use [`El::a11y_hidden`] to hide decorative elements only from assistive technology while
+        /// still painting them, or [`El::inert`] to keep an element laid out and painted while making
+        /// it non-interactive.
+        [style(set_hidden)] hidden / set_hidden(hidden: bool) => hidden;
     }
-    /// [`El::w`] in place.
-    #[inline]
-    pub fn set_w(&mut self, w: f32) -> &mut Self {
-        self.style.set_width(length(w));
-        self
+
+    el_cold_setters! {
+        /// Bind the element's laid-out width in logical points to a [`Live<f32>`](crate::Live)
+        /// (also accepts [`Live::smooth`](crate::Live::smooth) / [`&Tween<f32>`](crate::Tween)).
+        ///
+        /// Updating the value inside a [`Tx::live_only`](crate::Tx::live_only) handler (or from
+        /// another thread) patches only this element's Taffy width and runs layout, text reflow,
+        /// scroll clamping, anchored overlays and paint in place—skipping `view()`, flattening and
+        /// `apply()`. Unlike [`live_w_frac`](Self::live_w_frac), siblings reflow and wrapped text
+        /// rebreaks smoothly. Values clamp to `0.0..=1_000_000.0` points (`NaN` writes to `Live<f32>`
+        /// are ignored so the last valid width stands; non-finite decoded values are also ignored). When `view()` runs normally
+        /// later (for example on drag release), layout reconciles cleanly with no jump.
+        [live(Width)] live_width(value: impl Into<crate::live::Binding<f32>>);
+        /// Bind the element's laid-out height in logical points to a [`Live<f32>`](crate::Live)
+        /// (also accepts [`Live::smooth`](crate::Live::smooth) / [`&Tween<f32>`](crate::Tween)).
+        ///
+        /// See [`live_width`](Self::live_width) for sanitization, reflow and reconciliation semantics.
+        [live(Height)] live_height(value: impl Into<crate::live::Binding<f32>>);
     }
-    #[inline]
-    pub fn h(mut self, h: f32) -> Self {
-        self.set_h(h);
-        self
-    }
-    /// [`El::h`] in place.
-    #[inline]
-    pub fn set_h(&mut self, h: f32) -> &mut Self {
-        self.style.set_height(length(h));
-        self
-    }
-    #[inline]
-    pub fn size(mut self, w: f32, h: f32) -> Self {
-        self.set_size(w, h);
-        self
-    }
-    /// [`El::size`] in place.
-    #[inline]
-    pub fn set_size(&mut self, w: f32, h: f32) -> &mut Self {
-        self.set_w(w).set_h(h)
-    }
-    /// Bind the element's laid-out width in logical points to a [`Live<f32>`](crate::Live)
-    /// (also accepts [`Live::smooth`](crate::Live::smooth) / [`&Tween<f32>`](crate::Tween)).
-    ///
-    /// Updating the value inside a [`Tx::live_only`](crate::Tx::live_only) handler (or from
-    /// another thread) patches only this element's Taffy width and runs layout, text reflow,
-    /// scroll clamping, anchored overlays and paint in place—skipping `view()`, flattening and
-    /// `apply()`. Unlike [`live_w_frac`](Self::live_w_frac), siblings reflow and wrapped text
-    /// rebreaks smoothly. Values clamp to `0.0..=1_000_000.0` points (`NaN` writes to `Live<f32>`
-    /// are ignored so the last valid width stands; non-finite decoded values are also ignored). When `view()` runs normally
-    /// later (for example on drag release), layout reconciles cleanly with no jump.
-    pub fn live_width(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
-        self.bind_live(crate::live::Bound::new(value, crate::live::Property::Width));
-        self
-    }
-    /// Bind the element's laid-out height in logical points to a [`Live<f32>`](crate::Live)
-    /// (also accepts [`Live::smooth`](crate::Live::smooth) / [`&Tween<f32>`](crate::Tween)).
-    ///
-    /// See [`live_width`](Self::live_width) for sanitization, reflow and reconciliation semantics.
-    pub fn live_height(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
-        self.bind_live(crate::live::Bound::new(value, crate::live::Property::Height));
-        self
-    }
-    /// Width over height, as CSS `aspect-ratio`: with one side set (or stretched by the parent)
-    /// the other follows; a box with both sides set ignores it. A picture that sets only one
-    /// side already takes its image's ratio ([`pixels`](Self::pixels)); use this for video or
-    /// any other box. Anything not positive removes it.
-    #[inline]
-    pub fn aspect_ratio(mut self, ratio: f32) -> Self {
-        self.set_aspect_ratio(ratio);
-        self
-    }
-    /// [`El::aspect_ratio`] in place.
-    #[inline]
-    pub fn set_aspect_ratio(&mut self, ratio: f32) -> &mut Self {
-        self.style.set_aspect_ratio((ratio.is_finite() && ratio > 0.0).then_some(ratio));
-        self
-    }
+
     /// The largest box at `ratio` (width over height) that fits the room the element is given,
     /// as SwiftUI's `.aspectRatio(ratio, contentMode: .fit)` or CSS `object-fit: contain` for
     /// the element itself. The room is the free space along the parent's main axis and its
@@ -88,156 +374,14 @@ impl El {
     /// In a column with no bounded height, bound it with `max_h`. It sets both sides, so `w`
     /// and `h` don't apply; anything not positive removes it.
     pub fn aspect_fit(mut self, ratio: f32) -> Self {
-        let ratio = if ratio.is_finite() && ratio > 0.0 { ratio } else { 0.0 };
+        let ratio = if ratio.is_finite() && ratio > 0.0 {
+            ratio
+        } else {
+            0.0
+        };
         if ratio > 0.0 || !self.cold.is_empty() {
             self.cold_mut().aspect_fit = ratio;
         }
-        self
-    }
-    #[inline]
-    pub fn w_full(mut self) -> Self {
-        self.set_w_full();
-        self
-    }
-    /// [`El::w_full`] in place.
-    #[inline]
-    pub fn set_w_full(&mut self) -> &mut Self {
-        self.style.set_width(percent(1.0));
-        self
-    }
-    /// Width as a fraction of the parent's (CSS `width: 40%` is `.w_frac(0.4)`).
-    #[inline]
-    pub fn w_frac(mut self, f: f32) -> Self {
-        self.set_w_frac(f);
-        self
-    }
-    /// [`El::w_frac`] in place.
-    #[inline]
-    pub fn set_w_frac(&mut self, f: f32) -> &mut Self {
-        self.style.set_width(percent(f));
-        self
-    }
-    /// Fit width to content without stretching across a column (CSS `width: fit-content`).
-    ///
-    /// Keeps `align-self` at `auto`, so a control hugs its content inside a stretching `col()`
-    /// while still deferring to a parent's cross-axis alignment (such as `col().items_center()`
-    /// or `row().center_y()`).
-    ///
-    /// ```
-    /// # use rune::{row, text};
-    /// # let _ =
-    /// row().w_fit().px(12.0).child(text("Badge"))
-    /// # ;
-    /// ```
-    #[inline]
-    pub fn w_fit(mut self) -> Self {
-        self.set_w_fit();
-        self
-    }
-    /// [`El::w_fit`] in place.
-    ///
-    /// ```
-    /// # use rune::row;
-    /// let mut e = row();
-    /// e.set_w_fit();
-    /// ```
-    #[inline]
-    pub fn set_w_fit(&mut self) -> &mut Self {
-        self.style.set_width(Dimension::fit_content());
-        self
-    }
-    #[inline]
-    pub fn h_full(mut self) -> Self {
-        self.set_h_full();
-        self
-    }
-    /// [`El::h_full`] in place.
-    #[inline]
-    pub fn set_h_full(&mut self) -> &mut Self {
-        self.style.set_height(percent(1.0));
-        self
-    }
-    /// Height as a fraction of the parent's (CSS `height: 40%` is `.h_frac(0.4)`).
-    ///
-    /// ```
-    /// # use rune::{col, el};
-    /// # let _ =
-    /// col().h(200.0).child(el().h_frac(0.4))
-    /// # ;
-    /// ```
-    #[inline]
-    pub fn h_frac(mut self, f: f32) -> Self {
-        self.set_h_frac(f);
-        self
-    }
-    /// [`El::h_frac`] in place.
-    ///
-    /// ```
-    /// # use rune::el;
-    /// let mut e = el();
-    /// e.set_h_frac(0.4);
-    /// ```
-    #[inline]
-    pub fn set_h_frac(&mut self, f: f32) -> &mut Self {
-        self.style.set_height(percent(f));
-        self
-    }
-    /// Fit height to content without stretching across a row (CSS `height: fit-content`).
-    ///
-    /// Keeps `align-self` at `auto`, so a child hugs its content height inside a stretching
-    /// `row()` while still deferring to a parent's cross-axis alignment (such as `row().center_y()`).
-    ///
-    /// ```
-    /// # use rune::{col, text};
-    /// # let _ =
-    /// col().h_fit().py(6.0).child(text("Badge"))
-    /// # ;
-    /// ```
-    #[inline]
-    pub fn h_fit(mut self) -> Self {
-        self.set_h_fit();
-        self
-    }
-    /// [`El::h_fit`] in place.
-    ///
-    /// ```
-    /// # use rune::col;
-    /// let mut e = col();
-    /// e.set_h_fit();
-    /// ```
-    #[inline]
-    pub fn set_h_fit(&mut self) -> &mut Self {
-        self.style.set_height(Dimension::fit_content());
-        self
-    }
-    /// Hides this element and its entire subtree without unmounting it (like CSS `display: none`
-    /// with retained state).
-    ///
-    /// When `hidden` is `true`:
-    /// - **Layout:** takes zero space (`0×0`) and is excluded from parent flex/grid flow and gaps.
-    /// - **State retention:** keeps the element and its descendants mounted so scroll offsets,
-    ///   [`memo`](crate::memo) caches, virtual list row measurements, and text-field state survive
-    ///   `hidden(true) -> hidden(false)` without cold rebuilds.
-    /// - **Paint, input, focus, and accessibility:** emits zero paint instances, pauses running
-    ///   loops and native views, blocks pointer hit-testing and text selection, removes the subtree
-    ///   from Tab order (blurring any focus currently inside it), and omits it from AccessKit, the
-    ///   web accessibility mirror, and static HTML export.
-    /// - **Reveal:** setting `hidden(false)` snaps the subtree directly to its restored rect
-    ///   instead of springing in from `0×0`, while visible siblings still reflow with their own
-    ///   [`El::motion`].
-    ///
-    /// Use [`El::a11y_hidden`] to hide decorative elements only from assistive technology while
-    /// still painting them, or [`El::inert`] to keep an element laid out and painted while making
-    /// it non-interactive.
-    #[inline]
-    pub fn hidden(mut self, hidden: bool) -> Self {
-        self.set_hidden(hidden);
-        self
-    }
-    /// [`El::hidden`] in place.
-    #[inline]
-    pub fn set_hidden(&mut self, hidden: bool) -> &mut Self {
-        self.style.set_hidden(hidden);
         self
     }
 }
@@ -289,39 +433,39 @@ impl Default for GridTrack {
     }
 }
 
+macro_rules! grid_track_ctors {
+    ($( $(#[$m:meta])* $f:ident ($($a:ident : $T:ty),*) => ($min:expr, $share:expr, $sizing:expr); )*) => {
+        $(
+            $(#[$m])*
+            pub const fn $f($($a: $T),*) -> Self {
+                GridTrack { min: $min, share: $share, sizing: $sizing }
+            }
+        )*
+    };
+}
+
 impl GridTrack {
-    /// At least `min` points, and `share` of the axis (`minmax(min, share fr)` when `share > 0`,
-    /// otherwise fixed `min`).
-    pub const fn new(min: f32, share: f32) -> Self {
-        GridTrack { min, share, sizing: GridTrackSizing::MinShare }
+    grid_track_ctors! {
+        /// At least `min` points, and `share` of the axis (`minmax(min, share fr)` when `share > 0`,
+        /// otherwise fixed `min`).
+        new(min: f32, share: f32) => (min, share, GridTrackSizing::MinShare);
+        /// Exactly `width` points along the track's axis.
+        fixed(width: f32) => (width, 0.0, GridTrackSizing::MinShare);
+        /// Flexible share of leftover space with an `auto` minimum (CSS `<share>fr`, equivalent to
+        /// `minmax(auto, <share>fr)`). Use [`GridTrack::new`] with `min = 0.0` for
+        /// `minmax(0, <share>fr)` when the track should shrink below its content's minimum size.
+        fr(share: f32) => (0.0, share, GridTrackSizing::Fr);
+        /// Content-sized track that grows to fill leftover space (CSS `auto`).
+        auto() => (0.0, 0.0, GridTrackSizing::Auto);
+        /// Smallest size that fits the track's contents with all soft wraps taken (CSS `min-content`).
+        min_content() => (0.0, 0.0, GridTrackSizing::MinContent);
+        /// Smallest size that fits the track's contents without soft wrapping (CSS `max-content`).
+        max_content() => (0.0, 0.0, GridTrackSizing::MaxContent);
+        /// Content-sized track clamped to at most `max` points (CSS `fit-content(<max>px)`):
+        /// `max(min-content, min(max-content, max))`.
+        fit_content(max: f32) => (0.0, 0.0, GridTrackSizing::FitContent(max));
     }
-    /// Exactly `width` points along the track's axis.
-    pub const fn fixed(width: f32) -> Self {
-        GridTrack { min: width, share: 0.0, sizing: GridTrackSizing::MinShare }
-    }
-    /// Flexible share of leftover space with an `auto` minimum (CSS `<share>fr`, equivalent to
-    /// `minmax(auto, <share>fr)`). Use [`GridTrack::new`] with `min = 0.0` for
-    /// `minmax(0, <share>fr)` when the track should shrink below its content's minimum size.
-    pub const fn fr(share: f32) -> Self {
-        GridTrack { min: 0.0, share, sizing: GridTrackSizing::Fr }
-    }
-    /// Content-sized track that grows to fill leftover space (CSS `auto`).
-    pub const fn auto() -> Self {
-        GridTrack { min: 0.0, share: 0.0, sizing: GridTrackSizing::Auto }
-    }
-    /// Smallest size that fits the track's contents with all soft wraps taken (CSS `min-content`).
-    pub const fn min_content() -> Self {
-        GridTrack { min: 0.0, share: 0.0, sizing: GridTrackSizing::MinContent }
-    }
-    /// Smallest size that fits the track's contents without soft wrapping (CSS `max-content`).
-    pub const fn max_content() -> Self {
-        GridTrack { min: 0.0, share: 0.0, sizing: GridTrackSizing::MaxContent }
-    }
-    /// Content-sized track clamped to at most `max` points (CSS `fit-content(<max>px)`):
-    /// `max(min-content, min(max-content, max))`.
-    pub const fn fit_content(max: f32) -> Self {
-        GridTrack { min: 0.0, share: 0.0, sizing: GridTrackSizing::FitContent(max) }
-    }
+
     /// Bounded track sizing (CSS `minmax(min, max)`).
     ///
     /// Pass [`GridTrack::fixed`], [`GridTrack::auto`], [`GridTrack::min_content`], or
@@ -347,7 +491,9 @@ impl GridTrack {
     const fn as_min_bound(self) -> MinTrackBound {
         match self.sizing {
             GridTrackSizing::MinShare => MinTrackBound::Length(self.min),
-            GridTrackSizing::Auto | GridTrackSizing::FitContent(_) | GridTrackSizing::Fr => MinTrackBound::Auto,
+            GridTrackSizing::Auto | GridTrackSizing::FitContent(_) | GridTrackSizing::Fr => {
+                MinTrackBound::Auto
+            }
             GridTrackSizing::MinContent => MinTrackBound::MinContent,
             GridTrackSizing::MaxContent => MinTrackBound::MaxContent,
             GridTrackSizing::MinMax(min, _) => min,
@@ -378,7 +524,10 @@ impl GridTrack {
             GridTrackSizing::MinShare => {
                 let min = non_neg(self.min);
                 if self.share.is_finite() && self.share > 0.0 {
-                    minmax(MinTrackSizingFunction::length(min), MaxTrackSizingFunction::fr(self.share))
+                    minmax(
+                        MinTrackSizingFunction::length(min),
+                        MaxTrackSizingFunction::fr(self.share),
+                    )
                 } else {
                     TrackSizingFunction::from_length(min)
                 }
@@ -386,7 +535,9 @@ impl GridTrack {
             GridTrackSizing::Auto => TrackSizingFunction::AUTO,
             GridTrackSizing::MinContent => TrackSizingFunction::MIN_CONTENT,
             GridTrackSizing::MaxContent => TrackSizingFunction::MAX_CONTENT,
-            GridTrackSizing::FitContent(max) => TrackSizingFunction::fit_content(LengthPercentage::length(non_neg(max))),
+            GridTrackSizing::FitContent(max) => {
+                TrackSizingFunction::fit_content(LengthPercentage::length(non_neg(max)))
+            }
             GridTrackSizing::Fr => TrackSizingFunction::from_fr(non_neg(self.share)),
             GridTrackSizing::MinMax(min_b, max_b) => {
                 let min = match min_b {
@@ -425,42 +576,43 @@ pub struct PathBind {
     pub(crate) children: Vec<El>,
 }
 
+#[allow(clippy::type_complexity)]
+fn chain_any_tx<T: Copy + 'static>(
+    slot: &mut Option<Rc<dyn Fn(T, &mut Tx)>>,
+    f: impl Fn(T, &mut Tx) + 'static,
+) {
+    *slot = Some(match slot.take() {
+        Some(prev) => Rc::new(move |arg, tx| {
+            prev(arg, tx);
+            let flags = take_chain_flags(tx);
+            f(arg, tx);
+            merge_chain_flags(tx, flags);
+        }),
+        None => Rc::new(f),
+    });
+}
+
 impl PathBind {
     #[track_caller]
-    pub fn on_pointer_move_any(&mut self, f: impl Fn(PointerEvent, &mut Tx) + 'static) -> &mut Self {
-        self.on_pointer_move = Some(match self.on_pointer_move.take() {
-            Some(prev) => Rc::new(move |p, tx| {
-                prev(p, tx);
-                let prev_live = std::mem::take(&mut tx.live_only);
-                let prev_local = prev_live || std::mem::take(&mut tx.local_only);
-                f(p, tx);
-                let next_local = tx.stays_local();
-                tx.live_only &= prev_live;
-                tx.local_only = !tx.live_only && prev_local && next_local;
-            }),
-            None => Rc::new(f),
-        });
+    pub fn on_pointer_move_any(
+        &mut self,
+        f: impl Fn(PointerEvent, &mut Tx) + 'static,
+    ) -> &mut Self {
+        chain_any_tx(&mut self.on_pointer_move, f);
         #[cfg(debug_assertions)]
-        { self.pointer_move_site = Some(std::panic::Location::caller()); }
+        {
+            self.pointer_move_site = Some(std::panic::Location::caller());
+        }
         self
     }
 
     #[track_caller]
     pub fn on_hover_change_any(&mut self, f: impl Fn(bool, &mut Tx) + 'static) -> &mut Self {
-        self.on_hover_change = Some(match self.on_hover_change.take() {
-            Some(prev) => Rc::new(move |inside, tx| {
-                prev(inside, tx);
-                let prev_live = std::mem::take(&mut tx.live_only);
-                let prev_local = prev_live || std::mem::take(&mut tx.local_only);
-                f(inside, tx);
-                let next_local = tx.stays_local();
-                tx.live_only &= prev_live;
-                tx.local_only = !tx.live_only && prev_local && next_local;
-            }),
-            None => Rc::new(f),
-        });
+        chain_any_tx(&mut self.on_hover_change, f);
         #[cfg(debug_assertions)]
-        { self.hover_change_site = Some(std::panic::Location::caller()); }
+        {
+            self.hover_change_site = Some(std::panic::Location::caller());
+        }
         self
     }
 

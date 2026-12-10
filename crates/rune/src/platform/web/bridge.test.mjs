@@ -2838,6 +2838,16 @@ test('armed external link forwards wheel scroll and Ctrl+wheel pinch to canvas a
         });
         assert.equal(prevented, true, 'Rune-handled Ctrl+wheel prevents browser zoom');
 
+        wheels.length = 0;
+        prevented = false;
+        bridge.syncWheel(h, false);
+        h.a11y.dispatchEvent({
+            type: 'wheel', target: a, deltaX: 0, deltaY: -12, deltaZ: 0, deltaMode: 0,
+            clientX: 80, clientY: 32, ctrlKey: true, altKey: true,
+            preventDefault() { prevented = true; },
+        });
+        assert.equal(prevented, true, 'Ctrl+Alt/Option+wheel scrolls Rune instead of leaving to browser zoom');
+
         // DOM_DELTA_PAGE (deltaMode === 2) also forwards wheel_page through canvas.
         events.length = 0;
         prevented = false;
@@ -7424,3 +7434,846 @@ test('takePointerTelemetry and takeTouchTelemetry capture W3C Pointer Events Lev
     }
 });
 
+
+test('clickThroughEmpty mounts with pointer-events:none, preserves host focus, transitions cleanly without flicker, and restores on destroy', async () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostBtn = doc.createElement('button');
+    body.append(hostBtn);
+    const canvas = doc.createElement('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 10, top: 20, width: 400, height: 300, right: 410, bottom: 320 });
+    let peValue = 'auto';
+    let peWrites = 0;
+    Object.defineProperty(canvas.style, 'pointerEvents', {
+        configurable: true,
+        get() { return peValue; },
+        set(v) { peValue = v; peWrites++; },
+    });
+    body.append(canvas);
+
+    const events = [];
+    const forwarded = [];
+    canvas.addEventListener('pointermove', ev => forwarded.push({ type: ev.type, x: ev.offsetX, y: ev.offsetY }));
+
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), false, false, false, 'data-testid', false, true);
+    try {
+        assert.equal(canvas.style.pointerEvents, 'none', 'starts in pass-through mode');
+        await Promise.resolve();
+        assert.equal(doc.activeElement, body, 'clickThroughEmpty full-viewport overlay must not steal initial focus from host page');
+
+        // Sync button rect [100, 50, 220, 90] in canvas-local CSS points (viewport [110..230, 70..110]).
+        // Verify Float32Array is copied out of caller buffer (subsequent mutation must not corrupt hit rects).
+        const src = new Float32Array([100, 50, 220, 90]);
+        bridge.syncClickThrough(h, false, src);
+        src.fill(0);
+        assert.equal(canvas.style.pointerEvents, 'none');
+
+        const writesBefore = peWrites;
+        // Move over empty region -> stays pointer-events:none with zero style writes and zero forwarding.
+        win.dispatchEvent({ type: 'pointermove', target: hostBtn, pointerType: 'mouse', pointerId: 1, clientX: 30, clientY: 40 });
+        assert.equal(canvas.style.pointerEvents, 'none');
+        assert.equal(peWrites, writesBefore);
+        assert.equal(forwarded.length, 0);
+
+        // Move into button rect (local 150, 70 => client 160, 90) -> flips to auto and forwards move to canvas.
+        win.dispatchEvent({ type: 'pointermove', target: hostBtn, pointerType: 'mouse', pointerId: 1, clientX: 160, clientY: 90 });
+        assert.equal(canvas.style.pointerEvents, 'auto');
+        assert.equal(peWrites, writesBefore + 1);
+        assert.deepEqual(forwarded, [{ type: 'pointermove', x: 150, y: 70 }]);
+
+        // Move within the same button rect -> zero redundant style writes (no flicker).
+        win.dispatchEvent({ type: 'pointermove', target: canvas, pointerType: 'mouse', pointerId: 1, clientX: 170, clientY: 95 });
+        assert.equal(canvas.style.pointerEvents, 'auto');
+        assert.equal(peWrites, writesBefore + 1);
+
+        // Move off button into empty canvas space -> flips to none and emits deferred leave.
+        win.dispatchEvent({ type: 'pointermove', target: canvas, pointerType: 'mouse', pointerId: 1, clientX: 310, clientY: 95 });
+        assert.equal(canvas.style.pointerEvents, 'none');
+        assert.equal(peWrites, writesBefore + 2);
+        await Promise.resolve();
+        assert.ok(events.some(e => e.kind === 'leave'), 'leaving Rune hit rect notifies runtime');
+
+        // Moving back onto button then leaving browser viewport (pointerout relatedTarget=null) resets to none.
+        win.dispatchEvent({ type: 'pointermove', target: hostBtn, pointerType: 'mouse', pointerId: 1, clientX: 160, clientY: 90 });
+        assert.equal(canvas.style.pointerEvents, 'auto');
+        win.dispatchEvent({ type: 'pointerout', target: canvas, relatedTarget: null });
+        assert.equal(canvas.style.pointerEvents, 'none');
+    } finally {
+        bridge.destroy(h);
+    }
+    assert.equal(canvas.style.pointerEvents, 'auto', 'destroy restores original canvas pointer-events');
+});
+
+test('clickThroughEmpty pins pointer-events:auto during active drag, capture, and popup menu then releases cleanly', async () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostEl = doc.createElement('div');
+    body.append(hostEl);
+    const canvas = doc.createElement('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 400, right: 500, bottom: 400 });
+    body.append(canvas);
+
+    const events = [];
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), false, false, false, 'data-testid', false, true);
+    try {
+        bridge.syncClickThrough(h, false, new Float32Array([40, 40, 140, 80]));
+        // Hover button -> auto.
+        win.dispatchEvent({ type: 'pointermove', target: hostEl, pointerType: 'mouse', pointerId: 1, clientX: 80, clientY: 60 });
+        assert.equal(canvas.style.pointerEvents, 'auto');
+
+        // Start press/drag on canvas + Rust capture flag.
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 1, clientX: 80, clientY: 60 });
+        bridge.syncClickThrough(h, true, new Float32Array([40, 40, 140, 80]));
+
+        // Drag far out into empty canvas region -> stays auto with zero flicker.
+        win.dispatchEvent({ type: 'pointermove', target: canvas, pointerType: 'mouse', pointerId: 1, buttons: 1, clientX: 400, clientY: 320 });
+        assert.equal(canvas.style.pointerEvents, 'auto', 'active drag over empty space stays intercepting');
+
+        // Release in empty space: Rust clears capture, then window bubble finishes pressedPointers -> flips to none.
+        bridge.syncClickThrough(h, false, new Float32Array([40, 40, 140, 80]));
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 0, clientX: 400, clientY: 320 });
+        assert.equal(canvas.style.pointerEvents, 'none', 'releasing drag over empty space returns to pass-through');
+
+        // DOM popup menu over empty space pins canvas to auto while open, lets menu item receive pointerdown, and releases on hideMenu.
+        bridge.showMenu(h, JSON.stringify({ items: [{ kind: 'item', id: 'copy', label: 'Copy' }] }), 260, 260, 120, false);
+        assert.equal(canvas.style.pointerEvents, 'auto', 'open DOM popup menu keeps canvas capturing');
+        const menuEl = h.menu.menus[0].menu;
+        const menuDown = {
+            type: 'pointerdown', target: menuEl, pointerType: 'mouse', pointerId: 2, button: 0, clientX: 270, clientY: 270,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(menuDown);
+        assert.equal(menuDown.propagationStopped, false, 'clicks inside DOM popup menu must not be intercepted');
+        bridge.hideMenu(h);
+        assert.equal(canvas.style.pointerEvents, 'none', 'closing DOM popup menu restores pass-through over empty space');
+
+        // Stationary cursor under a dynamically appearing/disappearing popover updates synchronously.
+        win.dispatchEvent({ type: 'pointermove', target: hostEl, pointerType: 'mouse', pointerId: 1, clientX: 250, clientY: 200 });
+        assert.equal(canvas.style.pointerEvents, 'none');
+        bridge.syncClickThrough(h, false, new Float32Array([200, 150, 320, 260]));
+        assert.equal(canvas.style.pointerEvents, 'auto', 'popover opening under stationary cursor intercepts immediately');
+        events.length = 0;
+        bridge.syncClickThrough(h, false, new Float32Array([]));
+        assert.equal(canvas.style.pointerEvents, 'none', 'popover closing under stationary cursor passes through immediately');
+        await Promise.resolve();
+        assert.ok(events.some(e => e.kind === 'leave'), 'closing popover under stationary cursor emits deferred leave');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('clickThroughEmpty forwards direct touch/mouse press and wheel on hit rects while passing empty events to host DOM', () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostBtn = doc.createElement('button');
+    body.append(hostBtn);
+    const canvas = doc.createElement('canvas');
+    let canvasTop = 0;
+    canvas.getBoundingClientRect = () => ({ left: 0, top: canvasTop, width: 500, height: 400, right: 500, bottom: canvasTop + 400 });
+    body.append(canvas);
+
+    const events = [];
+    const canvasEvents = [];
+    for (const type of ['pointermove', 'pointerdown', 'pointerup', 'wheel']) {
+        canvas.addEventListener(type, ev => canvasEvents.push({ type: ev.type, pointerType: ev.pointerType, x: ev.offsetX ?? ev.clientX, y: ev.offsetY ?? ev.clientY }));
+    }
+
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), true, false, false, 'data-testid', false, true);
+    try {
+        bridge.syncClickThrough(h, false, new Float32Array([100, 50, 220, 90]));
+
+        // 1. Direct click on empty region passes through untouched to hostBtn.
+        const emptyDown = {
+            type: 'pointerdown', target: hostBtn, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 1, clientX: 20, clientY: 20,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(emptyDown);
+        assert.equal(emptyDown.defaultPrevented, false);
+        assert.equal(emptyDown.propagationStopped, false);
+        assert.equal(canvas.style.pointerEvents, 'none');
+        assert.equal(canvasEvents.length, 0);
+
+        // 2. Direct touch tap on Rune button (no prior hover while pointer-events:none) intercepts cleanly.
+        const touchDown = {
+            type: 'pointerdown', target: hostBtn, pointerType: 'touch', pointerId: 7, button: 0, buttons: 1, clientX: 150, clientY: 70,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(touchDown);
+        assert.equal(touchDown.defaultPrevented, true, 'direct touch tap on Rune rect must not activate host DOM');
+        assert.equal(touchDown.propagationStopped, true);
+        assert.equal(canvas.style.pointerEvents, 'auto');
+        assert.deepEqual(canvasEvents.map(e => e.type), ['pointerdown']);
+
+        // Follow-up touch move & release on original host target continue forwarding to canvas.
+        const touchMove = {
+            type: 'pointermove', target: hostBtn, pointerType: 'touch', pointerId: 7, button: -1, buttons: 1, clientX: 165, clientY: 72,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(touchMove);
+        assert.equal(touchMove.propagationStopped, true);
+
+        const touchUp = {
+            type: 'pointerup', target: hostBtn, pointerType: 'touch', pointerId: 7, button: 0, buttons: 0, clientX: 165, clientY: 72,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(touchUp);
+        assert.equal(touchUp.propagationStopped, true);
+        assert.deepEqual(canvasEvents.map(e => e.type), ['pointerdown', 'pointermove', 'pointerup']);
+        assert.equal(canvas.style.pointerEvents, 'none', 'touch release clears hover so canvas returns to pass-through');
+
+        // Synthetic compatibility click on hostBtn right after intercepted tap is suppressed.
+        const compatClick = {
+            type: 'click', target: hostBtn, defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(compatClick);
+        assert.equal(compatClick.defaultPrevented, true);
+        assert.equal(compatClick.propagationStopped, true);
+
+        // 3. Wheel over empty region passes through without preventDefault; wheel over hit rect forwards to canvas.
+        canvasEvents.length = 0;
+        const emptyWheel = {
+            type: 'wheel', target: hostBtn, clientX: 20, clientY: 20, deltaX: 0, deltaY: 60, deltaMode: 0,
+            defaultPrevented: false, preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(emptyWheel);
+        assert.equal(emptyWheel.defaultPrevented, false);
+        assert.equal(canvasEvents.length, 0);
+
+        const hitWheel = {
+            type: 'wheel', target: hostBtn, clientX: 150, clientY: 70, deltaX: 0, deltaY: 60, deltaMode: 0,
+            defaultPrevented: false, preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(hitWheel);
+        assert.equal(canvas.style.pointerEvents, 'auto');
+        assert.equal(hitWheel.defaultPrevented, true, 'wheel over Rune surface prevents host page scroll');
+        assert.ok(events.some(e => e.kind === 'hover' && e.x === 150 && e.y === 70));
+        assert.equal(canvasEvents.filter(e => e.type === 'wheel').length, 1);
+
+        // 4. Host page scroll moves canvas out from under stationary pointer -> flips to none.
+        canvasTop = 200;
+        win.dispatchEvent({ type: 'scroll' });
+        assert.equal(canvas.style.pointerEvents, 'none', 'scrolling canvas away from stationary pointer restores pass-through');
+    } finally {
+        bridge.destroy(h);
+    }
+
+    // 5. Document mode ignores clickThroughEmpty.
+    const docCanvas = doc.createElement('canvas');
+    docCanvas.style.pointerEvents = 'auto';
+    body.append(docCanvas);
+    const docH = bridge.mount(docCanvas, () => {}, false, true, true, 'data-testid', false, true);
+    try {
+        assert.equal(docH.clickThroughEmpty, false);
+        assert.equal(docCanvas.style.pointerEvents, 'auto');
+    } finally {
+        bridge.destroy(docH);
+    }
+});
+
+test('clickThroughEmpty prevents touch scroll hijack over hit rects and releases cleanly on touchend/touchcancel/destroy', () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostEl = doc.createElement('div');
+    body.append(hostEl);
+    const canvas = doc.createElement('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 400, right: 500, bottom: 400 });
+    body.append(canvas);
+
+    const registered = [];
+    const origAdd = win.addEventListener.bind(win);
+    const origRemove = win.removeEventListener.bind(win);
+    const removed = [];
+    win.addEventListener = (name, handler, options) => {
+        registered.push({ name, handler, options });
+        return origAdd(name, handler, options);
+    };
+    win.removeEventListener = (name, handler, options) => {
+        removed.push({ name, handler, options });
+        return origRemove(name, handler, options);
+    };
+
+    const h = bridge.mount(canvas, () => {}, false, false, false, 'data-testid', false, true);
+    try {
+        const tsReg = registered.find(r => r.name === 'touchstart' && r.options?.capture === true && r.options?.passive === false);
+        const tmReg = registered.find(r => r.name === 'touchmove' && r.options?.capture === true && r.options?.passive === false);
+        assert.ok(tsReg, 'touchstart registered in capture phase with passive:false');
+        assert.ok(tmReg, 'touchmove registered in capture phase with passive:false');
+
+        bridge.syncClickThrough(h, false, new Float32Array([100, 50, 220, 90]));
+
+        // Touch over empty region must NOT preventDefault so host page scrolls normally.
+        const emptyStart = {
+            type: 'touchstart', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 1, clientX: 20, clientY: 20 }],
+            touches: [{ identifier: 1, clientX: 20, clientY: 20 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(emptyStart);
+        assert.equal(emptyStart.defaultPrevented, false);
+
+        const emptyMove = {
+            type: 'touchmove', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 1, clientX: 25, clientY: 60 }],
+            touches: [{ identifier: 1, clientX: 25, clientY: 60 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(emptyMove);
+        assert.equal(emptyMove.defaultPrevented, false);
+
+        // Touch starting over hit rect calls preventDefault on touchstart and subsequent touchmove (even dragged into empty space).
+        const hitStart = {
+            type: 'touchstart', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 2, clientX: 150, clientY: 70 }],
+            touches: [{ identifier: 2, clientX: 150, clientY: 70 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(hitStart);
+        assert.equal(hitStart.defaultPrevented, true, 'touchstart on Rune hit rect prevents host touch-action panning');
+
+        const dragMove = {
+            type: 'touchmove', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 2, clientX: 350, clientY: 300 }],
+            touches: [{ identifier: 2, clientX: 350, clientY: 300 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(dragMove);
+        assert.equal(dragMove.defaultPrevented, true, 'touchmove for tracked touch prevents host scroll');
+
+        // Releasing tracked touch on touchend clears tracking so subsequent touchmove is not prevented.
+        win.dispatchEvent({
+            type: 'touchend', target: hostEl,
+            changedTouches: [{ identifier: 2, clientX: 350, clientY: 300 }],
+            touches: [],
+        });
+        const afterEndMove = {
+            type: 'touchmove', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 2, clientX: 360, clientY: 310 }],
+            touches: [{ identifier: 2, clientX: 360, clientY: 310 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(afterEndMove);
+        assert.equal(afterEndMove.defaultPrevented, false, 'touchend clears tracked touch identifier');
+
+        // Active capture flag catches touchstart even outside hit rect and touchcancel clears it.
+        bridge.syncClickThrough(h, true, new Float32Array([100, 50, 220, 90]));
+        const capturedStart = {
+            type: 'touchstart', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 3, clientX: 10, clientY: 10 }],
+            touches: [{ identifier: 3, clientX: 10, clientY: 10 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(capturedStart);
+        assert.equal(capturedStart.defaultPrevented, true, 'touchstart prevented while Rune capture is active');
+        bridge.syncClickThrough(h, false, new Float32Array([100, 50, 220, 90]));
+
+        win.dispatchEvent({
+            type: 'touchcancel', target: hostEl,
+            changedTouches: [{ identifier: 3, clientX: 10, clientY: 10 }],
+            touches: [],
+        });
+        const afterCancelMove = {
+            type: 'touchmove', target: hostEl, cancelable: true, defaultPrevented: false,
+            changedTouches: [{ identifier: 3, clientX: 15, clientY: 20 }],
+            touches: [{ identifier: 3, clientX: 15, clientY: 20 }],
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        win.dispatchEvent(afterCancelMove);
+        assert.equal(afterCancelMove.defaultPrevented, false, 'touchcancel clears tracked touch identifier');
+    } finally {
+        bridge.destroy(h);
+    }
+    assert.ok(removed.some(r => r.name === 'touchstart' && r.options?.capture === true && r.options?.passive === false), 'destroy cleans up touchstart listener');
+    assert.ok(removed.some(r => r.name === 'touchmove' && r.options?.capture === true && r.options?.passive === false), 'destroy cleans up touchmove listener');
+});
+
+test('clickThroughEmpty suppresses mid-hold contextmenu and post-release click after >500ms hold/drag', () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostBtn = doc.createElement('button');
+    body.append(hostBtn);
+    const canvas = doc.createElement('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 400, right: 500, bottom: 400 });
+    body.append(canvas);
+
+    const origPerf = Object.getOwnPropertyDescriptor(globalThis, 'performance');
+    let now = 1000;
+    Object.defineProperty(globalThis, 'performance', { value: { now: () => now }, configurable: true });
+    const h = bridge.mount(canvas, () => {}, false, false, false, 'data-testid', false, true);
+    try {
+        bridge.syncClickThrough(h, false, new Float32Array([100, 50, 220, 90]));
+
+        const mkEvent = (type, extra = {}) => ({
+            type, target: hostBtn, defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+            ...extra,
+        });
+
+        // Press over Rune hit rect at t=1000.
+        const down = mkEvent('pointerdown', { pointerType: 'touch', pointerId: 9, button: 0, buttons: 1, clientX: 150, clientY: 70 });
+        win.dispatchEvent(down);
+        assert.equal(down.defaultPrevented, true);
+
+        // Advance >500ms while still held: mid-hold contextmenu on host must be suppressed and must not clear suppression.
+        now = 1800;
+        const midCtx = mkEvent('contextmenu', { clientX: 150, clientY: 70 });
+        win.dispatchEvent(midCtx);
+        assert.equal(midCtx.defaultPrevented, true, 'mid-hold contextmenu after >500ms is prevented');
+        assert.equal(midCtx.propagationStopped, true, 'mid-hold contextmenu after >500ms stops propagation');
+
+        // A second mid-hold event (e.g. another contextmenu) is still suppressed while pointer stays down.
+        now = 2100;
+        const midCtx2 = mkEvent('contextmenu', { clientX: 150, clientY: 70 });
+        win.dispatchEvent(midCtx2);
+        assert.equal(midCtx2.defaultPrevented, true, 'suppression stays armed while pointer remains captured');
+
+        // Release at t=2200 (>1200ms after press): refreshes suppression window for post-release mouseup + click.
+        now = 2200;
+        const up = mkEvent('pointerup', { pointerType: 'touch', pointerId: 9, button: 0, buttons: 0, clientX: 150, clientY: 70 });
+        win.dispatchEvent(up);
+        assert.equal(up.defaultPrevented, true);
+
+        now = 2201;
+        const postMouseUp = mkEvent('mouseup', { button: 0, clientX: 150, clientY: 70 });
+        win.dispatchEvent(postMouseUp);
+        assert.equal(postMouseUp.defaultPrevented, true);
+        assert.equal(postMouseUp.propagationStopped, true);
+
+        now = 2202;
+        const postClick = mkEvent('click', { button: 0, clientX: 150, clientY: 70 });
+        win.dispatchEvent(postClick);
+        assert.equal(postClick.defaultPrevented, true, 'post-release click after >500ms hold is prevented');
+        assert.equal(postClick.propagationStopped, true, 'post-release click after >500ms hold stops propagation');
+
+        // Once the post-release click consumes the window (with zero captured pointers), a later host click passes through.
+        now = 2210;
+        const hostClick = mkEvent('click', { button: 0, clientX: 20, clientY: 20 });
+        win.dispatchEvent(hostClick);
+        assert.equal(hostClick.defaultPrevented, false);
+        assert.equal(hostClick.propagationStopped, false);
+    } finally {
+        bridge.destroy(h);
+        if (origPerf) Object.defineProperty(globalThis, 'performance', origPerf);
+    }
+});
+
+test('clickThroughEmpty stops propagation on consumed forwarded wheel and restores borrowed canvas pointer-events on destroy', () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostEl = doc.createElement('div');
+    body.append(hostEl);
+
+    // Borrowed embedded canvas with an explicit host inline pointer-events value.
+    const borrowed = doc.createElement('canvas');
+    borrowed.style.pointerEvents = 'all';
+    borrowed.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 400, right: 500, bottom: 400 });
+    body.append(borrowed);
+
+    const h = bridge.mount(borrowed, () => {}, true, false, false, 'data-testid', false, true);
+    try {
+        assert.equal(borrowed.style.pointerEvents, 'none', 'mount sets pointer-events:none after saving original');
+        bridge.syncClickThrough(h, false, new Float32Array([100, 50, 220, 90]));
+
+        // Consumed forwarded wheel over hit rect cancels default AND stops propagation.
+        const consumedWheel = {
+            type: 'wheel', target: hostEl, clientX: 150, clientY: 70, deltaX: 0, deltaY: 60, deltaMode: 0,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(consumedWheel);
+        assert.equal(consumedWheel.defaultPrevented, true);
+        assert.equal(consumedWheel.propagationStopped, true, 'consumed forwarded wheel stops propagation to host listeners');
+
+        // Unconsumed Ctrl+wheel pinch-zoom leaves both defaultPrevented and propagationStopped false.
+        const pinchWheel = {
+            type: 'wheel', target: hostEl, clientX: 150, clientY: 70, deltaX: 0, deltaY: -10, deltaMode: 0, ctrlKey: true,
+            defaultPrevented: false, propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+        };
+        win.dispatchEvent(pinchWheel);
+        assert.equal(pinchWheel.defaultPrevented, false);
+        assert.equal(pinchWheel.propagationStopped, false, 'unconsumed forwarded wheel does not stop propagation');
+    } finally {
+        bridge.destroy(h);
+    }
+    assert.equal(borrowed.style.pointerEvents, 'all', 'destroy restores borrowed embedded canvas original pointer-events');
+
+    // Borrowed embedded canvas with no inline pointer-events ('') restores to '' on destroy.
+    const unsetCanvas = doc.createElement('canvas');
+    unsetCanvas.style.pointerEvents = '';
+    body.append(unsetCanvas);
+    const h2 = bridge.mount(unsetCanvas, () => {}, true, false, false, 'data-testid', false, true);
+    try {
+        assert.equal(unsetCanvas.style.pointerEvents, 'none');
+    } finally {
+        bridge.destroy(h2);
+    }
+    assert.equal(unsetCanvas.style.pointerEvents, '', 'destroy restores empty original pointer-events');
+});
+test('preserveHostFocus never steals DOM focus on mount, background redraws, non-focusing clicks, or document copy', async () => {
+    const { doc, body } = installDom({ platform: 'Linux x86_64' });
+    const hostInput = doc.createElement('input');
+    body.append(hostInput);
+    hostInput.focus();
+    assert.equal(doc.activeElement, hostInput);
+
+    // Full-viewport canvas with preserveHostFocus=true (without clickThroughEmpty):
+    // must NOT auto-focus on mount even when activeElement is document.body.
+    const fullCanvas = doc.createElement('canvas');
+    let fullCanvasFocusCalls = 0;
+    const origFullFocus = fullCanvas.focus.bind(fullCanvas);
+    fullCanvas.focus = (...args) => { fullCanvasFocusCalls += 1; return origFullFocus(...args); };
+    body.append(fullCanvas);
+    doc.activeElement = body;
+    const fullH = bridge.mount(fullCanvas, () => {}, false, false, false, 'data-testid', false, false, true);
+    try {
+        await Promise.resolve();
+        assert.equal(doc.activeElement, body, 'full-viewport preserveHostFocus must not focus canvas on mount');
+        assert.equal(fullCanvasFocusCalls, 0);
+
+        // Background frames: sync, syncA11y, focusA11y, syncCopy, and non-focusing activate() must not steal focus.
+        bridge.sync(fullH, '', '', 0, 0, 0, false);
+        bridge.syncA11y(fullH, JSON.stringify([{ k: 'button', p: 'nav/home', t: 'Home', r: [0, 0, 80, 32] }]));
+        bridge.focusA11y(fullH, '');
+        bridge.syncCopy(fullH, 'rune selection');
+        bridge.activate(fullH);
+        assert.equal(doc.activeElement, body);
+        assert.equal(fullCanvasFocusCalls, 0);
+
+        // Document copy while document.body is active must not hijack host page copy.
+        let copied = '';
+        const copyEv = {
+            type: 'copy',
+            target: body,
+            defaultPrevented: false,
+            preventDefault() { this.defaultPrevented = true; },
+            clipboardData: { setData(_t, v) { copied = v; } },
+        };
+        doc.dispatchEvent(copyEv);
+        assert.equal(copyEv.defaultPrevented, false);
+        assert.equal(copied, '');
+    } finally {
+        bridge.destroy(fullH);
+    }
+
+    // Embedded canvas with focused host input: mount, background frames, and pointer clicks without Rune focus keep hostInput focused.
+    hostInput.focus();
+    assert.equal(doc.activeElement, hostInput);
+    const canvas = doc.createElement('canvas');
+    let canvasFocusCalls = 0;
+    const origFocus = canvas.focus.bind(canvas);
+    canvas.focus = (...args) => { canvasFocusCalls += 1; return origFocus(...args); };
+    body.append(canvas);
+
+    const h = bridge.mount(canvas, () => {}, true, false, false, 'data-testid', false, false, true);
+    try {
+        await Promise.resolve();
+        assert.equal(doc.activeElement, hostInput, 'embedded mount preserves host input focus');
+
+        // Pointerdown/mousedown prevent default so the browser does not auto-focus canvas,
+        // and activate() with no focused Rune control/field stays a no-op.
+        const pd = { type: 'pointerdown', target: canvas, pointerType: 'mouse', pointerId: 1, button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        const md = { type: 'mousedown', target: canvas, button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        canvas.dispatchEvent(pd);
+        canvas.dispatchEvent(md);
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        bridge.syncRuneFocus(h, false);
+        bridge.activate(h);
+        assert.equal(pd.defaultPrevented, true);
+        assert.equal(md.defaultPrevented, true);
+        assert.equal(doc.activeElement, hostInput, 'non-focusing click keeps host input focused');
+        assert.equal(canvasFocusCalls, 0);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('preserveHostFocus allows explicit text input and control focus with a11y parity and releases back to host on Escape or blur', async () => {
+    const { doc, body } = installDom({ platform: 'Linux x86_64' });
+    const hostInput = doc.createElement('input');
+    const hostOther = doc.createElement('button');
+    body.append(hostInput, hostOther);
+
+    const canvas = doc.createElement('canvas');
+    let canvasFocusCalls = 0;
+    const origFocus = canvas.focus.bind(canvas);
+    canvas.focus = (...args) => { canvasFocusCalls += 1; return origFocus(...args); };
+    body.append(canvas);
+
+    const events = [];
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), true, false, false, 'data-testid', false, false, true);
+    try {
+        // 1. Explicit click into Rune text input: focuses hidden textarea and remembers hostInput.
+        hostInput.focus();
+        bridge.syncRuneFocus(h, true);
+        bridge.sync(h, 'search', 'hi', 0, 2, 2, false);
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Search' }));
+        bridge.activate(h);
+        assert.equal(doc.activeElement, h.textarea, 'clicking Rune text input focuses text proxy');
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Search');
+        assert.equal(canvasFocusCalls, 0);
+
+        // Unhandled Escape in text field blurs Rune field and restores focus to hostInput (never canvas).
+        events.length = 0;
+        const escField = { type: 'keydown', key: 'Escape', code: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        h.textarea.dispatchEvent(escField);
+        assert.ok(events.some(e => e.kind === 'field_blur' && e.key === 'search'));
+        assert.equal(doc.activeElement, hostInput, 'Escape in Rune text field returns focus to prior host element');
+        assert.equal(canvasFocusCalls, 0);
+
+        // Syncing cleared text field after blur also keeps focus on hostInput without focusing canvas.
+        bridge.syncRuneFocus(h, false);
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        assert.equal(doc.activeElement, hostInput);
+        assert.equal(canvasFocusCalls, 0);
+
+        // 2. Programmatic/Rune-handled blur of a focused text field releases directly back to hostInput (never canvas).
+        bridge.syncRuneFocus(h, true);
+        bridge.sync(h, 'search', 'abc', 0, 3, 3, false);
+        bridge.activate(h);
+        assert.equal(doc.activeElement, h.textarea);
+        bridge.syncRuneFocus(h, false);
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        assert.equal(doc.activeElement, hostInput, 'clearing Rune text focus releases back to hostInput');
+        assert.equal(canvasFocusCalls, 0);
+
+        // 3. Moving focus from Rune text field to a focusable Rune button (Tab inside widget) moves DOM focus to canvas.
+        bridge.syncRuneFocus(h, true);
+        bridge.sync(h, 'search', 'abc', 0, 3, 3, false);
+        bridge.activate(h);
+        assert.equal(doc.activeElement, h.textarea);
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Submit' }));
+        assert.equal(doc.activeElement, canvas, 'Tab from Rune text input to Rune button moves focus to canvas');
+        assert.ok(canvas.getAttribute('aria-activedescendant'), 'a11y active-descendant parity preserved');
+
+        // Releasing Rune control focus via syncRuneFocus(false) returns focus to hostInput.
+        bridge.syncRuneFocus(h, false);
+        bridge.focusA11y(h, '');
+        assert.equal(doc.activeElement, hostInput, 'blurring Rune control returns focus to prior host element');
+        assert.equal(canvas.getAttribute('aria-activedescendant'), null);
+
+        // 4. Focusing a non-text Rune control then pressing unhandled Escape emits canvas_blur and restores hostInput.
+        events.length = 0;
+        bridge.syncRuneFocus(h, true);
+        bridge.activate(h);
+        assert.equal(doc.activeElement, canvas);
+        const escCanvas = { type: 'keydown', key: 'Escape', code: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        canvas.dispatchEvent(escCanvas);
+        assert.ok(events.some(e => e.kind === 'canvas_blur'));
+        assert.equal(doc.activeElement, hostInput);
+
+        // 5. Clicking a different host element while canvas holds Rune focus emits canvas_blur and does NOT pull focus back.
+        events.length = 0;
+        bridge.syncRuneFocus(h, true);
+        bridge.activate(h);
+        assert.equal(doc.activeElement, canvas);
+        hostOther.focus();
+        doc.dispatchEvent({ type: 'focusin', target: hostOther });
+        await Promise.resolve();
+        assert.ok(events.some(e => e.kind === 'canvas_blur'));
+        bridge.syncRuneFocus(h, false);
+        assert.equal(doc.activeElement, hostOther, 'focus stays on newly focused host element');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('preserveHostFocus supports Tab entry without trapping Tab, popup menu focus handoff, and clickThroughEmpty composition', async () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostInput = doc.createElement('input');
+    const hostButton = doc.createElement('button');
+    body.append(hostInput, hostButton);
+
+    const canvas = doc.createElement('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 400, right: 500, bottom: 400 });
+    body.append(canvas);
+
+    const events = [];
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), true, false, false, 'data-testid', false, true, true);
+    try {
+        await Promise.resolve();
+        assert.equal(canvas.style.pointerEvents, 'none', 'clickThroughEmpty composes with preserveHostFocus');
+
+        // Explicit Tab entry onto canvas remembers relatedTarget; unhandled Tab when no Rune control is focused is NOT prevented.
+        hostInput.focus();
+        canvas.focus();
+        canvas.dispatchEvent({ type: 'focus', target: canvas, relatedTarget: hostInput });
+        const tabEv = { type: 'keydown', key: 'Tab', code: 'Tab', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        canvas.dispatchEvent(tabEv);
+        assert.equal(tabEv.defaultPrevented, false, 'Tab on unfocused canvas passes through to host tab flow');
+
+        // Unhandled Escape on canvas returns focus to prior hostInput (relatedTarget from Tab).
+        const escEv = { type: 'keydown', key: 'Escape', code: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        canvas.dispatchEvent(escEv);
+        assert.equal(doc.activeElement, hostInput, 'Escape on Tab-focused canvas restores prior host focus');
+
+        // Opening a Rune popup menu focuses the menu, and Escape returns focus cleanly to hostInput (not canvas).
+        const spec = JSON.stringify({ items: [{ id: 'a', title: 'Action' }] });
+        bridge.showMenu(h, spec, 40, 40, 160, false);
+        const menu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+        assert.ok(menu);
+        assert.equal(doc.activeElement, menu);
+        assert.equal(canvas.style.pointerEvents, 'auto', 'clickThroughEmpty pins pointer-events:auto while menu is open');
+        doc.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopPropagation() {} });
+        assert.equal(doc.activeElement, hostInput, 'Escape closing popup menu restores hostInput instead of canvas');
+        assert.equal(canvas.style.pointerEvents, 'none', 'clickThroughEmpty restores pointer-events:none after menu closes');
+
+        // Opening a popup menu then clicking an outside host button dismisses without stealing focus back to hostInput or canvas.
+        bridge.showMenu(h, spec, 40, 40, 160, false);
+        doc.dispatchEvent({ type: 'pointerdown', target: hostButton });
+        hostButton.focus();
+        assert.equal(doc.activeElement, hostButton, 'clicking external host element while menu is open keeps focus on clicked host element');
+
+        // Click-through hit rect hover/click over non-focusing surface does not steal focus from hostButton.
+        bridge.syncClickThrough(h, false, new Float32Array([100, 50, 220, 90]));
+        win.dispatchEvent({ type: 'pointermove', target: hostButton, clientX: 150, clientY: 70, pointerType: 'mouse', pointerId: 1 });
+        assert.equal(canvas.style.pointerEvents, 'auto');
+        bridge.activate(h);
+        assert.equal(doc.activeElement, hostButton, 'non-focusing hit-rect interaction preserves host focus');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('full-window and document apps synchronize <html lang> while embedded and click-through islands leave host lang untouched', () => {
+    // 1. Full-window mount on host page with no <html lang> applies fallback and restores on destroy.
+    {
+        const { doc, h } = setup();
+        assert.equal(doc.documentElement.getAttribute('lang'), 'en', 'missing <html lang> gets WCAG 3.1.1 fallback');
+        bridge.syncA11y(h, JSON.stringify({ p: 1, lang: 'ar-EG' }));
+        assert.equal(h.a11y.getAttribute('lang'), 'ar-EG');
+        assert.equal(doc.documentElement.getAttribute('lang'), 'ar-EG');
+        bridge.syncA11y(h, JSON.stringify({ p: 1, lang: '' }));
+        assert.equal(h.a11y.getAttribute('lang'), null);
+        assert.equal(doc.documentElement.getAttribute('lang'), 'en', 'clearing explicit lang keeps fallback while mounted');
+        bridge.destroy(h);
+        assert.equal(doc.documentElement.getAttribute('lang'), null, 'destroy restores original missing <html lang>');
+    }
+
+    // 2. Host page with existing <html lang="fr"> preserves it across override, clear, and destroy.
+    {
+        const { doc, body } = installDom();
+        doc.documentElement.setAttribute('lang', 'fr');
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const h = bridge.mount(canvas, () => {}, false, false, true);
+        try {
+            assert.equal(doc.documentElement.getAttribute('lang'), 'fr');
+            bridge.syncA11y(h, JSON.stringify({ p: 1, lang: 'de-DE' }));
+            assert.equal(doc.documentElement.getAttribute('lang'), 'de-DE');
+            bridge.syncA11y(h, JSON.stringify({ p: 1, lang: '' }));
+            assert.equal(doc.documentElement.getAttribute('lang'), 'fr');
+        } finally {
+            bridge.destroy(h);
+        }
+        assert.equal(doc.documentElement.getAttribute('lang'), 'fr');
+    }
+
+    // 3. Embedded and click-through islands never mutate <html lang>.
+    for (const [embedded, clickThrough] of [[true, false], [false, true]]) {
+        const { doc, body } = installDom();
+        doc.documentElement.setAttribute('lang', 'ja');
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const h = bridge.mount(canvas, () => {}, embedded, false, false, 'data-testid', false, clickThrough, false);
+        try {
+            bridge.syncA11y(h, JSON.stringify({ p: 1, lang: 'es-ES' }));
+            assert.equal(h.a11y.getAttribute('lang'), 'es-ES');
+            assert.equal(doc.documentElement.getAttribute('lang'), 'ja', 'embedded/click-through must not mutate <html lang>');
+        } finally {
+            bridge.destroy(h);
+        }
+        assert.equal(doc.documentElement.getAttribute('lang'), 'ja');
+    }
+});
+
+test('semantic <main> skip-link target receives programmatic focus in document mode without breaking native hash scroll', () => {
+    const { doc, events, h } = setup({ page: true });
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'link', p: '#0/skip', r: [0, 0, 140, 24], t: 'Skip to main content', h: '#main-content' },
+            { k: 'group', g: 'main', p: '#0/main', r: [0, 40, 320, 400], i: 'main-content' },
+            { k: 'heading', p: '#0/main/h1', r: [0, 0, 200, 32], l: 1, t: 'Welcome', a: 1 },
+        ]));
+
+        const skipLink = h.a11yNodes.get('a:#0/skip');
+        const mainEl = h.a11yNodes.get('main:#0/main');
+        assert.ok(skipLink && mainEl);
+        assert.equal(mainEl.getAttribute('tabindex'), '-1', '<main id> is programmatically focusable for skip links');
+        assert.equal(mainEl.tabIndex, -1);
+
+        let prevented = false;
+        skipLink.dispatchEvent({
+            type: 'click',
+            button: 0,
+            defaultPrevented: false,
+            preventDefault() { prevented = true; },
+        });
+        assert.equal(prevented, false, 'same-page #fragment skip link preserves native hash scroll');
+        assert.equal(doc.activeElement, mainEl, 'activating skip link moves DOM focus to <main>');
+        assert.equal(events.some(e => e.kind === 'a11y_press'), false);
+
+        // Removing id clears tabindex="-1" cleanly.
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'main', p: '#0/main', r: [0, 40, 320, 400] },
+        ]));
+        assert.equal(mainEl.getAttribute('tabindex'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('announceA11y exposes polite status and assertive alert live regions and drops stale overlapping rAF writes', () => {
+    const origRafDesc = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const rafQueue = [];
+    Object.defineProperty(globalThis, 'requestAnimationFrame', {
+        value: cb => { rafQueue.push(cb); return rafQueue.length; },
+        configurable: true,
+        writable: true,
+    });
+    const { h } = setup();
+    try {
+        bridge.announceA11y(h, 'Saving...', false);
+        bridge.announceA11y(h, 'Saved', false);
+        bridge.announceA11y(h, 'Invalid email address', true);
+
+        const polite = h.live.polite;
+        const assertive = h.live.assertive;
+        assert.equal(polite.getAttribute('role'), 'status');
+        assert.equal(polite.getAttribute('aria-live'), 'polite');
+        assert.equal(polite.getAttribute('aria-atomic'), 'true');
+        assert.equal(polite.getAttribute('aria-relevant'), 'additions text');
+        assert.equal(assertive.getAttribute('role'), 'alert');
+        assert.equal(assertive.getAttribute('aria-live'), 'assertive');
+        assert.equal(assertive.getAttribute('aria-atomic'), 'true');
+        assert.equal(assertive.getAttribute('aria-relevant'), 'additions text');
+
+        // Running the stale first rAF callback must NOT overwrite with 'Saving...'.
+        rafQueue[0]();
+        assert.equal(polite.textContent, '');
+        rafQueue[1]();
+        assert.equal(polite.textContent, 'Saved');
+        rafQueue[2]();
+        assert.equal(assertive.textContent, 'Invalid email address');
+    } finally {
+        bridge.destroy(h);
+        if (origRafDesc) Object.defineProperty(globalThis, 'requestAnimationFrame', origRafDesc);
+        else delete globalThis.requestAnimationFrame;
+    }
+});

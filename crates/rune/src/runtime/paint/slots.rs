@@ -107,7 +107,7 @@ pub(in crate::runtime) fn push_backdrop_blur(instances: &mut Vec<Instance>, sigm
         clip,
         fade: crate::render::pack_fade(fade, fade_origin, clip),
     };
-    if let Some(radii) = round { record.round_clip_corners(radii); }
+    if let Some(radii) = round { super::content::clip::apply_rounded_clip_to_instance(&mut record, radii); }
     instances.push(record);
     let radius = crate::system_material::clamp_radius(radii, rect[2], rect[3]);
     if continuous { -radius } else { radius }

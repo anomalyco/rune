@@ -15,9 +15,10 @@ mod sealed {
     pub struct Erased;
     pub struct StateOnly<S>(PhantomData<fn(&mut S)>);
     pub struct StateTx<S>(PhantomData<fn(&mut S)>);
+    pub struct PressSlot<'a>(pub(super) &'a mut Option<PressFn>);
 
     pub trait Sealed<M> {
-        fn chain_into(self, slot: &mut Option<PressFn>) -> bool;
+        fn chain_into(self, slot: PressSlot<'_>) -> bool;
     }
 }
 
@@ -47,7 +48,7 @@ pub(super) fn chain_press_into<M>(
     slot: &mut Option<PressFn>,
     handler: impl IntoPressHandler<M>,
 ) -> bool {
-    handler.chain_into(slot)
+    handler.chain_into(sealed::PressSlot(slot))
 }
 
 /// Sealed conversion into an [`El`](crate::El) press-handler slot.
@@ -77,8 +78,8 @@ pub trait IntoPressHandler<M>: sealed::Sealed<M> {
 
 impl sealed::Sealed<sealed::Erased> for TxHandler {
     #[inline]
-    fn chain_into(self, slot: &mut Option<PressFn>) -> bool {
-        super::setters::chain_press_fn(slot, self.0)
+    fn chain_into(self, slot: sealed::PressSlot<'_>) -> bool {
+        super::setters::chain_press_fn(slot.0, self.0)
     }
 }
 impl IntoPressHandler<sealed::Erased> for TxHandler {
@@ -90,8 +91,8 @@ impl IntoPressHandler<sealed::Erased> for TxHandler {
 
 impl<S: 'static, F: Fn(&mut S) + 'static> sealed::Sealed<sealed::StateOnly<S>> for F {
     #[inline]
-    fn chain_into(self, slot: &mut Option<PressFn>) -> bool {
-        chain_press_closure(slot, move |s, _tx| self(downcast::<S>(s)))
+    fn chain_into(self, slot: sealed::PressSlot<'_>) -> bool {
+        chain_press_closure(slot.0, move |s, _tx| self(downcast::<S>(s)))
     }
 }
 impl<S: 'static, F: Fn(&mut S) + 'static> IntoPressHandler<sealed::StateOnly<S>> for F {
@@ -103,8 +104,8 @@ impl<S: 'static, F: Fn(&mut S) + 'static> IntoPressHandler<sealed::StateOnly<S>>
 
 impl<S: 'static, F: Fn(&mut S, &mut Tx) + 'static> sealed::Sealed<sealed::StateTx<S>> for F {
     #[inline]
-    fn chain_into(self, slot: &mut Option<PressFn>) -> bool {
-        chain_press_closure(slot, move |s, tx| self(downcast::<S>(s), tx))
+    fn chain_into(self, slot: sealed::PressSlot<'_>) -> bool {
+        chain_press_closure(slot.0, move |s, tx| self(downcast::<S>(s), tx))
     }
 }
 impl<S: 'static, F: Fn(&mut S, &mut Tx) + 'static> IntoPressHandler<sealed::StateTx<S>> for F {

@@ -367,6 +367,66 @@ fn excursion_catches_expand_hold_collapse_and_passes_monotonic_expand() {
 }
 
 #[test]
+fn excursion_ignores_centered_rotation_aabb_and_catches_real_vertical_bounce() {
+    // A 12x12 chevron rotating 0 -> 90 deg about its center (106, 106): its rotated AABB
+    // expands to 12*sqrt(2) (~17 pt) at 45 deg, shifting rect[1] by ~(sqrt(2)-1)/2*12 (~2.5 pt)
+    // out and back (~5 pt TV) while its vertical center stays fixed.
+    let rotated = |cy_at: &dyn Fn(f32) -> f32| -> Vec<(usize, [f32; 4], f32)> {
+        (0usize..90).map(|k| {
+            let t = ((k.saturating_sub(15) as f32) / 40.0).clamp(0.0, 1.0);
+            let p = t * t * (3.0 - 2.0 * t);
+            let angle = p * std::f32::consts::FRAC_PI_2;
+            let side = 12.0 * (angle.cos().abs() + angle.sin().abs());
+            let cx = 106.0;
+            let cy = cy_at(p);
+            (k, [cx - side * 0.5, cy - side * 0.5, side, side], 1.0)
+        }).collect()
+    };
+
+    // Pure centered rotation: 0 excursion and no false reversal/overshoot/jiggle.
+    let r_pure = rec(vec![("chevron", rotated(&|_| 106.0))], 90);
+    assert!(
+        excursion::max_track_excursion(&r_pure, &r_pure.tracks[0]).map_or(0.0, |x| x.0) < 1e-3,
+        "centered rotation must score ~0 excursion"
+    );
+    assert!(kinds(&r_pure).is_empty(), "pure centered rotation must pass: {:?}", check(&r_pure));
+
+    // Centered rotation while gliding monotonically upward 30 pt: still 0 excursion and clean.
+    let r_glide = rec(vec![("chevron", rotated(&|p| 106.0 - 30.0 * p))], 90);
+    assert!(
+        excursion::max_track_excursion(&r_glide, &r_glide.tracks[0]).map_or(0.0, |x| x.0) < 1e-3,
+        "rotating during monotonic glide must score ~0 excursion"
+    );
+    assert!(kinds(&r_glide).is_empty(), "rotating monotonic glide must pass: {:?}", check(&r_glide));
+
+    // Centered rotation combined with a real 6 pt vertical center bounce (12 pt excursion): caught.
+    let r_bounce = rec(vec![("chevron", rotated(&|p| 106.0 - 6.0 * (p * std::f32::consts::PI).sin()))], 90);
+    let f = check(&r_bounce);
+    assert!(
+        f.iter().any(|x| x.kind == "excursion" && x.detail.contains("12.0 pt")),
+        "real vertical bounce during rotation must still report excursion: {f:?}"
+    );
+
+    // Non-rotating centered scale pulse (scale changes 1.0 -> 1.3 -> 1.0) is not mistaken for rotation.
+    let scale_pulse: Vec<_> = (0usize..90).map(|k| {
+        let t = ((k.saturating_sub(15) as f32) / 40.0).clamp(0.0, 1.0);
+        let s = 1.0 + 0.3 * (t * std::f32::consts::PI).sin();
+        let side = 20.0 * s;
+        (k, [100.0 - side * 0.5, 100.0 - side * 0.5, side, side], 1.0)
+    }).collect();
+    let mut r_scale = rec(vec![("badge", scale_pulse)], 90);
+    for (k, snap) in &mut r_scale.tracks[0].frames {
+        let t = ((k.saturating_sub(15) as f32) / 40.0).clamp(0.0, 1.0);
+        snap.scale = 1.0 + 0.3 * (t * std::f32::consts::PI).sin();
+    }
+    assert!(
+        kinds(&r_scale).contains(&"reversal"),
+        "non-rotating centered scale pulse must still report reversal: {:?}",
+        check(&r_scale)
+    );
+}
+
+#[test]
 fn step_snap_catches_one_frame_snap_followed_by_spring_settle_even_while_scrolling_or_live() {
     let mut fs = Vec::new();
     let mut y = 200.0f32;

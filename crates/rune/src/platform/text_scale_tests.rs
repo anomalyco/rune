@@ -102,6 +102,38 @@ fn maps_ios_dynamic_type_categories_and_body_points() {
 }
 
 #[test]
+fn maps_clamps_and_falls_back_for_macos_preferred_body_points() {
+    assert_eq!(from_macos_body_points(MACOS_DEFAULT_BODY_PT), Some(1.0));
+    assert_eq!(from_macos_body_points(16.25), Some(1.25));
+    assert_eq!(from_macos_body_points(19.5), Some(1.5));
+    assert_eq!(from_macos_body_points(26.0), Some(2.0));
+    assert_eq!(from_macos_body_points(1.0), Some(MIN));
+    assert_eq!(from_macos_body_points(100.0), Some(MAX));
+    assert_eq!(from_macos_body_points(0.0), None);
+    assert_eq!(from_macos_body_points(-13.0), None);
+    assert_eq!(from_macos_body_points(f64::NAN), None);
+    assert_eq!(from_macos_body_points(f64::INFINITY), None);
+    assert_eq!(from_macos_body_points(f64::NEG_INFINITY), None);
+
+    // Preferred body font takes precedence over NSFont.systemFontSize when valid.
+    assert_eq!(resolve_macos_scale(Some(19.5), Some(13.0)), 1.5);
+    assert_eq!(resolve_macos_scale(Some(13.0), Some(19.5)), 1.0);
+    // Missing or invalid preferred body falls back to NSFont.systemFontSize.
+    assert_eq!(resolve_macos_scale(None, Some(16.25)), 1.25);
+    assert_eq!(resolve_macos_scale(Some(0.0), Some(16.25)), 1.25);
+    assert_eq!(resolve_macos_scale(Some(-5.0), Some(16.25)), 1.25);
+    assert_eq!(resolve_macos_scale(Some(f64::NAN), Some(13.0)), 1.0);
+    // When both are unavailable or invalid, falls back safely to 1.0.
+    assert_eq!(resolve_macos_scale(None, None), DEFAULT);
+    assert_eq!(resolve_macos_scale(Some(0.0), Some(-13.0)), DEFAULT);
+    assert_eq!(resolve_macos_scale(Some(f64::NAN), Some(f64::INFINITY)), DEFAULT);
+    // Extreme positive values clamp into MIN..=MAX.
+    assert_eq!(resolve_macos_scale(Some(1.0), Some(13.0)), MIN);
+    assert_eq!(resolve_macos_scale(Some(100.0), Some(13.0)), MAX);
+    assert_eq!(resolve_macos_scale(None, Some(100.0)), MAX);
+}
+
+#[test]
 fn cx_system_text_scale_defaults_to_one_rebuilds_view_and_memos_and_short_circuits_repeats() {
     struct State {
         views: Rc<Cell<usize>>,

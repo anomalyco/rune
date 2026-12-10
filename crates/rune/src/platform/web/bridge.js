@@ -194,6 +194,44 @@ export function passwordInput(event, input, key, send) {
     if (kind === 'secure_replace' || text) send({ kind, key, text });
 }
 
+const BCP47_LANG = /^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$/;
+
+function fallbackDocLang() {
+    const raw = String(globalThis.navigator?.language ?? '').trim();
+    return BCP47_LANG.test(raw) ? raw : 'en';
+}
+
+function syncDocumentLang(h, nextLang) {
+    if (h.embedded || h.clickThroughEmpty) return;
+    const root = typeof document !== 'undefined' ? document?.documentElement : null;
+    if (!root) return;
+    if (nextLang) {
+        if (!h.docLangSaved) {
+            h.docLangBefore = root.getAttribute('lang');
+            h.docLangSaved = true;
+        }
+        if (root.getAttribute('lang') !== nextLang) root.setAttribute('lang', nextLang);
+    } else if (h.docLangSaved) {
+        const restore = h.docLangFallback ?? h.docLangBefore;
+        if (restore !== null && restore !== undefined) {
+            if (root.getAttribute('lang') !== restore) root.setAttribute('lang', restore);
+        } else if (root.getAttribute('lang') !== null) {
+            root.removeAttribute('lang');
+        }
+    }
+}
+
+function focusHashTarget(h, id) {
+    if (!id) return;
+    const target = h.a11y.querySelector(`#${cssEscape(id)}`);
+    if (!target || typeof target.focus !== 'function') return;
+    if (!/^(A|BUTTON|INPUT|TEXTAREA|SELECT)$/.test(target.tagName) && target.getAttribute('tabindex') === null) {
+        target.tabIndex = -1;
+        target.setAttribute('tabindex', '-1');
+    }
+    target.focus({ preventScroll: false });
+}
+
 // What a page's mirror needs: focus rings on its links and buttons, and a selection highlight
 // over its transparent text. The page can restyle both.
 const PAGE_CSS = `[data-rune-a11y] :focus-visible{outline:2px solid var(--rune-focus,Highlight);outline-offset:2px;border-radius:4px}
@@ -325,8 +363,12 @@ function syncEmbeddedMirrorBox(h) {
     }
 }
 
-export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 'data-testid', automation = false) {
+export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 'data-testid', automation = false, clickThroughEmpty = false, preserveHostFocus = false) {
     const instanceId = nextBridgeId++;
+    const ctEnabled = !!clickThroughEmpty && !page;
+    const phfEnabled = !!preserveHostFocus && !page;
+    const clickThroughBefore = ctEnabled ? (canvas.style?.pointerEvents ?? '') : null;
+    if (ctEnabled && canvas.style) canvas.style.pointerEvents = 'none';
     const auto = resolveAutomation(automation);
     const form = document.createElement('form');
     form.setAttribute('novalidate', '');
@@ -387,7 +429,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
         document.body.append(a11y);
     }
-    const h = { instanceId, canvas, form, textarea, input, password, a11y, canvasObserver: null, addedRole: false, addedAriaLabel: false, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, canvas, form, textarea, input, password, a11y, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', autofill: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, copyText: '', composing: false, composition: '', shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
@@ -402,7 +444,19 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         pressedPointers: new Map(), pointerEndTimers: new Map(), pointerGen: 0, gestureUsed: false, gestureActive: false,
         autoscroll: false, middleDownInAutoscroll: false, suppressMiddlePaste: false, middlePasteTimer: 0, autoscrollSwallowPointerId: null,
         fileDragActive: false, dropEffect: '', dropClaimed: false,
-        pointerLocked: false, pointerLockPending: false, pointerLockSeq: 0, pointerLockHasPromise: false, pointerLockCalling: false, pointerLockSyncError: false, pointerLockUnadjustedFailed: false };
+        pointerLocked: false, pointerLockPending: false, pointerLockSeq: 0, pointerLockHasPromise: false, pointerLockCalling: false, pointerLockSyncError: false, pointerLockUnadjustedFailed: false,
+        clickThroughEmpty: ctEnabled, clickThroughBefore, ctCapture: false, ctRects: null, ctIntercepting: !ctEnabled, ctClientX: NaN, ctClientY: NaN, ctCapturedPointers: new Set(), ctCapturedTouches: new Set(), ctSuppressHostClickUntil: 0,
+        preserveHostFocus: phfEnabled, runeFocused: false, priorHostFocus: null };
+    if (!embedded && !ctEnabled && typeof document !== 'undefined' && document?.documentElement) {
+        const existingLang = document.documentElement.getAttribute('lang');
+        if (!existingLang || !existingLang.trim()) {
+            const fallback = fallbackDocLang();
+            h.docLangBefore = existingLang;
+            h.docLangSaved = true;
+            h.docLangFallback = fallback;
+            document.documentElement.setAttribute('lang', fallback);
+        }
+    }
     // `after` runs once the event has reached Rust (or was dropped), even when it is deferred.
     const send = (event, after) => {
         const message = JSON.stringify(event);
@@ -417,7 +471,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     };
     const MOD_KEYS = ['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'Hyper'];
     listen(form, 'submit', event => event.preventDefault());
-    const ownsTarget = target => target === canvas || target === textarea || target === input || target === password || target === form || (target instanceof Node && a11y.contains(target));
+    const ownsTarget = target => ownsBridgeTarget(h, target);
     const modState = (event, name) => typeof event.getModifierState === 'function' && !!event.getModifierState(name);
     const syncMods = event => {
         const bits = (event.shiftKey ? 1 : 0)
@@ -632,6 +686,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         reconcileFocus(false);
     };
     listen(document, 'focusin', event => {
+        if (h.preserveHostFocus && event.target && !ownsTarget(event.target) && !isMenuTarget(h, event.target) && !event.target?.hasAttribute?.('data-rune-clipboard')) {
+            h.priorHostFocus = null;
+        }
         if (h.disposed || h.syncing || !h.key || !h.domFocused || typeof h.menu?.done === 'function') return;
         if (event.target === h.field || event.target?.hasAttribute?.('data-rune-clipboard')) return;
         h.pendingFieldBlur = true;
@@ -648,7 +705,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         clearPointerEndTimer(pid);
         h.pressedPointers.delete(pid);
         if (h.disposed) return;
-        if (h.pressedPointers.size === 0) applyKeyboardShift(h);
+        if (h.pressedPointers.size === 0) {
+            applyKeyboardShift(h);
+            if (h.clickThroughEmpty) updateClickThrough(h, false);
+        }
         if (h.pendingFieldBlur) queueMicrotask(checkFieldBlur);
         else if (h.key && h.domFocused && !isFieldFocused(h)) queueMicrotask(reconcileOnActivity);
     };
@@ -698,11 +758,20 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     listen(window, 'keyup', event => {
         if (event.target === canvas && MOD_KEYS.includes(event.key)) syncMods(event);
     }, { passive: true });
-    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.gestureUsed = false; h.gestureActive = false; resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); });
+    const resetClickThroughSession = () => {
+        if (!h.clickThroughEmpty) return;
+        h.ctCapturedPointers.clear();
+        h.ctCapturedTouches.clear();
+        h.ctSuppressHostClickUntil = 0;
+        h.ctClientX = NaN;
+        h.ctClientY = NaN;
+        updateClickThrough(h, false);
+    };
+    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.gestureUsed = false; h.gestureActive = false; resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession(); });
     listen(window, 'focus', () => { if (h.key && h.domFocused && !isFieldFocused(h)) scheduleReconcile(false); });
     listen(document, 'visibilitychange', () => {
         if (document.hidden) {
-            h.modBits = 0; h.activeTouchId = null; h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.gestureUsed = false; h.gestureActive = false; resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h);
+            h.modBits = 0; h.activeTouchId = null; h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.gestureUsed = false; h.gestureActive = false; resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession();
         } else if (h.key && h.domFocused && !isFieldFocused(h)) {
             scheduleReconcile(false);
         }
@@ -727,12 +796,14 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.pointerLockPending = false;
             h.pointerLockHasPromise = false;
             const seq = h.pointerLockSeq;
+            if (h.clickThroughEmpty) updateClickThrough(h, false);
             send({ kind: 'pointer_lock', locked: true });
             upgradeUnadjustedMovement(h, seq);
         } else if (h.pointerLocked) {
             h.pointerLocked = false;
             h.pointerLockPending = false;
             h.pointerLockHasPromise = false;
+            if (h.clickThroughEmpty) updateClickThrough(h, false);
             send({ kind: 'pointer_lock', locked: false });
         }
     });
@@ -817,6 +888,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     };
     const releaseProxyFocus = field => {
         if (h.disposed || h.key || h.appIme || document.activeElement !== field || typeof h.menu?.done === 'function') return;
+        if (h.preserveHostFocus && !h.runeFocused) {
+            releaseHostFocus(h, field);
+            return;
+        }
         if (!h.page) h.canvas.focus({ preventScroll: true });
         if (document.activeElement === field) field.blur?.();
     };
@@ -1054,6 +1129,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             key(event.key, event, !inField && !appImeField ? () => releaseProxyFocus(field) : undefined);
             const used = h.keyUsed;
             h.keyUsed = false;
+            if (h.preserveHostFocus && !used && !h.composing && event.key === 'Escape' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+                if (h.key) send({ kind: 'field_blur', key: h.key });
+                else if (h.runeFocused) send({ kind: 'canvas_blur' });
+                releaseHostFocus(h, field);
+                return;
+            }
             if (browser && shouldPreventKeydown(event, inField, used, h.copyText)) event.preventDefault();
         });
         listen(field, 'keyup', event => { h.shift = event.shiftKey; });
@@ -1099,7 +1180,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const ownsCopy = active === canvas
             || (h.appIme && active === textarea)
             || (active instanceof Node && a11y.contains(active))
-            || (!embedded && active === document.body);
+            || (!embedded && !h.clickThroughEmpty && !h.preserveHostFocus && active === document.body);
         if (!h.key && h.copyText && event.clipboardData && ownsCopy) {
             event.preventDefault();
             event.clipboardData.setData('text/plain', h.copyText);
@@ -1292,14 +1373,45 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         h.keyUsed = false;
         if (page && !h.focused && SCROLL_KEYS.includes(event.key) && !event.metaKey && !event.ctrlKey) return;
         if (!h.mediaKeys && MEDIA_KEYS.includes(event.key)) return;
+        if (h.preserveHostFocus && !used && !h.key && !h.appIme && typeof h.menu?.done !== 'function' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            if (event.key === 'Escape') {
+                if (h.runeFocused) send({ kind: 'canvas_blur' });
+                releaseHostFocus(h, canvas);
+                return;
+            }
+            if (event.key === 'Tab' && !h.runeFocused) return;
+        }
         if (shouldPreventKeydown(event, false, used, h.copyText)) event.preventDefault();
     });
+    if (h.preserveHostFocus) {
+        listen(canvas, 'focus', event => {
+            if (!h.disposed) rememberHostFocus(h, event?.relatedTarget);
+        });
+        listen(canvas, 'blur', event => {
+            if (h.disposed || h.syncing) return;
+            const related = event?.relatedTarget;
+            if (related && (ownsTarget(related) || isMenuTarget(h, related) || related.hasAttribute?.('data-rune-clipboard'))) return;
+            queueMicrotask(() => {
+                if (h.disposed || h.syncing) return;
+                if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
+                const active = document.activeElement;
+                if (active && (ownsTarget(active) || isMenuTarget(h, active) || active.hasAttribute?.('data-rune-clipboard'))) return;
+                if (active && active !== document.body && active !== document.documentElement) h.priorHostFocus = null;
+                if (h.runeFocused && !h.key && !h.appIme && typeof h.menu?.done !== 'function') {
+                    send({ kind: 'canvas_blur' });
+                }
+            });
+        });
+    }
     if (embedded && !page) {
         listen(window, 'scroll', () => { if (!h.disposed && (h.key || h.appIme) && h.caret && !h.fieldArmed) placeCaretFields(h); }, { passive: true });
         listen(window, 'resize', () => { if (!h.disposed) syncEmbeddedMirrorBox(h); }, { passive: true });
         if (typeof globalThis.ResizeObserver === 'function' && canvas.parentElement) {
             h.canvasObserver = new globalThis.ResizeObserver(() => {
-                if (!h.disposed) syncEmbeddedMirrorBox(h);
+                if (!h.disposed) {
+                    syncEmbeddedMirrorBox(h);
+                    if (h.clickThroughEmpty) updateClickThrough(h, false);
+                }
             });
             h.canvasObserver.observe(canvas);
         }
@@ -1345,7 +1457,17 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             forwardPageWheel(event);
             const used = h.wheelUsed;
             h.wheelUsed = false;
-            if (event.ctrlKey && !used) return;
+            if (h.clickThroughEmpty && !h.forwarding) {
+                if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+                    h.ctClientX = event.clientX;
+                    h.ctClientY = event.clientY;
+                }
+                if (!clickThroughMustCapture(h) && !clickThroughPointHits(h, event.clientX, event.clientY)) {
+                    setClickThroughIntercept(h, false, false, false);
+                    return;
+                }
+            }
+            if (event.ctrlKey && !event.altKey && !used) return;
             event.preventDefault();
         }, { passive: false });
         // Safari/WebKit trackpad and touchscreen pinch-zoom: leave browser zoom alone in document
@@ -1619,8 +1741,187 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             requestWakeLock(h);
         }
     });
+    if (ctEnabled) {
+        listen(window, 'pointermove', event => {
+            if (h.forwarding || h.disposed) return;
+            const pid = event.pointerId;
+            if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+                h.ctClientX = event.clientX;
+                h.ctClientY = event.clientY;
+            }
+            if (typeof pid === 'number' && h.ctCapturedPointers.has(pid)) {
+                if (event.target !== canvas) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    forwardPointerToCanvas(h, 'pointermove', event);
+                }
+                return;
+            }
+            const wasIntercepting = h.ctIntercepting;
+            const hit = clickThroughMustCapture(h) || clickThroughPointHits(h, h.ctClientX, h.ctClientY);
+            setClickThroughIntercept(h, hit, false, false);
+            if (!wasIntercepting && hit && event.target !== canvas && !ownsTarget(event.target) && !isMenuTarget(h, event.target) && event.pointerType !== 'touch') {
+                forwardPointerToCanvas(h, 'pointermove', event);
+            } else if (wasIntercepting && !hit && event.pointerType !== 'touch') {
+                if (event.target === canvas) {
+                    queueMicrotask(() => {
+                        if (!h.disposed && h.clickThroughEmpty && !h.ctIntercepting && !clickThroughMustCapture(h)) {
+                            send({ kind: 'leave' });
+                        }
+                    });
+                } else if (!ownsTarget(event.target) && !isMenuTarget(h, event.target)) {
+                    send({ kind: 'leave' });
+                }
+            }
+        }, { capture: true });
+        listen(window, 'pointerdown', event => {
+            if (h.forwarding || h.disposed) return;
+            if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+                h.ctClientX = event.clientX;
+                h.ctClientY = event.clientY;
+            }
+            if (ownsTarget(event.target) || isMenuTarget(h, event.target)) {
+                h.ctSuppressHostClickUntil = 0;
+                if (ownsTarget(event.target)) setClickThroughIntercept(h, true, false, false);
+                return;
+            }
+            if (!clickThroughPointHits(h, event.clientX, event.clientY)) {
+                h.ctSuppressHostClickUntil = 0;
+                updateClickThrough(h, false);
+                return;
+            }
+            setClickThroughIntercept(h, true, true, false);
+            const pid = typeof event.pointerId === 'number' ? event.pointerId : 1;
+            h.ctCapturedPointers.add(pid);
+            h.ctSuppressHostClickUntil = performance.now() + 500;
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.pointerType !== 'touch') {
+                forwardPointerToCanvas(h, 'pointermove', { ...snapshotPointer(event), button: -1, buttons: 0 });
+            }
+            forwardPointerToCanvas(h, 'pointerdown', event);
+        }, { capture: true });
+        const onClickThroughPointerEnd = event => {
+            if (h.forwarding || h.disposed) return;
+            const pid = typeof event.pointerId === 'number' ? event.pointerId : 1;
+            if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+                h.ctClientX = event.clientX;
+                h.ctClientY = event.clientY;
+            }
+            if (h.ctCapturedPointers.delete(pid)) {
+                h.ctSuppressHostClickUntil = performance.now() + 500;
+                if (event.target !== canvas) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    forwardPointerToCanvas(h, event.type, event);
+                }
+                if (event.pointerType === 'touch') {
+                    h.ctClientX = NaN;
+                    h.ctClientY = NaN;
+                }
+                updateClickThrough(h, false);
+                return;
+            }
+            if (event.pointerType === 'touch' && event.target === canvas) {
+                h.ctClientX = NaN;
+                h.ctClientY = NaN;
+            }
+        };
+        listen(window, 'pointerup', onClickThroughPointerEnd, { capture: true });
+        listen(window, 'pointercancel', onClickThroughPointerEnd, { capture: true });
+        const touchId = touch => (typeof touch?.identifier === 'number' ? touch.identifier : 0);
+        const hasTrackedTouch = event => {
+            if (h.ctCapturedTouches.size === 0) return false;
+            for (const list of [event.changedTouches, event.touches]) {
+                if (!list) continue;
+                for (let i = 0; i < list.length; i++) {
+                    if (h.ctCapturedTouches.has(touchId(list[i]))) return true;
+                }
+            }
+            return false;
+        };
+        listen(window, 'touchstart', event => {
+            if (h.forwarding || h.disposed || ownsTarget(event.target) || isMenuTarget(h, event.target)) return;
+            const touches = event.changedTouches;
+            if (!touches || touches.length === 0) return;
+            let hit = clickThroughMustCapture(h);
+            if (!hit) {
+                for (let i = 0; i < touches.length; i++) {
+                    if (clickThroughPointHits(h, touches[i].clientX, touches[i].clientY)) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!hit) return;
+            for (let i = 0; i < touches.length; i++) h.ctCapturedTouches.add(touchId(touches[i]));
+            if (event.cancelable !== false) event.preventDefault();
+        }, { capture: true, passive: false });
+        listen(window, 'touchmove', event => {
+            if (h.forwarding || h.disposed || !hasTrackedTouch(event)) return;
+            if (event.cancelable !== false) event.preventDefault();
+        }, { capture: true, passive: false });
+        const onClickThroughTouchEnd = event => {
+            if (h.disposed || h.ctCapturedTouches.size === 0) return;
+            const touches = event.changedTouches;
+            if (touches && touches.length > 0) {
+                for (let i = 0; i < touches.length; i++) h.ctCapturedTouches.delete(touchId(touches[i]));
+                if (event.touches && event.touches.length === 0) h.ctCapturedTouches.clear();
+            } else if (!event.touches || event.touches.length === 0) {
+                h.ctCapturedTouches.clear();
+            }
+        };
+        listen(window, 'touchend', onClickThroughTouchEnd, { capture: true, passive: true });
+        listen(window, 'touchcancel', onClickThroughTouchEnd, { capture: true, passive: true });
+        const suppressHostClick = event => {
+            if (h.forwarding || h.disposed || ownsTarget(event.target) || isMenuTarget(h, event.target)) return;
+            if (h.ctCapturedPointers.size > 0 || (h.ctSuppressHostClickUntil && performance.now() <= h.ctSuppressHostClickUntil)) {
+                event.preventDefault();
+                event.stopPropagation();
+                if (h.ctCapturedPointers.size === 0 && (event.type === 'click' || event.type === 'auxclick' || event.type === 'contextmenu')) {
+                    h.ctSuppressHostClickUntil = 0;
+                }
+            }
+        };
+        for (const ev of ['mousedown', 'mouseup', 'click', 'auxclick', 'contextmenu']) {
+            listen(window, ev, suppressHostClick, { capture: true });
+        }
+        listen(window, 'wheel', event => {
+            if (h.forwarding || h.disposed) return;
+            if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+                h.ctClientX = event.clientX;
+                h.ctClientY = event.clientY;
+            }
+            if (ownsTarget(event.target) || isMenuTarget(h, event.target)) return;
+            if (!clickThroughPointHits(h, event.clientX, event.clientY)) {
+                updateClickThrough(h, false);
+                return;
+            }
+            setClickThroughIntercept(h, true, false, false);
+            const box = canvas.getBoundingClientRect();
+            send({ kind: 'hover', x: event.clientX - box.left, y: event.clientY - box.top });
+            forwardWheelToCanvas(h, event);
+            if (event.defaultPrevented) event.stopPropagation?.();
+        }, { capture: true, passive: false });
+        listen(window, 'pointerout', event => {
+            if (h.forwarding || h.disposed || event.relatedTarget != null) return;
+            h.ctClientX = NaN;
+            h.ctClientY = NaN;
+            updateClickThrough(h, false);
+        }, { passive: true });
+        listen(window, 'scroll', () => updateClickThrough(h, false), { capture: true, passive: true });
+        listen(window, 'resize', () => updateClickThrough(h, false), { passive: true });
+        const onDragTrack = event => {
+            if (h.disposed || !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return;
+            h.ctClientX = event.clientX;
+            h.ctClientY = event.clientY;
+            updateClickThrough(h, false);
+        };
+        listen(window, 'dragenter', onDragTrack, { capture: true, passive: true });
+        listen(window, 'dragover', onDragTrack, { capture: true, passive: true });
+    }
     queueMicrotask(() => {
-        if (!h.disposed && !embedded && !page && document.activeElement === document.body) {
+        if (!h.disposed && !embedded && !page && !h.clickThroughEmpty && !h.preserveHostFocus && document.activeElement === document.body) {
             if (h.key || h.appIme) focusInput(h);
             else canvas.focus({ preventScroll: true });
         }
@@ -1732,8 +2033,12 @@ export function sync(
         h.textarea.value = '';
         h.input.value = '';
         if (editing) {
-            h.canvas.focus({ preventScroll: true });
-            if (document.activeElement === active) active.blur?.();
+            if (h.preserveHostFocus && !h.runeFocused) {
+                releaseHostFocus(h, active);
+            } else {
+                h.canvas.focus({ preventScroll: true });
+                if (document.activeElement === active) active.blur?.();
+            }
         }
         for (const f of [h.textarea, h.input, h.password]) {
             f.inert = true;
@@ -1913,6 +2218,122 @@ export function syncAutoscroll(h, active) {
     } else {
         armMiddlePasteSuppression(h);
     }
+    if (h.clickThroughEmpty) updateClickThrough(h, false);
+}
+
+function ownsBridgeTarget(h, target) {
+    return target === h.canvas || target === h.textarea || target === h.input || target === h.password || target === h.form
+        || (typeof Node === 'function' && target instanceof Node && !!h.a11y?.contains?.(target));
+}
+
+function isMenuTarget(h, target) {
+    if (typeof h.menu?.done !== 'function' || !Array.isArray(h.menu.menus)) return false;
+    return h.menu.menus.some(m => m.menu === target || (typeof Node === 'function' && target instanceof Node && m.menu.contains?.(target)));
+}
+
+function isHostFocusable(h, el) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    if (ownsBridgeTarget(h, el) || isMenuTarget(h, el)) return false;
+    if (el.hasAttribute?.('data-rune-clipboard')) return false;
+    if (el.isConnected === false || el.disabled || el.inert) return false;
+    return typeof el.focus === 'function';
+}
+
+function rememberHostFocus(h, candidate = document.activeElement) {
+    if (!h.preserveHostFocus || h.disposed) return;
+    if (isHostFocusable(h, candidate)) h.priorHostFocus = candidate;
+}
+
+function releaseHostFocus(h, active = document.activeElement) {
+    if (!h.preserveHostFocus || h.disposed) return false;
+    const prev = h.priorHostFocus;
+    h.priorHostFocus = null;
+    if (isHostFocusable(h, prev)) {
+        try { prev.focus({ preventScroll: true }); } catch {}
+        if (document.activeElement === prev) return true;
+    }
+    if (active && typeof active.blur === 'function' && document.activeElement === active) {
+        try { active.blur(); } catch {}
+    }
+    return true;
+}
+
+// Syncs whether Rune holds logical focus on any control or text/IME proxy under
+// `App::preserve_host_focus(true)`. When focus leaves Rune while the canvas holds DOM focus,
+// cleanly releases DOM focus back to the host page.
+export function syncRuneFocus(h, focused) {
+    if (h.disposed || !h.preserveHostFocus) return;
+    const next = !!focused;
+    const was = h.runeFocused;
+    h.runeFocused = next;
+    if (was && !next && !h.key && !h.appIme && typeof h.menu?.done !== 'function' && document.activeElement === h.canvas) {
+        releaseHostFocus(h, h.canvas);
+    }
+}
+
+function clickThroughPointHits(h, clientX, clientY) {
+    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
+    const rects = h.ctRects;
+    if (!rects || rects.length < 4) return false;
+    const box = h.canvas.getBoundingClientRect();
+    if (!(box.width > 0 && box.height > 0)) return false;
+    const x = clientX - box.left;
+    const y = clientY - box.top;
+    if (x < 0 || y < 0 || x >= box.width || y >= box.height) return false;
+    for (let i = 0; i + 3 < rects.length; i += 4) {
+        if (x >= rects[i] && y >= rects[i + 1] && x < rects[i + 2] && y < rects[i + 3]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function clickThroughMustCapture(h) {
+    return !!(h.ctCapture
+        || h.pressedPointers.size > 0
+        || h.ctCapturedPointers.size > 0
+        || h.activeTouchId !== null
+        || h.a11yTouchId !== null
+        || h.pointerLocked
+        || h.autoscroll
+        || typeof h.menu?.done === 'function'
+        || h.fieldArmed
+        || h.armed);
+}
+
+function setClickThroughIntercept(h, intercept, flush = false, deferLeave = false) {
+    if (!h.clickThroughEmpty || h.disposed) return false;
+    const next = !!intercept;
+    if (h.ctIntercepting === next) return false;
+    h.ctIntercepting = next;
+    if (h.canvas.style) h.canvas.style.pointerEvents = next ? 'auto' : 'none';
+    if (flush && next) flushLayout(h.canvas);
+    if (!next) {
+        disarmLink(h);
+        if (deferLeave) {
+            queueMicrotask(() => {
+                if (!h.disposed && h.clickThroughEmpty && !h.ctIntercepting && !clickThroughMustCapture(h)) {
+                    h.send({ kind: 'leave' });
+                }
+            });
+        }
+    }
+    return true;
+}
+
+function updateClickThrough(h, deferLeave = false) {
+    if (!h.clickThroughEmpty || h.disposed) return false;
+    const intercept = clickThroughMustCapture(h) || clickThroughPointHits(h, h.ctClientX, h.ctClientY);
+    return setClickThroughIntercept(h, intercept, false, deferLeave);
+}
+
+// Updates the active capture flag and canvas-local CSS-point hit rects (`[x0, y0, x1, y1, ...]`)
+// for `App::click_through_empty(true)`, immediately syncing `canvas.style.pointerEvents`.
+export function syncClickThrough(h, capture, rects) {
+    if (!h || h.disposed || !h.clickThroughEmpty) return;
+    h.ctCapture = !!capture;
+    h.ctRects = rects && rects.length >= 4 ? Float32Array.from(rects) : null;
+    updateClickThrough(h, true);
 }
 
 function releaseWakeLockSentinel(sentinel) {
@@ -2149,10 +2570,19 @@ export function showMenu(h, json, x, y, minWidth, dark) {
     const pad = len('padding', 4), radius = len('radius', 8), itemRadius = len('itemRadius', 4);
     const menus = [];
     let answered = false;
-    const answer = (id) => {
+    const answer = (id, refocus = true) => {
         if (answered) return;
         answered = true;
-        closeMenu(h, true);
+        if (h.preserveHostFocus) {
+            closeMenu(h, false);
+            h.send({ kind: 'menu', id }, () => {
+                if (h.disposed || typeof h.menu?.done === 'function' || !refocus) return;
+                if (h.key || h.appIme || h.runeFocused) activate(h);
+                else releaseHostFocus(h, document.activeElement);
+            });
+            return;
+        }
+        closeMenu(h, refocus);
         h.send({ kind: 'menu', id });
     };
     const open = (spec, left, top, min, parentItem) => {
@@ -2274,6 +2704,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
         const maxT = Math.max(minT, vp.bottom - 4 - topRect.height);
         top.menu.style.top = `${Math.min(maxT, Math.max(minT, box.top + y - dy))}px`;
     }
+    if (h.preserveHostFocus) rememberHostFocus(h);
     top.menu.focus({ preventScroll: true });
     if (selected) top.focusRow(selected, false);
     const step = (level, by) => {
@@ -2307,21 +2738,27 @@ export function showMenu(h, json, x, y, minWidth, dark) {
         event.stopPropagation();
     };
     const onDown = (event) => {
-        if (!menus.some(m => m.menu.contains(event.target))) answer(null);
+        if (!menus.some(m => m.menu.contains(event.target))) {
+            const outsideHost = h.preserveHostFocus && !ownsBridgeTarget(h, event.target);
+            if (outsideHost) h.priorHostFocus = null;
+            answer(null, !outsideHost);
+        }
     };
-    const onBlur = () => answer(null);
+    const onWindowBlur = () => answer(null, !h.preserveHostFocus);
+    const onResize = () => answer(null, true);
     document.addEventListener('keydown', onKey, true);
     document.addEventListener('pointerdown', onDown, true);
-    window.addEventListener('blur', onBlur);
-    window.addEventListener('resize', onBlur);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('resize', onResize);
     h.menu = { menus, done: () => {
         document.removeEventListener('keydown', onKey, true);
         document.removeEventListener('pointerdown', onDown, true);
-        window.removeEventListener('blur', onBlur);
-        window.removeEventListener('resize', onBlur);
+        window.removeEventListener('blur', onWindowBlur);
+        window.removeEventListener('resize', onResize);
         for (const m of menus) m.menu.remove();
         menus.length = 0;
     } };
+    if (h.clickThroughEmpty) updateClickThrough(h, false);
 }
 
 // Takes the menu down; `refocus` gives the focused field or canvas its focus back, as a closing
@@ -2331,7 +2768,11 @@ function closeMenu(h, refocus) {
     const menu = h.menu;
     h.menu = null;
     menu.done();
-    if (refocus) activate(h);
+    if (h.clickThroughEmpty) updateClickThrough(h, false);
+    if (refocus) {
+        if (h.preserveHostFocus && !h.key && !h.appIme && !h.runeFocused) releaseHostFocus(h, document.activeElement);
+        else activate(h);
+    }
 }
 
 // The app went away or the menu was answered by Rune itself: no answer is sent.
@@ -2710,6 +3151,7 @@ function disarmMenu(h) {
         else Object.assign(h.field.style, { left: '0px', top: '0px', width: '1px', height: '1px', pointerEvents: 'none' });
     }
     if (h.menu === 'browser') h.menu = '';
+    if (h.clickThroughEmpty) updateClickThrough(h, false);
 }
 
 function webLink(url) {
@@ -2935,7 +3377,10 @@ function ensureA11yNode(h, item, tag, key) {
                 if (consumeSuppressedClick(h, ev)) return;
                 if (el.getAttribute('aria-disabled') === 'true') { ev.preventDefault(); return; }
                 if (ev.defaultPrevented || (ev.button ?? 0) !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
-                if (el.target === '_blank' || !el._sameTabLink) return;
+                if (el.target === '_blank' || !el._sameTabLink) {
+                    if (h.page && el._hashTarget) focusHashTarget(h, el._hashTarget);
+                    return;
+                }
                 ev.preventDefault();
                 h.send({ kind: 'a11y_press', path: el._a11yPath });
             });
@@ -2950,8 +3395,9 @@ function ensureA11yNode(h, item, tag, key) {
             el._mirrorValue = '';
             el.tabIndex = 0;
             if (tag === 'textarea') el.wrap = 'off';
-            el.addEventListener('focus', () => {
+            el.addEventListener('focus', ev => {
                 if (el.getAttribute('aria-disabled') === 'true' || h.disposed || h.syncing) return;
+                if (h.preserveHostFocus) rememberHostFocus(h, ev?.relatedTarget);
                 if (h.key === el._a11yPath) return;
                 if (h.forwardedClick && h.forwardedClick.active && h.forwardedClick.target === el) return;
                 h.send({ kind: 'a11y_press', path: el._a11yPath });
@@ -3013,6 +3459,11 @@ function ensureA11yNode(h, item, tag, key) {
                     ctrl: !!ev.ctrlKey, alt: !!ev.altKey, meta: !!ev.metaKey, repeat: !!ev.repeat });
                 const used = h.keyUsed;
                 h.keyUsed = false;
+                if (h.preserveHostFocus && !used && ev.key === 'Escape' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+                    if (h.key) h.send({ kind: 'field_blur', key: h.key });
+                    releaseHostFocus(h, el);
+                    return;
+                }
                 if (browser && shouldPreventKeydown(ev, true, used, h.copyText)) ev.preventDefault();
             });
         } else {
@@ -3042,6 +3493,14 @@ function applyA11yItem(h, el, item, tag, origin) {
     const css = itemStyle(h, item, origin);
     if (el._css !== css) { el._css = css; el.style.cssText = css; }
     if (item.i) el.id = item.i; else el.removeAttribute('id');
+    if (tag === 'main' || item.o === 'main') {
+        if (item.i) {
+            el.tabIndex = -1;
+            if (el.getAttribute('tabindex') !== '-1') el.setAttribute('tabindex', '-1');
+        } else if (el.getAttribute('tabindex') === '-1') {
+            el.removeAttribute('tabindex');
+        }
+    }
     if (item.ti) {
         if (el.getAttribute(h.testIdAttr) !== item.ti) el.setAttribute(h.testIdAttr, item.ti);
     } else if (el.getAttribute(h.testIdAttr) !== null) {
@@ -3162,11 +3621,13 @@ function applyA11yItem(h, el, item, tag, origin) {
         const href = item.dis ? null : safeHref(item.h);
         if (href) {
             el.href = href;
+            el._hashTarget = href.startsWith('#') && href.length > 1 ? href.slice(1) : '';
             el._sameTabLink = !webLink(href) && (!h.page || !href.startsWith('#'));
             if (el.getAttribute('role') === 'link') el.removeAttribute('role');
             if (!h.page && webLink(href)) { el.target = '_blank'; el.rel = 'noopener noreferrer'; }
             else { el.removeAttribute('target'); el.removeAttribute('rel'); }
         } else {
+            el._hashTarget = '';
             el._sameTabLink = false;
             el.removeAttribute('href');
             el.removeAttribute('target');
@@ -3243,6 +3704,7 @@ function syncA11yPatch(h, patch) {
         } else if (h.a11y.getAttribute('lang') !== null) {
             h.a11y.removeAttribute('lang');
         }
+        syncDocumentLang(h, patch.lang);
     }
     if (patch.d) {
         for (const key of patch.d) {
@@ -3568,13 +4030,15 @@ export function announceA11y(h, text, assertive) {
         el = document.createElement('div');
         el.setAttribute('aria-live', kind);
         el.setAttribute('aria-atomic', 'true');
-        if (!assertive) el.setAttribute('role', 'status');
+        el.setAttribute('aria-relevant', 'additions text');
+        el.setAttribute('role', assertive ? 'alert' : 'status');
         el.style.cssText = 'position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;';
         (h.a11y.parentNode ?? h.a11y.parentElement)?.insertBefore(el, h.a11y);
         h.live[kind] = el;
     }
+    const seq = (el._liveSeq = (el._liveSeq || 0) + 1);
     el.textContent = '';
-    requestAnimationFrame(() => { if (!h.disposed) el.textContent = text; });
+    requestAnimationFrame(() => { if (!h.disposed && el._liveSeq === seq) el.textContent = text; });
 }
 
 const writeTelemetryOut = (tel, out) => {
@@ -4030,6 +4494,8 @@ export function activate(h) {
     // A page's canvas is `tabindex="-1"`: focusing it on a tap would only drop the reader's text
     // selection or a link's focus. An input that took the keyboard still gets it.
     if (h.page && !h.key && !h.appIme) return;
+    if (h.preserveHostFocus && !h.key && !h.appIme && !h.runeFocused) return;
+    if (h.preserveHostFocus) rememberHostFocus(h);
     if (h.key || h.appIme) focusInput(h, true);
     else if (document.activeElement !== h.canvas) h.canvas.focus({ preventScroll: true });
 }
@@ -4386,6 +4852,14 @@ export function destroy(h) {
     resetAutoscrollState(h);
     h.clearAllPointerEndTimers?.();
     h.pressedPointers?.clear();
+    h.ctCapturedPointers?.clear();
+    h.ctCapturedTouches?.clear();
+    h.ctSuppressHostClickUntil = 0;
+    h.ctRects = null;
+    h.ctCapture = false;
+    if (h.clickThroughEmpty && h.canvas?.style) h.canvas.style.pointerEvents = h.clickThroughBefore ?? '';
+    h.priorHostFocus = null;
+    h.runeFocused = false;
     h.cancelReconcile?.();
     cancelTouchHoldConfirm(h);
     disarmLink(h);
@@ -4436,6 +4910,13 @@ export function destroy(h) {
     if (h.addedAriaLabel) {
         h.canvas.removeAttribute('aria-label');
         h.addedAriaLabel = false;
+    }
+    if (h.docLangSaved && typeof document !== 'undefined' && document?.documentElement) {
+        if (h.docLangBefore !== null) document.documentElement.setAttribute('lang', h.docLangBefore);
+        else document.documentElement.removeAttribute('lang');
+        h.docLangSaved = false;
+        h.docLangBefore = null;
+        h.docLangFallback = null;
     }
     h.webImageNodes.clear();
     h.webImages?.remove();

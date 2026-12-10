@@ -555,3 +555,174 @@ fn stationary_mouse_and_touch_long_press_drag_deduplicate_and_preserve_escape_te
         ]
     );
 }
+
+#[test]
+fn unscoped_touch_reports_finger_id_across_down_move_up_tap_hold_and_second_finger_cancel() {
+    #[derive(Default)]
+    struct S {
+        any_press: Vec<PointerEvent>,
+        press: Vec<PointerEvent>,
+        drags: Vec<(Phase, bool, PointerKind, u64, Option<PointerMetrics>, bool)>,
+        lp_drags: Vec<(Phase, PointerKind, u64, Option<PointerMetrics>, bool)>,
+        secondary: Vec<PointerEvent>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 240.0)
+            .child(
+                el().key("btn")
+                    .size(200.0, 60.0)
+                    .on_any_press(|s: &mut S, _, ev, _| s.any_press.push(ev))
+                    .on_press(|s: &mut S, tx: &mut Tx| {
+                        if let Some(p) = tx.press_point() {
+                            s.press.push(p);
+                        }
+                    })
+                    .on_secondary_press_local(|s: &mut S, ev, _| s.secondary.push(ev)),
+            )
+            .child(
+                el().key("dragger")
+                    .size(200.0, 60.0)
+                    .touch_drags_at_once()
+                    .on_magnify(|_: &mut S, _, _| true)
+                    .on_drag(|s: &mut S, d: &mut Drag, _| {
+                        s.drags.push((
+                            d.phase,
+                            d.cancelled(),
+                            d.pointer_kind(),
+                            d.pointer_id(),
+                            d.metrics(),
+                            d.touch(),
+                        ));
+                    }),
+            )
+            .child(
+                el().key("lp_pad")
+                    .size(200.0, 60.0)
+                    .long_press_delay(Duration::from_millis(250))
+                    .on_long_press_drag(|s: &mut S, d: &mut Drag, _| {
+                        s.lp_drags.push((
+                            d.phase,
+                            d.pointer_kind(),
+                            d.pointer_id(),
+                            d.metrics(),
+                            d.touch(),
+                        ));
+                    }),
+            )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (200.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Plain unscoped touch tap delivers finger id on both on_any_press (down) and press_point (up).
+    rt.touch(55, TouchPhase::Started, 40.0, 20.0, 0.0);
+    rt.touch(55, TouchPhase::Ended, 40.0, 20.0, 0.04);
+    rt.frame(0.0);
+    assert_eq!(rt.state.any_press.len(), 1);
+    assert_eq!(
+        (
+            rt.state.any_press[0].pointer_kind(),
+            rt.state.any_press[0].pointer_id(),
+            rt.state.any_press[0].metrics(),
+            rt.state.any_press[0].touch(),
+        ),
+        (PointerKind::Touch, 55, None, true)
+    );
+    assert_eq!(rt.state.press.len(), 1);
+    assert_eq!(
+        (
+            rt.state.press[0].pointer_kind(),
+            rt.state.press[0].pointer_id(),
+            rt.state.press[0].metrics(),
+            rt.state.press[0].touch(),
+        ),
+        (PointerKind::Touch, 55, None, true)
+    );
+
+    // 2. Plain unscoped touch drag delivers finger id on Down, Move, and Up.
+    rt.touch(88, TouchPhase::Started, 40.0, 80.0, 1.0);
+    rt.touch(88, TouchPhase::Moved, 90.0, 85.0, 1.02);
+    rt.touch(88, TouchPhase::Ended, 90.0, 85.0, 1.04);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.drags,
+        vec![
+            (Phase::Down, false, PointerKind::Touch, 88, None, true),
+            (Phase::Move, false, PointerKind::Touch, 88, None, true),
+            (Phase::Up, false, PointerKind::Touch, 88, None, true),
+        ]
+    );
+
+    // 3. Plain unscoped touch hold delivers finger id on long-press drag and secondary hold.
+    rt.touch(73, TouchPhase::Started, 40.0, 150.0, 2.0);
+    rt.frame(0.25);
+    rt.touch(73, TouchPhase::Moved, 75.0, 155.0, 2.30);
+    rt.touch(73, TouchPhase::Ended, 75.0, 155.0, 2.34);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.lp_drags,
+        vec![
+            (Phase::Down, PointerKind::Touch, 73, None, true),
+            (Phase::Move, PointerKind::Touch, 73, None, true),
+            (Phase::Up, PointerKind::Touch, 73, None, true),
+        ]
+    );
+
+    rt.touch(64, TouchPhase::Started, 40.0, 20.0, 3.0);
+    rt.frame(0.6);
+    rt.touch(64, TouchPhase::Ended, 40.0, 20.0, 3.65);
+    rt.frame(0.0);
+    assert_eq!(rt.state.secondary.len(), 1);
+    assert_eq!(
+        (
+            rt.state.secondary[0].pointer_kind(),
+            rt.state.secondary[0].pointer_id(),
+            rt.state.secondary[0].metrics(),
+            rt.state.secondary[0].touch(),
+        ),
+        (PointerKind::Touch, 64, None, true)
+    );
+
+    // 4. Subsequent mouse press does not inherit stale touch event_id.
+    rt.state.any_press.clear();
+    rt.state.press.clear();
+    rt.pointer_down(40.0, 20.0);
+    rt.pointer_up(40.0, 20.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.any_press.len(), 1);
+    assert_eq!(
+        (
+            rt.state.any_press[0].pointer_kind(),
+            rt.state.any_press[0].pointer_id(),
+            rt.state.any_press[0].metrics(),
+            rt.state.any_press[0].touch(),
+        ),
+        (PointerKind::Mouse, 0, None, false)
+    );
+    assert_eq!(rt.state.press.len(), 1);
+    assert_eq!(
+        (
+            rt.state.press[0].pointer_kind(),
+            rt.state.press[0].pointer_id(),
+            rt.state.press[0].metrics(),
+            rt.state.press[0].touch(),
+        ),
+        (PointerKind::Mouse, 0, None, false)
+    );
+
+    // 5. Unscoped second finger cancelling finger 0's drag preserves finger 0's id and metrics.
+    rt.state.drags.clear();
+    let m0 = PointerMetrics::new().with_pressure(0.65).with_contact_size(14.0, 12.0);
+    rt.touch_with_metrics(0, TouchPhase::Started, 40.0, 80.0, 4.0, Some(m0));
+    rt.touch(99, TouchPhase::Started, 140.0, 80.0, 4.02);
+    rt.touch(99, TouchPhase::Ended, 140.0, 80.0, 4.04);
+    rt.touch(0, TouchPhase::Ended, 40.0, 80.0, 4.06);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.drags,
+        vec![
+            (Phase::Down, false, PointerKind::Touch, 0, Some(m0), true),
+            (Phase::Up, true, PointerKind::Touch, 0, Some(m0), true),
+        ]
+    );
+}

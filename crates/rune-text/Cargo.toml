@@ -23,6 +23,11 @@ segmenter-dictionaries = ["parley/complex-scripts"]
 png = ["rune-image/png"]
 # Colour SVG icons rasterized through rune-image/resvg. Off, every icon draws monochrome.
 svg = ["rune-image/svg"]
+# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `brotli-decompressor`.
+# Off by default on native targets so minimal windows omit `brotli-decompressor` (and its
+# 122 KB static RFC 7932 dictionary) and WOFF2 table reconstruction; browser `wasm32` always
+# enables WOFF2 decoding for fetched web fonts.
+woff2 = ["dep:brotli-decompressor"]
 
 [dependencies]
 bytemuck = { workspace = true }
@@ -64,7 +69,14 @@ parley = { workspace = true, features = ["std", "complex-scripts"] }
 # keeps system fonts off. Fontconfig opens at run time, so a build needs no headers for it.
 fontique = { version = "0.12", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
 
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+# Optional on native and WASI targets (enabled by the opt-in `woff2` feature); browser `wasm32`
+# links it unconditionally below for fetched WOFF2 web fonts.
+brotli-decompressor = { workspace = true, optional = true }
+
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+# Fetched web fonts on `wasm32` may arrive as WOFF2 (`platform::web::page_fonts`).
+brotli-decompressor = { workspace = true }
 # `dictionary::set_dictionary_segmenter` (vendor/parley_engine), for `Intl.Segmenter`'s words,
 # and `platform::set_platform_face` for browser-drawn fallback runs.
 parley_engine = { workspace = true }

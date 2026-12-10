@@ -6,7 +6,6 @@ use std::sync::{
 
 use super::super::pipelines::cache::{self as pipeline_cache, ElementShaderPipelineKey};
 use super::worker::{EnqueueStatus, Priority, WaitOutcome, WorkerCore};
-use super::*;
 use crate::color::srgb_decode;
 use crate::live::Wake;
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
@@ -357,7 +356,7 @@ fn gpu_async_compile_draws_unshaded_deduplicates_wakes_and_shades_next_frame() {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, core.clear_color());
         target.copy(&mut encoder);
-        drop(renderer.submit(&gpu.queue, encoder));
+        let _ = renderer.submit(&gpu.queue, encoder);
         target.read(&gpu.device)
     };
 
@@ -457,7 +456,7 @@ fn gpu_async_invalid_wgsl_wakes_caches_broken_and_never_recompiles() {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, core.clear_color());
         target.copy(&mut encoder);
-        drop(renderer.submit(&gpu.queue, encoder));
+        let _ = renderer.submit(&gpu.queue, encoder);
     }
     let rgba = target.read(&gpu.device);
     assert_rgba_near(pixel_at(&rgba, 64, 24, 24), [0, 0, 255, 255], 2, "broken shader falls back to unshaded blue");
@@ -551,7 +550,7 @@ fn gpu_prewarm_shaders_warms_off_thread_and_renders_shaded_on_first_frame() {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, core.clear_color());
         target.copy(&mut encoder);
-        drop(renderer.submit(&gpu.queue, encoder));
+        let _ = renderer.submit(&gpu.queue, encoder);
     }
     let rgba = target.read(&gpu.device);
 

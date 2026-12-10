@@ -2,7 +2,7 @@
 //! retained vector scenes.
 
 use crate::color::Color;
-use crate::shape::{FillRule, Gradient as ShapeGradient, LineCap};
+use crate::shape::{DEFAULT_MITER_LIMIT, FillRule, Gradient as ShapeGradient, LineCap, LineJoin, MAX_MITER_LIMIT, StrokeStyle};
 
 use super::sink::ResolvedPaint;
 use super::track::{Track, TrackActivity};
@@ -170,6 +170,10 @@ pub struct VectorStroke {
     pub color: Track<Color>,
     pub width: Track<f32>,
     pub cap: LineCap,
+    pub join: LineJoin,
+    pub miter_limit: f32,
+    pub dash_array: Vec<f32>,
+    pub dash_offset: Track<f32>,
     pub trim_start: Track<f32>,
     pub trim_end: Track<f32>,
     pub trim_offset: Track<f32>,
@@ -186,6 +190,10 @@ impl VectorStroke {
             color: color.into(),
             width: width.into(),
             cap: LineCap::Round,
+            join: LineJoin::Round,
+            miter_limit: DEFAULT_MITER_LIMIT,
+            dash_array: Vec::new(),
+            dash_offset: Track::constant(0.0),
             trim_start: Track::constant(0.0),
             trim_end: Track::constant(1.0),
             trim_offset: Track::constant(0.0),
@@ -211,6 +219,36 @@ impl VectorStroke {
     #[inline]
     pub const fn round(self) -> Self {
         self.cap(LineCap::Round)
+    }
+
+    /// Sets stroke corner join style.
+    #[inline]
+    pub const fn join(mut self, join: LineJoin) -> Self {
+        self.join = join;
+        self
+    }
+
+    /// Sets miter ratio limit (`1.0..=MAX_MITER_LIMIT`; non-finite falls back to default `4.0`).
+    #[inline]
+    pub fn miter_limit(mut self, limit: f32) -> Self {
+        self.miter_limit = if limit.is_finite() {
+            limit.clamp(1.0, MAX_MITER_LIMIT)
+        } else {
+            DEFAULT_MITER_LIMIT
+        };
+        self
+    }
+
+    /// Sets the stroke dash pattern (`[on, off, ...]` in local shape units).
+    pub fn dash_array(mut self, dashes: impl Into<Vec<f32>>) -> Self {
+        self.dash_array = dashes.into();
+        self
+    }
+
+    /// Sets the stroke dash phase offset (static or animated, in local shape units).
+    pub fn dash_offset(mut self, offset: impl Into<Track<f32>>) -> Self {
+        self.dash_offset = offset.into();
+        self
     }
 
     /// Sets normalized trim `[start, end]` (`0.0..=1.0`, static or animated).
@@ -257,8 +295,27 @@ impl VectorStroke {
         self.scale_width(!non_scaling)
     }
 
+    #[inline]
+    pub(super) fn is_styled(&self) -> bool {
+        self.cap == LineCap::Square || self.join != LineJoin::Round || !self.dash_array.is_empty()
+    }
+
+    pub(super) fn resolved_style(&self, t: f64) -> StrokeStyle {
+        let mut style = StrokeStyle::new()
+            .with_cap(self.cap)
+            .with_join(self.join)
+            .with_miter_limit(self.miter_limit);
+        if !self.dash_array.is_empty() {
+            style = style
+                .with_dash_array(&self.dash_array)
+                .with_dash_offset(self.dash_offset.sample(t));
+        }
+        style
+    }
+
     pub(super) fn duration(&self) -> f32 {
         let mut d = max_dur(self.color.duration(), self.width.duration());
+        d = max_dur(d, self.dash_offset.duration());
         d = max_dur(d, self.trim_start.duration());
         d = max_dur(d, self.trim_end.duration());
         d = max_dur(d, self.trim_offset.duration());
@@ -268,6 +325,7 @@ impl VectorStroke {
     pub(super) fn is_constant(&self) -> bool {
         self.color.is_constant()
             && self.width.is_constant()
+            && self.dash_offset.is_constant()
             && self.trim_start.is_constant()
             && self.trim_end.is_constant()
             && self.trim_offset.is_constant()
@@ -278,6 +336,7 @@ impl VectorStroke {
         self.color
             .activity_at(t, forward)
             .merge(self.width.activity_at(t, forward), forward)
+            .merge(self.dash_offset.activity_at(t, forward), forward)
             .merge(self.trim_start.activity_at(t, forward), forward)
             .merge(self.trim_end.activity_at(t, forward), forward)
             .merge(self.trim_offset.activity_at(t, forward), forward)

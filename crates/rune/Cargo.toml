@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "metal-backend", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -19,7 +19,7 @@ embedded-fonts = ["rune-text/embedded-fonts"]
 # returns `None`, and task work runs in 8 ms timer slices. No effect on native targets.
 jspi = ["rune-core/jspi"]
 # Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
-webgl = ["wgpu/webgl"]
+webgl = ["wgpu/webgl", "rune-render/webgl"]
 # Agent tooling in release builds: `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`,
 # `--html`, `--desktop`, `--native --trace` and the other dev flags `run` takes from the command line
 # (README, "Agent tooling"), plus auto-enabling interaction timing from a loopback
@@ -40,9 +40,9 @@ keys-overlay = ["tooling"]
 # dictionaries either way. Other native platforms always link the word dictionaries.
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
-frame-profile = ["tooling"]
+frame-profile = ["tooling", "rune-render/frame-profile"]
 # A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
-alloc-sites = ["procwatch/alloc-sites", "wgpu/counters"]
+alloc-sites = ["procwatch/alloc-sites", "wgpu/counters", "rune-render/alloc-sites"]
 # Native Open, Save and folder dialogs: rfd / AppKit NSOpenPanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over zbus on Linux.
 native-file-dialog = ["dep:rfd", "dbus"]
 hot = ["dep:subsecond", "dep:dioxus-devtools"]
@@ -70,18 +70,25 @@ windows-system-material = [
     "windows/Win32_System_WinRT_Composition",
     "windows/Win32_System_WinRT_Graphics_Direct2D",
 ]
-# Pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
-# WebM/Matroska, FLAC, AIFF, and WAV). Uncompressed WAV and raw PCM stay available when off.
+# Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
+# WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
+# windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
 audio-decode = ["rune-media/audio-decode"]
 # macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off
 # (for example with `default-features = false`), AVFoundation and CoreMedia are not linked,
 # saving dirty `__DATA` footprint on apps that do not play or record media. No effect elsewhere.
 macos-media = ["rune-media/macos-media"]
-# macOS: play Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation can't read, by
-# decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off, those clips
-# fail at once with a clear message.
+# Opt-in macOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation
+# can't read, by decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off by
+# default so minimal builds avoid compiling symphonia and opuscule; those clips fail at once with
+# a clear message until enabled.
 ogg-audio = ["macos-media", "rune-media/ogg-audio"]
+# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `brotli-decompressor` in
+# `AppSpec::fonts`, `FontConfig`, and `rune::text::{add_font, decode_woff2}`. Off by default on
+# native targets so minimal windows omit `brotli-decompressor` (and its 122 KB static dictionary);
+# browser `wasm32` always enables WOFF2 decoding for fetched web fonts.
+woff2 = ["rune-text/woff2"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
@@ -152,7 +159,7 @@ x11 = ["winit/x11", "dep:x11rb", "rune-transfer/x11"]
 # iOS apps keep wgpu unless they choose `GpuBackend::Metal`. It plugs in through wgpu's `custom`
 # backend, which Rune turns on for Apple targets alone. No effect on other platforms: its crates
 # are Apple-only dependencies.
-metal-backend = ["rune-gpu/metal-backend", "rune-media/metal-backend"]
+metal-backend = ["rune-gpu/metal-backend", "rune-media/metal-backend", "rune-render/metal-backend"]
 # Every window and overlay exposes its elements to the OS accessibility API through AccessKit:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
@@ -165,9 +172,9 @@ baseline-taffy = ["rune-taffy/baseline-taffy"]
 # Enable from `[dev-dependencies]` only.
 test-support = []
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
-test-gpu-counters = ["wgpu/counters"]
+test-gpu-counters = ["wgpu/counters", "rune-render/test-gpu-counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
-test-gpu-noop = ["wgpu/noop"]
+test-gpu-noop = ["wgpu/noop", "rune-render/test-gpu-noop"]
 # The CoreText pixel comparison harness (`text::pixel_compare`) and its
 # `--example coretext_compare`: a development tool, off in every app build.
 text-compare = []
@@ -187,6 +194,7 @@ rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true }
 rune-preview = { workspace = true }
+rune-render = { workspace = true }
 rune-spell = { workspace = true, default-features = false }
 rune-staging = { workspace = true }
 rune-taffy = { workspace = true }
@@ -241,7 +249,20 @@ wgpu = { workspace = true, features = ["metal"] }
 objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSItemProvider", "NSJSONSerialization", "NSNotification", "NSNull", "NSObject", "NSOperation", "NSProgress", "NSRange", "NSSet", "NSString", "NSURL", "NSUserActivity", "NSValue"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-accesskit_macos = { version = "0.27.2", optional = true }
+# accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility
+# as AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none
+# VoiceOver knows), so VoiceOver's rotor and VO-Command-H find them and say their level; scroll
+# views reach it as AppKit's `AXScrollArea` instead of `AXUnknown`; `aria_current` as
+# WebKit/Chromium's `AXARIACurrent`; custom actions as `NSAccessibilityCustomAction` in
+# VoiceOver's Actions rotor; the accessibility children, focused element and hit test leave the
+# adapter alone off the main thread, which AppKit calls them on while the process queries itself,
+# and include native AppKit subviews on it (so an embedded `WKWebView` stays reachable); a field
+# past Rune's 64 KiB text-run limit keeps its line, string and selection ranges, answered from its
+# value; and a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`)
+# for a merged cell. Renamed to `rune-accesskit-macos` and depended on by path, as
+# `vendor/tiny-skia-path` is, not patched, so an app that builds Rune patches nothing of
+# AccessKit. Re-made by `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped.
+accesskit_macos = { package = "rune-accesskit-macos", path = "../../vendor/accesskit_macos", optional = true }
 rfd = { version = "0.17", optional = true, default-features = false }
 # Names for the interaction watchdog's stack samples (`tooling::interaction::stack`).
 rustc-demangle = "0.1"
@@ -273,7 +294,20 @@ windows-core = { workspace = true }
 # adapter. Vulkan was only that fallback here, and it compiled in `ash`, `libloading` and the
 # Vulkan backend.
 wgpu = { workspace = true, features = ["dx12"] }
-accesskit_windows = { version = "0.35.2", optional = true }
+# accesskit_windows as published plus `vendor/accesskit_windows.patch`: headings and landmarks
+# reach UI Automation (HeadingLevel, LandmarkType, LocalizedLandmarkType), which Narrator's and
+# NVDA's heading and landmark navigation read; a field past Rune's 64 KiB text-run limit keeps its
+# text pattern, its lines answered from its value when a reader asks (`src/long_text.rs`); item
+# roles read their own `size_of_set` before falling back to `size_of_set_from_container`, so
+# levelled items in a flat tree report their own level's set size without leaking container sizes
+# onto containers; `State::Placeholder` caches its `unspecified_root` COM provider in `Context`,
+# and `Adapter::drop` detaches the HWND (`UiaReturnRawElementProvider(hwnd, 0, 0, None)`) and
+# disconnects all cached UIA COM providers on window teardown; and table cells and tables have
+# UIA's GridItem and Grid patterns (a merged cell's span). Renamed to `rune-accesskit-windows`
+# and depended on by path, as `vendor/tiny-skia-path` is, not patched, so an app that builds Rune
+# patches nothing of AccessKit. Re-made by `scripts/vendor-accesskit-windows.sh <version>` when
+# AccessKit is bumped.
+accesskit_windows = { package = "rune-accesskit-windows", path = "../../vendor/accesskit_windows", optional = true }
 # `AppHandle::register_url_scheme` writes the per-user `Software\Classes\<scheme>` entry.
 windows-registry = "0.6"
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory"] }
@@ -291,7 +325,15 @@ winit = { workspace = true, features = ["android-native-activity"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # AT-SPI over D-Bus on its own async-io thread, started only when the desktop's accessibility bus is on.
-accesskit_unix = { version = "0.24.1", optional = true }
+# accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and
+# column reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged
+# cell; the published adapter registers none. Renamed to `rune-accesskit-unix` and depended on by
+# path, as `vendor/tiny-skia-path` is, not patched, so an app that builds Rune patches nothing of
+# AccessKit; on Linux its own manifest points at `vendor/accesskit_atspi_common`
+# (`rune-accesskit-atspi-common`, renamed the same way), whose patch lists the TableCell interface
+# this one serves (without it, Linux readers are told of an interface nobody answers).
+# Re-made by `scripts/vendor-accesskit-unix.sh <version>` when AccessKit is bumped.
+accesskit_unix = { package = "rune-accesskit-unix", path = "../../vendor/accesskit_unix", optional = true }
 async-channel = { version = "2", optional = true }
 async-executor = { version = "1", optional = true }
 async-io = { version = "2", optional = true }
@@ -304,17 +346,14 @@ zbus = { version = "5.19", default-features = false, features = ["async-io"], op
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }
 
-# build.rs hashes the uber shader's WGSL; share the same feature set as the normal dependency.
-[build-dependencies]
-blake3 = { workspace = true }
-
 [dev-dependencies]
 # Binary16 assertions in unit tests (production f16 helpers live in `rune-paint`).
 half = { workspace = true }
 # The HLSL wgpu generates, for the precompiled uber shader (`render/dxbc_tests.rs`).
 log = "0.4"
-# WebGL2 GLSL ES 3.00 shader translation check (`render/webgl_shader_tests.rs`).
+# WGSL validation in mask/motion-blur/transform unit tests.
 naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
+rune-render = { workspace = true, features = ["test-hooks"] }
 # Experimental skrifa/zeno oracle in `examples/text_quality.rs`.
 skrifa = { workspace = true }
 zeno = { workspace = true }
@@ -365,6 +404,9 @@ required-features = ["frame-profile"]
 
 [[test]]
 name = "integration"
+
+[[test]]
+name = "pixel_stability"
 
 [[test]]
 name = "alloc"

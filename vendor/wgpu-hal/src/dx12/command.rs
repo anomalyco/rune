@@ -37,7 +37,7 @@ const COMMAND_SHRINK_FACTOR: u32 = 4;
 /// Consecutive cooled-down resets required before releasing and recreating a
 /// bloated `ID3D12CommandAllocator`. Prevents recreation churn on alternating
 /// busy/quiet frames while reclaiming peak driver slabs after transient bursts.
-const COOLDOWN_RESETS: u32 = 32;
+const COOLDOWN_RESETS: u32 = 16;
 /// Scratch-buffer capacities retained across allocator recreation without churn.
 const TEMP_BARRIER_RETAIN_CAPACITY: usize = 64;
 const INTERMEDIATE_BUF_RETAIN_CAPACITY: usize = 4;

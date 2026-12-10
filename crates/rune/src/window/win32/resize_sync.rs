@@ -497,7 +497,7 @@ impl Host {
             || rt.has_pending_frame_captures()
             || rt.has_pending_after_presented()
             || rt.host.window_frame.is_some()
-            || (self.trace.is_some() && self.args.frames.is_some())
+            || self.has_trace_frames()
             || self.poll_deadline().is_some_and(|d| d <= now)
     }
 
@@ -636,6 +636,7 @@ impl Host {
                 eprintln!("rune: a window's surface refused its fallback drag size: {error}");
                 l.surface_ok = false;
             } else {
+                l.bump_swap_generation();
                 self.meter.configured();
             }
         }
@@ -757,6 +758,7 @@ impl Host {
                 eprintln!("rune: a window's surface refused its post-drag size: {error}");
                 l.surface_ok = false;
             } else {
+                l.bump_swap_generation();
                 self.meter.configured();
             }
         }

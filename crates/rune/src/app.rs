@@ -213,6 +213,8 @@ pub struct App<S: 'static> {
     pub(crate) aspect_ratio: Option<(f32, f32)>,
     pub(crate) web_document: bool,
     pub(crate) web_automation: bool,
+    pub(crate) click_through_empty: bool,
+    pub(crate) preserve_host_focus: bool,
     /// `App::font_url`'s fonts, which a web app fetches before its first frame.
     #[cfg(target_arch = "wasm32")]
     pub(crate) font_urls: Vec<String>,
@@ -342,6 +344,8 @@ impl<S: 'static> App<S> {
             aspect_ratio: None,
             web_document: false,
             web_automation: false,
+            click_through_empty: false,
+            preserve_host_focus: false,
             #[cfg(target_arch = "wasm32")]
             font_urls: Vec::new(),
             #[cfg(target_arch = "wasm32")]
@@ -537,6 +541,18 @@ impl<S: 'static> App<S> {
     /// blending is active.
     pub fn wide_color_blend(mut self, blend: crate::WideColorBlend) -> Self {
         self.wide_color_blend = blend;
+        self
+    }
+
+    /// Allow the window, Android `RuneView` surface, or web canvas to composite translucent pixels
+    /// over what sits behind it (desktop windows on native, translucent Android windows/overlays,
+    /// or host HTML/CSS/WebGL content on web). Defaults to `false` (opaque).
+    ///
+    /// Shorthand for setting [`WindowOptions::transparent`](crate::WindowOptions::transparent);
+    /// calling [`Self::window_options`] afterward replaces `WindowOptions` unless that value also
+    /// enables `transparent`.
+    pub fn transparent(mut self, transparent: bool) -> Self {
+        self.window_options.transparent = transparent;
         self
     }
 

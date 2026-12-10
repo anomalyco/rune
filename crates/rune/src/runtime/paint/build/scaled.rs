@@ -9,86 +9,19 @@
 //! mode (`ClearType` or `WindfoilRgb`), scaled repaints temporarily switch to its grayscale twin
 //! so off-window and tilted 3D-plane textures avoid RGB subpixel fringes.
 
-use std::ops::{Deref, DerefMut};
+use std::fmt;
 
 mod walk;
 
 use super::subtree::{
-    MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, collect_subtree_order, isolated_root_inh,
-    translate_layer_draws,
+    MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, SavedNodeScratch, restore_node_scratch, save_node_scratch,
 };
 use super::*;
 
 /// Minimum target pixel dimension accepted by `paint_at_scale` / `paint_subtree_at_scale`.
 const MIN_SCALE_DIM: f32 = 1.0;
 
-/// Isolated, device-pixel UI paint stream built at an explicit scale factor
-/// ([`Runtime::paint_at_scale`], [`Runtime::paint_subtree_at_scale`],
-/// [`Frame::paint_at_scale`](crate::Frame::paint_at_scale)).
-///
-/// The layout stays in the runtime's existing point geometry (identical line breaks and element
-/// bounds) while boxes, borders, radii, shadows, clips, vector icons, shapes, and text glyphs
-/// rasterize into the shared atlases at [`Self::scale`]. Subpixel RGB smoothing modes
-/// (`ClearType`, `WindfoilRgb`) fall back to their grayscale twins so off-window and tilted
-/// 3D-plane textures avoid RGB subpixel fringes.
-///
-/// Draw directly into an app-owned texture with
-/// [`Frame::draw_ui_at_scale`](crate::Frame::draw_ui_at_scale),
-/// [`Frame::draw_scaled_range_with`](crate::Frame::draw_scaled_range_with), or
-/// [`Renderer::draw_scaled_target_range_with`](crate::render::Renderer::draw_scaled_target_range_with),
-/// or pass [`Self::instances`] and [`Self::size`] to
-/// [`Renderer::prepare_scaled`](crate::render::Renderer::prepare_scaled) /
-/// [`Renderer::prepare_lists`](crate::render::Renderer::prepare_lists).
-#[non_exhaustive]
-#[derive(Clone, Debug)]
-pub struct ScaledPaint {
-    /// Balanced device-pixel `Instance` stream (including any layer begin/end markers) for
-    /// [`Self::scale`].
-    pub instances: Vec<Instance>,
-    /// Per-instance compositor marks (`El::mark`), parallel to [`Self::instances`] when
-    /// `Runtime::track_marks` is enabled; empty otherwise.
-    pub marks: Vec<u32>,
-    /// Native video / external surface draws recorded in painter order, with device-pixel rects
-    /// at [`Self::scale`].
-    pub surfaces: Vec<crate::native_surface::SurfaceDraw>,
-    /// Target size in device pixels (`(width, height)`), at least `(1, 1)`.
-    pub size: (u32, u32),
-    /// Scale factor (device pixels per view point) this stream was painted at.
-    pub scale: f32,
-    /// Whether instances carry sRGB-encoded premultiplied colors.
-    pub srgb_blend: bool,
-    /// Packed explicit scroll-fade stops matching this stream.
-    pub fade_stops: [f32; 2],
-    /// Whether glyph instances were rasterized as grayscale masks (true for offscreen scaled
-    /// repaints, instructing the renderer to set `lcd_frame = false`).
-    pub grayscale_text: bool,
-    /// Element shader draws attached to `El::shader` layers inside [`Self::instances`].
-    pub(crate) element_shaders: Vec<crate::render::ElementShaderDraw>,
-    /// Linear-gradient alpha masks attached to `El::mask_linear` layers inside [`Self::instances`].
-    pub(crate) layer_masks: Vec<crate::render::LayerMaskDraw>,
-    /// Shutter motion-blur draws attached to motion-blurred layers inside [`Self::instances`].
-    pub(crate) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
-}
-
-impl ScaledPaint {
-    /// Full instance range `0..self.instances.len() as u32` for `draw_target_range_with` or
-    /// `Frame::draw_scaled_range_with`.
-    #[inline]
-    pub fn instance_range(&self) -> std::ops::Range<u32> {
-        0..self.instances.len() as u32
-    }
-
-    /// Iterates every `El::effect` slot in [`Self::instances`], in painter order, with rects and
-    /// scales matching [`Self::scale`].
-    pub fn effect_slots(&self) -> impl Iterator<Item = crate::compose::EffectSlot<'_>> {
-        crate::compose::effect_slots_in(&self.instances)
-    }
-
-    /// Finds the first `El::effect` slot in [`Self::instances`] tagged `mark`, in painter order.
-    pub fn effect_slot(&self, mark: u32) -> Option<crate::compose::EffectSlot<'_>> {
-        self.effect_slots().find(|slot| slot.mark == mark)
-    }
-}
+pub use rune_render::ScaledPaint;
 
 /// Returns the grayscale twin for a subpixel RGB `FontSmoothing` mode, or `None` when already
 /// grayscale.
@@ -117,7 +50,7 @@ fn validate_scale(scale: f32, base_scale: f32) -> Result<f32, String> {
 }
 
 /// Validates target pixel extents against non-zero minimums and capture caps.
-fn validate_dims(w_f: f32, h_f: f32, label: &str) -> Result<(u32, u32), String> {
+fn validate_dims(w_f: f32, h_f: f32, label: fmt::Arguments<'_>) -> Result<(u32, u32), String> {
     if !w_f.is_finite() || !h_f.is_finite() || w_f < MIN_SCALE_DIM || h_f < MIN_SCALE_DIM {
         return Err(format!("{label} has zero pixel size ({w_f}x{h_f})"));
     }
@@ -131,7 +64,82 @@ fn validate_dims(w_f: f32, h_f: f32, label: &str) -> Result<(u32, u32), String> 
     Ok((w_px, h_px))
 }
 
-enum WalkScope<'a> {
+#[derive(Clone, Copy)]
+pub(super) enum IsolatedScaleMode {
+    LiveNative,
+    Scaled { target_scale: f32, ratio: f32 },
+}
+
+impl IsolatedScaleMode {
+    #[inline]
+    pub(super) fn is_live(self) -> bool {
+        matches!(self, Self::LiveNative)
+    }
+
+    #[inline]
+    pub(super) fn ratio(self) -> Option<f32> {
+        match self {
+            Self::LiveNative => None,
+            Self::Scaled { ratio, .. } => Some(ratio),
+        }
+    }
+
+    #[inline]
+    pub(super) fn target_scale(self, env_scale: f32) -> f32 {
+        match self {
+            Self::LiveNative => env_scale,
+            Self::Scaled { target_scale, .. } => target_scale,
+        }
+    }
+
+    #[inline]
+    pub(super) fn base_root_inh(self, mut root: Inh) -> Inh {
+        if let Self::Scaled { ratio, .. } = self {
+            root.scale = ratio;
+            root.scale_motion = ScaleMotion::Still;
+        }
+        root
+    }
+
+    #[inline]
+    pub(super) fn resolve_node_scale(
+        self,
+        n: &Node,
+        inherited: crate::el::ScreenScale,
+        is_flight: bool,
+        pinh: &Inh,
+        raw_own_sc: f32,
+    ) -> (crate::el::ScreenScale, f32, f32, ScaleMotion) {
+        let units = n.vis.resolve_screen_units(inherited);
+        let (motion_in, target_ratio) = match self {
+            Self::LiveNative => (pinh.scale_motion, 1.0),
+            Self::Scaled { ratio, .. } => (ScaleMotion::Still, ratio),
+        };
+        let (_, own_sc, sc, motion) = pose::resolve_screen_text_scale_at(
+            n, units, is_flight, pinh.scale, raw_own_sc, motion_in, target_ratio,
+        );
+        (units, own_sc, sc, motion)
+    }
+
+    pub(super) fn validate_subtree_dims(self, w_f: f32, h_f: f32, key: &str) -> Result<(u32, u32), String> {
+        if !self.is_live() {
+            return validate_dims(w_f, h_f, format_args!("element {key:?}"));
+        }
+        if !w_f.is_finite() || !h_f.is_finite() || w_f < MIN_SCALE_DIM || h_f < MIN_SCALE_DIM {
+            return Err(format!("element {key:?} has zero size"));
+        }
+        let (w_px, h_px) = (w_f as u32, h_f as u32);
+        if w_px > MAX_CAPTURE_DIM
+            || h_px > MAX_CAPTURE_DIM
+            || u64::from(w_px).saturating_mul(u64::from(h_px)).saturating_mul(4) > MAX_CAPTURE_BYTES
+        {
+            return Err(format!("element {key:?} ({w_px}x{h_px}) exceeds capture size limit"));
+        }
+        Ok((w_px, h_px))
+    }
+}
+
+pub(super) enum WalkScope<'a> {
     Window { size: (u32, u32) },
     Subtree { key: &'a str, root_idx: usize, root_pinh: Inh, root_pcold: InhCold },
 }
@@ -151,7 +159,7 @@ struct ScaledGuard<'a> {
     caret_blink_seen: bool,
     input_scroll: Option<HashMap<String, f32>>,
     stuck: Option<Vec<[f32; 2]>>,
-    nodes: Vec<(usize, Inh, [f32; 4], f32, bool)>,
+    nodes: Vec<SavedNodeScratch>,
     smoothing: (crate::text::FontSmoothing, bool, bool),
     switched_smoothing: bool,
 }
@@ -170,19 +178,9 @@ impl<'a> ScaledGuard<'a> {
             || order.iter().any(|&idx| core.tree.nodes[idx].input.is_some());
         let input_scroll = has_inputs.then(|| core.edit.input_scroll.clone());
         let stuck = core.tree.has_sticky.then(|| core.scroll.stuck.clone());
-        let mut nodes = Vec::with_capacity(order.len());
-        for &idx in order {
-            nodes.push((
-                idx,
-                core.paint.inh_scratch[idx],
-                core.paint.drawn[idx],
-                core.paint.drawn_scale[idx],
-                core.paint.seen[idx],
-            ));
-            // Clear `drawn` for nodes about to be painted so forward anchor lookups fall back to
-            // scaled layout coordinates instead of mixing unscaled live-frame rects.
-            core.paint.drawn[idx] = [0.0; 4];
-        }
+        // Clear `drawn` for nodes about to be painted so forward anchor lookups fall back to
+        // scaled layout coordinates instead of mixing unscaled live-frame rects.
+        let nodes = save_node_scratch(&mut core.paint, order, true);
         let prev_req = core.text.font_smoothing();
         let prev_lcd = core.text.atlas.lcd;
         let prev_lcd_wanted = core.text.atlas.lcd_wanted;
@@ -214,28 +212,6 @@ impl<'a> ScaledGuard<'a> {
         }
     }
 
-    fn take_outputs(&mut self) -> (Vec<Instance>, Vec<u32>, Vec<crate::native_surface::SurfaceDraw>) {
-        (
-            std::mem::take(&mut self.core.instances),
-            std::mem::take(&mut self.core.marks),
-            std::mem::take(&mut self.core.surfaces),
-        )
-    }
-}
-
-impl Deref for ScaledGuard<'_> {
-    type Target = RuntimeCore;
-    #[inline]
-    fn deref(&self) -> &RuntimeCore {
-        self.core
-    }
-}
-
-impl DerefMut for ScaledGuard<'_> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut RuntimeCore {
-        self.core
-    }
 }
 
 impl Drop for ScaledGuard<'_> {
@@ -254,14 +230,7 @@ impl Drop for ScaledGuard<'_> {
         if let Some(stuck) = self.stuck.take() {
             self.core.scroll.stuck = stuck;
         }
-        for &(idx, inh, drawn, drawn_scale, seen) in &self.nodes {
-            (
-                self.core.paint.inh_scratch[idx],
-                self.core.paint.drawn[idx],
-                self.core.paint.drawn_scale[idx],
-                self.core.paint.seen[idx],
-            ) = (inh, drawn, drawn_scale, seen);
-        }
+        restore_node_scratch(&mut self.core.paint, &self.nodes);
         if self.switched_smoothing {
             let (prev_req, prev_lcd, prev_lcd_wanted) = self.smoothing;
             self.core.text.set_font_smoothing(prev_req);
@@ -272,6 +241,27 @@ impl Drop for ScaledGuard<'_> {
 }
 
 impl RuntimeCore {
+    fn empty_scaled_paint_parts(&self, size: (u32, u32), scale: f32) -> rune_render::ScaledPaintParts {
+        rune_render::ScaledPaintParts {
+            instances: Vec::new(),
+            marks: Vec::new(),
+            surfaces: Vec::new(),
+            size,
+            scale,
+            srgb_blend: self.paint.srgb_blend(),
+            fade_stops: self.fade_stops(),
+            grayscale_text: true,
+            element_shaders: Vec::new(),
+            layer_masks: Vec::new(),
+            layer_motion_blurs: Vec::new(),
+            layer_scroll_fade_blurs: Vec::new(),
+        }
+    }
+
+    fn empty_scaled_paint(&self, size: (u32, u32), scale: f32) -> ScaledPaint {
+        ScaledPaint::from_parts(self.empty_scaled_paint_parts(size, scale))
+    }
+
     /// Repaints the entire last-built window UI into an isolated [`ScaledPaint`] at `scale`
     /// device pixels per view point without modifying `self.env.scale` or live-frame state.
     pub(crate) fn paint_at_scale(&mut self, scale: f32) -> Result<ScaledPaint, String> {
@@ -283,26 +273,23 @@ impl RuntimeCore {
         let size = validate_dims(
             (self.viewport.0 * scale).round(),
             (self.viewport.1 * scale).round(),
-            "scaled window target",
+            format_args!("scaled window target"),
         )?;
 
         // Fast path: when `scale` equals the live runtime scale and the live frame already used
         // grayscale glyph masks, clone its outputs without re-walking the tree or re-rasterizing.
         let already_grayscale = !self.text.atlas.lcd && grayscale_twin(self.text.font_smoothing()).is_none();
         if scale.to_bits() == base_scale.to_bits() && already_grayscale {
-            return Ok(ScaledPaint {
+            return Ok(ScaledPaint::from_parts(rune_render::ScaledPaintParts {
                 instances: self.instances.clone(),
                 marks: self.marks.clone(),
                 surfaces: self.surfaces.clone(),
-                size,
-                scale,
-                srgb_blend: self.paint.srgb_blend(),
-                fade_stops: self.fade_stops(),
-                grayscale_text: true,
                 element_shaders: self.paint.element_shaders.clone(),
                 layer_masks: self.paint.layer_masks.clone(),
                 layer_motion_blurs: self.paint.layer_motion_blurs.clone(),
-            });
+                layer_scroll_fade_blurs: self.paint.layer_scroll_fade_blurs.clone(),
+                ..self.empty_scaled_paint_parts(size, scale)
+            }));
         }
 
         let order: Vec<usize> = if !self.paint.layer_paint_order.is_empty() {
@@ -311,19 +298,7 @@ impl RuntimeCore {
             (0..self.tree.nodes.len()).collect()
         };
         if order.is_empty() {
-            return Ok(ScaledPaint {
-                instances: Vec::new(),
-                marks: Vec::new(),
-                surfaces: Vec::new(),
-                size,
-                scale,
-                srgb_blend: self.paint.srgb_blend(),
-                fade_stops: self.fade_stops(),
-                grayscale_text: true,
-                element_shaders: Vec::new(),
-                layer_masks: Vec::new(),
-                layer_motion_blurs: Vec::new(),
-            });
+            return Ok(self.empty_scaled_paint(size, scale));
         }
 
         self.run_scaled_walk(&order, scale, ratio, WalkScope::Window { size })
@@ -335,20 +310,11 @@ impl RuntimeCore {
         if !self.tree.built {
             return Err("frame has not been built yet; call Runtime::frame before painting at scale".into());
         }
-        let base_scale = self.env.scale;
-        let ratio = validate_scale(scale, base_scale)?;
-        let Some(root_idx) = self.live_named(None, key) else {
-            return Err(format!("no mounted element with key {key:?}"));
-        };
-        let order = collect_subtree_order(&self.tree.nodes, &self.paint.layer_paint_order, root_idx);
-        if order.is_empty() {
-            return Err(format!("no mounted element with key {key:?}"));
-        }
-        let (mut root_pinh, mut root_pcold) = isolated_root_inh(self, root_idx);
+        let ratio = validate_scale(scale, self.env.scale)?;
+        let (root_idx, order, mut root_pinh, mut root_pcold) = self.resolve_isolated_subtree(key)?;
         root_pinh.scale *= ratio;
         root_pinh.scale_motion = ScaleMotion::Still;
-        root_pcold.anchor = [0.0; 2];
-        root_pcold.anchor_to = [0.0; 2];
+        (root_pcold.anchor, root_pcold.anchor_to) = ([0.0; 2], [0.0; 2]);
 
         self.run_scaled_walk(&order, scale, ratio, WalkScope::Subtree { key, root_idx, root_pinh, root_pcold })
     }
@@ -360,73 +326,33 @@ impl RuntimeCore {
         ratio: f32,
         scope: WalkScope<'_>,
     ) -> Result<ScaledPaint, String> {
-        let srgb_blend = self.paint.srgb_blend();
-        let fade_stops = self.fade_stops();
-        let off_mode = if self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold {
-            crate::el::PassiveShapeMode::Hold
-        } else {
-            crate::el::PassiveShapeMode::Peek
-        };
-
-        let mut guard = ScaledGuard::enter(self, order);
-        let (walk_res, mut element_shaders, mut layer_masks, mut layer_motion_blurs) = RuntimeCore::with_passive_shape_mode_in(&mut *guard, |rt| rt, off_mode, |rt| {
-            let shader_base = rt.paint.element_shaders.len();
-            let mask_base = rt.paint.layer_masks.len();
-            let mb_base = rt.paint.layer_motion_blurs.len();
-            let mut carry = rt.carry_paint(false);
-            let res = carry.paint_scaled_nodes(order, scale, ratio, scope);
-            let (shaders, masks, motion_blurs) = if res.is_ok() {
-                (
-                    carry.paint.element_shaders.split_off(shader_base),
-                    carry.paint.layer_masks.split_off(mask_base),
-                    carry.paint.layer_motion_blurs.split_off(mb_base),
-                )
-            } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
-            (res, shaders, masks, motion_blurs)
-        });
-        let (mut instances, marks, mut surfaces) = guard.take_outputs();
+        let (srgb_blend, fade_stops) = (self.paint.srgb_blend(), self.fade_stops());
+        let mode = IsolatedScaleMode::Scaled { target_scale: scale, ratio };
+        let guard = ScaledGuard::enter(self, order);
+        let walk_res = guard.core.run_isolated_paint_walk(order, mode, scope);
+        let mut instances = std::mem::take(&mut guard.core.instances);
+        let marks = std::mem::take(&mut guard.core.marks);
+        let mut surfaces = std::mem::take(&mut guard.core.surfaces);
         drop(guard);
 
-        let (origin_px, size) = walk_res?;
-        if origin_px != [0.0, 0.0] {
-            for inst in &mut instances {
-                inst.translate(-origin_px[0], -origin_px[1]);
-            }
-            for surf in &mut surfaces {
-                surf.rect[0] -= origin_px[0];
-                surf.rect[1] -= origin_px[1];
-                if surf.clip[0].is_finite() { surf.clip[0] -= origin_px[0]; }
-                if surf.clip[1].is_finite() { surf.clip[1] -= origin_px[1]; }
-                if surf.clip[2].is_finite() { surf.clip[2] -= origin_px[0]; }
-                if surf.clip[3].is_finite() { surf.clip[3] -= origin_px[1]; }
-            }
-            translate_layer_draws(
-                &mut instances,
-                &mut element_shaders,
-                &mut layer_masks,
-                &mut layer_motion_blurs,
-                -origin_px[0],
-                -origin_px[1],
-            );
-        }
+        let mut out = walk_res?;
+        out.translate_to_origin(&mut instances, &mut surfaces);
 
-        Ok(ScaledPaint {
+        Ok(ScaledPaint::from_parts(rune_render::ScaledPaintParts {
             instances,
             marks,
             surfaces,
-            size,
+            size: out.size,
             scale,
             srgb_blend,
             fade_stops,
             grayscale_text: true,
-            element_shaders,
-            layer_masks,
-            layer_motion_blurs,
-        })
+            element_shaders: out.element_shaders,
+            layer_masks: out.layer_masks,
+            layer_motion_blurs: out.layer_motion_blurs,
+            layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
+        }))
     }
-
 }
 
 impl<S: 'static> Runtime<S> {
@@ -465,3 +391,7 @@ impl<S: 'static> Runtime<S> {
 #[cfg(test)]
 #[path = "scaled_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "scaled_screen_scale_tests.rs"]
+mod screen_scale_tests;

@@ -388,3 +388,41 @@ fn motion_intent_composite_propagates_through_memo_reuse_and_toggle() {
     let after = metrics(&run.rec).ink_overlap_frames;
     assert!(after >= 6, "disabling COMPOSITE on memoized container must report ink-overlap (got {after} frames)");
 }
+
+#[test]
+fn centered_chevron_rotation_has_zero_vertical_excursion() {
+    fn view(&open: &bool, _: &mut Cx<bool>) -> El {
+        el().key("root").size(200.0, 200.0).child(
+            el().key("chevron")
+                .absolute(100.0, 100.0)
+                .size(12.0, 12.0)
+                .fill(oklch(0.6, 0.15, 25.0))
+                .rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
+                .rotate_motion(Spring::new(0.25, 0.0)),
+        )
+    }
+
+    for input_name in ["toggle", "event.expand"] {
+        let mut run = Run::new(Runtime::new(false, view, (200.0, 200.0), Env::new(true, 1.0)), 120.0);
+        run.idle(0.3);
+        run.step();
+        run.act(input_name, |rt| rt.update(|open, _| *open = true));
+        run.play(1.0);
+
+        let track = run.rec.tracks.iter().find(|t| t.path.ends_with("chevron")).unwrap();
+        let min_y = track.frames.iter().map(|(_, s)| s.rect[1]).fold(f32::INFINITY, f32::min);
+        let max_h = track.frames.iter().map(|(_, s)| s.rect[3]).fold(0.0f32, f32::max);
+        assert!(min_y < 98.0 && max_h > 16.0, "{input_name}: expected rotated AABB expansion (min_y={min_y}, max_h={max_h})");
+
+        let geo_bad: Vec<_> = check(&run.rec)
+            .into_iter()
+            .filter(|f| ["excursion", "reversal", "overshoot", "jiggle", "jump", "step-snap", "jerk"].contains(&f.kind))
+            .collect();
+        assert!(geo_bad.is_empty(), "{input_name}: centered icon rotation must not trigger geometry findings: {geo_bad:?}");
+        assert!(
+            metrics(&run.rec).max_excursion_pt < 0.05,
+            "{input_name}: expected ~0 excursion, got {:?}",
+            metrics(&run.rec)
+        );
+    }
+}

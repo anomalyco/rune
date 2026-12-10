@@ -1,12 +1,12 @@
 //! Retained, renderer-agnostic animated vector scene graph ([`VectorScene`], [`VectorGroup`],
 //! [`VectorNode`], [`VectorFit`]).
 
-use crate::shape::Shape;
+use crate::shape::{FillRule, Path, Shape};
 
 use super::item::{VectorShape, clamp_alpha};
-use super::sink::{ShapeSink, VectorSink};
+use super::sink::{ShapeSink, VectorMatteMode, VectorSink};
 use super::style::max_dur;
-use super::track::{Track, TrackActivity};
+use super::track::{Track, TrackActivity, f32_time_eps};
 use super::transform::{Affine2, Transform2D};
 
 /// Hard recursion bound on nested [`VectorGroup`] depth to prevent stack overflow on
@@ -64,6 +64,49 @@ impl VectorFit {
     }
 }
 
+/// Static or animated vector clip path attached to a [`VectorGroup`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorClip {
+    pub path: Track<Path>,
+    pub rule: FillRule,
+}
+
+impl VectorClip {
+    /// Creates a clip path under [`FillRule::NonZero`].
+    pub fn new(path: impl Into<Track<Path>>) -> Self {
+        Self { path: path.into(), rule: FillRule::NonZero }
+    }
+
+    /// Sets the clip fill rule.
+    #[inline]
+    pub const fn rule(mut self, rule: FillRule) -> Self {
+        self.rule = rule;
+        self
+    }
+}
+
+/// Static or animated track matte attached to a [`VectorGroup`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorMatte {
+    pub mode: VectorMatteMode,
+    pub path: Track<Path>,
+    pub rule: FillRule,
+}
+
+impl VectorMatte {
+    /// Creates a track matte with `mode` and `path` under [`FillRule::NonZero`].
+    pub fn new(mode: VectorMatteMode, path: impl Into<Track<Path>>) -> Self {
+        Self { mode, path: path.into(), rule: FillRule::NonZero }
+    }
+
+    /// Sets the matte fill rule.
+    #[inline]
+    pub const fn rule(mut self, rule: FillRule) -> Self {
+        self.rule = rule;
+        self
+    }
+}
+
 /// Hierarchical vector group composing local transform and opacity over its child nodes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VectorGroup {
@@ -71,6 +114,12 @@ pub struct VectorGroup {
     pub transform: Track<Transform2D>,
     pub opacity: Track<f32>,
     pub visible: bool,
+    /// Optional active time window `[start_secs, end_secs)` in scene seconds.
+    pub time_range: Option<[f32; 2]>,
+    /// Optional vector clip path in local group coordinates.
+    pub clip: Option<VectorClip>,
+    /// Optional track matte in local group coordinates.
+    pub matte: Option<VectorMatte>,
     pub children: Vec<VectorNode>,
 }
 
@@ -88,6 +137,9 @@ impl VectorGroup {
             transform: Track::constant(Transform2D::IDENTITY),
             opacity: Track::constant(1.0),
             visible: true,
+            time_range: None,
+            clip: None,
+            matte: None,
             children: Vec::new(),
         }
     }
@@ -114,6 +166,27 @@ impl VectorGroup {
     #[inline]
     pub const fn visible(mut self, visible: bool) -> Self {
         self.visible = visible;
+        self
+    }
+
+    /// Restricts this group to active scene seconds `[start_secs, end_secs)`.
+    /// Non-finite bounds are ignored.
+    pub fn time_range(mut self, start_secs: f32, end_secs: f32) -> Self {
+        if start_secs.is_finite() && end_secs.is_finite() {
+            self.time_range = Some([start_secs.max(0.0), end_secs.max(0.0)]);
+        }
+        self
+    }
+
+    /// Attaches a vector clip path evaluated in local group coordinates.
+    pub fn clip(mut self, clip: VectorClip) -> Self {
+        self.clip = Some(clip);
+        self
+    }
+
+    /// Attaches a track matte evaluated in local group coordinates.
+    pub fn matte(mut self, matte: VectorMatte) -> Self {
+        self.matte = Some(matte);
         self
     }
 
@@ -159,11 +232,44 @@ impl VectorGroup {
         1 + self.children.iter().map(|n| n.node_count(depth + 1)).sum::<usize>()
     }
 
+    #[inline]
+    fn active_at(&self, t: f64, hold_end: bool) -> bool {
+        let Some([s, e]) = self.time_range else {
+            return true;
+        };
+        if !s.is_finite() || !e.is_finite() || e <= s {
+            return false;
+        }
+        let start = s.max(0.0) as f64;
+        let end = e.max(0.0) as f64;
+        if t + f32_time_eps(start) < start {
+            return false;
+        }
+        if hold_end {
+            t <= end + f32_time_eps(end)
+        } else {
+            t + f32_time_eps(end) < end
+        }
+    }
+
     fn duration(&self, depth: usize) -> f32 {
         if !self.visible || depth >= MAX_GROUP_DEPTH {
             return 0.0;
         }
         let mut d = max_dur(self.transform.duration(), self.opacity.duration());
+        if let Some([s, e]) = self.time_range
+            && s.is_finite()
+            && e.is_finite()
+            && e > s
+        {
+            d = max_dur(d, e);
+        }
+        if let Some(clip) = &self.clip {
+            d = max_dur(d, clip.path.duration());
+        }
+        if let Some(matte) = &self.matte {
+            d = max_dur(d, matte.path.duration());
+        }
         for child in &self.children {
             d = max_dur(d, child.duration(depth + 1));
         }
@@ -174,8 +280,11 @@ impl VectorGroup {
         if !self.visible || depth >= MAX_GROUP_DEPTH {
             return true;
         }
-        self.transform.is_constant()
+        self.time_range.is_none()
+            && self.transform.is_constant()
             && self.opacity.is_constant()
+            && self.clip.as_ref().is_none_or(|c| c.path.is_constant())
+            && self.matte.as_ref().is_none_or(|m| m.path.is_constant())
             && self.children.iter().all(|c| c.is_constant(depth + 1))
     }
 
@@ -183,10 +292,41 @@ impl VectorGroup {
         if !self.visible || self.children.is_empty() || depth >= MAX_GROUP_DEPTH {
             return TrackActivity::Static;
         }
+        let mut range_wake: Option<f64> = None;
+        if let Some([s, e]) = self.time_range {
+            if !s.is_finite() || !e.is_finite() || e <= s {
+                return TrackActivity::Static;
+            }
+            let start = s.max(0.0) as f64;
+            let end = e.max(0.0) as f64;
+            if forward {
+                if t + f32_time_eps(start) < start {
+                    return TrackActivity::HoldUntil(start);
+                }
+                if t + f32_time_eps(end) >= end {
+                    return TrackActivity::Static;
+                }
+                range_wake = Some(end);
+            } else {
+                if t > end + f32_time_eps(end) {
+                    return TrackActivity::HoldUntil(end);
+                }
+                if t <= start + f32_time_eps(start) {
+                    return TrackActivity::Static;
+                }
+                range_wake = Some(start);
+            }
+        }
         let mut act = self
             .transform
             .activity_at(t, forward)
             .merge(self.opacity.activity_at(t, forward), forward);
+        if let Some(clip) = &self.clip {
+            act = act.merge(clip.path.activity_at(t, forward), forward);
+        }
+        if let Some(matte) = &self.matte {
+            act = act.merge(matte.path.activity_at(t, forward), forward);
+        }
         if act == TrackActivity::Changing {
             return act;
         }
@@ -196,18 +336,26 @@ impl VectorGroup {
                 return act;
             }
         }
+        if let Some(bound) = range_wake {
+            act = act.merge(TrackActivity::HoldUntil(bound), forward);
+        }
         act
     }
 
     fn evaluate(
         &self,
         t: f64,
+        hold_end: bool,
         parent_xform: Affine2,
         parent_opacity: f32,
         depth: usize,
         sink: &mut impl VectorSink,
     ) {
-        if !self.visible || self.children.is_empty() || depth >= MAX_GROUP_DEPTH {
+        if !self.visible
+            || self.children.is_empty()
+            || depth >= MAX_GROUP_DEPTH
+            || !self.active_at(t, hold_end)
+        {
             return;
         }
         let opacity = parent_opacity * clamp_alpha(self.opacity.sample(t));
@@ -219,8 +367,22 @@ impl VectorGroup {
             return;
         }
         sink.begin_group(world, opacity);
+        if let Some(clip) = &self.clip {
+            let path = clip.path.sample(t);
+            sink.push_clip(&path, clip.rule, world);
+        }
+        if let Some(matte) = &self.matte {
+            let path = matte.path.sample(t);
+            sink.push_matte(matte.mode, &path, matte.rule, world);
+        }
         for child in &self.children {
-            child.evaluate(t, world, opacity, depth + 1, sink);
+            child.evaluate(t, hold_end, world, opacity, depth + 1, sink);
+        }
+        if self.matte.is_some() {
+            sink.pop_matte();
+        }
+        if self.clip.is_some() {
+            sink.pop_clip();
         }
         sink.end_group();
     }
@@ -279,13 +441,14 @@ impl VectorNode {
     fn evaluate(
         &self,
         t: f64,
+        hold_end: bool,
         parent_xform: Affine2,
         parent_opacity: f32,
         depth: usize,
         sink: &mut impl VectorSink,
     ) {
         match self {
-            Self::Group(g) => g.evaluate(t, parent_xform, parent_opacity, depth, sink),
+            Self::Group(g) => g.evaluate(t, hold_end, parent_xform, parent_opacity, depth, sink),
             Self::Shape(s) => s.evaluate(t, parent_xform, parent_opacity, sink),
         }
     }
@@ -449,7 +612,7 @@ impl VectorScene {
         let t = self.normalize_time(time_secs, hold_end);
         sink.begin_scene(self.view_box);
         for node in &self.nodes {
-            node.evaluate(t, root_transform, 1.0, 0, sink);
+            node.evaluate(t, hold_end, root_transform, 1.0, 0, sink);
         }
         sink.end_scene();
     }

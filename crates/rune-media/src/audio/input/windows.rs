@@ -4,22 +4,21 @@
 
 use super::ring::decode_f32_le_into;
 use super::{AudioInputDevice, AudioInputError, SharedInput};
-use crate::audio::wasapi::{WasapiSampleFormat, checked_f32_buffer_layout};
+use crate::audio::wasapi::{
+    CaptureBufferGuard, ComGuard, OwnedEvent, SHARED_STREAM_FLAGS, WasapiSampleFormat,
+    checked_f32_buffer_layout, wave_format_ex,
+};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, PROPERTYKEY, RPC_E_CHANGED_MODE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE,
-    IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator,
-    WAVEFORMATEX, eCapture, eConsole,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioCaptureClient,
+    IAudioClient, IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, eCapture,
+    eConsole,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize, STGM_READ,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{GUID, Interface, PCWSTR, PWSTR};
 
@@ -33,43 +32,6 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
 const CAPTURE_BUFFER_HNS: i64 = 500_000;
 /// Startup handshake timeout for the WASAPI worker thread.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
-
-struct ComGuard {
-    should_uninit: bool,
-}
-
-impl ComGuard {
-    fn init() -> Result<Self, String> {
-        // SAFETY: Initializes COM for this thread; matched in `Drop` only if initialization
-        // succeeded on this call (not when the thread was already initialized with another mode).
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if hr.is_ok() {
-            Ok(Self { should_uninit: true })
-        } else if hr == RPC_E_CHANGED_MODE {
-            Ok(Self { should_uninit: false })
-        } else {
-            Err(format!("COM initialization failed: {}", hr.message()))
-        }
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            // SAFETY: Matches the successful `CoInitializeEx` above.
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
-struct OwnedEvent(HANDLE);
-
-impl Drop for OwnedEvent {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was returned by `CreateEventW` and is closed only here.
-        unsafe { CloseHandle(self.0).ok() };
-    }
-}
 
 pub(super) struct PlatformHandle {
     worker: Option<JoinHandle<()>>,
@@ -220,36 +182,6 @@ pub(super) fn open_stream(
     }
 }
 
-/// Releases an acquired `IAudioCaptureClient::GetBuffer` packet if dropped early or on unwind.
-struct CaptureBufferGuard<'a> {
-    capture: &'a IAudioCaptureClient,
-    frames: u32,
-    released: bool,
-}
-
-impl<'a> CaptureBufferGuard<'a> {
-    fn new(capture: &'a IAudioCaptureClient, frames: u32) -> Self {
-        Self { capture, frames, released: false }
-    }
-
-    fn release(mut self) -> ::windows::core::Result<()> {
-        self.released = true;
-        // SAFETY: Pairs with the `IAudioCaptureClient::GetBuffer` call that created this guard.
-        unsafe { self.capture.ReleaseBuffer(self.frames) }
-    }
-}
-
-impl Drop for CaptureBufferGuard<'_> {
-    fn drop(&mut self) {
-        if !self.released {
-            // SAFETY: Releases the acquired capture packet on early exit or unwind.
-            unsafe {
-                self.capture.ReleaseBuffer(self.frames).ok();
-            }
-        }
-    }
-}
-
 struct CaptureSession {
     client: IAudioClient,
     capture: IAudioCaptureClient,
@@ -299,18 +231,16 @@ fn open_capture(
         let avg_bytes_per_sec = sample_rate
             .checked_mul(u32::from(sample_format.block_align))
             .ok_or_else(|| AudioInputError::OpenFailed("audio byte rate overflow".to_owned()))?;
-        let format = WAVEFORMATEX {
-            wFormatTag: sample_format.format_tag,
-            nChannels: sample_format.channels,
-            nSamplesPerSec: sample_rate,
-            nAvgBytesPerSec: avg_bytes_per_sec,
-            nBlockAlign: sample_format.block_align,
-            wBitsPerSample: sample_format.bits_per_sample,
-            cbSize: 0,
-        };
-        let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        let format = wave_format_ex(
+            sample_format.format_tag,
+            sample_format.channels,
+            sample_rate,
+            avg_bytes_per_sec,
+            sample_format.block_align,
+            sample_format.bits_per_sample,
+            0,
+        );
+        let flags = SHARED_STREAM_FLAGS;
         if let Err(err) = client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             flags,

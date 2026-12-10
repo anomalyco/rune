@@ -1,44 +1,51 @@
 //! UI-thread coordinator connecting `--inspect-socket` (`tooling::inspect_socket`) to live native
 //! window [`Host`] instances.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::json;
+use winit::event_loop::ActiveEventLoop;
 
-use super::Host;
-use crate::frame::capture::{CaptureKind, CapturedData};
-use crate::time::Instant;
 use crate::rewind::capture::{
     CaptureOptions, ObservedSurfaceCounts, PrivacyPolicy, prepare_runecap_core,
 };
+use crate::time::Instant;
 use crate::tooling::inspect_socket::protocol::{
-    ClockMode, ERR_ACTION_REJECTED, ERR_CAPTURE, ERR_CLOCK, ERR_INPUT, ERR_SHUTDOWN,
-    ERR_STALE_REVISION, ERR_TIMEOUT, ERR_WINDOW, Method, WaitCondition, hello_result,
+    ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK, ERR_INPUT, ERR_INPUT_DENIED, ERR_SHUTDOWN,
+    ERR_STALE_REVISION, ERR_TIMEOUT, ERR_WINDOW, Method, WaitCondition, hello_result_with_meta,
 };
 use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_semantic_action};
 use crate::tooling::inspect_socket::transport::{
-    CaptureWriteJob, IncomingRequest, InspectServer, ReplyHandle, SnapWriteJob,
+    CaptureWriteJob, IncomingRequest, InspectServer, ReplyHandle,
 };
-use crate::tooling::{
-    Ev, InspectDismiss, InspectWindowSet, Kind, SyntheticDragOut, dispatch_inspect_one_event,
-    dispatch_inspect_window_batch, tree_json_core,
-};
+use crate::tooling::{Kind, dispatch_inspect_window_batch, tree_json_core};
 use crate::window::AnyHost;
-use crate::window::surface::Win;
+
+mod hosts;
+mod live;
+mod offscreen;
+
+use hosts::{
+    HostWindowSet, check_batch_input_denied, find_host_by_key_mut, host_ref_at,
+    request_inspect_redraws, resolve_host_index, resolve_host_mut, send_window_not_found,
+    summarize_windows,
+};
 
 /// What payload a satisfied pending wait replies with once its frame/condition matches.
-enum PendingKind {
+pub(super) enum PendingKind {
     Wait,
     InputAck { dispatched: usize },
     ActionAck { action: &'static str, revision: u64 },
     ClockAdvance { advanced: f64 },
+    WindowResize { width: f32, height: f32 },
+    WindowAppearance,
 }
 
 struct PendingWait {
     window: String,
     condition: WaitCondition,
     deadline: Option<Instant>,
+    fallback_at: Option<Instant>,
     timeout_secs: f64,
     kind: PendingKind,
     reply: ReplyHandle,
@@ -49,31 +56,58 @@ pub(in crate::window) struct InspectBridge {
     /// Declared before `server` so pending waits cancel before `server` shuts down even if a
     /// field drops directly without calling `shutdown()`.
     waits: Vec<PendingWait>,
+    paced_batches: Vec<live::PacedBatch>,
+    recordings: Vec<live::ActiveRecording>,
+    snap_fallbacks: Vec<(String, Instant)>,
+    offscreen: offscreen::OffscreenFallbackCache,
     server: InspectServer,
     default_window: Option<String>,
+    background_locked: bool,
 }
 
 impl InspectBridge {
     /// Creates a new bridge wrapping a bound [`InspectServer`].
     #[cfg_attr(target_os = "android", allow(dead_code))]
-    pub(in crate::window) fn new(server: InspectServer, default_window: Option<String>) -> Self {
+    pub(in crate::window) fn new(
+        server: InspectServer,
+        default_window: Option<String>,
+        background_locked: bool,
+    ) -> Self {
         Self {
             server,
             default_window,
+            background_locked,
             waits: Vec::new(),
+            paced_batches: Vec::new(),
+            recordings: Vec::new(),
+            snap_fallbacks: Vec::new(),
+            offscreen: offscreen::OffscreenFallbackCache::default(),
         }
     }
 
-    /// Earliest timeout deadline among active pending waits so the loop sleeps via `WaitUntil`
-    /// with zero polling.
+    /// Earliest timeout, fallback, paced-input, or recording tick deadline so the event loop
+    /// sleeps via `WaitUntil` with zero polling.
     pub(in crate::window) fn next_deadline(&self) -> Option<Instant> {
-        self.waits.iter().filter_map(|w| w.deadline).min()
+        self.waits
+            .iter()
+            .flat_map(|w| [w.deadline, w.fallback_at])
+            .flatten()
+            .chain(self.snap_fallbacks.iter().map(|(_, due)| *due))
+            .chain(self.paced_batches.iter().filter_map(live::PacedBatch::next_due))
+            .chain(
+                self.recordings
+                    .iter()
+                    .filter(|r| !r.recorder.is_stopped())
+                    .map(|r| r.next_tick),
+            )
+            .min()
     }
 
     /// Drains newly arrived socket requests and dispatches each on the UI thread.
     pub(in crate::window) fn drain_requests(
         &mut self,
         hosts: &mut [Option<Box<dyn AnyHost>>],
+        event_loop: &ActiveEventLoop,
         now: Instant,
     ) {
         if self.server.take_idle_disconnect() {
@@ -84,21 +118,28 @@ impl InspectBridge {
             }
         }
         while let Some(incoming) = self.server.try_recv() {
-            self.dispatch_one(incoming, hosts, now);
+            self.dispatch_one(incoming, hosts, event_loop, now);
+            if event_loop.exiting() {
+                break;
+            }
         }
     }
 
-    /// Evaluates active condition waits against presented frames and expires timed-out waits.
+    /// Evaluates active paced batches, live recordings, offscreen fallbacks, and condition waits.
     pub(in crate::window) fn poll_waits(
         &mut self,
         hosts: &mut [Option<Box<dyn AnyHost>>],
         now: Instant,
     ) {
+        self.poll_paced_batches(hosts, now);
+        self.poll_recordings(hosts, now);
+        self.poll_offscreen_fallbacks(hosts, now);
+
         if self.waits.is_empty() {
             return;
         }
         let pending = std::mem::take(&mut self.waits);
-        for item in pending {
+        for mut item in pending {
             let Some(host) = find_host_by_key_mut(hosts, &item.window) else {
                 item.reply.send_err(
                     ERR_WINDOW,
@@ -107,8 +148,19 @@ impl InspectBridge {
                 );
                 continue;
             };
-            let frame = host.presented_frame();
-            let idle = host.is_inspect_idle();
+            let mut frame = host.presented_frame();
+            let mut idle = host.is_inspect_idle();
+            let mut used_offscreen = false;
+            if !item.condition.matches(host.app.rt(), frame, idle)
+                && item.fallback_at.is_some_and(|fb| now >= fb)
+                && host.can_offscreen_render()
+                && offscreen::render_inspect_offscreen_frame(host, &mut self.offscreen, now)
+            {
+                used_offscreen = true;
+                frame = host.presented_frame();
+                idle = host.is_inspect_idle();
+                item.fallback_at = now.checked_add(offscreen::OFFSCREEN_FALLBACK_DELAY);
+            }
             if item.condition.matches(host.app.rt(), frame, idle) {
                 match item.kind {
                     PendingKind::Wait => item.reply.send_ok(json!({
@@ -116,12 +168,14 @@ impl InspectBridge {
                         "window": item.window,
                         "idle": idle,
                         "matched": true,
+                        "offscreen": used_offscreen,
                     })),
                     PendingKind::InputAck { dispatched } => item.reply.send_ok(json!({
                         "frame": frame,
                         "window": item.window,
                         "dispatched": dispatched,
                         "presented": true,
+                        "offscreen": used_offscreen,
                     })),
                     PendingKind::ActionAck { action, revision } => item.reply.send_ok(json!({
                         "frame": frame,
@@ -131,6 +185,7 @@ impl InspectBridge {
                         "newRevision": host.app.rt().commit_generation(),
                         "dispatched": true,
                         "presented": true,
+                        "offscreen": used_offscreen,
                     })),
                     PendingKind::ClockAdvance { advanced } => item.reply.send_ok(json!({
                         "frame": frame,
@@ -140,6 +195,22 @@ impl InspectBridge {
                         "anim_t": host.app.rt().t,
                         "advanced": advanced,
                         "presented": true,
+                        "offscreen": used_offscreen,
+                    })),
+                    PendingKind::WindowResize { width, height } => item.reply.send_ok(json!({
+                        "frame": frame,
+                        "window": item.window,
+                        "width": width,
+                        "height": height,
+                        "presented": true,
+                        "offscreen": used_offscreen,
+                    })),
+                    PendingKind::WindowAppearance => item.reply.send_ok(json!({
+                        "frame": frame,
+                        "window": item.window,
+                        "dark": host.app.rt().env.system_dark,
+                        "presented": true,
+                        "offscreen": used_offscreen,
                     })),
                 }
                 continue;
@@ -160,8 +231,8 @@ impl InspectBridge {
         }
     }
 
-    /// Cancels all pending waits, closes the listener, unlinks the owned socket file, and drains
-    /// the off-UI-thread snapshot writer.
+    /// Cancels pending waits/batches, stops active recordings, closes the listener, unlinks the
+    /// owned socket file, and drains the off-UI-thread snapshot writer.
     pub(in crate::window) fn shutdown(&mut self) {
         for item in self.waits.drain(..) {
             item.reply.send_err(
@@ -170,6 +241,14 @@ impl InspectBridge {
                 Some(json!({ "window": item.window })),
             );
         }
+        for batch in self.paced_batches.drain(..) {
+            batch.cancel_on_shutdown();
+        }
+        for mut rec in self.recordings.drain(..) {
+            rec.recorder.shutdown();
+        }
+        self.snap_fallbacks.clear();
+        self.offscreen.clear();
         self.server.shutdown();
     }
 
@@ -177,16 +256,25 @@ impl InspectBridge {
         &mut self,
         incoming: IncomingRequest,
         hosts: &mut [Option<Box<dyn AnyHost>>],
+        event_loop: &ActiveEventLoop,
         now: Instant,
     ) {
         let IncomingRequest { request, reply } = incoming;
         match request.method {
             Method::Hello => {
-                let (default_key, summaries, frame) = summarize_windows(hosts, self.default_window.as_deref());
-                reply.send_ok(hello_result(default_key.as_deref(), summaries, frame));
+                let (default_key, summaries, frame) =
+                    summarize_windows(hosts, self.default_window.as_deref(), |k| self.is_recording_window(k));
+                reply.send_ok(hello_result_with_meta(
+                    default_key.as_deref(),
+                    summaries,
+                    frame,
+                    self.server.is_stdin(),
+                    self.background_locked,
+                ));
             }
             Method::Windows => {
-                let (default_key, summaries, frame) = summarize_windows(hosts, self.default_window.as_deref());
+                let (default_key, summaries, frame) =
+                    summarize_windows(hosts, self.default_window.as_deref(), |k| self.is_recording_window(k));
                 reply.send_ok(json!({ "windows": summaries, "defaultWindow": default_key, "frame": frame }));
             }
             Method::Tree { window } => {
@@ -223,13 +311,22 @@ impl InspectBridge {
                 );
                 reply.send_ok(payload);
             }
+            Method::Find { window, query } => self.dispatch_find(hosts, window, query, reply),
             Method::Action { window, revision, target, action, custom_id, await_frame, timeout } => {
                 let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
                     send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
                     return;
                 };
                 let before_frame = host.presented_frame();
-                if await_frame && host.shown_win().is_none() {
+                if host.options.is_inspect_input_denied() {
+                    reply.send_err(
+                        ERR_INPUT_DENIED,
+                        format!("window {key:?} denies synthetic inspector actions"),
+                        Some(json!({ "window": key, "frame": before_frame })),
+                    );
+                    return;
+                }
+                if await_frame && host.shown_win().is_none() && !host.can_offscreen_render() {
                     reply.send_err(
                         ERR_WINDOW,
                         format!("window {key:?} is not currently shown"),
@@ -250,7 +347,8 @@ impl InspectBridge {
                             w.request_redraw();
                         }
                         if await_frame {
-                            self.push_wait(
+                            let fallback = self.fallback_instant_for(host, now);
+                            self.push_wait_with_fallback(
                                 key,
                                 WaitCondition {
                                     frame: Some(before_frame.saturating_add(1)),
@@ -258,6 +356,7 @@ impl InspectBridge {
                                 },
                                 now,
                                 timeout,
+                                fallback,
                                 PendingKind::ActionAck {
                                     action: action.as_str(),
                                     revision,
@@ -355,8 +454,6 @@ impl InspectBridge {
                     extra_unsupported: Vec::new(),
                 };
                 let clip = host.app.rt().rewind().map(crate::rewind::Rewind::snapshot_clip);
-                // Prepare raw in-memory observations on the UI thread; JSON encoding, BLAKE3
-                // hashing, byte-budget trimming, and disk I/O all run off the UI thread on `writer`.
                 let capture = prepare_runecap_core(
                     host.app.rt(),
                     clip.as_ref(),
@@ -386,24 +483,49 @@ impl InspectBridge {
                     reply.send_err(ERR_SHUTDOWN, "snapshot writer is not running", None);
                     return;
                 };
-                host.enqueue_inspect_snap(key, path, rect, writer, reply);
+                let occluded = host.is_occluded_for_inspect();
+                let can_offscreen = host.can_offscreen_render();
+                if host.enqueue_inspect_snap(key.clone(), path, rect, writer, reply) {
+                    if occluded && can_offscreen {
+                        let _rendered = offscreen::render_inspect_offscreen_frame(host, &mut self.offscreen, now);
+                    } else if can_offscreen {
+                        self.arm_snap_fallback(&key, now);
+                    }
+                }
             }
-            Method::Input { window, events, await_frame, timeout } => {
+            Method::Input { window, events, await_frame, paced, timeout } => {
                 let Some(initial_idx) = resolve_host_index(hosts, window.as_deref(), self.default_window.as_deref()) else {
                     send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
                     return;
                 };
-                let (key, before_frame, initial_shown) = {
+                let (key, before_frame, initial_shown, initial_can_offscreen) = {
                     let h = host_ref_at(hosts, initial_idx);
-                    (h.native_handle.key().to_owned(), h.presented_frame(), h.shown_win().is_some())
+                    (
+                        h.native_handle.key().to_owned(),
+                        h.presented_frame(),
+                        h.shown_win().is_some(),
+                        h.can_offscreen_render(),
+                    )
                 };
+                if let Some(denied_key) = check_batch_input_denied(hosts, initial_idx, &events) {
+                    reply.send_err(
+                        ERR_INPUT_DENIED,
+                        format!("window {denied_key:?} denies synthetic inspector input"),
+                        Some(json!({ "window": denied_key, "frame": before_frame })),
+                    );
+                    return;
+                }
                 let has_switch = events.iter().any(|e| matches!(e.kind, Kind::SelectWindow(_)));
-                if await_frame && !events.is_empty() && !has_switch && !initial_shown {
+                if await_frame && !events.is_empty() && !has_switch && !initial_shown && !initial_can_offscreen {
                     reply.send_err(
                         ERR_WINDOW,
                         format!("window {key:?} is not currently shown"),
                         Some(json!({ "window": key, "frame": before_frame })),
                     );
+                    return;
+                }
+                if paced && !events.is_empty() {
+                    self.start_paced_input(hosts, key, events, await_frame, timeout, now, reply);
                     return;
                 }
                 match dispatch_inspect_window_batch(&mut HostWindowSet(hosts), initial_idx, &events) {
@@ -415,12 +537,14 @@ impl InspectBridge {
                         request_inspect_redraws(hosts, &out.touched, Some(out.final_idx), false);
                         let final_h = host_ref_at(hosts, out.final_idx);
                         let final_frame = final_h.presented_frame();
-                        if await_frame && final_h.shown_win().is_some() {
-                            self.push_wait(
+                        if await_frame && (final_h.shown_win().is_some() || final_h.can_offscreen_render()) {
+                            let fallback = self.fallback_instant_for(final_h, now);
+                            self.push_wait_with_fallback(
                                 out.final_key,
                                 WaitCondition { frame: Some(final_frame.saturating_add(1)), ..Default::default() },
                                 now,
                                 timeout,
+                                fallback,
                                 PendingKind::InputAck { dispatched: out.dispatched },
                                 reply,
                             );
@@ -455,7 +579,12 @@ impl InspectBridge {
                         Some(json!({ "frame": frame, "window": key, "idle": idle })),
                     );
                 } else {
-                    self.push_wait(key, condition, now, timeout, PendingKind::Wait, reply);
+                    let fallback = condition
+                        .frame
+                        .is_some()
+                        .then(|| self.fallback_instant_for(host, now))
+                        .flatten();
+                    self.push_wait_with_fallback(key, condition, now, timeout, fallback, PendingKind::Wait, reply);
                 }
             }
             Method::Clock { window, mode, advance, await_frame, timeout } => {
@@ -483,7 +612,7 @@ impl InspectBridge {
                         );
                         return;
                     }
-                    if await_frame && host.shown_win().is_none() {
+                    if await_frame && host.shown_win().is_none() && !host.can_offscreen_render() {
                         reply.send_err(
                             ERR_WINDOW,
                             format!("window {key:?} is not currently shown"),
@@ -495,7 +624,8 @@ impl InspectBridge {
                         w.request_redraw();
                     }
                     if await_frame {
-                        self.push_wait(
+                        let fallback = self.fallback_instant_for(host, now);
+                        self.push_wait_with_fallback(
                             key,
                             WaitCondition {
                                 frame: Some(before_frame.saturating_add(1)),
@@ -503,6 +633,7 @@ impl InspectBridge {
                             },
                             now,
                             timeout,
+                            fallback,
                             PendingKind::ClockAdvance { advanced: dt },
                             reply,
                         );
@@ -519,22 +650,48 @@ impl InspectBridge {
                     "t": host.app.rt().clock, "anim_t": host.app.rt().t,
                 }));
             }
+            Method::WindowResize { window, width, height, await_frame, timeout } => {
+                self.dispatch_window_resize(hosts, window, width, height, await_frame, timeout, now, reply);
+            }
+            Method::WindowAppearance { window, patch, await_frame, timeout } => {
+                self.dispatch_window_appearance(hosts, window, patch, await_frame, timeout, now, reply);
+            }
+            Method::WindowForeground { window, confirm } => {
+                self.dispatch_window_foreground(hosts, event_loop, window, confirm, reply);
+            }
+            Method::RecordStart { window, config } => {
+                self.dispatch_record_start(hosts, window, config, now, reply);
+            }
+            Method::RecordStop { window } => {
+                self.dispatch_record_stop(hosts, window, reply);
+            }
+            Method::Quit { confirm } => {
+                self.dispatch_quit(hosts, event_loop, confirm, reply);
+            }
         }
     }
 
-    fn push_wait(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_wait_with_fallback(
         &mut self,
         window: String,
         condition: WaitCondition,
         now: Instant,
         timeout: Duration,
+        fallback_at: Option<Instant>,
         kind: PendingKind,
         reply: ReplyHandle,
     ) {
+        let deadline = now.checked_add(timeout);
+        let fallback_at = match (fallback_at, deadline) {
+            (Some(fb), Some(dl)) => Some(fb.min(dl)),
+            (fb, _) => fb,
+        };
         self.waits.push(PendingWait {
             window,
             condition,
-            deadline: now.checked_add(timeout),
+            deadline,
+            fallback_at,
             timeout_secs: timeout.as_secs_f64(),
             kind,
             reply,
@@ -545,251 +702,5 @@ impl InspectBridge {
 impl Drop for InspectBridge {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-fn summarize_windows(
-    hosts: &[Option<Box<dyn AnyHost>>],
-    cli_default: Option<&str>,
-) -> (Option<String>, Vec<Value>, u64) {
-    let mut out = Vec::new();
-    let mut first_key: Option<(String, u64)> = None;
-    let mut matched_default: Option<(String, u64)> = None;
-    for host in hosts.iter().flatten() {
-        let Some(h) = host.as_inspect_host_ref() else { continue };
-        if h.life.finished() {
-            continue;
-        }
-        let key = h.native_handle.key().to_owned();
-        let frame = h.presented_frame();
-        let idle = h.is_inspect_idle();
-        let shown = h.shown_win().is_some();
-        if first_key.is_none() {
-            first_key = Some((key.clone(), frame));
-        }
-        if cli_default == Some(key.as_str()) {
-            matched_default = Some((key.clone(), frame));
-        }
-        out.push(json!({
-            "key": key,
-            "frame": frame,
-            "revision": h.app.rt().commit_generation(),
-            "idle": idle,
-            "shown": shown,
-            "clockMode": h.inspect.virtual_clock.mode_str(),
-        }));
-    }
-    let chosen = matched_default.or(first_key);
-    let (default_key, frame) = match chosen {
-        Some((k, f)) => (Some(k), f),
-        None => (cli_default.map(str::to_owned), 0),
-    };
-    (default_key, out, frame)
-}
-
-fn find_host_index_by_key(hosts: &[Option<Box<dyn AnyHost>>], key: &str) -> Option<usize> {
-    hosts.iter().position(|slot| {
-        slot.as_deref()
-            .and_then(|h| h.as_inspect_host_ref())
-            .is_some_and(|h| !h.life.finished() && h.native_handle.key() == key)
-    })
-}
-
-fn resolve_host_index(
-    hosts: &[Option<Box<dyn AnyHost>>],
-    requested: Option<&str>,
-    cli_default: Option<&str>,
-) -> Option<usize> {
-    if let Some(target) = requested.or(cli_default) {
-        return find_host_index_by_key(hosts, target);
-    }
-    hosts.iter().position(|slot| {
-        slot.as_deref().and_then(|h| h.as_inspect_host_ref()).is_some_and(|h| !h.life.finished())
-    })
-}
-
-fn host_ref_at(hosts: &[Option<Box<dyn AnyHost>>], idx: usize) -> &Host {
-    hosts[idx].as_deref().and_then(|h| h.as_inspect_host_ref()).expect("resolved inspect host")
-}
-
-fn host_mut_at(hosts: &mut [Option<Box<dyn AnyHost>>], idx: usize) -> &mut Host {
-    hosts[idx].as_deref_mut().and_then(|h| h.as_inspect_host()).expect("resolved inspect host")
-}
-
-fn find_host_by_key_mut<'a>(hosts: &'a mut [Option<Box<dyn AnyHost>>], key: &str) -> Option<&'a mut Host> {
-    let idx = find_host_index_by_key(hosts, key)?;
-    Some(host_mut_at(hosts, idx))
-}
-
-fn resolve_host_mut<'a>(
-    hosts: &'a mut [Option<Box<dyn AnyHost>>],
-    requested: Option<&str>,
-    cli_default: Option<&str>,
-) -> Option<(String, &'a mut Host)> {
-    let idx = resolve_host_index(hosts, requested, cli_default)?;
-    let host = host_mut_at(hosts, idx);
-    Some((host.native_handle.key().to_owned(), host))
-}
-
-fn available_host_keys(hosts: &[Option<Box<dyn AnyHost>>]) -> Vec<String> {
-    hosts
-        .iter()
-        .flatten()
-        .filter_map(|h| h.as_inspect_host_ref())
-        .filter(|h| !h.life.finished())
-        .map(|h| h.native_handle.key().to_owned())
-        .collect()
-}
-
-fn request_inspect_redraws(
-    hosts: &mut [Option<Box<dyn AnyHost>>],
-    touched: &[usize],
-    final_idx: Option<usize>,
-    only_if_stale: bool,
-) {
-    for (idx, slot) in hosts.iter_mut().enumerate() {
-        let Some(h) = slot.as_deref_mut().and_then(|s| s.as_inspect_host()) else { continue };
-        if h.life.finished() { continue; }
-        let was_touched = touched.contains(&idx) || final_idx == Some(idx);
-        let needs = h.app.rt().drag_ends_pending()
-            || h.app.rt().has_app_drag_pending()
-            || (was_touched && (!only_if_stale || h.app.rt().stale()));
-        if needs && let Some(w) = &h.win { w.request_redraw(); }
-    }
-}
-
-struct HostWindowSet<'a>(&'a mut [Option<Box<dyn AnyHost>>]);
-
-impl InspectWindowSet for HostWindowSet<'_> {
-    fn find_window(&self, key: &str) -> Option<usize> { find_host_index_by_key(self.0, key) }
-    fn window_key(&self, idx: usize) -> &str { host_ref_at(self.0, idx).native_handle.key() }
-    fn available_keys(&self) -> Vec<String> { available_host_keys(self.0) }
-    fn with_window_rt<R>(&mut self, idx: usize, f: impl FnOnce(&mut crate::runtime::RuntimeCore) -> R) -> R {
-        f(host_mut_at(self.0, idx).app.rt_mut())
-    }
-    fn dispatch_one(
-        &mut self,
-        idx: usize,
-        event_idx: usize,
-        ev: &Ev,
-        active_drag_out: &mut Option<SyntheticDragOut>,
-    ) -> Result<(), String> {
-        host_mut_at(self.0, idx).dispatch_inspect_event(event_idx, ev, active_drag_out)
-    }
-}
-
-fn send_window_not_found(reply: ReplyHandle, hosts: &[Option<Box<dyn AnyHost>>], requested: Option<&str>) {
-    let available = available_host_keys(hosts);
-    let msg = match requested {
-        Some(key) => format!("window {key:?} not found (open: {})", available.join(", ")),
-        None => "no open window available".to_owned(),
-    };
-    reply.send_err(ERR_WINDOW, msg, Some(json!({ "windows": available, "frame": 0 })));
-}
-
-impl Host {
-    /// Total frames presented by this native window host (`0` before the first presented frame).
-    pub(in crate::window) fn presented_frame(&self) -> u64 {
-        self.meter.totals().presents
-    }
-
-    /// Whether this window has presented at least one frame and is currently resting with no
-    /// pending animation, dirty commit, input, readback, or virtual clock step.
-    pub(in crate::window) fn is_inspect_idle(&self) -> bool {
-        let rt = self.app.rt();
-        self.presented_frame() > 0
-            && self.idle
-            && !self.app.compositor_animating()
-            && !rt.animating
-            && !rt.stale()
-            && !rt.has_pending_input()
-            && !rt.has_pending_frame_captures()
-            && !rt.has_pending_after_presented()
-            && !self.inspect.has_pending_virtual_dt()
-            && self.win.as_ref().is_some_and(Win::rests)
-    }
-
-    /// Injects one parsed script event directly into Rune's own input dispatch without requiring
-    /// OS focus, delegating to [`dispatch_inspect_one_event`] and dismissing any native file
-    /// dialog or pop-up menu presenter resolved synthetically.
-    fn dispatch_inspect_event(
-        &mut self,
-        idx: usize,
-        ev: &Ev,
-        active_drag_out: &mut Option<SyntheticDragOut>,
-    ) -> Result<(), String> {
-        let key = self.native_handle.key();
-        let (file_dialog, popup, menus) = (&mut self.file_dialog, &mut self.popup, &self.menus);
-        let (last_down, drag_target) = (&mut self.inspect.last_down, &mut self.inspect.drag_target);
-        let mut out = Ok(());
-        self.app.with_driver(&mut |rt, driver| {
-            out = dispatch_inspect_one_event(
-                rt, driver, idx, ev, key, last_down, drag_target, active_drag_out,
-                |selector| menus.fire(selector),
-                |dismiss| match dismiss {
-                    InspectDismiss::FileDialog => file_dialog.dismiss(),
-                    InspectDismiss::PopupMenu => popup.dismiss(),
-                },
-            );
-        });
-        out
-    }
-
-    /// Enqueues a staged sRGB8 frame readback whose PNG encoding and disk write run off the UI
-    /// thread on `writer`.
-    fn enqueue_inspect_snap(
-        &mut self,
-        window: String,
-        path: PathBuf,
-        rect: Option<[f32; 4]>,
-        writer: crate::tooling::inspect_socket::transport::SnapWriter,
-        reply: ReplyHandle,
-    ) {
-        let before_frame = self.presented_frame();
-        if self.shown_win().is_none() {
-            reply.send_err(
-                ERR_WINDOW,
-                format!("window {window:?} is not currently shown"),
-                Some(json!({ "window": window, "frame": before_frame })),
-            );
-            return;
-        }
-        let meter_shared = self.meter.shared();
-        self.app.rt_mut().host.frame_captures.enqueue_raw(
-            rect,
-            CaptureKind::Srgb8,
-            Box::new(move |_states, result, _tx| {
-                let current_presents = crate::sync::lock_unpoisoned(&meter_shared).totals.presents;
-                let frame = current_presents.min(before_frame.saturating_add(1));
-                match result {
-                    Ok(CapturedData::Srgb8(pixels)) => {
-                        writer.submit(SnapWriteJob {
-                            window,
-                            frame,
-                            path,
-                            pixels,
-                            reply,
-                        });
-                    }
-                    Ok(CapturedData::LinearF32(_)) => {
-                        reply.send_err(
-                            ERR_CAPTURE,
-                            "unexpected linear capture format for sRGB snap",
-                            Some(json!({ "frame": frame, "window": window })),
-                        );
-                    }
-                    Err(err) => {
-                        reply.send_err(
-                            ERR_CAPTURE,
-                            err.to_string(),
-                            Some(json!({ "frame": frame, "window": window })),
-                        );
-                    }
-                }
-            }),
-        );
-        if let Some(w) = &self.win {
-            w.request_redraw();
-        }
     }
 }

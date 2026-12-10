@@ -48,6 +48,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
     /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC) at rest.
     pub(in crate::window) copy_src: super::MetalCopySrc,
+    /// Coalesced, generation-scoped completion wake for native Metal GPU-slot backpressure.
+    pub(in crate::window) slot_wake: super::MetalSlotWake,
     /// Whether the GPU or the CPU renderer draws this window's frames (`window::macos`).
     pub(in crate::window) mode: crate::window::macos::SurfaceMode,
     /// Forgets the window's traffic-light spot.

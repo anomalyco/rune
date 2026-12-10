@@ -115,6 +115,9 @@ pub struct ViewState {
     input_context: Cell<LazyInputContext>,
 
     marked_text: RefCell<Retained<NSMutableAttributedString>>,
+    /// Rune: non-`noop:` selector names AppKit sent to `doCommandBySelector:` during the
+    /// active `keyDown:`'s `interpretKeyEvents:` pass.
+    key_commands: RefCell<Vec<String>>,
     accepts_first_mouse: bool,
 
     // Weak reference because the window keeps a strong reference to the view
@@ -491,7 +494,9 @@ declare_class!(
         fn do_command_by_selector(&self, command: Sel) {
             trace_scope!("doCommandBySelector:");
             let has_marked_text = unsafe { self.hasMarkedText() };
-            self.with_ime(|ime| ime.do_command_by_selector(has_marked_text, command == sel!(noop:)));
+            if self.with_ime(|ime| ime.do_command_by_selector(has_marked_text, command == sel!(noop:))) {
+                self.ivars().key_commands.borrow_mut().push(command.name().to_owned());
+            }
         }
     }
 
@@ -516,6 +521,8 @@ declare_class!(
 
             // Get the characters from the event.
             let old_ime_state = self.with_ime(MacosIme::begin_key_down);
+            self.ivars().key_commands.borrow_mut().clear();
+            super::ime_text::KEY_COMMANDS.with_borrow_mut(|slot| *slot = None);
             let event = replace_event(event, self.option_as_alt());
 
             // The `interpretKeyEvents` function might call
@@ -537,7 +544,13 @@ declare_class!(
 
             self.update_modifiers(&event, false);
 
+            let key_commands = std::mem::take(&mut *self.ivars().key_commands.borrow_mut());
             if self.with_ime(|ime| ime.finish_key_down(old_ime_state)) {
+                if !key_commands.is_empty() {
+                    let id = self.window().id();
+                    super::ime_text::KEY_COMMANDS
+                        .with_borrow_mut(|slot| *slot = Some((id, key_commands)));
+                }
                 let key_event = create_key_event(&event, true, unsafe { event.isARepeat() });
                 self.queue_event(WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
@@ -568,6 +581,7 @@ declare_class!(
         fn flags_changed(&self, event: &NSEvent) {
             trace_scope!("flagsChanged:");
 
+            super::ime_text::KEY_COMMANDS.with_borrow_mut(|slot| *slot = None);
             self.update_modifiers(event, true);
         }
 
@@ -866,6 +880,45 @@ declare_class!(
             FIRST_MOUSE.set(if accepts { event.and_then(first_mouse_key) } else { None });
             accepts
         }
+
+        #[method(quickLookWithEvent:)]
+        fn quick_look_with_event(&self, event: &NSEvent) {
+            trace_scope!("quickLookWithEvent:");
+
+            // Rune: three-finger tap, force click, and AppKit-routed `Ctrl+Cmd+D` invoke
+            // `quickLookWithEvent:` on `WinitView`. Record the top-down logical view point and
+            // emit `CursorMoved` so the host presents `showDefinitionForAttributedString:atPoint:`
+            // synchronously while this `NSEvent` is current.
+            // SAFETY: `event` is a live `NSEvent` on the main thread; for key-triggered Look Up,
+            // `locationInWindow` can be `(0, 0)`, so query the hosting `NSWindow`'s live pointer.
+            let window_point: NSPoint = if unsafe { event.r#type() } == NSEventType::KeyDown {
+                NSView::window(self)
+                    .map(|w| unsafe { objc2::msg_send![&*w, mouseLocationOutsideOfEventStream] })
+                    .unwrap_or_else(|| unsafe { event.locationInWindow() })
+            } else {
+                unsafe { event.locationInWindow() }
+            };
+            let view_point = self.convertPoint_fromView(window_point, None);
+            let bounds = self.bounds();
+            if !view_point.x.is_finite()
+                || !view_point.y.is_finite()
+                || view_point.x < bounds.origin.x
+                || view_point.y < bounds.origin.y
+                || view_point.x > bounds.origin.x + bounds.size.width
+                || view_point.y > bounds.origin.y + bounds.size.height
+            {
+                return;
+            }
+
+            let id = self.window().id();
+            QUICK_LOOK.set(Some((id, view_point.x as f64, view_point.y as f64)));
+            let logical = LogicalPosition::new(view_point.x as f64, view_point.y as f64);
+            self.update_modifiers(event, false);
+            self.queue_event(WindowEvent::CursorMoved {
+                device_id: DEVICE_ID,
+                position: logical.to_physical(self.scale_factor()),
+            });
+        }
     }
 );
 
@@ -874,6 +927,9 @@ thread_local! {
     /// accepted, so `winit::platform::macos::current_event_is_first_mouse` can distinguish a click
     /// that brought an inactive window forward from an ordinary click after Cmd+Tab.
     static FIRST_MOUSE: Cell<Option<(NSEventType, isize, u64)>> = const { Cell::new(None) };
+    /// Rune: pending macOS `quickLookWithEvent:` request `(window_id, x_pt, y_pt)` in `WinitView`
+    /// top-down logical points, consumed once by `winit::platform::macos::take_quick_look`.
+    static QUICK_LOOK: Cell<Option<(super::WindowId, f64, f64)>> = const { Cell::new(None) };
 }
 
 fn first_mouse_key(event: &NSEvent) -> Option<(NSEventType, isize, u64)> {
@@ -902,6 +958,19 @@ pub(crate) fn current_event_is_first_mouse() -> bool {
     FIRST_MOUSE.get() == Some(key)
 }
 
+pub(crate) fn take_quick_look(window_id: super::WindowId) -> Option<(f64, f64)> {
+    if MainThreadMarker::new().is_none() {
+        return None;
+    }
+    match QUICK_LOOK.get() {
+        Some((id, x, y)) if id == window_id => {
+            QUICK_LOOK.set(None);
+            Some((x, y))
+        },
+        _ => None,
+    }
+}
+
 impl WinitView {
     pub(super) fn new(
         app_delegate: &ApplicationDelegate,
@@ -923,6 +992,7 @@ impl WinitView {
             ime_allowed: Default::default(),
             input_context: Default::default(),
             marked_text: Default::default(),
+            key_commands: Default::default(),
             accepts_first_mouse,
             _ns_window: WeakId::new(&window.retain()),
             option_as_alt: Cell::new(option_as_alt),

@@ -151,6 +151,34 @@ impl RetainedRegistry {
         self.staged.push(staged);
     }
 
+    /// Whether `id` was staged more than once during the current rebuild pass.
+    #[inline]
+    pub(crate) fn is_staged_duplicate(&self, id: u64) -> bool {
+        self.staged.iter().any(|s| s.id == id && s.duplicate_in_pass)
+    }
+
+    /// Whether `id` is staged at `path` in the current pass without duplication and was already
+    /// mounted at that exact `path` in the previous commit.
+    #[inline]
+    pub(crate) fn is_staged_same_path(&self, id: u64, path: &str) -> bool {
+        let Some(staged) = self.staged.iter().find(|s| s.id == id) else {
+            return false;
+        };
+        !staged.duplicate_in_pass
+            && staged.path == path
+            && self.mounted.get(&id).is_some_and(|m| m.path == path)
+    }
+
+    /// Whether any region staged during the current rebuild pass sits strictly beneath `prefix`.
+    #[inline]
+    pub(crate) fn has_staged_under(&self, prefix: &str) -> bool {
+        self.staged.iter().any(|s| {
+            s.path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
     #[inline]
     fn is_entry_live(&self, id: u64, generation: u64) -> bool {
         let Some(entry) = self.mounted.get(&id) else {

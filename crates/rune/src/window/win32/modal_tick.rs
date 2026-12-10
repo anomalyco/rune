@@ -69,7 +69,7 @@ impl Host {
             || rt.live_pending()
             || rt.text.async_fallbacks_ready()
             || rt.has_pending_input()
-            || (self.trace.is_some() && self.args.frames.is_some());
+            || self.has_trace_frames();
         let redraw_pending = matches!(
             w.redraw.get(),
             Redraw::Wants | Redraw::PaintingAgain | Redraw::Asked { .. }

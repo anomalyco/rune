@@ -125,7 +125,7 @@ pub(crate) struct FrameState {
     pub(in crate::runtime) last_latch_mutated: bool,
     pub(in crate::runtime) live_size_patches: Vec<commit::live_size::LiveSizePatch>,
     pub(in crate::runtime) live_text_reflows: Vec<commit::live_size::LiveTextReflow>,
-    pub(in crate::runtime) live_size_prev: Vec<(MRect, [f32; 4])>,
+    pub(in crate::runtime) live_size_scratch: commit::live_size::LiveSizeScratch,
     pub(in crate::runtime) live_size_springs: bool,
     pub(in crate::runtime) cache_counts: crate::FrameCacheCounts,
     pub(in crate::runtime) last_damage: crate::runtime::elements::LastDamage,
@@ -181,7 +181,7 @@ impl FrameState {
             last_latch_mutated: false,
             live_size_patches: Vec::new(),
             live_text_reflows: Vec::new(),
-            live_size_prev: Vec::new(),
+            live_size_scratch: commit::live_size::LiveSizeScratch::default(),
             live_size_springs: false,
             #[cfg(debug_assertions)]
             live_only_check: true,
@@ -362,7 +362,7 @@ impl FrameState {
         crate::runtime::rest::shrink_map(&mut self.live_subscriptions, 16);
         crate::runtime::rest::shrink_vec(&mut self.live_size_patches, 8);
         crate::runtime::rest::shrink_vec(&mut self.live_text_reflows, 8);
-        crate::runtime::rest::shrink_clear(&mut self.live_size_prev, 64);
+        self.live_size_scratch.rest();
     }
 
     #[inline]
@@ -705,15 +705,17 @@ impl RuntimeCore {
             self.drop_images();
         }
         self.frame.pending.polled_change |= changed;
-        let asks_frame = one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.smoothing)) || self.changes_families(&one) || (one.blur && self.kbd.focus.path().is_some());
-        self.latch_requests(app, &mut one);
+        let (dirty_before, pending_picks_before) = (self.commit.dirty, self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()));
+        self.run_pick_reads(app, &mut one);
+        let asks_frame = one.frame_work() || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.smoothing)) || self.changes_families(&one) || (one.blur && self.kbd.focus.path().is_some());
+        self.latch_after_picks(app, &mut one);
         let recheck_armed = if !changed && !self.needs_commit() && !one.frame_work() && self.frame.queue.len() == queued {
             let rechecks = one.take_cold(|cold| &mut cold.recheck_held_drag);
             self.arm_recheck_held_drags(rechecks)
         } else {
             false
         };
-        let stale = changed || one.frame_work() || patched || asks_frame || recheck_armed || self.frame.queue.len() > queued;
+        let stale = changed || (!dirty_before && self.commit.dirty) || self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()) > pending_picks_before || one.frame_work() || patched || asks_frame || recheck_armed || self.frame.queue.len() > queued;
         if std::mem::take(&mut one.request_poll) {
             one.wakes.push(std::time::Duration::ZERO);
         }

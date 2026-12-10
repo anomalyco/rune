@@ -44,8 +44,9 @@ import java.util.function.Consumer
  *
  * Loads [libName] via [System.loadLibrary] (which triggers `JNI_OnLoad` from `rune::android_main!`),
  * forwards surface lifecycle, touch pointers (including batched historical samples), the system
- * long-press timeout, display density, system-bar/cutout insets, separate IME keyboard inset,
- * dark mode, and back navigation to Rust, and tears down the GPU swapchain synchronously inside
+ * long-press timeout, display density, system font scale (`Configuration.fontScale`),
+ * system-bar/cutout insets, separate IME keyboard inset, dark mode, and back navigation to Rust,
+ * and tears down the GPU swapchain synchronously inside
  * [surfaceDestroyed].
  */
 open class RuneView(
@@ -162,12 +163,14 @@ open class RuneView(
         syncTouchControls()
         syncLongPressTimeout()
         syncSystemAppearance()
+        syncTextScale()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         registerCrossWindowBlurListener()
         syncSystemAppearance()
+        syncTextScale()
         requestApplyInsets()
     }
 
@@ -182,6 +185,7 @@ open class RuneView(
         super.onConfigurationChanged(newConfig)
         syncTouchControls(newConfig)
         syncSystemAppearance()
+        syncTextScale(newConfig)
     }
 
     override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = a11yProvider
@@ -627,6 +631,10 @@ open class RuneView(
 
     private fun syncLongPressTimeout() {
         nativeLongPressTimeout(ViewConfiguration.getLongPressTimeout())
+    }
+
+    private fun syncTextScale(config: Configuration = resources.configuration) {
+        nativeTextScale(config.fontScale)
     }
 
     private fun resolveThemeColor(attr: Int): Int? {
@@ -1277,6 +1285,7 @@ open class RuneView(
         voteHighRefreshRate(holder.surface)
         syncLongPressTimeout()
         syncSystemAppearance()
+        syncTextScale()
         nativeResume()
     }
 
@@ -1294,6 +1303,14 @@ open class RuneView(
     fun onDarkModeChanged(dark: Boolean) {
         nativeDarkMode(dark)
         syncSystemAppearance()
+    }
+
+    /**
+     * Forwards the Android system font scale (`Configuration.fontScale`) into
+     * `Cx::system_text_scale()`. Non-finite or non-positive values fall back to `1.0`.
+     */
+    fun onTextScaleChanged(fontScale: Float) {
+        nativeTextScale(fontScale)
     }
 
     /**
@@ -1366,6 +1383,7 @@ open class RuneView(
         hasBlurState: Boolean,
         blurEnabled: Boolean,
     )
+    private external fun nativeTextScale(fontScale: Float)
     private external fun nativeStart()
     private external fun nativeResume()
     private external fun nativePause()

@@ -3,8 +3,8 @@
 use super::*;
 
 /// Estimated bytes of column widths kept beyond the tables on screen.
-const WIDTHS_BYTES: usize = 1 << 20;
-const ROW_WIDTHS_BYTES: usize = 512 << 10;
+const WIDTHS_BYTES: usize = 512 << 10;
+const ROW_WIDTHS_BYTES: usize = 256 << 10;
 
 /// Per column: the content's width on one line and its longest word (capped, then whole),
 /// padding included.
@@ -127,67 +127,111 @@ impl Renderer<'_> {
     /// Column widths from the header and every finished row, cached by content and font. A last
     /// row without a newline is still arriving only while the text streams; otherwise the
     /// document is whole and it counts too.
-    pub(super) fn columns(&self, t: &Table, pre: Option<&super::memo::PreTable>, n: usize) -> Rc<Columns> {
+    pub(super) fn columns(
+        &self,
+        t: &Table,
+        pre: Option<&super::memo::PreTable>,
+        head_maps: &[SpanMap],
+        row_maps: &[Vec<SpanMap>],
+        n: usize,
+    ) -> Rc<Columns> {
         let (head, body) = (self.head_font(), self.body_font());
         let settled = if t.open && self.streaming { t.rows.len().saturating_sub(1) } else { t.rows.len() };
         let rows = &t.rows[..settled];
         let cap = self.s.table_min_column;
-        let epoch = rune::text::font_epoch();
-        let inline_code_key = (
-            self.s.inline_code_scale.to_bits(),
-            self.s.inline_code_weight.to_bits(),
-            self.s.inline_code_pad.to_bits(),
-            self.s.strong_weight.to_bits(),
-            self.s.shortcut_keycaps,
-            self.s.body.family,
-        );
-        let head_fkey = font_key(head);
-        let body_fkey = font_key(body);
-        let head_rkey = self.table_row_width_key(&t.head, pre.map(|p| &p.head), n, &head_fkey, inline_code_key, epoch);
-        let body_rkeys: Vec<(u64, u64)> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, c)| self.table_row_width_key(c, pre.and_then(|p| p.rows.get(i)), n, &body_fkey, inline_code_key, epoch))
-            .collect();
-        let mut kh = super::memo::PairHasher::new();
-        (
-            n,
-            head_rkey,
-            &body_rkeys,
-            cap.to_bits(),
-            self.s.table_pad.map(f32::to_bits),
-            self.head_pad().map(f32::to_bits),
-            self.s.table_flush_left,
-        )
-            .hash(&mut kh);
-        let key = kh.finish128();
+        let can_cache = self.can_memo_inline_text();
         let caches = table_caches_slot();
-        if let Some(hit) = caches.borrow_mut().widths.get(&key).cloned().filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n) {
-            return hit;
-        }
+        let (key, head_rkey, body_rkeys) = if can_cache {
+            let epoch = rune::text::font_epoch();
+            let inline_code_key = (
+                self.s.inline_code_scale.to_bits(),
+                self.s.inline_code_weight.to_bits(),
+                self.s.inline_code_pad.to_bits(),
+                self.s.strong_weight.to_bits(),
+                self.s.shortcut_keycaps,
+                self.s.body.family,
+            );
+            let head_fkey = font_key(head);
+            let body_fkey = font_key(body);
+            let head_rkey = self.table_row_width_key(
+                &t.head,
+                pre.map(|p| &p.head),
+                (n, true, self.s.table_head_text),
+                &head_fkey,
+                inline_code_key,
+                epoch,
+            );
+            let body_rkeys: Vec<(u64, u64)> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    self.table_row_width_key(
+                        c,
+                        pre.and_then(|p| p.rows.get(i)),
+                        (n, false, self.s.text),
+                        &body_fkey,
+                        inline_code_key,
+                        epoch,
+                    )
+                })
+                .collect();
+            let mut kh = super::memo::PairHasher::new();
+            (
+                n,
+                head_rkey,
+                &body_rkeys,
+                cap.to_bits(),
+                self.s.table_pad.map(f32::to_bits),
+                self.head_pad().map(f32::to_bits),
+                self.s.table_flush_left,
+            )
+                .hash(&mut kh);
+            let key = kh.finish128();
+            if let Some(hit) = caches.borrow_mut().widths.get(&key).cloned().filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n) {
+                return hit;
+            }
+            (key, head_rkey, body_rkeys)
+        } else {
+            ((0, 0), (0, 0), vec![(0, 0); rows.len()])
+        };
         // Measure each row once per 128-bit `(cells, font)` key; adding or editing a row reuses
         // the cached widths of every unchanged row.
-        let measure_row = |cells: &[Inline], rkey: (u64, u64), font: TextStyle| -> Rc<RowWidths> {
-            if let Some(hit) = caches.borrow_mut().row_widths.get(&rkey).cloned().filter(|h| h.natural.len() == n && h.fit.len() == n) {
+        let measure_row = |cells: &[Inline], maps: &[SpanMap], rkey: (u64, u64), font: TextStyle, kind: InlineBlockKind, color: Color| -> Rc<RowWidths> {
+            if can_cache
+                && let Some(hit) = caches.borrow_mut().row_widths.get(&rkey).cloned().filter(|h| h.natural.len() == n && h.fit.len() == n)
+            {
                 return hit;
             }
             let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
             for (j, inl) in cells.iter().take(n).enumerate() {
-                if inl.text.is_empty() {
+                if inl.text.is_empty() && self.inline_text.is_none() {
                     continue;
                 }
                 let resolved = self.resolve_links(inl);
                 let shortcuts = self.shortcut_hits(&resolved);
-                let (spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, font);
+                let link_pills = self.resolve_link_pills(&resolved);
+                let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, font);
+                let images = maps.get(j).map_or(&[][..], |m| &*m.1);
+                let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
+                if inl.text.is_empty() && decor.as_ref().is_none_or(|d| d.boxes.is_empty()) {
+                    continue;
+                }
+                if let Some(d) = &mut decor {
+                    spans.append(&mut d.spans);
+                }
                 // Unrounded, as a browser's table layout sums them; a hair over, so a cell at
                 // its column's natural width never wraps its last word.
-                let raw_widths = if span_styles.is_empty() {
+                let raw_widths = if inl.text.is_empty() {
+                    (0.0, 0.0)
+                } else if span_styles.is_empty() {
                     rune::text::content_widths(&inl.text, &spans, font)
                 } else {
                     rune::text::content_widths_styled(&inl.text, &spans, &span_styles, font, rune::text::RichLayoutOptions::default())
                 };
                 let (min, max) = self.emoji_content_widths(inl, font, raw_widths);
                 let (min, max) = self.shortcut_content_widths(&resolved, &spans, &shortcuts, font, (min, max));
+                let (min, max) = self.inline_decorations_content_widths(&resolved, &spans, decor.as_ref(), font, (min, max));
+                let (min, max) = self.link_pill_content_widths(&resolved, &spans, &link_pills, font, (min, max));
                 // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
                 // `content_widths` already counts it; only a streaming open code span whose
                 // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
@@ -198,13 +242,16 @@ impl Renderer<'_> {
                 fit[j] = min + pad + 0.01;
             }
             let rw = Rc::new(RowWidths { natural: natural.into_boxed_slice(), fit: fit.into_boxed_slice() });
-            caches.borrow_mut().row_widths.insert(rkey, rw.clone(), 8 * n + 48);
+            if can_cache {
+                caches.borrow_mut().row_widths.insert(rkey, rw.clone(), 8 * n + 48);
+            }
             rw
         };
-        let fold_rows = |lines: &[((u64, u64), &[Inline])], font: TextStyle| {
+        type RowLine<'a, 'b> = ((u64, u64), &'a [Inline], &'b [SpanMap]);
+        let fold_rows = |lines: &[RowLine<'_, '_>], font: TextStyle, kind: InlineBlockKind, color: Color| {
             let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
-            for &(rkey, cells) in lines {
-                let rw = measure_row(cells, rkey, font);
+            for &(rkey, cells, maps) in lines {
+                let rw = measure_row(cells, maps, rkey, font, kind, color);
                 if rw.natural.len() == n && rw.fit.len() == n {
                     for j in 0..n {
                         natural[j] = natural[j].max(rw.natural[j]);
@@ -215,9 +262,13 @@ impl Renderer<'_> {
             let min = fit.iter().map(|w| w.min(cap)).collect::<Vec<_>>();
             (natural, min, fit)
         };
-        let (head_natural, head_min, head_fit) = fold_rows(&[(head_rkey, t.head.as_slice())], head);
-        let body_pairs: Vec<((u64, u64), &[Inline])> = body_rkeys.into_iter().zip(rows.iter().map(Vec::as_slice)).collect();
-        let (body_natural, body_min, body_fit) = fold_rows(&body_pairs, body);
+        let (head_natural, head_min, head_fit) = fold_rows(&[(head_rkey, t.head.as_slice(), head_maps)], head, InlineBlockKind::TableHeader, self.s.table_head_text);
+        let body_pairs: Vec<RowLine<'_, '_>> = body_rkeys
+            .into_iter()
+            .enumerate()
+            .map(|(i, rkey)| (rkey, rows[i].as_slice(), row_maps.get(i).map_or(&[][..], Vec::as_slice)))
+            .collect();
+        let (body_natural, body_min, body_fit) = fold_rows(&body_pairs, body, InlineBlockKind::TableCell, self.s.text);
         let [head_x, body_x] = [self.head_pad()[0], self.s.table_pad[0]];
         let has_body = !rows.is_empty();
         let padded = |h: &[f32], b: &[f32]| -> Vec<f32> {
@@ -229,7 +280,9 @@ impl Renderer<'_> {
                 .collect()
         };
         let cols = Rc::new(Columns { natural: padded(&head_natural, &body_natural), min: padded(&head_min, &body_min), fit: padded(&head_fit, &body_fit) });
-        caches.borrow_mut().widths.insert(key, cols.clone(), 12 * n + 64);
+        if can_cache {
+            caches.borrow_mut().widths.insert(key, cols.clone(), 12 * n + 64);
+        }
         cols
     }
 }

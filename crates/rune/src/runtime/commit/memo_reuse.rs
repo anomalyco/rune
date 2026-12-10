@@ -3,9 +3,13 @@
 //! changed, rebasing node paths and ids only when its parent path moved.
 use super::*;
 
+mod cache_commit;
 mod same;
+mod siblings;
 pub(in crate::runtime) use same::same_root_el;
 pub(crate) use same::same_visual;
+pub(crate) use siblings::{FlatTarget, SiblingSpanKey};
+pub(in crate::runtime) use siblings::{attach_retained_sibling_plan, take_retained_sibling_candidate, try_reuse_sibling_range};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct InheritedFlatten {
@@ -39,8 +43,7 @@ pub(crate) struct FlattenedMemo {
 }
 
 pub(crate) struct PendingFlat {
-    pub(in crate::runtime) built_id: u64,
-    pub(in crate::runtime) is_list: bool,
+    pub(in crate::runtime) target: FlatTarget,
     pub(in crate::runtime) start: usize,
     pub(in crate::runtime) len: usize,
     pub(in crate::runtime) inherited: InheritedFlatten,
@@ -78,6 +81,21 @@ pub(in crate::runtime) fn is_in_clean_spans(spans: &[CleanApplySpan], i: usize) 
     }
 }
 
+fn any_outside_sorted_spans(
+    old_len: usize,
+    spans: impl IntoIterator<Item = (usize, usize)>,
+    mut f: impl FnMut(usize) -> bool,
+) -> bool {
+    let mut cur = 0usize;
+    for (start, end) in spans {
+        if (cur..start).any(&mut f) {
+            return true;
+        }
+        cur = cur.max(end);
+    }
+    (cur..old_len).any(f)
+}
+
 /// Visits every index in `0..old_len` outside matching [`ReusedSpan`]s, stopping early if `f`
 /// returns `true`. When `only_moved` is true, skips only spans where every old slot is a
 /// `Node::moved_stub`; otherwise skips every `same_path` span. Fast-paths ordered spans with
@@ -89,7 +107,7 @@ pub(in crate::runtime) fn any_outside_old_spans(
     reused: &[ReusedSpan],
     only_moved: bool,
     spans_scratch: &mut Vec<(usize, usize)>,
-    mut f: impl FnMut(usize) -> bool,
+    f: impl FnMut(usize) -> bool,
 ) -> bool {
     if old_len == 0 {
         return false;
@@ -115,58 +133,16 @@ pub(in crate::runtime) fn any_outside_old_spans(
         prev_end = s.old_start + s.len;
     }
     if !any_span {
-        for oi in 0..old_len {
-            if f(oi) {
-                return true;
-            }
-        }
-        return false;
+        return any_outside_sorted_spans(old_len, std::iter::empty(), f);
     }
+    let active_ranges = reused.iter().filter(|s| active(s)).map(|s| (s.old_start, s.old_start + s.len));
     if ordered {
-        let mut cur = 0usize;
-        for s in reused {
-            if !active(s) {
-                continue;
-            }
-            for oi in cur..s.old_start {
-                if f(oi) {
-                    return true;
-                }
-            }
-            cur = s.old_start + s.len;
-        }
-        for oi in cur..old_len {
-            if f(oi) {
-                return true;
-            }
-        }
-        return false;
+        return any_outside_sorted_spans(old_len, active_ranges, f);
     }
     spans_scratch.clear();
-    spans_scratch.extend(
-        reused
-            .iter()
-            .filter(|s| active(s))
-            .map(|s| (s.old_start, s.old_start + s.len)),
-    );
+    spans_scratch.extend(active_ranges);
     spans_scratch.sort_unstable_by_key(|&(start, _)| start);
-    let mut cur = 0usize;
-    for &(start, end) in spans_scratch.iter() {
-        for oi in cur..start {
-            if f(oi) {
-                return true;
-            }
-        }
-        if end > cur {
-            cur = end;
-        }
-    }
-    for oi in cur..old_len {
-        if f(oi) {
-            return true;
-        }
-    }
-    false
+    any_outside_sorted_spans(old_len, spans_scratch.iter().copied(), f)
 }
 
 /// Visits every index in `0..old_len` outside matching [`ReusedSpan`]s.
@@ -216,7 +192,7 @@ impl CommitState {
         span_has_matched_or_loop: bool,
         span_has_reveal_text: bool,
     ) -> bool {
-        if new_n.id != old_n.id || new_n.local != old_n.local || new_n.hidden != old_n.hidden || old_n.group_fade() {
+        if new_n.id != old_n.id || new_n.local != old_n.local || new_n.hidden != old_n.hidden || old_n.group_fade() || new_n.vis_flags.ride_trailing() {
             return false;
         }
         let is_present = if assume_present {
@@ -235,19 +211,22 @@ impl CommitState {
             && (!span_has_reveal_text || new_n.text().is_none_or(|t| t.reveal < 0.0 || motion.reveal_caught_up(new_n.id, t.display_str(new_n.input.as_deref()).len())))
     }
 
+    fn growth_scene_rect(&self, nodes: &[Node], parent: usize, mut rect: MRect) -> MRect {
+        if !self.virtuals.is_empty()
+            && let Some(v) = self.virtuals.get(nodes[parent].path.as_str())
+            && v.uses_growth_rows()
+        {
+            rect.y = v.scene_y(rect.y);
+        }
+        rect
+    }
+
     fn first_child_snaps_moved(&self, scene: &Scene, nodes: &[Node], i: usize) -> bool {
         let n = &nodes[i];
         if n.in_row() != RowLayout::Snaps || i == 0 || n.parent() != Some(i - 1) || n.has_live_rect() {
             return false;
         }
-        let mut sr = n.local;
-        if !self.virtuals.is_empty()
-            && let Some(v) = self.virtuals.get(nodes[i - 1].path.as_str())
-            && v.uses_growth_rows()
-        {
-            sr.y -= v.taffy_before();
-        }
-        scene.get(n.id, prop::FRAME) != Some(sr)
+        scene.get(n.id, prop::FRAME) != Some(self.growth_scene_rect(nodes, i - 1, n.local))
     }
 
     /// Fills `out` with maximal contiguous clean sub-runs inside reused memo slices that can
@@ -306,16 +285,12 @@ impl CommitState {
             let span_end = span.new_start + span.len;
             let span_has_matched_or_loop = summary.is_none_or(|s| s.has_any_in_matched_or_loop(span.new_start, span_end));
             let span_has_reveal_text = summary.is_none_or(|s| s.has_any_in_reveal_text(span.new_start, span_end));
-            let mut scene_rect = r_new.local;
-            if !self.virtuals.is_empty() && let Some(v) = r_new.parent().and_then(|p| self.virtuals.get(nodes[p].path.as_str())) && v.uses_growth_rows() { scene_rect.y -= v.taffy_before(); }
+            let scene_rect = r_new.parent().map_or(r_new.local, |p| self.growth_scene_rect(nodes, p, r_new.local));
             let parent_top_clean = r_new.in_row() != RowLayout::Snaps
                 || r_new.parent().is_none_or(|p| {
                     nodes.get(p + 1).is_none_or(|first_sib| {
-                        first_sib.has_live_rect() || {
-                            let mut sr = first_sib.local;
-                            if !self.virtuals.is_empty() && let Some(v) = self.virtuals.get(nodes[p].path.as_str()) && v.uses_growth_rows() { sr.y -= v.taffy_before(); }
-                            scene.get(first_sib.id, prop::FRAME) == Some(sr)
-                        }
+                        first_sib.has_live_rect()
+                            || scene.get(first_sib.id, prop::FRAME) == Some(self.growth_scene_rect(nodes, p, first_sib.local))
                     })
                 });
             let root_clean = Self::node_clean_for_apply(
@@ -378,6 +353,8 @@ pub(in crate::runtime) struct MemoFlattenCtx<'a> {
     pub(in crate::runtime) committing: bool,
     pub(in crate::runtime) committed: &'a HashMap<u64, FlattenedMemo>,
     pub(in crate::runtime) committed_lists: &'a HashMap<u64, FlattenedMemo>,
+    pub(in crate::runtime) committed_siblings: Option<&'a HashMap<SiblingSpanKey, FlattenedMemo>>,
+    pub(in crate::runtime) retained: Option<&'a crate::memo::retained::RetainedRegistry>,
     pub(in crate::runtime) pending: Vec<PendingFlat>,
     pub(in crate::runtime) reused: Vec<ReusedSpan>,
     pub(in crate::runtime) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
@@ -433,7 +410,7 @@ pub(in crate::runtime) fn inherited_for(
     )
 }
 
-fn path_matches(old_path: &str, parent_path: &str, key: Option<&str>, index: usize) -> bool {
+pub(super) fn path_matches(old_path: &str, parent_path: &str, key: Option<&str>, index: usize) -> bool {
     let tail = if parent_path.is_empty() {
         old_path
     } else {
@@ -608,7 +585,7 @@ fn reuse_flattened_slice(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clone_reused_node(
+pub(super) fn clone_reused_node(
     old: &Node,
     k: usize,
     new_start: usize,
@@ -712,112 +689,6 @@ pub(in crate::runtime) fn restore_moved_nodes(
             if !n.text().is_some_and(|t| t.cold.live.is_some()) { n.clear_tabular_layout(); }
             std::mem::swap(&mut old_nodes[span.old_start + k], n);
         }
-    }
-}
-
-impl crate::memo::MemoCache {
-    /// Updates flattened subtree spans once `apply` installs `nodes` (`0..present_len`).
-    /// `None` when `relayout` reused the previous commit's node array in place.
-    pub(crate) fn commit_flattened(
-        &mut self,
-        nodes: &[Node],
-        present_len: usize,
-        pending: Option<Vec<PendingFlat>>,
-        mut reused: Vec<ReusedSpan>,
-    ) {
-        self.present_len = present_len;
-        let Some(mut pending) = pending else {
-            reused.clear();
-            self.reused_scratch = reused;
-            return;
-        };
-        // Reused memos, virtual lists, and nested memos inside them stay live at their rebased
-        // index. `reused` spans are pairwise disjoint in `old_start..old_start + len` (each old
-        // slot is claimed at most once per commit), so sorting by `old_start` (skipped when
-        // already ordered) turns lookup into O(log R) binary search instead of an O(N * R) scan.
-        if !self.flattened.is_empty() || !self.flattened_lists.is_empty() {
-            if reused.iter().any(|s| s.len == 0) {
-                reused.retain(|s| s.len > 0);
-            }
-            if reused.is_empty() {
-                self.flattened.clear();
-                self.flattened_lists.clear();
-            } else {
-                if !reused.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start) {
-                    reused.sort_unstable_by_key(|s| s.old_start);
-                }
-                debug_assert!(reused.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start));
-                let rebase = |map: &mut crate::runtime::HashMap<u64, FlattenedMemo>| {
-                    if map.is_empty() {
-                        return;
-                    }
-                    map.retain(|_, flat| {
-                        let idx = reused.partition_point(|s| s.old_start <= flat.start);
-                        if idx == 0 {
-                            return false;
-                        }
-                        let span = &reused[idx - 1];
-                        if flat.start + flat.len > span.old_start + span.len {
-                            return false;
-                        }
-                        if span.new_start != span.old_start {
-                            flat.start = span.new_start + (flat.start - span.old_start);
-                        }
-                        if !span.same_path {
-                            flat.root_id = nodes[flat.start].id;
-                            flat.last_id = nodes[flat.start + flat.len - 1].id;
-                        }
-                        true
-                    });
-                };
-                rebase(&mut self.flattened);
-                rebase(&mut self.flattened_lists);
-            }
-        }
-        for p in pending.drain(..) {
-            if p.len == 0 || p.start + p.len > present_len {
-                continue;
-            }
-            let target = if p.is_list { &mut self.flattened_lists } else { &mut self.flattened };
-            target.insert(
-                p.built_id,
-                FlattenedMemo {
-                    start: p.start,
-                    len: p.len,
-                    root_id: nodes[p.start].id,
-                    last_id: nodes[p.start + p.len - 1].id,
-                    inherited: p.inherited,
-                    hover_within: p.hover_within,
-                },
-            );
-        }
-        reused.clear();
-        self.pending_scratch = pending;
-        self.reused_scratch = reused;
-    }
-
-    /// Rebases flattened subtree indices after `prune_exited` compacts `self.nodes`.
-    pub(crate) fn on_prune(&mut self, remap: &[Option<usize>]) {
-        self.present_len = remap
-            .get(..self.present_len.min(remap.len()))
-            .map_or(0, |s| s.iter().filter(|r| r.is_some()).count());
-        let rebase = |map: &mut crate::runtime::HashMap<u64, FlattenedMemo>| {
-            map.retain(|_, flat| {
-                let Some(new_start) = remap.get(flat.start).copied().flatten() else {
-                    return false;
-                };
-                let Some(new_last) = remap.get(flat.start + flat.len - 1).copied().flatten() else {
-                    return false;
-                };
-                if new_last + 1 != new_start + flat.len {
-                    return false;
-                }
-                flat.start = new_start;
-                true
-            });
-        };
-        rebase(&mut self.flattened);
-        rebase(&mut self.flattened_lists);
     }
 }
 

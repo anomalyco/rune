@@ -22,7 +22,221 @@ fn inline_image_rect(at: [f32; 2], drawn: [f32; 2], size: [f32; 2], resting: boo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn place_inline_image(
+    images: &mut crate::pixels::ImageAtlas, paint: &mut paint_state::PaintState, instances: &mut Vec<Instance>,
+    pixels: &crate::pixels::Pixels, rect: [f32; 4], radii: [f32; 4], o: f32, now: f64,
+    clip: [f32; 4], fade: [f32; 4], shown: [f32; 2], shown_x: [f32; 2], inline_image_wake: &mut Option<f64>,
+) {
+    let visible = shown_x[1] > shown_x[0] && shown[1] > shown[0]
+        && rect[2] > 0.0 && rect[3] > 0.0
+        && rect[0] + rect[2] > shown_x[0] && rect[0] < shown_x[1]
+        && rect[1] + rect[3] > shown[0] && rect[1] < shown[1];
+    if visible {
+        if let Some((image, next)) = images.place_at(pixels, [rect[2], rect[3]], Some(now)) {
+            if let Some(at) = next {
+                paint.fast.had_unkeepable_image = true;
+                *inline_image_wake = Some(inline_image_wake.map_or(at, |prev| prev.min(at)));
+            }
+            instances.push(Instance {
+                rect,
+                radii,
+                fill: [0.0, 0.0, 0.0, o],
+                border: [0.0; 4],
+                params: [image.page as f32, KIND_IMAGE, placed_image_flags(&image) as f32, 1.0],
+                uv: image.rect.map(|v| v as f32),
+                clip,
+                fade: crate::render::pack_fade(fade, clip, clip),
+            });
+            return;
+        }
+        paint.fast.had_unkeepable_image = true;
+    }
+    if paint.is_capturing_retained() && rect[2] > 0.0 && rect[3] > 0.0 {
+        paint.note_unpainted_retained_capture_px(
+            [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]],
+            clip,
+        );
+    }
+}
+
 impl RuntimeCore {
+    #[inline]
+    pub(in crate::runtime::paint) fn deco_needs_sort(spec: &crate::el::TextSpec) -> bool {
+        !spec.cold.rings.is_empty()
+            || spec.cold.highlights.iter().any(|h| h.ring.is_some())
+            || spec.cold.pills.iter().any(|p| p.ring.is_some())
+            || spec.cold.span_boxes.iter().any(|b| b.style.border_ring().is_some())
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn deco_sort_key(d: &PaintedDeco) -> u8 {
+        if d.radius == 0.0 && d.corners.is_none() && d.ring.is_none() { 2 } else { u8::from(d.ring.is_some()) }
+    }
+
+    /// Populates `deco_scratch`, `pill_icons_scratch`, `pill_images_scratch`, and
+    /// `bare_all_scratch` for node `i`'s visible `rows`. When `roles` is `Some` (snapshot mode),
+    /// records a parallel semantic role tag per `deco_scratch` entry; passing `None` on live paint
+    /// incurs zero allocations. Returns `false` when node `i` has no laid-out text.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::paint) fn collect_text_decorations(
+        &mut self, i: usize, s: f32, color: Color, base_d_origin: [f32; 2],
+        rows: &std::ops::Range<f32>, link_fx: &links::LinkFx, mut roles: Option<&mut Vec<&'static str>>,
+    ) -> bool {
+        let n = &self.tree.nodes[i];
+        let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return false };
+        let flow = laid.view();
+        let clen = spec.display_str(n.input.as_deref()).len();
+        let drawn_len = n.elided.map_or(clen, |e| e.drawn_len(clen));
+        self.paint.deco_scratch.clear();
+        self.paint.pill_icons_scratch.clear();
+        self.paint.pill_images_scratch.clear();
+        self.paint.bare_all_scratch.clear();
+        let pill_bg = spec.cold.pill_colors.map_or(spec.rich_style().link.alpha(0.2), |(bg, _)| bg);
+        for piece in flow.pieces_in(rows.start, rows.end) {
+            let layout = piece.layout;
+            let lines = piece.line_range();
+            let d_origin = [base_d_origin[0] + piece.x, base_d_origin[1] + piece.y];
+            let (spans_here, pills_here, span_boxes_here) = (
+                piece.spans(&spec.spans),
+                piece.pills(&spec.cold.pills),
+                piece.span_boxes(&spec.cold.span_boxes),
+            );
+            // Elided text draws its decorations and pills over the drawn string's offsets.
+            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
+            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
+            let from = self.paint.deco_scratch.len();
+            let icons_from = self.paint.pill_icons_scratch.len();
+            crate::text::pill_chips_with_images_in_lines(
+                layout, lines.clone(), pills, spec.style.size, s, d_origin, pill_bg,
+                &mut self.paint.deco_scratch, &mut self.paint.pill_icons_scratch, &mut self.paint.pill_images_scratch,
+            );
+            if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "span_background"); }
+            let drawn_boxes = n.elided.map(|e| e.span_boxes(&span_boxes_here));
+            crate::text::span_box_decorations_in_lines(
+                layout, lines.clone(), drawn_boxes.as_deref().unwrap_or(&span_boxes_here),
+                spec.style.size, s, d_origin, &mut self.paint.deco_scratch,
+            );
+            if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "span_background"); }
+            let before_spans = self.paint.deco_scratch.len();
+            let drawn_spans = n.elided.map(|e| e.spans(&spans_here));
+            let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
+            let drawn_rings = n.elided.map(|e| e.rings(&spec.cold.rings));
+            self.text.decorations_with_rings_in_lines(
+                layout, lines.clone(), spans, drawn_rings.as_deref().unwrap_or(&spec.cold.rings),
+                spec.cold.span_radius, s, d_origin, &mut self.paint.deco_scratch,
+            );
+            if let Some(r) = roles.as_mut() {
+                for d in &self.paint.deco_scratch[before_spans..] {
+                    let is_line = d.radius == 0.0 && d.corners.is_none() && d.ring.is_none();
+                    r.push(if is_line { "underline" } else { "span_background" });
+                }
+            }
+            if !piece.is_whole() {
+                for d in &mut self.paint.deco_scratch[from..] {
+                    d.byte = piece.content(d.byte as usize) as u32;
+                }
+                for pi in &mut self.paint.pill_icons_scratch[icons_from..] {
+                    pi.start = piece.content(pi.start as usize) as u32;
+                }
+            }
+            if !pills.is_empty() {
+                if n.elided.is_none() && piece.is_whole() {
+                    crate::text::bare_icons_in_lines(layout, lines.clone(), pills, s, d_origin, &mut self.paint.bare_all_scratch);
+                } else {
+                    self.paint.bare_scratch.clear();
+                    crate::text::bare_icons_in_lines(layout, lines.clone(), pills, s, d_origin, &mut self.paint.bare_scratch);
+                    for &(k, at, px) in &self.paint.bare_scratch {
+                        if let Some((orig_idx, _)) = spec.cold.pills.iter().enumerate().filter(|(_, p)| {
+                            if let Some(e) = n.elided {
+                                e.pill_range(p.start as usize, p.end as usize).is_some()
+                            } else {
+                                piece.start <= p.start as usize && p.end as usize <= piece.end && p.start < p.end
+                            }
+                        }).nth(k) {
+                            self.paint.bare_all_scratch.push((orig_idx, at, px));
+                        }
+                    }
+                }
+            }
+        }
+        if !spec.cold.highlights.is_empty() {
+            let drawn = n.elided.map(|e| e.highlights(&spec.cold.highlights));
+            self.text.highlight_decorations_flow(
+                flow, drawn.as_deref().unwrap_or(&spec.cold.highlights), drawn_len, s,
+                base_d_origin, rows.clone(), &mut self.paint.deco_scratch,
+            );
+            if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "highlight"); }
+        }
+        for piece in flow.pieces_in(rows.start, rows.end) {
+            let lines = piece.line_range();
+            let d_origin = [base_d_origin[0] + piece.x, base_d_origin[1] + piece.y];
+            let strikes = piece.strikes(&spec.cold.strikes);
+            let double_strikes = piece.double_strikes(&spec.cold.double_strikes);
+            let double_underlines = piece.double_underlines(&spec.cold.double_underlines);
+            let overlines = piece.overlines(&spec.cold.overlines);
+            let styled_decos = piece.text_decorations(&spec.cold.text_decorations);
+            let from = self.paint.deco_scratch.len();
+            // Run link hover/focus/press updates before range line decorations so a hovered link
+            // only recolors resting `Span::underline` rects and never one half of a double line.
+            link_fx.decos_piece(&piece, drawn_len, s, d_origin, &mut self.paint.deco_scratch);
+            if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "underline"); }
+            if !strikes.is_empty()
+                || !double_strikes.is_empty()
+                || !double_underlines.is_empty()
+                || !overlines.is_empty()
+                || !styled_decos.is_empty()
+            {
+                let spans_here = piece.spans(&spec.spans);
+                let drawn_spans = n.elided.map(|e| e.spans(&spans_here));
+                let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
+                if !double_underlines.is_empty() {
+                    let drawn = n.elided.map(|e| e.double_underlines(&double_underlines));
+                    self.text.double_underline_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&double_underlines), color, s, d_origin, &mut self.paint.deco_scratch);
+                    if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "underline"); }
+                }
+                if !strikes.is_empty() {
+                    let drawn = n.elided.map(|e| e.strikes(&strikes));
+                    self.text.strike_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&strikes), color, s, d_origin, &mut self.paint.deco_scratch);
+                    if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "strikethrough"); }
+                }
+                if !double_strikes.is_empty() {
+                    let drawn = n.elided.map(|e| e.double_strikes(&double_strikes));
+                    self.text.double_strike_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&double_strikes), color, s, d_origin, &mut self.paint.deco_scratch);
+                    if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "strikethrough"); }
+                }
+                if !overlines.is_empty() {
+                    let drawn = n.elided.map(|e| e.overlines(&overlines));
+                    self.text.overline_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&overlines), color, s, d_origin, &mut self.paint.deco_scratch);
+                    if let Some(r) = roles.as_mut() { r.resize(self.paint.deco_scratch.len(), "overline"); }
+                }
+                if !styled_decos.is_empty() {
+                    let drawn = n.elided.map(|e| e.text_decorations(&styled_decos));
+                    let slice = drawn.as_deref().unwrap_or(&styled_decos);
+                    if let Some(r) = roles.as_mut() {
+                        for d in slice {
+                            self.text.styled_decorations_in_lines(piece.layout, lines.clone(), spans, std::slice::from_ref(d), color, s, d_origin, &mut self.paint.deco_scratch);
+                            let role = match d.decoration_line() {
+                                crate::text::DecorationLine::Underline => "underline",
+                                crate::text::DecorationLine::Strikethrough => "strikethrough",
+                                crate::text::DecorationLine::Overline => "overline",
+                            };
+                            r.resize(self.paint.deco_scratch.len(), role);
+                        }
+                    } else {
+                        self.text.styled_decorations_in_lines(piece.layout, lines.clone(), spans, slice, color, s, d_origin, &mut self.paint.deco_scratch);
+                    }
+                }
+            }
+            if !piece.is_whole() {
+                for d in &mut self.paint.deco_scratch[from..] {
+                    d.byte = piece.content(d.byte as usize) as u32;
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn paint_block_and_line_fills(&mut self, leaf: &TextLeaf) {
         let &TextLeaf {
             i, s, srgb, o, color, tk, raster, scale_motion, x0, x1, rest_origin, still_origin, glide, clip, fade, ..
@@ -51,9 +265,6 @@ impl RuntimeCore {
         let TextLeaf {
             i, s, srgb, now, o, color, tk, raster, scale_motion, resting_image, rest_origin: base_rest, glide, clip, fade, shown, shown_x, ..
         } = *leaf;
-        let n = &self.tree.nodes[i];
-        let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
-        let flow = laid.view();
         // Decorations at `raster != 1.0` (inside a still zoomed ancestor) scale from `[0, 0]`
         // as before; at `raster == 1.0`, `still_origin` matches `Still && tk == 1.0` on landing.
         let base_d_origin = if scale_motion == ScaleMotion::Still && tk == 1.0 {
@@ -63,166 +274,17 @@ impl RuntimeCore {
         } else {
             [0.0, 0.0]
         };
+        if !self.collect_text_decorations(i, s, color, base_d_origin, &leaf.rows, link_fx, None) {
+            return;
+        }
+        let n = &self.tree.nodes[i];
+        let Some(spec) = n.text() else { return };
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
-        let clen = spec.display_str(n.input.as_deref()).len();
-        let drawn_len = n.elided.map_or(clen, |e| e.drawn_len(clen));
-        self.paint.deco_scratch.clear();
-        self.paint.pill_icons_scratch.clear();
-        self.paint.pill_images_scratch.clear();
-        self.paint.bare_all_scratch.clear();
-        let pill_bg = spec.cold.pill_colors.map_or(spec.rich_style().link.alpha(0.2), |(bg, _)| bg);
-        for piece in flow.pieces_in(leaf.rows.start, leaf.rows.end) {
-            let layout = piece.layout;
-            let lines = piece.line_range();
-            let d_origin = [base_d_origin[0] + piece.x, base_d_origin[1] + piece.y];
-            let (spans_here, pills_here, span_boxes_here) = (
-                piece.spans(&spec.spans),
-                piece.pills(&spec.cold.pills),
-                piece.span_boxes(&spec.cold.span_boxes),
-            );
-            // Elided text draws its decorations and pills over the drawn string's offsets.
-            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
-            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
-            let from = self.paint.deco_scratch.len();
-            crate::text::pill_chips_with_images_in_lines(
-                layout,
-                lines.clone(),
-                pills,
-                spec.style.size,
-                s,
-                d_origin,
-                pill_bg,
-                &mut self.paint.deco_scratch,
-                &mut self.paint.pill_icons_scratch,
-                &mut self.paint.pill_images_scratch,
-            );
-            let drawn_boxes = n.elided.map(|e| e.span_boxes(&span_boxes_here));
-            crate::text::span_box_decorations_in_lines(layout, lines.clone(), drawn_boxes.as_deref().unwrap_or(&span_boxes_here), spec.style.size, s, d_origin, &mut self.paint.deco_scratch);
-            let drawn_spans = n.elided.map(|e| e.spans(&spans_here));
-            let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
-            let drawn_rings = n.elided.map(|e| e.rings(&spec.cold.rings));
-            self.text.decorations_with_rings_in_lines(
-                layout,
-                lines.clone(),
-                spans,
-                drawn_rings.as_deref().unwrap_or(&spec.cold.rings),
-                spec.cold.span_radius,
-                s,
-                d_origin,
-                &mut self.paint.deco_scratch,
-            );
-            if !piece.is_whole() {
-                for d in &mut self.paint.deco_scratch[from..] {
-                    d.byte = piece.content(d.byte as usize) as u32;
-                }
-            }
-            if !pills.is_empty() {
-                if let Some(e) = n.elided {
-                    self.paint.bare_scratch.clear();
-                    crate::text::bare_icons_in_lines(layout, lines.clone(), pills, s, d_origin, &mut self.paint.bare_scratch);
-                    for &(k, at, px) in &self.paint.bare_scratch {
-                        if let Some((orig_idx, _)) = spec
-                            .cold
-                            .pills
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
-                            .nth(k)
-                        {
-                            self.paint.bare_all_scratch.push((orig_idx, at, px));
-                        }
-                    }
-                } else if piece.is_whole() {
-                    crate::text::bare_icons_in_lines(layout, lines.clone(), pills, s, d_origin, &mut self.paint.bare_all_scratch);
-                } else {
-                    self.paint.bare_scratch.clear();
-                    crate::text::bare_icons_in_lines(layout, lines.clone(), pills, s, d_origin, &mut self.paint.bare_scratch);
-                    for &(k, at, px) in &self.paint.bare_scratch {
-                        if let Some((orig_idx, _)) = spec
-                            .cold
-                            .pills
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, p)| piece.start <= p.start as usize && p.end as usize <= piece.end && p.start < p.end)
-                            .nth(k)
-                        {
-                            self.paint.bare_all_scratch.push((orig_idx, at, px));
-                        }
-                    }
-                }
-            }
-        }
-        if !spec.cold.highlights.is_empty() {
-            let drawn = n.elided.map(|e| e.highlights(&spec.cold.highlights));
-            self.text.highlight_decorations_flow(
-                flow,
-                drawn.as_deref().unwrap_or(&spec.cold.highlights),
-                drawn_len,
-                s,
-                base_d_origin,
-                leaf.rows.clone(),
-                &mut self.paint.deco_scratch,
-            );
-        }
-        for piece in flow.pieces_in(leaf.rows.start, leaf.rows.end) {
-            let lines = piece.line_range();
-            let d_origin = [base_d_origin[0] + piece.x, base_d_origin[1] + piece.y];
-            let strikes = piece.strikes(&spec.cold.strikes);
-            let double_strikes = piece.double_strikes(&spec.cold.double_strikes);
-            let double_underlines = piece.double_underlines(&spec.cold.double_underlines);
-            let overlines = piece.overlines(&spec.cold.overlines);
-            let styled_decos = piece.text_decorations(&spec.cold.text_decorations);
-            let from = self.paint.deco_scratch.len();
-            // Run link hover/focus/press updates before range line decorations so a hovered link
-            // only recolors resting `Span::underline` rects and never one half of a double line.
-            link_fx.decos_piece(&piece, drawn_len, s, d_origin, &mut self.paint.deco_scratch);
-            if !strikes.is_empty()
-                || !double_strikes.is_empty()
-                || !double_underlines.is_empty()
-                || !overlines.is_empty()
-                || !styled_decos.is_empty()
-            {
-                let spans_here = piece.spans(&spec.spans);
-                let drawn_spans = n.elided.map(|e| e.spans(&spans_here));
-                let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
-                if !double_underlines.is_empty() {
-                    let drawn = n.elided.map(|e| e.double_underlines(&double_underlines));
-                    self.text.double_underline_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&double_underlines), color, s, d_origin, &mut self.paint.deco_scratch);
-                }
-                if !strikes.is_empty() {
-                    let drawn = n.elided.map(|e| e.strikes(&strikes));
-                    self.text.strike_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&strikes), color, s, d_origin, &mut self.paint.deco_scratch);
-                }
-                if !double_strikes.is_empty() {
-                    let drawn = n.elided.map(|e| e.double_strikes(&double_strikes));
-                    self.text.double_strike_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&double_strikes), color, s, d_origin, &mut self.paint.deco_scratch);
-                }
-                if !overlines.is_empty() {
-                    let drawn = n.elided.map(|e| e.overlines(&overlines));
-                    self.text.overline_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&overlines), color, s, d_origin, &mut self.paint.deco_scratch);
-                }
-                if !styled_decos.is_empty() {
-                    let drawn = n.elided.map(|e| e.text_decorations(&styled_decos));
-                    self.text.styled_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&styled_decos), color, s, d_origin, &mut self.paint.deco_scratch);
-                }
-            }
-            if !piece.is_whole() {
-                for d in &mut self.paint.deco_scratch[from..] {
-                    d.byte = piece.content(d.byte as usize) as u32;
-                }
-            }
-        }
-        if !spec.cold.rings.is_empty()
-            || spec.cold.highlights.iter().any(|h| h.ring.is_some())
-            || spec.cold.pills.iter().any(|p| p.ring.is_some())
-            || spec.cold.span_boxes.iter().any(|b| b.style.border_ring().is_some())
-        {
+        if Self::deco_needs_sort(spec) {
             // Adjacent backgrounds overlap by bg_pad. Paint ringed chips after
             // plain fills so a neighboring fill cannot erase an inset edge;
             // keep underlines/strikes/overlines above both. No sorting on the ringless path.
-            self.paint.deco_scratch.sort_by_key(|d| {
-                if d.radius == 0.0 && d.corners.is_none() && d.ring.is_none() { 2 } else { u8::from(d.ring.is_some()) }
-            });
+            self.paint.deco_scratch.sort_by_key(Self::deco_sort_key);
         }
         if base_d_origin != base_rest || tk != 1.0 {
             for d in &mut self.paint.deco_scratch {
@@ -244,12 +306,9 @@ impl RuntimeCore {
                 d.rect[1] += glide[1];
             }
         }
+        let deco_time = self.scene.store().node_time(n.id);
         for d in &self.paint.deco_scratch {
-            let alpha = if d.ring.is_some() {
-                reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, self.scene.store().node_time(n.id)))
-            } else {
-                1.0
-            };
+            let alpha = reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, deco_time));
             let c = premul(d.color, o * alpha, srgb);
             if let Some(pat) = d.pattern {
                 self.instances.push(deco_line_inst(d.rect, c, pat, clip, fade));
@@ -288,10 +347,11 @@ impl RuntimeCore {
             ];
             let drawn = pi.px as f32 * tk;
             let px_r = (pi.px as f32 * raster).round().max(1.0) as u32;
+            let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pi.start, deco_time));
             IconPaint {
                 text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
                 reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
-                t: self.t, time_scale: self.time_scale, node_id, o, srgb, clip, fade,
+                t: self.t, time_scale: self.time_scale, node_id, o: icon_o, srgb, clip, fade,
             }
             .inline(pi.icon, px_r, drawn, at, pill_fg, rate, playback, scope_id);
         }
@@ -310,30 +370,7 @@ impl RuntimeCore {
                 continue;
             }
             let rect = inline_image_rect(at, [drawn, drawn], [w as f32, h as f32], resting_image);
-            let visible = shown_x[1] > shown_x[0] && shown[1] > shown[0]
-                && rect[2] > 0.0 && rect[3] > 0.0
-                && rect[0] + rect[2] > shown_x[0] && rect[0] < shown_x[1]
-                && rect[1] + rect[3] > shown[0] && rect[1] < shown[1];
-            if visible {
-                if let Some((image, next)) = self.images.place_at(&pixels, [rect[2], rect[3]], Some(now)) {
-                    if let Some(at) = next {
-                        self.paint.fast.had_unkeepable_image = true;
-                        inline_image_wake = Some(inline_image_wake.map_or(at, |prev| prev.min(at)));
-                    }
-                    self.instances.push(Instance {
-                        rect,
-                        radii: [0.0; 4],
-                        fill: [0.0, 0.0, 0.0, o],
-                        border: [0.0; 4],
-                        params: [image.page as f32, KIND_IMAGE, placed_image_flags(&image) as f32, 1.0],
-                        uv: image.rect.map(|v| v as f32),
-                        clip,
-                        fade: crate::render::pack_fade(fade, clip, clip),
-                    });
-                } else {
-                    self.paint.fast.had_unkeepable_image = true;
-                }
-            }
+            place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, &pixels, rect, [0.0; 4], o, now, clip, fade, shown, shown_x, &mut inline_image_wake);
         }
         self.paint.pill_images_scratch = pill_images;
         for idx in 0..self.paint.bare_all_scratch.len() {
@@ -355,31 +392,8 @@ impl RuntimeCore {
                 let (w, h) = pixels.size();
                 if w > 0 && h > 0 {
                     let rect = inline_image_rect(at, drawn, [w as f32, h as f32], resting_image);
-                    // An inline image outside its clip or viewport draws nothing and wakes nothing.
-                    let visible = shown_x[1] > shown_x[0] && shown[1] > shown[0]
-                        && rect[2] > 0.0 && rect[3] > 0.0
-                        && rect[0] + rect[2] > shown_x[0] && rect[0] < shown_x[1]
-                        && rect[1] + rect[3] > shown[0] && rect[1] < shown[1];
-                    if visible {
-                        if let Some((image, next)) = self.images.place_at(pixels, [rect[2], rect[3]], Some(now)) {
-                            if let Some(at) = next {
-                                self.paint.fast.had_unkeepable_image = true;
-                                inline_image_wake = Some(inline_image_wake.map_or(at, |prev| prev.min(at)));
-                            }
-                            self.instances.push(Instance {
-                                rect,
-                                radii: [(b.radius * s * tk).min(rect[2].min(rect[3]) * 0.5); 4],
-                                fill: [0.0, 0.0, 0.0, o],
-                                border: [0.0; 4],
-                                params: [image.page as f32, KIND_IMAGE, placed_image_flags(&image) as f32, 1.0],
-                                uv: image.rect.map(|v| v as f32),
-                                clip,
-                                fade: crate::render::pack_fade(fade, clip, clip),
-                            });
-                        } else {
-                            self.paint.fast.had_unkeepable_image = true;
-                        }
-                    }
+                    let radii = [(b.radius * s * tk).min(rect[2].min(rect[3]) * 0.5); 4];
+                    place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, pixels, rect, radii, o, now, clip, fade, shown, shown_x, &mut inline_image_wake);
                     continue;
                 }
                 self.paint.fast.had_unkeepable_image = true;
@@ -390,10 +404,11 @@ impl RuntimeCore {
             let playback = pill.icon_playback.unwrap_or(el_icon_playback);
             let scope_id = super::icon::pill_icon_scope(node_id, pill.start);
             let px_r = (px[0] * raster).round().max(1.0) as u32;
+            let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, deco_time));
             IconPaint {
                 text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
                 reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
-                t: self.t, time_scale: self.time_scale, node_id, o, srgb, clip, fade,
+                t: self.t, time_scale: self.time_scale, node_id, o: icon_o, srgb, clip, fade,
             }
             .inline(icon, px_r, drawn[0], at, pill_fg, rate, playback, scope_id);
         }

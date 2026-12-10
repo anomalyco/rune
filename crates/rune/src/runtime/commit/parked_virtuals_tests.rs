@@ -869,3 +869,84 @@ fn virtual_row_estimates_erased_and_bad_values_behave_identically() {
         assert_eq!(v.height(&format!("r{idx}")), 80.0, "invalid/None estimate r{idx} falls back to default");
     }
 }
+
+#[test]
+fn virtuals_and_scene_gauges_track_active_parked_and_rest_bytes() {
+    struct App {
+        tab: usize,
+        rows: usize,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        if s.tab == 0 {
+            col().key("root").size(400.0, 300.0).child(
+                col().key("scroll").size(400.0, 300.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                    col().key("rows").w_full().virtual_rows(
+                        s.rows,
+                        24.0,
+                        |_: &App, i| Cow::Owned(format!("row-key-payload-{i:05}")),
+                        |_: &App, i| el().w_full().h(if i % 2 == 0 { 32.0 } else { 24.0 }).child(text(format!("Item {i}"))),
+                    ).virtual_sticky_headers((0..64).map(|i| i * 8)),
+                ),
+            )
+        } else {
+            col().key("root").size(400.0, 300.0).child(text("Other tab"))
+        }
+    }
+
+    let mut rt = Runtime::new(App { tab: 0, rows: 512 }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let live_virtuals = super::virtuals_estimated_bytes(
+        &rt.commit.virtuals,
+        &rt.commit.recent_virtuals,
+        rt.commit.virtual_culled(),
+        &rt.commit.virtual_inputs,
+    );
+    let live_scene = rt.scene.estimated_bytes();
+    assert!(live_virtuals > 512 * size_of::<String>(), "live virtuals estimate: {live_virtuals}");
+    assert!(live_scene > 0, "live scene estimate: {live_scene}");
+    // Shared sticky_headers (Rc::strong_count > 1) is omitted; sole ownership charges it once.
+    let v = rt.commit.virtuals.get("root/scroll/rows").expect("live virtual list");
+    assert_eq!(Rc::strong_count(v.sticky_headers.as_ref().expect("sticky headers")), 1);
+    let unshared_bytes = v.estimated_bytes();
+    let shared_hold = v.sticky_headers.clone();
+    assert_eq!(v.estimated_bytes() + 64 * size_of::<usize>(), unshared_bytes, "shared sticky_headers omitted");
+    drop(shared_hold);
+    assert_eq!(v.estimated_bytes(), unshared_bytes, "unshared sticky_headers counted once");
+    if procwatch::gauges_enabled() {
+        assert_eq!(rt.commit.virtuals_gauge_bytes(), live_virtuals);
+        assert_eq!(rt.commit.scene_gauge_bytes(), live_scene);
+    }
+
+    // Switching tabs parks the virtual table in `recent_virtuals`; explicit sync updates this runtime's leases.
+    instant_update(&mut rt, |s| s.tab = 1);
+    assert!(rt.commit.recent_virtuals.estimated_bytes() > 0, "parked table reports positive bytes");
+    rt.commit.sync_virtuals_gauge();
+    rt.commit.sync_scene_gauge(&rt.scene);
+    let parked_virtuals = super::virtuals_estimated_bytes(
+        &rt.commit.virtuals,
+        &rt.commit.recent_virtuals,
+        rt.commit.virtual_culled(),
+        &rt.commit.virtual_inputs,
+    );
+    if procwatch::gauges_enabled() {
+        assert_eq!(rt.commit.virtuals_gauge_bytes(), parked_virtuals);
+        assert_eq!(rt.commit.scene_gauge_bytes(), rt.scene.estimated_bytes());
+    }
+
+    // `rest()` flushes parked tables, shrinks scene, and syncs both leases immediately.
+    rt.rest();
+    assert_eq!(rt.commit.recent_virtuals.estimated_bytes(), 0, "rest clears parked virtual tables");
+    let rested_virtuals = super::virtuals_estimated_bytes(
+        &rt.commit.virtuals,
+        &rt.commit.recent_virtuals,
+        rt.commit.virtual_culled(),
+        &rt.commit.virtual_inputs,
+    );
+    let rested_scene = rt.scene.estimated_bytes();
+    assert!(rested_virtuals < live_virtuals, "rest must drop virtuals estimate");
+    assert!(rested_scene <= live_scene, "rest trims or preserves scene bytes");
+    if procwatch::gauges_enabled() {
+        assert_eq!(rt.commit.virtuals_gauge_bytes(), rested_virtuals);
+        assert_eq!(rt.commit.scene_gauge_bytes(), rested_scene);
+    }
+}

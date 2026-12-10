@@ -11,7 +11,7 @@ const H: u32 = 140;
 fn render(gpu: &Gpu, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, transparent: bool) -> Vec<u8> {
     let mut rt = Runtime::new((), view, (W as f32, H as f32), Env::new(false, 1.0));
     rt.set_srgb_blend(srgb);
-    rt.transparent = transparent;
+    rt.set_transparent(transparent);
     rt.frame(0.0);
     let format = if srgb { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
     let mut renderer = Renderer::new(&gpu.device, format);

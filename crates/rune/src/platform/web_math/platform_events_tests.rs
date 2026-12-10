@@ -354,8 +354,8 @@ fn prefers_contrast_more_alone_sets_increased_contrast_and_reruns_view() {
 #[test]
 fn fullscreen_event_updates_cx_and_short_circuits_unchanged_values() {
     #[derive(Default)]
-    struct FsState(Arc<std::cell::RefCell<Vec<bool>>>);
-    let seen = Arc::new(std::cell::RefCell::new(Vec::<bool>::new()));
+    struct FsState(std::rc::Rc<std::cell::RefCell<Vec<bool>>>);
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<bool>::new()));
     let seen_init = seen.clone();
     let spec = AppSpec::new(
         "web-fullscreen",
@@ -406,3 +406,114 @@ fn fullscreen_event_updates_cx_and_short_circuits_unchanged_values() {
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
 
+#[test]
+fn web_html_templates_and_handler_allow_pinch_zoom_and_expose_wcag_landmarks() {
+    let web_build = include_str!("../../../../../scripts/web-build.sh");
+    let start = web_build
+        .find("cat > \"$out/index.html\" <<HTML")
+        .expect("scripts/web-build.sh must emit index.html");
+    let rest = &web_build[start..];
+    let end = rest
+        .find("\nHTML\n")
+        .or_else(|| rest.find("\r\nHTML\r\n"))
+        .expect("end of index.html heredoc");
+    let index_html = &rest[..end];
+
+    assert!(index_html.contains("<html lang=\"en\">"));
+    assert!(index_html.contains("content=\"width=device-width,initial-scale=1,viewport-fit=cover\""));
+    assert!(!index_html.contains("user-scalable=no"), "WCAG 1.4.4 forbids user-scalable=no");
+    assert!(!index_html.contains("maximum-scale=1"), "WCAG 1.4.4 forbids maximum-scale=1");
+    assert!(index_html.contains("touch-action:pinch-zoom"));
+    assert!(!index_html.contains("touch-action:none"));
+    assert!(index_html.contains(":focus-visible"));
+    assert!(index_html.contains("<main id=\"status\" aria-live=\"polite\">"));
+
+    let components = include_str!("../../../../../www/components.html");
+    assert!(components.contains("<html lang=\"en\">"));
+    assert!(components.contains("width=device-width, initial-scale=1.0, viewport-fit=cover"));
+    assert!(!components.contains("user-scalable=no"));
+    assert!(!components.contains("maximum-scale=1"));
+    assert!(components.contains("touch-action: pinch-zoom"));
+    assert!(!components.contains("touch-action: none"));
+    assert!(components.contains(":focus-visible"));
+    assert!(components.contains("<main id=\"status\" aria-live=\"polite\">"));
+
+    let handler = include_str!("../web/handler.rs");
+    assert!(!handler.contains("touch-action:none"));
+    assert!(handler.contains("touch-action:pinch-zoom"));
+    assert!(handler.contains("touch-action:pan-y pinch-zoom"));
+}
+
+#[test]
+fn narrow_320px_viewport_200_percent_text_scale_and_pinch_zoom_propagate_cleanly() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Seen = Rc<RefCell<Vec<((f32, f32), f32, f32)>>>;
+    let seen: Seen = Rc::default();
+    let observed = seen.clone();
+    let spec = AppSpec::new(
+        "web-wcag-reflow",
+        (320.0, 568.0),
+        Seen::default,
+        |s: &Seen, cx: &mut Cx<Seen>| -> El {
+            s.borrow_mut().push((cx.window_size(), cx.system_text_scale(), cx.keyboard_inset()));
+            el().size(100.0, 40.0)
+        },
+    );
+    let (mut rt, shared, _, _, _) = super::super::start_web_runtime(
+        App::new(spec).init(move || observed.clone()),
+        (320.0, 568.0),
+        Env::default(),
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+    );
+    shared.core.set_visible(true);
+
+    // Startup init at 320px narrow width with 200% root font-size (32px / 16px = 2.0)
+    // and pinch-zoom active (visual: null).
+    let init = json!({
+        "kind": "init",
+        "h": 568,
+        "insets": [0, 0, 0, 0],
+        "visual": null,
+        "reduced": false,
+        "hover": false,
+        "coarse": true,
+        "colors": null,
+        "textScale": 2.0,
+        "focused": true,
+        "visible": true
+    });
+    let outcome = {
+        let (core, mut app) = rt.split_mut();
+        apply_init(core, &mut app, &shared.core, &init, false, false)
+    };
+    assert_eq!(outcome.action, InitAction::CommitFrame);
+
+    let mut kb = super::super::viewport_keyboard::WebViewportKeyboard::default();
+    let applied = super::super::viewport_keyboard::apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        super::super::viewport_keyboard::WebViewportSample {
+            layout_w: 320.0,
+            layout_h: 568.0,
+            large_h: 568.0,
+            visual: None,
+            embedded: false,
+            hover_none: true,
+            text_focused: true,
+        },
+    );
+    assert!(!applied.has_visual_band);
+
+    rt.frame(0.0);
+    assert_eq!(rt.system_text_scale(), 2.0);
+    assert_eq!(seen.borrow().as_slice(), &[((320.0, 568.0), 2.0, 0.0)]);
+
+    // Live root font-size adjustment propagates and triggers a view rebuild.
+    assert!(apply_text_scale(rt.core_mut(), &json!({ "kind": "text_scale", "scale": 1.5 })));
+    rt.frame(0.0);
+    assert_eq!(rt.system_text_scale(), 1.5);
+    assert_eq!(seen.borrow().as_slice(), &[((320.0, 568.0), 2.0, 0.0), ((320.0, 568.0), 1.5, 0.0)]);
+}

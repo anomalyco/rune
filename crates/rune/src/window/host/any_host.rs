@@ -157,7 +157,7 @@ impl AnyHost for Host {
             .chain(wayland_activation_deadline(win))
             .chain(dxgi_present_deadline(win, self.frame_presented.has_pending() || self.after_presented.has_pending_drawable() || self.app.rt().has_pending_present_confirmations()))
             .chain(win.and_then(|w| w.a11y.as_ref().and_then(crate::a11y::Adapter::sync_deadline)))
-            .chain(self.window_script.as_ref().and_then(|s| s.next_at())).chain(self.retained_present_wake_deadline())
+            .chain(self.window_script_next_at()).chain(self.retained_present_wake_deadline())
             .min()
     }
 
@@ -497,7 +497,7 @@ impl Host {
         self.poll_macos_launch_display(event_loop);
         self.meter.turn(matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll), crate::frame::surface_stats::slept(cause));
         if matches!(cause, StartCause::ResumeTimeReached { .. }) && let Some(w) = &mut self.win { w.reassert_cursor_core(); }
-        if self.window_script.is_some() { self.replay_window_script(crate::time::now()); }
+        self.maybe_replay_window_script(crate::time::now());
         self.watch_turn_cloaks_and_handover(event_loop, crate::time::now());
         #[cfg(target_os = "windows")]
         self.watch_resize_sync(crate::time::now());
@@ -624,7 +624,7 @@ impl Host {
         if self.idle_placement(event_loop) { return false; }
         #[cfg(target_os = "macos")]
         {
-            self.fn_key(Some(event_loop)); self.media_keys(Some(event_loop));
+            self.fn_key(Some(event_loop)); self.media_keys(Some(event_loop)); self.drain_macos_quick_look(); self.drain_macos_keyboard_lookup();
             if self.life.shown() && !self.gpu_loss_failed() && let Some(w) = self.win.as_mut() { w.flush_deferred_cursor_core(event_loop, self.app.rt()); }
         }
         self.flush_files(event_loop);

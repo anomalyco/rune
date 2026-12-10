@@ -252,7 +252,7 @@ impl Compositor<Lab> for LabGfx {
         let res = self.res.as_mut().unwrap();
         let gpu_ms = res.timer.as_mut().and_then(|t| t.begin(f.encoder));
         let rt = &mut *f.rt;
-        let scale = rt.env.scale;
+        let scale = rt.env().scale;
         let now = rt.t;
         let t = now as f32;
         let (w, h) = f.size;
@@ -339,8 +339,10 @@ impl Compositor<Lab> for LabGfx {
         }
 
         // ---- partition Rune's instances
-        let inst = &rt.instances;
-        let marks = &rt.marks;
+        let clear = rt.clear_color();
+        let (s, paint) = rt.split_state_and_paint_mut();
+        let inst = paint.instances;
+        let marks = paint.marks;
         let mut main: Vec<Instance> = Vec::with_capacity(inst.len());
         let (mut lit, mut nodel, mut mask) = (Vec::new(), Vec::new(), Vec::new());
         let mut lit_runs: Vec<LitRun> = Vec::new();
@@ -449,8 +451,7 @@ impl Compositor<Lab> for LabGfx {
         ops.push((main.len(), Op::Ui));
 
         // ---- upload and draw
-        let clear = rt.clear_color();
-        let ranges = f.ui.prepare_lists(f.device, f.queue, &mut rt.text.atlas, &[&main, &lit, &nodel, &mask], f.size);
+        let ranges = f.ui.prepare_lists(f.device, f.queue, paint.atlas, &[&main, &lit, &nodel, &mask], f.size);
         let sources = [&res.pyramid.view, &res.node.view];
         let enc = &mut *f.encoder;
         let stats = res.fx.prepare_with_encoder(

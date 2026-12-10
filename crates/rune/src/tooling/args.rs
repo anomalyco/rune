@@ -30,6 +30,7 @@ pub struct Args {
     pub frames: Option<usize>,
     pub start: f64,
     pub fps: f64,
+    pub(crate) shutter: Option<Shutter>,
     pub(crate) video_fps: Option<f64>,
     pub(crate) seekable: bool,
     pub(crate) until_idle: Option<f64>,
@@ -61,6 +62,11 @@ pub struct Args {
     pub chrome_overlay: bool,
     /// Stream the dumped frames into ffmpeg, which writes this video.
     pub(crate) video: Option<PathBuf>,
+    /// `--codec`, `--prores`, `--crf`, `--bitrate`: `--video` encoder and quality overrides.
+    pub(crate) video_codec: Option<record::VideoCodec>,
+    pub(crate) prores: Option<record::ProResProfile>,
+    pub(crate) crf: Option<u8>,
+    pub(crate) bitrate: Option<String>,
     /// How long to dump frames for, when `frames` isn't given.
     pub(crate) duration: Option<Length>,
     /// `--at mark:NAME±S` and `--start mark:NAME±S`: a script mark's time plus an offset.
@@ -109,6 +115,8 @@ pub struct Args {
     /// socket (`tooling::inspect_socket`), targeting a live window or an offscreen GPU headless
     /// host when paired with `--realtime`, `--duration`, or `--max-duration`.
     pub(crate) inspect_socket: Option<PathBuf>,
+    /// `--inspect-background`: keep driven real windows non-activating in the background.
+    pub(crate) inspect_background: bool,
     /// `--cpu-boot DIR`: also paint the `--snap` frame on the CPU (`render::cpu_boot`), on
     /// `--cpu-boot-threads N` threads (6 by default).
     pub(crate) cpu_boot: Option<PathBuf>,
@@ -258,7 +266,17 @@ impl Args {
         #[cfg(target_arch = "wasm32")]
         { Ok((Args::defaults(), Vec::new())) }
         #[cfg(not(target_arch = "wasm32"))]
-        { Args::try_parse_process_argv(process_argv(), dev_tooling_enabled()) }
+        {
+            let dev = dev_tooling_enabled();
+            let (mut args, extra) = Args::try_parse_process_argv(process_argv(), dev)?;
+            apply_inspect_env(
+                &mut args,
+                dev,
+                std::env::var_os("RUNE_INSPECT_SOCKET").as_deref(),
+                std::env::var_os("RUNE_INSPECT_BACKGROUND").as_deref(),
+            )?;
+            Ok((args, extra))
+        }
     }
 
     /// The process's arguments, leaving `extra_args` unset so an app's own `App::args` can still
@@ -336,6 +354,7 @@ impl Args {
                     if a.start_mark.is_none() { a.start = num_val(&v)?; }
                 }
                 Some(FlagId::Fps) => a.fps = num_val(&val(&mut i)?)?,
+                Some(FlagId::Shutter) => a.shutter = Some(Shutter::parse(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::VideoFps) => a.video_fps = Some(num_val(&val(&mut i)?)?),
                 Some(FlagId::Seekable) => a.seekable = true,
                 Some(FlagId::UntilIdle) => a.until_idle = Some(num_val(&val(&mut i)?)?),
@@ -346,6 +365,10 @@ impl Args {
                 Some(FlagId::ListStories) => a.list_stories = Some(crate::playground::arg(&argv, &mut i).map(Into::into)),
                 Some(FlagId::Out) => a.out = Some(val(&mut i)?.into()),
                 Some(FlagId::Video) => a.video = Some(val(&mut i)?.into()),
+                Some(FlagId::Codec) => a.video_codec = Some(record::parse_video_codec(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Prores) => a.prores = Some(record::parse_prores_profile(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Crf) => a.crf = Some(record::parse_crf(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Bitrate) => a.bitrate = Some(record::parse_bitrate(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Duration) => {
                     let v = val(&mut i)?;
                     a.duration = Some(if v == "auto" { Length::Auto } else { Length::Seconds(num_val(&v)?) });
@@ -377,6 +400,7 @@ impl Args {
                 Some(FlagId::Realtime) => a.realtime = true,
                 Some(FlagId::WindowScript) => a.window_script = Some(val(&mut i)?.into()),
                 Some(FlagId::InspectSocket) => a.inspect_socket = Some(val(&mut i)?.into()),
+                Some(FlagId::InspectBackground) => a.inspect_background = true,
                 Some(FlagId::TraceAll) => a.trace_all = true,
                 Some(FlagId::Strip) => a.strip = Some(val(&mut i)?.into()),
                 Some(FlagId::Crop) => {
@@ -409,6 +433,7 @@ impl Args {
         }
         a.validate().map_err(|e| StartError::Headless(e.into()))?;
         // Parsed here, before any window opens: an unreadable or malformed file ends the run now.
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         if a.window_script.is_some() {
             super::try_read_window_script(&a).map_err(StartError::Headless)?;
         }
@@ -427,29 +452,13 @@ impl Args {
         #[cfg(not(feature = "hot"))]
         let plan_hot_conflict = false;
         if self.plan.is_some()
-            && (self.snap.is_some()
-                || self.video.is_some()
-                || self.out.is_some()
-                || self.strip.is_some()
-                || self.tree.is_some()
-                || self.trace.is_some()
-                || self.html.is_some()
-                || self.desktop.is_some()
-                || self.script.is_some()
-                || self.clip_out.is_some()
-                || self.list_scenes
-                || self.list_stories.is_some()
-                || self.list_windows
-                || self.first_pixels
-                || self.frames.is_some()
-                || self.duration.is_some()
-                || self.until_idle.is_some()
-                || self.max_duration.is_some()
-                || self.at_mark.is_some()
-                || self.start_mark.is_some()
-                || self.native
-                || self.realtime
-                || self.inspect_socket.is_some()
+            && (self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some()
+                || self.tree.is_some() || self.trace.is_some() || self.html.is_some() || self.desktop.is_some()
+                || self.script.is_some() || self.clip_out.is_some() || self.list_scenes || self.list_stories.is_some()
+                || self.list_windows || self.first_pixels || self.frames.is_some() || self.duration.is_some()
+                || self.until_idle.is_some() || self.max_duration.is_some() || self.at_mark.is_some() || self.start_mark.is_some()
+                || self.native || self.realtime || self.inspect_socket.is_some() || self.shutter.is_some()
+                || self.video_codec.is_some() || self.prores.is_some() || self.crf.is_some() || self.bitrate.is_some()
                 || plan_hot_conflict)
         {
             return Err("--plan cannot be combined with single-run capture, script, or listing flags");
@@ -477,17 +486,22 @@ impl Args {
         if self.stage_only && (self.playground.is_none() || !crop_target) { return Err("--stage-only needs --playground and pixel output"); }
         if self.stage_only && self.whole_window { return Err("--stage-only conflicts with --whole-window"); }
         if !self.fps.is_finite() || self.fps <= 0.0 { return Err("--fps must be finite and above zero"); }
+        if self.shutter.is_some_and(|s| s.validate().is_err()) { return Err("--shutter expects N or N:ANGLE (samples in 1..=64, angle in (0, 360])"); }
         if self.video_fps.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--video-fps must be finite and above zero"); }
         if (self.seekable || self.video_fps.is_some()) && self.video.is_none() { return Err("--seekable and --video-fps need --video"); }
+        if (self.video_codec.is_some() || self.prores.is_some() || self.crf.is_some() || self.bitrate.is_some()) && self.video.is_none() { return Err("--codec, --prores, --crf and --bitrate need --video"); }
+        if self.crf.is_some() && self.bitrate.is_some() { return Err("--crf cannot be combined with --bitrate"); }
+        if self.video_codec.is_some() && self.prores.is_some() { return Err("--codec cannot be combined with --prores"); }
         if self.until_idle.is_some_and(|v| !v.is_finite() || v < 0.0) { return Err("--until-idle must be finite and non-negative"); }
         if self.max_duration.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--max-duration must be finite and above zero"); }
-        if self.native && (self.until_idle.is_some() || self.max_duration.is_some() || self.clip_out.is_some()) { return Err("clip capture flags require a headless run"); }
-        if self.desktop.is_some() && (self.crop_key.is_some() || self.stage_only || self.until_idle.is_some() || self.clip_out.is_some() || self.list_stories.is_some()) { return Err("keyed crop, idle stop, clip metadata and story listing require a single-window capture; drop --desktop"); }
+        if self.native && (self.until_idle.is_some() || self.max_duration.is_some() || self.clip_out.is_some() || self.shutter.is_some()) { return Err("clip capture and shutter flags require a headless run"); }
+        if self.desktop.is_some() && (self.crop_key.is_some() || self.stage_only || self.until_idle.is_some() || self.clip_out.is_some() || self.list_stories.is_some() || self.shutter.is_some()) { return Err("keyed crop, idle stop, clip metadata, shutter and story listing require a single-window capture; drop --desktop"); }
         let settle_target = pixels || self.tree.is_some() || self.frames.is_some();
         if self.settle && !settle_target { return Err("--settle needs --snap, --tree, --video, --out, --strip or --frames"); }
         if !self.tree_at.is_empty() && self.tree.is_none() { return Err("--tree-at needs --tree"); }
         if self.cpu_boot.is_some() && self.snap.is_none() { return Err("--cpu-boot needs --snap"); }
         if self.window_script.is_some() && self.headless() { return Err("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
+        if self.inspect_background && self.inspect_socket.is_none() { return Err("--inspect-background requires --inspect-socket"); }
         if self.inspect_socket.as_ref().is_some_and(|p| p.as_os_str().is_empty()) { return Err("--inspect-socket needs a non-empty socket path"); }
         if self.inspect_socket.is_some() {
             #[cfg(feature = "hot")]
@@ -521,6 +535,7 @@ impl Args {
                 || self.clip_out.is_some()
                 || self.first_pixels
                 || self.list_windows
+                || self.shutter.is_some()
                 || inspect_hot_conflict
             {
                 return Err("--inspect-socket cannot combine with one-shot capture, script, export, or listing flags (use --realtime, --duration, or --max-duration for headless mode)");
@@ -591,10 +606,39 @@ pub fn without_relaunch_drops(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::Os
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         if RELAUNCH_DROPS.iter().any(|f| a == *f) { it.next(); continue; }
+        if a == "--inspect-background" { continue; }
         if a.to_str().is_some_and(|a| RELAUNCH_DROPS.iter().any(|f| a.strip_prefix(f).is_some_and(|rest| rest.starts_with('=')))) { continue; }
         out.push(a);
     }
     out
+}
+
+/// Applies opt-in `RUNE_INSPECT_SOCKET` and `RUNE_INSPECT_BACKGROUND` environment variables when
+/// `dev_tooling` is enabled. Strictly a no-op in non-tooling release builds.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn apply_inspect_env(
+    args: &mut Args,
+    dev_tooling: bool,
+    env_socket: Option<&std::ffi::OsStr>,
+    env_background: Option<&std::ffi::OsStr>,
+) -> Result<(), StartError> {
+    if !dev_tooling {
+        return Ok(());
+    }
+    if args.inspect_socket.is_none()
+        && let Some(raw) = env_socket.filter(|s| !s.is_empty())
+    {
+        args.inspect_socket = Some(PathBuf::from(raw));
+    }
+    if !args.inspect_background
+        && args.inspect_socket.is_some()
+        && env_background
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    {
+        args.inspect_background = true;
+    }
+    args.validate().map_err(|e| StartError::Headless(e.into()))
 }
 
 /// Whether this process runs headless: its arguments ask for an offscreen render, a scripted

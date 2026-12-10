@@ -3,8 +3,10 @@
 //! `platform/web.rs`, which only builds on `wasm32`, so the tests run headless.
 #![cfg_attr(not(test), allow(dead_code))]
 
+pub(crate) mod click_through;
 pub(crate) mod cpu_canvas;
 pub(crate) mod draw_mode;
+pub(crate) mod focus_policy;
 pub(crate) mod gpu_recovery;
 pub(crate) mod handover_machine;
 pub(crate) mod in_canvas;
@@ -115,12 +117,15 @@ pub(crate) struct SurfaceAlpha {
 ///
 /// - Opaque apps (`transparent == false`) keep `default_mode` (`Opaque`) so the browser avoids
 ///   compositing every frame over the page.
-/// - Transparent WebGPU canvases pick `PreMultiplied` when offered (W3C WebGPU defines `"opaque"`
-///   and `"premultiplied"`), falling back to opaque if an adapter advertises none.
-/// - Transparent WebGL2 canvases keep `default_mode` (`Opaque`) because `wgpu-hal`'s GLES adapter
-///   advertises only `[Opaque]` while creating the WebGL2 context with default
-///   `{ alpha: true, premultipliedAlpha: true }`, so the canvas still composites premultiplied
-///   alpha over the page while `wgpu-core` validates `config.alpha_mode` against `supported`.
+/// - Transparent WebGPU canvases select `PreMultiplied` unconditionally: W3C WebGPU guarantees
+///   `"premultiplied"` on every `GPUCanvasContext` and `wgpu`'s webgpu backend maps
+///   `CompositeAlphaMode::PreMultiplied` to `GpuCanvasAlphaMode::Premultiplied` in
+///   `Surface::configure` even though pinned `wgpu 30.0.1`'s `get_capabilities` statically reports
+///   only `[Opaque]` (matching `surface_usage` below).
+/// - Transparent WebGL2 canvases select `PreMultiplied` when `supported` advertises it (as Rune's
+///   vendored `wgpu-hal` does on `webgl` with explicit `{ alpha: true, premultipliedAlpha: true }`
+///   context attributes), and otherwise keep `default_mode` (`Opaque`) while keeping runtime
+///   transparency enabled so unpatched `wgpu-hal` builds still satisfy `wgpu-core` validation.
 pub(crate) fn select_surface_alpha(
     default_mode: wgpu::CompositeAlphaMode,
     supported: &[wgpu::CompositeAlphaMode],
@@ -130,7 +135,9 @@ pub(crate) fn select_surface_alpha(
     if !transparent {
         return SurfaceAlpha { mode: default_mode, transparent: false };
     }
-    if supported.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+    if supported.contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+        || backend == wgpu::Backend::BrowserWebGpu
+    {
         return SurfaceAlpha { mode: wgpu::CompositeAlphaMode::PreMultiplied, transparent: true };
     }
     if backend == wgpu::Backend::Gl {

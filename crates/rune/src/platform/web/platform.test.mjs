@@ -991,7 +991,7 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
         assert.equal(props.get('display'), 'block');
         assert.equal(props.get('width'), '100%');
         assert.equal(props.get('height'), '560px');
-        assert.equal(props.get('touch-action'), 'none');
+        assert.equal(props.get('touch-action'), 'pinch-zoom');
         assert.equal(props.get('outline'), 'none');
         assert.equal(props.get('user-select'), 'none');
         assert.equal(props.get('-webkit-user-select'), 'none');
@@ -1086,7 +1086,7 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
     {
         const fit = makeInlineCanvas({ parentWidth: 478 });
         platform.styleInlineCanvas(fit.canvas, 560, true);
-        assert.equal(fit.props.get('touch-action'), 'pan-y');
+        assert.equal(fit.props.get('touch-action'), 'pan-y pinch-zoom');
         assert.equal(fit.props.has('height'), false);
 
         for (const bad of [0, -10, Number.NaN]) {
@@ -1617,6 +1617,7 @@ test('printPdf, printHtml, and printRgbaPages mount hidden iframe, invoke print,
         assert.equal(pagesOk, true);
         assert.equal(createdIframes.length, 3);
         const pagesFrame = createdIframes[2];
+        assert.match(pagesFrame.srcdoc, /<html lang="en">/);
         assert.match(pagesFrame.srcdoc, /<title>Pages<\/title>/);
         assert.equal((pagesFrame.srcdoc.match(/class="rune-print-page"/g) || []).length, 2);
         pagesFrame.fireLoad();
@@ -1864,4 +1865,127 @@ test('fetchBytes enforces Content-Length preflight, streaming byte cap, timeout,
         if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
         else delete globalThis.document;
     }
+});
+
+test('watchDocumentFonts notifies on external CSS font loads, ignores Rune addFontFace, and disposes cleanly', async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const origFontFaceDesc = Object.getOwnPropertyDescriptor(globalThis, 'FontFace');
+    try {
+        const listeners = new Map();
+        const added = [];
+        let resolveReady;
+        const ready = new Promise((r) => { resolveReady = r; });
+
+        class MockFontFace {
+            constructor(family, source, descriptors) {
+                this.family = family;
+                this.source = source;
+                this.descriptors = descriptors;
+            }
+            load() { return Promise.resolve(this); }
+        }
+
+        const mockFonts = {
+            status: 'loading',
+            ready,
+            add(face) { added.push(face); },
+            addEventListener(type, fn) {
+                const set = listeners.get(type) ?? new Set();
+                set.add(fn);
+                listeners.set(type, set);
+            },
+            removeEventListener(type, fn) {
+                listeners.get(type)?.delete(fn);
+            },
+            emit(type, event) {
+                for (const fn of listeners.get(type) ?? []) fn(event);
+            },
+        };
+
+        Object.defineProperty(globalThis, 'FontFace', {
+            value: MockFontFace,
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'document', {
+            value: { fonts: mockFonts },
+            configurable: true,
+            writable: true,
+        });
+
+        let changes = 0;
+        const dispose = platform.watchDocumentFonts(() => { changes += 1; });
+
+        // Rune's own addFontFace is tracked and must not cause a redraw loop.
+        platform.addFontFace('Geist', new Uint8Array([0x77, 0x4f, 0x46, 0x32]), '400', 'normal');
+        assert.equal(added.length, 1);
+        mockFonts.emit('loadingdone', { fontfaces: [added[0]] });
+        assert.equal(changes, 0);
+
+        // External host-page CSS @font-face completion notifies Rune.
+        const hostFace = new MockFontFace('SiteBrand', new Uint8Array(4), { weight: '400', style: 'normal' });
+        mockFonts.emit('loadingdone', { fontfaces: [hostFace] });
+        assert.equal(changes, 1);
+
+        // Initial in-flight document.fonts.ready completion notifies once.
+        resolveReady();
+        await ready;
+        assert.equal(changes, 2);
+
+        // Dispose detaches the listener cleanly.
+        dispose();
+        mockFonts.emit('loadingdone', { fontfaces: [hostFace] });
+        assert.equal(changes, 2);
+
+        // Missing document.fonts returns a safe no-op disposer.
+        Object.defineProperty(globalThis, 'document', {
+            value: {},
+            configurable: true,
+            writable: true,
+        });
+        const noop = platform.watchDocumentFonts(() => { changes += 1; });
+        assert.equal(typeof noop, 'function');
+        noop();
+        assert.equal(changes, 2);
+    } finally {
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+        if (origFontFaceDesc) Object.defineProperty(globalThis, 'FontFace', origFontFaceDesc);
+        else delete globalThis.FontFace;
+    }
+});
+
+test('viewport propagates 200% root font-size changes on resize, visualViewport, and visibility return at 320px narrow width', async () => {
+    const { doc, win, body, visualViewport, rootStyle } = installDom({ width: 320, height: 568, rootFontSize: '16px' });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    assert.equal(events[0].kind, 'init');
+    assert.equal(events[0].textScale, 1);
+
+    // Browser root font-size raised to 32px (200% WCAG 1.4.4) caught on resize even if ResizeObserver lags.
+    events.length = 0;
+    rootStyle.fontSize = '32px';
+    win.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 2 }]);
+
+    // Pinch-zoom to 2x at 320px keeps visual band null (not a keyboard inset) and catches font-size changes.
+    events.length = 0;
+    rootStyle.fontSize = '24px';
+    visualViewport.scale = 2;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 1.5 }]);
+    assert.deepEqual(events.filter(e => e.kind === 'viewport').map(e => e.visual), [null]);
+
+    // Returning from background tab catches root font-size changes made in browser settings.
+    events.length = 0;
+    doc.hidden = false;
+    rootStyle.fontSize = '20px';
+    doc.dispatchEvent({ type: 'visibilitychange' });
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 1.25 }]);
+    assert.equal(events.some(e => e.kind === 'visibility' && e.visible === true), true);
+
+    dispose();
 });

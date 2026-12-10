@@ -11,8 +11,9 @@ impl Tx {
     /// Pick from the last presented frame, with the geometry and visibility rules of
     /// [`Runtime::element_at`](crate::Runtime::element_at). Runs `f` after this handler,
     /// before its view commit. Pass `PointerEvent::window_x` and `window_y`, not local points.
-    /// No picking data is copied or maintained when this is unused. Queries made by `f`
-    /// itself wait until the next frame.
+    /// No picking data is copied or maintained when this is unused. Call [`Tx::live_only`]
+    /// inside `f` when nothing the view reads changed so the read does not trigger a view commit.
+    /// Queries made by `f` itself wait until the next frame.
     pub fn element_at<S: 'static>(&mut self, x: f32, y: f32, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
         self.pick_read(None, x, y, crate::Pick::default(), f);
     }
@@ -395,3 +396,7 @@ impl Tx {
 #[cfg(test)]
 #[path = "pick_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pick_live_only_tests.rs"]
+mod live_only_tests;

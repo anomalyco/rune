@@ -150,7 +150,7 @@ impl AnyHost for OverlayHost {
         }
         self.core.meter.waited();
         #[cfg(target_os = "windows")]
-        if matches!(event, WakeEvent::FrameSlot(_)) {
+        if matches!(event, WakeEvent::FrameSlot(_, _)) {
             // The frame that waited for room in the swap chain draws when signalled, or re-checks
             // swap-chain and GPU liveness on the next `about_to_wait` turn after a timeout. It
             // waited from a turn `frame::turn` said had a frame to draw, and that turn left
@@ -416,6 +416,13 @@ impl AnyHost for OverlayHost {
                 core.native_pointer_leave(app);
             }
             WindowEvent::MouseWheel { delta, phase, .. } if input_enabled => {
+                #[cfg(target_os = "macos")]
+                if matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_))
+                    && let Some(pacing) = core.surface.live_mut().and_then(|l| l.pacing.as_mut())
+                {
+                    let active = matches!(phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved);
+                    pacing.note_precise_scroll(crate::time::now(), active);
+                }
                 core.native_mouse_wheel(app, delta, phase);
             }
             WindowEvent::PinchGesture { delta, phase, .. } if input_enabled => {
@@ -480,19 +487,45 @@ impl AnyHost for OverlayHost {
                 core.release_frame_hold();
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if core.options.keys.takes_keys() => {
+                #[cfg(target_os = "macos")]
+                if (matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape))
+                    || matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)))
+                    && rune_transfer::drag_out::macos::consume_escape(
+                        event.state == winit::event::ElementState::Pressed,
+                        event.repeat,
+                    )
+                {
+                    return;
+                }
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 if crate::platform::wayland::serial::wire::has_listeners() {
                     crate::platform::wayland::serial::wire::drain_all();
                 }
-                let queued = if event.state == winit::event::ElementState::Pressed
-                    && let Some(window) = core.live_window().cloned()
+                let pressed = event.state == winit::event::ElementState::Pressed;
+                let live_window = pressed.then(|| core.live_window().cloned()).flatten();
+                let key_commands = live_window
+                    .as_ref()
+                    .map(|window| crate::platform::ime::take_key_commands(window))
+                    .unwrap_or_default();
+                let queued = if let Some(window) = live_window
                     && let Some(text) = crate::platform::ime::take_direct_commit(&window)
                 {
                     let has_on_ime = app.has_on_ime();
-                    host_events::ime(app.rt_mut(), has_on_ime, &window, &mut core.ime, winit::event::Ime::Commit(text)).redraw
+                    let mut redraw = host_events::ime(app.rt_mut(), has_on_ime, &window, &mut core.ime, winit::event::Ime::Commit(text)).redraw;
+                    let follow_up = crate::edit::KeyCommands::from_macos_selectors(&key_commands);
+                    if !follow_up.cmds.is_empty() {
+                        app.rt_mut().queue_edit_commands(follow_up);
+                        redraw = true;
+                    }
+                    redraw
                 } else {
                     let suppress = core.ime.step_dead_key(&event);
-                    app.keyboard(&event, core.mods, None, suppress)
+                    let commands = if pressed && !suppress {
+                        crate::edit::KeyCommands::from_macos_selectors(&key_commands)
+                    } else {
+                        crate::edit::KeyCommands::default()
+                    };
+                    app.keyboard_with_commands(&event, core.mods, None, suppress, commands)
                 };
                 if queued {
                     core.dirty = true;

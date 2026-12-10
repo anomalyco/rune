@@ -9,6 +9,7 @@ use crate::*;
 
 const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 const GEIST: &[u8] = include_bytes!("../../../../www/public/fonts/geist.ttf");
+const GEIST_WOFF2: &[u8] = include_bytes!("../../../../site/public/fonts/geist.woff2");
 const FULL: [&[u8]; 3] = [
     include_bytes!("../../../rune/assets/web/Inter-Regular.ttf"),
     include_bytes!("../../../rune/assets/web/Inter-Medium.ttf"),
@@ -126,6 +127,36 @@ fn registry_batch_deduplicates_and_skips_invalid_faces() {
     assert_eq!(again, vec!["IBM Plex Mono", "Geist"]);
     assert_eq!(added_again, 0);
     assert_eq!(reg.faces.len(), 2);
+}
+
+#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn registry_decodes_woff2_deduplicates_and_rejects_oversized_or_corrupt_woff2() {
+    let mut reg = Registry::default();
+    // Corrupt and oversized WOFF2 inputs are rejected cleanly.
+    assert_eq!(reg.add_with_limit(Arc::from(&b"wOF2bad"[..]), MAX_FONT_BYTES), (Vec::new(), false));
+    assert_eq!(reg.add_with_limit(Arc::from(GEIST_WOFF2), 1024), (Vec::new(), false));
+    assert_eq!(reg.faces.len(), 0);
+
+    // Valid WOFF2 decodes to SFNT and registers its family name.
+    let (families, added) = reg.add_with_limit(Arc::from(GEIST_WOFF2), MAX_FONT_BYTES);
+    assert_eq!(families, vec!["Geist"]);
+    assert!(added);
+    assert_eq!(reg.faces.len(), 1);
+
+    // Re-registering the same WOFF2 deduplicates cleanly.
+    let (dup, added_dup) = reg.add_with_limit(Arc::from(GEIST_WOFF2), MAX_FONT_BYTES);
+    assert_eq!(dup, vec!["Geist"]);
+    assert!(!added_dup);
+    assert_eq!(reg.faces.len(), 1);
+}
+
+#[cfg(not(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown"))))]
+#[test]
+fn registry_skips_woff2_when_native_woff2_feature_is_disabled() {
+    let mut reg = Registry::default();
+    assert_eq!(reg.add_with_limit(Arc::from(GEIST_WOFF2), MAX_FONT_BYTES), (Vec::new(), false));
+    assert_eq!(reg.faces.len(), 0);
 }
 
 #[test]

@@ -61,7 +61,7 @@ fn precompiled_uber_metallib_is_fresh() {
     assert_eq!(
         fnv1a64(UBER_METALLIB),
         UBER_METALLIB_FNV64,
-        "crates/rune/src/shaders/uber.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh"
+        "crates/rune-render/src/shaders/uber.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh"
     );
 
     #[cfg(target_os = "macos")]
@@ -78,10 +78,10 @@ fn precompiled_uber_metallib_is_fresh() {
         assert!(uber_abi_hash() == UBER_ABI_FNV64
             && options_hash == UBER_MSL_OPTIONS_FNV64
             && wgsl_hash == UBER_WGSL_BLAKE3,
-            "MSL is byte-identical; no Xcode or metallib regeneration needed. Paste these lines into crates/rune/src/render/uber/metallib_hash.rs:\n\
-pub(super) const UBER_ABI_FNV64: u64 = 0x{:016x};\n\
-pub(super) const UBER_MSL_OPTIONS_FNV64: u64 = 0x{options_hash:016x};\n\
-pub(super) const UBER_WGSL_BLAKE3: &str = \"{wgsl_hash}\";", uber_abi_hash());
+            "MSL is byte-identical; no Xcode or metallib regeneration needed. Paste these lines into crates/rune-render/src/uber/metallib_hash.rs:\n\
+pub const UBER_ABI_FNV64: u64 = 0x{:016x};\n\
+pub const UBER_MSL_OPTIONS_FNV64: u64 = 0x{options_hash:016x};\n\
+pub const UBER_WGSL_BLAKE3: &str = \"{wgsl_hash}\";", uber_abi_hash());
 
         // Perturbing WGSL or vertex layout must change the hash so staleness cannot hide.
         let mut altered_wgsl = wgsl.to_owned();
@@ -99,7 +99,7 @@ pub(super) const UBER_WGSL_BLAKE3: &str = \"{wgsl_hash}\";", uber_abi_hash());
     {
         assert!(UBER_NATIVE_METALLIB.starts_with(b"MTLB") && UBER_NATIVE_METALLIB.len() > 1024);
         assert_eq!(fnv1a64(UBER_NATIVE_METALLIB), UBER_NATIVE_METALLIB_FNV64,
-            "crates/rune/src/shaders/uber_native.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh");
+            "crates/rune-render/src/shaders/uber_native.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh");
         assert_eq!(native_uber_msl_hash(&native_uber_msl(&wgsl)).to_hex().as_str(), UBER_NATIVE_MSL_BLAKE3,
             "the Metal backend's MSL or its compile flags changed; run scripts/precompile-metal-shaders.sh");
     }
@@ -113,7 +113,7 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
     if std::env::var_os("RUNE_METAL_CAPTURE").is_some() {
         return;
     }
-    let windfoil_hash_rs = include_str!("uber/windfoil_hash.rs");
+    let windfoil_hash_rs = include_str!("../../../rune-render/src/uber/windfoil_hash.rs");
     let expected_windfoil = format!("WINDFOIL_WGSL_BLAKE3: &str = \"{}\";", super::super::uber_wgsl::WINDFOIL_BLAKE3);
     assert!(
         windfoil_hash_rs.contains(&expected_windfoil),
@@ -130,14 +130,14 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
     let recorded: Vec<&str> = sources_block.split('"').skip(1).step_by(2).collect();
     assert!(!recorded.is_empty(), "builtin_table.rs SOURCES must not be empty");
 
-    let clip = include_str!("../shaders/clip.wgsl");
+    let clip = include_str!("../../../rune-render/src/shaders/clip.wgsl");
     let rune_shaders: [(&str, String); 6] = [
         ("rune/uber (classic)", super::super::uber_wgsl::classic().to_owned()),
-        ("rune/backdrop_blur.wgsl", include_str!("../shaders/backdrop_blur.wgsl").to_owned()),
-        ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../shaders/backdrop_composite.wgsl"))),
-        ("rune/layer_blur.wgsl", include_str!("../shaders/layer_blur.wgsl").to_owned()),
+        ("rune/backdrop_blur.wgsl", include_str!("../../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned()),
+        ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../../../rune-render/src/shaders/backdrop_composite.wgsl"))),
+        ("rune/layer_blur.wgsl", include_str!("../../../rune-render/src/shaders/layer_blur.wgsl").to_owned()),
         ("rune-media/video.wgsl", include_str!("../../../rune-media/src/native_surface/video.wgsl").to_owned()),
-        ("rune/surface_alpha.wgsl", include_str!("../shaders/surface_alpha.wgsl").to_owned()),
+        ("rune/surface_alpha.wgsl", include_str!("../../../rune-render/src/shaders/surface_alpha.wgsl").to_owned()),
     ];
     for (name, wgsl) in &rune_shaders {
         let hash = super::super::builtin_wgsl_hash(wgsl);

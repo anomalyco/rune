@@ -46,6 +46,19 @@ impl El {
         self
     }
 
+    /// Whether this element's `El::offset` snaps to a whole device pixel via paint-only
+    /// `offset_delta_px` (on by default). Turn off on internal reels whose children carry an
+    /// equal-and-opposite layout offset (such as `RollingText`), so a fractional stride never
+    /// shifts rolled children by ±1 device pixel relative to unrolled siblings.
+    pub fn pixel_snap_offset(mut self, on: bool) -> Self {
+        if !on {
+            self.vis.cold_mut().no_offset_snap = true;
+        } else if let Some(c) = self.vis.cold.get_mut_if_some() {
+            c.no_offset_snap = false;
+        }
+        self
+    }
+
     /// While it moves, this element and everything in it snap to whole device pixels every
     /// frame, as Chromium paints a box that layout moves (a width or position that springs):
     /// its fill, border, shadow and ring keep the profile they have at rest, stepping a pixel

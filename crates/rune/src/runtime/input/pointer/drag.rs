@@ -113,10 +113,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn rebound_press_path(&self, nodes: &[Node]) -> Option<String> {
         let (old_path, long_press_drag, is_drag, button) = if let Some(held) = self.pointer.press.held() {
             (held.path.as_str(), false, held.drag_handler.is_some(), held.button)
-        } else if let Some(path) = self.pointer.long_press.active_drag_path() {
-            (path, true, false, crate::PointerButton::Primary)
         } else {
-            return None;
+            (self.pointer.long_press.active_drag_path()?, true, false, crate::PointerButton::Primary)
         };
         if nodes.iter().any(|n| n.path == old_path) { return None; }
         let matches = |n: &Node| {
@@ -216,8 +214,8 @@ impl RuntimeCore {
         let Some(f) = self.tree.nodes[i].handlers.drag_out.clone() else { return false };
         let Some(item) = f(app.states_ref()).filter(|item| !item.is_empty()) else { return false };
         let n = &self.tree.nodes[i];
-        let r = self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i));
-        let clip = self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale);
+        let r = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i)));
+        let clip = self.presented_clip_for(i, self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale), false);
         let (x0, y0) = (r[0].max(clip[0]), r[1].max(clip[1]));
         let rect = [x0, y0, ((r[0] + r[2]).min(clip[2]) - x0).max(0.0), ((r[1] + r[3]).min(clip[3]) - y0).max(0.0)];
         log_event!(self, "drag-out {path}");

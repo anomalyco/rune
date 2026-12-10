@@ -64,7 +64,11 @@ impl SecretPayload {
 /// verification, prompt results, cross-collection tidy-up, and secret zeroing without a live
 /// session bus or keyring daemon.
 pub(super) trait SecretOps {
-    async fn search_items(&self, service: &str) -> Result<(Vec<String>, Vec<String>), CredentialError>;
+    async fn search_items(
+        &self,
+        service: &str,
+        account: Option<&str>,
+    ) -> Result<(Vec<String>, Vec<String>), CredentialError>;
     async fn unlock(&self, objects: &[String]) -> Result<(Vec<String>, String), CredentialError>;
     async fn prompt_unlock(&self, prompt: &str) -> Result<Vec<String>, CredentialError>;
     async fn read_alias(&self, alias: &str) -> Result<String, CredentialError>;
@@ -106,10 +110,15 @@ async fn unlock_with<O: SecretOps>(ops: &O, objects: &[String]) -> Result<(), Cr
     }
 }
 
-/// The items stored for `service`: every one, unlocked (with the service's prompt), or with
-/// `unlock` false, only those already unlocked.
-async fn items_with<O: SecretOps>(ops: &O, service: &str, unlock: bool) -> Result<Vec<String>, CredentialError> {
-    let (mut unlocked, locked) = ops.search_items(service).await?;
+/// The items stored for `service` (and, when `account` is `Some`, that exact account): every
+/// one, unlocked (with the service's prompt), or with `unlock` false, only those already unlocked.
+async fn items_with<O: SecretOps>(
+    ops: &O,
+    service: &str,
+    account: Option<&str>,
+    unlock: bool,
+) -> Result<Vec<String>, CredentialError> {
+    let (mut unlocked, locked) = ops.search_items(service, account).await?;
     if unlock {
         unlock_with(ops, &locked).await?;
         unlocked.extend(locked);
@@ -146,22 +155,25 @@ async fn collection_with<O: SecretOps>(ops: &O) -> Result<String, CredentialErro
 async fn item_exists_with<O: SecretOps>(
     ops: &O,
     service: &str,
+    account: Option<&str>,
     item: &str,
 ) -> Result<bool, CredentialError> {
-    let (unlocked, locked) = ops.search_items(service).await?;
+    let (unlocked, locked) = ops.search_items(service, account).await?;
     Ok(unlocked.iter().chain(locked.iter()).any(|p| p == item))
 }
 
-/// Deletes the service's items, or with `keep_path`, every unlocked item for the service whose
-/// object path is not `keep_path` (a write's tidy-up, which removes duplicates in other
-/// collections even when they carry the same account, without prompting to unlock locked ones).
+/// Deletes every matching item for `service` (and, when `account` is `Some`, that exact
+/// account), or with `keep_path`, every unlocked matching item whose object path is not
+/// `keep_path` (a write's tidy-up, which removes duplicates in other collections without
+/// prompting to unlock locked ones).
 async fn delete_with<O: SecretOps>(
     ops: &O,
     service: &str,
+    account: Option<&str>,
     keep_path: Option<&str>,
 ) -> Result<bool, CredentialError> {
     let mut deleted = false;
-    for item in items_with(ops, service, keep_path.is_none()).await? {
+    for item in items_with(ops, service, account, keep_path.is_none()).await? {
         if keep_path == Some(item.as_str()) {
             continue;
         }
@@ -169,7 +181,7 @@ async fn delete_with<O: SecretOps>(
             DeleteItemOutcome::Deleted(prompt) => prompt,
             DeleteItemOutcome::Missing => continue,
             DeleteItemOutcome::MaybeMissing(err) => {
-                if item_exists_with(ops, service, &item).await? {
+                if item_exists_with(ops, service, account, &item).await? {
                     return Err(err);
                 }
                 continue;
@@ -183,11 +195,12 @@ async fn delete_with<O: SecretOps>(
     Ok(deleted)
 }
 
-pub(super) async fn write_with<O: SecretOps>(
+async fn write_scoped_with<O: SecretOps>(
     ops: &O,
     service: &str,
     account: &str,
     secret: &[u8],
+    tidy_account: Option<&str>,
 ) -> Result<(), CredentialError> {
     let collection = collection_with(ops).await?;
     let label = if account.is_empty() { service.to_owned() } else { format!("{account} @ {service}") };
@@ -200,20 +213,43 @@ pub(super) async fn write_with<O: SecretOps>(
         let from_prompt = ops.prompt_object_path(&prompt).await?;
         if from_prompt != "/" { from_prompt } else { made }
     };
-    // Committed: tidy up any other unlocked items for this service (other accounts or duplicates
-    // in other collections). If a daemon did not return the created item's path, skip tidy-up
-    // rather than risk deleting the item just stored.
+    // Committed: tidy up any other unlocked matching items (other accounts or duplicates in
+    // other collections for service-wide writes; only same-account duplicates in other
+    // collections for exact-account writes). If a daemon did not return the created item's
+    // path, skip tidy-up rather than risk deleting the item just stored.
     if created_path != "/" {
-        delete_with(ops, service, Some(&created_path)).await.ok();
+        delete_with(ops, service, tidy_account, Some(&created_path)).await.ok();
     }
     Ok(())
 }
 
-pub(super) async fn read_with<O: SecretOps>(ops: &O, service: &str) -> Result<Option<Credential>, CredentialError> {
+pub(super) async fn write_with<O: SecretOps>(
+    ops: &O,
+    service: &str,
+    account: &str,
+    secret: &[u8],
+) -> Result<(), CredentialError> {
+    write_scoped_with(ops, service, account, secret, None).await
+}
+
+pub(super) async fn write_account_with<O: SecretOps>(
+    ops: &O,
+    service: &str,
+    account: &str,
+    secret: &[u8],
+) -> Result<(), CredentialError> {
+    write_scoped_with(ops, service, account, secret, Some(account)).await
+}
+
+async fn read_matching_with<O: SecretOps>(
+    ops: &O,
+    service: &str,
+    account: Option<&str>,
+) -> Result<Option<Credential>, CredentialError> {
     // The most recently modified item, then the greatest path, so several items (a write's
     // tidy-up that failed, or items in more than one collection) always give the same answer.
     let mut newest: Option<(u64, String)> = None;
-    for path in items_with(ops, service, true).await? {
+    for path in items_with(ops, service, account, true).await? {
         let modified = ops.item_modified(&path).await?;
         if newest.as_ref().is_none_or(|(m, p)| (modified, path.as_str()) > (*m, p.as_str())) {
             newest = Some((modified, path));
@@ -226,8 +262,28 @@ pub(super) async fn read_with<O: SecretOps>(ops: &O, service: &str) -> Result<Op
     Ok(Some(Credential::from_zeroizing(account, secret.into_zeroizing())))
 }
 
+pub(super) async fn read_with<O: SecretOps>(ops: &O, service: &str) -> Result<Option<Credential>, CredentialError> {
+    read_matching_with(ops, service, None).await
+}
+
+pub(super) async fn read_account_with<O: SecretOps>(
+    ops: &O,
+    service: &str,
+    account: &str,
+) -> Result<Option<Credential>, CredentialError> {
+    read_matching_with(ops, service, Some(account)).await
+}
+
 pub(super) async fn delete_all_with<O: SecretOps>(ops: &O, service: &str) -> Result<bool, CredentialError> {
-    delete_with(ops, service, None).await
+    delete_with(ops, service, None, None).await
+}
+
+pub(super) async fn delete_account_with<O: SecretOps>(
+    ops: &O,
+    service: &str,
+    account: &str,
+) -> Result<bool, CredentialError> {
+    delete_with(ops, service, Some(account), None).await
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -240,8 +296,9 @@ mod dbus {
     use zbus::{Connection, Proxy, fdo};
 
     use super::{
-        DeleteItemOutcome, SCHEMA, SecretOps, SecretPayload, delete_all_with,
-        is_missing_object_error_name, is_unknown_method_error_name, read_with, write_with,
+        DeleteItemOutcome, SCHEMA, SecretOps, SecretPayload, delete_account_with, delete_all_with,
+        is_missing_object_error_name, is_unknown_method_error_name, read_account_with, read_with,
+        write_account_with, write_with,
     };
     use crate::credentials::{Credential, CredentialError};
     use crate::platform::portal::timeout;
@@ -355,8 +412,15 @@ mod dbus {
     }
 
     impl SecretOps for Session<'_> {
-        async fn search_items(&self, service: &str) -> Result<(Vec<String>, Vec<String>), CredentialError> {
-            let attributes = HashMap::from([("xdg:schema", SCHEMA), ("service", service)]);
+        async fn search_items(
+            &self,
+            service: &str,
+            account: Option<&str>,
+        ) -> Result<(Vec<String>, Vec<String>), CredentialError> {
+            let mut attributes = HashMap::from([("xdg:schema", SCHEMA), ("service", service)]);
+            if let Some(account) = account {
+                attributes.insert("account", account);
+            }
             let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
                 rpc(self.service.call("SearchItems", &(attributes,))).await?;
             Ok((
@@ -490,9 +554,31 @@ mod dbus {
     pub(in super::super) fn delete(service: &str) -> Result<bool, CredentialError> {
         run(async |s| delete_all_with(s, service).await)
     }
+
+    pub(in super::super) fn write_account(
+        service: &str,
+        account: &str,
+        secret: &[u8],
+    ) -> Result<(), CredentialError> {
+        run(async |s| write_account_with(s, service, account, secret).await)
+    }
+
+    pub(in super::super) fn read_account(
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Credential>, CredentialError> {
+        run(async |s| read_account_with(s, service, account).await)
+    }
+
+    pub(in super::super) fn delete_account(
+        service: &str,
+        account: &str,
+    ) -> Result<bool, CredentialError> {
+        run(async |s| delete_account_with(s, service, account).await)
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-pub(super) use dbus::{delete, read, write};
+pub(super) use dbus::{delete, delete_account, read, read_account, write, write_account};
 #[cfg(all(test, target_os = "linux", feature = "dbus"))]
 pub(super) use dbus::{is_missing_object, is_unknown_method};

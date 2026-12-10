@@ -729,7 +729,7 @@ fn cull_runs_into_deterministic_fuzz_matches_naive_bit_for_bit() {
             }
         }
         let u = units(&insts, size).expect("balanced fuzz units");
-        let rect_count = (case % 11) as usize; // exercises 0, 1, 2..=8, 9, 10
+        let rect_count = case % 11; // exercises 0, 1, 2..=8, 9, 10
         let rects: Vec<[i32; 4]> = (0..rect_count)
             .map(|_| {
                 let x = (next() % 980) as i32;

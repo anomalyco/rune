@@ -4,10 +4,12 @@
 #![allow(unsafe_code)]
 
 use super::abi::{
-    ALPHA_FILL_WGSL, AccessMask, AhbBarrierSpec, ImageLayout, ImportCapabilities, PipelineStage,
-    ValidatedAhbDesc, select_memory_type, select_ycbcr_linear_filter,
+    ALPHA_FILL_WGSL, AhbBarrierSpec, ExternalQueueFamily, ImportCapabilities, ImportMode,
+    ReadTarget, TransferPhase, ValidatedAhbDesc, VulkanAhbFormatInfo, plan_import_mode,
+    select_memory_type, select_ycbcr_linear_filter,
 };
 use super::ycbcr_blit::BlitKey;
+use crate::native_surface::vk_sync_fd;
 use crate::native_surface::{ColorInfo, Matrix, pipeline};
 use ash::vk;
 use wgpu::hal::api::Vulkan;
@@ -22,7 +24,7 @@ pub(super) fn vk_target_format(format: wgpu::TextureFormat) -> Result<vk::Format
     }
 }
 
-fn direct_copy_wgpu_format(format: vk::Format) -> Option<wgpu::TextureFormat> {
+fn direct_wgpu_format(format: vk::Format) -> Option<wgpu::TextureFormat> {
     match format {
         vk::Format::R8G8B8A8_UNORM => Some(wgpu::TextureFormat::Rgba8Unorm),
         vk::Format::B8G8R8A8_UNORM => Some(wgpu::TextureFormat::Bgra8Unorm),
@@ -51,36 +53,6 @@ fn is_ycbcr_vk_format(format: vk::Format) -> bool {
     )
 }
 
-fn vk_layout(layout: ImageLayout) -> vk::ImageLayout {
-    match layout {
-        ImageLayout::General => vk::ImageLayout::GENERAL,
-        ImageLayout::TransferSrcOptimal => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-        ImageLayout::ShaderReadOnlyOptimal => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-    }
-}
-
-fn vk_stage(stage: PipelineStage) -> vk::PipelineStageFlags {
-    match stage {
-        PipelineStage::TopOfPipe => vk::PipelineStageFlags::TOP_OF_PIPE,
-        PipelineStage::Transfer => vk::PipelineStageFlags::TRANSFER,
-        PipelineStage::FragmentShader => vk::PipelineStageFlags::FRAGMENT_SHADER,
-        PipelineStage::BottomOfPipe => vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-        PipelineStage::AllCommands => vk::PipelineStageFlags::ALL_COMMANDS,
-    }
-}
-
-fn vk_access(access: AccessMask) -> vk::AccessFlags {
-    match access {
-        AccessMask::None => vk::AccessFlags::empty(),
-        AccessMask::TransferRead => vk::AccessFlags::TRANSFER_READ,
-        AccessMask::ShaderRead => vk::AccessFlags::SHADER_READ,
-        AccessMask::MemoryWrite => vk::AccessFlags::MEMORY_WRITE,
-        AccessMask::MemoryReadWrite => {
-            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE
-        }
-    }
-}
-
 /// Records `spec` for `images` into `cmd`.
 pub(super) fn encode_barrier_into(
     raw: &ash::Device,
@@ -88,49 +60,32 @@ pub(super) fn encode_barrier_into(
     spec: AhbBarrierSpec,
     images: &[vk::Image],
 ) {
+    let entries: Vec<_> = images.iter().map(|&img| (img, vk::ImageAspectFlags::COLOR)).collect();
+    vk_sync_fd::encode_barrier_into(raw, cmd, spec, &entries);
+}
+
+/// Records an acquire or release queue-family ownership barrier for `images` into a fresh
+/// `wgpu::CommandBuffer`.
+pub(super) fn encode_barrier_cb(
+    device: &wgpu::Device,
+    phase: TransferPhase,
+    target: ReadTarget,
+    external: ExternalQueueFamily,
+    queue_family_index: u32,
+    images: &[vk::Image],
+) -> Option<wgpu::CommandBuffer> {
     if images.is_empty() {
-        return;
+        return None;
     }
-    let barriers: Vec<vk::ImageMemoryBarrier<'_>> = images
-        .iter()
-        .map(|&image| {
-            vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk_access(spec.src_access))
-                .dst_access_mask(vk_access(spec.dst_access))
-                .old_layout(vk_layout(spec.old_layout))
-                .new_layout(vk_layout(spec.new_layout))
-                .src_queue_family_index(spec.src_queue_family)
-                .dst_queue_family_index(spec.dst_queue_family)
-                .image(image)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-        })
-        .collect();
-    let mem_barrier = spec.memory_barrier.map(|m| {
-        vk::MemoryBarrier::default()
-            .src_access_mask(vk_access(m.src_access))
-            .dst_access_mask(vk_access(m.dst_access))
-    });
-    let mem_barriers: &[vk::MemoryBarrier<'_>] =
-        mem_barrier.as_ref().map_or(&[], std::slice::from_ref);
-    // SAFETY: `cmd` is recording on `raw`, and every image in `barriers` is a live single-mip,
-    // single-layer 2D `VkImage` on `raw`.
-    unsafe {
-        raw.cmd_pipeline_barrier(
-            cmd,
-            vk_stage(spec.src_stage),
-            vk_stage(spec.dst_stage),
-            vk::DependencyFlags::empty(),
-            mem_barriers,
-            &[],
-            &barriers,
-        );
-    }
+    let spec = AhbBarrierSpec::plan_for(phase, target, external, queue_family_index);
+    let label = match (phase, target) {
+        (TransferPhase::Acquire, ReadTarget::TransferSrc) => "ahb copy acquire barrier",
+        (TransferPhase::Release, ReadTarget::TransferSrc) => "ahb copy release barrier",
+        (TransferPhase::Acquire, _) => "ahb sample acquire barrier",
+        (TransferPhase::Release, _) => "ahb sample release barrier",
+    };
+    let entries: Vec<_> = images.iter().map(|&img| (img, vk::ImageAspectFlags::COLOR)).collect();
+    vk_sync_fd::encode_barrier_cb(device, label, spec, &entries)
 }
 
 /// Probes Android AHB external-memory Vulkan capabilities on `device`.
@@ -176,8 +131,15 @@ pub(super) fn query_device_capabilities(device: &wgpu::Device) -> ImportCapabili
 
 /// Result of importing an `AHardwareBuffer` into Vulkan memory + `VkImage`.
 pub(super) enum ImportedAhbImage {
-    /// Known RGB format supporting `TRANSFER_SRC`: wrapped directly as a `COPY_SRC`
-    /// `wgpu::Texture` via `texture_from_raw` + `create_texture_from_hal` for `copy_texture_to_texture`.
+    /// Known RGB format supporting linear-filterable `SAMPLED_IMAGE`: wrapped directly as a
+    /// `TEXTURE_BINDING` (`TextureUses::RESOURCE`) `wgpu::Texture` with zero intermediate copy
+    /// or blit. `R8G8B8X8_UNORM` (`opaque_alpha`) uses `VK_COMPONENT_SWIZZLE_ONE` on alpha.
+    DirectSample {
+        texture: wgpu::Texture,
+        raw_image: vk::Image,
+    },
+    /// Fallback for `TRANSFER_SRC`-only standard RGB formats lacking linear-filterable
+    /// `SAMPLED_IMAGE`: wrapped as `COPY_SRC` for `copy_texture_to_texture`.
     DirectCopy {
         texture: wgpu::Texture,
         raw_image: vk::Image,
@@ -185,7 +147,7 @@ pub(super) enum ImportedAhbImage {
         opaque_alpha: bool,
     },
     /// External format (`vkFormat == VK_FORMAT_UNDEFINED`, `externalFormat != 0`), YCbCr format,
-    /// or `SAMPLED`-only format routed through `YcbcrBlitCache`.
+    /// or non-wgpu RGB format routed through `YcbcrBlitCache`.
     YcbcrBlit {
         image: vk::Image,
         memory: vk::DeviceMemory,
@@ -248,140 +210,205 @@ pub(super) fn import_ahb_image(
     )
     .ok_or_else(|| "no compatible Vulkan memory type for AHardwareBuffer".to_string())?;
 
-    let is_external = fmt_props.format == vk::Format::UNDEFINED;
-    let direct_fmt = if !is_external
-        && fmt_props.format_features.contains(vk::FormatFeatureFlags::TRANSFER_SRC)
-    {
-        direct_copy_wgpu_format(fmt_props.format)
-    } else {
-        None
-    };
-
-    let [width, height] = validated.size;
-    if let Some(wgpu_fmt) = direct_fmt {
-        let (image, memory) = create_and_bind_ahb_image(
-            raw_device,
-            ahb_ptr,
-            [width, height],
-            fmt_props.format,
-            0,
-            vk::ImageUsageFlags::TRANSFER_SRC,
-            allocation_size,
-            memory_type_index,
-        )?;
-        let mut desc = pipeline::descriptor(width, height, wgpu_fmt);
-        desc.usage = wgpu::TextureUsages::COPY_SRC;
-        let hal_desc = wgpu::hal::TextureDescriptor {
-            label: Some("ahb source"),
-            size: desc.size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: desc.dimension,
-            format: desc.format,
-            usage: wgpu::TextureUses::COPY_SRC,
-            memory_flags: wgpu::hal::MemoryFlags::empty(),
-            view_formats: Vec::new(),
-        };
-        let drop_device = raw_device.clone();
-        let drop_cb: wgpu::hal::DropCallback = Box::new(move || {
-            // SAFETY: wgpu runs `drop_cb` inside `destroy_texture` only after all GPU commands
-            // referencing `image` complete and while `drop_device` (`VkDevice`) is still alive.
-            // Freeing `memory` releases Vulkan's internal `AHardwareBuffer` reference.
-            unsafe {
-                drop_device.destroy_image(image, None);
-                drop_device.free_memory(memory, None);
-            }
-        });
-        // SAFETY: `image` and `memory` were created on `hal`, match `hal_desc`, and stay alive
-        // until `drop_cb` runs (with `TextureMemory::External` so wgpu never double-frees).
-        let raw_tex = unsafe {
-            hal.texture_from_raw(
-                image,
-                &hal_desc,
-                Some(drop_cb),
-                wgpu::hal::vulkan::TextureMemory::External,
-            )
-        };
-        drop(hal);
-        // Register as `COPY_SRC` (`TRANSFER_SRC_OPTIMAL`) so wgpu emits no `UNDEFINED` discard
-        // barrier: `flush_batch` brackets the copy with explicit `GENERAL <-> TRANSFER_SRC_OPTIMAL`
-        // foreign/external queue-family barriers.
-        // SAFETY: `raw_tex` belongs to `device` and matches `desc`.
-        let texture = unsafe {
-            device.create_texture_from_hal::<Vulkan>(raw_tex, &desc, wgpu::TextureUses::COPY_SRC)
-        };
-        return Ok(ImportedAhbImage::DirectCopy {
-            texture,
-            raw_image: image,
-            wgpu_format: wgpu_fmt,
-            opaque_alpha: validated.opaque_alpha,
-        });
-    }
-
-    // YCbCr / external / SAMPLED-only blit path.
-    if !fmt_props.format_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
-        return Err("AHardwareBuffer format does not support Vulkan SAMPLED_IMAGE".into());
-    }
-    if is_external && fmt_props.external_format == 0 {
-        return Err("AHardwareBuffer reported VK_FORMAT_UNDEFINED with externalFormat == 0".into());
-    }
-    let needs_ycbcr = is_external || is_ycbcr_vk_format(fmt_props.format);
-    if needs_ycbcr && !caps.sampler_ycbcr_conversion {
-        return Err(
-            "Vulkan samplerYcbcrConversion feature is required to import external/YCbCr AHardwareBuffer"
-                .into(),
-        );
-    }
-
-    let external_format = if is_external { fmt_props.external_format } else { 0 };
-    let (image, memory) = create_and_bind_ahb_image(
-        raw_device,
-        ahb_ptr,
-        [width, height],
-        fmt_props.format,
-        external_format,
-        vk::ImageUsageFlags::SAMPLED,
-        allocation_size,
-        memory_type_index,
-    )?;
-
-    let ycbcr_model = if fmt_props.suggested_ycbcr_model == vk::SamplerYcbcrModelConversion::RGB_IDENTITY {
-        vk::SamplerYcbcrModelConversion::RGB_IDENTITY
-    } else if let Some(color) = explicit_color {
-        match color.matrix {
-            Matrix::Bt601 => vk::SamplerYcbcrModelConversion::YCBCR_601,
-            Matrix::Bt709 => vk::SamplerYcbcrModelConversion::YCBCR_709,
-            Matrix::Bt2020 => vk::SamplerYcbcrModelConversion::YCBCR_2020,
-        }
-    } else {
-        fmt_props.suggested_ycbcr_model
-    };
-    let ycbcr_range = match explicit_full_range {
-        Some(true) => vk::SamplerYcbcrRange::ITU_FULL,
-        Some(false) => vk::SamplerYcbcrRange::ITU_NARROW,
-        None => fmt_props.suggested_ycbcr_range,
-    };
-    let linear_filter = select_ycbcr_linear_filter(
-        fmt_props.format_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
-        fmt_props
+    let vk_info = VulkanAhbFormatInfo {
+        is_external: fmt_props.format == vk::Format::UNDEFINED,
+        external_format: fmt_props.external_format,
+        direct_wgpu_format: direct_wgpu_format(fmt_props.format),
+        is_ycbcr_format: is_ycbcr_vk_format(fmt_props.format),
+        has_sampled_image: fmt_props
             .format_features
-            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER),
-    );
-    let comp = fmt_props.sampler_ycbcr_conversion_components;
-    let key = BlitKey {
-        target_format: validated.target_wgpu_format,
-        opaque_alpha: validated.opaque_alpha || needs_ycbcr,
-        needs_ycbcr,
-        vk_format: fmt_props.format,
-        external_format,
-        ycbcr_model,
-        ycbcr_range,
-        components: [comp.r.as_raw(), comp.g.as_raw(), comp.b.as_raw(), comp.a.as_raw()],
-        x_chroma_offset: fmt_props.suggested_x_chroma_offset,
-        y_chroma_offset: fmt_props.suggested_y_chroma_offset,
-        linear_filter,
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+        has_sampled_filter_linear: fmt_props
+            .format_features
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
+        has_transfer_src: fmt_props
+            .format_features
+            .contains(vk::FormatFeatureFlags::TRANSFER_SRC),
     };
-    Ok(ImportedAhbImage::YcbcrBlit { image, memory, key })
+    let mode = plan_import_mode(validated, vk_info, caps)?;
+    let [width, height] = validated.size;
+
+    match mode {
+        ImportMode::DirectSample { wgpu_format, opaque_alpha } => {
+            let (image, memory) = create_and_bind_ahb_image(
+                raw_device,
+                ahb_ptr,
+                [width, height],
+                fmt_props.format,
+                0,
+                vk::ImageUsageFlags::SAMPLED,
+                allocation_size,
+                memory_type_index,
+            )?;
+            let desc = pipeline::descriptor(width, height, wgpu_format);
+            let hal_desc = wgpu::hal::TextureDescriptor {
+                label: Some("ahb direct sample"),
+                size: desc.size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: desc.dimension,
+                format: desc.format,
+                usage: wgpu::TextureUses::RESOURCE,
+                memory_flags: wgpu::hal::MemoryFlags::empty(),
+                view_formats: Vec::new(),
+            };
+            let view_components = if opaque_alpha {
+                vk::ComponentMapping {
+                    r: vk::ComponentSwizzle::IDENTITY,
+                    g: vk::ComponentSwizzle::IDENTITY,
+                    b: vk::ComponentSwizzle::IDENTITY,
+                    a: vk::ComponentSwizzle::ONE,
+                }
+            } else {
+                vk::ComponentMapping::default()
+            };
+            let drop_device = raw_device.clone();
+            let drop_cb: wgpu::hal::DropCallback = Box::new(move || {
+                // SAFETY: wgpu runs `drop_cb` inside `destroy_texture` only after all GPU commands
+                // referencing `image` complete and while `drop_device` (`VkDevice`) is still alive.
+                // Freeing `memory` releases Vulkan's internal `AHardwareBuffer` reference.
+                unsafe {
+                    drop_device.destroy_image(image, None);
+                    drop_device.free_memory(memory, None);
+                }
+            });
+            // SAFETY: `image` and `memory` were created on `hal`, match `hal_desc` (`SAMPLED` /
+            // `TEXTURE_BINDING`-only so non-identity alpha swizzle `ONE` satisfies Vulkan VUIDs),
+            // and stay alive until `drop_cb` runs with `TextureMemory::External`.
+            let raw_tex = unsafe {
+                hal.texture_from_raw_with_components(
+                    image,
+                    &hal_desc,
+                    Some(drop_cb),
+                    wgpu::hal::vulkan::TextureMemory::External,
+                    view_components,
+                )
+            };
+            drop(hal);
+            // Register as `RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) so wgpu emits no `UNDEFINED`
+            // discard barrier: `prepare_direct_submit` brackets sampling submissions with explicit
+            // `GENERAL <-> SHADER_READ_ONLY_OPTIMAL` foreign/external queue-family barriers.
+            // SAFETY: `raw_tex` belongs to `device` and matches `desc`.
+            let texture = unsafe {
+                device.create_texture_from_hal::<Vulkan>(raw_tex, &desc, wgpu::TextureUses::RESOURCE)
+            };
+            Ok(ImportedAhbImage::DirectSample { texture, raw_image: image })
+        }
+        ImportMode::DirectCopy { wgpu_format, opaque_alpha } => {
+            let (image, memory) = create_and_bind_ahb_image(
+                raw_device,
+                ahb_ptr,
+                [width, height],
+                fmt_props.format,
+                0,
+                vk::ImageUsageFlags::TRANSFER_SRC,
+                allocation_size,
+                memory_type_index,
+            )?;
+            let mut desc = pipeline::descriptor(width, height, wgpu_format);
+            desc.usage = wgpu::TextureUsages::COPY_SRC;
+            let hal_desc = wgpu::hal::TextureDescriptor {
+                label: Some("ahb source"),
+                size: desc.size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: desc.dimension,
+                format: desc.format,
+                usage: wgpu::TextureUses::COPY_SRC,
+                memory_flags: wgpu::hal::MemoryFlags::empty(),
+                view_formats: Vec::new(),
+            };
+            let drop_device = raw_device.clone();
+            let drop_cb: wgpu::hal::DropCallback = Box::new(move || {
+                // SAFETY: wgpu runs `drop_cb` inside `destroy_texture` only after all GPU commands
+                // referencing `image` complete and while `drop_device` (`VkDevice`) is still alive.
+                // Freeing `memory` releases Vulkan's internal `AHardwareBuffer` reference.
+                unsafe {
+                    drop_device.destroy_image(image, None);
+                    drop_device.free_memory(memory, None);
+                }
+            });
+            // SAFETY: `image` and `memory` were created on `hal`, match `hal_desc`, and stay alive
+            // until `drop_cb` runs (with `TextureMemory::External` so wgpu never double-frees).
+            let raw_tex = unsafe {
+                hal.texture_from_raw(
+                    image,
+                    &hal_desc,
+                    Some(drop_cb),
+                    wgpu::hal::vulkan::TextureMemory::External,
+                )
+            };
+            drop(hal);
+            // Register as `COPY_SRC` (`TRANSFER_SRC_OPTIMAL`) so wgpu emits no `UNDEFINED` discard
+            // barrier: `flush_batch` brackets the copy with explicit `GENERAL <-> TRANSFER_SRC_OPTIMAL`
+            // foreign/external queue-family barriers.
+            // SAFETY: `raw_tex` belongs to `device` and matches `desc`.
+            let texture = unsafe {
+                device.create_texture_from_hal::<Vulkan>(raw_tex, &desc, wgpu::TextureUses::COPY_SRC)
+            };
+            Ok(ImportedAhbImage::DirectCopy {
+                texture,
+                raw_image: image,
+                wgpu_format,
+                opaque_alpha,
+            })
+        }
+        ImportMode::YcbcrBlit { needs_ycbcr, opaque_alpha } => {
+            let external_format = if vk_info.is_external { fmt_props.external_format } else { 0 };
+            let (image, memory) = create_and_bind_ahb_image(
+                raw_device,
+                ahb_ptr,
+                [width, height],
+                fmt_props.format,
+                external_format,
+                vk::ImageUsageFlags::SAMPLED,
+                allocation_size,
+                memory_type_index,
+            )?;
+
+            let ycbcr_model = if fmt_props.suggested_ycbcr_model
+                == vk::SamplerYcbcrModelConversion::RGB_IDENTITY
+            {
+                vk::SamplerYcbcrModelConversion::RGB_IDENTITY
+            } else if let Some(color) = explicit_color {
+                match color.matrix {
+                    Matrix::Bt601 => vk::SamplerYcbcrModelConversion::YCBCR_601,
+                    Matrix::Bt709 => vk::SamplerYcbcrModelConversion::YCBCR_709,
+                    Matrix::Bt2020 => vk::SamplerYcbcrModelConversion::YCBCR_2020,
+                }
+            } else {
+                fmt_props.suggested_ycbcr_model
+            };
+            let ycbcr_range = match explicit_full_range {
+                Some(true) => vk::SamplerYcbcrRange::ITU_FULL,
+                Some(false) => vk::SamplerYcbcrRange::ITU_NARROW,
+                None => fmt_props.suggested_ycbcr_range,
+            };
+            let linear_filter = select_ycbcr_linear_filter(
+                fmt_props
+                    .format_features
+                    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
+                fmt_props
+                    .format_features
+                    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER),
+            );
+            let comp = fmt_props.sampler_ycbcr_conversion_components;
+            let key = BlitKey {
+                target_format: validated.target_wgpu_format,
+                opaque_alpha,
+                needs_ycbcr,
+                vk_format: fmt_props.format,
+                external_format,
+                ycbcr_model,
+                ycbcr_range,
+                components: [comp.r.as_raw(), comp.g.as_raw(), comp.b.as_raw(), comp.a.as_raw()],
+                x_chroma_offset: fmt_props.suggested_x_chroma_offset,
+                y_chroma_offset: fmt_props.suggested_y_chroma_offset,
+                linear_filter,
+            };
+            Ok(ImportedAhbImage::YcbcrBlit { image, memory, key })
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

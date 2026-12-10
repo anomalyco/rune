@@ -192,14 +192,14 @@ fn damage_plan_tracks_shader_uniform_changes_within_bounds() {
 
     rt.frame(0.0);
     let atlas = GlyphAtlas::of(&rt.text.atlas);
-    let _ = damage.plan_with(None, &rt.instances, size, clear, 1, atlas, true, false);
+    let _ = damage.plan_with(None, &rt.instances, size, clear, 1, atlas, rt.fade_stops(), true, false);
     let prev = rt.instances.clone();
 
     // Unchanged frame -> zero damage (minimal 1x1 keepalive rect).
     rt.frame(0.0);
     let atlas = GlyphAtlas::of(&rt.text.atlas);
     assert_eq!(
-        damage.plan_with(Some(&prev), &rt.instances, size, clear, 1, atlas, true, false),
+        damage.plan_with(Some(&prev), &rt.instances, size, clear, 1, atlas, rt.fade_stops(), true, false),
         Plan::Part { draw: vec![[0, 0, 1, 1]], present: vec![[0, 0, 1, 1]] }
     );
     let prev = rt.instances.clone();
@@ -208,7 +208,7 @@ fn damage_plan_tracks_shader_uniform_changes_within_bounds() {
     rt.state.set(0.5);
     rt.frame(1.0 / 60.0);
     let atlas = GlyphAtlas::of(&rt.text.atlas);
-    match damage.plan_with(Some(&prev), &rt.instances, size, clear, 1, atlas, true, false) {
+    match damage.plan_with(Some(&prev), &rt.instances, size, clear, 1, atlas, rt.fade_stops(), true, false) {
         Plan::Part { draw, .. } => {
             // Damage::plan pads instance bounds by 2 px for antialiasing.
             assert_eq!(draw, vec![[8, 8, 24, 24]], "expected partial damage on shaded element only");
@@ -505,7 +505,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     // Frame 1: left child is red, so the shifted right half at (48, 16) renders red.
     rt.frame(0.0);
     assert!(matches!(
-        damage.plan_with(renderer.last_instances(), &rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true, false),
+        damage.plan_with(renderer.last_instances(), &rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), rt.fade_stops(), true, false),
         Plan::All(_),
     ));
     let prev = rt.instances.clone();
@@ -526,7 +526,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     rt.settle_all();
     rt.frame(1.0 / 60.0);
     let Plan::Part { draw, .. } =
-        damage.plan_with(Some(&prev), &rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true, false)
+        damage.plan_with(Some(&prev), &rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), rt.fade_stops(), true, false)
     else {
         panic!("expected Damage::plan to isolate the small child update");
     };

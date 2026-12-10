@@ -103,4 +103,22 @@ impl Slot {
             Self::Overlay(o) => o.accepts_pointer(pos).then_some(HitRegion::Content),
         }
     }
+
+    pub(super) fn collect_click_through(&self, out: &mut Vec<f32>) -> bool {
+        match self {
+            Self::Window(w) => {
+                if !w.visible() || w.click_through() {
+                    return false;
+                }
+                let [x, y, ww, wh] = w.outer();
+                if ww > 0.0 && wh > 0.0 {
+                    out.extend_from_slice(&[x, y, x + ww, y + wh]);
+                }
+                w.rt().is_some_and(|rt| {
+                    rt.pressing() || rt.pointer_captured() || rt.touching() || rt.popup_menu().is_some() || rt.has_window_modal()
+                })
+            }
+            Self::Overlay(o) => o.collect_click_through(out),
+        }
+    }
 }

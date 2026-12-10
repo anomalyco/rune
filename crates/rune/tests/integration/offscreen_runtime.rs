@@ -145,7 +145,7 @@ fn supports_srgb_blend_and_transparent_clear() {
     }
     let text = TextSystem::new(&[], ("Inter", "Inter"));
     let mut rt = Runtime::with_text((), transparent_view, (w as f32, h as f32), Env::new(true, 1.0), text);
-    rt.transparent = true;
+    rt.set_transparent(true);
     rt.frame(0.0);
 
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);

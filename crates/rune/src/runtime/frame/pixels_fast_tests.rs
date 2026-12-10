@@ -258,7 +258,7 @@ fn pixels_only_update_scopes_damage_strictly_to_image_rect_subrects_and_wrap() {
     let mut damage = Damage::default();
     let atlas = GlyphAtlas::of(&rt.core().text.atlas);
     assert!(matches!(
-        damage.plan_with_images_and_whole(None, &prev, size, CLEAR, 1, atlas, true, false, &[]).plan,
+        damage.plan_with_images_and_whole(None, &prev, size, CLEAR, 1, atlas, rt.core().fade_stops(), true, false, &[]).plan,
         Plan::All("no previous frame"),
     ));
 
@@ -278,6 +278,7 @@ fn pixels_only_update_scopes_damage_strictly_to_image_rect_subrects_and_wrap() {
         CLEAR,
         1,
         GlyphAtlas::of(&rt.core().text.atlas),
+        rt.core().fade_stops(),
         true,
         false,
         dirty.as_rects(),
@@ -311,6 +312,7 @@ fn pixels_only_update_scopes_damage_strictly_to_image_rect_subrects_and_wrap() {
         CLEAR,
         1,
         GlyphAtlas::of(&rt.core().text.atlas),
+        rt.core().fade_stops(),
         true,
         false,
         dirty_sub.as_rects(),
@@ -341,6 +343,7 @@ fn pixels_only_update_scopes_damage_strictly_to_image_rect_subrects_and_wrap() {
         CLEAR,
         1,
         GlyphAtlas::of(&rt.core().text.atlas),
+        rt.core().fade_stops(),
         true,
         false,
         dirty_wrap.as_rects(),
@@ -490,8 +493,8 @@ fn damage_falls_back_whole_when_dirty_image_is_in_cached_turned_or_blurred_layer
     let plan_for = |instances: &[Instance]| -> Plan {
         let mut dmg = Damage::default();
         let atlas = GlyphAtlas::default();
-        assert!(matches!(dmg.plan_with_images_and_whole(None, instances, size, CLEAR, 1, atlas, true, false, &[]).plan, Plan::All(_)));
-        dmg.plan_with_images_and_whole(Some(instances), instances, size, CLEAR, 1, atlas, true, false, &dirty).plan
+        assert!(matches!(dmg.plan_with_images_and_whole(None, instances, size, CLEAR, 1, atlas, [0.0; 2], true, false, &[]).plan, Plan::All(_)));
+        dmg.plan_with_images_and_whole(Some(instances), instances, size, CLEAR, 1, atlas, [0.0; 2], true, false, &dirty).plan
     };
 
     // 1. Inside cached `Kind::Layer` (`params[3] == 1.0`) -> whole frame (`Plan::All("image")`).

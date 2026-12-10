@@ -219,3 +219,63 @@ test('putCpuRect with transparent=true unpremultiplies translucent pixels across
         );
     }
 });
+
+test('putCpuRect with transparent=true preserves drop shadows, anti-aliased edges without dark fringes, and clears stale opaque pixels', () => {
+    // 256-pixel ramp covering every alpha value 0..=255 for three representative premultiplied
+    // colors: pure white glow/edge (r=g=b=a), pure black drop shadow (r=g=b=0), and warm coral
+    // edge (straight RGB=[255, 128, 64] premultiplied by a/255).
+    const w = 256;
+    const h = 3;
+    const bgra = new Uint8Array(w * h * 4);
+    for (let a = 0; a < 256; a++) {
+        // Row 0: white edge/glow (B=a, G=a, R=a, A=a)
+        const r0 = a * 4;
+        bgra[r0] = a;
+        bgra[r0 + 1] = a;
+        bgra[r0 + 2] = a;
+        bgra[r0 + 3] = a;
+
+        // Row 1: black drop shadow (B=0, G=0, R=0, A=a)
+        const r1 = (w + a) * 4;
+        bgra[r1] = 0;
+        bgra[r1 + 1] = 0;
+        bgra[r1 + 2] = 0;
+        bgra[r1 + 3] = a;
+
+        // Row 2: coral anti-aliased edge (straight R=255, G=128, B=64 -> premul BGRA)
+        const r2 = (2 * w + a) * 4;
+        bgra[r2] = Math.round((64 * a) / 255);
+        bgra[r2 + 1] = Math.round((128 * a) / 255);
+        bgra[r2 + 2] = a;
+        bgra[r2 + 3] = a;
+    }
+
+    // Seed ImageData with previously opaque pixels to verify putCpuRect overwrites alpha=0 cleanly.
+    const img = makeImageData(w, h, 0xff);
+    const ctx = makeCtx();
+    putCpuRect(ctx, img, bgra, w, 0, 0, w, h, false, true);
+    assert.equal(ctx.calls.length, 1);
+
+    for (let a = 0; a < 256; a++) {
+        const p0 = a * 4;
+        if (a === 0) {
+            assert.deepEqual([...img.data.slice(p0, p0 + 4)], [0, 0, 0, 0], 'row 0 alpha=0 clears stale pixel');
+        } else {
+            // White edge unpremultiplies back to straight [255, 255, 255, a] with zero dark fringe.
+            assert.deepEqual([...img.data.slice(p0, p0 + 4)], [255, 255, 255, a], `white edge a=${a}`);
+        }
+
+        const p1 = (w + a) * 4;
+        assert.deepEqual([...img.data.slice(p1, p1 + 4)], [0, 0, 0, a], `black shadow a=${a}`);
+
+        // Re-premultiplying the emitted straight coral pixel matches the input premul BGRA within 1/255.
+        const p2 = (2 * w + a) * 4;
+        assert.equal(img.data[p2 + 3], a, `coral alpha a=${a}`);
+        const reR = Math.round((img.data[p2] * a) / 255);
+        const reG = Math.round((img.data[p2 + 1] * a) / 255);
+        const reB = Math.round((img.data[p2 + 2] * a) / 255);
+        assert.ok(Math.abs(reR - bgra[p2 + 2]) <= 1, `coral R round-trip a=${a}`);
+        assert.ok(Math.abs(reG - bgra[p2 + 1]) <= 1, `coral G round-trip a=${a}`);
+        assert.ok(Math.abs(reB - bgra[p2]) <= 1, `coral B round-trip a=${a}`);
+    }
+});

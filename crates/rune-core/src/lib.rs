@@ -42,6 +42,8 @@ pub use color::oklcha;
 pub use color::oklcha_mapped;
 pub use color::oklcha_wide;
 pub use color_matrix::ColorMatrix;
+#[doc(hidden)]
+pub use vector::lottie::deflate;
 pub use diagnostic::{Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, MAX_DIAGNOSTIC_MESSAGE_BYTES, clear_diagnostic_hook, on_diagnostic, tap_diagnostics};
 pub use gradient::Gradient;
 pub use gradient::MAX_GRADIENT_STOPS;
@@ -77,7 +79,7 @@ pub use tracked::Reads;
 pub use tracked::Tracked;
 pub use tracked::TrackedToken;
 pub use tracked::tracked_reads;
-pub use vector::{Affine2, MorphPath, ResolvedPaint, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp, VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke};
+pub use vector::{Affine2, DotLottieAnimationInfo, DotLottieArchive, DotLottieLimits, DotLottieManifest, DotLottieVersion, LottieAnimation, LottieControl, LottieError, LottieImageAsset, LottieLimits, LottieMarker, LottiePlayer, LottieStep, LottieWarning, LottieWarningKind, MorphPath, ResolvedPaint, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorClip, VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp, VectorMatte, VectorMatteMode, VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke, is_dotlottie_bytes};
 
 /// Wakes the shell from another thread (new data arrived); a no-op headless.
 pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;

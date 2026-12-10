@@ -1,6 +1,7 @@
 //! Motion builders: springs, offsets, raises, leads, layout animation and transitions.
 
 use super::*;
+use crate::el::layout::el_cold_setters;
 
 /// Authored motion traits for [`El::motion_intent`], inherited by descendants. Motion checks
 /// (`rune::motion_gate` and `--trace`) read these marks so deliberate overshoots, kicks, shakes
@@ -73,9 +74,8 @@ impl std::ops::BitOrAssign for MotionIntent {
     }
 }
 
-
 /// Maximum motion-blur smear vector length in device pixels (`MAX_MOTION_BLUR_RADIUS`).
-pub const MAX_MOTION_BLUR_RADIUS: f32 = 128.0;
+pub use rune_render::MAX_MOTION_BLUR_RADIUS;
 
 /// Default maximum motion-blur smear reach in logical points (`64.0`).
 const DEFAULT_MOTION_BLUR_MAX_RADIUS: f32 = 64.0;
@@ -85,11 +85,7 @@ const DEFAULT_MOTION_BLUR_FRAME_DT: f32 = 1.0 / 60.0;
 
 #[inline]
 fn clean_motion_f32(v: f32) -> f32 {
-    if v.is_finite() {
-        if v == 0.0 { 0.0 } else { v }
-    } else {
-        0.0
-    }
+    if v.is_finite() && v != 0.0 { v } else { 0.0 }
 }
 
 #[inline]
@@ -121,6 +117,29 @@ impl Default for MotionBlur {
     fn default() -> Self {
         Self::NONE
     }
+}
+
+macro_rules! motion_blur_methods {
+    (
+        with { $( $(#[$wm:meta])* $wf:ident ($($a:ident : $T:ty),*) => $field:ident = $val:expr; )* }
+        get { $( $(#[$gm:meta])* $gf:ident : $G:ty => $gfield:ident; )* }
+    ) => {
+        $(
+            $(#[$wm])*
+            #[inline]
+            pub fn $wf(mut self, $($a: $T),*) -> Self {
+                self.$field = $val;
+                self
+            }
+        )*
+        $(
+            $(#[$gm])*
+            #[inline]
+            pub const fn $gf(&self) -> $G {
+                self.$gfield
+            }
+        )*
+    };
 }
 
 impl MotionBlur {
@@ -186,86 +205,64 @@ impl MotionBlur {
         }
     }
 
-    /// Sets linear velocity or per-shutter displacement `(vx, vy)` in logical points.
-    #[inline]
-    pub fn with_velocity(mut self, vx: f32, vy: f32) -> Self {
-        self.velocity = [clean_motion_f32(vx), clean_motion_f32(vy)];
-        self
-    }
-
-    /// Sets clockwise angular velocity (rad/s) or per-shutter rotation delta (rad) about
-    /// [`El::origin`](crate::El::origin).
-    #[inline]
-    pub fn with_angular_velocity(mut self, radians: f32) -> Self {
-        self.angular_velocity = clean_motion_f32(radians);
-        self
-    }
-
-    /// Sets fractional scale rate (`1/s`) or per-shutter fractional scale change (`Δs / s`)
-    /// about [`El::origin`](crate::El::origin).
-    #[inline]
-    pub fn with_scale_rate(mut self, rate: f32) -> Self {
-        self.scale_rate = clean_motion_f32(rate);
-        self
-    }
-
-    /// Sets the frame interval in seconds used to convert per-second velocities into per-shutter
-    /// displacements. Non-finite or negative values clamp to `0.0`.
-    #[inline]
-    pub fn with_frame_dt(mut self, dt_secs: f32) -> Self {
-        self.frame_dt = clean_motion_nonneg(dt_secs);
-        self
-    }
-
-    /// Sets the camera shutter opening in degrees, clamped to `0.0..=360.0` (`180.0` = classic
-    /// half-frame shutter; `0.0` disables blur). Non-finite values clamp to `0.0`.
-    #[inline]
-    pub fn with_shutter_angle(mut self, degrees: f32) -> Self {
-        self.shutter_angle = if degrees.is_finite() {
-            let c = degrees.clamp(0.0, 360.0);
-            if c == 0.0 { 0.0 } else { c }
-        } else {
-            0.0
-        };
-        self
-    }
-
-    /// Sets the maximum smear length in logical points (also capped internally at
-    /// [`MAX_MOTION_BLUR_RADIUS`] device pixels). Non-finite or negative values clamp to `0.0`.
-    #[inline]
-    pub fn with_max_radius(mut self, pt: f32) -> Self {
-        self.max_radius = clean_motion_nonneg(pt).min(MAX_MOTION_BLUR_RADIUS);
-        self
-    }
-
-    /// Uses a raised-cosine shutter window (`true`) for softer trail ends instead of the default
-    /// physical box shutter (`false`).
-    #[inline]
-    pub fn with_smooth_shutter(mut self, smooth: bool) -> Self {
-        self.smooth_shutter = smooth;
-        self
-    }
-
-    /// Enables or disables sampling this element's own analytic motion tracks (frame, offset,
-    /// rotation, scale) into the shutter velocity field.
-    #[inline]
-    pub fn with_auto_tracks(mut self, auto: bool) -> Self {
-        self.auto_tracks = auto;
-        self
+    motion_blur_methods! {
+        with {
+            /// Sets linear velocity or per-shutter displacement `(vx, vy)` in logical points.
+            with_velocity(vx: f32, vy: f32) => velocity = [clean_motion_f32(vx), clean_motion_f32(vy)];
+            /// Sets clockwise angular velocity (rad/s) or per-shutter rotation delta (rad) about
+            /// [`El::origin`](crate::El::origin).
+            with_angular_velocity(radians: f32) => angular_velocity = clean_motion_f32(radians);
+            /// Sets fractional scale rate (`1/s`) or per-shutter fractional scale change (`Δs / s`)
+            /// about [`El::origin`](crate::El::origin).
+            with_scale_rate(rate: f32) => scale_rate = clean_motion_f32(rate);
+            /// Sets the frame interval in seconds used to convert per-second velocities into per-shutter
+            /// displacements. Non-finite or negative values clamp to `0.0`.
+            with_frame_dt(dt_secs: f32) => frame_dt = clean_motion_nonneg(dt_secs);
+            /// Sets the camera shutter opening in degrees, clamped to `0.0..=360.0` (`180.0` = classic
+            /// half-frame shutter; `0.0` disables blur). Non-finite values clamp to `0.0`.
+            with_shutter_angle(degrees: f32) => shutter_angle = if degrees.is_finite() {
+                clean_motion_f32(degrees.clamp(0.0, 360.0))
+            } else {
+                0.0
+            };
+            /// Sets the maximum smear length in logical points (also capped internally at
+            /// [`MAX_MOTION_BLUR_RADIUS`] device pixels). Non-finite or negative values clamp to `0.0`.
+            with_max_radius(pt: f32) => max_radius = clean_motion_nonneg(pt).min(MAX_MOTION_BLUR_RADIUS);
+            /// Uses a raised-cosine shutter window (`true`) for softer trail ends instead of the default
+            /// physical box shutter (`false`).
+            with_smooth_shutter(smooth: bool) => smooth_shutter = smooth;
+            /// Enables or disables sampling this element's own analytic motion tracks (frame, offset,
+            /// rotation, scale) into the shutter velocity field.
+            with_auto_tracks(auto: bool) => auto_tracks = auto;
+        }
+        get {
+            /// Configured shutter opening in degrees (`0.0..=360.0`).
+            shutter_angle: f32 => shutter_angle;
+            /// Configured frame interval in seconds.
+            frame_dt: f32 => frame_dt;
+            /// Configured maximum smear reach in logical points.
+            max_radius: f32 => max_radius;
+            /// Whether the raised-cosine shutter window is enabled.
+            smooth_shutter: bool => smooth_shutter;
+            /// Whether automatic sampling of this element's analytic motion tracks is enabled.
+            tracks_auto: bool => auto_tracks;
+        }
     }
 
     /// Shutter exposure duration `frame_dt * (shutter_angle / 360.0)` (`0.0` when closed).
     #[inline]
     pub fn exposure(&self) -> f32 {
-        let e = self.frame_dt * (self.shutter_angle / 360.0);
-        if e.is_finite() && e > 0.0 { e } else { 0.0 }
+        clean_motion_nonneg(self.frame_dt * (self.shutter_angle / 360.0))
     }
 
     /// Resolved translational displacement `[dx, dy]` in logical points over the open shutter.
     #[inline]
     pub fn displacement(&self) -> [f32; 2] {
         let e = self.exposure();
-        [clean_motion_f32(self.velocity[0] * e), clean_motion_f32(self.velocity[1] * e)]
+        [
+            clean_motion_f32(self.velocity[0] * e),
+            clean_motion_f32(self.velocity[1] * e),
+        ]
     }
 
     /// Resolved clockwise rotation delta in radians over the open shutter.
@@ -280,36 +277,6 @@ impl MotionBlur {
         clean_motion_f32(self.scale_rate * self.exposure())
     }
 
-    /// Configured shutter opening in degrees (`0.0..=360.0`).
-    #[inline]
-    pub const fn shutter_angle(&self) -> f32 {
-        self.shutter_angle
-    }
-
-    /// Configured frame interval in seconds.
-    #[inline]
-    pub const fn frame_dt(&self) -> f32 {
-        self.frame_dt
-    }
-
-    /// Configured maximum smear reach in logical points.
-    #[inline]
-    pub const fn max_radius(&self) -> f32 {
-        self.max_radius
-    }
-
-    /// Whether the raised-cosine shutter window is enabled.
-    #[inline]
-    pub const fn smooth_shutter(&self) -> bool {
-        self.smooth_shutter
-    }
-
-    /// Whether automatic sampling of this element's analytic motion tracks is enabled.
-    #[inline]
-    pub const fn tracks_auto(&self) -> bool {
-        self.auto_tracks
-    }
-
     /// True when this configuration produces zero smear on its own (closed shutter, zero max
     /// radius, or zero explicit velocity with `auto_tracks == false`).
     #[inline]
@@ -322,362 +289,331 @@ impl MotionBlur {
                 && self.scale_rate == 0.0)
     }
 }
-impl El {
-    /// Marks deliberate motion traits (`OVERSHOOT`, `KICK`, `JIGGLE`, `STEP`, `CUT`, `PULSE`,
-    /// `COMPOSITE`) on this element and its subtree so motion checks treat them as authored rather
-    /// than bugs.
-    pub fn motion_intent(mut self, intent: MotionIntent) -> Self {
-        if intent != MotionIntent::NONE {
-            self.vis.cold_mut().motion_intent |= intent;
-        }
-        self
-    }
 
-    /// The spring for this subtree's layout and colour changes (inherited).
-    /// Presence uses the transition's own enter/exit springs.
-    ///
-    /// [`Spring::NONE`] written here lands this element's changes at once, and motion checks
-    /// (`rune::motion_gate`) take that as the design for the properties it governs on this
-    /// element: its fill, border, shadow, gradient and outline colours, corners, shadow and
-    /// blur. Not for its children, which inherit the spring but not the mark. A spring from a
-    /// theme or token goes through [`token_motion`](Self::token_motion) instead.
-    pub fn motion(mut self, s: Spring) -> Self {
-        self.set_motion(s, s == Spring::NONE);
-        self
-    }
-    /// [`motion`](Self::motion) with a spring a theme or token chose rather than this element:
-    /// a [`Spring::NONE`] here still lands at once, but motion checks still report what snaps.
-    pub fn token_motion(mut self, s: Spring) -> Self {
-        self.set_motion(s, false);
-        self
-    }
+impl El {
     fn set_motion(&mut self, s: Spring, authored_instant: bool) {
         self.cold_mut().motion = Some(s);
         if authored_instant || self.vis.instant_motion {
             self.vis.cold_mut().instant_motion = authored_instant;
         }
     }
-    /// Shift this element and its subtree by `(x, y)` points without moving it in layout:
-    /// siblings keep their places, and hit tests follow the shift. A change springs on the
-    /// element's layout spring (or [`Self::offset_motion`]); under Reduce Motion, and in an
-    /// instant transaction, it lands at once. A reordered row slides aside this way while a
-    /// dragged one passes it. When a commit both changes the offset and moves the element in a
-    /// growth or virtual list (whose rows lay out at once), the offset starts from where the
-    /// element was drawn, so a dropped row that clears its offset slides into its new place.
-    /// Not for an element with a `live_offset` or a sliding loop, which own the same shift.
-    pub fn offset(mut self, x: f32, y: f32) -> Self {
-        let ok = |v: f32| if v.is_finite() { v } else { 0.0 };
-        let o = [ok(x), ok(y)];
-        if o != [0.0; 2] || !self.vis.cold.is_empty() {
-            self.vis.cold_mut().offset = o;
-        }
-        self
-    }
-    /// The curve [`Self::offset`] changes on.
-    pub fn offset_motion(mut self, anim: impl Into<Anim>) -> Self {
-        self.vis.cold_mut().offset_motion = Some(Box::new(anim.into()));
-        self
-    }
-    /// Paint this element and its subtree above everything else in the window, and give it
-    /// pointer input first, as if it came last in the tree. Its layout, focus order and
-    /// accessibility order stay where it is, and its ancestors' clips, offsets and opacity
-    /// still apply, though an ancestor that composites its children as a group (a partial
-    /// opacity, a blur) no longer groups it. Raised elements stack in tree order. A floating
-    /// sidebar sliding over the content beside it, or a dragged row over its neighbours.
-    pub fn raise(mut self) -> Self {
-        self.vis_flags.set(VisualFlags::RAISE, true);
-        self
-    }
-    /// Where this element paints among its siblings, as CSS `z-index` orders positioned
-    /// siblings: a higher order paints over siblings with a lower one, wherever they come in
-    /// the tree, and takes the pointer first where they overlap; equal orders paint in tree
-    /// order. 0 by default. Its focus order and accessibility order stay where it is in the
-    /// tree, and unlike [`Self::raise`] it stays inside its parent's layers. A floating button
-    /// placed before the page in the tree, for its Tab order, still paints over the page.
-    pub fn paint_order(mut self, order: i16) -> Self {
-        if order != 0 || !self.vis.cold.is_empty() {
-            self.vis.cold_mut().paint_order = order;
-        }
-        self
-    }
-    /// Override the curve this element's own layout frame changes on, accepting any [`Anim`]
-    /// (a spring, a timed [`Curve::tween`](crate::Curve::tween), or [`Anim::INSTANT`]).
-    ///
-    /// Not inherited: descendants keep the commit's [`Tx::motion`](crate::Tx::motion) /
-    /// [`Tx::motion_curve`](crate::Tx::motion_curve) or their own [`motion`](Self::motion).
-    /// Overrides commit motion and skips [`lead`](Self::lead) / [`width_leads`](Self::width_leads)
-    /// on this element. Explicit instant/settle commits, [`instant_changes`](Self::instant_changes),
-    /// window resize steps and Reduce Motion still land immediately.
-    ///
-    /// ```
-    /// use rune::{Anim, Curve, Easing, el};
-    ///
-    /// let eased = el().key("bar").w(120.0).frame_motion(Curve::tween(0.24, Easing::EASE_OUT));
-    /// let snapped = el().key("label").frame_motion(Anim::INSTANT);
-    /// # let _ = (eased, snapped);
-    /// ```
-    pub fn frame_motion(mut self, anim: impl Into<Anim>) -> Self {
-        self.cold_mut().frame_motion = Some(Box::new(anim.into()));
-        self
-    }
-    /// Override the curve this element's own opacity changes on, with an optional delay
-    /// ([`AnimExt::delay`](crate::AnimExt::delay)). The first paint and explicit
-    /// instant/settle transactions still land immediately. A new element's entrance runs on
-    /// its [`transition`](Self::transition) and multiplies this opacity; hold all of it with
-    /// [`enter_delay`](Self::enter_delay).
-    pub fn opacity_motion(mut self, anim: impl Into<Anim>) -> Self {
-        self.cold_mut().opacity_motion = Some(Box::new(anim.into()));
-        self
-    }
-    /// When this element travels, its leading edge moves on `lead` and its trailing edge on `trail`
-    /// (width leads).
-    pub fn lead(mut self, lead: Spring, trail: Spring) -> Self {
-        self.cold_mut().lead = Some((lead, trail));
-        self
-    }
-    /// The X axis springs faster (`0.78×` duration) when this element resizes or travels.
-    pub fn width_leads(mut self) -> Self {
-        self.flags.set(ElFlags::WIDTH_LEADS, true);
-        self
-    }
-    /// Spring this subtree's horizontal layout (x and width) inside a growth-stack row, and
-    /// fade in children it gains while the row is in place. A row's contents otherwise snap
-    /// while the row's height carries the motion, so a label that changes width in place jumps
-    /// its neighbours. Vertical place stays with the row's growth.
-    pub fn animate_layout(mut self) -> Self {
-        self.flags.set(ElFlags::ANIMATE_LAYOUT, true);
-        self
-    }
-    /// Land every change inside this element at once, as a [`Tx::instant`] commit would, even
-    /// in a commit that animates the rest of the window: its own and its subtree's layout,
-    /// opacity and transforms, the elements it gains or loses, and growth rows. Its own entrance
-    /// and exit keep their transition, and colours (a hover highlight) keep their springs. A
-    /// popup of search results under a field whose edits animate the layout around it.
-    pub fn instant_changes(mut self) -> Self {
-        self.flags.set(ElFlags::INSTANT_CHANGES, true);
-        self
-    }
-    /// Stop an ancestor's [`Self::instant_changes`] at this element: it and what it holds enter,
-    /// exit and change on their own motion again. A favicon that fades in as it loads, inside a
-    /// panel whose contents land at once.
-    pub fn animated_changes(mut self) -> Self {
-        self.cold_mut().animated_changes = true;
-        self
-    }
-    /// Mount what this element and its subtree gain whole, as on a first frame, in any commit:
-    /// no entrance effect, whatever their transitions. Exits keep their transition (a closing
-    /// popover still fades), and layout, matched flights and colours keep their motion, unlike
-    /// [`Self::instant_changes`]. An app whose rule is that nothing fades in sets it once on its
-    /// root and on each overlay.
-    pub fn instant_entrances(mut self) -> Self {
-        self.cold_mut().instant_entrances = true;
-        self
-    }
-    /// How this element enters and exits when mounted or removed after the first frame
-    /// (default: [`Transition::opacity()`] — `SETTLE`: a 0.3 s enter and 0.24 s exit fade). Because
-    /// every element has this default fade, removing an element in an animated commit
-    /// (`AppSpec::on_key`, `El::on_key`, `on_submit`, `on_press`) fades it out over 0.24 s,
-    /// whereas commits that set [`Tx::instant`] or [`Tx::settle`] (such as typing in a
-    /// focused input or clicking into a text field) unmount removed elements in the same
-    /// frame. Call `tx.instant()` or `tx.settle()` in the handler when a key or button
-    /// action should unmount elements at once. Rows inserted into a growth stack only grow
-    /// open unless they set one, so `.transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))`
-    /// on a row also slides and fades it in. Rows a virtual list remounts on scroll never replay it.
-    /// [`enter_delay`](Self::enter_delay) holds the whole entrance, as a staggered list does.
-    ///
-    /// Motion has a cause, in every window an app opens: an entrance or exit plays only in a commit an input in this window
-    /// caused (a click, a key, a drag, a hover, a scroll). A commit nothing in the window's input
-    /// asked for (a poll, a wake, data a server brought, a launch's frames after the first)
-    /// applies as an instant one does: it mounts and unmounts at once, its layout lands (a
-    /// container that grows to fit what arrived doesn't ease), rows new to a growth stack land at
-    /// their height, and text it mounts shows whole. Motion already running keeps running, and
-    /// streaming growth and loops keep moving. A handler that means the motion anyway calls
-    /// [`Tx::animated`](crate::Tx::animated).
-    pub fn transition(mut self, t: Transition) -> Self {
-        self.cold_mut().transition = Some(Box::new(t));
-        self
-    }
-    /// Override the enter and exit curves for this element's presence [`transition`](Self::transition),
-    /// accepting any [`Anim`] (including timed [`Curve::tween`](crate::Curve::tween) curves and
-    /// [`Anim::INSTANT`]) in place of `Transition::springs`.
-    ///
-    /// Instant/settle commits still mount and unmount at once, and Reduce Motion applies to
-    /// presence tracks as usual (timed curves reduce to a short crossfade; [`Anim::INSTANT`]
-    /// stays instant).
-    ///
-    /// ```
-    /// use rune::{Curve, Easing, Transition, el};
-    ///
-    /// let menu = el()
-    ///     .key("menu")
-    ///     .transition(Transition::opacity())
-    ///     .transition_motion(
-    ///         Curve::tween(0.16, Easing::EASE_OUT),
-    ///         Curve::tween(0.11, Easing::EASE_IN),
-    ///     );
-    /// # let _ = menu;
-    /// ```
-    pub fn transition_motion(mut self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
-        self.cold_mut().transition_motion = Some(Box::new((enter.into(), exit.into())));
-        self
-    }
-    /// Override the enter and exit curves for the non-spatial effects lanes of this element's
-    /// presence [`transition`](Self::transition) — `opacity` (including
-    /// [`Effect::opacity_window`](rune_motion::Effect::opacity_window) /
-    /// [`Transition::fade_last`](crate::Transition::fade_last)) and `blur` — accepting any
-    /// [`Anim`] (typically a short non-overshooting timed [`Curve::tween`](crate::Curve::tween)
-    /// or [`Anim::INSTANT`]).
-    ///
-    /// Spatial transition lanes (`scale`, `offset`, `offset_fraction`, `reveal`, and `draw`)
-    /// stay on `Transition::springs` or [`transition_motion`](Self::transition_motion), so a
-    /// dialog or popover can overshoot spatially while fading and deblurring on a crisp effects
-    /// curve without nesting two elements. Unlike [`opacity_motion`](Self::opacity_motion), which
-    /// animates [`opacity`](Self::opacity) changes on a mounted element, this governs mount and
-    /// unmount transitions.
-    ///
-    /// Entrances remain in `Phase::Entering` until both spatial and effects tracks settle; exits
-    /// retire once opacity drops below `1 / 255` (sampled from the effects track) or once both
-    /// tracks settle. Instant/settle commits still mount and unmount at once, and Reduce Motion
-    /// applies to the effects track as usual.
-    ///
-    /// ```
-    /// use rune::{Curve, Easing, Transition, el};
-    ///
-    /// let dialog = el()
-    ///     .key("dialog")
-    ///     .transition(Transition::scale(0.9))
-    ///     .transition_opacity_motion(
-    ///         Curve::tween(0.14, Easing::EASE_OUT),
-    ///         Curve::tween(0.10, Easing::EASE_IN),
-    ///     );
-    /// # drop(dialog);
-    /// ```
-    pub fn transition_opacity_motion(mut self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
-        self.cold_mut().transition_opacity_motion = Some(Box::new((enter.into(), exit.into())));
-        self
-    }
-    /// Play this element's entrance [`transition`](Self::transition) even in a
-    /// [`Tx::instant`](crate::Tx::instant) commit, while its layout still snaps immediately and
-    /// removals in an instant commit still unmount at once.
-    ///
-    /// First frames, [`Tx::settle`](crate::Tx::settle), concealing commits, unprompted commits,
-    /// ancestor [`instant_changes`](Self::instant_changes), virtual-list remounts and off-screen
-    /// mounts still land immediately; Reduce Motion applies to the entrance transition as usual.
-    ///
-    /// ```
-    /// use rune::{Transition, el};
-    ///
-    /// let dialog = el()
-    ///     .key("dialog")
-    ///     .transition(Transition::scale(0.95).combined(Transition::opacity()))
-    ///     .enter_in_instant();
-    /// # let _ = dialog;
-    /// ```
-    pub fn enter_in_instant(mut self) -> Self {
-        self.cold_mut().enter_in_instant = true;
-        self
-    }
-    /// Shared-element motion (SwiftUI `matchedGeometryEffect`, Motion `layoutId`). When an
-    /// element with `id` leaves the tree in the same commit that another with `id` mounts
-    /// somewhere else, the new one starts exactly where the old one was seen, with its
-    /// velocity, corner radius, fill and opacity, and springs to its own layout on one straight
-    /// path. The old one disappears at once; neither plays its transition.
-    ///
-    /// Ids are per window. While it flies the element draws above the whole window at its own
-    /// opacity, inside its destination's clips (a scroll viewport included), and its children
-    /// keep their final layout, scaled uniformly to cover the moving frame and clipped to it,
-    /// so a `pixels_fit(.., SurfaceFit::Fill)` picture zooms without distorting. Text moves
-    /// with its box but keeps its size, as it does under any scale. The spring is
-    /// `tok::motion::REFLOW` unless the commit's `Tx::motion` or this element's
-    /// [`motion`](Self::motion) sets one. Under Reduce Motion nothing is matched: the old one
-    /// exits and the new one enters by their own transitions, in place.
-    /// When two elements share an id in one tree, the last one in tree order is matched.
-    pub fn matched(mut self, id: impl Into<String>) -> Self {
-        self.cold_mut().matched = Some(Rc::from(id.into()));
-        self
-    }
-    /// Override the curve this [`matched`](Self::matched) element flies on, accepting any
-    /// [`Anim`] (a spring, a timed [`Curve::tween`](crate::Curve::tween), or [`Anim::INSTANT`]).
-    ///
-    /// Drives the flight's geometry, corner radius, fill and opacity interpolation, overriding
-    /// [`Tx::motion`](crate::Tx::motion), [`Tx::motion_curve`](crate::Tx::motion_curve) and
-    /// [`motion`](Self::motion). Under Reduce Motion or instant/settle commits, nothing is
-    /// matched as usual.
-    ///
-    /// ```
-    /// use rune::{Curve, Easing, el};
-    ///
-    /// let pill = el()
-    ///     .key("active-pill")
-    ///     .matched("active-pill")
-    ///     .matched_motion(Curve::tween(0.18, Easing::EASE_OUT));
-    /// # let _ = pill;
-    /// ```
-    pub fn matched_motion(mut self, anim: impl Into<Anim>) -> Self {
-        self.cold_mut().matched_motion = Some(Box::new(anim.into()));
-        self
-    }
-    /// While this [`matched`](Self::matched) element flies, its children keep their final
-    /// layout at their own size, from the moving frame's leading edge and centred on its
-    /// height, cropped to it, rather than scaled to cover it: for a row whose width changes as
-    /// it flies, as a tab moving between a titlebar's strip and a sidebar, whose avatar and title
-    /// would otherwise scale up or slide off its leading edge.
-    pub fn matched_crop(mut self) -> Self {
-        self.vis.cold_mut().flight_crop = true;
-        self
-    }
-    /// Keep this [`matched`](Self::matched) element in its destination's paint order and
-    /// ancestor compositing layers (clips, rounded clips, opacity, blur and turns) while it
-    /// flies, instead of lifting it above the whole window.
-    ///
-    /// Matches SwiftUI `matchedGeometryEffect` hierarchy z-order: a sliding segmented-control
-    /// selection pill stays behind labels painted after it in the same container, and hit
-    /// testing follows the same order. Under Reduce Motion nothing is matched, as with
-    /// [`matched`](Self::matched).
-    ///
-    /// ```
-    /// use rune::{Color, el};
-    ///
-    /// let pill = el()
-    ///     .key("seg-pill")
-    ///     .matched("seg-pill")
-    ///     .matched_in_place()
-    ///     .fill(Color::WHITE);
-    /// # let _ = pill;
-    /// ```
-    pub fn matched_in_place(mut self) -> Self {
-        self.vis.cold_mut().flight_in_place = true;
-        self
-    }
-    /// When an animated commit changes this element's width (a side panel springing open
-    /// beside a column of text), it and everything in it take the layout they land at in
-    /// that frame, so text wraps once rather than on every frame of the travel, and the whole
-    /// slides as one: its first child that drew last frame starts where it was drawn and
-    /// glides to its new place on this element's spring. Heights its growth rows change land
-    /// with it. Motion checks take that frame's re-layout as designed. A window resize, an
-    /// instant commit and Reduce Motion land as they otherwise would.
-    pub fn hold_landing_width(mut self) -> Self {
-        self.vis.cold_mut().hold_landing = true;
-        self
-    }
-}
 
-impl El {
-    /// A stable motion-lint name, independent of keys and generations. Defaults to the NodeId
-    /// in MotionTrace; tooling retains its keyed path fallback. Stored without copying the name.
-    /// Give simultaneous generations distinct names when comparing their motion separately.
-    pub fn trace_name(mut self, name: &'static str) -> Self {
-        self.cold_mut().trace_name = Some(name);
-        self
+    el_cold_setters! {
+        /// Marks deliberate motion traits (`OVERSHOOT`, `KICK`, `JIGGLE`, `STEP`, `CUT`, `PULSE`,
+        /// `COMPOSITE`) on this element and its subtree so motion checks treat them as authored rather
+        /// than bugs.
+        [el(e)] motion_intent(intent: MotionIntent) => if intent != MotionIntent::NONE {
+            e.vis.cold_mut().motion_intent |= intent;
+        };
+        /// The spring for this subtree's layout and colour changes (inherited).
+        /// Presence uses the transition's own enter/exit springs.
+        ///
+        /// [`Spring::NONE`] written here lands this element's changes at once, and motion checks
+        /// (`rune::motion_gate`) take that as the design for the properties it governs on this
+        /// element: its fill, border, shadow, gradient and outline colours, corners, shadow and
+        /// blur. Not for its children, which inherit the spring but not the mark. A spring from a
+        /// theme or token goes through [`token_motion`](Self::token_motion) instead.
+        [el(e)] motion(s: Spring) => e.set_motion(s, s == Spring::NONE);
+        /// [`motion`](Self::motion) with a spring a theme or token chose rather than this element:
+        /// a [`Spring::NONE`] here still lands at once, but motion checks still report what snaps.
+        [el(e)] token_motion(s: Spring) => e.set_motion(s, false);
+        /// Shift this element and its subtree by `(x, y)` points without moving it in layout:
+        /// siblings keep their places, and hit tests follow the shift. A change springs on the
+        /// element's layout spring (or [`Self::offset_motion`]); under Reduce Motion, and in an
+        /// instant transaction, it lands at once. A reordered row slides aside this way while a
+        /// dragged one passes it. When a commit both changes the offset and moves the element in a
+        /// growth or virtual list (whose rows lay out at once), the offset starts from where the
+        /// element was drawn, so a dropped row that clears its offset slides into its new place.
+        /// Not for an element with a `live_offset` or a sliding loop, which own the same shift.
+        [vis_cold_default(offset, [0.0; 2])] offset(x: f32, y: f32) =>
+            [if x.is_finite() { x } else { 0.0 }, if y.is_finite() { y } else { 0.0 }];
+        /// The curve [`Self::offset`] changes on.
+        [vis_cold(offset_motion)] offset_motion(anim: impl Into<Anim>) => Some(Box::new(anim.into()));
+        /// Paint this element and its subtree above everything else in the window, and give it
+        /// pointer input first, as if it came last in the tree. Its layout, focus order and
+        /// accessibility order stay where it is, and its ancestors' clips, offsets and opacity
+        /// still apply, though an ancestor that composites its children as a group (a partial
+        /// opacity, a blur) no longer groups it. Raised elements stack in tree order. A floating
+        /// sidebar sliding over the content beside it, or a dragged row over its neighbours.
+        [vis_flag(RAISE)] raise();
+        /// Where this element paints among its siblings, as CSS `z-index` orders positioned
+        /// siblings: a higher order paints over siblings with a lower one, wherever they come in
+        /// the tree, and takes the pointer first where they overlap; equal orders paint in tree
+        /// order. 0 by default. Its focus order and accessibility order stay where it is in the
+        /// tree, and unlike [`Self::raise`] it stays inside its parent's layers. A floating button
+        /// placed before the page in the tree, for its Tab order, still paints over the page.
+        [vis_cold_default(paint_order, 0)] paint_order(order: i16) => order;
+        /// Override the curve this element's own layout frame changes on, accepting any [`Anim`]
+        /// (a spring, a timed [`Curve::tween`](crate::Curve::tween), or [`Anim::INSTANT`]).
+        ///
+        /// Not inherited: descendants keep the commit's [`Tx::motion`](crate::Tx::motion) /
+        /// [`Tx::motion_curve`](crate::Tx::motion_curve) or their own [`motion`](Self::motion).
+        /// Overrides commit motion and skips [`lead`](Self::lead) / [`width_leads`](Self::width_leads)
+        /// on this element. Explicit instant/settle commits, [`instant_changes`](Self::instant_changes),
+        /// window resize steps and Reduce Motion still land immediately.
+        ///
+        /// ```
+        /// use rune::{Anim, Curve, Easing, el};
+        ///
+        /// let eased = el().key("bar").w(120.0).frame_motion(Curve::tween(0.24, Easing::EASE_OUT));
+        /// let snapped = el().key("label").frame_motion(Anim::INSTANT);
+        /// # let _ = (eased, snapped);
+        /// ```
+        [cold(frame_motion)] frame_motion(anim: impl Into<Anim>) => Some(Box::new(anim.into()));
+        /// Override the curve this element's own opacity changes on, with an optional delay
+        /// ([`AnimExt::delay`](crate::AnimExt::delay)). The first paint and explicit
+        /// instant/settle transactions still land immediately. A new element's entrance runs on
+        /// its [`transition`](Self::transition) and multiplies this opacity; hold all of it with
+        /// [`enter_delay`](Self::enter_delay).
+        [cold(opacity_motion)] opacity_motion(anim: impl Into<Anim>) => Some(Box::new(anim.into()));
+        /// When this element travels, its leading edge moves on `lead` and its trailing edge on `trail`
+        /// (width leads).
+        [cold(lead)] lead(lead: Spring, trail: Spring) => Some((lead, trail));
+        /// The X axis springs faster (`0.78×` duration) when this element resizes or travels.
+        [el_flag(WIDTH_LEADS)] width_leads();
+        /// Spring this subtree's horizontal layout (x and width) inside a growth-stack row, and
+        /// fade in children it gains while the row is in place. A row's contents otherwise snap
+        /// while the row's height carries the motion, so a label that changes width in place jumps
+        /// its neighbours. Vertical place stays with the row's growth.
+        [el_flag(ANIMATE_LAYOUT)] animate_layout();
+        /// Land every change inside this element at once, as a [`Tx::instant`] commit would, even
+        /// in a commit that animates the rest of the window: its own and its subtree's layout,
+        /// opacity and transforms, the elements it gains or loses, and growth rows. Its own entrance
+        /// and exit keep their transition, and colours (a hover highlight) keep their springs. A
+        /// popup of search results under a field whose edits animate the layout around it.
+        [el_flag(INSTANT_CHANGES)] instant_changes();
+        /// Stop an ancestor's [`Self::instant_changes`] at this element: it and what it holds enter,
+        /// exit and change on their own motion again. A favicon that fades in as it loads, inside a
+        /// panel whose contents land at once.
+        [cold(animated_changes)] animated_changes() => true;
+        /// Mount what this element and its subtree gain whole, as on a first frame, in any commit:
+        /// no entrance effect, whatever their transitions. Exits keep their transition (a closing
+        /// popover still fades), and layout, matched flights and colours keep their motion, unlike
+        /// [`Self::instant_changes`]. An app whose rule is that nothing fades in sets it once on its
+        /// root and on each overlay.
+        [cold(instant_entrances)] instant_entrances() => true;
+        /// How this element enters and exits when mounted or removed after the first frame
+        /// (default: [`Transition::opacity()`] — `SETTLE`: a 0.3 s enter and 0.24 s exit fade). Because
+        /// every element has this default fade, removing an element in an animated commit
+        /// (`AppSpec::on_key`, `El::on_key`, `on_submit`, `on_press`) fades it out over 0.24 s,
+        /// whereas commits that set [`Tx::instant`] or [`Tx::settle`] (such as typing in a
+        /// focused input or clicking into a text field) unmount removed elements in the same
+        /// frame. Call `tx.instant()` or `tx.settle()` in the handler when a key or button
+        /// action should unmount elements at once. Rows inserted into a growth stack only grow
+        /// open unless they set one, so `.transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))`
+        /// on a row also slides and fades it in. Rows a virtual list remounts on scroll never replay it.
+        /// [`enter_delay`](Self::enter_delay) holds the whole entrance, as a staggered list does.
+        /// Plain default fades ride an entering ancestor so nested fades do not multiply; an element
+        /// with its own entrance (scale, offset, blur, reveal, draw, or [`enter_delay`](Self::enter_delay))
+        /// plays it even when its parent mounts in the same commit, merging its fade into an entering
+        /// ancestor that is already fading.
+        ///
+        /// Motion has a cause, in every window an app opens: an entrance or exit plays only in a commit an input in this window
+        /// caused (a click, a key, a drag, a hover, a scroll). A commit nothing in the window's input
+        /// asked for (a poll, a wake, data a server brought, a launch's frames after the first)
+        /// applies as an instant one does: it mounts and unmounts at once, its layout lands (a
+        /// container that grows to fit what arrived doesn't ease), rows new to a growth stack land at
+        /// their height, and text it mounts shows whole. Motion already running keeps running, and
+        /// streaming growth and loops keep moving. A handler that means the motion anyway calls
+        /// [`Tx::animated`](crate::Tx::animated).
+        [cold(transition)] transition(t: Transition) => Some(Box::new(t));
+        /// Override the enter and exit curves for this element's presence [`transition`](Self::transition),
+        /// accepting any [`Anim`] (including timed [`Curve::tween`](crate::Curve::tween) curves and
+        /// [`Anim::INSTANT`]) in place of `Transition::springs`.
+        ///
+        /// Instant/settle commits still mount and unmount at once, and Reduce Motion applies to
+        /// presence tracks as usual (timed curves reduce to a short crossfade; [`Anim::INSTANT`]
+        /// stays instant).
+        ///
+        /// ```
+        /// use rune::{Curve, Easing, Transition, el};
+        ///
+        /// let menu = el()
+        ///     .key("menu")
+        ///     .transition(Transition::opacity())
+        ///     .transition_motion(
+        ///         Curve::tween(0.16, Easing::EASE_OUT),
+        ///         Curve::tween(0.11, Easing::EASE_IN),
+        ///     );
+        /// # let _ = menu;
+        /// ```
+        [cold(transition_motion)] transition_motion(enter: impl Into<Anim>, exit: impl Into<Anim>) =>
+            Some(Box::new((enter.into(), exit.into())));
+        /// Override the enter and exit curves for the non-spatial effects lanes of this element's
+        /// presence [`transition`](Self::transition) — `opacity` (including
+        /// [`Effect::opacity_window`](rune_motion::Effect::opacity_window) /
+        /// [`Transition::fade_last`](crate::Transition::fade_last)) and `blur` — accepting any
+        /// [`Anim`] (typically a short non-overshooting timed [`Curve::tween`](crate::Curve::tween)
+        /// or [`Anim::INSTANT`]).
+        ///
+        /// Spatial transition lanes (`scale`, `offset`, `offset_fraction`, `reveal`, and `draw`)
+        /// stay on `Transition::springs` or [`transition_motion`](Self::transition_motion), so a
+        /// dialog or popover can overshoot spatially while fading and deblurring on a crisp effects
+        /// curve without nesting two elements. Unlike [`opacity_motion`](Self::opacity_motion), which
+        /// animates [`opacity`](Self::opacity) changes on a mounted element, this governs mount and
+        /// unmount transitions.
+        ///
+        /// Entrances remain in `Phase::Entering` until both spatial and effects tracks settle; exits
+        /// retire once opacity drops below `1 / 255` (sampled from the effects track) or once both
+        /// tracks settle. Instant/settle commits still mount and unmount at once, and Reduce Motion
+        /// applies to the effects track as usual.
+        ///
+        /// ```
+        /// use rune::{Curve, Easing, Transition, el};
+        ///
+        /// let dialog = el()
+        ///     .key("dialog")
+        ///     .transition(Transition::scale(0.9))
+        ///     .transition_opacity_motion(
+        ///         Curve::tween(0.14, Easing::EASE_OUT),
+        ///         Curve::tween(0.10, Easing::EASE_IN),
+        ///     );
+        /// # drop(dialog);
+        /// ```
+        [cold(transition_opacity_motion)] transition_opacity_motion(enter: impl Into<Anim>, exit: impl Into<Anim>) =>
+            Some(Box::new((enter.into(), exit.into())));
+        /// Play this element's entrance [`transition`](Self::transition) even in a
+        /// [`Tx::instant`](crate::Tx::instant) commit, while its layout still snaps immediately and
+        /// removals in an instant commit still unmount at once.
+        ///
+        /// First frames, [`Tx::settle`](crate::Tx::settle), concealing commits, unprompted commits,
+        /// ancestor [`instant_changes`](Self::instant_changes), virtual-list remounts and off-screen
+        /// mounts still land immediately; Reduce Motion applies to the entrance transition as usual.
+        ///
+        /// ```
+        /// use rune::{Transition, el};
+        ///
+        /// let dialog = el()
+        ///     .key("dialog")
+        ///     .transition(Transition::scale(0.95).combined(Transition::opacity()))
+        ///     .enter_in_instant();
+        /// # let _ = dialog;
+        /// ```
+        [cold(enter_in_instant)] enter_in_instant() => true;
+        /// Shared-element motion (SwiftUI `matchedGeometryEffect`, Motion `layoutId`). When an
+        /// element with `id` leaves the tree in the same commit that another with `id` mounts
+        /// somewhere else, the new one starts exactly where the old one was seen, with its
+        /// velocity, corner radius, fill and opacity, and springs to its own layout on one straight
+        /// path. The old one disappears at once; neither plays its transition.
+        ///
+        /// Ids are per window. While it flies the element draws above the whole window at its own
+        /// opacity, inside its destination's clips (a scroll viewport included), and its children
+        /// keep their final layout, scaled uniformly to cover the moving frame and clipped to it,
+        /// so a `pixels_fit(.., SurfaceFit::Fill)` picture zooms without distorting. Text moves
+        /// with its box but keeps its size, as it does under any scale. The spring is
+        /// `tok::motion::REFLOW` unless the commit's `Tx::motion` or this element's
+        /// [`motion`](Self::motion) sets one. Under Reduce Motion nothing is matched: the old one
+        /// exits and the new one enters by their own transitions, in place.
+        /// When two elements share an id in one tree, the last one in tree order is matched.
+        [cold(matched)] matched(id: impl Into<String>) => Some(Rc::from(id.into()));
+        /// Override the curve this [`matched`](Self::matched) element flies on, accepting any
+        /// [`Anim`] (a spring, a timed [`Curve::tween`](crate::Curve::tween), or [`Anim::INSTANT`]).
+        ///
+        /// Drives the flight's geometry, corner radius, fill and opacity interpolation, overriding
+        /// [`Tx::motion`](crate::Tx::motion), [`Tx::motion_curve`](crate::Tx::motion_curve) and
+        /// [`motion`](Self::motion). Under Reduce Motion or instant/settle commits, nothing is
+        /// matched as usual.
+        ///
+        /// ```
+        /// use rune::{Curve, Easing, el};
+        ///
+        /// let pill = el()
+        ///     .key("active-pill")
+        ///     .matched("active-pill")
+        ///     .matched_motion(Curve::tween(0.18, Easing::EASE_OUT));
+        /// # let _ = pill;
+        /// ```
+        [cold(matched_motion)] matched_motion(anim: impl Into<Anim>) => Some(Box::new(anim.into()));
+        /// While this [`matched`](Self::matched) element flies, its children keep their final
+        /// layout at their own size, from the moving frame's leading edge and centred on its
+        /// height, cropped to it, rather than scaled to cover it: for a row whose width changes as
+        /// it flies, as a tab moving between a titlebar's strip and a sidebar, whose avatar and title
+        /// would otherwise scale up or slide off its leading edge.
+        [vis_cold(flight_crop)] matched_crop() => true;
+        /// Keep this [`matched`](Self::matched) element in its destination's paint order and
+        /// ancestor compositing layers (clips, rounded clips, opacity, blur and turns) while it
+        /// flies, instead of lifting it above the whole window.
+        ///
+        /// Matches SwiftUI `matchedGeometryEffect` hierarchy z-order: a sliding segmented-control
+        /// selection pill stays behind labels painted after it in the same container, and hit
+        /// testing follows the same order. Under Reduce Motion nothing is matched, as with
+        /// [`matched`](Self::matched).
+        ///
+        /// ```
+        /// use rune::{Color, el};
+        ///
+        /// let pill = el()
+        ///     .key("seg-pill")
+        ///     .matched("seg-pill")
+        ///     .matched_in_place()
+        ///     .fill(Color::WHITE);
+        /// # let _ = pill;
+        /// ```
+        [vis_cold(flight_in_place)] matched_in_place() => true;
+        /// When an animated commit changes this element's width (a side panel springing open
+        /// beside a column of text), it and everything in it take the layout they land at in
+        /// that frame, so text wraps once rather than on every frame of the travel, and the whole
+        /// slides as one: its first child that drew last frame starts where it was drawn and
+        /// glides to its new place on this element's spring. Heights its growth rows change land
+        /// with it. Motion checks take that frame's re-layout as designed. A window resize, an
+        /// instant commit and Reduce Motion land as they otherwise would.
+        [vis_cold(hold_landing)] hold_landing_width() => true;
+        /// A stable motion-lint name, independent of keys and generations. Defaults to the NodeId
+        /// in MotionTrace; tooling retains its keyed path fallback. Stored without copying the name.
+        /// Give simultaneous generations distinct names when comparing their motion separately.
+        [cold(trace_name)] trace_name(name: &'static str) => Some(name);
+        /// Class and host for this subtree's trace metadata (descendants may override them).
+        /// motion-lint pairs names by class too: use `("gpui", "pill")` to match a native Metal trace.
+        /// The labels share the element's lazily allocated storage with its other rare fields.
+        [cold(trace_namespace)] trace_namespace(class: &'static str, host: &'static str) => Some((class, host));
+        /// A renderer-owned periodic or finite presentation track, on the shared clock.
+        [cold(looping)] looping(spec: rune_motion::LoopSpec) => Some(Box::new(spec));
+        /// Play a slide loop ([`LoopSpec::slide`](rune_motion::LoopSpec::slide)) `times` periods and
+        /// then rest at its end pose (`to`) instead of repeating forever, matching CSS
+        /// `animation-iteration-count` with `animation-fill-mode: forwards`.
+        ///
+        /// Under Reduce Motion, a finite slide lands immediately at its end pose rather than holding
+        /// its midpoint; `0` rests immediately at `to` with no active frames. Use a new element
+        /// [`key`](Self::key) to replay it. Only slide loops take a count; other loop kinds ignore it
+        /// (matching [`LoopSpec::easing`](rune_motion::LoopSpec::easing)). May be called before or
+        /// after [`Self::looping`].
+        ///
+        /// ```
+        /// use rune::{Easing, LoopSpec, el};
+        ///
+        /// let sweep = el()
+        ///     .key("shimmer-1")
+        ///     .looping(LoopSpec {
+        ///         delay: 0.08,
+        ///         ..LoopSpec::slide(0.55, [-1.0, 0.0], [2.0, 0.0]).easing(Easing::LINEAR)
+        ///     })
+        ///     .loop_times(1);
+        /// # let _ = sweep;
+        /// ```
+        [cold(loop_times)] loop_times(times: u32) => Some(times);
+        /// Removes any [`Self::motion_blur`] configuration without allocating cold storage if unset.
+        [el(e)] clear_motion_blur() => if let Some(cold) = e.vis.cold.get_mut_if_some() {
+            cold.motion_blur = None;
+        };
+        /// Bind directional shutter motion blur (`[dx, dy]` logical points over the shutter) to a
+        /// latest-wins [`Live`](crate::Live) value or [`Tween`](crate::Tween) without rebuilding or
+        /// laying out the view.
+        ///
+        /// When combined with [`Self::motion_blur`], that spec's `shutter_angle`, `frame_dt`,
+        /// `max_radius`, and `smooth_shutter` scale and clamp the live vector. At `[0.0, 0.0]` or
+        /// under Reduce Motion, skips offscreen isolation with zero GPU overhead.
+        [live(MotionBlur)] live_motion_blur(value: impl Into<crate::live::Binding<[f32; 2]>>);
+        /// Bind affine shutter motion blur (`[dx, dy, d_angle, d_scale]`: translation in logical
+        /// points, clockwise rotation in radians, and fractional scale change `Δs / s` about
+        /// [`Self::origin`]) to a latest-wins [`Live`](crate::Live) value or [`Tween`](crate::Tween)
+        /// without rebuilding or laying out the view.
+        ///
+        /// When combined with [`Self::motion_blur`], that spec's `shutter_angle`, `frame_dt`,
+        /// `max_radius`, and `smooth_shutter` scale and clamp the live field. At rest or under
+        /// Reduce Motion, skips offscreen isolation with zero GPU overhead.
+        [live(MotionBlurAffine)] live_motion_blur_affine(value: impl Into<crate::live::Binding<[f32; 4]>>);
     }
 
-    /// Class and host for this subtree's trace metadata (descendants may override them).
-    /// motion-lint pairs names by class too: use `("gpui", "pill")` to match a native Metal trace.
-    /// The labels share the element's lazily allocated storage with its other rare fields.
-    pub fn trace_namespace(mut self, class: &'static str, host: &'static str) -> Self {
-        self.cold_mut().trace_namespace = Some((class, host));
-        self
-    }
     /// An opacity, scale, translate and rotate keyframe sequence ([`Beat`](rune_motion::Beat))
     /// on the shared render clock: one-shot holding its final pose by default (landing
     /// immediately under Reduce Motion or explicit settle; a new key replays it), returning to
@@ -699,39 +635,6 @@ impl El {
         self.looping(rune_motion::LoopSpec::shadow(frames))
     }
 
-    /// A renderer-owned periodic or finite presentation track, on the shared clock.
-    pub fn looping(mut self, spec: rune_motion::LoopSpec) -> Self {
-        self.cold_mut().looping = Some(Box::new(spec));
-        self
-    }
-
-    /// Play a slide loop ([`LoopSpec::slide`](rune_motion::LoopSpec::slide)) `times` periods and
-    /// then rest at its end pose (`to`) instead of repeating forever, matching CSS
-    /// `animation-iteration-count` with `animation-fill-mode: forwards`.
-    ///
-    /// Under Reduce Motion, a finite slide lands immediately at its end pose rather than holding
-    /// its midpoint; `0` rests immediately at `to` with no active frames. Use a new element
-    /// [`key`](Self::key) to replay it. Only slide loops take a count; other loop kinds ignore it
-    /// (matching [`LoopSpec::easing`](rune_motion::LoopSpec::easing)). May be called before or
-    /// after [`Self::looping`].
-    ///
-    /// ```
-    /// use rune::{Easing, LoopSpec, el};
-    ///
-    /// let sweep = el()
-    ///     .key("shimmer-1")
-    ///     .looping(LoopSpec {
-    ///         delay: 0.08,
-    ///         ..LoopSpec::slide(0.55, [-1.0, 0.0], [2.0, 0.0]).easing(Easing::LINEAR)
-    ///     })
-    ///     .loop_times(1);
-    /// # let _ = sweep;
-    /// ```
-    pub fn loop_times(mut self, times: u32) -> Self {
-        self.cold_mut().loop_times = Some(times);
-        self
-    }
-
     /// Applies directional or affine shutter motion blur to this element and its subtree
     /// ([`MotionBlur`]).
     ///
@@ -750,39 +653,4 @@ impl El {
         self.vis.cold_mut().motion_blur = Some(Box::new(blur));
         self
     }
-
-    /// Removes any [`Self::motion_blur`] configuration without allocating cold storage if unset.
-    pub fn clear_motion_blur(mut self) -> Self {
-        if let Some(cold) = self.vis.cold.get_mut_if_some() {
-            cold.motion_blur = None;
-        }
-        self
-    }
-
-    /// Bind directional shutter motion blur (`[dx, dy]` logical points over the shutter) to a
-    /// latest-wins [`Live`](crate::Live) value or [`Tween`](crate::Tween) without rebuilding or
-    /// laying out the view.
-    ///
-    /// When combined with [`Self::motion_blur`], that spec's `shutter_angle`, `frame_dt`,
-    /// `max_radius`, and `smooth_shutter` scale and clamp the live vector. At `[0.0, 0.0]` or
-    /// under Reduce Motion, skips offscreen isolation with zero GPU overhead.
-    pub fn live_motion_blur(mut self, value: impl Into<crate::live::Binding<[f32; 2]>>) -> Self {
-        self.bind_live(crate::live::Bound::new(value, crate::live::Property::MotionBlur));
-        self
-    }
-
-    /// Bind affine shutter motion blur (`[dx, dy, d_angle, d_scale]`: translation in logical
-    /// points, clockwise rotation in radians, and fractional scale change `Δs / s` about
-    /// [`Self::origin`]) to a latest-wins [`Live`](crate::Live) value or [`Tween`](crate::Tween)
-    /// without rebuilding or laying out the view.
-    ///
-    /// When combined with [`Self::motion_blur`], that spec's `shutter_angle`, `frame_dt`,
-    /// `max_radius`, and `smooth_shutter` scale and clamp the live field. At rest or under
-    /// Reduce Motion, skips offscreen isolation with zero GPU overhead.
-    pub fn live_motion_blur_affine(
-        mut self,
-        value: impl Into<crate::live::Binding<[f32; 4]>>,
-    ) -> Self {
-        self.bind_live(crate::live::Bound::new(value, crate::live::Property::MotionBlurAffine));
-        self
-    }}
+}

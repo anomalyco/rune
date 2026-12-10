@@ -1,0 +1,474 @@
+//! Owned scale-override paint payload (`ScaledPaint`), effect-slot inspection (`EffectSlot`),
+//! offscreen frame preparation, and borrowed GPU subtree readback (`SubtreeCapture`).
+
+use rune_image::pixels::{ImageAtlas, Pixels};
+use rune_media::native_surface::SurfaceDraw;
+use rune_text::{Atlas, FontSmoothing};
+
+use crate::{
+    EffectBackdropHook, ElementShaderDraw, Instance, LayerMaskDraw, LayerMotionBlurDraw,
+    LayerScrollFadeBlurDraw, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer,
+};
+
+/// One `El::effect` slot inspected in a laid-out `Instance` stream.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug)]
+pub struct EffectSlot<'a> {
+    /// The slot's position in `Runtime::instances` (matches `EffectSite::index`).
+    pub index: u32,
+    /// The slot's `KIND_EFFECT` record: `rect`, `radii`, `clip` and `fade`.
+    pub instance: &'a Instance,
+    /// The slot's `El::effect` tag (`Instance::effect_mark`, matches `EffectSite::mark`).
+    pub mark: u32,
+    /// The slot's `El::effect_data` payload, bit for bit (matches `EffectSite::data`).
+    pub data: [f32; 4],
+    /// The slot's device-pixel rectangle `[x, y, width, height]` (`instance.rect`).
+    pub rect: [f32; 4],
+    /// Device pixels per point at this slot (`instance.params[3]`, matches `EffectSite::scale`).
+    pub scale: f32,
+    /// Paint opacity this slot's compositor should apply (`0.0..=1.0`, `instance.fill[3]`,
+    /// matches `EffectSite::opacity`). Always `1.0` unless `El::effect_applies_opacity(true)`
+    /// was set on a self-fading slot.
+    pub opacity: f32,
+    /// Tangent of the slot's horizontal box slant (`El::slant(radians).tan()`,
+    /// `instance.border[2]`, matches `EffectSite::slant`), positive leaning the top edge right
+    /// and `0.0` when upright. Pass directly to `sd_slanted` in [`CLIP_WGSL`](crate::CLIP_WGSL).
+    pub slant: f32,
+    /// Bleed past `rect` in device pixels (`El::effect_bleed`, `instance.params[2]`).
+    pub bleed: f32,
+    /// Whether the slot requested a backdrop copy (`El::effect_backdrop(true)`).
+    pub backdrop: bool,
+}
+
+/// Iterates every `El::effect` slot in `instances`, in painter order.
+pub fn effect_slots_in(instances: &[Instance]) -> impl Iterator<Item = EffectSlot<'_>> {
+    instances
+        .iter()
+        .enumerate()
+        .filter_map(|(index, instance)| {
+            let mark = instance.effect_mark()?;
+            Some(EffectSlot {
+                index: index as u32,
+                instance,
+                mark,
+                data: instance.uv,
+                rect: instance.rect,
+                scale: instance.params[3],
+                opacity: instance.fill[3],
+                slant: instance.border[2],
+                bleed: instance.params[2],
+                backdrop: instance.params[0] != 0.0,
+            })
+        })
+}
+
+/// Owned construction inputs transferred without cloning into [`ScaledPaint::from_parts`].
+#[doc(hidden)]
+pub struct ScaledPaintParts {
+    pub instances: Vec<Instance>,
+    pub marks: Vec<u32>,
+    pub surfaces: Vec<SurfaceDraw>,
+    pub size: (u32, u32),
+    pub scale: f32,
+    pub srgb_blend: bool,
+    pub fade_stops: [f32; 2],
+    pub grayscale_text: bool,
+    pub element_shaders: Vec<ElementShaderDraw>,
+    pub layer_masks: Vec<LayerMaskDraw>,
+    pub layer_motion_blurs: Vec<LayerMotionBlurDraw>,
+    pub layer_scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
+}
+
+/// Isolated, device-pixel UI paint stream built at an explicit scale factor
+/// (`Runtime::paint_at_scale`, `Runtime::paint_subtree_at_scale`, `Frame::paint_at_scale`).
+///
+/// The layout stays in the runtime's existing point geometry (identical line breaks and element
+/// bounds) while boxes, borders, radii, shadows, clips, vector icons, shapes, and text glyphs
+/// rasterize into the shared atlases at [`Self::scale`]. Subpixel RGB smoothing modes
+/// (`ClearType`, `WindfoilRgb`) fall back to their grayscale twins so off-window and tilted
+/// 3D-plane textures avoid RGB subpixel fringes.
+///
+/// Draw directly into an app-owned texture with `Frame::draw_ui_at_scale`,
+/// `Frame::draw_scaled_range_with`, or [`Renderer::draw_scaled_target_range_with`], or pass
+/// [`Self::instances`] and [`Self::size`] to [`Renderer::prepare_scaled`] /
+/// [`Renderer::prepare_lists`].
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct ScaledPaint {
+    /// Balanced device-pixel `Instance` stream (including any layer begin/end markers) for
+    /// [`Self::scale`].
+    pub instances: Vec<Instance>,
+    /// Per-instance compositor marks (`El::mark`), parallel to [`Self::instances`] when
+    /// `Runtime::track_marks` is enabled; empty otherwise.
+    pub marks: Vec<u32>,
+    /// Native video / external surface draws recorded in painter order, with device-pixel rects
+    /// at [`Self::scale`].
+    pub surfaces: Vec<SurfaceDraw>,
+    /// Target size in device pixels (`(width, height)`), at least `(1, 1)`.
+    pub size: (u32, u32),
+    /// Scale factor (device pixels per view point) this stream was painted at.
+    pub scale: f32,
+    /// Whether instances carry sRGB-encoded premultiplied colors.
+    pub srgb_blend: bool,
+    /// Packed explicit scroll-fade stops matching this stream.
+    pub fade_stops: [f32; 2],
+    /// Whether glyph instances were rasterized as grayscale masks (true for offscreen scaled
+    /// repaints, instructing the renderer to set `lcd_frame = false`).
+    pub grayscale_text: bool,
+    /// Element shader draws attached to `El::shader` layers inside [`Self::instances`].
+    #[doc(hidden)]
+    pub element_shaders: Vec<ElementShaderDraw>,
+    /// Linear-gradient alpha masks attached to `El::mask_linear` layers inside [`Self::instances`].
+    #[doc(hidden)]
+    pub layer_masks: Vec<LayerMaskDraw>,
+    /// Shutter motion-blur draws attached to motion-blurred layers inside [`Self::instances`].
+    #[doc(hidden)]
+    pub layer_motion_blurs: Vec<LayerMotionBlurDraw>,
+    #[doc(hidden)]
+    pub layer_scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
+}
+
+impl ScaledPaint {
+    /// Transfers owned vectors directly into a [`ScaledPaint`] without cloning.
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_parts(parts: ScaledPaintParts) -> Self {
+        Self {
+            instances: parts.instances,
+            marks: parts.marks,
+            surfaces: parts.surfaces,
+            size: parts.size,
+            scale: parts.scale,
+            srgb_blend: parts.srgb_blend,
+            fade_stops: parts.fade_stops,
+            grayscale_text: parts.grayscale_text,
+            element_shaders: parts.element_shaders,
+            layer_masks: parts.layer_masks,
+            layer_motion_blurs: parts.layer_motion_blurs,
+            layer_scroll_fade_blurs: parts.layer_scroll_fade_blurs,
+        }
+    }
+
+    /// Full instance range `0..self.instances.len() as u32` for `draw_target_range_with` or
+    /// `Frame::draw_scaled_range_with`.
+    #[inline]
+    pub fn instance_range(&self) -> std::ops::Range<u32> {
+        0..self.instances.len() as u32
+    }
+
+    /// Iterates every `El::effect` slot in [`Self::instances`], in painter order, with rects and
+    /// scales matching [`Self::scale`].
+    pub fn effect_slots(&self) -> impl Iterator<Item = EffectSlot<'_>> {
+        effect_slots_in(&self.instances)
+    }
+
+    /// Finds the first `El::effect` slot in [`Self::instances`] tagged `mark`, in painter order.
+    pub fn effect_slot(&self, mark: u32) -> Option<EffectSlot<'_>> {
+        self.effect_slots().find(|slot| slot.mark == mark)
+    }
+}
+
+/// Isolated paint stream for a single keyed element subtree, translated so its top-left sits at
+/// `(0, 0)` in a `size` (device pixels) transparent target.
+#[doc(hidden)]
+pub struct SubtreeCapture {
+    pub instances: Vec<Instance>,
+    pub size: (u32, u32),
+    pub srgb_blend: bool,
+    pub fade_stops: [f32; 2],
+    pub font_smoothing: FontSmoothing,
+    pub has_surfaces: bool,
+    pub element_shaders: Vec<ElementShaderDraw>,
+    pub layer_masks: Vec<LayerMaskDraw>,
+    pub layer_motion_blurs: Vec<LayerMotionBlurDraw>,
+    pub layer_scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
+}
+
+impl Renderer {
+    /// Uploads a [`ScaledPaint`]'s images, surfaces, element shaders, fade stops, glyph atlas
+    /// changes, and instances at `scaled.size`.
+    ///
+    /// When `scaled.grayscale_text` is true (all offscreen scaled repaints), disables dual-source
+    /// LCD blending (`lcd_frame = false`) so tilted 3D-plane and off-window textures render crisp
+    /// grayscale text without RGB subpixel fringes. Call [`Self::add_format`] first when drawing
+    /// into a texture format different from [`Self::format`].
+    pub fn prepare_scaled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        images: &mut ImageAtlas,
+        atlas: &mut Atlas,
+        scaled: &ScaledPaint,
+    ) {
+        self.upload_images(device, queue, images);
+        if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
+            self.prepare_surfaces(device, queue, &scaled.surfaces, scaled.size);
+        }
+        self.set_fade_stops(scaled.fade_stops);
+        self.set_element_shaders(&scaled.element_shaders);
+        self.set_layer_masks(&scaled.layer_masks);
+        self.set_layer_motion_blurs(&scaled.layer_motion_blurs);
+        self.set_layer_scroll_fade_blurs(&scaled.layer_scroll_fade_blurs);
+        self.prepare(device, queue, atlas, &scaled.instances, scaled.size);
+        if scaled.grayscale_text {
+            self.lcd_frame = false;
+        }
+    }
+
+    /// Uploads `scaled`, encodes its isolated layers, and draws `range` into `view` (registering
+    /// `format` automatically) using grayscale text blending when `scaled.grayscale_text` is true.
+    ///
+    /// Restores the renderer's prior `srgb_blend`, `fade_stops`, pending element shaders, and
+    /// `lcd_frame`, and invalidates the cached instance diff so a subsequent window-scale draw
+    /// (such as `Frame::draw_ui`) on the same `encoder` stays unaffected.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_scaled_target_range_with(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        images: &mut ImageAtlas,
+        atlas: &mut Atlas,
+        scaled: &ScaledPaint,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        load: wgpu::LoadOp<wgpu::Color>,
+        range: std::ops::Range<u32>,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        self.add_format(device, format);
+        let prev_srgb = self.srgb_blend;
+        let prev_fade_stops = self.fade_stops;
+        let prev_shaders = std::mem::take(&mut self.layers.pending_shaders);
+        let prev_masks = std::mem::take(&mut self.layers.pending_masks);
+        let prev_motion_blurs = std::mem::take(&mut self.layers.pending_motion_blurs);
+        let prev_scroll_fade_blurs = std::mem::take(&mut self.layers.pending_scroll_fade_blurs);
+        let prev_lcd = self.lcd_frame;
+
+        self.set_srgb_blend(scaled.srgb_blend);
+        self.set_fade_stops(scaled.fade_stops);
+        self.set_element_shaders(&scaled.element_shaders);
+        self.set_layer_masks(&scaled.layer_masks);
+        self.set_layer_motion_blurs(&scaled.layer_motion_blurs);
+        self.set_layer_scroll_fade_blurs(&scaled.layer_scroll_fade_blurs);
+        self.uploads.forget_instances();
+        self.upload_images(device, queue, images);
+        if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
+            self.prepare_surfaces(device, queue, &scaled.surfaces, scaled.size);
+        }
+        let byte_source = scaled.srgb_blend
+            && matches!(
+                format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            );
+        self.prepare_with_precision(
+            device,
+            queue,
+            atlas,
+            &scaled.instances,
+            scaled.size,
+            byte_source,
+        );
+        if scaled.grayscale_text {
+            self.lcd_frame = false;
+        }
+        if self.layer_stats().targets > 0 {
+            self.add_format(device, format);
+        }
+        self.encode_layers_with_backdrop(encoder, hook);
+        self.draw_target_range_with(encoder, view, format, load, range, hook);
+
+        self.set_srgb_blend(prev_srgb);
+        self.set_fade_stops(prev_fade_stops);
+        self.layers.pending_shaders = prev_shaders;
+        self.layers.pending_masks = prev_masks;
+        self.layers.pending_motion_blurs = prev_motion_blurs;
+        self.layers.pending_scroll_fade_blurs = prev_scroll_fade_blurs;
+        self.lcd_frame = prev_lcd;
+        self.uploads.forget_instances();
+    }
+
+    /// Prepares instances and glyph atlas synchronously for `Offscreen` rendering after caller has
+    /// uploaded images/surfaces and set per-frame shader/mask/motion-blur slices.
+    #[doc(hidden)]
+    pub fn prepare_offscreen_instances(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        atlas: &mut Atlas,
+        instances: &[Instance],
+        size: (u32, u32),
+    ) {
+        let byte_source = self.srgb_blend
+            && matches!(
+                self.format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            );
+        self.uploads.invalidate_ui_baseline();
+        let prev_sync = self.layers.sync_element_shaders;
+        self.layers.sync_element_shaders = true;
+        self.prepare_with_precision(device, queue, atlas, instances, size, byte_source);
+        self.layers.sync_element_shaders = prev_sync;
+    }
+
+    /// Maximum supported 2D texture side length in device pixels (clamped to at least 1).
+    #[doc(hidden)]
+    #[inline]
+    pub fn max_texture_dim(&self) -> u32 {
+        self.max_texture_dim.max(1)
+    }
+
+    /// Picks an 8-bit render-target format compatible with `srgb_blend`, preferring the renderer's
+    /// own format when it already matches so no extra pipeline is compiled.
+    #[doc(hidden)]
+    pub fn subtree_target_format(&self, srgb_blend: bool) -> wgpu::TextureFormat {
+        if srgb_blend {
+            match self.format {
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm => self.format,
+                _ => OFFSCREEN_FORMAT,
+            }
+        } else {
+            match self.format {
+                wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb => {
+                    self.format
+                }
+                _ => OFFSCREEN_FORMAT_LINEAR,
+            }
+        }
+    }
+
+    /// Renders an isolated `SubtreeCapture` into a fresh transparent `target_format` texture,
+    /// copies it into a newly allocated `rune_staging::Readback` buffer, and submits on `queue`.
+    #[doc(hidden)]
+    pub fn render_subtree_to_readback(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        images: &mut ImageAtlas,
+        atlas: &mut Atlas,
+        capture: &SubtreeCapture,
+        target_format: wgpu::TextureFormat,
+    ) -> rune_staging::Readback {
+        let (w, h) = capture.size;
+        self.add_format(device, target_format);
+
+        let prev_srgb = self.srgb_blend;
+        let prev_fade_stops = self.fade_stops;
+        let prev_shaders = std::mem::take(&mut self.layers.pending_shaders);
+        let prev_masks = std::mem::take(&mut self.layers.pending_masks);
+        let prev_motion_blurs = std::mem::take(&mut self.layers.pending_motion_blurs);
+        let prev_scroll_fade_blurs = std::mem::take(&mut self.layers.pending_scroll_fade_blurs);
+        let prev_lcd = self.lcd_frame;
+        let prev_sync = self.layers.sync_element_shaders;
+
+        self.layers.sync_element_shaders = true;
+        self.set_srgb_blend(capture.srgb_blend);
+        self.set_fade_stops(capture.fade_stops);
+        self.set_element_shaders(&capture.element_shaders);
+        self.set_layer_masks(&capture.layer_masks);
+        self.set_layer_motion_blurs(&capture.layer_motion_blurs);
+        self.set_layer_scroll_fade_blurs(&capture.layer_scroll_fade_blurs);
+        self.uploads.forget_instances();
+        self.upload_images(device, queue, images);
+        let byte_source = capture.srgb_blend
+            && matches!(
+                target_format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            );
+        self.prepare_with_precision(
+            device,
+            queue,
+            atlas,
+            &capture.instances,
+            (w, h),
+            byte_source,
+        );
+        self.lcd_frame = false;
+        if self.layer_stats().targets > 0 {
+            self.add_format(device, target_format);
+        }
+
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("subtree capture"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let readback = rune_staging::Readback::new(device, "subtree capture readback", w, h, 4);
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("subtree capture"),
+        });
+        self.encode_layers(&mut encoder);
+        self.draw_target_range_with(
+            &mut encoder,
+            &view,
+            target_format,
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            0..self.count,
+            &mut |_, _| {},
+        );
+        readback.copy_from(&mut encoder, &texture);
+        self.submit(queue, encoder);
+
+        self.set_srgb_blend(prev_srgb);
+        self.set_fade_stops(prev_fade_stops);
+        self.layers.pending_shaders = prev_shaders;
+        self.layers.pending_masks = prev_masks;
+        self.layers.pending_motion_blurs = prev_motion_blurs;
+        self.layers.pending_scroll_fade_blurs = prev_scroll_fade_blurs;
+        self.lcd_frame = prev_lcd;
+        self.layers.sync_element_shaders = prev_sync;
+        self.uploads.forget_instances();
+
+        readback
+    }
+
+    /// Synchronously renders a prepared [`SubtreeCapture`] on the GPU into straight-alpha sRGB
+    /// [`Pixels`].
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_prepared_subtree_pixels(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        images: &mut ImageAtlas,
+        atlas: &mut Atlas,
+        capture: &SubtreeCapture,
+    ) -> Result<Pixels, String> {
+        let (w, h) = capture.size;
+        if w == 0 || h == 0 {
+            return Err("subtree capture has zero size".into());
+        }
+        let max_dim = self.max_texture_dim();
+        if w > max_dim || h > max_dim {
+            return Err(format!(
+                "subtree capture ({w}x{h}) exceeds GPU max texture size {max_dim}"
+            ));
+        }
+        let target_format = self.subtree_target_format(capture.srgb_blend);
+        let bgra = matches!(
+            target_format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let srgb_target = target_format.is_srgb();
+        let readback =
+            self.render_subtree_to_readback(device, queue, images, atlas, capture, target_format);
+        let Some(mut rgba) = readback.try_read(device) else {
+            return Err("GPU readback failed or device was lost".into());
+        };
+        crate::surface_alpha::premul_to_straight_rgba(&mut rgba, bgra, srgb_target);
+        let pixels = Pixels::new();
+        pixels.set(w, h, rgba);
+        Ok(pixels)
+    }
+}

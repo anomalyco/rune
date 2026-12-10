@@ -1,0 +1,172 @@
+//! Frame UI preparation and default draw helpers built on [`crate::Runtime::paint_buffers_mut`].
+
+#![forbid(unsafe_code)]
+
+use super::Frame;
+use crate::render::pose::{PoseArmInput, StagedPoseOp};
+use crate::render::{Instance, Renderer};
+use crate::runtime::RuntimeCore;
+
+/// Reconciled default UI render pass shared by [`Frame::draw_ui`] and host `draw_ui`: consumes any
+/// staged one-shot retained pose operation (validating content revision and single-layer identity
+/// on the runtime side and committing the presenter arm strictly after drawing), or falls back to
+/// syncing frame effects, uploading glyph atlas + instances, and encoding the full UI pass.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_default_ui(
+    renderer: &mut Renderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    rt: &mut RuntimeCore,
+    size: (u32, u32),
+    clear: [f32; 4],
+) {
+    if try_consume_staged_pose_ui(renderer, device, queue, encoder, target, rt, size, clear) {
+        return;
+    }
+    renderer.set_fade_stops(rt.fade_stops());
+    renderer.set_element_shaders(rt.element_shaders());
+    renderer.set_layer_masks(rt.layer_masks());
+    renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
+    renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+    let paint = rt.paint_buffers_mut();
+    renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
+    renderer.draw(encoder, target, clear);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_consume_staged_pose_ui(
+    renderer: &mut Renderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    rt: &mut RuntimeCore,
+    size: (u32, u32),
+    clear: [f32; 4],
+) -> bool {
+    let Some(op) = renderer.take_staged_pose_op() else {
+        return false;
+    };
+    match op {
+        StagedPoseOp::PoseOnly(plan) => {
+            renderer.try_draw_staged_pose_only(device, queue, encoder, target, clear, plan)
+        }
+        StagedPoseOp::ArmAndDraw {
+            plan,
+            base_stream_rev,
+        } => {
+            let fade_stops = rt.fade_stops();
+            let armed_draw = {
+                let (paint, atlas) = (&rt.paint, &mut rt.text.atlas);
+                if let Some(bridge) = paint.present.as_deref()
+                    && bridge.base_stream_rev() == base_stream_rev
+                    && bridge.contents.len() == 1
+                {
+                    let z_slot = bridge.contents[0].z_slot.min(bridge.base_instances.len());
+                    renderer.arm_and_draw_pose(
+                        device,
+                        queue,
+                        encoder,
+                        target,
+                        clear,
+                        PoseArmInput {
+                            atlas,
+                            prefix: &bridge.base_instances[..z_slot],
+                            retained: &bridge.contents[0].instances,
+                            suffix: &bridge.base_instances[z_slot..],
+                            fade_stops,
+                            element_shaders: paint.element_shaders(),
+                            layer_masks: paint.layer_masks(),
+                            layer_motion_blurs: paint.layer_motion_blurs(),
+                            viewport: size,
+                            plan,
+                            base_stream_rev,
+                        },
+                    )
+                } else {
+                    renderer.disarm_pose();
+                    None
+                }
+            };
+            let Some(armed_draw) = armed_draw else {
+                return false;
+            };
+            if let Some(bridge) = rt.paint.present.as_deref_mut()
+                && let Some(frame) = bridge.latest_frame()
+                && let Ok((armed, _)) = bridge.plan_arm_single_layer(
+                    &frame,
+                    [size.0, size.1],
+                    armed_draw.atlas_epoch,
+                    armed_draw.binding_epoch,
+                )
+            {
+                let _ = bridge.commit_armed_pose(armed);
+            }
+            true
+        }
+    }
+}
+
+impl<S: 'static> Frame<'_, S> {
+    /// Syncs [`Self::fade_stops`] and uploads this frame's laid-out UI instances and glyph atlas
+    /// into [`Self::ui`] via [`Renderer::prepare`](crate::render::Renderer::prepare).
+    ///
+    /// Use this before [`Renderer::draw`](crate::render::Renderer::draw),
+    /// [`Renderer::draw_with`](crate::render::Renderer::draw_with), or
+    /// [`Renderer::draw_with_backdrop`](crate::render::Renderer::draw_with_backdrop) in custom
+    /// [`Compositor::render`](crate::Compositor::render) implementations instead of splitting
+    /// `&mut f.rt.text.atlas` and `&f.rt.instances` directly.
+    ///
+    /// Unlike [`Self::draw_ui`], this does not sync element shaders, layer masks, or layer motion
+    /// blurs, does not run the default-pass `Renderer::prepare_ui` path, and does not encode a
+    /// render pass; call [`Self::draw_ui`] when you want Rune's full default pass.
+    ///
+    /// When you also need simultaneous access to `f.rt.state`, `marks`, `surfaces`, or `images`
+    /// alongside `f.ui` or `f.encoder`, call
+    /// [`Runtime::paint_buffers_mut`](crate::Runtime::paint_buffers_mut) or
+    /// [`Runtime::split_state_and_paint_mut`](crate::Runtime::split_state_and_paint_mut) on `f.rt`
+    /// directly so only `f.rt` is borrowed.
+    #[inline]
+    pub fn prepare_ui(&mut self) {
+        self.ui.set_fade_stops(self.rt.fade_stops());
+        let paint = self.rt.paint_buffers_mut();
+        self.ui.prepare(
+            self.device,
+            self.queue,
+            paint.atlas,
+            paint.instances,
+            self.size,
+        );
+    }
+
+    /// Uploads custom instance `lists` back to back into [`Self::ui`] via
+    /// [`Renderer::prepare_lists`](crate::render::Renderer::prepare_lists), syncing
+    /// [`Self::fade_stops`] and borrowing [`Self::rt`]'s glyph atlas through
+    /// [`Runtime::paint_buffers_mut`](crate::Runtime::paint_buffers_mut).
+    #[inline]
+    pub fn prepare_ui_lists(&mut self, lists: &[&[Instance]]) -> Vec<std::ops::Range<u32>> {
+        self.ui.set_fade_stops(self.rt.fade_stops());
+        let paint = self.rt.paint_buffers_mut();
+        self.ui
+            .prepare_lists(self.device, self.queue, paint.atlas, lists, self.size)
+    }
+
+    /// The default frame: every instance into the target, cleared to the window colour.
+    #[inline]
+    pub fn draw_ui(&mut self) {
+        let clear = self.rt.clear_color();
+        draw_default_ui(
+            self.ui,
+            self.device,
+            self.queue,
+            self.encoder,
+            self.target,
+            self.rt.core_mut(),
+            self.size,
+            clear,
+        );
+    }
+}

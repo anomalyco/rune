@@ -115,6 +115,17 @@ pub fn with_layer<R>(surface: &wgpu::Surface<'_>, f: impl FnOnce(&AnyObject) -> 
     None
 }
 
+/// Why a non-transactional native Metal `get_current_texture` returned `Timeout`.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalTimeoutReason {
+    /// Per-surface in-flight GPU frame slot budget was full (`try_pace_surface`); an off-thread
+    /// completion wake was armed for the oldest in-flight frame.
+    SlotBusy,
+    /// `CAMetalLayer::nextDrawable()` timed out and returned `nil`.
+    NextDrawableNil,
+}
+
 /// Whether `queue` is Rune's native Metal backend's, where a frame's submit and present commit
 /// one command buffer, too cheap to hand to a present thread.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -125,5 +136,58 @@ pub fn native(queue: &wgpu::Queue) -> bool {
     {
         let _ = queue;
         false
+    }
+}
+
+/// Registers or clears a wake callback invoked off the main thread once a contended in-flight
+/// frame on `surface` finishes and retires its drawable back to `CAMetalLayer`.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
+pub fn set_frame_slot_wake(
+    surface: &wgpu::Surface<'_>,
+    wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> bool {
+    #[cfg(feature = "metal-backend")]
+    return metal::set_frame_slot_wake(surface, wake);
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        drop(wake);
+        false
+    }
+}
+
+/// Registers a ticketed wake callback whose active ticket is captured from `ticket` at arm time
+/// and passed directly to `wake` once the contended in-flight frame retires.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
+pub fn set_frame_slot_wake_ticketed(
+    surface: &wgpu::Surface<'_>,
+    ticket: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    wake: std::sync::Arc<dyn Fn(u64) + Send + Sync>,
+) -> bool {
+    #[cfg(feature = "metal-backend")]
+    return metal::set_frame_slot_wake_ticketed(surface, ticket, wake);
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        drop((ticket, wake));
+        false
+    }
+}
+
+/// Takes and clears the reason behind the most recent `Timeout` returned by a native Metal
+/// `surface.get_current_texture()` call, distinguishing per-surface GPU-slot backpressure
+/// (`SlotBusy`) from `CAMetalLayer::nextDrawable()` returning `nil` (`NextDrawableNil`).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
+pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTimeoutReason> {
+    #[cfg(feature = "metal-backend")]
+    return metal::take_frame_timeout_reason(surface);
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        None
     }
 }

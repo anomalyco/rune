@@ -54,15 +54,16 @@ impl MemoGauges {
 }
 
 /// Number of consecutive unmounted commits an image-free, non-secure memo entry stays cached
-/// before age eviction drops it.
-pub(crate) const COLD_GRACE_COMMITS: u64 = 32;
+/// before age eviction drops it. Keeps back-and-forth tab switches warm even during high-rate
+/// streaming while shedding older tabs quickly during rapid switching.
+pub(crate) const COLD_GRACE_COMMITS: u64 = 16;
 
 /// Maximum number of unmounted (cold) entries retained across all inactive tabs/subtrees.
-pub(crate) const COLD_MAX_ENTRIES: usize = 512;
+pub(crate) const COLD_MAX_ENTRIES: usize = 256;
 
 /// Maximum approximate heap bytes retained by unmounted (cold) memo entries across inactive
 /// tabs/subtrees before oldest-first LRU eviction drops them alongside `COLD_MAX_ENTRIES`.
-pub(crate) const COLD_MAX_BYTES: u64 = 8 << 20;
+pub(crate) const COLD_MAX_BYTES: u64 = 6 << 20;
 
 /// Marks `e` live (`cold_since = 0`), transferring its bytes from `cold` to `live` when
 /// gauges are enabled and it was previously cold.
@@ -77,12 +78,40 @@ pub(super) fn revive_entry(gauges: &mut MemoGauges, e: &mut super::Entry) {
 }
 
 #[inline]
+fn reads_heap_bytes(r: &super::Reads) -> u64 {
+    let mut bytes = (r.cx.capacity() as u64)
+        .saturating_mul(std::mem::size_of::<super::reads::Read>() as u64)
+        .saturating_add((r.states.capacity() as u64).saturating_mul(std::mem::size_of::<(u64, u64)>() as u64))
+        .saturating_add((r.deps.capacity() as u64).saturating_mul(std::mem::size_of::<crate::tracked::RecordedDep>() as u64))
+        .saturating_add((r.deferred.capacity() as u64).saturating_mul(std::mem::size_of::<super::deferred::Deferred>() as u64));
+    for read in &r.cx {
+        let cap = match read {
+            super::reads::Read::Caret(k, _)
+            | super::reads::Read::Layout(k, _)
+            | super::reads::Read::LayoutWith(k, _, _)
+            | super::reads::Read::AnchorPlacement(k, _)
+            | super::reads::Read::FieldSelection(k, _) => k.capacity(),
+            super::reads::Read::Selection(_)
+            | super::reads::Read::WindowSize(_)
+            | super::reads::Read::VisibleViewport(_)
+            | super::reads::Read::UnoccludedViewportSize(_)
+            | super::reads::Read::KeyboardResizesViewport(_)
+            | super::reads::Read::PopupOpen(..)
+            | super::reads::Read::EdrHeadroom(..) => 0,
+        };
+        bytes = bytes.saturating_add(cap as u64);
+    }
+    bytes
+}
+
+#[inline]
 fn entry_cold_bytes(e: &super::Entry) -> u64 {
     (e.built.own_bytes as u64)
         .saturating_add(std::mem::size_of::<super::Entry>() as u64)
         .saturating_add(e.id.len() as u64)
         .saturating_add(e.key.as_ref().map_or(0, String::capacity) as u64)
         .saturating_add((e.nested.capacity() as u64).saturating_mul(std::mem::size_of::<std::rc::Rc<str>>() as u64))
+        .saturating_add(reads_heap_bytes(&e.reads))
 }
 
 fn own_has_secure(el: &El) -> bool {
@@ -107,12 +136,13 @@ impl MemoCache {
     /// Drops `flattened` spans whose `Built::id` is no longer present in `self.entries`, reusing
     /// `self.live_ids_scratch` instead of allocating a fresh `HashSet`.
     pub(super) fn prune_flattened(&mut self) {
-        if self.flattened.is_empty() {
+        if self.flattened.is_empty() && self.flattened_siblings.is_empty() {
             return;
         }
         self.live_ids_scratch.clear();
         self.live_ids_scratch.extend(self.entries.values().map(|e| e.built.id));
         self.flattened.retain(|id, _| self.live_ids_scratch.contains(id));
+        self.flattened_siblings.retain(|key, _| self.live_ids_scratch.contains(&key.built_id));
         self.live_ids_scratch.clear();
     }
 
@@ -326,6 +356,7 @@ impl MemoCache {
         shrink_map(&mut self.entries, 64);
         shrink_map(&mut self.flattened, 64);
         shrink_map(&mut self.flattened_lists, 32);
+        shrink_map(&mut self.flattened_siblings, 32);
         self.pending_scratch.clear();
         self.reused_scratch.clear();
         self.skip_scratch.clear();

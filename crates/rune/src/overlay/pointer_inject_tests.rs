@@ -330,7 +330,7 @@ fn native_and_injected_pointer_streams_produce_identical_handler_traces() {
         assert!(injected.1 > 0.0, "wheel scrolled the ScrollSpec container");
         let wheel_calls = injected.0.iter().filter(|e| e.starts_with("wheel:")).count();
         if cfg!(target_os = "macos") {
-            assert_eq!(injected.2, 0.0, "macOS Ctrl+wheel scrolls rather than triggering on_magnify");
+            assert_eq!(injected.2, 0.0, "macOS Ctrl+wheel scrolls instead of triggering on_magnify");
             assert_eq!(wheel_calls, 3, "macOS Ctrl+WheelDelta::Lines routed through on_wheel/scroll");
         } else {
             assert!(injected.2 != 0.0, "Ctrl+wheel triggered on_magnify");

@@ -176,10 +176,11 @@ fn parse_input_inline_event_batch_and_bounds() {
         panic!("expected inline input");
     };
     match req.method {
-        Method::Input { window, events, await_frame, timeout } => {
+        Method::Input { window, events, await_frame, paced, timeout } => {
             assert_eq!(window.as_deref(), Some("auth"));
             assert_eq!(events.len(), 3, "tap expands to move + down + up");
             assert!(await_frame);
+            assert!(!paced);
             assert_eq!(timeout, Duration::from_secs_f64(DEFAULT_WAIT_TIMEOUT_S));
         }
         other => panic!("unexpected {other:?}"),
@@ -192,10 +193,11 @@ fn parse_input_inline_event_batch_and_bounds() {
         panic!("expected wrapped input");
     };
     match req.method {
-        Method::Input { window, events, await_frame, timeout } => {
+        Method::Input { window, events, await_frame, paced, timeout } => {
             assert_eq!(window, None);
             assert_eq!(events.len(), 2);
             assert!(!await_frame);
+            assert!(!paced);
             assert_eq!(timeout, Duration::from_secs_f64(2.5));
         }
         other => panic!("unexpected {other:?}"),

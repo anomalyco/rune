@@ -581,3 +581,118 @@ fn drop_shader_modules_clears_modules_keeps_pipelines_and_rebuilds_lazily() {
     let center = (8 * 16 + 8) * 4;
     assert_eq!(&px[center..center + 4], &[0, 255, 0, 255]);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn trim_unused_drops_shader_modules_keeps_pipelines_and_rebuilds_lazily() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r1.attach_gpu(&gpu);
+    let precompiled = super::pass_precompiled();
+    let _alpha1 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT, (8, 8));
+    let _csd1 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut bb1 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r1.bind_layout, r1.uber_key, r1.layer_format());
+    bb1.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+
+    let cache = for_device(&gpu.device).expect("live cache");
+    assert!(r1.shader.is_some());
+    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
+    assert!(cache.get_backdrop_composite_base(r1.uber_key, precompiled).and_then(|b| b.composite).is_some());
+    assert!(cache.get_surface_alpha_base(precompiled).and_then(|b| b.shaders).is_some());
+    assert!(cache.get_csd_corners_shader().is_some());
+
+    // Active periodic soft trim releases ShaderModules (and DX12 HAL shader_cache) without waiting for rest.
+    let mut resident = std::collections::HashMap::new();
+    r1.trim_unused(&mut resident, &crate::pixels::ImageAtlas::default());
+    assert!(r1.shader.is_none(), "trim_unused must release Renderer::shader");
+    assert!(cache.get_uber(r1.uber_key).expect("uber base kept").shader.is_none());
+    assert!(cache.get_backdrop_composite_base(r1.uber_key, precompiled).expect("composite base kept").composite.is_none());
+    assert!(cache.get_surface_alpha_base(precompiled).expect("alpha base kept").shaders.is_none());
+    assert!(cache.get_csd_corners_shader().is_none());
+    #[cfg(target_os = "windows")]
+    assert_eq!(Renderer::clear_dx12_shader_cache(&gpu.device), 0, "trim_unused must drain DX12 shader_cache");
+
+    // Compiled RenderPipelines remain cached and serve new instances with zero shader compiles.
+    #[cfg(feature = "test-gpu-counters")]
+    let after_trim = hal_counters(&gpu.device);
+    let r2 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let _alpha2 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT, (8, 8));
+    let _csd2 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut bb2 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r2.bind_layout, r2.uber_key, r2.layer_format());
+    bb2.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(hal_counters(&gpu.device), after_trim, "cached hits after trim_unused allocate zero shaders or pipelines");
+    assert_eq!(r1.pipeline, r2.pipeline);
+    assert!(r2.shader.is_none());
+
+    // An uncached format lazily recreates shader modules after trim_unused and renders cleanly.
+    r1.set_format(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    r1.wait_pinned();
+    assert!(r1.shader.is_some(), "uncached format lazily refills Renderer::shader after trim_unused");
+    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
+    let target_lin = Offscreen::with_format(&gpu.device, 16, 16, OFFSCREEN_FORMAT_LINEAR);
+    let px = render_one(&gpu, &mut r1, &target_lin, &[rect([0.0, 0.0, 16.0, 16.0], [0.0, 1.0, 0.0, 1.0])]);
+    let center = (8 * 16 + 8) * 4;
+    assert_eq!(&px[center..center + 4], &[0, 255, 0, 255]);
+    let _ = bb1;
+    drop(bb2);
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+#[test]
+fn vulkan_disk_cache_releases_on_rest_respects_borrows_and_pins_external_clones() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let cache = for_device(&gpu.device).expect("live device cache");
+    if cache.disk_cache_handle_open().is_none() {
+        assert!(super::borrow_pipeline_cache(&gpu.device).is_none());
+        assert!(super::wgpu_pipeline_cache(&gpu.device).is_none());
+        return;
+    }
+
+    let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r.wait_pinned();
+    let mut resident = std::collections::HashMap::new();
+
+    // Active periodic trim_unused must NOT release the persistent PipelineCache handle.
+    r.trim_unused(&mut resident, &crate::pixels::ImageAtlas::default());
+    assert_eq!(
+        cache.disk_cache_handle_open(),
+        Some(true),
+        "trim_unused must keep Vulkan PipelineCache open during active drawing"
+    );
+
+    // Idle rest (give_back) flushes and releases the driver handle.
+    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
+    let deadline = crate::time::now() + std::time::Duration::from_secs(2);
+    while cache.disk_cache_handle_open() == Some(true) && crate::time::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        cache.disk_cache_handle_open(),
+        Some(false),
+        "give_back must release the Vulkan PipelineCache handle once flushed"
+    );
+
+    // Internal borrow lazily reopens and pins the handle while held; dropping allows release.
+    let guard = super::borrow_pipeline_cache(&gpu.device).expect("lazy reopen on internal borrow");
+    assert_eq!(cache.disk_cache_handle_open(), Some(true));
+    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
+    assert_eq!(
+        cache.disk_cache_handle_open(),
+        Some(true),
+        "active PipelineCacheGuard borrow must prevent release during give_back"
+    );
+    drop(guard);
+    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
+    assert_eq!(cache.disk_cache_handle_open(), Some(false));
+
+    // External Gpu::pipeline_cache / wgpu_pipeline_cache clone reopens and pins across give_back.
+    let _external = super::wgpu_pipeline_cache(&gpu.device).expect("lazy reopen on external clone");
+    assert_eq!(cache.disk_cache_handle_open(), Some(true));
+    r.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
+    assert_eq!(
+        cache.disk_cache_handle_open(),
+        Some(true),
+        "external PipelineCache clone must keep store handle pinned across give_back"
+    );
+}

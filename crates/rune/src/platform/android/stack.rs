@@ -123,61 +123,52 @@ impl PageStack {
         }
     }
 
-    pub(crate) fn set_viewport(&mut self, viewport: (f32, f32), scale: f32) {
-        self.env.viewport = viewport;
-        self.env.scale = scale;
+    fn sync_top_env(&mut self) {
         let env = self.env.clone();
         if let Some(top) = self.top_page_mut() {
             top.sync_env(env);
         }
+    }
+
+    pub(crate) fn set_viewport(&mut self, viewport: (f32, f32), scale: f32) {
+        self.env.viewport = viewport;
+        self.env.scale = scale;
+        self.sync_top_env();
     }
 
     pub(crate) fn set_safe_area(&mut self, insets: [f32; 4]) {
         self.env.safe_area = insets;
-        let env = self.env.clone();
-        if let Some(top) = self.top_page_mut() {
-            top.sync_env(env);
-        }
+        self.sync_top_env();
     }
 
     pub(crate) fn set_keyboard_inset(&mut self, points: f32) {
         self.env.keyboard_inset = points;
-        let env = self.env.clone();
-        if let Some(top) = self.top_page_mut() {
-            top.sync_env(env);
-        }
+        self.sync_top_env();
     }
 
     pub(crate) fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>) {
         self.env.display_features = if features.is_empty() { None } else { Some(std::rc::Rc::from(features)) };
-        let env = self.env.clone();
-        if let Some(top) = self.top_page_mut() {
-            top.sync_env(env);
-        }
+        self.sync_top_env();
     }
 
     pub(crate) fn set_dark(&mut self, dark: bool) {
         self.env.dark = dark;
-        let env = self.env.clone();
-        if let Some(top) = self.top_page_mut() {
-            top.sync_env(env);
-        }
+        self.sync_top_env();
     }
 
     pub(crate) fn set_accent(&mut self, accent: crate::SystemAccent) {
         self.env.accent = accent;
-        let env = self.env.clone();
-        if let Some(top) = self.top_page_mut() {
-            top.sync_env(env);
-        }
+        self.sync_top_env();
     }
 
     pub(crate) fn set_reduced_transparency(&mut self, reduced: bool) {
         self.env.reduced_transparency = reduced;
-        let env = self.env.clone();
-        if let Some(top) = self.top_page_mut() {
-            top.sync_env(env);
-        }
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_text_scale(&mut self, scale: f32) {
+        self.env.text_scale = super::machine::sanitize_text_scale(scale);
+        self.sync_top_env();
     }
 
     pub(crate) fn set_host_visible(&mut self, visible: bool) {
@@ -202,18 +193,12 @@ impl PageStack {
 
     pub(crate) fn set_touch_controls(&mut self, touch: bool) {
         self.env.touch_controls = touch;
-        let env = self.env.clone();
-        if let Some(top) = self.top_page_mut() {
-            top.sync_env(env);
-        }
+        self.sync_top_env();
     }
 
     pub(crate) fn set_touch_long_press(&mut self, secs: Option<f64>) {
         self.env.touch_long_press = secs;
-        let env = self.env.clone();
-        if let Some(top) = self.top_page_mut() {
-            top.sync_env(env);
-        }
+        self.sync_top_env();
     }
 
     #[cfg(test)]
@@ -224,12 +209,12 @@ impl PageStack {
         let (env, wake) = (self.env.clone(), self.waker.clone());
         if let Some(top) = self.top_page_mut() { top.touch(id, phase, x, y, time_secs, telemetry, env, &wake); }
     }
-    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) {
         let (env, wake) = (self.env.clone(), self.waker.clone());
         if let Some(top) = self.top_page_mut() { top.pointer_hover(x, y, telemetry, env, &wake); }
     }
-    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn pointer_leave(&mut self) {
         if let Some(top) = self.top_page_mut() { top.pointer_leave(); }
     }

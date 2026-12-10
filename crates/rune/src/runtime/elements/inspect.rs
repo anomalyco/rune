@@ -249,14 +249,17 @@ impl LastDamage {
         let inv = inv_scale(scale);
         self.kind = LastDamageKind::Rects;
         self.rects.clear();
-        self.rects.extend(rects.iter().filter_map(|&[x0, y0, x1, y1]| {
-            (x1 > x0 && y1 > y0).then(|| [
-                x0 as f32 * inv,
-                y0 as f32 * inv,
-                (x1 - x0) as f32 * inv,
-                (y1 - y0) as f32 * inv,
-            ])
-        }));
+        self.rects.extend(
+            rects
+                .iter()
+                .filter(|&&[x0, y0, x1, y1]| x1 > x0 && y1 > y0)
+                .map(|&[x0, y0, x1, y1]| [
+                    x0 as f32 * inv,
+                    y0 as f32 * inv,
+                    (x1 - x0) as f32 * inv,
+                    (y1 - y0) as f32 * inv,
+                ]),
+        );
     }
 
     #[inline]
@@ -264,14 +267,17 @@ impl LastDamage {
         let inv = inv_scale(scale);
         self.kind = LastDamageKind::Rects;
         self.rects.clear();
-        self.rects.extend(rects.iter().filter_map(|&[x0, y0, x1, y1]| {
-            (x1 > x0 && y1 > y0).then(|| [
-                x0 as f32 * inv,
-                y0 as f32 * inv,
-                (x1 - x0) as f32 * inv,
-                (y1 - y0) as f32 * inv,
-            ])
-        }));
+        self.rects.extend(
+            rects
+                .iter()
+                .filter(|&&[x0, y0, x1, y1]| x1 > x0 && y1 > y0)
+                .map(|&[x0, y0, x1, y1]| [
+                    x0 as f32 * inv,
+                    y0 as f32 * inv,
+                    (x1 - x0) as f32 * inv,
+                    (y1 - y0) as f32 * inv,
+                ]),
+        );
     }
 
     pub(crate) fn to_public(&self) -> Option<PresentedDamage> {

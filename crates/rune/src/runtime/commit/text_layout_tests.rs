@@ -252,7 +252,10 @@ mod placeholder {
 
         // Doubling the style size/line-height (2x text scale) grows the empty field by at least 2x.
         let style_2x = TextStyle::new(26.0, 400.0).lh(36.0);
-        rt.update(|s, _| s.style = style_2x);
+        rt.update(|s, tx| {
+            s.style = style_2x;
+            tx.instant();
+        });
         rt.frame(1.0 / 60.0);
         let field_2x = rect_of(&rt, "field");
         let below_2x = rect_of(&rt, "below");
@@ -262,9 +265,10 @@ mod placeholder {
 
         // Explicit placeholder_font drives the placeholder's wrapped measurement.
         let big_ph = TextStyle::new(22.0, 400.0).lh(30.0);
-        rt.update(|s, _| {
+        rt.update(|s, tx| {
             s.style = style();
             s.ph_style = Some(big_ph);
+            tx.instant();
         });
         rt.frame(2.0 / 60.0);
         assert_eq!(rect_of(&rt, "field")[3], rect_of(&rt, "ref")[3], "placeholder_font must drive measured height");
@@ -299,23 +303,33 @@ mod placeholder {
         let short = rect_of(&rt, "field")[3];
         assert_eq!(short, 18.0);
 
-        rt.update(|s, _| s.hint = HINT);
+        rt.update(|s, tx| {
+            s.hint = HINT;
+            tx.instant();
+        });
         rt.frame(1.0 / 60.0);
         let long = rect_of(&rt, "field")[3];
         assert!(long > short, "longer placeholder must invalidate cached measurement: {long} vs {short}");
 
-        rt.update(|s, _| s.hint = "Notes");
+        rt.update(|s, tx| {
+            s.hint = "Notes";
+            tx.instant();
+        });
         rt.frame(2.0 / 60.0);
         assert_eq!(rect_of(&rt, "field")[3], short, "shorter placeholder must shrink field back");
 
-        rt.update(|s, _| s.ph_style = Some(TextStyle::new(24.0, 400.0).lh(32.0)));
+        rt.update(|s, tx| {
+            s.ph_style = Some(TextStyle::new(24.0, 400.0).lh(32.0));
+            tx.instant();
+        });
         rt.frame(3.0 / 60.0);
         assert_eq!(rect_of(&rt, "field")[3], 32.0, "taller placeholder_font must invalidate cached measurement");
 
-        rt.update(|s, _| {
+        rt.update(|s, tx| {
             s.hint = HINT;
             s.ph_style = None;
             s.edit = TextEdit::new("ok");
+            tx.instant();
         });
         rt.frame(4.0 / 60.0);
         assert_eq!(rect_of(&rt, "field")[3], short, "non-empty field must ignore placeholder height");

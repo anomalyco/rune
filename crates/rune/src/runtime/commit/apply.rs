@@ -163,7 +163,11 @@ impl RuntimeCore {
         let mut time_scales = apply_scratch::take_cleared(&mut scratch.time_scales);
         if time_scaled { self.motion.sync_time_scales(&mut self.scene, &nodes, &mut time_scales, false); }
 
-        let can_skip_apply = !first && !tx.commit.lands() && !concealing && reduced_motion_unchanged && anchor_unchanged && !self.scene.tracing();
+        // Settling commits (`Commit::Settle`, `SettleKeepScroll`, `SettleAnimated`) are no-ops on
+        // resting, `Present`, non-entering nodes with unchanged geometry and visuals;
+        // `clean_apply_spans_with_summary` and `unchanged_node_resting` exclude entering,
+        // animating, fading, flying, looping and `ride_trailing` nodes so those still land.
+        let can_skip_apply = !first && !concealing && reduced_motion_unchanged && anchor_unchanged && !self.scene.tracing();
         if !scratch.entering_ids.is_empty() {
             scratch.entering_ids.retain(|&id| matches!(self.scene.phase(id), Some(p) if p != PresencePhase::Present));
         }
@@ -237,7 +241,7 @@ impl RuntimeCore {
                 None
             };
             let (has_parent_virtual, parent_uses_growth) = (parent_virtual.is_some(), parent_virtual.is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows));
-            if let Some(v) = parent_virtual && v.uses_growth_rows() { scene_rect.y -= v.taffy_before(); }
+            if let Some(v) = parent_virtual && v.uses_growth_rows() { scene_rect.y = v.scene_y(scene_rect.y); }
             if !live_by_id.is_empty() && let Some(&row) = live_by_id.get(&id) { live_row = Some((i, row)); }
             let shift = live_row.and_then(|(_, row)| row.shift);
             let riding = live_row.is_some_and(|(_, row)| row.ink && row.shift.is_some()) && !nodes[i].instant_changes();
@@ -752,6 +756,7 @@ impl RuntimeCore {
         self.commit.memo.skip_scratch = skip_spans;
         self.find_app_root();
         self.commit.commit_gen = self.commit.commit_gen.wrapping_add(1);
+        self.sync_virtual_scroll_owners(present_len);
         let any_loop = self.prune_detached_tables_from_summary(true, present_len);
         self.sync_layer_paint_order(present_len, landed, layer_order_structurally_same);
         self.refresh_modal_index();
@@ -787,3 +792,6 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "apply_fast_tests.rs"]
 mod fast_tests;
+#[cfg(test)]
+#[path = "settle_overscan_tests.rs"]
+mod settle_overscan_tests;

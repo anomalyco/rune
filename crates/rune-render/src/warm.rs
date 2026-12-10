@@ -1,0 +1,338 @@
+//! The `Send` state of a [`Renderer`] (`WarmRenderer`) and its attachment/detachment conversions.
+
+use crate::{
+    BatchBind, DeviceKey, Instance, Renderer, RunKind, backdrop_blur, breaker, damaged, dxbc,
+    effect_warm, element_shader, fill, layers, pass::Backdrop, shader_check, upload, variant,
+};
+
+/// The `Send` state of a [`Renderer`]: every field except `surfaces` / `surface_importer` (the
+/// lazy native surface renderer, which holds `!Send` platform handles such as macOS's
+/// `CVMetalTextureCache`). Prewarm and warm-up threads construct and transfer a `WarmRenderer`
+/// directly so `Send` is proved by the compiler without `unsafe`, then attach it via
+/// [`Renderer::from_warm`].
+#[doc(hidden)]
+pub struct WarmRenderer {
+    pub(crate) effect_warm: effect_warm::EffectWarm,
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    pub(crate) pinned_building: variant::PinnedState,
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub pinned_building: variant::PinnedState,
+    pub(crate) element_shader_worker: element_shader::CompileWorker,
+    pub(crate) first_frame_submitted: std::sync::atomic::AtomicBool,
+    pub(crate) surfaces_building: Option<rune_media::native_surface::Building>,
+    pub(crate) pipeline: wgpu::RenderPipeline,
+    pub(crate) format: wgpu::TextureFormat,
+    pub(crate) shader: Option<dxbc::Shaders>,
+    pub(crate) layout: wgpu::PipelineLayout,
+    pub(crate) vertex_entry: &'static str,
+    pub(crate) uber_key: crate::pipelines::cache::UberKey,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) pipeline_cache: Option<crate::pipelines::cache::WeakCache>,
+    pub(crate) extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pub(crate) bind_group: wgpu::BindGroup,
+    pub(crate) bind_layout: wgpu::BindGroupLayout,
+    pub(crate) globals: wgpu::Buffer,
+    pub(crate) atlas: wgpu::Texture,
+    pub(crate) uber: variant::Uber,
+    pub(crate) lcd: variant::Lcd,
+    pub(crate) pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
+    pub(crate) pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
+    pub(crate) kinds: Vec<RunKind>,
+    pub(crate) lcd_frame: bool,
+    pub(crate) frame_wake: Option<std::sync::Arc<rune_core::live::Wake>>,
+    pub(crate) stand_in: wgpu::Texture,
+    pub(crate) image_sampler: wgpu::Sampler,
+    pub(crate) atlas_pages: Vec<(wgpu::Texture, wgpu::BindGroup)>,
+    pub(crate) images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
+    pub(crate) image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
+    pub(crate) instances: rune_staging::GrowBuffer,
+    pub(crate) count: u32,
+    pub(crate) layers: layers::Layers,
+    pub(crate) srgb_blend: bool,
+    pub(crate) effects: Vec<(u32, Instance)>,
+    pub(crate) backdrops: Vec<Backdrop>,
+    pub(crate) backdrop_used: bool,
+    pub(crate) backdrop_blur: Option<backdrop_blur::BackdropBlur>,
+    pub(crate) breakers: breaker::Breakers,
+    pub(crate) uber_check: shader_check::UberCheck,
+    pub(crate) uber_check_seq: rune_core::machine::Seq,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) uber_check_wake: shader_check::WakeSlot,
+    pub(crate) uploads: upload::Uploads,
+    pub(crate) fills: std::sync::Mutex<Option<fill::PendingFills>>,
+    #[doc(hidden)]
+    pub device_key: DeviceKey,
+    pub(crate) max_texture_dim: u32,
+    pub(crate) clear_quad: std::sync::OnceLock<wgpu::Buffer>,
+    pub(crate) damage: std::sync::Mutex<damaged::DamageState>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<WarmRenderer>();
+};
+
+impl Renderer {
+    /// Attaches a `WarmRenderer` as a `Renderer` with no native surface renderer.
+    #[doc(hidden)]
+    pub fn from_warm(warm: WarmRenderer) -> Renderer {
+        let WarmRenderer {
+            effect_warm,
+            first_frame_submitted,
+            surfaces_building,
+            pipeline,
+            format,
+            shader,
+            layout,
+            vertex_entry,
+            uber_key,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_cache,
+            extra,
+            bind_group,
+            bind_layout,
+            globals,
+            atlas,
+            uber,
+            lcd,
+            pinned,
+            pinned_extra,
+            pinned_building,
+            element_shader_worker,
+            kinds,
+            lcd_frame,
+            frame_wake,
+            stand_in,
+            image_sampler,
+            atlas_pages,
+            images,
+            image_batches,
+            instances,
+            count,
+            layers,
+            srgb_blend,
+            effects,
+            backdrops,
+            backdrop_used,
+            backdrop_blur,
+            breakers,
+            uber_check,
+            uber_check_seq,
+            #[cfg(target_arch = "wasm32")]
+            uber_check_wake,
+            uploads,
+            fills,
+            device_key,
+            max_texture_dim,
+            clear_quad,
+            damage,
+        } = warm;
+        Renderer {
+            effect_warm,
+            first_frame_submitted,
+            surfaces: None,
+            surface_importer: None,
+            fade_stops: [0.0; 2],
+            surfaces_building,
+            pipeline,
+            format,
+            shader,
+            layout,
+            vertex_entry,
+            uber_key,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_cache,
+            extra,
+            bind_group,
+            bind_layout,
+            globals,
+            atlas,
+            uber,
+            lcd,
+            pinned,
+            pinned_extra,
+            pinned_building,
+            element_shader_worker,
+            kinds,
+            lcd_frame,
+            frame_wake,
+            stand_in,
+            image_sampler,
+            atlas_pages,
+            images,
+            image_batches,
+            instances,
+            count,
+            ground: None,
+            layers,
+            srgb_blend,
+            effects,
+            backdrops,
+            backdrop_used,
+            backdrop_blur,
+            breakers,
+            uber_check,
+            uber_check_seq,
+            #[cfg(target_arch = "wasm32")]
+            uber_check_wake,
+            uploads,
+            fills,
+            device_key,
+            prefer_backdrop_blit: cfg!(target_vendor = "apple"),
+            host_hooks: None,
+            max_texture_dim,
+            clear_quad,
+            damage,
+            pose: None,
+            layer_encode_passes: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Drops surface-specific textures and scratch buffers before parking this renderer for a
+    /// future surface (`warm::park` or a released window whose shared `Gpu` stays alive on a
+    /// sibling), keeping compiled pipelines and the glyph atlas.
+    #[doc(hidden)]
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    pub fn clear_for_park(&mut self) {
+        self.clear_images();
+        self.layers.clear_all();
+        self.backdrops.clear();
+        let dropped_blur = self.backdrop_blur.take();
+        drop(dropped_blur);
+        self.drop_shader_modules();
+        self.release_pipeline_cache();
+        self.uploads.give_back_instances();
+        self.uploads.give_back_rect();
+        self.uploads.trim();
+        self.image_batches.clear();
+        self.count = 0;
+        self.ground = None;
+        self.effects.clear();
+        self.disarm_pose();
+        self.release_damage_retained();
+        #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
+        self.report_pools();
+    }
+
+    /// Extracts the `Send` core when no native surface renderer has been created; drops `self` on
+    /// the calling thread and returns `None` otherwise.
+    #[doc(hidden)]
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    pub fn into_warm(self) -> Option<WarmRenderer> {
+        if self.surfaces.is_some() || self.surface_importer.is_some() {
+            return None;
+        }
+        let Renderer {
+            effect_warm,
+            first_frame_submitted,
+            surfaces: _,
+            surface_importer: _,
+            fade_stops: _,
+            surfaces_building,
+            pipeline,
+            format,
+            shader,
+            layout,
+            vertex_entry,
+            uber_key,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_cache,
+            extra,
+            bind_group,
+            bind_layout,
+            globals,
+            atlas,
+            uber,
+            lcd,
+            pinned,
+            pinned_extra,
+            pinned_building,
+            element_shader_worker,
+            kinds,
+            lcd_frame,
+            frame_wake,
+            stand_in,
+            image_sampler,
+            atlas_pages,
+            images,
+            image_batches,
+            instances,
+            count,
+            ground: _,
+            layers,
+            srgb_blend,
+            effects,
+            backdrops,
+            backdrop_used,
+            backdrop_blur,
+            breakers,
+            uber_check,
+            uber_check_seq,
+            #[cfg(target_arch = "wasm32")]
+            uber_check_wake,
+            uploads,
+            fills,
+            device_key,
+            prefer_backdrop_blit: _,
+            host_hooks: _,
+            max_texture_dim,
+            clear_quad,
+            damage,
+            pose: _,
+            layer_encode_passes: _,
+        } = self;
+        Some(WarmRenderer {
+            effect_warm,
+            first_frame_submitted,
+            surfaces_building,
+            pipeline,
+            format,
+            shader,
+            layout,
+            vertex_entry,
+            uber_key,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_cache,
+            extra,
+            bind_group,
+            bind_layout,
+            globals,
+            atlas,
+            uber,
+            lcd,
+            pinned,
+            pinned_extra,
+            pinned_building,
+            element_shader_worker,
+            kinds,
+            lcd_frame,
+            frame_wake,
+            stand_in,
+            image_sampler,
+            atlas_pages,
+            images,
+            image_batches,
+            instances,
+            count,
+            layers,
+            srgb_blend,
+            effects,
+            backdrops,
+            backdrop_used,
+            backdrop_blur,
+            breakers,
+            uber_check,
+            uber_check_seq,
+            #[cfg(target_arch = "wasm32")]
+            uber_check_wake,
+            uploads,
+            fills,
+            device_key,
+            max_texture_dim,
+            clear_quad,
+            damage,
+        })
+    }
+}

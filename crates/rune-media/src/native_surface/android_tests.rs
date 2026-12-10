@@ -16,8 +16,9 @@ use abi::{
     AHARDWAREBUFFER_FORMAT_Y8CB8CR8_420, AHARDWAREBUFFER_FORMAT_YCBCR_P010,
     AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
     AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT, AHardwareBufferDesc, AccessMask, AhbBarrierSpec,
-    AhbFormatClass, ExternalQueueFamily, ImageLayout, ImportCapabilities, PipelineStage,
-    ReadTarget, TransferPhase, VK_QUEUE_FAMILY_EXTERNAL, VK_QUEUE_FAMILY_FOREIGN_EXT,
+    AhbCacheKey, AhbFormatClass, AhbSlotRing, CacheLookup, ExternalQueueFamily, ImageLayout,
+    ImportCapabilities, ImportMode, MAX_CACHED_AHBS, PipelineStage, ReadTarget, TransferPhase,
+    VK_QUEUE_FAMILY_EXTERNAL, VK_QUEUE_FAMILY_FOREIGN_EXT, VulkanAhbFormatInfo, plan_import_mode,
     select_memory_type, select_ycbcr_linear_filter, validate_desc,
 };
 
@@ -216,6 +217,7 @@ fn ycbcr_filter_selection_requires_both_linear_feature_bits() {
 fn import_capabilities_helpers() {
     let empty = ImportCapabilities::default();
     assert!(!empty.can_import());
+    assert!(!empty.can_direct_sample());
     assert!(!empty.can_import_external_ycbcr());
 
     let ahb_only = ImportCapabilities {
@@ -225,6 +227,7 @@ fn import_capabilities_helpers() {
         queue_family_foreign: true,
     };
     assert!(ahb_only.can_import());
+    assert!(ahb_only.can_direct_sample());
     assert!(!ahb_only.can_import_external_ycbcr());
 
     let full = ImportCapabilities {
@@ -234,6 +237,7 @@ fn import_capabilities_helpers() {
         queue_family_foreign: true,
     };
     assert!(full.can_import());
+    assert!(full.can_direct_sample());
     assert!(full.can_import_external_ycbcr());
 }
 
@@ -248,7 +252,7 @@ fn barrier_plan_covers_foreign_external_and_transfer_vs_shader_read() {
     assert_eq!(ExternalQueueFamily::Foreign.raw(), VK_QUEUE_FAMILY_FOREIGN_EXT);
     assert_eq!(ExternalQueueFamily::ExternalFallback.raw(), VK_QUEUE_FAMILY_EXTERNAL);
 
-    let acq_copy = AhbBarrierSpec::plan(
+    let acq_copy = AhbBarrierSpec::plan_for(
         TransferPhase::Acquire,
         ReadTarget::TransferSrc,
         ExternalQueueFamily::Foreign,
@@ -264,7 +268,7 @@ fn barrier_plan_covers_foreign_external_and_transfer_vs_shader_read() {
     assert_eq!(acq_copy.dst_queue_family, qfi);
     assert!(acq_copy.memory_barrier.is_none());
 
-    let rel_copy = AhbBarrierSpec::plan(
+    let rel_copy = AhbBarrierSpec::plan_for(
         TransferPhase::Release,
         ReadTarget::TransferSrc,
         ExternalQueueFamily::Foreign,
@@ -276,7 +280,7 @@ fn barrier_plan_covers_foreign_external_and_transfer_vs_shader_read() {
     assert_eq!(rel_copy.dst_queue_family, VK_QUEUE_FAMILY_FOREIGN_EXT);
     assert!(rel_copy.memory_barrier.is_none());
 
-    let acq_ycbcr = AhbBarrierSpec::plan(
+    let acq_ycbcr = AhbBarrierSpec::plan_for(
         TransferPhase::Acquire,
         ReadTarget::ShaderRead,
         ExternalQueueFamily::ExternalFallback,
@@ -293,7 +297,7 @@ fn barrier_plan_covers_foreign_external_and_transfer_vs_shader_read() {
     assert_eq!(mb.src_access, AccessMask::MemoryWrite);
     assert_eq!(mb.dst_access, AccessMask::ShaderRead);
 
-    let rel_ycbcr = AhbBarrierSpec::plan(
+    let rel_ycbcr = AhbBarrierSpec::plan_for(
         TransferPhase::Release,
         ReadTarget::ShaderRead,
         ExternalQueueFamily::ExternalFallback,
@@ -309,6 +313,311 @@ fn barrier_plan_covers_foreign_external_and_transfer_vs_shader_read() {
     assert_eq!(mb_rel.dst_access, AccessMask::MemoryReadWrite);
 }
 
+#[test]
+fn plan_import_mode_prefers_direct_sample_and_falls_back_cleanly() {
+    let full_caps = ImportCapabilities {
+        external_memory_ahb: true,
+        external_semaphore_fd: true,
+        sampler_ycbcr_conversion: true,
+        queue_family_foreign: true,
+    };
+    let no_ycbcr_caps = ImportCapabilities {
+        external_memory_ahb: true,
+        external_semaphore_fd: false,
+        sampler_ycbcr_conversion: false,
+        queue_family_foreign: true,
+    };
+
+    // 1. Standard RGB formats (including RGBX8 format 2 with opaque_alpha = true) pick DirectSample
+    //    whenever linear-filterable SAMPLED_IMAGE is available, even if TRANSFER_SRC is also set.
+    let direct_cases = [
+        (AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM, wgpu::TextureFormat::Rgba8Unorm, false),
+        (AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM, wgpu::TextureFormat::Rgba8Unorm, true),
+        (AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM, wgpu::TextureFormat::Rgb10a2Unorm, false),
+        (AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT, wgpu::TextureFormat::Rgba16Float, false),
+    ];
+    for (ahb_fmt, wgpu_fmt, want_opaque) in direct_cases {
+        let validated = validate_desc(&base_desc(ahb_fmt)).unwrap();
+        let vk = VulkanAhbFormatInfo {
+            is_external: false,
+            external_format: 0,
+            direct_wgpu_format: Some(wgpu_fmt),
+            is_ycbcr_format: false,
+            has_sampled_image: true,
+            has_sampled_filter_linear: true,
+            has_transfer_src: true,
+        };
+        assert_eq!(
+            plan_import_mode(validated, vk, no_ycbcr_caps),
+            Ok(ImportMode::DirectSample { wgpu_format: wgpu_fmt, opaque_alpha: want_opaque }),
+            "format {ahb_fmt:#x} should choose DirectSample"
+        );
+    }
+
+    // 2. Standard RGB with TRANSFER_SRC only (lacking SAMPLED_IMAGE or linear filter) falls back
+    //    to DirectCopy.
+    let rgbx = validate_desc(&base_desc(AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM)).unwrap();
+    for (sampled, linear) in [(false, false), (true, false)] {
+        let vk = VulkanAhbFormatInfo {
+            is_external: false,
+            external_format: 0,
+            direct_wgpu_format: Some(wgpu::TextureFormat::Rgba8Unorm),
+            is_ycbcr_format: false,
+            has_sampled_image: sampled,
+            has_sampled_filter_linear: linear,
+            has_transfer_src: true,
+        };
+        assert_eq!(
+            plan_import_mode(rgbx, vk, full_caps),
+            Ok(ImportMode::DirectCopy {
+                wgpu_format: wgpu::TextureFormat::Rgba8Unorm,
+                opaque_alpha: true,
+            })
+        );
+    }
+
+    // 3. Nearest-only SAMPLED_IMAGE RGB without TRANSFER_SRC falls back to non-YCbCr blit.
+    let nearest_only = VulkanAhbFormatInfo {
+        is_external: false,
+        external_format: 0,
+        direct_wgpu_format: Some(wgpu::TextureFormat::Rgba8Unorm),
+        is_ycbcr_format: false,
+        has_sampled_image: true,
+        has_sampled_filter_linear: false,
+        has_transfer_src: false,
+    };
+    assert_eq!(
+        plan_import_mode(rgbx, nearest_only, no_ycbcr_caps),
+        Ok(ImportMode::YcbcrBlit { needs_ycbcr: false, opaque_alpha: true })
+    );
+
+    // 4. External/vendor MediaCodec YUV (e.g. 0x7FA3_0C06) routes through YcbcrBlit with YCbCr
+    //    conversion and rejects missing externalFormat or missing samplerYcbcrConversion.
+    let vendor_yuv = validate_desc(&base_desc(0x7FA3_0C06)).unwrap();
+    let external_vk = VulkanAhbFormatInfo {
+        is_external: true,
+        external_format: 0x7FA3_0C06,
+        direct_wgpu_format: None,
+        is_ycbcr_format: false,
+        has_sampled_image: true,
+        has_sampled_filter_linear: true,
+        has_transfer_src: false,
+    };
+    assert_eq!(
+        plan_import_mode(vendor_yuv, external_vk, full_caps),
+        Ok(ImportMode::YcbcrBlit { needs_ycbcr: true, opaque_alpha: true })
+    );
+    assert!(plan_import_mode(vendor_yuv, external_vk, no_ycbcr_caps).unwrap_err().contains("samplerYcbcrConversion"));
+
+    let zero_ext = VulkanAhbFormatInfo { external_format: 0, ..external_vk };
+    assert!(plan_import_mode(vendor_yuv, zero_ext, full_caps).unwrap_err().contains("externalFormat == 0"));
+
+    let no_sampled = VulkanAhbFormatInfo { has_sampled_image: false, ..external_vk };
+    assert!(plan_import_mode(vendor_yuv, no_sampled, full_caps).unwrap_err().contains("SAMPLED_IMAGE"));
+
+    // 5. Known Vulkan YCbCr format (non-external) still requires YCbCr blit.
+    let yuv8 = validate_desc(&base_desc(AHARDWAREBUFFER_FORMAT_Y8CB8CR8_420)).unwrap();
+    let yuv_vk = VulkanAhbFormatInfo {
+        is_external: false,
+        external_format: 0,
+        direct_wgpu_format: None,
+        is_ycbcr_format: true,
+        has_sampled_image: true,
+        has_sampled_filter_linear: true,
+        has_transfer_src: false,
+    };
+    assert_eq!(
+        plan_import_mode(yuv8, yuv_vk, full_caps),
+        Ok(ImportMode::YcbcrBlit { needs_ycbcr: true, opaque_alpha: true })
+    );
+    assert!(plan_import_mode(yuv8, yuv_vk, no_ycbcr_caps).is_err());
+}
+
+#[test]
+fn direct_sample_barrier_plan_covers_foreign_and_external_fallback() {
+    let qfi = 2;
+    let acq_foreign = AhbBarrierSpec::plan_for(
+        TransferPhase::Acquire,
+        ReadTarget::DirectSample,
+        ExternalQueueFamily::Foreign,
+        qfi,
+    );
+    assert_eq!(acq_foreign.old_layout, ImageLayout::General);
+    assert_eq!(acq_foreign.new_layout, ImageLayout::ShaderReadOnlyOptimal);
+    assert_eq!(acq_foreign.src_stage, PipelineStage::TopOfPipe);
+    assert_eq!(acq_foreign.dst_stage, PipelineStage::AllCommands);
+    assert_eq!(acq_foreign.src_access, AccessMask::None);
+    assert_eq!(acq_foreign.dst_access, AccessMask::ShaderRead);
+    assert_eq!(acq_foreign.src_queue_family, VK_QUEUE_FAMILY_FOREIGN_EXT);
+    assert_eq!(acq_foreign.dst_queue_family, qfi);
+    assert!(acq_foreign.memory_barrier.is_none());
+
+    let rel_foreign = AhbBarrierSpec::plan_for(
+        TransferPhase::Release,
+        ReadTarget::DirectSample,
+        ExternalQueueFamily::Foreign,
+        qfi,
+    );
+    assert_eq!(rel_foreign.old_layout, ImageLayout::ShaderReadOnlyOptimal);
+    assert_eq!(rel_foreign.new_layout, ImageLayout::General);
+    assert_eq!(rel_foreign.src_stage, PipelineStage::AllCommands);
+    assert_eq!(rel_foreign.dst_stage, PipelineStage::BottomOfPipe);
+    assert_eq!(rel_foreign.src_access, AccessMask::ShaderRead);
+    assert_eq!(rel_foreign.dst_access, AccessMask::None);
+    assert_eq!(rel_foreign.src_queue_family, qfi);
+    assert_eq!(rel_foreign.dst_queue_family, VK_QUEUE_FAMILY_FOREIGN_EXT);
+    assert!(rel_foreign.memory_barrier.is_none());
+
+    let acq_ext = AhbBarrierSpec::plan_for(
+        TransferPhase::Acquire,
+        ReadTarget::DirectSample,
+        ExternalQueueFamily::ExternalFallback,
+        qfi,
+    );
+    assert_eq!(acq_ext.src_queue_family, VK_QUEUE_FAMILY_EXTERNAL);
+    assert_eq!(acq_ext.dst_stage, PipelineStage::AllCommands);
+    assert_eq!(
+        acq_ext.memory_barrier.expect("external fallback needs memory barrier").src_access,
+        AccessMask::MemoryWrite
+    );
+
+    let rel_ext = AhbBarrierSpec::plan_for(
+        TransferPhase::Release,
+        ReadTarget::DirectSample,
+        ExternalQueueFamily::ExternalFallback,
+        qfi,
+    );
+    assert_eq!(rel_ext.dst_queue_family, VK_QUEUE_FAMILY_EXTERNAL);
+    assert_eq!(rel_ext.src_stage, PipelineStage::AllCommands);
+    assert_eq!(
+        rel_ext.memory_barrier.expect("external fallback needs memory barrier").dst_access,
+        AccessMask::MemoryReadWrite
+    );
+}
+
+#[test]
+fn ahb_slot_ring_reuses_idle_buffers_guards_in_flight_and_bounds_lru() {
+    fn key(id: u64, ptr: usize) -> AhbCacheKey {
+        AhbCacheKey {
+            buffer_id: Some(id),
+            raw_ptr: ptr,
+            width: 1220,
+            height: 686,
+            ahb_format: AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM,
+            usage: AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+        }
+    }
+
+    let mut ring: AhbSlotRing<(u32, bool)> = AhbSlotRing::new();
+
+    // Simulate a 4-buffer ImageReader ring cycling 12 frames with 1-frame GPU overlap:
+    // frames 0..4 populate the cache, frames 4..12 hit 100% with zero new imports.
+    let mut prev_lease = None;
+    for frame_idx in 0u32..12 {
+        let slot_id = u64::from(frame_idx % 4) + 1;
+        let k = key(slot_id, (slot_id as usize) * 0x1000);
+        if frame_idx < 4 {
+            assert_eq!(ring.lookup(k, |&(_, full)| !full), CacheLookup::Miss);
+            let lease = ring.insert(k, (slot_id as u32, false)).expect("ring has space");
+            // While `lease` is still live (in-flight on GPU), probing the same AHB returns InUse.
+            assert_eq!(ring.lookup(k, |&(_, full)| !full), CacheLookup::InUse);
+            prev_lease = Some(lease);
+        } else {
+            // Prior submission for this slot completed before ImageReader recycled it.
+            let CacheLookup::Hit { value, lease } = ring.lookup(k, |&(_, full)| !full) else {
+                panic!("frame {frame_idx} slot {slot_id} should hit cache");
+            };
+            assert_eq!(value, (slot_id as u32, false));
+            prev_lease = Some(lease);
+        }
+    }
+    drop(prev_lease);
+    assert_eq!(ring.len(), 4);
+
+    // Predicate mismatch on an idle entry evicts the stale slot and returns Miss.
+    let k1 = key(1, 0x1000);
+    assert_eq!(ring.lookup(k1, |&(_, full)| full), CacheLookup::Miss);
+    assert_eq!(ring.len(), 3);
+
+    // Distinct buffer_id with identical raw_ptr never aliases (API 31+ ABA protection).
+    let k2_new_id = key(999, 0x2000);
+    assert_eq!(ring.lookup(k2_new_id, |_| true), CacheLookup::Miss);
+
+    // Fill ring to MAX_CACHED_AHBS (8) with all slots simultaneously leased: 9th insert returns
+    // None (one-shot fallback) without exceeding MAX_CACHED_AHBS or evicting any in-flight slot.
+    ring.clear();
+    assert_eq!(ring.len(), 0);
+    let mut leases = Vec::new();
+    for i in 0..MAX_CACHED_AHBS {
+        let k = key(100 + i as u64, (i + 1) * 0x100);
+        leases.push(ring.insert(k, (i as u32, false)).expect("slot available"));
+    }
+    assert_eq!(ring.len(), MAX_CACHED_AHBS);
+    let overflow = key(999, 0x9990);
+    assert!(ring.insert(overflow, (99, false)).is_none(), "must not evict leased slots");
+    assert_eq!(ring.len(), MAX_CACHED_AHBS);
+
+    // Releasing slot 0 lets the next unique AHB evict the oldest idle LRU slot cleanly.
+    leases.remove(0);
+    let evicted_lease = ring.insert(overflow, (99, false)).expect("evicts idle LRU slot");
+    assert_eq!(ring.len(), MAX_CACHED_AHBS);
+    assert_eq!(ring.lookup(key(100, 0x100), |_| true), CacheLookup::Miss);
+    drop(evicted_lease);
+    drop(leases);
+}
+
+#[test]
+fn direct_sample_release_ordering_drops_lease_then_ahb_then_on_release() {
+    use std::sync::{Arc, Mutex};
+
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    struct LogDrop {
+        tag: &'static str,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Drop for LogDrop {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push(self.tag);
+        }
+    }
+    // Mirrors `HardwareBufferState` field order: `direct` (holding cache lease) -> `ahb` -> `release`.
+    struct DirectOwner {
+        _direct_lease: (LogDrop, Arc<()>),
+        _ahb: LogDrop,
+        _release: super::release::ReleaseGuard,
+    }
+
+    let mut ring: AhbSlotRing<u32> = AhbSlotRing::new();
+    let k = AhbCacheKey {
+        buffer_id: Some(42),
+        raw_ptr: 0x4200,
+        width: 1920,
+        height: 1080,
+        ahb_format: AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM,
+        usage: AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+    };
+    let lease = ring.insert(k, 1).expect("insert slot");
+    let e_rel = events.clone();
+    let owner = Arc::new(DirectOwner {
+        _direct_lease: (LogDrop { tag: "lease", events: events.clone() }, lease),
+        _ahb: LogDrop { tag: "ahb_release", events: events.clone() },
+        _release: super::release::ReleaseGuard::new(move || {
+            e_rel.lock().unwrap().push("on_release");
+        }),
+    });
+
+    // While an in-flight GPU submission holds a clone of `owner`, slot stays InUse and nothing fires.
+    let in_flight = owner.clone();
+    drop(owner);
+    assert_eq!(ring.lookup(k, |_| true), CacheLookup::InUse);
+    assert!(events.lock().unwrap().is_empty());
+
+    // Once the GPU submission finishes and drops `in_flight`, resources retire in strict order and
+    // the cached slot becomes immediately reusable.
+    drop(in_flight);
+    assert_eq!(*events.lock().unwrap(), vec!["lease", "ahb_release", "on_release"]);
+    assert!(matches!(ring.lookup(k, |_| true), CacheLookup::Hit { value: 1, .. }));
+}
 #[cfg(target_os = "android")]
 mod android_target_tests {
     #![allow(unsafe_code)]

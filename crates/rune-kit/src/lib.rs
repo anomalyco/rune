@@ -29,6 +29,7 @@ pub mod line_selection;
 pub mod markdown;
 #[cfg(feature = "math")]
 pub mod math;
+pub mod media_viewer;
 #[cfg(feature = "mermaid")]
 pub mod mermaid;
 pub mod node_graph;
@@ -43,6 +44,7 @@ pub mod shell;
 pub mod sortable;
 pub mod swipe_row;
 pub mod syntax;
+pub mod timeline;
 mod tokens;
 mod tree;
 pub mod wheel_picker;
@@ -198,36 +200,29 @@ pub use image_zoom::Preview;
 pub use image_zoom::PreviewFrame;
 pub use image_zoom::Stage;
 pub use image_zoom::StageZoom;
-#[cfg(feature = "markdown")]
-pub use markdown::Case;
-#[cfg(feature = "markdown")]
-pub use markdown::CodeFrame;
 #[cfg(feature = "mermaid")]
 pub use markdown::DiagramFrame;
 #[cfg(feature = "markdown")]
-pub use markdown::DiffFrame;
-#[cfg(feature = "markdown")]
-pub use markdown::Highlight;
-#[cfg(feature = "markdown")]
-pub use markdown::ImageFrame;
-#[cfg(feature = "markdown")]
-pub use markdown::InputEdit;
-#[cfg(feature = "markdown")]
-pub use markdown::InputTransform;
-#[cfg(feature = "markdown")]
-pub use markdown::Markdown;
-#[cfg(feature = "markdown")]
-pub use markdown::MarkdownStyle;
-#[cfg(feature = "markdown")]
-pub use markdown::MissingImage;
-#[cfg(feature = "markdown")]
-pub use markdown::QuoteFrame;
-#[cfg(feature = "markdown")]
-pub use markdown::TableShrink;
-#[cfg(feature = "markdown")]
-pub use markdown::TaskActiveMark;
-#[cfg(feature = "markdown")]
-pub use markdown::TextLink;
+pub use markdown::{
+    Case, CodeFrame, DiffFrame, Highlight, ImageFrame, InlineBlockKind, InlineBoxItem,
+    InlineBoxPlacement, InlineDecorations, InlineTextCtx, InputEdit, InputTransform, Markdown,
+    MarkdownStyle, MissingImage, QuoteFrame, TableShrink, TaskActiveMark, TextLink,
+};
+pub use media_viewer::{
+    AnnotationId, AnnotationKind, AnnotationStroke, AnnotationTool, AspectRatio,
+    DEFAULT_ERASER_RADIUS, DEFAULT_GHOST_MAX_OPACITY, DEFAULT_GHOST_MIN_OPACITY, DEFAULT_MAX_ZOOM,
+    DEFAULT_MIN_ZOOM, DEFAULT_STROKE_WIDTH, DEFAULT_TWO_UP_GAP, DEFAULT_WIPE_HIT_SLOP,
+    DEFAULT_WIPE_POSITION, EraseMode, GhostConfig, GhostFrameLayer, GhostKind, GhostVisibility,
+    MediaRect, MediaSlot, MediaViewer, MediaViewerEffect, MediaViewerEvent, MediaViewerKeyAction,
+    MediaViewerPhase, MediaViewerState, NormPoint, PaneLayout, ViewerCamera, ViewerLayout,
+    ViewerMode, WipeOrientation, aspect_distance, clamp_camera, compute_viewer_layout,
+    decode_media_viewer_key, displayed_media_rect, distance_to_segment_aspect,
+    erase_annotations_along_segment, evaluate_ghost_visibility, export_px_to_media,
+    fit_aspect_rect, hit_test_wipe_handle, letterbox_bars, max_camera_pan, media_to_export_px,
+    media_to_screen, pan_camera_by, pane_at_point, screen_to_media, screen_to_media_clamped,
+    screen_to_wipe_position, slot_matches, step_media_viewer_phase, visible_annotations_for_frame,
+    zoom_camera_at,
+};
 pub use node_graph::COARSE_NUDGE_MULTIPLIER;
 pub use node_graph::ChangePhase;
 pub use node_graph::ConnectionError;
@@ -419,6 +414,62 @@ pub use swipe_row::SwipeRowBounds;
 pub use swipe_row::SwipeSide;
 pub use swipe_row::SwipeState;
 pub use swipe_row::swipe_context_menu;
+pub use timeline::ClipDiff;
+pub use timeline::ClipId;
+pub use timeline::ClipSnapshot;
+pub use timeline::ClipTone;
+pub use timeline::DEFAULT_FPS;
+pub use timeline::DEFAULT_HEADER_WIDTH;
+pub use timeline::DEFAULT_MAX_PX_PER_FRAME;
+pub use timeline::DEFAULT_MIN_CLIP_DURATION;
+pub use timeline::DEFAULT_MIN_PX_PER_FRAME;
+pub use timeline::DEFAULT_PX_PER_FRAME;
+pub use timeline::DEFAULT_RULER_HEIGHT;
+pub use timeline::DEFAULT_SNAP_THRESHOLD_PX;
+pub use timeline::DEFAULT_TRACK_HEIGHT;
+pub use timeline::DEFAULT_TRIM_HANDLE_PX;
+pub use timeline::DragValidator;
+pub use timeline::Frame;
+pub use timeline::FrameDelta;
+pub use timeline::MarkerId;
+pub use timeline::RippleScope;
+pub use timeline::RulerTick;
+pub use timeline::SnapCandidate;
+pub use timeline::SnapConfig;
+pub use timeline::SnapMatch;
+pub use timeline::SnapSource;
+pub use timeline::Timeline;
+pub use timeline::TimelineClip;
+pub use timeline::TimelineDragKind;
+pub use timeline::TimelineDragPreview;
+pub use timeline::TimelineDragTransaction;
+pub use timeline::TimelineEffect;
+pub use timeline::TimelineEvent;
+pub use timeline::TimelineHit;
+pub use timeline::TimelineKeyAction;
+pub use timeline::TimelineMarker;
+pub use timeline::TimelinePhase;
+pub use timeline::TimelineRejectReason;
+pub use timeline::TimelineState;
+pub use timeline::TimelineTrack;
+pub use timeline::TimelineViewport;
+pub use timeline::TrackId;
+pub use timeline::compute_ruler_ticks;
+pub use timeline::decode_timeline_key;
+pub use timeline::find_best_snap;
+pub use timeline::format_frame_delta;
+pub use timeline::format_timecode;
+pub use timeline::frame_to_x;
+pub use timeline::quantize_delta;
+pub use timeline::quantize_frame;
+pub use timeline::ruler_major_step_frames;
+pub use timeline::ruler_minor_step_frames;
+pub use timeline::step_timeline_phase;
+pub use timeline::track_header_el_key;
+pub use timeline::visible_frame_range;
+pub use timeline::x_to_frame;
+pub use timeline::x_to_frame_f64;
+pub use timeline::zoom_around_x;
 pub use tokens::contrast::TextShortfall;
 pub use tokens::css;
 pub use tokens::find_highlight::FindHighlightColors;

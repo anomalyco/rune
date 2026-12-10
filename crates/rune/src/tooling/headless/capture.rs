@@ -1,7 +1,12 @@
 //! Offscreen readback sink, dynamic capture-target rebinding, and end-of-run summaries for
 //! non-`--desktop` headless runs.
 
+use std::io::Write;
+
+use serde_json::json;
+
 use crate::tooling::{Args, Ev, Trace};
+use crate::tooling::record::DecodedFrame;
 
 use super::frame::{FrameShot, HeadlessLoop};
 use super::windows::{HostedWindow, WindowPool};
@@ -31,37 +36,76 @@ impl OutputSink<'_> {
         self.pending_sink.is_some() || self.writer.has_sink()
     }
 
-    pub(super) fn deliver(&mut self, shot: FrameShot, mut px: Vec<u8>) -> Result<(), String> {
+    #[cfg(test)]
+    pub(super) fn deliver(&mut self, shot: FrameShot, px: Vec<u8>) -> Result<(), String> {
+        self.deliver_frame(shot, DecodedFrame::rgba8_only(px))
+    }
+
+    pub(super) fn deliver_frame(&mut self, shot: FrameShot, frame: DecodedFrame) -> Result<(), String> {
         let FrameShot { shot, chrome, size, wp, hp, time_s } = shot;
-        if shot.snap && let Some(tool) = self.cpu_boot.borrow_mut().as_mut() { tool.gpu(&px, (wp, hp)); }
+        let DecodedFrame { mut rgba8, mut rgba16le, color } = frame;
+        if shot.snap
+            && let Some(px) = rgba8.as_deref()
+            && let Some(tool) = self.cpu_boot.borrow_mut().as_mut()
+        {
+            tool.gpu(px, (wp, hp));
+        }
         if let Some(chrome) = chrome
             && let Some(lights) = chrome.traffic_light_rects_in(size.0, crate::labels::rtl())
         {
-            paint_traffic_lights(&mut px, wp, hp, self.scale, &lights);
+            if let Some(px) = rgba8.as_mut() {
+                paint_traffic_lights(px, wp, hp, self.scale, &lights);
+            }
+            if let Some(px16) = rgba16le.as_mut() {
+                super::chrome::paint_traffic_lights_rgba64le(px16, wp, hp, self.scale, &lights);
+            }
         }
-        if shot.snap && let (Some(path), Some(r)) = (&self.args.snap, self.snap_crop.get()) {
-            crate::render::write_png(path, r[2], r[3], &crate::tooling::crop::crop(&px, wp, r))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-        } else if shot.snap {
-            self.writer.set_size((wp, hp));
-            self.writer.png(self.args.snap.clone().unwrap(), px.clone())?;
+        if shot.snap {
+            let px = rgba8.as_deref().expect("snap frame requires RGBA8 pixels");
+            if let (Some(path), Some(r)) = (&self.args.snap, self.snap_crop.get()) {
+                crate::render::write_png(path, r[2], r[3], &crate::tooling::crop::crop(px, wp, r))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            } else {
+                self.writer.set_size((wp, hp));
+                self.writer.png(self.args.snap.clone().unwrap(), px.to_vec())?;
+            }
         }
         let (wp, hp) = if let Some(r) = self.clip_crop.get() {
-            px = crate::tooling::crop::padded(&px, (wp, hp), r);
+            if let Some(px) = rgba8.as_mut() {
+                *px = crate::tooling::crop::padded(px, (wp, hp), r);
+            }
+            if let Some(px16) = rgba16le.as_mut() {
+                *px16 = crate::tooling::crop::padded_bpp(px16, (wp, hp), r, 8);
+            }
             (r[2], r[3])
         } else { (wp, hp) };
         if shot.dump {
             if self.args.strip.is_some() {
+                let px = rgba8.as_deref().expect("strip frame requires RGBA8 pixels");
                 let (sw, sh) = *self.strip_size.get_or_insert((wp, hp));
                 if self.strip.is_empty() {
                     self.crops_px = crate::tooling::strip::crops_px(&self.args.crops, self.scale, (sw, sh))?;
                 }
-                let strip_px = fit_frame_size(&px, (wp, hp), (sw, sh));
+                let strip_px = fit_frame_size(px, (wp, hp), (sw, sh));
                 self.strip.push(crate::tooling::tile(&strip_px, sw, sh, &self.crops_px, self.gap));
             }
             if let Some(dir) = &self.args.out {
                 self.writer.set_size((wp, hp));
-                self.writer.png(dir.join(format!("frame_{:04}.png", shot.k - self.start_frame)), px.clone())?;
+                let out_path = dir.join(format!("frame_{:04}.png", shot.k - self.start_frame));
+                if rgba16le.is_some() {
+                    let is_hdr = matches!(
+                        color.transfer,
+                        crate::native_surface::Transfer::Pq | crate::native_surface::Transfer::Hlg
+                    );
+                    let png_px = if shot.video {
+                        rgba16le.as_ref().unwrap().clone()
+                    } else {
+                        rgba16le.take().unwrap()
+                    };
+                    self.writer.png16(out_path, png_px, is_hdr)?;
+                } else if let Some(px) = rgba8.as_ref() {
+                    self.writer.png(out_path, px.clone())?;
+                }
             }
         }
         if shot.dump || shot.video || shot.sink { self.frames_written += 1; }
@@ -69,7 +113,11 @@ impl OutputSink<'_> {
             if let Some(sink) = self.pending_sink.take() {
                 self.writer.attach_sink(sink)?;
             }
-            let rgba = if shot.video { px.clone() } else { std::mem::take(&mut px) };
+            let rgba = if shot.video && rgba16le.is_none() {
+                rgba8.as_ref().expect("FrameSink requires RGBA8 pixels").clone()
+            } else {
+                rgba8.take().expect("FrameSink requires RGBA8 pixels")
+            };
             self.writer.sink_frame(crate::tooling::CapturedFrame {
                 width: wp,
                 height: hp,
@@ -83,12 +131,28 @@ impl OutputSink<'_> {
             let (vw, vh) = *self.video_size.get_or_insert((wp, hp));
             if !self.writer.has_video() && let Some(path) = &self.args.video {
                 self.writer.set_size((vw, vh));
-                self.writer.video(path, self.args.video_rate(), self.args.seekable)?;
+                let cfg = crate::tooling::record::VideoConfig::from_args(self.args, rgba16le.is_some(), color);
+                self.writer.video(path, self.args.video_rate(), &cfg)?;
             }
-            let frame_px = if (wp, hp) == (vw, vh) {
-                px
+            let (src, bpp) = if self.writer.video_is_high_depth() {
+                let px16 = rgba16le.unwrap_or_else(|| {
+                    crate::tooling::record::expand_rgba8_to_rgba64le(
+                        rgba8.as_deref().expect("video frame requires pixels"),
+                    )
+                });
+                (px16, 8)
             } else {
-                crate::tooling::crop::padded(&px, (wp, hp), [0, 0, vw, vh])
+                let px8 = rgba8.unwrap_or_else(|| {
+                    crate::tooling::record::rgba16le_to_rgba8(
+                        rgba16le.as_deref().expect("video frame requires pixels"),
+                    )
+                });
+                (px8, 4)
+            };
+            let frame_px = if (wp, hp) == (vw, vh) {
+                src
+            } else {
+                crate::tooling::crop::padded_bpp(&src, (wp, hp), [0, 0, vw, vh], bpp)
             };
             self.writer.frame(frame_px)?;
         }
@@ -125,6 +189,134 @@ fn fit_frame_size<'a>(
     }
 }
 
+impl HeadlessLoop<'_> {
+    pub(super) fn frame_pixel_needs(&self, shot: crate::tooling::Shot) -> (bool, bool) {
+        let high_depth = crate::tooling::record::is_high_depth_format(self.target_format);
+        let need_rgba16 = high_depth && (shot.video || (shot.dump && self.args.out.is_some()));
+        let need_rgba8 = !need_rgba16
+            || shot.snap
+            || shot.sink
+            || (shot.dump && self.args.strip.is_some());
+        (need_rgba8, need_rgba16)
+    }
+
+    pub(super) fn decode_readback_frame(
+        &self,
+        shot: FrameShot,
+        raw: Vec<u8>,
+        format: wgpu::TextureFormat,
+        premultiplied: bool,
+    ) -> DecodedFrame {
+        let (need_rgba8, need_rgba16) = self.frame_pixel_needs(shot.shot);
+        DecodedFrame::decode_raw(
+            raw,
+            format,
+            premultiplied,
+            self.renderer.srgb_blend(),
+            self.gpu_encode(),
+            need_rgba8,
+            need_rgba16,
+        )
+    }
+
+    pub(super) fn finish_readbacks(&mut self, sink: &mut OutputSink<'_>) -> Result<(), String> {
+        let Some(rb) = self.readback.as_mut() else { return Ok(()) };
+        let (fmt, premul) = (rb.format(), rb.premultiplied());
+        let done = rb.try_finish_raw(&self.gpu.device)?;
+        for (shot, raw) in done {
+            let frame = self.decode_readback_frame(shot, raw, fmt, premul);
+            sink.deliver_frame(shot, frame)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn make_readback_room(
+        &mut self,
+        deliver: &mut impl FnMut(FrameShot, DecodedFrame) -> Result<(), String>,
+    ) {
+        let (wp, hp, fmt, premul) = (self.wp, self.hp, self.target_format, self.alpha.is_none());
+        let res = {
+            let rb = self.readback.get_or_insert_with(|| {
+                crate::tooling::record::Readback::with_format(
+                    &self.gpu.device,
+                    wp,
+                    hp,
+                    fmt,
+                    premul,
+                    crate::tooling::record::DEPTH,
+                )
+            });
+            let (rb_fmt, rb_premul) = (rb.format(), rb.premultiplied());
+            rb.try_make_room_raw(&self.gpu.device).map(|done| (done, rb_fmt, rb_premul))
+        };
+        match res {
+            Ok((done, rb_fmt, rb_premul)) => {
+                for (shot, raw) in done {
+                    let frame = self.decode_readback_frame(shot, raw, rb_fmt, rb_premul);
+                    if let Err(err) = deliver(shot, frame) { self.record_error(err); }
+                }
+            }
+            Err(err) => self.record_error(err),
+        }
+    }
+
+    pub(super) fn finish_first_pixels_readback(
+        &mut self,
+        frame_cpu_ms: f64,
+        deliver: &mut impl FnMut(FrameShot, DecodedFrame) -> Result<(), String>,
+    ) {
+        if self.readback.is_none() { return; }
+        let wait = crate::time::now();
+        let res = {
+            let rb = self.readback.as_mut().unwrap();
+            let (rb_fmt, rb_premul) = (rb.format(), rb.premultiplied());
+            rb.try_finish_raw(&self.gpu.device).map(|done| (done, rb_fmt, rb_premul))
+        };
+        match res {
+            Ok((done, rb_fmt, rb_premul)) => {
+                self.in_flight.clear();
+                let decoded: Vec<_> = done
+                    .into_iter()
+                    .map(|(shot, raw)| (shot, self.decode_readback_frame(shot, raw, rb_fmt, rb_premul)))
+                    .collect();
+                let marker = json!({
+                    "headless_ms": self.launched.elapsed().as_secs_f64() * 1000.0,
+                    "state_ms": self.state_ms, "runtime_ms": self.runtime_ms, "gpu_init_ms": self.init_ms,
+                    "frame_cpu_ms": frame_cpu_ms, "readback_ms": wait.elapsed().as_secs_f64() * 1000.0,
+                    "pixel_bytes": decoded.last().map_or(0, |(_, f)| f.byte_len()),
+                });
+                println!("rune-first-pixels {marker}");
+                std::io::stdout().flush().unwrap();
+                for (shot, frame) in decoded {
+                    if let Err(err) = deliver(shot, frame) { self.error.get_or_insert(err); }
+                }
+            }
+            Err(err) => { self.error.get_or_insert(err); }
+        }
+    }
+
+    pub(super) fn poll_ready_readbacks(
+        &mut self,
+        deliver: &mut impl FnMut(FrameShot, DecodedFrame) -> Result<(), String>,
+    ) {
+        if self.readback.is_none() { return; }
+        let res = {
+            let rb = self.readback.as_mut().unwrap();
+            let (rb_fmt, rb_premul) = (rb.format(), rb.premultiplied());
+            rb.try_ready_raw(&self.gpu.device).map(|done| (done, rb_fmt, rb_premul))
+        };
+        match res {
+            Ok((done, rb_fmt, rb_premul)) => {
+                for (shot, raw) in done {
+                    let frame = self.decode_readback_frame(shot, raw, rb_fmt, rb_premul);
+                    if let Err(err) = deliver(shot, frame) { self.error.get_or_insert(err); }
+                }
+            }
+            Err(err) => { self.error.get_or_insert(err); }
+        }
+    }
+}
+
 /// Resizes offscreen GPU capture resources when the capture window changes size from a script
 /// `resize` event, draining in-flight readbacks at the previous dimensions first.
 pub(super) fn resize_capture_target(
@@ -139,17 +331,14 @@ pub(super) fn resize_capture_target(
     if (new_wp, new_hp) == (state.wp, state.hp) {
         return Ok(());
     }
-    if let Some(rb) = state.readback.as_mut() {
-        for (shot, px) in rb.try_finish(&state.gpu.device)? {
-            sink.deliver(shot, px)?;
-        }
-    }
+    state.finish_readbacks(sink)?;
     if let Some(driver) = state.gpu_sink.as_mut() {
         driver.finish_in_flight(&state.gpu.device)?;
     }
     state.wp = new_wp;
     state.hp = new_hp;
     state.target = state.new_target(new_wp, new_hp);
+    state.shutter_accum.clear();
     state.readback = None;
     state.alpha = win.transparent.then(|| {
         crate::render::surface_alpha::AlphaSurface::new(&state.gpu.device, state.target_format, (new_wp, new_hp))
@@ -171,9 +360,7 @@ pub(super) fn rebind_capture_target(
     fps: f64,
     gate_out: Option<&std::path::PathBuf>,
 ) -> Result<(), String> {
-    if let Some(rb) = state.readback.as_mut() {
-        for (shot, px) in rb.try_finish(&state.gpu.device)? { sink.deliver(shot, px)?; }
-    }
+    state.finish_readbacks(sink)?;
     if let Some(driver) = state.gpu_sink.as_mut() {
         driver.finish_in_flight(&state.gpu.device)?;
     } else if let Some(gs) = win.gpu_frame_sink.take() {
@@ -181,7 +368,12 @@ pub(super) fn rebind_capture_target(
     }
     let max_dim = state.gpu.device.limits().max_texture_dimension_2d;
     let (new_wp, new_hp) = clamped_dims_px(win.size, scale, max_dim);
-    let (new_format, new_srgb) = super::gpu_sink::resolve_capture_format(state.requested_gpu_format(), win.app.rt().srgb_blend());
+    let plan = super::gpu_sink::resolve_capture_plan(
+        state.requested_gpu_format(),
+        state.gpu_encode(),
+        win.app.rt().srgb_blend(),
+    );
+    let (new_format, new_srgb) = (plan.render_format, plan.srgb_blend);
     win.app.rt_mut().set_srgb_blend(new_srgb);
     state.size = win.size;
     state.wp = new_wp;
@@ -207,6 +399,7 @@ pub(super) fn rebind_capture_target(
     }
     state.renderer.set_srgb_blend(new_srgb);
     state.target = state.new_target(new_wp, new_hp);
+    state.shutter_accum.clear();
     state.readback = None;
     state.alpha = win.transparent.then(|| crate::render::surface_alpha::AlphaSurface::new(&state.gpu.device, new_format, (new_wp, new_hp)));
     if let Some((ov, ui)) = state.overlay.as_mut() {

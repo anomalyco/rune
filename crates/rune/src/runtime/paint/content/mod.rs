@@ -7,6 +7,7 @@ pub(in crate::runtime) mod shape_patch;
 mod text;
 
 pub(in crate::runtime) use text::GradientGlyphCache;
+pub(in crate::runtime::paint) use text::TextLeaf;
 
 use super::*;
 
@@ -32,8 +33,9 @@ pub(in crate::runtime) struct LeafBox {
     pub snaps: bool,
     pub radii: [f32; 4],
     pub sc: f32,
-    /// Keep vector shape stroke widths at window scale `s` instead of `sc * s`.
-    pub non_scaling_strokes: bool,
+    /// Scale factor for vector shape stroke widths (`sc` normally, or the target DPI ratio
+    /// `scale_ratio` under `El::non_scaling_strokes` so strokes stay in screen units).
+    pub stroke_sc: f32,
     pub o: f32,
     pub draw: f32,
     pub clip: [f32; 4],

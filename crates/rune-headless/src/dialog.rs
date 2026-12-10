@@ -38,6 +38,39 @@ pub fn dialog_focus_shield() -> El {
         .on_press(TxHandler::any(|tx| tx.live_only()))
 }
 
+macro_rules! dialog_setters {
+    () => {};
+    ($(#[$m:meta])* [set] $f:ident($p:ident: $T:ty); $($rest:tt)*) => {
+        $(#[$m])*
+        pub fn $f(mut self, $p: $T) -> Self { self.$f = $p; self }
+        dialog_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [some] $f:ident($p:ident: $T:ty) => $field:ident; $($rest:tt)*) => {
+        $(#[$m])*
+        pub fn $f(mut self, $p: $T) -> Self { self.$field = Some($p); self }
+        dialog_setters!($($rest)*);
+    };
+    ($(#[$m:meta])* [nonblank] $f:ident($p:ident: impl Into<String>); $($rest:tt)*) => {
+        $(#[$m])*
+        pub fn $f(mut self, $p: impl Into<String>) -> Self { self.$f = nonblank($p); self }
+        dialog_setters!($($rest)*);
+    };
+}
+
+macro_rules! alert_dialog_forwarders {
+    () => {};
+    ($(#[$m:meta])* [s $S:ident] $f:ident($p:ident: $T:ty); $($rest:tt)*) => {
+        $(#[$m])*
+        pub fn $f<$S: 'static>(mut self, $p: $T) -> Self { self.0 = self.0.$f($p); self }
+        alert_dialog_forwarders!($($rest)*);
+    };
+    ($(#[$m:meta])* [fwd] $f:ident($p:ident: $T:ty); $($rest:tt)*) => {
+        $(#[$m])*
+        pub fn $f(mut self, $p: $T) -> Self { self.0 = self.0.$f($p); self }
+        alert_dialog_forwarders!($($rest)*);
+    };
+}
+
 /// Headless dialog builder: mounts an unstyled dialog surface into `layer` while `open` is true,
 /// pairing WAI-ARIA `dialog` / `alertdialog` semantics with Rune's modal focus trap, backdrop
 /// scrim, `Escape` / outside-click dismissal, and optional focus return.
@@ -94,32 +127,40 @@ impl Dialog {
         dialog_focus_shield()
     }
 
-    /// Controls whether the dialog (and its modal scrim) is mounted into `layer`.
-    pub fn open(mut self, open: bool) -> Self {
-        self.open = open;
-        self
-    }
-
-    /// Whether the dialog opens as a modal (`true` by default). When `false`, no scrim or focus
-    /// trap is mounted so background elements remain interactive, outside clicks are ignored, and
-    /// `Escape` still triggers [`Self::on_close`] unless [`Self::close_disabled`] is set.
-    pub fn modal(mut self, modal: bool) -> Self {
-        self.modal = modal;
-        self
-    }
-
-    /// Whether primary/secondary clicks outside a modal dialog invoke [`Self::on_close`] (`true`
-    /// for [`Dialog::new`], `false` for [`Dialog::alert`]). Ignored for non-modal dialogs.
-    pub fn click_outside(mut self, close: bool) -> Self {
-        self.click_outside = close;
-        self
-    }
-
-    /// Locks dismissal while an action is in flight: ignores `Escape` and outside clicks while
-    /// keeping the modal focus trap active when `modal` is `true`.
-    pub fn close_disabled(mut self, disabled: bool) -> Self {
-        self.close_disabled = disabled;
-        self
+    dialog_setters! {
+        /// Controls whether the dialog (and its modal scrim) is mounted into `layer`.
+        [set] open(open: bool);
+        /// Whether the dialog opens as a modal (`true` by default). When `false`, no scrim or focus
+        /// trap is mounted so background elements remain interactive, outside clicks are ignored, and
+        /// `Escape` still triggers [`Self::on_close`] unless [`Self::close_disabled`] is set.
+        [set] modal(modal: bool);
+        /// Whether primary/secondary clicks outside a modal dialog invoke [`Self::on_close`] (`true`
+        /// for [`Dialog::new`], `false` for [`Dialog::alert`]). Ignored for non-modal dialogs.
+        [set] click_outside(close: bool);
+        /// Locks dismissal while an action is in flight: ignores `Escape` and outside clicks while
+        /// keeping the modal focus trap active when `modal` is `true`.
+        [set] close_disabled(disabled: bool);
+        /// Accessible name (`aria-label`) on the dialog surface (blank values leave it unset so
+        /// [`Self::labelled_by`] can take effect).
+        [nonblank] label(label: impl Into<String>);
+        /// Key of the element whose text names the dialog (`aria-labelledby`).
+        [nonblank] labelled_by(key: impl Into<String>);
+        /// Key of the element whose text describes the dialog (`aria-describedby`).
+        [nonblank] described_by(key: impl Into<String>);
+        /// Key of the element that should receive keyboard focus when this dialog closes
+        /// ([`El::focus_return`]).
+        [nonblank] focus_return(trigger_key: impl Into<String>);
+        /// Supplies the custom dialog panel element mounted into `layer` while open.
+        [some] content(content: El) => content;
+        /// Supplies a custom backdrop element for modal dialogs (for example tinted with a theme
+        /// scrim colour and overlay motion). Positioned full-window, keyed `{key}-scrim`, and hidden
+        /// from assistive technology at build time.
+        [some] scrim(scrim: El) => scrim;
+        /// Supplies a custom outer layer container wrapping the dialog panel (defaults to a centred
+        /// `col()`). Positioned full-window and keyed `{key}-layer` at build time.
+        [some] layer_box(container: El) => layer_box;
+        /// Installs a pre-erased [`TxHandler`] for dialog dismissal.
+        [some] on_close_handler(handler: TxHandler) => close;
     }
 
     /// ARIA role applied to the dialog surface (`"dialog"` by default; blank values are ignored).
@@ -130,41 +171,9 @@ impl Dialog {
         self
     }
 
-    /// Accessible name (`aria-label`) on the dialog surface (blank values leave it unset so
-    /// [`Self::labelled_by`] can take effect).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = nonblank(label);
-        self
-    }
-
     /// Accessible description (`aria-description`) on the dialog surface.
     pub fn description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
-        self
-    }
-
-    /// Key of the element whose text names the dialog (`aria-labelledby`).
-    pub fn labelled_by(mut self, key: impl Into<String>) -> Self {
-        self.labelled_by = nonblank(key);
-        self
-    }
-
-    /// Key of the element whose text describes the dialog (`aria-describedby`).
-    pub fn described_by(mut self, key: impl Into<String>) -> Self {
-        self.described_by = nonblank(key);
-        self
-    }
-
-    /// Key of the element that should receive keyboard focus when this dialog closes
-    /// ([`El::focus_return`]).
-    pub fn focus_return(mut self, trigger_key: impl Into<String>) -> Self {
-        self.focus_return = nonblank(trigger_key);
-        self
-    }
-
-    /// Supplies the custom dialog panel element mounted into `layer` while open.
-    pub fn content(mut self, content: El) -> Self {
-        self.content = Some(content);
         self
     }
 
@@ -173,21 +182,6 @@ impl Dialog {
         if self.open {
             self.content = Some(render());
         }
-        self
-    }
-
-    /// Supplies a custom backdrop element for modal dialogs (for example tinted with a theme
-    /// scrim colour and overlay motion). Positioned full-window, keyed `{key}-scrim`, and hidden
-    /// from assistive technology at build time.
-    pub fn scrim(mut self, scrim: El) -> Self {
-        self.scrim = Some(scrim);
-        self
-    }
-
-    /// Supplies a custom outer layer container wrapping the dialog panel (defaults to a centred
-    /// `col()`). Positioned full-window and keyed `{key}-layer` at build time.
-    pub fn layer_box(mut self, container: El) -> Self {
-        self.layer_box = Some(container);
         self
     }
 
@@ -202,12 +196,6 @@ impl Dialog {
     /// announce in the same commit.
     pub fn on_close_tx<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.on_close_handler(TxHandler::new(f))
-    }
-
-    /// Installs a pre-erased [`TxHandler`] for dialog dismissal.
-    pub fn on_close_handler(mut self, handler: TxHandler) -> Self {
-        self.close = Some(handler);
-        self
     }
 
     /// When `open` is true, pushes the modal scrim (if modal) and the keyed layer containing the
@@ -278,94 +266,37 @@ impl AlertDialog {
         Self(Dialog::alert(key))
     }
 
-    /// Controls whether the alert dialog is mounted into `layer`.
-    pub fn open(mut self, open: bool) -> Self {
-        self.0 = self.0.open(open);
-        self
-    }
-
-    /// Whether clicks outside the alert dialog dismiss it (`false` by default).
-    pub fn click_outside(mut self, close: bool) -> Self {
-        self.0 = self.0.click_outside(close);
-        self
-    }
-
-    /// Locks dismissal while an action is in flight.
-    pub fn close_disabled(mut self, disabled: bool) -> Self {
-        self.0 = self.0.close_disabled(disabled);
-        self
-    }
-
-    /// Accessible name (`aria-label`) on the alert dialog surface.
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.0 = self.0.label(label);
-        self
-    }
-
-    /// Accessible description (`aria-description`) on the alert dialog surface.
-    pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.0 = self.0.description(description);
-        self
-    }
-
-    /// Key of the element whose text names the alert dialog (`aria-labelledby`).
-    pub fn labelled_by(mut self, key: impl Into<String>) -> Self {
-        self.0 = self.0.labelled_by(key);
-        self
-    }
-
-    /// Key of the element whose text describes the alert dialog (`aria-describedby`).
-    pub fn described_by(mut self, key: impl Into<String>) -> Self {
-        self.0 = self.0.described_by(key);
-        self
-    }
-
-    /// Key of the element that should receive keyboard focus when this alert dialog closes.
-    pub fn focus_return(mut self, trigger_key: impl Into<String>) -> Self {
-        self.0 = self.0.focus_return(trigger_key);
-        self
-    }
-
-    /// Supplies the custom alert dialog panel element.
-    pub fn content(mut self, content: El) -> Self {
-        self.0 = self.0.content(content);
-        self
-    }
-
-    /// Supplies the custom alert dialog panel lazily when `open` is true.
-    pub fn content_with(mut self, render: impl FnOnce() -> El) -> Self {
-        self.0 = self.0.content_with(render);
-        self
-    }
-
-    /// Supplies a custom backdrop element.
-    pub fn scrim(mut self, scrim: El) -> Self {
-        self.0 = self.0.scrim(scrim);
-        self
-    }
-
-    /// Supplies a custom outer layer container wrapping the panel.
-    pub fn layer_box(mut self, container: El) -> Self {
-        self.0 = self.0.layer_box(container);
-        self
-    }
-
-    /// Registers a dismissal callback for `Escape` (and outside clicks when enabled).
-    pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.0 = self.0.on_close(f);
-        self
-    }
-
-    /// [`Self::on_close`] whose callback also receives [`Tx`].
-    pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.0 = self.0.on_close_tx(f);
-        self
-    }
-
-    /// Installs a pre-erased [`TxHandler`] for alert dialog dismissal.
-    pub fn on_close_handler(mut self, handler: TxHandler) -> Self {
-        self.0 = self.0.on_close_handler(handler);
-        self
+    alert_dialog_forwarders! {
+        /// Controls whether the alert dialog is mounted into `layer`.
+        [fwd] open(open: bool);
+        /// Whether clicks outside the alert dialog dismiss it (`false` by default).
+        [fwd] click_outside(close: bool);
+        /// Locks dismissal while an action is in flight.
+        [fwd] close_disabled(disabled: bool);
+        /// Accessible name (`aria-label`) on the alert dialog surface.
+        [fwd] label(label: impl Into<String>);
+        /// Accessible description (`aria-description`) on the alert dialog surface.
+        [fwd] description(description: impl Into<String>);
+        /// Key of the element whose text names the alert dialog (`aria-labelledby`).
+        [fwd] labelled_by(key: impl Into<String>);
+        /// Key of the element whose text describes the alert dialog (`aria-describedby`).
+        [fwd] described_by(key: impl Into<String>);
+        /// Key of the element that should receive keyboard focus when this alert dialog closes.
+        [fwd] focus_return(trigger_key: impl Into<String>);
+        /// Supplies the custom alert dialog panel element.
+        [fwd] content(content: El);
+        /// Supplies the custom alert dialog panel lazily when `open` is true.
+        [fwd] content_with(render: impl FnOnce() -> El);
+        /// Supplies a custom backdrop element.
+        [fwd] scrim(scrim: El);
+        /// Supplies a custom outer layer container wrapping the panel.
+        [fwd] layer_box(container: El);
+        /// Registers a dismissal callback for `Escape` (and outside clicks when enabled).
+        [s S] on_close(f: impl Fn(&mut S) + 'static);
+        /// [`Self::on_close`] whose callback also receives [`Tx`].
+        [s S] on_close_tx(f: impl Fn(&mut S, &mut Tx) + 'static);
+        /// Installs a pre-erased [`TxHandler`] for alert dialog dismissal.
+        [fwd] on_close_handler(handler: TxHandler);
     }
 
     /// Unwraps the underlying [`Dialog`] builder.

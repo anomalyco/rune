@@ -24,9 +24,6 @@ naga = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 winit = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 ```
 
 The library target is named `rune`, so Rust code imports `use rune::...;` directly:

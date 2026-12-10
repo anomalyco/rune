@@ -8,9 +8,13 @@ use crate::{OverlayLevel, ResizeAnchor, ResizeEdge, WindowPlacement};
 
 pub(crate) mod compose;
 pub(crate) mod drain;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod host;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod input;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod machine;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod overlay;
 mod slot;
 pub(crate) mod window;

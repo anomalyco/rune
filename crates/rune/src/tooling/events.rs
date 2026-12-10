@@ -106,7 +106,7 @@ impl Kind {
     /// Whether replaying this step in a live `--window-script` opens an arrival-time scope
     /// (`Tx::input_time()` and `RuntimeCore::input_clock()`), matching native host input events
     /// classified by `input::time::Kind::of`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
     pub(crate) fn stamps_input_time(&self) -> bool {
         match self {
             Kind::Move
@@ -375,7 +375,7 @@ pub(crate) fn dispatch_inspect_one_event(
 }
 
 /// Outcome of dispatching an `--inspect-socket` `input` batch across one or more windows.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct InspectInputOutcome {
     pub(crate) dispatched: usize,
@@ -386,7 +386,7 @@ pub(crate) struct InspectInputOutcome {
 
 /// Multi-window view used by [`dispatch_inspect_window_batch`] so live native hosts and unit tests
 /// share cross-window `Kind::SelectWindow`, `AppDrag`, and [`SyntheticDragOut`] dispatch.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
 pub(crate) trait InspectWindowSet {
     fn find_window(&self, key: &str) -> Option<usize>;
     fn window_key(&self, idx: usize) -> &str;
@@ -413,7 +413,7 @@ pub(crate) fn cancel_batch_app_drag(prior: Option<crate::app_drag::AppDragId>) {
 /// Dispatches an `--inspect-socket` `input` event sequence across live windows, supporting
 /// mid-gesture `Kind::SelectWindow` switches while preserving cross-window `AppDrag` and
 /// [`SyntheticDragOut`] state.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
 pub(crate) fn dispatch_inspect_window_batch<W: InspectWindowSet>(
     windows: &mut W,
     initial_idx: usize,
@@ -469,7 +469,7 @@ pub(crate) fn dispatch_inspect_window_batch<W: InspectWindowSet>(
 }
 
 /// Single-window `--inspect-socket` event batch dispatcher.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_inspect_events(
     rt: &mut crate::runtime::RuntimeCore,
@@ -622,11 +622,13 @@ pub(crate) fn script_point(
 
 /// The `--window-script` file's events, parsed as `--script` parses its own. An unreadable or
 /// unparsable file ends the process before any window opens.
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
 pub(crate) fn read_window_script(args: &Args) -> Option<Vec<Ev>> {
     try_read_window_script(args).unwrap_or_else(|e| die(&e))
 }
 
 /// Fallible counterpart of [`read_window_script`].
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 pub(crate) fn try_read_window_script(args: &Args) -> Result<Option<Vec<Ev>>, String> {
     args.window_script.as_ref().map(|path| {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -777,7 +779,7 @@ pub(crate) fn try_read_script(args: &Args) -> Result<Option<Value>, String> {
 
 #[cfg(test)]
 pub(crate) fn load_script(script: &Value) -> Vec<Ev> {
-    try_load_script(script).unwrap_or_else(|e| die(&e))
+    try_load_script(script).unwrap_or_else(|e| panic!("invalid test script: {e}"))
 }
 
 pub(crate) fn try_load_script(script: &Value) -> Result<Vec<Ev>, String> {

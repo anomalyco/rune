@@ -28,6 +28,7 @@ pub(in crate::window) mod events;
 mod frame_apply;
 pub(in crate::window) mod gpu_loss;
 mod init;
+#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
 pub(in crate::window) mod inspect;
 pub(in crate::window) mod lifecycle;
 mod opacity;
@@ -36,6 +37,7 @@ pub(in crate::window) mod render;
 pub(in crate::window) mod shared;
 pub(in crate::window) mod shell_requests;
 pub(in crate::window) mod stepping;
+#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
 pub(in crate::window) mod window_script;
 
 #[cfg(test)]
@@ -62,7 +64,7 @@ pub(in crate::window) struct SpecGeometry {
     pub min_size: Option<(f32, f32)>,
 }
 
-pub(in crate::window) struct Host {
+pub(crate) struct Host {
     /// The app's waker ran and its event isn't handled yet (`WakeEvent::App`): work it brought (a
     /// streamed token, a tool's result) may already be readable, so no frame is loop-only until
     /// the event's `drain` has polled it.
@@ -191,12 +193,17 @@ pub(in crate::window) struct Host {
     pub(in crate::window) app: Box<dyn WindowApp>,
     /// Before `win` and `gpu`: fields drop in order, and the trace waits for the window's last
     /// present times.
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     pub(in crate::window) trace: Option<crate::tooling::Trace>,
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     pub(in crate::window) trace_start: Option<Instant>,
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     pub(in crate::window) trace_frames: usize,
     /// `--window-script`: the script this window replays (`window_script`).
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     pub(in crate::window) window_script: Option<window_script::WindowScript>,
     /// `--inspect-socket`: per-window synthetic pointer anchor and optional virtual clock.
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,
     pub(in crate::window) meter: SurfaceMeter,
     /// Before `win`: drops and releases the platform hold (including Wayland `zwp_idle_inhibitor_v1`) before `Win` drops.
@@ -420,6 +427,159 @@ impl Host {
     pub(in crate::window::host) fn take_valid_parked_gpu(&mut self) -> Option<(Arc<Gpu>, Renderer)> {
         self.evict_stale_parked_gpu();
         self.parked_gpu.take()
+    }
+
+    #[inline]
+    pub(in crate::window) fn is_tracing(&self) -> bool {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        { self.trace.is_some() || self.args.trace.is_some() }
+        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        { false }
+    }
+
+    #[inline]
+    pub(in crate::window) fn has_trace_frames(&self) -> bool {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        { self.trace.is_some() && self.args.frames.is_some() }
+        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        { false }
+    }
+
+    #[inline]
+    pub(in crate::window) fn settle_trace_presents(&mut self) {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        if let Some(trace) = &mut self.trace {
+            trace.settle_presents(crate::frame::present_time::SETTLE);
+        }
+    }
+
+    #[inline]
+    pub(in crate::window) fn clear_trace(&mut self) {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        { self.trace = None; }
+    }
+
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
+    pub(in crate::window) fn open_trace_if_needed(&mut self, now: Instant) {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        {
+            let Some(path) = &self.args.trace else { return };
+            if self.trace.is_some() { return; }
+            let Some(l) = self.win.as_ref() else { return };
+            let hz = draw::display_hz(l).unwrap_or(60.0);
+            let rt = self.app.rt_mut();
+            let mut trace = crate::tooling::Trace::open_clock(path, rt.viewport, hz, rt.env.scale, "wall");
+            trace.all = self.args.trace_all;
+            #[cfg(target_os = "macos")]
+            if let Some(log) = self.present_log.clone() && l.native.present.is_some() {
+                trace.record_presents(log, now);
+            }
+            trace.record_surface(self.meter.shared(), rt.host.app_stats);
+            self.trace = Some(trace);
+            self.trace_start = Some(now);
+            rt.scene.store_mut().audit_retargets(true);
+        }
+    }
+
+    /// Records one traced frame; returns `true` when `--frames` finished the run.
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
+    pub(in crate::window) fn record_trace_frame(
+        &mut self,
+        now: Instant,
+        submitted: Instant,
+        target: Option<Instant>,
+        drawable: Option<u64>,
+    ) -> bool {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        {
+            let Some(trace) = self.trace.as_mut() else { return false };
+            let hz = self.win.as_ref().and_then(draw::display_hz);
+            let target_ms = target.zip(self.trace_start).map(|(target, start)| crate::frame::present_time::ms_since(start, target));
+            // A frame count keeps the trace redrawing while idle, as below.
+            let continuous = !self.idle || self.args.frames.is_some();
+            let timing = crate::tooling::FrameTiming { target_ms, drawable, continuous, hz };
+            trace.frame_timed_core(
+                self.app.rt_mut(),
+                submitted.saturating_duration_since(self.trace_start.unwrap_or(now)).as_secs_f64() * 1000.0,
+                now.elapsed().as_secs_f64() * 1000.0,
+                timing,
+            );
+            self.trace_frames += 1;
+            if self.args.frames.is_some_and(|n| self.trace_frames >= n) {
+                // While the window still shows its last frames.
+                trace.settle_presents(crate::frame::present_time::SETTLE);
+                self.idle_inhibit.release();
+                self.finish_host();
+                return true;
+            }
+            false
+        }
+        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        { false }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(in crate::window) fn has_window_script(&self) -> bool {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        { self.window_script.is_some() }
+        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        { false }
+    }
+
+    #[inline]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
+    pub(in crate::window) fn start_window_script(&mut self, now: Instant) {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        if let Some(script) = &mut self.window_script { script.start(now); }
+    }
+
+    #[inline]
+    pub(in crate::window) fn window_script_next_at(&self) -> Option<Instant> {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        { self.window_script.as_ref().and_then(|s| s.next_at()) }
+        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        { None }
+    }
+
+    #[inline]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
+    pub(in crate::window) fn maybe_replay_window_script(&mut self, now: Instant) {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        if self.window_script.is_some() { self.replay_window_script(now); }
+    }
+
+    #[inline]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
+    pub(in crate::window) fn drops_window_script_event(&self, event: &winit::event::WindowEvent) -> bool {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        { window_script::drops(self.window_script.is_some(), event) }
+        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        { false }
+    }
+
+    #[inline]
+    pub(in crate::window) fn virtual_clock_enabled(&self) -> bool {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        { self.inspect.virtual_clock_enabled() }
+        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        { false }
+    }
+
+    #[inline]
+    pub(in crate::window) fn take_virtual_dt(&mut self) -> Option<f64> {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        { self.inspect.take_virtual_dt() }
+        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        { None }
+    }
+
+    #[inline]
+    pub(in crate::window) fn has_pending_virtual_dt(&self) -> bool {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        { self.inspect.has_pending_virtual_dt() }
+        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        { false }
     }
 }
 

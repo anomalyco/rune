@@ -581,7 +581,6 @@ fn live_text_with_inline_box_preserves_room_and_places_child_across_tabular_and_
             .find(|n| n.key.as_deref() == Some(k))
             .unwrap()
             .text()
-            .as_deref()
             .unwrap()
             .content
             .clone()

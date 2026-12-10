@@ -26,6 +26,12 @@
 //! On Windows, Media Foundation decodes on a thread per clip, on the GPU where it can, into
 //! shared NV12 textures Rune samples in place; WASAPI plays the sound (`windows`).
 //!
+//! On Linux, GStreamer 1.0 (`playbin3`/`playbin` + `appsink`, loaded at runtime via `dlopen`)
+//! decodes video into NV12 or BGRA frames pushed to [`NativeSurface`] and plays audio through the
+//! system audio sink (`linux`). No GStreamer development headers are needed at build time;
+//! install `gstreamer1.0` and `gst-plugins-base`/`good`/`bad`/`libav` at runtime for codec
+//! support. Missing runtime libraries fail cleanly with [`PlayerState::Failed`].
+//!
 //! On the web, with `web-video`, the browser handles decoding and audio output, and a detached
 //! `<video>` feeds decoded pictures to the GPU. Same-origin or CORS-enabled URLs are supported;
 //! custom headers are not, and audible playback typically needs a user gesture.
@@ -35,6 +41,11 @@
 mod control;
 #[cfg(all(target_os = "macos", feature = "macos-media", feature = "ogg-audio"))]
 mod foreign;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod linux;
+#[cfg(target_os = "linux")]
+use self::linux as backend;
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
 mod macos;
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
@@ -52,9 +63,9 @@ mod thumbnails;
 #[cfg(any(all(target_os = "macos", feature = "macos-media"), test))]
 #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
 mod turn;
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
 mod unsupported;
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
 use unsupported as backend;
 mod waker;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]

@@ -45,6 +45,12 @@ pub(crate) mod macos_display_link_recovery;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "platform/macos/launch_policy.rs"]
 pub(crate) mod macos_launch_policy;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/popup/geometry.rs"]
+pub(crate) mod macos_popup_geometry;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/popup/lifecycle.rs"]
+pub(crate) mod macos_popup_lifecycle;
 #[cfg(target_vendor = "apple")]
 pub(crate) use rune_core::main_queue;
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
@@ -90,6 +96,12 @@ pub(crate) mod win32_layered;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/maximize_no_activate_tests.rs"]
 mod win32_maximize_no_activate_tests;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/popup"]
+pub(crate) mod win32_popup {
+    pub(crate) mod geometry;
+    pub(crate) mod machine;
+}
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/winrt.rs"]
 pub(crate) mod win32_winrt;

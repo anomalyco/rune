@@ -360,7 +360,10 @@ fn advance(g: &str, font: TextStyle) -> f32 {
 /// matches survive in runs of two or more, or alone when they hold their place (the ":" of
 /// "1:00" → "0:59"); a lone letter that would slide among changing neighbours changes too, so
 /// "Copy password" → "Copied, clears in" doesn't leave a stray "r" gliding across the label. A
-/// `trailing` label matches from the right.
+/// place is counted from the edge the label is anchored to: the start, or the end of a
+/// `trailing` label, which also matches from the right. Counting a leading label's places from
+/// the end would hold the "a" and "s" of "Copy password" against "Copied, clears in " (both seven
+/// and six graphemes from the end) and glide them across the label.
 pub(crate) fn diff(old: &[&str], new: &[&str], trailing: bool) -> Vec<Option<usize>> {
     let mut out = vec![None; new.len()];
     let n = old.len().min(new.len());
@@ -386,10 +389,7 @@ pub(crate) fn diff(old: &[&str], new: &[&str], trailing: bool) -> Vec<Option<usi
     if a.is_empty() || b.is_empty() || a.len() * b.len() > LCS_BUDGET {
         return out;
     }
-    let shift = |i: usize, j: usize| {
-        let end = (a.len() - i).abs_diff(b.len() - j);
-        if trailing { end } else { i.abs_diff(j).min(end) }
-    };
+    let shift = |i: usize, j: usize| if trailing { (a.len() - i).abs_diff(b.len() - j) } else { i.abs_diff(j) };
     // A weighted LCS (suffix table): each match scores more the less it slides, so among
     // equally long subsequences the one that stays in place wins.
     let weight = |i: usize, j: usize| 8 - shift(i, j).min(7) as u32;

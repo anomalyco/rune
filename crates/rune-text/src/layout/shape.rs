@@ -205,13 +205,14 @@ impl TextSystem {
         {
             if plain_single && entry.fits_single_line(max_width) {
                 entry.used = g;
+                if max_width.is_some() { entry.clear_unconstrained(); }
                 return entry.value.clone();
             }
             self.rebroken += 1;
             let _break_time = crate::profile::TextScope::enter();
-            // One this commit hasn't used and nothing else holds moves to the new width and
-            // re-breaks in place; otherwise the shaped runs are copied.
-            let (moves, mut l) = (entry.used != g && Rc::strong_count(&entry.value) == 1, entry.value.clone());
+            // One this commit hasn't used (or an unheld unconstrained probe moving to a definite
+            // width) moves to the new width and re-breaks in place; otherwise shaped runs copy.
+            let (moves, old_prepared, mut l) = (entry.can_rebreak_in_place(g, max_width), entry.prepared_pass(), entry.value.clone());
             if moves { self.layouts.remove(&prev); self.glyph_cache.forget(&l); }
             let layout = Rc::make_mut(&mut l);
             break_lines(layout);
@@ -219,7 +220,7 @@ impl TextSystem {
             // Re-broken, in place or as a copy: whatever it draws now is its own.
             self.layout_ids.build(&l);
             let adv = super::cache::single_line_advance(&l, text, plain_single);
-            self.layouts.insert(key, Entry::new(l.clone(), g, text.len(), shape_key).with_single_line_adv(adv));
+            self.layouts.insert(key, Entry::rebroken(l.clone(), g, text.len(), shape_key, adv, max_width, if moves { old_prepared } else { 0 }));
             self.shapes.insert(shape_key, key);
             return l;
         }
@@ -683,12 +684,15 @@ impl TextSystem {
                     vertical_align,
                 });
             }
-            parley_engine::with_byte_order_ltr(byte_order, || parley_engine::with_no_wrap_analysis(no_wrap_analysis, || b.build_into(layout, text)));
+            crate::fonts::web_fallback::build_layout_into(b, layout, text, byte_order, no_wrap_analysis, sans, mono, mono_style, spans, &resolved_styles.families);
             break_lines(layout);
         };
         // Reuse one `Layout<Ink>` across the initial pass and up-to-3 retry passes so Parley's
         // internal glyph, cluster, run, line, and style buffers grow in place instead of being
         // discarded and reallocated on every correction pass.
+        if keep != Keep::Secret && text.len() > super::cache::LAYOUT_CX_RESET_TEXT_BYTES {
+            self.layout_cx_scratch.step(super::cache::LayoutCxScratchEvent::OversizedShape);
+        }
         let mut layout = Layout::default();
         build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &[], &[], &[]);
         // On Windows, system faces as DirectWrite picks them for each run's weight, as Chromium.
@@ -767,7 +771,7 @@ impl TextSystem {
         }
         if cache {
             let adv = super::cache::single_line_advance(&l, text, plain_single);
-            self.layouts.insert(key, Entry::new(l.clone(), g, text.len(), shape_key).with_single_line_adv(adv));
+            self.layouts.insert(key, Entry::new(l.clone(), g, text.len(), shape_key).with_single_line_adv(adv).with_unconstrained(max_width.is_none()));
             self.shapes.insert(shape_key, key);
         }
         if let Some(shared) = shared {

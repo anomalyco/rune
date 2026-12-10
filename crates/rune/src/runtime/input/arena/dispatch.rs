@@ -104,7 +104,7 @@ impl ActiveArena {
         if !time.is_finite() {
             return fallback_clock;
         }
-        let offset = *self.touch_time_offset.get_or_insert_with(|| fallback_clock - time);
+        let offset = *self.touch_time_offset.get_or_insert(fallback_clock - time);
         let mapped = time + offset;
         if mapped.is_finite() { mapped } else { fallback_clock }
     }

@@ -129,6 +129,7 @@ pub(super) struct NestedSnapshot {
     layout_origin: f64,
     tail_omitted: f64,
     pinned_header: Option<usize>,
+    pinned_fill: crate::el::virtual_list::PinnedFill,
     anchor: Option<(String, f64)>,
     anchor_offset: Option<f64>,
 }
@@ -143,6 +144,7 @@ impl NestedSnapshot {
         v.layout_origin = self.layout_origin;
         v.tail_omitted = self.tail_omitted;
         v.pinned_header = self.pinned_header;
+        v.set_pinned_fill(self.pinned_fill);
         v.anchor = self.anchor;
         v.anchor_offset = self.anchor_offset;
     }
@@ -283,15 +285,20 @@ pub(super) fn verify_nested_lists(
             layout_origin: v.layout_origin,
             tail_omitted: v.tail_omitted,
             pinned_header: v.pinned_header,
+            pinned_fill: v.pinned_fill(),
             anchor: v.anchor.take(),
             anchor_offset: v.anchor_offset,
         };
-        let budget = v.indexed && m.pass.spreads_rows() && !tx.commit.lands();
         let shown = std::mem::take(&mut v.shown);
+        let budget = if v.indexed && m.pass.spreads_rows() && !tx.commit.lands() {
+            crate::el::virtual_list::SelectBudget::Scroll(&shown)
+        } else {
+            crate::el::virtual_list::SelectBudget::None
+        };
         if m.hold_windows && m.pass.spreads_rows() && !v.needs_window(list_offset, list_pinned) {
             v.hold(list_offset, list_pinned);
         } else {
-            v.select(list_offset, list_pinned, budget.then_some(&shown));
+            v.select_with(list_offset, list_pinned, budget, false);
         }
         v.shown = shown;
         let same_window = v.mounted == Some(crate::el::virtual_list::Mounted::of(v));
@@ -340,6 +347,7 @@ fn precheck_nested(
     if !v.indexed
         || v.mounted.is_none()
         || v.is_restored_pending()
+        || v.has_deferred_pinned_fill()
         || v.reveal_selected.is_some()
         || v.set_pos.is_some()
         || v.eager_set_items.is_some()
@@ -425,7 +433,7 @@ fn precheck_nested(
     let kept_req = m.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
     let held = !v.horizontal
         && scroll_spec.stick_bottom
-        && (tx.commit.pins_bottom() || (!kept_req && old_scroll.map_or(true, |s| s.pinned())));
+        && (tx.commit.pins_bottom() || (!kept_req && old_scroll.is_none_or(|s| s.pinned())));
     let raw_offset = if v.horizontal {
         old_scroll.map_or(0.0, |s| s.x.offset)
     } else {

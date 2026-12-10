@@ -294,7 +294,7 @@ impl IslandManager {
                     let mut loaded = Vec::new();
                     for (url, fut) in fetches {
                         match wasm_bindgen_futures::JsFuture::from(fut).await {
-                            Ok(bytes) => loaded.push(js_sys::Uint8Array::new(&bytes).to_vec()),
+                            Ok(bytes) => loaded.extend(super::page_fonts::decode_fetched_font(&url, js_sys::Uint8Array::new(&bytes).to_vec())),
                             Err(e) => web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e),
                         }
                     }
@@ -386,7 +386,7 @@ impl IslandManager {
             let dev_state_key = pending.dev_state_key.take();
             let fit_height = pending.fit_height;
             let keep_awake = pending.keep_awake;
-            let transparent = pending.transparent;
+            let (transparent, click_through_empty, preserve_host_focus) = (pending.transparent, pending.click_through_empty, pending.preserve_host_focus);
             let gpu_loss_policy = pending.gpu_loss_policy;
             let spec_size = pending.size;
             let window_key = pending.window_key.clone();
@@ -472,53 +472,34 @@ impl IslandManager {
             let cursor = crate::cursor::os::OsCursor::new();
             input::configure_runtime_policies(app.rt_mut());
             let Some(canvas) = slot.window.canvas() else { failed_ids.push(slot.id); continue; };
-            let input = input::Bridge::new(
-                &canvas,
-                Rc::downgrade(&slot.running),
-                slot.window.clone(),
-                input::Mode {
-                    embedded: true,
-                    fit_height,
-                    document: false,
-                    test_id_attr: app.rt().test_id_attribute(),
-                    automation: app.rt().host.web_automation,
-                },
-            );
+            let input = input::Bridge::new(&canvas, Rc::downgrade(&slot.running), slot.window.clone(), input::Mode {
+                embedded: true, fit_height, document: false, test_id_attr: app.rt().test_id_attribute(),
+                automation: app.rt().host.web_automation, click_through_empty, preserve_host_focus,
+            });
             if keep_awake {
                 input::sync_keep_awake(&input.handle, true);
             }
             #[cfg(debug_assertions)]
             let _dev_state = dev_state_key.map(|key| super::dev_state::install(key, Rc::downgrade(&slot.running)));
+            let (font_running, font_window) = (Rc::downgrade(&slot.running), slot.window.clone());
+            let _font_watch = super::page_fonts::FontWatch::start(move || {
+                if let Some(rc) = font_running.upgrade() && let Ok(mut guard) = rc.try_borrow_mut() && let Some(r) = &mut *guard {
+                    r.full_redraw = true;
+                    r.app.rt_mut().invalidate();
+                }
+                font_window.request_redraw();
+            });
             *slot.running.borrow_mut() = Some(Running {
-                draw: Draw::Gpu(side),
-                app,
-                shared: slot.shared.clone(),
+                draw: Draw::Gpu(side), app, shared: slot.shared.clone(),
                 clock: crate::frame::clock::FrameClock::new(now),
-                suspended: false,
-                full_redraw: true,
-                embedded: true,
-                document: false,
-                presented: false,
-                cpu_blocked_on_gpu: false,
-                last_presented: None,
-                window_key,
-                owns_gpu_device,
-                on_ready,
-                frame_reports,
-                observability,
-                late_fonts,
-                fonts: spec_fonts,
-                band: None,
-                size: physical,
-                cursor,
+                suspended: false, full_redraw: true, embedded: true, document: false,
+                presented: false, cpu_blocked_on_gpu: false, last_presented: None,
+                window_key, owns_gpu_device, on_ready, frame_reports, observability,
+                late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,
                 #[cfg(debug_assertions)]
                 _dev_state,
-                _menus: menus,
-                shortcuts,
-                input,
-                web_images: Default::default(),
-                clipboard,
-                frame_capture, in_canvas: Default::default(),
+                _font_watch, _menus: menus, shortcuts, input,
+                web_images: Default::default(), clipboard, frame_capture, in_canvas: Default::default(),
             });
             slot.window.request_redraw();
         }

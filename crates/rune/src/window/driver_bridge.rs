@@ -31,6 +31,11 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| clock.advance_core(rt, app, at, compositing))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn latch_post_acquire_live(&mut self) -> bool {
+        self.driver(|rt, app| rt.latch_post_acquire_live(app))
+    }
+
     fn immediate_input_step(&mut self, immediate: bool, clock: &mut FrameClock, now: Instant, compositing: bool) -> bool {
         self.driver(|rt, app| crate::window::step_immediate_input_core(immediate, rt, app, clock, now, compositing))
     }
@@ -116,15 +121,17 @@ pub(crate) trait DriverBridge {
     }
 
     /// Delivers a key press or release; `unhandled` is the platform action (`Cmd+W`, a menu
-    /// item) it runs if nothing in the view takes it.
-    fn keyboard(
+    /// item) it runs if nothing in the view takes it, and `commands` carries any macOS AppKit
+    /// `doCommandBySelector:` text-editing commands resolved during `keyDown:`.
+    fn keyboard_with_commands(
         &mut self,
         event: &winit::event::KeyEvent,
         mods: winit::keyboard::ModifiersState,
         unhandled: Option<crate::runtime::Unhandled>,
         suppress_logical: bool,
+        commands: crate::edit::KeyCommands,
     ) -> bool {
-        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, unhandled, suppress_logical))
+        self.driver(|rt, app| crate::input::host_events::keyboard_with_commands(rt, app, event, mods, unhandled, suppress_logical, commands))
     }
 
     #[cfg(target_os = "macos")]

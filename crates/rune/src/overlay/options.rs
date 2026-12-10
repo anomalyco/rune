@@ -5,12 +5,22 @@ use crate::{Align, Cx, El, ScreenEdge};
 #[path = "configured.rs"]
 mod configured;
 
-/// An opaque display identity, valid for this event-loop session. Obtain it from `Display::id`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DisplayId(pub(crate) winit::monitor::MonitorHandle, Option<NativeDisplayId>);
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DisplayIdInner {
+    Monitor {
+        handle: winit::monitor::MonitorHandle,
+        native: Option<NativeDisplayId>,
+    },
+    Synthetic(u64),
+}
+
+/// An opaque display identity, valid for this event-loop session. Obtain it from `Display::id`,
+/// or construct deterministic synthetic identities for tests with [`DisplayId::from_raw`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DisplayId(DisplayIdInner);
 
 /// Native display identity. Windows handles retain their full pointer width.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NativeDisplayId {
     MacOS(u32), Windows(isize),
     /// winit identifies X11 monitors by RandR CRTC. Output IDs can also be targeted below.
@@ -19,8 +29,91 @@ pub enum NativeDisplayId {
     Wayland(u32),
 }
 
+impl NativeDisplayId {
+    #[inline]
+    const fn raw_u64(self) -> u64 {
+        match self {
+            Self::MacOS(n) | Self::X11Crtc(n) | Self::X11Output(n) | Self::Wayland(n) => n as u64,
+            Self::Windows(n) => n as u64,
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions, test))), allow(dead_code))]
+    pub(crate) const fn virtual_id(self) -> i64 {
+        match self {
+            Self::MacOS(n) | Self::X11Crtc(n) | Self::X11Output(n) | Self::Wayland(n) => n as i64,
+            Self::Windows(n) => n as i64,
+        }
+    }
+}
+
 impl DisplayId {
-    pub fn native_id(&self) -> Option<NativeDisplayId> { self.1 }
+    /// Constructs a synthetic [`DisplayId`] from a caller-chosen raw integer, for unit tests and
+    /// headless virtual displays.
+    ///
+    /// Synthetic IDs compare equal when built with the same `raw` value, never compare equal to
+    /// a live OS monitor's [`DisplayId`], and resolve by numeric ID against headless virtual
+    /// displays when wrapped in [`DisplayTarget::Id`]. Passing a synthetic ID to a live native
+    /// event loop matches no connected monitor (falling back to primary or reporting the output
+    /// gone, just like a disconnected display).
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(DisplayIdInner::Synthetic(raw))
+    }
+
+    /// Underlying numeric identifier, when present: the raw value for [`DisplayId::from_raw`],
+    /// or the platform native identifier's raw integer on desktop platforms (`None` on platforms
+    /// without a numeric native display ID).
+    #[inline]
+    pub const fn raw(&self) -> Option<u64> {
+        match &self.0 {
+            DisplayIdInner::Synthetic(id) => Some(*id),
+            DisplayIdInner::Monitor { native: Some(native), .. } => Some((*native).raw_u64()),
+            DisplayIdInner::Monitor { native: None, .. } => None,
+        }
+    }
+
+    /// The underlying OS native display identity, when this [`DisplayId`] comes from a live
+    /// desktop monitor. Synthetic IDs from [`DisplayId::from_raw`] return `None`.
+    #[inline]
+    pub const fn native_id(&self) -> Option<NativeDisplayId> {
+        match &self.0 {
+            DisplayIdInner::Monitor { native, .. } => *native,
+            DisplayIdInner::Synthetic(_) => None,
+        }
+    }
+
+    /// The live winit monitor handle, when this [`DisplayId`] came from an OS monitor.
+    #[inline]
+    #[cfg_attr(any(target_os = "ios", target_os = "android", target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn monitor(&self) -> Option<&winit::monitor::MonitorHandle> {
+        match &self.0 {
+            DisplayIdInner::Monitor { handle, .. } => Some(handle),
+            DisplayIdInner::Synthetic(_) => None,
+        }
+    }
+
+    /// The raw identifier when this [`DisplayId`] was constructed via [`DisplayId::from_raw`].
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) const fn synthetic_id(&self) -> Option<u64> {
+        match &self.0 {
+            DisplayIdInner::Synthetic(id) => Some(*id),
+            DisplayIdInner::Monitor { .. } => None,
+        }
+    }
+
+    /// Numeric display ID for headless virtual-desktop matching (`VirtualDisplay::id`): matches
+    /// either a synthetic ID or a live monitor's native ID.
+    #[inline]
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions, test))), allow(dead_code))]
+    pub(crate) fn virtual_id(&self) -> Option<i64> {
+        match &self.0 {
+            DisplayIdInner::Synthetic(id) => i64::try_from(*id).ok(),
+            DisplayIdInner::Monitor { native, .. } => (*native).map(NativeDisplayId::virtual_id),
+        }
+    }
 
     pub(crate) fn from_monitor(monitor: winit::monitor::MonitorHandle, _wayland: bool) -> Self {
         #[cfg(target_os = "macos")]
@@ -40,7 +133,7 @@ impl DisplayId {
         let native = { use winit::platform::wayland::MonitorHandleExtWayland; Some(NativeDisplayId::Wayland(monitor.native_id())) };
         #[cfg(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))]
         let native = None;
-        Self(monitor, native)
+        Self(DisplayIdInner::Monitor { handle: monitor, native })
     }
 }
 

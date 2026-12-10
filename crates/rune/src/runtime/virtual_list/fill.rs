@@ -7,8 +7,9 @@
 use crate::machine::{Attempt, Effects, Seq};
 
 /// The most frames in a row an index-built list keeps the host drawing to fill its overscan.
-/// Filling takes four at most (half a viewport per side each); this bounds a list whose
-/// heights keep changing.
+/// Filling typically finishes in four to eight frames (half a viewport per side each, or the
+/// pinned-fill minimum point budget on tiny viewports); this bounds a list whose heights keep
+/// changing.
 pub(super) const FILL_FRAMES: u16 = 12;
 
 /// How long the first resume waits, on the runtime clock: a few frames at 60 Hz. Each resume
@@ -88,6 +89,12 @@ impl Fill {
     /// resumes it.
     pub(in crate::runtime) fn resuming(&self, now: f64) -> bool {
         self.wake.is_some_and(|(_, due)| now >= due)
+    }
+
+    /// Whether an incremental overscan fill run is currently active, waiting, or stalled.
+    #[inline]
+    pub(in crate::runtime) fn is_active(&self) -> bool {
+        !matches!(self.state, State::Idle) || self.wake.is_some()
     }
 
     /// Arms this fill's deadline at `due` for `attempt`.

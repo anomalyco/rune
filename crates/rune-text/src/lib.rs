@@ -118,6 +118,11 @@ pub use fonts::system_fonts::installed_families;
 pub use fonts::system_fonts::prewarm_system_fonts;
 pub use fonts::system_fonts::set_system_fonts;
 pub use fonts::system_fonts::system_fonts_enabled;
+pub use fonts::woff2::MAX_WOFF2_DECOMPRESSED_BYTES;
+pub use fonts::woff2::Woff2Error;
+pub use fonts::woff2::decode_woff2;
+pub use fonts::woff2::decode_woff2_with_limit;
+pub use fonts::woff2::is_woff2;
 pub use icon::DynamicIconCache;
 pub use icon::DynamicIconError;
 pub use icon::DynamicIconId;
@@ -210,7 +215,10 @@ pub use layout::hash::mix_span_boxes;
 pub use layout::hash::mix_span_styles;
 #[doc(hidden)]
 pub use layout::hash::shape_key;
+#[doc(hidden)]
+pub use layout::hash::shape_key_certified;
 pub use layout::hash::text_hash;
+pub use layout::hash::text_hash_certified;
 #[doc(hidden)]
 pub use layout::id::LayoutId;
 #[doc(hidden)]
@@ -230,13 +238,7 @@ pub use layout::line_metrics::stream_height_lag;
 pub use layout::line_metrics::text_width;
 pub use layout::ltr_units::ltr_units;
 #[doc(hidden)]
-pub use layout::pill_chips::bare_icons;
-#[doc(hidden)]
-pub use layout::pill_chips::bare_icons_in_lines;
-#[doc(hidden)]
-pub use layout::pill_chips::pill_chips;
-#[doc(hidden)]
-pub use layout::pill_chips::PillIcon;
+pub use layout::pill_chips::{PillIcon, bare_icons, bare_icons_in_lines, pill_chip_boxes, pill_chips};
 pub use layout::pill_chips::pill_chips_with_images;
 #[doc(hidden)]
 pub use layout::pill_chips::pill_chips_with_images_in_lines;
@@ -251,6 +253,7 @@ pub use layout::run::Run;
 pub use layout::run::RunLayout;
 #[doc(hidden)]
 pub use layout::span::BareIcon;
+pub use layout::span::CertifiedSpans;
 #[doc(hidden)]
 pub use layout::span::INLINE_BOX;
 pub use layout::span::Ink;
@@ -274,6 +277,8 @@ pub use layout::span::SpanBox;
 #[doc(hidden)]
 pub use layout::span::SpanBoxRun;
 pub use layout::span::SpanFamily;
+pub use layout::span::SpanProof;
+pub use layout::span::SpanProofStats;
 pub use layout::span::SpanStyle;
 pub use layout::span::DecorationLine;
 pub use layout::span::DecorationStyle;
@@ -288,7 +293,11 @@ pub use layout::span::push_feature;
 #[doc(hidden)]
 pub use layout::span::is_hidden_size;
 #[doc(hidden)]
+pub use layout::span::record_spans_converted;
+#[doc(hidden)]
 pub use layout::span::replaced_pill_index;
+pub use layout::span::reset_span_proof_stats;
+pub use layout::span::span_proof_stats;
 #[doc(hidden)]
 pub use layout::tabular::TabularGlyphs;
 #[doc(hidden)]
@@ -403,12 +412,12 @@ use fonts::hidden_axes::hidden_axes;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use fonts::platform_face;
 #[cfg(test)]
-use fonts::fallback::Route;
+use fonts::fallback::{self, Route};
 #[cfg(test)]
 use fonts::system_fonts::{CJK_FONT_FILES, system_font_files};
 use fonts::system_fonts::{LoadedFiles, family_list, named_list, named_list_uses_system_mono, names_system_mono};
 use fonts::trak::{Trak, Traks, font_trak};
-use fonts::{fallback, families, system_fonts, system_weight};
+use fonts::{families, system_fonts, system_weight};
 use icon::anim::AnimatedIcons;
 use icon::color::ColorIcons;
 use icon::rasterize_icon;
@@ -430,6 +439,7 @@ const SYNTHETIC_OBLIQUE: u8 = 12;
 pub struct TextSystem {
     font_cx: FontContext,
     layout_cx: LayoutContext<Ink>,
+    layout_cx_scratch: layout::cache::LayoutCxScratch,
     layouts: Cache<Rc<Layout<Ink>>>,
     /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
     /// glyphs a new width re-breaks instead of shaping the text again.
@@ -470,6 +480,9 @@ pub struct TextSystem {
     language_epoch: u64,
     /// How many of the faces a web app adds after its first frame it registered (`full_faces`).
     faces_taken: usize,
+    /// Browser `document.fonts` generation last observed on `wasm32` (`platform_face`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    platform_font_gen: u32,
     pub sans: String,
     pub mono: String,
     symbol_families: Vec<&'static str>,

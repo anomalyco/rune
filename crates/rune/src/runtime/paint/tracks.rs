@@ -371,6 +371,8 @@ pub(in crate::runtime) fn unchanged_node_resting(
     };
     n.local == o.local
         && n.hidden == o.hidden
+        && !n.vis_flags.ride_trailing()
+        && !o.vis_flags.ride_trailing()
         && !o.scale_track()
         && n.static_scale == 1.0
         && !o.group_fade()

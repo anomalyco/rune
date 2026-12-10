@@ -29,6 +29,7 @@ mod icc_tests;
 mod image;
 mod jxl;
 mod limits;
+mod lottie;
 #[cfg(test)]
 mod mip_tests;
 mod mips;
@@ -61,6 +62,7 @@ pub use freedesktop::themed_icon_rgba;
 pub use from_url::font_file;
 pub use image::Image;
 pub use limits::ImageLimits;
+pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy};
 #[doc(hidden)]
 pub use mips::downsample_rgba_to as downsample_rgba;
 #[doc(hidden)]

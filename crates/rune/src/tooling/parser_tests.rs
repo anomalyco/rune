@@ -631,3 +631,19 @@ fn pointer_leave_parses_stamps_time_and_oob_move_leaves_only_when_uncaptured() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.drag_xs.iter().any(|&x| x < 0.0), "captured drag xs: {:?}", rt.state.drag_xs);
 }
+
+#[test]
+fn test_script_helpers_panic_instead_of_exiting_on_invalid_script() {
+    for result in [
+        std::panic::catch_unwind(|| parse_script(json!([{"t": 0.0, "type": "key", "name": "down"}]))),
+        std::panic::catch_unwind(|| load_script(&json!([{"t": 0.0, "type": "key", "name": "down"}]))),
+    ] {
+        let payload = result.expect_err("invalid test script must panic rather than exit(2)");
+        let msg = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(msg.contains("unknown key down"), "unexpected panic message: {msg:?}");
+    }
+}

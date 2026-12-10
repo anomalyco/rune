@@ -291,6 +291,7 @@ fn a_press_scale_release_does_not_flash_text_on_the_settle_frame() {
     }
     let findings = run.finish();
     assert!(!findings.iter().any(|f| f.element.ends_with("(pixels)")), "unexpected pixel findings: {findings:#?}");
+    assert!(!findings.iter().any(|f| f.kind == "pixel-jitter"), "unexpected pixel-jitter findings: {findings:#?}");
 }
 
 #[test]

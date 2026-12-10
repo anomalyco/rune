@@ -110,6 +110,7 @@ impl<S: 'static> Runtime<S> {
     /// Shutter motion-blur draws emitted for the current frame's `instances`.
     #[inline(always)]
     pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] { self.core().layer_motion_blurs() }
+    pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] { self.core().layer_scroll_fade_blurs() }
 
     /// Snapshot of per-window [`RetainedRegion`](crate::RetainedRegion) splice, fallback, and
     /// live-subscription counters.
@@ -176,6 +177,16 @@ impl<S: 'static> Runtime<S> {
     /// [`Tx::clock`](crate::Tx::clock), in seconds (the sum of every [`Self::frame`]'s `dt`).
     #[inline(always)]
     pub fn clock(&self) -> f64 { self.core().clock }
+
+    /// Whether any animation, scroll momentum, reveal, or loop is still active after the last
+    /// [`Self::frame`] (`Runtime::animating`).
+    #[inline(always)]
+    pub fn animating(&self) -> bool { self.core().animating }
+
+    /// Whether the last frame's commit landed every track via [`Tx::settle`](crate::Tx::settle)
+    /// (`Runtime::settled`).
+    #[inline(always)]
+    pub fn settled(&self) -> bool { self.core().settled }
 
     /// Time from [`Self::clock`] until the next wake `poll` or motion asked for, rounded to
     /// nanoseconds but at least one nanosecond while a finite deadline is still ahead, and zero
@@ -351,5 +362,23 @@ impl<S: 'static> Runtime<S> {
     #[inline]
     pub fn residency_snapshot(&self) -> crate::render::WindowResidency {
         self.core().residency_snapshot()
+    }
+
+    /// Latest per-kind GPU texture and buffer byte breakdown published by this window's renderer.
+    ///
+    /// Populated on demand via [`crate::Tx::read_gpu_resources`], on rest/trim, and on every drawn
+    /// frame when [`crate::render::set_residency_tracking`] is enabled. Returns `None` when no GPU
+    /// snapshot has been published yet (headless, `wasm32`, or after GPU loss).
+    #[inline]
+    pub fn gpu_resource_usage(&self) -> Option<crate::render::GpuResourceUsage> {
+        self.core().gpu_resource_usage()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deliver_gpu_resource_reads_for_test(
+        &mut self,
+        usage: Option<crate::render::GpuResourceUsage>,
+    ) -> bool {
+        self.with_scoped_driver(|core, app| core.deliver_gpu_resource_reads(app, usage))
     }
 }

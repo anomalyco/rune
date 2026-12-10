@@ -336,9 +336,8 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
     fn view(s: &App, _: &mut Cx<App>) -> El {
         crate::el()
             .size(300.0, if s.tick > 0 { 121.0 } else { 120.0 })
-            .child(crate::memo::memo("field-memo", s.ver, || {
+            .child(crate::memo::memo("f", s.ver, || {
                 text_input(&s.edit, TextStyle::new(14.0, 400.0))
-                    .key("f")
                     .placeholder("empty", Color::WHITE)
                     .size(240.0, 48.0)
                     .on_edit(|a: &mut App| &mut a.edit)

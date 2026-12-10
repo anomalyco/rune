@@ -1,0 +1,486 @@
+//! Background warming of the optional effect GPU pipelines an app names ([`PrewarmEffects`]).
+//!
+//! Isolated layers (`Rgba16Float` uber target and composites), `Blend::PlusLighter`, Gaussian
+//! layer blur, and backdrop blur are otherwise compiled synchronously on the first frame that uses
+//! them, a hitch of many frames on the UI thread while the driver compiles. On native targets,
+//! once a renderer's first frame is done and its window rests, `EffectWarm` compiles the named,
+//! still-unbuilt effect pipelines on one low-priority worker thread from cloned `wgpu` handles
+//! inside error scopes, and hands each one over as soon as it is built, held aside until first
+//! use. A frame that needs an effect earlier takes it if built, builds it itself if the worker
+//! has not begun it (the worker then skips it), and waits for the rest of the build if the
+//! worker is in the middle of it (`pace`): no pipeline is compiled twice.
+//!
+//! Holding the warmed `Rgba16Float` uber pipeline inside `EffectWarm` (rather than inserting
+//! `Rgba16Float` into `Renderer::extra` ahead of time) ensures glass-only frames never allocate
+//! an extra window-sized `Rgba16Float` backdrop texture.
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pace;
+pub mod set;
+pub mod worker;
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex, mpsc};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread::JoinHandle;
+
+#[cfg(not(target_arch = "wasm32"))]
+use rune_core::machine::Effects;
+
+pub use set::PrewarmEffects;
+
+use super::{Renderer, backdrop_blur, breaker};
+#[cfg(not(target_arch = "wasm32"))]
+use super::{Blend, dxbc, layer_blur};
+
+/// Warmed pipelines for isolated layers (`breaker::Feature::Isolation`).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct WarmedIsolation {
+    /// Uber pipeline targeting `Renderer::layer_format()`.
+    pub target: wgpu::RenderPipeline,
+    /// Layer composite pipelines using the `"vs"` vertex entry; empty when `vertex_entry == "vs"`
+    /// because the renderer clones its main / `extra` pipelines instead of compiling duplicates.
+    pub composites: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+}
+
+/// Pipelines the background worker has handed over so far, held aside until first use. The
+/// worker sends one of these per effect; the renderer merges them as they arrive.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct WarmedEffects {
+    /// Effects the worker has answered for, built or failed.
+    pub reported: PrewarmEffects,
+    pub isolation: Option<Result<WarmedIsolation, String>>,
+    pub plus_lighter: Option<Result<(wgpu::RenderPipeline, wgpu::RenderPipeline), String>>,
+    pub layer_blur: Option<Result<layer_blur::Pipeline, String>>,
+    pub backdrop_blur: Option<backdrop_blur::WarmedBackdropBlur>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub refused: Option<breaker::Feature>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WarmedEffects {
+    pub fn is_empty(&self) -> bool {
+        self.isolation.is_none()
+            && self.plus_lighter.is_none()
+            && self.layer_blur.is_none()
+            && self.backdrop_blur.is_none()
+    }
+
+    /// Takes in what the worker handed over for one more effect.
+    fn merge(&mut self, part: WarmedEffects) {
+        self.reported |= part.reported;
+        if part.isolation.is_some() { self.isolation = part.isolation; }
+        if part.plus_lighter.is_some() { self.plus_lighter = part.plus_lighter; }
+        if part.layer_blur.is_some() { self.layer_blur = part.layer_blur; }
+        if part.backdrop_blur.is_some() { self.backdrop_blur = part.backdrop_blur; }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if part.refused.is_some() { self.refused = part.refused; }
+    }
+
+    /// Drops what the renderer built itself meanwhile.
+    fn prune(&mut self, built: PrewarmEffects) {
+        if built.contains(PrewarmEffects::ISOLATION) { self.isolation = None; }
+        if built.contains(PrewarmEffects::PLUS_LIGHTER) { self.plus_lighter = None; }
+        if built.contains(PrewarmEffects::LAYER_BLUR) { self.layer_blur = None; }
+        if built.contains(PrewarmEffects::BACKDROP_BLUR) { self.backdrop_blur = None; }
+    }
+}
+
+/// The effect a breaker feature's pipelines belong to.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn effect_of(feature: breaker::Feature) -> PrewarmEffects {
+    match feature {
+        breaker::Feature::Isolation => PrewarmEffects::ISOLATION,
+        breaker::Feature::PlusLighter => PrewarmEffects::PLUS_LIGHTER,
+        breaker::Feature::LayerBlur => PrewarmEffects::LAYER_BLUR,
+    }
+}
+
+/// Explicit lifecycle state of post-first-frame effect pipeline warming.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub enum State<W = WarmedEffects, H = JoinHandle<()>> {
+    /// Not started for the current shader (before the first frame finishes, or after a
+    /// Classic -> Windfoil shader swap).
+    #[default]
+    Idle,
+    /// One background worker waits for the window to rest, then compiles the named, unbuilt
+    /// effect pipelines for the current shader, handing each over as it is built.
+    Warming {
+        cancel: Arc<AtomicBool>,
+        receiver: mpsc::Receiver<W>,
+        thread: H,
+    },
+    /// Worker finished; unharvested pipelines sit here until their feature is first used.
+    Ready(W),
+    /// All warmed pipelines were harvested (or warming was not needed / abandoned for this shader).
+    Consumed,
+}
+
+/// Inputs to [`step`].
+#[cfg(not(target_arch = "wasm32"))]
+pub enum Event<W = WarmedEffects, H = JoinHandle<()>> {
+    /// The first frame (or first frame after a shader swap) finished.
+    FirstFrameFinished { has_work: bool },
+    /// The background worker thread started.
+    WorkerSpawned {
+        cancel: Arc<AtomicBool>,
+        receiver: mpsc::Receiver<W>,
+        thread: H,
+    },
+    /// Spawning the background worker failed.
+    SpawnFailed,
+    /// The background worker ended: everything it handed over (or nothing).
+    WorkerFinished(Option<W>),
+    /// Every item in `State::Ready` has been harvested or pruned.
+    AllConsumed,
+    /// The uber shader changed (Classic -> Windfoil): cancel any in-flight worker, drop stale
+    /// pipelines, and return to `Idle`.
+    ShaderChanged,
+    /// The renderer is dropping: cancel and join any active worker before GPU handles drop.
+    Shutdown,
+}
+
+/// Side effects returned by [`step`] for [`EffectWarm`] to execute.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum Effect<H = JoinHandle<()>> {
+    /// Spawn the background warming worker and report `WorkerSpawned` or `SpawnFailed`.
+    SpawnWorker,
+    /// Retain `H` to reap non-blockingly once finished (and join on `Drop`).
+    Drain(H),
+    /// Join `H` immediately (used only during `Shutdown` / `Drop`).
+    JoinNow(H),
+}
+
+/// Pure state transition for [`EffectWarm`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn step<W, H>(state: &mut State<W, H>, event: Event<W, H>) -> Effects<Effect<H>> {
+    match event {
+        Event::FirstFrameFinished { has_work } => match state {
+            State::Idle if has_work => Effects::one(Effect::SpawnWorker),
+            State::Idle => {
+                *state = State::Consumed;
+                Effects::none()
+            }
+            State::Warming { .. } | State::Ready(_) | State::Consumed => Effects::none(),
+        },
+        Event::WorkerSpawned { cancel, receiver, thread } => match state {
+            State::Idle => {
+                *state = State::Warming { cancel, receiver, thread };
+                Effects::none()
+            }
+            State::Warming { .. } | State::Ready(_) | State::Consumed => {
+                cancel.store(true, Ordering::Release);
+                Effects::one(Effect::Drain(thread))
+            }
+        },
+        Event::SpawnFailed => {
+            if matches!(state, State::Idle) {
+                *state = State::Consumed;
+            }
+            Effects::none()
+        }
+        Event::WorkerFinished(result) => {
+            if !matches!(state, State::Warming { .. }) {
+                return Effects::none();
+            }
+            let next = match result {
+                Some(warmed) => State::Ready(warmed),
+                None => State::Consumed,
+            };
+            let State::Warming { thread, .. } = std::mem::replace(state, next) else { unreachable!() };
+            Effects::one(Effect::Drain(thread))
+        }
+        Event::AllConsumed => {
+            if matches!(state, State::Ready(_)) {
+                *state = State::Consumed;
+            }
+            Effects::none()
+        }
+        Event::ShaderChanged => match std::mem::replace(state, State::Idle) {
+            State::Idle | State::Ready(_) | State::Consumed => Effects::none(),
+            State::Warming { cancel, thread, .. } => {
+                cancel.store(true, Ordering::Release);
+                Effects::one(Effect::Drain(thread))
+            }
+        },
+        Event::Shutdown => match std::mem::replace(state, State::Consumed) {
+            State::Warming { cancel, thread, .. } => {
+                cancel.store(true, Ordering::Release);
+                Effects::one(Effect::JoinNow(thread))
+            }
+            State::Idle | State::Ready(_) | State::Consumed => Effects::none(),
+        },
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub struct WarmJob {
+    pub device: wgpu::Device,
+    pub layout: wgpu::PipelineLayout,
+    pub bind_layout: wgpu::BindGroupLayout,
+    pub shader: Option<dxbc::Shaders>,
+    pub uber_key: super::pipelines::cache::UberKey,
+    pub format: wgpu::TextureFormat,
+    pub layer_format: wgpu::TextureFormat,
+    pub vertex_entry: &'static str,
+    /// The named effects still unbuilt when the worker starts.
+    pub plan: PrewarmEffects,
+    pub cancel: Arc<AtomicBool>,
+    pub link: Arc<pace::Link>,
+    /// How long the window must rest before the worker compiles, and the longest it waits.
+    pub rest: (std::time::Duration, std::time::Duration),
+    pub sender: mpsc::Sender<WarmedEffects>,
+    pub timing: Arc<Mutex<Option<(f64, f64)>>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub refuse: Option<breaker::Feature>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub on_step: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub on_build: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Owner of background effect-pipeline warming on [`Renderer`].
+///
+/// Drains any active or cancelled worker threads on [`Drop`] so no background thread outlives
+/// the renderer or holds GPU handles across shutdown.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct EffectWarm {
+    /// The effects the app named (`Renderer::set_prewarm_effects`).
+    pub wanted: PrewarmEffects,
+    pub state: State,
+    /// `State::Warming` only: what the worker has handed over so far.
+    pub partial: WarmedEffects,
+    /// `State::Warming` only: what the frames and that worker share.
+    pub link: Option<Arc<pace::Link>>,
+    /// How long the window must rest before a worker compiles, and the longest it waits
+    /// (`pace::QUIET`, `pace::LIMIT`; tests start with no wait).
+    pub rest: (std::time::Duration, std::time::Duration),
+    /// Finished or cancelled workers kept so `Drop` joins every spawned thread without blocking
+    /// the UI thread during rendering or shader swaps.
+    pub draining: Vec<JoinHandle<()>>,
+    /// Last worker run's `(wall_ms, cpu_ms)` of compiling (the rest before it left out), read by
+    /// hidden perf benchmarks.
+    pub timing: Arc<Mutex<Option<(f64, f64)>>>,
+    /// Test-only hook invoked on the worker before each build step, while a frame can still
+    /// claim the effect (for deterministic fallback and cancellation tests).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub on_step: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test-only hook invoked on the worker once it has begun an effect, before it builds it
+    /// (for a frame that meets the worker mid-build).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub on_build: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test-only hook invoked on the frame's thread as it begins to wait for an effect the
+    /// worker is in the middle of.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub on_wait: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for EffectWarm {
+    fn default() -> Self {
+        Self {
+            wanted: PrewarmEffects::NONE,
+            state: State::default(),
+            partial: WarmedEffects::default(),
+            link: None,
+            rest: (if cfg!(test) { std::time::Duration::ZERO } else { pace::QUIET }, pace::LIMIT),
+            draining: Vec::new(),
+            timing: Arc::new(Mutex::new(None)),
+            #[cfg(any(test, feature = "test-hooks"))]
+            on_step: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            on_build: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            on_wait: None,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for EffectWarm {
+    fn drop(&mut self) {
+        for effect in step(&mut self.state, Event::Shutdown) {
+            match effect {
+                Effect::JoinNow(thread) | Effect::Drain(thread) => {
+                    // A worker still waiting for the window to rest ends at once; one inside the
+                    // driver ends after the pipeline it is compiling.
+                    thread.thread().unpark();
+                    thread.join().ok();
+                }
+                Effect::SpawnWorker => {}
+            }
+        }
+        for thread in self.draining.drain(..) {
+            thread.join().ok();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EffectWarm {
+    /// Non-blockingly reaps any worker handles that have already finished.
+    fn reap_finished(&mut self) {
+        let mut i = 0;
+        while i < self.draining.len() {
+            if self.draining[i].is_finished() {
+                let handle = self.draining.swap_remove(i);
+                handle.join().ok();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn apply_effects(&mut self, effects: Effects<Effect>) -> bool {
+        let mut spawn = false;
+        for effect in effects {
+            match effect {
+                Effect::SpawnWorker => spawn = true,
+                Effect::Drain(thread) => {
+                    // Wakes a cancelled worker that still waits for the window to rest.
+                    thread.thread().unpark();
+                    self.draining.push(thread);
+                }
+                Effect::JoinNow(thread) => {
+                    thread.thread().unpark();
+                    thread.join().ok();
+                }
+            }
+        }
+        if !matches!(self.state, State::Warming { .. }) {
+            self.partial = WarmedEffects::default();
+            self.link = None;
+        }
+        self.reap_finished();
+        spawn
+    }
+
+    pub fn set_wanted(&mut self, wanted: PrewarmEffects) {
+        if self.wanted == wanted { return; }
+        self.wanted = wanted;
+        // Cancel any in-flight worker and drop unharvested pipelines without blocking the UI
+        // thread; the next finished frame plans again from the new set.
+        let effects = step(&mut self.state, Event::ShaderChanged);
+        self.apply_effects(effects);
+    }
+
+    pub fn shader_changed(&mut self) {
+        let effects = step(&mut self.state, Event::ShaderChanged);
+        self.apply_effects(effects);
+    }
+
+    /// The worker ended: everything it handed over becomes `Ready`.
+    fn worker_ended(&mut self) {
+        let warmed = std::mem::take(&mut self.partial);
+        let effects = step(&mut self.state, Event::WorkerFinished(Some(warmed)));
+        self.apply_effects(effects);
+        self.finish_if_empty();
+    }
+
+    /// Takes in, without blocking, what an in-flight worker has handed over, and transitions
+    /// `Warming -> Ready` once it has ended.
+    fn poll(&mut self) {
+        self.reap_finished();
+        let State::Warming { receiver, .. } = &self.state else { return };
+        let ended = loop {
+            match receiver.try_recv() {
+                Ok(part) => self.partial.merge(part),
+                Err(mpsc::TryRecvError::Empty) => break false,
+                Err(mpsc::TryRecvError::Disconnected) => break true,
+            }
+        };
+        if ended { self.worker_ended(); }
+    }
+
+    /// The warmed pipelines a frame that needs `effect` now may take it from, if the worker
+    /// built it or is building it. `None` leaves the frame to build it itself: the worker never
+    /// planned it, or had not begun it and now skips it.
+    ///
+    /// Blocks only while the worker is in the middle of `effect`, for the rest of that build
+    /// and with the frame's priority lent to the worker, since building it a second time here
+    /// would take at least as long.
+    fn warmed_for(&mut self, effect: PrewarmEffects) -> Option<&mut WarmedEffects> {
+        self.poll();
+        if let State::Warming { receiver, thread, .. } = &self.state
+            && !self.partial.reported.contains(effect)
+        {
+            if !self.link.as_ref().is_some_and(|link| link.begun_or_claim(effect)) { return None; }
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(hook) = &self.on_wait { hook(); }
+            let ended = {
+                let _lift = pace::lift(thread);
+                loop {
+                    match receiver.recv() {
+                        Ok(part) => self.partial.merge(part),
+                        Err(_) => break true,
+                    }
+                    if self.partial.reported.contains(effect) { break false; }
+                }
+            };
+            if ended { self.worker_ended(); }
+        }
+        match &mut self.state {
+            State::Warming { .. } => Some(&mut self.partial),
+            State::Ready(warmed) => Some(warmed),
+            State::Idle | State::Consumed => None,
+        }
+    }
+
+    fn finish_if_empty(&mut self) {
+        if matches!(&self.state, State::Ready(w) if w.is_empty()) {
+            let _ = step(&mut self.state, Event::AllConsumed);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn is_idle(&self) -> bool {
+        matches!(self.state, State::Idle)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn is_warming(&self) -> bool {
+        matches!(self.state, State::Warming { .. })
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn is_ready(&self) -> bool {
+        matches!(self.state, State::Ready(_))
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn is_consumed(&self) -> bool {
+        matches!(self.state, State::Consumed)
+    }
+
+    /// Blocks until an in-flight worker finishes (tests and hidden perf benchmarks only).
+    pub fn wait(&mut self) {
+        let State::Warming { receiver, .. } = &self.state else { return };
+        while let Ok(part) = receiver.recv() {
+            self.partial.merge(part);
+        }
+        self.worker_ended();
+        for handle in self.draining.drain(..) {
+            handle.join().ok();
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+pub struct EffectWarm {
+    pub wanted: PrewarmEffects,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl EffectWarm {
+    pub fn set_wanted(&mut self, wanted: PrewarmEffects) {
+        self.wanted = wanted;
+    }
+
+    pub fn shader_changed(&mut self) {}
+}

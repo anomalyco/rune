@@ -148,7 +148,7 @@ mod tests {
         // Switching to light mode re-renders cleanly.
         rt.set_system_dark(false);
         rt.frame(1.0 / 60.0);
-        assert!(!rt.env.system_dark);
+        assert!(!rt.env().system_dark);
     }
 
     #[test]

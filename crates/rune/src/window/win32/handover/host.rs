@@ -228,6 +228,7 @@ impl Host {
         w.surface = Some(surface);
         w.config = config;
         w.surface_ok = true;
+        w.bump_swap_generation();
         if gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
             w.surface_retries.note_software();
         }
@@ -252,6 +253,7 @@ impl Host {
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
             let Some(surface) = l.surface.as_ref() else { return };
             let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.app.rt_mut(), Some(&mut self.meter));
+            if ok { l.bump_swap_generation(); }
             if ok && is_wide_color_config(&l.config) {
                 self.wide_color_blend = if self.app.rt().srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear };
             }
@@ -273,7 +275,12 @@ impl Host {
         }
         let SurfaceMode::HandingOver { done, readback, paused: false, .. } = &mut l.native.mode else { return };
         let Some(surface) = l.surface.as_ref() else { return };
-        let Ok(frame) = acquire(surface, gpu, &l.config, l.surface_ok, 1, &mut self.meter) else { return };
+        let configures_before = self.meter.totals().configures;
+        let acquired = acquire(surface, gpu, &l.config, l.surface_ok, 1, &mut self.meter);
+        if self.meter.totals().configures != configures_before {
+            l.swap_generation = crate::window::surface::configure::next_generation();
+        }
+        let Ok(frame) = acquired else { return };
         self.terminal_loss.note_frame_texture_acquired_direct();
         let target_format = crate::window::blend_target(l.config.format, self.app.rt().srgb_blend());
         debug_assert_eq!(renderer.format(), target_format);
@@ -308,6 +315,7 @@ impl Host {
             renderer.set_element_shaders(rt.element_shaders());
             renderer.set_layer_masks(rt.layer_masks());
             renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
+            renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
             renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             renderer.draw(&mut enc, &view, rt.clear_color());
         }
@@ -447,6 +455,7 @@ impl Host {
         w.native.dxgi_present.reset();
         w.alpha = None;
         w.surface = None;
+        w.swap_generation = 0;
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!("only a CPU window hands over") };
         w.native.mode = SurfaceMode::Cpu { cpu, job };
         self.frame_presented.reset();

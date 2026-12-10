@@ -1,6 +1,6 @@
 //! Startup GPU prewarm and process-wide policy setters (`prewarm_gpu`,
 //! `set_gpu_experimental_features`, `set_gpu_memory_policy`, `set_gpu_limits`,
-//! `set_gpu_power_preference`).
+//! `set_gpu_power_preference`, `set_pipeline_cache`).
 
 use super::super::prewarm;
 
@@ -235,6 +235,59 @@ pub(in crate::render) fn apply_gpu_experimental_features(
     }
 }
 
+fn invalidate_prewarm_for_pipeline_cache() {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        use super::super::pipelines::vulkan_cache::{EnvOverride, parse_env_override};
+        if matches!(
+            parse_env_override(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref()),
+            EnvOverride::Default
+        ) {
+            invalidate_prewarm_for_policy();
+        }
+    }
+}
+
+/// Enables or opts out of Rune's persistent on-disk Vulkan `wgpu::PipelineCache` for devices
+/// created from now on, process-wide.
+///
+/// Defaults to `true`. On Android and Linux Mesa (RADV/ANV/NVK) and llvmpipe, Rune persists
+/// compiled Vulkan pipelines in `vk-*.bin`, drops the `wgpu::PipelineCache` handle after
+/// flushing on idle rest (`give_back()`) or park (`clear_for_park()`), and reopens it lazily if
+/// another pipeline compiles later. On Linux proprietary NVIDIA (`vendor == 0x10DE`, non-NVK/Mesa),
+/// Rune automatically skips opening a `wgpu::PipelineCache` by default because NVIDIA's own shader
+/// disk cache already matches warm-start latency without pinning `~12.4 MiB` of resident compiler
+/// memory (unless `__GL_SHADER_DISK_CACHE=0` or `RUNE_PIPELINE_CACHE=on`).
+///
+/// Call with `false` before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`],
+/// or [`crate::App::run`] (or use [`crate::App::pipeline_cache`]) to disable persistent Vulkan
+/// pipeline caching process-wide. Explicit `RUNE_PIPELINE_CACHE=on` / `RUNE_PIPELINE_CACHE=off`
+/// overrides this setting. On Android and Linux (when not overridden by `RUNE_PIPELINE_CACHE`),
+/// changing the flag discards any prewarmed or parked GPU built under the previous setting; live
+/// devices keep their current cache state. Ignored on macOS, Windows, non-Vulkan backends, and
+/// the web.
+///
+/// # Example
+///
+/// ```no_run
+/// rune::set_pipeline_cache(false);
+/// ```
+pub fn set_pipeline_cache(enabled: bool) {
+    apply_pipeline_cache(enabled, rune_render::choose_pipeline_cache, invalidate_prewarm_for_pipeline_cache);
+}
+
+/// Updates the pipeline cache flag before invalidating any prewarmed or parked GPU so a
+/// recreated device always reads the new setting.
+pub(in crate::render) fn apply_pipeline_cache(
+    enabled: bool,
+    choose: impl FnOnce(bool) -> bool,
+    invalidate: impl FnOnce(),
+) {
+    if choose(enabled) {
+        invalidate();
+    }
+}
+
 /// Re-opens a cleanly drained warm-up slot when a new event loop starts in the same process.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn reopen_prewarm() {
@@ -304,6 +357,37 @@ impl super::Gpu {
         });
         matches!((a, b), (Some(pa), Some(pb)) if pa == pb)
     }
+}
+
+/// With `alloc-sites` (a measuring build), every heap dump also lists what the device holds by kind
+/// (`textures <count> <bytes>`, `buffers <count> <bytes>`, views, bind groups, pipelines, command
+/// encoders, shader modules, memory allocations) and its suballocator's allocations by label.
+#[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
+pub(super) fn report_gpu_allocations(device: wgpu::Device) {
+    procwatch::alloc::sites::contribute("gpu", move || {
+        // What the device holds, by kind (wgpu's counters: committed resources count here too).
+        let c = device.get_internal_counters().hal;
+        let mut out = format!(
+            "textures {} {}\nbuffers {} {}\nviews {}\nbind_groups {}\npipelines {}\nencoders {}\nshader_modules {}\nallocations {}\n",
+            c.textures.read(),
+            c.texture_memory.read(),
+            c.buffers.read(),
+            c.buffer_memory.read(),
+            c.texture_views.read(),
+            c.bind_groups.read(),
+            c.render_pipelines.read(),
+            c.command_encoders.read(),
+            c.shader_modules.read(),
+            c.memory_allocations.read()
+        );
+        if let Some(r) = device.generate_allocator_report() {
+            out.push_str(&format!("gpu {} {} {}\n", r.total_allocated_bytes, r.total_reserved_bytes, r.blocks.len()));
+            for a in &r.allocations {
+                out.push_str(&format!("alloc {} {}\n", a.size, a.name));
+            }
+        }
+        out
+    });
 }
 
 #[cfg(test)]

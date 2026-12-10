@@ -409,3 +409,184 @@ fn finite_slide_shimmer_plays_n_times_rests_idle_replays_on_key_and_respects_red
     assert!(spin.frame(0.0));
     assert!(spin.frame(5.0), "rotation ignores loop_times and stays active");
 }
+
+#[test]
+fn counter_sliding_shimmer_preserves_ancestor_offset_snap_and_binade_alignment() {
+    #[derive(Clone, Copy)]
+    struct State {
+        x: f32,
+        y: f32,
+        off: [f32; 2],
+        animate_off: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let font = TextStyle::new(13.0, 400.0);
+        let band = 48.0;
+        let label_w = 180.0;
+        let spec = |a: f32, b: f32| {
+            rune_motion::LoopSpec::slide(0.8, [a, 0.0], [b, 0.0]).easing(rune_motion::Easing::LINEAR)
+        };
+        let lit = el()
+            .key("lit")
+            .absolute(0.0, 0.0)
+            .w(band)
+            .h_full()
+            .looping(spec(1.0, -label_w / band))
+            .child(text("Waiting for subagents").key("lit-text").font(font).color(LIT).w(label_w).absolute(0.0, 0.0));
+        let sheen = el()
+            .key("sheen")
+            .absolute(0.0, 0.0)
+            .w(band)
+            .h_full()
+            .clip_fade(band / 2.0, 0.0, band / 2.0, 0.0)
+            .looping(spec(-1.0, label_w / band))
+            .child(lit);
+        let label = el()
+            .key("label")
+            .absolute(s.x, s.y)
+            .size(label_w, 20.0)
+            .child(text("Waiting for subagents").key("base-text").font(font).color(DIM).w(label_w).absolute(0.0, 0.0))
+            .child(sheen);
+        let mut carrier = el().key("carrier").size(760.0, 80.0).offset(s.off[0], s.off[1]);
+        if s.animate_off {
+            carrier = carrier.offset_motion(rune_motion::Spring::new(0.25, 0.0));
+        }
+        el().size(760.0, 80.0).child(carrier.child(label))
+    }
+
+    let glyph_delta_xy = |rt: &Runtime<State>| -> (usize, f32, f32) {
+        let srgb = rt.srgb_blend();
+        let glyphs = |c: Color| {
+            let want = if srgb { c.premul_srgb(1.0) } else { c.premul(1.0) };
+            rt.instances
+                .iter()
+                .filter(|i| i.params[1] == KIND_GLYPH && (i.fill[0] - want[0]).abs() < 0.02 && (i.fill[1] - want[1]).abs() < 0.02)
+                .map(|i| i.rect)
+                .collect::<Vec<_>>()
+        };
+        let (dim, lit) = (glyphs(DIM), glyphs(LIT));
+        let (mut max_dx, mut max_dy) = (0.0f32, 0.0f32);
+        for l in &lit {
+            let best = dim
+                .iter()
+                .filter(|d| (d[2] - l[2]).abs() < 0.01 && (d[3] - l[3]).abs() < 0.01)
+                .min_by(|a, b| ((l[0] - a[0]).hypot(l[1] - a[1])).total_cmp(&(l[0] - b[0]).hypot(l[1] - b[1])));
+            let Some(d) = best else {
+                panic!("every lit glyph must match a base glyph of identical raster size: lit={l:?}");
+            };
+            max_dx = max_dx.max((l[0] - d[0]).abs());
+            max_dy = max_dy.max((l[1] - d[1]).abs());
+        }
+        (lit.len(), max_dx, max_dy)
+    };
+
+    // 1. Fractional ancestor El::offset + 256/512 pt binade crossings.
+    for scale in [1.0f32, 1.5, 2.0] {
+        for (x, y, off) in [
+            (24.0f32, 12.0f32, [0.35f32, 0.35f32]),
+            (244.25, 14.25, [0.0, 0.0]),
+            (250.25, 14.25, [0.3, -0.3]),
+            (496.25, 14.25, [0.0, 0.0]),
+            (504.25, 14.25, [0.27, 0.33]),
+        ] {
+            let mut rt = Runtime::new(
+                State { x, y, off, animate_off: false },
+                view,
+                (760.0, 80.0),
+                Env::new(true, scale),
+            );
+            rt.frame(0.0);
+            let mut seen_lit = 0usize;
+            for _ in 0..48 {
+                rt.frame(1.0 / 60.0);
+                let (n, dx, dy) = glyph_delta_xy(&rt);
+                seen_lit += n;
+                assert_eq!(dx, 0.0, "scale {scale} x={x} off={off:?}: lit glyph X drifted by {dx} px");
+                assert_eq!(dy, 0.0, "scale {scale} x={x} off={off:?}: lit glyph Y drifted by {dy} px");
+            }
+            assert!(seen_lit > 0, "scale {scale} x={x}: expected lit glyphs during sweep");
+        }
+    }
+
+    // 2. Animating ancestor offset while shimmer sweeps across the 256 pt binade.
+    let mut anim = Runtime::new(
+        State { x: 244.25, y: 12.25, off: [0.0, 0.0], animate_off: true },
+        view,
+        (760.0, 80.0),
+        Env::new(true, 2.0),
+    );
+    anim.frame(0.0);
+    anim.update(|s, _| s.off = [14.35, 3.35]);
+    let mut seen_anim = 0usize;
+    for _ in 0..40 {
+        anim.frame(1.0 / 60.0);
+        let (n, dx, dy) = glyph_delta_xy(&anim);
+        seen_anim += n;
+        assert!(dx <= 1e-4 && dy <= 1e-4, "animating ancestor offset split lit from base: dx={dx} dy={dy}");
+    }
+    assert!(seen_anim > 0, "expected lit glyphs while ancestor offset animates");
+}
+
+#[test]
+fn counter_sliding_shimmer_keeps_loop_vis_consistent_across_sweep_bounds() {
+    fn clipped_shimmer(_: &(), _: &mut Cx<()>) -> El {
+        let font = TextStyle::new(13.0, 400.0);
+        let band = 40.0;
+        let label_w = 120.0;
+        let spec = |a: f32, b: f32| {
+            rune_motion::LoopSpec::slide(1.0, [a, 0.0], [b, 0.0]).easing(rune_motion::Easing::LINEAR)
+        };
+        let lit = el()
+            .key("lit")
+            .absolute(0.0, 0.0)
+            .w(band)
+            .h_full()
+            .looping(spec(1.5, -(label_w + band * 0.5) / band))
+            .child(text("Waiting for subagents").font(font).color(LIT).w(label_w).absolute(0.0, 0.0));
+        let sheen = el()
+            .key("sheen")
+            .absolute(0.0, 0.0)
+            .w(band)
+            .h_full()
+            .clip_fade(band / 2.0, 0.0, band / 2.0, 0.0)
+            .looping(spec(-1.5, (label_w + band * 0.5) / band))
+            .child(lit);
+        // Tightly clipped label at x = 0: at sweep start (-1.5*band) and end (label_w + 0.5*band),
+        // sheen sits wholly outside both the label clip and the viewport, while its resting home
+        // remains onscreen. Both sheen and lit must stay loop-visible consistently across the sweep.
+        el().size(120.0, 32.0).child(
+            el().key("label")
+                .size(label_w, 24.0)
+                .clip_soft(0.0)
+                .child(text("Waiting for subagents").font(font).color(DIM).w(label_w).absolute(0.0, 0.0))
+                .child(sheen),
+        )
+    }
+
+    let vp = [0.0, 0.0, 120.0, 32.0];
+    let mut rt = Runtime::new((), clipped_shimmer, (120.0, 32.0), Env::new(true, 1.0));
+    for step in 0..=20 {
+        let dt = if step == 0 { 0.0 } else { 0.05 };
+        assert!(rt.frame(dt), "step {step}: clipped shimmer must remain active across entire sweep");
+        let find = |key: &str| rt.tree.nodes.iter().position(|n| n.path.ends_with(key)).unwrap();
+        let (label, sheen, lit) = (find("/label"), find("/sheen"), find("/lit"));
+        assert_eq!(
+            paint::state::PaintState::slide_counter_parent(&rt.tree.nodes, &rt.motion, lit),
+            Some(sheen),
+            "step {step}: lit must resolve sheen as its counter-slide parent",
+        );
+        let rect_px = |idx: usize| {
+            let d = rt.paint.drawn[idx];
+            [d[0], d[1], d[0] + d[2], d[1] + d[3]]
+        };
+        let outer_clip = rt.paint.inh_scratch[label].paint_clip;
+        let sheen_vis = paint::build::pose::loop_visible(
+            &rt.tree.nodes, &rt.scene, sheen, None, rect_px(sheen), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
+        );
+        let lit_vis = paint::build::pose::loop_visible(
+            &rt.tree.nodes, &rt.scene, lit, Some(sheen), rect_px(lit), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
+        );
+        assert!(sheen_vis, "step {step}: sheen must stay loop-visible across sweep bounds");
+        assert_eq!(lit_vis, sheen_vis, "step {step}: lit loop_vis must match sheen across sweep bounds");
+    }
+}

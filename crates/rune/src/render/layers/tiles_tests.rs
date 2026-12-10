@@ -27,6 +27,7 @@ fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         mask: None,
         motion_blur: None,
         motion_blur_reach: [0.0; 2],
+        scroll_fade_blur: None,
         support: 0.0,
         cache: None,
         cached_hit: false,
@@ -1162,13 +1163,13 @@ fn gpu_tiled_cull_matches_unculled_for_rotated_glyphs_shadows_and_inline_scissor
     let mut enc_c = gpu.device.create_command_encoder(&Default::default());
     culled.draw(&mut enc_c, &out_c.view, clear);
     out_c.copy(&mut enc_c);
-    drop(culled.submit(&gpu.queue, enc_c));
+    let _ = culled.submit(&gpu.queue, enc_c);
 
     unculled.prepare(&gpu.device, &gpu.queue, &mut atlas_u, &instances, (W, H));
     let mut enc_u = gpu.device.create_command_encoder(&Default::default());
     unculled.draw(&mut enc_u, &out_u.view, clear);
     out_u.copy(&mut enc_u);
-    drop(unculled.submit(&gpu.queue, enc_u));
+    let _ = unculled.submit(&gpu.queue, enc_u);
 
     assert_eq!(culled.layer_stats().extra_passes, 2);
     let (dc, du) = (

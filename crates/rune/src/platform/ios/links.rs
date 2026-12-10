@@ -20,6 +20,13 @@ pub(crate) fn prepare_outgoing_url(url: &str) -> Result<String, OpenUrlError> {
     Ok(open_url::encode_outside_host(&checked).into_owned())
 }
 
+/// Formats the iOS asynchronous `UIApplication.openURL` completion failure line without leaking
+/// sensitive URL components (or omitting the URL completely when `redact_logs` is set).
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub(crate) fn format_open_failure(url: &str, redact_logs: bool) -> String {
+    open_url::format_failure_log(url, redact_logs, &"UIApplication failed to open URL")
+}
+
 /// Sanitizes `raw` and delivers it to `inbox`, returning `true` when accepted or buffered.
 #[cfg(test)]
 pub(crate) fn dispatch_incoming_url(inbox: &Inbox<String>, raw: &str) -> bool {
@@ -38,7 +45,7 @@ mod native {
     use objc2::{MainThreadMarker, msg_send};
     use objc2_foundation::{NSDictionary, NSSet, NSString, NSURL, NSURLComponents, NSUserActivity};
 
-    use super::{prepare_outgoing_url, sanitize_incoming_url};
+    use super::{format_open_failure, prepare_outgoing_url, sanitize_incoming_url};
     use crate::open_url::OpenUrlError;
 
     const BROWSING_WEB_ACTIVITY: &str = "NSUserActivityTypeBrowsingWeb";
@@ -50,7 +57,7 @@ mod native {
     }
 
     /// Opens `url` in the system handler via `UIApplication.sharedApplication.openURL:options:completionHandler:`.
-    pub(crate) fn open_url(url: &str) -> Result<(), OpenUrlError> {
+    pub(crate) fn open_url(url: &str, redact_logs: bool) -> Result<(), OpenUrlError> {
         let encoded = prepare_outgoing_url(url)?;
         if MainThreadMarker::new().is_none() {
             return Err(OpenUrlError::Failed(
@@ -72,10 +79,10 @@ mod native {
                 ));
             }
             let options: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::new();
-            let label = encoded;
+            let failure_log = format_open_failure(url, redact_logs);
             let completion = RcBlock::new(move |success: Bool| {
                 if !success.as_bool() {
-                    eprintln!("rune: open_url({label}): UIApplication failed to open URL");
+                    eprintln!("{failure_log}");
                 }
             });
             let _: () = msg_send![

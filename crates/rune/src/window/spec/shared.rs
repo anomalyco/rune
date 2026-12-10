@@ -95,112 +95,255 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S> + Send>>,
 }
 
+macro_rules! spec_setters {
+    (@set $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $f:ident; )*) => {
+        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$f = $a; self } )*
+    };
+    (@bool $( $fn:ident ),* $(,)?) => {
+        $( pub fn $fn(mut self, enabled: bool) -> Self { self.$fn = enabled; self } )*
+    };
+    (@opt $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $f:ident; )*) => {
+        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$f = Some($a); self } )*
+    };
+    (@opt_plain $( $fn:ident : $T:ty ),* $(,)?) => {
+        $( pub fn $fn(mut self, value: $T) -> Self { self.$fn = Some(value); self } )*
+    };
+    (@flag $( $(#[$m:meta])* $fn:ident => $f:ident; )*) => {
+        $( $(#[$m])* pub fn $fn(mut self) -> Self { self.$f = true; self } )*
+    };
+    (@box $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $f:ident; )*) => {
+        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$f = Some(Box::new($a)); self } )*
+    };
+    (@map $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $f:ident = $val:expr; )*) => {
+        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$f = $val; self } )*
+    };
+    (@amend $( $(#[$m:meta])* $fn:ident ($T:ty) => $f:ident; )*) => {
+        $(
+            $(#[$m])*
+            pub fn $fn(mut self, amend: impl FnOnce($T) -> $T) -> Self {
+                let extra = self.extra_mut();
+                let prev = extra.$f.take().unwrap_or_default();
+                extra.$f = Some(amend(prev));
+                self
+            }
+        )*
+    };
+    (@native_opt $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
+        $(
+            $(#[$m])*
+            #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+            pub fn $fn(mut self, $a: $T) -> Self {
+                #[cfg(not(target_arch = "wasm32"))]
+                { self.$($f).+ = Some($a); }
+                #[cfg(target_arch = "wasm32")]
+                let _ = $a;
+                self
+            }
+        )*
+    };
+}
+pub(super) use spec_setters;
+
 impl<S: 'static> SharedWindowSpec<S> {
     /// Creates a shared secondary window keyed by `key` with `title`, initial logical `size`,
     /// and view function `view`.
-    pub fn new(
-        key: impl Into<String>,
-        title: impl Into<String>,
-        size: (f32, f32),
-        view: fn(&S, &mut Cx<S>) -> El,
-    ) -> Self {
+    pub fn new(key: impl Into<String>, title: impl Into<String>, size: (f32, f32), view: fn(&S, &mut Cx<S>) -> El) -> Self {
         Self {
-            key: key.into(),
-            title: title.into(),
-            size,
-            min_size: None,
-            view,
-            poll: None,
-            on_key: None,
-            on_key_capture: None,
-            on_key_up_capture: None,
-            on_focus: None,
-            on_mods: None,
-            on_visibility: None,
-            on_frame_landed: None,
-            on_ime: None,
+            key: key.into(), title: title.into(), size, min_size: None, view,
+            poll: None, on_key: None, on_key_capture: None, on_key_up_capture: None,
+            on_focus: None, on_mods: None, on_visibility: None, on_frame_landed: None, on_ime: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_window_event: None,
-            on_close_request: None,
-            on_open_failed: None,
-            on_close: None,
-            on_active_trim: None,
-            options: WindowOptions::default(),
-            placement: Default::default(),
+            on_close_request: None, on_open_failed: None, on_close: None, on_active_trim: None,
+            options: WindowOptions::default(), placement: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             on_edr_headroom: None,
-            open_as: OpenAs::Normal,
-            macos_window: MacWindowOptions::default(),
-            windows_window: WindowsWindowOptions::default(),
-            resize_edges: ResizeEdges::Auto,
-            transient: TransientSpec::default(),
-            chrome: Chrome::DEFAULT,
-            titlebar: None,
-            color_scheme: ColorScheme::System,
-            window_backdrop: WindowBackdrop::None,
-            srgb_blend: None,
-            font_smoothing: None,
-            vsync: None,
-            ambient_period: None,
-            unfocused_period: None,
-            resize_anchor: ResizeAnchor::TopLeft,
-            aspect_ratio: None,
-            fit_content_height: false,
-            open_inactive: false,
-            keep_running: false,
-            on_created: None,
-            on_ready: None,
-            on_frame_encoded: None,
-            on_frame_presented: None,
-            on_frame_drawn: None,
-            on_frame_stage: None,
-            on_frame_observation: None,
-            compositor: None,
+            open_as: OpenAs::Normal, macos_window: MacWindowOptions::default(),
+            windows_window: WindowsWindowOptions::default(), resize_edges: ResizeEdges::Auto,
+            transient: TransientSpec::default(), chrome: Chrome::DEFAULT, titlebar: None,
+            color_scheme: ColorScheme::System, window_backdrop: WindowBackdrop::None,
+            srgb_blend: None, font_smoothing: None, vsync: None, ambient_period: None,
+            unfocused_period: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
+            fit_content_height: false, open_inactive: false, keep_running: false,
+            on_created: None, on_ready: None, on_frame_encoded: None, on_frame_presented: None,
+            on_frame_drawn: None, on_frame_stage: None, on_frame_observation: None, compositor: None,
         }
     }
 
     /// This window's unique key.
-    pub fn key(&self) -> &str {
-        &self.key
+    pub fn key(&self) -> &str { &self.key }
+
+    spec_setters! { @set
+        /// Replaces this window's initial logical content size.
+        size(size: (f32, f32)) => size;
+        /// AppKit native window policy, like [`App::macos_window`](crate::App::macos_window).
+        /// Retained across native recreation and ignored on other platforms.
+        macos_window(options: MacWindowOptions) => macos_window;
+        /// Configures this window's frame chrome, like [`App::chrome`](crate::App::chrome).
+        chrome(chrome: Chrome) => chrome;
+        /// Overrides the light/dark appearance for this window.
+        color_scheme(scheme: ColorScheme) => color_scheme;
+        /// Sets the whole-window system backdrop material for this window.
+        window_backdrop(backdrop: WindowBackdrop) => window_backdrop;
+        /// Sets the anchor kept fixed during programmatic resizes.
+        resize_anchor(anchor: ResizeAnchor) => resize_anchor;
     }
 
-    /// Replaces this window's initial title.
-    pub fn title(mut self, title: impl Into<String>) -> Self {
-        self.title = title.into();
-        self
+    spec_setters! { @opt
+        /// Sets this window's logical minimum content size.
+        min_size(size: (f32, f32)) => min_size;
+        /// Configures a custom titlebar for this window, like [`App::titlebar`](crate::App::titlebar).
+        titlebar(titlebar: Titlebar) => titlebar;
+        /// Overrides sRGB vs linear blending for this window (defaults to the primary app's setting).
+        srgb_blend(enabled: bool) => srgb_blend;
+        /// Overrides font smoothing for this window (defaults to the primary app's setting).
+        font_smoothing(mode: FontSmoothing) => font_smoothing;
+        /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD), like
+        /// [`App::vsync`](crate::App::vsync) (defaults to the primary app's setting). Ignored on
+        /// iOS, Android, and the web.
+        vsync(enabled: bool) => vsync;
+        /// Locks the content aspect ratio during user and programmatic resizes.
+        aspect_ratio(ratio: (f32, f32)) => aspect_ratio;
+        /// Optional per-frame poll callback for this window. Returning `true` rebuilds every window
+        /// sharing `S`.
+        poll(f: fn(&mut S, f64, &mut Tx) -> bool) => poll;
+        /// Handles keys not consumed by the focused control in this window.
+        on_key(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key;
+        /// Intercepts keys before the focused control in this window.
+        on_key_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_capture;
+        /// Observes or intercepts key releases in this window before element dispatch, regardless of
+        /// active modal scope.
+        on_key_up_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_up_capture;
+        /// Runs on focus transitions of this window.
+        on_focus(f: fn(&mut S, bool, &mut Tx)) => on_focus;
+        /// Runs when modifier keys change while this window has focus.
+        on_mods(f: fn(&mut S, Mods, &mut Tx)) => on_mods;
+        /// Runs when this window becomes visible or hidden/occluded.
+        on_visibility(f: fn(&mut S, bool, &mut Tx)) => on_visibility;
+        /// Handles IME events for a custom editor in this window.
+        on_ime(f: fn(&mut S, &Ime, &mut Tx) -> bool) => on_ime;
+        /// Intercepts user-initiated close requests on this window.
+        on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request;
+        /// Runs once with the failure reason when initial native creation fails and the host finishes,
+        /// immediately before [`Self::on_close`]. [`Self::on_ready`] never runs.
+        on_open_failed(f: fn(&mut S, &str, &mut Tx)) => on_open_failed;
+        /// Runs when this window closes, and once after [`Self::on_open_failed`] when initial native
+        /// creation fails and the host finishes.
+        on_close(f: fn(&mut S, &mut Tx)) => on_close;
+        /// Runs periodically while this shared window draws continuously without resting, like
+        /// [`App::on_active_trim`](crate::App::on_active_trim).
+        ///
+        /// Defaults to unset (`None`) so secondary windows sharing `S` do not redundantly sweep
+        /// application-wide caches unless explicitly opted in; when multiple shared windows register
+        /// this hook, deduplicate shared-cache work inside the callback. `SharedWindowSpec` has no
+        /// `on_rest` callback of its own (register full rest cleanup on the primary
+        /// [`App::on_rest`](crate::App::on_rest) if needed). Calling again replaces any earlier hook;
+        /// call [`Self::clear_on_active_trim`] to remove it.
+        on_active_trim(f: fn(&mut S, &mut Tx) -> bool) => on_active_trim;
     }
 
-    /// Replaces this window's initial logical content size.
-    pub fn size(mut self, size: (f32, f32)) -> Self {
-        self.size = size;
-        self
+    spec_setters! { @flag
+        /// Sizes the window's height to fit its root content, like
+        /// [`App::fit_content_height`](crate::App::fit_content_height).
+        fit_content_height => fit_content_height;
+        /// Leaves foreground focus where it is when this window first opens.
+        open_inactive => open_inactive;
+        /// Closing this window hides it instead of dropping it so [`WindowHandle::open`] can
+        /// re-show the same retained tree. It still never keeps the app running alone.
+        keep_running => keep_running;
     }
 
-    /// Sets this window's logical minimum content size.
-    pub fn min_size(mut self, size: (f32, f32)) -> Self {
-        self.min_size = Some(size);
-        self
+    spec_setters! { @box
+        /// Runs on the UI thread after native window creation. Not called in headless runs.
+        on_created(f: impl FnOnce(WindowHandle) + Send + 'static) => on_created;
+        /// Runs on the UI thread at the first `AboutToWait` after this window's first frame is
+        /// submitted (not when the first pixels reach the display; use
+        /// [`Tx::after_presented`](crate::Tx::after_presented) or
+        /// [`Self::on_frame_presented`] for display confirmation).
+        on_ready(f: impl FnMut(&WindowHandle) + Send + 'static) => on_ready;
+        /// Runs on the UI thread after each frame of this window, like
+        /// [`App::on_frame_encoded`](crate::App::on_frame_encoded).
+        on_frame_encoded(f: impl FnMut(&crate::FrameEncoded) + Send + 'static) => on_frame_encoded;
+        /// Runs on the UI thread once each drawn frame of this window reaches the screen, like
+        /// [`App::on_frame_presented`](crate::App::on_frame_presented).
+        on_frame_presented(f: impl FnMut(&crate::FramePresented) + Send + 'static) => on_frame_presented;
+        /// Runs on the UI thread after each drawn frame of this window with its runtime
+        /// (`Runtime::window_key` identifies this window), like
+        /// [`App::on_frame_drawn`](crate::App::on_frame_drawn).
+        on_frame_drawn(f: impl FnMut(&crate::Runtime<S>) + Send + 'static) => on_frame_drawn;
+        /// Draws every frame of this shared window (and headless / virtual-desktop renders) through
+        /// `compositor` instead of Rune's default pass, sharing the app's `wgpu` device when its
+        /// requested [`Compositor::features`](crate::Compositor::features) and surface alpha mode are
+        /// satisfied (see [`compose`](crate::compose)).
+        ///
+        /// Closing an ephemeral shared window (without [`Self::keep_running`]) calls
+        /// [`Compositor::release_gpu`](crate::Compositor::release_gpu) on this window's compositor and
+        /// drops it without affecting the primary window's compositor or shared GPU device.
+        ///
+        /// Requires `Send` so [`SharedWindowSpec`] stays `Send` for
+        /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window). On `wasm32`,
+        /// shared native windows are unsupported.
+        compositor(compositor: impl crate::compose::Compositor<S> + Send) => compositor;
+    }
+
+    spec_setters! { @map
+        /// Replaces this window's initial title.
+        title(title: impl Into<String>) => title = title.into();
+        /// Caps frame pacing (Hz) for motion no recent user input is steering in this window
+        /// (defaults to the primary app's [`App::ambient_fps`](crate::App::ambient_fps); positive
+        /// finite values clamp to `>= 1.0` Hz, and zero, negative, or non-finite values override an
+        /// inherited cap back to the uncapped display rate).
+        ///
+        /// Enforced on macOS (`DisplayLink`), Windows, and Linux/BSD windows; ignored on web,
+        /// overlays, mobile, and headless runs.
+        ambient_fps(fps: f32) => ambient_period = Some(crate::app::ambient_period_from_fps(fps));
+        /// Caps frame pacing (Hz) for unsteered motion while this window is visible but unfocused
+        /// (defaults to the primary app's [`App::unfocused_fps`](crate::App::unfocused_fps);
+        /// positive finite values clamp to `>= 1.0` Hz, and zero, negative, or non-finite values
+        /// override an inherited cap to clear the extra unfocused cap).
+        ///
+        /// Keeps streaming updates live on secondary displays without pausing them; live input over
+        /// the unfocused window lifts the cap immediately. Composes monotonically with `ambient_fps`,
+        /// macOS Low Power Mode, and thermal pressure (lowest rate wins). Enforced on macOS
+        /// (`DisplayLink`), Windows, and Linux/BSD windows.
+        unfocused_fps(fps: f32) => unfocused_period = Some(crate::app::ambient_period_from_fps(fps));
+        /// Called once when a programmatic window frame request settles (or is superseded mid-flight)
+        /// on this shared secondary window, like [`App::on_frame_landed`](crate::App::on_frame_landed).
+        on_frame_landed(f: impl Fn(&mut S, crate::FrameLanded, &mut Tx) + Send + Sync + 'static) => on_frame_landed = Some(std::sync::Arc::new(f));
+        /// Runs on the UI thread at each CPU wall-time frame, runtime, glyph/atlas, and text stage
+        /// boundary of this window, like [`App::on_frame_stage`](crate::App::on_frame_stage).
+        on_frame_stage(f: impl FnMut(&crate::FrameStageEvent) + Send + 'static) => on_frame_stage = Some((None, Box::new(f)));
+    }
+
+    spec_setters! { @native_opt
+        /// Hears this window's placement whenever it moves, resizes, changes scale, or enters or
+        /// leaves maximized, minimized, or full-screen state, like
+        /// [`WindowSpec::on_placement`](crate::WindowSpec::on_placement).
+        ///
+        /// Events are coalesced once per event-loop idle turn and deduplicated against the last
+        /// placement delivered. The handler can identify which shared window moved from
+        /// [`Tx::window_key`](crate::Tx::window_key). Return whether state the view reads changed
+        /// (normally `false` when saving placement, so dragging causes zero redraws while still
+        /// scheduling any `Tx::wake_after` debounce timer).
+        ///
+        /// Native windows only: Wayland, headless tooling, and the web never call it.
+        on_placement(f: fn(&mut S, WindowPlacement, &mut Tx) -> bool) => placement.on_placement;
+        /// Hears when this shared window's display Extended Dynamic Range (EDR) headroom changes,
+        /// at most once per drawn frame while ramping, like
+        /// [`App::on_edr_headroom`](crate::App::on_edr_headroom).
+        on_edr_headroom(f: fn(&mut S, crate::EdrHeadroom, &mut Tx) -> bool) => on_edr_headroom;
+        /// Intercepts native window events on this shared window before Rune's widget input pipeline,
+        /// using host-neutral [`WindowEvent`](crate::WindowEvent) values, like
+        /// [`App::on_window_event`](crate::App::on_window_event).
+        on_window_event(f: fn(&mut S, &crate::WindowEvent, &mut Tx) -> bool) => on_window_event;
     }
 
     /// Replaces this window's portable and platform options (including presets such as
     /// `WindowOptions::launcher_panel()`), preserving prior `resize_edges` and `transient_for` /
     /// `modal` settings unless `options` sets them explicitly.
     pub fn options(mut self, options: WindowOptions) -> Self {
-        options.apply_to(
-            &mut self.options,
-            &mut self.macos_window,
-            &mut self.windows_window,
-            &mut self.resize_edges,
-            &mut self.transient,
-        );
+        options.apply_to(&mut self.options, &mut self.macos_window, &mut self.windows_window, &mut self.resize_edges, &mut self.transient);
         self.placement.override_from_options(&self.options);
-        self
-    }
-
-    /// AppKit native window policy, like [`App::macos_window`](crate::App::macos_window).
-    /// Retained across native recreation and ignored on other platforms.
-    pub fn macos_window(mut self, options: MacWindowOptions) -> Self {
-        self.macos_window = options;
         self
     }
 
@@ -215,51 +358,11 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// `full_screen` state; `minimized` is ignored so the window opens visible.
     pub fn window_placement(mut self, placement: WindowPlacement) -> Self {
         self.options.position = None;
-        if crate::window::placement::placement_has_size(&placement) {
-            self.options.physical_size = None;
-        }
+        if crate::window::placement::placement_has_size(&placement) { self.options.physical_size = None; }
         self.placement.logical_position = None;
         self.placement.initial_placement = Some(placement);
         self.placement.centered = false;
-        self.open_as = OpenAs::Normal
-            .maximized(placement.maximized)
-            .full_screen(placement.full_screen);
-        self
-    }
-
-    /// Hears this window's placement whenever it moves, resizes, changes scale, or enters or
-    /// leaves maximized, minimized, or full-screen state, like
-    /// [`WindowSpec::on_placement`](crate::WindowSpec::on_placement).
-    ///
-    /// Events are coalesced once per event-loop idle turn and deduplicated against the last
-    /// placement delivered. The handler can identify which shared window moved from
-    /// [`Tx::window_key`](crate::Tx::window_key). Return whether state the view reads changed
-    /// (normally `false` when saving placement, so dragging causes zero redraws while still
-    /// scheduling any `Tx::wake_after` debounce timer).
-    ///
-    /// Native windows only: Wayland, headless tooling, and the web never call it.
-    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-    pub fn on_placement(mut self, f: fn(&mut S, WindowPlacement, &mut Tx) -> bool) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.placement.on_placement = Some(f);
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = f;
-        self
-    }
-
-    /// Hears when this shared window's display Extended Dynamic Range (EDR) headroom changes,
-    /// at most once per drawn frame while ramping, like
-    /// [`App::on_edr_headroom`](crate::App::on_edr_headroom).
-    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-    pub fn on_edr_headroom(mut self, f: fn(&mut S, crate::EdrHeadroom, &mut Tx) -> bool) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.on_edr_headroom = Some(f);
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = f;
+        self.open_as = OpenAs::Normal.maximized(placement.maximized).full_screen(placement.full_screen);
         self
     }
 
@@ -281,279 +384,12 @@ impl<S: 'static> SharedWindowSpec<S> {
         self
     }
 
-    /// Configures this window's frame chrome, like [`App::chrome`](crate::App::chrome).
-    pub fn chrome(mut self, chrome: Chrome) -> Self {
-        self.chrome = chrome;
-        self
-    }
-
-    /// Configures a custom titlebar for this window, like [`App::titlebar`](crate::App::titlebar).
-    pub fn titlebar(mut self, titlebar: Titlebar) -> Self {
-        self.titlebar = Some(titlebar);
-        self
-    }
-
-    /// Overrides the light/dark appearance for this window.
-    pub fn color_scheme(mut self, scheme: ColorScheme) -> Self {
-        self.color_scheme = scheme;
-        self
-    }
-
-    /// Sets the whole-window system backdrop material for this window.
-    pub fn window_backdrop(mut self, backdrop: WindowBackdrop) -> Self {
-        self.window_backdrop = backdrop;
-        self
-    }
-
-    /// Overrides sRGB vs linear blending for this window (defaults to the primary app's setting).
-    pub fn srgb_blend(mut self, enabled: bool) -> Self {
-        self.srgb_blend = Some(enabled);
-        self
-    }
-
-    /// Overrides font smoothing for this window (defaults to the primary app's setting).
-    pub fn font_smoothing(mut self, mode: FontSmoothing) -> Self {
-        self.font_smoothing = Some(mode);
-        self
-    }
-
-    /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD), like
-    /// [`App::vsync`](crate::App::vsync) (defaults to the primary app's setting). Ignored on
-    /// iOS, Android, and the web.
-    pub fn vsync(mut self, enabled: bool) -> Self {
-        self.vsync = Some(enabled);
-        self
-    }
-
-    /// Caps frame pacing (Hz) for motion no recent user input is steering in this window
-    /// (defaults to the primary app's [`App::ambient_fps`](crate::App::ambient_fps); positive
-    /// finite values clamp to `>= 1.0` Hz, and zero, negative, or non-finite values override an
-    /// inherited cap back to the uncapped display rate).
-    ///
-    /// Enforced on macOS (`DisplayLink`), Windows, and Linux/BSD windows; ignored on web,
-    /// overlays, mobile, and headless runs.
-    pub fn ambient_fps(mut self, fps: f32) -> Self {
-        self.ambient_period = Some(crate::app::ambient_period_from_fps(fps));
-        self
-    }
-
-    /// Caps frame pacing (Hz) for unsteered motion while this window is visible but unfocused
-    /// (defaults to the primary app's [`App::unfocused_fps`](crate::App::unfocused_fps);
-    /// positive finite values clamp to `>= 1.0` Hz, and zero, negative, or non-finite values
-    /// override an inherited cap to clear the extra unfocused cap).
-    ///
-    /// Keeps streaming updates live on secondary displays without pausing them; live input over
-    /// the unfocused window lifts the cap immediately. Composes monotonically with `ambient_fps`,
-    /// macOS Low Power Mode, and thermal pressure (lowest rate wins). Enforced on macOS
-    /// (`DisplayLink`), Windows, and Linux/BSD windows.
-    pub fn unfocused_fps(mut self, fps: f32) -> Self {
-        self.unfocused_period = Some(crate::app::ambient_period_from_fps(fps));
-        self
-    }
-
-    /// Sets the anchor kept fixed during programmatic resizes.
-    pub fn resize_anchor(mut self, anchor: ResizeAnchor) -> Self {
-        self.resize_anchor = anchor;
-        self
-    }
-
-    /// Locks the content aspect ratio during user and programmatic resizes.
-    pub fn aspect_ratio(mut self, ratio: (f32, f32)) -> Self {
-        self.aspect_ratio = Some(ratio);
-        self
-    }
-
-    /// Sizes the window's height to fit its root content, like
-    /// [`App::fit_content_height`](crate::App::fit_content_height).
-    pub fn fit_content_height(mut self) -> Self {
-        self.fit_content_height = true;
-        self
-    }
-
-    /// Leaves foreground focus where it is when this window first opens.
-    pub fn open_inactive(mut self) -> Self {
-        self.open_inactive = true;
-        self
-    }
-
-    /// Closing this window hides it instead of dropping it so [`WindowHandle::open`] can
-    /// re-show the same retained tree. It still never keeps the app running alone.
-    pub fn keep_running(mut self) -> Self {
-        self.keep_running = true;
-        self
-    }
-
-    /// Optional per-frame poll callback for this window. Returning `true` rebuilds every window
-    /// sharing `S`.
-    pub fn poll(mut self, f: fn(&mut S, f64, &mut Tx) -> bool) -> Self {
-        self.poll = Some(f);
-        self
-    }
-
-    /// Handles keys not consumed by the focused control in this window.
-    pub fn on_key(mut self, f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) -> Self {
-        self.on_key = Some(f);
-        self
-    }
-
-    /// Intercepts keys before the focused control in this window.
-    pub fn on_key_capture(mut self, f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) -> Self {
-        self.on_key_capture = Some(f);
-        self
-    }
-
-    /// Observes or intercepts key releases in this window before element dispatch, regardless of
-    /// active modal scope.
-    pub fn on_key_up_capture(mut self, f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) -> Self {
-        self.on_key_up_capture = Some(f);
-        self
-    }
-
-    /// Runs on focus transitions of this window.
-    pub fn on_focus(mut self, f: fn(&mut S, bool, &mut Tx)) -> Self {
-        self.on_focus = Some(f);
-        self
-    }
-
-    /// Runs when modifier keys change while this window has focus.
-    pub fn on_mods(mut self, f: fn(&mut S, Mods, &mut Tx)) -> Self {
-        self.on_mods = Some(f);
-        self
-    }
-
-    /// Runs when this window becomes visible or hidden/occluded.
-    pub fn on_visibility(mut self, f: fn(&mut S, bool, &mut Tx)) -> Self {
-        self.on_visibility = Some(f);
-        self
-    }
-
-    /// Called once when a programmatic window frame request settles (or is superseded mid-flight)
-    /// on this shared secondary window, like [`App::on_frame_landed`](crate::App::on_frame_landed).
-    pub fn on_frame_landed(
-        mut self,
-        f: impl Fn(&mut S, crate::FrameLanded, &mut Tx) + Send + Sync + 'static,
-    ) -> Self {
-        self.on_frame_landed = Some(std::sync::Arc::new(f));
-        self
-    }
-
-    /// Handles IME events for a custom editor in this window.
-    pub fn on_ime(mut self, f: fn(&mut S, &Ime, &mut Tx) -> bool) -> Self {
-        self.on_ime = Some(f);
-        self
-    }
-
-    /// Intercepts native window events on this shared window before Rune's widget input pipeline,
-    /// using host-neutral [`WindowEvent`](crate::WindowEvent) values, like
-    /// [`App::on_window_event`](crate::App::on_window_event).
-    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-    pub fn on_window_event(mut self, f: fn(&mut S, &crate::WindowEvent, &mut Tx) -> bool) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.on_window_event = Some(f);
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = f;
-        self
-    }
-
-    /// Intercepts user-initiated close requests on this window.
-    pub fn on_close_request(mut self, f: fn(&mut S, &mut Tx) -> CloseResponse) -> Self {
-        self.on_close_request = Some(f);
-        self
-    }
-
-    /// Runs once with the failure reason when initial native creation fails and the host finishes,
-    /// immediately before [`Self::on_close`]. [`Self::on_ready`] never runs.
-    pub fn on_open_failed(mut self, f: fn(&mut S, &str, &mut Tx)) -> Self {
-        self.on_open_failed = Some(f);
-        self
-    }
-
-    /// Runs when this window closes, and once after [`Self::on_open_failed`] when initial native
-    /// creation fails and the host finishes.
-    pub fn on_close(mut self, f: fn(&mut S, &mut Tx)) -> Self {
-        self.on_close = Some(f);
-        self
-    }
-
-    /// Runs periodically while this shared window draws continuously without resting, like
-    /// [`App::on_active_trim`](crate::App::on_active_trim).
-    ///
-    /// Defaults to unset (`None`) so secondary windows sharing `S` do not redundantly sweep
-    /// application-wide caches unless explicitly opted in; when multiple shared windows register
-    /// this hook, deduplicate shared-cache work inside the callback. `SharedWindowSpec` has no
-    /// `on_rest` callback of its own (register full rest cleanup on the primary
-    /// [`App::on_rest`](crate::App::on_rest) if needed). Calling again replaces any earlier hook;
-    /// call [`Self::clear_on_active_trim`] to remove it.
-    pub fn on_active_trim(mut self, f: fn(&mut S, &mut Tx) -> bool) -> Self {
-        self.on_active_trim = Some(f);
-        self
-    }
-
     /// Removes any [`Self::on_active_trim`] callback previously registered on this shared window.
-    pub fn clear_on_active_trim(mut self) -> Self {
-        self.on_active_trim = None;
-        self
-    }
-
-    /// Runs on the UI thread after native window creation. Not called in headless runs.
-    pub fn on_created(mut self, f: impl FnOnce(WindowHandle) + Send + 'static) -> Self {
-        self.on_created = Some(Box::new(f));
-        self
-    }
-
-    /// Runs on the UI thread at the first `AboutToWait` after this window's first frame is
-    /// submitted (not when the first pixels reach the display; use
-    /// [`Tx::after_presented`](crate::Tx::after_presented) or
-    /// [`Self::on_frame_presented`] for display confirmation).
-    pub fn on_ready(mut self, f: impl FnMut(&WindowHandle) + Send + 'static) -> Self {
-        self.on_ready = Some(Box::new(f));
-        self
-    }
-
-    /// Runs on the UI thread after each frame of this window, like
-    /// [`App::on_frame_encoded`](crate::App::on_frame_encoded).
-    pub fn on_frame_encoded(mut self, f: impl FnMut(&crate::FrameEncoded) + Send + 'static) -> Self {
-        self.on_frame_encoded = Some(Box::new(f));
-        self
-    }
-
-    /// Runs on the UI thread once each drawn frame of this window reaches the screen, like
-    /// [`App::on_frame_presented`](crate::App::on_frame_presented).
-    pub fn on_frame_presented(
-        mut self,
-        f: impl FnMut(&crate::FramePresented) + Send + 'static,
-    ) -> Self {
-        self.on_frame_presented = Some(Box::new(f));
-        self
-    }
-
-    /// Runs on the UI thread after each drawn frame of this window with its runtime
-    /// (`Runtime::window_key` identifies this window), like
-    /// [`App::on_frame_drawn`](crate::App::on_frame_drawn).
-    pub fn on_frame_drawn(mut self, f: impl FnMut(&crate::Runtime<S>) + Send + 'static) -> Self {
-        self.on_frame_drawn = Some(Box::new(f));
-        self
-    }
-
-    /// Runs on the UI thread at each CPU wall-time frame, runtime, glyph/atlas, and text stage
-    /// boundary of this window, like [`App::on_frame_stage`](crate::App::on_frame_stage).
-    pub fn on_frame_stage(
-        mut self,
-        f: impl FnMut(&crate::FrameStageEvent) + Send + 'static,
-    ) -> Self {
-        self.on_frame_stage = Some((None, Box::new(f)));
-        self
-    }
+    pub fn clear_on_active_trim(mut self) -> Self { self.on_active_trim = None; self }
 
     /// Runs on the UI thread at each stage boundary of this window when `gate` is enabled at
     /// scope entry, like [`App::on_frame_stage_when`](crate::App::on_frame_stage_when).
-    pub fn on_frame_stage_when(
-        mut self,
-        gate: crate::FrameGate,
-        f: impl FnMut(&crate::FrameStageEvent) + Send + 'static,
-    ) -> Self {
+    pub fn on_frame_stage_when(mut self, gate: crate::FrameGate, f: impl FnMut(&crate::FrameStageEvent) + Send + 'static) -> Self {
         self.on_frame_stage = Some((Some(gate), Box::new(f)));
         self
     }
@@ -561,29 +397,8 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Runs on the UI thread for both stage boundaries and finished frame reports of this window
     /// when `gate` is enabled at redraw entry, like
     /// [`App::on_frame_observation_when`](crate::App::on_frame_observation_when).
-    pub fn on_frame_observation_when(
-        mut self,
-        gate: crate::FrameGate,
-        f: impl FnMut(crate::FrameObservation<'_>) + Send + 'static,
-    ) -> Self {
+    pub fn on_frame_observation_when(mut self, gate: crate::FrameGate, f: impl FnMut(crate::FrameObservation<'_>) + Send + 'static) -> Self {
         self.on_frame_observation = Some((gate, Box::new(f)));
-        self
-    }
-
-    /// Draws every frame of this shared window (and headless / virtual-desktop renders) through
-    /// `compositor` instead of Rune's default pass, sharing the app's `wgpu` device when its
-    /// requested [`Compositor::features`](crate::Compositor::features) and surface alpha mode are
-    /// satisfied (see [`compose`](crate::compose)).
-    ///
-    /// Closing an ephemeral shared window (without [`Self::keep_running`]) calls
-    /// [`Compositor::release_gpu`](crate::Compositor::release_gpu) on this window's compositor and
-    /// drops it without affecting the primary window's compositor or shared GPU device.
-    ///
-    /// Requires `Send` so [`SharedWindowSpec`] stays `Send` for
-    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window). On `wasm32`,
-    /// shared native windows are unsupported.
-    pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S> + Send) -> Self {
-        self.compositor = Some(Box::new(compositor));
         self
     }
 

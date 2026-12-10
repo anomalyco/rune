@@ -18,10 +18,11 @@ use crate::frame::stage::{FrameStage, HostObservability, StageGuard};
 use crate::frame::surface_stats::{Pacing, SurfaceMeter};
 use crate::render::{Gpu, Renderer};
 use crate::time::Instant;
+#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
 use crate::tooling::Trace;
 use crate::window::chrome::sync_platform_core;
 use crate::window::host::draw::display_hz;
-use crate::window::host::render::{FrameProfile, open_trace_if_needed};
+use crate::window::host::render::FrameProfile;
 use crate::window::host::stepping::FrameMove;
 use crate::window::host::{CompositorFrame, Host, WindowApp};
 use crate::window::state::{Rest, RestEvent, rest};
@@ -40,9 +41,13 @@ pub(super) struct DragFrameConsumers<'a> {
     pub observability: Option<&'a HostObservability>,
     pub rest: &'a mut Rest,
     pub damage: &'a mut Damage,
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     pub trace: &'a mut Option<Trace>,
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     pub trace_start: Option<Instant>,
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     pub trace_frames: &'a mut usize,
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     pub trace_limit: Option<usize>,
     pub frame_moving: bool,
     pub idle: &'a mut bool,
@@ -193,9 +198,9 @@ fn run_drag_frame_inner<S: DragSeam>(
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("rune drag resize frame"),
     });
-    // Disarm any stray retained partial-damage state before encoding so drag frames always render
-    // whole into the capacited shared target (never via `draw_armed` against a mismatched buffer).
-    let _ = renderer.damage_drawn().ok();
+    // Disarm any stray pending partial-damage rects before encoding so drag frames always render
+    // whole into the capacited shared target without double-counting `RetainedState::Behind`.
+    renderer.disarm_damage();
     let comp_animating = if consumers.app.has_compositor() {
         consumers.app.render_compositor(CompositorFrame {
             device: &gpu.device,
@@ -269,8 +274,8 @@ fn run_drag_frame_inner<S: DragSeam>(
     consumers.app.rt_mut().record_presented_damage_whole("drag resize sync");
     consumers.app.inspect_frame();
 
-    let mut trace_finished = false;
-    if let Some(trace) = consumers.trace.as_mut() {
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    let trace_finished = if let Some(trace) = consumers.trace.as_mut() {
         let start = consumers.trace_start.unwrap_or(now);
         let continuous = !*consumers.idle || consumers.trace_limit.is_some();
         let timing = crate::tooling::FrameTiming {
@@ -288,9 +293,15 @@ fn run_drag_frame_inner<S: DragSeam>(
         *consumers.trace_frames += 1;
         if consumers.trace_limit.is_some_and(|n| *consumers.trace_frames >= n) {
             trace.settle_presents(crate::frame::present_time::SETTLE);
-            trace_finished = true;
+            true
+        } else {
+            false
         }
-    }
+    } else {
+        false
+    };
+    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    let trace_finished = false;
 
     consumers.damage.reset();
     let _ = rest::step(consumers.rest, RestEvent::Drew { now, low: rest::low_memory() });
@@ -310,7 +321,8 @@ impl Host {
         phase: DragFramePhase,
     ) -> Result<DragFrameOutcome, String> {
         let now = crate::time::now();
-        open_trace_if_needed(self, now);
+        self.open_trace_if_needed(now);
+        let trace_frames = self.has_trace_frames();
         let (Some(l), Some((gpu, renderer))) = (self.win.as_mut(), self.gpu.as_mut()) else {
             return Err("window or GPU missing during drag".into());
         };
@@ -322,7 +334,9 @@ impl Host {
         let next_tick = l.next_tick(now);
         let base_format = l.config.format;
         let frame_moving = FrameMove::moving(&self.frame_move);
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         let trace_limit = self.args.frames;
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         let trace_start = self.trace_start;
 
         l.timer_frame.drawn();
@@ -349,9 +363,13 @@ impl Host {
                 observability: Some(&self.observability),
                 rest: &mut self.rest,
                 damage: &mut damage,
+                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
                 trace: &mut self.trace,
+                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
                 trace_start,
+                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
                 trace_frames: &mut self.trace_frames,
+                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
                 trace_limit,
                 frame_moving,
                 idle: &mut self.idle,
@@ -397,7 +415,7 @@ impl Host {
             self.finish_host();
             return Ok(outcome);
         }
-        if outcome.animating || (self.trace.is_some() && self.args.frames.is_some()) {
+        if outcome.animating || trace_frames {
             l.request_redraw();
         }
         Ok(outcome)

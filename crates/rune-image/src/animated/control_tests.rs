@@ -32,7 +32,7 @@ impl WakeProbe {
     }
 
     fn reset(&self) -> usize {
-        drop(self.wake.take_visible());
+        let _ = self.wake.take_visible();
         self.count.swap(0, Ordering::SeqCst)
     }
 }
@@ -453,7 +453,7 @@ fn pause_resume_and_non_looping_end_yield_zero_idle_wakes() {
     assert_eq!(n_restart, Some(121.0));
 
     // `seek()` from ended pauses at the sought position rather than restarting playback.
-    drop(atlas.place_at(&view, [4.0, 4.0], Some(130.0)).unwrap());
+    let _ = atlas.place_at(&view, [4.0, 4.0], Some(130.0)).unwrap();
     assert!(!ctrl.is_playing());
     ctrl.seek(0.5);
     assert!(!ctrl.is_playing());
@@ -547,7 +547,7 @@ fn seek_seek_frame_and_step_wrapping_clamping_and_extremes() {
     assert_eq!(ctrl.current_frame(), 2);
 
     // Repeated no-op step(0) while paused on a pinned frame does not wake.
-    drop(probe.reset());
+    let _ = probe.reset();
     ctrl.step(0);
     assert_eq!(probe.count(), 0);
 
@@ -683,7 +683,7 @@ fn stream_motion_controlled_step_wakes_only_waiting_source_and_gpu_fallback_wake
 
     // Step view_b to uncached frame 2 (currently in-flight): keeps red while upgrading wake=true.
     ctrl_b.seek_frame(2);
-    drop(probe_b.reset());
+    let _ = probe_b.reset();
     let (pb_wait, nb_wait) = atlas.place_at(&view_b, [8.0, 8.0], Some(0.0)).unwrap();
     assert_eq!(pixel_at(&atlas, pb_wait), [255, 0, 0, 255]);
     assert_eq!(nb_wait, None);

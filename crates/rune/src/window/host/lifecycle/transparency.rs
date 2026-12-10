@@ -398,6 +398,7 @@ impl Host {
                 return;
             }
             w.config.alpha_mode = next_config.alpha_mode;
+            w.bump_swap_generation();
         }
 
         let effective_srgb = effective_srgb_blend_for_config(&w.config, srgb_blend);

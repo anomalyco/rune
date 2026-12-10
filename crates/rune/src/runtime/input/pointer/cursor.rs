@@ -229,6 +229,25 @@ impl RuntimeCore {
         self.edit.selectable.phase.window_moved(dx, dy);
     }
 
+    /// Whether an active pointer capture, drag, pointer lock, autoscroll, or gesture is currently
+    /// in progress (distinct from a stationary resting pointer hover).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn has_active_pointer_interaction(&self) -> bool {
+        self.pointer_captured()
+            || self.pointer_locked()
+            || self.pointer.drag_out_request.is_some()
+            || self.pointer.autoscroll_armed()
+            || self.pointer.touch_hold_deadline().is_some()
+            || self.pointer.long_press.is_active()
+            || self.pointer.gesture_arena.is_active()
+            || self.dragging_files()
+            || !self.pointer.app_drag.is_idle()
+            || self.pointer.app_drag.has_hover()
+            || crate::app_drag::is_globally_active()
+            || self.scroll.drag_edge.running()
+    }
+
     /// Whether any pointer hover, capture, drag-out, autoscroll, touch-hold or file drag is active.
     pub(in crate::runtime) fn has_pointer_activity(&self) -> bool {
         self.pointer.pos.is_some()
@@ -320,6 +339,61 @@ impl RuntimeCore {
     /// Map through [`Self::to_window`] before forwarding to a native surface or OS input shape.
     #[inline]
     pub fn hit_regions(&self) -> &[[f32; 4]] { self.hit.overlay_hits() }
+
+    /// Collects web click-through hit state for `App::click_through_empty(true)`: appends every
+    /// live interactive, scroll, overlay, popover, tooltip, drop, and disabled-control bounding
+    /// rect in logical window CSS points (`[x0, y0, x1, y1]`) to `out` and returns `true` when
+    /// active interaction (held press, pointer capture, touch, pointer lock, autoscroll, open
+    /// popup menu, or whole-window modal) must keep the canvas in `pointer-events: auto`.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn collect_web_click_through(&self, out: &mut Vec<f32>) -> bool {
+        let mut push_rect = |r: [f32; 4]| {
+            let w = self.to_window(r);
+            if w.iter().all(|v| v.is_finite()) && w[0] < w[2] && w[1] < w[3] {
+                out.extend_from_slice(&w);
+            }
+        };
+        for &(id, rect) in self.hit.hits() {
+            push_rect(self.hit_screen_rect(id, rect));
+        }
+        for &(id, rect) in &self.hit.wheel_hits {
+            push_rect(self.hit_screen_rect(id, rect));
+        }
+        for &rect in self.hit.overlay_hits() {
+            push_rect(rect);
+        }
+        for &(id, rect, _, _) in self.hit.help_hits() {
+            push_rect(self.hit_screen_rect(id, rect));
+        }
+        for &(id, rect, _) in &self.hit.drop_hits {
+            push_rect(self.hit_screen_rect(id, rect));
+        }
+        if self.tree.has_disabled
+            && self.tree.built
+            && self.paint.drawn.len() == self.tree.nodes.len()
+            && self.paint.inh_scratch.len() == self.tree.nodes.len()
+        {
+            for i in 0..self.tree.nodes.len() {
+                if !self.is_disabled_control(i) || self.subtree_exiting(i) || !self.allowed(i) {
+                    continue;
+                }
+                let Some(h) = self.paint.inh_scratch.get(i) else { continue };
+                if h.anchor_hidden() || (h.opacity <= 0.001 && h.hit_opacity <= 0.001) {
+                    continue;
+                }
+                if let Some((rect, _)) = self.node_conservative_screen_rect(i) {
+                    push_rect(rect);
+                }
+            }
+        }
+        self.pressing()
+            || self.pointer_captured()
+            || self.touching()
+            || self.pointer_locked()
+            || self.autoscroll_active()
+            || self.popup_menu().is_some()
+            || self.has_window_modal()
+    }
 
     /// The element the pointer's shape is read from: the pressed or long-press-dragged one while
     /// a gesture holds the pointer (the text that holds the selection while a drag selects), else

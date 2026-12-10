@@ -1,0 +1,348 @@
+//! Host lookup, window summary, `HostWindowSet`, live input/resize injection, and staged `snap`
+//! readback helpers for native `--inspect-socket` hosts.
+
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+
+use serde_json::{Value, json};
+
+use crate::frame::capture::{CaptureKind, CapturedData};
+use crate::tooling::inspect_socket::protocol::{ERR_CAPTURE, ERR_WINDOW};
+use crate::tooling::inspect_socket::transport::{ReplyHandle, SnapWriteJob, SnapWriter};
+use crate::tooling::{
+    Ev, InspectDismiss, InspectWindowSet, Kind, SyntheticDragOut, dispatch_inspect_one_event,
+};
+use crate::window::AnyHost;
+use crate::window::host::Host;
+use crate::window::surface::Win;
+
+pub(super) fn check_batch_input_denied(
+    hosts: &[Option<Box<dyn AnyHost>>],
+    initial_idx: usize,
+    events: &[Ev],
+) -> Option<String> {
+    let mut cur_idx = initial_idx;
+    for ev in events {
+        match &ev.kind {
+            Kind::Mark(_) | Kind::AwaitKey { .. } => continue,
+            Kind::SelectWindow(target) => {
+                if let Some(next_idx) = find_host_index_by_key(hosts, target) {
+                    cur_idx = next_idx;
+                }
+                continue;
+            }
+            _ => {
+                let h = host_ref_at(hosts, cur_idx);
+                if h.options.is_inspect_input_denied() {
+                    return Some(h.native_handle.key().to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn summarize_windows(
+    hosts: &[Option<Box<dyn AnyHost>>],
+    cli_default: Option<&str>,
+    is_recording: impl Fn(&str) -> bool,
+) -> (Option<String>, Vec<Value>, u64) {
+    let mut out = Vec::new();
+    let mut first_key: Option<(String, u64)> = None;
+    let mut matched_default: Option<(String, u64)> = None;
+    for host in hosts.iter().flatten() {
+        let Some(h) = host.as_inspect_host_ref() else { continue };
+        if h.life.finished() {
+            continue;
+        }
+        let key = h.native_handle.key().to_owned();
+        let frame = h.presented_frame();
+        let idle = h.is_inspect_idle();
+        let shown = h.shown_win().is_some();
+        if first_key.is_none() {
+            first_key = Some((key.clone(), frame));
+        }
+        if cli_default == Some(key.as_str()) {
+            matched_default = Some((key.clone(), frame));
+        }
+        out.push(json!({
+            "key": key,
+            "frame": frame,
+            "revision": h.app.rt().commit_generation(),
+            "idle": idle,
+            "shown": shown,
+            "occluded": h.is_occluded_for_inspect(),
+            "inputDenied": h.options.is_inspect_input_denied(),
+            "backgroundLocked": h.inspect.background_lock,
+            "recording": is_recording(&key),
+            "clockMode": h.inspect.virtual_clock.mode_str(),
+        }));
+    }
+    let chosen = matched_default.or(first_key);
+    let (default_key, frame) = match chosen {
+        Some((k, f)) => (Some(k), f),
+        None => (cli_default.map(str::to_owned), 0),
+    };
+    (default_key, out, frame)
+}
+
+pub(super) fn find_host_index_by_key(hosts: &[Option<Box<dyn AnyHost>>], key: &str) -> Option<usize> {
+    hosts.iter().position(|slot| {
+        slot.as_deref()
+            .and_then(|h| h.as_inspect_host_ref())
+            .is_some_and(|h| !h.life.finished() && h.native_handle.key() == key)
+    })
+}
+
+pub(super) fn resolve_host_index(
+    hosts: &[Option<Box<dyn AnyHost>>],
+    requested: Option<&str>,
+    cli_default: Option<&str>,
+) -> Option<usize> {
+    if let Some(target) = requested.or(cli_default) {
+        return find_host_index_by_key(hosts, target);
+    }
+    hosts.iter().position(|slot| {
+        slot.as_deref()
+            .and_then(|h| h.as_inspect_host_ref())
+            .is_some_and(|h| !h.life.finished())
+    })
+}
+
+pub(super) fn host_ref_at(hosts: &[Option<Box<dyn AnyHost>>], idx: usize) -> &Host {
+    hosts[idx]
+        .as_deref()
+        .and_then(|h| h.as_inspect_host_ref())
+        .expect("resolved inspect host")
+}
+
+pub(super) fn host_mut_at(hosts: &mut [Option<Box<dyn AnyHost>>], idx: usize) -> &mut Host {
+    hosts[idx]
+        .as_deref_mut()
+        .and_then(|h| h.as_inspect_host())
+        .expect("resolved inspect host")
+}
+
+pub(super) fn find_host_by_key_mut<'a>(
+    hosts: &'a mut [Option<Box<dyn AnyHost>>],
+    key: &str,
+) -> Option<&'a mut Host> {
+    let idx = find_host_index_by_key(hosts, key)?;
+    Some(host_mut_at(hosts, idx))
+}
+
+pub(super) fn resolve_host_mut<'a>(
+    hosts: &'a mut [Option<Box<dyn AnyHost>>],
+    requested: Option<&str>,
+    cli_default: Option<&str>,
+) -> Option<(String, &'a mut Host)> {
+    let idx = resolve_host_index(hosts, requested, cli_default)?;
+    let host = host_mut_at(hosts, idx);
+    Some((host.native_handle.key().to_owned(), host))
+}
+
+pub(super) fn available_host_keys(hosts: &[Option<Box<dyn AnyHost>>]) -> Vec<String> {
+    hosts
+        .iter()
+        .flatten()
+        .filter_map(|h| h.as_inspect_host_ref())
+        .filter(|h| !h.life.finished())
+        .map(|h| h.native_handle.key().to_owned())
+        .collect()
+}
+
+pub(super) fn request_inspect_redraws(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    touched: &[usize],
+    final_idx: Option<usize>,
+    only_if_stale: bool,
+) {
+    for (idx, slot) in hosts.iter_mut().enumerate() {
+        let Some(h) = slot.as_deref_mut().and_then(|s| s.as_inspect_host()) else { continue };
+        if h.life.finished() {
+            continue;
+        }
+        let was_touched = touched.contains(&idx) || final_idx == Some(idx);
+        let needs = h.app.rt().drag_ends_pending()
+            || h.app.rt().has_app_drag_pending()
+            || (was_touched && (!only_if_stale || h.app.rt().stale()));
+        if needs && let Some(w) = &h.win {
+            w.request_redraw();
+        }
+    }
+}
+
+pub(super) struct HostWindowSet<'a>(pub(super) &'a mut [Option<Box<dyn AnyHost>>]);
+
+impl InspectWindowSet for HostWindowSet<'_> {
+    fn find_window(&self, key: &str) -> Option<usize> {
+        find_host_index_by_key(self.0, key)
+    }
+    fn window_key(&self, idx: usize) -> &str {
+        host_ref_at(self.0, idx).native_handle.key()
+    }
+    fn available_keys(&self) -> Vec<String> {
+        available_host_keys(self.0)
+    }
+    fn with_window_rt<R>(
+        &mut self,
+        idx: usize,
+        f: impl FnOnce(&mut crate::runtime::RuntimeCore) -> R,
+    ) -> R {
+        f(host_mut_at(self.0, idx).app.rt_mut())
+    }
+    fn dispatch_one(
+        &mut self,
+        idx: usize,
+        event_idx: usize,
+        ev: &Ev,
+        active_drag_out: &mut Option<SyntheticDragOut>,
+    ) -> Result<(), String> {
+        host_mut_at(self.0, idx).dispatch_inspect_event(event_idx, ev, active_drag_out)
+    }
+}
+
+pub(super) fn send_window_not_found(
+    reply: ReplyHandle,
+    hosts: &[Option<Box<dyn AnyHost>>],
+    requested: Option<&str>,
+) {
+    let available = available_host_keys(hosts);
+    let msg = match requested {
+        Some(key) => format!("window {key:?} not found (open: {})", available.join(", ")),
+        None => "no open window available".to_owned(),
+    };
+    reply.send_err(ERR_WINDOW, msg, Some(json!({ "windows": available, "frame": 0 })));
+}
+
+impl Host {
+    /// Total frames presented by this native window host (swapchain + offscreen fallback).
+    pub(in crate::window) fn presented_frame(&self) -> u64 {
+        self.meter
+            .totals()
+            .presents
+            .saturating_add(self.inspect.offscreen_presents())
+    }
+
+    /// Whether this window has presented at least one frame and is currently resting with no
+    /// pending animation, dirty commit, input, readback, or virtual clock step.
+    pub(in crate::window) fn is_inspect_idle(&self) -> bool {
+        let rt = self.app.rt();
+        self.presented_frame() > 0
+            && self.idle
+            && !self.app.compositor_animating()
+            && !rt.animating
+            && !rt.stale()
+            && !rt.has_pending_input()
+            && !rt.has_pending_frame_captures()
+            && !rt.has_pending_after_presented()
+            && !self.inspect.has_pending_virtual_dt()
+            && self.win.as_ref().is_none_or(Win::rests)
+    }
+
+    /// Injects one parsed script event directly into Rune's own input dispatch without requiring
+    /// OS focus, delegating to [`dispatch_inspect_one_event`] and handling live `Kind::Resize`.
+    pub(super) fn dispatch_inspect_event(
+        &mut self,
+        idx: usize,
+        ev: &Ev,
+        active_drag_out: &mut Option<SyntheticDragOut>,
+    ) -> Result<(), String> {
+        if let Kind::Resize(dw, dh) = ev.kind {
+            let (cw, ch) = self.app.rt().window_viewport();
+            let scale = self.app.rt().window_scale();
+            let nw = (cw + dw).clamp(1.0, 16_384.0);
+            let nh = (ch + dh).clamp(1.0, 16_384.0);
+            if let Some(w) = &self.win {
+                let _ = crate::window::chrome::request_inner_size(&w.window, (nw, nh));
+            }
+            self.app.rt_mut().set_viewport((nw, nh), scale);
+            return Ok(());
+        }
+        let key = self.native_handle.key();
+        let (file_dialog, popup, menus) = (&mut self.file_dialog, &mut self.popup, &self.menus);
+        let (last_down, drag_target) = (&mut self.inspect.last_down, &mut self.inspect.drag_target);
+        let mut out = Ok(());
+        self.app.with_driver(&mut |rt, driver| {
+            out = dispatch_inspect_one_event(
+                rt,
+                driver,
+                idx,
+                ev,
+                key,
+                last_down,
+                drag_target,
+                active_drag_out,
+                |selector| menus.fire(selector),
+                |dismiss| match dismiss {
+                    InspectDismiss::FileDialog => file_dialog.dismiss(),
+                    InspectDismiss::PopupMenu => popup.dismiss(),
+                },
+            );
+        });
+        out
+    }
+
+    /// Enqueues a staged sRGB8 frame readback whose PNG encoding and disk write run off the UI
+    /// thread on `writer`. Returns `true` when queued.
+    pub(super) fn enqueue_inspect_snap(
+        &mut self,
+        window: String,
+        path: PathBuf,
+        rect: Option<[f32; 4]>,
+        writer: SnapWriter,
+        reply: ReplyHandle,
+    ) -> bool {
+        let before_frame = self.presented_frame();
+        if self.shown_win().is_none() && !self.can_offscreen_render() {
+            reply.send_err(
+                ERR_WINDOW,
+                format!("window {window:?} is not currently shown"),
+                Some(json!({ "window": window, "frame": before_frame })),
+            );
+            return false;
+        }
+        let meter_shared = self.meter.shared();
+        let offscreen_counter = self.inspect.offscreen_counter();
+        self.app.rt_mut().host.frame_captures.enqueue_raw(
+            rect,
+            CaptureKind::Srgb8,
+            Box::new(move |_states, result, _tx| {
+                let current_presents = crate::sync::lock_unpoisoned(&meter_shared)
+                    .totals
+                    .presents
+                    .saturating_add(offscreen_counter.load(Ordering::Acquire));
+                let frame = current_presents.min(before_frame.saturating_add(1));
+                match result {
+                    Ok(CapturedData::Srgb8(pixels)) => {
+                        writer.submit(SnapWriteJob {
+                            window,
+                            frame,
+                            path,
+                            pixels,
+                            reply,
+                        });
+                    }
+                    Ok(CapturedData::LinearF32(_)) => {
+                        reply.send_err(
+                            ERR_CAPTURE,
+                            "unexpected linear capture format for sRGB snap",
+                            Some(json!({ "frame": frame, "window": window })),
+                        );
+                    }
+                    Err(err) => {
+                        reply.send_err(
+                            ERR_CAPTURE,
+                            err.to_string(),
+                            Some(json!({ "frame": frame, "window": window })),
+                        );
+                    }
+                }
+            }),
+        );
+        if let Some(w) = &self.win {
+            w.request_redraw();
+        }
+        true
+    }
+}

@@ -407,6 +407,7 @@ fn headless_core(
             renderer.set_element_shaders(core.element_shaders());
             renderer.set_layer_masks(core.layer_masks());
             renderer.set_layer_motion_blurs(core.layer_motion_blurs());
+            renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (w, h));
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut enc, &target.view, core.clear_color());

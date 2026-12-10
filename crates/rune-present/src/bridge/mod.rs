@@ -19,21 +19,23 @@ use super::composite::CompositeShifts;
 use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
 use super::feedback::PresenterFeedback;
 use super::frame::PresenterConfig;
-use super::geom::PresentRect;
+use super::geom::{PopulatedRange, PresentRect};
 use super::inline::InlinePresenter;
+use super::pose::{PoseFastPathState, PoseRejectReason, PoseTelemetry};
 use super::registry::TargetRegistry;
 #[cfg(not(target_arch = "wasm32"))]
 use super::threaded::{ThreadedPacing, ThreadedPresenter};
 use super::types::{
-    CompositingMode, DeviceGeneration, FallbackReason, FrameId, HitRegion, LayerTraits,
-    ResourceFence, RetainedLayerId, SceneGeneration, ScrollConfig, SurfaceGeneration,
-    TargetGeneration, TargetId, sanitize_scale,
+    DeviceGeneration, FallbackReason, FrameId, HitRegion, LayerTraits, ResourceFence,
+    RetainedLayerId, SceneGeneration, ScrollConfig, SurfaceGeneration, TargetGeneration, TargetId,
+    sanitize_scale,
 };
 use rune_core::time::Instant;
 
 mod base_sync;
 mod commit;
 mod host_hit;
+mod pose;
 
 /// Maximum in-flight host drawable-to-[`FrameId`] correlations retained per window.
 const MAX_PENDING_HOST_FRAMES: usize = 64;
@@ -114,16 +116,20 @@ pub struct OpenRetainedCapture {
     pub base_bounds: PresentRect,
     pub base_clip: PresentRect,
     pub outer_clip_px: [f32; 4],
-    /// Expanded device-pixel cull bounds used while capturing descendants so scrolled-off rows
-    /// inside `PopulatedRange` and off-screen drawers paint into `Arc<[Instance]>`.
+    /// Expanded device-pixel cull bounds used while capturing descendants.
     pub cull_rect_px: [f32; 4],
     pub dpi_scale: f32,
+    pub baked_scroll_offset: Vec2,
+    pub proven_interval: PopulatedRange,
+    pub scroll_axes_mask: u8,
+    pub culled_any: bool,
+    pub fixed_viewport_box: bool,
+    pub children_active: bool,
+    pub cycles_active: bool,
+    pub budget_exceeded: bool,
     pub early_traits: LayerTraits,
-    /// When `Some`, early static detection already routed this subtree to standard paint; closing
-    /// applies the layer's live fallback translation, scroll offset, and isolated opacity.
+    pub has_pose_blocking_descendants: bool,
     pub early_fallback: Option<FallbackReason>,
-    /// True when this node duplicated an already-seen `RetainedLayerId` in the same frame so
-    /// committing it will NOT remove the first node's live retained entry.
     pub duplicate_id: bool,
 }
 
@@ -191,8 +197,7 @@ pub struct PresentBridge {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     last_surface_swap_gen: Option<u64>,
     last_composited_frame_id: Option<FrameId>,
-    /// Last `FrameId` whose predicted scanout deadline was stamped by the host (stamp once per
-    /// `FrameId` so re-presenting an unchanged settled frame does not push its deadline forward).
+    /// Last `FrameId` whose predicted scanout deadline was stamped by the host.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     last_target_stamped_frame_id: Option<FrameId>,
     built_this_frame: bool,
@@ -201,8 +206,7 @@ pub struct PresentBridge {
     pub open_capture: Option<OpenRetainedCapture>,
     /// Per-build scratch of captured eligible + fallback layers.
     pub frame_captures: Vec<CapturedLayer>,
-    /// `inst_start` positions drained during the current `build()`, preventing enclosing ancestor
-    /// opacity layers from folding empty before retained slices are spliced back in.
+    /// `inst_start` positions drained during the current `build()`.
     pub drained_z_slots: Vec<usize>,
     /// Retained content entries backing the currently live eligible layers.
     pub contents: Vec<RetainedLayerContent>,
@@ -248,6 +252,22 @@ pub struct PresentBridge {
     local_feedback: VecDeque<PresenterFeedback>,
     /// Cached bitmask of glyph atlas pages referenced across all live retained layers.
     glyph_pages: u32,
+    /// Explicit GPU pose-only fast-path state machine (`Full -> Armed -> PosePending -> Armed`).
+    pose_state: PoseFastPathState,
+    /// Admission and exact rejection-reason telemetry for GPU pose-only scrolling.
+    pose_telemetry: PoseTelemetry,
+    /// Set when a pose-eligible wheel delta arrived since the last frame.
+    pending_pose_wheel: bool,
+    /// Set lazily when a wheel/trackpad gesture targets an unarmed pose-eligible retained viewport.
+    lazy_pose_arm: pose::LazyPoseArmRequest,
+    /// Monotonic revision bumped whenever `base_instances` is saved on a normal commit.
+    base_stream_rev: u64,
+    /// Last `base_stream_rev` for which host arming was already attempted (prevents re-arming on
+    /// repeated non-pose frames that did not rebuild the retained scene).
+    last_arm_attempted_rev: u64,
+    /// Set when at least one pose-only frame ran in the current gesture burst so gesture end
+    /// triggers a trailing hover refresh.
+    pose_burst_needs_hover_refresh: bool,
     /// Whether this bridge has been manually driven outside `El::retained_layer`.
     manual_active: bool,
     /// Shared host waker slot read by `ThreadedPresenter`'s observer so attaching the host waker
@@ -341,6 +361,13 @@ impl PresentBridge {
             pending_present: VecDeque::new(),
             local_feedback: VecDeque::new(),
             glyph_pages: 0,
+            pose_state: PoseFastPathState::Full,
+            pose_telemetry: PoseTelemetry::default(),
+            pending_pose_wheel: false,
+            lazy_pose_arm: pose::LazyPoseArmRequest::Idle,
+            base_stream_rev: 0,
+            last_arm_attempted_rev: 0,
+            pose_burst_needs_hover_refresh: false,
             manual_active: false,
             #[cfg(not(target_arch = "wasm32"))]
             host_waker,
@@ -489,45 +516,6 @@ impl PresentBridge {
         })
     }
 
-    /// Computes the live pose to preserve when `spec.id` falls back to standard paint.
-    pub fn fallback_pose_for(&self, spec: &RetainedLayerSpec) -> FallbackPose {
-        let base_scroll = self
-            .contents
-            .iter()
-            .find(|c| c.layer_id == spec.id)
-            .or_else(|| self.prev_contents.get(&spec.id))
-            .map(|c| c.base_scroll_offset)
-            .unwrap_or_else(|| spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset));
-        if let Some(frame) = self.latest_frame()
-            && let Some(sample) = frame.layer(spec.id)
-        {
-            return FallbackPose {
-                translation: sample.snapped_translation,
-                opacity: sample.opacity,
-                scroll_delta: Vec2::new(
-                    sample.snapped_scroll_offset.x - base_scroll.x,
-                    sample.snapped_scroll_offset.y - base_scroll.y,
-                ),
-                force_isolated: spec.force_isolated
-                    || matches!(sample.compositing, CompositingMode::IsolatedGroup { .. }),
-            };
-        }
-        if let Some(prev) = self.last_fallback_poses.get(&spec.id).copied() {
-            return FallbackPose {
-                translation: spec.translation,
-                opacity: spec.opacity,
-                scroll_delta: prev.scroll_delta,
-                force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
-            };
-        }
-        FallbackPose {
-            translation: spec.translation,
-            opacity: spec.opacity,
-            scroll_delta: Vec2::ZERO,
-            force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
-        }
-    }
-
     /// Returns `true` when any host drawable submission is still awaiting scanout confirmation.
     #[inline]
     pub fn has_pending_confirmations(&self) -> bool {
@@ -642,6 +630,9 @@ impl PresentBridge {
         self.needs_snapshot = true;
         self.pending_present.clear();
         self.last_target_stamped_frame_id = None;
+        if self.pose_state.armed_or_pending().is_some() {
+            let _ = self.invalidate_pose(PoseRejectReason::SurfaceOrDeviceLost, None, Vec2::ZERO);
+        }
         match &mut self.executor {
             Executor::Inline(p) => p.notify_surface_changed(self.surface_gen),
             #[cfg(not(target_arch = "wasm32"))]
@@ -658,6 +649,9 @@ impl PresentBridge {
         self.needs_snapshot = true;
         self.pending_present.clear();
         self.last_target_stamped_frame_id = None;
+        if self.pose_state.armed_or_pending().is_some() {
+            let _ = self.invalidate_pose(PoseRejectReason::SurfaceOrDeviceLost, None, Vec2::ZERO);
+        }
         match &mut self.executor {
             Executor::Inline(p) => p.notify_device_lost(self.device_gen),
             #[cfg(not(target_arch = "wasm32"))]
@@ -679,6 +673,7 @@ impl PresentBridge {
         self.frame_captures.clear();
         self.drained_z_slots.clear();
         self.built_this_frame = false;
+        self.reset_pose_to_full_quiet();
         if self.has_base_stream {
             core::mem::swap(instances, &mut self.base_instances);
             if let Some(base_marks) = self.base_marks.as_mut() {
@@ -708,6 +703,8 @@ impl PresentBridge {
         self.shifts.clear();
         self.spliced_captures.clear();
         self.last_composited_frame_id = None;
+        self.lazy_pose_arm = pose::LazyPoseArmRequest::Idle;
+        self.reset_pose_to_full_quiet();
     }
 
     /// Looks up a previously captured `RetainedLayerContent` for zero-copy `Arc<[Instance]>` reuse.

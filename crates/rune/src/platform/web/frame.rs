@@ -144,7 +144,7 @@ impl Running {
         let _ = rt.host.represented_file.take_change();
         let _ = rt.host.document_edited.take_change();
         rt.host.window_opacity = None;
-        if !self.embedded
+        if !self.embedded && !self.input.click_through.is_enabled()
             && let Some(title) = rt.host.window_title.take_change()
             && let Some(doc) = web_sys::window().and_then(|w| w.document())
         {

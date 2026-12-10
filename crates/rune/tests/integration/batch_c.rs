@@ -107,13 +107,13 @@ fn os_motion_preference_updates_and_view_can_override_it() {
     let mut rt = Runtime::new(None, view, (100.0, 100.0), Env::default());
     assert!(!rt.system_reduced_motion());
     rt.set_system_reduced_motion(true);
-    rt.frame(0.0); assert!(rt.reduced_motion);
-    rt.set_system_reduced_motion(false); rt.frame(0.0); assert!(!rt.reduced_motion);
-    rt.set_system_reduced_motion(true); rt.frame(0.0); assert!(rt.reduced_motion);
-    rt.update(|s, _| *s = Some(false)); rt.frame(0.0); assert!(!rt.reduced_motion);
+    rt.frame(0.0); assert!(rt.reduced_motion());
+    rt.set_system_reduced_motion(false); rt.frame(0.0); assert!(!rt.reduced_motion());
+    rt.set_system_reduced_motion(true); rt.frame(0.0); assert!(rt.reduced_motion());
+    rt.update(|s, _| *s = Some(false)); rt.frame(0.0); assert!(!rt.reduced_motion());
     assert!(rt.system_reduced_motion(), "a commit override doesn't change the OS preference");
     assert_eq!(rt.elements()[0].text.as_deref(), Some("true"));
-    rt.update(|s, _| *s = None); rt.frame(0.0); assert!(rt.reduced_motion);
+    rt.update(|s, _| *s = None); rt.frame(0.0); assert!(rt.reduced_motion());
 }
 
 #[test]

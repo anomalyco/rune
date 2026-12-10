@@ -129,7 +129,7 @@ fn width_double_and_shrink_preserve_proportion_on_frame_zero_with_zero_idle_comm
             Env::default(),
         );
         rt.frame(0.0);
-        let max_800 = f64::from(expected_total(&vec![slide_h(800.0); 50], GAP) - 600.0);
+        let max_800 = f64::from(expected_total(&[slide_h(800.0); 50], GAP) - 600.0);
         assert!((scroll_max(&rt, "scroll") - max_800).abs() < 0.5);
 
         // Jump to exact 50% down the deck (around slide 24/25) and settle overscan.
@@ -149,7 +149,7 @@ fn width_double_and_shrink_preserve_proportion_on_frame_zero_with_zero_idle_comm
         let commits_before = rt.commit.commits;
         rt.set_viewport((1600.0, 600.0), 1.0);
         let needs_more = rt.frame(1.0 / 60.0);
-        let max_1600 = f64::from(expected_total(&vec![slide_h(1600.0); 50], GAP) - 600.0);
+        let max_1600 = f64::from(expected_total(&[slide_h(1600.0); 50], GAP) - 600.0);
         assert!((scroll_max(&rt, "scroll") - max_1600).abs() < 0.5);
         let off_1600 = scroll_offset(&rt, "scroll");
         let ratio_1600 = off_1600 / scroll_max(&rt, "scroll");
@@ -172,7 +172,7 @@ fn width_double_and_shrink_preserve_proportion_on_frame_zero_with_zero_idle_comm
         // Shrink 4x (1600 -> 400, slide height 800 -> 200) so overscan must mount many new rows at once.
         rt.set_viewport((400.0, 600.0), 1.0);
         let needs_more_shrink = rt.frame(1.0 / 60.0);
-        let max_400 = f64::from(expected_total(&vec![slide_h(400.0); 50], GAP) - 600.0);
+        let max_400 = f64::from(expected_total(&[slide_h(400.0); 50], GAP) - 600.0);
         assert!((scroll_max(&rt, "scroll") - max_400).abs() < 0.5);
         let ratio_400 = scroll_offset(&rt, "scroll") / scroll_max(&rt, "scroll");
         assert!(
@@ -312,7 +312,7 @@ fn responsive_sibling_header_converges_and_preserves_total_overflow_proportion()
 
     rt.set_viewport((1400.0, 500.0), 1.0);
     let more = rt.frame(1.0 / 60.0);
-    let expected_max = f64::from(40.0 + 40.0 * (1400.0 * 0.4) - 500.0);
+    let expected_max: f64 = 40.0 + 40.0 * (1400.0 * 0.4) - 500.0;
     assert!((scroll_max(&rt, "scroll") - expected_max).abs() < 0.5);
     let ratio1 = scroll_offset(&rt, "scroll") / scroll_max(&rt, "scroll");
     assert!((ratio1 - ratio0).abs() < 1e-4, "ratio1={ratio1}, ratio0={ratio0}");
@@ -520,7 +520,7 @@ fn explicit_scroll_requests_win_while_other_viewports_and_scroll_x_do_not_suppre
         false
     });
     rt.frame(1.0 / 60.0);
-    let s10_expected = f64::from(10.0 * (800.0 * 0.5) - 40.0);
+    let s10_expected: f64 = 10.0 * (800.0 * 0.5) - 40.0;
     assert!(
         (scroll_offset(&rt, "deck") - s10_expected).abs() < 1.0,
         "scroll_key_to must win: got {}, expected {s10_expected}",
@@ -607,7 +607,7 @@ fn yields_to_touch_scroll_sticky_bottom_scroll_anchor_and_disabled_default() {
     rt_anchor.frame(0.0);
     rt_anchor.update_if(|_, tx| { tx.scroll_to_instant("scroll", 0.0, off0 as f32); false });
     rt_anchor.frame(1.0 / 60.0);
-    let ratio_anchor_target = 0.5 * f64::from(50.0 * 800.0 - 600.0);
+    let ratio_anchor_target: f64 = 0.5 * (50.0 * 800.0 - 600.0);
     rt_anchor.set_viewport((1600.0, 600.0), 1.0);
     rt_anchor.frame(1.0 / 60.0);
     // Anchor holds row 24 top (19_200 + 100 = 19_300), NOT proportional 19_700.

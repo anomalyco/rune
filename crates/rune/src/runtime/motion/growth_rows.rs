@@ -15,7 +15,7 @@ pub(in crate::runtime) fn virtual_growth_origin_in(
         virtuals
             .get(n.path.as_str())
             .filter(|v| v.uses_growth_rows())
-            .map_or(0.0, |v| v.before_f64)
+            .map_or(0.0, crate::el::virtual_list::VirtualList::scene_origin)
     } else {
         0.0
     }
@@ -37,15 +37,16 @@ impl RuntimeCore {
         (self.paint.row_mask[i] * self.env.scale).clamp(0.0, 65504.0)
     }
 
-    /// Exact wide `f64` virtual prefix `v.before_f64` restored on growth-row virtual list `i`
-    /// (rebased against the viewport's wide `f64` scroll offset in `scroll_pose`).
+    /// Exact wide `f64` origin `v.scene_origin()` restored on growth-row virtual list `i`
+    /// (rebased against the viewport's wide `f64` scroll offset in `scroll_pose`): what its
+    /// rows' scene rects leave out.
     #[inline]
     pub(in crate::runtime) fn virtual_growth_origin(&self, i: usize) -> f64 {
         virtual_growth_origin_in(&self.tree.nodes, &self.motion, &self.commit.virtuals, i)
     }
 
-    /// Exact `f64` rounding residual lost by `scene_rect.y = local.y - v.taffy_before()` in `f32`
-    /// for a direct child `i` of a growth-row virtual list (`0.0` when rebased or exact).
+    /// Exact `f64` rounding residual lost by `scene_rect.y = v.scene_y(local.y)` in `f32`
+    /// for a direct child `i` of a growth-row virtual list (`0.0` when exact).
     #[inline]
     pub(in crate::runtime) fn virtual_child_sub_err(&self, i: usize) -> f64 {
         let n = &self.tree.nodes[i];
@@ -57,12 +58,12 @@ impl RuntimeCore {
         let origin = self.commit.virtuals
             .get(pn.path.as_str())
             .filter(|v| v.uses_growth_rows())
-            .map_or(0.0, crate::el::virtual_list::VirtualList::taffy_before);
+            .map_or(0.0, crate::el::virtual_list::VirtualList::scene_before);
         if origin == 0.0 {
             return 0.0;
         }
-        let ly = n.local.y;
-        (f64::from(ly) - f64::from(origin)) - f64::from(ly - origin)
+        let exact = f64::from(n.local.y) - origin;
+        exact - f64::from(exact as f32)
     }
 
     /// Fills `row_dy`, `row_h` and `row_mask` for this frame's nodes.
@@ -80,20 +81,21 @@ impl RuntimeCore {
         for (cid, stack) in &self.motion.stacks {
             let Some(&ci) = self.tree.node_index.get(cid) else { continue };
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else { continue };
-            let (origin, taffy_before) = self.commit.virtuals
+            // Rows live in the list's scene space: layout less `scene_before`.
+            let (origin, scene_before) = self.commit.virtuals
                 .get(self.tree.nodes[ci].path.as_str())
                 .filter(|v| v.uses_growth_rows())
-                .map_or((0.0, 0.0), |v| (v.before_f64, v.taffy_before()));
-            // `v.before_f64` stays out of `f32` `row_dy[ci]` so small animated row shifts are not
+                .map_or((0.0, 0.0), |v| (v.before_f64, v.scene_before()));
+            // `v.scene_origin()` stays out of `f32` `row_dy[ci]` so small animated row shifts are not
             // swallowed at large offsets; `scroll_pose::apply_row_dy` adds `virtual_origin` in `f64`.
-            let mut y = f64::from(stack.pad_top) - f64::from(taffy_before);
+            let mut y = f64::from(stack.pad_top) - scene_before;
             let mut first_row = true;
             let mut settled_prefix = true;
             for id in &stack.order {
                 let Some(g) = self.motion.grows.get(id) else { continue };
                 if !first_row { y += f64::from(stack.gap); }
                 first_row = false;
-                let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - f64::from(taffy_before);
+                let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - scene_before;
                 let cur = y;
                 if let Some(&ri) = self.tree.node_index.get(id) {
                     let target = self.tree.nodes[ri].target;

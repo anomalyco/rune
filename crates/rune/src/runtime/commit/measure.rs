@@ -102,7 +102,6 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn measure_retry(&mut self, app: &dyn ViewDriver, tx: &Tx) -> Measured {
-        #[cfg(debug_assertions)]
         self.commit.note_view_commit();
         let _blend = crate::theme::scope(self.paint.srgb_blend());
         let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
@@ -114,7 +113,6 @@ impl RuntimeCore {
 
     /// `committing` when the result is applied, so the last commit's text layouts can go.
     pub(in crate::runtime) fn measure_pass(&mut self, app: &dyn ViewDriver, tx: &Tx, committing: bool) -> Measured {
-        #[cfg(debug_assertions)]
         if committing { self.commit.note_view_commit(); }
         let _blend = crate::theme::scope(self.paint.srgb_blend());
         let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
@@ -431,6 +429,9 @@ impl Measurement<'_> {
             self.memo.reused_scratch = vm.reused;
             *self.layout = vm.layout;
         };
+        if self.committing {
+            self.stats.layout_commit_kind = Some("rebuild");
+        }
         // Exiting virtual subtrees still use their origin and measured extent while
         // fading. Runtime prunes this metadata with the retained scene nodes.
         Measured {
@@ -608,6 +609,8 @@ impl Measurement<'_> {
                     committing: self.committing,
                     committed: &self.memo.flattened,
                     committed_lists: &self.memo.flattened_lists,
+                    committed_siblings: Some(&self.memo.flattened_siblings),
+                    retained: Some(&*self.retained),
                     pending,
                     reused,
                     path_ids: &mut *self.path_ids,

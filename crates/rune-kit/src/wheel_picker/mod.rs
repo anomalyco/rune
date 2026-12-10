@@ -42,15 +42,12 @@ mod tests;
 use rune::{Color, TextStyle};
 
 pub use date::{DateWheel, DateWheelState, clamp_date_to_range};
-pub use picker::WheelPicker;
 pub use math::{
-    circular_delta, edge_enabled_index, project_landing_offset, snap_nearest_index,
-    step_enabled_index, wrap_offset,
+    circular_delta, edge_enabled_index, project_landing_offset, snap_nearest_index, step_enabled_index, wrap_offset,
 };
+pub use picker::WheelPicker;
 pub use state::{WheelPhase, WheelPickerState};
-pub use time::{
-    TimeWheel, TimeWheelState, minute_options, normalize_minute_step, snap_minute_step,
-};
+pub use time::{TimeWheel, TimeWheelState, minute_options, normalize_minute_step, snap_minute_step};
 
 /// Default row height in logical points (`44.0`, matching standard touch target size).
 pub const DEFAULT_ITEM_HEIGHT: f32 = 44.0;
@@ -147,14 +144,7 @@ pub struct WheelIndicatorStyle {
 
 impl Default for WheelIndicatorStyle {
     fn default() -> Self {
-        Self {
-            fill: None,
-            border: None,
-            border_width: 1.0,
-            radius: None,
-            backdrop_blur: 0.0,
-            inset_x: 2.0,
-        }
+        Self { fill: None, border: None, border_width: 1.0, radius: None, backdrop_blur: 0.0, inset_x: 2.0 }
     }
 }
 
@@ -199,6 +189,229 @@ impl WheelIndicatorStyle {
         self
     }
 }
+
+/// Shared visual and interaction options forwarded across [`WheelPicker`], [`DateWheel`], and
+/// [`TimeWheel`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WheelChrome {
+    pub(super) item_height: f32,
+    pub(super) visible_count: usize,
+    pub(super) haptics: bool,
+    pub(super) tilt: bool,
+    pub(super) fade: bool,
+    pub(super) fade_surface: Option<Color>,
+    pub(super) indicator: WheelIndicatorStyle,
+    pub(super) momentum_poll: bool,
+    pub(super) reduced_motion: bool,
+    pub(super) role: WheelRole,
+    pub(super) visual_state: crate::State,
+}
+
+impl Default for WheelChrome {
+    fn default() -> Self {
+        Self {
+            item_height: DEFAULT_ITEM_HEIGHT,
+            visible_count: DEFAULT_VISIBLE_COUNT,
+            haptics: true,
+            tilt: false,
+            fade: true,
+            fade_surface: None,
+            indicator: WheelIndicatorStyle::default(),
+            momentum_poll: false,
+            reduced_motion: false,
+            role: WheelRole::SpinButton,
+            visual_state: crate::State::Rest,
+        }
+    }
+}
+
+impl WheelChrome {
+    pub(super) fn apply_to_picker<'a, T: Clone + PartialEq + 'static>(
+        &self,
+        mut picker: WheelPicker<'a, T>,
+    ) -> WheelPicker<'a, T> {
+        picker.chrome = *self;
+        picker
+    }
+}
+
+macro_rules! wheel_chrome_setters {
+    ($field:ident; $(#[$state_doc:meta])* ; $(#[$disabled_doc:meta])*) => {
+        /// Height of each row in logical points (default `44.0`, clamped to `16.0..=200.0`).
+        pub fn item_height(mut self, height: f32) -> Self {
+            self.$field.item_height = super::sanitize_item_height(height);
+            self
+        }
+
+        /// Number of visible rows (default `5`; even values are rounded up to the next odd count
+        /// in `1..=15` so one row sits cleanly centered in the band).
+        pub fn visible_count(mut self, count: usize) -> Self {
+            self.$field.visible_count = super::sanitize_visible_count(count);
+            self
+        }
+
+        /// Enables `Haptic::Selection` ticks when crossing rows (default `true`).
+        pub fn haptics(mut self, enabled: bool) -> Self {
+            self.$field.haptics = enabled;
+            self
+        }
+
+        /// Enables a 2D cylinder tilt approximation (cosine vertical foreshortening and curved
+        /// spacing) for an iOS drum feel without requiring 3D shaders. Default `false`.
+        pub fn tilt(mut self, enabled: bool) -> Self {
+            self.$field.tilt = enabled;
+            self
+        }
+
+        /// Enables top and bottom edge fade masks (default `true`, alpha `clip_fade_linear`
+        /// unless [`Self::fade_surface`] is set).
+        pub fn fade(mut self, enabled: bool) -> Self {
+            self.$field.fade = enabled;
+            self
+        }
+
+        /// Draws top and bottom opaque-to-transparent fade gradients in `surface` colour instead
+        /// of the default alpha `clip_fade_linear` mask.
+        pub fn fade_surface(mut self, surface: rune::Color) -> Self {
+            self.$field.fade_surface = Some(surface);
+            self.$field.fade = true;
+            self
+        }
+
+        /// Customizes the center selection indicator band (radius, fill, border, optional glass
+        /// blur).
+        pub fn indicator(mut self, style: super::WheelIndicatorStyle) -> Self {
+            self.$field.indicator = style;
+            self
+        }
+
+        /// When `true`, drag releases and trackpad ends leave state in
+        /// [`WheelPhase::Settling`](crate::WheelPhase::Settling) and schedule
+        /// [`Tx::wake_at`](rune::Tx::wake_at) for per-frame `poll` glides. When `false`
+        /// (default), releases snap directly to the projected fling row and fire `on_change` at
+        /// once.
+        pub fn momentum_poll(mut self, enabled: bool) -> Self {
+            self.$field.momentum_poll = enabled;
+            self
+        }
+
+        /// Disables settling animations (snapping directly even when `momentum_poll` is `true`).
+        pub fn reduced_motion(mut self, reduced: bool) -> Self {
+            self.$field.reduced_motion = reduced;
+            self
+        }
+
+        /// Sets the AccessKit role (`SpinButton` by default, or `ListBox`).
+        pub fn role(mut self, role: super::WheelRole) -> Self {
+            self.$field.role = role;
+            self
+        }
+
+        $(#[$state_doc])*
+        pub fn state(mut self, state: crate::State) -> Self {
+            self.$field.visual_state = state;
+            self
+        }
+
+        $(#[$disabled_doc])*
+        pub fn disabled(mut self, disabled: bool) -> Self {
+            if disabled {
+                self.$field.visual_state = crate::State::Disabled;
+            }
+            self
+        }
+    };
+}
+pub(super) use wheel_chrome_setters;
+
+macro_rules! wheel_callback_setters {
+    (
+        state: $StateTy:ty,
+        value: $ValueTy:ty;
+        edit_doc: $(#[$edit_doc:meta])*;
+        change_doc: $(#[$change_doc:meta])*;
+    ) => {
+        $(#[$edit_doc])*
+        pub fn on_edit<S: 'static>(
+            mut self,
+            f: impl for<'s> Fn(&'s mut S) -> &'s mut $StateTy + 'static,
+        ) -> Self {
+            self.lens = Some(std::rc::Rc::new(move |s: rune::StateAccess<'_>| {
+                s.cast::<S>().map(&f)
+            }));
+            self
+        }
+
+        $(#[$change_doc])*
+        pub fn on_change<S: 'static>(self, f: impl Fn(&mut S, $ValueTy) + 'static) -> Self {
+            self.on_change_tx(move |s: &mut S, v, _| f(s, v))
+        }
+
+        /// [`Self::on_change`] with access to [`Tx`](rune::Tx).
+        pub fn on_change_tx<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, $ValueTy, &mut rune::Tx) + 'static,
+        ) -> Self {
+            self.on_change = Some(std::rc::Rc::new(
+                move |s: rune::StateAccess<'_>, v: $ValueTy, tx: &mut rune::Tx| {
+                    if let Some(app) = s.cast::<S>() {
+                        f(app, v, tx);
+                    }
+                },
+            ));
+            self
+        }
+    };
+}
+pub(super) use wheel_callback_setters;
+
+macro_rules! wheel_composite_setters {
+    (
+        value: $ValueTy:ty;
+        min_doc: $(#[$min_doc:meta])*;
+        max_doc: $(#[$max_doc:meta])*;
+        range_doc: $(#[$range_doc:meta])*;
+        nonblank: [ $( $(#[$nb_doc:meta])* $nb_name:ident ),* $(,)? ]
+    ) => {
+        $(#[$min_doc])*
+        pub fn min(mut self, min: $ValueTy) -> Self {
+            self.min = Some(min);
+            self
+        }
+
+        $(#[$max_doc])*
+        pub fn max(mut self, max: $ValueTy) -> Self {
+            self.max = Some(max);
+            self
+        }
+
+        $(#[$range_doc])*
+        pub fn range(mut self, range: std::ops::RangeInclusive<$ValueTy>) -> Self {
+            self.min = Some(*range.start());
+            self.max = Some(*range.end());
+            self
+        }
+
+        /// Horizontal gap between wheel columns in logical points.
+        pub fn gap(mut self, gap: f32) -> Self {
+            if gap.is_finite() {
+                self.gap = gap.max(0.0);
+            }
+            self
+        }
+
+        $(
+            $(#[$nb_doc])*
+            pub fn $nb_name(mut self, value: impl Into<String>) -> Self {
+                if let Some(v) = crate::nonblank(value) {
+                    self.$nb_name = v;
+                }
+                self
+            }
+        )*
+    };
+}
+pub(super) use wheel_composite_setters;
 
 pub(crate) fn sanitize_item_height(h: f32) -> f32 {
     if h.is_finite() { h.clamp(16.0, 200.0) } else { DEFAULT_ITEM_HEIGHT }

@@ -11,6 +11,7 @@
 
 mod eval;
 pub(crate) mod parse;
+mod quad;
 mod slot;
 #[cfg(test)]
 mod tests;
@@ -23,14 +24,14 @@ use zeno::Point;
 
 use super::Facing;
 use super::dynamic::{IconCacheKey, IconData};
-use crate::atlas::{ATLAS_SIZE, Atlas, GlyphQuad, InPlaceAtlas};
+use crate::atlas::{ATLAS_SIZE, Atlas, GlyphQuad};
 use eval::{LayerPool, NodeOverrides, RenderScope};
 pub(super) use eval::local_ctm_is_safe;
 use parse::CompiledAnim;
 pub(crate) use parse::{CompileOutcome, compile, may_be_animated};
 use slot::{
     EvalResult, PlanEntry, ProbedFrame, ProbedMeta, SlotEntry, SlotKey, evict_dynamic_entry,
-    evict_dynamic_plans_for, make_quad, slot_key, touch_entry_slots,
+    evict_dynamic_plans_for, slot_key,
 };
 
 /// Hard cap on distinct compiled animation plans retained per `TextSystem`.
@@ -143,12 +144,16 @@ impl AnimatedIcons {
     #[inline]
     pub(crate) fn has_slots(&self) -> bool { !self.slots.is_empty() }
 
-    /// Frees cached double-buffered atlas slots and coverage buffers while keeping compiled plans.
-    pub(crate) fn release_slots(&mut self) {
-        (self.slots, self.cov_bytes) = (FxMap::default(), 0);
+    fn clear_scratch(&mut self) {
         (self.scratch_cov, self.scratch_probe_cov, self.scratch_buf) = (Vec::new(), Vec::new(), Vec::new());
         self.scratch_layers.trim();
         (self.scratch_overrides, self.scratch_scopes) = (Vec::new(), Vec::new());
+    }
+
+    /// Frees cached double-buffered atlas slots and coverage buffers while keeping compiled plans.
+    pub(crate) fn release_slots(&mut self) {
+        (self.slots, self.cov_bytes) = (FxMap::default(), 0);
+        self.clear_scratch();
         self.sync_gauge();
     }
 
@@ -157,9 +162,7 @@ impl AnimatedIcons {
         self.cov_bytes = slot::trim_slots(&mut self.slots, keep_held);
         let pcap = self.plans.len().saturating_mul(2).max(16);
         if self.plans.capacity() > pcap { self.plans.shrink_to(pcap); }
-        (self.scratch_cov, self.scratch_probe_cov, self.scratch_buf) = (Vec::new(), Vec::new(), Vec::new());
-        self.scratch_layers.trim();
-        (self.scratch_overrides, self.scratch_scopes) = (Vec::new(), Vec::new());
+        self.clear_scratch();
         self.sync_gauge();
     }
 
@@ -276,15 +279,8 @@ impl AnimatedIcons {
     /// `Atlas::put_bordered` or evicting a glyph page.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn slots_ready(
-        &self,
-        atlas: &Atlas,
-        icon_ptr: IconCacheKey,
-        (px, size): (u32, f32),
-        facing: Facing,
-        stroke_scale: f32,
-        rate: AnimRate,
-        playback: AnimPlayback,
-        scope_id: u64,
+        &self, atlas: &Atlas, icon_ptr: IconCacheKey, (px, size): (u32, f32), facing: Facing,
+        stroke_scale: f32, rate: AnimRate, playback: AnimPlayback, scope_id: u64,
     ) -> bool {
         if px == 0 || px + 4 > ATLAS_SIZE {
             return false;
@@ -344,51 +340,62 @@ impl AnimatedIcons {
     /// onto `key`, enforcing `COVERAGE_BUDGET`.
     fn store_probed(&mut self, key: SlotKey, probed: Option<ProbedMeta>, changes_every_tick: bool) {
         let old_next_bytes = self.slots.get(&key).and_then(|e| e.next.as_ref()).map_or(0, |n| n.cov.len());
-        match probed {
-            Some(meta) => {
-                let need = self.scratch_probe_cov.len();
-                let delta = need.saturating_sub(old_next_bytes);
-                if delta == 0 || self.evict_for(Some(key), 0, delta) {
-                    if let Some(entry) = self.slots.get_mut(&key) {
-                        self.cov_bytes = self.cov_bytes.saturating_sub(old_next_bytes) + need;
-                        match &mut entry.next {
-                            Some(existing) => {
-                                existing.t = meta.t;
-                                existing.sample_t = meta.sample_t;
-                                existing.hold_end = meta.hold_end;
-                                existing.raw_state = meta.raw_state;
-                                existing.cov.resize(need, 0);
-                                existing.cov.copy_from_slice(&self.scratch_probe_cov);
-                            }
-                            None => {
-                                entry.next = Some(ProbedFrame {
-                                    t: meta.t,
-                                    sample_t: meta.sample_t,
-                                    hold_end: meta.hold_end,
-                                    raw_state: meta.raw_state,
-                                    cov: self.scratch_probe_cov.clone(),
-                                });
-                            }
-                        }
-                        entry.changes_every_tick = changes_every_tick;
+        let need = self.scratch_probe_cov.len();
+        let can_store = probed.is_some() && {
+            let delta = need.saturating_sub(old_next_bytes);
+            delta == 0 || self.evict_for(Some(key), 0, delta)
+        };
+        if let Some(meta) = probed.filter(|_| can_store) {
+            if let Some(entry) = self.slots.get_mut(&key) {
+                self.cov_bytes = self.cov_bytes.saturating_sub(old_next_bytes) + need;
+                match &mut entry.next {
+                    Some(existing) => {
+                        (existing.t, existing.sample_t, existing.hold_end, existing.raw_state) =
+                            (meta.t, meta.sample_t, meta.hold_end, meta.raw_state);
+                        existing.cov.resize(need, 0);
+                        existing.cov.copy_from_slice(&self.scratch_probe_cov);
                     }
-                } else if let Some(entry) = self.slots.get_mut(&key) {
-                    if let Some(old) = entry.next.take() {
-                        self.cov_bytes = self.cov_bytes.saturating_sub(old.cov.len());
+                    None => {
+                        entry.next = Some(ProbedFrame {
+                            t: meta.t,
+                            sample_t: meta.sample_t,
+                            hold_end: meta.hold_end,
+                            raw_state: meta.raw_state,
+                            cov: self.scratch_probe_cov.clone(),
+                        });
                     }
-                    entry.changes_every_tick = changes_every_tick;
                 }
+                entry.changes_every_tick = changes_every_tick;
             }
-            None => {
-                if let Some(entry) = self.slots.get_mut(&key) {
-                    if let Some(old) = entry.next.take() {
-                        self.cov_bytes = self.cov_bytes.saturating_sub(old.cov.len());
-                    }
-                    entry.changes_every_tick = changes_every_tick;
-                }
+        } else if let Some(entry) = self.slots.get_mut(&key) {
+            if let Some(old) = entry.next.take() {
+                self.cov_bytes = self.cov_bytes.saturating_sub(old.cov.len());
             }
+            entry.changes_every_tick = changes_every_tick;
         }
         self.sync_gauge();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_sample(
+        &mut self, icon_ptr: IconCacheKey, px: u32, snapped_size: f32, facing: Facing,
+        stroke_scale: f32, sample_t: f64, t: f64, hold_end: bool, advancing: bool,
+        playback: AnimPlayback, into_probe: bool,
+    ) -> Option<AnimState> {
+        let cov = if into_probe { &mut self.scratch_probe_cov } else { &mut self.scratch_cov };
+        let plan = &self.plans.get(&icon_ptr)?.plan;
+        let rs = plan.render_into_at(
+            px, snapped_size, Point::new(0.0, 0.0), stroke_scale, sample_t, t, hold_end,
+            cov, &mut self.scratch_buf, &mut self.scratch_layers, &mut self.scratch_overrides, &mut self.scratch_scopes,
+        );
+        #[cfg(test)]
+        {
+            self.rasterizations += 1;
+        }
+        if facing == Facing::Mirrored {
+            cov.chunks_exact_mut(px as usize).for_each(<[u8]>::reverse);
+        }
+        Some(if playback.is_auto() { rs } else if advancing { AnimState::Moving } else { AnimState::Finished })
     }
 
     /// Evaluates `icon_ptr`'s compiled AST at `(t, sample_t, hold_end)` into `self.scratch_cov`,
@@ -396,24 +403,15 @@ impl AnimatedIcons {
     /// direction/speed for capped sampling rates.
     #[allow(clippy::too_many_arguments)]
     fn eval_into_scratch(
-        &mut self,
-        key: SlotKey,
-        icon_ptr: IconCacheKey,
-        px: u32,
-        snapped_size: f32,
-        facing: Facing,
-        stroke_scale: f32,
-        rate: AnimRate,
-        t: f64,
-        sample_t: f64,
-        hold_end: bool,
-        advancing: bool,
+        &mut self, key: SlotKey, icon_ptr: IconCacheKey, px: u32, snapped_size: f32, facing: Facing,
+        stroke_scale: f32, rate: AnimRate, t: f64, sample_t: f64, hold_end: bool, advancing: bool,
         input: PlaybackInput,
     ) -> Option<EvalResult> {
         let needed = (px as usize).checked_mul(px as usize)?;
-        if !self.plans.contains_key(&icon_ptr) {
-            return None;
-        }
+        let (dur, is_indef) = {
+            let plan = &self.plans.get(&icon_ptr)?.plan;
+            (plan.duration(), plan.has_indefinite)
+        };
         self.scratch_cov.resize(needed, 0);
 
         let (prev_fast, prev_last_t, prev_pb, hit_next) = match self.slots.get(&key) {
@@ -432,35 +430,10 @@ impl AnimatedIcons {
             next.raw_state
         } else {
             self.scratch_buf.resize(needed, 0);
-            let plan = &self.plans.get(&icon_ptr)?.plan;
-            let rs = plan.render_into_at(
-                px,
-                snapped_size,
-                Point::new(0.0, 0.0),
-                stroke_scale,
-                sample_t,
-                t,
-                hold_end,
-                &mut self.scratch_cov,
-                &mut self.scratch_buf,
-                &mut self.scratch_layers,
-                &mut self.scratch_overrides,
-                &mut self.scratch_scopes,
-            );
-            #[cfg(test)]
-            {
-                self.rasterizations += 1;
-            }
-            if facing == Facing::Mirrored {
-                self.scratch_cov.chunks_exact_mut(px as usize).for_each(<[u8]>::reverse);
-            }
-            if input.playback.is_auto() {
-                rs
-            } else if advancing {
-                AnimState::Moving
-            } else {
-                AnimState::Finished
-            }
+            self.render_sample(
+                icon_ptr, px, snapped_size, facing, stroke_scale, sample_t, t, hold_end, advancing,
+                input.playback, false,
+            )?
         };
 
         if raw_state != AnimState::Moving {
@@ -484,20 +457,13 @@ impl AnimatedIcons {
                     && self.slots.get(&key).is_some_and(|e| e.last_cov.as_slice() != self.scratch_cov.as_slice())
             };
         if skip_probe {
-            return Some(EvalResult {
-                state: AnimState::WaitingUntil(t + step),
-                probed: None,
-                changes_every_tick: true,
-            });
+            return Some(EvalResult { state: AnimState::WaitingUntil(t + step), probed: None, changes_every_tick: true });
         }
 
         // Pace `Moving` through `WaitingUntil` at `rate`, probing ahead along the active playback
         // trajectory so the next wake lands on a timestamp where quantized coverage bytes differ.
         self.scratch_probe_cov.resize(needed, 0);
         self.scratch_buf.resize(needed, 0);
-        let plan = &self.plans.get(&icon_ptr)?.plan;
-        let dur = plan.duration();
-        let is_indef = plan.has_indefinite;
         let mut chosen = AnimState::WaitingUntil(t + MAX_PIXEL_PROBES as f64 * step);
         let mut probed = None;
         let mut changes_every_tick = false;
@@ -510,34 +476,10 @@ impl AnimatedIcons {
                 let s = input.clock.peek(input.playback, dur, is_indef, rt, input.reduced_motion);
                 (s.sample_t, s.hold_end, s.advancing)
             };
-            let rs = plan.render_into_at(
-                px,
-                snapped_size,
-                Point::new(0.0, 0.0),
-                stroke_scale,
-                pt,
-                rt,
-                p_hold,
-                &mut self.scratch_probe_cov,
-                &mut self.scratch_buf,
-                &mut self.scratch_layers,
-                &mut self.scratch_overrides,
-                &mut self.scratch_scopes,
-            );
-            #[cfg(test)]
-            {
-                self.rasterizations += 1;
-            }
-            if facing == Facing::Mirrored {
-                self.scratch_probe_cov.chunks_exact_mut(px as usize).for_each(<[u8]>::reverse);
-            }
-            let ps = if input.playback.is_auto() {
-                rs
-            } else if p_adv {
-                AnimState::Moving
-            } else {
-                AnimState::Finished
-            };
+            let ps = self.render_sample(
+                icon_ptr, px, snapped_size, facing, stroke_scale, pt, rt, p_hold, p_adv,
+                input.playback, true,
+            )?;
             if self.scratch_probe_cov.as_slice() != self.scratch_cov.as_slice() {
                 chosen = AnimState::WaitingUntil(rt);
                 probed = Some(ProbedMeta { t: rt, sample_t: pt, hold_end: p_hold, raw_state: ps });
@@ -545,323 +487,11 @@ impl AnimatedIcons {
                 break;
             }
             match ps {
-                AnimState::Finished => {
-                    chosen = AnimState::Finished;
-                    break;
-                }
-                AnimState::WaitingUntil(w) => {
-                    chosen = AnimState::WaitingUntil(w);
-                    break;
-                }
+                AnimState::Finished => { chosen = AnimState::Finished; break; }
+                AnimState::WaitingUntil(w) => { chosen = AnimState::WaitingUntil(w); break; }
                 AnimState::Moving => {}
             }
         }
         Some(EvalResult { state: chosen, probed, changes_every_tick })
-    }
-
-    /// Legacy auto-playback wrapper around [`Self::frame_quad_controlled`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn frame_quad(
-        &mut self,
-        atlas: &mut Atlas,
-        icon_ptr: IconCacheKey,
-        sized: (u32, f32),
-        origin: [f32; 2],
-        facing: Facing,
-        stroke_scale: f32,
-        rate: AnimRate,
-        t: f64,
-        mount_t: f64,
-        scope_id: u64,
-    ) -> Option<AnimatedQuad> {
-        self.frame_quad_controlled(atlas, icon_ptr, sized, origin, facing, stroke_scale, rate, t, mount_t, PlaybackInput::auto(), scope_id)
-    }
-
-    /// Evaluates `icon_ptr` at runtime time `t` under `input` during a full paint, allocating its
-    /// double-buffered glyph-atlas tile pair when needed and flipping between them ONLY when the
-    /// quantized coverage bytes changed.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn frame_quad_controlled(
-        &mut self,
-        atlas: &mut Atlas,
-        icon_ptr: IconCacheKey,
-        (px, size): (u32, f32),
-        origin: [f32; 2],
-        facing: Facing,
-        stroke_scale: f32,
-        rate: AnimRate,
-        t: f64,
-        mount_t: f64,
-        input: PlaybackInput,
-        scope_id: u64,
-    ) -> Option<AnimatedQuad> {
-        let (key, sample_t, hold_end, advancing, snapped_size, stroke_scale) =
-            self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, rate, t, mount_t, input, scope_id)?;
-
-        let use_seq = self.next_use();
-        if matches!(icon_ptr, IconCacheKey::Dynamic(_)) && let Some(pe) = self.plans.get_mut(&icon_ptr) {
-            pe.last_use = use_seq;
-        }
-        if let Some(entry) = self.slots.get_mut(&key)
-            && let Some((slot, epoch)) = entry.slots[entry.cur as usize]
-            && atlas.page_gen(u16::from(slot.page)) == epoch
-            && entry.can_reuse(t, sample_t, input.playback, hold_end)
-        {
-            entry.used = true;
-            entry.last_use = use_seq;
-            touch_entry_slots(atlas, &entry.slots);
-            let pending = entry.pending_upload(atlas.upload_gen);
-            return Some(AnimatedQuad { quad: make_quad(slot, origin, px), state: entry.last_state, changed: pending });
-        }
-
-        let needed = (px as usize).checked_mul(px as usize)?;
-        if !self.slots.contains_key(&key) && !self.evict_for(Some(key), 1, needed) {
-            return None;
-        }
-
-        let eval = self.eval_into_scratch(
-            key, icon_ptr, px, snapped_size, facing, stroke_scale, rate, t, sample_t, hold_end, advancing, input,
-        )?;
-        self.sync_gauge();
-        let state = eval.state;
-
-        if self.slots.contains_key(&key) {
-            let (valid_cur, same_cov, next_idx, upload_gen) = {
-                let entry = self.slots.get(&key)?;
-                let cur_slot = entry.slots[entry.cur as usize];
-                let valid_cur = cur_slot.filter(|&(s, g)| atlas.page_gen(u16::from(s.page)) == g);
-                let same_cov = valid_cur.is_some() && entry.last_cov.as_slice() == self.scratch_cov.as_slice();
-                let next_idx = match valid_cur {
-                    Some(_) if entry.pending_upload(atlas.upload_gen) => entry.cur as usize,
-                    Some(_) => 1 - entry.cur as usize,
-                    None => 0,
-                };
-                (valid_cur, same_cov, next_idx, atlas.upload_gen)
-            };
-
-            if let Some((slot, _)) = valid_cur
-                && same_cov
-            {
-                let pending = {
-                    let entry = self.slots.get_mut(&key)?;
-                    entry.used = true;
-                    entry.last_use = use_seq;
-                    entry.last_t = t;
-                    entry.last_sample_t = sample_t;
-                    entry.last_hold_end = hold_end;
-                    entry.last_playback = input.playback;
-                    entry.last_state = state;
-                    touch_entry_slots(atlas, &entry.slots);
-                    entry.pending_upload(upload_gen)
-                };
-                self.store_probed(key, eval.probed, eval.changes_every_tick);
-                return Some(AnimatedQuad { quad: make_quad(slot, origin, px), state, changed: pending });
-            }
-
-            let existing_target = self.slots.get(&key)?.slots[next_idx];
-            let placed = match existing_target {
-                Some((slot, epoch)) if atlas.write_bordered(slot, epoch, px, &self.scratch_cov) => (slot, epoch),
-                _ => {
-                    let fresh = atlas.put_bordered(px, &self.scratch_cov)?;
-                    self.slots.get_mut(&key)?.slots[next_idx] = Some(fresh);
-                    fresh
-                }
-            };
-            if let Some((other, epoch)) = self.slots.get(&key)?.slots[1 - next_idx]
-                && atlas.page_gen(u16::from(other.page)) == epoch
-            {
-                atlas.touch(u16::from(other.page), other.texels());
-            }
-            self.record_written(key, next_idx, use_seq, t, sample_t, hold_end, input.playback, state, upload_gen)?;
-            self.store_probed(key, eval.probed, eval.changes_every_tick);
-            return Some(AnimatedQuad { quad: make_quad(placed.0, origin, px), state, changed: true });
-        }
-
-        let first = atlas.put_bordered(px, &self.scratch_cov)?;
-        let (slots, active) = match atlas.put_bordered(px, &self.scratch_cov) {
-            Some(second) if atlas.page_gen(u16::from(first.0.page)) == first.1 => ([Some(first), Some(second)], first),
-            Some(second) => ([Some(second), None], second),
-            None => ([Some(first), None], first),
-        };
-        let last_cov = self.scratch_cov.clone();
-        self.cov_bytes += last_cov.len();
-        self.slots.insert(
-            key,
-            SlotEntry {
-                slots,
-                cur: 0,
-                last_write_gen: atlas.upload_gen,
-                last_cov,
-                last_t: t,
-                last_sample_t: sample_t,
-                last_hold_end: hold_end,
-                last_playback: input.playback,
-                last_state: state,
-                next: None,
-                changes_every_tick: eval.changes_every_tick,
-                last_use: use_seq,
-                used: true,
-            },
-        );
-        self.store_probed(key, eval.probed, eval.changes_every_tick);
-        Some(AnimatedQuad { quad: make_quad(active.0, origin, px), state, changed: true })
-    }
-
-    /// Legacy auto-playback wrapper around [`Self::frame_quad_in_place_controlled`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn frame_quad_in_place(
-        &mut self,
-        atlas: InPlaceAtlas<'_>,
-        icon_ptr: IconCacheKey,
-        sized: (u32, f32),
-        origin: [f32; 2],
-        facing: Facing,
-        stroke_scale: f32,
-        rate: AnimRate,
-        t: f64,
-        mount_t: f64,
-        scope_id: u64,
-    ) -> Option<AnimatedQuad> {
-        self.frame_quad_in_place_controlled(atlas, icon_ptr, sized, origin, facing, stroke_scale, rate, t, mount_t, PlaybackInput::auto(), scope_id)
-    }
-
-    /// Loop-step variant of [`Self::frame_quad_controlled`] taking [`InPlaceAtlas`], which by
-    /// construction cannot allocate in or evict from the glyph atlas or inflate `Shelf::live_texels`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn frame_quad_in_place_controlled(
-        &mut self,
-        mut atlas: InPlaceAtlas<'_>,
-        icon_ptr: IconCacheKey,
-        (px, size): (u32, f32),
-        origin: [f32; 2],
-        facing: Facing,
-        stroke_scale: f32,
-        rate: AnimRate,
-        t: f64,
-        mount_t: f64,
-        input: PlaybackInput,
-        scope_id: u64,
-    ) -> Option<AnimatedQuad> {
-        let (key, sample_t, hold_end, advancing, snapped_size, stroke_scale) =
-            self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, rate, t, mount_t, input, scope_id)?;
-
-        let use_seq = self.next_use();
-        if matches!(icon_ptr, IconCacheKey::Dynamic(_)) && let Some(pe) = self.plans.get_mut(&icon_ptr) {
-            pe.last_use = use_seq;
-        }
-        if let Some(entry) = self.slots.get_mut(&key)
-            && let Some((slot, epoch)) = entry.slots[entry.cur as usize]
-            && atlas.page_gen(u16::from(slot.page)) == epoch
-            && entry.can_reuse(t, sample_t, input.playback, hold_end)
-        {
-            entry.used = true;
-            entry.last_use = use_seq;
-            let pending = entry.pending_upload(atlas.upload_gen());
-            return Some(AnimatedQuad { quad: make_quad(slot, origin, px), state: entry.last_state, changed: pending });
-        }
-
-        if !self.slots.contains_key(&key) {
-            return None;
-        }
-        let eval = self.eval_into_scratch(
-            key, icon_ptr, px, snapped_size, facing, stroke_scale, rate, t, sample_t, hold_end, advancing, input,
-        )?;
-        self.sync_gauge();
-        let state = eval.state;
-        let upload_gen = atlas.upload_gen();
-
-        let (cur_slot, same_cov, next_idx) = {
-            let entry = self.slots.get(&key)?;
-            let (cur_slot, _) = entry.slots[entry.cur as usize].filter(|&(s, g)| atlas.page_gen(u16::from(s.page)) == g)?;
-            let same_cov = entry.last_cov.as_slice() == self.scratch_cov.as_slice();
-            let next_idx = if entry.pending_upload(upload_gen) { entry.cur as usize } else { 1 - entry.cur as usize };
-            (cur_slot, same_cov, next_idx)
-        };
-        if same_cov {
-            let pending = {
-                let entry = self.slots.get_mut(&key)?;
-                entry.used = true;
-                entry.last_use = use_seq;
-                entry.last_t = t;
-                entry.last_sample_t = sample_t;
-                entry.last_hold_end = hold_end;
-                entry.last_playback = input.playback;
-                entry.last_state = state;
-                entry.pending_upload(upload_gen)
-            };
-            self.store_probed(key, eval.probed, eval.changes_every_tick);
-            return Some(AnimatedQuad { quad: make_quad(cur_slot, origin, px), state, changed: pending });
-        }
-        let (slot, epoch) = self.slots.get(&key)?.slots[next_idx]?;
-        if !atlas.write_bordered(slot, epoch, px, &self.scratch_cov) {
-            return None;
-        }
-        self.record_written(key, next_idx, use_seq, t, sample_t, hold_end, input.playback, state, upload_gen)?;
-        self.store_probed(key, eval.probed, eval.changes_every_tick);
-        Some(AnimatedQuad { quad: make_quad(slot, origin, px), state, changed: true })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn quad_inputs(
-        &self,
-        icon_ptr: IconCacheKey,
-        px: u32,
-        size: f32,
-        facing: Facing,
-        stroke_scale: f32,
-        rate: AnimRate,
-        t: f64,
-        mount_t: f64,
-        input: PlaybackInput,
-        scope_id: u64,
-    ) -> Option<(SlotKey, f64, bool, bool, f32, f32)> {
-        if px == 0 || px + 4 > ATLAS_SIZE {
-            return None;
-        }
-        let plan = &self.plans.get(&icon_ptr)?.plan;
-        let is_indefinite = plan.has_indefinite;
-        let (sample_t, hold_end, advancing) = if input.playback.is_auto() {
-            let st = if is_indefinite { t } else { (t - mount_t).max(0.0) };
-            (st, false, true)
-        } else {
-            let s = input.clock.peek(input.playback, plan.duration(), is_indefinite, t, input.reduced_motion);
-            (s.sample_t, s.hold_end, s.advancing)
-        };
-        let short = ((px as f32 - size) * 64.0).round().clamp(0.0, 63.0) as u32;
-        let snapped_size = px as f32 - short as f32 / 64.0;
-        let (scale_q, stroke_scale) = super::stroke_scale::quantize(stroke_scale);
-        let key = slot_key(icon_ptr, px, size, facing, scale_q, rate, is_indefinite, input.playback, scope_id);
-        Some((key, sample_t, hold_end, advancing, snapped_size, stroke_scale))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_written(
-        &mut self,
-        key: SlotKey,
-        next_idx: usize,
-        use_seq: u64,
-        t: f64,
-        sample_t: f64,
-        hold_end: bool,
-        playback: AnimPlayback,
-        state: AnimState,
-        upload_gen: u64,
-    ) -> Option<()> {
-        let entry = self.slots.get_mut(&key)?;
-        entry.used = true;
-        entry.last_use = use_seq;
-        entry.last_t = t;
-        entry.last_sample_t = sample_t;
-        entry.last_hold_end = hold_end;
-        entry.last_playback = playback;
-        entry.last_state = state;
-        entry.cur = next_idx as u8;
-        entry.last_write_gen = upload_gen;
-        if entry.last_cov.len() != self.scratch_cov.len() {
-            self.cov_bytes = self.cov_bytes.saturating_sub(entry.last_cov.len()) + self.scratch_cov.len();
-            entry.last_cov.resize(self.scratch_cov.len(), 0);
-        }
-        entry.last_cov.copy_from_slice(&self.scratch_cov);
-        Some(())
     }
 }

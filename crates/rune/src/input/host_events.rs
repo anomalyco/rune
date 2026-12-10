@@ -54,7 +54,7 @@ pub(crate) struct WheelInput {
     pub cancelled: bool,
     pub precise: bool,
     pub notch: bool,
-    /// Whether Ctrl+wheel tries `pinch_wheel` before scrolling.
+    /// Whether Ctrl+wheel (without Alt/Option) tries `pinch_wheel` before scrolling.
     pub pinch: bool,
 }
 
@@ -207,7 +207,7 @@ pub(crate) enum WebActivate {
     IfFieldFocused,
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(test)]
 impl WebActivate {
     /// Resolves whether `sync_input` should call `activate()` for the post-frame runtime state.
     /// Never steals DOM focus while a pop-up menu is open.
@@ -413,15 +413,28 @@ pub(crate) fn keyboard_core(
 
 /// [`keyboard_core`] with a layout-level logical modifier override (such as
 /// [`Modifier::AltGraph`](crate::Modifier::AltGraph)).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn keyboard_core_with_modifier(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
     input: KeyInput,
     logical_modifier: Option<crate::Modifier>,
 ) -> bool {
+    keyboard_core_with_commands(rt, app, input, logical_modifier, crate::edit::KeyCommands::default())
+}
+
+/// [`keyboard_core_with_modifier`] carrying platform text-editing selector commands (such as
+/// macOS AppKit `doCommandBySelector:` commands from `DefaultKeyBinding.dict`).
+pub(crate) fn keyboard_core_with_commands(
+    rt: &mut RuntimeCore,
+    app: &mut dyn AppDriver,
+    input: KeyInput,
+    logical_modifier: Option<crate::Modifier>,
+    commands: crate::edit::KeyCommands,
+) -> bool {
     let logical = input.logical.filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
     if let Some(key) = input.physical {
-        rt.physical_then_with_modifier(
+        rt.physical_then_with_commands(
             app,
             crate::PhysicalInput::Key {
                 key,
@@ -435,6 +448,7 @@ pub(crate) fn keyboard_core_with_modifier(
             input.base,
             input.unhandled,
             logical_modifier,
+            commands,
         )
     } else if let Some(ev) = logical {
         if !input.pressed {
@@ -454,6 +468,7 @@ pub(crate) fn keyboard_core_with_modifier(
 
 /// Translates a non-synthetic winit `KeyboardInput` into runtime physical/logical key calls.
 /// Returns whether a redraw is needed.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn keyboard(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
@@ -461,6 +476,20 @@ pub(crate) fn keyboard(
     mods: ModifiersState,
     unhandled: Option<Unhandled>,
     suppress_logical: bool,
+) -> bool {
+    keyboard_with_commands(rt, app, event, mods, unhandled, suppress_logical, crate::edit::KeyCommands::default())
+}
+
+/// [`keyboard`] carrying platform text-editing selector commands (such as macOS AppKit
+/// `doCommandBySelector:` commands from `DefaultKeyBinding.dict`).
+pub(crate) fn keyboard_with_commands(
+    rt: &mut RuntimeCore,
+    app: &mut dyn AppDriver,
+    event: &winit::event::KeyEvent,
+    mods: ModifiersState,
+    unhandled: Option<Unhandled>,
+    suppress_logical: bool,
+    commands: crate::edit::KeyCommands,
 ) -> bool {
     rt.set_key_modifier_state(map_key_modifier_state(mods));
     let pressed = event.state == ElementState::Pressed;
@@ -482,7 +511,8 @@ pub(crate) fn keyboard(
     };
     let text = (!suppress_logical).then(|| platform_text(event)).flatten();
     let consumed_mods = consumed_mods(event, text.as_deref(), map_mods(mods));
-    keyboard_core_with_modifier(
+    let commands = if pressed && !suppress_logical { commands } else { crate::edit::KeyCommands::default() };
+    keyboard_core_with_commands(
         rt,
         app,
         KeyInput {
@@ -497,6 +527,7 @@ pub(crate) fn keyboard(
             consumed_mods,
         },
         logical_modifier,
+        commands,
     )
 }
 
@@ -581,3 +612,7 @@ mod ime_tests;
 #[cfg(test)]
 #[path = "gesture_cancel_tests.rs"]
 mod gesture_cancel_tests;
+
+#[cfg(test)]
+#[path = "key_commands_tests.rs"]
+mod key_commands_tests;

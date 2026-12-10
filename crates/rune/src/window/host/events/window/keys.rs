@@ -154,6 +154,16 @@ impl Host {
     }
 
     pub(super) fn on_keyboard_input(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
+        #[cfg(target_os = "macos")]
+        if (matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape))
+            || matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)))
+            && rune_transfer::drag_out::macos::consume_escape(
+                event.state == ElementState::Pressed,
+                event.repeat,
+            )
+        {
+            return;
+        }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -168,10 +178,23 @@ impl Host {
             crate::input::time::current(),
         );
         if pressed { crate::marks::input_arrived(true); }
+        let key_commands = if pressed {
+            crate::platform::ime::take_key_commands(&l.window)
+        } else {
+            Vec::new()
+        };
         if pressed && let Some(text) = crate::platform::ime::take_direct_commit(&l.window) {
             let has_on_ime = app.has_on_ime();
-            let outcome = host_events::ime(app.rt_mut(), has_on_ime, &l.window, &mut self.ime, winit::event::Ime::Commit(text));
-            if outcome.redraw && !self.dispatch_immediate_keyboard(event_loop) {
+            let mut redraw = host_events::ime(app.rt_mut(), has_on_ime, &l.window, &mut self.ime, winit::event::Ime::Commit(text)).redraw;
+            // Multi-action `DefaultKeyBinding.dict` macros (such as `("insertText:", "()", "moveBackward:")`)
+            // emit both a direct insert and follow-up selectors in one `keyDown:`; queue any
+            // recognized commands behind `Ime::Commit` so they run in FIFO order.
+            let follow_up = crate::edit::KeyCommands::from_macos_selectors(&key_commands);
+            if !follow_up.cmds.is_empty() {
+                app.rt_mut().queue_edit_commands(follow_up);
+                redraw = true;
+            }
+            if redraw && !self.dispatch_immediate_keyboard(event_loop) {
                 self.reset_frame_hold();
                 if let Some(l) = &self.win { l.request_redraw(); }
             }
@@ -180,6 +203,11 @@ impl Host {
         // A menu item handing Rune its key: it acts after, if no handler takes it. So do
         // Windows' Alt+F4 close shortcut and the window menu's Alt+Space.
         let suppress = self.ime.step_dead_key(&event);
+        let commands = if pressed && !suppress {
+            crate::edit::KeyCommands::from_macos_selectors(&key_commands)
+        } else {
+            crate::edit::KeyCommands::default()
+        };
         let logical = (pressed && !suppress).then(|| map_key_event(&event, self.mods)).flatten();
         #[cfg(target_os = "windows")]
         let win_menu_accel = if pressed && !suppress && !event.repeat {
@@ -200,15 +228,31 @@ impl Host {
         };
         #[cfg(not(target_os = "windows"))]
         let win_menu_accel: Option<crate::runtime::Unhandled> = None;
+        #[cfg(target_os = "macos")]
+        let macos_lookup = (pressed
+            && !suppress
+            && !event.repeat
+            && logical.as_ref().is_some_and(crate::platform::macos::lookup::is_lookup_chord))
+            .then(|| {
+                let id = l.window.id();
+                crate::runtime::Unhandled::Menu(std::sync::Arc::new(move || {
+                    crate::platform::macos::lookup::request_keyboard_lookup(id);
+                }))
+            });
+        #[cfg(not(target_os = "macos"))]
+        let macos_lookup: Option<crate::runtime::Unhandled> = None;
         let unhandled = win_menu_accel
             .or_else(|| crate::native_menu::take_unhandled(logical.as_ref()))
-            .or_else(|| window_key_fallback(logical.as_ref(), &l.window));
-        if app.keyboard(&event, self.mods, unhandled, suppress)
+            .or_else(|| window_key_fallback(logical.as_ref(), &l.window))
+            .or(macos_lookup);
+        if app.keyboard_with_commands(&event, self.mods, unhandled, suppress, commands)
             && !self.dispatch_immediate_keyboard(event_loop)
         {
             self.reset_frame_hold();
             if let Some(l) = &self.win { l.request_redraw(); }
         }
+        #[cfg(target_os = "macos")]
+        self.drain_macos_keyboard_lookup();
     }
 
     pub(super) fn on_ime(&mut self, event_loop: &ActiveEventLoop, ime: winit::event::Ime) {

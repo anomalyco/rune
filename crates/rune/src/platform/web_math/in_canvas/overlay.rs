@@ -176,6 +176,7 @@ pub(super) trait InCanvasOverlay {
     fn rect(&self) -> [f32; 4];
     fn keys(&self) -> KeyPolicy;
     fn accepts_pointer(&self, canvas_pos: (f32, f32)) -> bool;
+    fn collect_click_through(&self, out: &mut Vec<f32>) -> bool;
     fn connect(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, env: Env, wake: Waker, live_wake: Waker);
     fn reposition(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> bool;
     fn drain(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> OverlayDrain;
@@ -263,6 +264,39 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
                     (canvas_pos.1 - self.rect[1]) / zoom,
                 );
                 self.rt.core().hit_regions().iter().any(|&r| point_in_rect(r, local))
+            }
+        }
+    }
+
+    fn collect_click_through(&self, out: &mut Vec<f32>) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let [ox, oy, ow, oh] = self.rect;
+        if !(ow > 0.0 && oh > 0.0) {
+            return false;
+        }
+        let core = self.rt.core();
+        let active = core.pressing() || core.pointer_captured() || core.touching() || core.popup_menu().is_some();
+        match self.input {
+            OverlayInput::None => false,
+            OverlayInput::All | OverlayInput::Legacy => {
+                out.extend_from_slice(&[ox, oy, ox + ow, oy + oh]);
+                active
+            }
+            OverlayInput::Regions => {
+                let zoom = core.zoom().max(1e-3);
+                let (x1, y1) = (ox + ow, oy + oh);
+                for &r in core.hit_regions() {
+                    let rx0 = (ox + r[0] * zoom).max(ox);
+                    let ry0 = (oy + r[1] * zoom).max(oy);
+                    let rx1 = (ox + r[2] * zoom).min(x1);
+                    let ry1 = (oy + r[3] * zoom).min(y1);
+                    if rx0 < rx1 && ry0 < ry1 {
+                        out.extend_from_slice(&[rx0, ry0, rx1, ry1]);
+                    }
+                }
+                active
             }
         }
     }

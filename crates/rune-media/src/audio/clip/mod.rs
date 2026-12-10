@@ -163,7 +163,7 @@ impl AudioClip {
     /// Decodes an audio asset from memory with automatic container priming/padding trimming
     /// ([`AudioTrim::Auto`]).
     ///
-    /// Always supports uncompressed WAV. With the default `audio-decode` feature, also supports
+    /// Always supports uncompressed WAV. With the opt-in `audio-decode` feature, also supports
     /// MP3, AAC/M4A/MP4, Ogg Vorbis, Ogg Opus, WebM/Matroska (Vorbis and Opus), FLAC, and AIFF.
     /// With only `ogg-audio` enabled, also supports Ogg and WebM/Matroska (Vorbis and Opus).
     pub fn decode(bytes: Vec<u8>) -> Result<Self, AudioClipError> {

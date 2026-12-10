@@ -247,13 +247,13 @@ impl<S: 'static> SharedRuntime<S> {
     /// This window's retained tree. Panics while [`Self::with_runtime_temporarily`] has lent it.
     #[inline(always)]
     pub(crate) fn core(&self) -> &RuntimeCore {
-        &*self.core
+        &self.core
     }
 
     /// This window's retained tree. Panics while [`Self::with_runtime_temporarily`] has lent it.
     #[inline(always)]
     pub(crate) fn core_mut(&mut self) -> &mut RuntimeCore {
-        &mut *self.core
+        &mut self.core
     }
 
     /// The tree, the shared state, and the hooks a driver needs, borrowed at once.
@@ -323,7 +323,7 @@ impl<S: 'static> SharedRuntime<S> {
     fn run_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>, enter: bool) {
         let invoke = |state: &mut S| if enter { scope.enter(state, key) } else { scope.leave(state, key) };
         if self.core.panic_recovery_enabled() {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| invoke(&mut *self.shared.borrow_mut())));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| invoke(&mut self.shared.borrow_mut())));
             if let Err(payload) = res {
                 let mut payload = Some(payload);
                 self.with_driver_unscoped(&mut |core, driver| {
@@ -331,7 +331,7 @@ impl<S: 'static> SharedRuntime<S> {
                 });
             }
         } else {
-            invoke(&mut *self.shared.borrow_mut());
+            invoke(&mut self.shared.borrow_mut());
         }
     }
 
@@ -702,7 +702,7 @@ impl<S: 'static> HostRuntime<S> {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), any(test, all(debug_assertions, not(target_os = "android")))))]
     pub(crate) fn with_state_ref<R>(&self, f: impl FnOnce(&S) -> R) -> R {
         match self {
             Self::Owned(rt) => f(&rt.state),

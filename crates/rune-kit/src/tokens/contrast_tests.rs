@@ -262,3 +262,235 @@ fn change_tint_stays_opaque_and_caps_increased_contrast_tints_for_seven_to_one()
         contrast_ratio(Color::WHITE, neon_word),
     );
 }
+
+#[test]
+fn field_placeholder_color_preserves_authored_token_at_normal_contrast_and_lifts_under_increased_contrast() {
+    let assert_clears = |label: &str, fg: Color, bg_name: &str, bg: Color, floor: f32| {
+        let lin = ratio_linear(fg, bg);
+        let srgb = rune::theme::with_blend(true, || ratio_over(fg, bg));
+        assert!(
+            lin >= floor,
+            "{label} linear contrast on {bg_name} fell below {floor}:1 ({lin:.3})"
+        );
+        assert!(
+            srgb >= floor,
+            "{label} sRGB contrast on {bg_name} fell below {floor}:1 ({srgb:.3})"
+        );
+    };
+
+    let base_kits = [
+        ("neutral-light", Kit::neutral(false)),
+        ("neutral-dark", Kit::neutral(true)),
+        (
+            "palette-dark",
+            Kit::from_palette(PaletteSeed {
+                bg: hex("#0a0a0a").unwrap(),
+                fg: hex("#ededed").unwrap(),
+                accent: hex("#e5484d").unwrap(),
+            }),
+        ),
+        (
+            "palette-light",
+            Kit::from_palette(PaletteSeed {
+                bg: hex("#ffffff").unwrap(),
+                fg: hex("#171717").unwrap(),
+                accent: hex("#e5484d").unwrap(),
+            }),
+        ),
+        (
+            "palette-warm-light",
+            Kit::from_palette(PaletteSeed {
+                bg: hex("#e8e4dc").unwrap(),
+                fg: Color::BLACK,
+                accent: hex("#d81414").unwrap(),
+            }),
+        ),
+        (
+            "palette-slate-dark",
+            Kit::from_palette(PaletteSeed {
+                bg: hex("#1a1f2c").unwrap(),
+                fg: hex("#e2e8f0").unwrap(),
+                accent: hex("#38bdf8").unwrap(),
+            }),
+        ),
+    ];
+
+    for (name, kit) in &base_kits {
+        // Normal contrast must return the authored text_faint verbatim without mutation.
+        assert!(!kit.is_increased_contrast());
+        assert_eq!(
+            kit.field_placeholder_color(),
+            kit.c.text_faint,
+            "{name}: normal contrast must preserve authored text_faint"
+        );
+
+        // OS Increased Contrast lifts placeholders to clear the 7.0:1 floor in both blend modes
+        // while remaining distinct from text_base.
+        let hc = kit.increased_contrast();
+        assert!(hc.is_increased_contrast());
+        let floor = hc.text_floor();
+        assert_eq!(floor, 7.0);
+        let placeholder = hc.field_placeholder_color();
+        for (surf_name, surface) in [("bg_base", hc.c.bg_base), ("page", hc.c.page)] {
+            assert_clears(&format!("{name}-hc placeholder"), placeholder, surf_name, surface, floor);
+        }
+        assert_ne!(placeholder, hc.c.text_base, "{name}-hc: placeholder remains distinct from typed ink");
+    }
+
+    // Authored #808080 on #ffffff (3.95:1) stays verbatim at normal contrast, and lifts to
+    // opaque >= 7.0:1 under OS Increased Contrast.
+    let mut authored_light = Kit::neutral(false);
+    authored_light.c.bg_base = hex("#ffffff").unwrap();
+    authored_light.c.page = hex("#ffffff").unwrap();
+    authored_light.c.text_faint = hex("#808080").unwrap();
+    assert!(!authored_light.is_increased_contrast());
+    assert_eq!(authored_light.field_placeholder_color(), hex("#808080").unwrap());
+
+    let mut hc_light = authored_light.increased_contrast();
+    hc_light.c.text_faint = hex("#808080").unwrap();
+    let lifted_light = hc_light.field_placeholder_color();
+    assert_ne!(lifted_light, hc_light.c.text_faint);
+    assert_ne!(lifted_light, hc_light.c.text_base);
+    assert_eq!(lifted_light.a, 1.0);
+    assert_clears("hc-authored-light", lifted_light, "bg_base", hc_light.c.bg_base, hc_light.text_floor());
+
+    // Translucent faint tokens stay verbatim at normal contrast, and under OS Increased Contrast
+    // a translucent token that passes linear 7.0:1 but fails sRGB 7.0:1 is still lifted so both
+    // blend modes clear 7.0:1.
+    let mut translucent = Kit::neutral(true);
+    translucent.c.bg_base = hex("#1e1e1e").unwrap();
+    translucent.c.page = hex("#1e1e1e").unwrap();
+    translucent.c.text_faint = Color::WHITE.alpha(0.5);
+    assert!(!translucent.is_increased_contrast());
+    assert_eq!(translucent.field_placeholder_color(), Color::WHITE.alpha(0.5));
+
+    let mut hc_sneaky = translucent.increased_contrast();
+    hc_sneaky.c.text_faint = Color::WHITE.alpha(0.5);
+    let floor = hc_sneaky.text_floor();
+    assert!(ratio_linear(hc_sneaky.c.text_faint, hc_sneaky.c.bg_base) >= floor);
+    assert!(rune::theme::with_blend(true, || ratio_over(hc_sneaky.c.text_faint, hc_sneaky.c.bg_base)) < floor);
+    let lifted_sneaky = hc_sneaky.field_placeholder_color();
+    assert_eq!(lifted_sneaky.a, 1.0);
+    assert_ne!(lifted_sneaky, hc_sneaky.c.text_base);
+    assert_clears("hc-sneaky-translucent", lifted_sneaky, "bg_base", hc_sneaky.c.bg_base, floor);
+
+    // Under OS Increased Contrast, a faint token that already clears 7.0:1 in both blend modes
+    // stays untouched.
+    let mut hc_already = Kit::neutral(false).increased_contrast();
+    hc_already.c.bg_base = hex("#ffffff").unwrap();
+    hc_already.c.page = hex("#ffffff").unwrap();
+    hc_already.c.text_faint = hex("#444444").unwrap();
+    assert_eq!(hc_already.field_placeholder_color(), hex("#444444").unwrap());
+}
+
+#[test]
+fn rendered_placeholders_preserve_authored_text_faint_normally_and_lift_under_increased_contrast() {
+    use rune::render::KIND_GLYPH;
+    use rune::{Cx, El, Env, Runtime, TextEdit, col};
+
+    use crate::{Field, Select, ShortcutRecorder, ShortcutRecorderState, TextInput, root};
+
+    struct Form {
+        kit: Kit,
+        edit: TextEdit,
+        recorder: ShortcutRecorderState,
+    }
+
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        let k = &s.kit;
+        let mut layer = Vec::new();
+        let sel = Select::new("pick", &["Alpha", "Beta"])
+            .placeholder("Choose option")
+            .build(k, &mut layer);
+        let rec = ShortcutRecorder::new("rec", &s.recorder, |s: &mut Form| &mut s.recorder)
+            .build(k);
+        let field = Field::new()
+            .label("Host")
+            .prefix("Server hostname or IP")
+            .control(
+                TextInput::new(&s.edit)
+                    .label("Host")
+                    .placeholder("api.example.com")
+                    .width(None)
+                    .build(k)
+                    .key("host"),
+            )
+            .suffix("Used for API requests")
+            .build(k);
+        root(col().w(360.0).gap(8.0).child(field).child(sel).child(rec), layer)
+    }
+
+    let mut authored_light = Kit::neutral(false);
+    authored_light.c.bg_base = hex("#ffffff").unwrap();
+    authored_light.c.page = hex("#ffffff").unwrap();
+    authored_light.c.text_faint = hex("#808080").unwrap();
+
+    for (case, k, dark) in [
+        ("neutral-light", Kit::neutral(false), false),
+        ("neutral-dark", Kit::neutral(true), true),
+        ("authored-light-808080", authored_light, false),
+        ("neutral-light-hc", Kit::neutral(false).increased_contrast(), false),
+        ("neutral-dark-hc", Kit::neutral(true).increased_contrast(), true),
+    ] {
+        let mut rt = Runtime::new(
+            Form { kit: k.clone(), edit: TextEdit::default(), recorder: ShortcutRecorderState::default() },
+            view,
+            (400.0, 320.0),
+            Env::new(dark, 1.0),
+        );
+        rt.frame(0.0);
+        let els = rt.elements();
+
+        let expected = if k.is_increased_contrast() { k.field_placeholder_color() } else { k.c.text_faint };
+
+        for (label, needle) in [
+            ("select placeholder", "Choose option"),
+            ("shortcut placeholder", crate::headless::shortcut::DEFAULT_PLACEHOLDER),
+        ] {
+            let color = els
+                .iter()
+                .find(|e| e.text.as_deref() == Some(needle))
+                .and_then(|e| e.text_color)
+                .unwrap_or_else(|| panic!("missing rendered text element {needle:?} ({case})"));
+            assert_eq!(color, expected, "{case} {label} must match expected placeholder color");
+            if k.is_increased_contrast() {
+                let floor = k.text_floor();
+                for (surf_name, surface) in [("bg_base", k.c.bg_base), ("page", k.c.page)] {
+                    let lin = ratio_linear(color, surface);
+                    let srgb = rune::theme::with_blend(true, || ratio_over(color, surface));
+                    assert!(
+                        lin >= floor && srgb >= floor,
+                        "{case} {label} on {surf_name}: linear={lin:.3}, srgb={srgb:.3}, floor={floor}"
+                    );
+                }
+            }
+        }
+
+        // TextInput renders its placeholder as glyph instances inside host/value/input.
+        let input_rect = els
+            .iter()
+            .find(|e| e.path.ends_with("host/value/input"))
+            .unwrap_or_else(|| panic!("missing TextInput element ({case})"))
+            .rect;
+        let glyph = rt
+            .instances()
+            .iter()
+            .find(|i| {
+                i.params[1] == KIND_GLYPH && {
+                    let (cx, cy) = (i.rect[0] + i.rect[2] * 0.5, i.rect[1] + i.rect[3] * 0.5);
+                    cx >= input_rect[0]
+                        && cx < input_rect[0] + input_rect[2]
+                        && cy >= input_rect[1]
+                        && cy < input_rect[1] + input_rect[3]
+                }
+            })
+            .unwrap_or_else(|| panic!("missing TextInput placeholder glyph ({case})"));
+        let want = if rt.srgb_blend() { expected.premul_srgb(1.0) } else { expected.premul(1.0) };
+        assert!(
+            (0..4).all(|c| (glyph.fill[c] - want[c]).abs() <= 1e-5),
+            "{case} TextInput placeholder glyph fill {:?} != expected {:?}",
+            glyph.fill,
+            want
+        );
+    }
+}

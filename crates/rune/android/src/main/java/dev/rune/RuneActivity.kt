@@ -21,7 +21,7 @@ import android.window.OnBackInvokedDispatcher
  * (defaulting to `rune_app`), requests [Window.FEATURE_NO_TITLE] so no system action bar covers
  * the edge-to-edge surface even when an app omits a `NoActionBar` theme, configures
  * `SOFT_INPUT_ADJUST_NOTHING` so soft keyboards report [dev.rune.RuneView] IME overlap without
- * resizing the layout viewport, forwards dark mode and lifecycle events, and delegates Back
+ * resizing the layout viewport, forwards dark mode, system font scale, and lifecycle events, and delegates Back
  * presses to Rune (as `Key::Escape`). When Back is unconsumed, task-root activities move to the
  * back (preserving app state across launcher re-entry) while non-root activities finish.
  */
@@ -31,6 +31,7 @@ open class RuneActivity : Activity() {
         private set
 
     private var lastDark: Boolean = false
+    private var lastFontScale: Float = 1f
     private var backCallback: Any? = null
     private var pendingPickRequestId: Long? = null
     private lateinit var userPresence: RuneUserPresence
@@ -45,6 +46,11 @@ open class RuneActivity : Activity() {
 
     private fun isDark(config: Configuration): Boolean {
         return (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    }
+
+    private fun fontScale(config: Configuration): Float {
+        val scale = config.fontScale
+        return if (scale.isFinite() && scale > 0f) scale else 1f
     }
 
     @Suppress("DEPRECATION")
@@ -68,6 +74,7 @@ open class RuneActivity : Activity() {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         configureEdgeToEdge()
         lastDark = isDark(resources.configuration)
+        lastFontScale = fontScale(resources.configuration)
         runeView = RuneView(this, nativeLibraryName())
         userPresence = RuneUserPresence(this, runeView, REQUEST_CODE_USER_PRESENCE)
         displayFeatures = RuneDisplayFeatures(this, runeView)
@@ -143,6 +150,11 @@ open class RuneActivity : Activity() {
         if (dark != lastDark) {
             lastDark = dark
             runeView.onDarkModeChanged(dark)
+        }
+        val scale = fontScale(newConfig)
+        if (scale != lastFontScale) {
+            lastFontScale = scale
+            runeView.onTextScaleChanged(scale)
         }
     }
 
