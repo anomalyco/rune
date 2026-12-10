@@ -558,3 +558,48 @@ fn from_texels_preserves_unuploaded_data_on_gpu_switch_and_take_dirty_keeps_gpu_
     assert_eq!(uploaded, vec![(3, 0, 4, 1, 4 * 16)]);
     assert_eq!(store.cpu_texel_bytes(), 0);
 }
+
+#[test]
+fn active_soft_ceiling_signals_gpu_compaction_without_evicting_cpu_stores() {
+    assert_eq!(OutlineStore::MIN_ROWS, 4);
+    assert_eq!(OutlineStore::ACTIVE_SOFT_ROWS, 256);
+
+    let mut store = OutlineStore::default();
+    let chunk = Built {
+        texels: vec![[1, 0, 0, 0]; WIDTH as usize * 64],
+        bbox: [0.0, 0.0, 10.0, 10.0],
+        upem: 1000.0,
+    };
+    // Single-frame burst past ACTIVE_SOFT_ROWS (5 * 64 = 320 rows < MAX_ROWS) succeeds without
+    // setting `full`, flags `exceeds_active_soft_rows()`, and does NOT force a hard CPU reset.
+    for i in 0..5u32 {
+        assert!(
+            matches!(
+                store.glyph(key(500 + i), || Some(Built { texels: chunk.texels.clone(), ..chunk })),
+                Found::Outline(_),
+            ),
+            "single-frame burst chunk {i} must fit under MAX_ROWS",
+        );
+    }
+    assert!(!store.full);
+    assert!(store.rows() > OutlineStore::ACTIVE_SOFT_ROWS);
+    assert!(store.exceeds_active_soft_rows());
+    let gen0 = store.generation();
+
+    // Neither pinned nor unpinned `OutlineStore::begin_frame` discards CPU-backed records at
+    // ACTIVE_SOFT_ROWS (preventing every-frame thrash on Apple Silicon / wasm32); GPU-backed
+    // `Atlas::begin_outline_frame` promotes settled fills without eviction instead.
+    assert!(!store.begin_frame(true));
+    assert!(!store.begin_frame(false));
+    assert_eq!(store.generation(), gen0);
+    assert_eq!(store.glyph_entries(), 5);
+
+    // Hard overflow (`self.full`) still resets on unpinned `begin_frame(false)`.
+    store.full = true;
+    assert!(!store.begin_frame(true), "pinned frame must not reset hard-full store");
+    assert!(store.begin_frame(false), "unpinned frame must reset hard-full store");
+    assert!(store.generation() > gen0);
+    assert!(!store.has_records());
+    assert!(!store.exceeds_active_soft_rows());
+    assert_eq!(store.glyph_entries(), 0);
+}

@@ -111,6 +111,7 @@ impl RuntimeCore {
         self.paint.text_quads.begin_frame();
         self.paint.gradient_glyphs.begin_frame();
         let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
+        let pin_outlines = !self.motion.flights().is_empty();
         for f in self.motion.flights() {
             for q in &f.glyphs {
                 if q.params[1] == KIND_GLYPH {
@@ -118,7 +119,9 @@ impl RuntimeCore {
                 }
             }
         }
-        if !self.paint.is_snapshot() && let Some(after) = self.text.begin_frame_pinned(pinned_pages) {
+        if !self.paint.is_snapshot()
+            && let Some(after) = self.text.begin_frame_with_pins(pinned_pages, pin_outlines)
+        {
             self.schedule_wakes([after]);
         }
         self.marks.clear();

@@ -456,8 +456,20 @@ fn rows_uploaded_scanning(atlas: &mut Atlas, page: usize, rows: (u32, u32)) {
     atlas.upload_gen = atlas.upload_gen.wrapping_add(1).max(1);
     let event = ResidencyEvent::RowsUploaded { page: page as u16, rows };
     let mut queued = Vec::new();
+    let mut evicted = Vec::new();
     for (key, entry) in atlas.map.iter_mut() {
-        if entry.step(event).into_iter().any(|e| e == ResidencyEffect::Queue) { queued.push(*key); }
+        for effect in entry.step(event) {
+            match effect {
+                ResidencyEffect::Queue => queued.push(*key),
+                ResidencyEffect::Evict => evicted.push(*key),
+            }
+        }
+    }
+    if !evicted.is_empty() {
+        for key in evicted {
+            atlas.map.remove(&key);
+        }
+        atlas.clock += 1;
     }
     for key in queued {
         if atlas.fills.len() <= page {
@@ -476,6 +488,7 @@ fn summary(atlas: &Atlas) -> Summary {
             Residency::Uploaded(g) => (1, Some(g)),
             Residency::Pending(g, _) => (2, Some(g)),
             Residency::Filled(g, _) => (3, Some(g)),
+            Residency::GpuMask(g) => (4, Some(g)),
         };
         (k.glyph, tag, g.map_or([0; 3], |g| [u32::from(g.page), u32::from(g.x), u32::from(g.y)]))
     }).collect();

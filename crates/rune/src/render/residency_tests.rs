@@ -12,7 +12,8 @@ fn mip_chain_math_exact_single_multi_non_pow2_layers_and_edge_cases() {
     assert_eq!(mip_chain_bytes(2048, 256, 1, 1, 1), 512 * 1024); // R8 glyph atlas page 0 start
     assert_eq!(mip_chain_bytes(2048, 2048, 1, 1, 1), 4 * 1024 * 1024); // full R8 page
     assert_eq!(mip_chain_bytes(1024, 64, 1, 1, 4), 256 * 1024); // RGBA8 image shelf start
-    assert_eq!(mip_chain_bytes(1024, 16, 1, 1, 16), 256 * 1024); // Rgba32Uint outlines start
+    assert_eq!(mip_chain_bytes(1024, 4, 1, 1, 16), 64 * 1024); // Rgba32Uint outlines start (MIN_ROWS)
+    assert_eq!(mip_chain_bytes(1024, 16, 1, 1, 16), 256 * 1024); // 16-row Rgba32Uint outlines
     assert_eq!(mip_chain_bytes(1920, 1080, 1, 1, 4), 8_294_400); // 1080p SDR target
     assert_eq!(mip_chain_bytes(1920, 1080, 1, 1, 8), 16_588_800); // 1080p HDR Rgba16Float target
 

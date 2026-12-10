@@ -126,7 +126,7 @@ struct Shelf {
     full: bool,
     evicted: bool,
     age: u64,
-    live_texels: u32,
+    pub(super) live_texels: u32,
 }
 
 impl Shelf {
@@ -294,8 +294,8 @@ pub struct Atlas {
     pub(super) upload_gen: u64,
     pub(super) clock: u64,
     pub(super) map: GlyphMap<Residency>,
-    /// False only when no entry in `map` is filled from an outline (`Residency::Pending` or
-    /// `Filled`), so a CPU row upload has nothing to refill (`rows_uploaded`). Set by
+    /// False only when no entry in `map` is GPU-only (`Residency::Pending`, `Filled`, or
+    /// `GpuMask`), so a CPU row upload has nothing to refill or evict (`rows_uploaded`). Set by
     /// `reserve`, the one way an entry becomes one; cleared when a scan finds none.
     pub(super) outline_fills: bool,
     /// Text draws subpixel masks this frame: the renderer blends by channel
@@ -309,6 +309,8 @@ pub struct Atlas {
     /// Per page, the entries whose GPU fill is queued (`atlas_fill.rs`).
     pub(super) fills: Vec<Vec<GlyphKey>>,
     pub(super) icons: HashMap<IconKey, Option<AtlasGlyph>>,
+    /// Explicit lifecycle machine tracking settled Windfoil outlines for GPU compaction.
+    pub(super) outline_epoch: fill::OutlineEpochState,
     /// Glyph outlines drawn straight on the GPU, uploaded with the pages.
     #[doc(hidden)]
     pub outlines: super::outline::OutlineStore,
@@ -501,6 +503,7 @@ impl Atlas {
             lcd_wanted: false,
             fills: Vec::new(),
             icons: HashMap::new(),
+            outline_epoch: fill::OutlineEpochState::Empty,
             outlines: super::outline::OutlineStore::empty(),
             gauge: procwatch::Lease::empty(&ATLAS_GAUGE),
         }
@@ -510,7 +513,7 @@ impl Atlas {
         if page == 0 { &self.shelf } else { &self.pages[page - 1].shelf }
     }
 
-    fn shelf_mut(&mut self, page: usize) -> &mut Shelf {
+    pub(super) fn shelf_mut(&mut self, page: usize) -> &mut Shelf {
         if page == 0 { &mut self.shelf } else { &mut self.pages[page - 1].shelf }
     }
 
@@ -582,12 +585,9 @@ impl Atlas {
         }
     }
 
-    pub(crate) fn begin_frame(&mut self, pinned_mask: u32) {
+    pub(crate) fn begin_frame_with_pins(&mut self, pinned_mask: u32, pin_outlines: bool) {
         self.missed_this_frame = false;
-        // A text flight's glyphs keep their outline records until it lands.
-        if self.outlines.begin_frame(pinned_mask != 0) {
-            self.forget_outline_masks();
-        }
+        self.begin_outline_frame(pin_outlines);
         let total = self.page_count();
         let total_live: u64 = (0..total).map(|p| self.shelf(p).live_texels as u64).sum();
         let half_page = (ATLAS_SIZE * ATLAS_SIZE / 2) as u64;

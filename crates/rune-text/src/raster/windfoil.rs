@@ -254,35 +254,153 @@ impl TextSystem {
         Some((store, Fill { record, hint, ..*fill }))
     }
 
+    /// Reconstructs raw `w × h` coverage bytes (`w` = 3× pixel width when `g.lcd`) on demand for
+    /// a settled `Residency::GpuMask(g)` entry whose `OutlineStore` record was already released,
+    /// using the retained font blob (`masks.fonts`) and variation coordinates (`outline_coords`).
+    pub(crate) fn reconstruct_gpu_mask(&self, key: &GlyphKey, g: crate::atlas::AtlasGlyph) -> Option<Vec<u8>> {
+        let smoothing = smoothing_from_key_tag(key.apple)?;
+        let look = smoothing.look()?;
+        let blob = self.mask_font_blob(key.font)?;
+        let font_ref = skrifa::FontRef::from_index(blob.as_ref(), key.index).ok()?;
+        let kind = face_kind(&font_ref);
+        if kind == FaceKind::Color {
+            return None;
+        }
+        let ppem = f32::from_bits(key.size);
+        let coords: &[i16] = self
+            .outline_coords
+            .get(&(key.font, key.index, key.coords))
+            .map_or(&[], |c| c.as_ref());
+        let hinting = if look.hint == coretext_match::OutlineHint::Auto {
+            outline::Hinting::Auto(ppem)
+        } else if kind == FaceKind::Cjk && ppem <= CJK_HINT_MAX {
+            outline::Hinting::TrueType(ppem)
+        } else if cfg!(not(target_os = "macos"))
+            && look.hint == coretext_match::OutlineHint::DirectWrite
+            && kind == FaceKind::Hinted
+            && gasp_grid_fits(&font_ref, ppem)
+        {
+            outline::Hinting::Vertical(ppem)
+        } else {
+            outline::Hinting::None
+        };
+        let tt_hinted = matches!(hinting, outline::Hinting::TrueType(_));
+        let built = outline::extract(&font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting)?;
+        let (bbox, upem) = (built.bbox, built.upem);
+        let mut store = outline::OutlineStore::default();
+        let okey = outline::Key {
+            font: key.font,
+            index: key.index,
+            glyph: key.glyph,
+            coords: key.coords,
+            skew: key.skew,
+            hinted: hinting.key(),
+        };
+        let record = match store.glyph(okey, || Some(built)) {
+            outline::Found::Outline(og) => og.record,
+            _ => return None,
+        };
+        let dilated = f64::from(f32::from_bits(key.dilation));
+        let base_dilate = if smoothing == FontSmoothing::Windfoil && tt_hinted {
+            dilated * (CJK_WEIGHT / outline::TEXT_WEIGHT)
+        } else {
+            dilated
+        };
+        let bold = if key.bold { f64::from(synthetic_bold::stroke(ppem)) / 2.0 } else { 0.0 };
+        let radius = base_dilate + bold;
+        let hint_rec = if key.skew != 0 || tt_hinted || look.hint != coretext_match::OutlineHint::CoreGraphics {
+            0
+        } else {
+            self.apple
+                .hint_readonly(&font_ref, (key.font, key.index, key.coords), coords, ppem as f64, radius)
+                .map_or(0, |t| store.hint(t.values))
+        };
+        let (phase_x, _) = pen_phase(tt_hinted || look.whole_pens, key.subpx);
+        let shift_y = key.subpy as f32 / GLIDE_PHASES as f32;
+        let o = Outline {
+            pen: [phase_x, 0.0],
+            scale: ppem / upem,
+            zoom: 1.0,
+            record,
+            hint: hint_rec,
+            radius: radius as f32,
+            coverage: look.coverage as u32,
+        };
+        let [left, top, _, _] = mask_box(&o, bbox);
+        let mut fill = Fill {
+            record,
+            hint: hint_rec,
+            scale: o.scale,
+            radius: o.radius,
+            pen: [phase_x - left, shift_y - top],
+            coverage: o.coverage,
+        };
+        if g.lcd {
+            fill.pen[0] *= 3.0;
+            fill.coverage = 3;
+        }
+        let (raw_w, h) = (u32::from(g.w), u32::from(g.h));
+        let need = (raw_w as usize).checked_mul(h as usize)?;
+        let mut bytes = Vec::with_capacity(need);
+        outline::fill_mask(&store, &fill, [0, 0], raw_w, h, &mut bytes);
+        (bytes.len() == need).then_some(bytes)
+    }
+
     /// Copies `quad`'s grayscale coverage mask (`w × h` bytes, `0..=255`, row-major) into `out`.
     ///
     /// Falls back to on-demand single-glyph outline re-extraction when
-    /// [`outline::OutlineBacking::Gpu`] has already dropped CPU outline texels.
+    /// [`outline::OutlineBacking::Gpu`] has already dropped CPU outline texels or a settled
+    /// `Residency::GpuMask` entry has already released its `OutlineStore` record.
     #[doc(hidden)]
     pub fn copy_glyph_mask(&self, quad: &GlyphQuad, out: &mut Vec<u8>) -> Option<(u32, u32)> {
         if let Some(dims) = self.atlas.copy_glyph_mask(quad, out) {
             return Some(dims);
         }
-        let (fill, at, raw_w, h, lcd, w, need) = self.atlas.outline_fill_for_quad(quad)?;
-        let (local_store, local_fill) = self.rebuild_outline_fill(&fill)?;
-        if lcd {
-            let mut raw = Vec::with_capacity((raw_w as usize).checked_mul(h as usize)?);
-            outline::fill_mask(&local_store, &local_fill, at, raw_w, h, &mut raw);
+        if let Some((fill, at, raw_w, h, lcd, w, need)) = self.atlas.outline_fill_for_quad(quad) {
+            let (local_store, local_fill) = self.rebuild_outline_fill(&fill)?;
+            if lcd {
+                let mut raw = Vec::with_capacity((raw_w as usize).checked_mul(h as usize)?);
+                outline::fill_mask(&local_store, &local_fill, at, raw_w, h, &mut raw);
+                if raw.len() != need.checked_mul(3)? {
+                    return None;
+                }
+                out.clear();
+                out.reserve(need);
+                for px in raw.as_chunks::<3>().0 {
+                    out.push(((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2]) + 1) / 3) as u8);
+                }
+            } else {
+                out.clear();
+                out.reserve(need);
+                outline::fill_mask(&local_store, &local_fill, at, raw_w, h, out);
+                if out.len() != need {
+                    return None;
+                }
+            }
+            return Some((w, h));
+        }
+        let (key, g) = self.atlas.gpu_mask_for_quad(quad)?;
+        let raw = self.reconstruct_gpu_mask(&key, g)?;
+        let h = u32::from(g.h);
+        let w = if g.lcd { u32::from(g.w) / 3 } else { u32::from(g.w) };
+        let need = (w as usize).checked_mul(h as usize)?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        out.clear();
+        out.reserve(need);
+        if g.lcd {
             if raw.len() != need.checked_mul(3)? {
                 return None;
             }
-            out.clear();
-            out.reserve(need);
             for px in raw.as_chunks::<3>().0 {
                 out.push(((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2]) + 1) / 3) as u8);
             }
         } else {
-            out.clear();
-            out.reserve(need);
-            outline::fill_mask(&local_store, &local_fill, at, raw_w, h, out);
-            if out.len() != need {
+            if raw.len() != need {
                 return None;
             }
+            out.extend_from_slice(&raw);
         }
         Some((w, h))
     }
@@ -301,6 +419,23 @@ impl TextSystem {
             cov
         }
     }
+}
+
+/// Recovers the Windfoil [`FontSmoothing`] mode from `GlyphKey::apple`.
+fn smoothing_from_key_tag(tag: u8) -> Option<FontSmoothing> {
+    use crate::atlas::glyph_emit::{DIRECT_WRITE_KEY, SUBPIXEL_BGR_KEY, WINDFOIL_KEY};
+    if tag & (WINDFOIL_KEY | DIRECT_WRITE_KEY) != WINDFOIL_KEY {
+        return None;
+    }
+    Some(match tag & !(WINDFOIL_KEY | SUBPIXEL_BGR_KEY) {
+        0 => FontSmoothing::Windfoil,
+        1 => FontSmoothing::WindfoilChromium,
+        2 => FontSmoothing::Slug,
+        3 => FontSmoothing::HintedGpu,
+        4 => FontSmoothing::Hinted,
+        5 => FontSmoothing::WindfoilRgb,
+        _ => return None,
+    })
 }
 
 /// A pen's x phase in px from its whole pixel (sixtieths `subpx`), and a whole pixel to move it by:

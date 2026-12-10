@@ -630,7 +630,7 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
         "emptied OutlineStore must shrink GPU outline texture back to MIN_ROWS",
     );
 
-    // 4x hysteresis shrink on OutlineStore (64 -> 16 rows) through give_back / prepare.
+    // 4x hysteresis shrink on OutlineStore (64 -> MIN_ROWS = 4 rows) through give_back / prepare.
     text.atlas.outlines = OutlineStore::from_texels(vec![[1, 2, 3, 4]; (WIDTH * 64) as usize]);
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     renderer.submit_uploads();
@@ -679,5 +679,85 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
         );
         drop(mapped);
         buf.unmap();
+    }
+}
+
+/// Growing a non-Apple GPU-backed glyph atlas page holding promoted `Residency::GpuMask` entries
+/// copies existing rows GPU-to-GPU via `COPY_SRC`, preserving promoted texels without eviction.
+#[cfg(all(not(target_arch = "wasm32"), not(target_vendor = "apple")))]
+#[test]
+fn gpu_mask_page_growth_preserves_promoted_texels_via_copy_src() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = TextSystem::default();
+    text.set_font_smoothing(crate::text::FontSmoothing::WindfoilChromium);
+    text.atlas.outlines = OutlineStore::from_texels(vec![[0; 4]; (WIDTH * 5) as usize]);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    renderer.submit_uploads();
+    assert_eq!(text.atlas.outlines.support(), crate::text::outline::Support::Drawn);
+
+    // Emit Windfoil glyphs on top of the 5-row outline prefix so rows() > MIN_ROWS (4) on every
+    // platform font while staying well inside page 0's initial ATLAS_START_ROWS (256 rows).
+    let sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()";
+    let l16 = text.layout_rich(sample, &[], crate::TextStyle::new(16.0, 400.0), 1.0, None);
+    let l20 = text.layout_rich(sample, &[], crate::TextStyle::new(20.0, 400.0), 1.0, None);
+    let mut quads = Vec::new();
+    text.begin_frame();
+    text.glyphs_for_layout(&l16, 1.0, [0.0, 0.0], true, &mut quads);
+    text.glyphs_for_layout(&l20, 1.0, [0.0, 40.0], true, &mut quads);
+    assert!(!quads.is_empty());
+    assert!(text.atlas.outlines.rows() > crate::render::outlines::MIN_ROWS);
+    assert!(text.atlas.page_rows(0) <= ATLAS_START_ROWS);
+
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    renderer.submit_uploads();
+    assert_eq!(renderer.atlas.height(), ATLAS_START_ROWS);
+    assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
+    assert_eq!(text.atlas.outlines.backing(), crate::text::OutlineBacking::Gpu);
+    let before_px = (gpu.backend() != wgpu::Backend::Noop).then(|| read_page(device, queue, &renderer.atlas));
+
+    // Rest promotes Filled -> GpuMask and shrinks outlines back to MIN_ROWS (4 rows = 64 KiB).
+    let images = ImageAtlas::default();
+    text.rest();
+    renderer.core.sync_outline_used_rows(text.atlas.outlines.rows());
+    renderer.give_back(false, &mut text.atlas.resident_caches, &images);
+    assert_eq!(text.atlas.outlines.rows(), 0);
+    assert_eq!(
+        renderer.uber.outlines().expect("Windfoil outline texture").height(),
+        crate::render::outlines::MIN_ROWS,
+    );
+    assert!(text.atlas.has_gpu_masks_on_page(0));
+
+    // Grow page 0 past ATLAS_START_ROWS (256 -> 512) without evicting promoted GpuMasks.
+    let clock_before = text.atlas.clock();
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 300, [0.0, 0.0]).is_some());
+    assert!(text.atlas.page_rows(0) > ATLAS_START_ROWS);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    renderer.submit_uploads();
+    assert_eq!(renderer.atlas.height(), ATLAS_START_ROWS * 2);
+    assert!(text.atlas.has_gpu_masks_on_page(0), "copy_gpu growth must keep promoted GpuMasks");
+    assert_eq!(text.atlas.clock(), clock_before, "copy_gpu growth must not evict promoted GpuMasks");
+
+    if let Some(before) = before_px {
+        let after = read_page(device, queue, &renderer.atlas);
+        let mut non_zero = false;
+        for q in &quads {
+            if q.color != 0 || q.outline.is_some() || q.atlas_page() != 0 {
+                continue;
+            }
+            let [uxf, uyf] = q.atlas_uv();
+            let (ux, uy) = (uxf as usize, uyf as usize);
+            let (w, h) = (q.rect[2].round() as usize, q.rect[3].round() as usize);
+            for row in 0..h {
+                let off = (uy + row) * ATLAS_SIZE as usize + ux;
+                let prev_row = &before[off..off + w];
+                let next_row = &after[off..off + w];
+                assert_eq!(next_row, prev_row, "promoted GpuMask texels must survive page growth");
+                non_zero |= next_row.iter().any(|&b| b > 0);
+            }
+        }
+        assert!(non_zero, "expected non-empty Windfoil glyph coverage in promoted page 0");
     }
 }
