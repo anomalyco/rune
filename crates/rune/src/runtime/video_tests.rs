@@ -131,7 +131,13 @@ fn frame_duration_presented_time_and_step_work_through_rune_reexport() {
     match v.state() {
         PlayerState::Ready => assert_ready_frame_step(&v, &mut rt),
         PlayerState::Failed(message) => {
-            assert!(!message.is_empty(), "Linux media failure should include a diagnostic");
+            assert!(
+                message.contains("GStreamer runtime library")
+                    || message.contains("is not installed; install GStreamer 1.0")
+                    || message.contains("missing GStreamer codec plugin")
+                    || message.contains("missing a plug-in"),
+                "unexpected Linux media failure: {message}",
+            );
             assert_unavailable_frame_step(&v);
         }
         other => panic!("unexpected Linux headless video state: {other:?}"),
