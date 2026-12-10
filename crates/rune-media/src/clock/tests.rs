@@ -441,7 +441,7 @@ fn stepped_barrier_records_failures_without_hanging() {
 fn mode_guards_and_error_reporting() {
     let mut rt = FrameClock::realtime(FrameRate::FPS_30);
     assert_eq!(rt.mode(), ClockMode::Realtime);
-    assert_eq!(rt.barrier(), None);
+    assert!(rt.barrier().is_none());
     assert_eq!(rt.receipt(), None);
     assert!(!rt.is_stepped_frame_ready());
 
