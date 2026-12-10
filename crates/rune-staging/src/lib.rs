@@ -18,6 +18,7 @@ mod oversized;
 mod ring;
 #[cfg(test)]
 mod tests;
+mod trim;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -27,6 +28,7 @@ pub use buffer::GrowBuffer;
 pub use buffer::Readback;
 pub use buffer::padded_row_bytes;
 pub use buffer::unpad_rows;
+pub use trim::StagingResidency;
 
 /// Writes `data` to `buffer` at `offset` in place, for the commands recorded after it, or
 /// returns false to have it staged. Commands recorded before it keep reading what they would
@@ -72,10 +74,10 @@ const KEEP_CHUNKS: usize = 8;
 const KEEP_BYTES: u64 = 2 << 20;
 const KEEP_CHUNK_MAX: u64 = KEEP_BYTES;
 /// Returned normal chunks kept warm across idle `trim_oversized` calls (smallest first), so
-/// typical frames (<= 256 KiB) reuse mapped memory with zero allocations while idle 1-2 MiB
+/// typical frames (<= 128 KiB) reuse mapped memory with zero allocations while idle > 128 KiB
 /// burst chunks are released back to the OS/driver.
-const IDLE_KEEP_CHUNKS: usize = 2;
-const IDLE_KEEP_BYTES: u64 = 512 << 10;
+const IDLE_KEEP_CHUNKS: usize = 1;
+const IDLE_KEEP_BYTES: u64 = CHUNK;
 const _: () = assert!(IDLE_KEEP_BYTES <= KEEP_CHUNK_MAX);
 /// Staged bytes past which a write first submits what is pending, so a caller that never
 /// flushes can't grow the chunks without bound.
@@ -121,23 +123,6 @@ pub struct Staging { shared: Arc<StagingShared> }
 const _: () = assert!(std::mem::size_of::<Staging>() == 8);
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(std::mem::size_of::<Staging>() == 4);
-
-/// Logical backing-buffer residency snapshot for one [`Staging`] ring.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StagingResidency {
-    /// Total logical GPU backing buffer bytes (active + free + oversized_free + returned + in_flight).
-    pub allocated_bytes: u64,
-    /// Bytes holding pending writes or actively referenced by in-flight GPU copies.
-    pub used_bytes: u64,
-    /// Bytes in active mapped chunks with pending writes (cannot be evicted before flush).
-    pub pinned_bytes: u64,
-    /// Bytes in reusable idle chunks (free + oversized_free + returned) reclaimable by `trim()`.
-    pub evictable_bytes: u64,
-    /// Bytes in chunks submitted to the GPU and awaiting completion/remapping.
-    pub in_flight_bytes: u64,
-    /// Total distinct staging chunk allocations currently tracked.
-    pub allocations: u32,
-}
 
 #[derive(Default)]
 struct InFlightCounters {
@@ -480,76 +465,6 @@ impl Staging {
     pub fn lost(&self) -> u64 { self.shared.atomics.lost.load(Ordering::Relaxed) }
 
     pub fn stats(&self) -> Stats { self.lock().stats }
-
-    /// Snapshots current logical staging-buffer residency with zero heap allocation.
-    pub fn residency(&self) -> StagingResidency {
-        let counters = &self.shared.atomics.counters;
-        let s = self.lock();
-        let mut out = StagingResidency::default();
-        for c in &s.active {
-            let size = c.buffer.size();
-            out.allocated_bytes = out.allocated_bytes.saturating_add(size);
-            out.used_bytes = out.used_bytes.saturating_add(c.used.min(size));
-            out.pinned_bytes = out.pinned_bytes.saturating_add(size);
-            out.allocations = out.allocations.saturating_add(1);
-        }
-        for c in s.free.iter().chain(s.oversized_free.iter()) {
-            let size = c.buffer.size();
-            out.allocated_bytes = out.allocated_bytes.saturating_add(size);
-            out.evictable_bytes = out.evictable_bytes.saturating_add(size);
-            out.allocations = out.allocations.saturating_add(1);
-        }
-        let returned_bytes = counters.returned_bytes.load(Ordering::Relaxed);
-        let returned_chunks = counters.returned_chunks.load(Ordering::Relaxed);
-        out.allocated_bytes = out.allocated_bytes.saturating_add(returned_bytes);
-        out.evictable_bytes = out.evictable_bytes.saturating_add(returned_bytes);
-        out.allocations = out.allocations.saturating_add(returned_chunks.min(u32::MAX as usize) as u32);
-        let in_flight_bytes = counters.in_flight_bytes.load(Ordering::Relaxed);
-        let in_flight_chunks = counters.in_flight_chunks.load(Ordering::Relaxed);
-        out.allocated_bytes = out.allocated_bytes.saturating_add(in_flight_bytes);
-        out.used_bytes = out.used_bytes.saturating_add(in_flight_bytes);
-        out.in_flight_bytes = out.in_flight_bytes.saturating_add(in_flight_bytes);
-        out.allocations = out.allocations.saturating_add(in_flight_chunks.min(u32::MAX as usize) as u32);
-        out
-    }
-
-    /// Frees the chunks kept for reuse, those the GPU has handed back included; the next write
-    /// makes a new one. Chunks holding pending writes stay.
-    pub fn trim(&self) {
-        self.with_locked(|s, atomics, retired| {
-            ring::step(&mut s.normal, ring::Event::Trim);
-            atomics.invalidate_normal_burst();
-            s.step_oversized_no_receive(atomics, oversized::Event::Trim, retired);
-            while let Ok(chunk) = s.returned.try_recv() {
-                atomics.counters.returned_bytes.fetch_sub(chunk.buffer.size(), Ordering::Relaxed);
-                atomics.counters.returned_chunks.fetch_sub(1, Ordering::Relaxed);
-                retired.push(chunk);
-            }
-            retired.append(&mut s.free);
-        });
-    }
-
-    /// Frees retained oversized (> `KEEP_CHUNK_MAX`) chunks, resets the oversized pool, and trims
-    /// idle normal chunks down to `IDLE_KEEP_CHUNKS` / `IDLE_KEEP_BYTES` (2 chunks, 512 KiB total),
-    /// keeping the smallest chunks warm so the next typical frame allocates nothing while
-    /// releasing larger burst chunks.
-    pub fn trim_oversized(&self) {
-        self.with_locked(|s, atomics, retired| {
-            ring::step(&mut s.normal, ring::Event::Trim);
-            s.step_oversized_no_receive(atomics, oversized::Event::Trim, retired);
-            while let Ok(mut chunk) = s.returned.try_recv() {
-                atomics.counters.returned_bytes.fetch_sub(chunk.buffer.size(), Ordering::Relaxed);
-                atomics.counters.returned_chunks.fetch_sub(1, Ordering::Relaxed);
-                if chunk.buffer.size() <= IDLE_KEEP_BYTES {
-                    chunk.used = 0;
-                    s.free.push(chunk);
-                } else {
-                    retired.push(chunk);
-                }
-            }
-            ring::trim_free(&mut s.free, IDLE_KEEP_CHUNKS, IDLE_KEEP_BYTES, retired);
-        });
-    }
 }
 
 impl Inner {
@@ -702,18 +617,24 @@ impl Inner {
             ring::step(&mut self.normal, ring::Event::Flush { uploaded_bytes }),
             Some(ring::Effect::TrimToSmallActive)
         );
-        let normal_keep_bytes = self.normal.keep_bytes();
+        let normal_keep_chunk_max = self.normal.keep_chunk_max();
         if trim_normal {
             atomics.invalidate_normal_burst();
             self.receive(atomics, retired);
-            ring::trim_active_free(&mut self.free, &mut self.active, normal_keep_bytes, retired);
+            ring::trim_active_free(
+                &mut self.free,
+                &mut self.active,
+                self.normal.keep_bytes(),
+                normal_keep_chunk_max,
+                retired,
+            );
         }
         let mut had_oversized = false;
         for mut chunk in self.active.drain(..) {
             let size = chunk.buffer.size();
             let is_oversized = size > KEEP_CHUNK_MAX;
             had_oversized |= is_oversized && size <= oversized::OVERSIZED_KEEP_BYTES;
-            let recycle = chunk.recyclable && (is_oversized || size <= normal_keep_bytes);
+            let recycle = chunk.recyclable && (is_oversized || size <= normal_keep_chunk_max);
             chunk.view = None;
             chunk.buffer.unmap();
             atomics.counters.in_flight_bytes.fetch_add(size, Ordering::Relaxed);
@@ -729,7 +650,7 @@ impl Inner {
             }
             let keep = if is_oversized {
                 Some(KeepGen::Oversized(atomics.oversized_gen.load(Ordering::Acquire)))
-            } else if size > ring::ACTIVE_SMALL_FLUSH_BYTES {
+            } else if size > ring::SMALL_ACTIVE_CHUNK_MAX {
                 Some(KeepGen::NormalBurst(atomics.normal_burst_gen.load(Ordering::Acquire)))
             } else {
                 None

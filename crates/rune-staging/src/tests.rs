@@ -682,7 +682,7 @@ fn grow_buffer_past_the_largest_power_of_two_saturates() {
 }
 
 /// `trim_oversized()` trims large 1-2 MiB normal free chunks down to `IDLE_KEEP_CHUNKS` /
-/// `IDLE_KEEP_BYTES` (2 chunks, 512 KiB total, keeping the smallest chunks first) so the next
+/// `IDLE_KEEP_BYTES` (1 chunk, 128 KiB total, keeping the smallest chunks first) so the next
 /// small frame still allocates zero chunks, even when a 2 MiB chunk was already sitting in `free`
 /// ahead of a returning 128 KiB chunk in `returned`.
 #[test]
@@ -721,7 +721,7 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
     assert_eq!(st.stats().chunks, before, "next small write reuses warm 128 KiB chunk with 0 allocs");
 
     // Case 2: three small/medium chunks (128 KiB + 256 KiB + 256 KiB = 640 KiB) trim to the
-    // two smallest (128 KiB + 256 KiB = 384 KiB <= IDLE_KEEP_BYTES, 2 <= IDLE_KEEP_CHUNKS).
+    // single smallest chunk (128 KiB <= IDLE_KEEP_BYTES, 1 <= IDLE_KEEP_CHUNKS).
     let st2 = Staging::new(&device, &queue);
     let mut e1 = device.create_command_encoder(&Default::default());
     st2.write_buffer(&buf, 0, &med_256k);
@@ -740,7 +740,7 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
         let s = st2.lock();
         (s.free.len(), s.free.iter().map(|c| c.buffer.size()).sum::<u64>())
     };
-    assert_eq!((count, bytes), (2, CHUNK + (256 << 10)));
+    assert_eq!((count, bytes), (1, CHUNK));
 
     // Case 3: oversized pool is `Pooled` while `free` holds a stale 2 MiB chunk and `returned`
     // holds a 128 KiB warm chunk; evicting oversized must drop the 2 MiB chunk and keep 128 KiB.
