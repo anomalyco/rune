@@ -121,7 +121,7 @@ impl PinnedState {
         target_os = "windows",
         target_os = "android",
         target_os = "linux",
-        all(test, not(target_arch = "wasm32"))
+        all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))
     ))]
     pub fn spawn(
         &mut self,
@@ -150,7 +150,7 @@ impl PinnedState {
     target_os = "windows",
     target_os = "android",
     target_os = "linux",
-    all(test, not(target_arch = "wasm32"))
+    all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))
 ))]
 pub fn compile_slots<T>(
     count: usize,

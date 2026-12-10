@@ -15,11 +15,53 @@ const fn k(name: &'static str, min: f32, max: f32, default: f32) -> Knob {
     Knob { name, min, max, default }
 }
 
-/// `const` defaults table shared by `Default` and `KNOBS` so numeric defaults cannot drift.
+/// Declares an effect `*Params` struct, its `Default` impl, and (with `[knobs]`) its
+/// `pub const KNOBS: &'static [Knob]` slice from one field list so numeric defaults never drift.
 macro_rules! knob_defaults {
-    ($ty:ident, $name:ident { $($field:ident : $fty:ty = $val:expr),* $(,)? }) => {
-        struct $ty { $($field: $fty,)* }
-        const $name: $ty = $ty { $($field: $val,)* };
+    (@knobs [$($acc:expr,)*] $(#[$fmeta:meta])* $fvis:vis $field:ident : $fty:ty = $val:expr => ($min:expr, $max:expr), $($rest:tt)*) => {
+        knob_defaults!(
+            @knobs [$($acc,)* k(stringify!($field), $min, $max, { const V: $fty = $val; V as f32 }),]
+            $($rest)*
+        )
+    };
+    (@knobs [$($acc:expr,)*] $(#[$fmeta:meta])* $fvis:vis $field:ident : $fty:ty = $val:expr, $($rest:tt)*) => {
+        knob_defaults!(@knobs [$($acc,)*] $($rest)*)
+    };
+    (@knobs [$($acc:expr,)*]) => { &[$($acc),*] };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $ty:ident [knobs] {
+            $($(#[$fmeta:meta])* $fvis:vis $field:ident : $fty:ty = $val:expr $(=> ($min:expr, $max:expr))?),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $ty {
+            $($(#[$fmeta])* $fvis $field: $fty,)*
+        }
+        impl Default for $ty {
+            fn default() -> Self { Self { $($field: $val,)* } }
+        }
+        impl $ty {
+            #[allow(clippy::unnecessary_cast)]
+            pub const KNOBS: &'static [Knob] = knob_defaults!(
+                @knobs []
+                $($(#[$fmeta])* $fvis $field : $fty = $val $(=> ($min, $max))?,)*
+            );
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $ty:ident {
+            $($(#[$fmeta:meta])* $fvis:vis $field:ident : $fty:ty = $val:expr),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $ty {
+            $($(#[$fmeta])* $fvis $field: $fty,)*
+        }
+        impl Default for $ty {
+            fn default() -> Self { Self { $($field: $val,)* } }
+        }
     };
 }
 
@@ -37,59 +79,27 @@ pub enum GlowStyle {
     Mask,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct GlowParams {
-    pub style: GlowStyle,
-    pub color: Rgb,
-    pub core: Rgb,
-    /// Aura only: the third palette colour (`color`, `core`, `third` flow around the border).
-    pub third: Rgb,
-    pub radius: f32,
-    pub intensity: f32,
-    pub inner: f32,
-    pub occlusion: f32,
-    pub breathe: f32,
-    pub breathe_period: f32,
-    /// 1 = fully lit; animate toward 0 to cool (see `Heat`).
-    pub heat: f32,
-    pub hot: f32,
-    pub aura_speed: f32,
-    pub rim_width: f32,
-    pub reach: f32,
-}
-
-knob_defaults!(GlowDefaults, GLOW_DEFAULTS {
-    radius: f32 = 14.0, intensity: f32 = 1.0, inner: f32 = 0.0, occlusion: f32 = 0.15,
-    breathe: f32 = 0.0, breathe_period: f32 = 2.6, heat: f32 = 1.0, hot: f32 = 0.6,
-    aura_speed: f32 = 0.12, rim_width: f32 = 0.6, reach: f32 = 4.5,
-});
-
-impl Default for GlowParams {
-    fn default() -> Self {
-        let d = GLOW_DEFAULTS;
-        GlowParams {
-            style: GlowStyle::Soft, color: rgb(0x7c5cff), core: rgb(0xf4f0ff), third: rgb(0x22d3ee),
-            radius: d.radius, intensity: d.intensity, inner: d.inner, occlusion: d.occlusion,
-            breathe: d.breathe, breathe_period: d.breathe_period, heat: d.heat, hot: d.hot,
-            aura_speed: d.aura_speed, rim_width: d.rim_width, reach: d.reach,
-        }
+knob_defaults! {
+    #[derive(Clone, Copy, Debug)]
+    pub struct GlowParams [knobs] {
+        pub style: GlowStyle = GlowStyle::Soft,
+        pub color: Rgb = rgb(0x7c5cff),
+        pub core: Rgb = rgb(0xf4f0ff),
+        /// Aura only: the third palette colour (`color`, `core`, `third` flow around the border).
+        pub third: Rgb = rgb(0x22d3ee),
+        pub radius: f32 = 14.0 => (1.0, 64.0),
+        pub intensity: f32 = 1.0 => (0.0, 3.0),
+        pub inner: f32 = 0.0 => (0.0, 1.0),
+        pub occlusion: f32 = 0.15 => (0.0, 1.0),
+        pub breathe: f32 = 0.0 => (0.0, 1.0),
+        pub breathe_period: f32 = 2.6 => (0.4, 8.0),
+        /// 1 = fully lit; animate toward 0 to cool (see `Heat`).
+        pub heat: f32 = 1.0 => (0.0, 1.0),
+        pub hot: f32 = 0.6 => (0.0, 1.0),
+        pub aura_speed: f32 = 0.12 => (0.0, 1.0),
+        pub rim_width: f32 = 0.6 => (0.2, 3.0),
+        pub reach: f32 = 4.5 => (2.0, 8.0),
     }
-}
-
-impl GlowParams {
-    pub const KNOBS: &'static [Knob] = &[
-        k("radius", 1.0, 64.0, GLOW_DEFAULTS.radius),
-        k("intensity", 0.0, 3.0, GLOW_DEFAULTS.intensity),
-        k("inner", 0.0, 1.0, GLOW_DEFAULTS.inner),
-        k("occlusion", 0.0, 1.0, GLOW_DEFAULTS.occlusion),
-        k("breathe", 0.0, 1.0, GLOW_DEFAULTS.breathe),
-        k("breathe_period", 0.4, 8.0, GLOW_DEFAULTS.breathe_period),
-        k("heat", 0.0, 1.0, GLOW_DEFAULTS.heat),
-        k("hot", 0.0, 1.0, GLOW_DEFAULTS.hot),
-        k("aura_speed", 0.0, 1.0, GLOW_DEFAULTS.aura_speed),
-        k("rim_width", 0.2, 3.0, GLOW_DEFAULTS.rim_width),
-        k("reach", 2.0, 8.0, GLOW_DEFAULTS.reach),
-    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -107,55 +117,26 @@ pub enum PulseStyle {
     Ripple { at: [f32; 2] },
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct PulseParams {
-    pub style: PulseStyle,
-    pub color: Rgb,
-    pub core: Rgb,
-    pub count: u32,
-    pub period: f32,
-    pub reach: f32,
-    pub width: f32,
-    pub intensity: f32,
-    /// One-shots (ping, ripple): start time on the layer's clock.
-    pub t0: f32,
-    pub duration: f32,
-    /// Ping: repeat interval (0 = once).
-    pub repeat: f32,
-    pub lag: f32,
-    pub head_radius: f32,
-    pub occlusion: f32,
-}
-
-knob_defaults!(PulseDefaults, PULSE_DEFAULTS {
-    count: u32 = 3, period: f32 = 2.4, reach: f32 = 36.0, width: f32 = 1.6, intensity: f32 = 1.0,
-    duration: f32 = 0.75, repeat: f32 = 0.0, lag: f32 = 0.16, head_radius: f32 = 2.6, occlusion: f32 = 0.15,
-});
-
-impl Default for PulseParams {
-    fn default() -> Self {
-        let d = PULSE_DEFAULTS;
-        PulseParams {
-            style: PulseStyle::Radar, color: rgb(0x3b82f6), core: rgb(0xe8f1ff),
-            count: d.count, period: d.period, reach: d.reach, width: d.width, intensity: d.intensity,
-            t0: 0.0, duration: d.duration, repeat: d.repeat, lag: d.lag, head_radius: d.head_radius, occlusion: d.occlusion,
-        }
+knob_defaults! {
+    #[derive(Clone, Copy, Debug)]
+    pub struct PulseParams [knobs] {
+        pub style: PulseStyle = PulseStyle::Radar,
+        pub color: Rgb = rgb(0x3b82f6),
+        pub core: Rgb = rgb(0xe8f1ff),
+        pub count: u32 = 3 => (1.0, 6.0),
+        pub period: f32 = 2.4 => (0.3, 6.0),
+        pub reach: f32 = 36.0 => (4.0, 200.0),
+        pub width: f32 = 1.6 => (0.3, 8.0),
+        pub intensity: f32 = 1.0 => (0.0, 3.0),
+        /// One-shots (ping, ripple): start time on the layer's clock.
+        pub t0: f32 = 0.0,
+        pub duration: f32 = 0.75 => (0.1, 3.0),
+        /// Ping: repeat interval (0 = once).
+        pub repeat: f32 = 0.0 => (0.0, 6.0),
+        pub lag: f32 = 0.16 => (0.02, 0.5),
+        pub head_radius: f32 = 2.6 => (0.5, 12.0),
+        pub occlusion: f32 = 0.15 => (0.0, 1.0),
     }
-}
-
-impl PulseParams {
-    pub const KNOBS: &'static [Knob] = &[
-        k("count", 1.0, 6.0, PULSE_DEFAULTS.count as f32),
-        k("period", 0.3, 6.0, PULSE_DEFAULTS.period),
-        k("reach", 4.0, 200.0, PULSE_DEFAULTS.reach),
-        k("width", 0.3, 8.0, PULSE_DEFAULTS.width),
-        k("intensity", 0.0, 3.0, PULSE_DEFAULTS.intensity),
-        k("duration", 0.1, 3.0, PULSE_DEFAULTS.duration),
-        k("repeat", 0.0, 6.0, PULSE_DEFAULTS.repeat),
-        k("lag", 0.02, 0.5, PULSE_DEFAULTS.lag),
-        k("head_radius", 0.5, 12.0, PULSE_DEFAULTS.head_radius),
-        k("occlusion", 0.0, 1.0, PULSE_DEFAULTS.occlusion),
-    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -166,81 +147,42 @@ pub enum ElectricStyle {
     Charged,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ElectricParams {
-    pub style: ElectricStyle,
-    pub color: Rgb,
-    pub core: Rgb,
-    pub cool: Rgb,
-    pub amplitude: f32,
-    pub frequency: f32,
-    pub speed: f32,
-    pub core_width: f32,
-    pub intensity: f32,
-    pub glow: f32,
-    pub forks: f32,
-    pub flicker: f32,
-    pub strands: u32,
-    pub gap: f32,
-    pub fork_len: f32,
-    pub occlusion: f32,
-    /// One strike at this time (layer clock) instead of a continuous arc: it flashes, may
-    /// re-strike down the same channel, then its afterimage fades within `ZAP_LIFE`. Overlapping
-    /// zaps: one layer per `OneShots` instance, seeded with the instance's seed.
-    pub zap: Option<f32>,
-}
-
-knob_defaults!(ElectricDefaults, ELECTRIC_DEFAULTS {
-    amplitude: f32 = 5.0, frequency: f32 = 2.4, speed: f32 = 3.2, core_width: f32 = 0.6,
-    intensity: f32 = 1.0, glow: f32 = 5.0, forks: f32 = 0.55, flicker: f32 = 0.45,
-    strands: u32 = 2, gap: f32 = 2.0, fork_len: f32 = 20.0, occlusion: f32 = 0.12,
-});
-
-impl Default for ElectricParams {
-    fn default() -> Self {
-        let d = ELECTRIC_DEFAULTS;
-        ElectricParams {
-            style: ElectricStyle::Border, color: rgb(0x4f8dff), core: rgb(0xeaf3ff), cool: rgb(0x7a4dff),
-            amplitude: d.amplitude, frequency: d.frequency, speed: d.speed, core_width: d.core_width,
-            intensity: d.intensity, glow: d.glow, forks: d.forks, flicker: d.flicker,
-            strands: d.strands, gap: d.gap, fork_len: d.fork_len, occlusion: d.occlusion, zap: None,
-        }
+knob_defaults! {
+    #[derive(Clone, Copy, Debug)]
+    pub struct ElectricParams [knobs] {
+        pub style: ElectricStyle = ElectricStyle::Border,
+        pub color: Rgb = rgb(0x4f8dff),
+        pub core: Rgb = rgb(0xeaf3ff),
+        pub cool: Rgb = rgb(0x7a4dff),
+        pub amplitude: f32 = 5.0 => (0.0, 24.0),
+        pub frequency: f32 = 2.4 => (0.5, 8.0),
+        pub speed: f32 = 3.2 => (0.0, 10.0),
+        pub core_width: f32 = 0.6 => (0.2, 3.0),
+        pub intensity: f32 = 1.0 => (0.0, 3.0),
+        pub glow: f32 = 5.0 => (1.0, 20.0),
+        pub forks: f32 = 0.55 => (0.0, 1.0),
+        pub flicker: f32 = 0.45 => (0.0, 1.0),
+        pub strands: u32 = 2 => (1.0, 3.0),
+        pub gap: f32 = 2.0 => (-6.0, 12.0),
+        pub fork_len: f32 = 20.0 => (2.0, 60.0),
+        pub occlusion: f32 = 0.12 => (0.0, 1.0),
+        /// One strike at this time (layer clock) instead of a continuous arc: it flashes, may
+        /// re-strike down the same channel, then its afterimage fades within `ZAP_LIFE`. Overlapping
+        /// zaps: one layer per `OneShots` instance, seeded with the instance's seed.
+        pub zap: Option<f32> = None,
     }
 }
 
 impl ElectricParams {
     /// How long a zap lasts (s).
     pub const ZAP_LIFE: f32 = 0.5;
-    pub const KNOBS: &'static [Knob] = &[
-        k("amplitude", 0.0, 24.0, ELECTRIC_DEFAULTS.amplitude),
-        k("frequency", 0.5, 8.0, ELECTRIC_DEFAULTS.frequency),
-        k("speed", 0.0, 10.0, ELECTRIC_DEFAULTS.speed),
-        k("core_width", 0.2, 3.0, ELECTRIC_DEFAULTS.core_width),
-        k("intensity", 0.0, 3.0, ELECTRIC_DEFAULTS.intensity),
-        k("glow", 1.0, 20.0, ELECTRIC_DEFAULTS.glow),
-        k("forks", 0.0, 1.0, ELECTRIC_DEFAULTS.forks),
-        k("flicker", 0.0, 1.0, ELECTRIC_DEFAULTS.flicker),
-        k("strands", 1.0, 3.0, ELECTRIC_DEFAULTS.strands as f32),
-        k("gap", -6.0, 12.0, ELECTRIC_DEFAULTS.gap),
-        k("fork_len", 2.0, 60.0, ELECTRIC_DEFAULTS.fork_len),
-        k("occlusion", 0.0, 1.0, ELECTRIC_DEFAULTS.occlusion),
-    ];
+
     /// The calm border for UI: a charged hairline that crawls.
     pub fn charged() -> ElectricParams {
         ElectricParams {
-            style: ElectricStyle::Charged,
-            amplitude: 1.1,
-            frequency: 3.0,
-            speed: 2.0,
-            core_width: 0.5,
-            glow: 4.0,
-            forks: 0.25,
-            flicker: 0.0,
-            strands: 1,
-            gap: 0.5,
-            fork_len: 14.0,
-            intensity: 0.9,
-            ..Default::default()
+            style: ElectricStyle::Charged, amplitude: 1.1, frequency: 3.0, speed: 2.0,
+            core_width: 0.5, glow: 4.0, forks: 0.25, flicker: 0.0, strands: 1, gap: 0.5,
+            fork_len: 14.0, intensity: 0.9, ..Default::default()
         }
     }
 }
@@ -254,159 +196,81 @@ pub enum FireStyle {
     Embers,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct FireParams {
-    pub style: FireStyle,
-    pub low: Rgb,
-    pub mid: Rgb,
-    pub hot: Rgb,
-    pub height: f32,
-    pub scale: f32,
-    pub speed: f32,
-    pub intensity: f32,
-    pub embers: u32,
-    pub ember_rise: f32,
-    pub ember_size: f32,
-    pub ember_life: f32,
-    pub warp: f32,
-    pub sides: f32,
-    pub base_glow: f32,
-    pub occlusion: f32,
-    pub swirl: f32,
-    /// How much smoke the cooling flame leaves (simulated fire only; see `FxRenderer::set_fire_sim`).
-    pub smoke: f32,
-}
-
-knob_defaults!(FireDefaults, FIRE_DEFAULTS {
-    height: f32 = 54.0, scale: f32 = 20.0, speed: f32 = 1.5, intensity: f32 = 1.0,
-    embers: u32 = 16, ember_rise: f32 = 58.0, ember_size: f32 = 0.8, ember_life: f32 = 1.5,
-    warp: f32 = 1.0, sides: f32 = 0.32, base_glow: f32 = 0.5, occlusion: f32 = 0.25,
-    swirl: f32 = 0.0, smoke: f32 = 0.5,
-});
-
-impl Default for FireParams {
-    fn default() -> Self {
-        let d = FIRE_DEFAULTS;
-        FireParams {
-            style: FireStyle::Top, low: rgb(0x8a1405), mid: rgb(0xff5a14), hot: rgb(0xffc65a),
-            height: d.height, scale: d.scale, speed: d.speed, intensity: d.intensity, embers: d.embers,
-            ember_rise: d.ember_rise, ember_size: d.ember_size, ember_life: d.ember_life,
-            warp: d.warp, sides: d.sides, base_glow: d.base_glow, occlusion: d.occlusion,
-            swirl: d.swirl, smoke: d.smoke,
-        }
+knob_defaults! {
+    #[derive(Clone, Copy, Debug)]
+    pub struct FireParams [knobs] {
+        pub style: FireStyle = FireStyle::Top,
+        pub low: Rgb = rgb(0x8a1405),
+        pub mid: Rgb = rgb(0xff5a14),
+        pub hot: Rgb = rgb(0xffc65a),
+        pub height: f32 = 54.0 => (4.0, 160.0),
+        pub scale: f32 = 20.0 => (4.0, 80.0),
+        pub speed: f32 = 1.5 => (0.0, 5.0),
+        pub intensity: f32 = 1.0 => (0.0, 3.0),
+        pub embers: u32 = 16 => (0.0, 40.0),
+        pub ember_rise: f32 = 58.0 => (0.0, 200.0),
+        pub ember_size: f32 = 0.8 => (0.2, 3.0),
+        pub ember_life: f32 = 1.5 => (0.2, 4.0),
+        pub warp: f32 = 1.0 => (0.0, 3.0),
+        pub sides: f32 = 0.32 => (0.0, 1.0),
+        pub base_glow: f32 = 0.5 => (0.0, 2.0),
+        pub occlusion: f32 = 0.25 => (0.0, 1.0),
+        pub swirl: f32 = 0.0 => (0.0, 3.0),
+        /// How much smoke the cooling flame leaves (simulated fire only; see `FxRenderer::set_fire_sim`).
+        pub smoke: f32 = 0.5 => (0.0, 2.0),
     }
 }
 
 impl FireParams {
-    pub const KNOBS: &'static [Knob] = &[
-        k("height", 4.0, 160.0, FIRE_DEFAULTS.height),
-        k("scale", 4.0, 80.0, FIRE_DEFAULTS.scale),
-        k("speed", 0.0, 5.0, FIRE_DEFAULTS.speed),
-        k("intensity", 0.0, 3.0, FIRE_DEFAULTS.intensity),
-        k("embers", 0.0, 40.0, FIRE_DEFAULTS.embers as f32),
-        k("ember_rise", 0.0, 200.0, FIRE_DEFAULTS.ember_rise),
-        k("ember_size", 0.2, 3.0, FIRE_DEFAULTS.ember_size),
-        k("ember_life", 0.2, 4.0, FIRE_DEFAULTS.ember_life),
-        k("warp", 0.0, 3.0, FIRE_DEFAULTS.warp),
-        k("sides", 0.0, 1.0, FIRE_DEFAULTS.sides),
-        k("base_glow", 0.0, 2.0, FIRE_DEFAULTS.base_glow),
-        k("occlusion", 0.0, 1.0, FIRE_DEFAULTS.occlusion),
-        k("swirl", 0.0, 3.0, FIRE_DEFAULTS.swirl),
-        k("smoke", 0.0, 2.0, FIRE_DEFAULTS.smoke),
-    ];
     pub fn heat() -> FireParams {
         FireParams {
-            style: FireStyle::Heat,
-            low: rgb(0x7a1606),
-            mid: rgb(0xf0601a),
-            hot: rgb(0xffc062),
-            height: 15.0,
-            scale: 7.0,
-            speed: 1.3,
-            intensity: 0.8,
-            embers: 4,
-            ember_rise: 30.0,
-            ember_size: 0.55,
-            ember_life: 1.1,
-            warp: 0.8,
-            base_glow: 0.35,
-            occlusion: 0.1,
+            style: FireStyle::Heat, low: rgb(0x7a1606), mid: rgb(0xf0601a), hot: rgb(0xffc062),
+            height: 15.0, scale: 7.0, speed: 1.3, intensity: 0.8, embers: 4, ember_rise: 30.0,
+            ember_size: 0.55, ember_life: 1.1, warp: 0.8, base_glow: 0.35, occlusion: 0.1,
             ..Default::default()
         }
     }
     /// Plasma: cool palette, swirling, around the border.
     pub fn plasma() -> FireParams {
         FireParams {
-            style: FireStyle::Border,
-            low: rgb(0x3a1690),
-            mid: rgb(0x7b5cff),
-            hot: rgb(0x9fe8ff),
-            height: 30.0,
-            scale: 16.0,
-            speed: 1.1,
-            intensity: 0.95,
-            embers: 0,
-            warp: 1.0,
-            sides: 0.55,
-            base_glow: 0.6,
-            swirl: 0.8,
-            ..Default::default()
+            style: FireStyle::Border, low: rgb(0x3a1690), mid: rgb(0x7b5cff), hot: rgb(0x9fe8ff),
+            height: 30.0, scale: 16.0, speed: 1.1, intensity: 0.95, embers: 0, warp: 1.0,
+            sides: 0.55, base_glow: 0.6, swirl: 0.8, ..Default::default()
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct LensParams {
-    pub bevel: f32,
-    pub depth: f32,
-    pub dispersion: f32,
-    pub magnification: f32,
-    /// 0..1: glass materialises by lensing (refraction, rim and shadow ramp together), not fading.
-    pub presence: f32,
-    pub frost: f32,
-    pub shadow: f32,
-    pub rim: f32,
-    pub light_angle: f32,
-    pub tint: Rgb,
-    pub tint_amount: f32,
-    /// A second glass shape smooth-unioned with the first (gooey merge), or `None`.
-    pub second: Option<Shape>,
-    pub union_k: f32,
-    /// 0..1: morph the union toward `second` alone.
-    pub morph: f32,
-    /// Blur sigma in points at `frost = 1.0` (default [`Self::DEFAULT_FROST_SIGMA`], 18.0 pt).
-    ///
-    /// Combined with `frost` via [`Self::frost_blur_pt`]. The backdrop blur pyramid reaches
-    /// 64 device pixels (32 pt at 2× scale, 64 pt at 1×).
-    pub frost_sigma: f32,
-    /// 0..1: mixes the glass body toward `tint` after the multiplicative tint and under the rim
-    /// light (default `0.0`).
-    ///
-    /// Use this for floating glass surfaces (pills, menus) that need their own colour over busy
-    /// backdrops so text on top stays readable.
-    pub veil: f32,
-}
-
-impl Default for LensParams {
-    fn default() -> Self {
-        LensParams {
-            bevel: 14.0,
-            depth: 16.0,
-            dispersion: 0.14,
-            magnification: 1.04,
-            presence: 1.0,
-            frost: 0.0,
-            shadow: 0.35,
-            rim: 1.6,
-            light_angle: -2.09,
-            tint: rgb(0xffffff),
-            tint_amount: 0.0,
-            second: None,
-            union_k: 22.0,
-            morph: 0.0,
-            frost_sigma: Self::DEFAULT_FROST_SIGMA,
-            veil: 0.0,
-        }
+knob_defaults! {
+    #[derive(Clone, Copy, Debug)]
+    pub struct LensParams {
+        pub bevel: f32 = 14.0,
+        pub depth: f32 = 16.0,
+        pub dispersion: f32 = 0.14,
+        pub magnification: f32 = 1.04,
+        /// 0..1: glass materialises by lensing (refraction, rim and shadow ramp together), not fading.
+        pub presence: f32 = 1.0,
+        pub frost: f32 = 0.0,
+        pub shadow: f32 = 0.35,
+        pub rim: f32 = 1.6,
+        pub light_angle: f32 = -2.09,
+        pub tint: Rgb = rgb(0xffffff),
+        pub tint_amount: f32 = 0.0,
+        /// A second glass shape smooth-unioned with the first (gooey merge), or `None`.
+        pub second: Option<Shape> = None,
+        pub union_k: f32 = 22.0,
+        /// 0..1: morph the union toward `second` alone.
+        pub morph: f32 = 0.0,
+        /// Blur sigma in points at `frost = 1.0` (default [`Self::DEFAULT_FROST_SIGMA`], 18.0 pt).
+        ///
+        /// Combined with `frost` via [`Self::frost_blur_pt`]. The backdrop blur pyramid reaches
+        /// 64 device pixels (32 pt at 2× scale, 64 pt at 1×).
+        pub frost_sigma: f32 = Self::DEFAULT_FROST_SIGMA,
+        /// 0..1: mixes the glass body toward `tint` after the multiplicative tint and under the rim
+        /// light (default `0.0`).
+        ///
+        /// Use this for floating glass surfaces (pills, menus) that need their own colour over busy
+        /// backdrops so text on top stays readable.
+        pub veil: f32 = 0.0,
     }
 }
 
@@ -475,52 +339,30 @@ pub enum BlurMode {
     Directional,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct MotionBlurParams {
-    pub mode: BlurMode,
-    /// Degrees of the frame interval the shutter is open (180 = film look).
-    pub shutter_angle: f32,
-    pub frame_dt: f32,
-    pub max_samples: u32,
-    /// Target spacing between sub-frame samples, in device pixels.
-    pub px_per_sample: f32,
-    /// Raised-cosine shutter (soft trail ends) instead of a box.
-    pub smooth_shutter: bool,
+knob_defaults! {
+    #[derive(Clone, Copy, Debug)]
+    pub struct MotionBlurParams [knobs] {
+        pub mode: BlurMode = BlurMode::Shutter,
+        /// Degrees of the frame interval the shutter is open (180 = film look).
+        pub shutter_angle: f32 = 180.0 => (0.0, 360.0),
+        pub frame_dt: f32 = 1.0 / 60.0,
+        pub max_samples: u32 = 48 => (1.0, 64.0),
+        /// Target spacing between sub-frame samples, in device pixels.
+        pub px_per_sample: f32 = 1.25 => (0.5, 6.0),
+        /// Raised-cosine shutter (soft trail ends) instead of a box.
+        pub smooth_shutter: bool = true,
+    }
 }
 
-impl Default for MotionBlurParams {
-    fn default() -> Self { Self::DEFAULT }
-}
-
-impl MotionBlurParams {
-    const DEFAULT: Self = MotionBlurParams {
-        mode: BlurMode::Shutter,
-        shutter_angle: 180.0,
-        frame_dt: 1.0 / 60.0,
-        max_samples: 48,
-        px_per_sample: 1.25,
-        smooth_shutter: true,
-    };
-    pub const KNOBS: &'static [Knob] = &[
-        k("shutter_angle", 0.0, 360.0, Self::DEFAULT.shutter_angle),
-        k("max_samples", 1.0, 64.0, Self::DEFAULT.max_samples as f32),
-        k("px_per_sample", 0.5, 6.0, Self::DEFAULT.px_per_sample),
-    ];
-}
-
-/// A node's pose relative to its rest rect: translate, rotate and scale about the rect centre.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Pose {
-    pub x: f32,
-    pub y: f32,
-    pub rotation: f32,
-    pub scale: f32,
-    pub opacity: f32,
-}
-
-impl Default for Pose {
-    fn default() -> Self {
-        Pose { x: 0.0, y: 0.0, rotation: 0.0, scale: 1.0, opacity: 1.0 }
+knob_defaults! {
+    /// A node's pose relative to its rest rect: translate, rotate and scale about the rect centre.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Pose {
+        pub x: f32 = 0.0,
+        pub y: f32 = 0.0,
+        pub rotation: f32 = 0.0,
+        pub scale: f32 = 1.0,
+        pub opacity: f32 = 1.0,
     }
 }
 
@@ -529,13 +371,8 @@ impl Pose {
     pub(crate) fn affine(&self, rest: Rect) -> [f32; 6] {
         let rune_motion::Vec2 { x: cx, y: cy } = rest.center();
         let (s, c) = self.rotation.sin_cos();
-        let a = c * self.scale;
-        let b = s * self.scale;
-        let cc = -s * self.scale;
-        let d = c * self.scale;
-        let tx = cx + self.x - (a * cx + cc * cy);
-        let ty = cy + self.y - (b * cx + d * cy);
-        [a, b, cc, d, tx, ty]
+        let (a, b, cc, d) = (c * self.scale, s * self.scale, -s * self.scale, c * self.scale);
+        [a, b, cc, d, cx + self.x - (a * cx + cc * cy), cy + self.y - (b * cx + d * cy)]
     }
     pub fn apply(&self, rest: Rect, p: [f32; 2]) -> [f32; 2] {
         let [a, b, c, d, tx, ty] = self.affine(rest);
@@ -564,10 +401,7 @@ pub(crate) fn invert(m: [f32; 6]) -> [f32; 6] {
     let [a, b, c, d, tx, ty] = m;
     let det = a * d - b * c;
     let id = 1.0 / if det.abs() < 1e-9 { 1e-9 } else { det };
-    let ia = d * id;
-    let ib = -b * id;
-    let ic = -c * id;
-    let idd = a * id;
+    let (ia, ib, ic, idd) = (d * id, -b * id, -c * id, a * id);
     [ia, ib, ic, idd, -(ia * tx + ic * ty), -(ib * tx + idd * ty)]
 }
 
@@ -581,29 +415,20 @@ impl MotionSamples {
     /// extra (`is_moving()` is false and the caller draws the node normally).
     pub fn from_track(p: &MotionBlurParams, rest: Rect, t: f32, scale: f32, track: impl Fn(f32) -> Pose) -> MotionSamples {
         let open = p.frame_dt * p.shutter_angle / 360.0;
-        let t0 = t - open * 0.5;
-        let t1 = t + open * 0.5;
-        let pa = track(t0);
-        let pb = track(t1);
-        let pm = track(t);
+        let (t0, t1) = (t - open * 0.5, t + open * 0.5);
+        let (pa, pb, pm) = (track(t0), track(t1), track(t));
         // Travel: max corner displacement between open, middle and close (catches rotation arcs).
         let mut travel = 0.0f32;
         for c in corners(rest) {
-            let a = pa.apply(rest, c);
-            let m = pm.apply(rest, c);
-            let b = pb.apply(rest, c);
+            let (a, m, b) = (pa.apply(rest, c), pm.apply(rest, c), pb.apply(rest, c));
             let d1 = ((m[0] - a[0]).powi(2) + (m[1] - a[1]).powi(2)).sqrt();
             let d2 = ((b[0] - m[0]).powi(2) + (b[1] - m[1]).powi(2)).sqrt();
             travel = travel.max(d1 + d2);
         }
         let travel_px = travel * scale;
         let mut s = MotionSamples {
-            count: 1,
-            mode: p.mode,
-            xforms: [[0.0; 8]; MAX_MOTION_SAMPLES],
-            bounds: rest,
-            blur: [0.0, 0.0],
-            travel_px,
+            count: 1, mode: p.mode, xforms: [[0.0; 8]; MAX_MOTION_SAMPLES],
+            bounds: rest, blur: [0.0, 0.0], travel_px,
         };
         let max = (p.max_samples as usize).clamp(1, MAX_MOTION_SAMPLES);
         let want = ((travel_px / p.px_per_sample.max(0.25)).ceil() as usize).clamp(1, max);
@@ -633,22 +458,18 @@ impl MotionSamples {
                 }
                 for (i, wi) in w.iter().enumerate().take(want) {
                     let u = (i as f32 + 0.5) / want as f32;
-                    let pose = track(t0 + (t1 - t0) * u);
-                    put(&mut s, i, &pose, wi / sum);
+                    put(&mut s, i, &track(t0 + (t1 - t0) * u), wi / sum);
                 }
                 s.count = want as u32;
             }
             BlurMode::Directional => {
                 put(&mut s, 0, &pm, 1.0);
                 s.blur = [pb.x - pa.x, pb.y - pa.y];
-                let taps = want.min(32);
-                s.count = taps as u32;
+                s.count = want.min(32) as u32;
                 // Bounds: current rect swept along the blur vector.
-                let half = [s.blur[0] * 0.5, s.blur[1] * 0.5];
+                let (hx, hy) = (s.blur[0] * 0.5, s.blur[1] * 0.5);
                 let r = s.bounds;
-                let a = Rect::new(r.x - half[0], r.y - half[1], r.w, r.h);
-                let b = Rect::new(r.x + half[0], r.y + half[1], r.w, r.h);
-                s.bounds = a.union(b);
+                s.bounds = Rect::new(r.x - hx, r.y - hy, r.w, r.h).union(Rect::new(r.x + hx, r.y + hy, r.w, r.h));
             }
         }
         s
@@ -658,54 +479,35 @@ impl MotionSamples {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ShimmerParams {
-    pub color: Rgb,
-    pub base: Rgb,
-    pub base_alpha: f32,
-    pub period: f32,
-    pub band: f32,
-    pub angle: f32,
-    pub intensity: f32,
-    /// Sweep a mask texture (text) instead of the shape: needs `FxLayer::source`.
-    pub use_mask: bool,
-    pub pause: f32,
-    pub feather: f32,
-}
-
-impl Default for ShimmerParams {
-    fn default() -> Self {
-        ShimmerParams {
-            color: rgb(0xffffff),
-            base: rgb(0x1c1f26),
-            base_alpha: 0.0,
-            period: 1.8,
-            band: 28.0,
-            angle: 0.35,
-            intensity: 0.16,
-            use_mask: false,
-            pause: 0.3,
-            feather: 0.0,
-        }
+knob_defaults! {
+    #[derive(Clone, Copy, Debug)]
+    pub struct ShimmerParams {
+        pub color: Rgb = rgb(0xffffff),
+        pub base: Rgb = rgb(0x1c1f26),
+        pub base_alpha: f32 = 0.0,
+        pub period: f32 = 1.8,
+        pub band: f32 = 28.0,
+        pub angle: f32 = 0.35,
+        pub intensity: f32 = 0.16,
+        /// Sweep a mask texture (text) instead of the shape: needs `FxLayer::source`.
+        pub use_mask: bool = false,
+        pub pause: f32 = 0.3,
+        pub feather: f32 = 0.0,
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct SparkleParams {
-    pub color: Rgb,
-    pub count: u32,
-    pub life: f32,
-    pub size: f32,
-    pub intensity: f32,
-    pub margin: f32,
-    /// A one-shot burst starting at this time (layer clock): every star pops once, flies a little
-    /// way out from the shape and twinkles out within `burst_life()`. `None` twinkles forever.
-    pub burst: Option<f32>,
-}
-
-impl Default for SparkleParams {
-    fn default() -> Self {
-        SparkleParams { color: rgb(0xffe6a8), count: 6, life: 1.5, size: 7.0, intensity: 1.0, margin: 10.0, burst: None }
+knob_defaults! {
+    #[derive(Clone, Copy, Debug)]
+    pub struct SparkleParams {
+        pub color: Rgb = rgb(0xffe6a8),
+        pub count: u32 = 6,
+        pub life: f32 = 1.5,
+        pub size: f32 = 7.0,
+        pub intensity: f32 = 1.0,
+        pub margin: f32 = 10.0,
+        /// A one-shot burst starting at this time (layer clock): every star pops once, flies a little
+        /// way out from the shape and twinkles out within `burst_life()`. `None` twinkles forever.
+        pub burst: Option<f32> = None,
     }
 }
 
@@ -716,46 +518,29 @@ impl SparkleParams {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct AuroraParams {
-    pub a: Rgb,
-    pub b: Rgb,
-    pub c: Rgb,
-    pub scale: f32,
-    pub speed: f32,
-    pub intensity: f32,
-    pub feather: f32,
-}
-
-impl Default for AuroraParams {
-    fn default() -> Self {
-        AuroraParams {
-            a: rgb(0x16c79a),
-            b: rgb(0x3b6cff),
-            c: rgb(0xa23bff),
-            scale: 120.0,
-            speed: 0.25,
-            intensity: 0.5,
-            feather: 40.0,
-        }
+knob_defaults! {
+    #[derive(Clone, Copy, Debug)]
+    pub struct AuroraParams {
+        pub a: Rgb = rgb(0x16c79a),
+        pub b: Rgb = rgb(0x3b6cff),
+        pub c: Rgb = rgb(0xa23bff),
+        pub scale: f32 = 120.0,
+        pub speed: f32 = 0.25,
+        pub intensity: f32 = 0.5,
+        pub feather: f32 = 40.0,
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct GrainParams {
-    pub amount: f32,
-    /// 0 = static grain (no temporal shimmer); otherwise re-rolls at this rate.
-    pub fps: f32,
-    pub feather: f32,
-}
-
-impl Default for GrainParams {
-    fn default() -> Self {
-        GrainParams { amount: 0.03, fps: 0.0, feather: 0.0 }
+knob_defaults! {
+    #[derive(Clone, Copy, Debug)]
+    pub struct GrainParams {
+        pub amount: f32 = 0.03,
+        /// 0 = static grain (no temporal shimmer); otherwise re-rolls at this rate.
+        pub fps: f32 = 0.0,
+        pub feather: f32 = 0.0,
     }
 }
 
 #[cfg(test)]
 #[path = "params_tests.rs"]
 mod tests;
-

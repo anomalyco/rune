@@ -610,13 +610,13 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     .flatten();
     let (key, mut handlers, mut text, vis, cold, style, children) = el.finish(s);
     if selection_off { crate::el::apply_selection_off(&mut text, &mut handlers); }
-    let extra_children = if let Some(bind) = on_path {
+    let (extra_children, scroll_chrome) = if let Some(bind) = on_path {
         let mut patch = crate::el::PathBind::default();
         bind(&path, &mut patch);
         merge_path_handlers(&mut handlers, &mut patch);
-        patch.children
+        (patch.children, patch.scroll_chrome)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     let in_flow = {
         let st = style.as_ref();
@@ -629,13 +629,14 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         && pixel_aspect.is_none()
         && aspect_fit.is_none()
         && input.is_none()
+        && scroll_chrome.is_none()
         && focus.is_empty()
         && static_scale.to_bits() == 1.0f32.to_bits()
         && time_scale.to_bits() == 1.0f32.to_bits()
     {
         crate::cold::Cold::default()
     } else {
-        E::pack_cold(cold, ColdMeta { custom_role, trace_namespace, memo, mirror, pixel_aspect, aspect_fit, input, focus, static_scale, time_scale })
+        E::pack_cold(cold, ColdMeta { custom_role, trace_namespace, memo, mirror, pixel_aspect, aspect_fit, input, focus, static_scale, time_scale, scroll_chrome })
     };
     let mut node_flags = types::NodeFlags::default();
     node_flags.set_in_row(in_row);

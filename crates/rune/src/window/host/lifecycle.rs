@@ -775,8 +775,6 @@ impl Host {
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
             w.presented = None;
         }
-        #[cfg(target_os = "macos")]
-        self.rest_launch_drawables();
         let launcher = self.launcher();
         if super::app::give_back_app(&mut *self.app, all, launcher) {
             self.request_active_redraw();

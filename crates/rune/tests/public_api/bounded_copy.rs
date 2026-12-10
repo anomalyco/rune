@@ -9,7 +9,7 @@
 //!   typed invalidation reasons, and separate row (10,000) and byte (4 MiB) caps.
 use std::cell::Cell;
 
-use crate::{
+use rune::{
     Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, SelectionCopyBudget, SelectionCopyInvalidated,
     SelectionCopyStep, TextStyle, TouchSelectionHandle, TouchSelectionKind, Tx, col, row, text,
 };

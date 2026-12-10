@@ -98,6 +98,13 @@ impl<S: 'static> Runtime<S> {
         self.core().surfaces()
     }
 
+    /// Certified same-offset unchanged instance-prefix proof for the latest completed paint pass.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn upload_prefix_proof(&self) -> Option<crate::render::UploadPrefixProof> {
+        self.core().upload_prefix_proof(false)
+    }
+
     /// Returns disjoint borrows of the runtime's render buffers and atlases (`instances`, `marks`,
     /// `surfaces`, `text.atlas`, and `images`) in one call.
     ///

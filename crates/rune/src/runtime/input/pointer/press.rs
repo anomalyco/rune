@@ -156,6 +156,7 @@ impl RuntimeCore {
         let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
         self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
+        self.sync_presented_scroll_chrome_for_input();
         let target = self.primary_target(x, y);
         if !touch {
             let defer_ime_to_input_down = !self.edit.app_ime_composing()

@@ -8,7 +8,9 @@ use rune_motion::Vec2;
 use rustc_hash::FxHashMap;
 
 use super::{CapturedLayer, CommittedLayerMeta, Executor, FallbackPose, PresentBridge};
-use crate::content::{RetainedLayerContent, RetainedLayerSpec, RetainedTargetBinding};
+use crate::content::{
+    LayerContentKey, RetainedLayerContent, RetainedLayerSpec, RetainedTargetBinding,
+};
 use crate::feedback::{MAX_FEEDBACK_QUEUE, PresenterFeedback, push_feedback_bounded};
 use crate::frame::PresentedFrame;
 use crate::geom::PresentRect;
@@ -33,6 +35,51 @@ type FallbackEntry = (
 );
 
 impl PresentBridge {
+    /// Looks up a previously captured `RetainedLayerContent` for zero-copy `Arc<[Instance]>` reuse.
+    #[inline]
+    pub fn prev_content(&self, id: RetainedLayerId) -> Option<&RetainedLayerContent> {
+        self.prev_contents.get(&id)
+    }
+
+    /// Allocates a fresh monotonic non-zero [`LayerContentKey`].
+    #[inline]
+    pub fn alloc_content_key(&mut self) -> LayerContentKey {
+        let key = self.next_content_key;
+        self.next_content_key = key.next();
+        key
+    }
+
+    /// Ensures `id` has a live generation counter; returns it without bumping while live.
+    pub fn target_generation_for(&mut self, id: TargetId) -> TargetGeneration {
+        let floor = self.target_gen_floor;
+        *self.target_gens.entry(id).or_insert(floor)
+    }
+
+    pub(super) fn bump_target_generation(&mut self, id: TargetId) {
+        let floor = self.target_gen_floor;
+        let entry = self.target_gens.entry(id).or_insert(floor);
+        *entry = entry.next();
+        if entry.0 == 0 {
+            *entry = TargetGeneration(1);
+        }
+    }
+
+    pub(super) fn layer_generation_for(
+        &mut self,
+        id: RetainedLayerId,
+        bump: bool,
+    ) -> TargetGeneration {
+        let floor = self.layer_gen_floor;
+        let entry = self.layer_gens.entry(id).or_insert(floor);
+        if bump {
+            *entry = entry.next();
+            if entry.0 == 0 {
+                *entry = TargetGeneration(1);
+            }
+        }
+        *entry
+    }
+
     /// Commits the current paint pass's captured eligible & fallback layers into the presenter via
     /// either an authoritative [`SceneSnapshot`] or a minimal incremental [`ScenePatch`].
     pub fn commit_captures(

@@ -9,6 +9,7 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
     #[inline]
     pub(crate) fn release_damage_retained(&mut self) {
         self.core.release_damage_retained();
@@ -32,6 +33,7 @@ impl Renderer {
         );
     }
 
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn arm_cycle(
@@ -93,6 +95,7 @@ impl Renderer {
         self.core.effects_unchanged();
     }
 
+    #[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
     #[inline]
     pub(crate) fn redraws_in_place(&self, slots: bool) -> Result<(), &'static str> {
         self.core.redraws_in_place(slots)
@@ -108,6 +111,7 @@ impl Renderer {
         self.core.can_present_whole_as_partial(present, size)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn draw_armed(
         &self,
@@ -127,6 +131,10 @@ impl Renderer {
             .note_armed_dirty_image(instances, first_dirty_image);
     }
 
+    #[cfg_attr(
+        not(any(test, target_os = "macos", target_os = "android")),
+        allow(dead_code)
+    )]
     #[inline]
     pub(crate) fn before_submit(&self, encoder: &mut wgpu::CommandEncoder) {
         self.core.before_submit(encoder);
@@ -174,6 +182,7 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn prune_images(&mut self, images: &ImageAtlas) -> bool {
         self.core.prune_images(images)
@@ -241,11 +250,7 @@ impl Renderer {
         self.core.build_surfaces(device, draws, done);
     }
 
-    #[inline]
-    pub(crate) fn surfaces_pending(&self) -> bool {
-        self.core.surfaces_pending()
-    }
-
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn element_shaders_pending(&self) -> bool {
         self.core.element_shaders_pending()
@@ -311,6 +316,43 @@ impl Renderer {
     }
 
     #[inline]
+    pub(crate) fn next_instances_with_prefix(
+        &mut self,
+        paint: u64,
+        patched: Option<Vec<u32>>,
+        prefix: Option<UploadPrefixProof>,
+        instances: &[Instance],
+    ) {
+        self.core
+            .next_instances_with_prefix(paint, patched, prefix, instances);
+    }
+
+    /// Cumulative telemetry for verified same-offset prefix skipping and shadow diffing.
+    #[inline]
+    pub fn upload_prefix_stats(&self) -> UploadPrefixStats {
+        self.core.upload_prefix_stats()
+    }
+
+    /// Atomically returns and zeroes [`Self::upload_prefix_stats`].
+    #[inline]
+    pub fn take_upload_prefix_stats(&mut self) -> UploadPrefixStats {
+        self.core.take_upload_prefix_stats()
+    }
+
+    /// Resets [`Self::upload_prefix_stats`] to zero.
+    #[inline]
+    pub fn reset_upload_prefix_stats(&mut self) {
+        self.core.reset_upload_prefix_stats();
+    }
+
+    /// Forces full bit-for-bit `[0..prefix_len)` shadow comparison whenever a prefix skip fires,
+    /// even when `debug_assertions` are disabled.
+    #[inline]
+    pub fn set_strict_upload_prefix_check(&mut self, strict: bool) {
+        self.core.set_strict_upload_prefix_check(strict);
+    }
+
+    #[inline]
     pub fn uber_shader(&self) -> &'static str {
         self.core.uber_shader()
     }
@@ -343,6 +385,7 @@ impl Renderer {
         self.core.compile_pinned_now(device, kind)
     }
 
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
     #[inline]
     pub(crate) fn wait_pinned(&mut self) {
         self.core.wait_pinned();
@@ -485,6 +528,19 @@ impl Renderer {
         self.core.can_execute_pose_plan(plan)
     }
 
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn can_preflight_pose(
+        &self,
+        layer_id: rune_present::RetainedLayerId,
+        content_key: rune_present::LayerContentKey,
+        viewport: (u32, u32),
+    ) -> bool {
+        self.core
+            .can_preflight_pose(layer_id, content_key, viewport)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn arm_pose_ui(
@@ -503,6 +559,7 @@ impl Renderer {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn draw_pose_only(
         &mut self,
@@ -518,7 +575,7 @@ impl Renderer {
     }
 
     #[inline]
-    pub(crate) fn try_draw_staged_pose_only(
+    pub(crate) fn draw_pose_only_with_stats(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -526,9 +583,23 @@ impl Renderer {
         view: &wgpu::TextureView,
         clear: [f32; 4],
         plan: rune_present::PosePlan,
-    ) -> bool {
+    ) -> Option<rune_present::PoseSubmit> {
         self.core
-            .try_draw_staged_pose_only(device, queue, encoder, view, clear, plan)
+            .draw_pose_only_with_stats(device, queue, encoder, view, clear, plan)
+    }
+
+    #[inline]
+    pub(crate) fn try_draw_staged_pose_only_with_stats(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        clear: [f32; 4],
+        plan: rune_present::PosePlan,
+    ) -> Option<rune_present::PoseSubmit> {
+        self.core
+            .try_draw_staged_pose_only_with_stats(device, queue, encoder, view, clear, plan)
     }
 
     #[inline]
@@ -561,6 +632,28 @@ impl Renderer {
     }
 
     #[inline]
+    pub fn pose_chrome_quad_writes(&self) -> u64 {
+        self.core.pose_chrome_quad_writes()
+    }
+
+    #[inline]
+    pub fn pose_chrome_bytes(&self) -> u64 {
+        self.core.pose_chrome_bytes()
+    }
+
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn last_pose_submit(&self) -> Option<rune_present::PoseSubmit> {
+        self.core.last_pose_submit()
+    }
+
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_last_pose_submit(&mut self) -> Option<rune_present::PoseSubmit> {
+        self.core.take_last_pose_submit()
+    }
+
+    #[inline]
     pub fn pose_draws(&self) -> u64 {
         self.core.pose_draws()
     }
@@ -578,12 +671,6 @@ impl Renderer {
         images: Option<&ImageAtlas>,
     ) -> WindowResidency {
         self.core.residency_snapshot(window_id, atlas, images)
-    }
-
-    #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
-    #[inline]
-    pub(crate) fn format_residency_pools(&self) -> String {
-        self.core.format_residency_pools()
     }
 
     #[inline]

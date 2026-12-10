@@ -3,8 +3,6 @@
 //!   60 Hz, 120 Hz ProMotion, and 120 Hz Low Power Mode across phase offsets `0..hw_period`.
 //! - Asserts 0 duplicate 0-movement presents, 0 `tick_is_fresh` drops, and 0 `Active -> Coasting`
 //!   ping-pong transitions during active phased gestures and OS momentum.
-//! - Verifies `LaunchDrawables` auto-latency 2 -> 3 drawable boost during active scroll/animation
-//!   and clean 3 -> 2 release on idle rest.
 
 use std::time::Duration;
 
@@ -12,7 +10,7 @@ use crate::platform::display_link_machine::{
     ClaimRollback, DisplayLinkCore, LinkEffect, LinkState, Opportunity, tick_is_fresh,
 };
 use crate::time::Instant;
-use crate::window::surface::{LaunchDrawables, Presented};
+use crate::window::surface::Presented;
 use crate::{Color, Cx, El, Env, GesturePhase, Live, Runtime, ScrollSpec, WheelEvent, col, el};
 
 fn surface_config() -> wgpu::SurfaceConfiguration {
@@ -423,35 +421,4 @@ fn trackpad_fling_60hz_120hz_and_lpm_has_zero_duplicate_presents_and_zero_tick_d
     assert!(legacy_active_dup_total > 0, "legacy active-link baseline must reproduce duplicate 0-movement presents");
     assert!(legacy_coast_total > 0, "legacy coasting baseline must reproduce mid-gesture Active->Coasting drops");
     assert!(legacy_stale_total > 0, "legacy baseline must reproduce stale tick_is_fresh drops");
-}
-
-#[test]
-fn launch_drawables_boosts_60hz_auto_latency_during_motion_and_releases_on_rest() {
-    let mut cfg = surface_config();
-    cfg.desired_maximum_frame_latency = 1; // 60 Hz macOS auto-latency default (2 drawables).
-    let mut launch = LaunchDrawables::cap(&mut cfg);
-    assert_eq!(launch, LaunchDrawables::Steady);
-
-    // Explicit frame_latency(1) (auto_latency = false) must never boost.
-    assert_eq!(launch.boost_for_motion(false, 1), None);
-    assert_eq!(launch, LaunchDrawables::Steady);
-
-    // Auto-latency 60 Hz promotes 1 -> 2 (3 drawables) once when motion/scroll begins.
-    assert_eq!(launch.boost_for_motion(true, 1), Some(2));
-    assert_eq!(launch, LaunchDrawables::Boosted { rest: 1 });
-    assert_eq!(launch.boost_for_motion(true, 2), None, "already boosted");
-
-    // Staying on 60 Hz while boosted does not thrash back to 1 mid-scroll.
-    assert_eq!(launch.sync_target(1, 2), None);
-    assert_eq!(launch, LaunchDrawables::Boosted { rest: 1 });
-
-    // Idle rest (`give_back`) drops cleanly back to 2 drawables.
-    assert_eq!(launch.rest(2), Some(1));
-    assert_eq!(launch, LaunchDrawables::Steady);
-    assert_eq!(launch.rest(1), None, "rest when already Steady is a no-op");
-
-    // Moving from 60 Hz (boosted) to 120 Hz promotes cleanly to Steady at 2.
-    assert_eq!(launch.boost_for_motion(true, 1), Some(2));
-    assert_eq!(launch.sync_target(2, 2), None);
-    assert_eq!(launch, LaunchDrawables::Steady);
 }

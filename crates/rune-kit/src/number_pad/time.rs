@@ -142,7 +142,7 @@ impl TimePadBuffer {
     /// Returns the segment receiving the next digit, or `None` when full.
     pub fn active_segment(&self) -> Option<TimeSegment> {
         let idx = self.digits.len();
-        (idx < self.capacity()).then(|| match idx {
+        (idx < self.capacity()).then_some(match idx {
             0..=1 => TimeSegment::Hour,
             2..=3 => TimeSegment::Minute,
             _ => TimeSegment::Second,

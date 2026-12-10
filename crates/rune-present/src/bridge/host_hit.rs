@@ -600,6 +600,10 @@ impl PresentBridge {
         if self.drained_z_slots.capacity() > 16 {
             self.drained_z_slots.shrink_to(0);
         }
+        self.chrome_paint_spans.clear();
+        if self.chrome_paint_spans.capacity() > 16 {
+            self.chrome_paint_spans.shrink_to(0);
+        }
         if !self.has_base_stream && self.base_instances.capacity() > 256 {
             self.base_instances = Vec::new();
         }
@@ -647,6 +651,7 @@ impl PresentBridge {
         self.open_capture = None;
         self.frame_captures.clear();
         self.drained_z_slots.clear();
+        self.chrome_paint_spans.clear();
         self.contents.clear();
         self.prev_contents.clear();
         self.base_instances = Vec::new();

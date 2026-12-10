@@ -1,6 +1,6 @@
 use rune::render::{KIND_GLYPH, KIND_RECT};
-use rune::{Color, Cx, El, Env, Runtime, TextStyle, col};
-use rune_kit::{Markdown, MarkdownStyle};
+use rune::{Color, Cx, El, Env, Family, Runtime, TextStyle, col, row};
+use rune_kit::{Kit, Markdown, MarkdownStyle};
 
 const SOURCE: &str = "1. Put a small script before `</head>` on every page of example.com. I'll send you the exact code and test it.\n2. Add one line where a letter is sent, so it gets counted. I'll send you that line as well.\n3. Add a sentence to your privacy page about it.";
 const CODE_BG: Color = Color { r: 0.12, g: 0.55, b: 0.34, a: 1.0 };
@@ -256,5 +256,243 @@ fn inline_code_pad_stays_uncopied_at_large_padding() {
             !copied.chars().any(|c| matches!(c, '\u{202f}' | '\u{2066}' | '\u{2069}' | '\u{200b}')),
             "pad={pad}: copied text leaked synthetic CodePad characters: {copied:?}"
         );
+    }
+}
+const INTER_REGULAR: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
+
+/// Builds a minimal Format 0 `name` table (Windows en-US UTF-16BE) renaming an SFNT face.
+fn rename_sfnt_with_tables(base: &[u8], family: &str, extra: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let num = u16::from_be_bytes([base[4], base[5]]) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num + extra.len() + 1);
+    for rec in base[12..12 + num * 16].as_chunks::<16>().0 {
+        let tag: [u8; 4] = rec[0..4].try_into().unwrap();
+        let off = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
+        let len = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;
+        if tag != *b"name" && !extra.iter().any(|(t, _)| *t == tag) {
+            tables.push((tag, base[off..off + len].to_vec()));
+        }
+    }
+    let ps = family.replace(' ', "");
+    let entries: [(u16, &str); 5] = [(1, family), (2, "Regular"), (4, family), (6, &ps), (16, family)];
+    let (mut str_data, mut records) = (Vec::new(), Vec::new());
+    for (name_id, val) in entries {
+        let offset = str_data.len() as u16;
+        for u in val.encode_utf16() {
+            str_data.extend_from_slice(&u.to_be_bytes());
+        }
+        records.push((name_id, (str_data.len() as u16) - offset, offset));
+    }
+    let storage_off = (6 + records.len() * 12) as u16;
+    let mut name = Vec::with_capacity(storage_off as usize + str_data.len());
+    name.extend_from_slice(&0u16.to_be_bytes());
+    name.extend_from_slice(&(records.len() as u16).to_be_bytes());
+    name.extend_from_slice(&storage_off.to_be_bytes());
+    for (name_id, len, offset) in records {
+        name.extend_from_slice(&3u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&0x0409u16.to_be_bytes());
+        name.extend_from_slice(&name_id.to_be_bytes());
+        name.extend_from_slice(&len.to_be_bytes());
+        name.extend_from_slice(&offset.to_be_bytes());
+    }
+    name.extend_from_slice(&str_data);
+    tables.push((*b"name", name));
+    for (tag, data) in extra {
+        tables.push((*tag, data.clone()));
+    }
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let count = tables.len() as u16;
+    let mut entry_sel = 0u16;
+    while (1u16 << (entry_sel + 1)) <= count {
+        entry_sel += 1;
+    }
+    let search_range = (1u16 << entry_sel) * 16;
+    let range_shift = count * 16 - search_range;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&base[0..4]);
+    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_sel.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut offset = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in tables {
+        out.extend_from_slice(&data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    out
+}
+
+fn synthetic_trak_tables() -> [([u8; 4], Vec<u8>); 2] {
+    let mut stat = Vec::with_capacity(20);
+    stat.extend_from_slice(&1u16.to_be_bytes());
+    stat.extend_from_slice(&1u16.to_be_bytes());
+    stat.extend_from_slice(&8u16.to_be_bytes());
+    stat.extend_from_slice(&0u16.to_be_bytes());
+    stat.extend_from_slice(&0u32.to_be_bytes());
+    stat.extend_from_slice(&0u16.to_be_bytes());
+    stat.extend_from_slice(&0u32.to_be_bytes());
+    stat.extend_from_slice(&2u16.to_be_bytes());
+
+    let sizes: [f32; 5] = [12.0, 13.0, 14.0, 24.0, 28.0];
+    let vals: [i16; 5] = [0, -12, -22, 6, 28];
+    let fixed = |v: f32| ((v * 65536.0) as i32).to_be_bytes();
+    let size_table = 12 + 8 + 8;
+    let values = size_table + sizes.len() * 4;
+    let mut trak = vec![0, 1, 0, 0, 0, 0, 0, 12, 0, 0, 0, 0];
+    trak.extend_from_slice(&1u16.to_be_bytes());
+    trak.extend_from_slice(&(sizes.len() as u16).to_be_bytes());
+    trak.extend_from_slice(&(size_table as u32).to_be_bytes());
+    trak.extend_from_slice(&fixed(0.0));
+    trak.extend_from_slice(&0u16.to_be_bytes());
+    trak.extend_from_slice(&(values as u16).to_be_bytes());
+    for s in sizes {
+        trak.extend_from_slice(&fixed(s));
+    }
+    for v in vals {
+        trak.extend_from_slice(&v.to_be_bytes());
+    }
+    [(*b"STAT", stat), (*b"trak", trak)]
+}
+
+/// Regression for #5436: shrink-wrapped Markdown paragraphs and bullets ending in inline code
+/// stay on a single line without vertical overflow at both 1× and 2× Retina scale across zero and
+/// non-zero `inline_code_pad`, negative tracking, `'trak' 0`, and AAT-tracked `U+202F` fallback
+/// fonts, while constrained narrow widths still wrap.
+#[test]
+fn shrink_wrapped_inline_code_at_2x_scale_stays_single_line_without_overflow() {
+    struct WrapCase {
+        src: &'static str,
+        pad: f32,
+        body: TextStyle,
+        row_bubble: bool,
+        fixed_w: Option<f32>,
+    }
+
+    fn wrap_view(c: &WrapCase, _: &mut Cx<WrapCase>) -> El {
+        let k = Kit::neutral(true);
+        let style = MarkdownStyle::from_kit(&k).body_font(c.body).inline_code_pad(c.pad);
+        let md = Markdown::new(c.src).render(&style).key("md");
+        if let Some(w) = c.fixed_w {
+            return col().w_full().items_start().child(col().key("bubble").w(w).child(md));
+        }
+        if c.row_bubble {
+            let bubble = col().key("bubble").child(col().w_full().px(12.0).child(md));
+            col().w_full().items_start().child(row().w_full().child(bubble.shrink().min_w(0.0)))
+        } else {
+            col().w_full().items_start().child(col().key("bubble").child(md))
+        }
+    }
+
+    let trak_font = rename_sfnt_with_tables(INTER_REGULAR, "TrakSans5436", &synthetic_trak_tables());
+    let no_nnbsp_font = rename_sfnt_with_tables(SUBSET_NO_U202F, "NoNarrow5436", &[]);
+
+    let line_h = 22.4_f32;
+    let long_bullet = "- Shrink-wrapped markdown list item stays on one line when ending in `cargo test --workspace`";
+    let families = [
+        Family::Sans,
+        Family::Named("TrakSans5436"),
+        Family::Named("NoNarrow5436, TrakSans5436"),
+    ];
+
+    let max_md_text_h = |rt: &Runtime<WrapCase>| -> f32 {
+        let leaves: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.text_size.is_some() && e.path.contains("/md/"))
+            .collect();
+        assert!(
+            leaves.iter().any(|e| e.key.as_deref() == Some("b0")),
+            "expected markdown paragraph leaf `b0`"
+        );
+        leaves.iter().map(|e| e.text_size.unwrap()[1]).fold(0.0_f32, f32::max)
+    };
+
+    for scale in [1.0_f32, 2.0_f32] {
+        let init = WrapCase {
+            src: "Run `cargo test`",
+            pad: 3.5,
+            body: TextStyle::new(14.0, 400.0).lh(line_h),
+            row_bubble: true,
+            fixed_w: None,
+        };
+        let mut rt = Runtime::new(init, wrap_view, (1390.0, 600.0), Env::new(true, scale));
+        assert!(!rt.add_font(trak_font.clone()).is_empty(), "trak font must register");
+        assert!(!rt.add_font(no_nnbsp_font.clone()).is_empty(), "subset font must register");
+        let mut t = 0.0_f64;
+
+        for family in families {
+            for pad in [0.0_f32, 3.5_f32, 6.0_f32] {
+                for (tracking, features) in [(0.0_f32, ""), (-0.25_f32, ""), (0.0_f32, "'trak' 0")] {
+                    let body = TextStyle::new(14.0, 400.0)
+                        .lh(line_h)
+                        .family(family)
+                        .tracking(tracking)
+                        .features(features);
+                    for (src, row_bubble) in [
+                        ("Run `cargo test`", true),
+                        ("Run `cargo test`", false),
+                        (long_bullet, true),
+                        (long_bullet, false),
+                    ] {
+                        rt.update(|s, _| {
+                            *s = WrapCase { src, pad, body, row_bubble, fixed_w: None };
+                        });
+                        rt.frame(t);
+                        t += 1.0 / 60.0;
+                        let bubble = find_key(&rt, "bubble");
+                        let text_h = max_md_text_h(&rt);
+                        assert!(
+                            text_h <= line_h * 1.35,
+                            "premature wrap: src={src:?} scale={scale} pad={pad} tracking={tracking} features={features:?} row={row_bubble} text_h={text_h:.2}"
+                        );
+                        assert!(
+                            (bubble.rect[3] - text_h).abs() < 0.25,
+                            "container height ({:.2}) must match text height ({text_h:.2}) without vertical overflow: src={src:?} scale={scale} pad={pad} row={row_bubble}",
+                            bubble.rect[3]
+                        );
+                    }
+                }
+            }
+        }
+
+        if scale == 2.0 {
+            // Control cases at 2x: trailing space, trailing punctuation, plain text stay 1 line;
+            // a width narrower than the fitted inline code wraps cleanly to 2+ lines.
+            let ctrl_body = TextStyle::new(14.0, 400.0)
+                .lh(line_h)
+                .family(Family::Named("NoNarrow5436, TrakSans5436"));
+            for src in ["Run `cargo test` ", "Run `cargo test`.", "Run cargo test"] {
+                rt.update(|s, _| {
+                    *s = WrapCase { src, pad: 3.5, body: ctrl_body, row_bubble: true, fixed_w: None };
+                });
+                rt.frame(t);
+                t += 1.0 / 60.0;
+                assert!(max_md_text_h(&rt) <= line_h * 1.35, "control {src:?} should fit on 1 line");
+            }
+            rt.update(|s, _| {
+                *s = WrapCase { src: "Run `cargo test`", pad: 3.5, body: ctrl_body, row_bubble: false, fixed_w: None };
+            });
+            rt.frame(t);
+            t += 1.0 / 60.0;
+            let fit_w = find_key(&rt, "bubble").rect[2];
+            rt.update(|s, _| {
+                *s = WrapCase { src: "Run `cargo test`", pad: 3.5, body: ctrl_body, row_bubble: false, fixed_w: Some(fit_w - 8.0) };
+            });
+            rt.frame(t);
+            let narrow_h = find_key(&rt, "bubble").rect[3];
+            assert!(narrow_h >= line_h * 1.9, "constrained width ({:.2}) must wrap: got h={narrow_h:.2}", fit_w - 8.0);
+        }
     }
 }

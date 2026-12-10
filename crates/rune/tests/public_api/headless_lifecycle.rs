@@ -4,8 +4,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::el::Shell;
-use crate::{
+use rune::el::Shell;
+use rune::{
     App, AppSpec, CloseResponse, Cx, El, Env, QuitReason, QuitResponse, Runtime,
     SharedWindowSpec, col, el, text,
 };
@@ -41,7 +41,7 @@ fn request_close_vetoes_commits_dialog_then_allows_and_runs_on_close_once() {
             }
         })
         .on_close(|d, tx| {
-            d.closes.push((tx.window_key().map(str::to_owned), crate::quitting()));
+            d.closes.push((tx.window_key().map(str::to_owned), rune::quitting()));
         })
         .on_visibility(|d, visible, _| {
             d.visibility.push(visible);
@@ -142,9 +142,9 @@ fn request_quit_with_reason_defers_shows_dialog_and_scopes_quit_state_when_allow
             s.log.push(format!(
                 "req:{:?}:scoped={:?}:ending={}:quitting={}:key={:?}",
                 reason,
-                crate::quit_reason(),
-                crate::session_ending(),
-                crate::quitting(),
+                rune::quit_reason(),
+                rune::session_ending(),
+                rune::quitting(),
                 tx.window_key(),
             ));
             if s.unsaved {
@@ -157,9 +157,9 @@ fn request_quit_with_reason_defers_shows_dialog_and_scopes_quit_state_when_allow
         .on_quit(|s, tx| {
             s.log.push(format!(
                 "quit:scoped={:?}:ending={}:quitting={}:key={:?}",
-                crate::quit_reason(),
-                crate::session_ending(),
-                crate::quitting(),
+                rune::quit_reason(),
+                rune::session_ending(),
+                rune::quitting(),
                 tx.window_key(),
             ));
         })
@@ -170,9 +170,9 @@ fn request_quit_with_reason_defers_shows_dialog_and_scopes_quit_state_when_allow
         .on_close(|s, tx| {
             s.log.push(format!(
                 "close:scoped={:?}:ending={}:quitting={}:key={:?}",
-                crate::quit_reason(),
-                crate::session_ending(),
-                crate::quitting(),
+                rune::quit_reason(),
+                rune::session_ending(),
+                rune::quitting(),
                 tx.window_key(),
             ));
         });
@@ -187,9 +187,9 @@ fn request_quit_with_reason_defers_shows_dialog_and_scopes_quit_state_when_allow
     assert!(!rt.quitted());
     assert_eq!(rt.quit_reason(), None);
     assert!(!rt.window_closed());
-    assert_eq!(crate::quit_reason(), None);
-    assert!(!crate::session_ending());
-    assert!(!crate::quitting());
+    assert_eq!(rune::quit_reason(), None);
+    assert!(!rune::session_ending());
+    assert!(!rune::quitting());
     rt.frame(1.0 / 60.0);
     assert!(rt.find("quit-dialog").is_some());
 
@@ -204,9 +204,9 @@ fn request_quit_with_reason_defers_shows_dialog_and_scopes_quit_state_when_allow
     assert!(rt.quitted());
     assert_eq!(rt.quit_reason(), Some(QuitReason::SessionEnd));
     assert!(rt.window_closed());
-    assert_eq!(crate::quit_reason(), None, "scoped quit must restore after request_quit returns");
-    assert!(!crate::session_ending());
-    assert!(!crate::quitting());
+    assert_eq!(rune::quit_reason(), None, "scoped quit must restore after request_quit returns");
+    assert!(!rune::session_ending());
+    assert!(!rune::quitting());
 
     assert_eq!(
         rt.state.log,
@@ -240,10 +240,10 @@ fn request_quit_simple_hook_no_hook_and_tx_quit_override() {
         el().size(200.0, 100.0)
     }
 
-    // 1. Simple `App::on_quit_request` reads `crate::quit_reason()` inside the hook.
+    // 1. Simple `App::on_quit_request` reads `rune::quit_reason()` inside the hook.
     let mut simple = App::new(AppSpec::new("Simple", (200.0, 100.0), || State { defer: true, ..Default::default() }, view))
         .on_quit_request(|s, _| {
-            s.seen_reason = crate::quit_reason();
+            s.seen_reason = rune::quit_reason();
             if s.defer { QuitResponse::Defer } else { QuitResponse::Quit }
         })
         .on_quit(|s, _| s.quits += 1)
@@ -261,8 +261,8 @@ fn request_quit_simple_hook_no_hook_and_tx_quit_override() {
     // 2. No `on_quit_request` -> allows immediately and invokes `on_quit` + `on_close`.
     let mut plain = App::new(AppSpec::new("Plain", (200.0, 100.0), State::default, view))
         .on_quit(|s, _| {
-            assert!(crate::quitting());
-            assert_eq!(crate::quit_reason(), Some(QuitReason::SessionEnd));
+            assert!(rune::quitting());
+            assert_eq!(rune::quit_reason(), Some(QuitReason::SessionEnd));
             s.quits += 1;
         })
         .on_close(|s, _| s.closes += 1)
@@ -327,8 +327,8 @@ fn request_close_and_request_quit_interact_cleanly_with_secondary_shared_windows
                 QuitResponse::Quit
             }
         })
-        .on_quit(|s, _| s.events.push(format!("main:quit:quitting={}", crate::quitting())))
-        .on_close(|s, _| s.events.push(format!("main:close:quitting={}", crate::quitting())));
+        .on_quit(|s, _| s.events.push(format!("main:quit:quitting={}", rune::quitting())))
+        .on_close(|s, _| s.events.push(format!("main:close:quitting={}", rune::quitting())));
 
     let _insp = app.shared_window(
         SharedWindowSpec::new("inspector", "Inspector", (160.0, 100.0), sec_view)
@@ -337,13 +337,13 @@ fn request_close_and_request_quit_interact_cleanly_with_secondary_shared_windows
                 CloseResponse::Defer
             })
             .on_close(|s, tx| {
-                s.events.push(format!("inspector:close:{:?}:quitting={}", tx.window_key(), crate::quitting()));
+                s.events.push(format!("inspector:close:{:?}:quitting={}", tx.window_key(), rune::quitting()));
             }),
     );
     let _hidden_kept = app.shared_window(
         SharedWindowSpec::new("palette", "Palette", (160.0, 100.0), sec_view)
             .keep_running()
-            .on_close(|s, _| s.events.push(format!("palette:close:quitting={}", crate::quitting()))),
+            .on_close(|s, _| s.events.push(format!("palette:close:quitting={}", rune::quitting()))),
     );
 
     let mut rt = app.headless_runtime((200.0, 100.0), Env::default());

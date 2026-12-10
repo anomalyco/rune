@@ -1,7 +1,6 @@
-//! `El::on_scroll_offset`: telling a scroll viewport's watcher where this frame scrolled it,
-//! after the frame's scrolling steps and before it draws, so live values set from it show in
-//! the same frame. `El::on_drawn_layout` hears of a move a frame later, and not at all while a
-//! glide runs, which is too late for something that rides the scroll.
+//! `El::on_scroll_offset` and declarative `ScrollChromeDriver`: telling a scroll viewport's
+//! watcher and kit scrollbar where this frame scrolled it, after the frame's scrolling steps and
+//! before it draws, so live values set from it show in the same frame.
 use super::*;
 use crate::machine::Effects;
 use crate::runtime::scroll_mode::{self, Event as ModeEvent};
@@ -21,41 +20,133 @@ pub fn scroll_watch_state() -> (bool, bool, f64) {
     SCROLL_WATCH_STATE.get()
 }
 
+enum PendingTell {
+    Observer(
+        std::rc::Rc<dyn Fn(crate::ScrollPos)>,
+        crate::ScrollPos,
+        bool,
+    ),
+    Chrome(
+        std::rc::Rc<dyn crate::present::ScrollChromeDriver>,
+        crate::ScrollPos,
+        bool,
+    ),
+}
+
 impl RuntimeCore {
-    /// Calls each viewport's `on_scroll_offset` whose offset or extent moved, that is new, or
-    /// whose handler is; true when it called any.
+    /// Builds the canonical [`crate::ScrollPos`] reported for scroll viewport node `i` at
+    /// `(offset_x, offset_y)` and `source`.
+    #[inline]
+    pub(in crate::runtime) fn build_viewport_scroll_pos(
+        &self,
+        i: usize,
+        offset: [f32; 2],
+        max: [f32; 2],
+        source: crate::ScrollSource,
+    ) -> crate::ScrollPos {
+        let n = &self.tree.nodes[i];
+        let viewport = [n.local.w, n.local.h];
+        // The presented rect is snapped to the pixel grid; only a spring moves it further.
+        let drawn = self.scene.presented(n.id).map_or(viewport, |p| {
+            let near = |drawn: f32, target: f32| {
+                if (drawn - target).abs() > 0.05 {
+                    drawn
+                } else {
+                    target
+                }
+            };
+            [near(p.rect.w, viewport[0]), near(p.rect.h, viewport[1])]
+        });
+        let direction = match n.flow {
+            crate::el::Flow::Ltr => crate::Direction::Ltr,
+            crate::el::Flow::Rtl => crate::Direction::Rtl,
+        };
+        crate::ScrollPos {
+            offset,
+            max,
+            viewport,
+            drawn,
+            direction,
+            source,
+        }
+    }
+
+    /// Calls each viewport's `on_scroll_offset` (and declarative `scroll_chrome`) whose offset or
+    /// extent moved, that is new, or whose handler/driver is; true when it called any.
     pub(in crate::runtime) fn tell_scroll_offsets(&mut self, instant: bool) -> bool {
         let now = self.clock;
-        let mut calls = Vec::new();
+        let mut calls: Vec<PendingTell> = Vec::new();
         let lists = self.node_lists();
         for &i in &lists.on_scroll_offset {
             let n = &self.tree.nodes[i];
-            if n.hidden { continue; }
-            let Some(h) = n.handlers.get() else { continue };
-            let Some(f) = h.on_scroll_offset.as_ref() else { continue };
-            let Some(st) = self.scroll.scrolls.get_mut(&n.id) else { continue };
-            let viewport = [n.local.w, n.local.h];
-            // The presented rect is snapped to the pixel grid; only a spring moves it further.
-            let drawn = self.scene.presented(n.id).map_or(viewport, |p| {
-                let near = |drawn: f32, target: f32| if (drawn - target).abs() > 0.05 { drawn } else { target };
-                [near(p.rect.w, viewport[0]), near(p.rect.h, viewport[1])]
-            });
-            let direction = match n.flow { crate::el::Flow::Ltr => crate::Direction::Ltr, crate::el::Flow::Rtl => crate::Direction::Rtl };
-            let (by_hand, source) = match scroll_mode::step(&mut st.mode, ModeEvent::Take).into_iter().next() {
-                Some(scroll_mode::Effect::Tell { by_hand, source }) => (by_hand, source),
-                None => (false, crate::ScrollSource::None),
+            if n.hidden {
+                continue;
+            }
+            let obs = n.handlers.get().and_then(|h| h.on_scroll_offset.clone());
+            let chrome = n
+                .cold
+                .get()
+                .and_then(|c| c.rare.get())
+                .and_then(|r| r.scroll_chrome.clone());
+            if obs.is_none() && chrome.is_none() {
+                continue;
+            }
+            let id = n.id;
+            let Some((offset, max, by_hand, source)) = self.scroll.scrolls.get_mut(&id).map(|st| {
+                let (by_hand, source) = match scroll_mode::step(&mut st.mode, ModeEvent::Take)
+                    .into_iter()
+                    .next()
+                {
+                    Some(scroll_mode::Effect::Tell { by_hand, source }) => (by_hand, source),
+                    None => (false, crate::ScrollSource::None),
+                };
+                (
+                    [st.x.offset as f32, st.offset as f32 + st.slack.height()],
+                    [st.x.max as f32, st.max as f32],
+                    by_hand,
+                    source,
+                )
+            }) else {
+                continue;
             };
-            let at = crate::ScrollPos { offset: [st.x.offset as f32, st.offset as f32 + st.slack.height()], max: [st.x.max as f32, st.max as f32],
-                viewport, drawn, direction, source };
-            for effect in step(&mut st.watch, Event::Seen { at, handler: Some(f), by_hand }) {
-                let Effect::Tell { at, scrolled } = effect;
-                calls.push((f.clone(), at, scrolled));
+            let at = self.build_viewport_scroll_pos(i, offset, max, source);
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else {
+                continue;
+            };
+            // Preserve canonical delivery order: user `on_scroll_offset` runs strictly before kit chrome.
+            if let Some(f) = obs.as_ref() {
+                for effect in step(
+                    &mut st.watch,
+                    Event::Seen {
+                        at,
+                        handler: Some(f),
+                        by_hand,
+                    },
+                ) {
+                    let Effect::Tell { at, scrolled } = effect;
+                    calls.push(PendingTell::Observer(f.clone(), at, scrolled));
+                }
+            }
+            if let Some(c) = chrome.as_ref() {
+                for effect in step_chrome(&mut st.chrome_watch, at, c, by_hand) {
+                    let Effect::Tell { at, scrolled } = effect;
+                    calls.push(PendingTell::Chrome(c.clone(), at, scrolled));
+                }
             }
         }
-        for (f, at, scrolled) in &calls {
-            let prev_ctx = SCROLL_WATCH_STATE.replace((*scrolled, instant, now));
-            f(*at);
-            SCROLL_WATCH_STATE.set(prev_ctx);
+        for call in &calls {
+            match call {
+                PendingTell::Observer(f, at, scrolled) => {
+                    let prev_ctx = SCROLL_WATCH_STATE.replace((*scrolled, instant, now));
+                    f(*at);
+                    SCROLL_WATCH_STATE.set(prev_ctx);
+                }
+                PendingTell::Chrome(c, at, scrolled) => {
+                    let prev_ctx = SCROLL_WATCH_STATE.replace((*scrolled, instant, now));
+                    c.on_normal_scroll(*at, *scrolled, instant, now);
+                    SCROLL_WATCH_STATE.set(prev_ctx);
+                }
+            }
         }
         !calls.is_empty()
     }
@@ -72,16 +163,50 @@ pub(in crate::runtime) struct Watch {
     handler: Option<std::rc::Weak<dyn Fn(crate::ScrollPos)>>,
 }
 
+/// Independent delivery state for a viewport's declarative [`crate::present::ScrollChromeDriver`].
+#[derive(Clone, Default)]
+pub(in crate::runtime) struct ChromeWatch {
+    told: Option<crate::ScrollPos>,
+    driver: Option<std::rc::Weak<dyn crate::present::ScrollChromeDriver>>,
+}
+
+impl std::fmt::Debug for ChromeWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChromeWatch")
+            .field("told", &self.told)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChromeWatch {
+    #[inline]
+    pub(in crate::runtime) fn note_pose_told(&mut self, at: crate::ScrollPos) {
+        self.told = Some(at);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_told(&mut self) {
+        self.told = None;
+    }
+}
+
 pub(in crate::runtime) enum Event<'a> {
     /// The viewport stands at `at`, its handler is `handler` (None when it has none), and a
     /// hand or an app's instant jump moved it since the last tell (`by_hand`).
-    Seen { at: crate::ScrollPos, handler: Option<&'a std::rc::Rc<dyn Fn(crate::ScrollPos)>>, by_hand: bool },
+    Seen {
+        at: crate::ScrollPos,
+        handler: Option<&'a std::rc::Rc<dyn Fn(crate::ScrollPos)>>,
+        by_hand: bool,
+    },
 }
 
 #[derive(Debug, PartialEq)]
 pub(in crate::runtime) enum Effect {
     /// Call the handler with `at`; `scrolled` says a hand moved it since the last tell.
-    Tell { at: crate::ScrollPos, scrolled: bool },
+    Tell {
+        at: crate::ScrollPos,
+        scrolled: bool,
+    },
 }
 
 /// Whether two scroll observations have the same viewport geometry, ignoring `source`, so
@@ -98,11 +223,20 @@ fn same_geometry(a: crate::ScrollPos, b: crate::ScrollPos) -> bool {
 /// Calls the handler when where the viewport stands changed, or when it is a new one that has
 /// not heard it: the effect says what to tell it.
 pub(in crate::runtime) fn step(watch: &mut Watch, event: Event<'_>) -> Effects<Effect> {
-    let Event::Seen { at, handler, by_hand } = event;
-    let Some(f) = handler else { return Effects::none() };
+    let Event::Seen {
+        at,
+        handler,
+        by_hand,
+    } = event;
+    let Some(f) = handler else {
+        return Effects::none();
+    };
     let prev = watch.told;
     let changed = !prev.is_some_and(|old| same_geometry(old, at));
-    let new_handler = !watch.handler.as_ref().is_some_and(|by| std::ptr::addr_eq(by.as_ptr(), std::rc::Rc::as_ptr(f)));
+    let new_handler = !watch
+        .handler
+        .as_ref()
+        .is_some_and(|by| std::ptr::addr_eq(by.as_ptr(), std::rc::Rc::as_ptr(f)));
     if new_handler {
         watch.handler = Some(std::rc::Rc::downgrade(f));
     }
@@ -110,9 +244,38 @@ pub(in crate::runtime) fn step(watch: &mut Watch, event: Event<'_>) -> Effects<E
         return Effects::none();
     }
     watch.told = Some(at);
-    let scrolled = by_hand && prev.is_some_and(|old| {
-        (old.offset[0] - at.offset[0]).abs() > 0.01 || (old.offset[1] - at.offset[1]).abs() > 0.01
-    });
+    let scrolled = by_hand
+        && prev.is_some_and(|old| {
+            (old.offset[0] - at.offset[0]).abs() > 0.01
+                || (old.offset[1] - at.offset[1]).abs() > 0.01
+        });
+    Effects::one(Effect::Tell { at, scrolled })
+}
+
+fn step_chrome(
+    watch: &mut ChromeWatch,
+    at: crate::ScrollPos,
+    driver: &std::rc::Rc<dyn crate::present::ScrollChromeDriver>,
+    by_hand: bool,
+) -> Effects<Effect> {
+    let prev = watch.told;
+    let changed = !prev.is_some_and(|old| same_geometry(old, at));
+    let new_driver = !watch
+        .driver
+        .as_ref()
+        .is_some_and(|by| std::ptr::addr_eq(by.as_ptr(), std::rc::Rc::as_ptr(driver)));
+    if new_driver {
+        watch.driver = Some(std::rc::Rc::downgrade(driver));
+    }
+    if !changed && !new_driver {
+        return Effects::none();
+    }
+    watch.told = Some(at);
+    let scrolled = by_hand
+        && prev.is_some_and(|old| {
+            (old.offset[0] - at.offset[0]).abs() > 0.01
+                || (old.offset[1] - at.offset[1]).abs() > 0.01
+        });
     Effects::one(Effect::Tell { at, scrolled })
 }
 

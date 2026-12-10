@@ -273,10 +273,15 @@ impl RuntimeCore {
         animating |= source(self.paint.animated_icons(), AnimSource::ICON_ANIM);
         animating |= source(self.paint.shader_clocks_active(), AnimSource::SHADER_CLOCK);
         animating |= source(self.edit.caret_blink.is_pulsing(), AnimSource::CARET_PULSE);
+        let had_flights = !self.motion.flights().is_empty();
+        let before_flights_len = self.instances.len();
         let flights_active = self.paint.draw_text_flights(
             self.motion.flights_mut(), &self.tree.nodes, &self.scene, &mut self.text, &mut self.images,
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,
         );
+        if had_flights || flights_active || self.instances.len() != before_flights_len {
+            self.paint.fast.invalidate_upload_prefix();
+        }
         animating |= source(flights_active, AnimSource::TEXT_FLIGHT);
         // A launch that lands fast still leaves its input's placeholder fading back in.
         animating |= source(self.motion.launches().placeholder_fading(self.t, self.reduced_motion), AnimSource::TEXT_FLIGHT);

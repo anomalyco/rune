@@ -41,7 +41,7 @@ pub(in crate::runtime) struct PaintRec {
     inh: u64,
     /// One past its subtree's last node.
     end: u32,
-    inst: [u32; 2],
+    pub(in crate::runtime::paint) inst: [u32; 2],
     hits: [u32; 2],
     /// Its range of `Runtime::wheel_hits`, kept with the hits so a reused subtree's wheel entries come back too.
     wheel: [u32; 2],
@@ -84,7 +84,7 @@ impl Default for PaintRec {
 #[derive(Default)]
 pub(in crate::runtime) struct PaintKeep {
     pub(in crate::runtime) cycles: cycle::CyclePaint,
-    recs: Vec<PaintRec>,
+    pub(in crate::runtime::paint) recs: Vec<PaintRec>,
     prev: Vec<PaintRec>,
     shift: Vec<shift::ShiftRec>,
     prev_shift: Vec<shift::ShiftRec>,
@@ -123,9 +123,9 @@ pub(in crate::runtime) struct PaintKeep {
     prev_link_nodes: [Option<NodeId>; 2],
     /// This paint copies what it can, and records what it paints (Pass 0 when raised/lifted exist).
     on: bool,
-    recording: bool,
+    pub(in crate::runtime::paint) recording: bool,
     has_lifted: bool,
-    in_lifted: bool,
+    pub(in crate::runtime::paint) in_lifted: bool,
     /// Frames stepped, and the one the last paint ran in: a second paint in a frame paints all.
     pub(in crate::runtime) frame: u64,
     painted: u64,

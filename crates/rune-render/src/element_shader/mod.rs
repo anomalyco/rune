@@ -489,6 +489,11 @@ impl Cache {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn is_broken(&self, hash: u64) -> bool {
         self.entries
             .iter()

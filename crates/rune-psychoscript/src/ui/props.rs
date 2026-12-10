@@ -9,11 +9,11 @@ pub use super::atoms::prop_names;
 pub(crate) use super::atoms::{Atom, NAMES, atom};
 use super::effects::{self, Gradient};
 use super::motion::{self, Presence};
-pub(crate) use super::values::{Value, format_num, name, push_num, with_value};
 use super::values::{
     Size, finite, non_neg, non_neg_int, numbers, parse_cursor, parse_size, pos_int, positive, role,
     weight, xy_pair,
 };
+pub(crate) use super::values::{Value, format_num, name, push_num, with_value};
 use super::{Attach, Callback, Env};
 
 #[derive(Clone, Copy, Default)]
@@ -24,13 +24,31 @@ enum Clip {
     Rounded(f32),
 }
 
+#[derive(Clone, Copy)]
+struct DefaultText(TextStyle);
+
+impl Default for DefaultText {
+    fn default() -> Self {
+        Self(TextStyle::new(0.0, 0.0))
+    }
+}
+
 const TOP: u8 = 1;
 const RIGHT: u8 = 2;
 const BOTTOM: u8 = 4;
 const LEFT: u8 = 8;
 
+macro_rules! str_pick {
+    ($val:expr, $err:literal, $($k:literal => $out:expr),+ $(,)?) => {
+        match $val {
+            $(Value::Str($k) => $out,)+
+            other => return expect_err($err, other),
+        }
+    };
+}
+
 /// Deferred and order-sensitive props accumulated while walking a props object, applied in `finish`.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Props {
     pub(crate) key: Option<String>,
     pub(crate) on_hover: Option<Rc<Callback>>,
@@ -47,7 +65,7 @@ pub(crate) struct Props {
     selected: bool,
     pub(crate) disabled: bool,
     menu_trigger: bool,
-    text: TextStyle,
+    text: DefaultText,
     color: Option<Color>,
     truncate: bool,
     fade_out: bool,
@@ -73,42 +91,8 @@ pub(crate) struct Props {
 impl Props {
     pub(crate) fn new(env: &Env) -> Self {
         Props {
-            key: None,
-            on_hover: None,
-            on_middle_press: None,
-            on_drag: None,
-            on_link: None,
-            on_scroll: None,
-            pad: None,
-            sides: 0,
-            role: None,
-            center: false,
-            radius: None,
-            corners: None,
-            selected: false,
-            disabled: false,
-            menu_trigger: false,
-            text: env.text,
-            color: None,
-            truncate: false,
-            fade_out: false,
-            single_line: false,
-            wrap: false,
-            max_lines: None,
-            matched_crop: false,
-            selectable: false,
-            text_align: None,
-            border: (None, None),
-            outline: (None, None),
-            raise: false,
-            clip: Clip::None,
-            scroll: None,
-            stick_bottom: false,
-            enter: None,
-            exit: None,
-            layout: false,
-            gradient: None,
-            uncacheable: false,
+            text: DefaultText(env.text),
+            ..Props::default()
         }
     }
 
@@ -129,49 +113,48 @@ impl Props {
         let middle = self.on_middle_press.filter(|_| !self.disabled);
         let drag = self.on_drag.filter(|_| !self.disabled);
         let link = self.on_link.filter(|_| !self.disabled);
-        let key: Option<Rc<str>> = (press.is_some()
-            || middle.is_some()
-            || drag.is_some()
-            || link.is_some()
-            || self.on_hover.is_some()
-            || self.on_scroll.is_some())
-        .then(|| self.key.as_deref().map(Into::into))
-        .flatten();
+        let has_cb = [
+            &press,
+            &middle,
+            &drag,
+            &link,
+            &self.on_hover,
+            &self.on_scroll,
+        ]
+        .iter()
+        .any(|c| c.is_some());
+        let key: Option<Rc<str>> = has_cb
+            .then(|| self.key.as_deref().map(Into::into))
+            .flatten();
         if let Some(cb) = press {
             (attach.press)(e, cb, key.clone(), Rc::new([]));
-            if self.menu_trigger {
-                with(e, El::press_on_down);
+            with_if(e, self.menu_trigger, El::press_on_down);
+        }
+        for (cb, hook) in [
+            (middle, attach.middle),
+            (drag, attach.drag),
+            (link, attach.link),
+            (self.on_hover, attach.hover),
+        ] {
+            if let Some(cb) = cb {
+                with(e, |e| hook(e, cb, key.clone()));
             }
         }
-        if let Some(cb) = middle {
-            with(e, |e| (attach.middle)(e, cb, key.clone()));
-        }
-        if let Some(cb) = drag {
-            with(e, |e| (attach.drag)(e, cb, key.clone()));
-        }
-        if let Some(cb) = link {
-            with(e, |e| (attach.link)(e, cb, key.clone()));
-        }
-        if let Some(cb) = self.on_hover {
-            with(e, |e| (attach.hover)(e, cb, key.clone()));
-        }
-        match (self.pad, self.sides) {
-            (Some(p), 0) => _ = e.set_padding(p),
-            (Some(p), s) => {
-                if s & TOP == 0 {
-                    e.set_pt(p);
-                }
-                if s & RIGHT == 0 {
-                    e.set_pr(p);
-                }
-                if s & BOTTOM == 0 {
-                    e.set_pb(p);
-                }
-                if s & LEFT == 0 {
-                    e.set_pl(p);
+        if let Some(p) = self.pad {
+            if self.sides == 0 {
+                e.set_padding(p);
+            } else {
+                for (bit, set) in [
+                    (TOP, El::set_pt as fn(&mut El, f32) -> &mut El),
+                    (RIGHT, El::set_pr),
+                    (BOTTOM, El::set_pb),
+                    (LEFT, El::set_pl),
+                ] {
+                    if self.sides & bit == 0 {
+                        set(e, p);
+                    }
                 }
             }
-            (None, _) => {}
         }
         if let Some(r) = self.role {
             e.set_role(r);
@@ -179,36 +162,26 @@ impl Props {
         if self.center {
             e.set_center();
         }
-        if let Some(r) = self.corners {
-            with(e, |e| e.corners(r));
-        }
+        with_some(e, self.corners, El::corners);
         if self.selected {
             if let Some(c) = env.color("selected") {
                 e.set_fill(c);
             }
             with(e, |e| e.focus_selected(true));
         }
-        if self.disabled {
-            with(e, |e| e.disabled(true));
-        }
+        with_if(e, self.disabled, |e| e.disabled(true));
         if is_text {
-            e.set_font(self.text)
+            e.set_font(self.text.0)
                 .set_color(self.color.unwrap_or_else(|| env.text_color()));
             if self.truncate {
                 e.set_truncate();
             }
-            if self.fade_out {
-                with(e, El::truncate_fade);
-            }
-            if self.single_line {
-                with(e, El::single_line);
-            }
+            with_if(e, self.fade_out, El::truncate_fade);
+            with_if(e, self.single_line, El::single_line);
             if self.wrap {
                 e.set_wrap();
             }
-            if let Some(lines) = self.max_lines {
-                with(e, |e| e.max_lines(lines));
-            }
+            with_some(e, self.max_lines, El::max_lines);
             if self.selectable {
                 e.set_selectable(true);
             }
@@ -218,35 +191,24 @@ impl Props {
         } else if let Some(c) = self.color {
             e.set_color(c);
         }
-        if self.matched_crop {
-            with(e, El::matched_crop);
-        }
+        with_if(e, self.matched_crop, El::matched_crop);
+        let sep = || env.color("separator").unwrap_or(Color::TRANSPARENT);
         if self.border != (None, None) {
-            let c = self
-                .border
-                .1
-                .unwrap_or_else(|| env.color("separator").unwrap_or(Color::TRANSPARENT));
-            e.set_border(self.border.0.unwrap_or(1.0), c);
+            e.set_border(
+                self.border.0.unwrap_or(1.0),
+                self.border.1.unwrap_or_else(sep),
+            );
         }
         if self.outline != (None, None) {
-            let c = self
-                .outline
-                .1
-                .unwrap_or_else(|| env.color("separator").unwrap_or(Color::TRANSPARENT));
+            let c = self.outline.1.unwrap_or_else(sep);
             with(e, |e| e.outline(self.outline.0.unwrap_or(1.0), 0.0, c));
         }
-        if let Some(g) = self.gradient {
-            with(e, |e| g.apply(e));
-        }
-        if self.raise {
-            with(e, El::raise);
-        }
+        with_some(e, self.gradient, |e, g| g.apply(e));
+        with_if(e, self.raise, El::raise);
         with(e, |e| {
             motion::apply(e, self.enter, self.exit, env.reduced_motion)
         });
-        if self.layout && !env.reduced_motion {
-            with(e, El::animate_layout);
-        }
+        with_if(e, self.layout && !env.reduced_motion, El::animate_layout);
         match self.clip {
             Clip::None => {}
             Clip::Soft => match self.corners {
@@ -301,19 +263,14 @@ impl Props {
                 e.set_pin(l, t, r, b);
                 return Ok(());
             }
-            Atom::Origin if ctx.is_plain_object(raw) => {
-                let [x, y] = xy_pair(ctx, raw, "origin", [0.5, 0.5])?;
-                with(e, |e| e.origin(x, y));
-                return Ok(());
-            }
-            Atom::Offset if ctx.is_plain_object(raw) => {
-                let [x, y] = xy_pair(ctx, raw, "offset", [0.0, 0.0])?;
-                with(e, |e| e.offset(x, y));
-                return Ok(());
-            }
-            Atom::PressOffset if ctx.is_plain_object(raw) => {
-                let [x, y] = xy_pair(ctx, raw, "pressOffset", [0.0, 0.0])?;
-                with(e, |e| e.press_offset(x, y));
+            Atom::Origin | Atom::Offset | Atom::PressOffset if ctx.is_plain_object(raw) => {
+                let (prop, default, apply): (&str, [f32; 2], fn(El, f32, f32) -> El) = match atom {
+                    Atom::Origin => ("origin", [0.5, 0.5], El::origin),
+                    Atom::Offset => ("offset", [0.0, 0.0], El::offset),
+                    _ => ("pressOffset", [0.0, 0.0], El::press_offset),
+                };
+                let [x, y] = xy_pair(ctx, raw, prop, default)?;
+                with(e, |e| apply(e, x, y));
                 return Ok(());
             }
             Atom::Gradient if ctx.is_array(raw) => {
@@ -340,14 +297,14 @@ impl Props {
         let flag = |v: Value<'_>| match v {
             Value::Bool(b) => Ok(b),
             Value::Nil => Ok(false),
-            other => Err(format!("{pname} must be a boolean, got {}", name(other))),
+            other => expect_err(&format!("{pname} must be a boolean"), other),
         };
         let color = |v: Value<'_>| match v {
             Value::Str(s) => env.resolve(s),
-            other => Err(format!(
-                "{pname} must be a color token or ui.hex(...), got {}",
-                name(other)
-            )),
+            other => expect_err(
+                &format!("{pname} must be a color token or ui.hex(...)"),
+                other,
+            ),
         };
         let string = |v| as_str(atom, v);
         match atom {
@@ -372,11 +329,6 @@ impl Props {
             Atom::MinH => _ = e.set_min_h(num(v)?),
             Atom::MaxH => _ = e.set_max_h(num(v)?),
             Atom::Grow => _ = e.set_grow(num(v)?),
-            Atom::Shrink => {
-                if flag(v)? {
-                    e.set_shrink();
-                }
-            }
             Atom::Pad => self.pad = Some(num(v)?),
             Atom::Px => {
                 let n = num(v)?;
@@ -388,21 +340,15 @@ impl Props {
                 e.set_pt(n).set_pb(n);
                 self.sides |= TOP | BOTTOM;
             }
-            Atom::Pt => {
-                e.set_pt(num(v)?);
-                self.sides |= TOP;
-            }
-            Atom::Pr => {
-                e.set_pr(num(v)?);
-                self.sides |= RIGHT;
-            }
-            Atom::Pb => {
-                e.set_pb(num(v)?);
-                self.sides |= BOTTOM;
-            }
-            Atom::Pl => {
-                e.set_pl(num(v)?);
-                self.sides |= LEFT;
+            Atom::Pt | Atom::Pr | Atom::Pb | Atom::Pl => {
+                let (set, bit): (fn(&mut El, f32) -> &mut El, u8) = match atom {
+                    Atom::Pt => (El::set_pt, TOP),
+                    Atom::Pr => (El::set_pr, RIGHT),
+                    Atom::Pb => (El::set_pb, BOTTOM),
+                    _ => (El::set_pl, LEFT),
+                };
+                set(e, num(v)?);
+                self.sides |= bit;
             }
             Atom::M => {
                 let n = num(v)?;
@@ -428,35 +374,43 @@ impl Props {
             Atom::Label => _ = e.set_label(string(v)?),
             Atom::Help => _ = e.set_help(string(v)?),
             Atom::Gap => _ = e.set_gap(num(v)?),
-            Atom::Align => match v {
-                Value::Str("start") => _ = e.set_items_start(),
-                Value::Str("center") => _ = e.set_items_center(),
-                Value::Str("end") => _ = e.set_items_end(),
-                Value::Str("stretch") => _ = e.set_items_stretch(),
-                other => {
-                    return Err(format!(
-                        "align must be start, center, end or stretch, got {}",
-                        name(other)
-                    ));
-                }
-            },
-            Atom::Justify => match v {
-                Value::Str("start") => _ = e.set_justify_start(),
-                Value::Str("center") => _ = e.set_justify_center(),
-                Value::Str("end") => _ = e.set_justify_end(),
-                Value::Str("between") => _ = e.set_justify_between(),
-                other => {
-                    return Err(format!(
-                        "justify must be start, center, end or between, got {}",
-                        name(other)
-                    ));
-                }
-            },
+            Atom::Align => str_pick!(
+                v,
+                "align must be start, center, end or stretch",
+                "start" => _ = e.set_items_start(),
+                "center" => _ = e.set_items_center(),
+                "end" => _ = e.set_items_end(),
+                "stretch" => _ = e.set_items_stretch(),
+            ),
+            Atom::Justify => str_pick!(
+                v,
+                "justify must be start, center, end or between",
+                "start" => _ = e.set_justify_start(),
+                "center" => _ = e.set_justify_center(),
+                "end" => _ = e.set_justify_end(),
+                "between" => _ = e.set_justify_between(),
+            ),
             Atom::Center => self.center = flag(v)?,
             Atom::Wrap if is_text => self.wrap = flag(v)?,
-            Atom::Wrap => {
+            Atom::Shrink
+            | Atom::Wrap
+            | Atom::HoverGroup
+            | Atom::RevealOnHover
+            | Atom::Focusable
+            | Atom::HelpOpen => {
                 if flag(v)? {
-                    e.set_flex_wrap();
+                    match atom {
+                        Atom::Shrink => {
+                            e.set_shrink();
+                        }
+                        Atom::Wrap => {
+                            e.set_flex_wrap();
+                        }
+                        Atom::HoverGroup => with(e, El::hover_group),
+                        Atom::RevealOnHover => with(e, |e| e.group_opacity(0.0, 1.0)),
+                        Atom::Focusable => with(e, |e| e.focusable(true)),
+                        _ => with(e, |e| e.help_open(true)),
+                    }
                 }
             }
             Atom::Fill => _ = e.set_fill(color(v)?),
@@ -479,12 +433,7 @@ impl Props {
                             "clip radius must be a non-negative finite number, got {n}"
                         ));
                     }
-                    other => {
-                        return Err(format!(
-                            "clip must be a boolean or number, got {}",
-                            name(other)
-                        ));
-                    }
+                    other => return expect_err("clip must be a boolean or number", other),
                 };
             }
             Atom::ScrollY | Atom::ScrollX => {
@@ -499,38 +448,24 @@ impl Props {
             }
             Atom::StickBottom => self.stick_bottom = flag(v)?,
             Atom::Color => self.color = Some(color(v)?),
-            Atom::Size => self.text.size = num(v)?,
-            Atom::Weight => self.text.weight = weight(env.weights, v)?,
+            Atom::Size => self.text.0.size = num(v)?,
+            Atom::Weight => self.text.0.weight = weight(env.weights, v)?,
             Atom::HoverTransition => match v {
                 Value::Str("instant") => with(e, |e| {
                     e.hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 }),
                 Value::Str("default") | Value::Nil => {}
                 Value::Num(n) => {
-                    let anim = effects::hover_seconds(n)?;
-                    with(e, |e| e.hover_motion(anim, anim));
+                    with_ok(e, effects::hover_seconds(n), |e, a| e.hover_motion(a, a))?
                 }
                 other => {
-                    return Err(format!(
-                        "hoverTransition must be default, instant or seconds, got {}",
-                        name(other)
-                    ));
+                    return expect_err(
+                        "hoverTransition must be default, instant or seconds",
+                        other,
+                    );
                 }
             },
-            Atom::HoverGroup => {
-                if flag(v)? {
-                    with(e, El::hover_group);
-                }
-            }
-            Atom::HoverGroupColor => {
-                let c = color(v)?;
-                with(e, |e| e.group_color(c));
-            }
-            Atom::RevealOnHover => {
-                if flag(v)? {
-                    with(e, |e| e.group_opacity(0.0, 1.0));
-                }
-            }
+            Atom::HoverGroupColor => with_ok(e, color(v), El::group_color)?,
             Atom::Shadow => match v {
                 Value::Str(s) => {
                     self.uncacheable = true;
@@ -539,19 +474,9 @@ impl Props {
                     }
                 }
                 Value::Nil => {}
-                other => {
-                    return Err(format!(
-                        "shadow must be an elevation name, got {}",
-                        name(other)
-                    ));
-                }
+                other => return expect_err("shadow must be an elevation name", other),
             },
             Atom::Selected => self.selected = flag(v)?,
-            Atom::Focusable => {
-                if flag(v)? {
-                    with(e, |e| e.focusable(true));
-                }
-            }
             Atom::Disabled => self.disabled = flag(v)?,
             Atom::MenuTrigger => self.menu_trigger = flag(v)?,
             Atom::HelpSide => {
@@ -561,14 +486,7 @@ impl Props {
                     Value::Str("right") => Some(rune::Side::Right),
                     _ => None,
                 };
-                if let Some(side) = side {
-                    with(e, |e| e.help_side(side));
-                }
-            }
-            Atom::HelpOpen => {
-                if flag(v)? {
-                    with(e, |e| e.help_open(true));
-                }
+                with_some(e, side, El::help_side);
             }
             Atom::FadeOut => self.fade_out = flag(v)?,
             Atom::Dir => {
@@ -580,10 +498,7 @@ impl Props {
                 };
                 with(e, |e| e.dir(dir));
             }
-            Atom::Cursor => {
-                let cursor = parse_cursor(string(v)?)?;
-                with(e, |e| El::cursor(e, cursor));
-            }
+            Atom::Cursor => with_ok(e, string(v).and_then(parse_cursor), El::cursor)?,
             Atom::MaxLines => self.max_lines = Some(non_neg_int(pname, v)?),
             Atom::Matched => {
                 let s = string(v)?;
@@ -593,36 +508,24 @@ impl Props {
                 with(e, |e| e.matched(s));
             }
             Atom::MatchedCrop => self.matched_crop = flag(v)?,
-            Atom::PressScale => {
-                let n = positive(pname, v)?;
-                with(e, |e| e.press_scale(n));
-            }
-            Atom::Scale => {
-                let n = non_neg(pname, v)?;
-                with(e, |e| e.scale(n));
-            }
-            Atom::Rotate => {
-                let deg = finite(pname, v)?;
-                with(e, |e| e.rotate(deg.to_radians()));
-            }
+            Atom::PressScale => with_ok(e, positive(pname, v), El::press_scale)?,
+            Atom::Scale => with_ok(e, non_neg(pname, v), El::scale)?,
+            Atom::Rotate => with_ok(e, finite(pname, v), |e, d| e.rotate(d.to_radians()))?,
             Atom::Outline => self.outline.1 = Some(color(v)?),
             Atom::OutlineWidth => self.outline.0 = Some(non_neg(pname, v)?),
             Atom::Raise => self.raise = flag(v)?,
-            Atom::Cols => {
-                let n = pos_int(pname, v)?;
-                with(e, |e| e.equal_columns(n));
-            }
+            Atom::Cols => with_ok(e, pos_int(pname, v), El::equal_columns)?,
             Atom::Aspect => _ = e.set_aspect_ratio(positive(pname, v)?),
             Atom::Enter | Atom::Exit => {
                 let side = match v {
                     Value::Nil => None,
                     v => Some(motion::parse(string(v)?, atom == Atom::Exit)?),
                 };
-                if atom == Atom::Exit {
-                    self.exit = side;
+                *(if atom == Atom::Exit {
+                    &mut self.exit
                 } else {
-                    self.enter = side;
-                }
+                    &mut self.enter
+                }) = side;
             }
             Atom::Layout => self.layout = flag(v)?,
             Atom::DragAxis => match v {
@@ -630,85 +533,55 @@ impl Props {
                 Value::Str("y") => with(e, |e| e.touch_drag_axis(false)),
                 Value::Nil => {}
                 Value::Str(s) => return Err(format!("dragAxis must be \"x\" or \"y\", got {s:?}")),
-                other => {
-                    return Err(format!(
-                        "dragAxis must be \"x\" or \"y\", got {}",
-                        name(other)
-                    ));
-                }
+                other => return expect_err("dragAxis must be \"x\" or \"y\"", other),
             },
-            Atom::Bounce => {
-                if let Some(spring) = effects::bounce(v)? {
-                    with(e, |e| e.scale_motion(spring));
+            Atom::Bounce => with_some(e, effects::bounce(v)?, |e, s| e.scale_motion(s)),
+            Atom::Loop => match v {
+                Value::Str(s) => with_ok(e, effects::parse_loop(s), |e, spec| e.looping(spec))?,
+                Value::Nil => {}
+                other => return expect_err("loop must be a string", other),
+            },
+            Atom::Angle | Atom::Radial | Atom::Cx | Atom::Cy => {
+                let g = self.gradient.get_or_insert_default();
+                match atom {
+                    Atom::Angle => g.set_angle(num(v)?),
+                    Atom::Radial => g.set_radial(positive(pname, v)?),
+                    Atom::Cx => g.set_cx(num(v)?),
+                    _ => g.set_cy(num(v)?),
                 }
             }
-            Atom::Loop => match v {
-                Value::Str(s) => {
-                    let spec = effects::parse_loop(s)?;
-                    with(e, |e| e.looping(spec));
-                }
-                Value::Nil => {}
-                other => return Err(format!("loop must be a string, got {}", name(other))),
-            },
-            Atom::Angle => self
-                .gradient
-                .get_or_insert_default()
-                .set_angle(finite(pname, v)?),
-            Atom::Radial => self
-                .gradient
-                .get_or_insert_default()
-                .set_radial(positive(pname, v)?),
-            Atom::Cx => self
-                .gradient
-                .get_or_insert_default()
-                .set_cx(finite(pname, v)?),
-            Atom::Cy => self
-                .gradient
-                .get_or_insert_default()
-                .set_cy(finite(pname, v)?),
             Atom::Corners
             | Atom::Pin
             | Atom::Origin
             | Atom::Offset
             | Atom::PressOffset
             | Atom::Gradient => {
-                return Err(format!(
-                    "{pname} must be an object or array, got {}",
-                    name(v)
-                ));
+                return expect_err(&format!("{pname} must be an object or array"), v);
             }
-            Atom::LineHeight => self.text = self.text.lh(num(v)?),
-            Atom::Tracking => self.text = self.text.tracking(num(v)?),
-            Atom::Mono => {
+            Atom::LineHeight => self.text.0 = self.text.0.lh(num(v)?),
+            Atom::Tracking => self.text.0 = self.text.0.tracking(num(v)?),
+            Atom::Mono | Atom::Tabular | Atom::NoWrap => {
                 if flag(v)? {
-                    self.text = self.text.mono();
-                }
-            }
-            Atom::Tabular => {
-                if flag(v)? {
-                    self.text = self.text.features("'tnum' 1");
-                }
-            }
-            Atom::NoWrap => {
-                if flag(v)? {
-                    self.wrap = false;
-                    self.single_line = true;
+                    match atom {
+                        Atom::Mono => self.text.0 = self.text.0.mono(),
+                        Atom::Tabular => self.text.0 = self.text.0.features("'tnum' 1"),
+                        _ => {
+                            self.wrap = false;
+                            self.single_line = true;
+                        }
+                    }
                 }
             }
             Atom::Truncate => self.truncate = flag(v)?,
             Atom::Selectable => self.selectable = flag(v)?,
             Atom::TextAlign => {
-                self.text_align = Some(match v {
-                    Value::Str("start") => Align::Start,
-                    Value::Str("center") => Align::Center,
-                    Value::Str("end") => Align::End,
-                    other => {
-                        return Err(format!(
-                            "textAlign must be start, center or end, got {}",
-                            name(other)
-                        ));
-                    }
-                })
+                self.text_align = Some(str_pick!(
+                    v,
+                    "textAlign must be start, center or end",
+                    "start" => Align::Start,
+                    "center" => Align::Center,
+                    "end" => Align::End,
+                ))
             }
             Atom::OnPress
             | Atom::OnHover
@@ -736,14 +609,39 @@ fn with(e: &mut El, f: impl FnOnce(El) -> El) {
     *e = f(taken);
 }
 
+fn with_if(e: &mut El, cond: bool, f: impl FnOnce(El) -> El) {
+    if cond {
+        with(e, f);
+    }
+}
+
+fn with_some<T>(e: &mut El, val: Option<T>, f: impl FnOnce(El, T) -> El) {
+    if let Some(val) = val {
+        with(e, |e| f(e, val));
+    }
+}
+
+fn with_ok<T>(
+    e: &mut El,
+    val: Result<T, String>,
+    f: impl FnOnce(El, T) -> El,
+) -> Result<(), String> {
+    let val = val?;
+    with(e, |e| f(e, val));
+    Ok(())
+}
+
+fn expect_err<T>(what: &str, v: Value<'_>) -> Result<T, String> {
+    Err(format!("{what}, got {}", name(v)))
+}
+
 fn as_str(atom: Atom, v: Value<'_>) -> Result<&str, String> {
     match v {
         Value::Str(s) => Ok(s),
-        other => Err(format!(
-            "{} must be a string, got {}",
-            NAMES[atom as usize].0,
-            name(other)
-        )),
+        other => expect_err(
+            &format!("{} must be a string", NAMES[atom as usize].0),
+            other,
+        ),
     }
 }
 

@@ -157,7 +157,12 @@ pub use scaled::{EffectSlot, ScaledPaint, ScaledPaintParts, SubtreeCapture, effe
 pub use shader_check::{ShaderError, ShaderErrorKind};
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub use uber_wgsl::vulkan_shader_fingerprint;
-pub use upload::{is_unit_aligned_image, occluder_opaque_box_max_area};
+#[doc(hidden)]
+pub use upload::UploadPrefixProof;
+pub use upload::{
+    UploadPrefixRejectReasons, UploadPrefixStats, is_unit_aligned_image,
+    occluder_opaque_box_max_area,
+};
 pub use warm::WarmRenderer;
 
 #[cfg(not(target_arch = "wasm32"))]

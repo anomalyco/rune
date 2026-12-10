@@ -13,6 +13,9 @@ use crate::present::{
 };
 use crate::runtime::RuntimeCore;
 
+mod chrome;
+#[cfg(test)]
+mod chrome_tests;
 mod coverage;
 #[cfg(test)]
 mod coverage_tests;
@@ -636,6 +639,7 @@ impl RuntimeCore {
                 glyph_pages_mask: pages_mask,
                 painted_coverage,
                 virtual_window,
+                scroll_chrome: None,
                 content_hash,
             }),
         });
@@ -649,6 +653,7 @@ impl RuntimeCore {
             return;
         }
         self.populate_overlay_occluders();
+        self.certify_captured_scroll_chrome();
 
         let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
         let scale = self.env.scale;

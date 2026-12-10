@@ -65,6 +65,8 @@ pub(crate) mod path;
 pub(in crate::runtime) mod portal;
 pub(super) mod prune;
 #[cfg(test)]
+mod live_unbind_tests;
+#[cfg(test)]
 mod prune_tests;
 pub(super) mod live_size;
 pub(super) mod relayout;

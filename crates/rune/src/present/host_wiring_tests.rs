@@ -232,6 +232,7 @@ fn retained_layer_composites_translation_snapping_clip_and_isolated_group_opacit
         glyph_pages_mask: 0,
         painted_coverage: super::PaintedCoverage::default(),
         virtual_window: None,
+        scroll_chrome: None,
         content_hash: 1,
     };
     let mut shifts = CompositeShifts::default();

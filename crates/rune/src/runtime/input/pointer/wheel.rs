@@ -245,16 +245,6 @@ impl RuntimeCore {
         self.scroll.wheel_active_phased(self.now_clock())
     }
 
-    /// Whether any viewport currently has an active scroll motion (phased gesture, wheel ease,
-    /// glide, or momentum).
-    #[inline]
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn has_active_scroll(&self) -> bool {
-        self.wheel_gesture_active()
-            || self.scroll.scrolls.values().any(|st| {
-                !matches!(st.mode, ScrollMode::Rest(_)) || !matches!(st.x.motion, XMotion::Rest)
-            })
-    }
 
     /// A wheel, a notch, a hand glide or a fling lets go of the hover hold and scroll holds, and closes help.
     #[inline]

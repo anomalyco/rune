@@ -3,12 +3,17 @@
 //! [`precompile_module`] + [`Sources::with_psbc`]) so a reload with a syntax error keeps the
 //! running VM intact and module loading on the UI thread never parses or compiles JS.
 
+mod compiled;
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Keys;
 use std::iter::Peekable;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+
+pub use compiled::Compiled;
+pub(crate) use compiled::ModuleSlot;
 
 use crate::{ErrorKind, ScriptError};
 
@@ -258,24 +263,24 @@ impl Sources {
     /// decoding attached `.psbc` bytecode directly when present.
     /// Runs safely on any thread and fans out across CPU cores on native targets for large bundles.
     pub fn compile(&self) -> Result<Compiled, ScriptError> {
-        self.compile_eager(None, ParallelMode::Auto)
+        self.compile_bundle(None, Some(ParallelMode::Auto))
     }
 
     /// Like [`Sources::compile`], reusing compiled bytecode for unchanged modules from `previous`.
     pub fn compile_from(&self, previous: &Compiled) -> Result<Compiled, ScriptError> {
-        self.compile_eager(Some(previous), ParallelMode::Auto)
+        self.compile_bundle(Some(previous), Some(ParallelMode::Auto))
     }
 
     /// Precompiles (or decodes `.psbc` for) every uncached script module in parallel across
     /// available CPU cores using `std::thread::scope` (falling back to sequential execution on
     /// `wasm32`).
     pub fn compile_parallel(&self) -> Result<Compiled, ScriptError> {
-        self.compile_eager(None, ParallelMode::Force)
+        self.compile_bundle(None, Some(ParallelMode::Force))
     }
 
     /// Like [`Sources::compile_parallel`], reusing unchanged modules from `previous`.
     pub fn compile_parallel_from(&self, previous: &Compiled) -> Result<Compiled, ScriptError> {
-        self.compile_eager(Some(previous), ParallelMode::Force)
+        self.compile_bundle(Some(previous), Some(ParallelMode::Force))
     }
 
     /// Compiles (or decodes `.psbc` for) only the entry module immediately and defers non-entry
@@ -283,31 +288,27 @@ impl Sources {
     /// inside an `Arc` shared across all clones and [`Compiled::with_entry`] views of the returned
     /// bundle.
     pub fn compile_lazy(&self) -> Result<Compiled, ScriptError> {
-        self.compile_lazy_reusing(None)
+        self.compile_bundle(None, None)
     }
 
     /// Like [`Sources::compile_lazy`], reusing unchanged module slots (compiled or lazy) from `previous`.
     pub fn compile_lazy_from(&self, previous: &Compiled) -> Result<Compiled, ScriptError> {
-        self.compile_lazy_reusing(Some(previous))
+        self.compile_bundle(Some(previous), None)
     }
 
-    fn compile_eager(
+    fn compile_bundle(
         &self,
         previous: Option<&Compiled>,
-        mode: ParallelMode,
+        eager_mode: Option<ParallelMode>,
     ) -> Result<Compiled, ScriptError> {
         let entry = self.entry_path();
         if !self.files.contains_key(entry) && !self.psbc.contains_key(entry) {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                format!("the script has no {entry}"),
-            ));
+            return Err(missing_module(entry));
         }
-        let mut modules = BTreeMap::new();
-        let mut json_files = BTreeMap::new();
+        let eager = eager_mode.is_some();
+        let (mut modules, mut json_files) = (BTreeMap::new(), BTreeMap::new());
         let mut pending: Vec<PendingModule<'_>> = Vec::new();
-        let mut pending_source_bytes = 0usize;
-        let mut pending_psbc_bytes = 0usize;
+        let (mut pending_source_bytes, mut pending_psbc_bytes) = (0usize, 0usize);
 
         for path in self.paths() {
             if path.ends_with(".json") {
@@ -319,106 +320,58 @@ impl Sources {
             if !is_script_path(path) {
                 continue;
             }
-            let source = self.files.get(path);
-            let psbc = self.psbc.get(path);
+            let (source, psbc) = (self.files.get(path), self.psbc.get(path));
             if let Some(same) = previous
-                .and_then(|p| p.bundle.modules.get(path))
-                .filter(|m| m.matches_inputs(source, psbc) && m.is_cached())
+                .and_then(|p| p.slot(path))
+                .filter(|m| m.matches_inputs(source, psbc) && (!eager || m.is_cached()))
             {
-                // Propagate cached syntax error if any, otherwise reuse compiled slot directly.
-                same.get_or_compile()?;
-                modules.insert(path.to_owned(), same.clone());
-                continue;
-            }
-            if let Some(bytes) = psbc {
-                pending_psbc_bytes += bytes.len();
-            } else if let Some(src) = source {
-                pending_source_bytes += src.len();
-            }
-            pending.push(PendingModule { path, source, psbc });
-        }
-
-        let compiled_batch = match mode {
-            ParallelMode::Force if pending.len() >= 2 => compile_batch_parallel(&pending)?,
-            #[cfg(not(target_arch = "wasm32"))]
-            ParallelMode::Auto
-                if pending.len() >= 2
-                    && (pending_source_bytes >= AUTO_PARALLEL_MIN_SOURCE_BYTES
-                        || pending_psbc_bytes >= AUTO_PARALLEL_MIN_PSBC_BYTES) =>
-            {
-                compile_batch_parallel(&pending)?
-            }
-            _ => {
-                let _ = (pending_source_bytes, pending_psbc_bytes);
-                compile_batch_sequential(&pending)?
-            }
-        };
-        for (path, slot) in compiled_batch {
-            modules.insert(path, slot);
-        }
-
-        Ok(Compiled {
-            bundle: Arc::new(Bundle {
-                modules,
-                json_files,
-                folder: self.folder.clone(),
-            }),
-            entry: entry.to_owned(),
-        })
-    }
-
-    fn compile_lazy_reusing(&self, previous: Option<&Compiled>) -> Result<Compiled, ScriptError> {
-        let entry = self.entry_path();
-        if !self.files.contains_key(entry) && !self.psbc.contains_key(entry) {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                format!("the script has no {entry}"),
-            ));
-        }
-        let mut modules = BTreeMap::new();
-        let mut json_files = BTreeMap::new();
-
-        for path in self.paths() {
-            if path.ends_with(".json") {
-                if let Some(source) = self.files.get(path) {
-                    json_files.insert(path.to_owned(), source.clone());
+                if eager {
+                    // Propagate cached syntax error if any, otherwise reuse compiled slot directly.
+                    same.get_or_compile()?;
                 }
-                continue;
-            }
-            if !is_script_path(path) {
-                continue;
-            }
-            let source = self.files.get(path);
-            let psbc = self.psbc.get(path);
-            if let Some(same) = previous
-                .and_then(|p| p.bundle.modules.get(path))
-                .filter(|m| m.matches_inputs(source, psbc))
-            {
                 modules.insert(path.to_owned(), same.clone());
                 continue;
             }
-            modules.insert(
-                path.to_owned(),
-                Arc::new(ModuleSlot::lazy(
-                    path.to_owned(),
-                    source.cloned(),
-                    psbc.cloned(),
-                )),
-            );
+            if eager {
+                if let Some(bytes) = psbc {
+                    pending_psbc_bytes += bytes.len();
+                } else if let Some(src) = source {
+                    pending_source_bytes += src.len();
+                }
+                pending.push(PendingModule { path, source, psbc });
+            } else {
+                let slot = ModuleSlot::lazy(path.to_owned(), source.cloned(), psbc.cloned());
+                modules.insert(path.to_owned(), Arc::new(slot));
+            }
         }
 
-        if let Some(entry_slot) = modules.get(entry) {
+        if let Some(mode) = eager_mode {
+            let compiled_batch = match mode {
+                ParallelMode::Force if pending.len() >= 2 => compile_batch_parallel(&pending)?,
+                #[cfg(not(target_arch = "wasm32"))]
+                ParallelMode::Auto
+                    if pending.len() >= 2
+                        && (pending_source_bytes >= AUTO_PARALLEL_MIN_SOURCE_BYTES
+                            || pending_psbc_bytes >= AUTO_PARALLEL_MIN_PSBC_BYTES) =>
+                {
+                    compile_batch_parallel(&pending)?
+                }
+                _ => {
+                    let _ = (pending_source_bytes, pending_psbc_bytes);
+                    compile_batch_sequential(&pending)?
+                }
+            };
+            modules.extend(compiled_batch);
+        } else if let Some(entry_slot) = modules.get(entry) {
             entry_slot.get_or_compile()?;
         }
 
-        Ok(Compiled {
-            bundle: Arc::new(Bundle {
-                modules,
-                json_files,
-                folder: self.folder.clone(),
-            }),
-            entry: entry.to_owned(),
-        })
+        Ok(Compiled::new(
+            modules,
+            json_files,
+            self.folder.clone(),
+            entry.to_owned(),
+        ))
     }
 }
 
@@ -485,6 +438,10 @@ impl PendingModule<'_> {
     }
 }
 
+fn missing_module(path: &str) -> ScriptError {
+    ScriptError::new(ErrorKind::Missing, format!("the script has no {path}"))
+}
+
 fn decode_or_compile(
     path: &str,
     source: Option<&str>,
@@ -517,10 +474,7 @@ fn decode_or_compile(
     }
     match source {
         Some(src) => compile_one(path, src),
-        None => Err(ScriptError::new(
-            ErrorKind::Missing,
-            format!("the script has no {path}"),
-        )),
+        None => Err(missing_module(path)),
     }
 }
 
@@ -550,12 +504,10 @@ fn compile_one(path: &str, source: &str) -> Result<psychoscript::CompiledModule,
 fn compile_batch_sequential(
     pending: &[PendingModule<'_>],
 ) -> Result<Vec<(String, Arc<ModuleSlot>)>, ScriptError> {
-    let mut out = Vec::with_capacity(pending.len());
-    for item in pending {
-        let slot = item.build_slot()?;
-        out.push((item.path.to_owned(), slot));
-    }
-    Ok(out)
+    pending
+        .iter()
+        .map(|item| Ok((item.path.to_owned(), item.build_slot()?)))
+        .collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -564,10 +516,10 @@ fn compile_batch_parallel(
 ) -> Result<Vec<(String, Arc<ModuleSlot>)>, ScriptError> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let available = std::thread::available_parallelism()
+    let workers = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(1);
-    let workers = available.min(pending.len());
+        .unwrap_or(1)
+        .min(pending.len());
     if workers <= 1 {
         return compile_batch_sequential(pending);
     }
@@ -581,8 +533,7 @@ fn compile_batch_parallel(
     });
 
     let next = AtomicUsize::new(0);
-    let order_ref = &order;
-    let next_ref = &next;
+    let (order_ref, next_ref) = (&order, &next);
 
     type WorkerItem = (usize, Result<Arc<ModuleSlot>, ScriptError>);
     let run_worker = || -> Vec<WorkerItem> {
@@ -593,43 +544,32 @@ fn compile_batch_parallel(
                 break;
             }
             let idx = order_ref[slot];
-            let res = pending[idx].build_slot();
-            local.push((idx, res));
+            local.push((idx, pending[idx].build_slot()));
         }
         local
     };
 
     let mut per_worker: Vec<Vec<WorkerItem>> = Vec::with_capacity(workers);
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers - 1);
-        for _ in 1..workers {
-            handles.push(scope.spawn(run_worker));
-        }
+        let handles: Vec<_> = (1..workers).map(|_| scope.spawn(run_worker)).collect();
         per_worker.push(run_worker());
-        for h in handles {
-            if let Ok(part) = h.join() {
-                per_worker.push(part);
-            }
-        }
+        per_worker.extend(handles.into_iter().filter_map(|h| h.join().ok()));
     });
 
     // Reassemble in original sorted path order so diagnostics remain deterministic.
     let mut results: Vec<Option<Result<Arc<ModuleSlot>, ScriptError>>> =
         (0..pending.len()).map(|_| None).collect();
-    for part in per_worker {
-        for (idx, res) in part {
-            results[idx] = Some(res);
-        }
+    for (idx, res) in per_worker.into_iter().flatten() {
+        results[idx] = Some(res);
     }
-    let mut out = Vec::with_capacity(pending.len());
-    for (idx, item) in results.into_iter().enumerate() {
-        let slot = match item {
-            Some(res) => res?,
-            None => pending[idx].build_slot()?,
-        };
-        out.push((pending[idx].path.to_owned(), slot));
-    }
-    Ok(out)
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let slot = item.unwrap_or_else(|| pending[idx].build_slot())?;
+            Ok((pending[idx].path.to_owned(), slot))
+        })
+        .collect()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -655,223 +595,6 @@ pub(crate) fn wrap_module_source(source: &str) -> String {
     out.push_str(source);
     out.push_str("\n});");
     out
-}
-
-/// Precompiled (or lazily compiled) script module bundle ready to execute inside one or more VMs.
-///
-/// Cheap to clone (`Arc`-backed) and `Send + Sync`: compile once (eagerly via
-/// [`Sources::compile_parallel`] or on-demand via [`Sources::compile_lazy`]) and share across
-/// multiple halves or windows via [`Compiled::with_entry`] and [`Script::with_compiled`](crate::Script::with_compiled).
-#[derive(Clone, Debug)]
-pub struct Compiled {
-    bundle: Arc<Bundle>,
-    pub(crate) entry: String,
-}
-
-#[derive(Debug)]
-struct Bundle {
-    modules: BTreeMap<String, Arc<ModuleSlot>>,
-    json_files: BTreeMap<String, Arc<str>>,
-    folder: Option<String>,
-}
-
-#[derive(Debug)]
-enum SlotState {
-    /// Not yet compiled or decoded.
-    Uncompiled,
-    /// Decoded/compiled `CompiledModule` (or syntax error) currently retained in memory.
-    Cached(Result<psychoscript::CompiledModule, ScriptError>),
-    /// Decoded successfully from `.psbc` earlier, then dropped after VM loading; re-decoded from
-    /// `psbc` on demand if another VM or dynamic `require()` needs it.
-    #[cfg(any(feature = "runtime", test))]
-    Released,
-}
-
-#[derive(Debug)]
-pub(crate) struct ModuleSlot {
-    pub(crate) path: String,
-    pub(crate) source: Option<Arc<str>>,
-    psbc: Option<PsbcBytes>,
-    state: Mutex<SlotState>,
-}
-
-impl ModuleSlot {
-    fn lazy(path: String, source: Option<Arc<str>>, psbc: Option<PsbcBytes>) -> Self {
-        ModuleSlot {
-            path,
-            source,
-            psbc,
-            state: Mutex::new(SlotState::Uncompiled),
-        }
-    }
-
-    fn precompiled(
-        path: String,
-        source: Option<Arc<str>>,
-        psbc: Option<PsbcBytes>,
-        compiled: psychoscript::CompiledModule,
-    ) -> Self {
-        ModuleSlot {
-            path,
-            source,
-            psbc,
-            state: Mutex::new(SlotState::Cached(Ok(compiled))),
-        }
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, SlotState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn matches_inputs(&self, source: Option<&Arc<str>>, psbc: Option<&PsbcBytes>) -> bool {
-        self.source.as_ref() == source && self.psbc.as_ref() == psbc
-    }
-
-    #[cfg(any(feature = "runtime", test))]
-    fn can_release(&self) -> bool {
-        // Restrict release to `.psbc`-backed slots: re-decoding `.psbc` is fast and read-only bytes
-        // stay mapped, whereas source-only dev/watch bundles keep their compiled bytecode cached
-        // for zero-UI-compile dynamic `require()` and incremental `compile_from` reuse.
-        self.psbc.is_some()
-    }
-
-    pub(crate) fn is_compiled(&self) -> bool {
-        match *self.lock_state() {
-            SlotState::Cached(_) => true,
-            #[cfg(any(feature = "runtime", test))]
-            SlotState::Released => true,
-            SlotState::Uncompiled => false,
-        }
-    }
-
-    fn is_cached(&self) -> bool {
-        matches!(*self.lock_state(), SlotState::Cached(_))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_cached_module(&self) -> bool {
-        matches!(*self.lock_state(), SlotState::Cached(Ok(_)))
-    }
-
-    pub(crate) fn get_or_compile(&self) -> Result<psychoscript::CompiledModule, ScriptError> {
-        if let SlotState::Cached(ref cached) = *self.lock_state() {
-            return cached.clone();
-        }
-        let res = decode_or_compile(
-            &self.path,
-            self.source.as_deref(),
-            self.psbc.as_ref().map(PsbcBytes::as_slice),
-        );
-        let mut guard = self.lock_state();
-        if let SlotState::Cached(ref cached) = *guard {
-            return cached.clone();
-        }
-        *guard = SlotState::Cached(res.clone());
-        res
-    }
-
-    /// Drops the retained `CompiledModule` once loaded into a VM for `.psbc`-backed slots, keeping
-    /// `Err` diagnostics and source-only/owned-only slots cached.
-    #[cfg(any(feature = "runtime", test))]
-    pub(crate) fn release_compiled(&self) -> bool {
-        if !self.can_release() {
-            return false;
-        }
-        let dropped = {
-            let mut guard = self.lock_state();
-            if matches!(*guard, SlotState::Cached(Ok(_))) {
-                Some(std::mem::replace(&mut *guard, SlotState::Released))
-            } else {
-                None
-            }
-        };
-        dropped.is_some()
-    }
-}
-
-impl Compiled {
-    /// The script folder's name, if known.
-    pub fn folder(&self) -> Option<&str> {
-        self.bundle.folder.as_deref()
-    }
-
-    /// The entry module path configured for this handle.
-    pub fn entry(&self) -> &str {
-        &self.entry
-    }
-
-    /// Returns a cheap clone of this bundle targeting another entry module (e.g. `"app.js"` vs
-    /// `"init.js"`), sharing every precompiled and lazily compiled module slot via `Arc`.
-    pub fn with_entry(&self, path: impl AsRef<str>) -> Result<Compiled, ScriptError> {
-        let entry = normalize(path.as_ref());
-        let Some(slot) = self.bundle.modules.get(&entry) else {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                format!("the script has no {entry}"),
-            ));
-        };
-        slot.get_or_compile()?;
-        Ok(Compiled {
-            bundle: self.bundle.clone(),
-            entry,
-        })
-    }
-
-    /// Number of script modules in this bundle that have been compiled or decoded so far.
-    pub fn compiled_module_count(&self) -> usize {
-        self.bundle
-            .modules
-            .values()
-            .filter(|m| m.is_compiled())
-            .count()
-    }
-
-    /// Whether `file` has original source text in this compiled bundle without copying its text.
-    pub fn has_source(&self, file: &str) -> bool {
-        let key = normalize(file);
-        self.bundle
-            .modules
-            .get(&key)
-            .is_some_and(|m| m.source.is_some())
-            || self.bundle.json_files.contains_key(&key)
-    }
-
-    /// The original source text of `file` (before any TypeScript/ESM transform).
-    pub fn source_text(&self, file: &str) -> Option<&str> {
-        let key = normalize(file);
-        self.bundle
-            .modules
-            .get(&key)
-            .and_then(|m| m.source.as_deref())
-            .or_else(|| self.bundle.json_files.get(&key).map(|s| &**s))
-    }
-
-    /// Releases decoded `CompiledModule` caches for every `.psbc`-backed slot.
-    #[cfg(feature = "runtime")]
-    pub(crate) fn release_compiled(&self) {
-        for slot in self.bundle.modules.values() {
-            slot.release_compiled();
-        }
-    }
-
-    #[cfg(all(test, feature = "runtime"))]
-    pub(crate) fn cached_module_count(&self) -> usize {
-        self.bundle
-            .modules
-            .values()
-            .filter(|m| m.has_cached_module())
-            .count()
-    }
-
-    #[cfg(feature = "runtime")]
-    pub(crate) fn module(&self, path: &str) -> Option<&Arc<ModuleSlot>> {
-        self.bundle.modules.get(path)
-    }
-
-    #[cfg(feature = "runtime")]
-    pub(crate) fn json(&self, path: &str) -> Option<&str> {
-        self.bundle.json_files.get(path).map(|s| &**s)
-    }
 }
 
 pub(crate) fn normalize(path: &str) -> String {

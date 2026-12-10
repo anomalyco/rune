@@ -75,6 +75,9 @@ impl<K: PartialEq, V: Clone, const CAP: usize> BoundedLru<K, V, CAP> {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn len(&self) -> usize { self.entries.len() }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
 }
 
 /// Bounded FIFO key-value list with zero heap allocation until first insert.
@@ -102,6 +105,9 @@ impl<K: PartialEq, V: Clone> BoundedList<K, V> {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn len(&self) -> usize { self.entries.len() }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
 }
 
 #[derive(Default)]
@@ -400,7 +406,7 @@ impl DevicePipelineCache {
         drop(dropped);
     }
 
-    pub(crate) fn read<R>(&self, f: impl FnOnce(&Store) -> R) -> Option<R> {
+    fn read<R>(&self, f: impl FnOnce(&Store) -> R) -> Option<R> {
         if self.is_evicted() { return None; }
         #[cfg(not(target_arch = "wasm32"))]
         let guard = self.store.lock().unwrap_or_else(|e| e.into_inner());

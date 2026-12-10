@@ -14,6 +14,104 @@ impl super::Renderer {
         let _ = self.render_runtime_core_to_offscreen(device, queue, target, rt.core_mut(), |_| {});
     }
 
+    /// Arms and draws the single-layer GPU pose fast path into `target` through the reconciled
+    /// default UI pass (`StagedPoseOp::ArmAndDraw`).
+    #[doc(hidden)]
+    pub fn arm_retained_pose_to_offscreen<S: 'static>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &Offscreen,
+        rt: &mut crate::Runtime<S>,
+    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
+        let size = (target.width, target.height);
+        let core = rt.core_mut();
+        self.upload_images(device, queue, &mut core.images);
+        self.prepare_surfaces(device, queue, &core.surfaces, size);
+        let (atlas_epoch, binding_epoch) = self.pose_epochs();
+        let (plan, base_stream_rev) = {
+            let bridge = core
+                .paint
+                .present
+                .as_deref()
+                .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?;
+            let frame = bridge
+                .latest_frame()
+                .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?;
+            let (_, plan) = bridge.plan_arm_single_layer(
+                &frame,
+                [size.0, size.1],
+                atlas_epoch,
+                binding_epoch,
+            )?;
+            (plan, bridge.base_stream_rev())
+        };
+        self.stage_pose_op(
+            device,
+            super::pose::StagedPoseOp::ArmAndDraw {
+                plan,
+                base_stream_rev,
+            },
+        );
+        let clear = core.clear_color();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        crate::compose::draw_default_ui(
+            self,
+            device,
+            queue,
+            &mut encoder,
+            &target.view,
+            core,
+            size,
+            clear,
+        );
+        target.copy(&mut encoder);
+        let _ = self.submit(queue, encoder);
+        if !self.is_pose_armed() {
+            return Err(crate::present::PoseRejectReason::SubmitFailed);
+        }
+        Ok(plan)
+    }
+
+    /// Steps one `PoseOnly` runtime frame, encodes its 16-byte content projection + bounded
+    /// scroll-chrome instance writes into `target`, submits, and settles telemetry.
+    #[doc(hidden)]
+    pub fn step_retained_pose_to_offscreen<S: 'static>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &Offscreen,
+        rt: &mut crate::Runtime<S>,
+    ) -> Result<
+        (crate::present::PosePlan, crate::present::PoseSubmit),
+        crate::present::PoseRejectReason,
+    > {
+        rt.core().can_pose_only_frame()?;
+        let size = (target.width, target.height);
+        let (atlas_epoch, binding_epoch) = self.pose_epochs();
+        let plan =
+            rt.core_mut()
+                .step_retained_pose_only([size.0, size.1], atlas_epoch, binding_epoch)?;
+        let clear = rt.core().clear_color();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let Some(submit) =
+            self.draw_pose_only_with_stats(device, queue, &mut encoder, &target.view, clear, plan)
+        else {
+            self.disarm_pose();
+            rt.core_mut().retire_and_reconcile_failed_pose(
+                plan.encoded_frame_id,
+                crate::present::PoseRejectReason::SubmitFailed,
+            );
+            return Err(crate::present::PoseRejectReason::SubmitFailed);
+        };
+        target.copy(&mut encoder);
+        let _ = self.submit(queue, encoder);
+        if let Some(bridge) = rt.core_mut().paint.present.as_deref_mut() {
+            bridge.note_pose_submit_succeeded_with_stats(plan.encoded_frame_id, submit);
+        }
+        Ok((plan, submit))
+    }
+
     #[inline(always)]
     pub fn render_runtime_to_offscreen_with<S: 'static>(
         &mut self,

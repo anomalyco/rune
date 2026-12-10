@@ -6,7 +6,7 @@
 //! caller's pass (`draw_range*`) and of `Renderer::submit`. Globals are written only when they
 //! change, and instances only in the spans that changed.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rune_staging::Staging;
 
@@ -16,14 +16,22 @@ pub mod block_hash;
 pub mod image_fast;
 pub mod images;
 pub mod occlude;
+pub mod prefix;
 pub mod surfaces;
-pub use block_hash::{Baseline, DiffOutcome, diff_with_hashes, diff_with_shadow, write_patched_slots};
+pub use block_hash::{
+    Baseline, DiffOutcome, diff_shadow_with, diff_with_hashes, diff_with_shadow,
+    diff_with_shadow_from, same, write_patched_slots,
+};
 #[cfg(any(test, feature = "test-hooks"))]
-pub use block_hash::{BLOCK, hash_block_batch, hash_block_bytes, same};
+pub use block_hash::{BLOCK, hash_block_batch, hash_block_bytes};
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub use block_hash::SHADOW_QUIET_AFTER;
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
+pub use prefix::{UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
+
+#[cfg(test)]
+mod prefix_tests;
 
 /// Upload state: the staging, and what the instance and globals buffers hold.
 pub struct Uploads {
@@ -38,6 +46,10 @@ pub struct Uploads {
     pub frame_writes: Option<Staging>,
     /// CPU tracking state for what the GPU instance buffer currently holds.
     pub baseline: Baseline,
+    /// Monotonic generation bumped whenever the GPU instance buffer or UI baseline is forgotten.
+    pub buffer_gen: u64,
+    /// Set when `flush_uploads` records copies into an encoder; cleared when `submit_uploads` runs.
+    pub unsubmitted_flush: AtomicBool,
     /// Whether `image_batches`, `effects` and `has_layers` were made from the current instances:
     /// false once the list's length or an instance's batch-relevant fields change.
     pub batched: bool,
@@ -54,6 +66,14 @@ pub struct Uploads {
     pub atlas_resets: u64,
     /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
     pub next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
+    /// Certified unchanged same-offset prefix proof paired with `(ptr, len)` for the next UI frame.
+    pub next_prefix: Option<(prefix::UploadPrefixProof, (usize, usize))>,
+    /// Renderer-side epoch stamp recorded when the active UI `Baseline::Shadow` was installed.
+    pub shadow_stamp: Option<prefix::ShadowPrefixStamp>,
+    /// Cumulative prefix-skip, scanned-instance, comparison, upload-byte, and fallback telemetry.
+    pub prefix_stats: prefix::UploadPrefixStats,
+    /// Force bit-for-bit `[0..prefix_len)` shadow assertions even outside `debug_assertions`.
+    pub strict_prefix_check: bool,
     /// The last `prepare` wrote only a loop-only frame's slots.
     pub patched: bool,
     /// Rows of a narrow glyph atlas rectangle, gathered from the page's full-width CPU copy and
@@ -77,7 +97,7 @@ pub struct Uploads {
 impl Default for Uploads {
     fn default() -> Uploads {
         static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
-        Uploads { staging: None, #[cfg(not(target_arch = "wasm32"))] device: None, frame_writes: None, baseline: Baseline::Empty, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), atlas_resets: 0, next: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), glyph_pack: draw::GlyphPackRecorder::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
+        Uploads { staging: None, #[cfg(not(target_arch = "wasm32"))] device: None, frame_writes: None, baseline: Baseline::Empty, buffer_gen: 1, unsubmitted_flush: AtomicBool::new(false), batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), atlas_resets: 0, next: None, next_prefix: None, shadow_stamp: None, prefix_stats: prefix::UploadPrefixStats::new(), strict_prefix_check: false, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), glyph_pack: draw::GlyphPackRecorder::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))] globals_writes: 0, #[cfg(any(test, feature = "test-hooks"))] batch_runs: 0 }
     }
 }
@@ -87,12 +107,17 @@ impl Uploads {
     pub fn forget_instances(&mut self) {
         let had = self.baseline.heap_bytes() > 0;
         self.baseline = Baseline::Empty;
+        self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
+        self.shadow_stamp = None;
         self.batched = false;
         self.occlusion.invalidate();
         if had { self.sync_gauge(); }
     }
     pub fn invalidate_ui_baseline(&mut self) {
         self.next = None;
+        self.next_prefix = None;
+        self.shadow_stamp = None;
+        self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
         let prev = self.baseline.heap_bytes();
         self.baseline.demote_to_hashes();
         if self.baseline.heap_bytes() != prev { self.sync_gauge(); }
@@ -139,6 +164,7 @@ impl Uploads {
     /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest (`give_back(false)`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn shrink_idle(&mut self) {
+        self.shadow_stamp = None;
         self.baseline.demote_to_hashes();
         self.shrink_hashes_and_scratch();
     }
@@ -149,7 +175,9 @@ impl Uploads {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn trim_unused_shadow(&mut self, now: rune_core::time::Instant) -> bool {
         let demoted = self.baseline.demote_if_quiet(now);
-        if !demoted {
+        if demoted {
+            self.shadow_stamp = None;
+        } else {
             self.baseline.shrink_if_oversized();
         }
         self.shrink_hashes_and_scratch();
@@ -244,6 +272,7 @@ impl Renderer {
     /// Records pending uploads into `encoder`, ahead of the renderer's commands in it, and the
     /// atlas fills staged after them.
     pub fn flush_uploads(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.uploads.unsubmitted_flush.store(true, Ordering::Release);
         if let Some(s) = &self.uploads.staging { s.flush(encoder); }
         self.layers.descriptor_commit.attach_to_encoder(encoder);
         self.encode_fills(encoder);
@@ -253,8 +282,13 @@ impl Renderer {
 
     /// Submits pending uploads (and atlas fills) ahead of commands already recorded.
     pub fn submit_uploads(&self) {
-        if self.fills.lock().unwrap_or_else(|e| e.into_inner()).is_some() { return self.submit_fills(); }
+        if self.fills.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            self.submit_fills();
+            self.uploads.unsubmitted_flush.store(false, Ordering::Release);
+            return;
+        }
         if let Some(s) = &self.uploads.staging { s.submit(); }
+        self.uploads.unsubmitted_flush.store(false, Ordering::Release);
     }
 
     /// Readies the frame's `encoder` for submission: submits pending uploads ahead of it, and
@@ -361,6 +395,7 @@ impl Renderer {
             ranges.push(a..all.len() as u32);
         }
         self.uploads.next = None;
+        self.uploads.next_prefix = None;
         self.prepare(device, queue, atlas, &all, viewport);
         self.uploads.invalidate_ui_baseline();
         all.clear();
@@ -439,8 +474,14 @@ impl Renderer {
         self.poll_effect_warm();
         #[cfg(feature = "frame-profile")]
         super::report_pinned();
+        let unsubmitted_flush = self.uploads.unsubmitted_flush.swap(false, Ordering::AcqRel);
+        #[cfg(not(target_arch = "wasm32"))]
+        let host_lost = self.is_host_lost_or_terminal_failed();
+        #[cfg(target_arch = "wasm32")]
+        let host_lost = false;
         let staging = self.uploads.staging(device, queue);
-        if staging.lost() != self.uploads.lost.0 {
+        let staging_lost = staging.lost() != self.uploads.lost.0;
+        if staging_lost {
             self.uploads.lost.0 = staging.lost();
             self.resend_uploads(atlas);
         }
@@ -456,6 +497,7 @@ impl Renderer {
         } else {
             rune_present::timing::stage::StageGuard::default()
         };
+        let atlas_gen_before = self.layers.atlas_content_gen;
         let bindings_before = self.layers.binding_generation();
         let atlas_reset = self.uploads.atlas_resets != atlas.resets();
         if atlas_reset {
@@ -526,16 +568,19 @@ impl Renderer {
         }
         Self::release_cpu_outlines(atlas, retain_cpu);
         glyph_atlas_stage.end();
-        if self.instances.ensure(device, instances.len()) {
+        let buffer_reallocated = self.instances.ensure(device, instances.len());
+        if buffer_reallocated {
             self.uploads.forget_instances();
         }
-        let (matched_ui, layers_touched, same_layer_structure) = self.write_instances(&staging, instances, is_ui);
+        let mode = (self.srgb_blend, byte_source, [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()]);
+        let atlas_rebound = atlas_reset || atlas_changed || glyph_dropped_or_replaced || self.layers.binding_generation() != bindings_before;
+        let prefix_env = self.build_prefix_env(viewport, mode, buffer_reallocated, staging_lost, unsubmitted_flush, host_lost, atlas_rebound, atlas_gen_before);
+        let (matched_ui, layers_touched, same_layer_structure, installed_proof) = self.write_instances(&staging, instances, is_ui, &prefix_env);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
         if self.uploads.viewport.swap(pack(viewport), Ordering::Relaxed) != pack(viewport) {
             staging.write_buffer(&self.globals, std::mem::offset_of!(Globals, viewport) as u64, bytemuck::cast_slice(&[viewport.0 as f32, viewport.1 as f32]));
             #[cfg(any(test, feature = "test-hooks"))] { self.uploads.globals_writes += 1; }
         }
-        let mode = (self.srgb_blend, byte_source, [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()]);
         if self.uploads.srgb.replace(mode) != Some(mode) {
             let flags: [f32; 4] = [self.srgb_blend as u8 as f32, byte_source as u8 as f32, self.fade_stops[0], self.fade_stops[1]];
             staging.write_buffer(&self.globals, std::mem::offset_of!(Globals, flags) as u64, bytemuck::cast_slice(&flags));
@@ -571,6 +616,7 @@ impl Renderer {
         self.prepare_backdrops(device, viewport);
         // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
         self.prepare_backdrop_blur(device, queue, instances, viewport);
+        self.finalize_shadow_prefix_stamp(installed_proof, viewport, mode);
         if self.first_frame_submitted.load(Ordering::Acquire) {
             self.warm_effects(device);
         }
@@ -583,9 +629,10 @@ impl Renderer {
     /// at a time. Spans less than a block apart merge, so a scroll writes one span and a frame
     /// where a few instances move writes only those. A span whose `params` changed asks `prepare`
     /// to batch again.
-    fn write_instances(&mut self, staging: &Staging, instances: &[Instance], is_ui: bool) -> (bool, bool, bool) {
+    fn write_instances(&mut self, staging: &Staging, instances: &[Instance], is_ui: bool, prefix_env: &prefix::PrefixEnv) -> (bool, bool, bool, Option<prefix::UploadPrefixProof>) {
         let id = (instances.as_ptr() as usize, instances.len());
         let next = self.uploads.next.take().filter(|(_, _, expected)| *expected == id);
+        let next_prefix = self.uploads.next_prefix.take().filter(|(_, expected)| *expected == id).map(|(p, _)| p);
         let matched_ui = next.is_some();
         let keep_ui_shadow = is_ui || matched_ui;
         let before_staging = self.uploads.glyph_pack.is_enabled().then(|| staging.stats());
@@ -605,28 +652,48 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             { *last_used = rune_core::time::now(); }
             self.uploads.patched = true;
+            self.uploads.shadow_stamp = None;
             let prev_promoted_cap = self.uploads.promoted.capacity();
             let diff = write_patched_slots(
                 self.instances.buffer(), held, &mut self.uploads.promoted, staging, instances, patched, occ_valid, layer_scopes,
             );
+            self.uploads.record_patched_upload_stats(diff.uploaded_spans, diff.uploaded_instances, patched.len() as u64);
             self.uploads.batched &= !diff.rebatch;
             if diff.invalidate_occlusion { self.uploads.occlusion.invalidate(); }
             if self.uploads.promoted.capacity() != prev_promoted_cap { self.uploads.sync_gauge(); }
             if let Some(before) = before_staging {
                 self.uploads.glyph_pack.record_upload(before, staging.stats(), instances, diff.uploaded_spans, diff.uploaded_instances, self.uploads.baseline.heap_bytes() as u64, self.instances.buffer().size());
             }
-            return (true, diff.layers_touched, was_batched && !diff.layer_structure_changed && layer_scopes.is_some());
+            return (true, diff.layers_touched, was_batched && !diff.layer_structure_changed && layer_scopes.is_some(), None);
         }
+        let shadow_view = match &self.uploads.baseline {
+            Baseline::Shadow { instances: held, held_paint, .. } => Some((held.as_slice(), *held_paint)),
+            _ => None,
+        };
+        let decision = prefix::validate_prefix_proof(
+            next_prefix.as_ref(),
+            is_ui,
+            shadow_view,
+            self.uploads.shadow_stamp.as_ref(),
+            prefix_env,
+            instances,
+            self.uploads.strict_prefix_check,
+        );
+        let skip_prefix = match decision {
+            prefix::PrefixDecision::Admitted { prefix_len, .. } => prefix_len,
+            _ => 0,
+        };
+        let proof_compared = next_prefix.as_ref().map_or(0, |p| p.proof_compared_instances);
         let next_paint = next.map(|n| n.0);
         let prev_bytes = (self.uploads.baseline.heap_bytes(), self.uploads.promoted.capacity());
         let mut same_shadow_len = false;
-        let diff = match (&mut self.uploads.baseline, keep_ui_shadow) {
+        let (diff, diff_compared) = match (&mut self.uploads.baseline, keep_ui_shadow) {
             (Baseline::Shadow { instances: held, held_paint, #[cfg(not(target_arch = "wasm32"))] last_used }, true) => {
                 *held_paint = next_paint;
                 #[cfg(not(target_arch = "wasm32"))]
                 { *last_used = rune_core::time::now(); }
                 same_shadow_len = instances.len() == held.len();
-                diff_with_shadow(self.instances.buffer(), held, &mut self.uploads.promoted, staging, instances, occ_valid, layer_scopes)
+                diff_with_shadow_from(self.instances.buffer(), held, &mut self.uploads.promoted, staging, instances, occ_valid, layer_scopes, skip_prefix)
             }
             (Baseline::Empty, true) => {
                 let mut held = Vec::with_capacity(instances.len());
@@ -636,17 +703,18 @@ impl Renderer {
                     image_fast::write_promoted(self.instances.buffer(), staging, &mut self.uploads.promoted, 0, instances);
                 }
                 self.uploads.baseline = Baseline::shadow(held, next_paint);
-                DiffOutcome::full(non_empty, true, u64::from(non_empty), instances.len() as u64)
+                (DiffOutcome::full(non_empty, true, u64::from(non_empty), instances.len() as u64), 0)
             }
             (Baseline::Hashes { digests, gpu_len }, true) => {
                 let res = diff_with_hashes(self.instances.buffer(), digests, &mut self.uploads.promoted, staging, instances, *gpu_len);
                 self.uploads.baseline = Baseline::shadow(instances.to_vec(), next_paint);
-                res
+                (res, 0)
             }
-            (baseline, false) => baseline.diff_non_ui(
+            (baseline, false) => (baseline.diff_non_ui(
                 self.instances.buffer(), &mut self.uploads.promoted, staging, instances, self.uploads.batched,
-            ),
+            ), 0),
         };
+        self.uploads.record_prefix_upload_stats(decision, instances.len(), diff_compared, proof_compared, diff.uploaded_spans, diff.uploaded_instances);
         self.uploads.batched &= !diff.rebatch;
         if diff.invalidate_occlusion { self.uploads.occlusion.invalidate(); }
         let now_bytes = (self.uploads.baseline.heap_bytes(), self.uploads.promoted.capacity());
@@ -654,7 +722,8 @@ impl Renderer {
         if let Some(before) = before_staging {
             self.uploads.glyph_pack.record_upload(before, staging.stats(), instances, diff.uploaded_spans, diff.uploaded_instances, self.uploads.baseline.heap_bytes() as u64, self.instances.buffer().size());
         }
-        (matched_ui, diff.layers_touched, same_shadow_len && was_batched && !diff.layer_structure_changed && layer_scopes.is_some())
+        let installed = if is_ui { next_prefix } else { None };
+        (matched_ui, diff.layers_touched, same_shadow_len && was_batched && !diff.layer_structure_changed && layer_scopes.is_some(), installed)
     }
 
     /// The last `prepare_ui` frame's instances, shared with `Damage` to avoid a duplicate copy.
@@ -668,7 +737,7 @@ impl Renderer {
     }
     /// Tags the next `prepare` matching `instances`'s `(ptr, len)` as live UI `paint` (with optional `patched` slots).
     pub fn next_instances(&mut self, paint: u64, patched: Option<Vec<u32>>, instances: &[Instance]) {
-        self.uploads.next = Some((paint, patched, (instances.as_ptr() as usize, instances.len())));
+        self.next_instances_with_prefix(paint, patched, None, instances);
     }
 
     /// The staging lost writes (an encoder holding them was dropped unsubmitted): forget what

@@ -29,6 +29,7 @@ use rune::{Color, ScrollPos};
 use crate::Kit;
 
 mod bar;
+mod pose_chrome;
 mod press;
 mod reach;
 mod style;
@@ -328,10 +329,15 @@ fn attach(style: ScrollBarStyle, key: &str, outer: El, viewport: El) -> El {
     let overlay = show_overlay(style.track.show);
     let jumps = rune::system_scroller_jumps();
     let key = key.to_owned();
+    let certified_native = style.is_certified_vertical_native();
     let viewport = viewport.bind_path(move |viewport_path, patch| {
         let area_path = viewport_path.rsplit_once('/').map_or("", |(p, _)| p);
         let watch = kept(area_path);
-        patch.on_scroll_offset(move |at| watch.follow_with_corner(at, overlay, 0.0));
+        if certified_native {
+            patch.native_scroll_chrome(pose_chrome::driver(watch, overlay));
+        } else {
+            patch.on_scroll_offset(move |at| watch.follow_with_corner(at, overlay, 0.0));
+        }
     });
     outer
         .bind_path(move |area_path, patch| {
@@ -415,6 +421,8 @@ mod hit_tests;
 mod motion_tests;
 #[cfg(test)]
 mod pitch_tests;
+#[cfg(test)]
+mod pose_chrome_tests;
 #[cfg(test)]
 mod style_tests;
 #[cfg(test)]

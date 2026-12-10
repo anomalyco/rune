@@ -104,6 +104,7 @@ impl RuntimeCore {
     #[inline(always)]
     pub(super) fn begin_paint_frame(&mut self, s: f32) -> PaintFrameInit {
         self.begin_retained_paint();
+        self.begin_upload_prefix_frame();
         self.keep_swap();
         self.instances.clear();
         // Quads a text hasn't drawn with for a while go, with the layouts they hold.
@@ -495,6 +496,18 @@ impl RuntimeCore {
             // `turn_scratch` index (not its affine matrix), and `keep_copy` does not restore
             // `unturned_drawn`. Mirrors `!opens_snap_layer && snap_layer == 0`.
             self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, effective_opacity }));
+            if (!self.paint.keep.recording || self.paint.keep.in_lifted)
+                && self.tree.has_retained_layer
+                && let Some(bridge) = self.paint.present.as_deref_mut()
+                && !bridge.frame_captures.is_empty()
+            {
+                let opened_layer = layers.last().is_some_and(|&(owner, _, _)| owner == i);
+                let start = first_instance.min(self.instances.len()) as u32;
+                let end = self.instances.len() as u32;
+                if start < end || opened_layer {
+                    bridge.chrome_paint_spans.push((self.tree.nodes[i].id, start, end, opened_layer));
+                }
+            }
     }
 
     #[inline(always)]
@@ -577,6 +590,7 @@ impl RuntimeCore {
             self.paint.videos_active = true;
         }
         if self.track_marks { self.marks.resize(self.instances.len(), 0); }
+        self.finish_upload_prefix_frame();
         self.stats.glyphs = glyph_count;
         self.ambient = ambient;
         // A live transform can change hover paint with no handler and no running spring.
