@@ -3,6 +3,7 @@
 //! Lazy promised files carried by [`super::DragItem`]: filenames are sanitized immediately, while
 //! writer closures execute at most once after the user actually drops onto a target.
 
+use std::borrow::Cow;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -265,50 +266,78 @@ impl PromisedFile {
 /// `LPT1`..`LPT9`, `CONIN$`, `CONOUT$`) with `_`; and truncates cleanly within 255 UTF-8 bytes
 /// and 255 UTF-16 code units while preserving a reasonable extension.
 pub fn sanitize_promise_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| !c.is_control() && !is_bidi_control(c))
-        .collect();
+    let cleaned: Cow<'_, str> = if raw.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        Cow::Owned(
+            raw.chars()
+                .filter(|&c| !c.is_control() && !is_bidi_control(c))
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(raw)
+    };
     let trimmed_slashes = cleaned.trim_end_matches(['/', '\\']);
     let leaf = trimmed_slashes.rsplit(['/', '\\']).next().unwrap_or("");
-    let replaced: String = leaf
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
-            other => other,
-        })
-        .collect();
+    let replaced: Cow<'_, str> = if leaf
+        .bytes()
+        .any(|b| matches!(b, b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*'))
+    {
+        Cow::Owned(
+            leaf.chars()
+                .map(|c| match c {
+                    '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+                    other => other,
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(leaf)
+    };
     let trimmed = replaced
         .trim_start()
         .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.chars().all(|c| c == '.') {
         return FALLBACK_FILENAME.to_owned();
     }
-    let mut name = if is_windows_reserved(trimmed) {
-        format!("_{trimmed}")
+    let prefixed: Cow<'_, str> = if is_windows_reserved(trimmed) {
+        let mut s = String::with_capacity(trimmed.len() + 1);
+        s.push('_');
+        s.push_str(trimmed);
+        Cow::Owned(s)
     } else {
-        trimmed.to_owned()
+        Cow::Borrowed(trimmed)
     };
-    name = truncate_filename(&name, MAX_FILENAME_UNITS);
-    let final_trimmed = name.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
-    if final_trimmed.is_empty()
-        || final_trimmed == "."
-        || final_trimmed == ".."
-        || final_trimmed.chars().all(|c| c == '.')
-        || !is_single_normal_component(final_trimmed)
-    {
-        return FALLBACK_FILENAME.to_owned();
+    let name = truncate_filename(prefixed, MAX_FILENAME_UNITS);
+    let final_len = {
+        let final_trimmed = name.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+        if final_trimmed.is_empty()
+            || final_trimmed == "."
+            || final_trimmed == ".."
+            || final_trimmed.chars().all(|c| c == '.')
+            || !is_single_normal_component(final_trimmed)
+        {
+            return FALLBACK_FILENAME.to_owned();
+        }
+        final_trimmed.len()
+    };
+    match name {
+        Cow::Owned(mut s) => {
+            s.truncate(final_len);
+            s
+        }
+        Cow::Borrowed(s) => s[..final_len].to_owned(),
     }
-    if final_trimmed.len() == name.len() { name } else { final_trimmed.to_owned() }
 }
 
 /// Returns collision-free leaf filenames (case-insensitively deduplicated with `" (2)"`, `" (3)"`,
 /// etc., preserving extensions and staying within `MAX_FILENAME_UNITS`) preserving input order.
 #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub fn unique_sanitized_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    use std::fmt::Write as _;
     let iter = names.into_iter();
-    let mut seen: FxHashSet<String> = FxHashSet::default();
-    let mut out = Vec::with_capacity(iter.size_hint().0);
+    let cap = iter.size_hint().0;
+    let mut seen: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(cap, Default::default());
+    let mut out = Vec::with_capacity(cap);
+    let mut suffix = String::new();
     for base in iter {
         let key = base.to_lowercase();
         if seen.insert(key) {
@@ -318,7 +347,8 @@ pub fn unique_sanitized_names<'a>(names: impl IntoIterator<Item = &'a str>) -> V
         let (stem, ext) = split_stem_ext(base);
         let mut n = 2usize;
         loop {
-            let suffix = format!(" ({n})");
+            suffix.clear();
+            let _ = write!(suffix, " ({n})");
             let candidate = format_with_suffix(stem, &suffix, ext, MAX_FILENAME_UNITS);
             if seen.insert(candidate.to_lowercase()) {
                 out.push(candidate);
@@ -345,15 +375,19 @@ fn is_bidi_control(c: char) -> bool {
 
 fn is_windows_reserved(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
-    if stem.len() < 3 || stem.len() > 6 || !stem.is_ascii() {
+    let bytes = stem.as_bytes();
+    if bytes.len() < 3 || bytes.len() > 6 || !stem.is_ascii() {
         return false;
     }
-    let upper = stem.to_ascii_uppercase();
+    let mut upper = [0u8; 6];
+    for (dst, &b) in upper.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_uppercase();
+    }
     matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        &upper[..bytes.len()],
+        b"CON" | b"PRN" | b"AUX" | b"NUL" | b"CONIN$" | b"CONOUT$"
+            | b"COM1" | b"COM2" | b"COM3" | b"COM4" | b"COM5" | b"COM6" | b"COM7" | b"COM8" | b"COM9"
+            | b"LPT1" | b"LPT2" | b"LPT3" | b"LPT4" | b"LPT5" | b"LPT6" | b"LPT7" | b"LPT8" | b"LPT9"
     )
 }
 
@@ -393,19 +427,22 @@ fn truncate_prefix(s: &str, max_bytes: usize, max_utf16: usize) -> &str {
     s
 }
 
-fn truncate_filename(name: &str, max_units: usize) -> String {
-    if fits_limit(name, max_units) {
-        return name.to_owned();
+fn truncate_filename(name: Cow<'_, str>, max_units: usize) -> Cow<'_, str> {
+    if fits_limit(&name, max_units) {
+        return name;
     }
-    let (stem, ext) = split_stem_ext(name);
+    let (stem, ext) = split_stem_ext(&name);
     let ext_utf16 = ext.encode_utf16().count();
     if !ext.is_empty() && ext.len() < max_units && ext_utf16 < max_units {
         let prefix = truncate_prefix(stem, max_units - ext.len(), max_units - ext_utf16);
         if !prefix.is_empty() {
-            return format!("{prefix}{ext}");
+            let mut out = String::with_capacity(prefix.len() + ext.len());
+            out.push_str(prefix);
+            out.push_str(ext);
+            return Cow::Owned(out);
         }
     }
-    truncate_prefix(name, max_units, max_units).to_owned()
+    Cow::Owned(truncate_prefix(&name, max_units, max_units).to_owned())
 }
 
 fn format_with_suffix(stem: &str, suffix: &str, ext: &str, max_units: usize) -> String {
@@ -414,7 +451,11 @@ fn format_with_suffix(stem: &str, suffix: &str, ext: &str, max_units: usize) -> 
     let avail_bytes = max_units.saturating_sub(tail_bytes);
     let avail_utf16 = max_units.saturating_sub(tail_utf16);
     let prefix = truncate_prefix(stem, avail_bytes, avail_utf16);
-    format!("{prefix}{suffix}{ext}")
+    let mut out = String::with_capacity(prefix.len() + suffix.len() + ext.len());
+    out.push_str(prefix);
+    out.push_str(suffix);
+    out.push_str(ext);
+    out
 }
 
 /// Creates a fresh private staging directory under `temp_dir()/rune-drag-promises/` for one drop,

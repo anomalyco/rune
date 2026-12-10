@@ -30,6 +30,23 @@ pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
 /// `ClipboardImage::from_rgba` and `DragImage::from_rgba` keep working without linking `png`,
 /// `fdeflate`, or `miniz_oxide`.
 #[cfg(any(test, all(target_arch = "wasm32", not(feature = "png"))))]
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+#[cfg(any(test, all(target_arch = "wasm32", not(feature = "png"))))]
 pub fn encode_png_stored(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
     let h = usize::try_from(height).ok()?;
@@ -40,10 +57,7 @@ pub fn encode_png_stored(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>
     let crc32 = |data: &[u8]| -> u32 {
         let mut crc = 0xffff_ffffu32;
         for &b in data {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
-            }
+            crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
         }
         !crc
     };

@@ -9,20 +9,22 @@
 //! `file://` URIs (an empty authority or `localhost`); a malformed percent escape drops the line
 //! instead of inventing a wrong path.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 /// Encodes absolute local paths as an RFC 2483 `text/uri-list` (`file://…\r\n`).
 ///
 /// Empty, relative, UNC and NUL-containing paths are skipped.
 pub fn encode(paths: &[PathBuf]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let estimated: usize = paths.iter().map(|p| p.as_os_str().len().saturating_add(10)).sum();
+    let mut out = Vec::with_capacity(estimated);
     for path in paths {
         let Some(raw) = absolute_path(path) else { continue };
         if raw.is_empty() || raw[0] != b'/' || raw.contains(&0) {
             continue;
         }
         out.extend_from_slice(b"file://");
-        for &byte in &raw {
+        for &byte in raw.as_ref() {
             if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~' | b':') {
                 out.push(byte);
             } else {
@@ -79,27 +81,36 @@ pub fn file_path(uri: &[u8]) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn absolute_path(path: &std::path::Path) -> Option<Vec<u8>> {
+fn absolute_path(path: &std::path::Path) -> Option<Cow<'_, [u8]>> {
     use std::os::unix::ffi::OsStrExt as _;
-    Some(path.as_os_str().as_bytes().to_vec())
+    Some(Cow::Borrowed(path.as_os_str().as_bytes()))
 }
 
 #[cfg(not(unix))]
-fn absolute_path(path: &std::path::Path) -> Option<Vec<u8>> {
-    let normalized = path.to_str()?.replace('\\', "/");
-    let bytes = normalized.as_bytes();
-    if bytes.is_empty() {
+fn absolute_path(path: &std::path::Path) -> Option<Cow<'_, [u8]>> {
+    let raw = path.to_str()?.as_bytes();
+    if raw.is_empty() {
         return None;
     }
+    let is_sep = |b: u8| b == b'/' || b == b'\\';
     // A drive-qualified absolute path (`C:/…`) needs the authority's leading slash. A single
     // rooted slash is a local path; `//server/share` is a network location, not a local file.
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
-        return Some(format!("/{normalized}").into_bytes());
+    let drive = raw.len() >= 3 && raw[0].is_ascii_alphabetic() && raw[1] == b':' && is_sep(raw[2]);
+    let rooted = is_sep(raw[0]) && !raw.get(1).copied().is_some_and(is_sep);
+    if !drive && !rooted {
+        return None;
     }
-    if bytes[0] == b'/' && bytes.get(1) != Some(&b'/') {
-        return Some(normalized.into_bytes());
+    if rooted && !raw.contains(&b'\\') {
+        return Some(Cow::Borrowed(raw));
     }
-    None
+    let mut out = Vec::with_capacity(raw.len() + usize::from(drive));
+    if drive {
+        out.push(b'/');
+    }
+    for &b in raw {
+        out.push(if b == b'\\' { b'/' } else { b });
+    }
+    Some(Cow::Owned(out))
 }
 
 fn push_percent(byte: u8, out: &mut Vec<u8>) {

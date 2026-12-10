@@ -23,7 +23,7 @@ pub(super) fn pasteboard_items(start: &DragOutStart) -> Vec<Retained<NSPasteboar
             .collect();
         let overrides =
             |builtin: &NSPasteboardType| custom.iter().any(|(uti, _)| **uti == *builtin);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(item.paths().len());
         for (i, path) in item.paths().iter().enumerate() {
             let text = path_text(path);
             let ns_path = NSString::from_str(&text);
@@ -80,6 +80,7 @@ pub(super) fn dragging_writers(
         .map(ProtocolObject::from_retained)
         .collect();
     if !start.item.promises().is_empty() {
+        out.reserve(start.item.promises().len());
         let queue = NSOperationQueue::new();
         for promise in start.item.promises() {
             out.push(ProtocolObject::from_retained(promise_provider(
