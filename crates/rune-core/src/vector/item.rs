@@ -421,13 +421,29 @@ impl VectorShape {
             }
         };
 
-        if full {
-            sink.stroke_path(base_path, width, stroke.cap, color, stroke.scale_width, world, opacity);
+        let trimmed;
+        let final_path: &Path = if full {
+            base_path
         } else {
-            let trimmed = trim_path(base_path, ts, te, to);
-            if !trimmed.subpaths.is_empty() {
-                sink.stroke_path(&trimmed, width, stroke.cap, color, stroke.scale_width, world, opacity);
+            trimmed = trim_path(base_path, ts, te, to);
+            if trimmed.subpaths.is_empty() {
+                return;
             }
+            &trimmed
+        };
+        if stroke.is_styled() {
+            let style = stroke.resolved_style(t);
+            sink.stroke_path_styled(
+                final_path,
+                width,
+                &style,
+                color,
+                stroke.scale_width,
+                world,
+                opacity,
+            );
+        } else {
+            sink.stroke_path(final_path, width, stroke.cap, color, stroke.scale_width, world, opacity);
         }
     }
 }

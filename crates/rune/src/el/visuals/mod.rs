@@ -8,12 +8,14 @@ mod color_filter;
 pub(crate) mod dot_cycle;
 mod image;
 mod interaction;
+mod lottie;
 mod motion;
 mod paint;
 mod screen_scale;
 pub(crate) mod shape_builder;
 
 pub use dot_cycle::{DotCycle, DotCycleDot};
+pub use lottie::{lottie, lottie_fit, lottie_static};
 pub use screen_scale::{ScaleMode, ScreenScale};
 pub(crate) use screen_scale::ScreenUnitOverride;
 
