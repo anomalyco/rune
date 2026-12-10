@@ -445,7 +445,8 @@ pub(super) fn report_run_summary(
     }
     let loop_checked = state.loop_check.report();
     let q = |v: &mut Vec<f64>, p: f64| {
-        v.sort_by(f64::total_cmp);
+        // `total_cmp` ties are bit-identical, so the unstable sort yields the same order.
+        v.sort_unstable_by(f64::total_cmp);
         if v.is_empty() { 0.0 } else { v[((v.len() - 1) as f64 * p).round() as usize] }
     };
     if !state.cpu_ms.is_empty() {

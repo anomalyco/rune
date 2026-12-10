@@ -3,7 +3,8 @@
 //! the selection gesture ends or clears.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+
+use rustc_hash::FxHashMap;
 
 use crate::cold::SharedBox;
 use crate::el::{El, ElFlags, TextSpec};
@@ -88,8 +89,9 @@ impl FrozenText {
     }
 }
 
-/// Active frozen text snapshots keyed by canonical tree path.
-pub(in crate::runtime) type FrozenMap = HashMap<String, FrozenText>;
+/// Active frozen text snapshots keyed by canonical tree path. Paths are trusted runtime keys, so
+/// the map hashes them with Fx rather than SipHash.
+pub(in crate::runtime) type FrozenMap = FxHashMap<String, FrozenText>;
 
 /// Finds an active frozen snapshot by exact canonical path or unique keyed-path match.
 #[inline]
@@ -524,7 +526,7 @@ impl RuntimeCore {
         }
 
         let mut prev = std::mem::take(&mut self.edit.selectable.frozen_texts);
-        let mut next = FrozenMap::with_capacity(desired.len());
+        let mut next = FrozenMap::with_capacity_and_hasher(desired.len(), Default::default());
         for i in desired {
             let path = self.tree.nodes[i].path.as_str();
             if let Some(existing) = prev.remove(path) {

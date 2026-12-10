@@ -4,8 +4,7 @@
 //! breakpoint differs. Identical rules share a class.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Write;
 
 use super::ExportNode;
@@ -216,7 +215,8 @@ fn lcs_matches<'a>(
         return Vec::new();
     }
     // Store indices in descending order so one incoming node can never chain onto itself in `tails`.
-    let mut by_path: HashMap<&'a str, Vec<usize>> = HashMap::with_capacity(merged.len());
+    let mut by_path: FxHashMap<&'a str, Vec<usize>> =
+        FxHashMap::with_capacity_and_hasher(merged.len(), Default::default());
     for (i, m) in merged.iter().enumerate().rev() {
         if m.found[k].is_none() {
             by_path.entry(m.rep.path.as_str()).or_default().push(i);
@@ -303,7 +303,7 @@ fn flatten_merged<'a>(roots: Vec<MergedNode<'a>>) -> Vec<FlatNode<'a>> {
     out
 }
 
-fn emit_attrs<'a>(node: &FlatNode<'a>, seen_ids: Option<&mut HashSet<String>>) -> Cow<'a, str> {
+fn emit_attrs<'a>(node: &FlatNode<'a>, seen_ids: Option<&mut FxHashSet<String>>) -> Cow<'a, str> {
     let mut attrs = Cow::Borrowed(node.rep.attrs.as_ref());
     if let Some(seen) = seen_ids {
         let dup_id = find_attr(&attrs, "id").is_some_and(|id| !seen.insert(id.to_owned()));
@@ -432,7 +432,7 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
 
     let mut body = String::new();
     let mut open: Vec<&'static str> = Vec::new();
-    let mut seen_ids: Option<HashSet<String>> = (width_count > 1).then(HashSet::new);
+    let mut seen_ids: Option<FxHashSet<String>> = (width_count > 1).then(FxHashSet::default);
     for (node, cls) in flat.iter().zip(&node_classes) {
         while open.len() > node.depth
             && let Some(tag) = open.pop()

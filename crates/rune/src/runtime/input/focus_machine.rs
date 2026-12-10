@@ -157,9 +157,15 @@ impl FocusState {
         {
             return;
         }
-        self.scopes.retain(|(s, _)| *s != scope);
-        self.scopes.insert(0, (scope, path));
-        self.scopes.truncate(SCOPES);
+        // Scopes are unique (every call removes the old entry), so a known scope rotates to the
+        // front in place instead of shifting the whole list twice.
+        if let Some(at) = self.scopes.iter().position(|(s, _)| *s == scope) {
+            self.scopes[..=at].rotate_right(1);
+            self.scopes[0].1 = path;
+        } else {
+            self.scopes.truncate(SCOPES - 1);
+            self.scopes.insert(0, (scope, path));
+        }
     }
 
     /// The element focused last inside landmark `scope`.
@@ -330,14 +336,19 @@ pub(crate) enum TypeSelect {
 impl TypeSelect {
     /// The prefix after `typed` arrives at `now`: it starts over after a pause.
     pub(crate) fn typed(&mut self, typed: &str, now: f64) -> &str {
-        let prefix = match std::mem::take(self) {
+        let mut prefix = match std::mem::take(self) {
             Self::Typing { prefix, at } if now - at <= TYPE_SELECT_PAUSE => prefix,
             _ => String::new(),
         };
-        *self = Self::Typing {
-            prefix: prefix + &typed.to_lowercase(),
-            at: now,
-        };
+        // ASCII fast path: lower-cases in place without a temporary `String`; other text keeps
+        // `str::to_lowercase`'s full Unicode rules (final sigma included).
+        if typed.is_ascii() {
+            prefix.reserve(typed.len());
+            prefix.extend(typed.bytes().map(|b| char::from(b.to_ascii_lowercase())));
+        } else {
+            prefix.push_str(&typed.to_lowercase());
+        }
+        *self = Self::Typing { prefix, at: now };
         match self {
             Self::Typing { prefix, .. } => prefix,
             Self::Idle => "",
