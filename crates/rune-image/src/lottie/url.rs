@@ -355,15 +355,16 @@ impl LottieUrlPolicy {
         }
 
         let (host, port) = parse_authority(authority)?;
-        let policy_host = host.policy_name();
 
-        if !self.allowed_hosts.is_empty() && !self.allowed_hosts.iter().any(|h| h == &policy_host) {
+        if !self.allowed_hosts.is_empty() && !host.matches_allowed(&self.allowed_hosts) {
+            let policy_host = host.policy_name();
             return Err(LottieError::UrlRejected(format!(
                 "host `{policy_host}` is not in LottieUrlPolicy::allowed_hosts"
             )));
         }
 
         if !self.allow_private_hosts && host.is_private_or_ssrf() {
+            let policy_host = host.policy_name();
             return Err(LottieError::UrlRejected(format!(
                 "private, loopback, or metadata host `{policy_host}` is blocked by SSRF policy"
             )));
@@ -399,18 +400,52 @@ pub(crate) enum LottieUrlTarget {
     RemoteUrl(String),
 }
 
-enum ParsedHost {
-    Ipv4(Ipv4Addr),
-    Ipv6(Ipv6Addr),
-    Domain(String),
+/// Runs `f` with the ASCII-lowercased hostname, using a 253-byte stack buffer (RFC 1035 max
+/// hostname length) to avoid heap allocation on uppercase ASCII hostnames.
+fn with_ascii_lower_host<R>(host: &str, f: impl FnOnce(&str) -> R) -> R {
+    if !host.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(host);
+    }
+    if host.is_ascii() && host.len() <= 253 {
+        let mut buf = [0u8; 253];
+        for (dst, &src) in buf.iter_mut().zip(host.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..host.len()]) {
+            return f(lower);
+        }
+    }
+    f(&host.to_ascii_lowercase())
 }
 
-impl ParsedHost {
+enum ParsedHost<'a> {
+    Ipv4(Ipv4Addr),
+    Ipv6(Ipv6Addr),
+    Domain(&'a str),
+}
+
+impl ParsedHost<'_> {
     fn policy_name(&self) -> String {
         match self {
             Self::Ipv4(v4) => v4.to_string(),
             Self::Ipv6(v6) => v6.to_string(),
-            Self::Domain(d) => d.clone(),
+            Self::Domain(d) => d.to_ascii_lowercase(),
+        }
+    }
+
+    fn matches_allowed(&self, allowed_hosts: &[String]) -> bool {
+        match self {
+            Self::Domain(d) => with_ascii_lower_host(d, |lower| {
+                allowed_hosts.iter().any(|h| h.as_str() == lower)
+            }),
+            Self::Ipv4(v4) => {
+                let s = v4.to_string();
+                allowed_hosts.iter().any(|h| h == &s)
+            }
+            Self::Ipv6(v6) => {
+                let s = v6.to_string();
+                allowed_hosts.iter().any(|h| h == &s)
+            }
         }
     }
 
@@ -422,7 +457,15 @@ impl ParsedHost {
                 out.push_str(&v6.to_string());
                 out.push(']');
             }
-            Self::Domain(d) => out.push_str(d),
+            Self::Domain(d) => {
+                if !d.bytes().any(|b| b.is_ascii_uppercase()) {
+                    out.push_str(d);
+                } else {
+                    for b in d.bytes() {
+                        out.push(b.to_ascii_lowercase() as char);
+                    }
+                }
+            }
         }
     }
 
@@ -446,8 +489,8 @@ fn normalize_allowed_host(raw: &str) -> Option<String> {
     if let Ok(ip) = Ipv6Addr::from_str(trimmed) {
         return Some(ip.to_string());
     }
-    let norm = trimmed.trim_end_matches('.').to_ascii_lowercase();
-    (!norm.is_empty()).then_some(norm)
+    let host = trimmed.trim_end_matches('.');
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
 fn percent_decode_bytes(s: &str) -> Option<Vec<u8>> {
@@ -492,7 +535,7 @@ fn is_absolute_local_path(url: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-fn parse_authority(authority: &str) -> Result<(ParsedHost, Option<u16>), LottieError> {
+fn parse_authority(authority: &str) -> Result<(ParsedHost<'_>, Option<u16>), LottieError> {
     if let Some(rest) = authority.strip_prefix('[') {
         let Some(end) = rest.find(']') else {
             return Err(LottieError::UrlRejected(
@@ -534,27 +577,28 @@ fn parse_authority(authority: &str) -> Result<(ParsedHost, Option<u16>), LottieE
             "invalid empty label in host `{host_raw}`"
         )));
     }
-    let normalized = host_raw.strip_suffix('.').unwrap_or(host_raw).to_ascii_lowercase();
-    if normalized.is_empty() {
+    let host = host_raw.strip_suffix('.').unwrap_or(host_raw);
+    if host.is_empty() {
         return Err(LottieError::UrlRejected("remote URL host is empty".into()));
     }
-    if looks_like_numeric_ipv4_shorthand(&normalized) {
+    if looks_like_numeric_ipv4_shorthand(host) {
+        let lower = host.to_ascii_lowercase();
         return Err(LottieError::UrlRejected(format!(
-            "ambiguous numeric IPv4 host `{normalized}` is disallowed"
+            "ambiguous numeric IPv4 host `{lower}` is disallowed"
         )));
     }
-    if let Ok(v4) = Ipv4Addr::from_str(&normalized) {
+    if let Ok(v4) = Ipv4Addr::from_str(host) {
         return Ok((ParsedHost::Ipv4(v4), port));
     }
-    if normalized
+    if host
         .split('.')
         .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
     {
         return Err(LottieError::UrlRejected(format!(
-            "invalid IPv4 literal `{normalized}`"
+            "invalid IPv4 literal `{host}`"
         )));
     }
-    Ok((ParsedHost::Domain(normalized), port))
+    Ok((ParsedHost::Domain(host), port))
 }
 
 fn validate_port(port_str: &str) -> Result<u16, LottieError> {
@@ -572,13 +616,22 @@ fn validate_port(port_str: &str) -> Result<u16, LottieError> {
     Ok(port)
 }
 
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn strip_hex_prefix(s: &str) -> Option<&str> {
+    s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
+}
+
 fn is_private_domain(host: &str) -> bool {
-    host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-        || host.ends_with(".home.arpa")
-        || host == "metadata.google.internal"
+    host.eq_ignore_ascii_case("localhost")
+        || ends_with_ascii_ci(host, ".localhost")
+        || ends_with_ascii_ci(host, ".local")
+        || ends_with_ascii_ci(host, ".internal")
+        || ends_with_ascii_ci(host, ".home.arpa")
+        || host.eq_ignore_ascii_case("metadata.google.internal")
 }
 
 fn looks_like_numeric_ipv4_shorthand(host: &str) -> bool {
@@ -588,7 +641,7 @@ fn looks_like_numeric_ipv4_shorthand(host: &str) -> bool {
     if host.bytes().all(|b| b.is_ascii_digit()) {
         return true;
     }
-    if let Some(hex) = host.strip_prefix("0x")
+    if let Some(hex) = strip_hex_prefix(host)
         && !hex.is_empty()
         && hex.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -600,13 +653,13 @@ fn looks_like_numeric_ipv4_shorthand(host: &str) -> bool {
         && parts.iter().all(|p| {
             !p.is_empty()
                 && (p.bytes().all(|b| b.is_ascii_digit())
-                    || p.strip_prefix("0x")
+                    || strip_hex_prefix(p)
                         .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())))
         })
         && (parts.len() < 4
             || parts
                 .iter()
-                .any(|p| p.starts_with("0x") || (p.len() > 1 && p.starts_with('0'))))
+                .any(|p| strip_hex_prefix(p).is_some() || (p.len() > 1 && p.starts_with('0'))))
     {
         return true;
     }

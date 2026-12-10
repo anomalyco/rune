@@ -73,8 +73,11 @@ impl LiveCore {
 
     /// The first story the filter keeps, unless the selected one is among them.
     pub(crate) fn first_match(&self) -> Option<usize> {
-        if self.header.is_none() && self.selected < self.count() && self.matches(self.selected) { return None; }
-        self.order.iter().copied().find(|&i| self.matches(i))
+        let matcher = QueryMatcher::new(self.query());
+        if self.header.is_none() && self.selected < self.count() && matcher.matches(self.path(self.selected)) {
+            return None;
+        }
+        self.order.iter().copied().find(|&i| matcher.matches(self.path(i)))
     }
 
     /// The first story the list shows, which ↓ from the filter goes to.
@@ -83,14 +86,6 @@ impl LiveCore {
             Row::Story(i, _) => Some(i),
             Row::Header(..) => None,
         })
-    }
-
-    /// Whether story `i` matches the filter: each word somewhere in its path, ignoring case.
-    pub(super) fn matches(&self, i: usize) -> bool {
-        let query = self.query();
-        if query.is_empty() { return true; }
-        let path = self.path(i).to_lowercase();
-        query.to_lowercase().split_whitespace().all(|word| path.contains(word))
     }
 
     /// Whether `group` is folded, as the list shows it: a filter shows every match.
@@ -106,7 +101,8 @@ impl LiveCore {
 
     /// The stories in `group` that the filter keeps, which its header counts.
     pub(super) fn count_in(&self, group: &str) -> usize {
-        self.order.iter().filter(|&&i| self.is_in(i, group) && self.matches(i)).count()
+        let matcher = QueryMatcher::new(self.query());
+        self.order.iter().filter(|&&i| self.is_in(i, group) && matcher.matches(self.path(i))).count()
     }
 
     /// The first story in `group`, filter or not, which keys its header.
@@ -124,7 +120,8 @@ impl LiveCore {
     pub(super) fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
         let mut open: Vec<&'static str> = Vec::new();
-        for &i in self.order.iter().filter(|&&i| self.matches(i)) {
+        let matcher = QueryMatcher::new(self.query());
+        for &i in self.order.iter().filter(|&&i| matcher.matches(self.path(i))) {
             let groups = self.groups_of(i);
             let same = open.iter().zip(&groups).take_while(|(a, b)| a == b).count();
             open.truncate(same);
@@ -166,6 +163,53 @@ impl LiveCore {
             }
         }
         out
+    }
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let (hb, nb) = (haystack.as_bytes(), needle.as_bytes());
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+enum QueryMatcher<'a> {
+    Empty,
+    Ascii(&'a str),
+    Unicode(String),
+}
+
+impl<'a> QueryMatcher<'a> {
+    fn new(query: &'a str) -> Self {
+        if query.is_empty() {
+            Self::Empty
+        } else if query.is_ascii() {
+            Self::Ascii(query)
+        } else {
+            Self::Unicode(query.to_lowercase())
+        }
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Ascii(q) if path.is_ascii() => q.split_whitespace().all(|word| contains_ascii_ci(path, word)),
+            Self::Ascii(q) => {
+                let lower = path.to_lowercase();
+                q.split_whitespace().all(|word| {
+                    if !word.bytes().any(|b| b.is_ascii_uppercase()) {
+                        lower.contains(word)
+                    } else {
+                        contains_ascii_ci(&lower, word)
+                    }
+                })
+            }
+            Self::Unicode(q) => {
+                let lower = path.to_lowercase();
+                q.split_whitespace().all(|word| lower.contains(word))
+            }
+        }
     }
 }
 

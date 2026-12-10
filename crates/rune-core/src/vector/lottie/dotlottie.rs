@@ -580,26 +580,27 @@ pub(super) fn decode_data_uri_image(
     let Some((header, payload)) = rest.split_once(',') else {
         return Ok(None);
     };
+    const SUPPORTED_MIMES: [&str; 9] = [
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/webp",
+        "image/gif",
+        "image/bmp",
+        "image/avif",
+        "image/jxl",
+        "image/svg+xml",
+    ];
     let mut parts = header.split(';');
-    let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-    let is_supported_image = matches!(
-        mime.as_str(),
-        "image/png"
-            | "image/jpeg"
-            | "image/jpg"
-            | "image/webp"
-            | "image/gif"
-            | "image/bmp"
-            | "image/avif"
-            | "image/jxl"
-            | "image/svg+xml"
-    );
-    let is_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
-    if !is_supported_image || !is_base64 {
+    let raw_mime = parts.next().unwrap_or("").trim();
+    let Some(mime) = SUPPORTED_MIMES.into_iter().find(|&m| raw_mime.eq_ignore_ascii_case(m)) else {
+        return Ok(None);
+    };
+    if !parts.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
         return Ok(None);
     }
     let decoded = decode_base64_bounded(payload, max_bytes)?;
-    Ok(decoded.map(|bytes| (mime, Arc::from(bytes))))
+    Ok(decoded.map(|bytes| (mime.to_owned(), Arc::from(bytes))))
 }
 
 /// Bounded RFC 4648 standard base64 decoder (ignores ASCII whitespace, rejects invalid chars).

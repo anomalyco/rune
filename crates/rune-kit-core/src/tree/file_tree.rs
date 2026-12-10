@@ -32,8 +32,16 @@ impl<D> FileNode<D> {
 
 /// An icon for a file by its extension: code, text and docs, images, or a plain page.
 pub fn file_icon(name: &str) -> &'static Icon {
-    let ext = name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
-    match ext.as_str() {
+    let raw_ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+    if !raw_ext.is_ascii() || raw_ext.len() > 16 {
+        return &crate::glyphs::FILE;
+    }
+    let mut buf = [0u8; 16];
+    for (dst, &src) in buf.iter_mut().zip(raw_ext.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let ext = std::str::from_utf8(&buf[..raw_ext.len()]).unwrap_or("");
+    match ext {
         "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "swift" | "c" | "h" | "cc" | "cpp" | "hpp" | "m" | "mm"
         | "java" | "kt" | "rb" | "php" | "cs" | "zig" | "lua" | "sh" | "bash" | "zsh" | "fish" | "wgsl" | "glsl" | "metal" | "html"
         | "css" | "scss" | "vue" | "svelte" | "sql" | "ex" | "exs" | "hs" | "ml" | "scala" | "dart" => &crate::glyphs::FILE_CODE,

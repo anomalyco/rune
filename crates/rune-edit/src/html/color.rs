@@ -209,18 +209,26 @@ fn parse_rgb_fn(inner: &str) -> Option<String> {
     Some(format!("#{r:02x}{g:02x}{b:02x}"))
 }
 
+fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = s.len().checked_sub(suffix.len())?;
+    if s.is_char_boundary(start) && s[start..].eq_ignore_ascii_case(suffix) {
+        Some(&s[..start])
+    } else {
+        None
+    }
+}
+
 fn parse_hue_deg(tok: &str) -> Option<f32> {
-    let lower = tok.to_ascii_lowercase();
-    let deg = if let Some(v) = lower.strip_suffix("deg") {
+    let deg = if let Some(v) = strip_suffix_ascii_ci(tok, "deg") {
         v.parse::<f32>().ok()?
-    } else if let Some(v) = lower.strip_suffix("grad") {
+    } else if let Some(v) = strip_suffix_ascii_ci(tok, "grad") {
         v.parse::<f32>().ok()? * 0.9
-    } else if let Some(v) = lower.strip_suffix("rad") {
+    } else if let Some(v) = strip_suffix_ascii_ci(tok, "rad") {
         v.parse::<f32>().ok()?.to_degrees()
-    } else if let Some(v) = lower.strip_suffix("turn") {
+    } else if let Some(v) = strip_suffix_ascii_ci(tok, "turn") {
         v.parse::<f32>().ok()? * 360.0
     } else {
-        lower.parse::<f32>().ok()?
+        tok.parse::<f32>().ok()?
     };
     if !deg.is_finite() {
         return None;

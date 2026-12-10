@@ -161,25 +161,44 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
             let tag_end = body
                 .find(|c: char| c.is_whitespace() || c == '/')
                 .unwrap_or(body.len());
-            let tag = body[..tag_end].to_ascii_lowercase();
+            let raw_name = &body[..tag_end];
+            let mut tag_buf = [0u8; 32];
+            let tag_owned: String;
+            let tag: &str = if !raw_name.bytes().any(|b| b.is_ascii_uppercase()) {
+                raw_name
+            } else if raw_name.is_ascii() && raw_name.len() <= tag_buf.len() {
+                for (dst, &src) in tag_buf.iter_mut().zip(raw_name.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&tag_buf[..raw_name.len()]).unwrap_or(raw_name)
+            } else {
+                tag_owned = raw_name.to_ascii_lowercase();
+                &tag_owned
+            };
             let attrs = &body[tag_end..];
             let self_closing = raw_tag.ends_with('/')
                 || matches!(
-                    tag.as_str(),
+                    tag,
                     "area" | "base" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr"
                 );
 
-            if !is_closing && matches!(tag.as_str(), "script" | "style" | "head") {
+            if !is_closing
+                && let Some(pat) = match tag {
+                    "script" => Some("</script"),
+                    "style" => Some("</style"),
+                    "head" => Some("</head"),
+                    _ => None,
+                }
+            {
                 if !self_closing {
                     // Skip until matching `</tag>` (case-insensitive)
-                    let pat = format!("</{tag}");
                     let mut search = i;
                     let mut found = None;
                     while search + pat.len() <= bytes.len() {
                         if html[search..].len() >= pat.len()
                             && html.is_char_boundary(search)
                             && html.is_char_boundary(search + pat.len())
-                            && html[search..search + pat.len()].eq_ignore_ascii_case(&pat)
+                            && html[search..search + pat.len()].eq_ignore_ascii_case(pat)
                         {
                             // No `>` after this means none after any later match either.
                             found = html[search + pat.len()..].find('>').map(|gt| search + pat.len() + gt + 1);
@@ -220,7 +239,7 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
             }
 
             if !is_closing {
-                match tag.as_str() {
+                match tag {
                     "ul" => {
                         list_stack.push(ListKind::Bullet);
                         // The first item takes a line still waiting for content (`<li><ul>`), but
@@ -332,7 +351,7 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
 
                 let mut to_add = Vec::new();
                 let mut to_suppress = Vec::new();
-                match tag.as_str() {
+                match tag {
                     "b" | "strong" => to_add.push(Mark::Bold),
                     "i" | "em" => to_add.push(Mark::Italic),
                     "u" | "ins" => to_add.push(Mark::Underline),
@@ -376,11 +395,8 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                 }
 
                 let pos = text.len();
-                let mut frame = TagFrame {
-                    tag: tag.clone(),
-                    added_marks: Vec::new(),
-                    suppressed_marks: Vec::new(),
-                };
+                let mut added_marks = Vec::new();
+                let mut suppressed_marks = Vec::new();
 
                 for rem in to_suppress {
                     if let Some(idx) = active_marks.iter().position(|a| a.mark.same_kind(&rem)) {
@@ -392,7 +408,7 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                                 mark: popped.mark.clone(),
                             });
                         }
-                        frame.suppressed_marks.push(popped.mark);
+                        suppressed_marks.push(popped.mark);
                     }
                 }
                 for m in to_add {
@@ -406,24 +422,32 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                                     mark: old.mark.clone(),
                                 });
                             }
-                            frame.suppressed_marks.push(old.mark);
+                            suppressed_marks.push(old.mark);
                             active_marks.push(ActiveMark { mark: m.clone(), start: pos });
-                            frame.added_marks.push(m);
+                            added_marks.push(m);
                         }
                     } else {
                         active_marks.push(ActiveMark { mark: m.clone(), start: pos });
-                        frame.added_marks.push(m);
+                        added_marks.push(m);
                     }
                 }
 
                 if !self_closing {
-                    *open_tags.entry(tag.clone()).or_default() += 1;
-                    stack.push(frame);
+                    if let Some(count) = open_tags.get_mut(tag) {
+                        *count += 1;
+                    } else {
+                        open_tags.insert(tag.to_owned(), 1);
+                    }
+                    stack.push(TagFrame {
+                        tag: tag.to_owned(),
+                        added_marks,
+                        suppressed_marks,
+                    });
                 }
             } else {
                 // Closing tag
                 let pos = text.len();
-                let open = open_tags.get(&tag).is_some_and(|&n| n > 0);
+                let open = open_tags.get(tag).is_some_and(|&n| n > 0);
                 if let Some(frame_idx) = open.then(|| stack.iter().rposition(|f| f.tag == tag)).flatten() {
                     while stack.len() > frame_idx {
                         let frame = stack.pop().unwrap();
