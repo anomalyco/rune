@@ -116,10 +116,7 @@ impl RuntimeCore {
             };
             let custom_pl = if is_custom {
                 self.tree.nodes[i].text().and_then(|spec| {
-                    let mut pl_input = spec.as_text_input_for(&pl_text, s, false);
-                    pl_input.style = pl_style;
-                    pl_input.shape_key = None;
-                    pl_input.redacted = false;
+                    let pl_input = spec.as_text_input_unkeyed(&pl_text, pl_style);
                     let tw = if pl_wraps {
                         let w_pt = ((x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4)) * inv_s;
                         crate::text::TextWidth::AtMost(w_pt)

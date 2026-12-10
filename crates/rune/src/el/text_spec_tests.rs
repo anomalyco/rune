@@ -552,3 +552,40 @@ fn plain_text_input_handles_drag_preview_links_highlights_listitem_html_and_text
         assert!(cell.text_spec().unwrap().is_input_plain_content());
     }
 }
+
+#[test]
+fn as_text_input_unkeyed_skips_shape_key_check_for_placeholder_text() {
+    use crate::{TextEdit, TextStyle, text_input};
+
+    let base_style = TextStyle::new(14.0, 400.0).lh(16.0);
+    let pl_style = TextStyle::new(12.0, 500.0).lh(16.0);
+
+    // Plain empty text_input keyed at scale 1.0 (shape_key holds the key for "").
+    let el = text_input(&TextEdit::new(""), base_style);
+    let inp = el.cold.input.as_deref();
+    let mut spec = el.text.as_deref().expect("input text spec").clone();
+    spec.key_shape_with(inp, 1.0);
+    let keyed = spec.shape();
+    assert!(keyed.is_some(), "non-redacted input text must cache a shape key");
+
+    // Auxiliary placeholder text differs from "" and must build an unkeyed TextInput without
+    // tripping shape_key_for's debug assertion or disturbing the spec's cached shape key.
+    let pl = spec.as_text_input_unkeyed("Search...", pl_style);
+    assert_eq!(pl.content, "Search...");
+    assert!(pl.shape_key.is_none());
+    assert!(pl.spans.is_empty());
+    assert!(!pl.redacted);
+    assert_eq!(pl.style, pl_style);
+    assert_eq!(spec.shape(), keyed);
+    assert_eq!(spec.as_text_input_with(inp, 1.0).shape_key, keyed.map(|(_, k)| k));
+
+    // Secure empty text_input also produces an unredacted, unkeyed placeholder input.
+    let sec_el = text_input(&TextEdit::new("").secure(), base_style);
+    let sec_spec = sec_el.text.as_deref().expect("secure input text spec");
+    assert!(sec_spec.redacted);
+    let sec_pl = sec_spec.as_text_input_unkeyed("Password", pl_style);
+    assert_eq!(sec_pl.content, "Password");
+    assert!(sec_pl.shape_key.is_none());
+    assert!(!sec_pl.redacted);
+    assert_eq!(sec_pl.style, pl_style);
+}
