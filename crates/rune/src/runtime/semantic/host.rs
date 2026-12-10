@@ -1,6 +1,6 @@
 //! `SemanticHost` mutable accessibility lifecycle, queueing, and focus operations over `RuntimeCore`.
 
-use super::SemanticHost;
+use super::{SemanticHost, SemanticView};
 use crate::a11y::Announcement;
 use crate::a11y::actions::A11yAct;
 use crate::a11y::semantic::{QueuedActionFence, SemanticRevision};
