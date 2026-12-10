@@ -3,28 +3,23 @@
 
 use std::rc::Rc;
 
-use crate::el::ElFlags;
-use crate::memo::retained::{
-    RetainedBuilderFn, RetainedFallbackReason, StagedRegion,
-};
+use crate::memo::retained::{RetainedBuilderFn, RetainedFallbackReason};
 
 use super::*;
 
 mod eligibility;
+mod expand;
+mod plan;
 use eligibility::{
     UntouchedScan, arr_close, el_splice_blocker, has_definite_size,
     is_independent_subtree_container, mark_plans_dirty_to_root, move_slice_preserving_inputs,
-    node_has_external_layout_dep, node_subtree_spliceable, path_eq_or_under, rect_close,
-    repair_child_keys,
+    node_has_external_layout_dep, rect_close, repair_child_keys,
 };
 
 /// Maximum direct children of spine ancestors whose rects are checked individually after a splice.
 /// Beyond this threshold, isolated splicing requires explicit definite width and height on every
 /// dirty host container.
 const MAX_CHECKED_SIBLINGS: usize = 256;
-
-/// Maximum recursive expansion depth for nested `RetainedRegion` elements during full `Rebuild`.
-const MAX_NESTED_DEPTH: u8 = 32;
 
 #[allow(
     clippy::large_enum_variant,
@@ -51,141 +46,6 @@ pub(super) struct SplicePlan {
 }
 
 impl Measurement<'_> {
-    /// Expands every [`El::retained`](crate::El::retained) container encountered in `root` during
-    /// a full rebuild (`O(1)` no-op when no retained region was created or reused in this pass).
-    pub(super) fn expand_retained(&mut self, root: &mut El, cx_out: &mut cx::CxCore) {
-        if !crate::memo::take_retained_seen() {
-            return;
-        }
-        self.expand_retained_node(root, "", 0, cx_out, 0, true);
-        // Any nested `RetainedRegion` constructed during expansion was already expanded
-        // recursively above; clear the flag so the post-`window_tree` pass stays an O(1) no-op
-        // unless `window_tree` itself built a retained region inside a virtual row.
-        let _ = crate::memo::take_retained_seen();
-    }
-
-    /// Cheap scan (`O(1)` across memo placeholders without retained descendants) checking whether
-    /// `el` contains any unexpanded [`El::retained`](crate::El::retained) container directly in
-    /// its subtree (excluding nested `El::portal` attachments, handled when those finalize).
-    pub(super) fn may_have_retained_in(el: &El) -> bool {
-        el.cold.get().is_some_and(|c| c.retained.is_some())
-            || el.cold.memo_ref().is_some_and(|b| b.has_retained)
-            || el.children.iter().any(Self::may_have_retained_in)
-    }
-
-    /// Expands any [`El::retained`](crate::El::retained) containers under `el` using `parent` and
-    /// `index` as its resolved tree path prefix (used inside `finalize_portal_content` because
-    /// portal content lives outside `el.children` during the initial root expansion pass).
-    pub(super) fn expand_retained_subtree(
-        &mut self,
-        el: &mut El,
-        parent: &str,
-        index: usize,
-        cx_out: &mut cx::CxCore,
-    ) {
-        self.expand_retained_node(el, parent, index, cx_out, 0, false);
-        let _ = crate::memo::take_retained_seen();
-    }
-
-    fn expand_retained_node(
-        &mut self,
-        el: &mut El,
-        parent: &str,
-        index: usize,
-        cx_out: &mut cx::CxCore,
-        depth: u8,
-        allow_sibling_reuse: bool,
-    ) -> bool {
-        if depth >= MAX_NESTED_DEPTH {
-            return el.flags.has(ElFlags::HAS_VIRTUAL);
-        }
-        let own_retained = el.cold.get().is_some_and(|c| c.retained.is_some());
-        if !own_retained
-            && el.children.is_empty()
-            && el.cold.memo_ref().is_some_and(|b| !b.has_retained)
-        {
-            return el.flags.has(ElFlags::HAS_VIRTUAL);
-        }
-        let retained_plan_built = memo_reuse::take_retained_sibling_candidate(el, allow_sibling_reuse && !own_retained);
-        if el.cold.memo_ref().is_some_and(|b| b.has_retained) {
-            el.expand_memo();
-        }
-        let path = node_path(parent, el.key.as_deref(), index);
-        let mut child_has_virtual = el.flags.has(ElFlags::HAS_VIRTUAL);
-
-        // Consume `retained` on expansion (`take()`) so a second pass after `window_tree` never
-        // re-expands this container or pushes a duplicate child. `Built::placeholder` and
-        // `expand_memo` already cloned cached memo elements before reaching here, so `MemoCache`
-        // keeps its original descriptor intact for future warm hits.
-        if let Some(spec) = el.cold.get_mut_if_some().and_then(|c| c.retained.take()) {
-            let had_static_children = !el.children.is_empty();
-            let had_on_path = el.cold.get().is_some_and(|c| c.on_path.is_some());
-            let mut sub_cx = self.fresh_cx();
-            sub_cx.zoom = cx_out.zoom;
-            sub_cx.reduced_motion = cx_out.reduced_motion;
-            sub_cx.time_scale = cx_out.time_scale;
-            sub_cx.defaults = cx_out.defaults.clone();
-            sub_cx.titlebar = cx_out.titlebar;
-            sub_cx.provided = spec.provided.clone();
-
-            let state = self.app.states_ref();
-            let cues = self.keyboard_cues;
-            let (mut child, child_cx) = crate::memo::in_retained_region(spec.id, || {
-                crate::runtime::with_provided(spec.provided.as_ref(), || {
-                    input::focus::access_keys::with_keyboard_cues(cues, || {
-                        (spec.builder)(state, sub_cx)
-                    })
-                })
-            });
-            let child_path = node_path(&path, child.key.as_deref(), el.children.len());
-            repair_child_keys(&mut child, &child_path, self.key_diagnostics);
-            #[cfg(debug_assertions)]
-            let snapshot = {
-                let mut out = Vec::new();
-                crate::memo::print_el(&child, "", &mut out);
-                out
-            };
-            if child_cx.caption_color.is_some() {
-                cx_out.caption_color = child_cx.caption_color;
-            }
-            cx_out.titlebar = child_cx.titlebar;
-            cx_out.absorb(child_cx);
-
-            if child.flags.has(ElFlags::HAS_VIRTUAL) {
-                child_has_virtual = true;
-            }
-            el.children.push(child);
-            if had_static_children {
-                repair_child_keys(el, &path, self.key_diagnostics);
-            }
-            self.retained.stage(StagedRegion {
-                id: spec.id,
-                path: path.clone(),
-                hub: spec.hub.clone(),
-                provided: spec.provided.clone(),
-                builder: spec.builder.clone(),
-                duplicate_in_pass: false,
-                had_static_children,
-                had_on_path,
-                #[cfg(debug_assertions)]
-                snapshot,
-            });
-        }
-
-        let child_allow = allow_sibling_reuse && !own_retained;
-        for (i, child) in el.children.iter_mut().enumerate() {
-            child_has_virtual |=
-                self.expand_retained_node(child, &path, i, cx_out, depth.saturating_add(1), child_allow);
-        }
-        if let Some(built) = retained_plan_built {
-            memo_reuse::attach_retained_sibling_plan(el, &path, built, self.focused, self.retained);
-        }
-        if child_has_virtual {
-            el.flags.set(ElFlags::HAS_VIRTUAL, true);
-        }
-        child_has_virtual
-    }
-
     /// Re-runs only dirty [`RetainedRegion`](crate::RetainedRegion) builders in deterministic
     /// first-seen ingress order, splices their flattened subtrees into the committed tree without
     /// calling root `view()`, and rolls back cleanly to [`SpliceOutcome::Fallback`] if layout
@@ -210,131 +70,16 @@ impl Measurement<'_> {
         let mut plans: Vec<SplicePlan> = Vec::with_capacity(ingress_order.len());
 
         for region_id in ingress_order {
-            let Some(entry) = self.retained.mounted.get(&region_id) else {
-                self.retained
-                    .note_fallback(RetainedFallbackReason::ParentMissing);
-                return SpliceOutcome::Fallback;
-            };
-            if entry.duplicate_in_pass {
-                self.retained
-                    .note_fallback(RetainedFallbackReason::DuplicateRegion);
-                return SpliceOutcome::Fallback;
-            }
-            if entry.had_static_children || entry.had_on_path {
-                self.retained
-                    .note_fallback(RetainedFallbackReason::UnsupportedSubtree);
-                return SpliceOutcome::Fallback;
-            }
-            let Some(&node_id) = self.path_ids.get(entry.path.as_str()) else {
-                self.retained
-                    .note_fallback(RetainedFallbackReason::ParentMissing);
-                return SpliceOutcome::Fallback;
-            };
-            let Some(&old_idx) = self.node_index.get(&node_id) else {
-                self.retained
-                    .note_fallback(RetainedFallbackReason::ParentMissing);
-                return SpliceOutcome::Fallback;
-            };
-            let Some(container) = self.nodes.get(old_idx) else {
-                self.retained
-                    .note_fallback(RetainedFallbackReason::ParentMissing);
-                return SpliceOutcome::Fallback;
-            };
-            if old_idx == 0
-                || container.id != node_id
-                || container.path != entry.path
-                || container.is_moved_stub()
-            {
-                self.retained
-                    .note_fallback(RetainedFallbackReason::ParentMissing);
-                return SpliceOutcome::Fallback;
-            }
-            // Verify unbroken parent chain up to root 0.
-            let mut cur = old_idx;
-            while cur > 0 {
-                let Some(p) = self.nodes[cur].parent() else {
-                    self.retained
-                        .note_fallback(RetainedFallbackReason::ParentMissing);
-                    return SpliceOutcome::Fallback;
-                };
-                if p >= cur || self.nodes[p].is_moved_stub() {
-                    self.retained
-                        .note_fallback(RetainedFallbackReason::ParentMissing);
-                    return SpliceOutcome::Fallback;
+            match self.plan_splice(region_id, old_len, &plans) {
+                Ok(plan) => {
+                    dirty_ids.insert(region_id);
+                    plans.push(plan);
                 }
-                cur = p;
-            }
-            let direct_in_growth = container.in_row() == RowLayout::Free
-                && container.parent().is_some_and(|p| self.nodes[p].growth.is_some());
-            if direct_in_growth
-                || container.hidden()
-                || container.scroll.is_some()
-                || container.growth.is_some()
-                || container.virtual_list()
-                || container.virtual_items()
-                || container.has_portal_state()
-                || container.text().is_some()
-                || container.input.is_some()
-                || container.is_secure()
-                || !relayout::reusable(container)
-            {
-                self.retained
-                    .note_fallback(RetainedFallbackReason::UnsupportedSubtree);
-                return SpliceOutcome::Fallback;
-            }
-            if self
-                .focused
-                .is_some_and(|f| path_eq_or_under(f, &entry.path))
-            {
-                self.retained
-                    .note_fallback(RetainedFallbackReason::FocusOrIme);
-                return SpliceOutcome::Fallback;
-            }
-            let mut subtree_end = old_idx + 1;
-            while subtree_end < old_len
-                && self.nodes[subtree_end].parent().is_some_and(|p| p >= old_idx)
-            {
-                subtree_end += 1;
-            }
-            for n in &self.nodes[old_idx + 1..subtree_end] {
-                if self.retained.path_to_id.contains_key(n.path.as_str()) {
-                    self.retained
-                        .note_fallback(RetainedFallbackReason::NestedRetained);
-                    return SpliceOutcome::Fallback;
-                }
-                if !node_subtree_spliceable(n) {
-                    let reason = if n.input.is_some() || n.ime_cursor() {
-                        RetainedFallbackReason::FocusOrIme
-                    } else {
-                        RetainedFallbackReason::UnsupportedSubtree
-                    };
+                Err(reason) => {
                     self.retained.note_fallback(reason);
                     return SpliceOutcome::Fallback;
                 }
             }
-            if plans
-                .iter()
-                .any(|p| old_idx < p.subtree_end && p.old_idx < subtree_end)
-            {
-                self.retained
-                    .note_fallback(RetainedFallbackReason::NestedRetained);
-                return SpliceOutcome::Fallback;
-            }
-            dirty_ids.insert(region_id);
-            plans.push(SplicePlan {
-                id: region_id,
-                path: entry.path.clone(),
-                old_idx,
-                subtree_end,
-                new_idx: 0,
-                new_subtree_end: 0,
-                dirty: false,
-                provided: entry.provided.clone(),
-                builder: entry.builder.clone(),
-                child: None,
-                #[cfg(debug_assertions)]
-                snapshot: Vec::new(),
-            });
         }
 
         let emptied = self.panic.enabled().then(|| self.memo.emptied());
