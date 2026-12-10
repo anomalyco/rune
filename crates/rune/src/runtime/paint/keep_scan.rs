@@ -286,12 +286,14 @@ pub(super) struct ScanCtx {
     has_keeps: bool,
     has_exits: bool,
     has_lifted: bool,
+    any_dynamic: bool,
+    plain_own: Option<u64>,
     collapsed_caret: Option<usize>,
 }
 
 impl ScanCtx {
     #[inline]
-    pub(super) fn new(rt: &RuntimeCore) -> Self {
+    pub(super) fn new(rt: &RuntimeCore, has_ranged: bool) -> Self {
         let collapsed_caret = rt
             .edit
             .selectable
@@ -300,17 +302,34 @@ impl ScanCtx {
             .filter(|sel| sel.far.is_none() && sel.anchor == sel.focus)
             .and_then(|_| rt.caret_browse_focus_in(&rt.tree.nodes))
             .map(|(fi, _, _)| fi);
+        let has_dissolve = rt.tree.has_dissolve;
+        let has_modal = rt.active_modal().is_some();
+        let has_versioned_shape = rt.tree.has_versioned_shapes();
+        let has_reveals = !rt.motion.reveals_is_empty();
+        let has_loops = !rt.motion.loops_is_empty();
+        let has_static_scales = !rt.paint.static_scales.is_empty();
+        let has_retreating_shadows = !rt.motion.retreating_shadows.is_empty();
+        let has_keeps = rt.scroll.requests.has_keeps();
+        let has_exits = !rt.scene.exiting().is_empty();
+        let has_row_mask = !rt.paint.row_mask.is_empty();
+        let plain_own = (!has_dissolve && !has_modal && !rt.tree.has_cache && !has_versioned_shape
+            && rt.paint.row_dy.is_empty() && rt.paint.row_h.is_empty() && !has_row_mask)
+            .then(|| {
+                let mut h = rune_motion::Fx::default();
+                bits(&mut h, &[0.0, -1.0, -1.0]);
+                h.write_u8(1 << 1);
+                h.finish()
+            });
+        let any_dynamic = has_ranged || has_row_mask || collapsed_caret.is_some()
+            || has_reveals || has_loops || has_static_scales || has_retreating_shadows
+            || has_keeps || has_exits;
         Self {
-            has_dissolve: rt.tree.has_dissolve,
-            has_modal: rt.active_modal().is_some(),
-            has_versioned_shape: rt.tree.has_versioned_shapes(),
+            has_dissolve, has_modal, has_versioned_shape,
             passive_shape_mode: rt.paint.passive_shape_mode,
-            has_reveals: !rt.motion.reveals_is_empty(), has_loops: !rt.motion.loops_is_empty(),
-            has_static_scales: !rt.paint.static_scales.is_empty(), has_retreating_shadows: !rt.motion.retreating_shadows.is_empty(),
-            has_keeps: rt.scroll.requests.has_keeps(),
-            has_exits: !rt.scene.exiting().is_empty(),
+            has_reveals, has_loops, has_static_scales, has_retreating_shadows,
+            has_keeps, has_exits,
             has_lifted: rt.paint.keep.has_lifted,
-            collapsed_caret,
+            any_dynamic, plain_own, collapsed_caret,
         }
     }
 }
@@ -392,15 +411,18 @@ fn own_key_with(
 
 #[inline]
 pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
-    let own = own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i);
+    let own = match ctx.plain_own {
+        Some(default_own) if !rt.tree.nodes[i].virtual_list() => default_own,
+        _ => own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i),
+    };
     let k = &rt.paint.keep;
-    let fit = k.fits[i] && (!ctx.has_lifted || !k.lifted_excl[i]) && dynamic_ok_with(rt, ctx, i, &k.ranged);
+    let fit = k.fits[i] && (!ctx.has_lifted || !k.lifted_excl[i]) && (!ctx.any_dynamic || dynamic_ok_with(rt, ctx, i, &k.ranged));
     (own, fit)
 }
 
 #[inline]
 fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, ranged: &[bool]) -> bool {
-    if ranged[i] || rt.paint.row_mask_at(i) >= 0.0 || ctx.collapsed_caret == Some(i) {
+    if ranged.get(i).copied().unwrap_or(false) || rt.paint.row_mask_at(i) >= 0.0 || ctx.collapsed_caret == Some(i) {
         return false;
     }
     if ctx.has_reveals || ctx.has_loops || ctx.has_static_scales || ctx.has_retreating_shadows {
@@ -504,7 +526,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
 /// What the runtime holds for a node besides it: selection and marks (`ranged`, per node),
 /// reveals, loops, scales settling, sticky holds, exiting subtrees and folds.
 pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, ranged: &[bool]) -> bool {
-    if ranged[i]
+    if ranged.get(i).copied().unwrap_or(false)
         || (rt.paint.keep.has_lifted && rt.paint.keep.lifted_excl[i])
         || rt.paint.row_mask_at(i) >= 0.0
         || rt.caret_browse_collapsed_on(i).is_some()

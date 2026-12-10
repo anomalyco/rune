@@ -469,17 +469,25 @@ impl RuntimeCore {
         leaves.push(j);
     }
 
-    fn collect_keyed_descendants(&self, root: usize, x: f32, y: f32, paths: &mut Vec<String>) {
-        let end = (root + 1..self.tree.nodes.len())
-            .take_while(|&j| self.tree.is_descendant(j, root))
-            .last();
-        let Some(end) = end else { return };
-        let mut found: Vec<usize> = (root + 1..=end)
+    pub(in crate::runtime) fn collect_keyed_descendants(&self, root: usize, x: f32, y: f32, paths: &mut Vec<String>) {
+        let nodes = &self.tree.nodes;
+        if root >= nodes.len() { return; }
+        let mut found: Vec<usize> = (0..nodes.len())
             .rev()
-            .filter(|&j| self.tree.nodes[j].key.is_some() && self.node_visually_contains(j, x, y))
+            .filter(|&j| {
+                j != root
+                    && nodes[j].key.is_some()
+                    && self.node_holds(root, j)
+                    && self.node_visually_contains(j, x, y)
+            })
             .collect();
+        if found.is_empty() { return; }
+        if found.len() == 1 {
+            paths.push(nodes[found[0]].path.to_string());
+            return;
+        }
         let order = self.paint.layer_paint_order();
-        if found.len() > 1 && !order.is_empty() {
+        if !order.is_empty() {
             let n_nodes = self.tree.nodes.len();
             let mut cache = self.pointer.hover_cache.borrow_mut();
             let rank = &mut cache.rank_scratch;

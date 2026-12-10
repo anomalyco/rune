@@ -21,18 +21,22 @@ pub(in crate::runtime) struct EndOfFrameRequests {
 }
 
 impl EndOfFrameRequests {
+    #[inline]
     pub(in crate::runtime) fn take_from(tx: &mut Tx) -> Self {
+        let Some(cold) = tx.cold.as_deref_mut() else { return Self::default() };
         Self {
-            open_urls: tx.take_cold(|cold| &mut cold.open_urls),
-            open_paths: tx.take_cold(|cold| &mut cold.open_paths),
-            haptics: tx.take_cold(|cold| &mut cold.haptics),
+            open_urls: std::mem::take(&mut cold.open_urls),
+            open_paths: std::mem::take(&mut cold.open_paths),
+            haptics: std::mem::take(&mut cold.haptics),
         }
     }
 
+    #[inline]
     pub(in crate::runtime) fn extend_from(&mut self, tx: &mut Tx) {
-        self.open_urls.extend(tx.take_cold(|cold| &mut cold.open_urls));
-        self.open_paths.extend(tx.take_cold(|cold| &mut cold.open_paths));
-        self.haptics.extend(tx.take_cold(|cold| &mut cold.haptics));
+        let Some(cold) = tx.cold.as_deref_mut() else { return };
+        self.open_urls.extend(std::mem::take(&mut cold.open_urls));
+        self.open_paths.extend(std::mem::take(&mut cold.open_paths));
+        self.haptics.extend(std::mem::take(&mut cold.haptics));
     }
 
     pub(in crate::runtime) fn extend(&mut self, other: Self) {
