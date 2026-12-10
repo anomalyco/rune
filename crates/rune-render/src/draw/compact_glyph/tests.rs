@@ -1,0 +1,590 @@
+//! Pure CPU unit tests for incremental `CompactGlyphPlan::pack_from`, non-glyph dirty bypass
+//! soundness (including `< MIN_COMPACT_GLYPH_RUN` glyph and layer removal), and prefix-aware
+//! `CompactGlyphGpu` delta-shadow synchronization.
+
+#![forbid(unsafe_code)]
+
+use std::ops::Range;
+
+use bytemuck::Zeroable as _;
+
+use super::gpu::diff_and_sync_glyph_shadow;
+use super::{
+    COMPACT_MAX_STYLES, CompactGlyphInstance, CompactGlyphPlan, MIN_COMPACT_GLYPH_RUN,
+    affects_compact_plan, can_bypass_compact_for_shadow_spans, span_overlaps_ranges,
+};
+use crate::upload::block_hash::diff_shadow_with;
+use crate::{Instance, KIND_GLYPH, KIND_IMAGE, KIND_RECT, LayerSpec, NO_CLIP, shader_consts};
+
+fn gray_glyph(x: f32, y: f32, page: u32, fill: [f32; 4]) -> Instance {
+    Instance {
+        rect: [x, y, 8.0, 12.0],
+        fill,
+        params: [0.0, KIND_GLYPH, page as f32, 1.0],
+        uv: [16.0, 24.0, 0.0, 0.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }
+}
+
+fn lcd_glyph(x: f32, y: f32) -> Instance {
+    Instance {
+        radii: [1.0, 0.0, 0.0, 0.0],
+        ..gray_glyph(x, y, 0, [1.0; 4])
+    }
+}
+
+fn rect_inst(x: f32, y: f32, fill: [f32; 4]) -> Instance {
+    Instance {
+        rect: [x, y, 16.0, 16.0],
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 0.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }
+}
+
+fn image_inst(x: f32, y: f32, fill: [f32; 4]) -> Instance {
+    Instance {
+        rect: [x, y, 16.0, 16.0],
+        fill,
+        params: [
+            0.0,
+            KIND_IMAGE,
+            shader_consts::IMAGE_FLAG_PREMULTIPLIED as f32,
+            1.0,
+        ],
+        uv: [0.0, 0.0, 16.0, 16.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }
+}
+
+fn layer_begin() -> Instance {
+    Instance::begin_layer([0.0, 0.0, 128.0, 64.0], NO_CLIP, LayerSpec::default())
+}
+
+fn layer_end() -> Instance {
+    Instance::end_layer()
+}
+
+fn palette_color(id: usize) -> [f32; 4] {
+    [
+        ((id % 17) as f32) / 16.0,
+        (((id / 17) % 13) as f32) / 12.0,
+        (((id / 221) % 7) as f32) / 6.0,
+        1.0,
+    ]
+}
+
+fn assert_plan_bit_identical(actual: &CompactGlyphPlan, expected: &CompactGlyphPlan, ctx: &str) {
+    assert_eq!(actual.runs, expected.runs, "{ctx}: runs diverged");
+    assert_eq!(
+        actual.style_blocks, expected.style_blocks,
+        "{ctx}: style_blocks diverged"
+    );
+    assert_eq!(
+        bytemuck::cast_slice::<CompactGlyphInstance, u8>(&actual.glyphs),
+        bytemuck::cast_slice::<CompactGlyphInstance, u8>(&expected.glyphs),
+        "{ctx}: glyphs bytes diverged"
+    );
+    assert_eq!(
+        bytemuck::cast_slice::<_, u8>(&actual.styles),
+        bytemuck::cast_slice::<_, u8>(&expected.styles),
+        "{ctx}: styles bytes diverged"
+    );
+}
+
+fn assert_pack_from_matches_fresh(
+    plan: &mut CompactGlyphPlan,
+    next: &[Instance],
+    first_dirty: usize,
+    ctx: &str,
+) -> usize {
+    let prev_glyphs = plan.glyphs.clone();
+    let retained = plan.pack_from(next, first_dirty);
+    let mut fresh = CompactGlyphPlan::default();
+    fresh.pack(next);
+    assert_plan_bit_identical(plan, &fresh, ctx);
+    assert!(
+        retained <= plan.glyphs.len() && retained <= prev_glyphs.len(),
+        "{ctx}: retained_glyphs {retained} out of range (new={}, prev={})",
+        plan.glyphs.len(),
+        prev_glyphs.len(),
+    );
+    assert_eq!(
+        bytemuck::cast_slice::<CompactGlyphInstance, u8>(&plan.glyphs[..retained]),
+        bytemuck::cast_slice::<CompactGlyphInstance, u8>(&prev_glyphs[..retained]),
+        "{ctx}: retained prefix bytes did not match previous plan"
+    );
+    retained
+}
+
+#[test]
+fn pack_from_matches_full_pack_across_targeted_boundaries() {
+    // 1. Multi-run scene: run A (0..10), rect (10), run B (11..21), rect (21), 4-glyph tail (22..26), rect (26).
+    let mut scene = Vec::new();
+    for i in 0..10 {
+        scene.push(gray_glyph(i as f32 * 8.0, 0.0, 0, [1.0, 1.0, 1.0, 1.0]));
+    }
+    scene.push(rect_inst(0.0, 16.0, [0.2, 0.2, 0.2, 1.0]));
+    for i in 0..10 {
+        scene.push(gray_glyph(i as f32 * 8.0, 24.0, 0, [0.5, 0.8, 1.0, 1.0]));
+    }
+    scene.push(rect_inst(0.0, 40.0, [0.3, 0.3, 0.3, 1.0]));
+    for i in 0..4 {
+        scene.push(gray_glyph(i as f32 * 8.0, 48.0, 0, [0.9, 0.7, 0.4, 1.0]));
+    }
+    scene.push(rect_inst(0.0, 64.0, [0.1, 0.1, 0.1, 1.0]));
+
+    let mut plan = CompactGlyphPlan::default();
+    plan.pack(&scene);
+    assert_eq!(plan.runs.len(), 2);
+
+    // 1a. Edit at exact `run[0].wide_end` (index 10): replacing separator rect with glyph merges 0..21 into ONE run.
+    let mut merged = scene.clone();
+    merged[10] = gray_glyph(80.0, 0.0, 0, [1.0, 1.0, 1.0, 1.0]);
+    let retained = assert_pack_from_matches_fresh(&mut plan, &merged, 10, "merge at wide_end");
+    assert_eq!(retained, 0);
+    assert_eq!(plan.runs.len(), 1);
+    assert_eq!(plan.runs[0].wide_range(), 0..21);
+
+    // 1b. Restore separator at 10, then extend the < 8-glyph tail (22..26) at index 26..30 so it merges into a new run.
+    assert_pack_from_matches_fresh(&mut plan, &scene, 10, "split back at 10");
+    let mut tail_grow = scene.clone();
+    tail_grow[26] = gray_glyph(32.0, 48.0, 0, [0.9, 0.7, 0.4, 1.0]);
+    for i in 5..8 {
+        tail_grow.push(gray_glyph(i as f32 * 8.0, 48.0, 0, [0.9, 0.7, 0.4, 1.0]));
+    }
+    let retained =
+        assert_pack_from_matches_fresh(&mut plan, &tail_grow, 26, "sub-threshold tail merge");
+    assert_eq!(retained, 20, "runs A and B (20 glyphs) must be retained");
+    assert_eq!(plan.runs.len(), 3);
+    assert_eq!(plan.runs[2].wide_range(), 22..30);
+
+    // 2. Layer/LayerEnd between `kept_run.wide_end` and `first_dirty` must track exact `layer_depth`.
+    let mut layered = Vec::new();
+    for i in 0..10 {
+        layered.push(gray_glyph(i as f32 * 8.0, 0.0, 0, [1.0; 4]));
+    }
+    layered.push(layer_begin()); // index 10
+    for i in 0..12 {
+        layered.push(gray_glyph(i as f32 * 8.0, 16.0, 0, [0.8, 0.8, 0.8, 1.0]));
+    }
+    layered.push(layer_end()); // index 23
+    for i in 0..10 {
+        layered.push(gray_glyph(i as f32 * 8.0, 32.0, 0, [0.6, 0.9, 0.6, 1.0]));
+    }
+    plan.pack(&layered);
+    assert_eq!(plan.runs.len(), 2);
+
+    // Edit inside the nested layer (index 15): run 0 (0..10) kept, resuming at 10 replays `layer_begin` -> depth 1!
+    let mut layered_mid = layered.clone();
+    layered_mid[15] = gray_glyph(40.0, 16.0, 0, [0.2, 0.4, 0.9, 1.0]);
+    let retained =
+        assert_pack_from_matches_fresh(&mut plan, &layered_mid, 15, "edit inside nested layer");
+    assert_eq!(retained, 10);
+    assert_eq!(plan.runs.len(), 2);
+
+    // Remove layer_begin (index 10) and layer_end (index 23): exposes nested glyphs.
+    let mut unlayered = layered.clone();
+    unlayered[10] = rect_inst(0.0, 12.0, [0.1; 4]);
+    unlayered[23] = rect_inst(0.0, 28.0, [0.1; 4]);
+    assert_pack_from_matches_fresh(&mut plan, &unlayered, 10, "layer removal");
+    assert_eq!(plan.runs.len(), 3);
+
+    // 3. 64-style block overflow: 64 distinct styles (0..64) + 16 distinct styles (64..80).
+    let mut blocks: Vec<Instance> = (0..80)
+        .map(|i| gray_glyph(i as f32 * 8.0, 0.0, 0, palette_color(i)))
+        .collect();
+    plan.pack(&blocks);
+    assert_eq!(plan.runs.len(), 2);
+    assert_eq!(plan.style_blocks, 2);
+
+    // 3a. Edit at exact split boundary `64` to reuse style 0: must absorb into block 0 as ONE run (0..72 -> 0..80).
+    let mut absorbed = blocks.clone();
+    for g in &mut absorbed[64..80] {
+        g.fill = palette_color(0);
+    }
+    let retained =
+        assert_pack_from_matches_fresh(&mut plan, &absorbed, 64, "absorb style at 64 boundary");
+    assert_eq!(retained, 0);
+    assert_eq!(plan.runs.len(), 1);
+    assert_eq!(plan.style_blocks, 1);
+
+    // 3b. Restore 64+16, then shrink tail inside block 1 (first_dirty = 70) below MIN_COMPACT_GLYPH_RUN.
+    plan.pack(&blocks);
+    let mut shrunk_tail = blocks.clone();
+    for slot in &mut shrunk_tail[70..80] {
+        *slot = rect_inst(0.0, 0.0, [0.5; 4]);
+    }
+    let retained = assert_pack_from_matches_fresh(
+        &mut plan,
+        &shrunk_tail,
+        70,
+        "shrink block 1 below threshold",
+    );
+    assert_eq!(retained, 64);
+    assert_eq!(plan.runs.len(), 1);
+    assert_eq!(plan.style_blocks, 1);
+    assert_eq!(plan.styles.len(), COMPACT_MAX_STYLES);
+
+    // 3c. Rollback-to-block-1 case: block 0 has 60 styles (0..60), rect (60), 9 new styles (61..70) -> block 1.
+    // Then edit index 65..70 to rects so block 1 disappears and styles.len() truncates back to 60!
+    let mut rollback_scene = Vec::new();
+    for i in 0..60 {
+        rollback_scene.push(gray_glyph(i as f32 * 8.0, 0.0, 0, palette_color(i)));
+    }
+    rollback_scene.push(rect_inst(0.0, 16.0, [0.1; 4]));
+    for i in 60..69 {
+        rollback_scene.push(gray_glyph(i as f32 * 8.0, 24.0, 0, palette_color(i)));
+    }
+    plan.pack(&rollback_scene);
+    assert_eq!(plan.style_blocks, 2);
+    assert_eq!(plan.styles.len(), COMPACT_MAX_STYLES + 9);
+
+    let mut rollback_trimmed = rollback_scene.clone();
+    for slot in &mut rollback_trimmed[65..70] {
+        *slot = rect_inst(0.0, 24.0, [0.2; 4]);
+    }
+    let retained = assert_pack_from_matches_fresh(
+        &mut plan,
+        &rollback_trimmed,
+        65,
+        "rollback block 1 truncation back to 60 styles",
+    );
+    assert_eq!(retained, 60);
+    assert_eq!(plan.style_blocks, 1);
+    assert_eq!(plan.styles.len(), 60);
+
+    // 4. Appending directly onto the end of the final run (`first_dirty == prev_len == wide_end`) merges cleanly.
+    let mut append_base: Vec<Instance> = (0..10)
+        .map(|i| gray_glyph(i as f32 * 8.0, 0.0, 0, [1.0; 4]))
+        .collect();
+    plan.pack(&append_base);
+    for i in 10..15 {
+        append_base.push(gray_glyph(i as f32 * 8.0, 0.0, 0, [1.0; 4]));
+    }
+    // Even if caller passes `append_base.len()` instead of `10`, `packed_len` clamps it to `10`.
+    assert_pack_from_matches_fresh(
+        &mut plan,
+        &append_base,
+        append_base.len(),
+        "tail append merge",
+    );
+    assert_eq!(plan.runs.len(), 1);
+    assert_eq!(plan.runs[0].wide_range(), 0..15);
+
+    // 5. Truncating below MIN_COMPACT_GLYPH_RUN clears cleanly; calling `pack_from` after `clear()` repacks.
+    blocks.truncate(MIN_COMPACT_GLYPH_RUN - 1);
+    assert_pack_from_matches_fresh(&mut plan, &blocks, blocks.len(), "truncate below min");
+    assert!(plan.is_empty());
+    plan.clear();
+    assert_pack_from_matches_fresh(&mut plan, &scene, 20, "pack_from after clear");
+}
+
+#[test]
+fn pack_from_differential_fuzz_bit_identical_to_fresh_pack() {
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let make_inst = |r: u64, idx: usize| -> Instance {
+        match r % 16 {
+            0..=9 => {
+                let page = ((r >> 4) % 2) as u32;
+                let style_id = ((r >> 8) % 74) as usize;
+                gray_glyph(idx as f32 * 8.0, 0.0, page, palette_color(style_id))
+            }
+            10..=11 => rect_inst(idx as f32 * 8.0, 0.0, [0.3, 0.4, 0.5, 1.0]),
+            12 => lcd_glyph(idx as f32 * 8.0, 0.0),
+            13 => image_inst(idx as f32 * 8.0, 0.0, [1.0; 4]),
+            14 => layer_begin(),
+            _ => layer_end(),
+        }
+    };
+
+    let mut scene = Vec::new();
+    let mut plan = CompactGlyphPlan::default();
+    for step in 0..400usize {
+        let prev_scene = scene.clone();
+        let op = next_u64() % 10;
+        match op {
+            0..=4 if !scene.is_empty() => {
+                // Edit a contiguous run of 1..=14 slots anywhere in the scene.
+                let start = (next_u64() as usize) % scene.len();
+                let count = 1 + ((next_u64() as usize) % 14).min(scene.len() - start);
+                let burst_glyph = (next_u64() % 3) != 0;
+                let burst_page = ((next_u64() >> 3) % 2) as u32;
+                let burst_style = ((next_u64() >> 6) % 74) as usize;
+                for i in start..start + count {
+                    scene[i] = if burst_glyph {
+                        gray_glyph(
+                            i as f32 * 8.0,
+                            0.0,
+                            burst_page,
+                            palette_color((burst_style + (i - start) / 2) % 74),
+                        )
+                    } else {
+                        make_inst(next_u64(), i)
+                    };
+                }
+            }
+            5..=6 => {
+                // Append a burst of 1..=24 instances (capped at 320).
+                let add = 1 + ((next_u64() as usize) % 24);
+                let target = (scene.len() + add).min(320);
+                let burst_glyph = (next_u64() % 2) == 0;
+                let burst_style = ((next_u64() >> 4) % 74) as usize;
+                while scene.len() < target {
+                    let i = scene.len();
+                    scene.push(if burst_glyph {
+                        gray_glyph(i as f32 * 8.0, 0.0, 0, palette_color(burst_style))
+                    } else {
+                        make_inst(next_u64(), i)
+                    });
+                }
+            }
+            7 if !scene.is_empty() => {
+                // Truncate tail.
+                let new_len = (next_u64() as usize) % scene.len();
+                scene.truncate(new_len);
+            }
+            8 if scene.len() < 300 => {
+                // Insert a layer or rect or glyph in the middle.
+                let pos = if scene.is_empty() {
+                    0
+                } else {
+                    (next_u64() as usize) % (scene.len() + 1)
+                };
+                scene.insert(pos, make_inst(next_u64(), pos));
+            }
+            _ => {
+                // Full regeneration or clear.
+                let len = (next_u64() as usize) % 120;
+                scene = (0..len).map(|i| make_inst(next_u64(), i)).collect();
+            }
+        }
+
+        let shared = prev_scene.len().min(scene.len());
+        let exact_first_dirty = (0..shared)
+            .find(|&i| bytemuck::bytes_of(&prev_scene[i]) != bytemuck::bytes_of(&scene[i]))
+            .unwrap_or(shared);
+        // Randomly pass exact `first_dirty` or a conservative earlier lower bound.
+        let passed_dirty = if (next_u64() % 4) == 0 {
+            exact_first_dirty.saturating_sub((next_u64() as usize) % 12)
+        } else {
+            exact_first_dirty
+        };
+        assert_pack_from_matches_fresh(
+            &mut plan,
+            &scene,
+            passed_dirty,
+            &format!("fuzz step {step} (dirty={passed_dirty}, exact={exact_first_dirty})"),
+        );
+    }
+}
+
+#[test]
+fn non_glyph_dirty_bypass_and_removal_soundness() {
+    // 1. `span_overlaps_ranges` boundary checks.
+    let ranges = [10u32..20, 30..40];
+    assert!(!span_overlaps_ranges(&[], &(0..10)));
+    assert!(!span_overlaps_ranges(&ranges, &(5..5)));
+    assert!(!span_overlaps_ranges(&ranges, &(0..10)));
+    assert!(span_overlaps_ranges(&ranges, &(0..11)));
+    assert!(span_overlaps_ranges(&ranges, &(12..18)));
+    assert!(span_overlaps_ranges(&ranges, &(19..25)));
+    assert!(!span_overlaps_ranges(&ranges, &(20..30)));
+    assert!(span_overlaps_ranges(&ranges, &(20..31)));
+    assert!(!span_overlaps_ranges(&ranges, &(40..50)));
+
+    // 2. End-to-end shadow diff + bypass checks with real `block_hash::diff_shadow_with`.
+    // Layout:
+    //   0: rect (hover target)
+    //   1: image (tint target)
+    //   2..12: 10 gray glyphs (compacted -> wide_skipped = [2..12])
+    //   12: rect separator
+    //   13..16: 3 gray glyphs (< MIN_COMPACT_GLYPH_RUN -> NOT in wide_skipped)
+    //   16: layer_begin (NOT in wide_skipped)
+    //   17..29: 12 gray glyphs inside layer (NOT in wide_skipped)
+    //   29: layer_end (NOT in wide_skipped)
+    let mut base = Vec::new();
+    base.push(rect_inst(0.0, 0.0, [0.2, 0.2, 0.2, 1.0]));
+    base.push(image_inst(20.0, 0.0, [1.0; 4]));
+    for i in 0..10 {
+        base.push(gray_glyph(i as f32 * 8.0, 20.0, 0, [1.0; 4]));
+    }
+    base.push(rect_inst(0.0, 36.0, [0.3, 0.3, 0.3, 1.0]));
+    for i in 0..3 {
+        base.push(gray_glyph(i as f32 * 8.0, 52.0, 0, [0.9; 4]));
+    }
+    base.push(layer_begin());
+    for i in 0..12 {
+        base.push(gray_glyph(i as f32 * 8.0, 68.0, 0, [0.8; 4]));
+    }
+    base.push(layer_end());
+
+    let mut plan = CompactGlyphPlan::default();
+    plan.pack(&base);
+    let wide_skipped: Vec<Range<u32>> = plan.runs.iter().map(|r| r.wide_range()).collect();
+    assert_eq!(wide_skipped, vec![2..12]);
+
+    let run_bypass_check = |next: &[Instance], compact_synced: bool| -> bool {
+        let mut held = base.clone();
+        let prev_len = held.len();
+        let mut dirty_spans = Vec::new();
+        let (diff, _) = diff_shadow_with(&mut held, next, true, None, 0, |start, slice| {
+            dirty_spans.push(start..start + slice.len());
+        });
+        can_bypass_compact_for_shadow_spans(
+            prev_len,
+            next,
+            dirty_spans,
+            &wide_skipped,
+            diff.rebatch,
+            compact_synced,
+            !wide_skipped.is_empty(),
+        )
+    };
+
+    // 2a. Hover color + clip update on rect (0) and tint on image (1): MUST bypass!
+    let mut hover = base.clone();
+    hover[0].fill = [0.4, 0.5, 0.9, 1.0];
+    hover[0].clip = [0.0, 0.0, 100.0, 100.0];
+    hover[1].fill = [0.9, 0.9, 0.9, 0.8];
+    assert!(run_bypass_check(&hover, true));
+    // Unsynced compact state must NOT bypass even for non-glyph hover edits.
+    assert!(!run_bypass_check(&hover, false));
+
+    // 2b. Mutating a glyph inside `wide_skipped` (index 5): must NOT bypass.
+    let mut glyph_move = base.clone();
+    glyph_move[5].rect[0] += 2.0;
+    assert!(!run_bypass_check(&glyph_move, true));
+
+    // 2c. Removing a glyph inside `wide_skipped` (replacing index 5 with a Rect): must NOT bypass.
+    let mut glyph_remove = base.clone();
+    glyph_remove[5] = rect_inst(40.0, 20.0, [0.5; 4]);
+    assert!(!run_bypass_check(&glyph_remove, true));
+
+    // 2d. CRITICAL: Removing a `< MIN_COMPACT_GLYPH_RUN` glyph NOT in `wide_skipped` (index 14 -> Rect):
+    // `diff.rebatch` catches the `Kind::Glyph -> Kind::Rect` transition so bypass returns false!
+    let mut short_glyph_remove = base.clone();
+    short_glyph_remove[14] = rect_inst(8.0, 52.0, [0.5; 4]);
+    assert!(!affects_compact_plan(&short_glyph_remove[14]));
+    assert!(!run_bypass_check(&short_glyph_remove, true));
+
+    // 2e. CRITICAL: Removing `Layer` (index 16) / `LayerEnd` (index 29) NOT in `wide_skipped`:
+    // replacing with `Rect` exposes 12 nested gray glyphs; `diff.rebatch` MUST reject bypass!
+    let mut layer_remove = base.clone();
+    layer_remove[16] = rect_inst(0.0, 64.0, [0.1; 4]);
+    layer_remove[29] = rect_inst(0.0, 84.0, [0.1; 4]);
+    assert!(!run_bypass_check(&layer_remove, true));
+
+    // 2f. Adding a glyph on top of a Rect (index 12 -> Glyph): must NOT bypass.
+    let mut glyph_add = base.clone();
+    glyph_add[12] = gray_glyph(0.0, 36.0, 0, [1.0; 4]);
+    assert!(!run_bypass_check(&glyph_add, true));
+
+    // 2g. Appending or truncating even non-glyph rects changes length: must NOT bypass.
+    let mut appended = base.clone();
+    appended.push(rect_inst(0.0, 100.0, [0.2; 4]));
+    assert!(!run_bypass_check(&appended, true));
+    let mut truncated = base.clone();
+    truncated.pop();
+    assert!(!run_bypass_check(&truncated, true));
+}
+
+#[test]
+fn upload_delta_prefix_skip_and_shadow_sync() {
+    let make_g = |i: usize, x: f32, style: u32| CompactGlyphInstance {
+        rect: [x, 0.0, 8.0, 12.0],
+        uv_origin: [(i % 256) as u16, 4],
+        style_index: style,
+    };
+
+    let mut prev = Vec::new();
+    let base: Vec<CompactGlyphInstance> = (0..120).map(|i| make_g(i, i as f32 * 8.0, 0)).collect();
+
+    // 1. `!use_shadow` (initial / recreated / SyncedIdle): full upload + populate shadow.
+    assert_eq!(
+        diff_and_sync_glyph_shadow(&base, &mut prev, false, 100),
+        Some(0..120)
+    );
+    assert_eq!(prev, base);
+
+    // 2. Identical frame with full prefix retained: zero upload range.
+    assert_eq!(
+        diff_and_sync_glyph_shadow(&base, &mut prev, true, 120),
+        None
+    );
+    assert_eq!(prev, base);
+
+    // 3. Tail edit [108..112] with `retained_glyphs = 100`: uploads ONLY 108..112 and syncs shadow.
+    let mut edited = base.clone();
+    for g in &mut edited[108..112] {
+        g.rect[0] += 3.0;
+        g.style_index = 2;
+    }
+    assert_eq!(
+        diff_and_sync_glyph_shadow(&edited, &mut prev, true, 100),
+        Some(108..112)
+    );
+    assert_eq!(prev, edited);
+
+    // 4. Pure append (120 -> 135) with `retained_glyphs = 120`: uploads ONLY 120..135.
+    let mut grown = edited.clone();
+    for i in 120..135 {
+        grown.push(make_g(i, i as f32 * 8.0, 1));
+    }
+    assert_eq!(
+        diff_and_sync_glyph_shadow(&grown, &mut prev, true, 120),
+        Some(120..135)
+    );
+    assert_eq!(prev, grown);
+
+    // 5. Edit + grow (135 -> 142, retained = 100, edited at 130): uploads 130..142.
+    let mut edit_grow = grown.clone();
+    edit_grow[130].rect[1] = 16.0;
+    for i in 135..142 {
+        edit_grow.push(make_g(i, i as f32 * 8.0, 3));
+    }
+    assert_eq!(
+        diff_and_sync_glyph_shadow(&edit_grow, &mut prev, true, 100),
+        Some(130..142)
+    );
+    assert_eq!(prev, edit_grow);
+
+    // 6. Pure shrink (142 -> 90, retained = 90): uploads nothing, truncates shadow to 90.
+    let shrunk = edit_grow[..90].to_vec();
+    assert_eq!(
+        diff_and_sync_glyph_shadow(&shrunk, &mut prev, true, 90),
+        None
+    );
+    assert_eq!(prev, shrunk);
+
+    // 7. Edit + shrink (90 -> 80, retained = 60, edited [70..74]): uploads ONLY 70..74, truncates to 80.
+    let mut edit_shrink = shrunk[..80].to_vec();
+    for g in &mut edit_shrink[70..74] {
+        g.uv_origin[1] = 32;
+    }
+    assert_eq!(
+        diff_and_sync_glyph_shadow(&edit_shrink, &mut prev, true, 60),
+        Some(70..74)
+    );
+    assert_eq!(prev, edit_shrink);
+
+    // 8. Oversized `retained_glyphs` clamps safely to `shared`.
+    assert_eq!(
+        diff_and_sync_glyph_shadow(&edit_shrink, &mut prev, true, 999),
+        None
+    );
+    assert_eq!(prev, edit_shrink);
+
+    // 9. Empty slice clears shadow without upload.
+    assert_eq!(diff_and_sync_glyph_shadow(&[], &mut prev, false, 0), None);
+    assert!(prev.is_empty());
+}
