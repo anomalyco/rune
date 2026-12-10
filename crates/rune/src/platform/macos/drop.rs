@@ -89,7 +89,8 @@ fn register(key: usize) -> DropTarget {
 
 fn with_dest_mut(key: usize, token: Option<u64>, f: impl FnOnce(&mut Dest)) {
     DESTS.with(|d| {
-        if let Some(dest) = d.borrow_mut().get_mut(&key).filter(|dest| token.is_none_or(|t| dest.token == t)) {
+        let mut map = d.borrow_mut();
+        if let Some(dest) = map.get_mut(&key).filter(|dest| token.is_none_or(|t| dest.token == t)) {
             f(dest);
         }
     });
@@ -102,7 +103,11 @@ unsafe fn subclass_view(view: &AnyObject) -> bool {
     // SAFETY: caller guarantees `view` is a live ObjC object on the main thread.
     if unsafe { kvo_observed(view) } { return false; }
     let base = view.class();
-    let Ok(name) = std::ffi::CString::new(format!("RuneDrops_{}", base.name().to_string_lossy())) else { return false };
+    let base_name = base.name().to_bytes();
+    let mut bytes = Vec::with_capacity(b"RuneDrops_".len() + base_name.len() + 1);
+    bytes.extend_from_slice(b"RuneDrops_");
+    bytes.extend_from_slice(base_name);
+    let Ok(name) = std::ffi::CString::new(bytes) else { return false };
     let class = match ClassBuilder::new(&name, base) {
         Some(mut b) => {
             // SAFETY: each signature matches NSDraggingDestination's methods on NSView.

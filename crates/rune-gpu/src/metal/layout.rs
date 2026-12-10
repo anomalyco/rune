@@ -245,7 +245,7 @@ impl BindGroupLayout {
     ) -> Self {
         let label = desc.label.unwrap_or("bind group layout");
         let mut entries = desc.entries.to_vec();
-        entries.sort_by_key(|e| e.binding);
+        entries.sort_unstable_by_key(|e| e.binding);
         for entry in &entries {
             if let Err(msg) = crate::external_texture::validate_bind_group_layout_entry(device_features, entry, label)
                 .and_then(|()| crate::ray_query::validate_bind_group_layout_entry(device_features, entry, label))
@@ -270,7 +270,7 @@ impl BindGroupLayout {
     /// dev-only `render_msl` translator).
     pub(super) fn from_entries_unchecked(entries: &[wgpu::BindGroupLayoutEntry]) -> Self {
         let mut sorted = entries.to_vec();
-        sorted.sort_by_key(|e| e.binding);
+        sorted.sort_unstable_by_key(|e| e.binding);
         BindGroupLayout { entries: sorted.into(), valid: true }
     }
 }

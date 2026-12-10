@@ -285,7 +285,7 @@ impl RuntimeCore {
             let (mut c, mut contiguous) = (v + 1, true);
             while c < end {
                 let cr = k.recs[c];
-                if !cr.keep || cr.inst[0] != ie || cr.hits[0] != he || cr.wheel[0] != we
+                if !cr.keep || cr.capture_slot != 0 || cr.inst[0] != ie || cr.hits[0] != he || cr.wheel[0] != we
                     || cr.overlay[0] != oe || cr.help[0] != hle || cr.drop[0] != de || cr.end as usize <= c
                 {
                     contiguous = false;

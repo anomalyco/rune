@@ -22,6 +22,7 @@ mod group_member;
 mod group_opacity;
 mod hidden;
 mod hold_layout;
+mod hover_carry_and_flight;
 mod hover_scale;
 mod icon_anim_fps;
 mod icon_dynamic;

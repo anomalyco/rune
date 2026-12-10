@@ -73,21 +73,32 @@ impl TimelineState {
         TimelineHit::TrackEmpty { track_id, frame }
     }
 
+    fn hit_clip_id(&self, lane_x: f32, lane_y: f32) -> Option<&ClipId> {
+        let track = self.track_at_y(lane_y)?;
+        for clip in self.clips.iter().rev() {
+            if clip.track_id != track.id {
+                continue;
+            }
+            let x0 = self.frame_to_x(clip.start as f64);
+            let x1 = self.frame_to_x(clip.end() as f64);
+            if lane_x < x0 - 2.0 || lane_x > x1 + 2.0 {
+                continue;
+            }
+            return Some(&clip.id);
+        }
+        None
+    }
+
     /// Updates hovered clip state from a lane-local pointer position. Returns `true` if changed.
     pub fn update_hover(&mut self, lane_x: f32, lane_y: f32) -> bool {
-        let next = match self.hit_test(lane_x, lane_y) {
-            TimelineHit::ClipBody { clip_id, .. }
-            | TimelineHit::ClipTrimStart { clip_id, .. }
-            | TimelineHit::ClipTrimEnd { clip_id, .. } => Some(clip_id),
-            TimelineHit::TrackEmpty { .. } | TimelineHit::Empty { .. } => None,
-        };
-        if next != self.hovered_clip {
-            self.hovered_clip = next;
-            self.sync_lanes_shape();
-            true
-        } else {
-            false
+        let next = self.hit_clip_id(lane_x, lane_y);
+        if next == self.hovered_clip.as_ref() {
+            return false;
         }
+        let next = next.cloned();
+        self.hovered_clip = next;
+        self.sync_lanes_shape();
+        true
     }
 
     /// Clears any active clip hover state. Returns `true` if a clip was hovered.
@@ -322,7 +333,8 @@ impl TimelineState {
                 restored: snapshot,
             };
         }
-        let diffs: Vec<_> = p.all_diffs().into_iter().filter(|d| !d.is_noop()).collect();
+        let mut diffs = p.all_diffs();
+        diffs.retain(|d| !d.is_noop());
         apply_diffs(&mut self.clips, &diffs);
         self.sync_live_shapes();
         TimelineDragTransaction::Commit { id: tx_id, kind, delta: p.delta, diffs }

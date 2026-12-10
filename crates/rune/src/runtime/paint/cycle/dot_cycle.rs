@@ -454,12 +454,27 @@ impl RuntimeCore {
     }
 
     /// Adjusts `PaintKeep::dot_cycles` when a layer opened at `start` folds into its lone primitive.
-    pub(in crate::runtime::paint) fn unmark_dot_cycles_after(k: &mut PaintKeep, start: usize) {
+    pub(in crate::runtime::paint) fn unmark_dot_cycles_after(k: &mut PaintKeep, start: usize, owner_slot: u8) {
         for kd in &mut k.dot_cycles {
+            if k.recs.get(kd.node).is_some_and(|r| r.capture_slot != owner_slot) { continue; }
             match &mut kd.kind {
                 KeptDotKind::Gpu(g) if g.slot.first_inst > start => g.slot.first_inst -= 1,
                 KeptDotKind::Ca(c) if c.after_instance > start => c.after_instance -= 1,
                 _ => {}
+            }
+        }
+    }
+
+    /// Rebases GPU `KeptDotCycle` instance offsets inside a closing eligible retained capture.
+    pub(in crate::runtime::paint) fn rebase_retained_dot_cycles(
+        k: &mut PaintKeep, start_node: usize, end_node: usize, inst_start: usize, slot: u8,
+    ) {
+        for kd in &mut k.dot_cycles {
+            if kd.node < start_node || kd.node >= end_node { continue; }
+            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot != slot) { continue; }
+            if let KeptDotKind::Gpu(g) = &mut kd.kind {
+                g.slot.first_inst = g.slot.first_inst.saturating_sub(inst_start);
+                g.steppable = false;
             }
         }
     }

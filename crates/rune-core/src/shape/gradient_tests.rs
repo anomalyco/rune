@@ -272,7 +272,7 @@ fn gradient_heap_promotion_and_trait_parity_across_stop_counts() {
         let expected = reference_normalize(raw);
         assert_eq!(grad.stops(), expected.as_slice());
 
-        let as_heap = super::Stops::Heap(expected.clone());
+        let as_heap = super::Stops::Heap(expected.clone().into_boxed_slice());
         assert_eq!(grad.stops, as_heap);
         assert_eq!(format!("{:?}", grad.stops), format!("{expected:?}"));
         assert_eq!(hash_of(&grad.stops), hash_of(&as_heap));
@@ -289,7 +289,7 @@ fn gradient_heap_promotion_and_trait_parity_across_stop_counts() {
     }
 
     // Empty inline and empty heap agree on PartialEq, Debug, and Hash.
-    let empty_heap = super::Stops::Heap(Vec::new());
+    let empty_heap = super::Stops::Heap(Box::default());
     assert_eq!(super::Stops::Empty, empty_heap);
     assert_eq!(format!("{:?}", super::Stops::Empty), format!("{empty_heap:?}"));
     assert_eq!(hash_of(&super::Stops::Empty), hash_of(&empty_heap));

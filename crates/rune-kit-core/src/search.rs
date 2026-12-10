@@ -155,9 +155,19 @@ impl Folder {
             let mut buf = [0; 4];
             let decomposed = self.nfd.normalize(c.encode_utf8(&mut buf));
             let mut chars = decomposed.chars();
-            match chars.next() {
-                Some(base) if chars.clone().all(is_mark) && decomposed.chars().count() > 1 => out.push(base),
-                _ => out.push(c),
+            if let Some(base) = chars.next() {
+                let mut has_mark = false;
+                let mut all_marks = true;
+                for m in chars {
+                    if !is_mark(m) {
+                        all_marks = false;
+                        break;
+                    }
+                    has_mark = true;
+                }
+                out.push(if has_mark && all_marks { base } else { c });
+            } else {
+                out.push(c);
             }
         }
     }
@@ -185,8 +195,13 @@ fn plain_letter(c: char) -> Option<&'static str> {
 
 /// Half-width katakana U+FF61-FF9F as their full-width forms.
 fn halfwidth_kana(c: char) -> char {
-    const KANA: &str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜";
-    KANA.chars().nth(c as usize - 0xFF61).unwrap_or(c)
+    const KANA: [char; 63] = [
+        '。', '「', '」', '、', '・', 'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ', 'ー', 'ア', 'イ',
+        'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ', 'タ', 'チ', 'ツ', 'テ', 'ト',
+        'ナ', 'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ', 'ミ', 'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ',
+        'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン', '゛', '゜',
+    ];
+    (c as usize).checked_sub(0xFF61).and_then(|i| KANA.get(i).copied()).unwrap_or(c)
 }
 
 /// The voiced form of full-width kana `before` with half-width mark `mark` (ﾞ U+FF9E, ﾟ U+FF9F).

@@ -113,20 +113,29 @@ impl FileTree {
             if path.is_empty() {
                 continue;
             }
-            let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-            let file = parts.pop().unwrap();
-            let dir = parts.iter().fold(&mut root, |d, p| d.dir(p));
-            dir.files.push((file.to_owned(), data));
+            let mut parts = path.split('/').filter(|p| !p.is_empty());
+            let Some(mut cur) = parts.next() else {
+                continue;
+            };
+            let mut dir = &mut root;
+            for next in parts {
+                dir = dir.dir(cur);
+                cur = next;
+            }
+            dir.files.push((cur.to_owned(), data));
         }
-        let mut model = TreeModel::new().key(self.key.clone());
+        let mut model = TreeModel::new().key(self.key);
         fn emit<D>(model: &mut TreeModel<FileNode<D>>, compact: bool, parent: Option<&str>, prefix: &str, dir: Dir<D>) {
-            for (name, mut d) in dir.dirs {
-                let mut name = name;
+            for (mut name, mut d) in dir.dirs {
                 let mut path = join(prefix, &name);
                 while compact && d.files.is_empty() && d.dirs.len() == 1 {
                     let (n, inner) = d.dirs.pop().unwrap();
-                    name = format!("{name}/{n}");
-                    path = join(&path, &n);
+                    name.push('/');
+                    name.push_str(&n);
+                    if !path.is_empty() {
+                        path.push('/');
+                    }
+                    path.push_str(&n);
                     d = inner;
                 }
                 model.insert_branch(parent, path.clone(), FileNode { name, path: path.clone(), dir: true, data: None });
@@ -139,7 +148,14 @@ impl FileTree {
             }
         }
         fn join(a: &str, b: &str) -> String {
-            if a.is_empty() { b.to_owned() } else { format!("{a}/{b}") }
+            if a.is_empty() {
+                return b.to_owned();
+            }
+            let mut out = String::with_capacity(a.len() + 1 + b.len());
+            out.push_str(a);
+            out.push('/');
+            out.push_str(b);
+            out
         }
         emit(&mut model, self.compact, None, "", root);
         let dirs_first = self.dirs_first;

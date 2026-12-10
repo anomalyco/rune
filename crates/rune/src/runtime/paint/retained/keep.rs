@@ -1,0 +1,603 @@
+//! Retained-layer `PaintKeep` support for descendants strictly inside an active eligible
+//! [`crate::El::retained_layer`] capture.
+//!
+//! While a capture is open, descendant `PaintRec` entries record live buffer offsets and are tagged
+//! with [`ACTIVE_CAPTURE_SLOT`]. When the capture closes as eligible, its descendants' slice ranges
+//! are rebased relative to the capture start and tagged with a compact 1-based slot index
+//! (`1..=254`). On the next frame, kept copies and debug self-checks read instances and marks
+//! zero-copy from `PresentBridge::contents[content_idx]` and raw hits from pooled twin buffers.
+
+use std::ops::Range;
+
+use rune_motion::NodeId;
+use rune_paint::Instance;
+use rune_present::POSE_MAX_RETAINED_INSTANCES;
+
+use crate::present::{LayerContentKey, OpenRetainedCapture, RetainedLayerId};
+
+use super::super::keep::PaintRec;
+use super::super::state::PaintState;
+use crate::runtime::RuntimeCore;
+
+/// `PaintRec::capture_slot` for ordinary base-stream nodes.
+pub(in crate::runtime::paint) const BASE_CAPTURE_SLOT: u8 = 0;
+/// Temporary `PaintRec::capture_slot` for nodes opened inside an in-progress eligible capture
+/// before `close_open_retained_capture` rebases their ranges.
+pub(in crate::runtime::paint) const ACTIVE_CAPTURE_SLOT: u8 = u8::MAX;
+/// Maximum number of retained layers tracked per frame by compact `u8` slot tags (`1..=254`).
+const MAX_RETAINED_KEEP_SLOTS: usize = (u8::MAX - 1) as usize;
+
+#[derive(Clone, Copy, Debug)]
+struct RetainedKeepSlot {
+    layer_id: RetainedLayerId,
+    content_idx: usize,
+    content_key: LayerContentKey,
+    cull_rect_px: [f32; 4],
+    budget_exceeded: bool,
+    hits_base: usize,
+    hits_len: usize,
+    wheel_base: usize,
+    wheel_len: usize,
+    help_base: usize,
+    help_len: usize,
+    overlay_base: usize,
+    overlay_len: usize,
+}
+
+/// Previous-frame retained-capture metadata and pooled raw hit/wheel/help/overlay slices stored on
+/// `PaintKeep`. Stays completely empty (0 heap allocations) when a window has no retained layers.
+#[derive(Default)]
+pub(in crate::runtime::paint) struct RetainedKeepState {
+    cur_slots: Vec<RetainedKeepSlot>,
+    prev_slots: Vec<RetainedKeepSlot>,
+    cur_hits: Vec<(NodeId, [f32; 4])>,
+    prev_hits: Vec<(NodeId, [f32; 4])>,
+    cur_wheel: Vec<(NodeId, [f32; 4])>,
+    prev_wheel: Vec<(NodeId, [f32; 4])>,
+    cur_help: Vec<(NodeId, [f32; 4], usize, Option<usize>)>,
+    prev_help: Vec<(NodeId, [f32; 4], usize, Option<usize>)>,
+    cur_overlay: Vec<[f32; 4]>,
+    prev_overlay: Vec<[f32; 4]>,
+    node_unpainted: bool,
+}
+
+impl RetainedKeepState {
+    /// Swaps current-frame retained keep metadata into `prev_*` at the start of a new paint.
+    pub(in crate::runtime::paint) fn swap(&mut self) {
+        std::mem::swap(&mut self.cur_slots, &mut self.prev_slots);
+        self.cur_slots.clear();
+        std::mem::swap(&mut self.cur_hits, &mut self.prev_hits);
+        self.cur_hits.clear();
+        std::mem::swap(&mut self.cur_wheel, &mut self.prev_wheel);
+        self.cur_wheel.clear();
+        std::mem::swap(&mut self.cur_help, &mut self.prev_help);
+        self.cur_help.clear();
+        std::mem::swap(&mut self.cur_overlay, &mut self.prev_overlay);
+        self.cur_overlay.clear();
+        self.node_unpainted = false;
+    }
+
+    /// Marks that the node currently being painted omitted lines or imagery in an active scrollable
+    /// retained capture so it repaints next frame and keeps `PaintedCoverage` exact.
+    #[inline]
+    pub(in crate::runtime::paint) fn mark_node_unpainted(&mut self) {
+        self.node_unpainted = true;
+    }
+
+    /// Consumes the per-node unpainted coverage flag when `keep_painted` finishes a node.
+    #[inline]
+    pub(in crate::runtime::paint) fn take_node_unpainted(&mut self) -> bool {
+        std::mem::take(&mut self.node_unpainted)
+    }
+
+    /// Releases excess swap capacity on rest while keeping live `cur_*` intact for the next paint.
+    pub(in crate::runtime::paint) fn rest(&mut self, idle_rest: bool) {
+        use crate::runtime::rest::{shrink_clear, shrink_vec};
+        let cap = if idle_rest { 0 } else { 32 };
+        shrink_vec(&mut self.cur_slots, 8);
+        shrink_clear(&mut self.prev_slots, 8);
+        shrink_vec(&mut self.cur_hits, cap);
+        shrink_clear(&mut self.prev_hits, cap);
+        shrink_vec(&mut self.cur_wheel, cap);
+        shrink_clear(&mut self.prev_wheel, cap);
+        shrink_vec(&mut self.cur_help, cap);
+        shrink_clear(&mut self.prev_help, cap);
+        shrink_vec(&mut self.cur_overlay, cap);
+        shrink_clear(&mut self.prev_overlay, cap);
+        self.node_unpainted = false;
+    }
+
+    /// Approximate Rust heap bytes held by retained keep metadata and raw hit swap buffers.
+    #[inline]
+    pub(in crate::runtime::paint) fn retained_bytes(&self) -> usize {
+        #[inline(always)]
+        fn vb<T>(v: &Vec<T>) -> usize {
+            v.capacity().saturating_mul(std::mem::size_of::<T>())
+        }
+        vb(&self.cur_slots)
+            + vb(&self.prev_slots)
+            + vb(&self.cur_hits)
+            + vb(&self.prev_hits)
+            + vb(&self.cur_wheel)
+            + vb(&self.prev_wheel)
+            + vb(&self.cur_help)
+            + vb(&self.prev_help)
+            + vb(&self.cur_overlay)
+            + vb(&self.prev_overlay)
+    }
+}
+
+/// Borrowed previous-frame output slices for a kept `PaintRec`, resolved either from `PaintKeep`'s
+/// base-stream buffers or from `PresentBridge::contents[slot]` + `RetainedKeepState`.
+pub(in crate::runtime::paint) struct PrevPaintSlices<'a> {
+    pub(in crate::runtime::paint) instances: &'a [Instance],
+    pub(in crate::runtime::paint) marks: Option<&'a [u32]>,
+    pub(in crate::runtime::paint) hits: &'a [(NodeId, [f32; 4])],
+    pub(in crate::runtime::paint) wheel: &'a [(NodeId, [f32; 4])],
+    pub(in crate::runtime::paint) overlay: &'a [[f32; 4]],
+    pub(in crate::runtime::paint) help: &'a [(NodeId, [f32; 4], usize, Option<usize>)],
+    pub(in crate::runtime::paint) drop: &'a [(NodeId, [f32; 4], usize)],
+}
+
+#[inline(always)]
+fn range_of(a: [u32; 2]) -> Range<usize> {
+    a[0] as usize..a[1] as usize
+}
+
+#[inline(always)]
+fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
+    base + a[0] as usize..base + a[1] as usize
+}
+
+/// Resolves the previous-frame output slices for `was` from either `PaintKeep` (base stream) or
+/// `PresentBridge::contents` + `RetainedKeepState` (retained capture descendant).
+///
+/// # Invariants
+/// For retained records (`was.capture_slot != BASE_CAPTURE_SLOT`), callers must have already
+/// validated `was` via `retained_keep_slot_matches` and `retained_keep_can_copy` in the same
+/// frame so `prev_slots`, `bridge.contents`, and all recorded slice ranges are guaranteed in-bounds.
+#[track_caller]
+pub(in crate::runtime::paint) fn prev_paint_slices<'a>(
+    paint: &'a PaintState,
+    was: PaintRec,
+) -> PrevPaintSlices<'a> {
+    let k = &paint.keep;
+    if was.capture_slot == BASE_CAPTURE_SLOT {
+        return PrevPaintSlices {
+            instances: &k.instances[range_of(was.inst)],
+            marks: k.marks.get(range_of(was.inst)),
+            hits: &k.hits[range_of(was.hits)],
+            wheel: &k.wheel[range_of(was.wheel)],
+            overlay: &k.overlay[range_of(was.overlay)],
+            help: &k.help[range_of(was.help)],
+            drop: &k.drop[range_of(was.drop)],
+        };
+    }
+    let slot = &k.retained.prev_slots[(was.capture_slot - 1) as usize];
+    let content = &paint.present.as_deref().unwrap().contents[slot.content_idx];
+    PrevPaintSlices {
+        instances: &content.instances[range_of(was.inst)],
+        marks: content
+            .marks
+            .as_deref()
+            .and_then(|m| m.get(range_of(was.inst))),
+        hits: &k.retained.prev_hits[offset_range(was.hits, slot.hits_base)],
+        wheel: &k.retained.prev_wheel[offset_range(was.wheel, slot.wheel_base)],
+        overlay: &k.retained.prev_overlay[offset_range(was.overlay, slot.overlay_base)],
+        help: &k.retained.prev_help[offset_range(was.help, slot.help_base)],
+        drop: &[],
+    }
+}
+
+/// Copies a kept subtree's previous-frame instances, marks, and hit lists into `rt`, applying
+/// `shift_pt` (`[ddx, ddy]`) to hit rectangles when scroll-shifting.
+pub(in crate::runtime::paint) fn copy_prev_slices(
+    rt: &mut RuntimeCore,
+    r: PaintRec,
+    inst_base: usize,
+    hit_base: usize,
+    shift_pt: Option<[f32; 2]>,
+) {
+    let shift_rect = |rect: [f32; 4], d: [f32; 2]| [rect[0] + d[0], rect[1] + d[1], rect[2] + d[0], rect[3] + d[1]];
+    let mut found_marker = false;
+    {
+        let prev = prev_paint_slices(&rt.paint, r);
+        rt.instances.extend_from_slice(prev.instances);
+        if rt.track_marks {
+            rt.marks.resize(inst_base, 0);
+            if let Some(copied) = prev.marks {
+                found_marker = rt.paint.keep.has_marks
+                    && !rt.paint.has_compositor_markers
+                    && copied.iter().any(|&m| m != 0);
+                rt.marks.extend_from_slice(copied);
+            }
+        }
+        if let Some(d) = shift_pt {
+            rt.hit.hits.extend(prev.hits.iter().map(|&(id, rect)| (id, shift_rect(rect, d))));
+            rt.hit.wheel_hits.extend(prev.wheel.iter().map(|&(id, rect)| (id, shift_rect(rect, d))));
+            rt.hit.overlay_hits.extend(prev.overlay.iter().map(|&rect| shift_rect(rect, d)));
+        } else {
+            rt.hit.hits.extend_from_slice(prev.hits);
+            rt.hit.wheel_hits.extend_from_slice(prev.wheel);
+            rt.hit.overlay_hits.extend_from_slice(prev.overlay);
+        }
+        let seq = |sq: usize| sq + hit_base - r.hits[0] as usize;
+        let sr = |rect: [f32; 4]| shift_pt.map_or(rect, |d| shift_rect(rect, d));
+        rt.hit.help_hits.extend(prev.help.iter().map(|&(id, rect, sq, l)| (id, sr(rect), seq(sq), l)));
+        rt.hit.drop_hits.extend(prev.drop.iter().map(|&(id, rect, sq)| (id, sr(rect), seq(sq))));
+    }
+    if found_marker {
+        rt.paint.has_compositor_markers = true;
+    }
+}
+
+#[inline(always)]
+fn cull_changed_edges_safe(
+    bounds: [f32; 4],
+    shifted: [f32; 4],
+    prev_cull: [f32; 4],
+    cur_cull: [f32; 4],
+    shift_px: [f32; 2],
+) -> bool {
+    const PAD: f32 = 3.0;
+    if bounds[0] > bounds[2] || bounds[1] > bounds[3] {
+        return false;
+    }
+    if (prev_cull[0].to_bits() != cur_cull[0].to_bits() || shift_px[0] != 0.0)
+        && (bounds[0] < prev_cull[0] + PAD || shifted[0] < cur_cull[0] + PAD)
+    {
+        return false;
+    }
+    if (prev_cull[1].to_bits() != cur_cull[1].to_bits() || shift_px[1] != 0.0)
+        && (bounds[1] < prev_cull[1] + PAD || shifted[1] < cur_cull[1] + PAD)
+    {
+        return false;
+    }
+    if (prev_cull[2].to_bits() != cur_cull[2].to_bits() || shift_px[0] != 0.0)
+        && (bounds[2] > prev_cull[2] - PAD || shifted[2] > cur_cull[2] - PAD)
+    {
+        return false;
+    }
+    if (prev_cull[3].to_bits() != cur_cull[3].to_bits() || shift_px[1] != 0.0)
+        && (bounds[3] > prev_cull[3] - PAD || shifted[3] > cur_cull[3] - PAD)
+    {
+        return false;
+    }
+    true
+}
+
+#[inline(always)]
+fn box_strictly_outside(b: [f32; 4], clip: [f32; 4]) -> bool {
+    const PAD: f32 = 3.0;
+    b[2] < clip[0] - PAD || b[0] > clip[2] + PAD || b[3] < clip[1] - PAD || b[1] > clip[3] + PAD
+}
+
+impl RuntimeCore {
+    /// Determines `(keep, capture_slot)` when opening `PaintRec` for node `i`.
+    ///
+    /// Keeps `rec.keep = false` on capture roots and inside fallback captures so capture open/close
+    /// always runs, while permitting `PaintKeep` hits on descendants strictly inside an active
+    /// eligible retained capture.
+    #[inline]
+    pub(in crate::runtime::paint) fn retained_keep_open_state(
+        &mut self,
+        i: usize,
+        keep: bool,
+    ) -> (bool, u8) {
+        self.paint.keep.retained.node_unpainted = false;
+        let Some(cap) = self
+            .paint
+            .present
+            .as_deref()
+            .and_then(|p| p.open_capture.as_ref())
+        else {
+            return (keep, BASE_CAPTURE_SLOT);
+        };
+        if !cap.children_active {
+            return (keep && i != cap.node_index, BASE_CAPTURE_SLOT);
+        }
+        if cap.early_fallback.is_some() || i == cap.node_index {
+            return (false, BASE_CAPTURE_SLOT);
+        }
+        (keep, ACTIVE_CAPTURE_SLOT)
+    }
+
+    /// Effective `PaintRec::capture_slot` for descendants under a folding layer owned by `owner`.
+    ///
+    /// Capture root `owner` itself stays tagged `BASE_CAPTURE_SLOT` while its children carry
+    /// `ACTIVE_CAPTURE_SLOT`; when `owner`'s own isolation layer folds onto a single child, pass
+    /// `ACTIVE_CAPTURE_SLOT` so `unmark_after` and `unmark_dot_cycles_after` update that child.
+    #[inline]
+    pub(in crate::runtime::paint) fn retained_unmark_owner_slot(&self, owner: usize) -> u8 {
+        if let Some(cap) = self
+            .paint
+            .present
+            .as_deref()
+            .and_then(|p| p.open_capture.as_ref())
+            && cap.node_index == owner
+            && cap.children_active
+            && cap.early_fallback.is_none()
+        {
+            return ACTIVE_CAPTURE_SLOT;
+        }
+        self.paint.keep.recs[owner].capture_slot
+    }
+
+    /// Returns `true` when `was_slot` matches the active capture context (both base stream, or both
+    /// descendants of the same eligible retained layer with intact `PresentBridge::contents`).
+    #[inline]
+    pub(in crate::runtime::paint) fn retained_keep_slot_matches(&self, was_slot: u8) -> bool {
+        if was_slot == BASE_CAPTURE_SLOT {
+            return !self.paint.is_capturing_retained();
+        }
+        if was_slot == ACTIVE_CAPTURE_SLOT {
+            return false;
+        }
+        let Some(slot) = self
+            .paint
+            .keep
+            .retained
+            .prev_slots
+            .get((was_slot - 1) as usize)
+        else {
+            return false;
+        };
+        let Some(bridge) = self.paint.present.as_deref() else {
+            return false;
+        };
+        let Some(cap) = bridge.open_capture.as_ref() else {
+            return false;
+        };
+        cap.children_active
+            && cap.early_fallback.is_none()
+            && !slot.budget_exceeded
+            && !cap.budget_exceeded
+            && cap.spec.id == slot.layer_id
+            && bridge
+                .contents
+                .get(slot.content_idx)
+                .is_some_and(|c| c.layer_id == slot.layer_id && c.key == slot.content_key)
+    }
+
+    /// Verifies content key, slice bounds, instance budget headroom, `DotCycle` viewport wake
+    /// safety, unseen nowrap-text bounds, and cull-window compatibility before copying retained
+    /// descendant `r` spanning `span = (i, o, end)`.
+    pub(in crate::runtime::paint) fn retained_keep_can_copy(
+        &self,
+        r: PaintRec,
+        span: (usize, usize, usize),
+        geom: (bool, [f32; 4], [f32; 4], [f32; 2]),
+    ) -> bool {
+        let (i, o, end) = span;
+        let (any_seen, bounds, cull, shift_px) = geom;
+        let Some(slot) = self
+            .paint
+            .keep
+            .retained
+            .prev_slots
+            .get((r.capture_slot - 1) as usize)
+        else {
+            return false;
+        };
+        let Some(bridge) = self.paint.present.as_deref() else {
+            return false;
+        };
+        let Some(cap) = bridge.open_capture.as_ref() else {
+            return false;
+        };
+        let Some(content) = bridge
+            .contents
+            .get(slot.content_idx)
+            .filter(|c| c.layer_id == slot.layer_id && c.key == slot.content_key)
+        else {
+            return false;
+        };
+        if r.inst[1] < r.inst[0]
+            || (r.inst[1] as usize) > content.instances.len()
+            || r.hits[1] < r.hits[0]
+            || (r.hits[1] as usize) > slot.hits_len
+            || r.wheel[1] < r.wheel[0]
+            || (r.wheel[1] as usize) > slot.wheel_len
+            || r.help[1] < r.help[0]
+            || (r.help[1] as usize) > slot.help_len
+            || r.overlay[1] < r.overlay[0]
+            || (r.overlay[1] as usize) > slot.overlay_len
+            || r.drop[0] != r.drop[1]
+        {
+            return false;
+        }
+        if self.track_marks
+            && content
+                .marks
+                .as_deref()
+                .is_none_or(|m| (r.inst[1] as usize) > m.len())
+        {
+            return false;
+        }
+        if cap.spec.scroll.is_some() {
+            let add = (r.inst[1] - r.inst[0]) as usize;
+            if self
+                .instances
+                .len()
+                .saturating_sub(cap.inst_start)
+                .saturating_add(add)
+                > POSE_MAX_RETAINED_INSTANCES
+            {
+                return false;
+            }
+        }
+        let shifted_move = shift_px != [0.0, 0.0];
+        // Inside a scrollable retained capture, `shift::plan` validates against the overscan
+        // `cull_rect_px` (wider than window `vp`), so shifting a `DotCycle` could cross the window
+        // viewport edge without recomputing `loop_vis`/`wakes`; repaint the `DotCycle` row fresh.
+        if shifted_move && !self.paint.keep.prev_dot_cycles.is_empty() {
+            let o_end = o + (end - i);
+            if self
+                .paint
+                .keep
+                .prev_dot_cycles
+                .iter()
+                .any(|kd| kd.node >= o && kd.node < o_end)
+            {
+                return false;
+            }
+        }
+        let cull_same = slot.cull_rect_px.map(f32::to_bits) == cap.cull_rect_px.map(f32::to_bits);
+        // Fresh paint (`build.rs:593`) expands visibility bounds for nowrap/outdented text beyond
+        // `ShiftRec::cull`, so never reuse an unseen text leaf when the cull window or scroll pose
+        // moved.
+        if !any_seen
+            && (!cull_same || shifted_move)
+            && self.tree.nodes[i..end].iter().any(|n| n.text().is_some())
+        {
+            return false;
+        }
+        if cull_same {
+            return true;
+        }
+        let shifted = |b: [f32; 4]| [b[0] + shift_px[0], b[1] + shift_px[1], b[2] + shift_px[0], b[3] + shift_px[1]];
+        if any_seen {
+            cull_changed_edges_safe(bounds, shifted(bounds), slot.cull_rect_px, cap.cull_rect_px, shift_px)
+        } else {
+            r.inst[0] == r.inst[1]
+                && (cull[0] > cull[2] || box_strictly_outside(shifted(cull), cap.cull_rect_px))
+        }
+    }
+
+    /// Saves raw capture hits and rebases all `ACTIVE_CAPTURE_SLOT` descendant `PaintRec` entries
+    /// relative to the closing eligible capture's start offsets.
+    pub(in crate::runtime::paint) fn record_and_rebase_retained_keep(
+        &mut self,
+        cap: &OpenRetainedCapture,
+        content_idx: usize,
+        content_key: LayerContentKey,
+        starts: [usize; 5],
+    ) {
+        if !self.paint.keep.recording || self.paint.keep.in_lifted {
+            return;
+        }
+        let [inst_start, hit_start, wheel_start, help_start, overlay_start] = starts;
+        let drop_start = cap.drop_start.min(self.hit.drop_hits.len());
+        let slot_idx = self.paint.keep.retained.cur_slots.len();
+        if slot_idx >= MAX_RETAINED_KEEP_SLOTS {
+            self.invalidate_retained_keep_capture(cap);
+            return;
+        }
+        let ret = &mut self.paint.keep.retained;
+        let hits_base = ret.cur_hits.len();
+        ret.cur_hits.extend_from_slice(&self.hit.hits[hit_start..]);
+        let hits_len = ret.cur_hits.len() - hits_base;
+        let wheel_base = ret.cur_wheel.len();
+        ret.cur_wheel
+            .extend_from_slice(&self.hit.wheel_hits[wheel_start..]);
+        let wheel_len = ret.cur_wheel.len() - wheel_base;
+        let help_base = ret.cur_help.len();
+        ret.cur_help.extend(
+            self.hit.help_hits[help_start..]
+                .iter()
+                .map(|&(id, r, seq, link)| (id, r, seq.saturating_sub(hit_start), link)),
+        );
+        let help_len = ret.cur_help.len() - help_base;
+        let overlay_base = ret.cur_overlay.len();
+        ret.cur_overlay
+            .extend_from_slice(&self.hit.overlay_hits[overlay_start..]);
+        let overlay_len = ret.cur_overlay.len() - overlay_base;
+
+        ret.cur_slots.push(RetainedKeepSlot {
+            layer_id: cap.spec.id,
+            content_idx,
+            content_key,
+            cull_rect_px: cap.cull_rect_px,
+            budget_exceeded: cap.budget_exceeded,
+            hits_base,
+            hits_len,
+            wheel_base,
+            wheel_len,
+            help_base,
+            help_len,
+            overlay_base,
+            overlay_len,
+        });
+
+        let slot_tag = (slot_idx + 1) as u8;
+        let hi = self.paint.keep.hi.min(self.paint.keep.recs.len());
+        let start_node = cap.node_index.saturating_add(1);
+        if start_node < hi {
+            let (is0, hs0, ws0, os0, hls0, ds0) = (
+                inst_start as u32,
+                hit_start as u32,
+                wheel_start as u32,
+                overlay_start as u32,
+                help_start as u32,
+                drop_start as u32,
+            );
+            for rec in &mut self.paint.keep.recs[start_node..hi] {
+                if rec.capture_slot != ACTIVE_CAPTURE_SLOT {
+                    continue;
+                }
+                rec.inst = [
+                    rec.inst[0].saturating_sub(is0),
+                    rec.inst[1].saturating_sub(is0),
+                ];
+                rec.hits = [
+                    rec.hits[0].saturating_sub(hs0),
+                    rec.hits[1].saturating_sub(hs0),
+                ];
+                rec.wheel = [
+                    rec.wheel[0].saturating_sub(ws0),
+                    rec.wheel[1].saturating_sub(ws0),
+                ];
+                rec.overlay = [
+                    rec.overlay[0].saturating_sub(os0),
+                    rec.overlay[1].saturating_sub(os0),
+                ];
+                rec.help = [
+                    rec.help[0].saturating_sub(hls0),
+                    rec.help[1].saturating_sub(hls0),
+                ];
+                rec.drop = [
+                    rec.drop[0].saturating_sub(ds0),
+                    rec.drop[1].saturating_sub(ds0),
+                ];
+                rec.capture_slot = slot_tag;
+            }
+            Self::rebase_retained_dot_cycles(
+                &mut self.paint.keep,
+                start_node,
+                hi,
+                inst_start,
+                slot_tag,
+            );
+        }
+        if let Some(root_rec) = self.paint.keep.recs.get_mut(cap.node_index) {
+            root_rec.inst[1] = root_rec.inst[1].min(inst_start as u32);
+            root_rec.hits[1] = root_rec.hits[1].min(hit_start as u32);
+            root_rec.wheel[1] = root_rec.wheel[1].min(wheel_start as u32);
+            root_rec.overlay[1] = root_rec.overlay[1].min(overlay_start as u32);
+            root_rec.help[1] = root_rec.help[1].min(help_start as u32);
+            root_rec.drop[1] = root_rec.drop[1].min(drop_start as u32);
+            root_rec.keep = false;
+        }
+    }
+
+    /// Marks descendants of a capture that fell back to standard paint as non-keepable so next
+    /// frame never copies post-mutated fallback instances or hits.
+    pub(in crate::runtime::paint) fn invalidate_retained_keep_capture(
+        &mut self,
+        cap: &OpenRetainedCapture,
+    ) {
+        if !self.paint.keep.recording || self.paint.keep.in_lifted {
+            return;
+        }
+        let hi = self.paint.keep.hi.min(self.paint.keep.recs.len());
+        let start_node = cap.node_index.saturating_add(1);
+        if start_node < hi {
+            for rec in &mut self.paint.keep.recs[start_node..hi] {
+                if rec.capture_slot == ACTIVE_CAPTURE_SLOT {
+                    rec.keep = false;
+                    rec.capture_slot = BASE_CAPTURE_SLOT;
+                }
+            }
+        }
+    }
+}

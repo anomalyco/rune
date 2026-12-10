@@ -2,9 +2,10 @@
 //! delays, and the hover and press tracks hover styles and press scales animate.
 use super::*;
 
+mod carry;
 mod hold;
 pub(in crate::runtime) use hold::HoverHold;
-use hold::{Flip, FlipKind, Within, retain_active_track, scroll_carries, track_active_id};
+use hold::{Flip, FlipKind, Within, retain_active_track, track_active_id};
 
 /// `inner` is `outer` or inside it.
 pub(in crate::runtime) fn holds(outer: &str, inner: &str) -> bool {
@@ -14,6 +15,9 @@ pub(in crate::runtime) fn holds(outer: &str, inner: &str) -> bool {
 impl capture::PointerState {
     #[inline]
     pub(in crate::runtime) fn active_tracks_empty(&self) -> bool { self.hover_hold.active_tracks.is_empty() }
+
+    #[inline]
+    pub(in crate::runtime) fn flight_rests_mut(&mut self) -> &mut Vec<(NodeId, [f32; 4])> { &mut self.hover_hold.flight_rests }
 
     /// Hover may wait on moving layout: the pointer is in the window, holds no press, and
     /// hasn't moved since the motion started.
@@ -495,60 +499,6 @@ impl RuntimeCore {
         self.pointer.release_hover_hold(|| moving);
     }
 
-    /// Whether `k`'s `prop::FRAME` spring moves `child` (or `k` itself, when `child` is `None`).
-    fn frame_carries(&self, k: usize, child: Option<usize>) -> bool {
-        let store = self.scene.store();
-        let n = &self.tree.nodes[k];
-        let id = n.id;
-        if !store.is_animating(id, prop::FRAME) { return false; }
-        let Some(c) = child else { return true };
-        let scaled_or_turned = (n.static_scale - 1.0).abs() > 1e-5
-            || (n.scale_track() && self.scene.get(id, P_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
-            || (crate::runtime::paint::build::pose::interaction_scale(&self.scene, n) - 1.0).abs() > 1e-5
-            || n.vis.has_affine() || presented_rotate_y(&self.scene, n) != 0.0 || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
-        if scaled_or_turned { return true; }
-        let x_lane = if self.tree.nodes[c].vis_flags.ride_trailing() { 2 } else { 0 };
-        let ride_y = self.scene.ride_vertical(self.tree.nodes[c].id);
-        let y_moves = if ride_y >= 1.0 {
-            store.is_lane_animating(id, prop::FRAME, 3)
-        } else if ride_y > 0.0 {
-            store.is_lane_animating(id, prop::FRAME, 1) || store.is_lane_animating(id, prop::FRAME, 3)
-        } else {
-            store.is_lane_animating(id, prop::FRAME, 1)
-        };
-        store.is_lane_animating(id, prop::FRAME, x_lane) || y_moves
-    }
-
-    /// Element `i` is carried by moving layout.
-    fn layout_carries(&self, i: usize) -> bool {
-        let store = self.scene.store();
-        let mut at = Some(i);
-        let mut child = None;
-        while let Some(k) = at {
-            let id = self.tree.nodes[k].id;
-            if self.frame_carries(k, child) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::TRAVEL)
-                || (!self.motion.stacks.is_empty() && self.motion.stacks.get(&id).is_some_and(|s| s.moving))
-                || (!self.motion.grows.is_empty() && self.motion.grows.get(&id).is_some_and(|g| g.moving()))
-                || (!self.scroll.scrolls.is_empty() && self.scroll.scrolls.get(&id).is_some_and(|s| scroll_carries(s, self.clock)))
-            {
-                return true;
-            }
-            child = Some(k);
-            at = self.tree.nodes[k].parent();
-        }
-        false
-    }
-
-    /// Any layout moving at all: the running stacks, growths, glides, flights and spring tracks.
-    pub(super) fn layout_moving(&self) -> bool {
-        let layout = [prop::FRAME.id, prop::OFFSET.id, prop::TRAVEL.id];
-        !self.motion.flying.is_empty()
-            || self.motion.stacks.values().any(|s| s.moving)
-            || self.motion.grows.values().any(|g| g.moving())
-            || self.scroll.scrolls.values().any(|s| scroll_carries(s, self.clock))
-            || (self.scene.store().active_len() > 0 && self.scene.store().active().any(|(_, p)| layout.contains(&p)))
-    }
-
     /// While moving layout holds hover, the hovered element, as the cursor and tooltips see it.
     pub(crate) fn held_hover(&self) -> Option<Option<usize>> {
         (self.pointer.hover_hold.held() && !self.pointer.captured())
@@ -687,6 +637,7 @@ impl RuntimeCore {
     /// Retargets the hover, press and press-scale tracks. `held` is the hold `refresh_hover`
     /// just decided; without it (a commit's pass) this decides it.
     pub(in crate::runtime) fn update_interaction(&mut self, held: Option<bool>) -> bool {
+        self.pointer.hover_hold.carried.clear();
         let from_build = held.is_some();
         let was_held = self.pointer.hover_hold.held();
         let flips_ready = std::mem::replace(&mut self.pointer.hover_hold.flips_ready, false);

@@ -1,6 +1,7 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
+use rustc_hash::FxHashMap;
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
@@ -20,7 +21,7 @@ use crate::platform::wayland::drop::watch::{
 
 thread_local! {
     /// One unwatched serial listener per `wl_display`, ref-counted by active guards.
-    static LISTENERS: RefCell<HashMap<usize, SerialListener>> = RefCell::new(HashMap::new());
+    static LISTENERS: RefCell<FxHashMap<usize, SerialListener>> = RefCell::new(FxHashMap::default());
 }
 
 /// RAII guard keeping the per-display serial listener alive while at least one subsystem
@@ -68,7 +69,6 @@ impl Drop for SerialGuard {
 pub(crate) fn attach_window(window: &winit::window::Window) -> Option<SerialGuard> {
     let (display_ptr, surface_id, surface_obj_id) = wayland_surface_id(window)?;
     LISTENERS.with(|map| {
-        use std::collections::hash_map::Entry;
         let mut map = map.borrow_mut();
         let listener = match map.entry(display_ptr) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -91,7 +91,6 @@ pub(crate) fn attach_window(window: &winit::window::Window) -> Option<SerialGuar
 /// count. Returns `None` if registry initialization fails.
 pub(crate) fn attach(display_ptr: usize) -> Option<SerialGuard> {
     LISTENERS.with(|map| {
-        use std::collections::hash_map::Entry;
         let mut map = map.borrow_mut();
         let listener = match map.entry(display_ptr) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -235,7 +234,8 @@ pub(crate) fn latest_activation_input(
 /// after a fatal display error or once winit has closed `wl_display`.
 pub(crate) fn mark_display_dead(display_ptr: usize) {
     LISTENERS.try_with(|map| {
-        if let Some(listener) = map.borrow_mut().get_mut(&display_ptr) {
+        let mut map = map.borrow_mut();
+        if let Some(listener) = map.get_mut(&display_ptr) {
             listener.dead = true;
         }
     }).ok();
@@ -256,7 +256,7 @@ struct SeatProxies {
 }
 
 struct QueueState {
-    seats: HashMap<u32, SeatProxies>,
+    seats: FxHashMap<u32, SeatProxies>,
     tracker: SerialState,
     needs_flush: bool,
     tearing_down: bool,
@@ -265,7 +265,7 @@ struct QueueState {
 impl QueueState {
     fn new() -> Self {
         Self {
-            seats: HashMap::new(),
+            seats: FxHashMap::default(),
             tracker: SerialState::default(),
             needs_flush: false,
             tearing_down: false,
@@ -273,11 +273,14 @@ impl QueueState {
     }
 
     fn bind_seat(&mut self, registry: &WlRegistry, qh: &QueueHandle<Self>, name: u32, version: u32) {
-        if self.tearing_down || self.seats.contains_key(&name) {
+        if self.tearing_down {
             return;
         }
+        let Entry::Vacant(entry) = self.seats.entry(name) else {
+            return;
+        };
         let seat = registry.bind::<WlSeat, _, _>(name, version.min(5), qh, name);
-        self.seats.insert(name, SeatProxies { seat, pointer: None, touch: None, keyboard: None });
+        entry.insert(SeatProxies { seat, pointer: None, touch: None, keyboard: None });
         let _ = step(&mut self.tracker, SerialEvent::SeatAdded { seat: name });
         self.needs_flush = true;
     }
@@ -520,7 +523,7 @@ struct SerialListener {
     globals: Option<GlobalList>,
     queue: EventQueue<QueueState>,
     state: QueueState,
-    live_surfaces: HashMap<SurfaceId, (ObjectId, usize)>,
+    live_surfaces: FxHashMap<SurfaceId, (ObjectId, usize)>,
     focused_surface: Option<SurfaceId>,
     refs: usize,
     dead: bool,
@@ -549,7 +552,7 @@ impl SerialListener {
             globals: Some(globals),
             queue,
             state,
-            live_surfaces: HashMap::new(),
+            live_surfaces: FxHashMap::default(),
             focused_surface: None,
             refs: 0,
             dead: false,

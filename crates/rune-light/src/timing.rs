@@ -27,10 +27,17 @@ impl LightRenderer {
         // removed device reads as no timings.
         slice.map_async(wgpu::MapMode::Read, |_| {});
         rune_staging::health::poll(device, wgpu::PollType::wait_indefinitely()).ok()?;
-        let ticks: Vec<u64> = {
+        let mut ticks = [0u64; QUERIES as usize];
+        {
             let data = slice.get_mapped_range().ok()?;
-            bytemuck::cast_slice(&data).to_vec()
-        };
+            let src: &[u64] = bytemuck::cast_slice(&data);
+            if src.len() < QUERIES as usize {
+                drop(data);
+                read.unmap();
+                return None;
+            }
+            ticks.copy_from_slice(&src[..QUERIES as usize]);
+        }
         read.unmap();
         let ms = |a: u32, b: u32| ticks[b as usize].saturating_sub(ticks[a as usize]) as f64 * self.period as f64 / 1e6;
         let gi_ms = |a: u32, b: u32| if self.timed_gi { ms(a, b) } else { 0.0 };

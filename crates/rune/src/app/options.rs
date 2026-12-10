@@ -571,13 +571,19 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Sets how many idle worker threads Rune's shared native task pool keeps alive indefinitely
-    /// (default `2`).
+    /// Sets an explicit idle-worker floor for Rune's shared native task pool (disabling default
+    /// deep-idle hibernation).
+    ///
+    /// By default (when this method is not called), up to `2` workers stay warm past the 10 s
+    /// overflow linger across bursts and hibernate back to `0` threads after 60 s with zero tasks,
+    /// returning committed stack pages and thread-local scratch to the OS; the next
+    /// [`crate::task::spawn`] lazily respawns a worker.
     ///
     /// Applies process-wide from here on, including to idle workers already waiting in the pool.
     /// Passing `0` lets every worker retire ten seconds after its last task (running
-    /// [`crate::task::on_idle`] on its way out whenever it ran work since its last tidy); the next
-    /// [`crate::task::spawn`] starts a worker on demand. Ignored on the web.
+    /// [`crate::task::on_idle`] on its way out whenever it ran work since its last tidy); passing
+    /// `keep > 0` (including `.task_pool_keep_threads(2)`) pins up to `keep` idle workers
+    /// indefinitely without 60 s hibernation. Ignored on the web.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};

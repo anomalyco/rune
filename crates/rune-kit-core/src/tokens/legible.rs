@@ -106,15 +106,16 @@ pub fn legible_on_all(fg: Color, fills: &[Color], min: f32) -> Color {
     let base = Color { a: 1.0, ..first };
     let resolved: Vec<Color> = fills.iter().map(|&fill| opaque_over(fill, base)).collect();
     let start = opaque_over(fg, base);
-    let lum: Vec<f64> = resolved.iter().map(|&fill| clamped_luminance(fill)).collect();
+    let mut lum: Vec<f64> = resolved.iter().map(|&fill| clamped_luminance(fill)).collect();
+    lum.sort_unstable_by(f64::total_cmp);
     let goal = (f64::from(min) * GOAL_HEADROOM).min(MAX_WCAG_CONTRAST * GOAL_HEADROOM);
-    let (reach, tight) = if windows(&lum, goal).is_empty() {
+    let (reach, tight) = if !has_window(&lum, goal) {
         (highest_reach(&lum, goal), true)
     } else {
         (goal, false)
     };
     let y = clamped_luminance(start);
-    let open = windows(&lum, reach);
+    let open = windows_sorted(&lum, reach);
     if open.iter().any(|&(lo, hi)| (lo..=hi).contains(&y)) {
         return start;
     }
@@ -177,12 +178,17 @@ fn clamped_luminance(c: Color) -> f64 {
     if y.is_finite() { y.clamp(0.0, 1.0) } else { 0.0 }
 }
 
+#[cfg(test)]
 fn windows(lum: &[f64], min: f64) -> Vec<(f64, f64)> {
     let mut sorted = lum.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let mut out = Vec::with_capacity(sorted.len() + 1);
+    sorted.sort_unstable_by(f64::total_cmp);
+    windows_sorted(&sorted, min)
+}
+
+fn windows_sorted(sorted_lum: &[f64], min: f64) -> Vec<(f64, f64)> {
+    let mut out = Vec::with_capacity(sorted_lum.len() + 1);
     let mut lo = 0.0_f64;
-    for y in sorted {
+    for &y in sorted_lum {
         let hi = ((y + 0.05) / min - 0.05).min(1.0);
         if lo <= hi {
             out.push((lo, hi));
@@ -195,11 +201,23 @@ fn windows(lum: &[f64], min: f64) -> Vec<(f64, f64)> {
     out
 }
 
-fn highest_reach(lum: &[f64], cap: f64) -> f64 {
+fn has_window(sorted_lum: &[f64], min: f64) -> bool {
+    let mut lo = 0.0_f64;
+    for &y in sorted_lum {
+        let hi = ((y + 0.05) / min - 0.05).min(1.0);
+        if lo <= hi {
+            return true;
+        }
+        lo = lo.max((y + 0.05) * min - 0.05);
+    }
+    lo <= 1.0
+}
+
+fn highest_reach(sorted_lum: &[f64], cap: f64) -> f64 {
     let (mut low, mut high) = (1.0_f64, cap.max(1.0));
     for _ in 0..36 {
         let mid = (low + high) * 0.5;
-        if windows(lum, mid).is_empty() {
+        if !has_window(sorted_lum, mid) {
             high = mid;
         } else {
             low = mid;
@@ -277,7 +295,8 @@ fn toward(
 
 fn distance(a: Color, b: Color) -> f32 {
     let (a, b) = (a.to_oklab(), b.to_oklab());
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    let (dl, da, db) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    (dl * dl + da * da + db * db).sqrt()
 }
 
 #[cfg(test)]

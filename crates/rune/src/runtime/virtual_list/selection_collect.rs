@@ -67,7 +67,7 @@ impl RuntimeCore {
         match v.selection.pins.source() {
             Some(Source::Rebuild(rows)) => {
                 let state = app.states_ref();
-                let mut row = rows.build_row_unrecorded(state, r).key(key.clone());
+                let mut row = rows.build_row_unrecorded(state, r).key(key.as_str());
                 if !crate::input::key_diagnostics::clean(&row) {
                     let _ = crate::input::key_diagnostics::repair_at(&mut row, &format!("{list_path}/{key}"));
                 }
@@ -92,7 +92,7 @@ impl RuntimeCore {
         if v.range.contains(&r) || r >= v.keys.len() {
             return;
         }
-        let row_key = v.keys[r].clone();
+        let row_key = v.keys[r].as_str().to_owned();
         let already = v.selection.pins.has_text_row(&row_key);
         let (mut texts, mut providers) = (Vec::new(), Vec::new());
         if !already {

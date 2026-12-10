@@ -35,7 +35,11 @@ impl Scene {
                 return;
             }
             if exiting {
-                self.revive(i);
+                if self.exit_waiting(i) {
+                    self.present_now(i);
+                } else {
+                    self.revive(i);
+                }
             }
             if self.nodes[i].frame != spec.frame && !self.nodes[i].has_path {
                 self.set_frame(id, spec.frame, LayoutAnim::new(crate::tokens::REFLOW));
@@ -335,6 +339,16 @@ impl Scene {
     /// The app removed a keyed node. It stays drawn, plays its removal effect on the exit curve,
     /// and is reported in `exited` only once its presence has settled at 0 (opacity 0).
     pub fn remove(&mut self, id: NodeId) {
+        self.remove_delayed(id, 0.0);
+    }
+
+    /// [`remove`](Self::remove), with a present node's exit held `delay` seconds of its own clock:
+    /// it stays whole at rest (offset, scale, blur, opacity and reveal at identity), then plays
+    /// its removal effect on the exit curve as if removed when the delay ended. Non-positive or
+    /// non-finite delays start at once. A node already exiting is left undisturbed, a node still
+    /// entering ignores the delay so it does not freeze mid-entrance, and re-inserting while it
+    /// waits cancels the exit cleanly.
+    pub fn remove_delayed(&mut self, id: NodeId, delay: f32) {
         let Some(i) = self.slot(id) else { return };
         if self.presence_exiting(i) {
             return;
@@ -343,17 +357,35 @@ impl Scene {
         let p = self.presence_now(i);
         let p_fx = self.presence_opacity_now(i, p);
         let rem = self.node_transition(i).removal.kit_rules(true);
+        let extra_delay = if self.presence_entering(i) || !delay.is_finite() {
+            0.0
+        } else {
+            delay.max(0.0)
+        };
         let mut exit = self.exit_anim(i);
+        let base_delay = if exit.delay.is_finite() { exit.delay.max(0.0) } else { 0.0 };
+        exit.delay = base_delay + extra_delay;
         exit.preserve_reduced_easing = false;
-        let fx_exit = self
-            .exit_opacity_anim(i)
-            .or_else(|| self.presence_opacity_track(i).map(|_| exit))
-            .map(|mut a| {
+        let fx_exit = match self.exit_opacity_anim(i) {
+            Some(mut a) => {
+                let base_fx_delay = if a.delay.is_finite() { a.delay.max(0.0) } else { 0.0 };
+                a.delay = base_fx_delay + extra_delay;
                 a.preserve_reduced_easing = false;
-                a
-            });
+                Some(a)
+            }
+            None => self.presence_opacity_track(i).map(|_| exit),
+        };
         let acts = self.phase_step(i, PhaseEvent::Exit { p, p_fx, rem, exit, fx_exit });
         self.apply(i, acts);
+    }
+
+    /// True while an exiting node's delayed exit has not started moving yet.
+    fn exit_waiting(&self, i: usize) -> bool {
+        let Some(t) = self.node_track(i, prop::PRESENCE.id) else { return false };
+        if !self.store.is_waiting_to_start(t) {
+            return false;
+        }
+        self.presence_opacity_track(i).is_none_or(|fx| self.store.is_waiting_to_start(fx))
     }
 
     /// The app removed a keyed node with no exit: it and its subtree unmount now and are reported

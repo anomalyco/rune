@@ -550,6 +550,15 @@ impl WheelPickerState {
                     self.typeahead.push(b.to_ascii_lowercase() as char);
                 }
             }
+        } else if !fragment.contains('Σ') {
+            self.typeahead.reserve(fragment.len());
+            for c in fragment.chars() {
+                if !c.is_control() && !c.is_whitespace() {
+                    for lo in c.to_lowercase() {
+                        self.typeahead.push(lo);
+                    }
+                }
+            }
         } else {
             let trimmed: String = fragment.chars().filter(|c| !c.is_control() && !c.is_whitespace()).collect();
             self.typeahead.push_str(&trimmed.to_lowercase());
@@ -671,9 +680,14 @@ impl WheelPickerState {
 
 #[inline]
 fn starts_with_lowercase(label: &str, needle: &str) -> bool {
-    if label.is_ascii() && needle.is_ascii() {
-        label.len() >= needle.len() && label.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
-    } else {
-        label.to_lowercase().starts_with(needle)
+    if needle.is_empty() {
+        return true;
     }
+    if needle.is_ascii()
+        && let Some(prefix) = label.as_bytes().get(..needle.len())
+        && prefix.is_ascii()
+    {
+        return prefix.eq_ignore_ascii_case(needle.as_bytes());
+    }
+    label.to_lowercase().starts_with(needle)
 }

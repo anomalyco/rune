@@ -538,7 +538,7 @@ impl WindowPool {
             None => None,
         };
         let mut z: Vec<usize> = (0..windows.len()).collect();
-        z.sort_by_key(|&i| { #[cfg(not(target_arch = "wasm32"))] { windows[i].z_rank() } #[cfg(target_arch = "wasm32")] { u8::from(windows[i].on_top) } });
+        z.sort_unstable_by_key(|&i| ({ #[cfg(not(target_arch = "wasm32"))] { windows[i].z_rank() } #[cfg(target_arch = "wasm32")] { u8::from(windows[i].on_top) } }, i));
         let active = capture
             .filter(|&i| windows[i].can_key() || target_key.is_some())
             .or_else(|| z.iter().rev().copied().find(|&i| windows[i].can_key()));
@@ -582,8 +582,7 @@ impl WindowPool {
     pub(super) fn bring_to_front(&mut self, i: usize) {
         self.z.retain(|&j| j != i);
         self.z.push(i);
-        let windows = &self.windows;
-        self.z.sort_by_key(|&j| { #[cfg(not(target_arch = "wasm32"))] { windows[j].z_rank() } #[cfg(target_arch = "wasm32")] { u8::from(windows[j].on_top) } });
+        sort_z(&mut self.z, &self.windows);
     }
 
     pub(super) fn focus(&mut self, next: Option<usize>) {
@@ -664,8 +663,7 @@ impl WindowPool {
                 let can_key = win.can_key();
                 self.windows.push(win);
                 self.z.push(idx);
-                let windows = &self.windows;
-                self.z.sort_by_key(|&j| { #[cfg(not(target_arch = "wasm32"))] { windows[j].z_rank() } #[cfg(target_arch = "wasm32")] { u8::from(windows[j].on_top) } });
+                sort_z(&mut self.z, &self.windows);
                 if is_target {
                     self.capture = Some(idx);
                     opened_target = Some(idx);
@@ -746,6 +744,10 @@ impl WindowPool {
     }
 }
 
+fn sort_z(z: &mut [usize], windows: &[HostedWindow]) {
+    let rank = |i: usize| { #[cfg(not(target_arch = "wasm32"))] { windows[i].z_rank() } #[cfg(target_arch = "wasm32")] { u8::from(windows[i].on_top) } };
+    for i in 1..z.len() { let mut j = i; while j > 0 && rank(z[j - 1]) > rank(z[j]) { z.swap(j - 1, j); j -= 1; } }
+}
 pub(super) fn fire_in_pool<E>(pool: &WindowPool, f: impl Fn(&HostedWindow) -> Result<(), E>) -> Result<(), E> {
     let mut first = None;
     for i in pool.probe_order() {
@@ -795,4 +797,3 @@ pub(super) fn await_key_in_pool(
         wake.wait_timeout(remaining.min(super::AWAIT_KEY_POLL_STEP));
     }
 }
-

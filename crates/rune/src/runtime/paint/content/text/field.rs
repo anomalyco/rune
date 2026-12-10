@@ -113,7 +113,7 @@ impl RuntimeCore {
 
     pub(in crate::runtime::paint) fn field_misspelled_ranges(
         &mut self, i: usize, read_only: bool, departing: bool, shown_bytes: Option<(usize, usize)>,
-    ) -> Option<(std::rc::Rc<Vec<(usize, usize)>>, Option<usize>, usize, usize)> {
+    ) -> Option<(std::rc::Rc<[(usize, usize)]>, Option<usize>, usize, usize)> {
         let (shown_a, shown_b) = shown_bytes?;
         let n = &self.tree.nodes[i];
         let inp = n.input.as_ref()?;
@@ -128,11 +128,14 @@ impl RuntimeCore {
             (shown_a.min(e.text.len()), shown_b.min(e.text.len()))
         };
         let slice = e.text.get(from..to);
-        let found = if cfg!(any(target_os = "windows", all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")))
+        let found: std::rc::Rc<[(usize, usize)]> = if cfg!(any(target_os = "windows", all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")))
             && (from > 0 || to < e.text.len())
             && let Some(sub) = slice
         {
-            std::rc::Rc::new(crate::spell::misspelled(sub, Some(self.frame.live.waker())).iter().map(|&(a, b)| (a + from, b + from)).collect::<Vec<_>>())
+            crate::spell::misspelled(sub, Some(self.frame.live.waker()))
+                .iter()
+                .map(|&(a, b)| (a + from, b + from))
+                .collect()
         } else {
             crate::spell::misspelled(&e.text, Some(self.frame.live.waker()))
         };

@@ -634,8 +634,8 @@ pub(crate) struct Built {
 static NEXT_BUILT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Built {
-    pub(super) fn new(mut el: El, scale: f32, region: bool, identity: Option<(Rc<str>, u64)>) -> (Rc<Built>, Option<String>) {
-        let key = el.key.take_string();
+    pub(super) fn new(mut el: El, scale: f32, region: bool, identity: Option<(Rc<str>, u64)>) -> (Rc<Built>, Option<Rc<str>>) {
+        let key = el.key.take_rc();
         el.flags.set(ElFlags::MEMO_EXTENDED, false);
         let (shared, shared_bytes, child_max_sub, wrapped_built) = if el.children.is_empty() && let Some(built) = el.memo.take() {
             prekey_text_shapes(&mut el, scale);
@@ -714,7 +714,7 @@ impl Built {
     // Called on every memo hit from `memo.rs`; `#[inline]` keeps it visible across codegen
     // units so callers avoid copying the `key` argument into a temporary before the call.
     #[inline]
-    pub(super) fn placeholder(self: &Rc<Self>, key: Option<String>) -> El {
+    pub(super) fn placeholder(self: &Rc<Self>, key: Option<Rc<str>>) -> El {
         if self.has_portal {
             crate::el::portal::note_portal_seen();
         }
@@ -722,7 +722,7 @@ impl Built {
             crate::el::portal::note_overlay_target_seen();
         }
         let mut el = self.root.clone();
-        el.key.replace_text(key);
+        el.key.replace_rc(key);
         if self.children.has_virtual {
             el.flags.set(ElFlags::HAS_VIRTUAL, true);
         }

@@ -2,6 +2,8 @@
 
 use std::cell::RefCell;
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use super::super::commit_generation;
 
 type SlotCallback = std::rc::Rc<dyn Fn(&dyn std::any::Any, u64)>;
@@ -14,16 +16,16 @@ struct CompanionSlot {
 
 #[derive(Default)]
 struct CompanionInner {
-    slots: std::collections::HashMap<std::any::TypeId, CompanionSlot>,
+    slots: FxHashMap<std::any::TypeId, CompanionSlot>,
     commit_gen: std::cell::Cell<u64>,
 }
 
 #[derive(Default)]
 struct ThreadRuntimes {
     /// Live runtime IDs on this thread that have committed since their last `rest()`.
-    active: std::collections::HashSet<u64>,
+    active: FxHashSet<u64>,
     /// Most recent global `commit_generation()` recorded by each live committed runtime.
-    last_commit: std::collections::HashMap<u64, u64>,
+    last_commit: FxHashMap<u64, u64>,
 }
 
 thread_local! {
@@ -280,7 +282,8 @@ pub fn runtime_slot_with_trim<T: 'static>(
 ) -> std::rc::Rc<RefCell<T>> {
     let store = current_companion();
     let tid = std::any::TypeId::of::<T>();
-    if let Some(existing) = store.borrow().slots.get(&tid).map(|s| std::rc::Rc::clone(&s.value))
+    let existing = store.borrow().slots.get(&tid).map(|s| std::rc::Rc::clone(&s.value));
+    if let Some(existing) = existing
         && let Ok(typed) = existing.downcast::<RefCell<T>>()
     {
         return typed;

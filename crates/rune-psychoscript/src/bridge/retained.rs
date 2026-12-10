@@ -5,12 +5,58 @@ use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use super::{Session, UserDataTable};
 
 const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
 
+/// Non-blocking `Mutex::try_lock` that recovers poisoned guards (matching `cached_runtime`)
+/// and returns `None` only on `WouldBlock`.
+pub(crate) fn try_lock_unpoisoned<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Approximate Rust-heap bytes retained by the process-wide `bridge` runtime cache
+/// (`RUNTIME_CACHE`) and compiled empty boot program (`EMPTY_PROGRAM_COMPILED`), deduplicating
+/// shared `Arc` allocations against `seen_shared`.
+///
+/// Read-only: never initializes either cache eagerly and skips `RUNTIME_CACHE` if currently
+/// locked.
+pub(crate) fn cached_runtimes_retained_bytes_dedup(seen_shared: &mut HashSet<usize>) -> usize {
+    let mut bytes = 0usize;
+    if let Some(cache) = super::RUNTIME_CACHE.get()
+        && let Some(map) = try_lock_unpoisoned(cache)
+    {
+        if seen_shared.insert(std::ptr::from_ref(cache).addr()) {
+            let entry_bytes = std::mem::size_of::<(super::LimitsKey, psychoscript::Runtime)>() + 1;
+            bytes = bytes.saturating_add(map.capacity().saturating_mul(entry_bytes));
+        }
+        for rt in map.values() {
+            bytes = bytes.saturating_add(rt.retained_bytes_dedup(seen_shared));
+        }
+    }
+    if let Some(Some(compiled)) = super::EMPTY_PROGRAM_COMPILED.get() {
+        bytes = bytes.saturating_add(compiled.retained_bytes_dedup(seen_shared));
+    }
+    bytes
+}
+
 impl Session {
+    /// Drains queued dropped roots, reclaims idle VM heap chunks and execution/root tables down to
+    /// full-collection floors via [`psychoscript::LiveSession::trim_idle`], and invalidates cached
+    /// `memory_bytes()`.
+    #[inline]
+    pub fn trim_idle(&mut self) {
+        self.collect_pins();
+        self.inner.trim_idle();
+        self.last_heap_bytes.set(0);
+    }
+
     /// Non-panicking variant of [`Session::with_user_data`] that returns `None` if the user-data
     /// map is already mutably borrowed on the call stack.
     pub(crate) fn try_with_user_data<T: Any + 'static, R>(

@@ -24,35 +24,71 @@ use objc2_core_graphics::{
 use objc2_core_media::{CMTime, CMTimeFlags, kCMTimePositiveInfinity};
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 use rune_image::ColorGamut;
+use std::borrow::Cow;
 
-/// The source's lowercase extension, if any.
-pub(in crate::video) fn extension(source: &MediaSource) -> Option<String> {
-    let name = match source {
-        MediaSource::File(path) => path.file_name()?.to_string_lossy().into_owned(),
-        MediaSource::Stream(stream) => return Some(stream.ext().to_owned()).filter(|ext| !ext.is_empty()),
+/// The source's raw extension without allocating on UTF-8 paths, URLs, or streams.
+fn raw_extension(source: &MediaSource) -> Option<Cow<'_, str>> {
+    let name: Cow<'_, str> = match source {
+        MediaSource::File(path) => path.file_name()?.to_string_lossy(),
+        MediaSource::Stream(stream) => {
+            let ext = stream.ext();
+            return (!ext.is_empty()).then_some(Cow::Borrowed(ext));
+        }
         MediaSource::Url(url) => {
             let path = url.split(['?', '#']).next().unwrap_or_default();
             // The last segment of the path, never the host.
-            let path = path.split_once("://").map_or(path, |(_, rest)| rest.split_once('/').map_or("", |(_, path)| path));
-            path.rsplit('/').next().unwrap_or_default().to_string()
+            let path = path
+                .split_once("://")
+                .map_or(path, |(_, rest)| rest.split_once('/').map_or("", |(_, path)| path));
+            Cow::Borrowed(path.rsplit('/').next().unwrap_or_default())
         }
     };
-    Some(name.rsplit_once('.')?.1.to_ascii_lowercase()).filter(|ext| !ext.is_empty())
+    match name {
+        Cow::Borrowed(s) => {
+            let ext = s.rsplit_once('.')?.1;
+            (!ext.is_empty()).then_some(Cow::Borrowed(ext))
+        }
+        Cow::Owned(s) => {
+            let ext = s.rsplit_once('.')?.1;
+            (!ext.is_empty()).then(|| Cow::Owned(ext.to_owned()))
+        }
+    }
+}
+
+/// The source's lowercase extension, if any.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::video) fn extension(source: &MediaSource) -> Option<String> {
+    raw_extension(source).map(|ext| ext.to_ascii_lowercase())
+}
+
+fn is_foreign_audio_ext(ext: &str) -> bool {
+    const EXTS: &[&str] = &["ogg", "oga", "opus", "webm", "mka", "mkv"];
+    EXTS.iter().any(|&e| ext.eq_ignore_ascii_case(e))
+}
+
+fn is_unsupported_ext(ext: &str) -> bool {
+    const EXTS: &[&str] = &["ogg", "oga", "ogv", "opus", "spx", "webm", "mkv", "mka"];
+    EXTS.iter().any(|&e| ext.eq_ignore_ascii_case(e))
+}
+
+fn foreign_audio_ext(ext: &str, kind: Kind) -> bool {
+    cfg!(feature = "ogg-audio") && kind == Kind::Audio && is_foreign_audio_ext(ext)
 }
 
 /// Audio in a container AVFoundation can't read, which `ogg-audio` decodes instead.
+#[cfg(feature = "ogg-audio")]
 fn foreign_audio(source: &MediaSource, kind: Kind) -> bool {
-    cfg!(feature = "ogg-audio")
-        && kind == Kind::Audio
-        && extension(source).is_some_and(|ext| matches!(ext.as_str(), "ogg" | "oga" | "opus" | "webm" | "mka" | "mkv"))
+    kind == Kind::Audio && raw_extension(source).is_some_and(|ext| is_foreign_audio_ext(&ext))
 }
 
 /// AVFoundation has no Ogg, WebM or Matroska demuxer; fail at once rather than wait on a load
 /// that can only fail.
 pub(super) fn unsupported_format(source: &MediaSource, kind: Kind) -> Option<String> {
-    let ext = extension(source)?;
-    (!foreign_audio(source, kind) && matches!(ext.as_str(), "ogg" | "oga" | "ogv" | "opus" | "spx" | "webm" | "mkv" | "mka"))
-        .then(|| format!(".{ext} isn't supported on macOS (AVFoundation can't read it); use mp3, m4a, wav, mp4 or mov"))
+    let ext = raw_extension(source)?;
+    (!foreign_audio_ext(&ext, kind) && is_unsupported_ext(&ext)).then(|| {
+        let lower = ext.to_ascii_lowercase();
+        format!(".{lower} isn't supported on macOS (AVFoundation can't read it); use mp3, m4a, wav, mp4 or mov")
+    })
 }
 
 fn url(source: &MediaSource) -> Result<Retained<NSURL>, String> {

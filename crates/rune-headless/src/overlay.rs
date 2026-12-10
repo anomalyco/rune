@@ -133,6 +133,7 @@ pub fn scrim_tx<S: 'static>(key: impl Into<String>, close: impl Fn(&mut S, &mut 
 
 /// [`scrim_tx`] accepting a pre-erased [`TxHandler`].
 pub fn scrim_handler(key: impl Into<String>, close: TxHandler) -> El {
+    let key: String = key.into();
     let secondary = close.clone();
     el().key(key).role("none").absolute(0.0, 0.0).w_full().h_full()
         .on_press(close)

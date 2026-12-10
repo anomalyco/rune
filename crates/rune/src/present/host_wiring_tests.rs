@@ -215,7 +215,7 @@ fn retained_layer_composites_translation_snapping_clip_and_isolated_group_opacit
         base_clip: PresentRect::new(0.0, 0.0, 400.0, 200.0),
         base_scroll_offset: Vec2::ZERO,
         dpi_scale: 1.0,
-        instances: Arc::from([sample_inst]),
+        instances: Arc::new(vec![sample_inst]),
         marks: None,
         z_slot: 1,
         surface_slot: 0,
