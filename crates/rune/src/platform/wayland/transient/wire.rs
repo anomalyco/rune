@@ -3,7 +3,6 @@
 //! [`TransientGuard`]s dropped strictly before the window's `xdg_toplevel` and `wl_surface`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
@@ -15,6 +14,7 @@ use std::thread::LocalKey;
 use std::time::Duration;
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use rustc_hash::{FxHashMap, FxHashSet};
 use wayland_backend::client::{Backend, ObjectId, WaylandError};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_callback::{self, WlCallback};
@@ -124,14 +124,14 @@ pub(in crate::platform::wayland) enum ForeignSlot<C> {
 }
 
 pub(in crate::platform::wayland) fn take_tls_map<K, V>(
-    slot: &'static LocalKey<RefCell<HashMap<K, V>>>,
-) -> HashMap<K, V> {
+    slot: &'static LocalKey<RefCell<FxHashMap<K, V>>>,
+) -> FxHashMap<K, V> {
     slot.try_with(|cell| cell.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default())
         .unwrap_or_default()
 }
 
 pub(in crate::platform::wayland) fn mark_slot_dead<C>(
-    slot: &'static LocalKey<RefCell<HashMap<usize, ForeignSlot<C>>>>,
+    slot: &'static LocalKey<RefCell<FxHashMap<usize, ForeignSlot<C>>>>,
     display_ptr: usize,
     mark: impl FnOnce(&C),
 ) {
@@ -144,14 +144,14 @@ pub(in crate::platform::wayland) fn mark_slot_dead<C>(
 
 #[cfg(test)]
 pub(in crate::platform::wayland) fn has_slot<C>(
-    slot: &'static LocalKey<RefCell<HashMap<usize, ForeignSlot<C>>>>, display_ptr: usize,
+    slot: &'static LocalKey<RefCell<FxHashMap<usize, ForeignSlot<C>>>>, display_ptr: usize,
 ) -> bool {
     slot.try_with(|c| c.borrow().contains_key(&display_ptr)).unwrap_or(false)
 }
 
 #[cfg(test)]
 pub(in crate::platform::wayland) fn is_slot_dead<C>(
-    slot: &'static LocalKey<RefCell<HashMap<usize, ForeignSlot<C>>>>,
+    slot: &'static LocalKey<RefCell<FxHashMap<usize, ForeignSlot<C>>>>,
     display_ptr: usize,
     is_dead: impl FnOnce(&C) -> bool,
 ) -> bool {
@@ -165,13 +165,13 @@ const SYNC_TIMEOUT: Duration = Duration::from_millis(250);
 thread_local! {
     /// One cached `zxdg_importer_v2` / `xdg_wm_dialog_v1` controller per `wl_display` pointer on
     /// the UI thread, torn down in `shutdown` strictly before winit closes the display.
-    static CONTROLLERS: RefCell<HashMap<usize, ForeignSlot<DisplayTransient>>> = RefCell::new(HashMap::new());
+    static CONTROLLERS: RefCell<FxHashMap<usize, ForeignSlot<DisplayTransient>>> = RefCell::new(FxHashMap::default());
 }
 
 #[derive(Default)]
 struct QueueState {
-    destroyed: HashSet<ObjectId>,
-    done_callbacks: HashSet<ObjectId>,
+    destroyed: FxHashSet<ObjectId>,
+    done_callbacks: FxHashSet<ObjectId>,
 }
 
 noop_wayland_dispatch!(
