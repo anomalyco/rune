@@ -616,6 +616,7 @@ impl Kit {
             inset: non_neg(m.inset),
         }
     }
+    #[cfg(feature = "studio")]
     pub(crate) fn radius_xs(&self) -> f32 {
         non_neg(self.radius.xs)
     }
