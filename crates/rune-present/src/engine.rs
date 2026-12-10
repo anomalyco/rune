@@ -6,6 +6,7 @@
 //! transition through this engine so single-thread and dedicated-thread behavior stay identical.
 
 use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
 use rune_core::machine::{Attempt, Seq};
