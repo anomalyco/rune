@@ -88,6 +88,8 @@ mod export_tests;
 #[cfg(test)]
 mod fast_paths_tests;
 #[cfg(test)]
+mod layer_pools_tests;
+#[cfg(test)]
 mod span_tests;
 #[cfg(test)]
 mod tests;

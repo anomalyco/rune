@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 
+use rune::render::residency::LayerSurfacePools;
 use rune_perf::live::{BinRange, BudgetVerdict, CacheCounts};
 
 use crate::activity::Activity;
@@ -397,7 +398,7 @@ fn write_memory(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
         out.write_all(b" }")?;
     }
     if let Some(res) = exp.residency {
-        write_residency(out, res)?;
+        write_residency(out, res, exp.layer_pools.as_deref())?;
     }
     out.write_all(
         b",\n    \"cols\": [\"atMs\",\"rss\",\"footprint\",\"commit\",\"heapLive\",\"rssPeak\",\"footprintPeak\",\"anonRss\"],\n    \"rows\": [",
@@ -440,7 +441,11 @@ fn write_owner_residency(
     )
 }
 
-fn write_residency(out: &mut impl Write, res: rune::render::WindowResidency) -> io::Result<()> {
+fn write_residency(
+    out: &mut impl Write,
+    res: rune::render::WindowResidency,
+    layer_pools: Option<&LayerSurfacePools>,
+) -> io::Result<()> {
     write!(
         out,
         ",\n    \"residency\": {{\n      \"deviceEpoch\": {},\n      \"windowId\": {},\n      \"gpuLogical\": ",
@@ -460,7 +465,29 @@ fn write_residency(out: &mut impl Write, res: rune::render::WindowResidency) -> 
         out.write_all(b": ")?;
         write_owner_residency(out, r, Some(owner.domain().as_str()))?;
     }
-    out.write_all(b"\n      }\n    }")
+    out.write_all(b"\n      }")?;
+    if let Some(pools) = layer_pools {
+        write_layer_pools(out, pools)?;
+    }
+    out.write_all(b"\n    }")
+}
+
+/// Writes each nonzero `LayerSurfaces` class in canonical slot order. An all-zero breakdown
+/// writes `{}`, so a measured zero stays distinct from an absent breakdown.
+fn write_layer_pools(out: &mut impl Write, pools: &LayerSurfacePools) -> io::Result<()> {
+    out.write_all(b",\n      \"layerPools\": {")?;
+    let mut empty = true;
+    for (class, r) in pools
+        .iter()
+        .filter(|&(_, r)| r != rune::render::OwnerResidency::ZERO)
+    {
+        out.write_all(if empty { b"\n        " } else { b",\n        " })?;
+        empty = false;
+        write_json_str(out, class.as_str())?;
+        out.write_all(b": ")?;
+        write_owner_residency(out, r, None)?;
+    }
+    out.write_all(if empty { b"}" } else { b"\n      }" })
 }
 
 fn write_frames(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
