@@ -340,7 +340,6 @@ impl VisualKey {
 /// [`VisualId::OVERFLOW`] (`u16::MAX`) spills losslessly into `overflow` keyed by [`NodeId`].
 pub(super) struct VisualTable {
     entries: Vec<(Corners, Color)>,
-    keys: Vec<VisualKey>,
     lookup: FxMap<VisualKey, u16>,
     overflow: FxMap<u64, (Corners, Color)>,
     removed_since_compact: bool,
@@ -350,7 +349,6 @@ impl VisualTable {
     pub(super) fn new() -> Self {
         Self {
             entries: Vec::new(),
-            keys: Vec::new(),
             lookup: FxMap::default(),
             overflow: FxMap::default(),
             removed_since_compact: false,
@@ -372,24 +370,26 @@ impl VisualTable {
                 }
                 return VisualId(idx);
             }
-        } else if let Some(idx) = self.keys.iter().position(|existing| *existing == key) {
+        } else if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|&(r, c)| VisualKey::from_visual(r, c) == key)
+        {
             return VisualId(idx as u16);
         }
 
         if self.entries.is_empty() {
             self.entries.push((Corners::ZERO, Color::TRANSPARENT));
-            self.keys.push(VisualKey::DEFAULT);
         }
         if self.entries.len() < u16::MAX as usize {
             let idx = self.entries.len() as u16;
             self.entries.push((radius, fill));
-            self.keys.push(key);
             if !self.lookup.is_empty() {
                 self.lookup.insert(key, idx);
             } else if self.entries.len() >= LINEAR_SCAN_LIMIT {
-                self.lookup.reserve(self.keys.len());
-                for (k, &existing_key) in self.keys.iter().enumerate() {
-                    self.lookup.insert(existing_key, k as u16);
+                self.lookup.reserve(self.entries.len());
+                for (k, &(r, c)) in self.entries.iter().enumerate() {
+                    self.lookup.insert(VisualKey::from_visual(r, c), k as u16);
                 }
             }
             if !self.overflow.is_empty() {
@@ -428,7 +428,6 @@ impl VisualTable {
     pub(super) fn is_sparse(&self) -> bool {
         self.removed_since_compact
             || self.entries.capacity() > (self.entries.len().saturating_mul(2)).max(64)
-            || self.keys.capacity() > (self.keys.len().saturating_mul(2)).max(64)
             || self.lookup.capacity() > (self.lookup.len().saturating_mul(2)).max(64)
             || self.overflow.capacity() > (self.overflow.len().saturating_mul(2)).max(16)
     }
@@ -454,7 +453,6 @@ impl VisualTable {
         self.entries
             .capacity()
             .saturating_mul(size_of::<(Corners, Color)>())
-            .saturating_add(self.keys.capacity().saturating_mul(size_of::<VisualKey>()))
             .saturating_add(
                 self.lookup
                     .capacity()

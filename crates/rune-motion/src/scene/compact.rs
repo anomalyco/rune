@@ -205,6 +205,11 @@ impl Scene {
             self.retire_settled_base_tracks();
         }
 
+        // 4b. Drop any cached hot-track handles invalidated directly via `Scene::store_mut()`
+        //     (including removed or generation-reused slots) before store/slab compaction so
+        //     stale handles never pin `HotTrackSlab` slots while other animations run.
+        self.prune_stale_hot_tracks();
+
         // 5. Compact animation-store lanes/extra/pending while active (preserving external
         //    `TrackId`s), or full track+lane arrays once idle; otherwise trim transient buffers.
         if let Some(track_remap) = self.store.compact_with_remap() {
@@ -307,6 +312,30 @@ impl Scene {
             x if x == prop::MASK.id => Some(([0.0; 4], 4)),
             x if x == prop::PRESENCE.id || x == prop::PRESENCE_OPACITY.id => Some(([1.0, 0.0, 0.0, 0.0], 1)),
             _ => None,
+        }
+    }
+
+    fn prune_stale_hot_tracks(&mut self) {
+        if self.hot_tracks.live_len() == 0 {
+            return;
+        }
+        for node in &mut self.nodes {
+            if !node.is_alive() || node.hot_slot == NONE {
+                continue;
+            }
+            let hot_slot = node.hot_slot;
+            for (h, slot) in self.hot_tracks.slot_mut(hot_slot).iter_mut().enumerate() {
+                if let Some(id) = *slot
+                    && !self.store.contains(id)
+                {
+                    *slot = None;
+                    node.track_mask &= !(1u16 << HOT_PROPS[h].0);
+                }
+            }
+            if (node.track_mask & HOT_TRACK_MASK) == 0 {
+                self.hot_tracks.free(hot_slot);
+                node.hot_slot = NONE;
+            }
         }
     }
 

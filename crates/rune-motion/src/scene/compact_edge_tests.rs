@@ -549,6 +549,89 @@ fn visual_table_default_zero_alloc_dedup_overflow_and_compaction() {
     assert_eq!(compact_scene.visuals.overflow_len(), 0);
     assert_ne!(compact_scene.nodes[0].visual, VisualId::OVERFLOW);
     assert_eq!(compact_scene.node_visual(0), overflow_visual);
+
+    // Bit-exact separation for signed `-0.0` and distinct `NaN` payloads (inline and overflow).
+    let neg_zero_r = Corners([-0.0, 0.0, 0.0, 0.0]);
+    let neg_zero_c = Color::rgba(-0.0, 0.0, 0.0, 0.0);
+    let nan_a = Corners([f32::from_bits(0x7fc0_0001), 0.0, 0.0, 0.0]);
+    let nan_b = Corners([f32::from_bits(0x7fc0_0002), 0.0, 0.0, 0.0]);
+    let mut bit_table = VisualTable::new();
+    let v_neg = bit_table.intern(NodeId(1), neg_zero_r, neg_zero_c);
+    let v_nan_a = bit_table.intern(NodeId(2), nan_a, Color::TRANSPARENT);
+    let v_nan_b = bit_table.intern(NodeId(3), nan_b, Color::TRANSPARENT);
+    assert_ne!(v_neg, VisualId::DEFAULT, "signed -0.0 must not alias default +0.0");
+    assert_ne!(v_nan_a, v_nan_b, "distinct NaN payloads must stay distinct");
+    let (got_neg_r, got_neg_c) = bit_table.get(v_neg, NodeId(1));
+    assert_eq!(got_neg_r.0[0].to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(got_neg_c.r.to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(bit_table.get(v_nan_a, NodeId(2)).0.0[0].to_bits(), 0x7fc0_0001);
+    assert_eq!(bit_table.get(v_nan_b, NodeId(3)).0.0[0].to_bits(), 0x7fc0_0002);
+
+    // Overflow bit-exactness for `-0.0` and distinct `NaN` payloads past 65,534 custom entries.
+    let mut full_table = VisualTable::new();
+    for i in 1..(u16::MAX as u32) {
+        let _ = full_table.intern(
+            NodeId(50_000 + u64::from(i)),
+            Corners([i as f32, 0.0, 0.0, 0.0]),
+            Color::WHITE,
+        );
+    }
+    let ov_neg_id = NodeId(900_001);
+    let ov_nan_a_id = NodeId(900_002);
+    let ov_nan_b_id = NodeId(900_003);
+    assert_eq!(full_table.intern(ov_neg_id, neg_zero_r, neg_zero_c), VisualId::OVERFLOW);
+    assert_eq!(full_table.intern(ov_nan_a_id, nan_a, Color::TRANSPARENT), VisualId::OVERFLOW);
+    assert_eq!(full_table.intern(ov_nan_b_id, nan_b, Color::TRANSPARENT), VisualId::OVERFLOW);
+    let (ov_r, ov_c) = full_table.get(VisualId::OVERFLOW, ov_neg_id);
+    assert_eq!(ov_r.0[0].to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(ov_c.r.to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(full_table.get(VisualId::OVERFLOW, ov_nan_a_id).0.0[0].to_bits(), 0x7fc0_0001);
+    assert_eq!(full_table.get(VisualId::OVERFLOW, ov_nan_b_id).0.0[0].to_bits(), 0x7fc0_0002);
+}
+
+#[test]
+fn direct_store_mut_remove_prunes_stale_hot_slot_while_animating() {
+    let mut scene = Scene::new();
+    let root = NodeId(1);
+    let victim = NodeId(2);
+    let runner = NodeId(3);
+    let reuser = NodeId(4);
+    scene.insert(root, NodeSpec::new(Rect::new(0.0, 0.0, 800.0, 600.0)), Mount::Initial);
+    for i in 0..200u64 {
+        let id = NodeId(7000 + i);
+        scene.insert(id, NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 40.0, 4.0)).parent(root), Mount::Initial);
+        scene.set(id, prop::OPACITY, 0.8);
+    }
+    scene.insert(victim, NodeSpec::new(Rect::new(10.0, 10.0, 80.0, 24.0)).parent(root), Mount::Initial);
+    scene.insert(runner, NodeSpec::new(Rect::new(10.0, 40.0, 80.0, 24.0)).parent(root), Mount::Initial);
+    scene.insert(reuser, NodeSpec::new(Rect::new(10.0, 70.0, 80.0, 24.0)).parent(root), Mount::Initial);
+    scene.set(victim, prop::OPACITY, 0.5);
+    scene.animate(runner, prop::OPACITY, 0.25, Spring::new(0.6, 0.0));
+    scene.frame_at(0.05);
+    for i in 0..200u64 {
+        scene.unmount(NodeId(7000 + i));
+    }
+    assert_ne!(scene.nodes[scene.slot(victim).unwrap()].hot_slot, NONE);
+    assert_eq!(scene.hot_tracks.live_len(), 2);
+
+    // Directly remove `victim`'s track via `store_mut()` and reuse its track slot with a bumped
+    // generation while `runner` is still actively animating.
+    scene.store_mut().remove(victim, prop::OPACITY);
+    scene.store_mut().set(reuser, prop::SCALE, 1.25);
+    assert!(scene.store().is_animating_any());
+
+    scene.shrink_to_live();
+    let victim_slot = scene.slot(victim).unwrap();
+    assert_eq!(scene.nodes[victim_slot].hot_slot, NONE, "stale hot_slot pruned while animating");
+    assert_eq!(scene.nodes[victim_slot].track_mask, 0, "stale track_mask bit cleared");
+    assert_eq!(scene.hot_tracks.live_len(), 1, "only live animating runner retains a hot slot");
+    assert!(scene.hot_tracks.slots_capacity() <= 16, "hot slab compacted around runner");
+    assert_eq!(scene.get(reuser, prop::SCALE), Some(1.25), "generation-reused store track untouched");
+
+    // `runner` finishes cleanly to its target opacity.
+    let done = scene.frame_at(4.0);
+    assert!(!done.animating);
+    assert!((scene.presented(runner).unwrap().opacity - 0.25).abs() < 1e-3);
 }
 
 #[test]

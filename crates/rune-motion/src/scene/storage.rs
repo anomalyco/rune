@@ -224,7 +224,7 @@ impl HotTrackSlab {
     #[inline]
     pub(super) fn free(&mut self, idx: u32) {
         debug_assert!((idx as usize) < self.slots.len(), "HotTrackSlab::free out-of-bounds idx {idx}");
-        debug_assert!(!self.free.contains(&idx), "HotTrackSlab::free double-free idx {idx}");
+        debug_assert!(self.free.len() < self.slots.len(), "HotTrackSlab::free exceeds allocated slots");
         self.slots[idx as usize] = [None; HOT_TRACK_COUNT];
         self.free.push(idx);
     }
@@ -235,6 +235,24 @@ impl HotTrackSlab {
     }
 
     pub(super) fn compact(&mut self, nodes: &mut [Node]) {
+        #[cfg(debug_assertions)]
+        if !self.slots.is_empty() {
+            let mut seen = vec![false; self.slots.len()];
+            for &idx in &self.free {
+                debug_assert!(!seen[idx as usize], "HotTrackSlab duplicate free idx {idx}");
+                seen[idx as usize] = true;
+            }
+            for node in nodes.iter() {
+                if node.is_alive() && node.hot_slot != NONE {
+                    let idx = node.hot_slot as usize;
+                    debug_assert!(
+                        idx < self.slots.len() && !seen[idx],
+                        "HotTrackSlab slot {idx} out-of-bounds or both live and free/aliased"
+                    );
+                    seen[idx] = true;
+                }
+            }
+        }
         let live = self.live_len();
         if live == 0 {
             if self.slots.capacity() > 0 {
