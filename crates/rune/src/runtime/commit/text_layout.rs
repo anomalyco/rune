@@ -331,65 +331,44 @@ pub(in crate::runtime) fn can_keep_reused_text_layout(
         && !seq_columns_height_changed(spec, old, node)
 }
 
-/// Lays out the flattened tree in `room`, releasing any preserved non-live, non-paragraph text
-/// layout on leaves Taffy actually re-measures.
-pub(in crate::runtime) fn compute_layout_mut(
-    taffy: &mut LayoutEngine,
-    root: SlotId,
-    room: Size<AvailableSpace>,
-    nodes: &mut [Node],
-    text: &mut TextSystem,
-    scale: f32,
-) {
+/// Prior single-layout identity and elision recorded when a live-size measure drops a node's layout.
+pub(in crate::runtime) type ReleasedText = (Option<crate::text::LayoutId>, Option<(usize, usize)>);
+pub(in crate::runtime) type ReleasedTextMap = HashMap<usize, ReleasedText>;
+
+/// Lays out the flattened tree in `room`, releasing preserved non-live, non-paragraph text layouts
+/// on leaves Taffy actually re-measures.
+pub(in crate::runtime) fn compute_layout_mut(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], text: &mut TextSystem, scale: f32) {
     compute_layout_with_trailing_mut(taffy, root, room, nodes, text, scale, &[]);
 }
 
 /// Lays out the flattened tree in `room`, using pre-measured `trailing_sizes` for text leaves
 /// with [`El::trailing_on_last_line`](crate::El::trailing_on_last_line).
-pub(in crate::runtime) fn compute_layout_with_trailing(
-    taffy: &mut LayoutEngine,
-    root: SlotId,
-    room: Size<AvailableSpace>,
-    nodes: &[Node],
-    text: &mut TextSystem,
-    scale: f32,
-    trailing_sizes: &[(usize, [f32; 2])],
-) {
+pub(in crate::runtime) fn compute_layout_with_trailing(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
     compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), text, scale, trailing_sizes);
 }
 
-/// Like [`compute_layout_with_trailing`], releasing any preserved non-live, non-paragraph text
-/// layout on leaves Taffy actually re-measures so `TextSystem`'s cache holds the sole `Rc`
-/// reference and can re-break in place without cloning shaped runs.
-pub(in crate::runtime) fn compute_layout_with_trailing_mut(
-    taffy: &mut LayoutEngine,
-    root: SlotId,
-    room: Size<AvailableSpace>,
-    nodes: &mut [Node],
-    text: &mut TextSystem,
-    scale: f32,
-    trailing_sizes: &[(usize, [f32; 2])],
-) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes), text, scale, trailing_sizes);
+/// Like [`compute_layout_with_trailing`], releasing preserved layouts on re-measured leaves so
+/// `TextSystem`'s cache holds the sole `Rc` reference and can re-break in place without cloning.
+pub(in crate::runtime) fn compute_layout_with_trailing_mut(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
+    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None), text, scale, trailing_sizes);
+}
+
+/// Like [`compute_layout_with_trailing_mut`], recording each released leaf's prior layout identity
+/// and elision into `released` (only for stale or width-moved wrapped leaves) for in-place reflow.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn compute_layout_with_trailing_live(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap) {
+    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some(released)), text, scale, trailing_sizes);
 }
 
 /// Like [`compute_layout_with_trailing`], rooted at an interior definite-sized ancestor
 /// preserving its parent-space origin.
-pub(in crate::runtime) fn compute_subtree_layout_with_trailing(
-    taffy: &mut LayoutEngine,
-    subroot: SlotId,
-    room: Size<AvailableSpace>,
-    nodes: &[Node],
-    text: &mut TextSystem,
-    scale: f32,
-    trailing_sizes: &[(usize, [f32; 2])],
-) {
+pub(in crate::runtime) fn compute_subtree_layout_with_trailing(taffy: &mut LayoutEngine, subroot: SlotId, room: Size<AvailableSpace>, nodes: &[Node], text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
     compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), text, scale, trailing_sizes);
 }
 
 enum NodesRef<'a> {
     Shared(&'a [Node]),
-    Mut(&'a mut [Node]),
+    Mut(&'a mut [Node], Option<&'a mut ReleasedTextMap>),
 }
 
 impl NodesRef<'_> {
@@ -397,21 +376,34 @@ impl NodesRef<'_> {
     fn as_slice(&self) -> &[Node] {
         match self {
             Self::Shared(s) => s,
-            Self::Mut(m) => m,
+            Self::Mut(m, _) => m,
         }
     }
 
     #[inline]
-    fn drop_kept_for_measure(&mut self, i: usize) {
-        if let Self::Mut(nodes) = self {
-            let n = &mut nodes[i];
-            if n.text_spec().is_some_and(|t| t.cold.live.is_none() && t.positioned().is_none() && t.cold.advance_in.is_none())
-                && n.text_layout().is_some_and(|l| !matches!(l, TextLayout::Paragraphs(_)))
-            {
-                n.set_text_layout(None);
-                n.set_elided(None);
-            }
+    fn drop_kept_for_measure(&mut self, i: usize, avail_w: AvailableSpace, text: &TextSystem) {
+        let Self::Mut(nodes, released) = self else { return };
+        let n = &mut nodes[i];
+        let Some(spec) = n.text_spec() else { return };
+        if spec.cold.live.is_some() || spec.positioned().is_some() || spec.cold.advance_in.is_some() || spec.redacted {
+            return;
         }
+        let wrap = spec.wrap;
+        if n.is_secure() || !n.text_layout().is_some_and(|l| matches!(l, TextLayout::Single(_) | TextLayout::Columns(_))) {
+            return;
+        }
+        if let Some(released) = released.as_deref_mut() {
+            let stale = n.text_epoch() != text.text_epoch();
+            let width_moved = wrap && matches!(avail_w, AvailableSpace::Definite(w) if w.max(0.0) != content_width(n));
+            if !stale && !width_moved {
+                return;
+            }
+            let lid = n.text_layout().and_then(TextLayout::single).and_then(|l| text.layout_id(l));
+            let elided = n.elided.as_ref().map(|e| (e.head, e.tail));
+            released.entry(i).or_insert((lid, elided));
+        }
+        n.set_text_layout(None);
+        n.set_elided(None);
     }
 }
 
@@ -432,7 +424,7 @@ fn compute_layout_inner(
         let mut leaf_baseline: Option<(f32, f32)> = None;
         let mut out = rune_taffy::compute_leaf_layout(inputs, style, |known, avail| {
             let Some(i) = ctx else { return Size::ZERO };
-            nodes.drop_kept_for_measure(i);
+            nodes.drop_kept_for_measure(i, avail.width, text);
             let nodes = nodes.as_slice();
             let Some(spec) = nodes[i].text() else {
                 return picture_size(known, avail, nodes[i].cold.get().and_then(|c| c.pixel_aspect).unwrap_or(0.0));
