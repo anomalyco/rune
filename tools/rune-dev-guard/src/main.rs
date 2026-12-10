@@ -527,7 +527,14 @@ fn contract_with_pinned(src: &str, crate_pinned: Option<&HashSet<String>>) -> Re
     let mut ast = syn::parse_file(src)?;
     let has_crate_context = crate_pinned.is_some();
     let mut analysis = analyze_file(&ast, has_crate_context);
-    if let Some(extra) = crate_pinned { analysis.pinned.extend(extra.iter().cloned()); }
+    if let Some(extra) = crate_pinned {
+        // Probe by borrow first: an ident this file already pins is not cloned only to be dropped.
+        for id in extra {
+            if !analysis.pinned.contains(id) {
+                analysis.pinned.insert(id.clone());
+            }
+        }
+    }
     propagate_pinned(&mut analysis.pinned, &analysis.consts);
     let mut scrub = Scrub {
         contracts: Contracts::default(),
@@ -577,6 +584,13 @@ fn collect_sibling_rs_files(root: &Path, edited: Option<&Path>, out: &mut Vec<St
     walk(root, edited.as_ref(), out)
 }
 
+/// `unexpected argument: {arg}`: out of line, as a well-formed invocation never formats it.
+#[cold]
+#[inline(never)]
+fn unexpected_argument(arg: &str) -> ! {
+    panic!("unexpected argument: {arg}")
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     assert!(args.len() >= 2, "rune-dev-guard BEFORE.rs AFTER.rs [--crate-dir DIR [--edited FILE]]");
@@ -586,7 +600,7 @@ fn main() {
         match args[i].as_str() {
             "--crate-dir" => { i += 1; crate_dir = Some(PathBuf::from(args.get(i).expect("--crate-dir requires a path"))); }
             "--edited" => { i += 1; edited_path = Some(PathBuf::from(args.get(i).expect("--edited requires a path"))); }
-            other => panic!("unexpected argument: {other}"),
+            other => unexpected_argument(other),
         }
         i += 1;
     }
