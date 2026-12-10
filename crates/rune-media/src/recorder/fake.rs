@@ -191,8 +191,15 @@ fn wav_header(rate: u32, data: u32) -> [u8; 44] {
 /// Reads a PCM or float WAV, mixed to mono: (sample rate, samples).
 pub(crate) fn read_wav(path: &Path) -> Result<(u32, Vec<f32>), String> {
     // `fs::read` sizes the buffer from the file's metadata, so the WAV lands in one allocation.
-    let bytes = std::fs::read(path).map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
-    parse_wav(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    let bytes = std::fs::read(path).map_err(|e| wav_err("couldn't read ", path, &e))?;
+    parse_wav(&bytes).map_err(|e| wav_err("", path, &e))
+}
+
+/// Formats a WAV read failure for `path` (`<prefix><path>: <e>`); outlined off the read path.
+#[cold]
+#[inline(never)]
+fn wav_err(prefix: &str, path: &Path, e: &dyn std::fmt::Display) -> String {
+    format!("{prefix}{}: {e}", path.display())
 }
 
 pub(super) fn parse_wav(b: &[u8]) -> Result<(u32, Vec<f32>), &'static str> {
