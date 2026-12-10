@@ -28,11 +28,13 @@ const SUBCLASS: usize = 0x5255_4e54;
 /// The badge's disc: Windows 11's critical red.
 const DISC: [u8; 3] = [0xC4, 0x2B, 0x1C];
 
-/// One state for the worker to show: the window, what it showed, what it shows now.
+/// One state for the worker to show: the window, what it showed, what it shows now, and whether
+/// `before` resets the taskbar button baseline (new window or `TaskbarButtonCreated`).
 struct Job {
     hwnd: isize,
     before: Taskbar,
     state: Taskbar,
+    reset: bool,
 }
 
 thread_local! {
@@ -55,12 +57,13 @@ pub(crate) fn set(window: &winit::window::Window, state: Taskbar) {
     let key = hwnd as isize;
     let before = SHOWN.with_borrow(|s| s.get(&key).cloned());
     if before.as_ref().unwrap_or(&Taskbar::default()) == &state { return; }
-    if before.is_none() {
+    let reset = before.is_none();
+    if reset {
         // SAFETY: the subclass keeps no pointer and goes at WM_NCDESTROY.
         unsafe { windows_sys::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0); }
     }
     SHOWN.with_borrow_mut(|s| s.insert(key, state.clone()));
-    send(Job { hwnd: key, before: before.unwrap_or_default(), state });
+    send(Job { hwnd: key, before: before.unwrap_or_default(), state, reset });
 }
 
 fn send(job: Job) {
@@ -82,9 +85,10 @@ fn run(from: Receiver<Job>) {
         for _ in 1..MAX_BATCH {
             let Ok(next) = from.try_recv() else { break };
             if let Some(prev) = batch.iter_mut().find(|j| j.hwnd == next.hwnd) {
-                if next.before != prev.state {
-                    // Explorer restarted (`TaskbarButtonCreated` sent `before = default()`):
-                    // reset `before` too so every active field is re-applied to the new button.
+                if next.reset || next.before != prev.state {
+                    // Explorer restarted (`TaskbarButtonCreated`) or a fresh window baseline
+                    // arrived: reset `before` too so every active field is re-applied to the new
+                    // button even when `before == prev.state == Taskbar::default()`.
                     prev.before = next.before;
                 }
                 // Advance to the latest target `state` while preserving `prev.before` on normal
@@ -171,7 +175,7 @@ unsafe extern "system" fn procedure(hwnd: windows_sys::Win32::Foundation::HWND, 
     } else if msg == button_created() {
         // A new button (Explorer restarted): it shows nothing until told again.
         if let Some(state) = SHOWN.with(|s| s.try_borrow().ok().and_then(|s| s.get(&(hwnd as isize)).cloned())) {
-            send(Job { hwnd: hwnd as isize, before: Taskbar::default(), state });
+            send(Job { hwnd: hwnd as isize, before: Taskbar::default(), state, reset: true });
         }
     }
     // SAFETY: passes every message on.
