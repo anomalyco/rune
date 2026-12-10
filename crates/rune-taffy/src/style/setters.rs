@@ -447,74 +447,69 @@ impl CompactStyle {
             return outer;
         }
         let whole = self.whole_rows();
-        let mut s = match self.extra.take() {
-            Some(b) => *b,
-            None => self.to_style(),
+        let Some(mut b) = self.extra.take() else {
+            unreachable!("checked self.extra.is_none() above");
         };
-        let restore = (s.display == Display::None).then(|| {
-            if has_grid_container_fields(&s) {
+        let restore = (b.display == Display::None).then(|| {
+            if has_grid_container_fields(&b) {
                 Display::Grid
             } else {
                 Display::Flex
             }
         });
+        let auto_grid_line = || Line {
+            start: GridPlacement::Auto,
+            end: GridPlacement::Auto,
+        };
         let outer = Style {
-            display: if s.display == Display::None {
+            display: if b.display == Display::None {
                 Display::None
             } else {
                 Display::Flex
             },
             flex_direction: FlexDirection::Column,
-            overflow: s.overflow,
-            flex_shrink: s.flex_shrink,
-            flex_grow: s.flex_grow,
-            flex_basis: s.flex_basis,
-            position: s.position,
-            inset: s.inset,
-            size: s.size,
-            min_size: s.min_size,
-            max_size: s.max_size,
-            margin: s.margin,
-            align_self: s.align_self,
-            justify_self: s.justify_self,
-            aspect_ratio: s.aspect_ratio,
-            grid_row: s.grid_row,
-            grid_column: s.grid_column,
+            overflow: b.overflow,
+            flex_shrink: b.flex_shrink,
+            flex_grow: b.flex_grow,
+            flex_basis: b.flex_basis,
+            position: b.position,
+            inset: b.inset,
+            size: b.size,
+            min_size: b.min_size,
+            max_size: b.max_size,
+            margin: b.margin,
+            align_self: b.align_self,
+            justify_self: b.justify_self,
+            aspect_ratio: b.aspect_ratio,
+            grid_row: core::mem::replace(&mut b.grid_row, auto_grid_line()),
+            grid_column: core::mem::replace(&mut b.grid_column, auto_grid_line()),
             ..Style::DEFAULT
         };
         if let Some(d) = restore {
-            s.display = d;
+            b.display = d;
         }
-        s.position = Position::Relative;
-        s.inset = Rect::auto();
-        s.size = Size {
+        b.position = Position::Relative;
+        b.inset = Rect::auto();
+        b.size = Size {
             width: Dimension::AUTO,
             height: Dimension::AUTO,
         };
-        s.min_size = Size {
+        b.min_size = Size {
             width: LengthPercentageAuto::ZERO,
             height: LengthPercentageAuto::ZERO,
         };
-        s.max_size = Size {
+        b.max_size = Size {
             width: LengthPercentageAuto::AUTO,
             height: LengthPercentageAuto::AUTO,
         };
-        s.margin = Rect::zero();
-        s.flex_grow = 1.0;
-        s.flex_shrink = 1.0;
-        s.flex_basis = Dimension::AUTO;
-        s.align_self = None;
-        s.justify_self = None;
-        s.aspect_ratio = None;
-        s.grid_row = Line {
-            start: GridPlacement::Auto,
-            end: GridPlacement::Auto,
-        };
-        s.grid_column = Line {
-            start: GridPlacement::Auto,
-            end: GridPlacement::Auto,
-        };
-        *self = Self::from_style(s);
+        b.margin = Rect::zero();
+        b.flex_grow = 1.0;
+        b.flex_shrink = 1.0;
+        b.flex_basis = Dimension::AUTO;
+        b.align_self = None;
+        b.justify_self = None;
+        b.aspect_ratio = None;
+        *self = Self::from_boxed_style(b);
         if whole {
             self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
         }

@@ -214,6 +214,7 @@ impl Scene {
             });
             self.dirty_slots.sort_unstable_by_key(|&s| self.order_pos[s as usize]);
             self.dirty_slots.dedup();
+            self.out.reserve(self.dirty_slots.len());
             for k in 0..self.dirty_slots.len() {
                 let i = self.dirty_slots[k] as usize;
                 let n = &mut self.nodes[i];

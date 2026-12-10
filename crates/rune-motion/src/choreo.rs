@@ -154,6 +154,7 @@ impl Ops {
     }
 
     fn apply(&self, store: &mut AnimationStore, delay: f32, set: bool, out: &mut Vec<(TrackId, u32)>) {
+        out.reserve(self.ops.len());
         for op in &self.ops {
             let tg = &self.targets[op.first as usize..op.first as usize + op.lanes as usize];
             let t = store.ensure(op.node, op.prop, op.class, tg) as usize;
@@ -216,6 +217,7 @@ impl Choreography {
     {
         let it = items.into_iter();
         let n = it.len();
+        self.steps.reserve(n);
         it.enumerate()
             .map(|(i, item)| {
                 let c = cue.after(stagger.delay(i, n));

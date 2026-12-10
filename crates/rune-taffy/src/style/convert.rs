@@ -3,10 +3,10 @@
 use super::*;
 
 impl CompactStyle {
-    pub fn from_style(s: Style) -> Self {
+    fn pack_inline(s: &Style) -> (Self, bool) {
         let mut vals = [0u32; HOT_VAL_COUNT];
         let mut len_tags: u16 = 0;
-        let mut needs_extra = has_cold_fields(&s);
+        let mut needs_extra = has_cold_fields(s);
 
         let dims = [
             s.size.width.into_raw(),
@@ -109,23 +109,53 @@ impl CompactStyle {
         let align_self_u8 = pack_align_self(s.align_self);
         let justify_content_u8 = pack_align_content(s.justify_content);
         let align_content_u8 = pack_align_content(s.align_content);
-        let extra = needs_extra.then(|| Box::new(s));
 
-        Self {
-            vals,
-            gap_w_bf16,
-            gap_h_bf16,
-            flex_grow_bf16,
-            flex_shrink_bf16,
-            len_tags,
-            box_flags,
-            mode_flags,
-            align_items_u8,
-            align_self_u8,
-            justify_content_u8,
-            align_content_u8,
-            extra,
+        (
+            Self {
+                vals,
+                gap_w_bf16,
+                gap_h_bf16,
+                flex_grow_bf16,
+                flex_shrink_bf16,
+                len_tags,
+                box_flags,
+                mode_flags,
+                align_items_u8,
+                align_self_u8,
+                justify_content_u8,
+                align_content_u8,
+                extra: None,
+            },
+            needs_extra,
+        )
+    }
+
+    pub fn from_style(s: Style) -> Self {
+        let (mut out, needs_extra) = Self::pack_inline(&s);
+        if needs_extra {
+            out.extra = Some(Box::new(s));
         }
+        out
+    }
+
+    /// Packs `s` by reference, avoiding cloning the 552-byte `taffy::Style` unless cold fields
+    /// require a boxed fallback.
+    pub fn from_style_ref(s: &Style) -> Self {
+        let (mut out, needs_extra) = Self::pack_inline(s);
+        if needs_extra {
+            out.extra = Some(Box::new(s.clone()));
+        }
+        out
+    }
+
+    /// Re-packs an already-boxed `Style`, reusing its heap allocation in place when cold fields
+    /// are still required.
+    pub(super) fn from_boxed_style(b: Box<Style>) -> Self {
+        let (mut out, needs_extra) = Self::pack_inline(&b);
+        if needs_extra {
+            out.extra = Some(b);
+        }
+        out
     }
 
     pub fn to_style(&self) -> Style {
@@ -207,7 +237,7 @@ impl From<Style> for CompactStyle {
 impl From<&Style> for CompactStyle {
     #[inline]
     fn from(s: &Style) -> Self {
-        Self::from_style(s.clone())
+        Self::from_style_ref(s)
     }
 }
 
