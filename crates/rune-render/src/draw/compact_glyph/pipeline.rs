@@ -78,16 +78,15 @@ pub(super) fn get_or_build_pipeline(
     {
         return Some(pipeline);
     }
-    let mut created_module: Option<wgpu::ShaderModule> = None;
+    let mut created_module: Option<crate::dxbc::TrackedShader> = None;
     let built = shader_check::checked_sync(device, || {
-        let module = match base.module.as_ref() {
+        let module: &wgpu::ShaderModule = match base.module.as_ref() {
             Some(m) => m,
-            None => {
-                created_module.insert(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("compact glyph"),
-                    source: wgpu::ShaderSource::Wgsl(uber_wgsl::glyph_compact().into()),
-                }))
-            }
+            None => created_module.insert(crate::dxbc::TrackedShader::from_wgsl(
+                device,
+                Some("compact glyph"),
+                uber_wgsl::glyph_compact(),
+            )),
         };
         let pipeline_cache = cache::borrow_pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

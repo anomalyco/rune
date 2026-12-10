@@ -297,10 +297,7 @@ impl Renderer {
                 metallib::uber_wgsl()
             }
         };
-        let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("uber"),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-        }));
+        let shader = dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
         let built = make_pipeline(&shader);
         (shader, built)
     }

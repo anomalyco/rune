@@ -151,7 +151,7 @@ pub fn source() -> String {
 /// Lazily compiled per-`(format, blend)` composite pipelines for general 2×3 affine layers.
 pub struct AffinePipelines {
     layout: wgpu::PipelineLayout,
-    shader: Option<wgpu::ShaderModule>,
+    shader: Option<crate::dxbc::TrackedShader>,
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
 }
 
@@ -181,10 +181,7 @@ impl AffinePipelines {
         }
         let shader: &wgpu::ShaderModule = self.shader.get_or_insert_with(|| {
             let wgsl = source();
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("affine layer composite"),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            })
+            crate::dxbc::TrackedShader::from_wgsl(device, Some("affine layer composite"), &wgsl)
         });
         let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

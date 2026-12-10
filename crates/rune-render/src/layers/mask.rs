@@ -347,7 +347,7 @@ fn make_uniform_slab(
 pub struct MaskPipelines {
     layout: wgpu::PipelineLayout,
     mask_layout: wgpu::BindGroupLayout,
-    shader: Option<wgpu::ShaderModule>,
+    shader: Option<crate::dxbc::TrackedShader>,
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
@@ -424,10 +424,7 @@ impl MaskPipelines {
         }
         let shader: &wgpu::ShaderModule = self.shader.get_or_insert_with(|| {
             let wgsl = source();
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("linear mask layer composite"),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            })
+            crate::dxbc::TrackedShader::from_wgsl(device, Some("linear mask layer composite"), &wgsl)
         });
         let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

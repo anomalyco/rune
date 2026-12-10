@@ -185,8 +185,10 @@ impl Pipeline {
         let precompiled = None;
         #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
         let pipelines = precompiled.unwrap_or_else(|| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("layer gaussian"), source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
-            make(&shader, &[&shader; 5], true)
+            crate::dxbc::release_vulkan_ir_after(|| {
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("layer gaussian"), source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
+                make(&shader, &[&shader; 5], true)
+            })
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("gaussian linear taps"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,

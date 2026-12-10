@@ -139,7 +139,7 @@ struct Store {
     backdrop_blit_base: Option<BackdropBlitBase>,
     backdrop_blit: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
     #[cfg(not(target_arch = "wasm32"))]
-    csd_corners_shader: Option<wgpu::ShaderModule>,
+    csd_corners_shader: Option<dxbc::TrackedShader>,
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
     damage_blit_base: Option<DamageBlitBase>,
@@ -245,7 +245,7 @@ cached_pipelines! {
     compact_glyph_pipelines: get_compact_glyph_pipeline / put_compact_glyph_pipeline (uber: UberKey, format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     =>
     #[cfg(not(target_arch = "wasm32"))]
-    csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> wgpu::ShaderModule;
+    csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> dxbc::TrackedShader;
     backdrop_blit_base: get_backdrop_blit_base / put_backdrop_blit_base -> BackdropBlitBase;
     damage_blit_base: get_damage_blit_base / put_damage_blit_base -> DamageBlitBase;
     damage_clear_base: get_damage_clear_base / put_damage_clear_base -> DamageClearBase;
@@ -450,20 +450,20 @@ impl DevicePipelineCache {
     /// Drops happen outside `store`'s lock so wgpu drop paths cannot invert lock order.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_modules(&self) {
-        let mut dropped = Vec::new();
+        let mut dropped_shaders = Vec::new();
+        let mut dropped_modules = Vec::new();
         self.write(|s| {
-            let push = |out: &mut Vec<wgpu::ShaderModule>, sh: dxbc::Shaders| { out.push(sh.vertex); out.push(sh.fragment); };
-            for (_, u) in &mut s.ubers.entries { if let Some(sh) = u.shader.take() { push(&mut dropped, sh); } }
-            for (_, sh) in s.lcd_shaders.entries.drain(..) { push(&mut dropped, sh); }
-            for (_, b) in &mut s.backdrop_composite_base.entries { if let Some(sh) = b.composite.take() { push(&mut dropped, sh); } }
-            for (_, b) in &mut s.surface_alpha_base.entries { if let Some(sh) = b.shaders.take() { push(&mut dropped, sh); } }
-            for (_, b) in &mut s.compact_glyph_base.entries { if let Some(m) = b.module.take() { dropped.push(m); } }
-            if let Some(b) = &mut s.backdrop_blit_base && let Some(m) = b.module.take() { dropped.push(m); }
-            if let Some(b) = &mut s.damage_blit_base && let Some(m) = b.module.take() { dropped.push(m); }
-            if let Some(b) = &mut s.damage_clear_base && let Some(m) = b.module.take() { dropped.push(m); }
-            if let Some(m) = s.csd_corners_shader.take() { dropped.push(m); }
+            for (_, u) in &mut s.ubers.entries { if let Some(sh) = u.shader.take() { dropped_shaders.push(sh); } }
+            for (_, sh) in s.lcd_shaders.entries.drain(..) { dropped_shaders.push(sh); }
+            for (_, b) in &mut s.backdrop_composite_base.entries { if let Some(sh) = b.composite.take() { dropped_shaders.push(sh); } }
+            for (_, b) in &mut s.surface_alpha_base.entries { if let Some(sh) = b.shaders.take() { dropped_shaders.push(sh); } }
+            for (_, b) in &mut s.compact_glyph_base.entries { if let Some(m) = b.module.take() { dropped_modules.push(m); } }
+            if let Some(b) = &mut s.backdrop_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
+            if let Some(b) = &mut s.damage_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
+            if let Some(b) = &mut s.damage_clear_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
+            if let Some(m) = s.csd_corners_shader.take() { dropped_modules.push(m); }
         });
-        drop(dropped);
+        drop((dropped_shaders, dropped_modules));
     }
 
     fn read<R>(&self, f: impl FnOnce(&Store) -> R) -> Option<R> {

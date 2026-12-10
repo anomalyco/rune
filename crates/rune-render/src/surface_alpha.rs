@@ -110,11 +110,7 @@ impl AlphaSurface {
                     // DX12 takes the bytecode regen_dxbc compiled from this WGSL; elsewhere, or when
                     // it's stale or refused, the WGSL compiles here.
                     let compile = || {
-                        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("straight alpha"),
-                            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
-                        });
-                        let shaders = super::dxbc::Shaders::one(module);
+                        let shaders = super::dxbc::Shaders::from_wgsl(device, Some("straight alpha"), WGSL);
                         let pipeline = make(&shaders);
                         (shaders, pipeline)
                     };

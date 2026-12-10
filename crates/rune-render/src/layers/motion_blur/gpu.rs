@@ -84,10 +84,7 @@ impl MotionBlurPipelines {
         }
         let shader: &wgpu::ShaderModule = self.shader.get_or_insert_with(|| {
             let wgsl = source();
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("motion blur layer composite"),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            })
+            crate::dxbc::TrackedShader::from_wgsl(device, Some("motion blur layer composite"), &wgsl)
         });
         let pipeline_cache = cache::borrow_pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

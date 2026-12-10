@@ -413,11 +413,11 @@ const _: () = {
 pub struct ScrollFadeBlurPipelines {
     pub pass1_bind_layout: wgpu::BindGroupLayout,
     pass1_layout: wgpu::PipelineLayout,
-    pass1_shader: Option<wgpu::ShaderModule>,
+    pass1_shader: Option<crate::dxbc::TrackedShader>,
     pass1_entries: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     pub pass2_uniform_layout: wgpu::BindGroupLayout,
     pass2_layout: wgpu::PipelineLayout,
-    pass2_shader: Option<wgpu::ShaderModule>,
+    pass2_shader: Option<crate::dxbc::TrackedShader>,
     pass2_entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
 }
 
@@ -508,10 +508,7 @@ impl ScrollFadeBlurPipelines {
         }
         let pass1_shader: &wgpu::ShaderModule = self.pass1_shader.get_or_insert_with(|| {
             let pass1_wgsl = pass1_source();
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("scroll fade blur pass1"),
-                source: wgpu::ShaderSource::Wgsl(pass1_wgsl.into()),
-            })
+            crate::dxbc::TrackedShader::from_wgsl(device, Some("scroll fade blur pass1"), &pass1_wgsl)
         });
         let pipeline_cache = super::super::pipelines::cache::wgpu_pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -549,10 +546,7 @@ impl ScrollFadeBlurPipelines {
         }
         let pass2_shader: &wgpu::ShaderModule = self.pass2_shader.get_or_insert_with(|| {
             let pass2_wgsl = composite_source();
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("scroll fade blur composite"),
-                source: wgpu::ShaderSource::Wgsl(pass2_wgsl.into()),
-            })
+            crate::dxbc::TrackedShader::from_wgsl(device, Some("scroll fade blur composite"), &pass2_wgsl)
         });
         let pipeline_cache = super::super::pipelines::cache::wgpu_pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

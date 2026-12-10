@@ -48,10 +48,10 @@ impl CsdCorners {
                     .as_ref()
                     .and_then(|c| c.get_csd_corners_shader())
                     .unwrap_or_else(|| {
-                        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("rounded corners"),
-                            source: wgpu::ShaderSource::Wgsl(
-                                r#"
+                        let shader = crate::dxbc::TrackedShader::from_wgsl(
+                            device,
+                            Some("rounded corners"),
+                            r#"
 // `centre` is the corner arc's centre in device pixels, flat across the corner's square, and
 // `radius` is the arc's radius in device pixels, so the fade is one pixel wide whatever the scale.
 // Measuring from `@builtin(position).xy` uses the rasterizer's exact pixel centre instead of an
@@ -77,10 +77,8 @@ struct Vertex {
     }
     return vec4(0.0, 0.0, 0.0, outside);
 }
-"#
-                                .into(),
-                            ),
-                        });
+"#,
+                        );
                         if let Some(c) = &cache {
                             c.put_csd_corners_shader(shader.clone());
                         }

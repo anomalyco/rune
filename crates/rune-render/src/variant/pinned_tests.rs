@@ -256,3 +256,193 @@ fn pinned_state_shared_drop_joins_when_last_and_skips_when_sibling_active() {
     assert!(exited.load(Ordering::Acquire), "last PinnedState::drop must join shared worker");
     assert!(coord.is_idle());
 }
+
+#[test]
+fn pinned_slot_compile_drops_shader_ir_immediately_per_slot() {
+    use crate::dxbc::ShaderIrGuard;
+
+    let live_ir = Arc::new(AtomicUsize::new(0));
+    let peak_ir = Arc::new(AtomicUsize::new(0));
+    let released_ir = Arc::new(AtomicUsize::new(0));
+
+    let make_guard = |live: &Arc<AtomicUsize>, peak: &Arc<AtomicUsize>, released: &Arc<AtomicUsize>| {
+        let now = live.fetch_add(1, Ordering::AcqRel) + 1;
+        peak.fetch_max(now, Ordering::AcqRel);
+        let live_w = Arc::clone(live);
+        let rel_w = Arc::clone(released);
+        ShaderIrGuard::new(Some(Box::new(move || {
+            live_w.fetch_sub(1, Ordering::AcqRel);
+            rel_w.fetch_add(1, Ordering::AcqRel);
+            1
+        })))
+        .expect("releaser creates guard")
+    };
+
+    // Compiling 7 pinned slots must release each slot's Naga IR as soon as its pipeline finishes,
+    // keeping peak live IR at 1 slot instead of retaining all 7 for the life of the process.
+    let cancel = AtomicBool::new(false);
+    let built = compile_slots(7, &cancel, |slot| {
+        let ir_guard = make_guard(&live_ir, &peak_ir, &released_ir);
+        assert_eq!(live_ir.load(Ordering::Acquire), 1, "only current slot IR should be live");
+        let pipeline_token = slot + 100;
+        drop(ir_guard);
+        Some(pipeline_token)
+    });
+    assert_eq!(built.as_ref().map(Vec::len), Some(7));
+    assert_eq!(peak_ir.load(Ordering::Acquire), 1, "peak live IR must stay bounded to 1 slot");
+    assert_eq!(live_ir.load(Ordering::Acquire), 0, "all pinned slot IR must be released on completion");
+    assert_eq!(released_ir.load(Ordering::Acquire), 7, "every compiled slot must release its IR once");
+
+    // Cancelling mid-compilation must also leave zero live IR.
+    let cancel_mid = AtomicBool::new(false);
+    let aborted = compile_slots(7, &cancel_mid, |slot| {
+        let ir_guard = make_guard(&live_ir, &peak_ir, &released_ir);
+        if slot == 2 {
+            cancel_mid.store(true, Ordering::Release);
+        }
+        drop(ir_guard);
+        Some(slot)
+    });
+    assert!(aborted.is_none());
+    assert_eq!(live_ir.load(Ordering::Acquire), 0);
+    assert_eq!(released_ir.load(Ordering::Acquire), 10);
+}
+
+#[test]
+fn shared_shader_ir_guard_survives_clones_and_recreates_lazily_after_drop() {
+    use crate::dxbc::ShaderIrGuard;
+
+    let live_ir = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+
+    let spawn_ir = |live: &Arc<AtomicUsize>, rel: &Arc<AtomicUsize>| {
+        live.fetch_add(1, Ordering::AcqRel);
+        let live_w = Arc::clone(live);
+        let rel_w = Arc::clone(rel);
+        ShaderIrGuard::new(Some(Box::new(move || {
+            live_w.fetch_sub(1, Ordering::AcqRel);
+            rel_w.fetch_add(1, Ordering::AcqRel);
+            1
+        })))
+        .expect("releaser creates guard")
+    };
+
+    // Simulate multi-window sharing: cache + window 1 + window 2 share the same shader IR guard.
+    let cache_slot = Some(spawn_ir(&live_ir, &releases));
+    let win1_slot = cache_slot.clone();
+    let win2_slot = cache_slot.clone();
+    assert_eq!(live_ir.load(Ordering::Acquire), 1);
+
+    // Window 1 and device cache drop their shader handles while Window 2 still holds its clone:
+    // IR must stay live so Window 2 can still compile uncached pipelines without error.
+    drop(win1_slot);
+    drop(cache_slot);
+    assert_eq!(live_ir.load(Ordering::Acquire), 1, "IR must remain live while any clone exists");
+    assert_eq!(releases.load(Ordering::Acquire), 0);
+
+    // Once Window 2 drops its handle, the final Arc drops and frees the Naga IR immediately.
+    drop(win2_slot);
+    assert_eq!(live_ir.load(Ordering::Acquire), 0, "final handle drop must release Naga IR");
+    assert_eq!(releases.load(Ordering::Acquire), 1);
+
+    // Requesting an unpinned / uncached variant later lazily creates a fresh shader IR guard that
+    // lives independently and releases cleanly when dropped.
+    let lazy_variant = spawn_ir(&live_ir, &releases);
+    assert_eq!(live_ir.load(Ordering::Acquire), 1);
+    assert_eq!(releases.load(Ordering::Acquire), 1);
+    drop(lazy_variant);
+    assert_eq!(live_ir.load(Ordering::Acquire), 0);
+    assert_eq!(releases.load(Ordering::Acquire), 2);
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+#[test]
+fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds() {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::VULKAN;
+    let instance = wgpu::Instance::new(desc);
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::None,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    })) else {
+        return;
+    };
+    if adapter.get_info().backend != wgpu::Backend::Vulkan {
+        return;
+    }
+    let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+        return;
+    };
+
+    const MINIMAL_WGSL: &str = r#"
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    return vec4<f32>(p[i], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ir test"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    let make_pipeline = |vs: &wgpu::ShaderModule, fs: &wgpu::ShaderModule, format: wgpu::TextureFormat| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ir test"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: vs,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: fs,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+
+    // 1. Direct capture check: while `pipeline1` still retains `Arc<ShaderModule>` inside
+    // wgpu-core, invoking the captured releaser must free the 1 live NagaShader IR payload.
+    let (module, releaser) = crate::dxbc::capture_vulkan_ir(|| {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ir test"),
+            source: wgpu::ShaderSource::Wgsl(MINIMAL_WGSL.into()),
+        })
+    });
+    let pipeline1 = make_pipeline(&module, &module, wgpu::TextureFormat::Rgba8Unorm);
+    drop(module);
+    let freed = releaser.expect("Vulkan Intermediate shader must be captured")();
+    assert_eq!(freed, 1, "pinned pipeline ShaderModule Naga IR must be freed while pipeline stays alive");
+
+    // 2. `Shaders::from_wgsl` binds the IR guard to `Shaders` and lazily rebuilds cleanly for a
+    // second unpinned/uncached format after the first `Shaders` dropped.
+    let shaders = crate::dxbc::Shaders::from_wgsl(&device, Some("ir test lazy"), MINIMAL_WGSL);
+    assert!(shaders.has_ir_guard(), "Vulkan Shaders::from_wgsl must attach IR release guard");
+    let pipeline2 = make_pipeline(&shaders.vertex, &shaders.fragment, wgpu::TextureFormat::Bgra8Unorm);
+    drop(shaders);
+
+    let lazy_shaders = crate::dxbc::Shaders::from_wgsl(&device, Some("ir test unpinned"), MINIMAL_WGSL);
+    let pipeline3 = make_pipeline(
+        &lazy_shaders.vertex,
+        &lazy_shaders.fragment,
+        wgpu::TextureFormat::Rgba16Float,
+    );
+    drop(lazy_shaders);
+    drop((pipeline1, pipeline2, pipeline3));
+}

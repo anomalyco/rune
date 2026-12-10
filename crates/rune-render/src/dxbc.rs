@@ -79,17 +79,153 @@ pub const LAYER_BLUR_FRAGMENTS: [&[u8]; 5] = [
     include_bytes!("../shaders/dxbc/layer_blur.fs4.dxbc"),
 ];
 
+/// Callback returned by patched `wgpu-hal` Vulkan to release captured `NagaShader` IR.
+pub(crate) type IrReleaser = Box<dyn FnOnce() -> usize + Send + Sync>;
+
+#[cfg(all(
+    not(target_vendor = "apple"),
+    not(target_arch = "wasm32"),
+    not(target_os = "windows")
+))]
+mod vulkan_ir {
+    use super::IrReleaser;
+
+    // Unused when the vendored `wgpu-hal` inherent method takes the call.
+    #[allow(unused_imports)]
+    use without_patch::CaptureShaderIr as _;
+
+    mod without_patch {
+        use super::IrReleaser;
+
+        #[allow(dead_code)]
+        pub(super) trait CaptureShaderIr {
+            fn capture_shader_ir<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleaser>) {
+                (f(), None)
+            }
+        }
+
+        impl CaptureShaderIr for wgpu::hal::vulkan::Device {}
+    }
+
+    pub(crate) fn capture<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleaser>) {
+        wgpu::hal::vulkan::Device::capture_shader_ir(f)
+    }
+}
+
+#[cfg(not(all(
+    not(target_vendor = "apple"),
+    not(target_arch = "wasm32"),
+    not(target_os = "windows")
+)))]
+mod vulkan_ir {
+    use super::IrReleaser;
+
+    pub(crate) fn capture<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleaser>) {
+        (f(), None)
+    }
+}
+
+/// RAII owner for Vulkan `ShaderModule::Intermediate` Naga IR captured while compiling WGSL.
+///
+/// Cloned shader handles share one `Arc<ShaderIrGuard>` so the IR stays live while any Rune
+/// handle may still compile pipelines from that module, and frees immediately when the final Rune
+/// handle drops — even while `wgpu-core`'s `RenderPipeline::_shader_modules` retains the module.
+pub(crate) struct ShaderIrGuard {
+    release: Option<IrReleaser>,
+}
+
+impl ShaderIrGuard {
+    pub(crate) fn new(release: Option<IrReleaser>) -> Option<std::sync::Arc<Self>> {
+        release.map(|r| std::sync::Arc::new(Self { release: Some(r) }))
+    }
+}
+
+impl Drop for ShaderIrGuard {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+/// Captures Vulkan `ShaderModule::Intermediate` Naga IR created during `f` (test helper).
+#[cfg(all(test, any(target_os = "android", target_os = "linux")))]
+pub(crate) fn capture_vulkan_ir<R>(f: impl FnOnce() -> R) -> (R, Option<IrReleaser>) {
+    vulkan_ir::capture(f)
+}
+
+/// Runs a one-shot WGSL shader + pipeline build and immediately releases any captured Vulkan
+/// `NagaShader` IR once `f` returns (the caller must drop its local `ShaderModule` inside `f`).
+pub(crate) fn release_vulkan_ir_after<R>(f: impl FnOnce() -> R) -> R {
+    let (out, releaser) = vulkan_ir::capture(f);
+    if let Some(release) = releaser {
+        release();
+    }
+    out
+}
+
+/// Single WGSL `wgpu::ShaderModule` paired with an optional Vulkan Naga IR release guard.
+#[derive(Clone)]
+pub struct TrackedShader {
+    module: wgpu::ShaderModule,
+    ir_guard: Option<std::sync::Arc<ShaderIrGuard>>,
+}
+
+impl TrackedShader {
+    /// Creates a WGSL `wgpu::ShaderModule` and binds any captured Vulkan Naga IR to the lifetime
+    /// of this [`TrackedShader`] and its clones.
+    pub fn from_wgsl(device: &wgpu::Device, label: Option<&str>, wgsl: &str) -> Self {
+        let (module, releaser) = vulkan_ir::capture(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label,
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            })
+        });
+        Self { module, ir_guard: ShaderIrGuard::new(releaser) }
+    }
+}
+
+impl std::ops::Deref for TrackedShader {
+    type Target = wgpu::ShaderModule;
+
+    fn deref(&self) -> &Self::Target {
+        &self.module
+    }
+}
+
 /// The uber shader's modules: one WGSL (or metallib) module for both stages, or one
 /// precompiled module per stage.
 #[derive(Clone)]
 pub struct Shaders {
     pub vertex: wgpu::ShaderModule,
     pub fragment: wgpu::ShaderModule,
+    ir_guard: Option<std::sync::Arc<ShaderIrGuard>>,
 }
 
 impl Shaders {
     pub fn one(module: wgpu::ShaderModule) -> Self {
-        Self { vertex: module.clone(), fragment: module }
+        Self { vertex: module.clone(), fragment: module, ir_guard: None }
+    }
+
+    /// Creates a single WGSL `wgpu::ShaderModule` for both stages and binds any captured Vulkan
+    /// Naga IR to the lifetime of the returned [`Shaders`] and its clones.
+    pub fn from_wgsl(device: &wgpu::Device, label: Option<&str>, wgsl: &str) -> Self {
+        let (module, releaser) = vulkan_ir::capture(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label,
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            })
+        });
+        Self {
+            vertex: module.clone(),
+            fragment: module,
+            ir_guard: ShaderIrGuard::new(releaser),
+        }
+    }
+
+    #[cfg(all(test, any(target_os = "android", target_os = "linux")))]
+    pub(crate) fn has_ir_guard(&self) -> bool {
+        self.ir_guard.is_some()
     }
 }
 
@@ -242,7 +378,7 @@ fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
 fn load<T>(device: &wgpu::Device, (vertex, fragment): (&'static [u8], &'static [u8]), what: &str, fresh: impl FnOnce() -> bool, otherwise: &str,
     make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
     load_modules(device, &[(vertex, "vs"), (fragment, "fs")], what, fresh, otherwise, |modules| {
-        let shaders = Shaders { vertex: modules[0].clone(), fragment: modules[1].clone() };
+        let shaders = Shaders { vertex: modules[0].clone(), fragment: modules[1].clone(), ir_guard: None };
         let pipeline = make_pipeline(&shaders);
         (shaders, pipeline)
     })
@@ -307,7 +443,7 @@ pub fn backdrop_blur<T>(device: &wgpu::Device, wgsl: &str, make_pipelines: impl 
 pub fn backdrop_composite(device: &wgpu::Device, wgsl: &str) -> Option<Shaders> {
     let fresh = || ABI_MATCHES && compiled_from(wgsl, BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3, "backdrop blur composite");
     load_modules(device, &[(BACKDROP_COMPOSITE[0], "vs"), (BACKDROP_COMPOSITE[1], "fs")], "backdrop blur composite", fresh, WGSL,
-        |m| Shaders { vertex: m[0].clone(), fragment: m[1].clone() })
+        |m| Shaders { vertex: m[0].clone(), fragment: m[1].clone(), ir_guard: None })
 }
 
 /// The layer blur's vertex stage and its five fragment variants (render/layer_blur.rs `MODES`, the

@@ -316,12 +316,9 @@ impl BackdropBlit {
             super::super::pipelines::cache::BackdropBlitBase { layout, pipeline_layout, module: None }
         });
         let pipeline = cache.as_ref().and_then(|c| c.get_backdrop_blit(format)).unwrap_or_else(|| {
-            let module = base.module.get_or_insert_with(|| {
+            let module: &wgpu::ShaderModule = base.module.get_or_insert_with(|| {
                 base_missing = false;
-                let m = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("backdrop blit"),
-                    source: wgpu::ShaderSource::Wgsl(BACKDROP_BLIT_WGSL.into()),
-                });
+                let m = crate::dxbc::TrackedShader::from_wgsl(device, Some("backdrop blit"), BACKDROP_BLIT_WGSL);
                 if let Some(c) = &cache {
                     c.put_backdrop_blit_base(super::super::pipelines::cache::BackdropBlitBase {
                         layout: base.layout.clone(),
