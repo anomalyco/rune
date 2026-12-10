@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use zeroize::Zeroizing;
 
+pub(in crate::clipboard) mod protocol;
 mod wire;
 
 use super::native::SelectionOwnership;
