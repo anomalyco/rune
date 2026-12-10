@@ -58,6 +58,11 @@ fn note_slot_bind() {
 }
 
 #[cfg(test)]
+pub(super) fn slot_binds() -> usize {
+    SLOT_BIND_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
 use super::binding::{INLINE_U32, SmallU32};
 pub(super) use super::binding::GROUPS;
 
@@ -322,14 +327,12 @@ fn apply(
     if !bound.ensure_buffers(0..2, store_cache) { return false }
     let Some(group) = bound.group.as_deref() else { return false };
     let offsets = bound.offsets.as_slice();
-    let buffers = bound.resolved_buffers();
-    let mut buf_idx = 0usize;
+    let mut buffers = bound.resolved_buffers().iter();
     for (s, binds) in group.stages[..2].iter().enumerate() {
         let base = bases[s];
         let stage_slots = &mut state.slots[s];
         for b in &binds.buffers {
-            let buffer = &buffers[buf_idx];
-            buf_idx += 1;
+            let Some(buffer) = buffers.next() else { return false };
             let dyn_off = match b.dynamic {
                 Some(i) => match offsets.get(i) { Some(&v) => u64::from(v), None => return false },
                 None => 0,

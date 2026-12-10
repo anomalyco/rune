@@ -146,15 +146,15 @@ impl PassBindings {
             sizes_scratch: SmallU32::default(),
             immediates: Vec::new(),
             immediates_dirty: false,
-            swaps: SWAPS.load(Ordering::Relaxed),
+            swaps: SWAPS.load(Ordering::Acquire),
         }
     }
-    pub(super) fn swaps_unchanged(&self) -> bool { SWAPS.load(Ordering::Relaxed) == self.swaps }
+    pub(super) fn swaps_unchanged(&self) -> bool { SWAPS.load(Ordering::Acquire) == self.swaps }
     fn bound(&self) -> u32 { self.groups.iter().enumerate().filter(|(_, g)| g.group.is_some()).fold(0, |m, (i, _)| m | 1 << i) }
     /// Advances `swaps` if any buffer storage swapped since the last check, invalidating cached
     /// resolved buffers and marking bound groups dirty.
     pub(super) fn sync_swaps(&mut self) -> bool {
-        let swaps = SWAPS.load(Ordering::Relaxed);
+        let swaps = SWAPS.load(Ordering::Acquire);
         if swaps == self.swaps { return false }
         self.swaps = swaps;
         self.store_cache.clear();
@@ -196,10 +196,11 @@ impl PassBindings {
         if (0..layout.bases.len().min(GROUPS)).any(|i| self.groups[i].group.as_ref().is_some_and(|g| g.invalid)) { return false }
         while self.dirty != 0 {
             let index = self.dirty.trailing_zeros() as usize;
-            self.dirty &= self.dirty - 1;
-            let Some(bases) = layout.bases.get(index) else { continue };
-            if self.groups[index].group.is_none() { continue }
+            let bit = 1u32 << index;
+            let Some(bases) = layout.bases.get(index) else { self.dirty &= !bit; continue };
+            if self.groups[index].group.is_none() { self.dirty &= !bit; continue }
             if !apply_group(&mut self.groups[index], &mut self.store_cache, bases, keep, state) { return false }
+            self.dirty &= !bit;
             self.sizes_dirty = true;
         }
         if std::mem::take(&mut self.sizes_dirty) && !upload_sizes(&self.groups, &mut self.sizes_scratch, keep, state) { return false }
@@ -260,13 +261,25 @@ impl MetalComputePass {
                 if !bound.ensure_buffers(COMPUTE..COMPUTE + 1, store_cache) { return false }
                 let Some(group) = bound.group.as_deref() else { return false };
                 let offsets = bound.offsets.as_slice();
-                let buffers = bound.resolved_buffers();
+                if offsets.len() != group.dynamic_count {
+                    rec.lock().shared_arc().report(
+                        wgpu::ErrorFilter::Validation,
+                        format!(
+                            "compute pass: bind group expects {} dynamic offsets, got {}",
+                            group.dynamic_count,
+                            offsets.len(),
+                        ),
+                    );
+                    return false;
+                }
+                let mut buffers = bound.resolved_buffers().iter();
                 let base = bases[COMPUTE];
                 let binds = &group.stages[COMPUTE];
                 // SAFETY: slots come from the pipeline layout the shader was compiled against, and the
                 // resources stay alive in the pass's keep list.
                 unsafe {
-                    for (b, buffer) in binds.buffers.iter().zip(buffers) {
+                    for b in &binds.buffers {
+                        let Some(buffer) = buffers.next() else { return false };
                         let dyn_off = match b.dynamic {
                             Some(i) => match offsets.get(i) { Some(&v) => u64::from(v), None => return false },
                             None => 0,

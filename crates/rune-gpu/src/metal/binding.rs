@@ -16,6 +16,10 @@ use super::resource::BufferRaw;
 use super::store::Store;
 use super::submit::Keep;
 
+#[cfg(test)]
+#[path = "binding_tests.rs"]
+mod binding_tests;
+
 pub(super) const GROUPS: usize = 8;
 
 /// Inline capacity for dynamic bind-group offsets and runtime-sized storage buffer lengths
@@ -177,6 +181,11 @@ const STORE_CACHE_SLOTS: usize = 8;
 /// Per-pass `Store -> Arc<BufferRaw>` lookup cache invalidated whenever `SWAPS` advances or the
 /// pass resets. Avoids re-locking `Store::slots` when alternating between bind groups that share
 /// common buffers (such as globals or outlines) within a single pass.
+///
+/// Pointer-keyed entries (`Arc::as_ptr(store).addr()`) are ABA-safe for the pass's lifetime
+/// because every bound group is retained in the pass's [`Keep`] list (`Keep` -> `Arc<GroupRaw>`
+/// -> `Arc<Store>`), preventing any cached `Store` allocation from being freed and reused at the
+/// same address before the pass ends.
 #[derive(Debug, Default)]
 pub(super) struct StoreCache {
     entries: [(usize, Option<Arc<BufferRaw>>); STORE_CACHE_SLOTS],
@@ -319,11 +328,11 @@ pub(super) fn bind_group_raw(
         groups[index].clear();
         return;
     };
-    if groups[index].group.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, group)) {
-        if groups[index].offsets.as_slice() != offsets {
-            groups[index].offsets.set_slice(offsets);
-            *dirty |= 1 << index;
-        }
+    let same_group = groups[index]
+        .group
+        .as_ref()
+        .is_some_and(|bound| Arc::ptr_eq(bound, group));
+    if same_group && groups[index].offsets.as_slice() == offsets {
         return;
     }
     for (tex, range) in &group.lazy_views {
@@ -334,6 +343,11 @@ pub(super) fn bind_group_raw(
                 shared.clear_effects(tex, effects);
             }
         }
+    }
+    if same_group {
+        groups[index].offsets.set_slice(offsets);
+        *dirty |= 1 << index;
+        return;
     }
     keep.retain(group);
     for uses in &group.texture_uses {
