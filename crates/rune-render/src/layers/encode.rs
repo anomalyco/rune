@@ -11,25 +11,171 @@ const ENCODE_SUBMITTED: u8 = 1;
 const ENCODE_COMPLETED: u8 = 2;
 const ENCODE_DROPPED: u8 = 3;
 
-/// Stable non-zero identity of a live `wgpu::CommandEncoder` (proxied to its backend handle via
-/// `wgpu::CommandEncoder::hash`, invariant when moved by value into `Renderer::submit`).
-#[inline]
-pub fn encoder_key(encoder: &wgpu::CommandEncoder) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    encoder.hash(&mut h);
-    let key = h.finish();
-    if key == 0 { 1 } else { key }
+/// Collision-free identity of a live `wgpu::CommandEncoder`, captured verbatim from the exact
+/// discriminant and backend handle ID fed to `wgpu::CommandEncoder::hash` (zero lossy hashing,
+/// zero heap allocation on `wgpu-core` and WebGPU backends).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EncoderKey {
+    Inline { len: u8, bytes: [u8; 32] },
+    Heap(Box<[u8]>),
+}
+
+struct ExactHashCapture {
+    len: usize,
+    inline: [u8; 32],
+    heap: Vec<u8>,
+}
+
+impl ExactHashCapture {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            len: 0,
+            inline: [0u8; 32],
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push_raw(&mut self, slice: &[u8]) {
+        if self.heap.is_empty() && self.len.saturating_add(slice.len()) <= self.inline.len() {
+            self.inline[self.len..self.len + slice.len()].copy_from_slice(slice);
+            self.len += slice.len();
+        } else {
+            if self.heap.is_empty() {
+                self.heap.reserve(self.len.saturating_add(slice.len()));
+                self.heap.extend_from_slice(&self.inline[..self.len]);
+            }
+            self.heap.extend_from_slice(slice);
+            self.len += slice.len();
+        }
+    }
+
+    #[inline]
+    fn into_key(self) -> EncoderKey {
+        if self.heap.is_empty() {
+            EncoderKey::Inline {
+                len: self.len as u8,
+                bytes: self.inline,
+            }
+        } else {
+            EncoderKey::Heap(self.heap.into_boxed_slice())
+        }
+    }
+}
+
+impl Hasher for ExactHashCapture {
+    #[inline]
+    fn finish(&self) -> u64 {
+        0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let len = (bytes.len() as u64).to_le_bytes();
+        self.push_raw(&len);
+        self.push_raw(bytes);
+    }
+}
+
+impl EncoderKey {
+    #[inline]
+    pub fn from_encoder(encoder: &wgpu::CommandEncoder) -> Self {
+        let mut capture = ExactHashCapture::new();
+        encoder.hash(&mut capture);
+        capture.into_key()
+    }
+}
+
+/// Lock-free per-physical-target encode/submission synchronization shared between one `Target`
+/// and every live unsubmitted `EncodeToken` whose `CommandEncoder` recorded an uncached render
+/// pass into that physical target texture.
+#[derive(Default)]
+pub struct TargetEncodeSync {
+    /// Non-zero monotonic sequence of the latest uncached pass recorded into this physical target
+    /// (`0` = never encoded or invalidated).
+    latest_seq: AtomicU64,
+    /// Sequence confirmed as the most recent submitted write to this physical target
+    /// (`0` = unconfirmed or invalidated).
+    confirmed_seq: AtomicU64,
+    /// Live unsubmitted encoders that recorded an uncached pass into this physical target and
+    /// have neither passed through `before_submit` nor dropped/completed.
+    unsubmitted: AtomicU32,
+}
+
+impl TargetEncodeSync {
+    #[inline]
+    pub fn is_confirmed(&self) -> bool {
+        if self.unsubmitted.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let latest = self.latest_seq.load(Ordering::Acquire);
+        latest != 0 && self.confirmed_seq.load(Ordering::Acquire) == latest
+    }
+
+    #[inline]
+    pub fn invalidate(&self) {
+        self.confirmed_seq.store(0, Ordering::Release);
+        self.latest_seq.store(0, Ordering::Release);
+    }
+
+    #[inline]
+    fn on_record(&self, seq: u64) {
+        self.unsubmitted.fetch_add(1, Ordering::AcqRel);
+        self.confirmed_seq.store(0, Ordering::Release);
+        self.latest_seq.store(seq, Ordering::Release);
+    }
+
+    #[inline]
+    fn on_submit(&self, seq: u64) {
+        if self.latest_seq.load(Ordering::Acquire) == seq {
+            self.confirmed_seq.store(seq, Ordering::Release);
+        } else {
+            // An older held encoder submitted out of order after a newer pass or invalidation and
+            // will overwrite this physical target's GPU texture: invalidate unconditionally.
+            self.confirmed_seq.store(0, Ordering::Release);
+            self.latest_seq.store(0, Ordering::Release);
+        }
+        self.unsubmitted.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn on_drop_unsubmitted(&self, seq: u64) {
+        let _cleared_confirmed =
+            self.confirmed_seq
+                .compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Acquire);
+        let _cleared_latest =
+            self.latest_seq
+                .compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Acquire);
+        self.unsubmitted.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn on_drop_after_before_submit(&self, seq: u64) {
+        let _cleared_confirmed =
+            self.confirmed_seq
+                .compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Acquire);
+        let _cleared_latest =
+            self.latest_seq
+                .compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    #[inline]
+    fn on_untracked_complete(&self) {
+        self.confirmed_seq.store(0, Ordering::Release);
+        self.latest_seq.store(0, Ordering::Release);
+        self.unsubmitted.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct EncodeToken {
-    encoder_key: u64,
+    encoder_key: EncoderKey,
+    targets: Vec<(Arc<TargetEncodeSync>, u64)>,
     state: AtomicU8,
 }
 
 struct EncodeDropGuard {
     token: Arc<EncodeToken>,
-    unsubmitted: Arc<AtomicU32>,
-    drop_gen: Arc<AtomicU64>,
     completed: bool,
 }
 
@@ -40,70 +186,87 @@ impl EncodeDropGuard {
         if self
             .token
             .state
-            .compare_exchange(ENCODE_PENDING, ENCODE_COMPLETED, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                ENCODE_PENDING,
+                ENCODE_COMPLETED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
         {
-            self.unsubmitted.fetch_sub(1, Ordering::AcqRel);
+            for (sync, _) in &self.token.targets {
+                sync.on_untracked_complete();
+            }
         }
     }
 }
 
 impl Drop for EncodeDropGuard {
     fn drop(&mut self) {
-        if self
-            .token
-            .state
-            .compare_exchange(ENCODE_PENDING, ENCODE_DROPPED, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.unsubmitted.fetch_sub(1, Ordering::AcqRel);
+        if self.completed {
+            return;
         }
-        if !self.completed {
-            self.drop_gen.fetch_add(1, Ordering::AcqRel);
+        match self.token.state.swap(ENCODE_DROPPED, Ordering::AcqRel) {
+            ENCODE_PENDING => {
+                for (sync, seq) in &self.token.targets {
+                    sync.on_drop_unsubmitted(*seq);
+                }
+            }
+            ENCODE_SUBMITTED => {
+                for (sync, seq) in &self.token.targets {
+                    sync.on_drop_after_before_submit(*seq);
+                }
+            }
+            _ => {}
         }
     }
 }
 
-/// Tracks uncached isolated layer renders per `CommandEncoder` so `Renderer::before_submit`
-/// confirms ONLY targets encoded into that exact encoder and fails closed while any other encoder
-/// carrying an uncached layer pass remains held or drops unsubmitted.
+/// Tracks all live unsubmitted `CommandEncoder`s that recorded uncached isolated layer passes so
+/// `Renderer::before_submit` confirms each touched physical target ONLY when that encoder is its
+/// newest writer, and invalidates any target overwritten out of order by a late-submitted encoder.
 pub struct EncodeTracker {
     has_pending: AtomicBool,
+    next_seq: AtomicU64,
     pending: Mutex<Vec<Arc<EncodeToken>>>,
-    unsubmitted: Arc<AtomicU32>,
-    drop_gen: Arc<AtomicU64>,
 }
 
 impl Default for EncodeTracker {
     fn default() -> Self {
         Self {
             has_pending: AtomicBool::new(false),
+            next_seq: AtomicU64::new(1),
             pending: Mutex::new(Vec::new()),
-            unsubmitted: Arc::new(AtomicU32::new(0)),
-            drop_gen: Arc::new(AtomicU64::new(1)),
         }
     }
 }
 
 impl EncodeTracker {
     #[inline]
-    pub fn drop_gen(&self) -> u64 {
-        self.drop_gen.load(Ordering::Acquire)
+    pub fn alloc_seq(&self) -> u64 {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        if seq == 0 {
+            self.next_seq.fetch_add(1, Ordering::Relaxed)
+        } else {
+            seq
+        }
     }
 
-    #[inline]
-    pub fn has_unsubmitted(&self) -> bool {
-        self.unsubmitted.load(Ordering::Acquire) != 0
-    }
-
-    /// Registers one encoder that recorded uncached layer passes and attaches its completion/drop
-    /// guard to `encoder.on_submitted_work_done`.
-    pub fn record_encoder(&self, encoder: &mut wgpu::CommandEncoder, key: u64) {
+    /// Registers one encoder and the `(TargetEncodeSync, seq)` pairs it wrote, attaching its
+    /// completion/drop guard to `encoder.on_submitted_work_done`.
+    pub fn record_encoder(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: Vec<(Arc<TargetEncodeSync>, u64)>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
         let token = Arc::new(EncodeToken {
-            encoder_key: key,
+            encoder_key: EncoderKey::from_encoder(encoder),
+            targets,
             state: AtomicU8::new(ENCODE_PENDING),
         });
-        self.unsubmitted.fetch_add(1, Ordering::AcqRel);
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.retain(|t| t.state.load(Ordering::Acquire) == ENCODE_PENDING);
@@ -112,8 +275,6 @@ impl EncodeTracker {
         }
         let mut guard = EncodeDropGuard {
             token,
-            unsubmitted: Arc::clone(&self.unsubmitted),
-            drop_gen: Arc::clone(&self.drop_gen),
             completed: false,
         };
         encoder.on_submitted_work_done(move || {
@@ -121,19 +282,21 @@ impl EncodeTracker {
         });
     }
 
-    /// Confirms ONLY targets encoded into `encoder`, clearing any other pending target tokens.
+    /// Processes `encoder` at `Renderer::before_submit`: removes its pending entry (if any),
+    /// confirms every touched physical target iff `encoder` is its newest writer, and invalidates
+    /// any target whose texture `encoder` is overwriting out of order.
     /// Steady frames with no pending uncached layer encodes return after one atomic load.
-    pub fn confirm_submit(&self, encoder: &wgpu::CommandEncoder, targets: &[Option<Target>]) {
+    pub fn confirm_submit(&self, encoder: &wgpu::CommandEncoder) {
         if !self.has_pending.load(Ordering::Acquire) {
             return;
         }
-        let key = encoder_key(encoder);
-        let mut matched = false;
+        let key = EncoderKey::from_encoder(encoder);
+        let mut first_match: Option<Arc<EncodeToken>> = None;
+        let mut extra_matches: Vec<Arc<EncodeToken>> = Vec::new();
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.retain(|tok| {
-                let st = tok.state.load(Ordering::Acquire);
-                if st != ENCODE_PENDING {
+                if tok.state.load(Ordering::Acquire) != ENCODE_PENDING {
                     return false;
                 }
                 if tok.encoder_key == key {
@@ -147,8 +310,11 @@ impl EncodeTracker {
                         )
                         .is_ok()
                     {
-                        self.unsubmitted.fetch_sub(1, Ordering::AcqRel);
-                        matched = true;
+                        if first_match.is_none() {
+                            first_match = Some(Arc::clone(tok));
+                        } else {
+                            extra_matches.push(Arc::clone(tok));
+                        }
                     }
                     return false;
                 }
@@ -156,26 +322,16 @@ impl EncodeTracker {
             });
             self.has_pending.store(!pending.is_empty(), Ordering::Release);
         }
-        for t in targets.iter().flatten() {
-            if matched
-                && t.pending_encoder
-                    .compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                t.confirmed.store(true, Ordering::Release);
-            } else if t.pending_encoder.swap(0, Ordering::AcqRel) != 0 {
-                t.confirmed.store(false, Ordering::Release);
+        for tok in first_match.iter().chain(&extra_matches) {
+            for (sync, seq) in &tok.targets {
+                sync.on_submit(*seq);
             }
         }
     }
 
-    /// Clears stale unsubmitted target encode tokens at `prepare` time and prunes finished guards.
-    pub fn clear_unsubmitted(&mut self, targets: &mut [Option<Target>]) {
-        for t in targets.iter_mut().flatten() {
-            if t.pending_encoder.swap(0, Ordering::AcqRel) != 0 {
-                t.confirmed.store(false, Ordering::Release);
-            }
-        }
+    /// Prunes already-submitted or dropped encoder tokens at `prepare` time while keeping all live
+    /// unsubmitted encoders tracked so any late out-of-order submit still invalidates its targets.
+    pub fn prune_finished(&mut self) {
         if self.has_pending.load(Ordering::Acquire) {
             let pending = self.pending.get_mut().unwrap_or_else(|e| e.into_inner());
             pending.retain(|tok| tok.state.load(Ordering::Acquire) == ENCODE_PENDING);
@@ -325,7 +481,7 @@ impl Renderer {
         self.layers.tiled.drawn_instances.store(0, std::sync::atomic::Ordering::Relaxed);
         self.flush_uploads(encoder);
         let mut first = true;
-        let mut enc_key = 0u64;
+        let mut recorded_targets: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
         for (index, l) in self.layers.plan.iter().enumerate().rev() {
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
@@ -389,16 +545,13 @@ impl Renderer {
                 self.layers.blur.as_ref().unwrap().encode(encoder, blur, &target.view);
             }
             if matches!(disposition, Disposition::Render { cache: None, .. }) {
-                if enc_key == 0 {
-                    enc_key = encoder_key(encoder);
-                }
-                target.confirmed.store(false, Ordering::Release);
-                target.encoded_drop_gen.store(self.layers.encode_tracker.drop_gen(), Ordering::Release);
-                target.pending_encoder.store(enc_key, Ordering::Release);
+                let seq = self.layers.encode_tracker.alloc_seq();
+                target.encode_sync.on_record(seq);
+                recorded_targets.push((Arc::clone(&target.encode_sync), seq));
             }
         }
-        if enc_key != 0 {
-            self.layers.encode_tracker.record_encoder(encoder, enc_key);
+        if !recorded_targets.is_empty() {
+            self.layers.encode_tracker.record_encoder(encoder, recorded_targets);
         }
     }
 

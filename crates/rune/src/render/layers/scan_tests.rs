@@ -589,3 +589,76 @@ fn hidden_cached_layer_invalidates_when_image_atlas_page_mutates_while_hidden() 
         "hidden retained El::cache target must invalidate when its baked image page mutates",
     );
 }
+
+#[test]
+fn late_out_of_order_submit_invalidates_target_reuse() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (w, h) = (64u32, 64u32);
+    let target = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
+
+    let layer_frame = |alpha: f32, color: [f32; 4]| {
+        vec![
+            Instance::begin_layer(
+                [0.0, 0.0, w as f32, h as f32],
+                NO_CLIP,
+                LayerSpec { opacity: alpha, ..Default::default() },
+            ),
+            clipped_rect([0.0, 0.0, w as f32, h as f32], NO_CLIP, color),
+            Instance::end_layer(),
+        ]
+    };
+    let content_a = [1.0, 0.1, 0.1, 1.0];
+    let content_b = [0.1, 0.2, 1.0, 1.0];
+
+    // 1. Encode content A into enc_a and hold enc_a without submitting.
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.5, content_a), (w, h));
+    assert_eq!(renderer.layer_stats().extra_passes, 1);
+    let mut enc_a = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc_a, &target.view, [0.0; 4]);
+
+    // 2. Encode & submit newer content B into enc_b (same target & projection).
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.5, content_b), (w, h));
+    assert_eq!(renderer.layer_stats().extra_passes, 1);
+    let mut enc_b = gpu.device.create_command_encoder(&Default::default());
+    assert_eq!(
+        encode::EncoderKey::from_encoder(&enc_a),
+        encode::EncoderKey::from_encoder(&enc_a),
+        "collision-free EncoderKey must be stable for the same encoder",
+    );
+    assert_ne!(
+        encode::EncoderKey::from_encoder(&enc_a),
+        encode::EncoderKey::from_encoder(&enc_b),
+        "collision-free EncoderKey must distinguish live encoders",
+    );
+    renderer.draw(&mut enc_b, &target.view, [0.0; 4]);
+    renderer.submit(&gpu.queue, enc_b);
+
+    // 3. Submit older held enc_a out of order: GPU texture is overwritten with A's pixels.
+    renderer.submit(&gpu.queue, enc_a);
+
+    // 4. Prepare content B again (same target & projection, animating opacity): MUST re-render!
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.75, content_b), (w, h));
+    assert!(
+        !renderer.layers.targets[0].as_ref().expect("active layer target").skip_render,
+        "late out-of-order submit of older enc_a must invalidate target (skip_render == false)",
+    );
+    assert_eq!(
+        renderer.layer_stats().extra_passes,
+        1,
+        "late out-of-order submit of older enc_a must force content B to re-render",
+    );
+
+    // 5. After re-encoding and submitting content B cleanly, pipelined reuse recovers.
+    let mut enc_c = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc_c, &target.view, [0.0; 4]);
+    renderer.submit(&gpu.queue, enc_c);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.85, content_b), (w, h));
+    assert!(
+        renderer.layers.targets[0].as_ref().expect("active layer target").skip_render,
+        "cleanly submitted content B must recover pipelined reuse",
+    );
+    assert_eq!(renderer.layer_stats().extra_passes, 0);
+}

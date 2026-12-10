@@ -51,9 +51,7 @@ impl Target {
         self.rendered_sig = None;
         self.rendered_image_mask = 0;
         self.skip_render = false;
-        self.confirmed.store(false, std::sync::atomic::Ordering::Release);
-        self.pending_encoder.store(0, std::sync::atomic::Ordering::Release);
-        self.encoded_drop_gen.store(0, std::sync::atomic::Ordering::Release);
+        self.encode_sync.invalidate();
     }
 }
 
@@ -668,14 +666,11 @@ impl Renderer {
         slot: u32,
         ctx: descriptor::DescriptorCtx,
         slabs: &slab::LayerSlabs,
-        (encode_drop_gen, has_unsubmitted, unsubmitted_flush): (u64, bool, bool),
+        unsubmitted_flush: bool,
     ) -> bool {
-        t.confirmed.load(std::sync::atomic::Ordering::Acquire)
-            && t.pending_encoder.load(std::sync::atomic::Ordering::Acquire) == 0
-            && !has_unsubmitted
+        t.encode_sync.is_confirmed()
             && !unsubmitted_flush
             && !ctx.device_lost
-            && t.encoded_drop_gen.load(std::sync::atomic::Ordering::Acquire) == encode_drop_gen
             && t.encoded_lost_gen == ctx.lost_gen
             && t.encoded_error_gen == ctx.error_gen
             && slabs.projection_is_submitted(slot, ctx)
@@ -687,9 +682,7 @@ impl Renderer {
         staging: &rune_staging::Staging,
     ) {
         let ctx = self.descriptor_ctx(staging);
-        self.layers.encode_tracker.clear_unsubmitted(&mut self.layers.targets);
-        let encode_drop_gen = self.layers.encode_tracker.drop_gen();
-        let has_unsubmitted = self.layers.encode_tracker.has_unsubmitted();
+        self.layers.encode_tracker.prune_finished();
         let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
         for index in 0..self.layers.plan.len() {
             let Some(Disposition::Render { rect, cache: None }) =
@@ -710,7 +703,7 @@ impl Renderer {
                 let (sig, image_mask) = match sig_and_mask { Some((s, m)) => (Some(s), m), None => (None, 0) };
                 if sig.is_some()
                     && t.rendered_sig == sig
-                    && Self::target_render_confirmed(t, t.slab_slot.index(), ctx, &layers.slabs, (encode_drop_gen, has_unsubmitted, unsubmitted_flush))
+                    && Self::target_render_confirmed(t, t.slab_slot.index(), ctx, &layers.slabs, unsubmitted_flush)
                 {
                     t.skip_render = true;
                 } else {
@@ -719,9 +712,7 @@ impl Renderer {
                     t.rendered_image_mask = image_mask;
                     t.encoded_lost_gen = ctx.lost_gen;
                     t.encoded_error_gen = ctx.error_gen;
-                    t.confirmed.store(false, std::sync::atomic::Ordering::Release);
-                    t.pending_encoder.store(0, std::sync::atomic::Ordering::Release);
-                    t.encoded_drop_gen.store(0, std::sync::atomic::Ordering::Release);
+                    t.encode_sync.invalidate();
                 }
             }
         }
@@ -741,9 +732,7 @@ impl Renderer {
         let atlas_gen = self.layers.atlas_content_gen;
         let image_gen = self.layers.image_content_gen;
         let ctx = self.descriptor_ctx(staging);
-        self.layers.encode_tracker.clear_unsubmitted(&mut self.layers.targets);
-        let encode_drop_gen = self.layers.encode_tracker.drop_gen();
-        let has_unsubmitted = self.layers.encode_tracker.has_unsubmitted();
+        self.layers.encode_tracker.prune_finished();
         let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
         for index in 0..self.layers.plan.len() {
             match self.layers.planner.dispositions.get(index).copied() {
@@ -758,7 +747,7 @@ impl Renderer {
                     let layers = &mut self.layers;
                     let Some(t) = layers.targets[index].as_mut() else { continue; };
                     let slot = t.slab_slot.index();
-                    let confirmed = Self::target_render_confirmed(t, slot, ctx, &layers.slabs, (encode_drop_gen, has_unsubmitted, unsubmitted_flush));
+                    let confirmed = Self::target_render_confirmed(t, slot, ctx, &layers.slabs, unsubmitted_flush);
                     if ancestor_skip {
                         t.skip_render = true;
                     } else {
@@ -776,9 +765,7 @@ impl Renderer {
                             t.skip_render = false;
                             t.encoded_lost_gen = ctx.lost_gen;
                             t.encoded_error_gen = ctx.error_gen;
-                            t.confirmed.store(false, std::sync::atomic::Ordering::Release);
-                            t.pending_encoder.store(0, std::sync::atomic::Ordering::Release);
-                            t.encoded_drop_gen.store(0, std::sync::atomic::Ordering::Release);
+                            t.encode_sync.invalidate();
                         } else {
                             t.invalidate_render_reuse();
                         }

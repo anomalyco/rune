@@ -92,9 +92,7 @@ impl Renderer {
     /// seals the compositor's writes recorded into it.
     pub fn before_submit(&self, encoder: &mut wgpu::CommandEncoder) {
         self.submit_uploads();
-        self.layers
-            .encode_tracker
-            .confirm_submit(encoder, &self.layers.targets);
+        self.layers.encode_tracker.confirm_submit(encoder);
         self.layers.descriptor_commit.attach_to_encoder(encoder);
         if let Some(s) = &self.uploads.frame_writes {
             s.flush(encoder);
