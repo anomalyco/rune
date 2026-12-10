@@ -553,3 +553,189 @@ fn bridge_encoded_pose_id_never_settles_latest_when_newer_frame_was_published() 
         Some(FrameStatus::Submitted)
     );
 }
+
+#[test]
+fn too_short_painted_interval_never_collapses_into_false_viewport_coverage() {
+    // Viewport is 200x160, but only [0, 80] was proven painted on vertical scrolling axis Y.
+    // Even though PopulatedRange::offset_bounds collapses max_y onto min_y = 0.0,
+    // `covers_scroll_offset` MUST reject because 0.0 + 160.0 > 80.0!
+    let short_y = PaintedCoverage::proven(
+        PopulatedRange::vertical(0.0, 80.0),
+        PresentRect::new(0.0, 0.0, 200.0, 80.0),
+        true,
+        0,
+        false,
+    );
+    assert!(
+        !short_y.covers_scroll_offset(Vec2::ZERO, Vec2::new(200.0, 160.0)),
+        "80pt painted vertical interval must never claim to cover a 160pt viewport"
+    );
+
+    // Symmetrically on horizontal scrolling axis X: [0, 90] cannot cover a 200pt wide viewport.
+    let short_x = PaintedCoverage::proven(
+        PopulatedRange::horizontal(0.0, 90.0),
+        PresentRect::new(0.0, 0.0, 90.0, 160.0),
+        true,
+        0,
+        false,
+    );
+    assert!(!short_x.covers_scroll_offset(Vec2::ZERO, Vec2::new(200.0, 160.0)));
+
+    // Once the full 160pt vertical viewport fits ([0, 160]), offset 0.0 is covered while 1.0 is not.
+    let exact_y = PaintedCoverage::proven(
+        PopulatedRange::vertical(0.0, 160.0),
+        PresentRect::new(0.0, 0.0, 200.0, 160.0),
+        false,
+        0,
+        false,
+    );
+    assert!(exact_y.covers_scroll_offset(Vec2::ZERO, Vec2::new(200.0, 160.0)));
+    assert!(!exact_y.covers_scroll_offset(Vec2::new(0.0, 1.0), Vec2::new(200.0, 160.0)));
+
+    // 2D `scroll_axes` (`X | Y`) paired with `PopulatedRange::vertical(0, 480)` (X pinned at [0, 0])
+    // must admit vertical offsets in [0, 320] while still rejecting horizontal offsets != 0.
+    let two_axis_vertical_pop = PaintedCoverage::proven(
+        PopulatedRange::vertical(0.0, 480.0),
+        PresentRect::new(0.0, 0.0, 200.0, 480.0),
+        false,
+        0,
+        false,
+    )
+    .with_scroll_axes(true, true);
+    assert!(
+        two_axis_vertical_pop.covers_scroll_offset(Vec2::new(0.0, 120.0), Vec2::new(200.0, 160.0))
+    );
+    assert!(
+        !two_axis_vertical_pop.covers_scroll_offset(Vec2::new(4.0, 120.0), Vec2::new(200.0, 160.0))
+    );
+
+    // Arming a bridge whose captured layer has an incomplete [0, 80] painted interval on a 160pt
+    // viewport MUST fail at `plan_arm_single_layer` with `OutsidePaintedCoverage`!
+    let epoch = rune_core::time::now();
+    let vp = PresentRect::new(0.0, 0.0, 300.0, 240.0);
+    let mut bridge = PresentBridge::new(vp, 1.0, true, false, epoch);
+    let spec = RetainedLayerSpec::new(RetainedLayerId(19)).with_scroll(ScrollConfig::vertical(
+        PopulatedRange::vertical(0.0, 600.0),
+        0.0,
+    ));
+    let content = RetainedLayerContent {
+        key: LayerContentKey(1),
+        layer_id: RetainedLayerId(19),
+        root_node: NodeId(19),
+        base_bounds: PresentRect::new(0.0, 0.0, 200.0, 160.0),
+        base_clip: vp,
+        base_scroll_offset: Vec2::ZERO,
+        dpi_scale: 1.0,
+        instances: vec![rect_inst(0.0, 0.0, 200.0, 80.0, NO_CLIP)].into(),
+        marks: None,
+        z_slot: 0,
+        surface_slot: 0,
+        hit_slot: 0,
+        wheel_slot: 0,
+        help_slot: 0,
+        overlay_slot: 0,
+        overlay_occluders: Vec::new(),
+        occluders_overflowed: false,
+        targets: Vec::new(),
+        wheel_targets: Vec::new(),
+        help_targets: Vec::new(),
+        overlay_local_rects: Vec::new(),
+        glyph_pages_mask: 0,
+        painted_coverage: short_y,
+        content_hash: 2,
+    };
+    bridge
+        .frame_captures
+        .push(crate::bridge::CapturedLayer::Eligible {
+            spec: Box::new(spec),
+            content: Box::new(content),
+        });
+    let f1 = bridge.commit_captures(vp, 1.0, 0.0).unwrap();
+    let mut inst_buf = Vec::new();
+    let mut marks = Vec::new();
+    let mut ov = Vec::new();
+    bridge.save_base_and_composite(
+        &f1,
+        &mut inst_buf,
+        &mut marks,
+        &mut ov,
+        false,
+        std::iter::empty(),
+        std::iter::empty(),
+        std::iter::empty(),
+    );
+    assert_eq!(
+        bridge.plan_arm_single_layer(&f1, [300, 240], 1, 1),
+        Err(PoseRejectReason::OutsidePaintedCoverage)
+    );
+}
+
+#[test]
+fn open_capture_note_unpainted_narrows_above_below_overlap_and_straddle_spans() {
+    use crate::bridge::OpenRetainedCapture;
+    use crate::pose::POSE_AXIS_Y;
+    use crate::types::LayerTraits;
+
+    let make_cap = || OpenRetainedCapture {
+        node_index: 1,
+        root_node: NodeId(1),
+        spec: RetainedLayerSpec::new(RetainedLayerId(1)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 1000.0),
+            200.0,
+        )),
+        layer_depth: 0,
+        inst_start: 0,
+        surface_start: 0,
+        hit_start: 0,
+        wheel_start: 0,
+        help_start: 0,
+        drop_start: 0,
+        overlay_start: 0,
+        shader_start: 0,
+        mask_start: 0,
+        material_start: 0,
+        base_bounds: PresentRect::new(20.0, 40.0, 200.0, 160.0),
+        base_clip: PresentRect::new(0.0, 0.0, 320.0, 240.0),
+        outer_clip_px: [40.0, 80.0, 440.0, 400.0],
+        cull_rect_px: NO_CLIP,
+        dpi_scale: 2.0,
+        baked_scroll_offset: Vec2::new(0.0, 200.0), // visible local Y = [200, 360]
+        proven_interval: PopulatedRange::vertical(0.0, 1000.0),
+        scroll_axes_mask: POSE_AXIS_Y,
+        culled_any: false,
+        fixed_viewport_box: true,
+        children_active: true,
+        cycles_active: true,
+        budget_exceeded: false,
+        early_traits: LayerTraits::SUPPORTED_2D,
+        has_pose_blocking_descendants: false,
+        early_fallback: None,
+        duplicate_id: false,
+    };
+
+    // 1. Omitted bands above [0, 90] and below [640, 1000] narrow proven_interval to [90, 640].
+    let mut cap = make_cap();
+    cap.note_unpainted_local([10.0, 0.0, 190.0, 90.0]);
+    cap.note_unpainted_local([10.0, 640.0, 190.0, 1000.0]);
+    assert!(cap.culled_any);
+    assert_eq!(cap.proven_interval, PopulatedRange::vertical(90.0, 640.0));
+
+    // 2. Unpainted region straddling the entire visible viewport [150, 500] collapses interval!
+    let mut straddle = make_cap();
+    straddle.note_unpainted_local([0.0, 150.0, 200.0, 500.0]);
+    assert_eq!(
+        straddle.proven_interval.min_y, straddle.proven_interval.max_y,
+        "straddling unpainted span must collapse interval so no offset can pass covers_scroll_offset"
+    );
+
+    // 3. Unpainted hole strictly inside the visible viewport [240, 280] also collapses interval!
+    let mut hole = make_cap();
+    hole.note_unpainted_local([0.0, 240.0, 200.0, 280.0]);
+    assert_eq!(hole.proven_interval.min_y, hole.proven_interval.max_y);
+
+    // 4. Off-axis box horizontally outside a purely vertical scroller [250..320] does not falsely shrink Y.
+    let mut off_x = make_cap();
+    off_x.note_unpainted_local([250.0, 400.0, 320.0, 500.0]);
+    assert!(!off_x.culled_any);
+    assert_eq!(off_x.proven_interval, PopulatedRange::vertical(0.0, 1000.0));
+}

@@ -19,16 +19,16 @@ use super::composite::CompositeShifts;
 use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
 use super::feedback::PresenterFeedback;
 use super::frame::PresenterConfig;
-use super::geom::PresentRect;
-use super::pose::{PoseFastPathState, PoseRejectReason, PoseTelemetry};
+use super::geom::{PopulatedRange, PresentRect};
 use super::inline::InlinePresenter;
+use super::pose::{PoseFastPathState, PoseRejectReason, PoseTelemetry};
 use super::registry::TargetRegistry;
 #[cfg(not(target_arch = "wasm32"))]
 use super::threaded::{ThreadedPacing, ThreadedPresenter};
 use super::types::{
-    CompositingMode, DeviceGeneration, FallbackReason, FrameId, HitRegion, LayerTraits,
-    ResourceFence, RetainedLayerId, SceneGeneration, ScrollConfig, SurfaceGeneration,
-    TargetGeneration, TargetId, sanitize_scale,
+    DeviceGeneration, FallbackReason, FrameId, HitRegion, LayerTraits, ResourceFence,
+    RetainedLayerId, SceneGeneration, ScrollConfig, SurfaceGeneration, TargetGeneration, TargetId,
+    sanitize_scale,
 };
 use rune_core::time::Instant;
 
@@ -116,18 +116,20 @@ pub struct OpenRetainedCapture {
     pub base_bounds: PresentRect,
     pub base_clip: PresentRect,
     pub outer_clip_px: [f32; 4],
-    /// Expanded device-pixel cull bounds used while capturing descendants so scrolled-off rows
-    /// inside `PopulatedRange` and off-screen drawers paint into `Arc<[Instance]>`.
+    /// Expanded device-pixel cull bounds used while capturing descendants.
     pub cull_rect_px: [f32; 4],
     pub dpi_scale: f32,
+    pub baked_scroll_offset: Vec2,
+    pub proven_interval: PopulatedRange,
+    pub scroll_axes_mask: u8,
+    pub culled_any: bool,
+    pub fixed_viewport_box: bool,
+    pub children_active: bool,
+    pub cycles_active: bool,
+    pub budget_exceeded: bool,
     pub early_traits: LayerTraits,
-    /// `true` when a descendant carries observers, a focused text caret, or an anchored overlay.
     pub has_pose_blocking_descendants: bool,
-    /// When `Some`, early static detection already routed this subtree to standard paint; closing
-    /// applies the layer's live fallback translation, scroll offset, and isolated opacity.
     pub early_fallback: Option<FallbackReason>,
-    /// True when this node duplicated an already-seen `RetainedLayerId` in the same frame so
-    /// committing it will NOT remove the first node's live retained entry.
     pub duplicate_id: bool,
 }
 
@@ -195,8 +197,7 @@ pub struct PresentBridge {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     last_surface_swap_gen: Option<u64>,
     last_composited_frame_id: Option<FrameId>,
-    /// Last `FrameId` whose predicted scanout deadline was stamped by the host (stamp once per
-    /// `FrameId` so re-presenting an unchanged settled frame does not push its deadline forward).
+    /// Last `FrameId` whose predicted scanout deadline was stamped by the host.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     last_target_stamped_frame_id: Option<FrameId>,
     built_this_frame: bool,
@@ -205,8 +206,7 @@ pub struct PresentBridge {
     pub open_capture: Option<OpenRetainedCapture>,
     /// Per-build scratch of captured eligible + fallback layers.
     pub frame_captures: Vec<CapturedLayer>,
-    /// `inst_start` positions drained during the current `build()`, preventing enclosing ancestor
-    /// opacity layers from folding empty before retained slices are spliced back in.
+    /// `inst_start` positions drained during the current `build()`.
     pub drained_z_slots: Vec<usize>,
     /// Retained content entries backing the currently live eligible layers.
     pub contents: Vec<RetainedLayerContent>,

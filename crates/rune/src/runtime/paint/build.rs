@@ -360,10 +360,11 @@ impl RuntimeCore {
             let can_snap = base_can_snap && !(counter_slide_parent.is_some()
                 && paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
                 && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
+            let snap_vp = self.paint.retained_capture_cull_px().unwrap_or(vp);
             let snaps = can_snap && (pinh.in_cache() || n.vis_flags.cache() || {
                 let m = filter_margin + 2.0;
-                r_exact[2].max(r_exact[0]) >= clip[0].max(vp[0]) - m && r_exact[0] <= clip[2].min(vp[2]) + m
-                    && r_exact[3].max(r_exact[1]) >= clip[1].max(vp[1]) - m && r_exact[1] <= clip[3].min(vp[3]) + m
+                r_exact[2].max(r_exact[0]) >= clip[0].max(snap_vp[0]) - m && r_exact[0] <= clip[2].min(snap_vp[2]) + m
+                    && r_exact[3].max(r_exact[1]) >= clip[1].max(snap_vp[1]) - m && r_exact[1] <= clip[3].min(snap_vp[3]) + m
             });
             let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
             let animating = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
@@ -622,7 +623,7 @@ impl RuntimeCore {
             }
             let m = filter_margin + 2.0;
             let vis_r = paint_content::clip::expand_text_line_layout_x(n, screen_r, sc, s);
-            let eff_vp = self.paint.retained_capture_cull_px().unwrap_or(vp);
+            let eff_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
             let mut visible = match node_turn {
                 None => {
                     let vis_clip = if pinh.in_cache() { intersect(pinh.clip, clip) } else { clip };
@@ -657,7 +658,7 @@ impl RuntimeCore {
                 self.motion.schedule_loop_wake(&mut self.paint, &self.scene, self.clock, self.time_scale, node_id, lnow, now, &mut ambient);
             }
 
-            if self.tree.has_retained_layer { self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, layer_depth: layers.len() }, &mut clip, &mut pinh.clip, &mut visible); }
+            if self.tree.has_retained_layer { self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, isolate, layer_depth: layers.len() }, &mut clip, &mut pinh.clip, &mut visible); }
             let layers::LayerScope {
                 o,
                 skip_paint,
@@ -740,6 +741,7 @@ impl RuntimeCore {
                 self.paint.note_marquee(&self.tree.nodes, (self.tree.has_above, key_ix), &self.motion, &self.scene, self.instances.len(), s, self.viewport, &pinh, &pcold, i, mq_ok, [clip, fade, fade_origin]);
             }
             let (faded_slot, text_start) = if painted {
+                let leaf_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
                 self.paint_or_snapshot_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact: r_paint_exact, raw_edges,
                     shape: (snaps, shape_origin, shape_size),
@@ -747,7 +749,7 @@ impl RuntimeCore {
                     o: o * hairline_alpha,
                     base_own, hairline_alpha, effective_opacity, base_opacity,
                     draw: p.draw,
-                    m, clip, hit_clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
+                    m, clip, hit_clip, fade, fade_origin, vp: leaf_vp, pressed, press_to, loop_value, blur_hole,
                     effect_emitted, cover, scale_motion, scale_lands_at_one,
                     snap_rest: snap_rest.as_ref(),
                     next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer: !layers.is_empty(),
@@ -778,6 +780,7 @@ impl RuntimeCore {
                 scale_motion, cover, own_turn, node_turn, turn_index, growth_bottom,
                 in_open_layer: !layers.is_empty(), own_faded: paint_own < 1.0 || cycle_iso, loop_drawn, layers: &mut layers,
             });
+            if self.tree.has_retained_layer { self.activate_retained_viewport_children(i, layers.len()); }
         }
         self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient)
     }

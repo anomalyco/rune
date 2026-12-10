@@ -2,167 +2,14 @@
 //! resolution), and zero-rebuild pose-only stepping for [`crate::present::PresentBridge`].
 
 use rune_motion::{NodeId, Vec2};
-use rune_paint::{Instance, Kind};
 
+use super::fallback::apply_composite_shifts;
 use crate::present::{
-    ClipProvenance, OpenRetainedCapture, PaintedCoverage, PopulatedRange, PosePlan,
-    PoseRejectReason, PoseTelemetry, PresentRect, PropertyUpdate, slice_has_layers_or_effects,
+    PosePlan, PoseRejectReason, PoseTelemetry, PresentBridge, PresentRect, PropertyUpdate,
 };
 use crate::runtime::RuntimeCore;
 
-/// Tolerance (logical points) when intersecting captured `cull_rect_px` against `PopulatedRange`.
-const CULL_LOCAL_EPS_PT: f32 = 1e-2;
-
 impl RuntimeCore {
-    /// Computes expanded device-pixel cull bounds covering either the scrollable `PopulatedRange`
-    /// around `base_bounds` or open `NO_CLIP` (so off-screen drawers capture cleanly).
-    pub(super) fn compute_capture_cull_px(
-        spec: &crate::present::RetainedLayerSpec,
-        base_bounds: PresentRect,
-        baked_offset: Vec2,
-        scale: f32,
-    ) -> [f32; 4] {
-        let Some(sc) = spec.scroll else {
-            return rune_paint::NO_CLIP;
-        };
-        let ox = base_bounds.x - baked_offset.x;
-        let oy = base_bounds.y - baked_offset.y;
-        let margin = 64.0 * scale;
-        [
-            (ox + sc.populated.min_x) * scale - margin,
-            (oy + sc.populated.min_y) * scale - margin,
-            (ox + sc.populated.max_x.max(sc.populated.min_x + base_bounds.w)) * scale + margin,
-            (oy + sc.populated.max_y.max(sc.populated.min_y + base_bounds.h)) * scale + margin,
-        ]
-    }
-
-    /// Computes exact [`PaintedCoverage`] for a freshly captured retained slice `drained`,
-    /// narrowing the painted interval strictly away from any descendant node culled during paint
-    /// (`!self.paint.seen[j]`) so mounted-but-culled rows are never treated as painted coverage.
-    pub(super) fn compute_painted_coverage(
-        &self,
-        cap: &OpenRetainedCapture,
-        base_scroll_offset: Vec2,
-        drained: &[Instance],
-    ) -> PaintedCoverage {
-        let s = cap.dpi_scale;
-        let has_inner_layers_or_effects = slice_has_layers_or_effects(drained);
-        let mut clip_provenance = ClipProvenance::ProvenFixedRect;
-
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-
-        for inst in drained {
-            if matches!(inst.kind(), Some(Kind::LayerEnd)) {
-                continue;
-            }
-            if inst.fade != [0; 4] {
-                clip_provenance = ClipProvenance::AmbiguousOuterClip;
-            }
-            let x0 = inst.rect[0] / s - cap.base_bounds.x + base_scroll_offset.x;
-            let y0 = inst.rect[1] / s - cap.base_bounds.y + base_scroll_offset.y;
-            let x1 = (inst.rect[0] + inst.rect[2]) / s - cap.base_bounds.x + base_scroll_offset.x;
-            let y1 = (inst.rect[1] + inst.rect[3]) / s - cap.base_bounds.y + base_scroll_offset.y;
-            if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
-                min_x = min_x.min(x0);
-                min_y = min_y.min(y0);
-                max_x = max_x.max(x1);
-                max_y = max_y.max(y1);
-            }
-        }
-
-        let painted_bounds = if min_x <= max_x && min_y <= max_y {
-            PresentRect::from_edges(min_x, min_y, max_x, max_y)
-        } else {
-            PresentRect::ZERO
-        };
-
-        let mut interval = if let Some(sc) = cap.spec.scroll {
-            let mut pop = sc.populated;
-            // Intersect with the capture cull bounds converted to content-local coordinates so
-            // rows outside `cull_rect_px` can never be claimed as painted.
-            if cap.cull_rect_px[0].abs() < 1e6 {
-                let cx0 = cap.cull_rect_px[0] / s - cap.base_bounds.x + base_scroll_offset.x;
-                pop.min_x = pop.min_x.max(cx0 - CULL_LOCAL_EPS_PT);
-            }
-            if cap.cull_rect_px[1].abs() < 1e6 {
-                let cy0 = cap.cull_rect_px[1] / s - cap.base_bounds.y + base_scroll_offset.y;
-                pop.min_y = pop.min_y.max(cy0 - CULL_LOCAL_EPS_PT);
-            }
-            if cap.cull_rect_px[2].abs() < 1e6 {
-                let cx1 = cap.cull_rect_px[2] / s - cap.base_bounds.x + base_scroll_offset.x;
-                pop.max_x = pop.max_x.min(cx1 + CULL_LOCAL_EPS_PT);
-            }
-            if cap.cull_rect_px[3].abs() < 1e6 {
-                let cy1 = cap.cull_rect_px[3] / s - cap.base_bounds.y + base_scroll_offset.y;
-                pop.max_y = pop.max_y.min(cy1 + CULL_LOCAL_EPS_PT);
-            }
-            PopulatedRange::new(pop.min_x, pop.max_x, pop.min_y, pop.max_y)
-        } else {
-            PopulatedRange::new(
-                painted_bounds.x,
-                painted_bounds.right(),
-                painted_bounds.y,
-                painted_bounds.bottom(),
-            )
-        };
-
-        // Check every descendant node for paint culling (`!seen[j]`); narrow the painted interval
-        // strictly away from any culled non-empty descendant so scrolling never reveals blank rows.
-        let mut culled_any = false;
-        let vis_top = base_scroll_offset.y;
-        let vis_bottom = base_scroll_offset.y + cap.base_bounds.h;
-        let vis_left = base_scroll_offset.x;
-        let vis_right = base_scroll_offset.x + cap.base_bounds.w;
-        let n_nodes = self.tree.nodes.len();
-        for j in (cap.node_index + 1)..n_nodes {
-            if !self.is_descendant_of(j, cap.node_index) {
-                break;
-            }
-            if self.paint.seen.get(j).copied().unwrap_or(false) {
-                continue;
-            }
-            let Some(&d) = self.paint.drawn.get(j) else {
-                continue;
-            };
-            if d[2] <= 0.0 || d[3] <= 0.0 {
-                continue;
-            }
-            culled_any = true;
-            let lx0 = d[0] - cap.base_bounds.x + base_scroll_offset.x;
-            let ly0 = d[1] - cap.base_bounds.y + base_scroll_offset.y;
-            let lx1 = lx0 + d[2];
-            let ly1 = ly0 + d[3];
-            if ly0 >= vis_top && ly0 < interval.max_y {
-                interval.max_y = ly0.max(interval.min_y);
-            } else if ly1 <= vis_bottom && ly1 > interval.min_y {
-                interval.min_y = ly1.min(interval.max_y);
-            }
-            if lx0 >= vis_left && lx0 < interval.max_x {
-                interval.max_x = lx0.max(interval.min_x);
-            } else if lx1 <= vis_right && lx1 > interval.min_x {
-                interval.min_x = lx1.min(interval.max_x);
-            }
-        }
-
-        PaintedCoverage {
-            painted_interval: PopulatedRange::new(
-                interval.min_x,
-                interval.max_x,
-                interval.min_y,
-                interval.max_y,
-            ),
-            painted_bounds,
-            culled_any,
-            enclosing_layer_depth: cap.layer_depth,
-            has_inner_layers_or_effects,
-            has_pose_blocking_descendants: cap.has_pose_blocking_descendants,
-            clip_provenance,
-        }
-    }
-
     /// Returns the baked scroll offset at capture time for node `root_node`: if `root_node` is a
     /// real scroll viewport, uses its live `ScrollState` offset baked into `drained`; otherwise
     /// uses `spec.scroll.initial_offset` (or `Vec2::ZERO`).
@@ -214,6 +61,9 @@ impl RuntimeCore {
                     .painted_coverage
                     .validate_direct_pose(bridge.contents[0].instances.len())
                     .is_ok()
+                && bridge.contents[0]
+                    .painted_coverage
+                    .covers_scroll_offset(new_offset, bridge.contents[0].base_bounds.size())
                 && self.viewport_allows_pose_only_scroll(viewport_id);
             if let Some(bridge) = self.paint.present.as_deref_mut() {
                 bridge.record_pose_wheel_frame();
@@ -324,7 +174,7 @@ impl RuntimeCore {
             return false;
         };
         let n = &self.tree.nodes[i];
-        if n.virtual_list() || n.scroll_snap.is_some() {
+        if n.virtual_list() || n.virtual_items() || n.scroll_snap.is_some() {
             return false;
         }
         if let Some(sc) = n.scroll
@@ -511,5 +361,204 @@ impl RuntimeCore {
             .present
             .as_deref()
             .map_or_else(PoseTelemetry::default, |b| b.pose_telemetry())
+    }
+
+    #[inline]
+    pub(super) fn has_post_composite_overlays(&self) -> bool {
+        !self.motion.flights().is_empty()
+            || !self.motion.flying.is_empty()
+            || crate::app_drag::peek_global().is_some()
+    }
+
+    /// Advances presenter motion after `step_motion` without rebuilding `view()` or re-running
+    /// `build()` when `idle_paint` skipped the full paint pass (unless a text flight or in-app
+    /// drag preview must paint above the composed stream).
+    pub(in crate::runtime) fn step_retained_present_after_motion(&mut self) -> bool {
+        let Some(mut bridge) = self.paint.present.take() else {
+            return false;
+        };
+        let already_built = bridge.take_built_this_frame();
+        if !already_built && bridge.has_active_layers() {
+            let now_s = if self.wall_start.is_none() {
+                self.clock
+            } else {
+                bridge.wall_now_s()
+            };
+            if let Some(frame) = bridge.sample_or_latest(now_s)
+                && Some(frame.frame_id) != bridge.last_composited_frame_id()
+            {
+                if self.has_post_composite_overlays() || !self.paint.host_dot_cycles.is_empty() {
+                    self.paint.present = Some(bridge);
+                    self.build();
+                    return self
+                        .paint
+                        .present
+                        .as_deref()
+                        .is_some_and(PresentBridge::is_animating);
+                }
+                let prev_fp = bridge.shifts.fingerprint();
+                if bridge.recomposite_from_base(
+                    &frame,
+                    &mut self.instances,
+                    &mut self.marks,
+                    &mut self.hit.overlay_hits,
+                    self.track_marks,
+                ) {
+                    apply_composite_shifts(
+                        &bridge,
+                        &mut self.surfaces,
+                        &mut self.paint.element_shaders,
+                        &mut self.paint.layer_masks,
+                    );
+                    self.paint.keep.cycles.bump_paint();
+                    if bridge.shifts.fingerprint() != prev_fp {
+                        self.paint.keep.cycles.mark_retained_conflict();
+                    }
+                    self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
+                    let pos = self.pointer.pos;
+                    self.paint.present = Some(bridge);
+                    if let Some((x, y)) = pos {
+                        self.refresh_hover_for_build(x, y);
+                    }
+                    return self
+                        .paint
+                        .present
+                        .as_deref()
+                        .is_some_and(PresentBridge::is_animating);
+                }
+                self.paint.present = Some(bridge);
+                self.paint.keep.off_once = true;
+                self.build();
+                return self
+                    .paint
+                    .present
+                    .as_deref()
+                    .is_some_and(PresentBridge::is_animating);
+            }
+        }
+        let animating = bridge.is_animating();
+        self.paint.present = Some(bridge);
+        animating
+    }
+
+    /// Re-composites the latest `PresentedFrame` straight into `self.instances` when the native
+    /// host pulls a fresher background frame right before GPU upload.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn sync_retained_present_for_upload(&mut self) -> bool {
+        if self.has_post_composite_overlays() || self.commit.relayout {
+            return false;
+        }
+        let Some(mut bridge) = self.paint.present.take() else {
+            return false;
+        };
+        let now_s = if self.wall_start.is_none() {
+            self.clock
+        } else {
+            bridge.wall_now_s()
+        };
+        if bridge.has_active_layers()
+            && let Some(frame) = bridge.sample_or_latest(now_s)
+            && Some(frame.frame_id) != bridge.last_composited_frame_id()
+        {
+            if !self.paint.host_dot_cycles.is_empty()
+                && self.tree.built
+                && self.tree.built_matches()
+            {
+                self.paint.present = Some(bridge);
+                self.build();
+                return true;
+            }
+            let prev_fp = bridge.shifts.fingerprint();
+            if bridge.recomposite_from_base(
+                &frame,
+                &mut self.instances,
+                &mut self.marks,
+                &mut self.hit.overlay_hits,
+                self.track_marks,
+            ) {
+                apply_composite_shifts(
+                    &bridge,
+                    &mut self.surfaces,
+                    &mut self.paint.element_shaders,
+                    &mut self.paint.layer_masks,
+                );
+                self.paint.keep.cycles.bump_paint();
+                if bridge.shifts.fingerprint() != prev_fp {
+                    self.paint.keep.cycles.mark_retained_conflict();
+                }
+                self.paint.present = Some(bridge);
+                return true;
+            }
+            if self.tree.built && self.tree.built_matches() {
+                self.paint.present = Some(bridge);
+                self.paint.keep.off_once = true;
+                self.build();
+                return true;
+            }
+        }
+        self.paint.present = Some(bridge);
+        false
+    }
+
+    /// Whether the window has live retained layers and therefore requests platform scanout
+    /// confirmation (`false` with zero cost on ordinary windows).
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn wants_present_feedback(&self) -> bool {
+        self.paint.has_active_retained_layers()
+    }
+
+    /// Whether any submitted retained frame is still awaiting a platform scanout timestamp.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_pending_present_confirmations(&self) -> bool {
+        self.paint
+            .present
+            .as_deref()
+            .is_some_and(PresentBridge::has_pending_confirmations)
+    }
+
+    /// Whether any eligible retained layer is currently live.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_active_retained_layers(&self) -> bool {
+        self.paint.has_active_retained_layers()
+    }
+
+    /// Whether retained presentation is currently animating, dirty/uncomposited, mid-capture, or manually driven.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_busy_retained_layers(&self) -> bool {
+        self.paint.has_busy_retained_layers()
+    }
+
+    /// Whether a newer `PresentedFrame` has not yet been composited into `self.instances`.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_uncomposited_retained_frame(&self) -> bool {
+        self.paint
+            .present
+            .as_deref()
+            .is_some_and(PresentBridge::has_uncomposited_frame)
+    }
+
+    /// Whether the lazy presenter still has active spring motion or scroll momentum.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn retained_present_animating(&self) -> bool {
+        self.paint
+            .present
+            .as_deref()
+            .is_some_and(PresentBridge::is_animating)
+    }
+
+    /// Next host wake deadline requested by `InlinePresenter`, or `None` when unused/idle.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn retained_present_wake_deadline(&self) -> Option<crate::time::Instant> {
+        self.paint
+            .present
+            .as_deref()
+            .and_then(PresentBridge::next_wake_deadline)
     }
 }

@@ -7,17 +7,22 @@ use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
 use rustc_hash::FxHashSet;
 
-use super::{Executor, FallbackPose, MAX_PENDING_HOST_FRAMES, PendingHostFrame, PresentBridge, SelectedTargets};
-use crate::content::RetainedLayerSpec;
-use crate::types::CompositingMode;
-use crate::composite::{composite_presented_instances_with_captures, splice_presented_overlay_hits};
+use super::{
+    Executor, FallbackPose, MAX_PENDING_HOST_FRAMES, PendingHostFrame, PresentBridge,
+    SelectedTargets,
+};
+use crate::composite::{
+    composite_presented_instances_with_captures, splice_presented_overlay_hits,
+};
 use crate::content::RetainedLayerContent;
+use crate::content::RetainedLayerSpec;
 use crate::feedback::PresenterFeedback;
 use crate::frame::{FrameStatus, FrameTiming, PresentCadenceStats, PresentedFrame};
 use crate::query::{
     HitOutcome, HitQuery, HitRejectReason, HitResult, HitStalenessPolicy, HitTimestampTrust,
     PointerQueryKind,
 };
+use crate::types::CompositingMode;
 use crate::types::{FrameId, ResourceFence, RetainedLayerId, TargetGeneration, TargetId};
 
 /// Maximum retired (non-live) layer IDs retained in `PresentBridge::layer_gens` before pruning.
@@ -124,6 +129,16 @@ impl PresentBridge {
     ) -> bool {
         if !self.has_base_stream {
             return false;
+        }
+        for content in &self.contents {
+            if content.painted_coverage.fixed_viewport_box
+                && let Some(sample) = frame.layer(content.layer_id)
+                && (sample.snapped_translation.x != 0.0
+                    || sample.snapped_translation.y != 0.0
+                    || sample.compositing != CompositingMode::Direct)
+            {
+                return false;
+            }
         }
         composite_presented_instances_with_captures(
             &self.base_instances,
@@ -450,6 +465,9 @@ impl PresentBridge {
             .ok()
             .or_else(|| self.latest_frame())?;
         let sample = frame.layer(content.layer_id)?;
+        if content.root_node == node_id && content.painted_coverage.fixed_viewport_box {
+            return Some(sample.snapped_translation);
+        }
         Some(Vec2::new(
             sample.snapped_translation.x
                 - (sample.snapped_scroll_offset.x - content.base_scroll_offset.x),
@@ -707,7 +725,8 @@ impl PresentBridge {
         let aux = self.base_surface_offsets.capacity() * 4
             + self.base_shader_offsets.capacity() * 4
             + self.base_mask_offsets.capacity() * 4
-            + self.spliced_captures.capacity() * core::mem::size_of::<(usize, usize, usize, usize)>()
+            + self.spliced_captures.capacity()
+                * core::mem::size_of::<(usize, usize, usize, usize)>()
             + self.pending_present.capacity() * core::mem::size_of::<PendingHostFrame>()
             + self.layer_gens.capacity()
                 * core::mem::size_of::<(RetainedLayerId, TargetGeneration)>()

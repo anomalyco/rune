@@ -7,6 +7,7 @@ pub(in crate::runtime) mod shape_patch;
 mod text;
 
 pub(in crate::runtime) use text::GradientGlyphCache;
+pub(in crate::runtime::paint) use text::TextLeaf;
 
 use super::*;
 
