@@ -1,7 +1,7 @@
 //! Transient overlay metrics (`DialogMetrics`, `PopupRowMetrics`, `SelectMetrics`,
 //! `PopoverMetrics`, `MenuMetrics`, `PopupBackdrop`) and their [`Kit`] accessors.
 
-use rune::El;
+use rune::{Color, El, TextStyle};
 
 use super::*;
 
