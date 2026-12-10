@@ -220,13 +220,14 @@ impl AnimationStore {
     pub(super) fn settle(&mut self, t: usize) {
         let l0 = self.t_lane0[t] as usize;
         let n = self.t_n[t] as usize;
-        for l in l0..l0 + n {
+        let range = l0..l0 + n;
+        for l in range.clone() {
             self.free_extra(l);
-            self.l_layer[l] = Layer::REST;
-            self.l_origin[l] = self.l_target[l];
-            self.l_value[l] = self.l_target[l];
-            self.l_vel[l] = 0.0;
         }
+        self.l_layer[range.clone()].fill(Layer::REST);
+        self.l_origin[range.clone()].copy_from_slice(&self.l_target[range.clone()]);
+        self.l_value[range.clone()].copy_from_slice(&self.l_target[range.clone()]);
+        self.l_vel[range].fill(0.0);
         let m = self.t_meta[t];
         self.events.push(MotionEvent::Settled { track: self.id_of(t), node: m.node, prop: m.prop });
         self.take_token(t, true);

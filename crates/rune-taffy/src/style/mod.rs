@@ -465,15 +465,18 @@ impl CompactStyle {
     #[inline(never)]
     pub fn modify_cold(&mut self, f: impl FnOnce(&mut Style)) {
         let whole = self.whole_rows();
-        let mut s = match self.extra.take() {
-            Some(b) => *b,
-            None => self.to_style(),
+        let mut next = if let Some(mut b) = self.extra.take() {
+            f(&mut b);
+            Self::from_boxed_style(b)
+        } else {
+            let mut s = self.to_style();
+            f(&mut s);
+            Self::from_style(s)
         };
-        f(&mut s);
-        *self = Self::from_style(s);
         if whole {
-            self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
+            next.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
         }
+        *self = next;
     }
 
     #[inline(always)]

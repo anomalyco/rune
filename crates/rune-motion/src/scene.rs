@@ -743,6 +743,7 @@ impl Scene {
 
     fn rebuild_order(&mut self) {
         self.order.clear();
+        self.order.reserve(self.index.len());
         let mut r = self.root_head;
         while r != NONE {
             self.order.push(r);
