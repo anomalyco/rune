@@ -135,6 +135,9 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] {
         self.core().layer_scroll_fade_blurs()
     }
+    pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
+        self.core().backdrop_filters()
+    }
 
     /// Snapshot of per-window [`RetainedRegion`](crate::RetainedRegion) splice, fallback, and
     /// live-subscription counters.

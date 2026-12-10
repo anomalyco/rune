@@ -227,6 +227,7 @@ impl RuntimeCore {
             || !self.paint.layer_masks.is_empty()
             || !self.paint.layer_motion_blurs.is_empty()
             || !self.paint.layer_scroll_fade_blurs.is_empty()
+            || !self.paint.backdrop_filters.is_empty()
             || self.paint.has_compositor_markers
             || k.has_marks
             || crate::app_drag::peek_global().is_some()

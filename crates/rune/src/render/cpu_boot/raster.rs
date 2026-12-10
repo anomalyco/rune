@@ -693,9 +693,12 @@ impl Painter<'_, '_> {
     fn backdrop(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let Some(at) = self.bins.blurs.iter().position(|(n, _)| *n == self.n) else { return };
         let Some(Some(b)) = self.blurred.get(at) else { return };
+        let filter = (i.params[2] == crate::render::BACKDROP_FILTER_PARAM)
+            .then(|| self.scene.backdrop_filter_at(self.n))
+            .flatten();
         for y in r[1]..r[3] {
             for x in r[0]..r[2] {
-                let (col, cov) = backdrop::composite(b, i, clip, [x as f32 + 0.5, y as f32 + 0.5]);
+                let (col, cov) = backdrop::composite(b, i, clip, [x as f32 + 0.5, y as f32 + 0.5], filter);
                 if cov > 0.0 { self.put_lerp(x, y, col, cov); }
             }
         }

@@ -316,6 +316,7 @@ impl Host {
             renderer.set_layer_masks(rt.layer_masks());
             renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
             renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+            renderer.set_backdrop_filters(rt.backdrop_filters());
             renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             renderer.draw(&mut enc, &view, rt.clear_color());
         }

@@ -31,6 +31,7 @@ pub(crate) fn draw_default_ui(
     renderer.set_layer_masks(rt.layer_masks());
     renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
     renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+    renderer.set_backdrop_filters(rt.backdrop_filters());
     let paint = rt.paint_buffers_mut();
     renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
     renderer.draw(encoder, target, clear);

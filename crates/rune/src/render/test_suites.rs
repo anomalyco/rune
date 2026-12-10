@@ -14,6 +14,8 @@ mod backdrop_blur_suite {
     use crate::render::*;
     use rune_render::backdrop_blur::*;
     use rune_render::pass;
+    #[path = "backdrop_blur_filter_tests.rs"]
+    mod filter_tests;
     #[path = "backdrop_blur_tests.rs"]
     mod tests;
 }

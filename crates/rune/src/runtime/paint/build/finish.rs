@@ -136,7 +136,7 @@ impl RuntimeCore {
         self.paint.scale_frame = None;
         self.paint.videos_active = false;
         self.paint.shader_clocks_active = false;
-        self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.open_sfb_exempt.clear();
+        self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.backdrop_filters.clear(); self.paint.open_sfb_exempt.clear();
         self.paint.has_compositor_markers = false;
         self.paint.animated_icons = false;
         self.paint.animated_icons_shown = false;

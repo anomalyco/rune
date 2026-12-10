@@ -208,6 +208,11 @@ impl Renderer {
     }
 
     #[inline]
+    pub(crate) fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
+        self.core.set_backdrop_filters(filters);
+    }
+
+    #[inline]
     pub fn format(&self) -> wgpu::TextureFormat {
         self.core.format()
     }

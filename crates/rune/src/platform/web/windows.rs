@@ -238,6 +238,7 @@ impl WebWindows {
             slot_gpu.renderer.set_layer_masks(rt.layer_masks());
             slot_gpu.renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
             slot_gpu.renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+            slot_gpu.renderer.set_backdrop_filters(rt.backdrop_filters());
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);
         });
@@ -293,6 +294,7 @@ impl WebWindows {
             let scene = Scene::new(staged, &rt.text.atlas, &rt.images, (bw, bh), [0.0; 4])
                 .srgb_blend(rt.srgb_blend())
                 .fade_stops(rt.fade_stops())
+                .backdrop_filters(rt.backdrop_filters())
                 .lcd(false)
                 .font_smoothing(rt.font_smoothing());
             let painted_ok = slot_cpu.painter.paint(&scene, &mut Target::new(&mut slot_cpu.buffer, bw, bh)).is_ok()

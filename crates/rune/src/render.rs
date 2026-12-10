@@ -148,6 +148,8 @@ pub use rune_render::EffectSite;
 #[doc(hidden)]
 pub use rune_render::FillDrift;
 pub use rune_render::LayerStats;
+#[doc(hidden)]
+pub use rune_render::BackdropFilterDraw;
 pub use rune_render::MAX_BACKDROP_BLURS;
 #[doc(hidden)]
 pub use rune_render::PINNED_KINDS;
@@ -205,7 +207,7 @@ pub use rune_render::{
 };
 #[allow(unused_imports)]
 pub(crate) use rune_render::{
-    ElementShaderDraw, Globals, INSTANCE_WORDS, KeptDraw, LAYER_MASK_PARAM,
+    BACKDROP_FILTER_PARAM, BackdropCompositeUniform, ElementShaderDraw, Globals, INSTANCE_WORDS, KeptDraw, LAYER_MASK_PARAM,
     LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerMaskDraw,
     LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerTransform, MAX_CACHE_DIM, MAX_RECTS,
     MIN_SCROLL_FADE_BLUR_PX, STOP_FADE_BIAS, ScrollFadeBlurEdge, ScrollFadeExemptRange,

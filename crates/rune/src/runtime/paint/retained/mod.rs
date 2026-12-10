@@ -683,6 +683,7 @@ impl RuntimeCore {
                 &mut self.paint.element_shaders,
                 &mut self.paint.layer_masks,
             );
+            for bf in &mut self.paint.backdrop_filters { bf.instance = bridge.shifts.offset_for(bf.instance); }
             self.paint.keep.cycles.apply_retained_shifts(&bridge.shifts);
         }
         self.paint.present = Some(bridge);

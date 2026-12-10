@@ -10,9 +10,11 @@ use bytemuck::{Pod, Zeroable};
 use super::*;
 
 mod draw;
+pub mod filter;
 pub mod pipelines;
 pub mod plan;
 
+pub use filter::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, FILTER_COMPOSITE_WGSL, filter_composite_wgsl};
 pub use pipelines::WarmedBackdropBlur;
 pub use plan::{LayerStep, Plan, level_scissor, plan_region};
 #[cfg(any(test, feature = "test-hooks"))]
@@ -90,6 +92,7 @@ const _: () = {
 };
 
 static NEXT_PYRAMID_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static NEXT_PYRAMID_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// One record's pyramid run, prepared with its uniforms and batch placement.
 #[derive(Clone, Copy)]
@@ -114,6 +117,10 @@ pub struct Record {
     pub tile_size: [u32; 2],
     /// Whether this record shares its pyramid with at least one sibling in its batch.
     pub batched: bool,
+    /// Optional dynamic uniform slot inside `BackdropFilterGpu::uniforms` for non-identity filters.
+    pub filter_slot: Option<usize>,
+    /// Whether the active colour matrix leaves alpha unchanged (`a' == a`).
+    pub filter_preserves_alpha: bool,
 }
 
 impl Record {
@@ -145,6 +152,8 @@ pub struct EncodedBatch {
 }
 
 pub struct Pyramid {
+    /// Monotonic rebuild generation so lazy filter bind groups track `up[0]` lifetime.
+    pub gen: u64,
     /// Level 0 in texels; level m is `size >> m`.
     pub size: [u32; 2],
     pub down: Vec<wgpu::TextureView>,
@@ -184,6 +193,8 @@ pub struct BackdropBlur {
     pub inputs: Vec<plan::PreparedInput>,
     pub surface_positions: Vec<u32>,
     pub levels: Vec<u8>,
+    /// Lazily allocated colour-matrix composite pipelines and uniforms (none on plain blurs).
+    pub filter: Option<filter::BackdropFilterGpu>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub encoded_passes: std::sync::atomic::AtomicU64,
 }
@@ -236,6 +247,7 @@ impl BackdropBlur {
             inputs: Vec::new(),
             surface_positions: Vec::new(),
             levels: Vec::new(),
+            filter: None,
             #[cfg(any(test, feature = "test-hooks"))]
             encoded_passes: std::sync::atomic::AtomicU64::new(0),
         }
@@ -270,6 +282,7 @@ impl BackdropBlur {
     /// bindings intact.
     pub fn drop_pyramid(&mut self) {
         self.pyramid = None;
+        if let Some(f) = &mut self.filter { f.drop_result(); }
         self.pyramid_retention = pass::BackdropRetention::Active;
         self.records = Vec::new();
         self.inputs = Vec::new();
@@ -334,29 +347,32 @@ impl BackdropBlur {
 
     /// Returns `(pyramid_bytes, pyramid_allocs, persistent_bytes, persistent_used_bytes, persistent_allocs)`.
     pub fn residency_bytes(&self) -> (u64, u32, u64, u64, u32) {
-        let (pyr_bytes, pyr_allocs, stand_ins, uniforms) = self.gpu_parts();
-        let uniforms_used = ((self.records.len().saturating_mul(SLOTS)) as u64).saturating_mul(SLOT).min(uniforms);
-        (pyr_bytes, pyr_allocs, uniforms.saturating_add(stand_ins), uniforms_used.saturating_add(stand_ins), 3)
+        let (pyr_bytes, pyr_allocs, stand_ins, uniforms, filter_allocs) = self.gpu_parts();
+        let filter_used = (self.records.iter().filter(|r| r.filter_slot.is_some()).count() as u64).saturating_mul(SLOT);
+        let uniforms_used = ((self.records.len().saturating_mul(SLOTS)) as u64).saturating_mul(SLOT).saturating_add(filter_used).min(uniforms);
+        (pyr_bytes, pyr_allocs, uniforms.saturating_add(stand_ins), uniforms_used.saturating_add(stand_ins), 3 + filter_allocs)
     }
 
     /// Returns `(texture_bytes, texture_count, uniform_buffer_bytes, uniform_buffer_count)`.
     pub fn gpu_resource_bytes(&self) -> (u64, u32, u64, u32) {
-        let (pyr_bytes, pyr_allocs, stand_ins, uniforms) = self.gpu_parts();
-        (pyr_bytes.saturating_add(stand_ins), pyr_allocs.saturating_add(2), uniforms, 1)
+        let (pyr_bytes, pyr_allocs, stand_ins, uniforms, filter_allocs) = self.gpu_parts();
+        (pyr_bytes.saturating_add(stand_ins), pyr_allocs.saturating_add(2), uniforms, 1 + filter_allocs)
     }
 
-    fn gpu_parts(&self) -> (u64, u32, u64, u64) {
+    fn gpu_parts(&self) -> (u64, u32, u64, u64, u32) {
         let bpp = u64::from(self.warmed.format.block_copy_size(None).unwrap_or(4));
         let (pyr_bytes, pyr_allocs) = self.pyramid.as_ref().map_or((0, 0), |p| {
             (super::residency::mip_chain_bytes(p.size[0], p.size[1], p.down.len() as u32, 1, bpp).saturating_mul(2), 2)
         });
-        (pyr_bytes, pyr_allocs, super::residency::texture_logical_bytes(&self.white).saturating_add(bpp), self.uniforms.size())
+        let (filter_bytes, filter_allocs) = self.filter.as_ref().map_or((0, 0), |f| (f.uniforms.size(), 1));
+        (pyr_bytes, pyr_allocs, super::residency::texture_logical_bytes(&self.white).saturating_add(bpp), self.uniforms.size().saturating_add(filter_bytes), filter_allocs)
     }
 
     /// Drops the retained composite `ShaderModule` while keeping compiled composite pipelines.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_module(&mut self) {
         self.warmed.drop_shader_module();
+        if let Some(f) = &mut self.filter { f.shader = None; }
     }
 
     /// Points the first down pass at the pooled backdrop of `format` (new or resized).
@@ -370,6 +386,7 @@ impl BackdropBlur {
 
     pub fn ensure_composite(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         self.warmed.ensure_composite(device, format);
+        if let Some(f) = &mut self.filter { f.ensure_composite(device, format); }
     }
 
     /// Grows the level uniform buffer when a frame holds more than `self.capacity` blur records,
@@ -455,7 +472,9 @@ impl BackdropBlur {
         });
         let result = result_bind("backdrop blur result", &up[0]);
         let mask = result_bind("backdrop blur mask", &self.white_view);
-        self.pyramid = Some(Pyramid { size, down, up, down_binds, up_binds, result, mask, encoded: std::sync::Mutex::new(None) });
+        let gen = NEXT_PYRAMID_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(f) = &mut self.filter { f.drop_result(); }
+        self.pyramid = Some(Pyramid { gen, size, down, up, down_binds, up_binds, result, mask, encoded: std::sync::Mutex::new(None) });
     }
 
     fn record_matches_pyramid(&self, record: &Record, format: wgpu::TextureFormat, expected_epoch: u64) -> bool {
@@ -531,8 +550,9 @@ impl BackdropBlur {
     }
 }
 
-/// Writes the `SLOTS` dynamic uniform entries for `record` into `dst`.
-pub(crate) fn write_record_uniforms(dst: &mut [u8], record: &Record, share: f32, pyramid_size: [u32; 2], corner: [f32; 2], held: [f32; 2]) {
+/// Writes the `SLOTS` dynamic uniform entries for `record` into `dst` and returns the record's
+/// `place` vector (`[virt_origin.x, virt_origin.y, extent.x, extent.y]`).
+pub(crate) fn write_record_uniforms(dst: &mut [u8], record: &Record, share: f32, pyramid_size: [u32; 2], corner: [f32; 2], held: [f32; 2]) -> [f32; 4] {
     let extent = [pyramid_size[0] as f32 * 2.0, pyramid_size[1] as f32 * 2.0];
     let virt_origin = [
         record.origin[0] - record.tile_origin[0] as f32 * 2.0,
@@ -577,4 +597,5 @@ pub(crate) fn write_record_uniforms(dst: &mut [u8], record: &Record, share: f32,
         let at = (record.slot * SLOTS + m) * SLOT as usize;
         dst[at..at + std::mem::size_of::<Level>()].copy_from_slice(bytemuck::bytes_of(&level));
     }
+    place
 }

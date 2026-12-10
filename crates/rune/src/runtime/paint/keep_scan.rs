@@ -672,7 +672,7 @@ impl state::PaintState {
         !self.keep.off_once
             && self.keep.moved.is_empty()
             && self.paint_rank.is_none()
-            && self.element_shaders.is_empty() && self.layer_masks.is_empty() && self.layer_motion_blurs.is_empty()
+            && self.element_shaders.is_empty() && self.layer_masks.is_empty() && self.layer_motion_blurs.is_empty() && self.backdrop_filters.is_empty()
             && self.scale_frame.is_none()
             && !self.pixel_snap.easing()
     }
@@ -732,7 +732,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(ps: &mut state::PaintState, li
     use crate::runtime::rest::{shrink_clear, shrink_map, shrink_set, shrink_vec};
     let nf = (live_nodes.saturating_mul(2)).max(64);
     shrink_vec(&mut ps.inh_scratch, nf); shrink_vec(&mut ps.inh_cold, 32); shrink_vec(&mut ps.drawn, nf);
-    shrink_vec(&mut ps.element_shaders, 16); shrink_vec(&mut ps.layer_masks, 16); shrink_vec(&mut ps.layer_motion_blurs, 16); shrink_vec(&mut ps.layer_scroll_fade_blurs, 16); shrink_vec(&mut ps.open_sfb_exempt, 8);
+    shrink_vec(&mut ps.element_shaders, 16); shrink_vec(&mut ps.layer_masks, 16); shrink_vec(&mut ps.layer_motion_blurs, 16); shrink_vec(&mut ps.layer_scroll_fade_blurs, 16); shrink_vec(&mut ps.backdrop_filters, 16); shrink_vec(&mut ps.open_sfb_exempt, 8);
     for v in [&mut ps.row_dy, &mut ps.row_h, &mut ps.row_mask, &mut ps.drawn_scale] { shrink_vec(v, nf); }
     ps.edge_top.retain(|id, _| tree.node_index.contains_key(id));
     shrink_map(&mut ps.edge_top, 32);

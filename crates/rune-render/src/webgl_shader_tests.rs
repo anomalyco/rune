@@ -130,6 +130,7 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
         ("uber_wgsl::windfoil".into(), uber_wgsl::windfoil().into(), Vec::new()),
         ("backdrop_blur.wgsl".into(), backdrop_blur::BLUR_WGSL.into(), Vec::new()),
         ("backdrop_composite.wgsl".into(), composite, Vec::new()),
+        ("backdrop_composite_filter.wgsl".into(), backdrop_blur::filter_composite_wgsl(), Vec::new()),
         ("surface_alpha.wgsl".into(), surface_alpha::WGSL.into(), Vec::new()),
         ("damaged_blit.wgsl".into(), damaged::BLIT_WGSL.into(), Vec::new()),
         ("backdrop_blit.wgsl".into(), pass::BACKDROP_BLIT_WGSL.into(), Vec::new()),
@@ -228,6 +229,7 @@ fn minified_wgsl_preserves_anchors_shrinks_sources_and_validates_for_webgl2() {
         ("minified windfoil".into(), windfoil.clone(), Vec::new()),
         ("minified backdrop_blur".into(), blur, Vec::new()),
         ("minified backdrop_composite".into(), format!("{clip}\n{comp}"), Vec::new()),
+        ("minified backdrop_composite_filter".into(), format!("{clip}\n{}", minify(backdrop_blur::FILTER_COMPOSITE_WGSL)), Vec::new()),
         ("minified surface_alpha".into(), salpha, Vec::new()),
     ];
     for &kind in &variant::PINNED {

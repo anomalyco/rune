@@ -152,6 +152,7 @@ impl CpuCanvas {
         let mut scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color())
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
+            .backdrop_filters(rt.backdrop_filters())
             .native_surfaces(!rt.surfaces.is_empty())
             .compositor(has_compositor)
             .font_smoothing(rt.font_smoothing());
