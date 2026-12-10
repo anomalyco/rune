@@ -1,0 +1,293 @@
+//! Drop hit-chain resolution, payload predicates, target feedback evaluation, and hover dispatch.
+use std::path::PathBuf;
+
+use rune_motion::NodeId;
+
+use super::handles::{DragPayload, reported_hover_op};
+use super::{Aim, DragMeta, RuntimeCore, Target, clear_tx_drag, set_tx_drag};
+use crate::Tx;
+use crate::drag_out::DragOperation;
+use crate::el::drop::{DropMoveFn, DropSpec};
+use crate::el::{DropDescription, DropFeedback, DropHoverFn, DropInfo, FileDragId, PointerEvent};
+use crate::runtime::AppDriver;
+
+/// Active drag context carried into hover callbacks.
+#[derive(Clone, Copy)]
+struct HoverCtx<'a> {
+    id: FileDragId,
+    payload: &'a DragPayload,
+    at: Option<(f32, f32)>,
+    meta: DragMeta,
+    op: Option<DragOperation>,
+}
+
+type TxDropOverrides = (Option<Option<DragOperation>>, Option<Option<DropDescription>>);
+
+fn take_tx_drop_overrides(tx: &mut Tx) -> TxDropOverrides {
+    (tx.take_cold(|cold| &mut cold.drop_op_set), tx.take_cold(|cold| &mut cold.drop_desc_set))
+}
+
+impl RuntimeCore {
+    #[inline]
+    pub(super) fn drop_spec(&self, i: usize) -> Option<&DropSpec> { self.tree.nodes[i].handlers.drop.as_deref() }
+
+    #[inline]
+    pub(super) fn target_aim(&self, t: &Target) -> Aim { (self.tree.nodes[t.i].path.to_string(), t.accepted()) }
+
+    pub(in crate::runtime::input) fn drop_hit_chain(&self, at: Option<(f32, f32)>) -> Vec<usize> {
+        let ok = |id: NodeId| {
+            self.tree.node_index.get(&id).copied()
+                .filter(|&i| i < self.tree.nodes.len() && !self.subtree_exiting(i) && self.allowed(i))
+        };
+        let start = match at {
+            None => None,
+            Some((x, y)) if !self.in_viewport(x, y) => return Vec::new(),
+            Some((x, y)) => {
+                if self.modal_blocking_point(x, y).is_some() { return Vec::new(); }
+                self.hit.top_drop_or_hit(|id, r| self.hit_contains(id, r, x, y), ok)
+            }
+        };
+        let root = at.and_then(|(x, y)| self.modal_at_point(x, y))
+            .or_else(|| self.window_modal())
+            .unwrap_or_else(|| self.app_root());
+        let mut chain = Vec::new();
+        let mut cur = start;
+        while let Some(i) = cur {
+            if self.allowed(i) && !self.subtree_exiting(i) { chain.push(i); }
+            cur = self.tree.nodes[i].parent();
+        }
+        if root < self.tree.nodes.len() && self.allowed(root) && !self.subtree_exiting(root) && !chain.contains(&root) {
+            chain.push(root);
+        }
+        chain
+    }
+
+    fn path_target_in_chain(&self, chain: &[usize], states: Option<crate::states::StatesRef<'_>>, paths: &[PathBuf]) -> Option<Target> {
+        chain.iter().copied().find_map(|i| {
+            let drop = self.drop_spec(i)?;
+            let (files, rejected) = drop.split(states, paths);
+            (!files.is_empty() || (!rejected.is_empty() && drop.claims_rejects()))
+                .then_some(Target { i, files, rejected, opaque: false })
+        })
+    }
+
+    pub(super) fn drop_target_in_chain(&self, chain: &[usize], states: Option<crate::states::StatesRef<'_>>, payload: &DragPayload) -> Option<Target> {
+        match payload {
+            DragPayload::Paths(paths) => self.path_target_in_chain(chain, states, paths),
+            DragPayload::OpaqueHandles => chain.iter().copied().find_map(|i| {
+                self.drop_spec(i)?.takes_handle_drop()
+                    .then_some(Target { i, files: Vec::new(), rejected: Vec::new(), opaque: true })
+            }),
+            DragPayload::Text => self.text_target_in_chain(chain),
+            DragPayload::PathsAndText(paths) => {
+                self.path_target_in_chain(chain, states, paths).or_else(|| self.text_target_in_chain(chain))
+            }
+        }
+    }
+
+    fn payload_observes_within(&self, chain: &[usize], payload: &DragPayload) -> bool {
+        match payload {
+            DragPayload::Paths(paths) => !paths.is_empty(),
+            DragPayload::OpaqueHandles => true,
+            DragPayload::PathsAndText(paths) if !paths.is_empty() => true,
+            DragPayload::Text | DragPayload::PathsAndText(_) => self.text_target_in_chain(chain).is_some(),
+        }
+    }
+
+    fn chain_any_drop(&self, chain: &[usize], pred: impl Fn(&DropSpec) -> bool) -> bool {
+        chain.iter().any(|&i| self.drop_spec(i).is_some_and(&pred))
+    }
+
+    fn chain_drop_cbs<F>(&self, chain: &[usize], pick: impl Fn(&DropSpec) -> Option<F>) -> Vec<(String, F)> {
+        chain.iter().copied()
+            .filter_map(|i| Some((self.tree.nodes[i].path.to_string(), pick(self.drop_spec(i)?)?)))
+            .collect()
+    }
+
+    pub(super) fn chain_is_stateful(&self, chain: &[usize], payload: &DragPayload) -> bool {
+        !payload.is_empty()
+            && self.chain_any_drop(chain, |d| d.feedback.is_some() || (!payload.is_opaque() && d.accepts_drag.is_some()))
+    }
+
+    pub(super) fn chain_within_hover_paths(&self, chain: &[usize], payload: &DragPayload) -> Vec<String> {
+        if !self.payload_observes_within(chain, payload) { return Vec::new(); }
+        chain.iter().copied()
+            .filter(|&i| self.drop_spec(i).is_some_and(|d| d.on_hover_within.is_some()))
+            .map(|i| self.tree.nodes[i].path.to_string())
+            .collect()
+    }
+
+    pub(super) fn chain_has_move_within(&self, chain: &[usize], payload: &DragPayload) -> bool {
+        self.payload_observes_within(chain, payload) && self.chain_any_drop(chain, |d| d.on_move_within.is_some())
+    }
+
+    fn drop_hover_fn(&self, (path, accepted): &Aim) -> Option<DropHoverFn> {
+        self.node(path).and_then(|n| n.handlers.drop.as_ref()?.hover_fn(*accepted))
+    }
+
+    fn drop_hover_within_fn(&self, path: &str) -> Option<DropHoverFn> {
+        self.node(path).and_then(|n| n.handlers.drop.as_ref()?.on_hover_within.clone())
+    }
+
+    pub(super) fn drop_move_fn(&self, (path, accepted): &Aim) -> Option<DropMoveFn> {
+        self.node(path).filter(|_| *accepted).and_then(|n| n.handlers.drop.as_ref()?.on_move.clone())
+    }
+
+    pub(super) fn drop_point(&self, path: &str, at: Option<(f32, f32)>) -> Option<PointerEvent> {
+        let (x, y) = at?;
+        Some(self.pointer_event(self.live_index(path)?, x, y).with_mouse())
+    }
+
+    pub(super) fn evaluate_target_feedback(&self, states: crate::states::StatesRef<'_>, target: Option<&Target>, id: FileDragId, paths: &[PathBuf], at: Option<(f32, f32)>, meta: DragMeta) -> DropFeedback {
+        let Some(t) = target else { return DropFeedback::none() };
+        let Some(drop) = self.drop_spec(t.i) else { return DropFeedback::none() };
+        if let Some(f) = &drop.feedback {
+            let point = self.drop_point(&self.tree.nodes[t.i].path, at);
+            let info = DropInfo { id, paths: if t.opaque { &[] } else { paths }, point, mods: meta.mods, allowed: meta.allowed };
+            return f(states, &info).constrain(meta.allowed);
+        }
+        let accepts_drop = t.accepted()
+            || (!t.rejected.is_empty() && (drop.on_reject.is_some() || drop.on_reject_handles.is_some()));
+        DropFeedback::new((accepts_drop && meta.allowed.contains(DragOperation::Copy)).then_some(DragOperation::Copy))
+    }
+
+    fn record_tx_drop_overrides(&mut self, meta: DragMeta, (op_set, desc_set): TxDropOverrides) {
+        let Some(over) = &mut self.pointer.file_drag.over else { return };
+        if let Some(op) = op_set { over.tx_op_override = Some(op.filter(|&o| meta.allowed.contains(o))); }
+        if let Some(desc) = desc_set { over.tx_desc_override = Some(desc); }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_drop_hover_cb(&mut self, app: &mut dyn AppDriver, path: &str, over: bool, f: &DropHoverFn, ctx: Option<HoverCtx<'_>>, tx: &mut Tx, capture_overrides: bool) -> TxDropOverrides {
+        if over && let Some(c) = ctx {
+            set_tx_drag(tx, Some(c.id), self.drop_point(path, c.at), c.payload.tx_paths(), c.meta, c.op);
+        } else {
+            clear_tx_drag(tx);
+        }
+        f(app.states(), over, tx);
+        let overrides = if capture_overrides && over { take_tx_drop_overrides(tx) } else { (None, None) };
+        clear_tx_drag(tx);
+        overrides
+    }
+
+    pub(super) fn clear_drop_hover(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
+        let (ran, _, _) = self.set_drop_hover(app, None, None, tx);
+        ran | self.set_drop_hover_within(app, Vec::new(), None, tx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hover_files(&mut self, app: &mut dyn AppDriver, id: FileDragId, payload: &DragPayload, at: Option<(f32, f32)>, meta: DragMeta, force_move: bool, tx: &mut Tx) -> bool {
+        let mut ran = self.notify_file_drag_enter(app, id, payload, meta, tx);
+        let chain = self.drop_hit_chain(at);
+        let target_info = self.drop_target_in_chain(&chain, Some(app.states_ref()), payload);
+        let target = target_info.as_ref().map(|t| self.target_aim(t));
+        let base_feedback = self.evaluate_target_feedback(app.states_ref(), target_info.as_ref(), id, payload.paths_slice(), at, meta);
+        let observes_within = self.payload_observes_within(&chain, payload);
+        let within = if observes_within { self.chain_drop_cbs(&chain, |d| d.on_hover_within.clone()) } else { Vec::new() };
+        let within_paths: Vec<String> = within.iter().map(|(p, _)| p.clone()).collect();
+        let prev_target = self.pointer.file_drag.hovered.as_ref().map(|(aim, _)| aim.clone());
+        let last_moved = self.pointer.file_drag.over.as_ref().and_then(|o| o.last_moved);
+        let (prev_at, prev_meta) = (last_moved.and_then(|(at, _)| at), last_moved.map(|(_, meta)| meta));
+        let (moved, meta_changed, target_changed) = (force_move || prev_at != at, prev_meta != Some(meta), prev_target != target);
+
+        if let Some(over) = &mut self.pointer.file_drag.over {
+            over.aimed = Some(target.clone());
+            over.within_aimed.clone_from(&within_paths);
+            if target_changed {
+                over.tx_op_override = None;
+                over.tx_desc_override = None;
+            }
+            if moved || meta_changed { over.last_moved = Some((at, meta)); }
+        }
+
+        let ctx = HoverCtx { id, payload, at, meta, op: reported_hover_op(&base_feedback, meta) };
+        let (hover_ran, hover_op_set, hover_desc_set) = self.set_drop_hover(app, target.clone(), Some(ctx), tx);
+        ran |= hover_ran;
+        self.record_tx_drop_overrides(meta, (hover_op_set, hover_desc_set));
+
+        let mut feedback = base_feedback;
+        if let Some(over) = &self.pointer.file_drag.over {
+            if let Some(op) = over.tx_op_override { feedback = feedback.with_operation(op).with_accepted(None).constrain(meta.allowed); }
+            if let Some(desc) = &over.tx_desc_override { feedback = feedback.with_description(desc.clone()); }
+        }
+
+        let hover_op = reported_hover_op(&feedback, meta);
+        ran |= self.set_drop_hover_within(app, within, Some(HoverCtx { op: hover_op, ..ctx }), tx);
+
+        if let Some(aim) = target
+            && (moved || meta_changed || target_changed)
+            && let Some(f) = self.drop_move_fn(&aim)
+            && let Some(p) = self.drop_point(&aim.0, at)
+        {
+            self.trace_event(format_args!("drop-move:{}", aim.0));
+            set_tx_drag(tx, Some(id), Some(p), payload.tx_paths(), meta, hover_op);
+            f(app.states(), p, tx);
+            let (op_set, desc_set) = take_tx_drop_overrides(tx);
+            clear_tx_drag(tx);
+            if let Some(op) = op_set {
+                feedback = feedback.with_operation(op.filter(|&o| meta.allowed.contains(o))).with_accepted(None);
+            }
+            if let Some(desc) = &desc_set { feedback = feedback.with_description(desc.clone()); }
+            self.record_tx_drop_overrides(meta, (op_set, desc_set));
+            ran = true;
+        }
+
+        let move_op = reported_hover_op(&feedback, meta);
+        if (moved || meta_changed) && observes_within && at.is_some() {
+            for (path, f) in self.chain_drop_cbs(&chain, |d| d.on_move_within.clone()) {
+                let Some(p) = self.drop_point(&path, at) else { continue };
+                self.trace_event(format_args!("drop-move-within:{path}"));
+                set_tx_drag(tx, Some(id), Some(p), payload.tx_paths(), meta, move_op);
+                f(app.states(), p, tx);
+                clear_tx_drag(tx);
+                ran = true;
+            }
+        }
+
+        if let Some(over) = &mut self.pointer.file_drag.over {
+            over.feedback = Some(feedback);
+            over.checked_commit = self.commit.commits + u64::from(ran && !tx.live_only);
+        }
+        ran
+    }
+
+    pub(super) fn set_drop_hover(&mut self, app: &mut dyn AppDriver, target: Option<Aim>, ctx: Option<HoverCtx<'_>>, tx: &mut Tx) -> (bool, Option<Option<DragOperation>>, Option<Option<DropDescription>>) {
+        if self.pointer.file_drag.hovered.as_ref().map(|(aim, _)| aim) == target.as_ref() {
+            return (false, None, None);
+        }
+        let old = self.pointer.file_drag.hovered.take();
+        let new = target.map(|aim| (aim.clone(), self.drop_hover_fn(&aim)));
+        self.pointer.file_drag.hovered.clone_from(&new);
+        let (mut ran, mut op_set, mut desc_set) = (false, None, None);
+        for (hover, over) in [(old, false), (new, true)] {
+            let Some((aim, kept)) = hover else { continue };
+            let Some(f) = self.drop_hover_fn(&aim).or(kept) else { continue };
+            let (path, accepted) = &aim;
+            let kind = if *accepted { "drop-hover" } else { "drop-rejected-hover" };
+            self.trace_event(format_args!("{kind}:{over}:{path}"));
+            let overrides = self.run_drop_hover_cb(app, path, over, &f, ctx, tx, true);
+            if over { (op_set, desc_set) = overrides; }
+            ran = true;
+        }
+        (ran, op_set, desc_set)
+    }
+
+    pub(super) fn set_drop_hover_within(&mut self, app: &mut dyn AppDriver, next: Vec<(String, DropHoverFn)>, ctx: Option<HoverCtx<'_>>, tx: &mut Tx) -> bool {
+        let old = std::mem::replace(&mut self.pointer.file_drag.within_hovered, next.clone());
+        let mut ran = false;
+        for (path, kept) in &old {
+            if next.iter().any(|(p, _)| p == path) { continue; }
+            let f = self.drop_hover_within_fn(path).unwrap_or_else(|| kept.clone());
+            self.trace_event(format_args!("drop-hover-within:false:{path}"));
+            let _ = self.run_drop_hover_cb(app, path, false, &f, None, tx, false);
+            ran = true;
+        }
+        for (path, f) in &next {
+            if old.iter().any(|(p, _)| p == path) { continue; }
+            self.trace_event(format_args!("drop-hover-within:true:{path}"));
+            let _ = self.run_drop_hover_cb(app, path, true, f, ctx, tx, false);
+            ran = true;
+        }
+        ran
+    }
+}
