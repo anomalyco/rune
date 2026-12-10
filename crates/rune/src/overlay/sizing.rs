@@ -346,7 +346,7 @@ pub(crate) fn apply_wayland_configure_with_scale(
     )
 }
 
-#[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))))]
 fn apply_wayland_configure_inner(
     state: &mut WaylandResize,
     configured: (u32, u32),
