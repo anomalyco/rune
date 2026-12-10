@@ -631,8 +631,8 @@ fn headless_drain_requests_propagates_wake_and_urgent_for_visible_and_hidden() {
     assert!(pool.windows[0].visible());
     assert!(!pool.windows[1].visible());
     assert!(pool.windows[0].is_inspect_idle());
-    assert!(!super::window_needs_immediate_work(&pool.windows[0]));
-    assert!(!super::window_needs_immediate_work(&pool.windows[1]));
+    assert!(!super::pacing::window_needs_immediate_work(&pool.windows[0]));
+    assert!(!super::pacing::window_needs_immediate_work(&pool.windows[1]));
 
     // Visible AppHandle::wake sets woken across repeated drains until rendered, then settles.
     let (rtx, rrx) = mpsc::channel();
@@ -641,15 +641,15 @@ fn headless_drain_requests_propagates_wake_and_urgent_for_visible_and_hidden() {
     pool.drain_all(&args, &desktop, 0.01, None).unwrap();
     assert!(pool.windows[0].inspect.woken);
     assert!(!pool.windows[0].is_inspect_idle());
-    assert!(super::window_needs_immediate_render(&pool.windows[0]));
-    assert!(super::window_should_render_now(&pool.windows[0], &clocks[0], None, now));
+    assert!(super::pacing::window_needs_immediate_render(&pool.windows[0]));
+    assert!(super::pacing::window_should_render_now(&pool.windows[0], &clocks[0], None, now));
     pool.drain_all(&args, &desktop, 0.01, None).unwrap();
     assert!(pool.windows[0].inspect.woken, "second drain must preserve pending wake");
     step_cpu_frame(&mut pool.windows[0], 0.0);
     assert_eq!(rrx.try_recv().unwrap(), "vis-wake");
     assert_eq!(polls_vis.load(Ordering::Acquire), 2);
     assert!(pool.windows[0].is_inspect_idle());
-    assert!(!super::window_needs_immediate_work(&pool.windows[0]));
+    assert!(!super::pacing::window_needs_immediate_work(&pool.windows[0]));
     pool.drain_all(&args, &desktop, 0.01, None).unwrap();
     assert!(!pool.windows[0].inspect.woken, "drained wake must not re-arm");
 
@@ -659,10 +659,10 @@ fn headless_drain_requests_propagates_wake_and_urgent_for_visible_and_hidden() {
     handle_vis.wake_urgent();
     pool.drain_all(&args, &desktop, 0.02, None).unwrap();
     assert!(pool.windows[0].inspect.woken);
-    assert!(super::window_needs_immediate_render(&pool.windows[0]));
+    assert!(super::pacing::window_needs_immediate_render(&pool.windows[0]));
     step_cpu_frame(&mut pool.windows[0], 0.0);
     assert_eq!(urx.try_recv().unwrap(), "vis-urgent");
-    assert!(!super::window_needs_immediate_work(&pool.windows[0]));
+    assert!(!super::pacing::window_needs_immediate_work(&pool.windows[0]));
 
     // Hidden AppHandle::wake schedules immediate hidden poll without rendering, then settles.
     let (htx, hrx) = mpsc::channel();
@@ -670,13 +670,13 @@ fn headless_drain_requests_propagates_wake_and_urgent_for_visible_and_hidden() {
     handle_hid.wake();
     pool.drain_all(&args, &desktop, 0.03, None).unwrap();
     assert!(pool.windows[1].inspect.woken);
-    assert!(!super::window_needs_immediate_render(&pool.windows[1]));
-    assert!(super::window_needs_immediate_work(&pool.windows[1]));
+    assert!(!super::pacing::window_needs_immediate_render(&pool.windows[1]));
+    assert!(super::pacing::window_needs_immediate_work(&pool.windows[1]));
     assert!(std::mem::take(&mut pool.windows[1].inspect.woken));
-    super::poll_hidden_window(&mut pool.windows[1], &mut clocks[1], now + Duration::from_millis(50));
+    super::pacing::poll_hidden_window(&mut pool.windows[1], &mut clocks[1], now + Duration::from_millis(50));
     assert_eq!(hrx.try_recv().unwrap(), "hid-wake");
     assert_eq!(polls_hid.load(Ordering::Acquire), 1);
-    assert!(!super::window_needs_immediate_work(&pool.windows[1]));
+    assert!(!super::pacing::window_needs_immediate_work(&pool.windows[1]));
     assert!(pool.windows[1].app.rt().stale());
 }
 
