@@ -79,6 +79,12 @@ impl Ivars {
         unmute(muted);
         if let (Some(done), Some(out)) = (done, out) { report(done, out); }
     }
+    fn finish(&self, operation: NSDragOperation) {
+        let mut phase = self.phase.get();
+        let out = finish_session(&mut phase, operation, &self.cancelled);
+        self.phase.set(phase);
+        self.settle(out);
+    }
     fn cancel_stale(&self) {
         let mut phase = self.phase.get();
         let out = drop_session(&mut phase, &self.cancelled);
@@ -122,11 +128,7 @@ define_class!(
         }
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
         fn ended(&self, _session: &NSDraggingSession, _point: NSPoint, operation: NSDragOperation) {
-            let ivars = self.ivars();
-            let mut phase = ivars.phase.get();
-            let out = finish_session(&mut phase, operation, &ivars.cancelled);
-            ivars.phase.set(phase);
-            ivars.settle(out);
+            self.ivars().finish(operation);
         }
         #[unsafe(method(ignoreModifierKeysForDraggingSession:))]
         fn ignore_modifiers(&self, _session: &NSDraggingSession) -> bool {
@@ -237,7 +239,7 @@ fn current_event_time_bits() -> Option<u64> {
 }
 
 fn detect_escape_on(
-    slot: &RefCell<Option<impl AsIvars>>,
+    slot: &RefCell<Option<impl AsIvars + Clone>>,
     eat_escape_up: &Cell<bool>,
     cancel_event_time: &Cell<Option<u64>>,
     event_time: Option<u64>,
@@ -246,7 +248,11 @@ fn detect_escape_on(
     let Some(phase) = slot.borrow().as_ref().map(|s| s.as_ivars().phase.get()) else { return };
     if phase == SessionPhase::Ended { return; }
     if !mouse_down() {
-        let stale = slot.take();
+        // Leave `Source` alive in `LIVE` (now `Ended` and inert) until `begin_in` replaces it so
+        // AppKit's unretained `NSDraggingSource` delegate stays valid if `ended` fires later
+        // (e.g. after a slide-back animation). Clone outside the borrow before `cancel_stale`
+        // runs the `done` callback.
+        let stale = slot.borrow().as_ref().cloned();
         if phase == SessionPhase::Active { eat_escape_up.set(false); }
         cancel_event_time.set(None);
         if let Some(stale) = stale { stale.as_ivars().cancel_stale(); }
@@ -294,7 +300,7 @@ fn install_escape_monitor() -> EscapeMonitor {
 }
 
 fn consume_escape_on(
-    slot: &RefCell<Option<impl AsIvars>>,
+    slot: &RefCell<Option<impl AsIvars + Clone>>,
     eat_escape_up: &Cell<bool>,
     cancel_event_time: &Cell<Option<u64>>,
     event_time: Option<u64>,
@@ -304,10 +310,12 @@ fn consume_escape_on(
 ) -> bool {
     let mut phase = slot.borrow().as_ref().map(|s| s.as_ivars().phase.get());
     if matches!(phase, Some(SessionPhase::Active | SessionPhase::Escaped)) && !mouse_down() {
-        let stale = slot.take();
+        // Leave `Source` alive in `LIVE` (now `Ended` and inert) until `begin_in` replaces it so
+        // AppKit's unretained `NSDraggingSource` delegate stays valid if `ended` fires later.
+        let stale = slot.borrow().as_ref().cloned();
         if phase == Some(SessionPhase::Active) { eat_escape_up.set(false); }
         if let Some(stale) = stale { stale.as_ivars().cancel_stale(); }
-        phase = None;
+        phase = Some(SessionPhase::Ended);
     }
     let pending_ts = cancel_event_time.take();
     if pressed && !repeat && pending_ts.is_some() && pending_ts == event_time { return true; }
@@ -1004,11 +1012,21 @@ mod tests {
         let ts = Cell::new(None);
 
         assert!(!consume_escape_on(&slot, &eat, &ts, Some(20), true, false, || false));
-        assert!(slot.borrow().is_none(), "stale session must be cleared from LIVE");
+        assert!(slot.borrow().is_some(), "stale Source must stay alive in LIVE until next drag");
         assert_eq!(kept.phase.get(), SessionPhase::Ended);
         assert!(kept.cancelled.load(Ordering::Acquire));
+        assert!(kept.done.borrow().is_none());
         assert!(!eat.get());
         assert_eq!(*log.borrow(), [DragOutcome::Cancelled]);
+        assert_eq!(mask_for(kept.phase.get(), NSDragOperation::Copy, NSDraggingContext::OutsideApplication, false), NSDragOperation::None);
+        // Late AppKit `ended` callback (e.g. after a slide-back animation) is a safe no-op.
+        kept.finish(NSDragOperation::Copy);
+        kept.finish(NSDragOperation::None);
+        assert_eq!(kept.phase.get(), SessionPhase::Ended);
+        assert!(kept.cancelled.load(Ordering::Acquire));
+        assert_eq!(*log.borrow(), [DragOutcome::Cancelled]);
+        // Subsequent replacement in `begin_in` and drop do not double-report.
+        if let Some(prev) = slot.take() { prev.cancel_stale(); }
         drop(kept);
         assert_eq!(*log.borrow(), [DragOutcome::Cancelled], "drop after stale cleanup must not double-report");
 
@@ -1020,14 +1038,21 @@ mod tests {
         let ts2 = Cell::new(None);
 
         detect_escape_on(&slot2, &eat2, &ts2, Some(30), || false);
-        assert!(slot2.borrow().is_none());
+        assert!(slot2.borrow().is_some(), "stale Source must stay alive in LIVE until next drag");
         assert_eq!(kept2.phase.get(), SessionPhase::Ended);
         assert!(kept2.cancelled.load(Ordering::Acquire));
+        assert!(kept2.done.borrow().is_none());
         assert!(!eat2.get());
         assert_eq!(ts2.get(), None);
         assert_eq!(*log2.borrow(), [DragOutcome::Cancelled]);
+        // Late AppKit `ended` callback is a safe no-op while the inert Source stays in LIVE.
+        kept2.finish(NSDragOperation::Copy);
+        assert_eq!(kept2.phase.get(), SessionPhase::Ended);
+        assert!(kept2.cancelled.load(Ordering::Acquire));
+        assert_eq!(*log2.borrow(), [DragOutcome::Cancelled]);
         // The same Escape press reaches winit and passes through cleanly.
         assert!(!consume_escape_on(&slot2, &eat2, &ts2, Some(30), true, false, || false));
+        if let Some(prev) = slot2.take() { prev.cancel_stale(); }
         drop(kept2);
         assert_eq!(*log2.borrow(), [DragOutcome::Cancelled]);
     }
@@ -1067,9 +1092,13 @@ mod tests {
         // while still swallowing a latched matching KeyUp if Escape was held across mouse-up.
         eat.set(true);
         assert!(consume_escape_on(&slot, &eat, &ts, Some(14), false, false, || false));
-        assert!(slot.borrow().is_none());
+        assert!(slot.borrow().is_some(), "cancelled Source must stay alive in LIVE until next drag");
         assert_eq!(kept.phase.get(), SessionPhase::Ended);
+        assert!(kept.cancelled.load(Ordering::Acquire));
         assert!(!eat.get());
+        assert_eq!(*log.borrow(), [DragOutcome::Cancelled]);
+        // Late AppKit `ended` callback after mouse-up is a safe no-op.
+        kept.finish(NSDragOperation::Copy);
         assert_eq!(*log.borrow(), [DragOutcome::Cancelled]);
         assert!(!consume_escape_on(&slot, &eat, &ts, Some(15), true, false, || false));
     }
