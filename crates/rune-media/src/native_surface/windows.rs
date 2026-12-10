@@ -47,6 +47,7 @@ use ::windows::core::Interface;
 #[cfg(test)]
 use cache::{STALE_IMPORTS, TextureKey};
 use cache::{CachedFence, CachedTexture, RetainedFence, retire_fences_on};
+use std::collections::VecDeque;
 use std::sync::Weak;
 
 use wgpu::hal::api::Dx12;
@@ -67,8 +68,8 @@ pub(crate) struct Importer {
     /// Queue used for shared copies and raw `ID3D12CommandQueue::Signal` calls, kept so
     /// evicted or dropped signaled fences can be retired behind a wgpu submission.
     queue: Option<wgpu::Queue>,
-    textures: Vec<CachedTexture>,
-    fences: Vec<CachedFence>,
+    textures: VecDeque<CachedTexture>,
+    fences: VecDeque<CachedFence>,
     /// Per-surface monotonic import counter (keyed by `NativeSurface::key()`).
     import_counts: Vec<(usize, u64)>,
     /// Per-surface ring of owned copy targets, sized lazily up to `COPY_SLOTS`.
@@ -127,8 +128,8 @@ impl Importer {
         Ok(Self {
             device: device.clone(),
             queue: None,
-            textures: Vec::new(),
-            fences: Vec::new(),
+            textures: VecDeque::new(),
+            fences: VecDeque::new(),
             import_counts: Vec::new(),
             copies: Vec::new(),
             planes: Vec::new(),
@@ -345,11 +346,10 @@ impl Importer {
         while i < self.fences.len() {
             if is_live_shared(self.fences[i].surface) {
                 i += 1;
-            } else {
-                let evicted = self.fences.remove(i);
-                if evicted.signaled {
-                    self.pending_retire.push(self.wrap_retained(evicted.fence));
-                }
+            } else if let Some(evicted) = self.fences.remove(i)
+                && evicted.signaled
+            {
+                self.pending_retire.push(self.wrap_retained(evicted.fence));
             }
         }
         self.planes.len() + self.textures.len() + self.copies.len() < before

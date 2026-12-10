@@ -141,8 +141,9 @@ impl Importer {
                 && self.fences[i].role == role
                 && keep_name != Some(self.fences[i].name.as_str())
             {
-                let evicted = self.fences.remove(i);
-                if evicted.signaled {
+                if let Some(evicted) = self.fences.remove(i)
+                    && evicted.signaled
+                {
                     retired.push(self.wrap_retained(evicted.fence));
                 }
             } else {
@@ -184,10 +185,13 @@ impl Importer {
                     "shared texture array slice {slice} out of bounds for array size {array_size}"
                 ));
             }
-            let mut entry = self.textures.remove(i);
-            entry.last_import = import_gen;
-            let resource = entry.resource.clone();
-            self.textures.push(entry);
+            self.textures[i].last_import = import_gen;
+            let resource = self.textures[i].resource.clone();
+            if i + 1 < self.textures.len()
+                && let Some(entry) = self.textures.remove(i)
+            {
+                self.textures.push_back(entry);
+            }
             return Ok((resource, array_size));
         }
         let (resource, key, handle_live, label): (
@@ -226,10 +230,10 @@ impl Importer {
             &label,
         )?;
         if self.textures.len() >= OPENED {
-            self.textures.remove(0);
+            self.textures.pop_front();
             self.needs_poll = true;
         }
-        self.textures.push(CachedTexture {
+        self.textures.push_back(CachedTexture {
             surface,
             key,
             handle_live,
@@ -253,21 +257,24 @@ impl Importer {
             .iter()
             .position(|e| e.surface == surface && e.role == role && e.name == name)
         {
-            let entry = self.fences.remove(i);
-            let fence = entry.fence.clone();
-            self.fences.push(entry);
+            let fence = self.fences[i].fence.clone();
+            if i + 1 < self.fences.len()
+                && let Some(entry) = self.fences.remove(i)
+            {
+                self.fences.push_back(entry);
+            }
             return Ok(fence);
         }
         let fence: ID3D12Fence = self.open(name)?;
         let mut retired = self.take_surface_fences(surface, role, Some(name));
-        if self.fences.len() >= OPENED {
-            let evicted = self.fences.remove(0);
-            if evicted.signaled {
-                retired.push(self.wrap_retained(evicted.fence));
-            }
+        if self.fences.len() >= OPENED
+            && let Some(evicted) = self.fences.pop_front()
+            && evicted.signaled
+        {
+            retired.push(self.wrap_retained(evicted.fence));
         }
         self.pending_retire.extend(retired);
-        self.fences.push(CachedFence {
+        self.fences.push_back(CachedFence {
             surface,
             role,
             name: name.to_owned(),

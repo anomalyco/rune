@@ -17,6 +17,7 @@
 //! and drops all cached GPU handles outside any lock so removed D3D12/Vulkan/Metal devices are
 //! never pinned.
 
+use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
     Arc, Mutex, Weak,
@@ -41,20 +42,22 @@ use super::super::{dxbc, element_shader::MAX_SHADER_PIPELINES, layer_blur};
 /// Bounded LRU key-value list (front = least recently used, back = most recently used) with zero
 /// heap allocation until first insert.
 pub struct BoundedLru<K, V, const CAP: usize> {
-    entries: Vec<(K, V)>,
+    entries: VecDeque<(K, V)>,
 }
 
 impl<K, V, const CAP: usize> Default for BoundedLru<K, V, CAP> {
-    fn default() -> Self { Self { entries: Vec::new() } }
+    fn default() -> Self { Self { entries: VecDeque::new() } }
 }
 
 impl<K: PartialEq, V: Clone, const CAP: usize> BoundedLru<K, V, CAP> {
     pub fn get(&mut self, key: &K) -> Option<V> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
-        if pos + 1 < self.entries.len() {
-            self.entries[pos..].rotate_left(1);
+        if pos + 1 < self.entries.len()
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_back(entry);
         }
-        Some(self.entries.last()?.1.clone())
+        Some(self.entries.back()?.1.clone())
     }
 
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
@@ -63,13 +66,19 @@ impl<K: PartialEq, V: Clone, const CAP: usize> BoundedLru<K, V, CAP> {
         }
         if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
             let old = std::mem::replace(&mut self.entries[pos].1, value);
-            if pos + 1 < self.entries.len() {
-                self.entries[pos..].rotate_left(1);
+            if pos + 1 < self.entries.len()
+                && let Some(entry) = self.entries.remove(pos)
+            {
+                self.entries.push_back(entry);
             }
             return Some(old);
         }
-        let evicted = (self.entries.len() >= CAP).then(|| self.entries.remove(0).1);
-        self.entries.push((key, value));
+        let evicted = if self.entries.len() >= CAP {
+            self.entries.pop_front().map(|(_, v)| v)
+        } else {
+            None
+        };
+        self.entries.push_back((key, value));
         evicted
     }
 
@@ -82,11 +91,11 @@ impl<K: PartialEq, V: Clone, const CAP: usize> BoundedLru<K, V, CAP> {
 
 /// Bounded FIFO key-value list with zero heap allocation until first insert.
 pub struct BoundedList<K, V> {
-    entries: Vec<(K, V)>,
+    entries: VecDeque<(K, V)>,
 }
 
 impl<K, V> Default for BoundedList<K, V> {
-    fn default() -> Self { Self { entries: Vec::new() } }
+    fn default() -> Self { Self { entries: VecDeque::new() } }
 }
 
 impl<K: PartialEq, V: Clone> BoundedList<K, V> {
@@ -98,8 +107,12 @@ impl<K: PartialEq, V: Clone> BoundedList<K, V> {
         if let Some(slot) = self.entries.iter_mut().find(|(k, _)| *k == key) {
             return Some(std::mem::replace(&mut slot.1, value));
         }
-        let evicted = (self.entries.len() >= MAX_PIPELINES_PER_FAMILY).then(|| self.entries.remove(0).1);
-        self.entries.push((key, value));
+        let evicted = if self.entries.len() >= MAX_PIPELINES_PER_FAMILY {
+            self.entries.pop_front().map(|(_, v)| v)
+        } else {
+            None
+        };
+        self.entries.push_back((key, value));
         evicted
     }
 

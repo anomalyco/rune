@@ -309,12 +309,8 @@ impl FileDialogs {
                 let entry = responses.pop_front().unwrap();
                 let filter_count = options.filters.len();
                 let filter_index = entry.filter_index.filter(|&i| i < filter_count);
-                Ok(entry.paths.and_then(|mut v| {
-                    if v.is_empty() {
-                        None
-                    } else {
-                        Some(SaveFileChoice { path: v.remove(0), filter_index })
-                    }
+                Ok(entry.paths.and_then(|v| {
+                    v.into_iter().next().map(|path| SaveFileChoice { path, filter_index })
                 }))
             }
             #[cfg(feature = "native-file-dialog")]
@@ -329,7 +325,7 @@ impl FileDialogs {
     pub async fn pick_file(&self, options: FileDialogOptions) -> FileHandleResult {
         self.show_handles(FileDialogKind::Open, false, options)
             .await
-            .map(|list| list.and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) }))
+            .map(|list| list.and_then(|v| v.into_iter().next()))
     }
     /// Show a multi-select Open dialog that returns platform-neutral [`FileHandle`]s, or
     /// `Ok(None)` when cancelled.
@@ -340,7 +336,7 @@ impl FileDialogs {
     pub async fn pick_save_file(&self, options: FileDialogOptions) -> FileHandleResult {
         self.show_handles(FileDialogKind::Save, false, options)
             .await
-            .map(|list| list.and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) }))
+            .map(|list| list.and_then(|v| v.into_iter().next()))
     }
     async fn show_handles(&self, kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> FileHandlesResult {
         match &self.0 {
@@ -385,7 +381,7 @@ impl FileDialogs {
                     return Err(FileDialogError(format!("expected {:?} dialog, received {kind:?}", response.kind)));
                 }
                 let _ = options;
-                Ok(responses.pop_front().unwrap().paths.and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) }))
+                Ok(responses.pop_front().unwrap().paths.and_then(|v| v.into_iter().next()))
             }
             #[cfg(feature = "native-file-dialog")]
             Backend::Native => native(kind, options).await,
@@ -462,7 +458,7 @@ impl DialogAnswer {
         match self {
             Self::Single(path) => path,
             Self::Saved(choice) => choice.map(|c| c.path),
-            Self::Many(paths) => paths.and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) }),
+            Self::Many(paths) => paths.and_then(|list| list.into_iter().next()),
             Self::Handles(handles) => handles.and_then(|list| list.into_iter().find_map(|h| h.path().map(std::path::Path::to_path_buf))),
             Self::Unsupported => None,
         }
@@ -489,8 +485,8 @@ impl DialogAnswer {
         match self {
             Self::Single(path) => path.map(FileHandle::from_path),
             Self::Saved(choice) => choice.map(|c| FileHandle::from_path(c.path)),
-            Self::Many(paths) => paths.and_then(|mut list| if list.is_empty() { None } else { Some(FileHandle::from_path(list.remove(0))) }),
-            Self::Handles(handles) => handles.and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) }),
+            Self::Many(paths) => paths.and_then(|list| list.into_iter().next().map(FileHandle::from_path)),
+            Self::Handles(handles) => handles.and_then(|list| list.into_iter().next()),
             Self::Unsupported => None,
         }
     }
