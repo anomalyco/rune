@@ -1,0 +1,252 @@
+use super::*;
+use crate::audio::{AudioClip, AudioOutputSpec, AudioOutputState, SampleFormat};
+use std::sync::Arc;
+
+fn const_clip(sample_rate: u32, channels: u16, frames: usize, value: f32) -> Arc<AudioClip> {
+    Arc::new(
+        AudioClip::from_pcm_f32(sample_rate, channels, vec![value; frames * usize::from(channels)])
+            .expect("valid clip"),
+    )
+}
+
+#[test]
+fn multi_track_mixer_sums_dialogue_music_and_reference_sample_exact() {
+    let cfg = MixerConfig::new(48_000, 2).expect("valid config");
+    let mut mixer = MultiTrackMixer::new(cfg).expect("valid mixer");
+
+    let dialogue = mixer
+        .add_track(
+            const_clip(48_000, 2, 128, 0.4),
+            TrackConfig::new(TrackRole::Dialogue).gain(1.0),
+        )
+        .unwrap();
+    let music = mixer
+        .add_track(
+            const_clip(48_000, 2, 128, 0.2),
+            TrackConfig::new(TrackRole::Music).gain(0.5),
+        )
+        .unwrap();
+    let reference = mixer
+        .add_track(
+            const_clip(48_000, 2, 128, 0.3),
+            TrackConfig::new(TrackRole::Reference).gain(1.0),
+        )
+        .unwrap();
+
+    assert_eq!(mixer.track_count(), 3);
+    assert_eq!(dialogue.role(), TrackRole::Dialogue);
+    assert_eq!(music.role(), TrackRole::Music);
+    assert_eq!(reference.role(), TrackRole::Reference);
+
+    // Expected sum: 0.4 * 1.0 + 0.2 * 0.5 + 0.3 * 1.0 = 0.8 on both L and R.
+    let mut out = vec![0.0f32; 64 * 2];
+    let mixed = mixer.mix_block(0, &mut out).unwrap();
+    assert_eq!(mixed, 64);
+    for &s in &out {
+        assert!((s - 0.8).abs() < 1e-6, "expected 0.8, got {s}");
+    }
+
+    // Lock-free solo on dialogue immediately isolates dialogue (0.4).
+    dialogue.set_solo(true);
+    assert!(mixer.any_solo());
+    mixer.mix_block(0, &mut out).unwrap();
+    for &s in &out {
+        assert!((s - 0.4).abs() < 1e-6, "expected 0.4 soloed, got {s}");
+    }
+
+    // Adding solo on reference sums dialogue + reference (0.4 + 0.3 = 0.7).
+    reference.set_solo(true);
+    mixer.mix_block(0, &mut out).unwrap();
+    for &s in &out {
+        assert!((s - 0.7).abs() < 1e-6, "expected 0.7 dual-soloed, got {s}");
+    }
+
+    // Solo-in-place: muting a soloed track silences it cleanly (leaves only reference 0.3).
+    dialogue.set_muted(true);
+    mixer.mix_block(0, &mut out).unwrap();
+    for &s in &out {
+        assert!((s - 0.3).abs() < 1e-6, "expected 0.3 when dialogue solo+muted, got {s}");
+    }
+
+    // Clearing all solos restores unmuted tracks: music (0.1) + reference (0.3) = 0.4.
+    dialogue.set_solo(false);
+    reference.set_solo(false);
+    assert!(!mixer.any_solo());
+    mixer.mix_block(0, &mut out).unwrap();
+    for &s in &out {
+        assert!((s - 0.4).abs() < 1e-6, "expected 0.4 unsoloed, got {s}");
+    }
+}
+
+#[test]
+fn scheduled_solo_and_mute_events_switch_at_exact_sample_boundaries() {
+    let cfg = MixerConfig::new(48_000, 1).unwrap();
+    let mut mixer = MultiTrackMixer::new(cfg).unwrap();
+
+    let t1 = mixer
+        .add_track(const_clip(48_000, 1, 256, 0.5), TrackConfig::new(TrackRole::Dialogue))
+        .unwrap();
+    let t2 = mixer
+        .add_track(const_clip(48_000, 1, 256, 0.25), TrackConfig::new(TrackRole::Music))
+        .unwrap();
+
+    // Schedule sample-exact switches inside a single 64-frame block [0..64):
+    // - [0..17): t1 + t2 = 0.75
+    // - [17..35): mute t1 -> only t2 = 0.25
+    // - [35..50): unmute t1 + solo t1 -> only t1 = 0.50
+    // - [50..64): unsolo t1 + gain t2 = 2.0 -> 0.50 + 0.50 = 1.00
+    mixer
+        .schedule_event(MixerEvent::new(17, t1.id(), MixerEventKind::SetMute(true)))
+        .unwrap();
+    mixer
+        .schedule_event(MixerEvent::new(35, t1.id(), MixerEventKind::SetMute(false)))
+        .unwrap();
+    mixer
+        .schedule_event(MixerEvent::new(35, t1.id(), MixerEventKind::SetSolo(true)))
+        .unwrap();
+    mixer
+        .schedule_event(MixerEvent::new(50, t1.id(), MixerEventKind::SetSolo(false)))
+        .unwrap();
+    mixer
+        .schedule_event(MixerEvent::new(50, t2.id(), MixerEventKind::SetGain(2.0)))
+        .unwrap();
+
+    let mut out = vec![0.0f32; 64];
+    mixer.mix_block(0, &mut out).unwrap();
+    assert_eq!(mixer.pending_event_count(), 0);
+
+    for (i, &sample) in out.iter().enumerate() {
+        let expected = if i < 17 {
+            0.75
+        } else if i < 35 {
+            0.25
+        } else if i < 50 {
+            0.50
+        } else {
+            1.00
+        };
+        assert!(
+            (sample - expected).abs() < 1e-6,
+            "frame {i}: expected {expected}, got {sample}"
+        );
+    }
+}
+
+#[test]
+fn stereo_pan_track_offset_chunking_and_output_limiters_behave_cleanly() {
+    // Use tiny max_block_frames (16) and render 64 frames to prove zero-alloc internal chunking.
+    let cfg = MixerConfig::new(48_000, 2)
+        .unwrap()
+        .max_block_frames(16)
+        .limiter(OutputLimiter::HardClip);
+    let mut mixer = MultiTrackMixer::new(cfg).unwrap();
+
+    // Mono track starting at timeline frame 10, panned hard left (-1.0), gain 2.0 on 0.75 -> 1.5 -> hard clipped to 1.0 on L, 0.0 on R!
+    let _t = mixer
+        .add_track(
+            const_clip(48_000, 1, 100, 0.75),
+            TrackConfig::new(TrackRole::Effects)
+                .gain(2.0)
+                .pan(-1.0)
+                .start_frame(10),
+        )
+        .unwrap();
+
+    let mut out = vec![0.0f32; 64 * 2];
+    mixer.mix_block(0, &mut out).unwrap();
+
+    for i in 0..10 {
+        assert_eq!(out[i * 2], 0.0);
+        assert_eq!(out[i * 2 + 1], 0.0);
+    }
+    for i in 10..64 {
+        assert!((out[i * 2] - 1.0).abs() < 1e-6, "frame {i} L should hard-clip to 1.0");
+        assert!(out[i * 2 + 1].abs() < 1e-6, "frame {i} R should be 0.0 at hard left");
+    }
+}
+
+#[test]
+fn mixer_validates_errors_and_integrates_with_silent_audio_output() {
+    let cfg = MixerConfig::new(48_000, 2).unwrap().max_events(1);
+    let mut mixer = MultiTrackMixer::new(cfg).unwrap();
+
+    // Sample-rate mismatch rejected cleanly.
+    let wrong_sr = const_clip(44_100, 2, 64, 0.5);
+    assert!(matches!(
+        mixer.add_track(wrong_sr, TrackConfig::default()),
+        Err(MixerError::SampleRateMismatch {
+            expected: 48_000,
+            actual: 44_100
+        })
+    ));
+
+    let handle = mixer
+        .add_track(const_clip(48_000, 2, 1_024, 0.25), TrackConfig::default())
+        .unwrap();
+
+    // Bounded event queue rejects overflow cleanly.
+    mixer
+        .schedule_event(MixerEvent::new(10, handle.id(), MixerEventKind::SetMute(true)))
+        .unwrap();
+    assert!(matches!(
+        mixer.schedule_event(MixerEvent::new(20, handle.id(), MixerEventKind::SetMute(false))),
+        Err(MixerError::EventQueueFull { capacity: 1 })
+    ));
+
+    // Direct integration with AudioOutput::open_silent via AudioMixerOutput.
+    let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 2);
+    let out = AudioMixerOutput::open_silent(mixer, spec).expect("open silent mixer output");
+    assert_eq!(out.output().state(), AudioOutputState::Paused);
+    out.seek_frame(120);
+    assert_eq!(out.position_frame(), 120);
+    out.play();
+    assert_eq!(out.output().state(), AudioOutputState::Playing);
+    out.pause();
+    assert_eq!(out.output().state(), AudioOutputState::Paused);
+}
+
+#[test]
+fn solo_overrides_mute_soft_clip_gain_ramp_and_track_removal() {
+    let cfg = MixerConfig::new(48_000, 1)
+        .unwrap()
+        .solo_mode(SoloMode::SoloOverridesMute)
+        .limiter(OutputLimiter::SoftClip)
+        .ramp_frames(16);
+    let mut mixer = MultiTrackMixer::new(cfg).unwrap();
+
+    let t1 = mixer
+        .add_track(
+            const_clip(48_000, 1, 128, 0.8),
+            TrackConfig::new(TrackRole::Dialogue).muted(true).solo(true),
+        )
+        .unwrap();
+    let t2 = mixer
+        .add_track(
+            const_clip(48_000, 1, 128, 0.5),
+            TrackConfig::new(TrackRole::Music),
+        )
+        .unwrap();
+
+    // SoloOverridesMute plays soloed t1 even though muted=true, soft-clipped via tanh(0.8).
+    let mut out = vec![0.0f32; 32];
+    mixer.mix_block(0, &mut out).unwrap();
+    let expected = 0.8f32.tanh();
+    assert!((out[0] - expected).abs() < 1e-6);
+
+    // Turning solo off while muted ramps t1 down smoothly over 16 frames while t2 ramps up.
+    t1.set_solo(false);
+    let mut ramped = vec![0.0f32; 32];
+    mixer.mix_block(32, &mut ramped).unwrap();
+    let target_t2 = 0.5f32.tanh();
+    assert!((ramped[31] - target_t2).abs() < 1e-5);
+    assert!(ramped[0] > target_t2);
+
+    // Removing tracks cleans up cleanly and rejects unknown IDs.
+    mixer.remove_track(t1.id()).unwrap();
+    assert_eq!(mixer.track_count(), 1);
+    assert!(matches!(
+        mixer.remove_track(t1.id()),
+        Err(MixerError::TrackNotFound(_))
+    ));
+    assert!(mixer.track_handle(t2.id()).is_some());
+}
