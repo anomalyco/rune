@@ -237,24 +237,49 @@ impl FromStr for Chord {
     type Err = ChordError;
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         let invalid = || ChordError(input.into());
-        let mut parts: Vec<&str> = input.split('+').map(str::trim).collect();
         // Two empty parts at the end are the plus key: "mod++", "mod + +", "+".
-        let plus = parts.len() >= 2 && parts[parts.len() - 2..].iter().all(|p| p.is_empty());
-        if plus {
-            parts.truncate(parts.len() - 2);
-            if parts == [""] { parts.clear(); }
-        }
+        let (plus, rest) = match input.trim_end().strip_suffix('+') {
+            Some(before_last) => {
+                let before_last = before_last.trim_end();
+                if before_last.is_empty() {
+                    (true, None)
+                } else if let Some(before_two) = before_last.strip_suffix('+') {
+                    if !before_two.contains('+') && before_two.trim().is_empty() {
+                        (true, None)
+                    } else {
+                        (true, Some(before_two))
+                    }
+                } else {
+                    (false, Some(input))
+                }
+            }
+            None => (false, Some(input)),
+        };
         let mut mods = 0;
         let mut key = None;
-        for part in parts {
-            let part = part.to_lowercase();
-            if let Some(m) = modifier_named(&part) {
-                if key.is_some() || mods & m.bit() != 0 { return Err(invalid()); }
-                mods |= m.bit();
-                continue;
+        if let Some(rest) = rest {
+            for raw in rest.split('+').map(str::trim) {
+                let mut ascii_buf = [0u8; 32];
+                let owned;
+                let part: &str = if raw.is_ascii() {
+                    if raw.len() > ascii_buf.len() {
+                        return Err(invalid());
+                    }
+                    ascii_buf[..raw.len()].copy_from_slice(raw.as_bytes());
+                    ascii_buf[..raw.len()].make_ascii_lowercase();
+                    std::str::from_utf8(&ascii_buf[..raw.len()]).map_err(|_| invalid())?
+                } else {
+                    owned = raw.to_lowercase();
+                    &owned
+                };
+                if let Some(m) = modifier_named(part) {
+                    if key.is_some() || mods & m.bit() != 0 { return Err(invalid()); }
+                    mods |= m.bit();
+                    continue;
+                }
+                if key.is_some() || plus { return Err(invalid()); }
+                key = Some(key_named(part).ok_or_else(invalid)?);
             }
-            if key.is_some() || plus { return Err(invalid()); }
-            key = Some(key_named(&part).ok_or_else(invalid)?);
         }
         let key = if plus { ChordKey::Char('+') } else { key.ok_or_else(invalid)? };
         let chord = Self::new(key);
@@ -326,9 +351,15 @@ impl Keybind {
 
     /// The string `parse` reads back as `platform`'s chords: "mod+t, mod+n", or "none".
     pub fn spec_on(&self, platform: KeyPlatform) -> String {
+        use fmt::Write as _;
         let chords = self.chords_on(platform);
         if chords.is_empty() { return "none".into(); }
-        chords.iter().map(Chord::to_string).collect::<Vec<_>>().join(", ")
+        let mut out = String::new();
+        for (i, chord) in chords.iter().enumerate() {
+            if i > 0 { out.push_str(", "); }
+            if write!(out, "{chord}").is_err() { break; }
+        }
+        out
     }
 }
 
@@ -393,6 +424,12 @@ fn key_named(name: &str) -> Option<ChordKey> {
     if let Some(key) = chord_key_named(name) { return Some(key); }
     if let Some(c) = char_named(name) { return Some(ChordKey::Char(c)); }
     if let Some(n) = parse_function_key(name, 'f') { return Some(ChordKey::Function(n)); }
+    if name.len() == 1 {
+        return Some(ChordKey::Char(char::from(name.as_bytes()[0].to_ascii_lowercase())));
+    }
+    if name.is_empty() || name.len() > 4 || name.as_bytes()[0].is_ascii() {
+        return None;
+    }
     let mut chars = name.chars();
     match (chars.next(), chars.next()) { (Some(c), None) => Some(ChordKey::Char(lower(c))), _ => None }
 }
@@ -402,6 +439,12 @@ fn typed(key: &Key) -> Option<char> {
     match key {
         Key::Command(c) => Some(lower(*c)),
         Key::Text(t) => {
+            if t.len() == 1 {
+                return Some(char::from(t.as_bytes()[0].to_ascii_lowercase()));
+            }
+            if t.is_empty() || t.len() > 4 || t.as_bytes()[0].is_ascii() {
+                return None;
+            }
             let mut chars = t.chars();
             match (chars.next(), chars.next()) { (Some(c), None) => Some(lower(c)), _ => None }
         }
@@ -426,14 +469,21 @@ fn fold_ctrl_char_on(c: char, mods: Mods, held_bits: u8, platform: KeyPlatform) 
 
 /// `c` lowercased when that is one character.
 pub(crate) fn lower(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
     let mut l = c.to_lowercase();
     match (l.next(), l.next()) { (Some(l), None) => l, _ => c }
 }
 
 /// The key that types `c` with Shift on a US layout.
 fn us_unshifted(c: char) -> Option<char> {
-    let (shifted, plain) = ("~!@#$%^&*()_+{}|:\"<>?", "`1234567890-=[]\\;',./");
-    shifted.chars().position(|s| s == c).and_then(|i| plain.chars().nth(i))
+    if !c.is_ascii() {
+        return None;
+    }
+    const SHIFTED: &[u8] = b"~!@#$%^&*()_+{}|:\"<>?";
+    const PLAIN: &[u8] = b"`1234567890-=[]\\;',./";
+    SHIFTED.iter().position(|&s| s == c as u8).map(|i| char::from(PLAIN[i]))
 }
 
 #[cfg(test)]
