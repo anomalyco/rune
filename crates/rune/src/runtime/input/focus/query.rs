@@ -144,6 +144,7 @@ impl RuntimeCore {
 
     /// Whether node `i` is blocked by modal(s), all of which are menu modals.
     pub(crate) fn blocked_only_by_menu_modal(&self, i: usize) -> bool {
+        if i >= self.tree.nodes.len() { return false; }
         let Some(scope) = self.kbd.modal_scope.as_ref() else { return false };
         if scope.members.get(i).copied().unwrap_or(false) { return false; }
         let mut any_blocker = false;
@@ -246,12 +247,11 @@ impl RuntimeCore {
     /// (`El::tab_index` not negative) and not an item of a roving focus group, whatever it can take
     /// now (a control just disabled still was one).
     pub(super) fn tab_stop_in(&self, nodes: &[Node], j: usize) -> bool {
-        if nodes[j].focus.order < 0 { return false; }
-        let mut p = nodes[j].parent();
-        while let Some(i) = p {
+        let Some(node) = nodes.get(j) else { return false };
+        if node.focus.order < 0 { return false; }
+        for i in ancestor_indices(nodes, node.parent()) {
             if nodes[i].focus.group { return false; }
             if self.takes_focus(&nodes[i]) { return true; }
-            p = nodes[i].parent();
         }
         true
     }
@@ -259,11 +259,9 @@ impl RuntimeCore {
     /// In `nodes`, the focus group `j` is an item of, as [`Self::focus_group`] finds it in the
     /// committed tree.
     pub(super) fn group_in(&self, nodes: &[Node], j: usize) -> Option<usize> {
-        let mut p = nodes[j].parent();
-        while let Some(i) = p {
+        for i in ancestor_indices(nodes, nodes.get(j)?.parent()) {
             if nodes[i].focus.group { return Some(i); }
             if self.takes_focus(&nodes[i]) { return None; }
-            p = nodes[i].parent();
         }
         None
     }
@@ -271,33 +269,22 @@ impl RuntimeCore {
     /// In `nodes`, the nearest roving focus group around `j`: the one it is an item of, or the one
     /// whose item holds it (a tab's Close button is in its tab strip's group).
     pub(super) fn roving_home_in(&self, nodes: &[Node], j: usize) -> Option<usize> {
-        let mut p = nodes[j].parent();
-        while let Some(i) = p {
-            if nodes[i].focus.group { return Some(i); }
-            p = nodes[i].parent();
-        }
-        None
+        ancestor_indices(nodes, nodes.get(j)?.parent()).find(|&i| nodes[i].focus.group)
     }
 
     /// The focus group `i` is an item of. A control inside an item (a tab's close button) is
     /// no item: it's a Tab stop of its own, as an HTML button inside a roving `tablist` is.
     pub(crate) fn focus_group(&self, i: usize) -> Option<usize> {
-        let mut p = self.tree.nodes[i].parent();
-        while let Some(i) = p {
-            if self.tree.nodes[i].focus.group { return Some(i); }
-            if self.takes_focus(&self.tree.nodes[i]) { return None; }
-            p = self.tree.nodes[i].parent();
-        }
-        None
+        self.group_in(&self.tree.nodes, i)
     }
 
     /// The `focus_highlight` row that `i` (a pointer target) belongs to.
-    pub(in crate::runtime) fn highlight_row(&self, mut i: usize) -> Option<usize> {
-        loop {
-            let n = &self.tree.nodes[i];
-            if self.takes_focus(n) { return (n.focus.highlight.is_some() && self.can_focus(i)).then_some(i); }
-            i = n.parent()?;
+    pub(in crate::runtime) fn highlight_row(&self, i: usize) -> Option<usize> {
+        for j in ancestor_indices(&self.tree.nodes, Some(i)) {
+            let n = &self.tree.nodes[j];
+            if self.takes_focus(n) { return (n.focus.highlight.is_some() && self.can_focus(j)).then_some(j); }
         }
+        None
     }
 
     #[inline]
@@ -311,14 +298,10 @@ impl RuntimeCore {
         self.kbd.focus_within(&self.tree.nodes, i)
     }
 
-    pub(in crate::runtime) fn focus_ring_visible(&self, mut i: usize) -> bool {
+    pub(in crate::runtime) fn focus_ring_visible(&self, i: usize) -> bool {
         // `Cx::force_focus_rings`: the ring of whichever control owns node `i`.
         if self.commit.defaults.force_focus_rings {
-            loop {
-                if self.can_focus(i) { return true; }
-                let Some(p) = self.tree.nodes[i].parent() else { return false };
-                i = p;
-            }
+            return ancestor_indices(&self.tree.nodes, Some(i)).any(|j| self.can_focus(j));
         }
         if !self.kbd.focus.keyboard() { return false; }
         self.focus_ring_owner_focused(i)
@@ -328,14 +311,13 @@ impl RuntimeCore {
     /// input modality. Stops at the nearest `takes_focus` node so a nested control never inherits
     /// an enclosing control's focus.
     #[inline]
-    pub(in crate::runtime) fn focus_ring_owner_focused(&self, mut i: usize) -> bool {
-        loop {
-            if self.kbd.focus.is(&self.tree.nodes[i].path) { return true; }
+    pub(in crate::runtime) fn focus_ring_owner_focused(&self, i: usize) -> bool {
+        for j in ancestor_indices(&self.tree.nodes, Some(i)) {
+            if self.kbd.focus.is(&self.tree.nodes[j].path) { return true; }
             // A nested focusable owns its ring, never inherit another control's focus.
-            if self.takes_focus(&self.tree.nodes[i]) { return false; }
-            let Some(p) = self.tree.nodes[i].parent() else { return false };
-            i = p;
+            if self.takes_focus(&self.tree.nodes[j]) { return false; }
         }
+        false
     }
 
     /// Whether node `i`'s `El::focus_within_ring` / `El::focus_visible_within_ring` is active,
@@ -471,11 +453,8 @@ impl RuntimeCore {
     }
 
     /// The nearest node at or above `j` that can take focus.
-    fn owner_of(&self, mut j: usize) -> Option<usize> {
-        loop {
-            if self.can_focus(j) { return Some(j); }
-            j = self.tree.nodes[j].parent()?;
-        }
+    fn owner_of(&self, j: usize) -> Option<usize> {
+        ancestor_indices(&self.tree.nodes, Some(j)).find(|&k| self.can_focus(k))
     }
 
     /// The view's `Cx::focus_ring`, else AppKit's: 3 points just outside the border box.

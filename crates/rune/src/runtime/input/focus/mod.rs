@@ -96,13 +96,27 @@ pub(in crate::runtime) fn tab_sort_key(nodes: &[Node], i: usize) -> (i32, usize)
     (if n > 0 { n } else { i32::MAX }, i)
 }
 
+/// Bounds- and cycle-safe ancestor iterator over `nodes`, starting at `start` (inclusive) and
+/// stepping through valid `parent()` links at most `nodes.len()` times.
+#[inline]
+pub(in crate::runtime) fn ancestor_indices(
+    nodes: &[Node],
+    start: Option<usize>,
+) -> impl Iterator<Item = usize> + '_ {
+    let len = nodes.len();
+    std::iter::successors(start.filter(|&k| k < len), move |&p| {
+        nodes.get(p)?.parent().filter(|&q| q < len)
+    })
+    .take(len)
+}
+
 /// Whether node `i` in `nodes` is not inert and has positive opacity along its ancestor chain.
 fn node_visible(nodes: &[Node], i: usize) -> bool {
     #[cfg(test)]
     note_ancestor_walk();
-    let n = &nodes[i];
+    let Some(n) = nodes.get(i) else { return false };
     !n.inert && n.vis.opacity > 0.0
-        && std::iter::successors(n.parent(), |&p| nodes[p].parent()).all(|p| !nodes[p].inert && nodes[p].vis.opacity > 0.0)
+        && ancestor_indices(nodes, n.parent()).all(|p| !nodes[p].inert && nodes[p].vis.opacity > 0.0)
 }
 
 /// Whether any ancestor of node `i` in `nodes` is hard-disabled (`El::disabled`, which sets
@@ -110,7 +124,7 @@ fn node_visible(nodes: &[Node], i: usize) -> bool {
 pub(super) fn ancestor_disabled(nodes: &[Node], i: usize) -> bool {
     #[cfg(test)]
     note_ancestor_walk();
-    std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
+    ancestor_indices(nodes, nodes.get(i).and_then(|n| n.parent()))
         .any(|p| nodes[p].focus.disabled)
 }
 
@@ -257,26 +271,19 @@ pub(in crate::runtime) fn path_inside(nodes: &[Node], j: usize, i: usize) -> boo
 }
 
 /// The innermost landmark around node `i`, for F6 to come back to what had focus in it.
-fn landmark_of(nodes: &[Node], mut i: usize) -> Option<usize> {
-    loop {
-        if is_landmark(nodes, i) { return Some(i); }
-        i = nodes[i].parent()?;
-    }
+fn landmark_of(nodes: &[Node], i: usize) -> Option<usize> {
+    ancestor_indices(nodes, Some(i)).find(|&k| is_landmark(nodes, k))
 }
 
 /// Window caption buttons and Linux frame resize edges stay outside modal isolation.
 fn is_window_caption(nodes: &[Node], n: &Node) -> bool {
     matches!(n.key.as_deref(), Some(crate::titlebar::BUTTONS_KEY | crate::titlebar::EDGES_KEY))
-        && n.parent().is_some_and(|p| nodes[p].key.as_deref() == Some(crate::titlebar::FRAME_KEY))
+        && n.parent().and_then(|p| nodes.get(p)).is_some_and(|p| p.key.as_deref() == Some(crate::titlebar::FRAME_KEY))
 }
 
 /// Whether `candidate` is `root` or a descendant of `root`.
-fn node_in_subtree(nodes: &[Node], mut candidate: usize, root: usize) -> bool {
-    loop {
-        if candidate == root { return true; }
-        let Some(p) = nodes[candidate].parent() else { return false };
-        candidate = p;
-    }
+fn node_in_subtree(nodes: &[Node], candidate: usize, root: usize) -> bool {
+    ancestor_indices(nodes, Some(candidate)).any(|k| k == root)
 }
 
 /// Whether node `n` matches a modal scope selector `key` (key, path, or keyed suffix).
@@ -306,14 +313,12 @@ fn resolve_modal_host(
             && !is_unmounted(j)
             && matches_scope_key(&nodes[j], key, has_slash)
     };
-    let mut anc = nodes[modal].parent();
-    while let Some(a) = anc {
-        if ok(a) { return Some(a); }
-        anc = nodes[a].parent();
+    if let Some(a) = ancestor_indices(nodes, nodes.get(modal).and_then(|n| n.parent())).find(|&a| ok(a)) {
+        return Some(a);
     }
     let mut cur = modal;
     for _ in 0..crate::runtime::anchor::MAX_ANCHOR_CHAIN {
-        let next = nodes[cur].above.as_ref().and_then(|a| {
+        let next = nodes.get(cur).and_then(|n| n.above.as_ref()).and_then(|a| {
             nodes.iter().enumerate().find_map(|(j, n)| {
                 (j != cur && !node_in_subtree(nodes, j, cur) && !is_exiting(j) && !is_unmounted(j)
                     && n.key.as_deref() == Some(&a.key))
@@ -321,10 +326,8 @@ fn resolve_modal_host(
             })
         }).or_else(|| portal_owner_in(nodes, cur, is_exiting, is_unmounted));
         let Some(anchor) = next else { break };
-        let mut p = Some(anchor);
-        while let Some(j) = p {
-            if ok(j) { return Some(j); }
-            p = nodes[j].parent();
+        if let Some(j) = ancestor_indices(nodes, Some(anchor)).find(|&j| ok(j)) {
+            return Some(j);
         }
         cur = anchor;
     }
@@ -338,8 +341,7 @@ fn portal_owner_in(
     is_exiting: &impl Fn(usize) -> bool,
     is_unmounted: &impl Fn(usize) -> bool,
 ) -> Option<usize> {
-    let mut at = Some(cur);
-    while let Some(a) = at {
+    for a in ancestor_indices(nodes, Some(cur)) {
         if let Some(owner) = nodes[a].portal_owner_path() {
             return nodes.iter().enumerate().find_map(|(j, n)| {
                 (j != cur && !node_in_subtree(nodes, j, cur) && !is_exiting(j) && !is_unmounted(j)
@@ -347,7 +349,6 @@ fn portal_owner_in(
                 .then_some(j)
             });
         }
-        at = nodes[a].parent();
     }
     None
 }
