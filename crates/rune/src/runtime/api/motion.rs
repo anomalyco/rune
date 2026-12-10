@@ -317,6 +317,60 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn take_copy_request(&mut self) -> Option<crate::ClipboardWrite> { self.core_mut().take_copy_request() }
 
+    /// Takes and clears outbound interactive clipboard paste requests queued by `Cmd/Ctrl+V`,
+    /// `Shift+Insert` (off macOS), platform edit-menu paste, or
+    /// [`Tx::request_paste`](crate::Tx::request_paste), in FIFO order.
+    ///
+    /// Custom and headless hosts without a built-in clipboard backend should drain these requests
+    /// after each [`Self::frame`] or [`Self::update`] and answer each one with
+    /// [`Self::complete_paste`]; native desktop/web hosts and [`Self::use_clipboard`] drain them
+    /// automatically.
+    ///
+    /// ```
+    /// use rune::{ClipboardContent, Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     String::new(),
+    ///     |_: &String, _| el().on_paste(|s: &mut String, text, _| *s = text.to_owned()),
+    ///     (40.0, 40.0),
+    ///     Env::default(),
+    /// );
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.request_paste());
+    /// let reqs = rt.take_paste_requests();
+    /// assert_eq!(reqs.len(), 1);
+    /// assert!(rt.take_paste_requests().is_empty());
+    /// assert!(rt.complete_paste(reqs[0].id, Some(ClipboardContent::new("hello"))));
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, "hello");
+    /// ```
+    #[inline(always)]
+    pub fn take_paste_requests(&mut self) -> Vec<PasteRequest> { self.core_mut().take_paste_requests() }
+
+    /// Resolves an outbound [`PasteRequest`] drained from [`Self::take_paste_requests`],
+    /// delivering `content` (when `Some`) and flushing any buffered keyboard or IME input in FIFO
+    /// order ahead of later queued actions.
+    ///
+    /// Passing `None` cancels the wait immediately (for example when the clipboard is empty or
+    /// access is denied) and releases the keystroke ordering barrier without waiting for the
+    /// timeout. Any HTML in `content` is sanitised as external clipboard data, matching
+    /// [`Self::paste_content`]. Unknown, cancelled, evicted, or duplicate `id`s are safely
+    /// ignored. Returns `true` when any paste or buffered input was queued for the next
+    /// [`Self::frame`].
+    #[inline(always)]
+    pub fn complete_paste(&mut self, id: u64, content: Option<crate::ClipboardContent>) -> bool {
+        self.core_mut().complete_paste(id, content)
+    }
+
+    /// Whether any interactive paste request is still waiting for a clipboard reply behind the
+    /// keystroke ordering barrier.
+    ///
+    /// While `true`, [`Self::wake_deadline`] and [`Self::next_wake`] include the pending paste's
+    /// logical-clock timeout so custom hosts wake to release buffered keystrokes if a reply never
+    /// arrives.
+    #[inline(always)]
+    pub fn has_pending_paste(&self) -> bool { self.core().has_pending_paste() }
+
     /// Takes and clears the pending window-close, quit, or relaunch request
     /// ([`Tx::close_window`], [`Tx::quit`], [`Tx::relaunch`]), leaving `shell_request` empty.
     ///
