@@ -17,13 +17,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, MA_NOACTIVATE, SPI_GETWHEELSCROLLCHARS,
-    SPI_GETWHEELSCROLLLINES, SetWindowLongPtrW, SystemParametersInfoW, WA_INACTIVE, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY,
-    WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN, WM_NCRBUTTONDOWN, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, HTTRANSPARENT, MA_NOACTIVATE,
+    SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SetWindowLongPtrW, SystemParametersInfoW,
+    WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN,
+    WM_NCRBUTTONDOWN, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN,
+    WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 use crate::input::host_events::WheelInput;
@@ -259,6 +260,7 @@ pub(super) struct ParentSubclassState {
 /// Per-popup `GWLP_USERDATA` payload owned by the popup `HWND` until `WM_NCDESTROY`.
 pub(super) struct PopupWindowData {
     pub(super) id: PopupId,
+    pub(super) passive: bool,
     pub(super) scale: Cell<f32>,
     hover: Cell<HoverTrackState>,
     closing: Cell<bool>,
@@ -267,9 +269,15 @@ pub(super) struct PopupWindowData {
 }
 
 impl PopupWindowData {
-    pub(super) fn new(id: PopupId, scale: f32, inbox: Rc<Win32EventInbox>) -> Rc<Self> {
+    pub(super) fn new(
+        id: PopupId,
+        passive: bool,
+        scale: f32,
+        inbox: Rc<Win32EventInbox>,
+    ) -> Rc<Self> {
         Rc::new(Self {
             id,
+            passive,
             scale: Cell::new(sanitize_scale_factor(scale)),
             hover: Cell::new(HoverTrackState::Outside),
             closing: Cell::new(false),
@@ -419,6 +427,8 @@ fn handle_popup_message(
     data: &PopupWindowData,
 ) -> Option<LRESULT> {
     match message {
+        WM_NCHITTEST if data.passive => Some(HTTRANSPARENT as LRESULT),
+
         WM_MOUSEACTIVATE => Some(MA_NOACTIVATE as LRESULT),
 
         WM_MOUSEMOVE => {

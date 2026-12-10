@@ -165,7 +165,6 @@ pub(crate) struct BackendOpenRequest<'a> {
     pub grab: Option<(u32, u32)>,
     #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     pub grab_required: bool,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub passive: bool,
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub dismiss_on_escape: bool,
@@ -405,6 +404,7 @@ impl PopupBackend for WaylandBackend {
             req.placement,
             req.scale_factor,
             grab,
+            req.passive,
         )?;
         self.display_ptr = Some(opened.display_ptr);
         Ok(opened.grab_attached)

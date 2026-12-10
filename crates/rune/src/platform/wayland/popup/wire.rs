@@ -94,6 +94,7 @@ pub(crate) struct RawOpenParams<'a> {
     pub placement: &'a PopupPlacement,
     pub scale_factor: f32,
     pub grab: Option<WireGrabRequest>,
+    pub passive: bool,
 }
 
 fn invoke_wakers(wakers: Vec<Rc<dyn Fn()>>) {
@@ -256,6 +257,7 @@ pub(crate) fn open_for_window(
     placement: &PopupPlacement,
     scale_factor: f32,
     grab: Option<WireGrabRequest>,
+    passive: bool,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     let _display_ptr = check_wayland_window(window)?;
     if !surface::has_live_gpu() {
@@ -287,6 +289,7 @@ pub(crate) fn open_for_window(
                 placement,
                 scale_factor,
                 grab,
+                passive,
             },
             SurfaceMode::Wgpu,
         )

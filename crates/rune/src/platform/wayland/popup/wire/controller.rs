@@ -404,6 +404,11 @@ impl DisplayPopups {
             WireScaleState::Integer { sent_buffer_scale }
         };
 
+        if req.passive {
+            let empty = self.compositor.create_region(&qh, ());
+            wl_surface.set_input_region(Some(&empty));
+            empty.destroy();
+        }
         // Initial empty role commit: no buffer may be attached before `xdg_surface.configure`.
         wl_surface.commit();
 

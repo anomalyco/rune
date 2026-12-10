@@ -208,6 +208,7 @@ mod shutdown_wire_tests {
                         serial: 1,
                         required: true,
                     }),
+                    passive: false,
                 },
                 Box::new(|_, _, _| Err(PopupFallbackReason::SurfaceCreationFailed)),
             )
@@ -240,6 +241,7 @@ mod shutdown_wire_tests {
                         serial: 10,
                         required: true,
                     }),
+                    passive: false,
                 },
                 spy_factory(Arc::clone(&comp.timeline), None),
             )
@@ -298,6 +300,7 @@ mod shutdown_wire_tests {
                     placement: &placement,
                     scale_factor: 2.0,
                     grab: None,
+                    passive: false,
                 },
                 spy_factory(Arc::clone(&comp.timeline), None),
             )
@@ -338,6 +341,7 @@ mod shutdown_wire_tests {
                     placement: &placement,
                     scale_factor: 2.0,
                     grab: None,
+                    passive: false,
                 },
                 spy_factory(Arc::clone(&comp.timeline), None),
             )

@@ -351,7 +351,12 @@ impl PopupBackend for Win32PopupBackend {
             is_hwnd_topmost(owner_hwnd),
             req.passive,
         );
-        let window_data = PopupWindowData::new(req.id, resolved.scale_factor, self.inbox.clone());
+        let window_data = PopupWindowData::new(
+            req.id,
+            req.passive,
+            resolved.scale_factor,
+            self.inbox.clone(),
+        );
         let hwnd = create_popup_hwnd(
             owner_hwnd,
             resolved.physical_rect,

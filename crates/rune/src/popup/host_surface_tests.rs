@@ -914,3 +914,39 @@ fn backend_parent_move_deactivate_and_close_dismiss_with_exact_reasons() {
         releases_before_min + 1
     );
 }
+
+#[test]
+fn passive_popup_forwards_passive_flag_to_backend_open_request() {
+    let (mut host, shared) = host_with_mock();
+
+    let passive = host
+        .open(&PopupSpec::new(sample_placement()).passive(true))
+        .into_handle()
+        .expect("passive popup");
+    let interactive = host
+        .open(&PopupSpec::new(sample_placement()))
+        .into_handle()
+        .expect("interactive popup");
+
+    let ops = shared.borrow().ops.clone();
+    assert!(ops.iter().any(|op| {
+        matches!(
+            op,
+            MockOp::Open {
+                id,
+                passive: true,
+                ..
+            } if *id == passive.id()
+        )
+    }));
+    assert!(ops.iter().any(|op| {
+        matches!(
+            op,
+            MockOp::Open {
+                id,
+                passive: false,
+                ..
+            } if *id == interactive.id()
+        )
+    }));
+}
