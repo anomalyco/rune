@@ -82,7 +82,7 @@ impl Template {
             if !exists {
                 if combined.is_empty() {
                     combined.reserve(self.colors.len() + 1);
-                    combined.extend(self.colors.iter().cloned());
+                    combined.extend_from_slice(&self.colors);
                 }
                 combined.push((name, color));
             }

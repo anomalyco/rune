@@ -594,7 +594,7 @@ impl TimelineDragPreview {
     pub fn all_diffs(&self) -> Vec<ClipDiff> {
         let mut out = Vec::with_capacity(1 + self.ripple_diffs.len());
         out.push(self.primary_diff.clone());
-        out.extend(self.ripple_diffs.iter().cloned());
+        out.extend_from_slice(&self.ripple_diffs);
         out
     }
 

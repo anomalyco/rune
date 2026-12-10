@@ -293,7 +293,8 @@ pub(super) fn installed_families_from_collection(system: &mut Collection) -> Vec
         if name.is_empty() || name.starts_with('.') {
             continue;
         }
-        let mut weights = Vec::new();
+        // Every face pushes at least its own weight; a `wght` axis may add a few more.
+        let mut weights = Vec::with_capacity(family.fonts().len());
         for font in family.fonts() {
             weights.push(super::installed::clamp_weight(font.weight().value()));
             if let Some(axis) = font.axes().iter().find(|a| a.tag.to_be_bytes() == *b"wght") {
