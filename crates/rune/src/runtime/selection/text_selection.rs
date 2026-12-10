@@ -475,7 +475,7 @@ impl crate::runtime::RuntimeCore {
         if watchers.is_empty() && self.edit.sel_heard.by_path.is_empty() {
             return Vec::new();
         }
-        let mut selected: Vec<usize> = self.selection_ranges().into_iter().filter(|r| r.1 < r.2).map(|r| r.0).collect();
+        let mut selected: Vec<usize> = self.selection_ranges().into_iter().filter_map(|r| (r.1 < r.2).then_some(r.0)).collect();
         if self.has_nonempty_selection()
             && let Some(lp) = self.host_selection_list_path()
             && let Some(ln) = self.selection_live(lp)

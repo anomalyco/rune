@@ -61,10 +61,12 @@ fn write(dir: &Path, out_dir: &Path, later: bool) -> io::Result<()> {
             let mut merged = BTreeMap::new();
             for layer in &layers {
                 let path = dir.join(layer).join(format!("{}.json", locale.id));
-                if !path.exists() {
-                    continue;
-                }
-                let Value::Object(map) = read_json(&path)? else {
+                let value = match read_json(&path) {
+                    Ok(value) => value,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                let Value::Object(map) = value else {
                     return Err(invalid(format!("{} is not a JSON object", path.display())));
                 };
                 merged.extend(map.into_iter().filter_map(|(key, value)| Some((key, value.as_str()?.to_owned()))));

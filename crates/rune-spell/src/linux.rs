@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -407,8 +408,9 @@ pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<DictEntry> {
         // Collect per-stem .aff and .dic paths in deterministic stem order.
         let mut pairs: BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
         for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            let file_name = entry.file_name();
+            let name = Path::new(&file_name);
+            let Some(ext) = name.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
             let is_aff = ext.eq_ignore_ascii_case("aff");
@@ -416,18 +418,20 @@ pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<DictEntry> {
             if !is_aff && !is_dic {
                 continue;
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            let Some(stem) = name.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let is_file = match entry.file_type() {
-                Ok(ft) if ft.is_file() => true,
-                Ok(ft) if ft.is_symlink() => path.is_file(),
-                Ok(_) => false,
-                Err(_) => path.is_file(),
+            let path = match entry.file_type() {
+                Ok(ft) if ft.is_file() => entry.path(),
+                Ok(ft) if !ft.is_symlink() => continue,
+                Ok(_) | Err(_) => {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    path
+                }
             };
-            if !is_file {
-                continue;
-            }
             let slot = pairs.entry(stem.to_owned()).or_insert((None, None));
             if is_aff {
                 slot.0 = Some(path);
@@ -459,11 +463,18 @@ fn is_xdg_absolute(path: &Path) -> bool {
 }
 
 fn read_bounded(path: &Path) -> Option<Vec<u8>> {
-    let meta = std::fs::metadata(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_DICT_FILE_BYTES {
         return None;
     }
-    std::fs::read(path).ok()
+    let cap = if meta.len() > 0 { (meta.len() as usize).saturating_add(1) } else { 0 };
+    let mut buf = Vec::with_capacity(cap);
+    file.take(MAX_DICT_FILE_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_DICT_FILE_BYTES {
+        return None;
+    }
+    Some(buf)
 }
 
 fn read_pair(aff: &Path, dic: &Path) -> Option<(Vec<u8>, Vec<u8>)> {
