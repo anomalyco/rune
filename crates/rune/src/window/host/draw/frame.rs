@@ -179,6 +179,7 @@ impl FrameHost for WindowFrame<'_> {
         // Only a timer woke the resting window: build the frame first, and take no drawable
         // when it draws what's on screen.
         let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && Presented::is_valid(&l.presented)
+            && !self.host.app.compositor_animating()
             && !self.host.app.compositor_draws_own()
             && self.host.trace.is_none() && self.host.args.trace.is_none()
             && self.host.app.rt().live_visible()
@@ -282,9 +283,7 @@ impl FrameHost for WindowFrame<'_> {
         let next_tick = if self.state.deferred { l.native.pacing.as_ref().map(|p| p.tick_after(now)) } else { l.next_tick(now) };
         #[cfg(not(target_os = "macos"))]
         let next_tick = l.next_tick(now);
-        self.state.looped.is_none() && !self.host.app.rt().has_uncomposited_retained_frame()
-            && renderer.srgb_blend() == self.host.app.rt().srgb_blend()
-            && l.presented.as_ref().is_some_and(|p| p.unchanged_core(self.host.app.rt(), &l.config, info.animating, next_tick))
+        quiet_frame_unchanged(&*self.host.app, l.presented.as_ref(), &l.config, renderer.srgb_blend(), self.state.looped.is_some(), info.animating, next_tick)
     }
 
     fn on_unchanged(&mut self, _info: &StepInfo) {
