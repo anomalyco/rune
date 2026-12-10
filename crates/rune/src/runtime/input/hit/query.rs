@@ -208,7 +208,7 @@ impl RuntimeCore {
         (self.tree.built
             && self.paint.drawn.len() == n
             && self.paint.inh_scratch.len() == n
-            && self.paint.drawn_scale.len() == n)
+            && (self.paint.drawn_scale.is_empty() || self.paint.drawn_scale.len() == n))
             .then_some(crate::runtime::focus::ModalGeomStamp {
                 nodes_gen: self.tree.nodes_gen(),
                 node_count: n,

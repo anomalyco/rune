@@ -308,7 +308,7 @@ fn sweep_1x_to_025x_keeps_strokes_and_glyphs_in_screen_units() {
                 (cur_c[0] - exp_c[0]).abs() <= 0.1 && (cur_c[1] - exp_c[1]).abs() <= 0.1,
                 "step {step} ({k:.4}x) label-{li}: centre {cur_c:?} expected {exp_c:?}",
             );
-            assert_eq!(rt.core().paint.drawn_scale[idx], 1.0);
+            assert_eq!(rt.core().paint.drawn_scale_at(idx), 1.0);
         }
     }
 
@@ -367,7 +367,7 @@ fn default_live_scale_without_screen_units_is_unchanged() {
     let g_settled = median(glyph_heights(&rt.core().instances));
     assert!((w_settled - 0.25).abs() <= 1e-4);
     assert!(g_settled < g1 * 0.75, "default live_scale text must shrink at 0.25x: {g_settled} vs {g1}");
-    assert!((rt.core().paint.drawn_scale[idx_of(&rt, "label")] - 0.25).abs() <= 1e-5);
+    assert!((rt.core().paint.drawn_scale_at(idx_of(&rt, "label")) - 0.25).abs() <= 1e-5);
 }
 
 #[test]
@@ -563,13 +563,13 @@ fn nested_scales_static_scale_and_per_element_overrides() {
     let lay_t = idx_of(&rt, "layer_text");
     let in_t = idx_of(&rt, "optin_text");
 
-    assert_eq!(rt.core().paint.drawn_scale[inh_t], 1.0);
+    assert_eq!(rt.core().paint.drawn_scale_at(inh_t), 1.0);
     assert!((rt.core().paint.drawn[inh_t][0] - 50.0).abs() <= 0.1, "200 * 0.25 = 50");
     assert!((rt.core().paint.drawn[inh_t][1] - 25.0).abs() <= 0.1, "100 * 0.25 = 25");
 
-    assert!((rt.core().paint.drawn_scale[out_t] - 0.25).abs() <= 1e-5);
-    assert!((rt.core().paint.drawn_scale[lay_t] - 0.25).abs() <= 1e-5);
-    assert_eq!(rt.core().paint.drawn_scale[in_t], 1.0);
+    assert!((rt.core().paint.drawn_scale_at(out_t) - 0.25).abs() <= 1e-5);
+    assert!((rt.core().paint.drawn_scale_at(lay_t) - 0.25).abs() <= 1e-5);
+    assert_eq!(rt.core().paint.drawn_scale_at(in_t), 1.0);
 }
 
 #[test]

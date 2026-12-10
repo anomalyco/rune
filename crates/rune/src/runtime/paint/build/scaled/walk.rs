@@ -93,7 +93,7 @@ impl RuntimeCore {
                 pinh.set_anchor_hidden(true);
                 self.paint.inh_scratch[i] = pinh;
                 self.paint.drawn[i] = [0.0; 4];
-                self.paint.seen[i] = false;
+                self.paint.seen.set(i, false);
                 continue;
             }
 
@@ -380,7 +380,7 @@ impl RuntimeCore {
             }
             self.paint.drawn[i] = [screen_r[0] / s, screen_r[1] / s, (screen_r[2] - screen_r[0]) / s, (screen_r[3] - screen_r[1]) / s];
             if cover.is_none() {
-                self.paint.drawn_scale[i] = sc;
+                self.paint.set_drawn_scale(i, sc, self.tree.nodes.len());
             }
             let radii = p.radius.0.map(|v| v * sc * s);
             if !p.mask.is_none() {
@@ -418,7 +418,7 @@ impl RuntimeCore {
                         && screen_r[1] <= oc[3].min(vp[3]) + m
                 }
             };
-            self.paint.seen[i] = visible;
+            self.paint.seen.set(i, visible);
 
             let layers::LayerScope {
                 o,
