@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::args::NewArgs;
+use crate::args::{NewArgs, error_fmt, usage_fmt};
 use crate::git_rev;
 use crate::{CliError, DEFAULT_REPO_URL, DEFAULT_REV, default_patches};
 
@@ -39,14 +39,13 @@ pub fn validate_package_name(name: &str) -> Result<(), CliError> {
         _ if RUST_KEYWORDS.contains(&name) => "Rust keyword cannot be used as a package name",
         _ => return Ok(()),
     };
-    let msg = format!("invalid package name '{name}': {reason}");
-    Err(CliError::usage(msg))
+    Err(usage_fmt(format_args!("invalid package name '{name}': {reason}")))
 }
 
 /// Executes `rune new`, writing a ready-to-run Rune app to `opts.target`.
 pub fn run(opts: &NewArgs) -> Result<(), CliError> {
     let cwd = std::env::current_dir()
-        .map_err(|err| CliError::new(format!("cannot read current directory: {err}")))?;
+        .map_err(|err| error_fmt(format_args!("cannot read current directory: {err}")))?;
     // `join` keeps an absolute path as is.
     let target_dir = cwd.join(&opts.target);
 
@@ -59,7 +58,7 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
     if !opts.force {
         match fs::read_dir(&target_dir).map(|mut e| e.next().is_some()) {
             Ok(true) => {
-                return Err(CliError::new(format!(
+                return Err(error_fmt(format_args!(
                     "destination {} already exists and is not empty (pass --force to overwrite)",
                     target_dir.display()
                 )));
@@ -68,7 +67,7 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => {
                 let shown = target_dir.display();
-                return Err(CliError::new(format!("failed to inspect {shown}: {err}")));
+                return Err(error_fmt(format_args!("failed to inspect {shown}: {err}")));
             }
         }
     }
@@ -76,7 +75,7 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
     let source = if let Some(rune_path) = &opts.rune_path {
         let resolved = crate::config::canonical_or_self(&cwd.join(rune_path))?;
         if !resolved.join("crates/rune/Cargo.toml").is_file() {
-            return Err(CliError::new(format!(
+            return Err(error_fmt(format_args!(
                 "--path {} does not look like a Rune repository (missing crates/rune/Cargo.toml)",
                 resolved.display()
             )));
@@ -105,7 +104,7 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
 
     let src_dir = target_dir.join("src");
     fs::create_dir_all(&src_dir)
-        .map_err(|err| CliError::new(format!("failed to create {}: {err}", src_dir.display())))?;
+        .map_err(|err| error_fmt(format_args!("failed to create {}: {err}", src_dir.display())))?;
 
     let manifest = render_cargo_toml(&pkg_name, &source, &patches);
     write_file(&target_dir.join("Cargo.toml"), &manifest)?;
@@ -388,5 +387,5 @@ fn lockfile_status_err(code: i32) -> String {
 
 fn write_file(path: &Path, content: &str) -> Result<(), CliError> {
     fs::write(path, content)
-        .map_err(|err| CliError::new(format!("failed to write {}: {err}", path.display())))
+        .map_err(|err| error_fmt(format_args!("failed to write {}: {err}", path.display())))
 }

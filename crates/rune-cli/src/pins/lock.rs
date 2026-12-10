@@ -20,7 +20,7 @@ fn is_crates_io_source(source: &str) -> bool {
 /// version (`0.29` beside a patched `0.30`) is legitimate. A crates.io copy is a leak when
 /// nothing of that name resolved from the patch at all, or when it is compatible with a
 /// patched version.
-fn registry_leaks<'a>(registry: &'a [String], patched: Option<&[String]>) -> Vec<&'a str> {
+fn registry_leaks<'a>(registry: &[&'a str], patched: Option<&[&str]>) -> Vec<&'a str> {
     registry
         .iter()
         .filter(|version| match patched {
@@ -29,7 +29,7 @@ fn registry_leaks<'a>(registry: &'a [String], patched: Option<&[String]>) -> Vec
                 .iter()
                 .any(|patched| semver_compatible(version, patched)),
         })
-        .map(String::as_str)
+        .copied()
         .collect()
 }
 
@@ -60,18 +60,18 @@ pub(super) fn check_lock(
     lock_text: &str,
     urls: &BTreeSet<String>,
     revs: &BTreeSet<String>,
-    required_patches: &BTreeSet<String>,
+    required_patches: &BTreeSet<&str>,
     wasm_bindgen_cli: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let doc = lock_text
         .parse::<DocumentMut>()
         .map_err(|err| toml_err("Cargo.lock", &err))?;
     let mut problems = Vec::new();
-    let mut commits: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut wasm_versions: BTreeSet<String> = BTreeSet::new();
+    let mut commits: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut wasm_versions: BTreeSet<&str> = BTreeSet::new();
     // Locked versions of each required-patch crate, split by where they resolved from.
-    let mut registry_versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut patched_versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut registry_versions: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut patched_versions: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
 
     if let Some(packages) = doc.get("package").and_then(Item::as_array_of_tables) {
         for pkg in packages.iter() {
@@ -79,7 +79,7 @@ pub(super) fn check_lock(
             if name == "wasm-bindgen"
                 && let Some(ver) = pkg.get("version").and_then(Item::as_str)
             {
-                wasm_versions.insert(ver.to_string());
+                wasm_versions.insert(ver);
             }
             let source = pkg.get("source").and_then(Item::as_str).unwrap_or("");
             if !name.is_empty() && required_patches.contains(name) {
@@ -89,20 +89,14 @@ pub(super) fn check_lock(
                 } else {
                     &mut patched_versions
                 };
-                versions
-                    .entry(name.to_string())
-                    .or_default()
-                    .push(version.to_string());
+                versions.entry(name).or_default().push(version);
             }
             if let Some(rest) = source.strip_prefix("git+")
                 && let Some((url_part, commit)) = rest.split_once('#')
             {
                 let base_url = url_part.split_once('?').map_or(url_part, |(b, _)| b);
                 if urls.contains(norm_url(base_url)) {
-                    commits
-                        .entry(commit.to_string())
-                        .or_default()
-                        .push(name.to_string());
+                    commits.entry(commit).or_default().push(name);
                 }
             }
         }
@@ -174,9 +168,9 @@ impl<T: fmt::Display> fmt::Display for Csv<'_, T> {
     }
 }
 
-struct CsvSet<'a>(&'a BTreeSet<String>);
+struct CsvSet<'a, 'b>(&'a BTreeSet<&'b str>);
 
-impl fmt::Display for CsvSet<'_> {
+impl fmt::Display for CsvSet<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, item) in self.0.iter().enumerate() {
             if i > 0 {

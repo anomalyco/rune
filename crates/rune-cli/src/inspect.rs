@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use crate::CliError;
+use crate::args::{error_fmt, usage_fmt};
 use crate::capture::read_file_bounded;
 use crate::inspect_mcp::{forward_input_rpc, send_inspect_rpc};
 
@@ -64,14 +65,14 @@ fn read_stream_bounded<R: Read>(reader: R, label: &str) -> Result<String, CliErr
     reader
         .take(limit)
         .read_to_end(&mut buf)
-        .map_err(|e| CliError::new(format!("failed to read {label}: {e}")))?;
+        .map_err(|e| error_fmt(format_args!("failed to read {label}: {e}")))?;
     if buf.len() > MAX_JSON_PAYLOAD_BYTES {
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "{label} exceeds safety limit of {MAX_JSON_PAYLOAD_BYTES} bytes"
         )));
     }
     String::from_utf8(buf)
-        .map_err(|_| CliError::usage(format!("{label} is not valid UTF-8")))
+        .map_err(|_| usage_fmt(format_args!("{label} is not valid UTF-8")))
 }
 
 fn load_json_source<R: Read>(source: &InspectJsonSource, stdin: R) -> Result<Value, CliError> {
@@ -81,12 +82,12 @@ fn load_json_source<R: Read>(source: &InspectJsonSource, stdin: R) -> Result<Val
         InspectJsonSource::File(path) => {
             let bytes = read_file_bounded(path, MAX_JSON_PAYLOAD_BYTES)?;
             Cow::Owned(String::from_utf8(bytes).map_err(|_| {
-                CliError::usage(format!("{} is not valid UTF-8", path.display()))
+                usage_fmt(format_args!("{} is not valid UTF-8", path.display()))
             })?)
         }
         InspectJsonSource::Stdin => Cow::Owned(read_stream_bounded(stdin, "stdin")?),
     };
-    serde_json::from_str(&raw).map_err(|e| CliError::usage(format!("invalid JSON payload: {e}")))
+    serde_json::from_str(&raw).map_err(|e| usage_fmt(format_args!("invalid JSON payload: {e}")))
 }
 
 fn resolve_output_path(path: &Path, required_ext: Option<&str>) -> Result<PathBuf, CliError> {
@@ -102,7 +103,7 @@ fn resolve_output_path(path: &Path, required_ext: Option<&str>) -> Result<PathBu
             .and_then(OsStr::to_str)
             .is_some_and(|e| e.eq_ignore_ascii_case(ext));
         if !has_ext {
-            return Err(CliError::usage(format!(
+            return Err(usage_fmt(format_args!(
                 "output path must end with the .{ext} extension"
             )));
         }
@@ -111,7 +112,7 @@ fn resolve_output_path(path: &Path, required_ext: Option<&str>) -> Result<PathBu
         Ok(path.to_path_buf())
     } else {
         let cwd = std::env::current_dir()
-            .map_err(|e| CliError::new(format!("failed to resolve current directory: {e}")))?;
+            .map_err(|e| error_fmt(format_args!("failed to resolve current directory: {e}")))?;
         Ok(cwd.join(path))
     }
 }
@@ -388,7 +389,7 @@ fn write_json_output<W: Write>(
     writer
         .write_all(b"\n")
         .and_then(|()| writer.flush())
-        .map_err(|e| CliError::new(format!("failed to write JSON reply: {e}")))
+        .map_err(|e| error_fmt(format_args!("failed to write JSON reply: {e}")))
 }
 
 /// Executes a non-`mcp` [`InspectCommand`] with client/server `hello` compatibility checking.

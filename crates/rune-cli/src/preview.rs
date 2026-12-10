@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use crate::CliError;
+use crate::args::usage_fmt;
 use crate::git_rev;
 
 pub use cli_args::PreviewArgs;
@@ -117,7 +118,7 @@ fn validate_inputs(story: &str, args: &PreviewArgs) -> Result<ValidatedInputs, C
     widths.sort_unstable();
     widths.dedup();
     if widths.len() > MAX_VIEWPORTS {
-        return Err(CliError::usage(format!(
+        return Err(usage_fmt(format_args!(
             "too many --width values ({}); maximum is {MAX_VIEWPORTS}",
             widths.len()
         )));
@@ -133,9 +134,9 @@ fn validate_inputs(story: &str, args: &PreviewArgs) -> Result<ValidatedInputs, C
         Some(raw) => {
             let parsed = raw
                 .parse::<f32>()
-                .map_err(|_| CliError::usage(format!("invalid --scale '{raw}'")))?;
+                .map_err(|_| usage_fmt(format_args!("invalid --scale '{raw}'")))?;
             if !(parsed.is_finite() && parsed > 0.0 && parsed <= 16.0) {
-                return Err(CliError::usage(format!(
+                return Err(usage_fmt(format_args!(
                     "invalid --scale '{raw}'; expected finite number in (0, 16]"
                 )));
             }
@@ -151,9 +152,9 @@ fn validate_inputs(story: &str, args: &PreviewArgs) -> Result<ValidatedInputs, C
         Some(raw) => {
             let parsed = raw
                 .parse::<f64>()
-                .map_err(|_| CliError::usage(format!("invalid --handoff-displacement '{raw}'")))?;
+                .map_err(|_| usage_fmt(format_args!("invalid --handoff-displacement '{raw}'")))?;
             if !(parsed.is_finite() && parsed >= 0.0) {
-                return Err(CliError::usage(format!(
+                return Err(usage_fmt(format_args!(
                     "invalid --handoff-displacement '{raw}'; expected finite number >= 0"
                 )));
             }
