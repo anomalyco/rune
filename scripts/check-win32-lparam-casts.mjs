@@ -6,10 +6,12 @@
 // through raw place reads and writes (`ptr.read()`, `(&raw mut (*ptr).field).write(..)`), as
 // `platform/win32/nccalcsize.rs` and `platform/win32/minmaxinfo.rs` do. A Rust reference to an
 // OS buffer that is still held when `DefSubclassProc` forwards the message claims exclusive
-// access to memory the next procedure writes (#5538, #5580).
+// access to memory the next procedure writes (#5538, #5580). The input method's `WM_IME_REQUEST`
+// buffers (`RECONVERTSTRING`, `IMECHARPOSITION`) in `platform/ime/windows.rs` follow the same
+// convention.
 //
-// What this script fails on, in the production `.rs` files of `crates/rune/src/platform/win32/`
-// and `crates/rune/src/window/win32/`:
+// What this script fails on, in the production `.rs` files of `crates/rune/src/platform/win32/`,
+// `crates/rune/src/window/win32/` and `crates/rune/src/platform/ime/`:
 //   1. A cast to `*mut T` or `*const T` whose operand is a value named `lparam`, `l_param` or
 //      `lParam`, with any spacing, wrapping parentheses or integer hops between them:
 //      `lparam as *mut RECT`, `(lparam)as*const u16`, `(lparam as usize) as *mut T`.
@@ -21,8 +23,10 @@
 // the absence of regressions. A renamed local (`let l = lparam; l as *mut T`), a parameter with
 // another name (`data: LPARAM` in an enumeration callback, `l: LPARAM`), arithmetic before the
 // cast (`(lparam + 8) as *mut T`), a `transmute`, and a reference built later from an
-// already-raw pointer (`&mut *ptr`) all pass it. Win32 code outside the two trees (for example
-// `platform/ime/windows.rs`) is not scanned.
+// already-raw pointer (`&mut *ptr`) all pass it. Win32 code outside the three trees is not
+// scanned; today no `lparam` pointer cast exists elsewhere in `crates/rune/src/` (a handle
+// value such as `native_view/windows/wndproc.rs`'s `lparam as HWND` is never dereferenced and
+// is not a pointer-cast pattern the rule matches).
 //
 // Test files: `tests.rs`, `*_tests.rs` and files under a `tests/` folder are not production
 // code. Their matches print as notes and do not fail the check. Today that is one line:
@@ -39,7 +43,11 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const ROOTS = ['crates/rune/src/platform/win32', 'crates/rune/src/window/win32'];
+const ROOTS = [
+    'crates/rune/src/platform/win32',
+    'crates/rune/src/window/win32',
+    'crates/rune/src/platform/ime',
+];
 
 const NAME = String.raw`\b(?:lparam|l_param|lParam)\b`;
 // Closing parentheses and `as <type>` hops (`as usize`, `as isize`) between the name and the
@@ -176,8 +184,15 @@ const SAMPLES = [
     ['fn f() {\n    // ok\n    let p = lparam as *const u16;\n}', [3]],
     ["let c = '\"'; let p = lparam as *const u16;", [1]],
     ["fn f<'a>(x: &'a u8) { let p = lparam as *mut u8; }", [1]],
+    ['return unsafe { reconvert_string(&text, feed, lparam as *mut RECONVERTSTRING) };', [1]],
+    ['let rs = unsafe { &*(lparam as *const RECONVERTSTRING) };', [1]],
+    ['query_char_position(\n    hwnd,\n    rect,\n    lparam as *mut IMECHARPOSITION,\n)', [4]],
     ['let ptr = std::ptr::with_exposed_provenance_mut::<RECT>(lparam as usize);', []],
     ['let ptr = std::ptr::with_exposed_provenance::<u16>(lparam as usize);', []],
+    ['let rs = std::ptr::with_exposed_provenance::<RECONVERTSTRING>(lparam as usize);', []],
+    ['let n = unsafe { (&raw const (*rs).dwCompStrLen).read() };', []],
+    ['if super::windows_composition_has_preedit_update(lparam) {}', []],
+    ['let child = lparam as HWND;', []],
     ['let w = (lparam as u32) & 0xffff;', []],
     ['let h = ((lparam as u32) >> 16) & 0xffff;', []],
     ['DefSubclassProc(hwnd, WM_GETMINMAXINFO, 0, (&raw mut mmi) as LPARAM);', []],
@@ -200,10 +215,15 @@ const PATHS = [
     ['placement_tests.rs', true],
     ['slot_tp_tests.rs', true],
     ['drop_target/tests.rs', true],
+    ['windows_composition_tests.rs', true],
+    ['windows_candidate_tests.rs', true],
+    ['isolation_tests.rs', true],
     ['tests/probe.rs', true],
     ['frame.rs', false],
     ['resize_sync/gpu.rs', false],
     ['latest.rs', false],
+    ['windows.rs', false],
+    ['macos.rs', false],
 ];
 
 function selfTest() {
