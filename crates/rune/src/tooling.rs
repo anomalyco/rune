@@ -411,8 +411,9 @@ pub use frame_sink::{CaptureEncode, CapturedFrame, CapturedGpuFrame, FnFrameSink
 pub(crate) use args::*;
 pub(crate) use events::*;
 pub use headless::{
-    HeadlessPixelFormat, HeadlessStepper, HeadlessStepperConfig, LinearRgbaFrame, PassTimings,
-    RenderPassTiming, RgbaFrame, headless,
+    DEFAULT_SHUTTER_ANGLE, HeadlessPixelFormat, HeadlessStepper, HeadlessStepperConfig,
+    LinearRgbaFrame, MAX_SHUTTER_SAMPLES, PassTimings, RenderPassTiming, RgbaFrame, Shutter,
+    headless,
 };
 pub use perf_warn::launch::process_age;
 pub(crate) use headless::*;

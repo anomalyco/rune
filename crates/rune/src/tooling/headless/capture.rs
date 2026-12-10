@@ -150,6 +150,7 @@ pub(super) fn resize_capture_target(
     state.wp = new_wp;
     state.hp = new_hp;
     state.target = state.new_target(new_wp, new_hp);
+    state.shutter_accum.clear();
     state.readback = None;
     state.alpha = win.transparent.then(|| {
         crate::render::surface_alpha::AlphaSurface::new(&state.gpu.device, state.target_format, (new_wp, new_hp))
@@ -212,6 +213,7 @@ pub(super) fn rebind_capture_target(
     }
     state.renderer.set_srgb_blend(new_srgb);
     state.target = state.new_target(new_wp, new_hp);
+    state.shutter_accum.clear();
     state.readback = None;
     state.alpha = win.transparent.then(|| crate::render::surface_alpha::AlphaSurface::new(&state.gpu.device, new_format, (new_wp, new_hp)));
     if let Some((ov, ui)) = state.overlay.as_mut() {
