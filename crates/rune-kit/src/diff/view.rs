@@ -491,7 +491,9 @@ impl View {
                 scroll = scroll.scroll_xy();
                 if split_unwrapped {
                     let sx = st.split_scroll_x().clone();
-                    scroll = scroll.on_scroll_offset(move |at| sx.set([-at.offset[0], 0.0]));
+                    scroll = scroll.on_scroll_offset(move |at| {
+                        sx.set([-at.offset[0], 0.0]);
+                    });
                 }
             }
             if let Some(f) = self.scroll_offset.clone() {
