@@ -95,11 +95,11 @@ impl Script {
     }
 
     fn watch_inner(&self, dir: &Path) -> notify::Result<()> {
-        let dir: PathBuf = dir.to_owned();
         let ready: Ready = Arc::default();
         let shared = self.inner().shared.clone();
         let slot = ready.clone();
-        let root = dir.clone();
+        // Only the worker thread needs an owned path; the watcher below borrows `dir`.
+        let root: PathBuf = dir.to_owned();
         let explicit_entry = self
             .inner()
             .sources
@@ -176,7 +176,7 @@ impl Script {
                 }
                 tx.send(()).ok();
             })?;
-        watcher.watch(&dir, RecursiveMode::Recursive)?;
+        watcher.watch(dir, RecursiveMode::Recursive)?;
         *self.inner().watch.borrow_mut() = Some(Watch {
             _watcher: watcher,
             ready,

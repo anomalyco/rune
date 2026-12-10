@@ -58,6 +58,20 @@ fn parse_timeline_element(c: &mut JsonCursor<'_>) -> Res<u32> {
     req(id, "timelineElement.id")
 }
 
+/// The error for a delta id that `timelineElements` never declared (shared by the in-loop and
+/// end-of-payload checks; outlined so the hot per-delta loop carries no formatting code).
+#[cold]
+#[inline(never)]
+fn undeclared_delta_id(id: u32) -> String {
+    format!("timelineDelta id {id} not declared in timelineElements")
+}
+
+#[cold]
+#[inline(never)]
+fn too_many_delta_ids() -> String {
+    format!("distinct timelineDelta ids exceed MAX_CAPTURE_ELEMENTS ({MAX_CAPTURE_ELEMENTS})")
+}
+
 /// Validates one `[id, mask, jump, values]` timeline delta and returns its id and jump flag.
 fn parse_timeline_delta(
     c: &mut JsonCursor<'_>,
@@ -70,16 +84,12 @@ fn parse_timeline_delta(
             0 => {
                 let eid = tc.parse_u32()?;
                 if known.is_some_and(|ids| !ids.contains(&eid)) {
-                    return Err(format!(
-                        "timelineDelta id {eid} not declared in timelineElements"
-                    ));
+                    return Err(undeclared_delta_id(eid));
                 }
                 // Before `timelineElements`, ids wait in `pending`, at most MAX_CAPTURE_ELEMENTS.
                 let fresh = known.is_none() && pending.insert(eid);
                 if fresh && pending.len() > MAX_CAPTURE_ELEMENTS as usize {
-                    return Err(format!(
-                        "distinct timelineDelta ids exceed MAX_CAPTURE_ELEMENTS ({MAX_CAPTURE_ELEMENTS})"
-                    ));
+                    return Err(too_many_delta_ids());
                 }
                 id = Some(eid);
             }
@@ -303,10 +313,8 @@ pub(super) fn decode_payload(bytes: &[u8]) -> Result<RunecapPayload, String> {
     let element_count = req(element_count, "timelineElements")?;
     let frame_rel_ms = req(frame_rel_ms, "timelineFrames")?;
     let known = element_ids.unwrap_or_default();
-    if let Some(id) = pending_delta_ids.difference(&known).next() {
-        return Err(format!(
-            "timelineDelta id {id} not declared in timelineElements"
-        ));
+    if let Some(&id) = pending_delta_ids.difference(&known).next() {
+        return Err(undeclared_delta_id(id));
     }
     req(has_observed_events, "observedEvents")?;
 

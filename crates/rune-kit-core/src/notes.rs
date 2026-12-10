@@ -3,6 +3,7 @@
 //! [`Markdown`]. Plain Markdown, GFM tables, and `mermaid` blocks pass straight
 //! through to [`Markdown`].
 
+use std::borrow::Cow;
 use std::ops::RangeInclusive;
 
 use rune::{Color, El, Family, Spring, TextStyle, Transition, col, el, row, spacer, text};
@@ -106,9 +107,13 @@ pub(crate) fn cut(src: &str) -> Vec<Piece> {
     let mut out = Vec::new();
     let mut md: Vec<&str> = Vec::new();
     let flush_md = |md: &mut Vec<&str>, out: &mut Vec<Piece>| {
-        let joined = md.join("\n");
+        let mut joined = md.join("\n");
         if !joined.trim().is_empty() {
-            out.push(Piece::Markdown(joined.trim_matches('\n').to_owned()));
+            // Trim the newlines in place instead of copying the trimmed slice into a new String.
+            joined.truncate(joined.trim_end_matches('\n').len());
+            let lead = joined.len() - joined.trim_start_matches('\n').len();
+            joined.drain(..lead);
+            out.push(Piece::Markdown(joined));
         }
         md.clear();
     };
@@ -127,16 +132,17 @@ pub(crate) fn cut(src: &str) -> Vec<Piece> {
                 let raw_label = rest[..close].trim();
                 let label =
                     (!raw_label.eq_ignore_ascii_case("note") && !raw_label.is_empty()).then(|| raw_label.to_owned());
-                let mut body_lines = Vec::new();
+                // Borrowed from `src`: `join` below makes the one owned body.
+                let mut body_lines: Vec<&str> = Vec::new();
                 let inline_tail = rest[close + 1..].trim();
                 if !inline_tail.is_empty() {
-                    body_lines.push(inline_tail.to_owned());
+                    body_lines.push(inline_tail);
                 }
                 i += 1;
                 while i < lines.len() {
                     let next = lines[i].trim_start();
                     if let Some(stripped) = next.strip_prefix('>') {
-                        body_lines.push(stripped.strip_prefix(' ').unwrap_or(stripped).to_owned());
+                        body_lines.push(stripped.strip_prefix(' ').unwrap_or(stripped));
                         i += 1;
                     } else {
                         break;
@@ -257,14 +263,21 @@ fn parse_size(lines: &[&str]) -> SizeBar {
         let mut dels = 0_i64;
         for tok in tokens {
             if let Some(a) = tok.strip_prefix('+') {
-                adds = a.replace(',', "").parse().unwrap_or(0);
+                adds = parse_grouped(a);
             } else if let Some(d) = tok.strip_prefix('−').or_else(|| tok.strip_prefix('-')) {
-                dels = d.replace(',', "").parse().unwrap_or(0);
+                dels = parse_grouped(d);
             }
         }
         parts.push((name.to_owned(), adds, dels));
     }
     SizeBar { parts, files }
+}
+
+/// `s` as an integer with any `,` digit-group separators dropped (0 when it doesn't parse);
+/// only a grouped number pays for the copy without commas.
+fn parse_grouped(s: &str) -> i64 {
+    let digits: Cow<'_, str> = if s.contains(',') { Cow::Owned(s.replace(',', "")) } else { Cow::Borrowed(s) };
+    digits.parse().unwrap_or(0)
 }
 
 fn parse_code_meta(info: &str) -> (Option<String>, Vec<RangeInclusive<usize>>) {

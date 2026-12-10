@@ -255,8 +255,15 @@ impl SortableState {
             && ids.len() > 1
             && ids.iter().any(|id| id == item_id)
         {
-            self.dragged_ids = ids.to_vec();
+            // Reuses the existing buffer and its Strings instead of allocating a fresh Vec.
+            ids.clone_into(&mut self.dragged_ids);
         }
+    }
+
+    /// Makes `id` the only dragged id, keeping `dragged_ids`' allocation across drags.
+    fn set_single_dragged_id(&mut self, id: &str) {
+        self.dragged_ids.clear();
+        self.dragged_ids.push(id.to_owned());
     }
 
     /// The id of the item currently lifted via keyboard mode, if any.
@@ -475,7 +482,7 @@ impl SortableState {
         self.current_scroll_offset = scroll_offset;
         self.dragged_rect = item_rect;
         self.auto_scroll_clock = None;
-        self.dragged_ids = vec![item_id.clone()];
+        self.set_single_dragged_id(&item_id);
         self.target_noop = true;
         self.drop_onto = None;
         self.phase = SortablePhase::Pressed {
@@ -529,7 +536,7 @@ impl SortableState {
 
             SortableEvent::KeyboardLift { item_id, item_label, group, index } => {
                 self.reset_drag_tracking();
-                self.dragged_ids = vec![item_id.clone()];
+                self.set_single_dragged_id(&item_id);
                 self.target_noop = true;
                 let target = SortableTarget { group: group.clone(), index, gap: index, on_header: false };
                 let msg = format_lift_announcement(&item_label, &target, layout, group.as_deref(), labels);
