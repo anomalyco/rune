@@ -175,8 +175,16 @@ impl Host {
         };
         if pressed && let Some(text) = crate::platform::ime::take_direct_commit(&l.window) {
             let has_on_ime = app.has_on_ime();
-            let outcome = host_events::ime(app.rt_mut(), has_on_ime, &l.window, &mut self.ime, winit::event::Ime::Commit(text));
-            if outcome.redraw && !self.dispatch_immediate_keyboard(event_loop) {
+            let mut redraw = host_events::ime(app.rt_mut(), has_on_ime, &l.window, &mut self.ime, winit::event::Ime::Commit(text)).redraw;
+            // Multi-action `DefaultKeyBinding.dict` macros (such as `("insertText:", "()", "moveBackward:")`)
+            // emit both a direct insert and follow-up selectors in one `keyDown:`; queue any
+            // recognized commands behind `Ime::Commit` so they run in FIFO order.
+            let follow_up = crate::edit::KeyCommands::from_macos_selectors(&key_commands);
+            if !follow_up.cmds.is_empty() {
+                app.rt_mut().queue_edit_commands(follow_up);
+                redraw = true;
+            }
+            if redraw && !self.dispatch_immediate_keyboard(event_loop) {
                 self.reset_frame_hold();
                 if let Some(l) = &self.win { l.request_redraw(); }
             }

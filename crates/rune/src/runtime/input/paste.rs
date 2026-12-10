@@ -203,6 +203,7 @@ impl PasteQueue {
                 Action::Key { .. }
                     | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, ..)
                     | Action::Ime(_)
+                    | Action::EditCommands(_)
                     | Action::FinishIme { .. }
                     | Action::KeyboardEdit { .. }
                     | Action::KeyboardClosed(_)
@@ -215,6 +216,7 @@ impl PasteQueue {
                     | Action::KeyUp(_)
                     | Action::Keymap(_)
                     | Action::Ime(_)
+                    | Action::EditCommands(_)
                     | Action::FinishIme { .. }
                     | Action::KeyboardEdit { .. }
                     | Action::KeyboardClosed(_)

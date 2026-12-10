@@ -72,7 +72,9 @@ pub enum EditCmd {
     DeleteToEndOfParagraph,
     /// Transpose the two graphemes around (or before at line end) the caret (`transpose:`).
     Transpose,
-    /// Insert the last killed text from the kill buffer (`yank:`).
+    /// Insert the last killed text from the kill buffer (`yank:`). Yanking into a secure field
+    /// inserts the existing kill buffer (sanitized and budget-checked, matching paste), while
+    /// kill commands in a secure field never record deleted secrets into the kill buffer.
     Yank,
     /// Select all text (`selectAll:`).
     SelectAll,
@@ -274,6 +276,9 @@ impl KeyCommands {
     }
 }
 
+/// Stores killed text in `kill_buffer` for a subsequent `EditCmd::Yank`. Skips secure
+/// fields so passwords never enter the kill buffer (while `Yank` still inserts an existing
+/// non-secret kill buffer into a secure field, matching standard paste).
 fn record_kill(kill_buffer: &mut Option<&mut String>, secure: bool, killed: &str) {
     if !secure && !killed.is_empty() && let Some(buf) = kill_buffer.as_deref_mut() {
         buf.clear();
@@ -602,7 +607,9 @@ impl TextEdit {
             }
             EditCmd::DeleteToEndOfLine => {
                 self.break_history_group();
-                if self.is_hidden_multiline() && self.is_pristine() {
+                if !self.secondary.is_empty() {
+                    self.multi_delete_to_end(layout, false);
+                } else if self.is_hidden_multiline() && self.is_pristine() {
                     self.insert("");
                 } else {
                     let (a, b) = self.range();
@@ -626,7 +633,9 @@ impl TextEdit {
             }
             EditCmd::DeleteToEndOfParagraph => {
                 self.break_history_group();
-                if self.is_hidden_multiline() && self.is_pristine() {
+                if !self.secondary.is_empty() {
+                    self.multi_delete_to_end(layout, true);
+                } else if self.is_hidden_multiline() && self.is_pristine() {
                     self.insert("");
                 } else {
                     let (a, b) = self.range();
@@ -732,12 +741,74 @@ impl TextEdit {
         self.text[..at].rfind('\n').map_or(0, |i| i + 1)
     }
 
-    fn paragraph_end(&self, at: usize) -> usize {
+    pub(super) fn paragraph_end(&self, at: usize) -> usize {
         if self.is_masked() {
             return self.text.len();
         }
         let at = at.min(self.text.len());
         self.text[at..].find('\n').map_or(self.text.len(), |i| at + i)
+    }
+
+    /// The UAX #29 word range around byte `at` of `self.text` (for `selectWord:`):
+    /// returns `0..self.text.len()` on masked fields so passwords never leak word boundaries,
+    /// the full pill range when `at` falls inside or at a pill, and otherwise the enclosing
+    /// word range clipped to avoid splitting adjacent pills.
+    pub(super) fn word_at(&self, at: usize) -> Range<usize> {
+        if self.is_masked() {
+            return 0..self.text.len();
+        }
+        if self.text.is_empty() {
+            return 0..0;
+        }
+        let at = Self::clamp_char_boundary(&self.text, at);
+        if let Some(pill) = self
+            .marks
+            .iter()
+            .find(|m| m.mark.is_pill() && m.start <= at && at < m.end)
+            .or_else(|| {
+                (at == self.text.len())
+                    .then(|| self.marks.iter().find(|m| m.mark.is_pill() && m.start < at && at <= m.end))
+                    .flatten()
+            })
+        {
+            return pill.start..pill.end;
+        }
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut prev: Option<Range<usize>> = None;
+        for (i, w) in self.text.split_word_bound_indices() {
+            let r = i..i + w.len();
+            if r.start <= at && at < r.end {
+                if w.trim().is_empty()
+                    && r.start == at
+                    && let Some(p) = prev.as_ref()
+                    && !self.text[p.clone()].trim().is_empty()
+                {
+                    return self.clip_word_to_pills(p.clone(), at);
+                }
+                return self.clip_word_to_pills(r, at);
+            }
+            prev = Some(r);
+        }
+        if let Some(p) = prev {
+            return self.clip_word_to_pills(p, at);
+        }
+        at..at
+    }
+
+    fn clip_word_to_pills(&self, mut range: Range<usize>, at: usize) -> Range<usize> {
+        for m in self.marks.iter().filter(|m| m.mark.is_pill()) {
+            if m.end <= range.start || m.start >= range.end {
+                continue;
+            }
+            if m.end <= at {
+                range.start = range.start.max(m.end);
+            } else if m.start >= at {
+                range.end = range.end.min(m.start);
+            } else {
+                return m.start..m.end;
+            }
+        }
+        range
     }
 
     fn page_move(
@@ -828,6 +899,9 @@ impl TextEdit {
         self.column = kept.map_or(Column::Free, Column::Kept);
     }
 
+    /// Swaps the two extended UAX #29 grapheme clusters around the caret (or before the caret
+    /// at line/text end). `prev_char` and `next_char` step by extended grapheme clusters so
+    /// combining marks and emoji ZWJ sequences stay intact.
     fn transpose_at_caret(&mut self) {
         if self.is_masked()
             || self.has_display_transforms()

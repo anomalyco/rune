@@ -433,7 +433,8 @@ mod tests {
         }
 
         fn do_command(&mut self, is_noop: bool) {
-            let _ = self.ime.do_command_by_selector(self.has_marked(), is_noop);
+            let recorded = self.ime.do_command_by_selector(self.has_marked(), is_noop);
+            assert_eq!(recorded, !is_noop);
         }
 
         fn do_command_recorded(&mut self, is_noop: bool) -> bool {

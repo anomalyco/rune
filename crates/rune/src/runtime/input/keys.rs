@@ -60,6 +60,14 @@ impl RuntimeCore {
         outcome
     }
 
+    /// Queues follow-up platform selector commands (such as `("insertText:", "()", "moveBackward:")`)
+    /// behind a preceding `Ime::Commit` so they execute in strict FIFO order.
+    pub(crate) fn queue_edit_commands(&mut self, commands: crate::edit::KeyCommands) {
+        if !commands.cmds.is_empty() {
+            self.frame.queue.push(Action::EditCommands(commands));
+        }
+    }
+
     /// Dispatches platform selector commands when a key press had no logical `KeyEvent` (for
     /// example a dead key rebound to a selector in macOS `DefaultKeyBinding.dict`).
     pub(in crate::runtime) fn route_commands_only(

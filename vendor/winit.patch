@@ -6606,10 +6606,10 @@ index e293505..b0e6de0 100644
  const DEFAULT_STANDARD_FRAME: NSRect =
 diff --git a/src/platform_impl/macos_ime.rs b/src/platform_impl/macos_ime.rs
 new file mode 100644
-index 0000000..aaf10e4
+index 0000000..ea5d724
 --- /dev/null
 +++ b/src/platform_impl/macos_ime.rs
-@@ -0,0 +1,1067 @@
+@@ -0,0 +1,1068 @@
 +//! Rune: pure-Rust state machine for macOS `NSTextInputClient` / `keyDown:` IME transitions,
 +//! used by `platform_impl::macos::view::WinitView` and unit-tested on all platforms.
 +
@@ -7045,7 +7045,8 @@ index 0000000..aaf10e4
 +        }
 +
 +        fn do_command(&mut self, is_noop: bool) {
-+            let _ = self.ime.do_command_by_selector(self.has_marked(), is_noop);
++            let recorded = self.ime.do_command_by_selector(self.has_marked(), is_noop);
++            assert_eq!(recorded, !is_noop);
 +        }
 +
 +        fn do_command_recorded(&mut self, is_noop: bool) -> bool {

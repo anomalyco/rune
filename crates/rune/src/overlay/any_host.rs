@@ -494,7 +494,13 @@ impl AnyHost for OverlayHost {
                     && let Some(text) = crate::platform::ime::take_direct_commit(&window)
                 {
                     let has_on_ime = app.has_on_ime();
-                    host_events::ime(app.rt_mut(), has_on_ime, &window, &mut core.ime, winit::event::Ime::Commit(text)).redraw
+                    let mut redraw = host_events::ime(app.rt_mut(), has_on_ime, &window, &mut core.ime, winit::event::Ime::Commit(text)).redraw;
+                    let follow_up = crate::edit::KeyCommands::from_macos_selectors(&key_commands);
+                    if !follow_up.cmds.is_empty() {
+                        app.rt_mut().queue_edit_commands(follow_up);
+                        redraw = true;
+                    }
+                    redraw
                 } else {
                     let suppress = core.ime.step_dead_key(&event);
                     let commands = if pressed && !suppress {

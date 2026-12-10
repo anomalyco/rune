@@ -85,6 +85,9 @@ pub(in crate::runtime) enum Action {
     Touch(touch_input::RawTouchAction),
     GestureArena(super::arena::GestureArenaAction),
     Ime(Ime),
+    /// Follow-up platform selector commands (such as `("insertText:", "()", "moveBackward:")`
+    /// in macOS `DefaultKeyBinding.dict`) queued after an `Ime::Commit` in the same `keyDown:`.
+    EditCommands(crate::edit::KeyCommands),
     /// An open composition becomes text. `reset_ime` tells the platform IME to drop its copy
     /// (true when the host ended composition; false when the IME itself called `finishComposingText`).
     FinishIme { reset_ime: bool },
@@ -541,6 +544,11 @@ impl RuntimeCore {
             Action::Touch(ev) => self.run_raw_touch(app, ev, one),
             Action::GestureArena(ev) => self.run_gesture_arena(app, ev, one),
             Action::Ime(ev) => self.run_ime(app, ev, one),
+            Action::EditCommands(commands) => {
+                let outcome = self.route_commands_only(app, &commands, one);
+                self.kbd.note_key_consumed(outcome.consumed());
+                outcome.commits()
+            }
             Action::FinishIme { reset_ime } => self.finish_ime(app, one, reset_ime),
             Action::KeyboardEdit { target, edit } => self.run_keyboard_edit(app, target, edit, one),
             Action::KeyboardClosed(target) => self.run_keyboard_closed(app, target, one),
@@ -840,6 +848,7 @@ fn reads_text_layout(action: &Action) -> bool {
             _ => true,
         },
         Action::Physical(_, Some(fb), _) if fb.has_commands() => true,
+        Action::EditCommands(_) => true,
         Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragStart(..) => true,
         _ => false,
     }

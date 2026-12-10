@@ -270,6 +270,12 @@ fn transpose_swaps_graphemes_mid_line_and_at_line_end() {
     uni.set_caret("e\u{0301}".len());
     uni.apply_command(EditCmd::Transpose, None, false, None, 10);
     assert_eq!(uni.text, "xe\u{0301}");
+
+    // Emoji ZWJ sequence stays intact as one grapheme cluster.
+    let mut zwj = TextEdit::new("👨‍👩‍👧a");
+    zwj.set_caret("👨‍👩‍👧".len());
+    zwj.apply_command(EditCmd::Transpose, None, false, None, 10);
+    assert_eq!(zwj.text, "a👨‍👩‍👧");
 }
 
 #[test]
@@ -306,9 +312,66 @@ fn read_only_and_secure_guards_are_enforced() {
     assert_eq!(e.text, "hello world");
     assert_eq!(kill, "old");
 
-    // Secure field never leaks killed text into kill_buffer.
+    // Secure field never leaks killed text into kill_buffer, while Yank still inserts
+    // existing kill buffer content (matching standard paste into password fields).
     let mut sec = TextEdit::new("secret password").secure();
     sec.set_caret(sec.text.len());
     sec.apply_command(EditCmd::DeleteWordBackward, None, false, Some(&mut kill), 10);
     assert_eq!(kill, "old", "secure delete must not write secret text to kill buffer");
+    sec.apply_command(EditCmd::Yank, None, false, Some(&mut kill), 10);
+    assert!(sec.text.ends_with("old"), "yank inserts existing kill buffer into secure field");
+}
+
+#[test]
+fn select_word_handles_normal_text_pills_and_masked_secure_fields() {
+    // Normal text: start, middle, trailing edge of word, and end of text.
+    let mut e = TextEdit::new("hello world");
+    e.set_caret(0);
+    e.apply_command(EditCmd::SelectWord, None, false, None, 10);
+    assert_eq!(e.selected(), "hello");
+
+    e.set_caret(2);
+    e.apply_command(EditCmd::SelectWord, None, false, None, 10);
+    assert_eq!(e.selected(), "hello");
+
+    e.set_caret(5); // trailing boundary of "hello" before space
+    e.apply_command(EditCmd::SelectWord, None, false, None, 10);
+    assert_eq!(e.selected(), "hello");
+
+    e.set_caret(e.text.len());
+    e.apply_command(EditCmd::SelectWord, None, false, None, 10);
+    assert_eq!(e.selected(), "world");
+
+    // Pill: selecting inside or at the pill selects the entire pill atomically.
+    let mut pill = TextEdit::new("hi @ada next");
+    pill.set_marks(vec![MarkRange::new(3..7, Mark::Pill("u1".into()))]);
+    pill.set_caret(3);
+    pill.apply_command(EditCmd::SelectWord, None, false, None, 10);
+    assert_eq!(pill.range(), (3, 7));
+    assert_eq!(pill.selected(), "@ada");
+
+    // Masked secure field: selects entire text so word boundaries are never leaked.
+    let mut sec = TextEdit::new("alpha beta gamma").secure();
+    sec.set_caret(2);
+    sec.apply_command(EditCmd::SelectWord, None, false, None, 10);
+    assert_eq!(sec.range(), (0, sec.text.len()));
+}
+
+#[test]
+fn multi_caret_delete_to_end_of_line_and_paragraph_keep_carets_valid() {
+    let mut e = TextEdit::new("alpha one\nbeta two\ngamma three");
+    e.set_caret(5); // "alpha| one"
+    assert!(e.add_caret(14)); // "beta| two"
+    assert!(e.add_caret(24)); // "gamma| three"
+    e.apply_command(EditCmd::DeleteToEndOfLine, None, false, None, 10);
+    assert_eq!(e.text, "alpha\nbeta\ngamma");
+    assert_eq!(e.carets(), vec![Caret::caret(5), Caret::caret(10), Caret::caret(16)]);
+
+    // Multi-caret deleteToEndOfParagraph: removes each trailing slice cleanly.
+    let mut p = TextEdit::new("aa1\nbb2\ncc3");
+    p.set_caret(2); // "aa|1"
+    assert!(p.add_caret(6)); // "bb|2"
+    p.apply_command(EditCmd::DeleteToEndOfParagraph, None, false, None, 10);
+    assert_eq!(p.text, "aa\nbb\ncc3");
+    assert_eq!(p.carets(), vec![Caret::caret(2), Caret::caret(5)]);
 }

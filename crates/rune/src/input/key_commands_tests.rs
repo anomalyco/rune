@@ -406,6 +406,37 @@ fn kill_yank_across_fields_dead_key_selector_and_read_only_field() {
     assert_eq!(rt.state.ro.text, "readonly text");
 }
 
+#[test]
+fn direct_commit_followed_by_selector_macro_executes_in_fifo_order() {
+    #[derive(Default)]
+    struct State {
+        edit: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().size(240.0, 80.0).child(
+            text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .key("input")
+                .label("Input")
+                .size(220.0, 36.0)
+                .on_edit(|s: &mut State| &mut s.edit),
+        )
+    }
+
+    let mut edit = TextEdit::new("fn");
+    edit.focused = true;
+    edit.set_caret(2);
+    let mut rt = Runtime::new(State { edit }, view, (240.0, 80.0), Env::default());
+    rt.frame(0.0);
+
+    // Simulates a DefaultKeyBinding.dict macro `("insertText:", "()", "moveBackward:")`:
+    // Ime::Commit("()") runs first, followed by queued EditCommands([MoveBackward]).
+    super::ime_core(rt.core_mut(), None, crate::edit::Ime::Commit("()".into()));
+    rt.core_mut().queue_edit_commands(KeyCommands::from_macos_selectors(&["moveBackward:"]));
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "fn()");
+    assert_eq!((rt.state.edit.anchor, rt.state.edit.focus), (3, 3));
+}
+
 /// Structural seam guard for `anomalyco/opencode-rune#3134`: vendored winit's macOS `WinitView`
 /// must capture non-`noop:` `doCommandBySelector:` selectors during `keyDown:`, expose them via
 /// `winit::platform::macos::take_key_commands`, and record every hunk in `vendor/winit.patch`.
