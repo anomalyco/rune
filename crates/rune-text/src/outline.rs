@@ -239,12 +239,12 @@ impl skrifa::outline::OutlinePen for Pen {
 pub(crate) fn trim_thread_scratch(idle_rest: bool) {
     fill::trim_scratch(idle_rest);
     if idle_rest {
-        let _ = HINTERS.try_with(|cell| {
+        HINTERS.try_with(|cell| {
             if let Ok(mut kept) = cell.try_borrow_mut() {
                 kept.clear();
                 kept.shrink_to(0);
             }
-        });
+        }).ok();
         crate::measure::ink::clear_cache();
     }
 }

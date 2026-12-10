@@ -342,7 +342,7 @@ impl RuntimeCore {
             }
             let use_scratch = !piece.is_whole() && !spec.spans.is_empty();
             if use_scratch {
-                let _ = piece.spans_into(&spec.spans, &mut self.paint.piece_spans_scratch);
+                piece.spans_into(&spec.spans, &mut self.paint.piece_spans_scratch);
             }
             let drawn_spans = n.elided.map(|e| {
                 let src = if use_scratch { self.paint.piece_spans_scratch.as_slice() } else { spec.spans.as_slice() };

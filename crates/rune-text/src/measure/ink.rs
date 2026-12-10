@@ -154,12 +154,12 @@ thread_local! {
 /// Drops this thread's cached [`ink`] measurements on idle rest so cold strings and hash buckets
 /// do not stay resident indefinitely.
 pub(crate) fn clear_cache() {
-    let _ = CACHE.try_with(|cell| {
+    CACHE.try_with(|cell| {
         if let Ok(mut c) = cell.try_borrow_mut() {
             let epoch = c.epoch;
             *c = Cache { epoch, ..Cache::default() };
         }
-    });
+    }).ok();
 }
 
 #[cfg(test)]

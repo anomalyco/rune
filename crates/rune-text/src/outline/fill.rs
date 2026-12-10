@@ -534,7 +534,7 @@ fn shrink_clear<T>(v: &mut Vec<T>, floor: usize) {
 /// Clears and shrinks this thread's outline-fill scratch vectors (`0` on `idle_rest`, small working
 /// floors on periodic soft trim) so a large display glyph or icon cannot pin TLS heap indefinitely.
 pub(super) fn trim_scratch(idle_rest: bool) {
-    let _ = SCRATCH.try_with(|cell| {
+    SCRATCH.try_with(|cell| {
         let Ok(mut s) = cell.try_borrow_mut() else { return };
         let f = |soft: usize| if idle_rest { 0 } else { soft };
         shrink_clear(&mut s.pieces, f(64));
@@ -548,7 +548,7 @@ pub(super) fn trim_scratch(idle_rest: bool) {
         shrink_clear(&mut s.slots, f(128));
         shrink_clear(&mut s.started, f(32));
         shrink_clear(&mut s.jobs, f(128));
-    });
+    }).ok();
 }
 
 #[cfg(test)]
