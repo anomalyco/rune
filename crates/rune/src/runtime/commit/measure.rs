@@ -47,6 +47,17 @@ impl Pass {
     }
 }
 
+thread_local! {
+    static EMPTY_LAYOUT_RECTS: layout_read::LayoutRects = layout_read::LayoutRects::default();
+}
+
+/// Returns a shared empty `LayoutRects` without allocating fresh `Rc` boxes on every
+/// `MeasureMode::Light` live-resize pass.
+#[inline]
+fn empty_layout_rects() -> layout_read::LayoutRects {
+    EMPTY_LAYOUT_RECTS.with(Clone::clone)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum MeasureMode<'a> {
     Full {
@@ -132,7 +143,7 @@ impl RuntimeCore {
             MeasureMode::Light { app, content_sizing, content_limits } => (
                 app, true, false, false, content_sizing, content_limits,
                 cx::viewport::ViewportMetrics::from_window_size(window_size),
-                None, None, Default::default(), false, true,
+                None, None, empty_layout_rects(), false, true,
             ),
         };
         let mut m = measurement!(self, {

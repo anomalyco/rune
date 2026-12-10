@@ -147,3 +147,57 @@ fn piece_spans_into_and_hash_span_colors_match_piece_spans() {
         assert_piece_parity(&piece, &overlapping_spans, &mut scratch);
     }
 }
+
+#[test]
+fn paragraph_layout_id_is_monotonic_cached_when_unchanged_and_bumped_on_fill_or_change() {
+    const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+    let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let style = TextStyle::new(13.0, 400.0).mono();
+    let doc = "fn main() {\n    println!(\"hello\");\n}";
+
+    let make = |content: &str, spans: &[Span], st: TextStyle| TextInput {
+        by_paragraph: true,
+        by_line: true,
+        ..TextInput::plain(content, spans, st)
+    };
+    let unwrap_pl = |tl: &TextLayout| match tl {
+        TextLayout::Paragraphs(p) => p.clone(),
+        TextLayout::Single(_) | TextLayout::Columns(_) | TextLayout::Custom(_) => {
+            panic!("expected ParagraphLayout")
+        }
+    };
+
+    // Unchanged cache hit preserves the exact same ParagraphLayoutId.
+    let pl0 = unwrap_pl(&ts.layout_text(&make(doc, &[], style), false, 1.0, Some(300.0), Alignment::Start, None));
+    assert!(!pl0.waiting());
+    let pl1 = unwrap_pl(&ts.layout_text(&make(doc, &[], style), false, 1.0, Some(300.0), Alignment::Start, None));
+    assert_eq!(pl0.id(), pl1.id(), "cache hit on identical input must keep ParagraphLayoutId");
+
+    // Width, content, and style changes stamp strictly greater ids.
+    let pl_w = unwrap_pl(&ts.layout_text(&make(doc, &[], style), false, 1.0, Some(160.0), Alignment::Start, None));
+    assert!(pl_w.id() > pl0.id(), "width change must bump ParagraphLayoutId");
+    let pl_text = unwrap_pl(&ts.layout_text(&make("fn main() {\n    println!(\"bye\");\n}", &[], style), false, 1.0, Some(300.0), Alignment::Start, None));
+    assert!(pl_text.id() > pl_w.id(), "text change must bump ParagraphLayoutId");
+    let pl_style = unwrap_pl(&ts.layout_text(&make(doc, &[], TextStyle::new(16.0, 400.0).mono()), false, 1.0, Some(300.0), Alignment::Start, None));
+    assert!(pl_style.id() > pl_text.id(), "style change must bump ParagraphLayoutId");
+
+    // Cache hit that updates SpanProof (`with_span_proof`) stamps a fresh id.
+    let overlapping = [
+        Span::new(0, 8).color(color(0.9, 0.2, 0.2)),
+        Span::new(2, 6).color(color(0.2, 0.8, 0.2)),
+    ];
+    let pl_reproven = unwrap_pl(&ts.layout_text(&make(doc, &overlapping, style), false, 1.0, Some(300.0), Alignment::Start, None));
+    assert!(pl_reproven.id() > pl_style.id(), "with_span_proof must bump ParagraphLayoutId");
+
+    // Deferred waiting layout bumps id monotonically when `fill_paragraphs` fills lines.
+    let long_doc: String = (0..220).map(|i| format!("let line_{i:03} = {i};")).collect::<Vec<_>>().join("\n");
+    let waiting = unwrap_pl(&ts.layout_text(&make(&long_doc, &[], style), false, 1.0, Some(480.0), Alignment::Start, None));
+    assert!(waiting.waiting(), "220-line mono by_line layout should start waiting");
+    let (filled, _) = ts
+        .fill_paragraphs(&waiting, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .expect("fill_paragraphs should fill waiting lines");
+    assert!(!filled.waiting());
+    assert!(filled.id() > waiting.id(), "fill_paragraphs must stamp a fresh ParagraphLayoutId");
+}
