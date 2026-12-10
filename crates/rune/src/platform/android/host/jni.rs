@@ -59,6 +59,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
             jni_method(c"nativeSystemAppearance", c"(ZIZIZZ)V", native_system_appearance as *const () as *mut c_void),
+            jni_method(c"nativeTextScale", c"(F)V", native_text_scale as *const () as *mut c_void),
             jni_method(c"nativeStart", c"()V", native_start as *const () as *mut c_void),
             jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),
             jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
@@ -402,6 +403,12 @@ unsafe extern "system" fn native_system_appearance(
         let effective_reduced = crate::platform::preferences::reduced_transparency();
         let _ = dispatch(env, this, Event::AccentChanged(accent), ptr::null_mut());
         let _ = dispatch(env, this, Event::ReducedTransparencyChanged(effective_reduced), ptr::null_mut());
+    })
+}
+
+unsafe extern "system" fn native_text_scale(env: *mut JNIEnv, this: jobject, font_scale: jfloat) {
+    jni_guard((), || {
+        dispatch(env, this, Event::TextScaleChanged(font_scale), ptr::null_mut());
     })
 }
 
