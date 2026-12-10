@@ -246,8 +246,9 @@ pub(crate) fn generation() -> u64 { GENERATION.load(Ordering::Relaxed) }
 
 /// Whether a whitespace-delimited token contains at least two alphabetic characters and is
 /// therefore worth checking. Empty, whitespace-only, numeric, punctuation-only, and
-/// single-letter inputs never produce spelling errors and short-circuit before spawning the
-/// worker thread or initializing platform COM / dictionary state.
+/// single-letter tokens are intentionally skipped (matching `hunspell::checked`) so they
+/// short-circuit before spawning the worker thread or initializing platform COM / dictionary
+/// state.
 pub(crate) fn is_checkable_token(token: &str) -> bool {
     token.chars().filter(|c| c.is_alphabetic()).take(2).count() >= 2
 }
@@ -498,7 +499,7 @@ mod worker {
 /// assert_eq!(rune_spell::misspelled_at("", 0), None);
 /// ```
 pub fn misspelled_at(text: &str, at: usize) -> Option<(usize, usize)> {
-    if at > text.len() || !has_checkable_word(text) {
+    if at > text.len() {
         return None;
     }
     misspelled(text, None).iter().copied().find(|&(a, b)| a <= at && at <= b)
@@ -512,7 +513,7 @@ pub fn misspelled_at(text: &str, at: usize) -> Option<(usize, usize)> {
 /// let _suggestions: Vec<String> = rune_spell::suggest("teh");
 /// ```
 pub fn suggest(word: &str) -> Vec<String> {
-    if !is_checkable_token(word.trim()) {
+    if !has_checkable_word(word) {
         return Vec::new();
     }
     let mut found = platform::suggest(word);

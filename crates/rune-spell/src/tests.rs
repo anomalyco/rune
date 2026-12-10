@@ -248,6 +248,13 @@ fn web_dict_waiters_survive_sibling_dict_completing_and_deduplicate() {
 
 #[test]
 fn non_checkable_inputs_short_circuit_without_worker_or_com_init() {
+    let checked_before = CHECKED.with_borrow(|(_, checked)| checked.len());
+    let words_before = WORDS.with_borrow(|w| (w.known.len(), w.lines.len(), w.asked.len()));
+    // Snapshot process-global Windows worker/COM counters before the test so assertions stay
+    // isolated even under `--test-threads=1` if a sibling test initializes COM earlier.
+    #[cfg(target_os = "windows")]
+    let (started_before, factory_inits_before) = (worker::is_started(), platform::factory_init_count());
+
     let skipped = ["", "   \n\t ", "12345", "...", "/", "@", "---", ":)", "a", "a b c", "/h", "1 + 2 = 3"];
     for text in skipped {
         assert!(!has_checkable_word(text), "{text:?} must not trigger spellcheck");
@@ -267,9 +274,15 @@ fn non_checkable_inputs_short_circuit_without_worker_or_com_init() {
     learn("   \t\n ");
     worker::ask(0, Vec::new(), None);
 
-    CHECKED.with_borrow(|(_, checked)| assert!(checked.is_empty(), "non-checkable queries must not populate CHECKED"));
+    CHECKED.with_borrow(|(_, checked)| {
+        assert_eq!(checked.len(), checked_before, "non-checkable queries must not populate CHECKED");
+    });
     WORDS.with_borrow(|w| {
-        assert!(w.known.is_empty() && w.lines.is_empty() && w.asked.is_empty(), "non-checkable queries must not populate WORDS");
+        assert_eq!(
+            (w.known.len(), w.lines.len(), w.asked.len()),
+            words_before,
+            "non-checkable queries must not populate WORDS",
+        );
     });
 
     #[cfg(target_os = "windows")]
@@ -280,7 +293,11 @@ fn non_checkable_inputs_short_circuit_without_worker_or_com_init() {
         }
         platform::learn("");
         platform::learn("   ");
-        assert!(!worker::is_started(), "empty/non-checkable queries must not spawn rune-spell worker");
-        assert_eq!(platform::factory_init_count(), 0, "empty/non-checkable queries must not initialize Windows COM SpellCheckerFactory");
+        assert_eq!(worker::is_started(), started_before, "empty/non-checkable queries must not spawn rune-spell worker");
+        assert_eq!(
+            platform::factory_init_count(),
+            factory_inits_before,
+            "empty/non-checkable queries must not initialize Windows COM SpellCheckerFactory",
+        );
     }
 }

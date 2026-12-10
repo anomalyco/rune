@@ -154,6 +154,19 @@ pub(crate) struct Chunk {
     pub(crate) recyclable: bool,
 }
 
+#[cfg(test)]
+impl Chunk {
+    pub(crate) fn dummy(device: &wgpu::Device, size: u64) -> Self {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rune staging test chunk"),
+            size,
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        Self { buffer, used: 0, view: None, recyclable: true }
+    }
+}
+
 enum Dst {
     Buffer(wgpu::Buffer, u64),
     /// `width × height` texture rectangle at `(x, y)`, `bytes_per_row` apart in the chunk.
@@ -173,6 +186,8 @@ struct Inner {
     active: Vec<Chunk>,
     free: Vec<Chunk>,
     normal: ring::State,
+    /// Generation flag for in-flight `> ACTIVE_SMALL_FLUSH_BYTES` normal returns; cleared on `TrimToSmallActive` / `trim()`.
+    normal_burst_keep: Arc<AtomicBool>,
     oversized_free: VecDeque<Chunk>,
     oversized: oversized::State,
     /// Generation-scoped flag shared with in-flight recyclable oversized `Return` callbacks;
@@ -183,6 +198,8 @@ struct Inner {
     returned: mpsc::Receiver<Chunk>,
     pending: Vec<Pending>,
     pending_bytes: u64,
+    /// Actual staged write bytes in `active` (excluding alignment padding) since the last `encode()`.
+    staged_bytes: u64,
     stats: Stats,
 }
 
@@ -251,10 +268,10 @@ impl Staging {
         Staging {
             inner: Arc::new(Mutex::new(Inner {
                 device: device.clone(), queue: queue.clone(), active: Vec::new(), free: Vec::new(),
-                normal: ring::State::Burst,
+                normal: ring::State::Burst, normal_burst_keep: Arc::new(AtomicBool::new(true)),
                 oversized_free: VecDeque::new(), oversized: oversized::State::Cold,
                 oversized_keep: Arc::new(AtomicBool::new(true)), recycle, returned,
-                pending: Vec::new(), pending_bytes: 0, stats: Stats::default(),
+                pending: Vec::new(), pending_bytes: 0, staged_bytes: 0, stats: Stats::default(),
             })),
             lost: Arc::default(),
             busy: Arc::default(),
@@ -484,6 +501,7 @@ impl Staging {
     pub fn trim(&self) {
         let mut s = self.lock();
         ring::step(&mut s.normal, ring::Event::Trim);
+        s.invalidate_normal_burst();
         s.step_oversized_no_receive(self, oversized::Event::Trim);
         while let Ok(chunk) = s.returned.try_recv() {
             self.counters.returned_bytes.fetch_sub(chunk.buffer.size(), Ordering::Relaxed);
@@ -512,7 +530,7 @@ impl Staging {
                 s.free.push(chunk);
             }
         }
-        s.trim_free_to_idle();
+        ring::trim_free(&mut s.free, IDLE_KEEP_CHUNKS, IDLE_KEEP_BYTES);
     }
 }
 
@@ -529,10 +547,9 @@ impl Inner {
         self.oversized_free.iter().map(|c| c.buffer.size()).sum()
     }
 
-    /// Trims `free` to at most `IDLE_KEEP_CHUNKS` chunks and `IDLE_KEEP_BYTES` total bytes,
-    /// retaining the smallest chunks first for typical next-frame uploads.
-    fn trim_free_to_idle(&mut self) {
-        ring::trim_free(&mut self.free, IDLE_KEEP_CHUNKS, IDLE_KEEP_BYTES);
+    fn invalidate_normal_burst(&mut self) {
+        self.normal_burst_keep.store(false, Ordering::Release);
+        self.normal_burst_keep = Arc::new(AtomicBool::new(true));
     }
 
     /// Advances the oversized state machine and, on `Effect::Evict`, invalidates in-flight
@@ -651,6 +668,7 @@ impl Inner {
         };
         fill(&mut view.slice(at as usize..(at + size) as usize));
         self.pending_bytes += size;
+        self.staged_bytes = self.staged_bytes.saturating_add(size);
         self.stats.writes += 1;
         self.stats.bytes += size;
         staging.busy.store(true, Ordering::Release);
@@ -684,15 +702,16 @@ impl Inner {
             let mut guard = LostGuard { ran: false, lost: staging.lost.clone(), counters: None, in_flight_size: 0 };
             encoder.on_submitted_work_done(move || guard.complete());
         }
-        let uploaded_bytes = self.active.iter().fold(0u64, |acc, c| acc.saturating_add(c.used));
+        let uploaded_bytes = std::mem::take(&mut self.staged_bytes);
         let trim_normal = matches!(
             ring::step(&mut self.normal, ring::Event::Flush { uploaded_bytes }),
             Some(ring::Effect::TrimToSmallActive)
         );
         let normal_keep_bytes = self.normal.keep_bytes();
         if trim_normal {
+            self.invalidate_normal_burst();
             self.receive(&staging.counters);
-            ring::trim_active_free(&mut self.free, &self.active, normal_keep_bytes);
+            ring::trim_active_free(&mut self.free, &mut self.active, normal_keep_bytes);
         }
         let mut had_oversized = false;
         for mut chunk in self.active.drain(..) {
@@ -722,7 +741,8 @@ impl Inner {
                 staging.oversized_in_flight.fetch_add(1, Ordering::AcqRel);
                 staging.oversized_in_flight.clone()
             });
-            let keep = is_oversized.then(|| Arc::clone(&self.oversized_keep));
+            let keep = is_oversized.then(|| Arc::clone(&self.oversized_keep))
+                .or_else(|| (size > ring::ACTIVE_SMALL_FLUSH_BYTES).then(|| Arc::clone(&self.normal_burst_keep)));
             let buffer = chunk.buffer.clone();
             let mut back = Return {
                 chunk: Some(chunk),

@@ -289,7 +289,7 @@ fn check(checker: &ISpellChecker, text: &str) -> Vec<(usize, usize)> {
 }
 
 pub(super) fn suggest(word: &str) -> Vec<String> {
-    if !super::is_checkable_token(word.trim()) {
+    if !super::has_checkable_word(word) {
         return Vec::new();
     }
     with_checkers(|checkers| {
