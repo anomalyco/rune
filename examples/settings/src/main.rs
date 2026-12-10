@@ -69,13 +69,27 @@ impl Default for Settings {
 
 impl Settings {
     fn apply_fonts(&self, tx: &mut Tx) {
-        let quote = |name: &str| format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
+        // `"name"` with `\` and `"` escaped, then `tail`: one pass into one exact-size buffer.
+        let quote = |name: &str, tail: &str| {
+            let escapes = name.bytes().filter(|&b| matches!(b, b'\\' | b'"')).count();
+            let mut out = String::with_capacity(name.len() + escapes + 2 + tail.len());
+            out.push('"');
+            for ch in name.chars() {
+                if matches!(ch, '\\' | '"') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push('"');
+            out.push_str(tail);
+            out
+        };
         let sans = match &self.sans_font {
-            Some(name) => format!("{}, Inter", quote(name)),
+            Some(name) => quote(name, ", Inter"),
             None => "Inter".into(),
         };
         let mono = match &self.mono_font {
-            Some(name) => format!("{}, ui-monospace", quote(name)),
+            Some(name) => quote(name, ", ui-monospace"),
             None => "ui-monospace".into(),
         };
         tx.set_font_families(sans, mono);

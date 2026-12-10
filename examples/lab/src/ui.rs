@@ -216,7 +216,7 @@ fn panel(s: &Lab, hair: f32) -> El {
 
 fn readout(s: &Lab) -> El {
     let p = pal();
-    let f = |v: Option<f32>| v.map_or("—".to_owned(), |v| format!("{v:.2} ms"));
+    let f = |v: Option<f32>| v.map_or_else(|| "—".to_owned(), |v| format!("{v:.2} ms"));
     let line = |key: &str, name: &str, value: String| {
         row()
             .key(key.to_owned())
@@ -346,7 +346,7 @@ fn swatches(sc: Scene, i: usize, k: &KnobSpec, cur: usize, palette: &'static [u3
             .lead(Spring::new(0.22, 0.0), Spring::new(0.28, 0.0)),
     );
     for (j, hex) in palette.iter().enumerate() {
-        let c = rune::color::hex(&format!("#{hex:06x}")).unwrap_or(Color::WHITE);
+        let c = stage::rgb(*hex).unwrap_or(Color::WHITE);
         r = r.child(
             el().key(format!("c{j}"))
                 .role("swatch")

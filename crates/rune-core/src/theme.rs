@@ -118,7 +118,7 @@ impl Theme {
     pub fn from_value(v: &Value, dark: bool) -> Result<Theme, String> {
         let palette = v.get("palette").and_then(Value::as_object);
         let mode = if dark { "dark" } else { "light" };
-        let tokens = v.get(mode).and_then(Value::as_object).ok_or_else(|| format!("theme: no \"{mode}\" section"))?;
+        let tokens = v.get(mode).and_then(Value::as_object).ok_or_else(|| ["theme: no \"", mode, "\" section"].concat())?;
         let resolve = |val: &str| -> Result<Color, String> {
             if let Some(c) = hex(val) {
                 return Ok(c);
@@ -132,7 +132,12 @@ impl Theme {
         );
         for (k, val) in tokens {
             let Some(s) = val.as_str() else { continue };
-            colors.insert(k.clone(), resolve(s).map_err(|e| format!("{e} (token {k})"))?);
+            colors.insert(k.clone(), resolve(s).map_err(|mut e| {
+                e.push_str(" (token ");
+                e.push_str(k);
+                e.push(')');
+                e
+            })?);
         }
         if let Some(p) = palette {
             for (k, val) in p {
@@ -178,13 +183,21 @@ impl Theme {
     /// sRGB, re-solved over the theme's `blend.over` when blending linearly. Panics naming the closest tokens when it is missing.
     #[track_caller]
     pub fn color(&self, name: &str) -> Color {
-        self.try_color(name).unwrap_or_else(|| {
-            let tail = name.rsplit_once('-').map_or(name, |(_, t)| t);
-            let mut near: Vec<&String> = self.colors.keys().filter(|k| k.contains(tail)).collect();
-            near.sort_unstable();
-            near.truncate(6);
-            panic!("theme {:?} has no colour {name:?}; similar: {near:?}", self.name)
-        })
+        match self.try_color(name) {
+            Some(c) => c,
+            None => self.missing_color(name),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn missing_color(&self, name: &str) -> ! {
+        let tail = name.rsplit_once('-').map_or(name, |(_, t)| t);
+        let mut near: Vec<&String> = self.colors.keys().filter(|k| k.contains(tail)).collect();
+        near.sort_unstable();
+        near.truncate(6);
+        panic!("theme {:?} has no colour {name:?}; similar: {near:?}", self.name)
     }
 
     /// `c` at opacity `a`, re-solved when the window blends in linear light and the theme's
@@ -197,8 +210,19 @@ impl Theme {
         self.blend_bg.map_or(c, |bg| for_blend(c, bg))
     }
 
+    #[track_caller]
     pub fn num(&self, name: &str) -> f32 {
-        *self.numbers.get(name).unwrap_or_else(|| panic!("theme {:?} has no number {name:?}", self.name))
+        match self.numbers.get(name) {
+            Some(&n) => n,
+            None => self.missing_number(name),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn missing_number(&self, name: &str) -> ! {
+        panic!("theme {:?} has no number {name:?}", self.name)
     }
 }
 

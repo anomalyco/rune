@@ -184,6 +184,7 @@ fn load(path: &Path) -> BTreeMap<String, Value> {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use io::Write;
+    use std::fmt::Write as _;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -193,7 +194,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let pid = std::process::id();
     #[cfg(target_os = "wasi")]
     let pid = 0u32;
-    tmp.push(format!(".{pid}.{seq}.tmp"));
+    // Formats straight into the `OsString`, with no temporary `String`.
+    write!(tmp, ".{pid}.{seq}.tmp").ok();
     let tmp = PathBuf::from(tmp);
     let result = (|| {
         let mut file = std::fs::File::create(&tmp)?;

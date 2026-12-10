@@ -37,7 +37,8 @@ fn step(u: f32, dur: f32, bounce: f32) -> f32 {
     } else {
         let z = 1.0 - bounce.min(0.95);
         let wd = w * (1.0 - z * z).sqrt();
-        1.0 - (-z * w * u).exp() * ((wd * u).cos() + z * w / wd * (wd * u).sin())
+        let (s, c) = (wd * u).sin_cos();
+        1.0 - (-z * w * u).exp() * (c + z * w / wd * s)
     }
 }
 
