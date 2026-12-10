@@ -158,7 +158,7 @@ pub use pipelines::vulkan_cache::{
     set_android_vulkan_cache_dir, validate_cache_dir as validate_vulkan_cache_dir,
 };
 pub use pipelines::{choose_pipeline_cache, pipeline_cache_enabled};
-pub use renderer_kind::RendererKind;
+pub use renderer_kind::{RenderTier, RendererKind};
 pub use residency::{
     GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage, LedgerSummary,
     MemoryDomain, OwnerResidency, ResidencyLedger, ResourceOwner, SharedAllocation,

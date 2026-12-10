@@ -26,6 +26,7 @@ macro_rules! measurement {
             window_backdrop: $core.host.window_backdrop,
             window_backdrop_supported: $core.host.window_backdrop_supported,
             renderer_kind: $core.host.renderer_kind,
+            render_tier: $core.host.render_tier,
             caption: $core.host.titlebar.caption,
             caption_dark: $core.caption_dark(),
             server_resize_edges: $core.host.titlebar.server_resize_edges,

@@ -20,8 +20,9 @@ use crate::render::cpu_boot::CpuPainter;
 use crate::time::Instant;
 use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuLogGate, NeedsGpuPaint};
 use crate::window::cpu_first::frame_host::{
-    CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, backoff_to_refresh, install_cpu_win,
-    log_needs_gpu, mark_first_paint, paint_cpu_frames, run_cpu_frame, sync_cpu_win_after_create,
+    CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, backoff_to_refresh,
+    initial_cpu_render_tier, install_cpu_win, log_needs_gpu, mark_first_paint, paint_cpu_frames,
+    run_cpu_frame, sync_cpu_win_after_create,
 };
 use crate::window::host::Host;
 use crate::window::host::stepping::FrameMove;
@@ -168,6 +169,11 @@ impl Host {
         }
         self.app.rt_mut().set_transparent(actual_transparent);
         let scale = window.scale_factor() as f32;
+        let render_tier = initial_cpu_render_tier(
+            self.effective_cpu_first(),
+            matches!(job, GpuJob::Failed),
+            true,
+        );
         let native = Native {
             mode: SurfaceMode::Cpu { cpu, job },
             wayland_present: (self.wayland && self.frame_presented.wanted())
@@ -182,6 +188,7 @@ impl Host {
         let init = CpuWinInit {
             size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             has_alpha, visible: true, settle_reveal: self.shown && !built, launcher: false,
+            render_tier,
         };
         install_cpu_win(self, window, a11y, native, init);
         self.apply_window_color_scheme();

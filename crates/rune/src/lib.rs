@@ -308,7 +308,7 @@ pub use recorder::{
 pub use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 pub use render::{
     ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
-    GpuResourceKind, GpuResourceUsage, MAX_BACKDROP_BLURS, PrewarmEffects, RendererKind,
+    GpuResourceKind, GpuResourceUsage, MAX_BACKDROP_BLURS, PrewarmEffects, RenderTier, RendererKind,
     prewarm_gpu, prewarm_gpu_on, prewarm_gpu_with, set_gpu_experimental_features, set_gpu_limits,
     set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache, shutdown_gpu, warm_gpu,
     warm_gpu_cache, warm_gpu_with,

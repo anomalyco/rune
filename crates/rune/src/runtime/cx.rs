@@ -95,6 +95,7 @@ pub(crate) struct CxCore {
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,
+    pub(super) render_tier: Option<crate::RenderTier>,
     /// `Cx::caption_color`, read once the view returns.
     pub(super) caption_color: Option<Color>,
     /// `Cx::foreground` and `Cx::focus_ring`, read once the view returns.
@@ -241,6 +242,7 @@ impl CxCore {
         self.window_backdrop = crate::WindowBackdrop::None;
         self.window_backdrop_supported = 0;
         self.renderer_kind = crate::RendererKind::Gpu;
+        self.render_tier = None;
     }
 
     cx_core_methods! { @get
@@ -254,6 +256,7 @@ impl CxCore {
         keep_awake -> bool => keep_awake;
         window_backdrop -> crate::WindowBackdrop => window_backdrop;
         renderer_kind -> crate::RendererKind => renderer_kind;
+        render_tier -> Option<crate::RenderTier> => render_tier;
         safe_area -> [f32; 4] => safe_area;
         keyboard_inset -> f32 => keyboard_inset;
         system_contrast -> Option<crate::SystemContrast> => system_contrast;

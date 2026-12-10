@@ -32,6 +32,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) window_backdrop: crate::WindowBackdrop,
     pub(in crate::runtime) window_backdrop_supported: u8,
     pub(in crate::runtime) renderer_kind: crate::RendererKind,
+    pub(in crate::runtime) render_tier: Option<crate::RenderTier>,
     /// Caption buttons drawn over the view's root.
     pub(in crate::runtime) caption: Option<crate::titlebar::Caption>,
     /// Resolved dark/light polarity for default own-frame caption button symbols.

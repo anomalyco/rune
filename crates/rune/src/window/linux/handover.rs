@@ -490,6 +490,9 @@ impl Host {
                     if let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
                         *job = GpuJob::SoftwareDeferred;
                     }
+                    if self.app.rt_mut().set_render_tier(Some(crate::RenderTier::SoftwareCpu)) {
+                        w.request_redraw();
+                    }
                     crate::marks::mark("gpu.window.software_deferred");
                     if std::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0") { eprintln!("rune: the GPU is a software one: the window stays on the CPU renderer until a frame needs the GPU"); }
                     if !w.first_frame.ready() {
@@ -534,9 +537,13 @@ impl Host {
                 return self.fail_surface("the GPU device was lost before handover".into(), tries);
             }
         }
-        let on_software = self.gpu.as_ref().is_some_and(|(gpu, _)| crate::gpu::pick::is_software_info(&gpu.adapter.get_info()));
-        if on_software && let Some(w) = self.win.as_mut() { w.surface_retries.note_software(); }
-        self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+        let gpu_tier = self.gpu.as_ref().map(|(gpu, _)| crate::render::render_tier_for_adapter(&gpu.adapter.get_info()));
+        if gpu_tier == Some(crate::RenderTier::SoftwareGpu) && let Some(w) = self.win.as_mut() { w.surface_retries.note_software(); }
+        {
+            let rt = self.app.rt_mut();
+            rt.set_renderer_kind(crate::RendererKind::Gpu);
+            rt.set_render_tier(gpu_tier);
+        }
         self.wayland_backdrop_ready();
         self.sync_window_backdrop(false);
         crate::marks::mark("gpu.window.attached");
@@ -603,9 +610,10 @@ impl Host {
         );
         crate::marks::mark("gpu.window.failed");
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
+        let permanently_failed = tries >= TRIES;
         let Some(w) = self.win.as_mut() else { return };
         if let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
-            *job = if tries < TRIES { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };
+            *job = if !permanently_failed { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };
         }
         // If `tries >= TRIES` while `!w.first_frame.ready()`, the redraw requested below lets
         // `draw_cpu` paint degraded frame 1 when allowed, or call `give_up_surface` if frame 1
@@ -626,7 +634,13 @@ impl Host {
         self.app.release_compositor_gpu();
         drop(old_gpu);
         crate::window::cpu_takes_atlases_back(self.app.rt_mut());
-        self.app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
+        {
+            let rt = self.app.rt_mut();
+            rt.set_renderer_kind(crate::RendererKind::Cpu);
+            if permanently_failed {
+                rt.set_render_tier(Some(crate::RenderTier::SoftwareCpu));
+            }
+        }
         w.request_redraw();
     }
 

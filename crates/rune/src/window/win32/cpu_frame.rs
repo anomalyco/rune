@@ -27,8 +27,8 @@ use crate::window::chrome;
 use crate::window::cpu_first::NeedsGpuLogGate;
 use crate::window::cpu_first::frame_host::{
     CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuPaintOutcome, CpuWinInit, fill_cpu_masks,
-    install_cpu_win, log_needs_gpu, mark_first_paint, paint_cpu_buffer, run_cpu_frame,
-    sync_cpu_win_after_create,
+    initial_cpu_render_tier, install_cpu_win, log_needs_gpu, mark_first_paint, paint_cpu_buffer,
+    run_cpu_frame, sync_cpu_win_after_create,
 };
 use crate::window::host::Host;
 use crate::window::surface::{BackoffEvent, Native, TIMER_FRAME, Win, drawable_size, max_surface_dim, native, win};
@@ -367,6 +367,7 @@ impl Host {
         let init = CpuWinInit {
             size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
             has_alpha: false, visible: true, settle_reveal: self.shown && !built, launcher: false,
+            render_tier: initial_cpu_render_tier(self.effective_cpu_first(), false, true),
         };
         install_cpu_win(self, window, a11y, native, init);
         self.sync_keep_awake();
@@ -588,6 +589,9 @@ impl CpuFrameBackend for Win32CpuFrame {
                 {
                     *job = GpuJob::SoftwareDeferred;
                     crate::marks::mark("gpu.window.software_deferred");
+                    if host.app.rt_mut().set_render_tier(Some(crate::RenderTier::SoftwareCpu)) {
+                        w.request_redraw();
+                    }
                 }
                 mark_first_paint();
                 crate::marks::mark("cpu_first.degraded_paint");

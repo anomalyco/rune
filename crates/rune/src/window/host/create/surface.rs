@@ -468,11 +468,13 @@ impl Host {
         };
         match self.reattach(mode) {
             Ok(()) => {
+                let gpu_tier = self.gpu.as_ref().map(|(gpu, _)| crate::render::render_tier_for_adapter(&gpu.adapter.get_info()));
                 let on_software = self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu);
                 if let Some(w) = self.win.as_mut() {
                     w.backoff_step(BackoffEvent::Lapsed);
                     if on_software { w.surface_retries.note_software(); }
                 }
+                self.app.rt_mut().set_render_tier(gpu_tier);
                 true
             }
             Err(err) => match err.kind {
@@ -520,6 +522,7 @@ impl Host {
         self.stop_showing();
         self.wind_down();
         self.release_dropping_gpu();
+        self.app.rt_mut().set_render_tier(None);
         self.idle = true;
         self.shared.set_window_error(Some(reason));
         false
