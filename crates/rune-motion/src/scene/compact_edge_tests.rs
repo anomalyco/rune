@@ -235,7 +235,6 @@ fn animate_completion_token_and_velocity_impulse_work_after_base_track_retiremen
 
     let landed = scene.frame_at(6.0);
     assert!(!landed.animating);
-    assert_eq!(scene.presented(id).unwrap().rect.x, 0.0);
     assert!(
         landed.events.iter().any(|ev| matches!(
             *ev,
@@ -244,6 +243,7 @@ fn animate_completion_token_and_velocity_impulse_work_after_base_track_retiremen
         )),
         "velocity impulse delivers its completion token on settle"
     );
+    assert_eq!(scene.presented(id).unwrap().rect.x, 0.0);
 }
 
 #[test]
