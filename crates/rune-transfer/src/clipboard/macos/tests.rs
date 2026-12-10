@@ -1,0 +1,484 @@
+use super::super::{ClipboardImage, MAX_IMAGE_BYTES};
+use super::imageio::{
+    encode_with_imageio, image_source_primary, image_to_png, png_to_tiff, read_image,
+};
+use super::{test_pasteboard, *};
+
+const RTF: &str = r"{\rtf1\ansi\ansicpg1252\cocoartf2761
+{\fonttbl\f0\fswiss\fcharset0 Helvetica;}
+\pard\f0\fs24 Hello \b bold\b0  and \i italic\i0  caf\'e9}";
+
+fn set_pb_data(pb: &NSPasteboard, uti: &str, bytes: &[u8]) {
+    pb.clearContents();
+    assert!(pb.setData_forType(Some(&NSData::with_bytes(bytes)), &NSString::from_str(uti)));
+}
+
+/// Off the main thread, as on the clipboard worker, and bounded so a main-thread wait in
+/// AppKit fails the test instead of hanging it.
+#[test]
+fn rtf_becomes_html_off_the_main_thread() {
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        send.send(rtf_to_html(RTF.as_bytes())).ok();
+    });
+    let html = recv
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("conversion finished")
+        .expect("converted");
+    let text: String = super::super::sanitize_html(&html);
+    assert!(
+        text.contains("Hello") && text.contains("bold") && text.contains("café"),
+        "{text}"
+    );
+    assert!(
+        html.contains("font-weight: bold") || html.contains("<b>"),
+        "{html}"
+    );
+    assert!(rtf_to_html(b"not rtf").is_none());
+    assert!(rtf_to_html(&[]).is_none());
+    assert!(
+        rtf_to_html(&vec![b'a'; MAX_RTF_CONVERT_BYTES + 1]).is_none(),
+        "oversized RTF is refused before AppKit"
+    );
+}
+
+/// A private pasteboard, never the user's. Skipped where there is no pasteboard server (a
+/// build machine's SSH session).
+#[test]
+fn every_form_round_trips_in_one_change() {
+    let Some(pb) = test_pasteboard::unique() else {
+        return;
+    };
+    let before = pb.changeCount();
+    let content = ClipboardContent::new("Hi there")
+        .with_html("<b>Hi</b> there")
+        .with_rtf(RTF);
+    write(&pb, &content).unwrap();
+    assert_eq!(pb.changeCount(), before + 1);
+    let back = read(&pb, true).unwrap();
+    assert_eq!(back.text(), "Hi there");
+    assert!(back.html().unwrap().ends_with("<b>Hi</b> there"));
+    assert_eq!(back.rtf(), Some(RTF));
+
+    // SAFETY: `pb` is a live retained `NSPasteboard`, the `NSData` is valid, and `NSPasteboardTypeRTF` is an immutable static.
+    unsafe {
+        pb.clearContents();
+        pb.setData_forType(
+            Some(&NSData::with_bytes(RTF.as_bytes())),
+            NSPasteboardTypeRTF,
+        );
+    }
+    let rtf_only = read(&pb, true).unwrap();
+    assert_eq!(
+        rtf_only.text(),
+        "Hello bold and italic café",
+        "the pasteboard derives text from RTF"
+    );
+    assert!(rtf_only.html().unwrap().contains("bold"));
+
+    let tiff = tiff_of(&png_2x3());
+    // SAFETY: `pb` is a live retained `NSPasteboard`, the `NSData` is valid, and `NSPasteboardTypeTIFF` is an immutable static.
+    unsafe {
+        pb.clearContents();
+        pb.setData_forType(Some(&NSData::with_bytes(&tiff)), NSPasteboardTypeTIFF);
+    }
+    assert_eq!(
+        read(&pb, true).unwrap().image().map(ClipboardImage::size),
+        Some((2, 3)),
+        "a TIFF image pastes as PNG"
+    );
+    assert!(
+        read(&pb, false).is_none(),
+        "an image is read only when asked for"
+    );
+    // SAFETY: `pb` is a live retained `NSPasteboard`, the `NSString`/`NSData` values are valid, and the type constants are immutable statics.
+    unsafe {
+        pb.clearContents();
+        pb.setString_forType(&NSString::from_str("shot.png"), NSPasteboardTypeString);
+        pb.setData_forType(Some(&NSData::with_bytes(&png_2x3())), NSPasteboardTypePNG);
+    }
+    let both = read(&pb, true).unwrap();
+    assert_eq!(
+        (both.text(), both.image().map(|i| i.png().to_vec())),
+        ("shot.png", Some(png_2x3())),
+        "PNG passes through as is"
+    );
+}
+
+/// An image Rune copies goes on as PNG and TIFF with no empty text beside it; files go on
+/// one item each, with every other form on the first.
+#[test]
+fn images_and_files_are_written_for_other_apps() {
+    let Some(pb) = test_pasteboard::unique() else {
+        return;
+    };
+    let before = pb.changeCount();
+    let image = ClipboardImage::from_png(png_2x3()).unwrap();
+    write(&pb, &ClipboardContent::default().with_image(image.clone())).unwrap();
+    assert_eq!(pb.changeCount(), before + 1);
+    // SAFETY: `pb` is a live retained `NSPasteboard` and the pasteboard type constants are immutable AppKit statics.
+    unsafe {
+        assert_eq!(
+            pb.dataForType(NSPasteboardTypePNG).map(|d| d.to_vec()),
+            Some(png_2x3())
+        );
+        assert_eq!(
+            pb.dataForType(NSPasteboardTypeTIFF)
+                .and_then(|d| tiff_to_png(d.as_bytes_unchecked()))
+                .map(|i| i.size()),
+            Some((2, 3))
+        );
+        assert!(
+            pb.stringForType(NSPasteboardTypeString).is_none(),
+            "an empty text isn't written beside the image"
+        );
+    }
+    assert_eq!(
+        read(&pb, true).unwrap(),
+        ClipboardContent::default().with_image(image),
+        "the image pastes back as is"
+    );
+
+    let files = [
+        PathBuf::from("/fixtures/a.txt"),
+        PathBuf::from("/fixtures/b c.png"),
+    ];
+    write(
+        &pb,
+        &ClipboardContent::new("a.txt b c.png")
+            .with_html("<b>files</b>")
+            .with_files(files.clone()),
+    )
+    .unwrap();
+    let items = pb.pasteboardItems().unwrap();
+    assert_eq!(items.count(), 2, "one item per file");
+    // SAFETY: `items.count() == 2` was asserted above, so index 1 is in bounds, and `NSPasteboardTypeFileURL` is an immutable static.
+    let url = unsafe {
+        items
+            .objectAtIndex(1)
+            .stringForType(NSPasteboardTypeFileURL)
+    }
+    .unwrap()
+    .to_string();
+    assert_eq!(url, "file:///fixtures/b%20c.png");
+    // SAFETY: `items.count() == 2` was asserted above, so index 1 is in bounds, and `NSPasteboardTypeString` is an immutable static.
+    assert!(
+        unsafe { items.objectAtIndex(1).stringForType(NSPasteboardTypeString) }.is_none(),
+        "other forms ride on the first item"
+    );
+    let back = read(&pb, true).unwrap();
+    assert_eq!((back.text(), back.files()), ("a.txt b c.png", &files[..]));
+    assert!(
+        read(&pb, false).unwrap().files().is_empty(),
+        "files are read only when asked for"
+    );
+}
+
+/// Parallel clipboard tests each get their own private named pasteboard, so concurrent writes
+/// and reads never overwrite each other's contents or change counts.
+#[test]
+fn parallel_clipboard_boards_do_not_collide() {
+    if !test_pasteboard::available() {
+        return;
+    }
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 20;
+    for round in 0..ROUNDS {
+        let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        std::thread::scope(|scope| {
+            for slot in 0..THREADS {
+                let start = start.clone();
+                scope.spawn(move || {
+                    let text = format!("clipboard-test-{round}-{slot}");
+                    let content = ClipboardContent::new(text.clone());
+                    start.wait();
+                    let pb = test_pasteboard::unique().expect("pasteboard available");
+                    let before = pb.changeCount();
+                    write(&pb, &content).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    assert_eq!(pb.changeCount(), before + 1);
+                    assert_eq!(
+                        read(&pb, false).as_ref().map(ClipboardContent::text),
+                        Some(text.as_str())
+                    );
+                });
+            }
+        });
+    }
+}
+
+fn png_2x3() -> Vec<u8> {
+    let rgba: Vec<u8> = (0..6u8)
+        .flat_map(|i| [i * 40, 255 - i * 40, 128, 255])
+        .collect();
+    crate::drag_out::encode_png(2, 3, &rgba).unwrap()
+}
+
+fn tiff_of(png: &[u8]) -> Vec<u8> {
+    png_to_tiff(png).unwrap().to_vec()
+}
+
+#[test]
+fn tiff_becomes_png_off_the_main_thread() {
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        send.send(
+            tiff_to_png(&tiff_of(&png_2x3())).map(|i| (i.size(), i.png().starts_with(b"\x89PNG"))),
+        )
+        .ok();
+    });
+    let converted = recv
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("conversion finished");
+    assert_eq!(converted, Some(((2, 3), true)));
+    assert!(tiff_to_png(b"not a tiff").is_none());
+    assert!(tiff_to_png(&[]).is_none());
+    // A tiny TIFF header claiming 65535×65535 pixels (~4.3 GP) is refused before decoding.
+    let mut bomb = Vec::from(&b"II\x2a\x00\x08\x00\x00\x00\x02\x00"[..]);
+    bomb.extend_from_slice(&[
+        0x00, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00,
+    ]);
+    bomb.extend_from_slice(&[
+        0x01, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00,
+    ]);
+    bomb.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    assert!(tiff_to_png(&bomb).is_none());
+}
+
+fn png_16x8_red_left_blue_right() -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(16 * 8 * 4);
+    for _y in 0..8 {
+        for x in 0..16 {
+            if x < 8 {
+                rgba.extend_from_slice(&[255, 0, 0, 255]);
+            } else {
+                rgba.extend_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+    }
+    crate::drag_out::encode_png(16, 8, &rgba).unwrap()
+}
+
+fn patch_jpeg_sof_dimensions(jpeg: &mut [u8], width: u16, height: u16) -> bool {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return false;
+    }
+    let mut i = 2;
+    while i + 1 < jpeg.len() {
+        if jpeg[i] != 0xFF {
+            return false;
+        }
+        while i < jpeg.len() && jpeg[i] == 0xFF {
+            i += 1;
+        }
+        if i >= jpeg.len() {
+            return false;
+        }
+        let marker = jpeg[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if i + 2 > jpeg.len() {
+            return false;
+        }
+        let seg_len = u16::from_be_bytes([jpeg[i], jpeg[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > jpeg.len() {
+            return false;
+        }
+        if matches!(marker, 0xC0..=0xC3) && seg_len >= 7 {
+            jpeg[i + 3..i + 5].copy_from_slice(&height.to_be_bytes());
+            jpeg[i + 5..i + 7].copy_from_slice(&width.to_be_bytes());
+            return true;
+        }
+        i += seg_len;
+    }
+    false
+}
+
+#[test]
+fn jpeg_heic_gif_only_pasteboards_decode_to_png() {
+    let Some(pb) = test_pasteboard::unique() else {
+        return;
+    };
+    let png = png_2x3();
+
+    let jpeg = encode_with_imageio(&png, "public.jpeg", None).expect("encode JPEG");
+    set_pb_data(&pb, "public.jpeg", &jpeg);
+    assert!(available_formats(&pb).iter().any(|t| t == MIME_PNG));
+    let pasted_jpeg = read_image(&pb).expect("JPEG-only pasteboard decodes");
+    assert_eq!(pasted_jpeg.size(), (2, 3));
+    assert!(pasted_jpeg.png().starts_with(b"\x89PNG"));
+    assert_eq!(
+        read(&pb, true).unwrap().image().map(ClipboardImage::size),
+        Some((2, 3))
+    );
+    assert!(read_format(&pb, MIME_PNG).is_some_and(|b| b.starts_with(b"\x89PNG")));
+
+    let gif = encode_with_imageio(&png, "com.compuserve.gif", None).expect("encode GIF");
+    set_pb_data(&pb, "com.compuserve.gif", &gif);
+    assert!(available_formats(&pb).iter().any(|t| t == MIME_PNG));
+    let pasted_gif = read_image(&pb).expect("GIF-only pasteboard decodes");
+    assert_eq!(pasted_gif.size(), (2, 3));
+
+    if let Some(heic) = encode_with_imageio(&png, "public.heic", None) {
+        set_pb_data(&pb, "public.heic", &heic);
+        assert!(available_formats(&pb).iter().any(|t| t == MIME_PNG));
+        let pasted_heic = read_image(&pb).expect("HEIC-only pasteboard decodes");
+        assert_eq!(pasted_heic.size(), (2, 3));
+    }
+
+    // PNG takes priority over JPEG when both are offered, passing through untouched.
+    pb.clearContents();
+    // SAFETY: `pb` is a live `NSPasteboard` and `NSPasteboardTypePNG` is an immutable AppKit static.
+    unsafe {
+        assert!(pb.setData_forType(Some(&NSData::with_bytes(&png)), NSPasteboardTypePNG));
+    }
+    assert!(pb.setData_forType(
+        Some(&NSData::with_bytes(&jpeg)),
+        &NSString::from_str("public.jpeg")
+    ));
+    let preferred = read_image(&pb).expect("PNG preferred");
+    assert_eq!(preferred.png(), png.as_slice());
+}
+
+#[test]
+fn exif_orientation_rotates_jpeg_and_tiff_upright() {
+    let Some(pb) = test_pasteboard::unique() else {
+        return;
+    };
+    let src = png_16x8_red_left_blue_right();
+
+    let jpeg_rot6 = encode_with_imageio(&src, "public.jpeg", Some(6)).expect("encode EXIF-6 JPEG");
+    assert_eq!(
+        image_source_primary(&jpeg_rot6).map(|(_, _, sz)| sz),
+        Some((16, 8))
+    );
+    set_pb_data(&pb, "public.jpeg", &jpeg_rot6);
+    let upright_jpeg = read_image(&pb).expect("rotated JPEG decodes");
+    assert_eq!(
+        upright_jpeg.size(),
+        (8, 16),
+        "EXIF orientation 6 swaps width and height"
+    );
+    let decoded_jpeg = rune_image::png_rgba8(upright_jpeg.png()).expect("decode upright JPEG PNG");
+    let top = decoded_jpeg.get_pixel(4, 4).0;
+    let bottom = decoded_jpeg.get_pixel(4, 12).0;
+    assert!(
+        top[0] > 200 && top[2] < 50,
+        "top half should be red after 90° CW rotation, got {top:?}"
+    );
+    assert!(
+        bottom[2] > 200 && bottom[0] < 50,
+        "bottom half should be blue after 90° CW rotation, got {bottom:?}"
+    );
+
+    let tiff_rot6 = encode_with_imageio(&src, "public.tiff", Some(6)).expect("encode EXIF-6 TIFF");
+    assert_eq!(
+        image_source_primary(&tiff_rot6).map(|(_, _, sz)| sz),
+        Some((16, 8))
+    );
+    pb.clearContents();
+    // SAFETY: `pb` is a live `NSPasteboard` and `NSPasteboardTypeTIFF` is an immutable AppKit static.
+    unsafe {
+        assert!(pb.setData_forType(Some(&NSData::with_bytes(&tiff_rot6)), NSPasteboardTypeTIFF));
+    }
+    let upright_tiff = read_image(&pb).expect("rotated TIFF decodes");
+    assert_eq!(
+        upright_tiff.size(),
+        (8, 16),
+        "TIFF orientation 6 swaps width and height"
+    );
+    let decoded_tiff = rune_image::png_rgba8(upright_tiff.png()).expect("decode upright TIFF PNG");
+    assert_eq!(decoded_tiff.get_pixel(4, 4).0, [255, 0, 0, 255]);
+    assert_eq!(decoded_tiff.get_pixel(4, 12).0, [0, 0, 255, 255]);
+    assert_eq!(tiff_to_png(&tiff_rot6).map(|i| i.size()), Some((8, 16)));
+}
+
+#[test]
+fn oversized_headers_and_invalid_bytes_are_rejected_before_decode() {
+    let Some(pb) = test_pasteboard::unique() else {
+        return;
+    };
+
+    // Patch a valid JPEG's SOF header to 9000×9000 (81 MP > 64 MP, within ImageIO's 65500-px JPEG cap).
+    let mut jpeg_bomb = encode_with_imageio(&png_2x3(), "public.jpeg", None).expect("encode JPEG");
+    assert!(patch_jpeg_sof_dimensions(&mut jpeg_bomb, 9000, 9000));
+    assert_eq!(
+        image_source_primary(&jpeg_bomb).map(|(_, _, sz)| sz),
+        Some((9000, 9000))
+    );
+    assert!(image_to_png(&jpeg_bomb, MAX_IMAGE_BYTES).is_none());
+    set_pb_data(&pb, "public.jpeg", &jpeg_bomb);
+    assert!(read_image(&pb).is_none());
+
+    // A valid little-endian TIFF header claiming 100000×100000 pixels (10 GP > 64 MP).
+    let mut tiff_100k = Vec::from(&b"II\x2a\x00\x08\x00\x00\x00\x02\x00"[..]);
+    let dim = 100_000u32.to_le_bytes();
+    tiff_100k.extend_from_slice(&[
+        0x00, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, dim[0], dim[1], dim[2], dim[3],
+    ]);
+    tiff_100k.extend_from_slice(&[
+        0x01, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, dim[0], dim[1], dim[2], dim[3],
+    ]);
+    tiff_100k.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    assert!(tiff_to_png(&tiff_100k).is_none());
+
+    // Invalid bytes on any image UTI return None safely.
+    for uti in [
+        "public.jpeg",
+        "public.heic",
+        "com.compuserve.gif",
+        "public.tiff",
+    ] {
+        assert!(image_to_png(b"not an image", MAX_IMAGE_BYTES).is_none());
+        set_pb_data(&pb, uti, b"not an image");
+        assert!(read_image(&pb).is_none(), "corrupt {uti} returns None");
+    }
+}
+
+#[test]
+fn read_all_preserves_offered_types_for_custom_and_undecoded_pasteboards() {
+    let Some(pb) = test_pasteboard::unique() else {
+        return;
+    };
+    let custom_uti = "com.example.rune-offered-only";
+    let offer = ClipboardOffer::new().mime(custom_uti, b"payload".to_vec());
+    write_offer(&pb, &offer).unwrap();
+    assert!(
+        read(&pb, false).is_none(),
+        "all=false omits custom-only pasteboard"
+    );
+    let custom_only =
+        read(&pb, true).expect("all=true preserves offered_types for custom-only pasteboard");
+    assert!(custom_only.is_empty());
+    assert!(!custom_only.has_plain());
+    assert!(custom_only.offered_types().iter().any(|t| t == custom_uti));
+    assert_eq!(
+        custom_only.offered_types(),
+        available_formats(&pb).as_slice()
+    );
+    assert!(custom_only.text_forms().is_none());
+    assert_eq!(
+        read_format(&pb, custom_uti).as_deref(),
+        Some(b"payload".as_slice())
+    );
+
+    let undecoded_png = ClipboardOffer::new().mime(MIME_PNG, b"not-a-png".to_vec());
+    write_offer(&pb, &undecoded_png).unwrap();
+    assert!(
+        read(&pb, false).is_none(),
+        "all=false omits undecoded image pasteboard"
+    );
+    let bad_png = read(&pb, true).expect("all=true preserves offered_types when PNG decode fails");
+    assert!(bad_png.image().is_none());
+    assert!(bad_png.is_empty());
+    assert!(!bad_png.has_plain());
+    assert!(bad_png.offered_types().iter().any(|t| t == MIME_PNG));
+
+    pb.clearContents();
+    assert!(read(&pb, true).is_none(), "cleared pasteboard returns None");
+}
