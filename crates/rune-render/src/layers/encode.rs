@@ -88,17 +88,17 @@ impl EncoderKey {
 }
 
 /// Lock-free per-physical-target encode/submission synchronization shared between one `Target`
-/// and every live unsubmitted `EncodeToken` whose `CommandEncoder` recorded an uncached render
-/// pass into that physical target texture.
+/// and every live unsubmitted `EncodeToken` whose `CommandEncoder` recorded a render pass
+/// (cached or uncached) into that physical target texture.
 #[derive(Default)]
 pub struct TargetEncodeSync {
-    /// Non-zero monotonic sequence of the latest uncached pass recorded into this physical target
+    /// Non-zero monotonic sequence of the latest render pass recorded into this physical target
     /// (`0` = never encoded or invalidated).
     latest_seq: AtomicU64,
     /// Sequence confirmed as the most recent submitted write to this physical target
     /// (`0` = unconfirmed or invalidated).
     confirmed_seq: AtomicU64,
-    /// Live unsubmitted encoders that recorded an uncached pass into this physical target and
+    /// Live unsubmitted encoders that recorded a render pass into this physical target and
     /// have neither passed through `before_submit` nor dropped/completed.
     unsubmitted: AtomicU32,
 }
@@ -222,9 +222,10 @@ impl Drop for EncodeDropGuard {
     }
 }
 
-/// Tracks all live unsubmitted `CommandEncoder`s that recorded uncached isolated layer passes so
-/// `Renderer::before_submit` confirms each touched physical target ONLY when that encoder is its
-/// newest writer, and invalidates any target overwritten out of order by a late-submitted encoder.
+/// Tracks all live unsubmitted `CommandEncoder`s that recorded isolated layer passes (cached or
+/// uncached) so `Renderer::before_submit` confirms each touched physical target ONLY when that
+/// encoder is its newest writer, and invalidates any target overwritten out of order by a
+/// late-submitted encoder.
 pub struct EncodeTracker {
     has_pending: AtomicBool,
     next_seq: AtomicU64,
@@ -285,7 +286,7 @@ impl EncodeTracker {
     /// Processes `encoder` at `Renderer::before_submit`: removes its pending entry (if any),
     /// confirms every touched physical target iff `encoder` is its newest writer, and invalidates
     /// any target whose texture `encoder` is overwriting out of order.
-    /// Steady frames with no pending uncached layer encodes return after one atomic load.
+    /// Steady frames with no pending layer encodes return after one atomic load.
     pub fn confirm_submit(&self, encoder: &wgpu::CommandEncoder) {
         if !self.has_pending.load(Ordering::Acquire) {
             return;
@@ -512,6 +513,9 @@ impl Renderer {
                         &tile.visible_runs,
                         [tile.rect[0], tile.rect[1]], [tile.rect[2] as u32, tile.rect[3] as u32], None,
                     );
+                    let seq = self.layers.encode_tracker.alloc_seq();
+                    tile.target.encode_sync.on_record(seq);
+                    recorded_targets.push((Arc::clone(&tile.target.encode_sync), seq));
                 }
                 continue;
             }
@@ -544,11 +548,9 @@ impl Renderer {
             if let Some(blur) = &target.blur {
                 self.layers.blur.as_ref().unwrap().encode(encoder, blur, &target.view);
             }
-            if matches!(disposition, Disposition::Render { cache: None, .. }) {
-                let seq = self.layers.encode_tracker.alloc_seq();
-                target.encode_sync.on_record(seq);
-                recorded_targets.push((Arc::clone(&target.encode_sync), seq));
-            }
+            let seq = self.layers.encode_tracker.alloc_seq();
+            target.encode_sync.on_record(seq);
+            recorded_targets.push((Arc::clone(&target.encode_sync), seq));
         }
         if !recorded_targets.is_empty() {
             self.layers.encode_tracker.record_encoder(encoder, recorded_targets);

@@ -90,6 +90,10 @@ impl Renderer {
 
     /// Readies the frame's `encoder` for submission: submits pending uploads ahead of it, and
     /// seals the compositor's writes recorded into it.
+    ///
+    /// Callers must invoke `before_submit` immediately prior to `queue.submit` in exact GPU
+    /// submission order (do not reorder finished command buffers across `before_submit` calls),
+    /// so layer target reuse confirmation matches the actual GPU write order.
     pub fn before_submit(&self, encoder: &mut wgpu::CommandEncoder) {
         self.submit_uploads();
         self.layers.encode_tracker.confirm_submit(encoder);

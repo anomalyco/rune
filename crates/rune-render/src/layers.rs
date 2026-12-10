@@ -60,7 +60,7 @@ pub struct Layers {
     /// implicit frame-to-frame reuse of unchanged isolated layer targets.
     pub atlas_content_gen: u64,
     pub image_content_gen: u64,
-    /// Per-encoder uncached layer encode tracker confirming only targets encoded into the
+    /// Per-encoder layer encode tracker confirming only targets encoded into the
     /// exact `CommandEncoder` passed to `Renderer::before_submit`.
     pub encode_tracker: encode::EncodeTracker,
     pub cache_budget: u64,
