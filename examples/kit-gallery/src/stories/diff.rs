@@ -2,6 +2,8 @@
 //! `DiffView::comment_filter`, `DiffView::file_header`, `DiffView::syntax_theme`, and
 //! edge-whitespace-ignoring `DiffOptions`.
 
+use std::fmt::Write as _;
+
 use rune::{Color, Cursor, El, col, icon, row, text};
 use rune_kit::diff::{DiffLabel, DiffMode, DiffOptions, DiffState, DiffView, FileDiff, FileStatus, FoldRow, LineKind, Side, parse};
 use rune_kit::syntax::{Syntax, SyntaxTheme};
@@ -16,7 +18,10 @@ rename to src/backoff.rs
 ";
 
 pub(crate) fn sample_diff() -> DiffState {
-    let middle: String = (4..=36).map(|i| format!("    let step_{i} = delay({i});\n")).collect();
+    let mut middle = String::new();
+    for i in 4..=36 {
+        writeln!(middle, "    let step_{i} = delay({i});").ok();
+    }
     let old = format!(
         "pub fn retry(tries: u32) -> u32 {{\n    let base = 100;\n    let cap = 1000;\n{middle}    base.min(cap)\n}}\n"
     );

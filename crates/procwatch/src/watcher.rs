@@ -76,9 +76,11 @@ impl Watcher {
         if let Some((then, first)) = window.first()
             && now.duration_since(*then) >= c.growth_window.mul_f64(0.9)
         {
-            let rising = window.windows(2).all(|w| w[1].1.footprint >= w[0].1.footprint);
             let grew = s.footprint.saturating_sub(first.footprint);
-            if rising && grew >= c.warn_growth && self.growth.pass(now, c.growth_window) {
+            if grew >= c.warn_growth
+                && window.windows(2).all(|w| w[1].1.footprint >= w[0].1.footprint)
+                && self.growth.pass(now, c.growth_window)
+            {
                 out.push(event(
                     Kind::Growth,
                     format!(

@@ -20,6 +20,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use rune::tok::{self, radius, space, type_};
@@ -49,9 +50,8 @@ struct State {
     dialog_note: Option<String>,
 }
 
-fn display_name(path: &Path) -> String {
-    path.file_name()
-        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+fn display_name(path: &Path) -> Cow<'_, str> {
+    path.file_name().unwrap_or_else(|| path.as_os_str()).to_string_lossy()
 }
 
 fn names(files: &[PathBuf]) -> String {
@@ -131,7 +131,7 @@ fn file_row(index: usize, path: &Path) -> El {
     let name = display_name(path);
     row().key(format!("file-{index}")).w(594.0).items_center().gap(space::S2)
         .px(space::S2).py(space::S1).radius(radius::MD).fill(t.card).border(1.0, t.card_border)
-        .child(text(&name).font(type_::LABEL).color(t.text).grow(1.0))
+        .child(text(name.as_ref()).font(type_::LABEL).color(t.text).grow(1.0))
         .child(action_button(format!("open-{index}"), "Open", format!("Open {name}"), path.to_path_buf(), PathAction::Open))
         .child(action_button(format!("reveal-{index}"), "Reveal", format!("Reveal {name}"), path.to_path_buf(), PathAction::Reveal))
 }

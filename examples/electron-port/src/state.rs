@@ -502,18 +502,20 @@ pub(crate) fn parse_deep_link(url: &str) -> Option<String> {
 
 fn slug_from_name(name: &str, fallback_num: usize) -> String {
     let mut out = String::with_capacity(name.len());
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else if (ch == '-' || ch == '_' || ch == ' ') && !out.ends_with('-') {
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(char::from(b.to_ascii_lowercase()));
+        } else if matches!(b, b'-' | b'_' | b' ') && !out.is_empty() && !out.ends_with('-') {
             out.push('-');
         }
     }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
+    if out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
         format!("doc-{fallback_num}")
     } else {
-        trimmed.to_owned()
+        out
     }
 }
 
