@@ -208,8 +208,18 @@ impl RuntimeCore {
             return false;
         }
         let Some(armed) = bridge.armed_pose_layer().copied() else {
+            let can_lazy_arm = bridge.contents.len() == 1
+                && bridge.contents[0].root_node == viewport_id
+                && bridge.contents[0]
+                    .painted_coverage
+                    .validate_direct_pose(bridge.contents[0].instances.len())
+                    .is_ok()
+                && self.viewport_allows_pose_only_scroll(viewport_id);
             if let Some(bridge) = self.paint.present.as_deref_mut() {
                 bridge.record_pose_wheel_frame();
+                if can_lazy_arm {
+                    bridge.request_lazy_pose_arm();
+                }
                 bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
             }
             return false;

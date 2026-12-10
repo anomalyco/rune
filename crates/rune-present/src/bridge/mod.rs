@@ -258,6 +258,8 @@ pub struct PresentBridge {
     pose_telemetry: PoseTelemetry,
     /// Set when a pose-eligible wheel delta arrived since the last frame.
     pending_pose_wheel: bool,
+    /// Set lazily when a wheel/trackpad gesture targets an unarmed pose-eligible retained viewport.
+    wants_lazy_pose_arm: bool,
     /// Monotonic revision bumped whenever `base_instances` is saved on a normal commit.
     base_stream_rev: u64,
     /// Last `base_stream_rev` for which host arming was already attempted (prevents re-arming on
@@ -362,6 +364,7 @@ impl PresentBridge {
             pose_state: PoseFastPathState::Full,
             pose_telemetry: PoseTelemetry::default(),
             pending_pose_wheel: false,
+            wants_lazy_pose_arm: false,
             base_stream_rev: 0,
             last_arm_attempted_rev: 0,
             pose_burst_needs_hover_refresh: false,
@@ -512,8 +515,6 @@ impl PresentBridge {
             CapturedLayer::Fallback { id: fid, .. } => *fid == id,
         })
     }
-
-
 
     /// Returns `true` when any host drawable submission is still awaiting scanout confirmation.
     #[inline]
@@ -702,6 +703,7 @@ impl PresentBridge {
         self.shifts.clear();
         self.spliced_captures.clear();
         self.last_composited_frame_id = None;
+        self.wants_lazy_pose_arm = false;
         self.reset_pose_to_full_quiet();
     }
 

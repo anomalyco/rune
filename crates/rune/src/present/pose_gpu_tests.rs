@@ -831,4 +831,47 @@ fn scroll_chain_handoff_and_scroll_observer_callback_reject_with_exact_reasons()
         Err(PoseRejectReason::DragOrResizeActive),
         "held pointer press/drag must reject pose-only"
     );
+
+    // Lazy arming on scroll gesture: non-wheel UI rebuilds (typing, streaming, status ticks)
+    // MUST NOT request ArmAndDraw; an actual wheel event on the eligible retained scrollport DOES!
+    let mut rt_lazy = Runtime::new(
+        DocState::new(800.0),
+        doc_view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt_lazy.frame(0.0);
+    assert!(
+        !rt_lazy
+            .core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "initial commit without wheel must not request lazy pose arm"
+    );
+    rt_lazy.update(|s, _| s.extra_flag = true);
+    let _ = rt_lazy.frame(0.0);
+    assert!(
+        !rt_lazy
+            .core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "non-wheel UI rebuild must not stage ArmAndDraw"
+    );
+    rt_lazy.wheel_event(WheelEvent::new(0.0, -24.0).at(60.0, 100.0).precise(true));
+    assert!(
+        rt_lazy
+            .core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "first wheel event on eligible retained scrollport must request lazy pose arm"
+    );
 }

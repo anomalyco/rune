@@ -536,6 +536,7 @@ impl PresentBridge {
     /// holds zero retained layers, pending confirmations, or undrained feedback/fences so
     /// `PaintState::present` can drop back to `None` (joining any background thread cleanly).
     pub fn rest(&mut self, idle_rest: bool) -> bool {
+        self.wants_lazy_pose_arm = false;
         self.reset_pose_to_full_quiet();
         self.prev_contents.clear();
         if self.prev_contents.capacity() > 16 {
@@ -604,6 +605,7 @@ impl PresentBridge {
         self.committed.clear();
         self.committed_order.clear();
         self.prune_retired_generations(true);
+        self.wants_lazy_pose_arm = false;
         self.reset_pose_to_full_quiet();
         self.has_base_stream = false;
         self.last_composited_frame_id = None;

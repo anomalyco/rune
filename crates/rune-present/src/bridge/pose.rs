@@ -51,10 +51,24 @@ impl PresentBridge {
         self.base_stream_rev == 0 || self.last_arm_attempted_rev == self.base_stream_rev
     }
 
+    /// Requests lazy GPU pose arming on the next commit because an actual wheel/trackpad scroll
+    /// gesture targeted an eligible unarmed retained viewport.
+    #[inline]
+    pub fn request_lazy_pose_arm(&mut self) {
+        self.wants_lazy_pose_arm = true;
+    }
+
+    /// Returns `true` when a wheel/trackpad scroll gesture has requested lazy GPU pose arming.
+    #[inline]
+    pub fn wants_lazy_pose_arm(&self) -> bool {
+        self.wants_lazy_pose_arm
+    }
+
     /// Records that host arming was attempted for the current `base_stream_rev`.
     #[inline]
     pub fn mark_arm_attempted_for_current_rev(&mut self) {
         self.last_arm_attempted_rev = self.base_stream_rev;
+        self.wants_lazy_pose_arm = false;
     }
 
     /// Consumes whether a completed pose-only scroll burst needs a trailing hover refresh.
@@ -177,6 +191,7 @@ impl PresentBridge {
     /// `[prefix, raw_retained_instances, suffix]`.
     pub fn commit_armed_pose(&mut self, armed: ArmedPoseLayer) -> PoseFastPathEffect {
         self.pending_pose_wheel = false;
+        self.wants_lazy_pose_arm = false;
         step_pose_fast_path(
             &mut self.pose_state,
             PoseFastPathEvent::Arm(armed),

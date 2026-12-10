@@ -176,8 +176,6 @@ impl RuntimeCore {
         false
     }
 
-
-
     /// Opens capture for node `args.node_index` when it carries `El::retained_layer`.
     ///
     /// Sets `clip` and `pinh_clip` to `NO_CLIP` so outer viewport/ancestor clipping never pollutes

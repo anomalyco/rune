@@ -117,9 +117,10 @@ impl Host {
         (self.app.rt().last_composited_present_frame_id(), false)
     }
 
-    /// After a normal full commit, checks whether the window has one eligible direct source-over
-    /// retained layer and stages [`StagedPoseOp::ArmAndDraw`] on the renderer so this commit frame
-    /// arms `[prefix, raw_retained_instances, suffix]` once for future 16 B pose-only wheel frames.
+    /// Lazily stages [`StagedPoseOp::ArmAndDraw`] only when an actual wheel/trackpad scroll
+    /// gesture requested arming (`bridge.wants_lazy_pose_arm()`) on one eligible direct
+    /// source-over retained layer. Non-wheel UI rebuilds (typing, streaming, status ticks) leave
+    /// `wants_lazy_pose_arm == false` so partial damage and `LoopOnly` fast paths stay untouched.
     pub(in crate::window) fn maybe_stage_arm_retained_pose(
         &mut self,
         size: (u32, u32),
@@ -151,9 +152,9 @@ impl Host {
         };
         let (atlas_epoch, binding_epoch) = renderer.pose_epochs();
         let arm_plan = rt.paint.present.as_deref().and_then(|bridge| {
-            // Never re-arm on repeated non-pose frames that did not produce a new base commit
-            // (preserving partial-damage / loop-only fast paths on unrelated sibling updates).
-            if bridge.already_attempted_arm_for_current_rev() {
+            // Arm strictly lazily on an actual wheel/scroll gesture (never on typing, streaming,
+            // or status-label rebuilds) and at most once per `base_stream_rev`.
+            if !bridge.wants_lazy_pose_arm() || bridge.already_attempted_arm_for_current_rev() {
                 return None;
             }
             let frame = bridge.latest_frame()?;
