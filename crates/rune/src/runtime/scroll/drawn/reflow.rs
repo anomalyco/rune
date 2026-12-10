@@ -194,9 +194,8 @@ pub(super) fn add_phase_px(phase_px: &mut f64, shift_int: &mut i64, delta_px: f6
     let total = *phase_px + delta_px;
     let rem = total.rem_euclid(1.0);
     *shift_int = shift_int.saturating_add((total - rem).round() as i64);
-    let (centered, carry) = center_with_carry(rem);
-    if centered == 0.0 {
-        *shift_int = shift_int.saturating_add(carry);
+    if center_phase_px(rem) == 0.0 {
+        if rem >= 0.5 { *shift_int = shift_int.saturating_add(1); }
         *phase_px = 0.0;
     } else {
         *phase_px = rem;
