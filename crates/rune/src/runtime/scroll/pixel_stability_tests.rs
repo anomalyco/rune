@@ -205,27 +205,116 @@ fn detached_keep_on_screen_fold_has_zero_pixel_jitter() {
 }
 
 #[test]
-fn motion_gate_pixel_jitter_rule_catches_stationary_glyph_shift() {
+fn boundary_and_overflow_collapse_pass_paint_keep_strict_every_frame() {
+    // Tests both boundary crossing (0 -> overflowing -> 0) and overflowing collapse where in-flight
+    // row_dy exceeds remaining overflow, with PaintKeep strict parity enabled (not via motion_gate,
+    // which disables PaintKeep).
+    for (scale, viewport_h, above_h, steps) in [
+        (1.5f32, 320.0, 0.0, 16usize),   // 0 -> overflowing -> 0
+        (1.6666666, 320.0, 0.0, 16),     // fractional scale boundary cross
+        (1.5, 260.0, 180.0, 12),         // overflowing collapse where row_dy > remaining overflow
+        (1.8, 260.0, 180.0, 12),
+    ] {
+        let mut rt = Runtime::new(
+            FoldState { open: false, steps, viewport_h, above_h },
+            fold_view,
+            (400.0, viewport_h + 40.0),
+            Env::new(true, scale),
+        );
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        for open in [true, false, true, false] {
+            rt.update(move |s, _| s.open = open);
+            for f in 0..45 {
+                rt.frame(if f == 0 { 0.0 } else { 1.0 / 60.0 });
+                assert_eq!(
+                    rt.paint_keep_mismatches(),
+                    0,
+                    "scale={scale} vh={viewport_h} open={open} f={f}: PaintKeep mismatch"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn shorter_folding_column_beside_taller_sibling_stays_pixel_locked() {
+    // A shorter folding growth stack beside a taller fixed sibling column that holds viewport
+    // overflow: scroll does not track the shorter column's row_dy, so stationary rows must not
+    // jitter and SnapPhase's debug invariant must not panic.
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let mut group = col().w_full().child(row().key("trig").h(28.0).w_full().child(text("Fold").color(Color::WHITE)));
+        if *open {
+            for i in 0..6 {
+                group = group.child(row().key(format!("s{i}")).h(20.0).w_full().child(text("Row").color(Color::WHITE)));
+            }
+        }
+        let short_stack = col()
+            .key("short")
+            .w(180.0)
+            .growth(GrowthSpec::default())
+            .child(col().key("top-card").w_full().h(40.0).fill(Color::WHITE).child(text("Top").color(Color::BLACK)))
+            .child(col().key("fold").w_full().fold_glide(rune_motion::Spring::new(0.20, 0.0)).child(group))
+            .child(row().key("tail").h(24.0).w_full().child(text("Tail").color(Color::WHITE)));
+        let tall_sibling = el().key("tall").w(180.0).h(500.0);
+        col().size(400.0, 340.0).pt(10.25).child(
+            col()
+                .key("vp")
+                .size(400.0, 300.0)
+                .scroll(ScrollSpec::stick_bottom())
+                .child(row().w_full().child(short_stack).child(tall_sibling)),
+        )
+    }
+
+    for scale in [1.0f32, 1.5, 1.8] {
+        let mut rt = Runtime::new(false, view, (400.0, 340.0), Env::new(true, scale));
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        for open in [true, false] {
+            rt.update(move |s, _| *s = open);
+            for f in 0..45 {
+                rt.frame(if f == 0 { 0.0 } else { 1.0 / 60.0 });
+                assert_eq!(rt.paint_keep_mismatches(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn motion_gate_pixel_jitter_rule_catches_stationary_glyph_and_box_shifts() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
-        col().size(400.0, 200.0).child(text("Steady").key("label").color(Color::WHITE))
+        col().size(400.0, 200.0)
+            .child(text("Steady").key("label").color(Color::WHITE))
+            .child(el().key("card").size(80.0, 24.0).fill(Color::WHITE))
     }
     let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.5));
     rt.core_mut().enable_paint_rank();
     rt.frame(0.0);
     let els = rt.elements();
     let label_path = els.iter().find(|e| e.key.as_deref() == Some("label")).unwrap().path.clone();
+    let card_path = els.iter().find(|e| e.key.as_deref() == Some("card")).unwrap().path.clone();
     let base_paints = rt.core().paints();
 
+    // 1. Glyph bounds shift, 2. interior glyph hash shift (same outer bounds), 3. box shift.
     let mut rec = motion_gate::Recording::new((400.0, 200.0), 60.0);
     rec.start = 0;
-    for dy in [0.0f32, 0.0, 1.0, 0.0] {
+    for step in 0..4usize {
         rec.commits(false, 0);
         let mut paints = base_paints.clone();
-        if let Some(p) = paints.get_mut(&(label_path.clone(), false))
-            && let Some((ref mut g, _)) = p.glyph_px
+        if step == 2
+            && let Some(p) = paints.get_mut(&(label_path.clone(), false))
+            && let Some((ref mut g, _, ref mut h)) = p.glyph_px
         {
-            g[1] += dy;
-            g[3] += dy;
+            g[1] += 1.0;
+            g[3] += 1.0;
+            *h ^= 0x55AA;
+        }
+        if step == 2
+            && let Some(p) = paints.get_mut(&(card_path.clone(), false))
+            && let Some(ref mut b) = p.box_px
+        {
+            b[1] += 1.0;
+            b[3] += 1.0;
         }
         rec.sample_with(&els, Some(&paints));
     }
@@ -233,7 +322,28 @@ fn motion_gate_pixel_jitter_rule_catches_stationary_glyph_shift() {
         .into_iter()
         .filter(|f| f.kind == "pixel-jitter")
         .collect();
-    assert_eq!(findings.len(), 1, "expected pixel-jitter finding, got {findings:?}");
-    assert_eq!(findings[0].frame, 2);
-    assert!(findings[0].detail.contains("glyph"), "{}", findings[0].detail);
+    assert_eq!(findings.len(), 2, "expected glyph + box pixel-jitter findings, got {findings:?}");
+    assert!(findings.iter().any(|f| f.frame == 2 && f.detail.contains("glyph")), "{findings:?}");
+    assert!(findings.iter().any(|f| f.frame == 2 && f.detail.contains("box")), "{findings:?}");
+
+    // Interior glyph shift (same outer bounds, different per-glyph hash).
+    let mut rec_h = motion_gate::Recording::new((400.0, 200.0), 60.0);
+    rec_h.start = 0;
+    for step in 0..3usize {
+        rec_h.commits(false, 0);
+        let mut paints = base_paints.clone();
+        if step == 1
+            && let Some(p) = paints.get_mut(&(label_path.clone(), false))
+            && let Some((_, _, ref mut h)) = p.glyph_px
+        {
+            *h ^= 0xDEAD_BEEF;
+        }
+        rec_h.sample_with(&els, Some(&paints));
+    }
+    let interior: Vec<_> = motion_gate::check(&rec_h)
+        .into_iter()
+        .filter(|f| f.kind == "pixel-jitter")
+        .collect();
+    assert_eq!(interior.len(), 1, "expected interior glyph hash finding, got {interior:?}");
+    assert!(interior[0].detail.contains("interior glyph"), "{}", interior[0].detail);
 }

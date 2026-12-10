@@ -348,8 +348,9 @@ fn rolled_digits_keep_identical_baseline_at_fractional_scales() {
         )
     }
 
+    const KEYS: [&str; 9] = ["odo-a0", "odo-a1", "odo-a2", "odo-a3", "odo-a4", "odo-a5", "odo-a6", "odo-a7", "odo-a8"];
     for (idx, scale) in SCALES.into_iter().enumerate() {
-        let key: &'static str = Box::leak(format!("odo-align-{idx}").into_boxed_str());
+        let key = KEYS[idx];
         let mut rt = rune::Runtime::new(
             State { key, label: "9" },
             view,

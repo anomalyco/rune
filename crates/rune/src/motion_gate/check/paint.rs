@@ -57,9 +57,9 @@ pub struct Paint {
     pub exact_px: Option<[f32; 4]>,
     /// Snapped painted box edges `[x0, y0, x1, y1]` in device px, for `pixel-jitter`.
     pub box_px: Option<[f32; 4]>,
-    /// Device-pixel bounding box `[min_x0, min_y0, max_x1, max_y1]` and count of emitted
-    /// `KIND_GLYPH` instances on this node, for `pixel-jitter`.
-    pub glyph_px: Option<([f32; 4], u32)>,
+    /// Device-pixel bounding box `[min_x0, min_y0, max_x1, max_y1]`, count, and per-glyph
+    /// position hash of emitted non-apron `KIND_GLYPH` instances on this node, for `pixel-jitter`.
+    pub glyph_px: Option<([f32; 4], u32, u64)>,
 }
 
 impl Default for Paint {

@@ -124,9 +124,6 @@ pub(crate) enum PaintContain {
     /// Snap this element and its subtree rigidly against its own window-point origin
     /// (`El::paint_contained_self`).
     SelfOrigin,
-    /// Skip paint-only `offset_delta_px` snapping on this element's `El::offset` while preserving
-    /// `exact_off` for descendants (`El::pixel_snap_offset(false)`).
-    NoOffsetSnap,
 }
 
 pub(crate) use crate::el::visuals::shape_builder::{PassiveShapeMode, ShapeBuilder};
@@ -319,6 +316,9 @@ pub struct VisualCold {
     /// `El::hairline`: scales its thin axis by half around its midpoint at paint time, matching
     /// CSS `height: 1px; transform: scaleY(0.5)` across DPI scales.
     pub(crate) hairline: bool,
+    /// `El::pixel_snap_offset(false)`: skip paint-only `offset_delta_px` snapping on this
+    /// element's `El::offset` while preserving `exact_off` for descendants.
+    pub(crate) no_offset_snap: bool,
     /// `El::growth_card`: clamps a bordered card's painted bottom to its enclosing streaming row's
     /// presented bottom (`[inset_bottom_pt, min_h_pt]`) so its rounded bottom border stays intact
     /// while interior rows/lines grow smoothly inside it.
@@ -445,6 +445,7 @@ impl Empty for VisualCold {
         paint_contain: None,
         motion_snaps: false,
         hairline: false,
+        no_offset_snap: false,
         growth_card: None,
         offset: [0.0; 2],
         paint_alpha: 1.0,

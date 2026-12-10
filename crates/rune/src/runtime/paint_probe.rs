@@ -8,12 +8,12 @@ use crate::motion_gate::check::paint::{C_BORDER, C_FILL, C_GRADIENT, C_OUTLINE, 
 pub(in crate::runtime) struct PixelProbe {
     pub(in crate::runtime) exact_px: [f32; 4],
     pub(in crate::runtime) box_px: [f32; 4],
-    pub(in crate::runtime) glyph_px: Option<([f32; 4], u32)>,
+    pub(in crate::runtime) glyph_px: Option<([f32; 4], u32, u64)>,
 }
 
 impl RuntimeCore {
     /// Captures node `i`'s unsnapped exact rect, snapped box rect, and emitted `KIND_GLYPH`
-    /// device-pixel bounds when `motion_gate` recording (`paint_rank`) is enabled.
+    /// device-pixel bounds + position hash when `motion_gate` recording (`paint_rank`) is enabled.
     pub(in crate::runtime) fn record_pixel_probe(
         &mut self,
         i: usize,
@@ -21,19 +21,32 @@ impl RuntimeCore {
         box_px: [f32; 4],
         content_start: usize,
     ) {
+        use std::hash::Hasher;
         let mut g_bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let mut g_count = 0u32;
+        let mut h = rune_motion::Fx::default();
+        let is_icon = self.tree.nodes[i].vis.icon.is_some();
         for inst in &self.instances[content_start..] {
             if inst.params[1] == crate::render::KIND_GLYPH {
-                let [x, y, w, h] = inst.rect;
+                // Skip icons with an active 1-texel filtering apron (rotating/scaling icons drop
+                // their transparent apron at rest, which shifts quad bounds without moving ink).
+                if is_icon && !self.paint.icon_aprons().is_empty() && inst.uv[2] > 0.0 {
+                    let key = [inst.uv[0].to_bits(), inst.uv[1].to_bits(), inst.params[2].to_bits()];
+                    if self.paint.icon_aprons().contains(&key) {
+                        continue;
+                    }
+                }
+                let [x, y, w, h_px] = inst.rect;
                 g_bounds[0] = g_bounds[0].min(x);
                 g_bounds[1] = g_bounds[1].min(y);
                 g_bounds[2] = g_bounds[2].max(x + w);
-                g_bounds[3] = g_bounds[3].max(y + h);
+                g_bounds[3] = g_bounds[3].max(y + h_px);
+                h.write_u32(x.to_bits());
+                h.write_u32(y.to_bits());
                 g_count += 1;
             }
         }
-        let glyph_px = (g_count > 0).then_some((g_bounds, g_count));
+        let glyph_px = (g_count > 0).then_some((g_bounds, g_count, h.finish()));
         let n_nodes = self.tree.nodes.len();
         if self.paint.pixel_probes.len() < n_nodes {
             self.paint.pixel_probes.resize(n_nodes, None);

@@ -52,11 +52,9 @@ impl El {
     /// shifts rolled children by ±1 device pixel relative to unrolled siblings.
     pub fn pixel_snap_offset(mut self, on: bool) -> Self {
         if !on {
-            self.vis.cold_mut().paint_contain = Some(crate::el::PaintContain::NoOffsetSnap);
-        } else if let Some(c) = self.vis.cold.get_mut_if_some()
-            && c.paint_contain == Some(crate::el::PaintContain::NoOffsetSnap)
-        {
-            c.paint_contain = None;
+            self.vis.cold_mut().no_offset_snap = true;
+        } else if let Some(c) = self.vis.cold.get_mut_if_some() {
+            c.no_offset_snap = false;
         }
         self
     }
