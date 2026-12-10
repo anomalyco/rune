@@ -10,6 +10,7 @@ mod glyph;
 mod image;
 mod layers;
 mod segments;
+mod shadow_spans;
 mod shapes;
 mod surface;
 mod turn;
@@ -24,7 +25,7 @@ use surface::Surface;
 pub(super) use exec::{Exec, Spawn};
 pub(super) use fp16::{f16, f16x4};
 
-use super::bin::{Bins, Solid, TILE_H, TILE_W, interior, intersect};
+use super::bin::{Bins, Solid, TILE_H, TILE_W, interior};
 use super::backdrop;
 use super::blend::q;
 use super::cache::LayerCache;
@@ -282,9 +283,26 @@ impl Painter<'_, '_> {
                 let clip = Clip::of_stops(i, self.scene.fade_stops);
                 self.triangle(i, r, &clip);
             }
-            Some(kind @ (Kind::Inset | Kind::Dashed)) => {
+            Some(Kind::Inset) => {
                 let clip = Clip::of_stops(i, self.scene.fade_stops);
-                self.shaded(i, kind, r, &clip, None);
+                if i.params[2] >= shader_consts::INSET_SHARP_SIGMA
+                    && i.params[2].is_finite()
+                    && i.params[0].is_finite()
+                    && i.uv[0].is_finite()
+                    && i.uv[1].is_finite()
+                {
+                    self.inset_blurred(i, r, &clip);
+                } else {
+                    self.shaded(i, Kind::Inset, r, &clip, None);
+                }
+            }
+            Some(Kind::Dashed) => {
+                let clip = Clip::of_stops(i, self.scene.fade_stops);
+                if i.uv[3] > 0.5 {
+                    self.shaded(i, Kind::Dashed, r, &clip, None);
+                } else {
+                    self.dashed(i, r, &clip);
+                }
             }
             Some(Kind::BackdropBlur) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.backdrop(i, r, &clip); }
             Some(Kind::Effect) => {
@@ -303,6 +321,7 @@ impl Painter<'_, '_> {
         let gradient_row = kind == Kind::Gradient && i.params[0] <= 0.0;
         let segs = self.segments(r, solid, clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
+            if seg.vis.is_empty() { continue; }
             let py = y as f32 + 0.5;
             let (whole, (ia, ib)) = (seg.whole, seg.solid);
             let c = if gradient_row {
@@ -327,46 +346,46 @@ impl Painter<'_, '_> {
         self.segs = segs;
     }
 
-    /// A `KIND_SHADOW`, its y samples taken once a row and each column's sum once for every row
-    /// that samples the same (all but the rows near its corners), so a pixel costs a blend.
-    fn shadow(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
-        let mut key = None;
-        let mut sums = [f32::NAN; TILE_W as usize];
-        let cx = i.rect[0] + i.rect[2] * 0.5;
+    /// A `KIND_DASHED` border (`!(i.uv[3] > 0.5)`): skips the hollow interior strictly inside
+    /// `soft + bw` where `ring == 0.0`, avoiding `sd_rounded` and `ring_arc` there. Text
+    /// decorations (`i.uv[3] > 0.5`) never take this path.
+    fn dashed(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
+        let bw = i.params[0];
+        let soft = i.params[2].max(shader_consts::SOFT_MIN);
+        let edges = [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]];
+        if bw == 0.0 && soft.is_finite() && edges.iter().all(|v| v.is_finite()) && i.radii.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let hole = (bw > 0.0
+            && bw.is_finite()
+            && soft.is_finite()
+            && i.rect[2] > 0.0
+            && i.rect[3] > 0.0
+            && edges.iter().all(|v| v.is_finite())
+            && i.radii.iter().all(|v| v.is_finite()))
+        .then(|| Solid {
+            edges,
+            radii: shadow_spans::safe_solid_radii(i.radii, edges),
+            inset: soft + bw + shadow_spans::ulp_pad(edges),
+        });
         let segs = self.segments(r, None, clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
+            if seg.vis.is_empty() {
+                continue;
+            }
             let py = y as f32 + 0.5;
-            let (whole, vis) = (seg.whole, &seg.vis);
-            let row = shade::shadow_row(i, py);
-            if key != Some(row.key()) {
-                key = Some(row.key());
-                sums = [f32::NAN; TILE_W as usize];
-            }
-            // Where the row's colour is one value, it's a span; a pixel short of each end, so
-            // rounding in `px - cx` can't put an end pixel on the wrong side.
-            let (fa, fb, flat) = match row.flat().filter(|_| i.uv[2] <= 0.0) {
-                Some((reach, cov)) => {
-                    let (a, b) = centres(intersect((cx - reach, cx + reach), whole), r[0], r[2]);
-                    (a + 1, b.saturating_sub(1).max(a + 1), i.fill.map(|v| v * cov))
-                }
-                None => (r[2], r[2], [0.0; 4]),
+            let whole = seg.whole;
+            let (ha, hb) = match &hole {
+                Some(h) => centres(h.span(py), r[0], r[2]),
+                None => (r[2], r[2]),
             };
-            for (va, vb) in vis.iter() {
-                if fb > fa { self.put_span(fa.max(va), fb.min(vb), y, flat); }
-            }
-            for x in vis.iter().flat_map(|(a, b)| a..b).filter(|&x| x < fa || x >= fb) {
-                let px = x as f32 + 0.5;
-                let dx = px - cx;
-                let cov = if row.inside(dx) { shade::SHADOW_INSIDE } else {
-                    let s = &mut sums[(x - self.tile[0]) as usize];
-                    if s.is_nan() { *s = row.sum(dx); }
-                    *s
-                };
-                let c = shade::shadow_cov(i, &row, px, cov);
-                if c == [0.0; 4] { continue; }
-                let a = if px >= whole.0 && px <= whole.1 { 1.0 } else { clip.alpha([px, py]) };
-                self.stats.shaded_px += 1;
-                if a > 0.0 { self.put(x, y, c.map(|v| v * a)); }
+            for (va, vb) in seg.vis.iter() {
+                for x in va..ha.clamp(va, vb) {
+                    self.pixel(i, Kind::Dashed, clip, whole, x, y);
+                }
+                for x in hb.clamp(va, vb)..vb {
+                    self.pixel(i, Kind::Dashed, clip, whole, x, y);
+                }
             }
         }
         self.segs = segs;

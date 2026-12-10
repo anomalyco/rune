@@ -101,6 +101,9 @@ pub(in crate::render::cpu_boot) struct ShadowRow {
     /// Within `|x| <= mid.0` every sample's erf pair is exactly `1 - 0`: the row's value there is
     /// `mid.1` whatever `x` is.
     pub mid: (f32, f32),
+    /// Beyond `|x| >= zero_reach` (or whenever `step == 0.0`), every sample's erf pair cancels
+    /// to exact `0.0` and `inside(x)` is false.
+    zero_reach: f32,
 }
 
 impl ShadowRow {
@@ -137,9 +140,23 @@ impl ShadowRow {
         (self.mid.0 > 0.0).then_some(self.mid)
     }
 
+    /// Whether this row's vertical blur window collapsed (`step == 0.0`), making the shadow
+    /// integral provably `0.0` at every `x`.
+    #[inline]
+    pub(in crate::render::cpu_boot) fn is_zero_row(&self) -> bool {
+        self.step == 0.0
+    }
+
+    /// Whether `x` (from the shadow's centre) lies strictly beyond every sample's erf support
+    /// (and outside `inside(x)`), where `shadow` returns exact `0.0`.
+    #[inline]
+    pub(in crate::render::cpu_boot) fn is_zero(&self, x: f32) -> bool {
+        self.step == 0.0 || x.abs() >= self.zero_reach
+    }
+
     /// The erf sum at `x` (from the shadow's centre), outside the interior.
     pub(in crate::render::cpu_boot) fn sum(&self, x: f32) -> f32 {
-        if self.step == 0.0 {
+        if self.step == 0.0 || x.abs() >= self.zero_reach {
             return 0.0;
         }
         if x.abs() <= self.mid.0 {
@@ -155,14 +172,10 @@ impl ShadowRow {
     }
 }
 
-pub(in crate::render::cpu_boot) fn shadow_row(i: &Instance, py: f32) -> ShadowRow {
-    let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
-    let y = py - (i.rect[1] + half[1]);
-    let sigma = i.params[2].max(shader_consts::SHADOW_MIN_SIGMA);
-    let radii = shadow_radii(i, half);
+fn shadow_row_for(y: f32, py: f32, half: [f32; 2], sigma: f32, radii: [f32; 4]) -> ShadowRow {
     let corner = radii[0].max(radii[1]).max(radii[2]).max(radii[3]);
     let (lo, hi) = (y - half[1], y + half[1]);
-    if lo > hi || !lo.is_finite() || !hi.is_finite() {
+    if lo > hi || !lo.is_finite() || !hi.is_finite() || !(sigma > 0.0) || !sigma.is_finite() {
         return ShadowRow {
             y,
             py,
@@ -173,11 +186,26 @@ pub(in crate::render::cpu_boot) fn shadow_row(i: &Instance, py: f32) -> ShadowRo
             corner: 0.0,
             k: 0.0,
             mid: (-1.0, 0.0),
+            zero_reach: 0.0,
         };
     }
     let start = (-shader_consts::SHADOW_WINDOW_SIGMA * sigma).clamp(lo, hi);
     let end = (shader_consts::SHADOW_WINDOW_SIGMA * sigma).clamp(lo, hi);
     let step = (end - start) / shader_consts::SHADOW_SAMPLES as f32;
+    if step == 0.0 {
+        return ShadowRow {
+            y,
+            py,
+            samples: [(0.0, 0.0, 0.0); shader_consts::SHADOW_SAMPLES],
+            step: 0.0,
+            half,
+            sigma,
+            corner,
+            k: 0.0,
+            mid: (-1.0, 0.0),
+            zero_reach: 0.0,
+        };
+    }
     let mut s = start + step * 0.5;
     let samples = std::array::from_fn(|_| {
         let at = s;
@@ -198,6 +226,18 @@ pub(in crate::render::cpu_boot) fn shadow_row(i: &Instance, py: f32) -> ShadowRo
     }
     // Shrunk by a part in a million, so rounding in `x ± reach` can't land a pixel short of 5.5.
     let mid = (reach - reach.abs() * 1e-6 - 1e-3, v);
+    // Beyond `max(left, right) + 5.5 / k` (and strictly past `half[0]` so `inside` is false),
+    // every sample's erf pair cancels to exact `0.0`.
+    let max_extent = samples
+        .iter()
+        .map(|s| s.0.max(s.1))
+        .fold(half[0], f32::max)
+        + 5.5 / k;
+    let zero_reach = if max_extent.is_finite() {
+        max_extent + max_extent.abs() * 1e-6 + 1e-3
+    } else {
+        f32::INFINITY
+    };
     ShadowRow {
         y,
         py,
@@ -208,7 +248,28 @@ pub(in crate::render::cpu_boot) fn shadow_row(i: &Instance, py: f32) -> ShadowRo
         corner,
         k,
         mid,
+        zero_reach,
     }
+}
+
+pub(in crate::render::cpu_boot) fn shadow_row(i: &Instance, py: f32) -> ShadowRow {
+    let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
+    let y = py - (i.rect[1] + half[1]);
+    let sigma = i.params[2].max(shader_consts::SHADOW_MIN_SIGMA);
+    let radii = shadow_radii(i, half);
+    shadow_row_for(y, py, half, sigma, radii)
+}
+
+/// `shadow` for one row of a blurred `KIND_INSET` (`i.params[2] >= INSET_SHARP_SIGMA`), using
+/// the spread-adjusted inner box, radii, and `(uv[0], uv[1])` offset.
+pub(in crate::render::cpu_boot) fn inset_shadow_row(i: &Instance, py: f32) -> ShadowRow {
+    let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
+    let spread = i.params[0];
+    let ih = half.map(|v| (v - spread).max(0.0));
+    let m = ih[0].min(ih[1]);
+    let radii = i.radii.map(|r| (r.abs() - spread).min(m).max(0.0));
+    let y = (py - (i.rect[1] + half[1])) - i.uv[1];
+    shadow_row_for(y, py, ih, i.params[2], radii)
 }
 
 /// Applies `KIND_SHADOW`'s optional cutout hole at `p` to blur coverage `cov` and tints by fill.

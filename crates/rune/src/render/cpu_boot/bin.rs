@@ -516,7 +516,7 @@ impl Bins {
                         }
                         let b = non_scope_bounds(i, w as i32, h as i32, inside);
                         *slot = b;
-                        if track_full && matches!(kind, Some(Kind::Rect | Kind::Effect)) && covers_any_full_tile(b, cols, rows) {
+                        if track_full && matches!(kind, Some(Kind::Rect | Kind::Effect)) && covers_any_full_tile(b, w, h, cols, rows) {
                             local_full = true;
                         }
                     }
@@ -536,7 +536,7 @@ impl Bins {
                 }
                 if saw_full.load(Ordering::Relaxed) {
                     for (off, (b, i)) in self.bounds[n..run_end].iter().zip(&scene.instances[n..run_end]).enumerate() {
-                        if covers_any_full_tile(*b, cols, rows)
+                        if covers_any_full_tile(*b, w, h, cols, rows)
                             && matches!(i.kind(), Some(Kind::Rect | Kind::Effect))
                         {
                             scratch.full_tile.push((n + off) as u32);
@@ -562,7 +562,7 @@ impl Bins {
                     }
                     let b = non_scope_bounds(i, w as i32, h as i32, inside);
                     *slot = b;
-                    if track_full && matches!(kind, Some(Kind::Rect | Kind::Effect)) && covers_any_full_tile(b, cols, rows) {
+                    if track_full && matches!(kind, Some(Kind::Rect | Kind::Effect)) && covers_any_full_tile(b, w, h, cols, rows) {
                         scratch.full_tile.push(idx as u32);
                     }
                 }
@@ -578,15 +578,16 @@ impl Bins {
             let b = self.bounds[n];
             if let Some(solid) = opaque_box(i) {
                 let clip = Clip::of(i);
-                let (tx0, ty0) = ((b[0] as u32).div_ceil(TILE_W), (b[1] as u32).div_ceil(TILE_H));
-                let (tx1, ty1) = ((b[2] as u32 / TILE_W).min(cols), (b[3] as u32 / TILE_H).min(rows));
+                let (tx0, tx1, ty0, ty1) = covered_tile_range(b, w, h, cols, rows);
                 for ty in ty0..ty1 {
-                    let (y0, y1) = ((ty * TILE_H) as f32 + 0.5, ((ty + 1) * TILE_H).min(h) as f32 - 0.5);
+                    let y_end = ((ty + 1) * TILE_H).min(h);
+                    let (y0, y1) = ((ty * TILE_H) as f32 + 0.5, (y_end - 1) as f32 + 0.5);
                     let span = |y: f32| intersect(solid.span(y), clip_span(&clip, y));
                     let (top, bottom) = (span(y0), span(y1));
                     let row = (ty * cols) as usize;
                     for tx in tx0..tx1 {
-                        let (x0, x1) = ((tx * TILE_W) as f32 + 0.5, ((tx + 1) * TILE_W).min(w) as f32 - 0.5);
+                        let x_end = ((tx + 1) * TILE_W).min(w);
+                        let (x0, x1) = ((tx * TILE_W) as f32 + 0.5, (x_end - 1) as f32 + 0.5);
                         if top.0 <= x0 && top.1 >= x1 && bottom.0 <= x0 && bottom.1 >= x1 && !self.quiet[row + tx as usize] {
                             scratch.first[row + tx as usize] = n_u32 + 1;
                         }
@@ -656,15 +657,24 @@ fn non_scope_bounds(i: &Instance, w: i32, h: i32, inside: Option<[i32; 4]>) -> [
     inside.map_or(b, |o| cut(b, o))
 }
 
+/// Tile coordinate range `(tx0, tx1, ty0, ty1)` whose viewport-clipped pixel rects
+/// `[tx * TILE_W .. ((tx + 1) * TILE_W).min(w)) × [ty * TILE_H .. ((ty + 1) * TILE_H).min(h))`
+/// lie completely inside `b`.
 #[inline]
-fn covers_any_full_tile(b: [i32; 4], cols: u32, rows: u32) -> bool {
+fn covered_tile_range(b: [i32; 4], w: u32, h: u32, cols: u32, rows: u32) -> (u32, u32, u32, u32) {
     if b[2] <= b[0] || b[3] <= b[1] {
-        return false;
+        return (0, 0, 0, 0);
     }
     let tx0 = (b[0] as u32).div_ceil(TILE_W);
     let ty0 = (b[1] as u32).div_ceil(TILE_H);
-    let tx1 = (b[2] as u32 / TILE_W).min(cols);
-    let ty1 = (b[3] as u32 / TILE_H).min(rows);
+    let tx1 = if b[2] as u32 >= w { cols } else { (b[2] as u32 / TILE_W).min(cols) };
+    let ty1 = if b[3] as u32 >= h { rows } else { (b[3] as u32 / TILE_H).min(rows) };
+    (tx0, tx1, ty0, ty1)
+}
+
+#[inline]
+fn covers_any_full_tile(b: [i32; 4], w: u32, h: u32, cols: u32, rows: u32) -> bool {
+    let (tx0, tx1, ty0, ty1) = covered_tile_range(b, w, h, cols, rows);
     tx0 < tx1 && ty0 < ty1
 }
 

@@ -49,6 +49,8 @@ mod cache_tests;
 #[cfg(test)]
 mod conic_tests;
 #[cfg(test)]
+mod edge_coverage_tests;
+#[cfg(test)]
 mod effect_fallback_tests;
 #[cfg(test)]
 mod image_stamps_tests;
