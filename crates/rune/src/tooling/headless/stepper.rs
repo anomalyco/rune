@@ -52,26 +52,28 @@ pub struct HeadlessStepper<S: 'static> {
     reports: FrameReports,
     observability: HostObservability,
     stage_acc: Rc<RefCell<StageAccumulator>>,
-    gpu: Arc<Gpu>,
-    renderer: Renderer,
-    target: Offscreen,
-    alpha: Option<AlphaSurface>,
+    pub(super) gpu: Arc<Gpu>,
+    pub(super) renderer: Renderer,
+    pub(super) target: Offscreen,
+    pub(super) alpha: Option<AlphaSurface>,
     #[cfg(not(target_arch = "wasm32"))]
     gpu_timer: Option<GpuTimer>,
-    config: HeadlessStepperConfig,
-    target_format: wgpu::TextureFormat,
+    pub(super) config: HeadlessStepperConfig,
+    pub(super) target_format: wgpu::TextureFormat,
     size: (f32, f32),
-    wp: u32,
-    hp: u32,
-    frame_index: u64,
-    time_s: f64,
-    rendered_any: bool,
+    pub(super) wp: u32,
+    pub(super) hp: u32,
+    pub(super) frame_index: u64,
+    pub(super) time_s: f64,
+    pub(super) virtual_clock_s: f64,
+    pub(super) shutter_accum: super::shutter::ShutterAccumulator,
+    pub(super) rendered_any: bool,
     #[cfg(not(target_arch = "wasm32"))]
-    cached_raw_readback: Option<Vec<u8>>,
-    last_timings: Option<PassTimings>,
+    pub(super) cached_raw_readback: Option<Vec<u8>>,
+    pub(super) last_timings: Option<PassTimings>,
     prev_layer_allocations: u64,
-    timings_history: Vec<PassTimings>,
-    record_history: bool,
+    pub(super) timings_history: Vec<PassTimings>,
+    pub(super) record_history: bool,
 }
 
 impl<S: 'static> Drop for HeadlessStepper<S> {
@@ -217,7 +219,8 @@ impl<S: 'static> HeadlessStepper<S> {
             #[cfg(not(target_arch = "wasm32"))]
             gpu_timer,
             config, target_format, size, wp, hp,
-            frame_index: 0, time_s: 0.0, rendered_any: false,
+            frame_index: 0, time_s: 0.0, virtual_clock_s: 0.0,
+            shutter_accum: super::shutter::ShutterAccumulator::new(), rendered_any: false,
             #[cfg(not(target_arch = "wasm32"))]
             cached_raw_readback: None,
             last_timings: None, prev_layer_allocations,
@@ -229,6 +232,7 @@ impl<S: 'static> HeadlessStepper<S> {
     /// `dt = 1.0 / fps` on each subsequent frame), settles pending layout and `settle_ready`
     /// work, renders synchronously to the offscreen GPU target, and returns [`PassTimings`].
     pub fn step_frame(&mut self) -> Result<PassTimings, String> {
+        if let Some(shutter) = self.active_shutter() { return self.step_frame_shuttered(shutter); }
         let (dt, next_index, next_time) = if !self.rendered_any {
             (0.0, 0, 0.0)
         } else {
@@ -277,6 +281,7 @@ impl<S: 'static> HeadlessStepper<S> {
             ));
         }
         let dt = 1.0 / self.config.fps;
+        if let Some(shutter) = self.active_shutter() { return self.seek_to_frame_shuttered(shutter, target_frame); }
         if !self.rendered_any {
             if target_frame == 0 {
                 return self.execute_rendered_frame(0.0, 0, 0.0, true);
@@ -308,6 +313,7 @@ impl<S: 'static> HeadlessStepper<S> {
                 self.time_s
             ));
         }
+        if let Some(shutter) = self.active_shutter() { return self.seek_to_time_shuttered(shutter, target_time_s); }
         if !self.rendered_any && target_time_s <= 1e-12 {
             return self.execute_rendered_frame(0.0, 0, 0.0, true);
         }
@@ -340,6 +346,7 @@ impl<S: 'static> HeadlessStepper<S> {
     /// Reads back the most recently stepped frame as uncompressed straight sRGB RGBA8 bytes
     /// (`RgbaFrame { width, height, bytes }`) without PNG or JPEG encoding overhead.
     pub fn read_rgba_buffer(&mut self) -> Result<RgbaFrame, String> {
+        if let Some(frame) = self.read_shutter_rgba() { return Ok(frame); }
         let (format, premultiplied, width, height) =
             (self.target_format, self.alpha.is_none(), self.wp, self.hp);
         let raw = self.read_raw_target_bytes()?.to_vec();
@@ -350,6 +357,7 @@ impl<S: 'static> HeadlessStepper<S> {
     /// Reads back the most recently stepped frame as uncompressed linear-light RGBA `f32`
     /// channels alongside the raw GPU texture readback bytes.
     pub fn read_linear_rgba_buffer(&mut self) -> Result<LinearRgbaFrame, String> {
+        if let Some(frame) = self.read_shutter_linear() { return Ok(frame); }
         let (format, width, height) = (self.target_format, self.wp, self.hp);
         let raw_bytes = self.read_raw_target_bytes()?.to_vec();
         let rgba = decode_raw_to_linear_f32(&raw_bytes, format);
@@ -385,6 +393,7 @@ impl<S: 'static> HeadlessStepper<S> {
                 self.alpha = Some(AlphaSurface::new(&self.gpu.device, self.target_format, (new_wp, new_hp)));
             }
         }
+        self.shutter_accum.clear();
         #[cfg(not(target_arch = "wasm32"))]
         { self.cached_raw_readback = None; }
         Ok(())
@@ -514,7 +523,7 @@ impl<S: 'static> HeadlessStepper<S> {
         (settle_passes, settled)
     }
 
-    fn step_intermediate(&mut self, dt: f64, frame_index: u64, time_s: f64, is_first_frame: bool) -> Result<(), String> {
+    pub(super) fn step_intermediate(&mut self, dt: f64, frame_index: u64, time_s: f64, is_first_frame: bool) -> Result<(), String> {
         if self.comp.is_some()
             || self.rt.core().has_pending_frame_captures()
             || self.rt.core().has_pending_after_presented()
@@ -525,6 +534,8 @@ impl<S: 'static> HeadlessStepper<S> {
         drop(self.step_runtime_and_settle(dt, is_first_frame));
         self.frame_index = frame_index;
         self.time_s = time_s;
+        self.virtual_clock_s += dt;
+        self.shutter_accum.clear();
         self.rendered_any = true;
         #[cfg(not(target_arch = "wasm32"))]
         { self.cached_raw_readback = None; }
@@ -551,13 +562,12 @@ impl<S: 'static> HeadlessStepper<S> {
         self.renderer.set_srgb_blend(rt_srgb);
     }
 
-    fn execute_rendered_frame(
-        &mut self,
-        dt: f64,
-        frame_index: u64,
-        time_s: f64,
-        is_first_frame: bool,
-    ) -> Result<PassTimings, String> {
+    pub(super) fn execute_rendered_frame(&mut self, dt: f64, frame_index: u64, time_s: f64, is_first_frame: bool) -> Result<PassTimings, String> {
+        self.shutter_accum.clear();
+        self.execute_rendered_frame_inner(dt, frame_index, time_s, is_first_frame, true)
+    }
+
+    pub(super) fn execute_rendered_frame_inner(&mut self, dt: f64, frame_index: u64, time_s: f64, is_first_frame: bool, record: bool) -> Result<PassTimings, String> {
         if self.gpu.is_lost() {
             return Err("GPU device was lost during headless stepping".into());
         }
@@ -745,12 +755,15 @@ impl<S: 'static> HeadlessStepper<S> {
             passes,
         };
 
-        self.frame_index = frame_index;
-        self.time_s = time_s;
-        self.rendered_any = true;
-        self.last_timings = Some(timings.clone());
-        if self.record_history {
-            self.timings_history.push(timings.clone());
+        if record {
+            self.frame_index = frame_index;
+            self.time_s = time_s;
+            self.virtual_clock_s += dt;
+            self.rendered_any = true;
+            self.last_timings = Some(timings.clone());
+            if self.record_history {
+                self.timings_history.push(timings.clone());
+            }
         }
         Ok(timings)
     }

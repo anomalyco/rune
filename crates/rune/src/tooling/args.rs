@@ -30,6 +30,7 @@ pub struct Args {
     pub frames: Option<usize>,
     pub start: f64,
     pub fps: f64,
+    pub(crate) shutter: Option<Shutter>,
     pub(crate) video_fps: Option<f64>,
     pub(crate) seekable: bool,
     pub(crate) until_idle: Option<f64>,
@@ -348,6 +349,7 @@ impl Args {
                     if a.start_mark.is_none() { a.start = num_val(&v)?; }
                 }
                 Some(FlagId::Fps) => a.fps = num_val(&val(&mut i)?)?,
+                Some(FlagId::Shutter) => a.shutter = Some(Shutter::parse(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::VideoFps) => a.video_fps = Some(num_val(&val(&mut i)?)?),
                 Some(FlagId::Seekable) => a.seekable = true,
                 Some(FlagId::UntilIdle) => a.until_idle = Some(num_val(&val(&mut i)?)?),
@@ -464,6 +466,7 @@ impl Args {
                 || self.native
                 || self.realtime
                 || self.inspect_socket.is_some()
+                || self.shutter.is_some()
                 || plan_hot_conflict)
         {
             return Err("--plan cannot be combined with single-run capture, script, or listing flags");
@@ -491,12 +494,13 @@ impl Args {
         if self.stage_only && (self.playground.is_none() || !crop_target) { return Err("--stage-only needs --playground and pixel output"); }
         if self.stage_only && self.whole_window { return Err("--stage-only conflicts with --whole-window"); }
         if !self.fps.is_finite() || self.fps <= 0.0 { return Err("--fps must be finite and above zero"); }
+        if self.shutter.is_some_and(|s| s.validate().is_err()) { return Err("--shutter expects N or N:ANGLE (samples in 1..=64, angle in (0, 360])"); }
         if self.video_fps.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--video-fps must be finite and above zero"); }
         if (self.seekable || self.video_fps.is_some()) && self.video.is_none() { return Err("--seekable and --video-fps need --video"); }
         if self.until_idle.is_some_and(|v| !v.is_finite() || v < 0.0) { return Err("--until-idle must be finite and non-negative"); }
         if self.max_duration.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--max-duration must be finite and above zero"); }
-        if self.native && (self.until_idle.is_some() || self.max_duration.is_some() || self.clip_out.is_some()) { return Err("clip capture flags require a headless run"); }
-        if self.desktop.is_some() && (self.crop_key.is_some() || self.stage_only || self.until_idle.is_some() || self.clip_out.is_some() || self.list_stories.is_some()) { return Err("keyed crop, idle stop, clip metadata and story listing require a single-window capture; drop --desktop"); }
+        if self.native && (self.until_idle.is_some() || self.max_duration.is_some() || self.clip_out.is_some() || self.shutter.is_some()) { return Err("clip capture and shutter flags require a headless run"); }
+        if self.desktop.is_some() && (self.crop_key.is_some() || self.stage_only || self.until_idle.is_some() || self.clip_out.is_some() || self.list_stories.is_some() || self.shutter.is_some()) { return Err("keyed crop, idle stop, clip metadata, shutter and story listing require a single-window capture; drop --desktop"); }
         let settle_target = pixels || self.tree.is_some() || self.frames.is_some();
         if self.settle && !settle_target { return Err("--settle needs --snap, --tree, --video, --out, --strip or --frames"); }
         if !self.tree_at.is_empty() && self.tree.is_none() { return Err("--tree-at needs --tree"); }
@@ -536,6 +540,7 @@ impl Args {
                 || self.clip_out.is_some()
                 || self.first_pixels
                 || self.list_windows
+                || self.shutter.is_some()
                 || inspect_hot_conflict
             {
                 return Err("--inspect-socket cannot combine with one-shot capture, script, export, or listing flags (use --realtime, --duration, or --max-duration for headless mode)");

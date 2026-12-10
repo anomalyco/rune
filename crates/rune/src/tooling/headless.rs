@@ -19,11 +19,13 @@ use super::*;
 #[path = "headless/plan.rs"] mod plan;
 #[path = "headless/rgba.rs"] mod rgba;
 #[path = "headless/shared.rs"] mod shared;
+#[path = "headless/shutter.rs"] mod shutter;
 #[path = "headless/stepper.rs"] mod stepper;
 #[path = "headless/timeline.rs"] mod timeline;
 #[path = "headless/timings.rs"] mod timings;
 #[path = "headless/windows.rs"] mod windows;
 pub use rgba::{HeadlessPixelFormat, HeadlessStepperConfig, LinearRgbaFrame, RgbaFrame};
+pub use shutter::{DEFAULT_SHUTTER_ANGLE, MAX_SHUTTER_SAMPLES, Shutter};
 pub use stepper::HeadlessStepper;
 pub use timings::{PassTimings, RenderPassTiming};
 #[cfg(test)]
@@ -429,7 +431,7 @@ fn run_headless_pool(
         frames,
         snap_frame,
         tree_frames: tree_frames.clone(),
-        dt,
+        dt, virtual_clock_s: 0.0, shutter_accum: shutter::ShutterAccumulator::new(),
         desktop: &desktop,
         gpu: &gpu,
         target_format,
@@ -628,38 +630,27 @@ fn run_headless_pool(
                 crate::frame::profile::take();
                 (procwatch::alloc::thread_allocations(), win.app.rt().stats.commits, crate::frame::profile::thread_cpu_mark())
             };
-            let frame_scope = win.observability.enter_frame(&mut state.reports);
-            let saved_attempt = frame_scope.saved_attempt();
-            let first_frame = k == 0 || win.opened_on_frame == Some(k);
-            let mut deliver = |shot, px| sink.deliver(shot, px);
-            let mut host = HeadlessFrame {
-                state: &mut state,
-                app: win.app.as_mut(),
-                shared_core: &win.shared_core,
-                shortcuts: &win.shortcuts,
-                menus: &mut win.menus,
-                deliver: &mut deliver,
-                k,
-                first_frame,
-                real_t,
-                frame_start,
-                script_had_events: next_ev != script_before,
-                requested_place,
-                want_pixels: false,
-                first_pixels: false,
-                encoded_stamp: None,
-                frame_scope,
-                #[cfg(feature = "frame-profile")]
-                fp_alloc0: alloc0,
-                #[cfg(feature = "frame-profile")]
-                fp_commits0: commits0,
-                #[cfg(feature = "frame-profile")]
-                fp_cpu0: cpu0,
-                #[cfg(feature = "frame-profile")]
-                fp_events: next_ev - events0,
-            };
-            crate::frame::host_step::run(&mut host);
-            state.reports.end_attempt(saved_attempt);
+            if !shutter::try_run_shuttered_frame(
+                &mut state, win, &mut sink, k, real_t, fps, frame_start, next_ev != script_before, &mut requested_place,
+                #[cfg(feature = "frame-profile")] (alloc0, commits0, cpu0, next_ev - events0),
+            ) {
+                let frame_scope = win.observability.enter_frame(&mut state.reports);
+                let saved_attempt = frame_scope.saved_attempt();
+                let first_frame = k == 0 || win.opened_on_frame == Some(k);
+                let mut deliver = |shot, px| sink.deliver(shot, px);
+                let mut host = HeadlessFrame {
+                    state: &mut state, app: win.app.as_mut(), shared_core: &win.shared_core,
+                    shortcuts: &win.shortcuts, menus: &mut win.menus, deliver: &mut deliver,
+                    k, first_frame, real_t, frame_start, script_had_events: next_ev != script_before,
+                    requested_place, want_pixels: false, first_pixels: false, encoded_stamp: None, frame_scope,
+                    #[cfg(feature = "frame-profile")] fp_alloc0: alloc0,
+                    #[cfg(feature = "frame-profile")] fp_commits0: commits0,
+                    #[cfg(feature = "frame-profile")] fp_cpu0: cpu0,
+                    #[cfg(feature = "frame-profile")] fp_events: next_ev - events0,
+                };
+                crate::frame::host_step::run(&mut host);
+                state.reports.end_attempt(saved_attempt);
+            }
             if let Some(err) = state.error.take() { return Err(StartError::Headless(err)); }
             win.limits = state.limits;
             win.frame_anim = state.frame_anim;

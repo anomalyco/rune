@@ -144,8 +144,22 @@ pub(super) fn make_initial_target(
     args: &crate::tooling::Args,
 ) -> Offscreen {
     let wants_snap = args.snap.is_some();
-    let copy_dst = wants_snap && !plan.needs_hdr_pass && args.until_idle.is_some() && args.at.is_none() && args.at_mark.is_none();
-    make_headless_target_with_binding(device, width, height, plan.render_format, copy_dst, wants_snap, plan.needs_hdr_pass)
+    let shutter_active = args.shutter.is_some_and(super::shutter::Shutter::is_active);
+    let copy_dst = (wants_snap
+        && !plan.needs_hdr_pass
+        && args.until_idle.is_some()
+        && args.at.is_none()
+        && args.at_mark.is_none())
+        || (shutter_active && plan.needs_hdr_pass);
+    make_headless_target_with_binding(
+        device,
+        width,
+        height,
+        plan.render_format,
+        copy_dst,
+        wants_snap || shutter_active,
+        plan.needs_hdr_pass,
+    )
 }
 
 /// Verifies a texture lent by [`GpuFrameSink::acquire`] matches `request`.
@@ -446,21 +460,62 @@ impl super::frame::HeadlessLoop<'_> {
     #[inline]
     pub(super) fn new_target(&self, width: u32, height: u32) -> Offscreen {
         let wants_snap = self.args.snap.is_some();
+        let shutter_active = self.args.shutter.is_some_and(super::shutter::Shutter::is_active);
         let hdr_encode = self.has_hdr_gpu_encode();
-        let copy_dst = wants_snap
+        let copy_dst = (wants_snap
             && !hdr_encode
             && self.args.until_idle.is_some()
             && self.args.at.is_none()
-            && self.args.at_mark.is_none();
+            && self.args.at_mark.is_none())
+            || (shutter_active && hdr_encode);
         make_headless_target_with_binding(
             &self.gpu.device,
             width,
             height,
             self.target_format,
             copy_dst,
-            wants_snap,
+            wants_snap || shutter_active,
             hdr_encode,
         )
+    }
+
+    pub(super) fn acquire_gpu_frame_for_shutter(
+        &mut self,
+        k: usize,
+        time_s: f64,
+    ) -> Option<AcquiredGpuFrame> {
+        let in_range = k >= self.start_frame && k < self.start_frame.saturating_add(self.frames);
+        if !in_range || self.error.is_some() {
+            return None;
+        }
+        let hdr_encode = self.has_hdr_gpu_encode();
+        let encode = self.gpu_encode();
+        let format = self.sink_gpu_format();
+        let required_usage = if hdr_encode {
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        } else {
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST
+        };
+        let request = GpuFrameRequest {
+            width: self.wp,
+            height: self.hp,
+            scale: self.scale,
+            index: k - self.start_frame,
+            time_s,
+            format,
+            color: encode.color_info(format, self.renderer.srgb_blend()),
+            required_usage,
+        };
+        match self.gpu_sink.as_mut() {
+            Some(driver) => match driver.acquire(&self.gpu.device, request) {
+                Ok(frame) => Some(frame),
+                Err(err) => {
+                    self.error.get_or_insert(err);
+                    None
+                }
+            },
+            None => None,
+        }
     }
 
     pub(super) fn acquire_gpu_frame(

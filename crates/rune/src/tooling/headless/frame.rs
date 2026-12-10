@@ -174,6 +174,8 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) snap_frame: usize,
     pub(super) tree_frames: Vec<(usize, usize)>,
     pub(super) dt: f64,
+    pub(super) virtual_clock_s: f64,
+    pub(super) shutter_accum: super::shutter::ShutterAccumulator,
     pub(super) desktop: &'a crate::desktop::displays::VirtualDesktop,
     pub(super) gpu: &'a Gpu,
     pub(super) target_format: wgpu::TextureFormat,
@@ -209,15 +211,15 @@ pub(super) struct HeadlessLoop<'a> {
 }
 
 impl HeadlessLoop<'_> {
-    fn record_error(&mut self, err: String) {
+    pub(super) fn record_error(&mut self, err: String) {
         self.error.get_or_insert(err);
     }
     #[inline]
-    fn frame_shot(&self, k: usize) -> Shot {
+    pub(super) fn frame_shot(&self, k: usize) -> Shot {
         shot_for(k, self.start_frame, self.frames, self.snap_frame, self.args, self.has_video, self.has_sink)
     }
     #[inline]
-    fn is_settle_frame(&self, k: usize) -> bool {
+    pub(super) fn is_settle_frame(&self, k: usize) -> bool {
         should_settle_frame(k, self.start_frame, self.frames, self.snap_frame, &self.tree_frames, self.args, self.has_video, self.has_sink || self.gpu_sink.is_some())
     }
 }
@@ -346,7 +348,7 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
     fn step_runtime(&mut self) -> StepInfo {
         let _runtime = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Runtime);
         let s = &mut *self.state;
-        let step = if self.first_frame { 0.0 } else { s.dt };
+        let step = s.step_delta_for(self.first_frame, self.real_t);
         // `RUNE_LOOP_CHECK=1`: every frame asks for a loop-only step first, and the step is
         // compared with the ordinary frame that runs instead, or says why it wouldn't run. A
         // window never asks after a script's kind of event (`LoopFrame::touched`); here the

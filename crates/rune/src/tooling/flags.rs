@@ -300,6 +300,11 @@ define_flags! {
         value: FlagValue::Required("N"),
         description: "frame rate for dumped frames and video (default 60)",
     },
+    Shutter => {
+        name: "--shutter",
+        value: FlagValue::Required("N[:ANGLE]"),
+        description: "render N subframes per captured frame and average in linear light (default angle 180)",
+    },
     Out => {
         name: "--out",
         value: FlagValue::Required("DIR"),

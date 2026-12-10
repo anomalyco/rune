@@ -197,6 +197,7 @@ fn flags_and_parser_stay_synchronized() {
             "--script" => (vec![], Some("script.json")),
             "--frames" | "--every" | "--cols" | "--cpu-boot-threads" => (vec![], Some("4")),
             "--fps" => (vec![], Some("60")),
+            "--shutter" => (vec![], Some("8:180")),
             "--video-fps" => (vec!["--video", "out.mp4"], Some("60")),
             "--seekable" => (vec!["--video", "out.mp4"], None),
             "--until-idle" | "--max-duration" => (vec![], Some("0.5")),

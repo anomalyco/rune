@@ -5,6 +5,7 @@ use std::io::Write;
 use crate::render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR};
 
 use super::frame::SETTLE_PASSES;
+use super::shutter::Shutter;
 
 /// Uncompressed raw sRGB RGBA8 pixel buffer read back directly from an offscreen GPU target
 /// without PNG or JPEG compression overhead.
@@ -194,6 +195,10 @@ pub struct HeadlessStepperConfig {
     /// Whether to record hardware GPU timestamp queries (`wgpu::Features::TIMESTAMP_QUERY`) when
     /// supported by the device. Defaults to `true`.
     pub gpu_timestamps: bool,
+    /// Optional temporal supersampling (motion blur) shutter settings (`1..=64` subframes per
+    /// captured frame, angle in `(0.0, 360.0]` degrees). `None` or `samples == 1` disables
+    /// supersampling with zero overhead.
+    pub shutter: Option<Shutter>,
 }
 
 impl Default for HeadlessStepperConfig {
@@ -209,6 +214,7 @@ impl Default for HeadlessStepperConfig {
             settle_passes: SETTLE_PASSES,
             run_on_ready: false,
             gpu_timestamps: true,
+            shutter: None,
         }
     }
 }
@@ -274,7 +280,13 @@ impl HeadlessStepperConfig {
         self
     }
 
-    /// Validates that `fps`, `scale`, and any explicit `size` are finite and strictly positive.
+    /// Configures temporal supersampling (motion blur) across each captured frame's exposure window.
+    pub fn shutter(mut self, shutter: Shutter) -> Self {
+        self.shutter = Some(shutter);
+        self
+    }
+
+    /// Validates that `fps`, `scale`, any explicit `size`, and any `shutter` are valid.
     pub fn validate(&self) -> Result<(), String> {
         if !self.fps.is_finite() || self.fps <= 0.0 {
             return Err(format!(
@@ -294,6 +306,9 @@ impl HeadlessStepperConfig {
             return Err(format!(
                 "HeadlessStepperConfig::size must be finite and positive, got ({w}, {h})"
             ));
+        }
+        if let Some(shutter) = self.shutter {
+            shutter.validate()?;
         }
         Ok(())
     }
