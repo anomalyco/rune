@@ -489,36 +489,25 @@ impl IslandManager {
             }
             #[cfg(debug_assertions)]
             let _dev_state = dev_state_key.map(|key| super::dev_state::install(key, Rc::downgrade(&slot.running)));
+            let (font_running, font_window) = (Rc::downgrade(&slot.running), slot.window.clone());
+            let _font_watch = super::page_fonts::FontWatch::start(move || {
+                if let Some(rc) = font_running.upgrade() && let Ok(mut guard) = rc.try_borrow_mut() && let Some(r) = &mut *guard {
+                    r.full_redraw = true;
+                    r.app.rt_mut().invalidate();
+                }
+                font_window.request_redraw();
+            });
             *slot.running.borrow_mut() = Some(Running {
-                draw: Draw::Gpu(side),
-                app,
-                shared: slot.shared.clone(),
+                draw: Draw::Gpu(side), app, shared: slot.shared.clone(),
                 clock: crate::frame::clock::FrameClock::new(now),
-                suspended: false,
-                full_redraw: true,
-                embedded: true,
-                document: false,
-                presented: false,
-                cpu_blocked_on_gpu: false,
-                last_presented: None,
-                window_key,
-                owns_gpu_device,
-                on_ready,
-                frame_reports,
-                observability,
-                late_fonts,
-                fonts: spec_fonts,
-                band: None,
-                size: physical,
-                cursor,
+                suspended: false, full_redraw: true, embedded: true, document: false,
+                presented: false, cpu_blocked_on_gpu: false, last_presented: None,
+                window_key, owns_gpu_device, on_ready, frame_reports, observability,
+                late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,
                 #[cfg(debug_assertions)]
                 _dev_state,
-                _menus: menus,
-                shortcuts,
-                input,
-                web_images: Default::default(),
-                clipboard,
-                frame_capture, in_canvas: Default::default(),
+                _font_watch, _menus: menus, shortcuts, input,
+                web_images: Default::default(), clipboard, frame_capture, in_canvas: Default::default(),
             });
             slot.window.request_redraw();
         }
